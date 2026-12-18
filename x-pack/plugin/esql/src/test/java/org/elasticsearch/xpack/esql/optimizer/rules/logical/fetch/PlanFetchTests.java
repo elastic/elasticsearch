@@ -28,11 +28,13 @@ import org.elasticsearch.xpack.esql.analysis.rules.ResolveHighlightIndexKey;
 import org.elasticsearch.xpack.esql.approximation.ApproximationPlan;
 import org.elasticsearch.xpack.esql.approximation.ApproximationSettings;
 import org.elasticsearch.xpack.esql.approximation.ApproximationVerifier;
+import org.elasticsearch.xpack.esql.core.expression.Alias;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.FoldContext;
 import org.elasticsearch.xpack.esql.core.expression.Literal;
 import org.elasticsearch.xpack.esql.core.expression.MetadataAttribute;
+import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.EsField;
@@ -40,11 +42,14 @@ import org.elasticsearch.xpack.esql.core.type.KeywordEsField;
 import org.elasticsearch.xpack.esql.core.type.PotentiallyUnmappedKeywordEsField;
 import org.elasticsearch.xpack.esql.core.type.TextEsField;
 import org.elasticsearch.xpack.esql.expression.Order;
+import org.elasticsearch.xpack.esql.expression.function.aggregate.First;
+import org.elasticsearch.xpack.esql.expression.function.aggregate.FirstDocId;
+import org.elasticsearch.xpack.esql.expression.function.scalar.convert.ToString;
 import org.elasticsearch.xpack.esql.index.EsIndex;
-import org.elasticsearch.xpack.esql.index.EsIndexGenerator;
 import org.elasticsearch.xpack.esql.index.IndexProperties;
 import org.elasticsearch.xpack.esql.optimizer.LogicalOptimizerContext;
 import org.elasticsearch.xpack.esql.optimizer.TestPlannerOptimizer;
+import org.elasticsearch.xpack.esql.plan.logical.Aggregate;
 import org.elasticsearch.xpack.esql.plan.logical.Enrich;
 import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
 import org.elasticsearch.xpack.esql.plan.logical.Fetch;
@@ -53,7 +58,9 @@ import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.MergePlan;
 import org.elasticsearch.xpack.esql.plan.logical.Project;
 import org.elasticsearch.xpack.esql.plan.logical.TopN;
+import org.elasticsearch.xpack.esql.plan.physical.AggregateExec;
 import org.elasticsearch.xpack.esql.plan.physical.EsQueryExec;
+import org.elasticsearch.xpack.esql.plan.physical.EvalExec;
 import org.elasticsearch.xpack.esql.plan.physical.ExchangeExec;
 import org.elasticsearch.xpack.esql.plan.physical.ExchangeSinkExec;
 import org.elasticsearch.xpack.esql.plan.physical.ExchangeSourceExec;
@@ -663,6 +670,288 @@ public class PlanFetchTests extends ESTestCase {
         assertThat("the plan can use the fetch phase", applyTo(plan).collect(Fetch.class), hasSize(1));
     }
 
+    /**
+     * {@code FUSE} keeps the {@code _doc} of the first row of each document instead of the {@code FIRST} of each column,
+     * and the fetch loads those columns for the rows of the cut after it. Each branch sends the columns its cut and
+     * {@code FUSE} read, and the query returns the columns it returns without the fetch.
+     */
+    public void testFuseFetchesTheColumnsOfTheWinners() {
+        assumeQuerySnapshot();
+        String query = "FROM employees METADATA _id, _index, _score"
+            + FORK_BRANCHES
+            + " | FUSE | SORT _score DESC | LIMIT 10 | KEEP first_name, emp_no, _score";
+        PhysicalPlan plan = plan(query);
+        FetchExec fetch = single(plan, FetchExec.class);
+        assertThat(names(fetch.fetchedAttributes()), containsInAnyOrder("emp_no", "first_name"));
+        AggregateExec fuse = as(as(fetch.child(), TopNExec.class).child(), AggregateExec.class);
+        Alias firstDoc = as(fuse.aggregates().getFirst(), Alias.class);
+        assertThat(firstDoc.child(), instanceOf(FirstDocId.class));
+        assertThat(fetch.doc().id(), equalTo(firstDoc.id()));
+        assertThat("the fetch replaces every FIRST", fuse.aggregates().stream().filter(PlanFetchTests::isFirst).toList(), empty());
+        List<ExchangeExec> exchanges = plan.collect(ExchangeExec.class);
+        assertThat(exchanges, hasSize(2));
+        for (ExchangeExec exchange : exchanges) {
+            assertThat(names(exchange.output()), containsInAnyOrder("_doc", "hire_date", "_id", "_index", "_score"));
+        }
+        assertThat(namesAndTypes(plan.output()), equalTo(namesAndTypes(plan(query, DISABLED).output())));
+    }
+
+    /** {@code _version} is the same metadata in every branch, so {@code FUSE} lets the fetch load it for the winners. */
+    public void testFuseFetchesTheMetadataOfTheWinners() {
+        assumeQuerySnapshot();
+        PhysicalPlan plan = plan(
+            "FROM employees METADATA _id, _index, _score, _version"
+                + FORK_BRANCHES
+                + " | FUSE | SORT _score DESC | LIMIT 10 | KEEP _version"
+        );
+        FetchExec fetch = single(plan, FetchExec.class);
+        assertThat(names(fetch.fetchedAttributes()), equalTo(List.of("_version")));
+        assertThat(fetch.fetchedAttributes().getFirst(), instanceOf(MetadataAttribute.class));
+        for (ExchangeExec exchange : plan.collect(ExchangeExec.class)) {
+            assertThat(names(exchange.output()), not(hasItem("_version")));
+        }
+    }
+
+    /**
+     * The {@code FIRST} of a {@code text} field returns {@code keyword}. The fetch loads the text, and {@code TO_STRING}
+     * passes its values on as the {@code keyword} column the query returns without the fetch.
+     */
+    public void testFuseFetchesATextFieldAsTheKeywordItsFirstReturns() {
+        assumeQuerySnapshot();
+        String query = "FROM books METADATA _id, _index, _score"
+            + " | FORK (WHERE year > 1900 | SORT year DESC | LIMIT 50) (WHERE year < 2000 | SORT year DESC | LIMIT 50)"
+            + " | FUSE | SORT _score DESC | LIMIT 10 | KEEP title, _score";
+        PhysicalPlan plan = plan(books(), query);
+        FetchExec fetch = single(plan, FetchExec.class);
+        assertThat(namesAndTypes(fetch.fetchedAttributes()), equalTo(List.of("title:TEXT")));
+        EvalExec relabeled = as(as(plan, ProjectExec.class).child(), EvalExec.class);
+        assertThat(relabeled.child(), sameInstance(fetch));
+        Alias title = as(relabeled.fields().getFirst(), Alias.class);
+        assertThat(as(title.child(), ToString.class).field(), equalTo(fetch.fetchedAttributes().getFirst()));
+        assertThat(namesAndTypes(plan.output()), equalTo(List.of("title:KEYWORD", "_score:DOUBLE")));
+        assertThat(
+            namesAndTypes(plan.output()),
+            equalTo(namesAndTypes(plan(books(), query, DISABLED, configuration(Settings.EMPTY)).output()))
+        );
+    }
+
+    /** The cut sorts on the {@code FIRST} that {@code FUSE} keeps of a column, so every branch keeps sending it. */
+    public void testAColumnTheCutReadsAfterFuseStaysEager() {
+        assumeQuerySnapshot();
+        PhysicalPlan plan = plan(
+            "FROM employees METADATA _id, _index, _score"
+                + FORK_BRANCHES
+                + " | FUSE | SORT first_name, _score DESC | LIMIT 10 | KEEP first_name, emp_no, _score"
+        );
+        FetchExec fetch = single(plan, FetchExec.class);
+        assertThat(names(fetch.fetchedAttributes()), equalTo(List.of("emp_no")));
+        for (ExchangeExec exchange : plan.collect(ExchangeExec.class)) {
+            assertThat(names(exchange.output()), hasItem("first_name"));
+        }
+    }
+
+    /**
+     * {@code FUSE} by another key can put several documents in a group, so its {@code FIRST} of a column isn't the value of
+     * one document, and the plan stays eager.
+     */
+    public void testFuseByAnotherKeyKeepsThePlanEager() {
+        assumeQuerySnapshot();
+        assertEager(
+            plan(
+                "FROM employees METADATA _id, _index, _score"
+                    + FORK_BRANCHES
+                    + " | FUSE KEY BY first_name | SORT _score DESC | LIMIT 10 | KEEP first_name, emp_no, _score"
+            )
+        );
+    }
+
+    /**
+     * {@code FUSE} by the document and another key gives a row a group per value of the key when it holds several, and
+     * {@code FIRST_DOC_ID} takes one group per row. The plan stays eager.
+     */
+    public void testFuseByTheDocumentAndAnotherKeyKeepsThePlanEager() {
+        assumeQuerySnapshot();
+        assertEager(
+            plan(
+                "FROM employees METADATA _id, _index, _score"
+                    + FORK_BRANCHES
+                    + " | FUSE KEY BY _id, _index, first_name | SORT _score DESC | LIMIT 10 | KEEP first_name, emp_no, _score"
+            )
+        );
+    }
+
+    /** A second aggregation by the document after {@code FUSE} isn't one the fetch plans for, so the plan stays eager. */
+    public void testASecondAggregationByDocumentKeepsThePlanEager() {
+        assumeQuerySnapshot();
+        assertEager(
+            plan(
+                "FROM employees METADATA _id, _index, _score"
+                    + FORK_BRANCHES
+                    + " | FUSE | STATS first_name = FIRST(first_name, null), s = MAX(_score) BY _id, _index"
+                    + " | SORT s DESC | LIMIT 10 | KEEP first_name, s"
+            )
+        );
+    }
+
+    /**
+     * An {@code EVAL} between {@code FUSE} and the cut runs on the coordinator. It keeps the column it reads, and the
+     * fetch loads the others.
+     */
+    public void testAnEvalBetweenFuseAndTheCutKeepsTheColumnItReads() {
+        assumeQuerySnapshot();
+        String query = "FROM employees METADATA _id, _index, _score"
+            + FORK_BRANCHES
+            + " | FUSE | EVAL name = TO_UPPER(first_name), s = _score * 2"
+            + " | SORT name, s DESC | LIMIT 10 | KEEP name, emp_no, salary, s";
+        PhysicalPlan plan = plan(query);
+        FetchExec fetch = single(plan, FetchExec.class);
+        assertThat(names(fetch.fetchedAttributes()), containsInAnyOrder("emp_no", "salary"));
+        for (ExchangeExec exchange : plan.collect(ExchangeExec.class)) {
+            assertThat(names(exchange.output()), hasItem("first_name"));
+            assertThat(names(exchange.output()), not(hasItem("salary")));
+        }
+        assertThat(namesAndTypes(plan.output()), equalTo(namesAndTypes(plan(query, DISABLED).output())));
+    }
+
+    /**
+     * {@code STATS} by the document of the rows takes any value of one column, which the fetch loads, and the maximum
+     * of another, which every branch keeps sending.
+     */
+    public void testAStatsByDocumentFetchesTheColumnsItTakesAnyValueOf() {
+        assumeQuerySnapshot();
+        PhysicalPlan plan = plan(
+            "FROM employees METADATA _id, _index"
+                + FORK_BRANCHES
+                + " | STATS first_name = FIRST(first_name, null), salary = MAX(salary) BY _id, _index"
+                + " | SORT salary DESC | LIMIT 10 | KEEP first_name, salary"
+        );
+        FetchExec fetch = single(plan, FetchExec.class);
+        assertThat(names(fetch.fetchedAttributes()), equalTo(List.of("first_name")));
+        for (ExchangeExec exchange : plan.collect(ExchangeExec.class)) {
+            assertThat(names(exchange.output()), hasItem("salary"));
+            assertThat(names(exchange.output()), not(hasItem("first_name")));
+        }
+    }
+
+    /**
+     * A {@code STATS} by the document over a plain {@code FROM} isn't a cut the data nodes and the coordinator both
+     * apply, so the plan stays eager even though the aggregation keeps the first {@code _doc} of each group.
+     */
+    public void testAStatsByDocumentWithoutAForkStaysEager() {
+        assertEager(
+            plan(
+                "FROM employees METADATA _id, _index"
+                    + " | STATS first_name = FIRST(first_name, null), salary = MAX(salary) BY _id, _index"
+                    + " | SORT salary DESC | LIMIT 10 | KEEP first_name, salary"
+            )
+        );
+    }
+
+    /**
+     * A {@code FIRST} with a filter of its own returns {@code null} for a document whose rows the filter drops, but the
+     * fetch would load the value. Every branch keeps sending the column.
+     */
+    public void testAFirstWithAFilterOfItsOwnStaysEager() {
+        assumeQuerySnapshot();
+        assertEager(
+            plan(
+                "FROM employees METADATA _id, _index"
+                    + FORK_BRANCHES
+                    + " | STATS first_name = FIRST(first_name, null) WHERE salary > 2000, salary = MAX(salary) BY _id, _index"
+                    + " | SORT salary DESC | LIMIT 10 | KEEP first_name, salary"
+            )
+        );
+    }
+
+    /** A column {@code FUSE} reads through two aggregates keeps crossing the exchanges, for the one that isn't a {@code FIRST}. */
+    public void testAColumnAnotherAggregateReadsStaysEager() {
+        assumeQuerySnapshot();
+        PhysicalPlan plan = plan(
+            "FROM employees METADATA _id, _index"
+                + FORK_BRANCHES
+                + " | STATS first_name = FIRST(first_name, null), n = COUNT(first_name), emp_no = FIRST(emp_no, null) BY _id, _index"
+                + " | SORT n DESC | LIMIT 10 | KEEP first_name, emp_no, n"
+        );
+        FetchExec fetch = single(plan, FetchExec.class);
+        assertThat(names(fetch.fetchedAttributes()), equalTo(List.of("emp_no")));
+    }
+
+    /** A {@code FIRST} that sorts by another column takes the value of one row, not any row, so the column stays eager. */
+    public void testAFirstWithASortStaysEager() {
+        assumeQuerySnapshot();
+        PhysicalPlan plan = plan(
+            "FROM employees METADATA _id, _index"
+                + FORK_BRANCHES
+                + " | STATS first_name = FIRST(first_name, hire_date), emp_no = FIRST(emp_no, null), salary = MAX(salary) BY _id, _index"
+                + " | SORT salary DESC | LIMIT 10 | KEEP first_name, emp_no, salary"
+        );
+        FetchExec fetch = single(plan, FetchExec.class);
+        assertThat(names(fetch.fetchedAttributes()), equalTo(List.of("emp_no")));
+        for (ExchangeExec exchange : plan.collect(ExchangeExec.class)) {
+            assertThat(names(exchange.output()), hasItem("first_name"));
+        }
+    }
+
+    /**
+     * The fetch loads a column under the id of the {@code FIRST} it replaces, whatever the name of that {@code FIRST}. The
+     * query returns the names it returns without the fetch.
+     */
+    public void testAFirstUnderAnotherNameIsFetched() {
+        assumeQuerySnapshot();
+        String query = "FROM employees METADATA _id, _index"
+            + FORK_BRANCHES
+            + " | STATS name = FIRST(first_name, null), salary = MAX(salary) BY _id, _index"
+            + " | SORT salary DESC | LIMIT 10 | KEEP name, salary";
+        PhysicalPlan plan = plan(query);
+        FetchExec fetch = single(plan, FetchExec.class);
+        assertThat(names(fetch.fetchedAttributes()), equalTo(List.of("first_name")));
+        assertThat(namesAndTypes(plan.output()), equalTo(List.of("name:KEYWORD", "salary:INTEGER")));
+        assertThat(namesAndTypes(plan.output()), equalTo(namesAndTypes(plan(query, DISABLED).output())));
+    }
+
+    /**
+     * {@code FUSE} by a key computed from {@code _index} can put several documents in a group, so the aggregation keeps
+     * no {@code _doc} and the plan stays eager. The {@code EVAL} between the merge and {@code FUSE} keeps each row tied to
+     * its document, so only the key decides.
+     */
+    public void testFuseByAComputedKeyKeepsNoDoc() {
+        assumeQuerySnapshot();
+        String query = "FROM employees METADATA _id, _index, _score"
+            + FORK_BRANCHES
+            + " | EVAL idx = CONCAT(_index, \"-copy\") | FUSE KEY BY _id, idx | SORT _score DESC | LIMIT 10 | KEEP first_name, _score";
+        LogicalPlan carried = PlanFetch.carryDocs(logicalPlan(query, DISABLED));
+        assertThat(names(single(carried, Aggregate.class).output()), not(hasItem("_doc")));
+        assertEager(plan(query));
+    }
+
+    /**
+     * A renamed {@code _index} still names the index of each document, so the aggregation of {@code FUSE} by it keeps
+     * the first {@code _doc} of each group. The projection that renames it runs between the merge and the cut and passes
+     * {@code first_name} on, so that column stays eager, and with it the whole plan.
+     */
+    public void testFuseByARenamedIndexKeepsTheFirstDoc() {
+        assumeQuerySnapshot();
+        String query = "FROM employees METADATA _id, _index, _score"
+            + FORK_BRANCHES
+            + " | RENAME _index AS idx | FUSE KEY BY _id, idx | SORT _score DESC | LIMIT 10 | KEEP first_name, _score";
+        LogicalPlan carried = PlanFetch.carryDocs(logicalPlan(query, DISABLED));
+        assertThat(names(single(carried, Aggregate.class).output()).getFirst(), equalTo("_doc"));
+        assertEager(plan(query));
+    }
+
+    /** Running the rule on the {@code FUSE} it planned changes nothing: the fetch runs after the cut. */
+    public void testRunningTwiceOnAFuseIsANoop() {
+        assumeQuerySnapshot();
+        LogicalPlan fetched = logicalPlan(
+            "FROM employees METADATA _id, _index, _score"
+                + FORK_BRANCHES
+                + " | FUSE | SORT _score DESC | LIMIT 10 | KEEP first_name, _score",
+            ALWAYS
+        );
+        assertThat(fetched.collect(Fetch.class), hasSize(1));
+        assertThat(applyTo(fetched), sameInstance(fetched));
+    }
+
     /** One fetch loads the documents of every branch, so the branches must read the same indices. */
     public void testAForkOverOtherIndicesStaysEager() {
         assumeQuerySnapshot();
@@ -984,7 +1273,8 @@ public class PlanFetchTests extends ESTestCase {
     }
 
     /**
-     * {@code books}, with a {@code title} text field analyzed with {@code standard}.
+     * {@code books}, a local index of the same name with a {@code title} text field analyzed with {@code standard}. A
+     * query that reads it can take a snapshot, which the fetch of a {@code FORK} reads.
      */
     private static TestAnalyzer books() {
         Map<String, EsField> mapping = Map.of(
@@ -1005,8 +1295,10 @@ public class PlanFetchTests extends ESTestCase {
             "year",
             new EsField("year", DataType.INTEGER, Map.of(), true, EsField.TimeSeriesFieldType.NONE)
         );
+        IndexProperties properties = new IndexProperties(IndexMode.STANDARD, 0, IndexVersion.current().id(), null);
+        Map<String, List<String>> indices = Map.of("", List.of("books"));
         return EsqlTestUtils.analyzer()
-            .addIndex(EsIndexGenerator.esIndex("books", mapping, Map.of("books", IndexMode.STANDARD)))
+            .addIndex(new EsIndex("books", mapping, Map.of("books", properties), indices, indices))
             .minimumTransportVersion(TransportVersion.current());
     }
 
@@ -1057,6 +1349,10 @@ public class PlanFetchTests extends ESTestCase {
 
     private static List<String> namesAndTypes(List<Attribute> attributes) {
         return attributes.stream().map(a -> a.name() + ":" + a.dataType()).toList();
+    }
+
+    private static boolean isFirst(NamedExpression aggregate) {
+        return aggregate instanceof Alias alias && alias.child() instanceof First;
     }
 
     private static LogicalPlan applyTo(LogicalPlan plan) {

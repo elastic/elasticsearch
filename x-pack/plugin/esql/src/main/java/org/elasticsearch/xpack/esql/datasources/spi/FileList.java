@@ -138,6 +138,18 @@ public interface FileList {
 
     long size(int i);
 
+    /**
+     * Total size of the listed files, leaving out those whose size the listing did not report. Unlike
+     * {@link #estimatedBytes()}, which is the heap this list occupies, this is the data it points at.
+     */
+    default long totalSizeInBytes() {
+        long total = 0;
+        for (int i = 0, count = fileCount(); i < count; i++) {
+            total += Math.max(0, size(i));
+        }
+        return total;
+    }
+
     long lastModifiedMillis(int i);
 
     /**

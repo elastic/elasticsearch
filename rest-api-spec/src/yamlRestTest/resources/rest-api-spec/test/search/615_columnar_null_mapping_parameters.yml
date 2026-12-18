@@ -1,0 +1,65 @@
+setup:
+  - requires:
+      test_runner_features: [ capabilities ]
+      capabilities:
+        - method: PUT
+          path: /{index}
+          capabilities: [ columnar_index_modes ]
+      cluster_features: [ "mapper.columnar.bare_null_is_absence" ]
+      reason: "columnar index mode and bare null handling required"
+
+  - do:
+      indices.create:
+        index: test
+        body:
+          settings:
+            index.mode: columnar
+            index.number_of_shards: 1
+            index.mapping.source.mode: synthetic
+          mappings:
+            properties:
+              kwd:
+                type: keyword
+              nv_kwd:
+                type: keyword
+                null_value: NA
+              nv_lng:
+                type: long
+                null_value: 7
+
+  - do:
+      bulk:
+        index: test
+        refresh: true
+        body:
+          - '{ "index": { "_id": "bare_null_with_null_value" } }'
+          - '{ "nv_kwd": null, "nv_lng": null }'
+          - '{ "index": { "_id": "array_null_with_null_value" } }'
+          - '{ "nv_kwd": [ null ], "nv_lng": [ null ] }'
+          - '{ "index": { "_id": "empty_string" } }'
+          - '{ "kwd": "" }'
+
+---
+synthetic source keeps substituted and empty values:
+  - do:
+      search:
+        index: test
+        body:
+          query: { match_all: {} }
+          sort: [ _doc ]
+
+  - length: { hits.hits: 3 }
+  - match: { hits.hits.0._source: { nv_kwd: NA, nv_lng: 7 } }
+  - match: { hits.hits.1._source: { nv_kwd: NA, nv_lng: 7 } }
+  - match: { hits.hits.2._source: { kwd: "" } }
+
+---
+every document of the bulk requests is indexed:
+  - do:
+      search:
+        index: test
+        body:
+          size: 0
+          track_total_hits: true
+
+  - match: { hits.total.value: 3 }

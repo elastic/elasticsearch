@@ -200,7 +200,8 @@ public class RemoteClusterSecurityEsqlExternalSourceIT extends AbstractRemoteClu
                 "querying-cluster",
                 "external-cluster-" + randomAlphaOfLength(8),
                 configuration,
-                new RemoteClusterPlan(plan, indices, new OriginalIndices(indices, IndicesOptions.strictExpandOpen()))
+                new RemoteClusterPlan(plan, indices, new OriginalIndices(indices, IndicesOptions.strictExpandOpen())),
+                null
             );
             ElasticsearchStatusException clusterRefusal = expectRefusal(
                 service,
@@ -215,6 +216,7 @@ public class RemoteClusterSecurityEsqlExternalSourceIT extends AbstractRemoteClu
             // authentication before the dataset name is even looked at.
             DataNodeRequest dataNodeRequest = new DataNodeRequest(
                 "external-data-" + randomAlphaOfLength(8),
+                new TaskId(randomAlphaOfLength(10), randomNonNegativeLong()),
                 configuration,
                 RemoteClusterAware.LOCAL_CLUSTER_GROUP_KEY,
                 List.of(),

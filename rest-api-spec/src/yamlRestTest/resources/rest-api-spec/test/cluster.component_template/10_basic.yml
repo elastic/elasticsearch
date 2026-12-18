@@ -313,3 +313,55 @@
   - do:
       cluster.delete_component_template:
         name: test-dup-dynamic-templates
+
+---
+"Component template with only columnar mappings":
+  - requires:
+      cluster_features: ["mapper.component_template.columnar_fallback_validation"]
+      reason: "component templates without index.mode are also validated in the columnar mode"
+
+  # The mappings are valid only in a columnar mode, and the component does not set index.mode, so it may get it from another component.
+  - do:
+      cluster.put_component_template:
+        name: columnar-mappings
+        body:
+          template:
+            mappings:
+              properties:
+                kw:
+                  type: keyword
+                  multi_value: false
+  - is_true: acknowledged
+
+  - do:
+      cluster.put_component_template:
+        name: columnar-settings
+        body:
+          template:
+            settings:
+              index.mode: columnar
+
+  - do:
+      indices.put_index_template:
+        name: columnar-composed
+        body:
+          index_patterns: [ "columnar-composed*" ]
+          composed_of: [ "columnar-settings", "columnar-mappings" ]
+  - is_true: acknowledged
+
+  # With index.mode set, the component is validated in that mode only.
+  - do:
+      catch: bad_request
+      cluster.put_component_template:
+        name: standard-mappings
+        body:
+          template:
+            settings:
+              index.mode: standard
+            mappings:
+              properties:
+                kw:
+                  type: keyword
+                  multi_value: false
+  - match: { error.type: "mapper_parsing_exception" }
+  - match: { error.reason: "Failed to parse mapping: parameter [multi_value] can only be used in columnar index modes" }

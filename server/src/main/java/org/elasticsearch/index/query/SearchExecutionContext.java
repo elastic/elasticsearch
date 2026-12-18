@@ -117,6 +117,14 @@ import static org.elasticsearch.index.IndexService.parseRuntimeMappings;
 public class SearchExecutionContext extends QueryRewriteContext {
 
     /**
+     * The name of the field types built by {@link #buildAnonymousFieldType}. It ends up as the field name of the sort fields built
+     * for an {@code unmapped_type}, which is how the coordinating node tells them apart from the sort fields of mapped fields when
+     * merging shard results (see {@link org.elasticsearch.search.sort.SortFieldValidation}), so it must not change: nodes of other
+     * versions rely on it.
+     */
+    public static final String ANONYMOUS_FIELD_NAME = "__anonymous_";
+
+    /**
      * Per-call telemetry for the pre-flight reservation swap in
      * {@link #addCircuitBreakerMemory(long, long, String)}. Enable at {@code DEBUG} to observe
      * the {@code reservation/actual} ratio in production and inform tuning of the automaton peak
@@ -480,6 +488,18 @@ public class SearchExecutionContext extends QueryRewriteContext {
         return mapperService.isMetadataField(field);
     }
 
+    /**
+     * Whether {@code type} is a runtime field type of {@code field}, one the search request defines or the mapping defines in its
+     * {@code runtime} section. A runtime field is defined at the root, so it has no nested parent whatever its name suggests.
+     * The type is compared as well as the name because a request runtime field can share its name with a mapped field.
+     */
+    public boolean isRuntimeField(String field, @Nullable MappedFieldType type) {
+        if (type == null) {
+            return false;
+        }
+        return runtimeMappings.get(field) == type || (mappingLookup.isRuntimeField(field) && mappingLookup.getFieldType(field) == type);
+    }
+
     public boolean isMultiField(String field) {
         if (runtimeMappings.containsKey(field)) {
             return false;
@@ -550,12 +570,18 @@ public class SearchExecutionContext extends QueryRewriteContext {
         if (typeParser == null) {
             throw new IllegalArgumentException("No mapper found for type [" + type + "]");
         }
-        Mapper.Builder builder = typeParser.parse("__anonymous_", Collections.emptyMap(), parserContext);
+        Mapper.Builder builder = typeParser.parse(ANONYMOUS_FIELD_NAME, Collections.emptyMap(), parserContext);
         Mapper mapper = builder.build(MapperBuilderContext.root(false, false));
         if (mapper instanceof FieldMapper) {
             return ((FieldMapper) mapper).fieldType();
         }
         throw new IllegalArgumentException("Mapper for type [" + type + "] must be a leaf field");
+    }
+
+    /** The index-time analyzer of {@code field}, or null if it has none. */
+    @Nullable
+    public NamedAnalyzer getIndexAnalyzer(String field) {
+        return mappingLookup.indexAnalyzer(field, f -> null);
     }
 
     /**
@@ -642,12 +668,12 @@ public class SearchExecutionContext extends QueryRewriteContext {
     }
 
     // Package-private for testing.
-    void accountScriptFieldMemory(long bytes, String field, LeafReaderContext ctx) {
+    void accountScriptFieldMemory(LeafReaderContext ctx, long bytes, String label) {
         if (searcher instanceof ContextIndexSearcher contextIndexSearcher
             && ContextIndexSearcher.circuitBreakerOrNull(contextIndexSearcher) != null) {
-            contextIndexSearcher.chargeLeaf(ctx, bytes, "script_doc_values:" + field);
-        } else {
-            addCircuitBreakerMemory(bytes, "script_doc_values:" + field);
+            contextIndexSearcher.chargeLeaf(ctx, bytes, label);
+        } else if (bytes > 0) {
+            addCircuitBreakerMemory(bytes, label);
         }
     }
 

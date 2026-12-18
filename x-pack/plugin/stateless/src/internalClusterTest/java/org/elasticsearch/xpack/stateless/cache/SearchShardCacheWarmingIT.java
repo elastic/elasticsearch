@@ -42,8 +42,10 @@ import static org.elasticsearch.action.support.WriteRequest.RefreshPolicy.IMMEDI
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertAcked;
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertHitCount;
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertNoFailures;
+import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
+import static org.hamcrest.Matchers.not;
 
 /**
  * Search-only shard recovery with a 4kb shared-cache region so the compound commit spans many regions. Concurrent searches run while
@@ -83,18 +85,10 @@ public class SearchShardCacheWarmingIT extends AbstractStatelessPluginIntegTestC
 
     @Override
     protected Settings.Builder nodeSettings() {
-        Settings.Builder builder = super.nodeSettings().put(
-            ObjectStoreService.TYPE_SETTING.getKey(),
-            ObjectStoreService.ObjectStoreType.MOCK
-        )
+        return super.nodeSettings().put(ObjectStoreService.TYPE_SETTING.getKey(), ObjectStoreService.ObjectStoreType.MOCK)
             .put(SearchCommitPrefetcherDynamicSettings.STATELESS_SEARCH_USE_INTERNAL_FILES_REPLICATED_CONTENT.getKey(), true)
             .put(DefaultWarmingRatioProviderFactory.SEARCH_RECOVERY_WARMING_RATIO_SETTING.getKey(), 1.0d)
             .put(disableIndexingDiskAndMemoryControllersNodeSettings());
-        // only set if set by super, to verify default is on.
-        if (builder.keys().contains(SharedBlobCacheWarmingService.SEARCH_OFFLINE_WARMING_ENABLED_SETTING.getKey())) {
-            builder.put(SharedBlobCacheWarmingService.SEARCH_OFFLINE_WARMING_ENABLED_SETTING.getKey(), true);
-        }
-        return builder;
     }
 
     /** Applied only on search nodes (master nodes cannot set shared cache size). */
@@ -207,9 +201,9 @@ public class SearchShardCacheWarmingIT extends AbstractStatelessPluginIntegTestC
     /**
      * With {@link SearchCommitPrefetcherDynamicSettings#STATELESS_SEARCH_USE_INTERNAL_FILES_REPLICATED_CONTENT} enabled, search recovery
      * warming races against {@link SharedBlobCacheWarmingService#SEARCH_RECOVERY_WARMING_TIMEOUT_NON_RELOCATION_SETTING}. {@link
-     * SearchShardCacheWarmingITPlugin} defers {@link SharedBlobCacheWarmingService#warmCache} body until {@link IndexShardState#STARTED} on
-     * the internal-files path so warming can stay “behind” recovery without starving the prewarm pool; the timeout must fire and the shard
-     * must still reach {@code STARTED}.
+     * SearchShardCacheWarmingITPlugin} defers {@link SharedBlobCacheWarmingService#warmSearchCacheAndTimeIt} body until
+     * {@link IndexShardState#STARTED} on the internal-files path so warming can stay “behind” recovery without starving the prewarm pool;
+     * the timeout must fire and the shard must still reach {@code STARTED}.
      */
     public void testSearchRecoveryContinuesWhenWarmingTimesOutWithDeferredWarmCache() throws Exception {
         TwoSearchNodes nodes = startTwoSearchNodeCluster(searchNodeCacheSettingsWithFastNonRelocationWarmingTimeout());
@@ -244,6 +238,15 @@ public class SearchShardCacheWarmingIT extends AbstractStatelessPluginIntegTestC
             greaterThan(0L)
         );
 
+        // warmSearchCacheAndTimeIt in SearchShardCacheWarmingITPlugin.DelayWarmCacheUntilShardStartedService waits until it sees
+        // the shard STARTED before warming. Wait for that to happen here so that we don't tear down the shard before it sees
+        // the STARTED shard, which would trigger it to assert.
+        assertBusy(
+            () -> assertThat(
+                telemetryOnB.getDoubleHistogramMeasurement(SharedBlobCacheWarmingService.SEARCH_RECOVERY_WARM_DURATION_METRIC),
+                not(empty())
+            )
+        );
     }
 
     /** Master, index node, and two search nodes with shared cache settings. */

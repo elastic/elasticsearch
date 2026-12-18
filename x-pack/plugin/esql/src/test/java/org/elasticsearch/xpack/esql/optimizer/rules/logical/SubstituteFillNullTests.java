@@ -21,7 +21,7 @@ import org.elasticsearch.xpack.esql.plan.logical.InlineStats;
 import org.elasticsearch.xpack.esql.plan.logical.Limit;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.Project;
-import org.elasticsearch.xpack.esql.plan.logical.join.AbstractSubqueryJoin;
+import org.elasticsearch.xpack.esql.plan.logical.join.AbstractInSubqueryJoin;
 import org.elasticsearch.xpack.esql.plan.logical.join.LookupJoin;
 
 import java.util.ArrayList;
@@ -396,7 +396,6 @@ public class SubstituteFillNullTests extends AbstractLogicalPlanOptimizerTests {
 
     public void testFillNullInASubqueryBranch() {
         assumeTrue("FILLNULL is dev-gated", EsqlCapabilities.Cap.FILLNULL.isEnabled());
-        assumeTrue("Requires subqueries", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
         LogicalPlan plan = planSubquery("""
             FROM test, (FROM test | KEEP emp_no, first_name | FILLNULL "x" ON first_name)
             | WHERE first_name == "x"
@@ -408,14 +407,13 @@ public class SubstituteFillNullTests extends AbstractLogicalPlanOptimizerTests {
 
     public void testFillNullInAnInSubquery() {
         assumeTrue("FILLNULL is dev-gated", EsqlCapabilities.Cap.FILLNULL.isEnabled());
-        assumeTrue("Requires IN subqueries", EsqlCapabilities.Cap.WHERE_IN_SUBQUERY_WITHOUT_VIEW.isEnabled());
         for (String query : List.of(
             "FROM test | WHERE emp_no IN (FROM test | FILLNULL 0 ON emp_no | KEEP emp_no)",
             "FROM test | WHERE emp_no NOT IN (FROM test | FILLNULL 0 ON emp_no | KEEP emp_no)",
             "FROM test | EVAL found = emp_no IN (FROM test | FILLNULL 0 ON emp_no | KEEP emp_no)"
         )) {
             LogicalPlan substituted = new SubstituteFillNull().apply(defaultAnalyzer().query(query));
-            AbstractSubqueryJoin join = as(substituted.collect(AbstractSubqueryJoin.class).getFirst(), AbstractSubqueryJoin.class);
+            AbstractInSubqueryJoin join = as(substituted.collect(AbstractInSubqueryJoin.class).getFirst(), AbstractInSubqueryJoin.class);
             Alias fill = fillAliases(join.right()).getFirst();
             assertThat(query, join.config().rightFields(), contains(fill.toAttribute()));
             assertFalse(query, plan(query).anyMatch(FillNull.class::isInstance));

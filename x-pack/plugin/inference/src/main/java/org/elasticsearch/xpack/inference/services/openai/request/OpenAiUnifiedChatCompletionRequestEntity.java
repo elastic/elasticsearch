@@ -46,7 +46,6 @@ public class OpenAiUnifiedChatCompletionRequestEntity implements ToXContentObjec
     public static final String REASONING_EFFORT_FIELD = "reasoning_effort";
 
     private static final String STREAM_FIELD = "stream";
-    private static final String NUMBER_OF_RETURNED_CHOICES_FIELD = "n";
     private static final String STREAM_OPTIONS_FIELD = "stream_options";
     private static final String INCLUDE_USAGE_FIELD = "include_usage";
 
@@ -86,8 +85,6 @@ public class OpenAiUnifiedChatCompletionRequestEntity implements ToXContentObjec
         }
         builder.field(MODEL_FIELD, model.getServiceSettings().modelId());
 
-        // Underlying providers expect OpenAI to only return 1 possible choice.
-        builder.field(NUMBER_OF_RETURNED_CHOICES_FIELD, 1);
         builder.field(STREAM_FIELD, stream);
         if (stream) {
             builder.startObject(STREAM_OPTIONS_FIELD);

@@ -157,6 +157,11 @@ public class NoOpEngineTests extends EngineTestCase {
         }
     }
 
+    public void testReleasesResourcesWhenFailingToReadSegments() throws Exception {
+        IOUtils.close(engine, store);
+        assertReleasesResourcesWhenFailingToReadSegments(NoOpEngine::new);
+    }
+
     public void testTrimUnreferencedTranslogFiles() throws Exception {
         final ReplicationTracker tracker = (ReplicationTracker) engine.config().getGlobalCheckpointSupplier();
         ShardRouting routing = shardRoutingBuilder(shardId, "node", true, ShardRoutingState.STARTED).withAllocationId(allocationId).build();

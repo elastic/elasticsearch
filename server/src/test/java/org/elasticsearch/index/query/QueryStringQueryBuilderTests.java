@@ -9,6 +9,10 @@
 
 package org.elasticsearch.index.query;
 
+import org.apache.lucene.analysis.Analyzer;
+import org.apache.lucene.analysis.LowerCaseFilter;
+import org.apache.lucene.analysis.TokenStream;
+import org.apache.lucene.analysis.Tokenizer;
 import org.apache.lucene.document.LongPoint;
 import org.apache.lucene.document.SortedNumericDocValuesField;
 import org.apache.lucene.index.Term;
@@ -45,6 +49,7 @@ import org.apache.lucene.util.automaton.Automaton;
 import org.apache.lucene.util.automaton.ByteRunAutomaton;
 import org.apache.lucene.util.automaton.Operations;
 import org.apache.lucene.util.automaton.TooComplexToDeterminizeException;
+import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.action.search.ShardSearchFailure;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
 import org.elasticsearch.common.Strings;
@@ -58,6 +63,7 @@ import org.elasticsearch.common.unit.Fuzziness;
 import org.elasticsearch.index.mapper.MapperService;
 import org.elasticsearch.index.search.QueryStringQueryParser;
 import org.elasticsearch.lucene.queries.BlendedTermQuery;
+import org.elasticsearch.rest.RestStatus;
 import org.elasticsearch.test.AbstractQueryTestCase;
 import org.elasticsearch.xcontent.XContentBuilder;
 import org.elasticsearch.xcontent.json.JsonXContent;
@@ -583,6 +589,38 @@ public class QueryStringQueryBuilderTests extends AbstractQueryTestCase<QueryStr
         assertThat(query, equalTo(expectedQuery));
     }
 
+    public void testAnalyzedPrefixQueryIsNormalizedWhenTokenStreamFails() throws Exception {
+        Analyzer failingAnalyzer = new Analyzer() {
+            @Override
+            protected TokenStreamComponents createComponents(String fieldName) {
+                Tokenizer tokenizer = new Tokenizer() {
+                    @Override
+                    public boolean incrementToken() {
+                        return false;
+                    }
+
+                    @Override
+                    public void reset() throws IOException {
+                        super.reset();
+                        throw new IOException("boom");
+                    }
+                };
+                return new TokenStreamComponents(tokenizer);
+            }
+
+            @Override
+            protected TokenStream normalize(String fieldName, TokenStream in) {
+                return new LowerCaseFilter(in);
+            }
+        };
+        QueryStringQueryParser queryParser = new QueryStringQueryParser(createSearchExecutionContext(), TEXT_FIELD_NAME);
+        queryParser.setAnalyzeWildcard(true);
+        queryParser.setForceAnalyzer(failingAnalyzer);
+        Query query = queryParser.parse("FOO*");
+        assertThat(query, instanceOf(PrefixQuery.class));
+        assertThat(((PrefixQuery) query).getPrefix(), equalTo(new Term(TEXT_FIELD_NAME, "foo")));
+    }
+
     public void testToQueryWilcardQueryWithSynonyms() throws Exception {
         for (Operator op : Operator.values()) {
             BooleanClause.Occur defaultOp = op.toBooleanClauseOccur();
@@ -983,7 +1021,20 @@ public class QueryStringQueryBuilderTests extends AbstractQueryTestCase<QueryStr
                     "query":"%s:[2012 TO 2014]"
                 }
             }""", DATE_FIELD_NAME);
-        expectThrows(DateTimeException.class, () -> parseQuery(invalidQueryAsString));
+        IllegalArgumentException e = expectThrows(IllegalArgumentException.class, () -> parseQuery(invalidQueryAsString));
+        assertThat(e.getCause(), instanceOf(DateTimeException.class));
+    }
+
+    public void testUnknownTimezoneIsBadRequest() {
+        String queryAsString = Strings.format("""
+            {
+                "query_string":{
+                    "time_zone":"Mars",
+                    "query":"%s:[2012 TO 2014]"
+                }
+            }""", DATE_FIELD_NAME);
+        Exception e = expectThrows(Exception.class, () -> parseQuery(queryAsString));
+        assertThat(ExceptionsHelper.status(e), equalTo(RestStatus.BAD_REQUEST));
     }
 
     public void testToQueryBooleanQueryMultipleBoosts() throws Exception {

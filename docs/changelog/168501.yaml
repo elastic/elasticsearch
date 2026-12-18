@@ -1,0 +1,5 @@
+area: ES|QL
+issues: []
+pr: 168501
+summary: Log what a failed or cancelled ES|QL query did before it ended
+type: enhancement

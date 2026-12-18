@@ -19,6 +19,8 @@ import org.elasticsearch.script.field.BinaryDocValuesField;
 import org.elasticsearch.script.field.HalfFloatDocValuesField;
 import org.elasticsearch.script.field.IPAddress;
 import org.elasticsearch.script.field.IpDocValuesField;
+import org.elasticsearch.script.field.SourceMapField;
+import org.elasticsearch.script.field.WriteField;
 import org.elasticsearch.script.field.vectors.BinaryDenseVector;
 import org.elasticsearch.script.field.vectors.DenseVector;
 import org.elasticsearch.script.field.vectors.RankVectors;
@@ -53,6 +55,10 @@ import java.util.function.Predicate;
 import java.util.function.ToDoubleFunction;
 import java.util.function.UnaryOperator;
 import java.util.regex.Pattern;
+import java.util.stream.BaseStream;
+import java.util.stream.DoubleStream;
+import java.util.stream.IntStream;
+import java.util.stream.LongStream;
 
 /**
  * Built-in {@code @allocates} estimators: {@code public static long} methods matching the annotated target's full Java
@@ -128,6 +134,161 @@ public final class AllocationEstimators {
     /** Cost of {@code Collection.stream()}: the spliterator, sized as an iterator, plus every decode up front for doc values. */
     public static long streamBytes(Collection<?> receiver) {
         return AllocSizes.addSat(AllocSizes.ITERATOR_BYTES, decodeBytes(receiver));
+    }
+
+    /**
+     * Cost of {@code SourceMapField.iterator()}: one iterator over the field's values. {@code WriteField} inherits the method,
+     * so its allowlist entries resolve here too.
+     */
+    public static long iteratorBytes(SourceMapField receiver) {
+        return AllocSizes.ITERATOR_BYTES;
+    }
+
+    /** A {@code NestedDocument}: header plus references to its field and its map. */
+    static final long NESTED_DOCUMENT_BYTES = AllocSizes.pad8(AllocSizes.OBJECT_HEADER + 2L * AllocSizes.REFERENCE_SIZE);
+
+    /** The four-slot list {@code WriteField} wraps a single nested document in. */
+    static final long NESTED_DOCUMENT_LIST_BYTES = ARRAY_LIST_SHELL_BYTES + AllocSizes.arrayBytes(4, AllocSizes.REFERENCE_SIZE);
+
+    /** A parent map made for a missing path segment: the map, its eight-slot table, and the entry that holds it. */
+    static final long PATH_SEGMENT_MAP_BYTES = hashMapShellBytes() + AllocSizes.arrayBytes(8, AllocSizes.REFERENCE_SIZE) + 80;
+
+    /**
+     * Cost of the parent maps a {@code WriteField} makes when it first writes to a missing field. The path is read as
+     * segments twice, once to look and once to build, and each dot can add one map. Which parents already exist is not
+     * readable from here, so every dot is charged. A field that exists costs nothing, even when it is empty.
+     */
+    static long missingPathBytes(SourceMapField receiver) {
+        // No field means the real call fails by itself. A field that exists already has its parents.
+        if (receiver == null || receiver.exists()) {
+            return 0;
+        }
+        String path = receiver.getName();
+        if (path == null) {
+            return 0;
+        }
+        long dots = 0;
+        for (int i = 0; i < path.length(); ++i) {
+            if (path.charAt(i) == '.') {
+                ++dots;
+            }
+        }
+        if (dots == 0) {
+            return 0;
+        }
+        long segments = dots + 1;
+        long names = AllocSizes.addSat(AllocSizes.mulSat(segments, AllocSizes.STRING_CONCAT_RESULT_OVERHEAD), 2L * path.length());
+        long bytes = AllocSizes.addSat(AllocSizes.mulSat(2, names), AllocSizes.arrayBytes(segments, AllocSizes.REFERENCE_SIZE));
+        return AllocSizes.addSat(bytes, AllocSizes.mulSat(dots, PATH_SEGMENT_MAP_BYTES));
+    }
+
+    /**
+     * Cost of {@code WriteField.doc(index)}. An index past the end adds one empty map for every missing slot up to it, so
+     * the count comes from the index and how many documents the field holds. An index in range only makes the returned
+     * wrapper. A missing field also pays for its path.
+     */
+    public static long writeFieldDocBytes(WriteField receiver, int index) {
+        // No field means the real call fails by itself.
+        if (receiver == null) {
+            return 0;
+        }
+        boolean missing = receiver.exists() == false;
+        Object value = missing ? null : receiver.get(null);
+        long added = Math.max(0L, index + 1L - receiver.size());
+        long bytes = AllocSizes.addSat(NESTED_DOCUMENT_BYTES, AllocSizes.mulSat(added, hashMapShellBytes() + LIST_ADD_BYTES));
+        bytes = AllocSizes.addSat(bytes, missingPathBytes(receiver));
+        // A single map is wrapped in a list first. A missing field gets a list unless it takes the one document as is.
+        boolean makesList = value instanceof Map || (missing && index > 0);
+        return makesList ? AllocSizes.addSat(bytes, NESTED_DOCUMENT_LIST_BYTES) : bytes;
+    }
+
+    /** Cost of {@code WriteField.doc()}: one new document at the end, so the same as {@code doc(size)}. */
+    public static long writeFieldDocBytes(WriteField receiver) {
+        return receiver == null ? 0 : writeFieldDocBytes(receiver, receiver.size());
+    }
+
+    /** Cost of {@code BaseStream.iterator()}: the adapter over the stream's spliterator. */
+    public static long iteratorBytes(BaseStream<?, ?> receiver) {
+        return AllocSizes.ITERATOR_BYTES;
+    }
+
+    /** Cost of {@code IntStream.iterator()}: the adapter over the stream's spliterator. */
+    public static long iteratorBytes(IntStream receiver) {
+        return AllocSizes.ITERATOR_BYTES;
+    }
+
+    /** Cost of {@code LongStream.iterator()}: the adapter over the stream's spliterator. */
+    public static long iteratorBytes(LongStream receiver) {
+        return AllocSizes.ITERATOR_BYTES;
+    }
+
+    /** Cost of {@code DoubleStream.iterator()}: the adapter over the stream's spliterator. */
+    public static long iteratorBytes(DoubleStream receiver) {
+        return AllocSizes.ITERATOR_BYTES;
+    }
+
+    /** A map view object from {@code entrySet()}, {@code keySet()} or {@code values()}: one object holding the map. */
+    private static final long MAP_VIEW_BYTES = AllocSizes.pad8(AllocSizes.OBJECT_HEADER + AllocSizes.REFERENCE_SIZE);
+
+    /** Cost of a {@code Map} view. Most maps cache the view after the first call, but that cannot be known before it. */
+    public static long mapViewBytes(Map<?, ?> receiver) {
+        return MAP_VIEW_BYTES;
+    }
+
+    /** A sub-map or sub-set view of a sorted collection: the collection, two bounds, four flags and three cached views. */
+    private static final long SUB_VIEW_BYTES = AllocSizes.pad8(AllocSizes.OBJECT_HEADER + 6L * AllocSizes.REFERENCE_SIZE + 4L);
+
+    /**
+     * Cost of {@code descendingMap()}, {@code descendingKeySet()} or {@code navigableKeySet()}: a descending view plus a key set
+     * over it.
+     */
+    public static long mapViewBytes(NavigableMap<?, ?> receiver) {
+        return SUB_VIEW_BYTES + MAP_VIEW_BYTES;
+    }
+
+    /** Cost of {@code NavigableMap.headMap} or {@code tailMap} with a bound and a flag. */
+    public static long subMapBytes(NavigableMap<?, ?> receiver, Object key, boolean inclusive) {
+        return SUB_VIEW_BYTES;
+    }
+
+    /** Cost of {@code NavigableMap.subMap} with two bounds and two flags. */
+    public static long subMapBytes(NavigableMap<?, ?> receiver, Object from, boolean fromInclusive, Object to, boolean toInclusive) {
+        return SUB_VIEW_BYTES;
+    }
+
+    /** Cost of {@code SortedMap.headMap} or {@code tailMap}. */
+    public static long subMapBytes(SortedMap<?, ?> receiver, Object key) {
+        return SUB_VIEW_BYTES;
+    }
+
+    /** Cost of {@code SortedMap.subMap}. */
+    public static long subMapBytes(SortedMap<?, ?> receiver, Object from, Object to) {
+        return SUB_VIEW_BYTES;
+    }
+
+    /** Cost of {@code NavigableSet.descendingSet()}. */
+    public static long setViewBytes(NavigableSet<?> receiver) {
+        return SUB_VIEW_BYTES;
+    }
+
+    /** Cost of {@code NavigableSet.headSet} or {@code tailSet} with a bound and a flag. */
+    public static long subSetBytes(NavigableSet<?> receiver, Object element, boolean inclusive) {
+        return SUB_VIEW_BYTES;
+    }
+
+    /** Cost of {@code NavigableSet.subSet} with two bounds and two flags. */
+    public static long subSetBytes(NavigableSet<?> receiver, Object from, boolean fromInclusive, Object to, boolean toInclusive) {
+        return SUB_VIEW_BYTES;
+    }
+
+    /** Cost of {@code SortedSet.headSet} or {@code tailSet}. */
+    public static long subSetBytes(SortedSet<?> receiver, Object element) {
+        return SUB_VIEW_BYTES;
+    }
+
+    /** Cost of {@code SortedSet.subSet}. */
+    public static long subSetBytes(SortedSet<?> receiver, Object from, Object to) {
+        return SUB_VIEW_BYTES;
     }
 
     /**

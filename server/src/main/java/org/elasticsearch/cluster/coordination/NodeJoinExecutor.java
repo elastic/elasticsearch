@@ -17,6 +17,7 @@ import org.elasticsearch.cluster.ClusterFeatures;
 import org.elasticsearch.cluster.ClusterState;
 import org.elasticsearch.cluster.ClusterStateTaskExecutor;
 import org.elasticsearch.cluster.NotMasterException;
+import org.elasticsearch.cluster.action.shard.ShardStateAction;
 import org.elasticsearch.cluster.block.ClusterBlocks;
 import org.elasticsearch.cluster.metadata.DesiredNodes;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
@@ -60,6 +61,14 @@ public class NodeJoinExecutor implements ClusterStateTaskExecutor<JoinTask> {
      * The transport versions that are forbidden from joining a cluster with this node due to critical bugs with those versions
      */
     private static final Set<TransportVersion> FORBIDDEN_VERSIONS = Set.of();
+
+    public static final String POST_JOIN_REROUTE_REASON = "post-join reroute";
+
+    /**
+     * URGENT so that the {@link ShardStateAction#SHARD_STARTED_TASK_PRIORITY} tasks from shard relocations due to cluster rolling restart
+     * cannot starve the post-join reroute.
+     */
+    public static final Priority POST_JOIN_REROUTE_PRIORITY = Priority.URGENT;
 
     private final AllocationService allocationService;
     private final RerouteService rerouteService;
@@ -231,8 +240,8 @@ public class NodeJoinExecutor implements ClusterStateTaskExecutor<JoinTask> {
 
         if (nodesChanged) {
             rerouteService.reroute(
-                "post-join reroute",
-                Priority.HIGH,
+                POST_JOIN_REROUTE_REASON,
+                POST_JOIN_REROUTE_PRIORITY,
                 ActionListener.wrap(r -> logger.trace("post-join reroute completed"), e -> logger.debug("post-join reroute failed", e))
             );
 
@@ -313,18 +322,24 @@ public class NodeJoinExecutor implements ClusterStateTaskExecutor<JoinTask> {
             for (final var joiningNode : taskContext.getTask().nodes()) {
                 final DiscoveryNode nodeWithSameId = nodesBuilder.get(joiningNode.getId());
                 if (nodeWithSameId != null && nodeWithSameId.equals(joiningNode) == false) {
-                    logger.debug("removing existing node [{}], which conflicts with incoming join from [{}]", nodeWithSameId, joiningNode);
+                    logger.info(
+                        "removing existing node [{}], which conflicts with incoming join from [{}]",
+                        nodeWithSameId.descriptionWithoutAttributes(),
+                        joiningNode.descriptionWithoutAttributes()
+                    );
                     nodesBuilder.remove(nodeWithSameId.getId());
                     compatibilityVersions.remove(nodeWithSameId.getId());
                     nodeFeatures.remove(nodeWithSameId.getId());
                 }
                 final DiscoveryNode nodeWithSameAddress = currentNodes.findByAddress(joiningNode.getAddress());
                 if (nodeWithSameAddress != null && nodeWithSameAddress.equals(joiningNode) == false) {
-                    logger.debug(
-                        "removing existing node [{}], which conflicts with incoming join from [{}]",
-                        nodeWithSameAddress,
-                        joiningNode
-                    );
+                    if (nodesBuilder.get(nodeWithSameAddress.getId()) != null) {
+                        logger.info(
+                            "removing existing node [{}], which conflicts with incoming join from [{}]",
+                            nodeWithSameAddress.descriptionWithoutAttributes(),
+                            joiningNode.descriptionWithoutAttributes()
+                        );
+                    }
                     nodesBuilder.remove(nodeWithSameAddress.getId());
                     compatibilityVersions.remove(nodeWithSameAddress.getId());
                     nodeFeatures.remove(nodeWithSameAddress.getId());

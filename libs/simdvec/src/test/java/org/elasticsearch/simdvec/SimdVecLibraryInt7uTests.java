@@ -55,7 +55,7 @@ public class SimdVecLibraryInt7uTests extends SimdVecLibraryTests {
         }
 
         final int loopTimes = 1000;
-        var bulkScoreSeg = arena.allocate(Float.BYTES);
+        var bulkScoreSeg = arena.allocate(Float.BYTES, Float.BYTES);
         for (int i = 0; i < loopTimes; i++) {
             int first = randomInt(numVecs - 1);
             int second = randomInt(numVecs - 1);
@@ -93,7 +93,7 @@ public class SimdVecLibraryInt7uTests extends SimdVecLibraryTests {
         ScalarOperations.bulk(function, values[queryOrd], values, expectedScores);
 
         var nativeQuerySeg = segment.asSlice((long) queryOrd * dims, dims);
-        var bulkScoresSeg = arena.allocate((long) numVecs * Float.BYTES);
+        var bulkScoresSeg = arena.allocate((long) numVecs * Float.BYTES, Float.BYTES);
         similarityBulk(segment, nativeQuerySeg, dims, numVecs, bulkScoresSeg);
         assertScoresEquals(expectedScores, bulkScoresSeg);
 
@@ -124,6 +124,34 @@ public class SimdVecLibraryInt7uTests extends SimdVecLibraryTests {
         assumeTrue(notSupportedMsg(), supported());
         assumeTrue("bulk masked is only implemented for dot product", function == SimdVecLibrary.SimilarityFunction.DOT_PRODUCT);
         doTestInt7uBulkMasked(0, true);
+    }
+
+    public void testInt7uBulkMaskedIgnoresVectorsPastTheBlock() {
+        assumeTrue(notSupportedMsg(), supported());
+        assumeTrue("bulk masked is only implemented for dot product", function == SimdVecLibrary.SimilarityFunction.DOT_PRODUCT);
+        final int dims = size;
+        final int count = randomIntBetween(0, Integer.SIZE - 1);
+        final int mask = randomInvalidBulkMask(count);
+
+        // vectors and scores for all the 32 positions a mask can select, so that scoring past the block fails the
+        // assertions instead of accessing unallocated memory
+        var vectors = new byte[Integer.SIZE][dims];
+        var vectorsSegment = arena.allocate((long) Integer.SIZE * dims);
+        for (int i = 0; i < Integer.SIZE; i++) {
+            randomBytesBetween(vectors[i], MIN_INT7_VALUE, MAX_INT7_VALUE);
+            MemorySegment.copy(vectors[i], 0, vectorsSegment, ValueLayout.JAVA_BYTE, (long) i * dims, dims);
+        }
+        var query = new byte[dims];
+        randomBytesBetween(query, MIN_INT7_VALUE, MAX_INT7_VALUE);
+        var nativeQuerySeg = arena.allocate(dims);
+        MemorySegment.copy(query, 0, nativeQuerySeg, ValueLayout.JAVA_BYTE, 0L, dims);
+
+        float[] expectedScores = unselectedScores(Integer.SIZE);
+        ScalarOperations.bulkMasked(function, query, vectors, mask & BulkMask.all(count), expectedScores);
+
+        var bulkScoresSeg = unselectedScoresSegment(Integer.SIZE);
+        getVectorDistance().dotProductI7uBulkMasked_raw(vectorsSegment, nativeQuerySeg, dims, dims, mask, count, bulkScoresSeg);
+        assertScoresEquals(expectedScores, bulkScoresSeg);
     }
 
     private void doTestInt7uBulkMasked(int extraData, boolean heapQueryAndScores) {
@@ -189,7 +217,7 @@ public class SimdVecLibraryInt7uTests extends SimdVecLibraryTests {
         ScalarOperations.bulkSparse(function, vectors[queryOrd], vectors, ordinals, expectedScores);
 
         var nativeQuerySeg = vectorsSegment.asSlice((long) queryOrd * dims, dims);
-        var bulkScoresSeg = arena.allocate((long) numVecs * Float.BYTES);
+        var bulkScoresSeg = arena.allocate((long) numVecs * Float.BYTES, Float.BYTES);
 
         similarityBulkSparse(addressesSeg, nativeQuerySeg, dims, numVecs, bulkScoresSeg);
         assertScoresEquals(expectedScores, bulkScoresSeg);
@@ -221,7 +249,7 @@ public class SimdVecLibraryInt7uTests extends SimdVecLibraryTests {
             addressesSeg.setAtIndex(ValueLayout.ADDRESS, i, segments[ordinals[i]]);
         }
         var nativeQuerySeg = segments[queryOrd];
-        var bulkScoresSeg = arena.allocate((long) numVecs * Float.BYTES);
+        var bulkScoresSeg = arena.allocate((long) numVecs * Float.BYTES, Float.BYTES);
 
         similarityBulkSparse(addressesSeg, nativeQuerySeg, dims, numVecs, bulkScoresSeg);
         assertScoresEquals(expectedScores, bulkScoresSeg);
@@ -247,7 +275,7 @@ public class SimdVecLibraryInt7uTests extends SimdVecLibraryTests {
         assumeTrue(notSupportedMsg(), supported());
         var segA = arena.allocate((long) size * 3);
         var segB = arena.allocate((long) size * 3);
-        var segS = arena.allocate((long) size * Float.BYTES);
+        var segS = arena.allocate((long) size * Float.BYTES, Float.BYTES);
 
         Exception ex = expectThrows(IOOBE, () -> similarityBulk(segA, segB, size, 4, segS));
         assertThat(ex.getMessage(), containsString("out of bounds for length"));
@@ -269,7 +297,7 @@ public class SimdVecLibraryInt7uTests extends SimdVecLibraryTests {
         assumeTrue(notSupportedMsg(), supported());
         int count = 3;
         var query = arena.allocate(size);
-        var scores = arena.allocate((long) count * Float.BYTES);
+        var scores = arena.allocate((long) count * Float.BYTES, Float.BYTES);
 
         var dummyVec = arena.allocate(size);
         var addresses = arena.allocate(ValueLayout.ADDRESS.byteSize() * count, ValueLayout.ADDRESS.byteAlignment());
@@ -308,7 +336,7 @@ public class SimdVecLibraryInt7uTests extends SimdVecLibraryTests {
         final int count = 3;
         var vectorsSegment = arena.allocate((long) dims * count);
         var query = arena.allocate(dims);
-        var scores = arena.allocate((long) Integer.SIZE * Float.BYTES);
+        var scores = arena.allocate((long) Integer.SIZE * Float.BYTES, Float.BYTES);
 
         // a vector past the end of the block is selected
         Exception ex = expectThrows(IAE, () -> similarityBulkMasked(vectorsSegment, query, dims, dims, 1 << count, count, scores));
@@ -316,7 +344,7 @@ public class SimdVecLibraryInt7uTests extends SimdVecLibraryTests {
 
         // a block larger than the mask
         var largeVectorsSegment = arena.allocate((long) dims * (Integer.SIZE + 1));
-        var largeScores = arena.allocate((long) (Integer.SIZE + 1) * Float.BYTES);
+        var largeScores = arena.allocate((long) (Integer.SIZE + 1) * Float.BYTES, Float.BYTES);
         ex = expectThrows(IOOBE, () -> similarityBulkMasked(largeVectorsSegment, query, dims, dims, 1, Integer.SIZE + 1, largeScores));
         assertThat(ex.getMessage(), containsString("out of bounds for length"));
 

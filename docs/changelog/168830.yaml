@@ -1,0 +1,5 @@
+area: ES|QL
+issues: []
+pr: 168830
+summary: Resolve shard copies by allocation
+type: enhancement

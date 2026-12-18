@@ -7,6 +7,8 @@
 
 package org.elasticsearch.xpack.esql.optimizer.rules.physical.local;
 
+import org.elasticsearch.cluster.node.DiscoveryNodes;
+import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.compute.aggregation.AggregatorMode;
 import org.elasticsearch.compute.data.LongBlock;
 import org.elasticsearch.compute.data.Page;
@@ -19,11 +21,13 @@ import org.elasticsearch.xpack.esql.core.expression.Literal;
 import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.datasources.ExternalSchema;
 import org.elasticsearch.xpack.esql.datasources.FileSplit;
 import org.elasticsearch.xpack.esql.datasources.FormatReaderRegistry;
 import org.elasticsearch.xpack.esql.datasources.SourceStatisticsSerializer;
 import org.elasticsearch.xpack.esql.datasources.SplitCoalescer;
 import org.elasticsearch.xpack.esql.datasources.spi.AggregatePushdownSupport;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalSplit;
 import org.elasticsearch.xpack.esql.datasources.spi.FileList;
 import org.elasticsearch.xpack.esql.datasources.spi.NoConfigFormatReader;
@@ -46,6 +50,7 @@ import org.elasticsearch.xpack.esql.planner.PlannerUtils;
 import org.elasticsearch.xpack.esql.planner.mapper.LocalMapper;
 import org.elasticsearch.xpack.esql.plugin.ComputeService;
 import org.elasticsearch.xpack.esql.plugin.EsqlFlags;
+import org.elasticsearch.xpack.esql.plugin.QueryPragmas;
 import org.elasticsearch.xpack.esql.stats.SearchStats;
 
 import java.util.ArrayList;
@@ -190,6 +195,23 @@ public class CountPushdownWiringTests extends ESTestCase {
             "should skip split discovery for COUNT(*) with complete stats",
             ComputeService.canSkipSplitDiscovery(fragment, buildParquetRegistry())
         );
+    }
+
+    /**
+     * Foldable ungrouped COUNT(*) must stay eager even when {@code external_paged_reducers} is on.
+     * {@code canSkipSplitDiscovery} is the coordinator-time oracle; do not page that plan.
+     */
+    public void testRequestPagedListingFalseWhenCanSkipSplitDiscovery() {
+        QueryPragmas paged = new QueryPragmas(
+            Settings.builder()
+                .put(QueryPragmas.EXTERNAL_PAGED_REDUCERS.getKey(), true)
+                .put(QueryPragmas.EXTERNAL_DISTRIBUTION.getKey(), "coordinator_only")
+                .build()
+        );
+        FragmentExec fragment = new FragmentExec(countStarAggregate());
+        FormatReaderRegistry registry = buildParquetRegistry();
+        assertTrue(ComputeService.canSkipSplitDiscovery(fragment, registry));
+        assertFalse(ComputeService.requestPagedListing(fragment, paged, DiscoveryNodes.EMPTY_NODES, null, registry));
     }
 
     /**
@@ -437,10 +459,11 @@ public class CountPushdownWiringTests extends ESTestCase {
     // ---- helpers ----
 
     private static SourceMetadata stubMetadata(List<Attribute> attrs, Map<String, Object> sourceMetadata) {
+        List<DatasetField> columns = ExternalSchema.fieldsOf(attrs);
         return new SourceMetadata() {
             @Override
-            public List<Attribute> schema() {
-                return attrs;
+            public List<DatasetField> schema() {
+                return columns;
             }
 
             @Override
@@ -501,10 +524,11 @@ public class CountPushdownWiringTests extends ESTestCase {
         Map<String, Object> sourceMetadata = new HashMap<>();
         sourceMetadata.put(SourceStatisticsSerializer.STATS_ROW_COUNT, 99_000L);
 
+        List<DatasetField> columns = ExternalSchema.fieldsOf(attrs);
         SourceMetadata metadata = new SourceMetadata() {
             @Override
-            public List<Attribute> schema() {
-                return attrs;
+            public List<DatasetField> schema() {
+                return columns;
             }
 
             @Override

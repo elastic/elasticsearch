@@ -31,21 +31,27 @@ import org.apache.lucene.store.Directory;
 import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.columnar.numeric.NumericPipeline;
 import org.elasticsearch.columnar.string.ColumnarStringBinaryDocValues;
+import org.elasticsearch.columnar.string.DictionaryPolicy;
 import org.elasticsearch.columnar.string.StringBinaryPayload;
 import org.elasticsearch.columnar.string.StringColumnOptions;
 import org.elasticsearch.columnar.string.StringColumnOptionsSelector;
 import org.elasticsearch.columnar.string.StringColumnReader;
+import org.elasticsearch.columnar.string.SummaryPolicy;
+import org.elasticsearch.columnar.substrate.ChunkBounds;
 import org.elasticsearch.test.ESTestCase;
 
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Objects;
 import java.util.Set;
 
 import static org.elasticsearch.columnar.ColumnarTestUtils.columnarBinaryFieldType;
 import static org.elasticsearch.columnar.ColumnarTestUtils.columnarCodec;
+import static org.elasticsearch.columnar.ColumnarTestUtils.formatFor;
 import static org.hamcrest.Matchers.greaterThan;
+import static org.hamcrest.Matchers.lessThan;
 
 /**
  * Drives string columns through the real Lucene write path — {@link IndexWriter}, several segments, deletions,
@@ -114,6 +120,7 @@ public class StringColumnMergeTests extends ESTestCase {
     public void testRandomShapesMerge() throws IOException {
         assertRoundTripAndMerge(numDocs -> {
             final String[][] values = new String[numDocs][];
+            final boolean nulls = randomBoolean();
             // The shape changes part way through, so segments flushed at different times disagree.
             final int shapes = between(2, 5);
             final int span = Math.max(1, numDocs / shapes);
@@ -130,7 +137,13 @@ public class StringColumnMergeTests extends ESTestCase {
                 };
                 // A slot count that varies with the shape, so the merge meets multi-valued documents beside
                 // single-valued ones under every layout above.
-                values[d] = d % 7 == 2 ? new String[] { value, value + "-b", null } : new String[] { value };
+                if (d % 7 != 2) {
+                    values[d] = new String[] { value };
+                } else if (nulls) {
+                    values[d] = new String[] { value, value + "-b", null };
+                } else {
+                    values[d] = new String[] { value, value + "-b" };
+                }
             }
             return values;
         });
@@ -214,13 +227,13 @@ public class StringColumnMergeTests extends ESTestCase {
     public void testMergedTotalsMatchTheDocumentsThatSurvived() throws IOException {
         for (boolean deleting : new boolean[] { false, true }) {
             // Deterministic, so the expected totals are arithmetic rather than a second implementation:
-            // 300 documents, every third holding two slots, every fifth of those slots null.
+            // 300 documents, every third holding two slots, every fifth of those slots null when nulls are written.
+            final boolean nulls = randomBoolean();
             final int numDocs = 300;
             final String[][] values = new String[numDocs][];
             for (int d = 0; d < numDocs; d++) {
-                values[d] = d % 3 == 0
-                    ? new String[] { d % 5 == 0 ? null : "term-" + (d % 7), "second-" + (d % 4) }
-                    : new String[] { d % 5 == 0 ? null : "term-" + (d % 7) };
+                final String first = nulls && d % 5 == 0 ? null : "term-" + (d % 7);
+                values[d] = d % 3 == 0 ? new String[] { first, "second-" + (d % 4) } : new String[] { first };
             }
             // Every seventh document, so both a single- and a multi-slot document are removed.
             final boolean[] deleted = new boolean[numDocs];
@@ -248,8 +261,7 @@ public class StringColumnMergeTests extends ESTestCase {
 
             final FieldType type = columnarBinaryFieldType();
             try (Directory dir = newDirectory()) {
-                final IndexWriterConfig iwc = new IndexWriterConfig().setCodec(columnarCodec(ColumnarFieldType.STRING))
-                    .setMergePolicy(new LogDocMergePolicy());
+                final IndexWriterConfig iwc = new IndexWriterConfig().setCodec(stringCodec(nulls)).setMergePolicy(new LogDocMergePolicy());
                 try (IndexWriter writer = new IndexWriter(dir, iwc)) {
                     for (int d = 0; d < numDocs; d++) {
                         final Document doc = new Document();
@@ -280,20 +292,26 @@ public class StringColumnMergeTests extends ESTestCase {
     }
 
     /**
-     * A plain column is written without a temporary file, on flush and on merge alike. Documents of several slots
-     * and nulls among them, so slot counts and null lengths are written too.
+     * A plain column is written without a temporary file, on flush and on merge alike. Documents of several slots,
+     * sometimes with nulls among them, so slot counts and null lengths are written too.
      */
     public void testAPlainColumnWritesNoTemporaryFile() throws IOException {
+        final boolean nulls = randomBoolean();
         final int numDocs = 300;
         final String[][] values = new String[numDocs][];
         for (int d = 0; d < numDocs; d++) {
-            values[d] = d % 5 == 0 ? new String[] { "distinct-" + d, null } : new String[] { "value-" + d + "-" + randomAlphaOfLength(8) };
+            if (d % 5 != 0) {
+                values[d] = new String[] { "value-" + d + "-" + randomAlphaOfLength(8) };
+            } else if (nulls) {
+                values[d] = new String[] { "distinct-" + d, null };
+            } else {
+                values[d] = new String[] { "distinct-" + d, "second-" + d };
+            }
         }
         final FieldType type = columnarBinaryFieldType();
         try (Directory real = newDirectory()) {
             final ColumnarTestUtils.TempOutputRecorder dir = new ColumnarTestUtils.TempOutputRecorder(real);
-            final IndexWriterConfig iwc = new IndexWriterConfig().setCodec(columnarCodec(ColumnarFieldType.STRING))
-                .setMergePolicy(new LogDocMergePolicy());
+            final IndexWriterConfig iwc = new IndexWriterConfig().setCodec(stringCodec(nulls)).setMergePolicy(new LogDocMergePolicy());
             try (IndexWriter writer = new IndexWriter(dir, iwc)) {
                 for (int d = 0; d < numDocs; d++) {
                     final Document doc = new Document();
@@ -311,7 +329,7 @@ public class StringColumnMergeTests extends ESTestCase {
                 final StringColumnReader column = columnOf(reader.leaves().get(0).reader());
                 assertFalse("distinct values make a plain column", column.hasDictionary());
                 assertEquals("slots", numDocs + numDocs / 5, column.numValues());
-                assertEquals("nulls", numDocs / 5, column.numNullSlots());
+                assertEquals("nulls", nulls ? numDocs / 5 : 0, column.numNullSlots());
             }
         }
     }
@@ -323,12 +341,13 @@ public class StringColumnMergeTests extends ESTestCase {
      * columnar codec.
      */
     public void testMergeWithAForeignSegment() throws IOException {
+        final boolean nulls = randomBoolean();
         final int numDocs = 200;
         final String[][] values = new String[numDocs][];
         for (int d = 0; d < numDocs; d++) {
             values[d] = switch (d % 4) {
-                case 0 -> new String[] { "nginx", null, "kafka" };
-                case 1 -> new String[] { null };
+                case 0 -> nulls ? new String[] { "nginx", null, "kafka" } : new String[] { "nginx", "kafka" };
+                case 1 -> new String[] { nulls ? null : "apache" };
                 case 2 -> new String[] { "" };
                 default -> new String[] { "term-" + (d % 9) };
             };
@@ -337,7 +356,7 @@ public class StringColumnMergeTests extends ESTestCase {
         try (Directory foreign = newDirectory(); Directory dir = newDirectory()) {
             // Written with the columnar codec, then handed over with the column hidden, so the merge meets it
             // as a plain BinaryDocValues carrying payloads and has to decode them.
-            try (IndexWriter writer = new IndexWriter(foreign, new IndexWriterConfig().setCodec(columnarCodec(ColumnarFieldType.STRING)))) {
+            try (IndexWriter writer = new IndexWriter(foreign, new IndexWriterConfig().setCodec(stringCodec(nulls)))) {
                 for (int d = 0; d < numDocs / 2; d++) {
                     final Document doc = new Document();
                     doc.add(new StringField(ID, Integer.toString(d), Field.Store.NO));
@@ -347,8 +366,7 @@ public class StringColumnMergeTests extends ESTestCase {
                 writer.forceMerge(1);
             }
 
-            final IndexWriterConfig iwc = new IndexWriterConfig().setCodec(columnarCodec(ColumnarFieldType.STRING))
-                .setMergePolicy(new LogDocMergePolicy());
+            final IndexWriterConfig iwc = new IndexWriterConfig().setCodec(stringCodec(nulls)).setMergePolicy(new LogDocMergePolicy());
             try (IndexWriter writer = new IndexWriter(dir, iwc)) {
                 for (int d = numDocs / 2; d < numDocs; d++) {
                     final Document doc = new Document();
@@ -402,7 +420,7 @@ public class StringColumnMergeTests extends ESTestCase {
                 final boolean[] deleted = new boolean[numDocs];
                 final FieldType type = columnarBinaryFieldType();
                 try (Directory dir = newDirectory()) {
-                    final IndexWriterConfig iwc = new IndexWriterConfig().setCodec(columnarCodec(ColumnarFieldType.STRING))
+                    final IndexWriterConfig iwc = new IndexWriterConfig().setCodec(stringCodec(false))
                         .setMergePolicy(new LogDocMergePolicy());
                     try (IndexWriter writer = new IndexWriter(dir, iwc)) {
                         for (int d = 0; d < numDocs; d++) {
@@ -604,12 +622,14 @@ public class StringColumnMergeTests extends ESTestCase {
         final StringColumnOptionsSelector selector = (fieldName, type) -> fieldName.equals(singleValuedField)
             ? StringColumnOptions.DEFAULT.withSingleValued(true)
             : StringColumnOptions.DEFAULT;
+        final boolean nulls = randomBoolean();
         final Codec codec = columnarCodec(
             new ColumNARDocValuesFormat(
                 (fieldName, type) -> NumericPipeline::defaultPipeline,
                 field -> ColumnarFieldType.STRING,
                 ColumNARDocValuesFormat.DEFAULT_BLOCK_SIZE,
-                selector
+                selector,
+                ColumnarTestUtils.writeVersionFor(nulls)
             )
         );
         final int numDocs = between(200, 2000);
@@ -619,7 +639,7 @@ public class StringColumnMergeTests extends ESTestCase {
             single[d] = randomBoolean() ? randomFrom("nginx", "apache", "") : randomAlphaOfLength(between(1, 12));
             payloads[d] = new String[between(1, 3)];
             for (int slot = 0; slot < payloads[d].length; slot++) {
-                payloads[d][slot] = rarely() ? null : randomFrom("GET", "POST", "") + slot;
+                payloads[d][slot] = nulls && rarely() ? null : randomFrom("GET", "POST", "") + slot;
             }
         }
         final FieldType type = columnarBinaryFieldType();
@@ -655,6 +675,136 @@ public class StringColumnMergeTests extends ESTestCase {
                 assertRawValues(Arrays.asList(single), readBlobs(leaf, singleValuedField));
                 assertSlots(expected(payloads, new boolean[numDocs]), readBlobs(leaf, FIELD));
             }
+        }
+    }
+
+    public void testMembershipFiltersSurviveFlushAndMerge() throws IOException {
+        assertMembershipFiltersRoundTrip(DictionaryPolicy.NONE, FormatVersion.CURRENT, true);
+    }
+
+    public void testFiltersOfEscapedValuesSurviveFlushAndMerge() throws IOException {
+        assertMembershipFiltersRoundTrip(new DictionaryPolicy(512 * 1024, 0.0, Double.MAX_VALUE), FormatVersion.CURRENT, true);
+    }
+
+    public void testAnOlderFormatVersionWritesNoFilters() throws IOException {
+        final DictionaryPolicy policy = randomBoolean() ? DictionaryPolicy.NONE : new DictionaryPolicy(512 * 1024, 0.0, Double.MAX_VALUE);
+        assertMembershipFiltersRoundTrip(policy, randomFrom(FormatVersion.BASELINE, FormatVersion.VERSION_SKIP_INDEX_PLAIN), false);
+    }
+
+    private void assertMembershipFiltersRoundTrip(DictionaryPolicy dictionaryPolicy, FormatVersion writeVersion, boolean expectFilters)
+        throws IOException {
+        final StringColumnOptions.Sizes defaults = StringColumnOptions.DEFAULT_SIZES;
+        final StringColumnOptions.Sizes sizes = new StringColumnOptions.Sizes(
+            defaults.valuesPerBlock(),
+            new ChunkBounds(between(512, 4096), between(32, 256)),
+            defaults.escapeChunks(),
+            defaults.packedOrdinalBlockSize(),
+            defaults.compressedOrdinalBlockSize(),
+            defaults.escapeRankBlockSize(),
+            defaults.slotCountsBlockSize(),
+            defaults.lengthBlockSize()
+        );
+        final StringColumnOptions options = StringColumnOptions.DEFAULT.withPolicies(dictionaryPolicy, SummaryPolicy.NONE)
+            .withSizes(sizes)
+            .withMembershipFilter(between(4, 32));
+        final Codec codec = columnarCodec(
+            new ColumNARDocValuesFormat(
+                (fieldName, type) -> NumericPipeline::defaultPipeline,
+                field -> ColumnarFieldType.STRING,
+                ColumNARDocValuesFormat.DEFAULT_BLOCK_SIZE,
+                (fieldName, type) -> options,
+                writeVersion
+            )
+        );
+        final int numDocs = between(500, 3000);
+        final String[][] values = new String[numDocs][];
+        for (int d = 0; d < numDocs; d++) {
+            values[d] = switch (between(0, 4)) {
+                case 0 -> new String[] { "v" + randomIntBetween(0, 50), "w" + d };
+                case 1 -> new String[] { "v" + randomIntBetween(0, 50) };
+                default -> new String[] { "u-" + d + "-" + randomAlphaOfLength(between(1, 12)) };
+            };
+        }
+        final boolean[] deleted = new boolean[numDocs];
+        final FieldType type = columnarBinaryFieldType();
+        try (Directory dir = newDirectory()) {
+            final IndexWriterConfig iwc = new IndexWriterConfig().setCodec(codec).setMergePolicy(new LogDocMergePolicy());
+            final int batch = Math.max(1, numDocs / between(2, 6));
+            try (IndexWriter writer = new IndexWriter(dir, iwc)) {
+                for (int d = 0; d < numDocs; d++) {
+                    final Document doc = new Document();
+                    doc.add(new StringField(ID, Integer.toString(d), Field.Store.NO));
+                    doc.add(new Field(FIELD, encode(values[d]), type));
+                    writer.addDocument(doc);
+                    if ((d + 1) % batch == 0) {
+                        writer.commit();
+                    }
+                }
+                try (DirectoryReader reader = DirectoryReader.open(writer)) {
+                    int first = 0;
+                    for (LeafReaderContext leaf : reader.leaves()) {
+                        assertTermQueries(columnOf(leaf.reader()), values, new boolean[numDocs], first, leaf.reader().maxDoc());
+                        first += leaf.reader().maxDoc();
+                    }
+                }
+                if (randomBoolean()) {
+                    for (int d = 0; d < numDocs; d++) {
+                        if (random().nextInt(6) == 0) {
+                            writer.deleteDocuments(new Term(ID, Integer.toString(d)));
+                            deleted[d] = true;
+                        }
+                    }
+                }
+                writer.forceMerge(1);
+            }
+            try (DirectoryReader reader = DirectoryReader.open(dir)) {
+                assertEquals("force-merged to one segment", 1, reader.leaves().size());
+                final LeafReader leaf = reader.leaves().get(0).reader();
+                assertTermQueries(columnOf(leaf), values, deleted, 0, leaf.maxDoc());
+                long skipBytes = 0;
+                for (String file : dir.listAll()) {
+                    if (file.endsWith("." + ColumNARDocValuesFormat.SKIP_EXTENSION)) {
+                        skipBytes += dir.fileLength(file);
+                    }
+                }
+                // A header and a footer alone take well under a filter of 32 bytes and an entry header.
+                if (expectFilters) {
+                    assertThat("the merged column holds filters", skipBytes, greaterThan(100L));
+                } else {
+                    assertThat("a format that has none writes none", skipBytes, lessThan(100L));
+                }
+            }
+        }
+    }
+
+    /** Checks terms present and absent against the documents {@code [first, first + maxDoc)} that survived. */
+    private static void assertTermQueries(StringColumnReader column, String[][] values, boolean[] deleted, int first, int maxDoc)
+        throws IOException {
+        final List<Integer> survivors = new ArrayList<>();
+        for (int d = first; survivors.size() < maxDoc && d < values.length; d++) {
+            if (deleted[d] == false) {
+                survivors.add(d);
+            }
+        }
+        assertEquals(maxDoc, survivors.size());
+        final List<String> terms = new ArrayList<>(List.of("absent", "u-0-nothing", "v-1"));
+        for (int i = 0; i < 20; i++) {
+            final String[] slots = values[randomFrom(survivors)];
+            terms.add(randomFrom(Arrays.stream(slots).filter(Objects::nonNull).toList()));
+        }
+        for (String term : terms) {
+            final List<Integer> expected = new ArrayList<>();
+            for (int doc = 0; doc < survivors.size(); doc++) {
+                if (Arrays.asList(values[survivors.get(doc)]).contains(term)) {
+                    expected.add(doc);
+                }
+            }
+            final DocIdSetIterator matches = column.matchTerm(new BytesRef(term));
+            final List<Integer> actual = new ArrayList<>();
+            for (int doc = matches.nextDoc(); doc != DocIdSetIterator.NO_MORE_DOCS; doc = matches.nextDoc()) {
+                actual.add(doc);
+            }
+            assertEquals("term [" + term + "]", expected, actual);
         }
     }
 
@@ -747,7 +897,16 @@ public class StringColumnMergeTests extends ESTestCase {
     }
 
     private static Codec codecFor(boolean singleValued) {
-        return singleValued ? ColumnarTestUtils.singleValuedStringCodec() : columnarCodec(ColumnarFieldType.STRING);
+        return singleValued ? ColumnarTestUtils.singleValuedStringCodec() : stringCodec(false);
+    }
+
+    /** A string column codec in the version that can hold the data: the current one, unless it holds null slots. */
+    private static Codec stringCodec(boolean nulls) {
+        return columnarCodec(formatFor(field -> ColumnarFieldType.STRING, nulls));
+    }
+
+    private static boolean holdsNulls(String[][] values) {
+        return Arrays.stream(values).anyMatch(slots -> slots != null && Arrays.stream(slots).anyMatch(Objects::isNull));
     }
 
     private static void writeSegment(Directory dir, boolean singleValued, String[] values, int from, int to) throws IOException {
@@ -818,7 +977,7 @@ public class StringColumnMergeTests extends ESTestCase {
             try (Directory dir = newDirectory()) {
                 // LogDocMergePolicy merges adjacent segments, so the merged order stays insertion order and the
                 // ordered check below also verifies per-document association.
-                final IndexWriterConfig iwc = new IndexWriterConfig().setCodec(columnarCodec(ColumnarFieldType.STRING))
+                final IndexWriterConfig iwc = new IndexWriterConfig().setCodec(stringCodec(holdsNulls(values)))
                     .setMergePolicy(new LogDocMergePolicy());
                 final int batch = Math.max(1, numDocs / between(2, 6));
                 try (IndexWriter writer = new IndexWriter(dir, iwc)) {

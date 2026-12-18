@@ -3,7 +3,7 @@
 set -euo pipefail
 
 curl_retrying() {
-  curl --fail --location --show-error --silent \
+  curl --fail --location --show-error --silent --connect-timeout 30 \
     --retry 5 --retry-connrefused --retry-delay 2 --retry-max-time 120 "$@"
 }
 

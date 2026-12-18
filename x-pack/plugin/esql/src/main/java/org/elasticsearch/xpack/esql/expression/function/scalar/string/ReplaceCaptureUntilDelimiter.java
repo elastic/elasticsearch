@@ -8,8 +8,14 @@
 package org.elasticsearch.xpack.esql.expression.function.scalar.string;
 
 import org.apache.lucene.util.BytesRef;
+import org.elasticsearch.compute.data.BytesRefArrayVector;
+import org.elasticsearch.compute.data.BytesRefBlock;
+import org.elasticsearch.compute.data.BytesRefVector;
 import org.elasticsearch.simdvec.ESVectorUtil;
 
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.VarHandle;
+import java.nio.ByteOrder;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.regex.Pattern;
@@ -34,22 +40,71 @@ import static java.nio.charset.StandardCharsets.UTF_8;
 final class ReplaceCaptureUntilDelimiter {
     private ReplaceCaptureUntilDelimiter() {}
 
+    private static final VarHandle LONG_LE = MethodHandles.byteArrayViewVarHandle(long[].class, ByteOrder.LITTLE_ENDIAN);
+
     /**
      * Compiled fast-path plan produced by {@link #extract}. {@code originalPattern}/{@code
      * originalNewStr} are kept only for the rare per-row fallback to the real regex engine, documented
-     * on {@link #process}.
+     * on {@link #process}. {@code minCaptureStart} is the total length of the required prefix literals, so the
+     * earliest byte at which any combination of the optional prefix segments can start the capture.
      */
     record Idiom(
         PrefixPart[] prefix,
         byte delimiter,
+        int minCaptureStart,
         byte[] replacementPrefix,
         byte[] replacementSuffix,
         boolean tailDotAll,
         Pattern originalPattern,
         BytesRef originalNewStr
     ) {
-        /** One segment of the literal prefix walk: a run of literal UTF-8 bytes, required or optional. */
-        record PrefixPart(byte[] literal, boolean optional) {}
+        /**
+         * One segment of the literal prefix walk: a run of literal UTF-8 bytes, required or optional. A literal of
+         * at most eight bytes also carries {@code bits} (its bytes as a little-endian long) and {@code mask} (all
+         * ones over those bytes), so that {@link #matchesAt} can test it with one eight-byte load instead of a byte
+         * loop. A longer literal has a zero {@code mask} and is compared bytewise.
+         */
+        record PrefixPart(byte[] literal, boolean optional, long bits, long mask) {
+            PrefixPart(byte[] literal, boolean optional) {
+                this(literal, optional, bitsOf(literal), maskOf(literal));
+            }
+
+            private static long bitsOf(byte[] literal) {
+                if (literal.length > Long.BYTES) {
+                    return 0;
+                }
+                long bits = 0;
+                for (int i = 0; i < literal.length; i++) {
+                    bits |= (literal[i] & 0xFFL) << (8 * i);
+                }
+                return bits;
+            }
+
+            private static long maskOf(byte[] literal) {
+                if (literal.length == 0 || literal.length > Long.BYTES) {
+                    return 0;
+                }
+                return literal.length == Long.BYTES ? -1L : (1L << (8 * literal.length)) - 1;
+            }
+
+            /**
+             * Whether {@code b[off + pos, off + pos + literal.length)} equals the literal. The caller has checked
+             * that those bytes are within the row.
+             */
+            boolean matchesAt(byte[] b, int off, int pos) {
+                int start = off + pos;
+                if (mask != 0 && start + Long.BYTES <= b.length) {
+                    // Bytes past the literal are in the array but not in the row (or not in the literal): masked off.
+                    return (((long) LONG_LE.get(b, start) ^ bits) & mask) == 0;
+                }
+                for (int k = 0; k < literal.length; k++) {
+                    if (b[start + k] != literal[k]) {
+                        return false;
+                    }
+                }
+                return true;
+            }
+        }
     }
 
     // Bounds the per-row backtrack search (2^n combinations) in process to a handful of attempts;
@@ -375,9 +430,17 @@ final class ReplaceCaptureUntilDelimiter {
             return null;
         }
 
+        int minCaptureStart = 0;
+        for (Idiom.PrefixPart p : parts) {
+            if (p.optional() == false) {
+                minCaptureStart += p.literal().length;
+            }
+        }
+
         return new Idiom(
             parts.toArray(new Idiom.PrefixPart[0]),
             (byte) delimiterCp,
+            minCaptureStart,
             replacementParts[0],
             replacementParts[1],
             dotAll,
@@ -431,6 +494,17 @@ final class ReplaceCaptureUntilDelimiter {
      * {@code idiom.originalNewStr()} rather than risk an incorrect result.
      */
     static BytesRef process(BytesRef str, Idiom idiom) {
+        return process(str, idiom, false);
+    }
+
+    /**
+     * As {@link #process(BytesRef, Idiom)}, but with {@code noLineTerminators} the caller vouches that {@code str}
+     * contains no line terminator at all, typically because {@link #provablyHasNoLineTerminators} proved it for
+     * the whole page {@code str} came from. That lets this skip the per-row {@link #hasLineTerminator} scan, which
+     * is the single most expensive step for short rows: its trip count varies with the row length, so it
+     * mispredicts, and it re-reads bytes that one pass over the page can clear for all rows at once.
+     */
+    static BytesRef process(BytesRef str, Idiom idiom, boolean noLineTerminators) {
         if (str == null) {
             return null;
         }
@@ -445,17 +519,8 @@ final class ReplaceCaptureUntilDelimiter {
         boolean anyOptionalTaken = false;
         for (int pi = 0; pi < parts.length; pi++) {
             Idiom.PrefixPart part = parts[pi];
-            byte[] lit = part.literal();
-            int litLen = lit.length;
-            boolean present = pos + litLen <= len;
-            if (present) {
-                for (int k = 0; k < litLen; k++) {
-                    if (b[off + pos + k] != lit[k]) {
-                        present = false;
-                        break;
-                    }
-                }
-            }
+            int litLen = part.literal().length;
+            boolean present = pos + litLen <= len && part.matchesAt(b, off, pos);
             if (present) {
                 pos += litLen;
                 if (part.optional()) {
@@ -481,12 +546,20 @@ final class ReplaceCaptureUntilDelimiter {
             }
         }
         if (delimIdx <= captureStart) {
-            // [^C]+ needs >=1 char; the greedy pass above consumed an optional segment right up to the
+            // No delimiter at or after the greedy capture start. Whatever combination of the optional segments
+            // matches, its capture starts at or after minCaptureStart and needs a delimiter byte past that start,
+            // so if there is none anywhere past minCaptureStart there is no match at all. A row such as
+            // "http://host" with no path is common, and trying every combination of the optional segments for it
+            // is wasted work.
+            if (delimIdx < 0 && findDelimiter(b, off, captureStart, idiom.minCaptureStart() + 1, idiom.delimiter()) < 0) {
+                return str;
+            }
+            // Otherwise [^C]+ needs >=1 char and the greedy pass consumed an optional segment right up to the
             // delimiter (rare) -- fall back to trying every prefix combination.
             return processWithBacktracking(str, idiom, parts, b, off, len);
         }
 
-        if (idiom.tailDotAll() == false && hasLineTerminator(b, off, delimIdx + 1, len)) {
+        if (idiom.tailDotAll() == false && noLineTerminators == false && hasLineTerminator(b, off, delimIdx + 1, len)) {
             // A line terminator anywhere in the remainder disqualifies the fast path (see
             // hasLineTerminator's javadoc) -- defer to the real regex engine for this row.
             return Replace.safeReplace(str, idiom.originalPattern(), idiom.originalNewStr());
@@ -602,6 +675,45 @@ final class ReplaceCaptureUntilDelimiter {
     private static final byte LT_CR = '\r';
     private static final byte LT_C2 = (byte) 0xC2; // U+0085 NEL
     private static final byte LT_E2 = (byte) 0xE2; // U+2028 / U+2029
+
+    /**
+     * Whether {@code block} is proven to have no line terminator in any value, so {@link #process} can skip its
+     * per-row check. {@code false} means "unknown", not "present": only {@link BytesRefArrayVector}s can be
+     * proven, and a lead byte too close to a page end to be confirmed also counts as unknown.
+     */
+    static boolean provablyHasNoLineTerminators(BytesRefBlock block) {
+        BytesRefVector vector = block.asVector();
+        if (vector instanceof BytesRefArrayVector arrayVector) {
+            return arrayVector.anyBackingRun(ReplaceCaptureUntilDelimiter::runMayHaveLineTerminator) == false;
+        }
+        return false;
+    }
+
+    /**
+     * Whether {@code b[off, off+len)} contains a line terminator, or ends in a lead byte that the next run might
+     * complete into one. Unlike {@link #hasLineTerminator} this can't see past the end of the run, so it errs on
+     * the side of {@code true}.
+     */
+    static boolean runMayHaveLineTerminator(byte[] b, int off, int len) {
+        int j = 0;
+        while (j < len) {
+            int idx = ESVectorUtil.indexOfLineTerminatorLeadByte(b, off + j, len - j);
+            if (idx < 0) {
+                return false;
+            }
+            int candidate = j + idx;
+            if (lineTerminatorLengthAt(b, off, candidate, len) > 0) {
+                return true;
+            }
+            byte lead = b[off + candidate];
+            int needed = lead == LT_C2 ? 2 : lead == LT_E2 ? 3 : 1;
+            if (candidate + needed > len) {
+                return true; // truncated by the end of the run; can't tell
+            }
+            j = candidate + 1;
+        }
+        return false;
+    }
 
     /**
      * Whether {@code b[off+from, off+len)} contains a default-mode {@link Pattern} line terminator

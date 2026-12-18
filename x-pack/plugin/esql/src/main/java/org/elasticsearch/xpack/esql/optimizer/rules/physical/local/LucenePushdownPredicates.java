@@ -198,8 +198,13 @@ public interface LucenePushdownPredicates {
         return exp instanceof FieldAttribute fa && fa.dataType() == DataType.TEXT;
     }
 
+    /**
+     * Whether a predicate over this metadata attribute can be answered by a Lucene query on the field it names. {@code _score}
+     * is not one: no index field holds it, so a query on it would match against a field that does not exist. Sorting by score
+     * is pushed separately, see {@link MetadataAttribute#isScoreAttribute}.
+     */
     static boolean isPushableMetadataAttribute(Expression exp) {
-        return exp instanceof MetadataAttribute ma && (ma.searchable() || ma.name().equals(MetadataAttribute.SCORE));
+        return exp instanceof MetadataAttribute ma && ma.searchable();
     }
 
     default boolean isPushableAttribute(Expression exp) {
@@ -315,6 +320,10 @@ public interface LucenePushdownPredicates {
 
             @Override
             public boolean isQueryable(FieldAttribute attr) {
+                if (stats.readsKey(attr.fieldName())) {
+                    // A key is a keyword, whatever the types other indices map: the shards decide
+                    return stats.isQueryable(attr.fieldName(), attr.dataType(), attr.isPotentiallyUnmapped());
+                }
                 // What field caps reports for every index that maps the field, or what the shards of this node resolve it to
                 if (attr.field().isAggregatable()) {
                     return true;

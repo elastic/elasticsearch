@@ -92,7 +92,7 @@ public class TestOptimizer {
      */
     public LogicalAndPhysical physicalPlan(String query) {
         Analyzer analyzer = this.analyzer.buildAnalyzer();
-        LogicalPlan logical = buildLogicalOptimizer().optimize(analyzer.analyze(TEST_PARSER.parseQuery(query)));
+        LogicalPlan logical = buildLogicalOptimizer().optimize(analyzer.analyze(TEST_PARSER.parseQuery(query, false)));
         logical = buildLocalLogicalOptimizer().localOptimize(logical);
         PhysicalPlan physical = new Mapper().map(new Versioned<>(logical, analyzer.context().minimumVersion()));
         return new LogicalAndPhysical(logical, physical);

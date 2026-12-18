@@ -44,10 +44,12 @@ import org.elasticsearch.xpack.ml.notifications.AnomalyDetectionAuditor;
 import org.elasticsearch.xpack.ml.utils.MlRecoverableErrorClassifier;
 
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Locale;
 import java.util.Objects;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -285,6 +287,33 @@ public class DatafeedRunner {
         }
     }
 
+    /**
+     * Like {@link #vacateAllDatafeedsOnThisNode}, but only for the datafeed of the given job.
+     */
+    public void vacateDatafeedOfJob(String jobId, String reason) {
+        vacateDatafeedsOfJobs(Set.of(jobId), reason);
+    }
+
+    /**
+     * Like {@link #vacateAllDatafeedsOnThisNode}, but only for the datafeeds of the given jobs. Datafeeds that are already
+     * vacating are skipped, so callers can repeat it to catch a datafeed that finished starting after an earlier call.
+     */
+    public void vacateDatafeedsOfJobs(Collection<String> jobIds, String reason) {
+        if (jobIds.isEmpty()) {
+            return;
+        }
+        for (Holder holder : runningDatafeedsOnThisNode.values()) {
+            if (jobIds.contains(holder.getJobId()) && holder.isIsolated() == false) {
+                try {
+                    holder.vacateNode(reason);
+                } catch (Exception e) {
+                    // The task can already be finished by another path, which must not stop the other datafeeds.
+                    logger.debug(() -> "[" + holder.getJobId() + "] could not vacate datafeed", e);
+                }
+            }
+        }
+    }
+
     public boolean finishedLookBack(TransportStartDatafeedAction.DatafeedTask task) {
         Holder holder = runningDatafeedsOnThisNode.get(task.getAllocationId());
         return holder != null && holder.isLookbackFinished();
@@ -336,10 +365,10 @@ public class DatafeedRunner {
                         if (endTime == null) {
                             holder.problemTracker.reportEmptyDataCount();
                             next = e.nextDelayInMsSinceEpoch;
-                        } else {
-                            // Notify that a lookback-only run found no data
+                        } else if (holder.isRunning() && holder.isIsolated() == false) {
+                            // A run stopped or isolated before it posted a record never finished, so it says nothing about the data.
                             String lookbackNoDataMsg = Messages.getMessage(Messages.JOB_AUDIT_DATAFEED_LOOKBACK_NO_DATA);
-                            logger.warn("[{}] {}", holder.datafeedJob.getJobId(), lookbackNoDataMsg);
+                            logger.info("[{}] {}", holder.datafeedJob.getJobId(), lookbackNoDataMsg);
                             auditor.warning(holder.datafeedJob.getJobId(), lookbackNoDataMsg);
                         }
                     } catch (Exception e) {

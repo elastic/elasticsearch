@@ -200,6 +200,42 @@ public class PersistedClusterStateServiceTests extends ESTestCase {
         }
     }
 
+    public void testPrefersCommittedClusterUuidAtSamePosition() throws IOException {
+        final var unboundPath = createTempDir();
+        final var boundPath = createTempDir();
+        final String nodeId = UUIDs.randomBase64UUID(random());
+        final String clusterUuid = UUIDs.randomBase64UUID(random());
+        final var clusterSettings = new ClusterSettings(Settings.EMPTY, ClusterSettings.BUILT_IN_CLUSTER_SETTINGS);
+        for (final var path : List.of(unboundPath, boundPath)) {
+            final var service = new PersistedClusterStateService(
+                new Path[] { path },
+                nodeId,
+                xContentRegistry(),
+                clusterSettings,
+                () -> 0L,
+                ESTestCase::randomBoolean
+            );
+            try (var writer = service.createWriter()) {
+                final var metadata = path.equals(boundPath)
+                    ? Metadata.builder().clusterUUID(clusterUuid).clusterUUIDCommitted(true).build()
+                    : Metadata.EMPTY_METADATA;
+                writer.writeFullStateAndCommit(0L, ClusterState.builder(ClusterName.DEFAULT).metadata(metadata).build());
+            }
+        }
+
+        final var service = new PersistedClusterStateService(
+            new Path[] { unboundPath, boundPath },
+            nodeId,
+            xContentRegistry(),
+            clusterSettings,
+            () -> 0L,
+            ESTestCase::randomBoolean
+        );
+        final var state = service.loadBestOnDiskState();
+        assertTrue(state.metadata.clusterUUIDCommitted());
+        assertThat(state.metadata.clusterUUID(), equalTo(clusterUuid));
+    }
+
     private static void writeState(Writer writer, long currentTerm, ClusterState clusterState, ClusterState previousState)
         throws IOException {
         if (randomBoolean() || clusterState.term() != previousState.term() || writer.fullStateWritten == false) {

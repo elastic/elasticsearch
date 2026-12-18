@@ -7,6 +7,8 @@
 
 package org.elasticsearch.xpack.esql.datasources.cache;
 
+import org.elasticsearch.core.Nullable;
+
 import java.util.Map;
 import java.util.OptionalLong;
 
@@ -53,6 +55,20 @@ public final class ExternalStats {
     public static final String READ_CONFIG_FINGERPRINT_KEY = "_stats.read_config_fingerprint";
 
     /**
+     * Which source produced a contribution: {@link DatasetIdentity#producerOf} of the storage and coordinator identities
+     * the data node read under. Two stores can serve one path at one mtime under one format config, and only this
+     * tells their measurements apart. Absent (an older node) keeps the path, mtime and config matching alone.
+     */
+    public static final String SOURCE_IDENTITY_KEY = "_stats.source_identity";
+
+    /**
+     * The object version (ETag or generation) the listing reported for the file a contribution measured. A rewrite
+     * can keep the mtime and move the version, so a known version that differs from the record's is not this file.
+     * Absent when the read had no listed version.
+     */
+    public static final String OBJECT_VERSION_KEY = "_stats.object_version";
+
+    /**
      * Set by a producer whose error policy makes the harvested row count INDEPENDENT of the resolved read configuration: under
      * {@code FAIL_FAST} any structural mismatch aborts the query before publish, so a committed row count is the
      * file's physical record count and is the same number for every way of reading it. That is the one statistic
@@ -62,8 +78,28 @@ public final class ExternalStats {
      * Absent means "no licence": the row count is treated as read-config-scoped like every other statistic. Under
      * {@code skip_row} or {@code null_field} rows can be dropped, so the count is a survivor count for that read
      * rather than the file's physical record count, and may not be shared.
+     * <p>
+     * The licence's VALUE is {@link #ROW_COUNT_LICENCE}, the decode-semantics revision the count was harvested
+     * under, because "the same number for every way of reading the file" holds only within one revision: what a
+     * reader makes of the same bytes is code, and a revision bump records that the rows themselves changed. A
+     * producer from before the value carried a revision wrote {@code Boolean.TRUE}, which equals no revision, so
+     * its count is refused rather than served to a read whose rule it never ran -- which is the rolling-upgrade
+     * window {@code DECODE_SEMANTICS_REVISION} exists for, and the one place the fingerprint alone cannot close.
      */
     public static final String ROW_COUNT_READ_CONFIG_INDEPENDENT_KEY = "_stats.row_count_read_config_independent";
+
+    /** The value a producer writes with {@link #ROW_COUNT_READ_CONFIG_INDEPENDENT_KEY}: the revision it read under. */
+    public static final Integer ROW_COUNT_LICENCE = ReadConfigFingerprint.DECODE_SEMANTICS_REVISION;
+
+    /**
+     * Whether {@code stats} carries a count licence this node may honour: one granted under the decode semantics
+     * this node itself reads by. A licence from another revision is no licence here.
+     */
+    public static boolean rowCountCrossesReadConfigs(@Nullable Map<String, Object> stats) {
+        return stats != null
+            && stats.get(ROW_COUNT_READ_CONFIG_INDEPENDENT_KEY) instanceof Number revision
+            && revision.intValue() == ROW_COUNT_LICENCE;
+    }
 
     /**
      * Set on per-chunk/per-segment contributions to mark them as a partial cover of the file (as
@@ -164,16 +200,25 @@ public final class ExternalStats {
      * stripe state and re-stamps — accumulation restarts on the new grid (safe-miss, never mixed).
      */
     public static final String STRIPE_GRID_KEY = "_stats.stripe_grid";
+    /**
+     * The object version ({@link #OBJECT_VERSION_KEY}) the entry's committed stripes were read at, absent when unknown.
+     * Like the grid, a delta of another (or an unknown) version clears the stripe state, so a record that knows no
+     * version cannot complete a cover from stripes of two versions committed by separate reconciles.
+     */
+    public static final String STRIPE_VERSION_KEY = "_stats.stripe_version";
 
     /**
      * True for the coordinator-cache per-stripe bookkeeping keys ({@link #STRIPE_ENTRY_PREFIX} sub-entries,
-     * {@link #STRIPE_LAST_INDEX_KEY}, {@link #STRIPE_GRID_KEY}) — the accumulation state behind the
+     * {@link #STRIPE_LAST_INDEX_KEY}, {@link #STRIPE_GRID_KEY}, {@link #STRIPE_VERSION_KEY}) — the accumulation state behind the
      * {@code 0..K} whole-file fold. They have no consumer outside {@code ExternalSourceCacheService}: the
      * resolver strips them off the plan wire and the cache clears them once they can no longer contribute
-     * (complete fold, stale grid). This predicate is the single definition of that key set.
+     * (complete fold, stale grid or version). This predicate is the single definition of that key set.
      */
     public static boolean isStripeBookkeeping(String key) {
-        return key.startsWith(STRIPE_ENTRY_PREFIX) || key.equals(STRIPE_LAST_INDEX_KEY) || key.equals(STRIPE_GRID_KEY);
+        return key.startsWith(STRIPE_ENTRY_PREFIX)
+            || key.equals(STRIPE_LAST_INDEX_KEY)
+            || key.equals(STRIPE_GRID_KEY)
+            || key.equals(STRIPE_VERSION_KEY);
     }
 
     private ExternalStats() {}

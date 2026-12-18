@@ -15,19 +15,10 @@ import java.util.List;
 import static org.elasticsearch.xpack.esql.CsvTestUtils.loadCsvSpecValues;
 import static org.elasticsearch.xpack.esql.action.EsqlCapabilities.Cap.APPROXIMATION_V7;
 import static org.elasticsearch.xpack.esql.action.EsqlCapabilities.Cap.ESQL_WITHOUT_GROUPING;
-import static org.elasticsearch.xpack.esql.action.EsqlCapabilities.Cap.EXEMPLARS_SETTING_DEVELOPMENT_V8;
+import static org.elasticsearch.xpack.esql.action.EsqlCapabilities.Cap.EXEMPLARS_SETTING_RELEASE;
 import static org.elasticsearch.xpack.esql.action.EsqlCapabilities.Cap.FORK_V9;
+import static org.elasticsearch.xpack.esql.action.EsqlCapabilities.Cap.INTO_COMMAND;
 import static org.elasticsearch.xpack.esql.action.EsqlCapabilities.Cap.METRICS_GROUP_BY_ALL;
-import static org.elasticsearch.xpack.esql.action.EsqlCapabilities.Cap.OPTIONAL_FIELDS_LOAD_ALL_FORK;
-import static org.elasticsearch.xpack.esql.action.EsqlCapabilities.Cap.OPTIONAL_FIELDS_LOAD_ALL_INLINE_STATS;
-import static org.elasticsearch.xpack.esql.action.EsqlCapabilities.Cap.OPTIONAL_FIELDS_LOAD_ALL_JOIN_AND_ENRICH;
-import static org.elasticsearch.xpack.esql.action.EsqlCapabilities.Cap.OPTIONAL_FIELDS_LOAD_ALL_QUOTED_PATTERNS;
-import static org.elasticsearch.xpack.esql.action.EsqlCapabilities.Cap.OPTIONAL_FIELDS_LOAD_ALL_SINGLE_SOURCE_COLUMN;
-import static org.elasticsearch.xpack.esql.action.EsqlCapabilities.Cap.OPTIONAL_FIELDS_LOAD_ALL_STATS;
-import static org.elasticsearch.xpack.esql.action.EsqlCapabilities.Cap.OPTIONAL_FIELDS_LOAD_ALL_SUBQUERIES;
-import static org.elasticsearch.xpack.esql.action.EsqlCapabilities.Cap.OPTIONAL_FIELDS_LOAD_ALL_V2;
-import static org.elasticsearch.xpack.esql.action.EsqlCapabilities.Cap.OPTIONAL_FIELDS_LOAD_ALL_VIEWS;
-import static org.elasticsearch.xpack.esql.action.EsqlCapabilities.Cap.OPTIONAL_FIELDS_LOAD_ALL_WHERE_IN_SUBQUERY;
 import static org.elasticsearch.xpack.esql.action.EsqlCapabilities.Cap.PROMQL_COMMAND_V0;
 import static org.elasticsearch.xpack.esql.qa.rest.RestEsqlTestCase.hasCapabilities;
 import static org.junit.Assume.assumeFalse;
@@ -47,55 +38,42 @@ public class ForkTestUtils {
      * sub-variant silently without failing the whole test).
      */
     public static void shouldSkipForkTest(CsvSpecReader.CsvTestCase testCase, RestClient adminClient) {
-        assumeFalse(
-            "Tests using FORK are skipped since we don't support multiple FORKs",
-            testCase.requiredCapabilities.contains(FORK_V9.capabilityName())
-        );
-
-        assumeFalse(
-            "LOAD_ALL fork wrapping of existing csv-specs is not covered yet",
-            testCase.requiredCapabilities.contains(OPTIONAL_FIELDS_LOAD_ALL_V2.capabilityName())
-                || testCase.requiredCapabilities.contains(OPTIONAL_FIELDS_LOAD_ALL_QUOTED_PATTERNS.capabilityName())
-                || testCase.requiredCapabilities.contains(OPTIONAL_FIELDS_LOAD_ALL_STATS.capabilityName())
-                || testCase.requiredCapabilities.contains(OPTIONAL_FIELDS_LOAD_ALL_INLINE_STATS.capabilityName())
-                || testCase.requiredCapabilities.contains(OPTIONAL_FIELDS_LOAD_ALL_FORK.capabilityName())
-                || testCase.requiredCapabilities.contains(OPTIONAL_FIELDS_LOAD_ALL_JOIN_AND_ENRICH.capabilityName())
-                || testCase.requiredCapabilities.contains(OPTIONAL_FIELDS_LOAD_ALL_SUBQUERIES.capabilityName())
-                || testCase.requiredCapabilities.contains(OPTIONAL_FIELDS_LOAD_ALL_WHERE_IN_SUBQUERY.capabilityName())
-                || testCase.requiredCapabilities.contains(OPTIONAL_FIELDS_LOAD_ALL_VIEWS.capabilityName())
-                || testCase.requiredCapabilities.contains(OPTIONAL_FIELDS_LOAD_ALL_SINGLE_SOURCE_COLUMN.capabilityName())
-        );
-        assumeFalse(
-            "Tests using PROMQL are not supported for now",
-            testCase.requiredCapabilities.contains(PROMQL_COMMAND_V0.capabilityName())
-        );
-
-        assumeFalse(
-            "Tests using the exemplars setting are skipped since FORK duplicates their TS ... | STATS command",
-            testCase.requiredCapabilities.contains(EXEMPLARS_SETTING_DEVELOPMENT_V8.capabilityName())
-        );
-
-        assumeFalse(
-            "Tests using GROUP_BY_ALL are skipped since we add a new _timeseries field",
-            testCase.requiredCapabilities.contains(METRICS_GROUP_BY_ALL.capabilityName())
-        );
-
-        assumeFalse(
-            "FORK with ESQL WITHOUT grouping is not supported yet (plan consistency)",
-            testCase.requiredCapabilities.contains(ESQL_WITHOUT_GROUPING.capabilityName())
-        );
-
-        assumeFalse(
-            "Tests using query approximation are skipped since they contain FORKs",
-            testCase.requiredCapabilities.contains(APPROXIMATION_V7.capabilityName())
-                || testCase.requiredCapabilitiesLocalCluster.contains(APPROXIMATION_V7.capabilityName())
-        );
-
+        String skipReason = forkSkipReason(testCase);
+        assumeTrue(skipReason, skipReason == null);
         assumeTrue("Cluster needs to support FORK", hasCapabilities(adminClient, List.of(FORK_V9.capabilityName())));
-
+        // Parsed only here, after the base checks: the expected results of a disabled test needn't parse.
         assumeFalse(
             "Tests expecting a _fork column can't be tested as _fork will be dropped",
             loadCsvSpecValues(testCase.expectedResults).columnNames().contains("_fork")
         );
+    }
+
+    /**
+     * Why the test case's required capabilities rule out an appended FORK suffix on any cluster, or {@code null} if they don't.
+     */
+    public static String forkSkipReason(CsvSpecReader.CsvTestCase testCase) {
+        if (testCase.requiredCapabilities.contains(FORK_V9.capabilityName())) {
+            return "Tests using FORK are skipped since we don't support multiple FORKs";
+        }
+        if (testCase.requiredCapabilities.contains(INTO_COMMAND.capabilityName())) {
+            return "Tests using INTO are not supported in FORK tests";
+        }
+        if (testCase.requiredCapabilities.contains(PROMQL_COMMAND_V0.capabilityName())) {
+            return "Tests using PROMQL are not supported for now";
+        }
+        if (testCase.requiredCapabilities.contains(EXEMPLARS_SETTING_RELEASE.capabilityName())) {
+            return "Tests using the exemplars setting are skipped since FORK duplicates their TS ... | STATS command";
+        }
+        if (testCase.requiredCapabilities.contains(METRICS_GROUP_BY_ALL.capabilityName())) {
+            return "Tests using GROUP_BY_ALL are skipped since we add a new _timeseries field";
+        }
+        if (testCase.requiredCapabilities.contains(ESQL_WITHOUT_GROUPING.capabilityName())) {
+            return "FORK with ESQL WITHOUT grouping is not supported yet (plan consistency)";
+        }
+        if (testCase.requiredCapabilities.contains(APPROXIMATION_V7.capabilityName())
+            || testCase.requiredCapabilitiesLocalCluster.contains(APPROXIMATION_V7.capabilityName())) {
+            return "Tests using query approximation are skipped since they contain FORKs";
+        }
+        return null;
     }
 }

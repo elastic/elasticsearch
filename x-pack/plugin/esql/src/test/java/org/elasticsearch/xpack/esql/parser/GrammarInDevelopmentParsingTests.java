@@ -8,10 +8,13 @@
 package org.elasticsearch.xpack.esql.parser;
 
 import org.elasticsearch.test.ESTestCase;
+import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
+import org.elasticsearch.xpack.esql.plan.logical.NestedExpand;
 
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.TEST_FUNCTION_REGISTRY;
 import static org.hamcrest.Matchers.containsString;
+import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.not;
 
 public class GrammarInDevelopmentParsingTests extends ESTestCase {
@@ -25,13 +28,40 @@ public class GrammarInDevelopmentParsingTests extends ESTestCase {
         parse("row a = 1 | lookup_\uD83D\uDC14 \"foo\" on j", "lookup_\uD83D\uDC14");
     }
 
+    public void testDevelopmentSubqueryJoin() throws Exception {
+        parse("row a = 1 | left outer join (row b = 2) on b", "left");
+        parse("row a = 1 | inner join (row b = 2) on b", "inner");
+        parse("row a = 1 | left join (row b = 2) on b", "left");
+        parse("row a = 1 | left join idx on b", "left");
+        parse("row a = 1 | join (row b = 2) on b", "join");
+        parse("row a = 1 | join idx on b", "join");
+    }
+
     public void testDevelopmentMatch() throws Exception {
         parse("row a = 1 | match foo", "match");
+    }
+
+    public void testDevelopmentInto() throws Exception {
+        parse("row a = 1 | into foo", "into");
     }
 
     public void testDevelopmentLambda() throws Exception {
         // outside of dev mode, `->` lexes as ARROW but the lambda parser rule is predicate-guarded
         expectThrows(ParsingException.class, () -> parser().parseQuery("row a = 1 | eval b = invoke(a, x -> x)"));
+    }
+
+    public void testNestedExpandParsesOnAReleaseParserWhenNestedIsEnabled() {
+        assumeTrue("needs the nested feature flag", EsqlCapabilities.Cap.NESTED_EXPAND.isEnabled());
+        LogicalPlan plan = parser().parseQuery("row a = 1 | nested_expand items");
+        assertThat(plan, instanceOf(NestedExpand.class));
+    }
+
+    public void testEnablingNestedOnAReleaseParserDoesNotOpenOtherDevelopmentGrammar() {
+        assumeTrue("needs the nested feature flag", EsqlCapabilities.Cap.NESTED_EXPAND.isEnabled());
+        EsqlParser parser = parser();
+        ParsingException into = expectThrows(ParsingException.class, () -> parser.parseQuery("row a = 1 | into foo"));
+        assertThat(into.getMessage(), containsString("mismatched input 'into'"));
+        expectThrows(ParsingException.class, () -> parser.parseQuery("row a = 1 | eval b = invoke(a, x -> x)"));
     }
 
     void parse(String query, String errorMessage) {

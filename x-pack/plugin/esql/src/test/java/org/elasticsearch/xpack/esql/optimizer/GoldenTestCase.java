@@ -28,7 +28,8 @@ import org.elasticsearch.logging.Logger;
 import org.elasticsearch.search.internal.AliasFilter;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.test.TransportVersionUtils;
-import org.elasticsearch.test.junit.listeners.ReproduceInfoPrinter;
+import org.elasticsearch.test.junit.listener.ReproduceInfoPrinter;
+import org.elasticsearch.transport.RemoteClusterAware;
 import org.elasticsearch.xpack.esql.CsvTestsDataLoader;
 import org.elasticsearch.xpack.esql.EsqlTestUtils;
 import org.elasticsearch.xpack.esql.LoadMapping;
@@ -38,10 +39,15 @@ import org.elasticsearch.xpack.esql.analysis.InSubqueryResolver;
 import org.elasticsearch.xpack.esql.analysis.LetResolver;
 import org.elasticsearch.xpack.esql.analysis.PreAnalyzer;
 import org.elasticsearch.xpack.esql.analysis.UnmappedResolution;
-import org.elasticsearch.xpack.esql.approximation.ApproximationPlan;
+import org.elasticsearch.xpack.esql.approximation.SampleProbability;
+import org.elasticsearch.xpack.esql.core.expression.Alias;
+import org.elasticsearch.xpack.esql.core.expression.Attribute;
+import org.elasticsearch.xpack.esql.core.expression.AttributeSet;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.FoldContext;
+import org.elasticsearch.xpack.esql.core.expression.MetadataAttribute;
 import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
+import org.elasticsearch.xpack.esql.core.expression.TimeSeriesMetadataAttribute;
 import org.elasticsearch.xpack.esql.core.tree.Node;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
@@ -52,17 +58,24 @@ import org.elasticsearch.xpack.esql.datasources.ExternalSourceResolution;
 import org.elasticsearch.xpack.esql.dsltranslate.RequestFilterRewriter;
 import org.elasticsearch.xpack.esql.enrich.LookupFromIndexService;
 import org.elasticsearch.xpack.esql.enrich.MatchConfig;
+import org.elasticsearch.xpack.esql.expression.function.aggregate.Values;
 import org.elasticsearch.xpack.esql.index.EsIndex;
 import org.elasticsearch.xpack.esql.index.IndexProperties;
 import org.elasticsearch.xpack.esql.index.IndexResolution;
+import org.elasticsearch.xpack.esql.optimizer.rules.physical.local.ExtractDimensionFieldsAfterAggregation;
 import org.elasticsearch.xpack.esql.plan.EsqlStatement;
 import org.elasticsearch.xpack.esql.plan.IndexPattern;
 import org.elasticsearch.xpack.esql.plan.QueryPlan;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
+import org.elasticsearch.xpack.esql.plan.logical.join.HashJoin;
+import org.elasticsearch.xpack.esql.plan.logical.local.EmptyLocalSupplier;
+import org.elasticsearch.xpack.esql.plan.logical.local.LocalRelation;
 import org.elasticsearch.xpack.esql.plan.physical.ExchangeExec;
 import org.elasticsearch.xpack.esql.plan.physical.ExchangeSinkExec;
+import org.elasticsearch.xpack.esql.plan.physical.FieldExtractExec;
 import org.elasticsearch.xpack.esql.plan.physical.LookupJoinExec;
 import org.elasticsearch.xpack.esql.plan.physical.PhysicalPlan;
+import org.elasticsearch.xpack.esql.plan.physical.TimeSeriesAggregateExec;
 import org.elasticsearch.xpack.esql.planner.PlannerSettings;
 import org.elasticsearch.xpack.esql.planner.PlannerUtils;
 import org.elasticsearch.xpack.esql.planner.mapper.LocalMapper;
@@ -112,7 +125,6 @@ import java.util.stream.Collectors;
 import static org.elasticsearch.xpack.esql.CsvTestsDataLoader.CSV_DATASET;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.TEST_PARSER;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.analyzer;
-import static org.elasticsearch.xpack.esql.EsqlTestUtils.logicalOptimizerContext;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.rewriteDatasetsUnsecured;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.withDefaultLimitWarning;
 import static org.elasticsearch.xpack.esql.plan.QuerySettings.UNMAPPED_FIELDS;
@@ -263,6 +275,7 @@ public abstract class GoldenTestCase extends ESTestCase {
         private QueryBuilder requestFilter;
         private Map<String, String> views = Map.of();
         private boolean singleConcreteIndex;
+        private EsqlFlags flags = EsqlFlags.withFetchPhase(EsqlFlags.FetchPhaseMode.DISABLED);
 
         private TestBuilder(
             String esqlQuery,
@@ -296,6 +309,11 @@ public abstract class GoldenTestCase extends ESTestCase {
 
         public EnumSet<Stage> stages() {
             return stages;
+        }
+
+        public TestBuilder flags(EsqlFlags flags) {
+            this.flags = flags;
+            return this;
         }
 
         public TestBuilder searchStats(SearchStats searchStats) {
@@ -632,7 +650,8 @@ public abstract class GoldenTestCase extends ESTestCase {
                 externalSourceResolution,
                 requestFilter,
                 views,
-                singleConcreteIndex
+                singleConcreteIndex,
+                flags
             );
         }
 
@@ -781,12 +800,14 @@ public abstract class GoldenTestCase extends ESTestCase {
         ExternalSourceResolution externalSourceResolution,
         QueryBuilder requestFilter,
         Map<String, String> views,
-        boolean singleConcreteIndex
+        boolean singleConcreteIndex,
+        EsqlFlags flags
     ) {
 
         private List<Tuple<Stage, TestResult>> doTests() throws IOException {
-            EsqlStatement statement = TEST_PARSER.createStatement(esqlQuery);
-            // Mirror EsqlSession#execute: resolve LET bindings first (synchronous, local), then expand views and rewrite
+            // Golden tests are not about the warning for column names starting with _; they may use such names freely.
+            EsqlStatement statement = TEST_PARSER.createStatement(esqlQuery, false);
+            // Mirror EsqlSession#execute: resolve LET named subqueries first (synchronous, local), then expand views and rewrite
             // IN subqueries into SemiJoin/AntiJoin/MarkJoin before running pre-analysis and analysis, so inner subquery
             // indices are discovered and verifier checks (e.g. unbounded SORT inside an IN subquery) fire.
             // When the query references views, register them and run the iterative view/IN-subquery resolution; otherwise
@@ -868,7 +889,7 @@ public abstract class GoldenTestCase extends ESTestCase {
             if (stages.equals(EnumSet.of(Stage.ANALYSIS))) {
                 return result;
             }
-            var optimizerContext = logicalOptimizerContext(configuration, FoldContext.small(), transportVersion);
+            var optimizerContext = new LogicalOptimizerContext(configuration, FoldContext.small(), transportVersion, flags);
             var optimizer = optimizerFactory != null
                 ? optimizerFactory.apply(optimizerContext)
                 : new LogicalPlanOptimizer(optimizerContext);
@@ -887,7 +908,8 @@ public abstract class GoldenTestCase extends ESTestCase {
                 // by literal sample probabilities. This is required for physical plan
                 // optimization. Since subplan execution is not done in the golden tests,
                 // manually replace the placeholders instead by a fixed value.
-                logicallyOptimized = ApproximationPlan.substituteSampleProbability(logicallyOptimized, SAMPLE_PROBABILITY);
+                logicallyOptimized = SampleProbability.substitute(logicallyOptimized, SAMPLE_PROBABILITY);
+                logicallyOptimized = substituteHashJoinBuildSides(logicallyOptimized);
                 var physicalPlanOptimizer = new PhysicalPlanOptimizer(new PhysicalOptimizerContext(configuration, transportVersion));
                 PhysicalPlan physicalPlan = physicalPlanOptimizer.optimize(
                     new Mapper().map(new Versioned<>(logicallyOptimized, transportVersion))
@@ -1037,7 +1059,7 @@ public abstract class GoldenTestCase extends ESTestCase {
         }
 
         private PhysicalPlan localOptimize(PhysicalPlan plan, Configuration conf) {
-            return PlannerUtils.localPlan(
+            PhysicalPlan localPlan = PlannerUtils.localPlan(
                 PlannerSettings.DEFAULTS,
                 new EsqlFlags(false),
                 conf,
@@ -1046,6 +1068,11 @@ public abstract class GoldenTestCase extends ESTestCase {
                 searchStats,
                 new PlanTimeProfile()
             );
+            assertTrue(
+                "[" + MetadataAttribute.TIMESERIES + "] is loaded per document below a time-series aggregation:\n" + localPlan,
+                checkTimeSeriesMetadataLoadOncePerTimeSeries(localPlan)
+            );
+            return localPlan;
         }
 
         private static List<LookupJoinExec> findLookupJoins(PhysicalPlan plan) {
@@ -1099,6 +1126,22 @@ public abstract class GoldenTestCase extends ESTestCase {
         }
     }
 
+    /**
+     * Replaces the build side of each {@link HashJoin} with an empty result, as {@code EsqlSession} replaces it with the result of
+     * running it as a sub-plan, which golden tests don't do. The physical planner only maps a {@link HashJoin} whose build side is
+     * a result.
+     */
+    private static LogicalPlan substituteHashJoinBuildSides(LogicalPlan plan) {
+        LogicalPlan substituted = plan.transformUp(
+            HashJoin.class,
+            join -> join.right() instanceof LocalRelation
+                ? join
+                : join.withSubPlanResult(new LocalRelation(join.right().source(), join.right().output(), EmptyLocalSupplier.EMPTY), null)
+        );
+        substituted.setOptimized();
+        return substituted;
+    }
+
     private static Test.TestResult createNewOutput(Path output, QueryPlan<?> plan) throws IOException {
         if (output.getFileName().toString().contains("extra")) {
             throw new IllegalStateException("Extra output files should not be created automatically:" + output);
@@ -1114,11 +1157,41 @@ public abstract class GoldenTestCase extends ESTestCase {
     }
 
     /**
-     * Rewrites seeds of random sampling queries to a fixed seed of 42.
+     * Checks that no {@link TimeSeriesAggregateExec} reading documents has a {@link FieldExtractExec} below it that loads
+     * the {@code _timeseries} label container. Its block loader parses {@code _source} for every document it is loaded
+     * for and has no per-series cache, so a load below the aggregation parses {@code _source} once per sample, a
+     * regression the expected plans alone do not flag. The translation reads the container with {@code DIMENSION_VALUES}
+     * and {@link ExtractDimensionFieldsAfterAggregation} moves that read after the aggregation, once per {@code _tsid}.
+     * The only loads allowed below the aggregation are the ones it reads with {@link Values} itself: the translation used
+     * until every node supports {@code dimension_values} and an explicit {@code STATS VALUES(_timeseries)} load it per
+     * document on purpose.
+     */
+    static boolean checkTimeSeriesMetadataLoadOncePerTimeSeries(PhysicalPlan plan) {
+        return plan.collect(TimeSeriesAggregateExec.class, agg -> agg.getMode().isInputPartial() == false).stream().allMatch(agg -> {
+            AttributeSet.Builder valuesFields = AttributeSet.builder();
+            for (NamedExpression aggregate : agg.aggregates()) {
+                if (Alias.unwrap(aggregate) instanceof Values values && values.field() instanceof Attribute field) {
+                    valuesFields.add(field);
+                }
+            }
+            return agg.child()
+                .anyMatch(
+                    p -> p instanceof FieldExtractExec extract
+                        && extract.attributesToExtract()
+                            .stream()
+                            .anyMatch(attr -> attr instanceof TimeSeriesMetadataAttribute && valuesFields.contains(attr) == false)
+                ) == false;
+        });
+    }
+
+    /**
+     * Rewrites seeds of random sampling queries, sampled time-series aggregates, and time series sampling to a fixed seed of 42.
      * The seed generated during plan building can vary between runs, so this is needed to keep golden output deterministic.
      */
     private static String normalizeRandomSeeds(String line) {
-        return line.replaceAll("(\"seed\"\\s*:\\s*)(-?\\d+)", "$142");
+        return line.replaceAll("(\"seed\"\\s*:\\s*)(-?\\d+)", "$142")
+            .replaceAll("(TSIDHASH\\([^,)]*,)-?\\d+(\\[LONG\\]\\))", "$142$2")
+            .replaceAll("(?m)(SampledTimeSeriesAggregate\\[.*,)-?\\d+((?:,true)?])$", "$142$2");
     }
 
     /**
@@ -1364,11 +1437,15 @@ public abstract class GoldenTestCase extends ESTestCase {
                 }
             } else {
                 for (String index : indexName.split(",")) {
-                    var dataset = CSV_DATASET.get(index);
+                    // A remote index, such as remote:languages, reads its index's dataset, see remoteClusterIndices. The local and
+                    // the remote copy of an index, as in employees,remote:employees, share it.
+                    var dataset = CSV_DATASET.get(RemoteClusterAware.splitIndexName(index).indexExpression());
                     if (dataset == null) {
                         throw new IllegalArgumentException("unknown CSV dataset for table [" + index + "]");
                     }
-                    datasets.add(dataset);
+                    if (datasets.contains(dataset) == false) {
+                        datasets.add(dataset);
+                    }
                 }
             }
             if (datasets.isEmpty() == false) {
@@ -1415,14 +1492,34 @@ public abstract class GoldenTestCase extends ESTestCase {
             .stream()
             .collect(Collectors.toMap(CsvTestsDataLoader.TestDataset::indexName, ds -> {
                 IndexMode m = indexModeOf(ds);
-                return new IndexProperties(m, 0, 0);
+                return new IndexProperties(m, 0, 0, null);
             }));
         List<MappingPerIndex> mappings = datasets.datasets()
             .stream()
             .map(ds -> new MappingPerIndex(ds.indexName(), createMappingForIndex(ds)))
             .toList();
         var mergedMappings = mergeMappings(mappings, trackUnmappedFieldIndices);
-        return IndexResolution.valid(new EsIndex(datasets.indexPattern(), mergedMappings.mapping, indexModes, Map.of(), Map.of()));
+        Map<String, List<String>> clusterIndices = remoteClusterIndices(datasets.indexPattern());
+        return IndexResolution.valid(
+            new EsIndex(datasets.indexPattern(), mergedMappings.mapping, indexModes, clusterIndices, clusterIndices)
+        );
+    }
+
+    /**
+     * The indices of {@code indexPattern} keyed by their cluster, when it names a remote cluster, as in {@code remote:languages}. The
+     * remote index has the data of the local dataset of the same name, so a test can read it from a remote cluster. Empty when every
+     * index is local.
+     */
+    private static Map<String, List<String>> remoteClusterIndices(String indexPattern) {
+        Map<String, List<String>> clusterIndices = new TreeMap<>();
+        boolean remote = false;
+        for (String index : indexPattern.split(",")) {
+            RemoteClusterAware.QualifiedIndexExpression qualified = RemoteClusterAware.splitIndexName(index.strip());
+            remote |= qualified.clusterAlias() != null;
+            clusterIndices.computeIfAbsent(qualified.getClusterGroupingKey(), cluster -> new ArrayList<>())
+                .add(qualified.indexExpression());
+        }
+        return remote ? clusterIndices : Map.of();
     }
 
     private static IndexResolution singleIndex(IndexResolution resolution) {
@@ -1430,7 +1527,10 @@ public abstract class GoldenTestCase extends ESTestCase {
         Map<String, IndexProperties> indexProperties = new HashMap<>();
         index.indexProperties()
             .forEach(
-                (key, v) -> indexProperties.put(key, new IndexProperties(v.indexMode(), v.numberOfShards(), IndexVersion.current().id()))
+                (key, v) -> indexProperties.put(
+                    key,
+                    new IndexProperties(v.indexMode(), v.numberOfShards(), IndexVersion.current().id(), v.timeSeriesStats())
+                )
             );
         return IndexResolution.valid(
             new EsIndex(

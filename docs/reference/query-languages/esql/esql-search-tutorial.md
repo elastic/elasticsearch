@@ -598,14 +598,16 @@ FROM cooking_blog METADATA _score
 | SORT _score DESC
 | LIMIT 100 <2>
 | RERANK "healthy quick meals" ON description <3>
-| LIMIT 5 <4>
+| SORT _score DESC <4>
+| LIMIT 5 <5>
 | KEEP title, description, _score
 ```
 
 1. Perform initial lexical search
 2. Limit to top 100 results for reranking
 3. Re-score using the default reranking model ([Elastic Rerank](docs-content://explore-analyze/machine-learning/nlp/ml-nlp-rerank.md))
-4. Return top 5 results after reranking
+4. Sort by the new score, because `RERANK` doesn't sort its output
+5. Return top 5 results after reranking
 
 You can configure `RERANK` to use a specific reranking model. See the [`RERANK` command documentation](/reference/query-languages/esql/commands/rerank.md) for configuration options.
 
@@ -735,6 +737,7 @@ FROM cooking_blog METADATA _score
 | LIMIT 100
 | EVAL snippets = TOP_SNIPPETS(description, "quick healthy vegetarian", {"num_snippets": 3, "num_words": 25})
 | RERANK "quick healthy vegetarian" ON snippets <1>
+| SORT _score DESC
 | LIMIT 5
 | KEEP title, description, snippets, _score
 ```

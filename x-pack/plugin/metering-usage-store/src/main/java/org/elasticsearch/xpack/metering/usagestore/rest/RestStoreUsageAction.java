@@ -5,7 +5,7 @@
  * 2.0.
  */
 
-package org.elasticsearch.xpack.metering.usagestore;
+package org.elasticsearch.xpack.metering.usagestore.rest;
 
 import org.elasticsearch.action.ActionResponse;
 import org.elasticsearch.client.internal.node.NodeClient;
@@ -16,6 +16,7 @@ import org.elasticsearch.rest.RestResponse;
 import org.elasticsearch.rest.RestStatus;
 import org.elasticsearch.rest.action.RestActionListener;
 import org.elasticsearch.xcontent.XContentParser;
+import org.elasticsearch.xpack.metering.usagestore.StoreUsageAction;
 
 import java.io.IOException;
 import java.time.Clock;
@@ -41,7 +42,7 @@ public class RestStoreUsageAction extends BaseRestHandler {
 
     private final Clock clock;
 
-    RestStoreUsageAction(Clock clock) {
+    public RestStoreUsageAction(Clock clock) {
         this.clock = clock;
     }
 
@@ -58,7 +59,7 @@ public class RestStoreUsageAction extends BaseRestHandler {
     @Override
     protected RestChannelConsumer prepareRequest(RestRequest request, NodeClient client) throws IOException {
         RecordValidator validator = new RecordValidator(clock.instant());
-        List<UsageRecord> records;
+        List<StoreUsageAction.UsageRecord> records;
         try (XContentParser parser = request.contentParser()) {
             records = UsageRecordsParser.parse(parser, validator);
         }
@@ -71,10 +72,10 @@ public class RestStoreUsageAction extends BaseRestHandler {
         });
     }
 
-    record RecordValidator(Instant now) implements UsageRecordsParser.RecordValidator<UsageRecord> {
+    record RecordValidator(Instant now) implements UsageRecordsParser.RecordValidator<StoreUsageAction.UsageRecord> {
 
         @Override
-        public UsageRecord validate(int index, String id, Instant usageTimestamp, String usageType, long quantity) {
+        public StoreUsageAction.UsageRecord validate(int index, String id, Instant usageTimestamp, String usageType, long quantity) {
             if (usageTimestamp.isBefore(now.minus(MAX_AGE)) || usageTimestamp.isAfter(now.plus(MAX_AHEAD))) {
                 throw invalid(
                     index,
@@ -82,14 +83,19 @@ public class RestStoreUsageAction extends BaseRestHandler {
                     "must not be more than " + MAX_AGE.toDays() + " days before or " + MAX_AHEAD.toDays() + " day after [" + now + "]"
                 );
             }
-            if (UsageRecord.isAscii(id, true) == false) {
+            if (StoreUsageAction.UsageRecord.isAscii(id, true) == false) {
                 throw invalid(index, "id", "id must be printable ASCII");
             }
-            if (UsageRecord.isAscii(usageType, true) == false) {
+            if (StoreUsageAction.UsageRecord.isAscii(usageType, true) == false) {
                 throw invalid(index, "usage.type", "type must be printable ASCII");
             }
-            UsageRecord record = new UsageRecord(usageType, namespacedId(usageType, id), usageTimestamp, quantity);
-            UsageRecord.Violation violation = record.violation();
+            StoreUsageAction.UsageRecord record = new StoreUsageAction.UsageRecord(
+                usageType,
+                namespacedId(usageType, id),
+                usageTimestamp,
+                quantity
+            );
+            StoreUsageAction.UsageRecord.Violation violation = record.violation();
             if (violation != null) {
                 throw switch (violation) {
                     case EMPTY_ID -> invalid(index, "id", violation.description());

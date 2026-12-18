@@ -5,20 +5,21 @@
  * 2.0.
  */
 
-package org.elasticsearch.xpack.metering.usagestore;
+package org.elasticsearch.xpack.metering.usagestore.storage;
 
 import org.elasticsearch.action.ActionListener;
+import org.elasticsearch.xpack.metering.usagestore.StoreUsageAction;
 
 import java.util.List;
 
 /**
  * The store where the on-prem usage store is disabled: the APIs stay available, but nothing is stored.
  */
-enum NoopUsageRecordStore implements UsageRecordStore {
+public enum NoopUsageRecordStore implements UsageRecordStore {
     INSTANCE;
 
     @Override
-    public void write(List<UsageRecord> records, ActionListener<Void> listener) {
+    public void write(List<StoreUsageAction.UsageRecord> records, ActionListener<Void> listener) {
         listener.onResponse(null);
     }
 }

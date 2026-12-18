@@ -503,7 +503,8 @@ public class DataNodeComputeHandlerTests extends ESTestCase {
             false,
             List.of(),
             0L,
-            readerContextKeepAlive
+            readerContextKeepAlive,
+            null
         );
     }
 

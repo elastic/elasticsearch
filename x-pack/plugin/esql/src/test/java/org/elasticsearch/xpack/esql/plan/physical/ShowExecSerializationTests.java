@@ -7,7 +7,9 @@
 
 package org.elasticsearch.xpack.esql.plan.physical;
 
+import org.apache.lucene.tests.util.RamUsageTester;
 import org.apache.lucene.util.BytesRef;
+import org.apache.lucene.util.RamUsageEstimator;
 import org.elasticsearch.common.breaker.ChildMemoryCircuitBreaker;
 import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.breaker.CircuitBreakingException;
@@ -32,7 +34,6 @@ import java.util.function.BooleanSupplier;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.randomLiteral;
 import static org.elasticsearch.xpack.esql.expression.function.ReferenceAttributeTestUtils.randomReferenceAttribute;
 import static org.hamcrest.Matchers.equalTo;
-import static org.hamcrest.Matchers.greaterThan;
 
 public class ShowExecSerializationTests extends AbstractPhysicalPlanSerializationTests<ShowExec> {
     public static ShowExec randomShowExec() {
@@ -92,17 +93,39 @@ public class ShowExecSerializationTests extends AbstractPhysicalPlanSerializatio
 
     /**
      * A well-formed read charges the heap the decoded rows keep beyond the wire to the request breaker, and the stream returns it
-     * once closed.
+     * once closed. Only the cell bytes are on the wire, so the charge plus those bytes is the heap the decoded rows take.
      */
     public void testChargesDecodedRowsToBreaker() throws IOException {
-        List<Attribute> attributes = List.of(randomReferenceAttribute(true));
-        StreamInput in = craftShowExec(attributes, between(200, 2000), 1, 8);
+        int rows = between(1, 2000);
+        int cellsPerRow = between(1, 20);
+        int cellLength = between(1, 8);
+        StreamInput in = craftShowExec(List.of(randomReferenceAttribute(true)), rows, cellsPerRow, cellLength);
         CircuitBreaker breaker = newLimitedBreaker(ByteSizeValue.ofMb(64));
         try (ChargingStreamInput charging = new ChargingStreamInput(in, breaker)) {
-            readShowExec(charging);
-            assertThat(breaker.getUsed(), greaterThan(0L));
+            List<List<Object>> values = readShowExec(charging).values();
+            long cellBytesOnWire = (long) rows * cellsPerRow * cellLength;
+            assertThat(breaker.getUsed() + cellBytesOnWire, equalTo(heapSize(values)));
         }
         assertThat(breaker.getUsed(), equalTo(0L));
+    }
+
+    /**
+     * {@link RamUsageTester} cannot see inside {@code java.util} collections: it sizes a list without its backing array. Size
+     * each list as a list sized for exactly its items, and each cell with {@link RamUsageTester}.
+     */
+    private static long heapSize(List<List<Object>> values) {
+        long bytes = listHeapSize(values);
+        for (List<Object> row : values) {
+            bytes += listHeapSize(row);
+            for (Object cell : row) {
+                bytes += RamUsageTester.ramUsed(cell);
+            }
+        }
+        return bytes;
+    }
+
+    private static long listHeapSize(List<?> list) {
+        return RamUsageEstimator.shallowSizeOf(list) + RamUsageEstimator.shallowSizeOf(new Object[list.size()]);
     }
 
     /**

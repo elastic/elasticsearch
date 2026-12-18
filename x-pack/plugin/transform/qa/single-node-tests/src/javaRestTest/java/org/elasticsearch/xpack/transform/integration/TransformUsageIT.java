@@ -57,8 +57,8 @@ public class TransformUsageIT extends TransformRestTestCase {
         assertEquals(1, XContentMapValues.extractValue("transform.feature_counts.latest", usageAsMap));
         assertEquals(0, XContentMapValues.extractValue("transform.feature_counts.retention_policy", usageAsMap));
         assertEquals(1, XContentMapValues.extractValue("transform.feature_counts.sync", usageAsMap));
-        // created by an authenticated user, so every transform has stored credentials
-        assertEquals(0, XContentMapValues.extractValue("transform.feature_counts.missing_credentials", usageAsMap));
+        // created by an authenticated user, so every transform has stored user credentials
+        assertEquals(0, XContentMapValues.extractValue("transform.feature_counts.missing_user_credentials", usageAsMap));
 
         startAndWaitForTransform("test_usage", "pivot_reviews");
         stopTransform("test_usage", false);

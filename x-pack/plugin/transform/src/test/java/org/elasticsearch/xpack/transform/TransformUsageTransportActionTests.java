@@ -7,21 +7,24 @@
 
 package org.elasticsearch.xpack.transform;
 
+import org.elasticsearch.persistent.PersistentTasksCustomMetadata.Assignment;
+import org.elasticsearch.persistent.PersistentTasksCustomMetadata.PersistentTask;
 import org.elasticsearch.test.ESTestCase;
+import org.elasticsearch.xpack.core.indexing.IndexerState;
+import org.elasticsearch.xpack.core.transform.TransformConfigVersion;
+import org.elasticsearch.xpack.core.transform.TransformField;
+import org.elasticsearch.xpack.core.transform.transforms.TransformState;
+import org.elasticsearch.xpack.core.transform.transforms.TransformTaskParams;
 import org.elasticsearch.xpack.core.transform.transforms.TransformTaskState;
-import org.elasticsearch.xpack.transform.transforms.TransformContext;
-import org.elasticsearch.xpack.transform.transforms.TransformTask;
 
 import java.util.List;
 
 import static org.hamcrest.Matchers.equalTo;
-import static org.mockito.Mockito.mock;
-import static org.mockito.Mockito.when;
 
 public class TransformUsageTransportActionTests extends ESTestCase {
 
     public void testCountMissingCredentials() {
-        var tasks = List.of(task(true), task(false), task(true));
+        var tasks = List.<PersistentTask<?>>of(task("a", true), task("b", false), task("c", true), taskWithoutState("d"));
         assertThat(TransformUsageTransportAction.countMissingCredentials(tasks), equalTo(2L));
     }
 
@@ -29,11 +32,29 @@ public class TransformUsageTransportActionTests extends ESTestCase {
         assertThat(TransformUsageTransportAction.countMissingCredentials(List.of()), equalTo(0L));
     }
 
-    private static TransformTask task(boolean missingCredentials) {
-        var context = new TransformContext(TransformTaskState.STARTED, "", 0, mock(TransformContext.Listener.class));
-        context.setMissingCredentials(missingCredentials);
-        var task = mock(TransformTask.class);
-        when(task.getContext()).thenReturn(context);
-        return task;
+    private static PersistentTask<?> task(String id, boolean missingCredentials) {
+        var state = new TransformState(
+            TransformTaskState.STARTED,
+            IndexerState.STARTED,
+            null,
+            0,
+            null,
+            null,
+            null,
+            false,
+            null,
+            missingCredentials
+        );
+        return new PersistentTask<>(taskWithoutState(id), state);
+    }
+
+    private static PersistentTask<TransformTaskParams> taskWithoutState(String id) {
+        return new PersistentTask<>(
+            id,
+            TransformField.TASK_NAME,
+            new TransformTaskParams(id, TransformConfigVersion.CURRENT, null, false),
+            1,
+            new Assignment("node", "")
+        );
     }
 }

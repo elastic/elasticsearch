@@ -55,6 +55,9 @@ public class TransformFailureHandlerTests extends ESTestCase {
         }
 
         @Override
+        public void missingCredentialsCleared() {}
+
+        @Override
         public void fail(Throwable exception, String failureMessage, ActionListener<Void> listener) {
             failed = true;
         }

@@ -953,6 +953,40 @@ public class TransformIndexerStateTests extends ESTestCase {
         verify(contextListener).shutdown();
     }
 
+    /**
+     * Given a running transform without stored credentials
+     * When a user calls _update, which stores their credentials
+     * Then the next config reload clears the missing credentials flag and notifies the task to persist it
+     */
+    public void testConfigReloadWithCredentialsClearsMissingCredentials() throws Exception {
+        var config = createTransformConfig();
+        var contextListener = mock(TransformContext.Listener.class);
+        var context = new TransformContext(TransformTaskState.STARTED, "", 0, contextListener);
+        context.setMissingCredentials(true);
+        var indexer = createMockIndexer(
+            config,
+            new AtomicReference<>(IndexerState.STARTED),
+            null,
+            threadPool,
+            auditor,
+            null,
+            new TransformIndexerStats(),
+            context
+        );
+        var updatedConfig = new TransformConfig.Builder(config).setHeaders(Map.of("_xpack_security_authentication", "auth")).build();
+        transformConfigManager.putTransformConfiguration(updatedConfig, ActionListener.noop());
+
+        var startLatch = indexer.createAwaitForStartLatch(1);
+        assertEquals(IndexerState.STARTED, indexer.start());
+        assertTrue(indexer.maybeTriggerAsyncJob(System.currentTimeMillis()));
+        startLatch.countDown();
+
+        assertBusy(() -> assertFalse(context.isMissingCredentials()));
+        verify(contextListener).missingCredentialsCleared();
+        indexer.stop();
+        assertBusy(() -> assertThat(indexer.getState(), equalTo(IndexerState.STOPPED)));
+    }
+
     @TestIssueLogging(
         value = "org.elasticsearch.xpack.transform.transforms:DEBUG",
         issueUrl = "https://github.com/elastic/elasticsearch/issues/92069"

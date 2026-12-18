@@ -433,6 +433,9 @@ public abstract class TransformIndexer extends AsyncTwoPhaseIndexer<TransformInd
                     } else {
                         TransformConfig priorConfig = transformConfig;
                         transformConfig = config;
+                        if (config.hasStoredCredentials()) {
+                            context.clearMissingCredentials();
+                        }
                         logger.debug("[{}] successfully refreshed transform config from index.", getJobId());
                         // Give subclasses a chance to reconcile the cloud token (load new + revoke old)
                         // when the credentialId on the config has changed.
@@ -852,7 +855,8 @@ public abstract class TransformIndexer extends AsyncTwoPhaseIndexer<TransformInd
             getProgress(),
             null,
             shouldStopAtCheckpoint,
-            context.getAuthState()
+            context.getAuthState(),
+            context.isMissingCredentials()
         );
         logger.debug("[{}] updating persistent state of transform to [{}].", transformConfig.getId(), state.toString());
 
@@ -962,7 +966,8 @@ public abstract class TransformIndexer extends AsyncTwoPhaseIndexer<TransformInd
                     getProgress(),
                     null,
                     newIndexerState == IndexerState.STARTED,
-                    context.getAuthState()
+                    context.getAuthState(),
+                    context.isMissingCredentials()
                 );
 
                 // because save state is async we need to block the call until state is persisted, so that the job can not

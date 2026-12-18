@@ -59,7 +59,7 @@ public class ClusterDeprecationChecker {
                 allIssues.add(
                     new DeprecationIssue(
                         DeprecationIssue.Level.WARNING,
-                        "Transform [" + config.getId() + "] has no stored credentials",
+                        "Transform [" + config.getId() + "] has no stored user credentials",
                         TransformDeprecations.UPDATE_TRANSFORM_URL,
                         TransformDeprecations.ACTION_STORE_TRANSFORM_CREDENTIALS,
                         false,

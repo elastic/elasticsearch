@@ -7,6 +7,7 @@
 
 package org.elasticsearch.xpack.core.transform.transforms;
 
+import org.elasticsearch.TransportVersion;
 import org.elasticsearch.common.io.stream.Writeable.Reader;
 import org.elasticsearch.xcontent.ToXContent;
 import org.elasticsearch.xcontent.XContentParser;
@@ -50,6 +51,26 @@ public class TransformStoredDocTests extends AbstractSerializingTransformTestCas
     @Override
     protected TransformStoredDoc mutateInstance(TransformStoredDoc instance) {
         return null;// TODO implement https://github.com/elastic/elasticsearch/issues/25929
+    }
+
+    @Override
+    protected TransformStoredDoc mutateInstanceForVersion(TransformStoredDoc instance, TransportVersion version) {
+        var state = instance.getTransformState();
+        if (version.supports(TransformState.MISSING_CREDENTIALS_STATE) || state.isMissingCredentials() == false) {
+            return instance;
+        }
+        var stateWithoutMissingCredentials = new TransformState(
+            state.getTaskState(),
+            state.getIndexerState(),
+            state.getPosition(),
+            state.getCheckpoint(),
+            state.getReason(),
+            state.getProgress(),
+            state.getNode(),
+            state.shouldStopAtNextCheckpoint(),
+            state.getAuthState()
+        );
+        return new TransformStoredDoc(instance.getId(), stateWithoutMissingCredentials, instance.getTransformStats());
     }
 
     @Override

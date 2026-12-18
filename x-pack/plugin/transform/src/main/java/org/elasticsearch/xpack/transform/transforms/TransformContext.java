@@ -29,6 +29,8 @@ public class TransformContext {
         void failureCountChanged();
 
         void fail(Throwable exception, String failureMessage, ActionListener<Void> listener);
+
+        void missingCredentialsCleared();
     }
 
     private final AtomicReference<TransformTaskState> taskState;
@@ -77,7 +79,7 @@ public class TransformContext {
     private volatile Boolean uiamAuth = null;
     private volatile Boolean lastSearchCrossProject = null;
 
-    private volatile boolean missingCredentials = false;
+    private final AtomicBoolean missingCredentials = new AtomicBoolean(false);
 
     // the checkpoint of this transform, storing the checkpoint until data indexing from source to dest is _complete_
     // Note: Each indexer run creates a new future checkpoint which becomes the current checkpoint only after the indexer run finished
@@ -267,11 +269,18 @@ public class TransformContext {
 
     /** {@code true} when security is enabled and the config this task started with has no stored credentials. */
     public boolean isMissingCredentials() {
-        return missingCredentials;
+        return missingCredentials.get();
     }
 
     public void setMissingCredentials(boolean missingCredentials) {
-        this.missingCredentials = missingCredentials;
+        this.missingCredentials.set(missingCredentials);
+    }
+
+    /** Clears the flag and notifies the listener, only if the flag was set. */
+    public void clearMissingCredentials() {
+        if (missingCredentials.compareAndSet(true, false)) {
+            taskListener.missingCredentialsCleared();
+        }
     }
 
     public AuthorizationState getAuthState() {

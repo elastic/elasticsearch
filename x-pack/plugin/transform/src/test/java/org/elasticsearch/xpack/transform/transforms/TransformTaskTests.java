@@ -96,6 +96,7 @@ import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.ArgumentMatchers.isNotNull;
 import static org.mockito.ArgumentMatchers.isNull;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.mockingDetails;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
@@ -473,6 +474,51 @@ public class TransformTaskTests extends ESTestCase {
         // fail() returned early: no task completion/unregister and no cluster-state update should have been attempted.
         verifyNoInteractions(taskManager);
         verifyNoInteractions(persistentTasksService);
+    }
+
+    public void testMissingCredentialsClearedPersistsStateWhenStarted() {
+        var persistentTasksService = mock(PersistentTasksService.class);
+        var transformTask = taskForMissingCredentials(TransformTaskState.STARTED, persistentTasksService);
+        transformTask.getContext().setMissingCredentials(true);
+
+        transformTask.getContext().clearMissingCredentials();
+
+        var invocations = mockingDetails(persistentTasksService).getInvocations();
+        assertThat(invocations.size(), equalTo(1));
+        var persistedState = (TransformState) invocations.iterator().next().getArgument(2);
+        assertThat(persistedState.getTaskState(), equalTo(TransformTaskState.STARTED));
+        assertFalse(persistedState.isMissingCredentials());
+    }
+
+    public void testMissingCredentialsClearedDoesNotPersistStateWhenFailed() {
+        var persistentTasksService = mock(PersistentTasksService.class);
+        var transformTask = taskForMissingCredentials(TransformTaskState.FAILED, persistentTasksService);
+        transformTask.getContext().setMissingCredentials(true);
+
+        transformTask.getContext().clearMissingCredentials();
+
+        assertFalse(transformTask.getContext().isMissingCredentials());
+        verifyNoInteractions(persistentTasksService);
+    }
+
+    private TransformTask taskForMissingCredentials(TransformTaskState taskState, PersistentTasksService persistentTasksService) {
+        var threadPool = mock(ThreadPool.class);
+        when(threadPool.getThreadContext()).thenReturn(new ThreadContext(Settings.EMPTY));
+        var transformTask = new TransformTask(
+            42,
+            "some_type",
+            "some_action",
+            TaskId.EMPTY_TASK_ID,
+            createTransformTaskParams(randomAlphaOfLength(10)),
+            new TransformState(taskState, IndexerState.STARTED, null, 0L, null, null, null, false, null),
+            new TransformScheduler(Clock.systemUTC(), threadPool, Settings.EMPTY, TimeValue.ZERO),
+            MockTransformAuditor.createMockAuditor(),
+            threadPool,
+            Collections.emptyMap(),
+            mockTransformNode()
+        );
+        transformTask.init(persistentTasksService, mock(TaskManager.class), "task-id", 42);
+        return transformTask;
     }
 
     public void testGetTransformTask() {

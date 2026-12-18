@@ -7,8 +7,10 @@
 
 package org.elasticsearch.xpack.core.transform.transforms;
 
+import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.io.stream.Writeable.Reader;
 import org.elasticsearch.test.AbstractXContentSerializingTestCase;
+import org.elasticsearch.test.TransportVersionUtils;
 import org.elasticsearch.xcontent.XContentParser;
 import org.elasticsearch.xpack.core.indexing.IndexerState;
 
@@ -17,6 +19,8 @@ import java.util.function.Predicate;
 
 import static org.elasticsearch.xpack.core.transform.transforms.NodeAttributeTests.randomNodeAttributes;
 import static org.elasticsearch.xpack.core.transform.transforms.TransformProgressTests.randomTransformProgress;
+import static org.hamcrest.Matchers.containsString;
+import static org.hamcrest.Matchers.not;
 
 public class TransformStateTests extends AbstractXContentSerializingTestCase<TransformState> {
 
@@ -30,7 +34,34 @@ public class TransformStateTests extends AbstractXContentSerializingTestCase<Tra
             randomBoolean() ? null : randomTransformProgress(),
             randomBoolean() ? null : randomNodeAttributes(),
             randomBoolean(),
-            randomBoolean() ? null : AuthorizationStateTests.randomAuthorizationState()
+            randomBoolean() ? null : AuthorizationStateTests.randomAuthorizationState(),
+            randomBoolean()
+        );
+    }
+
+    public void testMissingCredentialsOnlyInXContentWhenTrue() throws IOException {
+        assertThat(Strings.toString(stateWithMissingCredentials(false)), not(containsString("missing_user_credentials")));
+        assertThat(Strings.toString(stateWithMissingCredentials(true)), containsString("\"missing_user_credentials\":true"));
+    }
+
+    public void testMissingCredentialsDroppedWhenWireVersionTooOld() throws IOException {
+        var olderVersion = TransportVersionUtils.randomVersionNotSupporting(TransformState.MISSING_CREDENTIALS_STATE);
+        var copy = copyWriteable(stateWithMissingCredentials(true), getNamedWriteableRegistry(), instanceReader(), olderVersion);
+        assertFalse(copy.isMissingCredentials());
+    }
+
+    private static TransformState stateWithMissingCredentials(boolean missingCredentials) {
+        return new TransformState(
+            TransformTaskState.STARTED,
+            IndexerState.STARTED,
+            null,
+            0,
+            null,
+            null,
+            null,
+            false,
+            null,
+            missingCredentials
         );
     }
 

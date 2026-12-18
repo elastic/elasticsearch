@@ -166,7 +166,8 @@ public class TransformTask extends AllocatedPersistentTask
                 null,
                 null,
                 false,
-                context.getAuthState()
+                context.getAuthState(),
+                context.isMissingCredentials()
             );
         } else {
             return new TransformState(
@@ -178,7 +179,8 @@ public class TransformTask extends AllocatedPersistentTask
                 getIndexer().getProgress(),
                 null,
                 context.shouldStopAtCheckpoint(),
-                context.getAuthState()
+                context.getAuthState(),
+                context.isMissingCredentials()
             );
         }
     }
@@ -310,7 +312,8 @@ public class TransformTask extends AllocatedPersistentTask
                 getIndexer().getProgress(),
                 null,
                 context.shouldStopAtCheckpoint(),
-                context.getAuthState()
+                context.getAuthState(),
+                context.isMissingCredentials()
             );
 
             logger.info("[{}] updating state for transform to [{}].", transform.getId(), state.toString());
@@ -528,6 +531,17 @@ public class TransformTask extends AllocatedPersistentTask
             logger.warn(() -> "[" + transform.getId() + "] failed to update cluster state for transform.", failure);
             listener.onFailure(failure);
         }));
+    }
+
+    @Override
+    public void missingCredentialsCleared() {
+        synchronized (context) {
+            // failing and stopping persist their own state, which already carries the cleared flag
+            if (context.getTaskState() != TransformTaskState.STARTED) {
+                return;
+            }
+            persistStateToClusterState(getState(), ActionListener.noop());
+        }
     }
 
     @Override

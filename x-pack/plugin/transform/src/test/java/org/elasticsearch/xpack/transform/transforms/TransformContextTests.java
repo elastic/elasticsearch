@@ -179,6 +179,18 @@ public class TransformContextTests extends ESTestCase {
         assertThat(context.getAuthState(), is(nullValue()));
     }
 
+    public void testClearMissingCredentialsNotifiesOnlyWhenSet() {
+        var context = new TransformContext(TransformTaskState.STARTED, "", 0, listener);
+        context.clearMissingCredentials();
+        verifyNoInteractions(listener);
+
+        context.setMissingCredentials(true);
+        context.clearMissingCredentials();
+        context.clearMissingCredentials();
+        assertFalse(context.isMissingCredentials());
+        verify(listener, times(1)).missingCredentialsCleared();
+    }
+
     public void testFrom() {
         Instant from = Instant.ofEpochMilli(randomLongBetween(0, 1_000_000_000_000L));
         TransformContext context = new TransformContext(TransformTaskState.STARTED, null, 0, from, listener);

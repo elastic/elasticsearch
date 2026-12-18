@@ -119,7 +119,8 @@ public final class AuthorizationStatePersistenceUtils {
                     oldState.getProgress(),
                     oldState.getNode(),
                     oldState.shouldStopAtNextCheckpoint(),
-                    authState
+                    authState,
+                    oldState.isMissingCredentials()
                 );
                 TransformIndexerStats stats = stateAndStats.getTransformStats();
                 transformConfigManager.putOrUpdateTransformStoredDoc(

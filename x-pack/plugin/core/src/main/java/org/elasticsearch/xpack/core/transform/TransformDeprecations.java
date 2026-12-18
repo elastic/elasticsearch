@@ -31,8 +31,8 @@ public class TransformDeprecations {
         "https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-transform-update-transform";
 
     public static final String ACTION_STORE_TRANSFORM_CREDENTIALS =
-        "This transform has no stored credentials and runs as the internal transform user. Starting in 10.0, transforms without "
-            + "stored credentials will fail to start. Call [/_transform/<id>/_update] as a user with the privileges the transform "
+        "This transform has no stored user credentials and runs as the internal transform user. Starting in 10.0, transforms without "
+            + "stored user credentials will fail to start. Call [/_transform/<id>/_update] as a user with the privileges the transform "
             + "needs to store that user's credentials.";
 
     private TransformDeprecations() {}

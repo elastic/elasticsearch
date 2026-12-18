@@ -60,7 +60,7 @@ public class TransformUsageTransportAction extends XPackUsageFeatureTransportAct
 
     private static final String FEATURE_COUNTS = "feature_counts";
 
-    static final String MISSING_CREDENTIALS = "missing_credentials";
+    static final String MISSING_CREDENTIALS = "missing_user_credentials";
 
     /**
      * Features we want to measure the usage of.
@@ -75,7 +75,6 @@ public class TransformUsageTransportAction extends XPackUsageFeatureTransportAct
 
     private final Client client;
     private final ProjectResolver projectResolver;
-    private final TransformNode transformNode;
 
     @Inject
     public TransformUsageTransportAction(
@@ -84,13 +83,11 @@ public class TransformUsageTransportAction extends XPackUsageFeatureTransportAct
         ThreadPool threadPool,
         ActionFilters actionFilters,
         Client client,
-        ProjectResolver projectResolver,
-        TransformServices transformServices
+        ProjectResolver projectResolver
     ) {
         super(XPackUsageFeatureAction.TRANSFORM.name(), transportService, clusterService, threadPool, actionFilters);
         this.client = client;
         this.projectResolver = projectResolver;
-        this.transformNode = transformServices.transformNode();
     }
 
     @Override
@@ -131,7 +128,7 @@ public class TransformUsageTransportAction extends XPackUsageFeatureTransportAct
             }
             transformsCountByState.merge(TransformTaskState.STOPPED.value(), totalTransforms - taskCount, Long::sum);
             Map<String, Long> featureCounts = getFeatureCounts(transformCountSuccess.getAggregations());
-            featureCounts.put(MISSING_CREDENTIALS, countMissingCredentials(transformNode.getTransformTasks()));
+            featureCounts.put(MISSING_CREDENTIALS, countMissingCredentials(transformTasks));
             transformsCountByFeature.set(featureCounts);
             TransformInfoTransportAction.getStatisticSummations(client, totalStatsListener);
         }, transformCountFailure -> {
@@ -189,12 +186,11 @@ public class TransformUsageTransportAction extends XPackUsageFeatureTransportAct
             .collect(toMap(Filters.Bucket::getKeyAsString, Filters.Bucket::getDocCount, Long::sum, HashMap::new));
     }
 
-    /**
-     * Counts the transforms running on this node without stored credentials. Only this node's tasks are visible here, so the
-     * count is a sample of the cluster, depending on which node serves the usage request.
-     */
     @UpdateForV10(owner = UpdateForV10.Owner.MACHINE_LEARNING) // transforms missing credentials will fail in 10.0, remove this count
-    static long countMissingCredentials(Collection<TransformTask> tasks) {
-        return tasks.stream().filter(task -> task.getContext().isMissingCredentials()).count();
+    static long countMissingCredentials(Collection<PersistentTasksCustomMetadata.PersistentTask<?>> transformTasks) {
+        return transformTasks.stream()
+            .map(task -> (TransformState) task.getState())
+            .filter(state -> state != null && state.isMissingCredentials())
+            .count();
     }
 }

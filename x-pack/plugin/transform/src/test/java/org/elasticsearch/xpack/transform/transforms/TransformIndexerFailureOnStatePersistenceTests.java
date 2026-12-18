@@ -221,6 +221,9 @@ public class TransformIndexerFailureOnStatePersistenceTests extends ESTestCase {
             public void failureCountChanged() {}
 
             @Override
+            public void missingCredentialsCleared() {}
+
+            @Override
             public void fail(Throwable exception, String failureMessage, ActionListener<Void> listener) {
                 state.set(TransformTaskState.FAILED);
             }
@@ -454,6 +457,9 @@ public class TransformIndexerFailureOnStatePersistenceTests extends ESTestCase {
 
             @Override
             public void failureCountChanged() {}
+
+            @Override
+            public void missingCredentialsCleared() {}
 
             @Override
             public void fail(Throwable exception, String failureMessage, ActionListener<Void> listener) {

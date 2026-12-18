@@ -7,6 +7,7 @@
 
 package org.elasticsearch.xpack.core.transform.transforms;
 
+import org.elasticsearch.TransportVersion;
 import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.io.stream.StreamOutput;
@@ -31,6 +32,8 @@ import static org.elasticsearch.xcontent.ConstructingObjectParser.optionalConstr
 public class TransformState implements Task.Status, PersistentTaskState {
     public static final String NAME = TransformField.TASK_NAME;
 
+    static final TransportVersion MISSING_CREDENTIALS_STATE = TransportVersion.fromName("transform_state_missing_credentials");
+
     private final TransformTaskState taskState;
     private final IndexerState indexerState;
     private final TransformProgress progress;
@@ -46,6 +49,7 @@ public class TransformState implements Task.Status, PersistentTaskState {
     private final boolean shouldStopAtNextCheckpoint;
     @Nullable
     private final AuthorizationState authState;
+    private final boolean missingCredentials;
 
     public static final ParseField TASK_STATE = new ParseField("task_state");
     public static final ParseField INDEXER_STATE = new ParseField("indexer_state");
@@ -59,6 +63,7 @@ public class TransformState implements Task.Status, PersistentTaskState {
     public static final ParseField NODE = new ParseField("node");
     public static final ParseField SHOULD_STOP_AT_NEXT_CHECKPOINT = new ParseField("should_stop_at_checkpoint");
     public static final ParseField AUTH_STATE = new ParseField("auth_state");
+    public static final ParseField MISSING_CREDENTIALS = new ParseField("missing_user_credentials");
 
     @SuppressWarnings("unchecked")
     public static final ConstructingObjectParser<TransformState, Void> PARSER = new ConstructingObjectParser<>(NAME, true, args -> {
@@ -78,6 +83,7 @@ public class TransformState implements Task.Status, PersistentTaskState {
         NodeAttributes node = (NodeAttributes) args[7];
         boolean shouldStopAtNextCheckpoint = args[8] == null ? false : (boolean) args[8];
         AuthorizationState authState = (AuthorizationState) args[9];
+        boolean missingCredentials = args[10] != null && (boolean) args[10];
 
         return new TransformState(
             taskState,
@@ -88,7 +94,8 @@ public class TransformState implements Task.Status, PersistentTaskState {
             progress,
             node,
             shouldStopAtNextCheckpoint,
-            authState
+            authState,
+            missingCredentials
         );
     });
 
@@ -103,6 +110,7 @@ public class TransformState implements Task.Status, PersistentTaskState {
         PARSER.declareField(optionalConstructorArg(), NodeAttributes.PARSER::apply, NODE, ValueType.OBJECT);
         PARSER.declareBoolean(optionalConstructorArg(), SHOULD_STOP_AT_NEXT_CHECKPOINT);
         PARSER.declareField(optionalConstructorArg(), AuthorizationState.PARSER::apply, AUTH_STATE, ValueType.OBJECT);
+        PARSER.declareBoolean(optionalConstructorArg(), MISSING_CREDENTIALS);
     }
 
     public TransformState(
@@ -116,6 +124,21 @@ public class TransformState implements Task.Status, PersistentTaskState {
         boolean shouldStopAtNextCheckpoint,
         @Nullable AuthorizationState authState
     ) {
+        this(taskState, indexerState, position, checkpoint, reason, progress, node, shouldStopAtNextCheckpoint, authState, false);
+    }
+
+    public TransformState(
+        TransformTaskState taskState,
+        IndexerState indexerState,
+        @Nullable TransformIndexerPosition position,
+        long checkpoint,
+        @Nullable String reason,
+        @Nullable TransformProgress progress,
+        @Nullable NodeAttributes node,
+        boolean shouldStopAtNextCheckpoint,
+        @Nullable AuthorizationState authState,
+        boolean missingCredentials
+    ) {
         this.taskState = taskState;
         this.indexerState = indexerState;
         this.position = position;
@@ -125,6 +148,7 @@ public class TransformState implements Task.Status, PersistentTaskState {
         this.node = node;
         this.shouldStopAtNextCheckpoint = shouldStopAtNextCheckpoint;
         this.authState = authState;
+        this.missingCredentials = missingCredentials;
     }
 
     public TransformState(StreamInput in) throws IOException {
@@ -137,6 +161,7 @@ public class TransformState implements Task.Status, PersistentTaskState {
         node = in.readOptionalWriteable(NodeAttributes::new);
         shouldStopAtNextCheckpoint = in.readBoolean();
         authState = in.readOptionalWriteable(AuthorizationState::new);
+        missingCredentials = in.getTransportVersion().supports(MISSING_CREDENTIALS_STATE) && in.readBoolean();
     }
 
     public TransformTaskState getTaskState() {
@@ -180,6 +205,10 @@ public class TransformState implements Task.Status, PersistentTaskState {
         return authState;
     }
 
+    public boolean isMissingCredentials() {
+        return missingCredentials;
+    }
+
     public static TransformState fromXContent(XContentParser parser) {
         try {
             return PARSER.parse(parser, null);
@@ -210,6 +239,9 @@ public class TransformState implements Task.Status, PersistentTaskState {
         if (authState != null) {
             builder.field(AUTH_STATE.getPreferredName(), authState);
         }
+        if (missingCredentials) {
+            builder.field(MISSING_CREDENTIALS.getPreferredName(), true);
+        }
         builder.endObject();
         return builder;
     }
@@ -230,6 +262,9 @@ public class TransformState implements Task.Status, PersistentTaskState {
         out.writeOptionalWriteable(node);
         out.writeBoolean(shouldStopAtNextCheckpoint);
         out.writeOptionalWriteable(authState);
+        if (out.getTransportVersion().supports(MISSING_CREDENTIALS_STATE)) {
+            out.writeBoolean(missingCredentials);
+        }
     }
 
     @Override
@@ -252,12 +287,24 @@ public class TransformState implements Task.Status, PersistentTaskState {
             && Objects.equals(this.progress, that.progress)
             && Objects.equals(this.shouldStopAtNextCheckpoint, that.shouldStopAtNextCheckpoint)
             && Objects.equals(this.node, that.node)
-            && Objects.equals(this.authState, that.authState);
+            && Objects.equals(this.authState, that.authState)
+            && this.missingCredentials == that.missingCredentials;
     }
 
     @Override
     public int hashCode() {
-        return Objects.hash(taskState, indexerState, position, checkpoint, reason, progress, node, shouldStopAtNextCheckpoint, authState);
+        return Objects.hash(
+            taskState,
+            indexerState,
+            position,
+            checkpoint,
+            reason,
+            progress,
+            node,
+            shouldStopAtNextCheckpoint,
+            authState,
+            missingCredentials
+        );
     }
 
     @Override

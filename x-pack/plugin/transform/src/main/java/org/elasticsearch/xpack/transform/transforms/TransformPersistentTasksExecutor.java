@@ -672,7 +672,8 @@ public class TransformPersistentTasksExecutor extends PersistentTasksExecutor<Tr
                     oldState.getProgress(),
                     oldState.getNode(),
                     oldState.shouldStopAtNextCheckpoint(),
-                    oldState.getAuthState()
+                    oldState.getAuthState(),
+                    oldState.isMissingCredentials()
                 );
                 task.persistStateToClusterState(
                     newState,

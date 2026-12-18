@@ -65,7 +65,7 @@ public class ClusterDeprecationCheckerTests extends ESTestCase {
     private static DeprecationIssue missingCredentialsIssue(String transformId) {
         return new DeprecationIssue(
             DeprecationIssue.Level.WARNING,
-            "Transform [" + transformId + "] has no stored credentials",
+            "Transform [" + transformId + "] has no stored user credentials",
             TransformDeprecations.UPDATE_TRANSFORM_URL,
             TransformDeprecations.ACTION_STORE_TRANSFORM_CREDENTIALS,
             false,

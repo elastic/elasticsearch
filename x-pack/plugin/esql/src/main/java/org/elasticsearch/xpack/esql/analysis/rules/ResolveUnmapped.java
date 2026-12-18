@@ -14,6 +14,7 @@ import org.elasticsearch.xpack.esql.analysis.Analyzer;
 import org.elasticsearch.xpack.esql.analysis.AnalyzerContext;
 import org.elasticsearch.xpack.esql.analysis.AnalyzerRules;
 import org.elasticsearch.xpack.esql.analysis.ChildReads;
+import org.elasticsearch.xpack.esql.analysis.Scope;
 import org.elasticsearch.xpack.esql.analysis.UnmappedResolution;
 import org.elasticsearch.xpack.esql.core.expression.Alias;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
@@ -47,7 +48,6 @@ import org.elasticsearch.xpack.esql.plan.logical.Row;
 import org.elasticsearch.xpack.esql.plan.logical.UnaryPlan;
 import org.elasticsearch.xpack.esql.plan.logical.UnionAll;
 import org.elasticsearch.xpack.esql.plan.logical.join.AbstractInSubqueryJoin;
-import org.elasticsearch.xpack.esql.plan.logical.join.IndependentSubqueryJoin;
 import org.elasticsearch.xpack.esql.plan.logical.join.Join;
 import org.elasticsearch.xpack.esql.plan.logical.join.LookupJoin;
 import org.elasticsearch.xpack.esql.plan.logical.join.SubqueryJoin;
@@ -225,8 +225,7 @@ public class ResolveUnmapped extends ParameterizedRule<LogicalPlan, LogicalPlan,
      * IN is walked: the join an IN becomes outputs none of the subquery's columns, so a field added in there can't replace a left one.
      */
     private static boolean isOtherScope(LogicalPlan parent, int childIndex) {
-        return ViewUtils.isViewBody(parent, childIndex)
-            || (parent instanceof SubqueryJoin && childIndex == IndependentSubqueryJoin.SUBQUERY_CHILD_INDEX);
+        return Scope.isOtherScope(parent, childIndex);
     }
 
     /** Applies {@code rule} bottom-up to the nodes of {@code plan}'s own scope: see {@link #isOtherScope}. */
@@ -276,68 +275,7 @@ public class ResolveUnmapped extends ParameterizedRule<LogicalPlan, LogicalPlan,
      * whether {@code plan} takes a child where the name is: where it does not, the name stays an unknown column.
      */
     private static boolean isChild(LogicalPlan plan, UnresolvedAttribute name, AnalyzerContext context) {
-        if (ChildReads.enabled(context) == false) {
-            return false;
-        }
-        if (plan instanceof UnaryPlan unary) {
-            return ChildReads.mayBeChild(name, scopeOf(unary, name));
-        }
-        // A join resolves a name against one of its sides
-        for (int i = 0; i < plan.children().size(); i++) {
-            if (isOtherScope(plan, i) == false && ChildReads.mayBeChild(name, plan.children().get(i).output())) {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    /**
-     * The columns that ResolveRefs resolves {@code name} against in {@code plan}: the output of the child and, in the commands
-     * that define names for the rest of themselves, those names. One that is not resolved yet is an {@link UnresolvedAttribute}.
-     */
-    private static List<Attribute> scopeOf(UnaryPlan plan, UnresolvedAttribute name) {
-        List<Attribute> scope = new ArrayList<>(plan.child().output());
-        if (plan instanceof Eval eval) {
-            // A field sees the fields before it
-            for (Alias field : eval.fields()) {
-                if (contains(field, name)) {
-                    break;
-                }
-                define(scope, field.toAttribute());
-            }
-        } else if (plan instanceof Aggregate aggregate) {
-            // An aggregate sees the groupings, a grouping does not
-            if (aggregate.groupings().stream().noneMatch(grouping -> contains(grouping, name))) {
-                for (Expression grouping : aggregate.groupings()) {
-                    if (grouping instanceof NamedExpression named) {
-                        define(scope, named.toAttribute());
-                    }
-                }
-            }
-        } else if (plan instanceof ResolvingProject project && project.kind() == ResolvingProject.Kind.RENAME) {
-            // A renaming sees the renamings before it
-            for (NamedExpression renaming : project.writtenProjections()) {
-                if (renaming instanceof Alias alias && alias.child() instanceof UnresolvedAttribute from) {
-                    if (from.name().equals(name.name())) {
-                        break;
-                    }
-                    Attribute renamed = scope.stream().filter(column -> column.name().equals(from.name())).findFirst().orElse(null);
-                    scope.remove(renamed);
-                    define(scope, renamed != null ? renamed.withName(alias.name()) : new UnresolvedAttribute(alias.source(), alias.name()));
-                }
-            }
-        }
-        return scope;
-    }
-
-    private static boolean contains(Expression expression, UnresolvedAttribute name) {
-        return expression.anyMatch(e -> e == name);
-    }
-
-    /** Adds {@code column} to {@code scope}, where it hides a column of the same name. */
-    private static void define(List<Attribute> scope, Attribute column) {
-        scope.removeIf(hidden -> hidden.name().equals(column.name()));
-        scope.add(column);
+        return ChildReads.enabled(context) && Scope.of(plan, name).stream().anyMatch(scope -> scope.mayBeChild(name));
     }
 
     /**

@@ -97,7 +97,6 @@ import org.elasticsearch.xpack.esql.datasources.ExternalSourceSpec;
 import org.elasticsearch.xpack.esql.datasources.FileMetadataColumns;
 import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.eql.EqlPageConverter;
-import org.elasticsearch.xpack.esql.expression.NamedExpressions;
 import org.elasticsearch.xpack.esql.expression.Order;
 import org.elasticsearch.xpack.esql.expression.UnresolvedNamePattern;
 import org.elasticsearch.xpack.esql.expression.function.AggregateMetricDoubleNativeSupport;
@@ -2451,35 +2450,18 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
             List<Expression> groupings = aggregate.groupings();
             List<? extends NamedExpression> aggregates = aggregate.aggregates();
 
-            ArrayList<Attribute> resolvedGroupings = new ArrayList<>(newGroupings.size());
-            Set<String> unresolvedGroupingNames = new HashSet<>(newGroupings.size());
-            // Walk backwards: the last grouping of a name wins. A resolved grouping that a later one of the same name, not yet resolved,
-            // shadows must not be what the aggregates resolve to, or they would bind to it and miss the one that wins once it resolves.
-            for (int i = newGroupings.size() - 1; i >= 0; i--) {
-                Attribute attr = Expressions.attribute(newGroupings.get(i));
-                if (attr != null) {
-                    if (attr.resolved()) {
-                        if (unresolvedGroupingNames.contains(attr.name()) == false) {
-                            resolvedGroupings.add(attr);
-                        }
-                    } else {
-                        unresolvedGroupingNames.add(attr.name());
-                    }
-                }
-            }
-            Collections.reverse(resolvedGroupings);
+            // The last grouping of a name wins, and one that is not resolved yet hides what has its name, see Scope#ofAggregates.
+            // E.g. for
+            // SET unmapped_fields="nullify"; ROW x = 1, language_code = 2
+            // | STATS c = max(language_code) BY language_code = does_not_exist
+            // max(language_code) should not be resolved to the input attribute language_code.
+            Scope scope = Scope.ofAggregates(newGroupings, childrenOutput);
+            List<Attribute> resolvedGroupings = scope.defined();
+            List<Attribute> resolvedList = scope.columns();
 
             boolean allGroupingsResolved = groupings.size() == resolvedGroupings.size();
             if (allGroupingsResolved == false || Resolvables.resolved(aggregates) == false) {
                 Holder<Boolean> changed = new Holder<>(false);
-                var inputAttributes = new ArrayList<>(childrenOutput);
-                // Remove input attributes with the same name as unresolved groupings: could be shadowed by not yet resolved renamed groups.
-                // E.g. for
-                // SET unmapped_fields="nullify"; ROW x = 1, language_code = 2
-                // | STATS c = max(language_code) BY language_code = does_not_exist
-                // max(language_code) should not be resolved to the input attribute language_code.
-                inputAttributes.removeIf(a -> unresolvedGroupingNames.contains(a.name()));
-                List<Attribute> resolvedList = NamedExpressions.mergeOutputAttributes(resolvedGroupings, inputAttributes);
 
                 Map<NameId, Alias> groupingsById = new HashMap<>();
                 for (Expression grouping : newGroupings) {
@@ -2515,7 +2497,7 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                                     maybeResolveAttribute(ua, resolvedList),
                                     ua,
                                     resolvedList,
-                                    children && unresolvedGroupingNames.contains(ua.name()) == false
+                                    children && scope.isPending(ua.name()) == false
                                 );
                             // An item in aggregations can reference to groupings explicitly, if groupings are not resolved yet and
                             // maybeResolved is not resolved, return the original UnresolvedAttribute, so that it has another chance
@@ -3746,12 +3728,12 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
             for (Alias f : fields) {
                 evalFieldNames.add(f.name());
             }
-            List<Attribute> allResolvedInputs = new ArrayList<>(initialInputs);
+            Scope scope = Scope.of(initialInputs);
             List<Alias> newFields = new ArrayList<>();
             boolean changed = false;
             for (Alias field : fields) {
                 Alias result = (Alias) field.transformUp(UnresolvedAttribute.class, ua -> {
-                    Expression resolved = orChildRead(resolveAttribute(ua, allResolvedInputs), ua, allResolvedInputs, children);
+                    Expression resolved = orChildRead(resolveAttribute(ua, scope.columns()), ua, scope.columns(), children);
                     // If the unresolved attribute references another EVAL field, give it another opportunity to resolve
                     // in the next pass (after implicit casting has run). If we set customMessage() it won't try to resolve again
                     if (resolved instanceof UnresolvedAttribute u && u.customMessage() && evalFieldNames.contains(ua.name())) {
@@ -3762,18 +3744,7 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
 
                 changed |= result != field;
                 newFields.add(result);
-
-                if (result.resolved()) {
-                    // for proper resolution, duplicate attribute names are problematic, only last occurrence matters
-                    Attribute existing = allResolvedInputs.stream()
-                        .filter(attr -> attr.name().equals(result.name()))
-                        .findFirst()
-                        .orElse(null);
-                    if (existing != null) {
-                        allResolvedInputs.remove(existing);
-                    }
-                    allResolvedInputs.add(result.toAttribute());
-                }
+                scope.define(result);
             }
             return changed ? newFields : null;
         }

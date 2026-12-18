@@ -1360,6 +1360,20 @@ public class PerFieldMapperCodecTests extends ESTestCase {
         );
     }
 
+    public void testOnlyTheSeparatorsRemainWithoutTheFeatureFlag() throws IOException {
+        assumeFalse("a build without the feature flag", PerFieldFormatSupplier.COLUMNAR_MEMBERSHIP_FILTER_FEATURE_FLAG.isEnabled());
+        final List<String> sort = List.of("group", "sorted_kw");
+        final IndexVersion version = IndexVersion.current();
+        assertEquals(
+            "the primary sort field",
+            Regions.SEPARATORS,
+            regionsOf(skipRegionOptions(IndexMode.COLUMNAR, version, sort, "group"))
+        );
+        for (String field : List.of("sorted_kw", "unsorted_kw", "unsorted_ip", "indexed_kw")) {
+            assertEquals(field, Regions.NONE, regionsOf(skipRegionOptions(IndexMode.COLUMNAR, version, sort, field)));
+        }
+    }
+
     public void testASortFieldWithAnIndexKeepsNeitherFiltersNorBounds() throws IOException {
         assumeTrue("behind a feature flag", PerFieldFormatSupplier.COLUMNAR_MEMBERSHIP_FILTER_FEATURE_FLAG.isEnabled());
         final IndexVersion version = IndexVersionUtils.randomVersionBetween(

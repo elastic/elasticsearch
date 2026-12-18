@@ -94,16 +94,12 @@ public final class DatasetNestedExpand extends AbstractNestedExpand {
      */
     public static void checkCanMoveIntoScan(LogicalPlan plan, Failures failures) {
         if (plan instanceof DatasetNestedExpand expand) {
-            check(expand, DatasetExpansionChain.ALL_ROWS, failures);
+            check(expand, DatasetExpansionChain.rowsNeededAbove(null), failures);
         }
         plan.forEachDown(parent -> {
             for (LogicalPlan child : parent.children()) {
                 if (child instanceof DatasetNestedExpand expand) {
-                    check(
-                        expand,
-                        parent instanceof Limit limit ? DatasetExpansionChain.limitRows(limit.limit()) : DatasetExpansionChain.ALL_ROWS,
-                        failures
-                    );
+                    check(expand, DatasetExpansionChain.rowsNeededAbove(DatasetExpansionChain.step(parent)), failures);
                 }
             }
         });

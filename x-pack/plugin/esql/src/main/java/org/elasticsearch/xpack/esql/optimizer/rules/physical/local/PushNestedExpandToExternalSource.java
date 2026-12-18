@@ -19,12 +19,12 @@ import org.elasticsearch.xpack.esql.datasources.ExpandedColumns;
 import org.elasticsearch.xpack.esql.datasources.PhysicalNames;
 import org.elasticsearch.xpack.esql.datasources.SyntheticColumns;
 import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
+import org.elasticsearch.xpack.esql.datasources.spi.ExpansionRequest;
 import org.elasticsearch.xpack.esql.optimizer.LocalPhysicalOptimizerContext;
 import org.elasticsearch.xpack.esql.optimizer.PhysicalOptimizerRules;
 import org.elasticsearch.xpack.esql.plan.physical.DatasetNestedExpandExec;
 import org.elasticsearch.xpack.esql.plan.physical.EvalExec;
 import org.elasticsearch.xpack.esql.plan.physical.ExternalSourceExec;
-import org.elasticsearch.xpack.esql.plan.physical.LimitExec;
 import org.elasticsearch.xpack.esql.plan.physical.PhysicalPlan;
 import org.elasticsearch.xpack.esql.plan.physical.ProjectExec;
 import org.elasticsearch.xpack.esql.plan.physical.UnaryExec;
@@ -54,9 +54,9 @@ import java.util.Set;
  * <p>
  * Until this rule runs, the expansion is a separate step. A rule that matches a fixed shape over the scan, such as a filter,
  * a limit or an aggregate directly above it, cannot see the scan through the expansion, so it needs no guard. Code that
- * walks down through any unary node to the scan does see it, so it must stop at the expansion. Both
- * {@code InsertExternalFieldExtraction}'s {@code findExternalSource} and {@code ExternalStatsRequirementExtractor}'s
- * {@code blocksEagerHarvest} stop there. A new walk of that kind needs the same stop.
+ * walks down through any unary node to the scan does see it. Two such walks needed a stop at the expansion, in
+ * {@code InsertExternalFieldExtraction} and {@code ExternalStatsRequirementExtractor}. A new walk of that kind may need one
+ * too.
  */
 public class PushNestedExpandToExternalSource extends PhysicalOptimizerRules.ParameterizedOptimizerRule<
     PhysicalPlan,
@@ -64,11 +64,11 @@ public class PushNestedExpandToExternalSource extends PhysicalOptimizerRules.Par
 
     @Override
     protected PhysicalPlan rule(PhysicalPlan plan, LocalPhysicalOptimizerContext ctx) {
-        if (plan instanceof LimitExec limit && limit.child() instanceof DatasetNestedExpandExec expand) {
-            PhysicalPlan moved = move(expand, DatasetExpansionChain.limitRows(limit.limit()));
-            return moved == expand ? limit : limit.replaceChild(moved);
+        if (plan instanceof UnaryExec parent && parent.child() instanceof DatasetNestedExpandExec expand) {
+            PhysicalPlan moved = move(expand, DatasetExpansionChain.rowsNeededAbove(DatasetExpansionChain.step(parent)));
+            return moved == expand ? parent : parent.replaceChild(moved);
         }
-        return plan instanceof DatasetNestedExpandExec expand ? move(expand, DatasetExpansionChain.ALL_ROWS) : plan;
+        return plan instanceof DatasetNestedExpandExec expand ? move(expand, DatasetExpansionChain.rowsNeededAbove(null)) : plan;
     }
 
     /** Returns the plan with the expansion in the scan, or {@code expand} itself when it cannot move. */
@@ -93,8 +93,9 @@ public class PushNestedExpandToExternalSource extends PhysicalOptimizerRules.Par
 
     /**
      * Rebuilds the chain that {@link DatasetExpansionChain#check} accepted, over the expanding scan. Returns {@code null} when
-     * the scan cannot be built. The shared walk makes the decisions. This second pass only rebuilds, because that needs each
-     * physical node's own constructor.
+     * the scan cannot be built: {@link #expandScan} declines the two plans that {@link DatasetExpansionChain} lists. The
+     * commands in between are decided by the shared walk; this second pass rebuilds them, which needs each physical node's
+     * own constructor.
      *
      * @param column the attribute of {@code plan}'s output that is the column to expand
      */
@@ -131,7 +132,7 @@ public class PushNestedExpandToExternalSource extends PhysicalOptimizerRules.Par
      * <p>
      * The reader reads only values from an element. An element column it cannot read, such as {@code items.tags} when
      * {@code tags} is a list, is not a scan column. An eval above the scan makes it null on every element row instead. See
-     * {@link DatasetExpansionChain#readableFields}.
+     * {@link ExpansionRequest#readable}.
      */
     @Nullable
     private static PhysicalPlan expandScan(DatasetNestedExpandExec expand, ExternalSourceExec scan, Attribute column) {
@@ -158,7 +159,7 @@ public class PushNestedExpandToExternalSource extends PhysicalOptimizerRules.Par
                 columns.add(attribute);
             }
         }
-        DatasetField readable = DatasetExpansionChain.readableFields(inFile);
+        DatasetField readable = ExpansionRequest.readable(inFile);
         Set<String> readableNames = new HashSet<>();
         for (String path : readable.childFields().keySet()) {
             readableNames.add(inFile.name() + "." + path);

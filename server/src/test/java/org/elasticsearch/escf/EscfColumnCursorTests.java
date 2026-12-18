@@ -10,6 +10,7 @@
 package org.elasticsearch.escf;
 
 import org.apache.lucene.util.BytesRef;
+import org.apache.lucene.util.FixedBitSet;
 import org.elasticsearch.common.bytes.BytesArray;
 import org.elasticsearch.common.recycler.Recycler;
 import org.elasticsearch.common.settings.Settings;
@@ -24,6 +25,8 @@ import org.elasticsearch.xcontent.XContentString;
 import org.elasticsearch.xcontent.XContentType;
 
 import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -31,6 +34,7 @@ import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
+import java.util.function.Consumer;
 import java.util.function.Supplier;
 
 import static org.hamcrest.Matchers.containsString;
@@ -253,19 +257,19 @@ public class EscfColumnCursorTests extends ESTestCase {
         assertEquals(1.5, cursor.doubleValue(), 0.0);
         assertEquals(1.5f, cursor.floatValue(), 0.0f);
         assertEquals("1.50", cursor.stringValue().string());
-        assertEquals(new BytesRef("1.50"), cursor.lexicalFormBytes());
+        assertEquals(new BytesRef("1.50"), cursor.lexicalFormBytes(new BytesRef()));
 
         final EscfDoubleColumn.DoubleCursor copy = cursor.copy();
         assertTrue(cursor.advanceTo(3));
         assertEquals("1e3", cursor.stringValue().string());
-        assertEquals(new BytesRef("1e3"), cursor.lexicalFormBytes());
+        assertEquals(new BytesRef("1e3"), cursor.lexicalFormBytes(new BytesRef()));
         assertEquals(1000.0, cursor.doubleValue(), 0.0);
 
         // the copy kept its own position in the spellings
         assertEquals("1.50", copy.stringValue().string());
         assertTrue(copy.next());
         assertEquals("2.0", copy.stringValue().string());
-        assertNull(copy.lexicalFormBytes());
+        assertNull(copy.lexicalFormBytes(new BytesRef()));
         assertTrue(copy.next());
         assertEquals(SourceValueType.ABSENT, copy.typeByte());
     }
@@ -409,22 +413,99 @@ public class EscfColumnCursorTests extends ESTestCase {
             final int from = between(0, column.docCount());
             columns.add((EscfColumn) column.slice(from, between(0, column.docCount() - from)));
         }
-        final EscfColumnBuilder binary = new EscfColumnBuilder(EscfColumnBuilder.CollisionPolicy.SPLIT);
-        final int docCount = between(1, 20);
-        binary.addBinary(new BytesRef(randomByteArrayOfLength(between(0, 8))));
-        for (int row = 1; row < docCount; row++) {
-            if (randomBoolean()) {
-                binary.addBinary(new BytesRef(randomByteArrayOfLength(between(0, 8))));
+        columns.addAll(builtColumns());
+        return columns;
+    }
+
+    /**
+     * Columns of every kind built row by row, once with every row present and once with every other row absent. The random
+     * documents rarely make dense top-level columns, and never make BINARY columns, sparse FLOAT columns or union rows typed INT,
+     * FLOAT or BINARY.
+     */
+    private static List<EscfColumn> builtColumns() {
+        final List<EscfColumn> columns = new ArrayList<>();
+        for (boolean sparse : new boolean[] { false, true }) {
+            columns.add(build(sparse, b -> b.addLong(randomLong())));
+            columns.add(build(sparse, b -> b.addDouble(randomDouble())));
+            columns.add(build(sparse, b -> b.addDouble(1.5, utf8("1.50"))));
+            columns.add(build(sparse, b -> b.addBoolean(randomBoolean())));
+            columns.add(build(sparse, b -> b.addString(utf8(randomAlphaOfLengthBetween(0, 5)))));
+            columns.add(build(sparse, b -> b.addBinary(new BytesRef(randomByteArrayOfLength(between(0, 8))))));
+            columns.add(build(sparse, b -> b.addLongArray(new long[] { randomLong(), randomLong() }, between(0, 2))));
+            columns.add(floatColumn(sparse));
+            columns.add(unionColumn(sparse));
+        }
+        return columns;
+    }
+
+    private static final int BUILT_ROWS = 16;
+
+    private static EscfColumn build(boolean sparse, Consumer<EscfColumnBuilder> addValue) {
+        final EscfColumnBuilder b = new EscfColumnBuilder(EscfColumnBuilder.CollisionPolicy.SPLIT);
+        for (int row = 0; row < BUILT_ROWS; row++) {
+            if (sparse && row % 2 == 1) {
+                b.addAbsent();
             } else {
-                binary.addAbsent();
+                addValue.accept(b);
             }
         }
-        columns.add(EscfColumn.from(binary.finish(docCount)));
-        return columns;
+        final EscfColumn column = EscfColumn.from(b.finish(BUILT_ROWS));
+        assertEquals(EscfColumnKind.name(column.kind()), sparse, column.validity != null);
+        return column;
+    }
+
+    /** A FLOAT column, which the column builder only makes as the child of an array, where it is always dense. */
+    private static EscfColumn floatColumn(boolean sparse) {
+        final FixedBitSet validity = sparse ? new FixedBitSet(BUILT_ROWS) : null;
+        final ByteBuffer data = ByteBuffer.allocate(BUILT_ROWS * Float.BYTES).order(ByteOrder.LITTLE_ENDIAN);
+        for (int row = 0; row < BUILT_ROWS; row++) {
+            if (sparse && row % 2 == 0) {
+                validity.set(row);
+            }
+            data.putFloat(validity == null || validity.get(row) ? randomFloat() : 0);
+        }
+        return new EscfFloatColumn(BUILT_ROWS, validity, new BytesArray(data.array()));
+    }
+
+    /** A union with a row of every scalar type, including the INT, FLOAT and BINARY rows only raw union rows make. */
+    private static EscfColumn unionColumn(boolean sparse) {
+        try (EscfColumnBuilder b = new EscfColumnBuilder(EscfColumnBuilder.CollisionPolicy.MERGE)) {
+            b.hintUnion();
+            for (int row = 0; row < BUILT_ROWS; row++) {
+                if (sparse && row % 2 == 1) {
+                    b.addRawUnionRow(SourceValueType.ABSENT, new BytesRef());
+                    continue;
+                }
+                switch (row / (sparse ? 2 : 1) % 8) {
+                    case 0 -> b.addLong(randomLong());
+                    case 1 -> b.addString(utf8(randomAlphaOfLengthBetween(0, 5)));
+                    case 2 -> b.addNull();
+                    case 3 -> b.addBoolean(randomBoolean());
+                    case 4 -> b.addDouble(randomDouble());
+                    case 5 -> b.addRawUnionRow(SourceValueType.INT, payload(littleEndian(Integer.BYTES).putInt(randomInt())));
+                    case 6 -> b.addRawUnionRow(SourceValueType.FLOAT, payload(littleEndian(Float.BYTES).putFloat(randomFloat())));
+                    case 7 -> b.addRawUnionRow(SourceValueType.BINARY, new BytesRef(randomByteArrayOfLength(between(0, 8))));
+                    default -> throw new AssertionError("unexpected row type");
+                }
+            }
+            final EscfColumn column = EscfColumn.from(b.finish(BUILT_ROWS));
+            assertEquals(EscfColumnKind.UNION, column.kind());
+            return column;
+        }
+    }
+
+    private static ByteBuffer littleEndian(int bytes) {
+        return ByteBuffer.allocate(bytes).order(ByteOrder.LITTLE_ENDIAN);
+    }
+
+    private static BytesRef payload(ByteBuffer bytes) {
+        return new BytesRef(bytes.array());
     }
 
     /** The reads of one row, through the row getters of a column or through a cursor standing on the row. */
     private interface RowReads {
+        byte kind();
+
         boolean isPresent();
 
         boolean isNull();
@@ -458,6 +539,11 @@ public class EscfColumnCursorTests extends ESTestCase {
 
     private static String describe(EscfColumn column, int row) {
         return describe(new RowReads() {
+            @Override
+            public byte kind() {
+                return column.kind();
+            }
+
             @Override
             public boolean isPresent() {
                 return column.isPresent(row);
@@ -538,6 +624,11 @@ public class EscfColumnCursorTests extends ESTestCase {
     private static String describe(EscfColumnCursor cursor) {
         return describe(new RowReads() {
             @Override
+            public byte kind() {
+                return cursor.column.kind();
+            }
+
+            @Override
             public boolean isPresent() {
                 return cursor.isPresent();
             }
@@ -589,7 +680,7 @@ public class EscfColumnCursorTests extends ESTestCase {
 
             @Override
             public BytesRef binaryValue() {
-                return cursor.binaryValue();
+                return cursor.binaryValue(new BytesRef());
             }
 
             @Override
@@ -614,8 +705,12 @@ public class EscfColumnCursorTests extends ESTestCase {
         });
     }
 
-    /** Renders everything the readers that suit the row's type answer, and which of them throw. */
+    /**
+     * Renders everything the readers that suit the row's type answer, and which of them throw. A union row is read only through
+     * the reader of its exact type, as its readers assert the type rather than convert.
+     */
     private static String describe(RowReads r) {
+        final boolean union = r.kind() == EscfColumnKind.UNION;
         final byte type = r.typeByte();
         final StringBuilder out = new StringBuilder(SourceValueType.name(type));
         out.append(" present=").append(r.isPresent()).append(" null=").append(r.isNull()).append(" size=").append(r.sizeInBytes());
@@ -627,13 +722,19 @@ public class EscfColumnCursorTests extends ESTestCase {
             case SourceValueType.LONG -> out.append(' ')
                 .append(r.longValue())
                 .append(' ')
-                .append(attempt(r::intValue))
+                .append(union ? "" : attempt(r::intValue))
                 .append(' ')
                 .append(attempt(r::stringValue));
-            case SourceValueType.FLOAT, SourceValueType.DOUBLE -> out.append(' ')
+            case SourceValueType.FLOAT -> out.append(' ')
+                .append(r.floatValue())
+                .append(' ')
+                .append(union ? "" : r.doubleValue())
+                .append(' ')
+                .append(attempt(r::stringValue));
+            case SourceValueType.DOUBLE -> out.append(' ')
                 .append(r.doubleValue())
                 .append(' ')
-                .append(r.floatValue())
+                .append(union ? "" : r.floatValue())
                 .append(' ')
                 .append(attempt(r::stringValue));
             case SourceValueType.STRING -> out.append(' ')

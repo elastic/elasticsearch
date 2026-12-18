@@ -122,11 +122,14 @@ final class EscfDoubleColumn extends AbstractFixed64Column {
             return spelling == null ? new Text(Double.toString(doubleValue())) : spelling.stringValue();
         }
 
-        /** The stored spelling of the current value, or {@code null} when its canonical rendering is its spelling. */
+        /**
+         * The stored spelling of the current value, or {@code null} when its canonical rendering is its spelling. As with
+         * {@link #binaryValue(BytesRef)}, the returned ref must not be modified and may be {@code scratch} itself.
+         */
         @Nullable
-        BytesRef lexicalFormBytes() {
+        BytesRef lexicalFormBytes(BytesRef scratch) {
             final EscfColumnCursor spelling = lexicalForm();
-            return spelling == null ? null : spelling.binaryValue();
+            return spelling == null ? null : spelling.binaryValue(scratch);
         }
 
         @Nullable

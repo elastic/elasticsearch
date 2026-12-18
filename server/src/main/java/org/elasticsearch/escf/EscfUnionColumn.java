@@ -159,6 +159,7 @@ final class EscfUnionColumn extends EscfColumn {
         public int intValue() {
             // INT values are stored as 4 bytes in the UNION column, so this reads them directly rather than
             // narrowing longValue(). Caller must have checked typeByte.
+            assert typeByteForPresent() == SourceValueType.INT : notOfType(SourceValueType.INT);
             return column().data.getIntLE(payloadOffset());
         }
 
@@ -166,17 +167,24 @@ final class EscfUnionColumn extends EscfColumn {
         public float floatValue() {
             // FLOAT values are stored as 4 raw bytes (bit-identical IEEE 754), not as a narrowed double.
             // Caller must have checked typeByte.
+            assert typeByteForPresent() == SourceValueType.FLOAT : notOfType(SourceValueType.FLOAT);
             return Float.intBitsToFloat(column().data.getIntLE(payloadOffset()));
         }
 
         @Override
         public long longValue() {
+            assert typeByteForPresent() == SourceValueType.LONG : notOfType(SourceValueType.LONG);
             return column().data.getLongLE(payloadOffset());
         }
 
         @Override
         public double doubleValue() {
+            assert typeByteForPresent() == SourceValueType.DOUBLE : notOfType(SourceValueType.DOUBLE);
             return Double.longBitsToDouble(column().data.getLongLE(payloadOffset()));
+        }
+
+        private String notOfType(byte expected) {
+            return "row " + current() + " is " + SourceValueType.name(typeByteForPresent()) + ", not " + SourceValueType.name(expected);
         }
 
         @Override
@@ -189,12 +197,13 @@ final class EscfUnionColumn extends EscfColumn {
             if (type == SourceValueType.DOUBLE) {
                 return new Text(Double.toString(doubleValue()));
             }
-            final BytesRef ref = binaryValue();
+            final BytesRef ref = column().value(current());
             return new Text(new XContentString.UTF8Bytes(ref.bytes, ref.offset, ref.length));
         }
 
         @Override
-        public BytesRef binaryValue() {
+        public BytesRef binaryValue(BytesRef scratch) {
+            // TODO: return the scratch, repointed at the value, to keep this allocation free, once BytesReference supports that
             return column().value(current());
         }
 
@@ -202,14 +211,14 @@ final class EscfUnionColumn extends EscfColumn {
         public ArrayReader arrayValue() {
             final boolean fixed = typeByteForPresent() == SourceValueType.FIXED_ARRAY;
             // InlineArrayReader takes a byte[]; materialise this one value's bytes (zero-copy when contiguous).
-            final BytesRef ref = binaryValue();
+            final BytesRef ref = column().value(current());
             return new InlineArrayReader(ref.bytes, ref.offset, ref.length, fixed);
         }
 
         @Override
         public KeyValueReader keyValue() {
             // KeyValueReader takes a byte[]; materialise this one value's bytes (zero-copy when contiguous).
-            final BytesRef ref = binaryValue();
+            final BytesRef ref = column().value(current());
             return new KeyValueReader(ref.bytes, ref.offset, ref.length);
         }
 

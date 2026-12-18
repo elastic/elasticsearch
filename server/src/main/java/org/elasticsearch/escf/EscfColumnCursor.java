@@ -204,7 +204,12 @@ public abstract class EscfColumnCursor {
         throw notA("string");
     }
 
-    public BytesRef binaryValue() {
+    /**
+     * The payload bytes of the current value. The returned ref points into the column's memory, so its bytes must not be
+     * modified. It may be {@code scratch} itself, repointed at the value, so it is only valid until {@code scratch} is passed
+     * again.
+     */
+    public BytesRef binaryValue(BytesRef scratch) {
         throw notA("binary");
     }
 

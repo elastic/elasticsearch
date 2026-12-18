@@ -112,12 +112,12 @@ abstract class AbstractVarColumn extends EscfColumn {
         }
 
         @Override
-        public BytesRef binaryValue() {
+        public BytesRef binaryValue(BytesRef scratch) {
             final int row = current();
             final AbstractVarColumn column = column();
             final int off = intAt(column.offsets, row);
             // TODO: benchmark and potentially optimize this:
-            // * we should allow passing in a BytesRef scratch to keep this allocation free
+            // * we should return the scratch, repointed at the value, to keep this allocation free, once BytesReference supports that
             // * we should consider adding a cursor over BytesReference to more efficiently traverse the pages as we do it only ascending
             // here
             return column.data.slice(off, intAt(column.offsets, row + 1) - off).toBytesRef();
@@ -128,7 +128,8 @@ abstract class AbstractVarColumn extends EscfColumn {
             if (column.constantTypeByte != SourceValueType.STRING) {
                 throw notA("string");
             }
-            final BytesRef ref = binaryValue();
+            // The new BytesRef() here shouldn't matter as after inlining it won't escape and will be scalar replaced
+            final BytesRef ref = binaryValue(new BytesRef());
             return new Text(new XContentString.UTF8Bytes(ref.bytes, ref.offset, ref.length));
         }
 

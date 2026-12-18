@@ -10,6 +10,7 @@
 package org.elasticsearch.benchmark.escf;
 
 import org.apache.lucene.search.DocIdSetIterator;
+import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.escf.EscfColumn;
 import org.elasticsearch.escf.EscfColumnBuilder;
 import org.elasticsearch.escf.EscfColumnCursor;
@@ -239,6 +240,7 @@ public class EscfColumnCursorBenchmark {
     }
 
     static long readValues(EscfColumnCursor rows) {
+        final BytesRef scratch = new BytesRef();
         long sum = 0;
         while (rows.next()) {
             sum = sum * 31 + switch (rows.typeByte()) {
@@ -247,7 +249,7 @@ public class EscfColumnCursorBenchmark {
                 case SourceValueType.TRUE, SourceValueType.FALSE -> rows.booleanValue() ? 3 : 4;
                 case SourceValueType.LONG -> rows.longValue();
                 case SourceValueType.DOUBLE -> Double.doubleToRawLongBits(rows.doubleValue());
-                case SourceValueType.STRING, SourceValueType.BINARY -> rows.binaryValue().length;
+                case SourceValueType.STRING, SourceValueType.BINARY -> rows.binaryValue(scratch).length;
                 case SourceValueType.FIXED_ARRAY -> sumLongs(rows.arrayValue());
                 default -> throw new IllegalStateException("unexpected type [" + SourceValueType.name(rows.typeByte()) + "]");
             };
@@ -319,9 +321,10 @@ public class EscfColumnCursorBenchmark {
     }
 
     private static long readBinaries(EscfColumnCursor rows) {
+        final BytesRef scratch = new BytesRef();
         long sum = 0;
         while (rows.next()) {
-            sum = sum * 31 + (rows.isPresent() ? rows.binaryValue().length : 1);
+            sum = sum * 31 + (rows.isPresent() ? rows.binaryValue(scratch).length : 1);
         }
         return sum;
     }
@@ -416,6 +419,7 @@ public class EscfColumnCursorBenchmark {
      */
     private static void polluteShared() {
         final List<EscfColumn> columns = pollutingColumns();
+        final BytesRef scratch = new BytesRef();
         long sink = 0;
         for (int pass = 0; pass < POLLUTION_PASSES; pass++) {
             for (EscfColumn column : columns) {
@@ -426,7 +430,7 @@ public class EscfColumnCursorBenchmark {
                         case SourceValueType.TRUE, SourceValueType.FALSE -> sink += rows.booleanValue() ? 1 : 0;
                         case SourceValueType.LONG -> sink += rows.longValue();
                         case SourceValueType.DOUBLE -> sink += (long) rows.doubleValue();
-                        case SourceValueType.STRING, SourceValueType.BINARY -> sink += rows.binaryValue().length;
+                        case SourceValueType.STRING, SourceValueType.BINARY -> sink += rows.binaryValue(scratch).length;
                         case SourceValueType.FIXED_ARRAY -> sink += sumLongs(rows.arrayValue());
                         default -> {
                         }

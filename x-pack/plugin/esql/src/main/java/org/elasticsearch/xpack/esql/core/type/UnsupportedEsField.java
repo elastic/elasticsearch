@@ -94,6 +94,15 @@ public class UnsupportedEsField extends EsField {
         return originalTypes;
     }
 
+    /**
+     * The parent of an index's nested objects where a node does not know the nested type yet. A field whose types merely include
+     * nested, such as a column that is nested in one subquery and a value in another, is a type conflict and not a collection.
+     */
+    @Override
+    public boolean isCollection() {
+        return inherited == null && originalTypes.equals(List.of(DataType.NESTED.esType()));
+    }
+
     public String getInherited() {
         return inherited;
     }

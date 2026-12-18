@@ -1270,9 +1270,9 @@ public class FileSplitProvider implements SplitProvider {
 
     /**
      * Listing-shape gates for paged discovery. Distribution (LOCAL / LIMIT-only) is decided outside this
-     * class. Safe globs, globstar-with-literal-prefix, pure {@code _file.*} hints, and non-reducing
-     * range-aware formats page (unless Phase-1 is complete or cached); rewrites, pruning/range/walks,
-     * fan-out, and range-aware reducing scans stay eager.
+     * class. Safe globs, globstar-with-literal-prefix, pure {@code _file.*} hints, and range-aware
+     * formats (safe LIMITs and coordinator reducing scans) page (unless Phase-1 is complete or cached);
+     * rewrites, pruning/range/walks, and fan-out stay eager.
      */
     boolean listingShapeAllowsPaging(SplitDiscoveryContext context) {
         Map<String, Object> config = context.config();
@@ -1337,10 +1337,6 @@ public class FileSplitProvider implements SplitProvider {
             return false;
         }
         if (isRangeAwareShape(context)) {
-            if (context.reducingScan()) {
-                LOGGER.debug("paged listing declined: range-aware format with reducing scan");
-                return false;
-            }
             if (hasCompleteListing(context, "range-aware")) {
                 return false;
             }
@@ -1686,10 +1682,11 @@ public class FileSplitProvider implements SplitProvider {
         }
 
         ListedPage nextListedPage(SplitDiscoveryContext context, int residentUnclaimed) {
+            throwIfCancelled(context);
             if (this.snapshot == null) {
+                throwIfCancelled(context);
                 throw new IllegalStateException("cached listing pager closed");
             }
-            throwIfCancelled(context);
             int offset = context.resume() == null ? 0 : context.resume().slotIndex();
             if (offset < 0 || (offset > 0 && offset >= totalEntries)) {
                 throw new IllegalStateException("cached listing offset [" + offset + "] out of bounds for [" + totalEntries + "]");
@@ -1723,6 +1720,7 @@ public class FileSplitProvider implements SplitProvider {
                 synchronized (this) {
                     FileList list = this.snapshot;
                     if (list == null) {
+                        throwIfCancelled(context);
                         throw new IllegalStateException("cached listing pager closed");
                     }
                     entries = entriesSlice(list, offset, end);
@@ -3748,10 +3746,12 @@ public class FileSplitProvider implements SplitProvider {
      * {@code coordinator_only} distribution or single-node adaptive where eligible workers are {@code <= {local}}, and
      * {@code external_paged_reducers = true}). Non-recursive globs, providers without key-ordered listing, or globs
      * whose {@link GlobExpander#buildFanOutSlots} finds no folder slots fall back to single-prefix page 1
-     * ({@link #runSinglePrefixPageOne}). Under folder fan-out, {@link SlotListingCoordinator} bounds residency to
+     * ({@link #runSinglePrefixPageOne}). Under folder fan-out, for FIFO queues with
+     * {@code lowWater <= splitsPerPage}, {@link SlotListingCoordinator} bounds residency to
      * {@code <= C + 3} pages plus the slot table (where {@code C} is {@link #splitDiscoveryConcurrency()}:
      * {@code min(16, blobStoreConcurrency)} when permits are enabled, or {@code 16}), and re-pages on warm repeats
-     * because fan-out pages do not carry a single-prefix EOF promotion token.
+     * because fan-out pages do not carry a single-prefix EOF promotion token; ranked TopN can keep older
+     * page leases alive across refills, and sparse pages can leave pending splits below the watermark.
      * <p>
      * Eager shapes stay bounded by {@link ExternalSourceSettings#MAX_DISCOVERED_FILES} in two distinct ways:
      * <ul>
@@ -3759,8 +3759,8 @@ public class FileSplitProvider implements SplitProvider {
      * Hive/template/{@code partition_types} ungrouped {@code STATS}, Parquet/ORC ungrouped {@code STATS}, and
      * {@code external_paged_reducers = false} ungrouped {@code STATS}, which starts unbounded in Phase 1);</li>
      * <li>Shapes that sample in Phase 1 (truncated listing, returning {@code false} here) and list eagerly in Phase 2
-     * (multi-node adaptive on {@code main}, Parquet/ORC grouped {@code STATS}/{@code SORT} on {@code main}, brace/comma
-     * multi-prefix globs, or {@code external_paged_reducers = false} grouped {@code STATS}/{@code SORT}).</li>
+     * (multi-node adaptive, brace/comma multi-prefix globs, or {@code external_paged_reducers = false} grouped
+     * {@code STATS}/{@code SORT}).</li>
      * </ul>
      */
     static boolean shouldReuseCompleteListing(SplitDiscoveryContext handed) {

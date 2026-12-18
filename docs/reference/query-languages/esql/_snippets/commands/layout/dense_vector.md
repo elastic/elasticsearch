@@ -1,8 +1,3 @@
-```yaml {applies_to}
-serverless: preview
-stack: preview 9.6+
-```
-
 The `DENSE_VECTOR` command generates vector embeddings from one or more `text`
 or `keyword` columns. It embeds each row independently through an inference
 endpoint and appends the resulting `dense_vector` columns to the query output.

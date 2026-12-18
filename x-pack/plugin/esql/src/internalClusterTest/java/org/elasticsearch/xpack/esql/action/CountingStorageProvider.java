@@ -80,6 +80,7 @@ public final class CountingStorageProvider implements StorageProvider {
     private static final AtomicLong LIST_CHILDREN_CALLS = new AtomicLong();
     /** Distinct objects opened at least once. The "files scanned" figure a limit pushdown is judged on. */
     private static final Set<String> PATHS_READ = ConcurrentHashMap.newKeySet();
+    private static final ConcurrentHashMap<String, AtomicLong> MIN_READ_POSITION_BY_PATH = new ConcurrentHashMap<>();
     /** Total range/stream open calls via {@link StorageObject#newStream(long, long)}. */
     private static final AtomicLong RANGE_REQUESTS = new AtomicLong();
     /** Total bytes requested/read via {@link StorageObject#newStream(long, long)}. */
@@ -112,6 +113,7 @@ public final class CountingStorageProvider implements StorageProvider {
         LIST_CHILDREN_CALLS.set(0);
         KEYS_VISITED.set(0);
         PATHS_READ.clear();
+        MIN_READ_POSITION_BY_PATH.clear();
         RANGE_REQUESTS.set(0);
         BYTES_READ.set(0);
         LIST_PAGE_SIZE.set(1000);
@@ -210,6 +212,11 @@ public final class CountingStorageProvider implements StorageProvider {
     public static Set<String> pathsReadForPrefix(String locationPrefix) {
         String normalized = normalizePrefix(locationPrefix);
         return PATHS_READ.stream().filter(p -> p.startsWith(normalized)).collect(Collectors.toUnmodifiableSet());
+    }
+
+    public static long minReadPositionForPath(String path) {
+        AtomicLong minPos = MIN_READ_POSITION_BY_PATH.get(path);
+        return minPos == null ? -1L : minPos.get();
     }
 
     private static String normalizePrefix(String locationPrefix) {
@@ -432,7 +439,10 @@ public final class CountingStorageProvider implements StorageProvider {
         return new StorageObject() {
             @Override
             public InputStream newStream(long position, long length) throws IOException {
-                PATHS_READ.add(path.toString());
+                String pathStr = path.toString();
+                PATHS_READ.add(pathStr);
+                MIN_READ_POSITION_BY_PATH.computeIfAbsent(pathStr, ignored -> new AtomicLong(Long.MAX_VALUE))
+                    .accumulateAndGet(position, Math::min);
                 RANGE_REQUESTS.incrementAndGet();
                 if (length >= 0) {
                     BYTES_READ.addAndGet(length);

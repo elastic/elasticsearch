@@ -403,9 +403,9 @@ public class PerFieldFormatSupplier {
         private static final int BLOOM_FILTER_BITS_PER_VALUE = 10;
         /**
          * Ids are looked up by every indexing operation and no inverted index backs them, so their filters are larger: about 0.1%
-         * of absent ids pass at 16.
+         * of absent ids pass at 16. The filters of groups of chunks and of all the values rule most lookups out before these.
          */
-        private static final int ID_BLOOM_FILTER_BITS_PER_VALUE = 32;
+        private static final int ID_BLOOM_FILTER_BITS_PER_VALUE = 16;
         /** A present id decodes one chunk, so these are small: 200k updates took 8 s at 8KB, against 11 s at 16KB and 67 s at 128KB. */
         private static final ChunkBounds ID_PLAIN_CHUNKS = new ChunkBounds(8 * 1024, Integer.MAX_VALUE / 2);
         private static final ChunkBounds VECTORDB_PLAIN_CHUNKS = new ChunkBounds(VECTORDB_MAX_CHUNK_BYTES, VECTORDB_MAX_VALUES_PER_CHUNK);

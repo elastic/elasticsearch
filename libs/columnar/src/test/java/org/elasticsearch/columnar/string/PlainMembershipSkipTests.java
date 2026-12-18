@@ -85,6 +85,34 @@ public class PlainMembershipSkipTests extends ColumnarStringTestCase {
         }
     }
 
+    public void testGroupFiltersAgreeWithTheValuesAcrossManyGroups() throws IOException {
+        for (int round = 0; round < 5; round++) {
+            final StringColumnOptions.Sizes sizes = PlainStringColumnSkipperTests.sizes(128, 256, 32);
+            final BytesRef[] pool = randomPool(between(2000, 4000), between(8, 20));
+            final BytesRef[][] docSlots = randomDocSlotsFrom(pool, between(3000, 4000), randomBoolean(), randomBoolean());
+            final StringColumnOptions options = membership(sizes, between(2, 32)).withMembershipSegmentFilter(true);
+            withColumn(docSlots, options, (metadata, reader) -> {
+                final StringColumnMetadata.Plain.Skipper skipper = ((StringColumnMetadata.Plain) metadata).skipper();
+                assertNotNull(skipper);
+                assertEquals(BloomSkip.SEGMENT_ID, skipper.kind());
+                assertThat("the column spans several groups", skipper.entryCount(), greaterThan(3 * BloomSkip.GROUP_SIZE));
+                for (int q = 0; q < 30; q++) {
+                    final BytesRef term = randomBoolean() ? randomFrom(pool) : new BytesRef(randomAlphaOfLengthBetween(0, 24));
+                    StringMatchOracle.assertMatches(docSlots, term::equals, () -> reader.matchTerm(term));
+                }
+                for (int q = 0; q < 5; q++) {
+                    final NavigableSet<BytesRef> terms = new TreeSet<>();
+                    final int size = between(1, 40);
+                    while (terms.size() < size) {
+                        terms.add(randomBoolean() ? randomFrom(pool) : new BytesRef(randomAlphaOfLength(14) + terms.size()));
+                    }
+                    final Set<BytesRef> membership = new HashSet<>(terms);
+                    StringMatchOracle.assertMatches(docSlots, terms::contains, () -> reader.matchAnyOf(terms, membership));
+                }
+            });
+        }
+    }
+
     public void testSetQueriesAgreeWithTheValuesWhateverTheSizeOfTheSet() throws IOException {
         for (int round = 0; round < 5; round++) {
             final StringColumnOptions.Sizes sizes = PlainStringColumnSkipperTests.sizes(128, randomFrom(512, 2048), randomFrom(32, 128));

@@ -31,6 +31,13 @@ final class BloomSkipReader implements PlainSkipKind.Reader {
     private final long filtersLength;
     private final long segmentBase;
     private final int segmentBytes;
+    private final int groupSize;
+    private final int groupCount;
+    private final long groupsBase;
+    private final long groupFiltersLength;
+    private int cachedGroup = -1;
+    private PlainSkipQuery groupQuery;
+    private boolean cachedGroupExcludes;
     private final boolean escapes;
     private PlainSkipQuery probedQuery;
     private MembershipProbe probe;
@@ -54,8 +61,13 @@ final class BloomSkipReader implements PlainSkipKind.Reader {
         }
         this.region = skipIndex.randomAccessSlice(skipper.dataOffset(), length);
         if (hasSegment) {
-            final int bytes = region.readInt(length - BloomSkip.SEGMENT_TRAILER_BYTES);
-            final long chunkFilters = payload - BloomSkip.SEGMENT_TRAILER_BYTES - bytes;
+            final int bytes = region.readInt(length - Integer.BYTES);
+            final long groupBytes = region.readLong(length - Integer.BYTES - Long.BYTES);
+            final int size = region.readInt(length - BloomSkip.SEGMENT_TRAILER_BYTES);
+            if (groupBytes < 0 || size < 0 || (groupBytes == 0) != (size == 0)) {
+                throw corruptRegion(skipper, entryCount, skipIndex);
+            }
+            final long chunkFilters = payload - BloomSkip.SEGMENT_TRAILER_BYTES - bytes - groupBytes;
             if (bytes <= 0
                 || bytes % MembershipFilterBuilder.BUCKET_BYTES != 0
                 || chunkFilters < (long) entryCount * MembershipFilterBuilder.BUCKET_BYTES) {
@@ -63,8 +75,19 @@ final class BloomSkipReader implements PlainSkipKind.Reader {
             }
             this.segmentBytes = bytes;
             this.filtersLength = chunkFilters;
-            this.segmentBase = filtersBase + chunkFilters;
+            this.groupSize = size;
+            this.groupsBase = filtersBase + chunkFilters;
+            this.groupCount = size == 0 ? 0 : (int) ((entryCount + (long) size - 1) / size);
+            this.groupFiltersLength = groupBytes == 0 ? 0 : groupBytes - (long) (groupCount + 1) * Long.BYTES;
+            if (groupBytes != 0 && groupFiltersLength < (long) groupCount * MembershipFilterBuilder.BUCKET_BYTES) {
+                throw corruptRegion(skipper, entryCount, skipIndex);
+            }
+            this.segmentBase = groupsBase + groupBytes;
         } else {
+            this.groupSize = 0;
+            this.groupCount = 0;
+            this.groupFiltersLength = 0;
+            this.groupsBase = 0;
             this.segmentBytes = 0;
             this.filtersLength = payload;
             this.segmentBase = 0;
@@ -195,10 +218,46 @@ final class BloomSkipReader implements PlainSkipKind.Reader {
             return entryCount;
         }
         int entry = Math.max(fromEntry, 0);
-        while (entry < entryCount && excludes(entry, query)) {
+        while (entry < entryCount) {
+            if (groupSize > 0) {
+                final int group = entry / groupSize;
+                if (groupExcludes(group, query)) {
+                    entry = (group + 1) * groupSize;
+                    continue;
+                }
+            }
+            if (excludes(entry, query) == false) {
+                break;
+            }
             entry++;
         }
-        return entry;
+        return Math.min(entry, entryCount);
+    }
+
+    /** Whether the filter of the group holds none of the terms, which rules out its entries with one probe. */
+    private boolean groupExcludes(int group, PlainSkipQuery query) throws IOException {
+        final MembershipProbe probe = probeOf(query);
+        if (probe == null) {
+            return false;
+        }
+        if (query == groupQuery && group == cachedGroup) {
+            return cachedGroupExcludes;
+        }
+        final long start = region.readLong(groupsBase + (long) group * Long.BYTES);
+        final long end = region.readLong(groupsBase + (long) (group + 1) * Long.BYTES);
+        final long bytes = end - start;
+        if (start < 0
+            || end > groupFiltersLength
+            || bytes <= 0
+            || bytes % MembershipFilterBuilder.BUCKET_BYTES != 0
+            || bytes > MembershipFilterBuilder.MAX_FILTER_BYTES) {
+            throw corrupt(group * groupSize, "the group filter spans [" + start + ", " + end + ") of [" + groupFiltersLength + "] bytes");
+        }
+        final long filters = groupsBase + (long) (groupCount + 1) * Long.BYTES;
+        cachedGroupExcludes = probe.mayContainAny(region, filters + start, (int) bytes) == false;
+        groupQuery = query;
+        cachedGroup = group;
+        return cachedGroupExcludes;
     }
 
     /** Whether the filter of all the values holds none of the terms, which rules out every entry with one probe. */

@@ -32,9 +32,9 @@ public class ServerLuceneForkTests extends ESTestCase {
         workaround(
             "org.elasticsearch.index.store.FsDirectoryFactory",
             "apache/lucene#16970",
-            10,
-            6,
-            1,
+            11,
+            0,
+            0,
             "Remove FsDirectoryFactory.HybridDirectory#confineTempStoredFieldsIndex and its test."
         ),
         workaround(

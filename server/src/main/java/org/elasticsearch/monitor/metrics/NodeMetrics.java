@@ -359,6 +359,20 @@ public class NodeMetrics extends AbstractLifecycleComponent {
 
         metrics.add(
             registry.registerLongAsyncCounter(
+                "es.indexing.indexing.failed.immense_term.total",
+                "Total number of failed indexing operations due to a term longer than the maximum term length",
+                "operations",
+                () -> Optional.ofNullable(stats.getOrRefresh())
+                    .map(NodeStats::getIndices)
+                    .map(NodeIndicesStats::getIndexing)
+                    .map(IndexingStats::getTotal)
+                    .map(IndexingStats.Stats::getIndexFailedDueToImmenseTermCount)
+                    .orElse(0L)
+            )
+        );
+
+        metrics.add(
+            registry.registerLongAsyncCounter(
                 "es.indexing.deletion.docs.total",
                 "Total number of deleted documents",
                 "documents",

@@ -376,17 +376,22 @@ public class TransportDownsampleAction extends AcknowledgedTransportMasterNodeAc
                 .orElseThrow(() -> new IllegalArgumentException("No mapping found for downsample source index [" + sourceIndexName + "]"));
 
             // 2. Extract downsample config from index mappings
-            final MapperService mapperService = indicesService.createIndexMapperServiceForValidation(sourceIndexMetadata);
-            final CompressedXContent sourceIndexCompressedXContent = new CompressedXContent(sourceIndexMappings);
-            mapperService.merge(MapperService.SINGLE_MAPPING_NAME, sourceIndexCompressedXContent, MapperService.MergeReason.INDEX_TEMPLATE);
+            final TimeSeriesFields timeSeriesFields;
+            try (MapperService mapperService = indicesService.createIndexMapperServiceForValidation(sourceIndexMetadata)) {
+                final CompressedXContent sourceIndexCompressedXContent = new CompressedXContent(sourceIndexMappings);
+                mapperService.merge(
+                    MapperService.SINGLE_MAPPING_NAME,
+                    sourceIndexCompressedXContent,
+                    MapperService.MergeReason.INDEX_TEMPLATE
+                );
 
-            // Validate downsampling interval
-            validateDownsamplingConfiguration(mapperService, request.getDownsampleConfig(), sourceIndexMetadata);
+                // Validate downsampling interval
+                validateDownsamplingConfiguration(mapperService, request.getDownsampleConfig(), sourceIndexMetadata);
 
-            final TimeSeriesFields timeSeriesFields = new TimeSeriesFields.Collector(
-                mapperService,
-                request.getDownsampleConfig().getTimestampField()
-            ).collect(sourceIndexMappings);
+                timeSeriesFields = new TimeSeriesFields.Collector(mapperService, request.getDownsampleConfig().getTimestampField()).collect(
+                    sourceIndexMappings
+                );
+            }
 
             ActionRequestValidationException validationException = new ActionRequestValidationException();
             if (timeSeriesFields.dimensionFields().length == 0) {
@@ -513,24 +518,12 @@ public class TransportDownsampleAction extends AcknowledgedTransportMasterNodeAc
             return false;
         }
 
-        var downsampleStatus = IndexMetadata.INDEX_DOWNSAMPLE_STATUS.get(targetIndexMetadata.getSettings());
-        if (downsampleStatus == DownsampleTaskStatus.UNKNOWN) {
-            // This isn't a downsample index, so fail:
-            listener.onFailure(new ResourceAlreadyExistsException(targetIndexMetadata.getIndex()));
-            return true;
-        }
-        final String recordedSourceName = targetIndexMetadata.getSettings().get(IndexMetadata.INDEX_DOWNSAMPLE_SOURCE_NAME_KEY);
-        final String recordedSourceUuid = targetIndexMetadata.getSettings().get(IndexMetadata.INDEX_DOWNSAMPLE_SOURCE_UUID_KEY);
-        final Index recordedSourceIndex = recordedSourceName == null || recordedSourceUuid == null
-            ? null
-            : new Index(recordedSourceName, recordedSourceUuid);
-        if (recordedSourceIndex != null && sourceIndex.equals(recordedSourceIndex) == false) {
+        if (DownsampleConfig.isTargetOfSource(targetIndexMetadata, sourceIndex) == false) {
             listener.onFailure(
                 new ResourceAlreadyExistsException(
-                    "The target index [{}] belongs to a different source {}. Choose a different target name, if this is not triggered by"
-                        + " a lifecycle, or delete the existing target index before retrying downsampling {}.",
+                    "The target index [{}] already exists and is not a downsample of the source {}. Choose a different target name, if"
+                        + " this is not triggered by a lifecycle, or delete the existing target index before retrying downsampling.",
                     targetIndexName,
-                    recordedSourceIndex,
                     sourceIndex
                 )
             );
@@ -555,6 +548,7 @@ public class TransportDownsampleAction extends AcknowledgedTransportMasterNodeAc
             );
             return true;
         }
+        var downsampleStatus = IndexMetadata.INDEX_DOWNSAMPLE_STATUS.get(targetIndexMetadata.getSettings());
         if (downsampleStatus == DownsampleTaskStatus.SUCCESS) {
             listener.onResponse(AcknowledgedResponse.TRUE);
             return true;

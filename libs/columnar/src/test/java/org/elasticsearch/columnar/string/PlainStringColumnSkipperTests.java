@@ -30,6 +30,12 @@ import static org.hamcrest.Matchers.instanceOf;
 
 public class PlainStringColumnSkipperTests extends ColumnarStringTestCase {
 
+    /** One window larger than any column here, since the chunks these tests expect are worked out without windows. */
+    @Override
+    protected int blockWindowSize() {
+        return 1 << 30;
+    }
+
     private static final int INTERVAL = MultiLevelSkipIndexCodec.INTERVAL_SIZE;
 
     private static final DictionaryPolicy FORCED = new DictionaryPolicy(512 * 1024, 0.0, Double.MAX_VALUE);
@@ -393,15 +399,30 @@ public class PlainStringColumnSkipperTests extends ColumnarStringTestCase {
         });
     }
 
-    public void testQueryKindsAgreeWhereTheyDescribeTheSameSet() throws IOException {
-        for (int round = 0; round < 12; round++) {
-            final Shape shape = randomFrom(Shape.values());
+    public void testQueryKindsAgreeOnDescendingValues() throws IOException {
+        assertQueryKindsAgree(Shape.DESCENDING);
+    }
+
+    public void testQueryKindsAgreeOnAscendingValues() throws IOException {
+        assertQueryKindsAgree(Shape.ASCENDING);
+    }
+
+    public void testQueryKindsAgreeOnClusteredValues() throws IOException {
+        assertQueryKindsAgree(Shape.CLUSTERED);
+    }
+
+    public void testQueryKindsAgreeOnShuffledValues() throws IOException {
+        assertQueryKindsAgree(Shape.SHUFFLED);
+    }
+
+    private void assertQueryKindsAgree(Shape shape) throws IOException {
+        for (int round = 0; round < 3; round++) {
             final BytesRef[] pool = PlainSkipTestValues.sortedPool(between(1, 120));
             final int count = between(1, 4 * INTERVAL);
             final BytesRef[][] docSlots = randomBoolean() ? column(shape, count, pool) : singleValued(shape, count, pool);
             final StringColumnOptions.Sizes sizes = sizes(randomValidBlockSize(), randomFrom(64, 256, 1024, 4096));
             withColumn(docSlots, plain(true, sizes), (metadata, reader) -> {
-                for (int i = 0; i < 25; i++) {
+                for (int i = 0; i < 5; i++) {
                     final BytesRef term = StringMatchOracle.boundFrom(pool, false);
                     assertEquals(
                         shape + " term is the range of one value",

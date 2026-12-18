@@ -11,11 +11,11 @@ import org.elasticsearch.benchmark.Utils;
 import org.elasticsearch.benchmark.internal.BenchmarkLogging;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.compute.data.BlockFactory;
-import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.datasource.csv.CsvFormatOptions;
 import org.elasticsearch.xpack.esql.datasource.csv.CsvFormatReader;
 import org.elasticsearch.xpack.esql.datasource.ndjson.NdJsonFormatReader;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageObject;
 import org.openjdk.jmh.annotations.Benchmark;
 import org.openjdk.jmh.annotations.BenchmarkMode;
@@ -103,7 +103,7 @@ public class TextSchemaInferenceBenchmark {
         return inferredSchema().size();
     }
 
-    private List<Attribute> inferredSchema() throws IOException {
+    private List<DatasetField> inferredSchema() throws IOException {
         return switch (format) {
             case "ndjson" -> new NdJsonFormatReader(Settings.EMPTY, blockFactory, null).metadata(storageObject).schema();
             case "csv" -> new CsvFormatReader(blockFactory, CsvFormatOptions.DEFAULT, "csv", List.of(".csv")).metadata(storageObject)
@@ -127,7 +127,7 @@ public class TextSchemaInferenceBenchmark {
                 String cell = format + "/" + column;
                 try {
                     bench.setup();
-                    List<Attribute> schema = bench.inferredSchema();
+                    List<DatasetField> schema = bench.inferredSchema();
                     if (schema.size() != 2) {
                         throw new AssertionError(cell + " inferred " + schema.size() + " columns, expected 2");
                     }

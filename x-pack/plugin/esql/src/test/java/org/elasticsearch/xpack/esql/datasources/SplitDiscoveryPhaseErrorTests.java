@@ -10,6 +10,9 @@ package org.elasticsearch.xpack.esql.datasources;
 import org.elasticsearch.ElasticsearchException;
 import org.elasticsearch.ElasticsearchStatusException;
 import org.elasticsearch.ExceptionsHelper;
+import org.elasticsearch.TransportVersion;
+import org.elasticsearch.action.support.PlainActionFuture;
+import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.rest.RestStatus;
 import org.elasticsearch.tasks.TaskCancelledException;
 import org.elasticsearch.test.ESTestCase;
@@ -18,7 +21,9 @@ import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.EsField;
+import org.elasticsearch.xpack.esql.datasources.cache.ExternalSourceCacheService;
 import org.elasticsearch.xpack.esql.datasources.glob.GlobExpander;
+import org.elasticsearch.xpack.esql.datasources.glob.PlanningMemory;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalClientException;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalException.Condition;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalSourceFactory;
@@ -28,6 +33,7 @@ import org.elasticsearch.xpack.esql.datasources.spi.SourceMetadata;
 import org.elasticsearch.xpack.esql.datasources.spi.SplitDiscoveryResult;
 import org.elasticsearch.xpack.esql.datasources.spi.SplitProvider;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
+import org.elasticsearch.xpack.esql.datasources.spi.StorageProviderFactory;
 import org.elasticsearch.xpack.esql.plan.physical.ExternalSourceExec;
 import org.elasticsearch.xpack.esql.plan.physical.PhysicalPlan;
 
@@ -37,6 +43,9 @@ import java.time.Instant;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.not;
@@ -353,6 +362,83 @@ public class SplitDiscoveryPhaseErrorTests extends ESTestCase {
         );
 
         assertNull(e.getCause());
+    }
+
+    /**
+     * P3 pin: when the async paged-discovery cache probe fails while acquiring a storage provider, the
+     * exception runs on the discovery executor and reaches {@link SplitDiscoveryPhase}'s source-specific
+     * listener failure wrapper rather than escaping synchronously on the caller ({@code SEARCH}) thread.
+     */
+    public void testAsyncCacheProbeFailureReachesSourceSpecificWrapper() throws Exception {
+        String path = "s3://secret-bucket/data/*.parquet";
+        FileList truncated = GlobExpander.truncatedFileListOf(
+            List.of(new StorageEntry(StoragePath.of("s3://secret-bucket/data/part-0.parquet"), 10, Instant.EPOCH)),
+            path
+        );
+        ExternalSourceExec exec = new ExternalSourceExec(
+            SRC,
+            path,
+            "parquet",
+            List.of(fieldAttr("id", DataType.LONG)),
+            Map.of("schema_resolution", "first_file_wins"),
+            Map.of(),
+            null,
+            null
+        ).withFileList(truncated);
+
+        Settings cacheSettings = Settings.builder()
+            .put("esql.external.cache.enabled", true)
+            .put("esql.external.cache.size", "10mb")
+            .put("esql.external.cache.listing.ttl", "5m")
+            .build();
+        Thread callerThread = Thread.currentThread();
+        ExecutorService io = Executors.newSingleThreadExecutor();
+        try (
+            ExternalSourceCacheService cache = new ExternalSourceCacheService(cacheSettings);
+            StorageProviderRegistry reg = new StorageProviderRegistry(Settings.EMPTY)
+        ) {
+            reg.registerFactory("s3", StorageProviderFactory.noConfigKeys(() -> {
+                assertNotSame("provider probe must not run on caller thread", callerThread, Thread.currentThread());
+                throw new IllegalStateException("Unable to build client for s3://secret-bucket/data/");
+            }));
+            DatasetListingService ls = new DatasetListingService(cacheSettings, cache, null, null, null);
+            FileSplitProvider fsp = new FileSplitProvider(
+                FileSplitProvider.DEFAULT_TARGET_SPLIT_SIZE,
+                new DecompressionCodecRegistry(),
+                reg,
+                null,
+                Settings.EMPTY,
+                null,
+                ls,
+                null
+            );
+
+            PlainActionFuture<SplitDiscoveryPhase.Result> future = new PlainActionFuture<>();
+            SplitDiscoveryPhase.resolveExternalSplitsWithStatsAsync(
+                exec,
+                Map.of("parquet", testFactory(fsp)),
+                1024,
+                () -> false,
+                List.of(),
+                5,
+                PlanningMemory.NONE,
+                1,
+                TransportVersion.current(),
+                true,
+                true,
+                io,
+                future
+            );
+
+            ElasticsearchException e = expectThrows(ElasticsearchException.class, () -> future.actionGet(10, TimeUnit.SECONDS));
+            assertThat(e.getMessage(), containsString("*.parquet"));
+            assertThat(e.getMessage(), containsString("parquet"));
+            assertThat(e.getMessage(), containsString("IllegalStateException"));
+            assertThat(e.getMessage(), not(containsString("secret-bucket")));
+            assertNull(e.getCause());
+        } finally {
+            terminate(io);
+        }
     }
 
     // -- helpers --

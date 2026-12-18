@@ -9,12 +9,15 @@
 
 package org.elasticsearch.ingest.attachment;
 
+import org.elasticsearch.common.breaker.CircuitBreakingException;
+
 import java.io.IOException;
 import java.io.Writer;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Objects;
+import java.util.function.LongConsumer;
 
 /**
  * Collects Tika's extracted text in fixed-size chunks, so the full text only exists once, as the final {@link String}.
@@ -22,6 +25,10 @@ import java.util.Objects;
  * Tika's {@code parseToString} grows a {@code StringWriter} (up to 3x the text), copies it into a {@code String}, and the processor copied
  * it again to {@code trim()} it. Here each full chunk becomes a {@code String} (Latin-1 where possible), and {@link #toTrimmedString()}
  * joins them with a single allocation. Not thread safe.
+ * <p>
+ * Each chunk's bytes are passed to a charge hook before the chunk is allocated. If the hook trips a circuit breaker, the writer drops its
+ * chunks and fails every later write with the same exception, because Tika's parsers sometimes swallow exceptions from the handler;
+ * {@link #ensureNotTripped()} surfaces the trip once parsing is done.
  */
 final class ChunkedTextWriter extends Writer {
 
@@ -30,21 +37,29 @@ final class ChunkedTextWriter extends Writer {
     static final int INITIAL_BUFFER_SIZE = 256;
 
     private final int chunkSize;
+    private final LongConsumer chargeChunk;
     private char[] buffer;
     private int bufferLength;
     private List<String> chunks = new ArrayList<>();
     private long length;
-
-    ChunkedTextWriter() {
-        this(DEFAULT_CHUNK_SIZE);
-    }
+    private long chunkBytes;
+    private boolean allLatin1 = true;
+    private CircuitBreakingException tripped;
 
     ChunkedTextWriter(int chunkSize) {
+        this(chunkSize, bytes -> {});
+    }
+
+    /**
+     * @param chargeChunk called with the bytes of each chunk before it is allocated; may throw {@link CircuitBreakingException}
+     */
+    ChunkedTextWriter(int chunkSize, LongConsumer chargeChunk) {
         if (chunkSize <= 0) {
             throw new IllegalArgumentException("chunk size must be positive but was [" + chunkSize + "]");
         }
         this.chunkSize = chunkSize;
         this.buffer = new char[Math.min(INITIAL_BUFFER_SIZE, chunkSize)];
+        this.chargeChunk = chargeChunk;
     }
 
     @Override
@@ -100,14 +115,55 @@ final class ChunkedTextWriter extends Writer {
 
     private void sealBuffer() {
         if (bufferLength > 0) {
+            boolean latin1 = isLatin1(buffer, bufferLength);
+            long bytes = latin1 ? bufferLength : 2L * bufferLength;
+            try {
+                chargeChunk.accept(bytes);
+            } catch (CircuitBreakingException e) {
+                tripped = e;
+                chunks = null;
+                throw e;
+            }
             chunks.add(new String(buffer, 0, bufferLength));
+            chunkBytes += bytes;
+            allLatin1 &= latin1;
             bufferLength = 0;
         }
+    }
+
+    private static boolean isLatin1(char[] chars, int length) {
+        for (int i = 0; i < length; i++) {
+            if (chars[i] > 0xFF) {
+                return false;
+            }
+        }
+        return true;
     }
 
     /** Number of chars written so far, untrimmed. */
     long length() {
         return length;
+    }
+
+    /** Bytes held by the chunks, as passed to the charge hook. Includes chars still buffered, which are sealed into a chunk first. */
+    long chunkBytes() {
+        ensureOpen();
+        sealBuffer();
+        return chunkBytes;
+    }
+
+    /** An upper bound of the bytes {@link #toTrimmedString()} allocates for its result. */
+    long trimmedStringBytes() {
+        ensureOpen();
+        sealBuffer();
+        return allLatin1 ? length : 2L * length;
+    }
+
+    /** Throws the {@link CircuitBreakingException} the charge hook threw, if any, even if Tika swallowed it. */
+    void ensureNotTripped() {
+        if (tripped != null) {
+            throw tripped;
+        }
     }
 
     /**
@@ -191,6 +247,7 @@ final class ChunkedTextWriter extends Writer {
     }
 
     private void ensureOpen() {
+        ensureNotTripped();
         if (chunks == null) {
             throw new IllegalStateException("text was already collected");
         }

@@ -17,7 +17,7 @@ There are three ways to trigger flakiness detection. All of them share the same 
 
 Runs on every pull request. No action needed — the PR build includes the `flakiness-detection` sub-pipeline.
 
-It reports rather than blocks, unless your team opted in or blocking is enabled for all PRs - see [Blocking](#blocking).
+Proven flakiness fails the PR build - see [Blocking](#blocking).
 
 The pipeline compares the PR branch against its merge base and selects:
 - **Changed tests** — every test file (`*Tests.java`, `*IT.java`, `*.yml` under `src/yamlRestTest/resources/`) added or modified in the PR.
@@ -163,7 +163,7 @@ Runs **after** the batches complete. Reads JUnit XML written by Gradle (`*/build
 | File                                 | Responsibility                                                                                                                                                                                                                                                                                                                                             |
 |--------------------------------------|------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | `analyzer/junit-reports-analyzer.ts` | Walk the workspace for JUnit XML, stream-parse via `sax`, classify failures, produce `FlakinessReport`. Streaming keeps peak memory bounded by test count (not file size), so the analyze step survives K8s agents even when a report grows into the hundreds of MiB. Pure; takes an optional `minMtimeMs` to skip pre-existing reports during local runs, and an optional non-blocking list (defaults to `NON_BLOCKING_TESTS`; see below). |
-| `analyzer/render.ts`                 | `FlakinessReport → markdown`, with a "Non-blocking failures" section for failing tests on that list. `severity()` derives the Buildkite annotation style. |
+| `analyzer/render.ts`                 | `FlakinessReport → markdown`, with a "Non-blocking failures" section for failing tests on that list and a note under each table naming its iteration-dependent rows. `severity()` derives the Buildkite annotation style. |
 
 Failure classification (`classifyFailure`):
 
@@ -179,6 +179,14 @@ This mirrors the failure shapes randomised-runner emits when `@TimeoutSuite` fir
 
 An `assertion`, `error` or `other` failure of a test on the non-blocking list (see "Blocking") is counted as an exempted failure instead of a real one.
 Suite-timeout and temp-dir-exhausted markers are handled as above whether the test is listed or not.
+
+The analyzer also marks a `(class, method)` row as iteration-dependent when its failures look caused by state a test leaves behind, such as an index in a suite-scoped cluster or a static field, rather than by flakiness.
+Only counted cases are considered: passes, and `assertion`, `error` or `other` failures, whether real or exempted; skipped cases and suite-timeout or temp-dir-exhausted markers are ignored.
+A row is iteration-dependent when, in every report file with counted cases for it, the first counted case passes and every later one fails, and it has at least two failures in total.
+Files are judged separately because an iteration count above the per-run cap is split across several Gradle runs, and in each run's fresh suite the test passes its first iteration again.
+The flag is informational only: it changes no count, outcome, severity or table, and `render.ts` only adds a note under the "Failures by test" and "Non-blocking failures" tables naming up to 10 of the rows of that table that have it.
+Only the `test` and `internalClusterTest` kinds can ever match, since they repeat with `-Dtests.iters`, which puts all iterations of a method in one Gradle run into one report file.
+The REST and YAML kinds repeat by re-running Gradle, so each of their report files holds one case per method, and a failing case is always the first counted case of its file.
 
 ## Observability
 
@@ -285,7 +293,7 @@ been removed.
 
 ## Blocking
 
-By default the pipeline reports and never blocks a PR: `never-fail.sh` exits 0 whatever the tests did, because Buildkite's GitHub commit-status integration mirrors step state and ignores `soft_failed`, so annotating is the only way to report a failure without reddening the PR.
+Without a blocking rule the pipeline reports and never blocks a PR: `never-fail.sh` exits 0 whatever the tests did, because Buildkite's GitHub commit-status integration mirrors step state and ignores `soft_failed`, so annotating is the only way to report a failure without reddening the PR.
 Proven flakiness fails the build in three cases, checked in this order:
 
 1. A non-PR build, i.e. the manually-triggered pipeline, whatever the labels or the switch below say. Someone asked for these exact classes to be checked, so the build reports proven flakiness as a failure.

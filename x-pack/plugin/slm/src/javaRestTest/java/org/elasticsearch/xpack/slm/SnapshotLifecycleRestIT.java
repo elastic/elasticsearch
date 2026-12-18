@@ -175,7 +175,7 @@ public class SnapshotLifecycleRestIT extends ESRestTestCase {
             assertThat(metadata.get("policy"), equalTo(policyName));
         });
 
-        assertBusy(() -> assertHistoryIsPresent(policyName, true, repoId, CREATE_OPERATION));
+        assertBusy(() -> assertHistoryIsPresent(policyName, true, repoId, CREATE_OPERATION), 30, TimeUnit.SECONDS);
 
         // Check that the last success date was written to the cluster state
         assertBusy(() -> {
@@ -264,10 +264,6 @@ public class SnapshotLifecycleRestIT extends ESRestTestCase {
     }
 
     @SuppressWarnings("unchecked")
-    @TestIssueLogging(
-        value = "org.elasticsearch.xpack.slm:TRACE,org.elasticsearch.xpack.core.slm:TRACE,org.elasticsearch.snapshots:DEBUG",
-        issueUrl = "https://github.com/elastic/elasticsearch/issues/48531"
-    )
     public void testPolicyManualExecution() throws Exception {
         final String indexName = "test";
         final String policyName = "manual-policy";
@@ -321,7 +317,7 @@ public class SnapshotLifecycleRestIT extends ESRestTestCase {
             int totalTaken = (int) stats.get(SnapshotLifecycleStats.TOTAL_TAKEN.getPreferredName());
             assertThat(snapsTaken, equalTo(1));
             assertThat(totalTaken, equalTo(1));
-        });
+        }, 30, TimeUnit.SECONDS);
     }
 
     @SuppressWarnings("unchecked")

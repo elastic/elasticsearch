@@ -9,6 +9,8 @@
 
 package fixture.gcs;
 
+import fixture.gcs.GoogleCloudStorageHttpHandler.ListFieldsMode;
+
 import com.sun.net.httpserver.Headers;
 import com.sun.net.httpserver.HttpContext;
 import com.sun.net.httpserver.HttpExchange;
@@ -66,13 +68,16 @@ public class GoogleCloudStorageHttpHandlerTests extends ESTestCase {
     public void testRejectsBadUri() {
         assertEquals(
             NOT_FOUND.getStatus(),
-            handleRequest(new GoogleCloudStorageHttpHandler("bucket"), randomFrom("GET", "PUT", "POST", "DELETE", "HEAD"), "/not-in-bucket")
-                .status()
+            handleRequest(
+                new GoogleCloudStorageHttpHandler("bucket", ListFieldsMode.OPTIONAL),
+                randomFrom("GET", "PUT", "POST", "DELETE", "HEAD"),
+                "/not-in-bucket"
+            ).status()
         );
     }
 
     public void testCheckEndpoint() {
-        final var handler = new GoogleCloudStorageHttpHandler("bucket");
+        final var handler = new GoogleCloudStorageHttpHandler("bucket", ListFieldsMode.OPTIONAL);
 
         assertEquals(
             RestStatus.OK,
@@ -82,7 +87,7 @@ public class GoogleCloudStorageHttpHandlerTests extends ESTestCase {
 
     public void testSimpleObjectOperations() {
         final var bucket = randomAlphaOfLength(10);
-        final var handler = new GoogleCloudStorageHttpHandler(bucket);
+        final var handler = new GoogleCloudStorageHttpHandler(bucket, ListFieldsMode.OPTIONAL);
         final var blobName = "path/" + randomAlphaOfLength(10);
 
         assertEquals(NOT_FOUND, getBlobContents(handler, bucket, blobName, null, null).restStatus());
@@ -151,7 +156,7 @@ public class GoogleCloudStorageHttpHandlerTests extends ESTestCase {
 
     public void testGetWithBytesRange() {
         final var bucket = randomIdentifier();
-        final var handler = new GoogleCloudStorageHttpHandler(bucket);
+        final var handler = new GoogleCloudStorageHttpHandler(bucket, ListFieldsMode.OPTIONAL);
         final var blobName = randomIdentifier("blob_name_");
         final var blobBytes = randomBytesReference(256);
 
@@ -209,7 +214,7 @@ public class GoogleCloudStorageHttpHandlerTests extends ESTestCase {
 
     public void testZeroLengthObjectGets() {
         final var bucket = randomIdentifier();
-        final var handler = new GoogleCloudStorageHttpHandler(bucket);
+        final var handler = new GoogleCloudStorageHttpHandler(bucket, ListFieldsMode.OPTIONAL);
         final var blobName = randomIdentifier("blob_name_");
         final var blobBytes = BytesArray.EMPTY;
 
@@ -236,7 +241,7 @@ public class GoogleCloudStorageHttpHandlerTests extends ESTestCase {
 
     public void testXmlApiHeadObject() {
         final var bucket = randomIdentifier();
-        final var handler = new GoogleCloudStorageHttpHandler(bucket);
+        final var handler = new GoogleCloudStorageHttpHandler(bucket, ListFieldsMode.OPTIONAL);
         final var blobName = randomIdentifier("blob_name_");
         final var blobBytes = randomBytesReference(256);
         assertEquals(RestStatus.OK, executeUpload(handler, bucket, blobName, blobBytes, 0L).restStatus());
@@ -258,7 +263,7 @@ public class GoogleCloudStorageHttpHandlerTests extends ESTestCase {
 
     public void testXmlApiGetObject() {
         final var bucket = randomIdentifier();
-        final var handler = new GoogleCloudStorageHttpHandler(bucket);
+        final var handler = new GoogleCloudStorageHttpHandler(bucket, ListFieldsMode.OPTIONAL);
         final var blobName = randomIdentifier("blob_name_");
         final var blobBytes = randomBytesReference(256);
         assertEquals(RestStatus.OK, executeUpload(handler, bucket, blobName, blobBytes, 0L).restStatus());
@@ -330,7 +335,7 @@ public class GoogleCloudStorageHttpHandlerTests extends ESTestCase {
 
     public void testResumableUpload() {
         final var bucket = randomIdentifier();
-        final var handler = new GoogleCloudStorageHttpHandler(bucket);
+        final var handler = new GoogleCloudStorageHttpHandler(bucket, ListFieldsMode.OPTIONAL);
         final var blobName = randomIdentifier("blob_name_");
 
         final var createUploadResponse = handleRequest(
@@ -402,7 +407,7 @@ public class GoogleCloudStorageHttpHandlerTests extends ESTestCase {
 
     public void testMultipartUploadWithPlainBody() {
         final var bucket = randomIdentifier();
-        final var handler = new GoogleCloudStorageHttpHandler(bucket);
+        final var handler = new GoogleCloudStorageHttpHandler(bucket, ListFieldsMode.OPTIONAL);
         final var blobName = randomIdentifier("blob_name_");
         final var bytes = randomBytesReference(randomIntBetween(100, 5_000));
 
@@ -415,7 +420,7 @@ public class GoogleCloudStorageHttpHandlerTests extends ESTestCase {
 
     public void testMultipartUploadWithCompressedBodyFails() {
         final var bucket = randomIdentifier();
-        final var handler = new GoogleCloudStorageHttpHandler(bucket);
+        final var handler = new GoogleCloudStorageHttpHandler(bucket, ListFieldsMode.OPTIONAL);
         final var blobName = randomIdentifier("blob_name_");
         final var bytes = randomBytesReference(randomIntBetween(100, 5_000));
 
@@ -425,7 +430,7 @@ public class GoogleCloudStorageHttpHandlerTests extends ESTestCase {
 
     public void testIfGenerationMatch_MultipartUpload() {
         final var bucket = randomIdentifier();
-        final var handler = new GoogleCloudStorageHttpHandler(bucket);
+        final var handler = new GoogleCloudStorageHttpHandler(bucket, ListFieldsMode.OPTIONAL);
         final var blobName = randomIdentifier("blob_name_");
 
         assertEquals(
@@ -491,7 +496,7 @@ public class GoogleCloudStorageHttpHandlerTests extends ESTestCase {
 
     public void testIfGenerationMatch_ResumableUpload() {
         final var bucket = randomIdentifier();
-        final var handler = new GoogleCloudStorageHttpHandler(bucket);
+        final var handler = new GoogleCloudStorageHttpHandler(bucket, ListFieldsMode.OPTIONAL);
         final var blobName = randomIdentifier("blob_name_");
 
         assertEquals(
@@ -557,7 +562,7 @@ public class GoogleCloudStorageHttpHandlerTests extends ESTestCase {
 
     public void testIfGenerationMatch_GetObject() {
         final var bucket = randomIdentifier();
-        final var handler = new GoogleCloudStorageHttpHandler(bucket);
+        final var handler = new GoogleCloudStorageHttpHandler(bucket, ListFieldsMode.OPTIONAL);
         final var blobName = randomIdentifier("blob_name_");
 
         assertEquals(
@@ -590,7 +595,7 @@ public class GoogleCloudStorageHttpHandlerTests extends ESTestCase {
 
     public void testListObjectsWithPrefix() {
         final var bucket = randomIdentifier();
-        final var handler = new GoogleCloudStorageHttpHandler(bucket);
+        final var handler = new GoogleCloudStorageHttpHandler(bucket, ListFieldsMode.OPTIONAL);
 
         final int numberOfFiles = randomIntBetween(1, 100);
         final int numberWithMatchingPrefix = randomIntBetween(0, numberOfFiles);
@@ -622,7 +627,7 @@ public class GoogleCloudStorageHttpHandlerTests extends ESTestCase {
 
     public void testListObjectsWithPrefixAndDelimiter() {
         final var bucket = randomIdentifier();
-        final var handler = new GoogleCloudStorageHttpHandler(bucket);
+        final var handler = new GoogleCloudStorageHttpHandler(bucket, ListFieldsMode.OPTIONAL);
         final var delimiter = randomFrom("/", ".", "+", "\\");
         final var prefix = randomBoolean() ? "" : randomIdentifier() + delimiter;
 
@@ -664,7 +669,7 @@ public class GoogleCloudStorageHttpHandlerTests extends ESTestCase {
      */
     public void testListObjectsExampleFromDocumentation() {
         final var bucket = randomIdentifier();
-        final var handler = new GoogleCloudStorageHttpHandler(bucket);
+        final var handler = new GoogleCloudStorageHttpHandler(bucket, ListFieldsMode.OPTIONAL);
 
         Stream.of("a/b", "a/c", "d", "e", "e/f", "e/g/h")
             .forEach(
@@ -694,6 +699,94 @@ public class GoogleCloudStorageHttpHandlerTests extends ESTestCase {
         );
         // note this differs from the example, but third party test indicates this is what we get back
         assertEquals(Set.of("e/g/"), new HashSet<>(jsonMapView.get("prefixes")));
+    }
+
+    public void testListObjectsWithFieldMask() {
+        final var bucket = randomIdentifier();
+        final var handler = new GoogleCloudStorageHttpHandler(bucket, ListFieldsMode.OPTIONAL);
+
+        final Set<String> blobNames = Set.of("a/b", "c", "d", "e");
+        blobNames.forEach(
+            path -> assertEquals(
+                RestStatus.OK,
+                executeUpload(handler, bucket, path, randomBytesReference(randomIntBetween(100, 5_000)), null).restStatus()
+            )
+        );
+
+        // exactly what the Java client sends for BlobListOption.fields(NAME, SIZE)
+        XContentTestUtils.JsonMapView listing = listBlobsWithFields(
+            handler,
+            bucket,
+            "/",
+            null,
+            "nextPageToken,prefixes,items/bucket,items/name,items/size",
+            null
+        );
+        assertNull(listing.get("kind"));
+        assertEquals(Set.of("a/"), new HashSet<>(listing.get("prefixes")));
+        final List<?> items = listing.get("items");
+        assertEquals(Set.of("c", "d", "e"), items.stream().map(i -> ((Map<?, ?>) i).get("name")).collect(Collectors.toSet()));
+        for (Object item : items) {
+            assertEquals(Set.of("bucket", "name", "size"), ((Map<?, ?>) item).keySet());
+        }
+
+        // paging still works with the mask, because it keeps the page token
+        final Set<String> pagedNames = new HashSet<>();
+        String pageToken = null;
+        do {
+            listing = listBlobsWithFields(handler, bucket, null, 1, "nextPageToken,prefixes,items/bucket,items/name,items/size", pageToken);
+            for (Object item : (List<?>) listing.get("items")) {
+                assertEquals(Set.of("bucket", "name", "size"), ((Map<?, ?>) item).keySet());
+                pagedNames.add((String) ((Map<?, ?>) item).get("name"));
+            }
+            pageToken = listing.get("nextPageToken");
+        } while (pageToken != null);
+        assertEquals(blobNames, pagedNames);
+    }
+
+    public void testSupportedListFields() {
+        // for any other mask, failAndThrow fails the whole test from another thread, so expectThrows can't check it; test the rule directly
+        assertTrue(GoogleCloudStorageHttpHandler.isSupportedListFields(null, ListFieldsMode.OPTIONAL));
+        assertFalse(GoogleCloudStorageHttpHandler.isSupportedListFields(null, ListFieldsMode.REQUIRED));
+        for (ListFieldsMode mode : ListFieldsMode.values()) {
+            assertTrue(
+                GoogleCloudStorageHttpHandler.isSupportedListFields("nextPageToken,prefixes,items/bucket,items/name,items/size", mode)
+            );
+            assertTrue(
+                GoogleCloudStorageHttpHandler.isSupportedListFields("items/size,items/name,items/bucket,prefixes,nextPageToken", mode)
+            );
+            for (String fields : List.of(
+                "*",
+                "",
+                "items/name",
+                "nextPageToken,items/name",
+                "nextPageToken,prefixes,items/bucket,items/name,items/size,items/updated",
+                "nextPageToken,prefixes,items/bucket,items/name,items/size,",
+                "nextPageToken,prefixes,items(bucket,name,size)"
+            )) {
+                assertFalse(fields, GoogleCloudStorageHttpHandler.isSupportedListFields(fields, mode));
+            }
+        }
+    }
+
+    private static XContentTestUtils.JsonMapView listBlobsWithFields(
+        GoogleCloudStorageHttpHandler handler,
+        String bucket,
+        @Nullable String delimiter,
+        @Nullable Integer maxResults,
+        String fields,
+        @Nullable String pageToken
+    ) {
+        final TestHttpResponse response = handleRequest(
+            handler,
+            "GET",
+            "/storage/v1/b/"
+                + bucket
+                + "/o"
+                + generateQueryString("delimiter", delimiter, "maxResults", maxResults, "fields", fields, "pageToken", pageToken)
+        );
+        assertEquals(RestStatus.OK, response.restStatus());
+        return XContentTestUtils.createJsonMapView(new ByteArrayInputStream(BytesReference.toBytes(response.body())));
     }
 
     public void testMethodBucketObjectPattern() {

@@ -263,6 +263,94 @@ public class EscfFillingBatchBuilderTests extends ESTestCase {
         }
     }
 
+    /**
+     * A partially written row that is aborted is dropped from the built batch, and the indices returned by
+     * {@code commitRow} are the rows' indices in that batch.
+     */
+    public void testAbortedRowIsDropped() throws IOException {
+        try (EscfFillingBatchBuilder builder = newBuilder()) {
+            int a = builder.leafField("a", ROOT);
+            int b = builder.leafField("b", ROOT);
+            builder.longField(a, 1);
+            assertEquals(0, builder.commitRow());
+
+            builder.longField(a, 2);
+            builder.stringField(b, "aborted");
+            builder.abortRow();
+            assertFalse("an aborted row must not count as the current row", builder.hasValue(a));
+            assertEquals(1, builder.docCount());
+
+            builder.longField(a, 3);
+            builder.booleanField(b, true);
+            assertEquals(1, builder.commitRow());
+            assertEquals(2, builder.docCount());
+
+            try (EscfBatch batch = builder.build()) {
+                assertEquals(2, batch.docCount());
+                assertEquals(Map.of("a", 1), renderRow(batch, 0));
+                assertEquals(Map.of("a", 3, "b", true), renderRow(batch, 1));
+            }
+        }
+    }
+
+    /** A row aborted while streaming an array leaves the column writable by the next row. */
+    public void testAbortRowWithOpenArray() throws IOException {
+        try (EscfFillingBatchBuilder builder = newBuilder()) {
+            int a = builder.leafField("a", ROOT);
+            EscfColumnBuilder values = builder.beginArray(a);
+            values.appendLong(1);
+            builder.abortRow();
+
+            values = builder.beginArray(a);
+            values.appendLong(2);
+            values.endArray();
+            builder.commitRow();
+
+            try (EscfBatch batch = builder.build()) {
+                assertEquals(1, batch.docCount());
+                assertEquals(Map.of("a", List.of(2)), renderRow(batch, 0));
+            }
+        }
+    }
+
+    /** Aborted rows of a fill range are dropped, and the fill still covers the committed rows around them. */
+    public void testAbortRowInFillRange() throws IOException {
+        try (EscfFillingBatchBuilder builder = newBuilder()) {
+            int a = builder.leafField("a", ROOT);
+            int b = builder.leafField("b", ROOT);
+            int fillFrom = builder.prepareFill();
+            builder.abortRow();
+            builder.longField(a, 1);
+            builder.commitRow();
+            builder.longField(a, 2);
+            builder.abortRow();
+            builder.longField(a, 3);
+            builder.commitRow();
+            builder.fillString(b, "shared", fillFrom);
+
+            try (EscfBatch batch = builder.build()) {
+                assertEquals(2, batch.docCount());
+                assertEquals(Map.of("a", 1, "b", "shared"), renderRow(batch, 0));
+                assertEquals(Map.of("a", 3, "b", "shared"), renderRow(batch, 1));
+            }
+        }
+    }
+
+    /** A batch whose rows were all aborted is empty. */
+    public void testAllRowsAborted() {
+        try (EscfFillingBatchBuilder builder = newBuilder()) {
+            int a = builder.leafField("a", ROOT);
+            builder.longField(a, 1);
+            builder.abortRow();
+            builder.abortRow();
+            assertEquals(0, builder.docCount());
+            try (EscfBatch batch = builder.build()) {
+                assertEquals(0, batch.docCount());
+                assertEquals(1, batch.schema().leafCount());
+            }
+        }
+    }
+
     /** {@code build()} hands the column buffers over to the batch, so a second call is rejected. */
     public void testBuildTwiceIsRejected() {
         try (EscfFillingBatchBuilder builder = newBuilder()) {

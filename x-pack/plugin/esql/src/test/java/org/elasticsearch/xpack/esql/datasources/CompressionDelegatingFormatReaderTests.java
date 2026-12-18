@@ -24,9 +24,6 @@ import org.elasticsearch.compute.operator.CloseableIterator;
 import org.elasticsearch.core.SuppressForbidden;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.esql.core.QlIllegalArgumentException;
-import org.elasticsearch.xpack.esql.core.expression.Attribute;
-import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
-import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.datasource.brotli.BrotliDecompressionCodec;
 import org.elasticsearch.xpack.esql.datasource.bzip2.Bzip2DecompressionCodec;
@@ -37,6 +34,7 @@ import org.elasticsearch.xpack.esql.datasource.ndjson.NdJsonFormatReader;
 import org.elasticsearch.xpack.esql.datasource.snappy.SnappyDecompressionCodec;
 import org.elasticsearch.xpack.esql.datasource.zstd.ZstdDecompressionCodec;
 import org.elasticsearch.xpack.esql.datasources.spi.AbstractTestStorageObject;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.DecompressionCodec;
 import org.elasticsearch.xpack.esql.datasources.spi.ErrorPolicy;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReadContext;
@@ -67,6 +65,8 @@ import java.util.NoSuchElementException;
 import java.util.Set;
 import java.util.zip.GZIPOutputStream;
 
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.datasetColumn;
+import static org.elasticsearch.xpack.esql.datasources.ExpandedColumnsFixtures.itemsWithQty;
 import static org.hamcrest.Matchers.instanceOf;
 
 /**
@@ -134,10 +134,7 @@ public class CompressionDelegatingFormatReaderTests extends ESTestCase {
         DrainSimulatingStorageObject.Tracking tracking = new DrainSimulatingStorageObject.Tracking();
         StorageObject object = DrainSimulatingStorageObject.create(compressed, tracking, StoragePath.of("s3://bucket/data.ndjson.gz"));
 
-        List<Attribute> schema = List.of(
-            new ReferenceAttribute(Source.EMPTY, "id", DataType.LONG),
-            new ReferenceAttribute(Source.EMPTY, "name", DataType.KEYWORD)
-        );
+        List<DatasetField> schema = List.of(datasetColumn("id", DataType.LONG, false), datasetColumn("name", DataType.KEYWORD, false));
         FormatReader reader = new CompressionDelegatingFormatReader(
             new NdJsonFormatReader(Settings.EMPTY, blockFactory, schema),
             new GzipDecompressionCodec()
@@ -179,10 +176,7 @@ public class CompressionDelegatingFormatReaderTests extends ESTestCase {
             new DrainSimulatingStorageObject.Tracking(),
             StoragePath.of("s3://bucket/data.csv.gz")
         );
-        List<Attribute> schema = List.of(
-            new ReferenceAttribute(Source.EMPTY, "a", DataType.KEYWORD),
-            new ReferenceAttribute(Source.EMPTY, "b", DataType.KEYWORD)
-        );
+        List<DatasetField> schema = List.of(datasetColumn("a", DataType.KEYWORD, false), datasetColumn("b", DataType.KEYWORD, false));
         FormatReader reader = new CompressionDelegatingFormatReader(new CsvFormatReader(blockFactory), new GzipDecompressionCodec())
             .withHeaderBindingByProvenance(true);
         assertThat(reader, Matchers.instanceOf(CompressionDelegatingFormatReader.class));
@@ -213,10 +207,7 @@ public class CompressionDelegatingFormatReaderTests extends ESTestCase {
         DrainSimulatingStorageObject.Tracking tracking = new DrainSimulatingStorageObject.Tracking();
         StorageObject object = DrainSimulatingStorageObject.create(compressed, tracking, StoragePath.of("s3://bucket/data.csv.gz"));
 
-        List<Attribute> schema = List.of(
-            new ReferenceAttribute(Source.EMPTY, "id", DataType.LONG),
-            new ReferenceAttribute(Source.EMPTY, "name", DataType.KEYWORD)
-        );
+        List<DatasetField> schema = List.of(datasetColumn("id", DataType.LONG, false), datasetColumn("name", DataType.KEYWORD, false));
         FormatReader reader = new CompressionDelegatingFormatReader(new CsvFormatReader(blockFactory), new GzipDecompressionCodec());
         FormatReadContext context = FormatReadContext.builder()
             .projectedColumns(List.of("id", "name"))
@@ -306,11 +297,8 @@ public class CompressionDelegatingFormatReaderTests extends ESTestCase {
         );
     }
 
-    private static List<Attribute> idNameSchema() {
-        return List.of(
-            new ReferenceAttribute(Source.EMPTY, "id", DataType.LONG),
-            new ReferenceAttribute(Source.EMPTY, "name", DataType.KEYWORD)
-        );
+    private static List<DatasetField> idNameSchema() {
+        return List.of(datasetColumn("id", DataType.LONG, false), datasetColumn("name", DataType.KEYWORD, false));
     }
 
     private static byte[] largeCsvOrTsv(char delimiter) {
@@ -739,8 +727,8 @@ public class CompressionDelegatingFormatReaderTests extends ESTestCase {
             new GzipDecompressionCodec()
         );
 
-        List<Attribute> compressedSchema = reader.metadata(object).schema();
-        List<Attribute> plainSchema = new CsvFormatReader(blockFactory).withSchemaSampleBytes(96 * 1024)
+        List<DatasetField> compressedSchema = reader.metadata(object).schema();
+        List<DatasetField> plainSchema = new CsvFormatReader(blockFactory).withSchemaSampleBytes(96 * 1024)
             .metadata(new ByteArrayStorageObject(StoragePath.of("memory://data.csv"), plain, 0, plain.length))
             .schema();
         assertEquals(plainSchema.size(), compressedSchema.size());
@@ -837,6 +825,70 @@ public class CompressionDelegatingFormatReaderTests extends ESTestCase {
         public FormatReader withBlockFactory(BlockFactory blockFactory) {
             BlockFactoryRecordingFormatReader configured = new BlockFactoryRecordingFormatReader();
             configured.lastFactory = blockFactory;
+            return configured;
+        }
+
+        @Override
+        public SourceMetadata metadata(StorageObject object) {
+            return new SimpleSourceMetadata(List.of(), "csv", object.path().toString());
+        }
+
+        @Override
+        public CloseableIterator<Page> read(StorageObject object, FormatReadContext context) {
+            throw new UnsupportedOperationException("not used by this test");
+        }
+
+        @Override
+        public String formatName() {
+            return "csv";
+        }
+
+        @Override
+        public List<String> fileExtensions() {
+            return List.of(".csv");
+        }
+
+        @Override
+        public void close() {}
+    }
+
+    /**
+     * The wrapper forwards withExpansion to the reader it wraps. Without that, the interface default would answer and refuse
+     * every compressed file of a scan that expands.
+     */
+    public void testWithExpansionReachesTheInnerReader() {
+        ExpansionRecordingFormatReader inner = new ExpansionRecordingFormatReader();
+        FormatReader delegating = new CompressionDelegatingFormatReader(inner, new GzipDecompressionCodec());
+        DatasetField items = itemsWithQty(DataType.LONG);
+
+        FormatReader configured = delegating.withExpansion(List.of(items));
+
+        assertThat(
+            "the result must stay wrapped, or the decompression is lost",
+            configured,
+            instanceOf(CompressionDelegatingFormatReader.class)
+        );
+        FormatReader unwrapped = ((CompressionDelegatingFormatReader) configured).unwrap();
+        assertEquals(List.of(items), ((ExpansionRecordingFormatReader) unwrapped).columns);
+        assertSame("no expansion keeps the wrapper", delegating, delegating.withExpansion(List.of()));
+    }
+
+    /** Records the columns to expand on a new instance, so the wrapper has to wrap that instance again. */
+    private static class ExpansionRecordingFormatReader implements NoConfigFormatReader {
+        List<DatasetField> columns = List.of();
+
+        @Override
+        public RowPositionStrategy rowPositionStrategy() {
+            return PassThroughRowPositionStrategy.INSTANCE;
+        }
+
+        @Override
+        public FormatReader withExpansion(List<DatasetField> newColumns) {
+            if (newColumns.isEmpty()) {
+                return this;
+            }
+            ExpansionRecordingFormatReader configured = new ExpansionRecordingFormatReader();
+            configured.columns = newColumns;
             return configured;
         }
 

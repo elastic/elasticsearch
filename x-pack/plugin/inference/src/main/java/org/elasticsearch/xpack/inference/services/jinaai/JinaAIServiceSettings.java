@@ -28,6 +28,7 @@ import org.elasticsearch.xpack.inference.services.settings.FilteredXContentObjec
 import org.elasticsearch.xpack.inference.services.settings.RateLimitSettings;
 
 import java.io.IOException;
+import java.net.URI;
 import java.util.Map;
 import java.util.Objects;
 import java.util.function.Supplier;
@@ -35,12 +36,15 @@ import java.util.function.Supplier;
 import static org.elasticsearch.xpack.inference.common.parser.StatefulValue.applyUpdate;
 import static org.elasticsearch.xpack.inference.common.parser.StringParser.validateStringIsNotNullOrEmpty;
 import static org.elasticsearch.xpack.inference.services.ServiceFields.MODEL_ID;
+import static org.elasticsearch.xpack.inference.services.ServiceFields.URL;
+import static org.elasticsearch.xpack.inference.services.ServiceUtils.createUri;
+import static org.elasticsearch.xpack.inference.services.jinaai.JinaAIService.JINA_AI_CUSTOM_URL_SUPPORT_ADDED;
 import static org.elasticsearch.xpack.inference.services.jinaai.JinaAIService.JINA_AI_EMBEDDING_REFACTOR;
 
 /**
- * Abstract base for all JinaAI task-specific service settings. Holds the fields shared across every JinaAI task (model identity and
- * rate limiting) together with the parsing, serialization, and update machinery that would otherwise be duplicated. Task-specific
- * subclasses contribute only their own additional fields.
+ * Abstract base for all JinaAI task-specific service settings. Holds the fields shared across every JinaAI task (model identity, an
+ * optional custom endpoint url and rate limiting) together with the parsing, serialization, and update machinery that would otherwise
+ * be duplicated. Task-specific subclasses contribute only their own additional fields.
  */
 public abstract class JinaAIServiceSettings extends FilteredXContentObject implements ServiceSettings {
 
@@ -48,7 +52,7 @@ public abstract class JinaAIServiceSettings extends FilteredXContentObject imple
     public static final RateLimitSettings DEFAULT_RATE_LIMIT_SETTINGS = new RateLimitSettings(2_000);
 
     /**
-     * Builds an {@link ObjectParser} for JinaAI service settings, wiring the common fields (model_id, rate_limit) and the
+     * Builds an {@link ObjectParser} for JinaAI service settings, wiring the common fields (model_id, url, rate_limit) and the
      * {@code api_key} no-op.
      */
     public static <B extends Builder<? extends JinaAIServiceSettings>> ObjectParser<B, ConfigurationParseContext> buildCommonParser(
@@ -63,29 +67,34 @@ public abstract class JinaAIServiceSettings extends FilteredXContentObject imple
             Builder::setRateLimitSettings
         ).build();
         parser.declareString(Builder::setModelId, new ParseField(MODEL_ID));
+        parser.declareString(Builder::setUrl, new ParseField(URL));
         return parser;
     }
 
     /**
      * Builds an {@link ObjectParser} for JinaAI update requests, wiring the {@code rate_limit} tri-state field and the
-     * {@code api_key} no-op. Immutable fields (such as {@code model_id}) are intentionally not declared so that a strict update parser
-     * rejects attempts to change them.
+     * {@code api_key} no-op. Immutable fields (such as {@code model_id} and {@code url}) are intentionally not declared so that a strict
+     * update parser rejects attempts to change them.
      */
     public static <U extends CommonUpdate> ObjectParser<U, Void> buildCommonUpdateParser(Supplier<U> updateSupplier) {
         return UpdateServiceSettingsOPBuilder.of(updateSupplier, CommonUpdate::setRateLimitSettings).build();
     }
 
     private final String modelId;
+    @Nullable
+    private final URI url;
     private final RateLimitSettings rateLimitSettings;
 
-    protected JinaAIServiceSettings(String modelId, @Nullable RateLimitSettings rateLimitSettings) {
+    protected JinaAIServiceSettings(String modelId, @Nullable URI url, @Nullable RateLimitSettings rateLimitSettings) {
         this.modelId = Objects.requireNonNull(modelId);
+        this.url = url;
         this.rateLimitSettings = Objects.requireNonNullElse(rateLimitSettings, DEFAULT_RATE_LIMIT_SETTINGS);
     }
 
     protected JinaAIServiceSettings(StreamInput in) throws IOException {
         if (in.getTransportVersion().supports(JINA_AI_EMBEDDING_REFACTOR) == false) {
-            // URI is no longer part of service settings since it's only used for testing
+            // Before the refactor the url was serialized here. This slot is left unused; the url is serialized after the rate limit
+            // settings for versions that support JINA_AI_CUSTOM_URL_SUPPORT_ADDED.
             in.readOptionalString();
             // ModelID was incorrectly being serialized as optional
             modelId = in.readOptionalString();
@@ -93,11 +102,28 @@ public abstract class JinaAIServiceSettings extends FilteredXContentObject imple
             modelId = in.readString();
         }
         rateLimitSettings = new RateLimitSettings(in);
+        if (in.getTransportVersion().supports(JINA_AI_CUSTOM_URL_SUPPORT_ADDED)) {
+            var urlString = in.readOptionalString();
+            url = urlString != null ? createUri(urlString) : null;
+        } else {
+            url = null;
+        }
     }
 
     @Override
     public String modelId() {
         return modelId;
+    }
+
+    /**
+     * The full endpoint URL to send requests to, overriding the default JinaAI endpoint for the task. Allows pointing the service at a
+     * self-hosted server that implements the JinaAI API.
+     *
+     * @return the custom URL, or {@code null} if the default JinaAI endpoint should be used
+     */
+    @Nullable
+    public URI url() {
+        return url;
     }
 
     public RateLimitSettings rateLimitSettings() {
@@ -120,6 +146,9 @@ public abstract class JinaAIServiceSettings extends FilteredXContentObject imple
     @Override
     protected XContentBuilder toXContentFragmentOfExposedFields(XContentBuilder builder, Params params) throws IOException {
         builder.field(MODEL_ID, modelId);
+        if (url != null) {
+            builder.field(URL, url.toString());
+        }
         rateLimitSettings.toXContent(builder, params);
         return builder;
     }
@@ -127,7 +156,8 @@ public abstract class JinaAIServiceSettings extends FilteredXContentObject imple
     @Override
     public void writeTo(StreamOutput out) throws IOException {
         if (out.getTransportVersion().supports(JINA_AI_EMBEDDING_REFACTOR) == false) {
-            // URI is no longer part of service settings since it's only used for testing
+            // Before the refactor the url was serialized here. This slot is left unused; the url is serialized after the rate limit
+            // settings for versions that support JINA_AI_CUSTOM_URL_SUPPORT_ADDED.
             out.writeOptionalString(null);
             // ModelID was incorrectly being serialized as optional
             out.writeOptionalString(modelId);
@@ -135,6 +165,9 @@ public abstract class JinaAIServiceSettings extends FilteredXContentObject imple
             out.writeString(modelId);
         }
         rateLimitSettings.writeTo(out);
+        if (out.getTransportVersion().supports(JINA_AI_CUSTOM_URL_SUPPORT_ADDED)) {
+            out.writeOptionalString(url != null ? url.toString() : null);
+        }
     }
 
     @Override
@@ -147,12 +180,14 @@ public abstract class JinaAIServiceSettings extends FilteredXContentObject imple
         if (this == o) return true;
         if (o == null || getClass() != o.getClass()) return false;
         JinaAIServiceSettings that = (JinaAIServiceSettings) o;
-        return Objects.equals(modelId, that.modelId) && Objects.equals(rateLimitSettings, that.rateLimitSettings);
+        return Objects.equals(modelId, that.modelId)
+            && Objects.equals(url, that.url)
+            && Objects.equals(rateLimitSettings, that.rateLimitSettings);
     }
 
     @Override
     public int hashCode() {
-        return Objects.hash(modelId, rateLimitSettings);
+        return Objects.hash(modelId, url, rateLimitSettings);
     }
 
     /**
@@ -160,13 +195,15 @@ public abstract class JinaAIServiceSettings extends FilteredXContentObject imple
      * field is present. Task-specific builders extend this and contribute their own fields. The {@link ConfigurationParseContext} is
      * captured so subclasses can resolve context-dependent fields at build time.
      *
-     * @param <T> the task-specific settings type produced by {@link #build(String, RateLimitSettings)}
+     * @param <T> the task-specific settings type produced by {@link #build(String, URI, RateLimitSettings)}
      */
     public abstract static class Builder<T extends JinaAIServiceSettings> {
 
         protected final ConfigurationParseContext context;
 
         private String modelId;
+        @Nullable
+        private URI url;
         protected RateLimitSettings rateLimitSettings;
 
         protected Builder(ConfigurationParseContext context) {
@@ -177,15 +214,23 @@ public abstract class JinaAIServiceSettings extends FilteredXContentObject imple
             this.modelId = modelId;
         }
 
+        /**
+         * Only the syntax of the url is checked. Releases that accepted {@code url} before it was removed validated it the same way, so
+         * anything stricter could fail to parse an endpoint persisted by one of them.
+         */
+        public void setUrl(String url) {
+            this.url = createUri(url, URL);
+        }
+
         public void setRateLimitSettings(RateLimitSettings rateLimitSettings) {
             this.rateLimitSettings = rateLimitSettings;
         }
 
-        protected abstract T build(String modelId, RateLimitSettings rateLimitSettings);
+        protected abstract T build(String modelId, @Nullable URI url, RateLimitSettings rateLimitSettings);
 
         public final T build() {
             validateStringIsNotNullOrEmpty(modelId, MODEL_ID);
-            return build(modelId, rateLimitSettings);
+            return build(modelId, url, rateLimitSettings);
         }
     }
 

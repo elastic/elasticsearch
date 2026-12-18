@@ -66,6 +66,7 @@ import java.util.Set;
 import java.util.function.Function;
 
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.as;
+import static org.elasticsearch.xpack.esql.datasources.ExpandedColumnsFixtures.itemsWithQty;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.sameInstance;
 
@@ -183,6 +184,35 @@ public class PushNestedAnyToExternalSourceTests extends ESTestCase {
 
     private static PhysicalPlan localOptimize(PhysicalPlan plan, FormatReaderRegistry registry) {
         return new LocalPhysicalPlanOptimizer(context(registry)).localOptimize(plan);
+    }
+
+    public void testPredicateOverAListBelowAnExpandedColumnStaysInTheFilter() {
+        DatasetNestedPredicate shipments = shipmentsPredicate();
+        FilterExec filter = new FilterExec(SRC, expandingSource(), shipments);
+
+        assertThat(applyRule(filter, registry(Pushability.YES)), sameInstance(filter));
+    }
+
+    public void testPredicateOverTheExpandedColumnItselfStaysInTheFilter() {
+        DatasetNestedPredicate items = DatasetNestedPredicates.of(
+            SRC,
+            "items",
+            new Equals(SRC, QTY, new Literal(SRC, 1L, DataType.LONG)),
+            List.of(QTY),
+            List.of("qty"),
+            EsqlTestUtils.TEST_CFG
+        );
+        FilterExec filter = new FilterExec(SRC, expandingSource(), items);
+
+        assertThat(applyRule(filter, registry(Pushability.YES)), sameInstance(filter));
+    }
+
+    public void testPredicateOverAnotherListMovesBesideAnExpandedColumn() {
+        DatasetNestedPredicate tags = tagsPredicate();
+
+        PhysicalPlan planned = applyRule(new FilterExec(SRC, expandingSource(), tags), registry(Pushability.YES));
+
+        assertThat(as(planned, ExternalSourceExec.class).nestedFilters(), equalTo(List.of(NestedFilter.of(tags, false))));
     }
 
     public void testUnmovedPredicateStaysBesideAMovedOne() {
@@ -338,6 +368,34 @@ public class PushNestedAnyToExternalSourceTests extends ESTestCase {
     private static DatasetNestedPredicate tagsPredicate() {
         Expression body = new Equals(SRC, TAG, new Literal(SRC, new BytesRef("x"), DataType.KEYWORD));
         return DatasetNestedPredicates.of(SRC, "tags", body, List.of(TAG), List.of("name"), EsqlTestUtils.TEST_CFG);
+    }
+
+    private static final FieldAttribute QTY = new FieldAttribute(
+        SRC,
+        "items.qty",
+        new EsField("items.qty", DataType.LONG, Map.of(), false, EsField.TimeSeriesFieldType.NONE)
+    );
+
+    private static DatasetNestedPredicate shipmentsPredicate() {
+        Attribute ttl = new ReferenceAttribute(SRC, "items.shipments.ttl", DataType.LONG);
+        DatasetField shipments = DatasetField.list(
+            "shipments",
+            true,
+            DatasetField.struct(DatasetField.ELEMENT_NAME, true, Map.of("ttl", DatasetField.value("ttl", DataType.LONG, true)))
+        );
+        return new DatasetNestedPredicate(
+            SRC,
+            "items.shipments",
+            new Equals(SRC, ttl, new Literal(SRC, 60L, DataType.LONG)),
+            List.of(ttl),
+            List.of("ttl"),
+            shipments,
+            EsqlTestUtils.TEST_CFG
+        );
+    }
+
+    private static ExternalSourceExec expandingSource() {
+        return externalSource().withAttributes(List.of(QTY)).withExpandedColumns(List.of(itemsWithQty(DataType.LONG)));
     }
 
     private static ExternalSourceExec externalSource() {

@@ -140,6 +140,20 @@ public class ExternalSourceExecTests extends ESTestCase {
         assertTrue(scan.toString(), scan.toString().contains("[nested=answers]"));
     }
 
+    public void testNodeStringNamesTheFullPathOfANestedList() {
+        ExternalSourceExec scan = scan(field("id", DataType.LONG)).withNestedFilters(List.of(nestedFilterBelowItems()));
+
+        assertTrue(scan.toString(), scan.toString().contains("[nested=items.shipments]"));
+    }
+
+    public void testRefusalToSendANestedFilterNamesTheFullPathOfItsList() {
+        ExternalSourceExec scan = scan(field("id", DataType.LONG)).withNestedFilters(List.of(nestedFilterBelowItems()));
+
+        IllegalStateException e = expectThrows(IllegalStateException.class, () -> scan.writeTo(new BytesStreamOutput()));
+
+        assertEquals("a scan that filters by NESTED_ANY over [items.shipments] cannot be sent to another node", e.getMessage());
+    }
+
     /** The wire format has no slot for the filters, and a receiving node would read every row. */
     public void testScanWithANestedFilterCannotBeSentToAnotherNode() {
         ExternalSourceExec scan = scan(field("id", DataType.LONG)).withNestedFilters(List.of(nestedFilter()));
@@ -151,6 +165,25 @@ public class ExternalSourceExecTests extends ESTestCase {
 
     private static ExternalSourceExec scan(Attribute... output) {
         return new ExternalSourceExec(Source.EMPTY, "file:///x.parquet", "parquet", List.of(output), Map.of(), Map.of(), null, 10);
+    }
+
+    private static NestedFilter nestedFilterBelowItems() {
+        Attribute ttl = new ReferenceAttribute(Source.EMPTY, "items.shipments.ttl", DataType.LONG);
+        DatasetField shipments = DatasetField.list(
+            "shipments",
+            true,
+            DatasetField.struct(DatasetField.ELEMENT_NAME, true, Map.of("ttl", DatasetField.value("ttl", DataType.LONG, true)))
+        );
+        DatasetNestedPredicate predicate = new DatasetNestedPredicate(
+            Source.EMPTY,
+            "items.shipments",
+            new Equals(Source.EMPTY, ttl, new Literal(Source.EMPTY, 60L, DataType.LONG)),
+            List.of(ttl),
+            List.of("ttl"),
+            shipments,
+            EsqlTestUtils.TEST_CFG
+        );
+        return NestedFilter.of(predicate, false);
     }
 
     private static NestedFilter nestedFilter() {

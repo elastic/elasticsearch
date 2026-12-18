@@ -2765,7 +2765,7 @@ public class LocalExecutionPlanner {
                     "source type ["
                         + externalSource.sourceType()
                         + "] cannot filter by NESTED_ANY over "
-                        + externalSource.nestedFilters().stream().map(filter -> filter.list().name()).toList()
+                        + externalSource.nestedFilters().stream().map(filter -> filter.predicate().path()).toList()
                 );
             }
         }

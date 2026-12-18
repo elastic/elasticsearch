@@ -60,7 +60,7 @@ public class PushNestedAnyToExternalSource extends PhysicalOptimizerRules.Parame
         List<NestedFilter> nested = new ArrayList<>(scan.nestedFilters());
         List<Expression> kept = new ArrayList<>();
         for (Expression conjunct : splitAnd(filter.condition())) {
-            NestedFilter moved = takenBy(support, conjunct);
+            NestedFilter moved = takenBy(scan, support, conjunct);
             if (moved == null) {
                 kept.add(conjunct);
             } else {
@@ -83,11 +83,22 @@ public class PushNestedAnyToExternalSource extends PhysicalOptimizerRules.Parame
             && scan.declaredReadSpec().dropsRowsOnCoercionFailure(ErrorPolicy.forReader(scan.config(), reader));
     }
 
+    /**
+     * A filter on the scan drops file rows. A list that sits in an expanded column, or below it, belongs to each expanded row
+     * instead, and nothing above the scan would apply the predicate there.
+     */
+    private static boolean isOverAFileList(ExternalSourceExec scan, DatasetNestedPredicate predicate) {
+        return scan.isBelowExpandedColumns(predicate.path()) == false
+            && scan.expandedColumns().stream().noneMatch(column -> column.name().equals(predicate.path()));
+    }
+
     @Nullable
-    private static NestedFilter takenBy(FilterPushdownSupport support, Expression conjunct) {
+    private static NestedFilter takenBy(ExternalSourceExec scan, FilterPushdownSupport support, Expression conjunct) {
         boolean negated = conjunct instanceof Not;
         Expression inner = negated ? ((Not) conjunct).field() : conjunct;
-        if (inner instanceof DatasetNestedPredicate predicate && support.canPush(conjunct) == Pushability.YES) {
+        if (inner instanceof DatasetNestedPredicate predicate
+            && isOverAFileList(scan, predicate)
+            && support.canPush(conjunct) == Pushability.YES) {
             return NestedFilter.of(predicate, negated);
         }
         return null;

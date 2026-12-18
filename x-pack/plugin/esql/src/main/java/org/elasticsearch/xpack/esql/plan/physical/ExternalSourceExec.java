@@ -1492,7 +1492,7 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
     }
 
     private List<String> nestedFilterNames() {
-        return nestedFilters.stream().map(filter -> filter.list().name()).toList();
+        return nestedFilters.stream().map(filter -> filter.predicate().path()).toList();
     }
 
     /** A copy of this scan that expands {@code newExpandedColumns}. The constructor checks them against the scan. */
@@ -1780,7 +1780,7 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
             sb.append("[expand=").append(mapper.column(expanded.name())).append("]");
         }
         for (NestedFilter nested : nestedFilters) {
-            sb.append("[nested=").append(mapper.column(nested.list().name())).append(nested.negated() ? ",negated" : "").append("]");
+            sb.append("[nested=").append(mapper.column(nested.predicate().path())).append(nested.negated() ? ",negated" : "").append("]");
         }
         NodeUtils.toString(sb, attributes, format, mapper);
     }

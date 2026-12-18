@@ -46,11 +46,11 @@ public final class DatasetNestedPredicate extends AbstractNestedPredicate {
         if (list instanceof ListDatasetField == false) {
             throw new IllegalArgumentException("NESTED_ANY over a dataset requires a list of elements, not [" + list.typeName() + "]");
         }
-        ListDatasetField elements = (ListDatasetField) list;
+        ListDatasetField typed = (ListDatasetField) list;
         if (path.equals(list.name()) == false && path.endsWith("." + list.name()) == false) {
             throw new IllegalArgumentException("list [" + list.name() + "] is not the field at [" + path + "]");
         }
-        this.list = elements;
+        this.list = typed;
     }
 
     /** It is refused at analysis, before a plan is sent, as {@link DatasetNestedExpand} is. */

@@ -179,7 +179,8 @@ public class DatasetFieldTests extends ESTestCase {
                 HeapEstimates.columnBytes(5) + HeapEstimates.columnBytes(items.element().name().length()) + HeapEstimates.columnBytes(4)
                     + HeapEstimates.columnBytes(4) + HeapEstimates.columnBytes(2)
             )
-        );        // A map is charged its own name and its key's and its value's.
+        );
+        // A map is charged its own name and its key's and its value's.
         assertThat(
             HeapEstimates.columnBytes(DatasetField.map("m", true, DatasetField.value("k", DataType.KEYWORD, false), leaf)),
             equalTo(
@@ -478,6 +479,9 @@ public class DatasetFieldTests extends ESTestCase {
             assertFalse(other.name(), other.isCollection());
             assertTrue(other.name(), other.childFields().isEmpty());
             assertNull(other.name(), other.childType("code"));
+        }
+        for (DatasetField other : List.of(items.element(), LONG_VALUE)) {
+            assertFalse(other.name(), other.isCollection());
         }
     }
 

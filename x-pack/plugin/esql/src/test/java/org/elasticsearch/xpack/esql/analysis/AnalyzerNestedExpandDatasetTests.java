@@ -160,7 +160,7 @@ public class AnalyzerNestedExpandDatasetTests extends AnalyzerTestCase {
         DatasetNestedExpand expand = expand(plan);
         assertThat(names(expand.expanded()), contains("items.dims.w", "items.parts", "items.qty", "items.sku", "items.tags"));
         assertThat(expand.paths(), contains("dims.w", "parts", "qty", "sku", "tags"));
-        assertThat(types(expand.expanded()), contains(DOUBLE, UNSUPPORTED, LONG, KEYWORD, UNSUPPORTED));
+        assertThat(types(expand.expanded()), contains(DOUBLE, NESTED, LONG, KEYWORD, UNSUPPORTED));
         assertThat(expand.expanded().stream().map(Attribute::synthetic).toList(), everyItem(is(false)));
         assertThat(expand.expanded().get(0).getClass(), equalTo(ReferenceAttribute.class));
         assertThat(expand.expanded().get(1), instanceOf(DatasetNestedAttribute.class));
@@ -197,7 +197,7 @@ public class AnalyzerNestedExpandDatasetTests extends AnalyzerTestCase {
         assertThat(expand.output(), hasItem(items));
         assertThat(
             names(plan.output()),
-            contains("id", "codes", "grid", "attrs", "odd", "items.dims.w", "items.parts", "items.qty", "items.sku", "items.tags")
+            contains("id", "codes", "grid", "attrs", "odd", "items.dims.w", "items.qty", "items.sku", "items.tags")
         );
         assertThat(names(analyze("FROM ds | NESTED_EXPAND items | KEEP *").output()), equalTo(names(plan.output())));
         assertThat(analyze("FROM ds | NESTED_EXPAND items | KEEP items").output(), is(empty()));
@@ -399,7 +399,7 @@ public class AnalyzerNestedExpandDatasetTests extends AnalyzerTestCase {
     /** An element column replaces a column that has its name already, as any column a command adds does. */
     public void testElementColumnReplacesAColumnOfItsName() {
         LogicalPlan plan = analyze("FROM ds_dots | NESTED_EXPAND items");
-        assertThat(names(plan.output()), contains("items.a.b", "items.parts", "items.sku"));
+        assertThat(names(plan.output()), contains("items.a.b", "items.sku"));
         assertThat(plan.output().getLast().dataType(), equalTo(KEYWORD));
 
         assertThat(

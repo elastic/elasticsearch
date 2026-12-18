@@ -127,12 +127,13 @@ public final class DatasetNestedAttribute extends ReferenceAttribute implements 
 
     /**
      * The column {@link #column} builds for the field: a plain reference for a value, and a {@link DatasetNestedAttribute} for a
-     * list or a map, each with the type its field has. The column is nullable whatever the field says, because a row whose list
-     * has no elements has no value for it, and the field it carries keeps the nullability the dataset gives it.
+     * list or a map. A list of structs is a {@link DataType#NESTED} column where this one is, as the nested type is known
+     * there, and every other column has the type its field has. The column is nullable whatever the field says, because a row whose
+     * list has no elements has no value for it, and the field it carries keeps the nullability the dataset gives it.
      */
     @Override
     public Attribute attributeOf(Source source, String name, String path, DatasetField child) {
-        return column(source, child, name, fieldPath + "." + path, false, Nullability.TRUE);
+        return column(source, child, name, fieldPath + "." + path, dataType() == DataType.NESTED, Nullability.TRUE);
     }
 
     /** The field keeps its own name when the attribute is renamed. */
@@ -146,10 +147,19 @@ public final class DatasetNestedAttribute extends ReferenceAttribute implements 
         return fieldPath;
     }
 
-    /** The field's answer, from the child fields this attribute keeps: the field is a record and walks its schema on each call. */
+    /**
+     * The field's answer, from the child fields this attribute keeps: the field is a record and walks its schema on each call. A
+     * list of structs is {@link DataType#NESTED} where this column is, as {@link #attributeOf} makes it.
+     */
     @Override
     public ChildTypes childTypes() {
-        return path -> DatasetField.childType(childFields(), path);
+        return path -> {
+            List<DatasetField> fields = childFields().get(path);
+            if (dataType() == DataType.NESTED && fields != null && fields.size() == 1 && fields.getFirst().isCollection()) {
+                return DataType.NESTED;
+            }
+            return DatasetField.childType(childFields(), path);
+        };
     }
 
     @Override

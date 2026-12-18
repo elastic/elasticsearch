@@ -215,14 +215,19 @@ public class DatasetNestedAttributeTests extends ESTestCase {
         assertThat(DatasetNestedAttribute.column(Source.EMPTY, value, true).dataType(), equalTo(DataType.LONG));
     }
 
-    /** A list of structs below an element keeps the type of its field, as it is no column of the dataset itself. */
-    public void testAListOfStructsBelowTheElementKeepsTheTypeOfItsField() {
+    /**
+     * A list of structs below an element is a nested column where its parent is, as an index's nested object below another is, and
+     * keeps the type of its field where a node does not know the nested type.
+     */
+    public void testAListOfStructsBelowTheElementIsNestedWhereItsParentIs() {
         DatasetField parts = listOfStructs("parts");
         DatasetField items = DatasetField.list("items", true, DatasetField.struct("e", true, Map.of("parts", parts)));
-        DatasetNestedAttribute column = (DatasetNestedAttribute) DatasetNestedAttribute.column(Source.EMPTY, items, true);
-        Attribute child = column.children(Source.EMPTY).get("parts");
-        assertThat(child.dataType(), equalTo(DataType.UNSUPPORTED));
-        assertThat(child.dataType(), equalTo(MapLike.childTypesOf(column).childType("parts")));
+        for (boolean nestedType : new boolean[] { true, false }) {
+            DatasetNestedAttribute column = (DatasetNestedAttribute) DatasetNestedAttribute.column(Source.EMPTY, items, nestedType);
+            Attribute child = column.children(Source.EMPTY).get("parts");
+            assertThat(child.dataType(), equalTo(nestedType ? DataType.NESTED : DataType.UNSUPPORTED));
+            assertThat(child.dataType(), equalTo(MapLike.childTypesOf(column).childType("parts")));
+        }
     }
 
     public void testCopiesKeepTheNestedType() {

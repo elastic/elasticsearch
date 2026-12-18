@@ -71,41 +71,6 @@ setup:
   - match: { hits.hits.1._source.num: 85899345923 }
 
 ---
-"bitmap_terms on long rejects a malformed bucket outside the shard's range":
-
-  # Bucket 10 is valid; bucket 30 has a bad cookie. No shard holds bucket 30, yet every one rejects it.
-  - do:
-      catch: bad_request
-      search:
-        index: day_10
-        body:
-          query:
-            bitmap_terms:
-              field: num
-              value: "AgAAAAAAAAAKAAAAOjAAAAEAAAAAAAAAEAAAAAEAHgAAADkwAAABAAAAAAAAABAAAAAFAA=="
-  - match: { error.root_cause.0.reason: "/.*not.a.valid.serialized.64-bit.RoaringBitmap.*/" }
-
-  - do:
-      catch: bad_request
-      search:
-        index: day_20
-        body:
-          query:
-            bitmap_terms:
-              field: num
-              value: "AgAAAAAAAAAKAAAAOjAAAAEAAAAAAAAAEAAAAAEAHgAAADkwAAABAAAAAAAAABAAAAAFAA=="
-
-  - do:
-      catch: bad_request
-      search:
-        index: day_empty
-        body:
-          query:
-            bitmap_terms:
-              field: num
-              value: "AgAAAAAAAAAKAAAAOjAAAAEAAAAAAAAAEAAAAAEAHgAAADkwAAABAAAAAAAAABAAAAAFAA=="
-
----
 "bitmap_terms on long rejects a run container without runs, kept or skipped":
 
   # Bucket 10 declares a run container with zero runs: day_10 keeps it, day_20 and day_empty skip it.

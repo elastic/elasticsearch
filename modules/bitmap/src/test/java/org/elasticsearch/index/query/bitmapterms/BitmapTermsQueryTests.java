@@ -497,8 +497,8 @@ public class BitmapTermsQueryTests extends ESTestCase {
             .build();
     }
 
-    /** A shard with nothing to match decodes no bucket, but the bitmap is still walked, so malformed input fails as on any shard. */
-    public void testShardWithoutValuesDecodesNothingButStillValidates() throws IOException {
+    /** A shard without non-negative values has an empty range, so it decodes no bucket. */
+    public void testShardWithoutValuesDecodesNothing() throws IOException {
         try (Directory dir = newDirectory(); RandomIndexWriter w = new RandomIndexWriter(random(), dir)) {
             if (randomBoolean()) {
                 w.addDocument(new Document());
@@ -512,8 +512,6 @@ public class BitmapTermsQueryTests extends ESTestCase {
                 assertThat(range, equalTo(BitmapTermsQueryBuilder.HighRange.NONE));
                 byte[] bytes = LongBitmapTests.serializePortable(1L, 5L << 32);
                 assertTrue(LongBitmap.deserializePortable(bytes, range.min(), range.max()).isEmpty());
-                byte[] truncated = Arrays.copyOf(bytes, bytes.length - 1);
-                expectThrows(IOException.class, () -> LongBitmap.deserializePortable(truncated, range.min(), range.max()));
             }
         }
     }

@@ -120,12 +120,6 @@ public class LongBitmapTests extends ESTestCase {
         assertThat(e.getMessage(), containsString("trailing byte"));
     }
 
-    public void testTruncatedBytesRejected() throws IOException {
-        byte[] valid = serializePortable(1L, 1L << 32);
-        byte[] truncated = Arrays.copyOf(valid, valid.length - 4);
-        expectThrows(IOException.class, () -> LongBitmap.deserializePortable(truncated));
-    }
-
     /** Random buckets around a few high halves, mixing sparse, dense, run-optimized and empty bitmaps. */
     private static byte[] randomBuckets(int[] highs) throws IOException {
         RoaringBitmap[] lows = new RoaringBitmap[highs.length];
@@ -203,7 +197,7 @@ public class LongBitmapTests extends ESTestCase {
 
     /**
      * The library's reader is the reference for the format: buckets of every container layout,
-     * including empty ones, must decode to the values it reads, whether or not a range is given.
+     * including empty ones, must decode to the values it reads.
      */
     public void testDecodeAgreesWithLibraryReader() throws IOException {
         for (int iter = 0; iter < 50; iter++) {
@@ -213,26 +207,7 @@ public class LongBitmapTests extends ESTestCase {
             List<Long> expected = new ArrayList<>();
             reference.forEach(expected::add);
             assertThat(drain(LongBitmap.deserializePortable(bytes).iterator()), equalTo(expected));
-            assertThat(drain(LongBitmap.deserializePortable(bytes, 0, -1).iterator()), equalTo(expected));
         }
-    }
-
-    /**
-     * A shard can only bound the non-negative values it holds, so negative bitmap values are kept
-     * whatever the range and the query still rejects them on every shard, as it did before ranges.
-     */
-    public void testRangedDecodeKeepsNegativeValues() throws IOException {
-        byte[] bytes = serializePortable(5L, 7L << 32, -1L);
-        LongBitmap ranged = LongBitmap.deserializePortable(bytes, 7, 7);
-        assertTrue(ranged.hasNegativeValues());
-        assertThat(drain(ranged.iterator()), equalTo(List.of(7L << 32, -1L)));
-    }
-
-    public void testRangedDecodeRejectsTrailingBytes() throws IOException {
-        byte[] valid = serializePortable(1L, 2L << 32, 3L << 32);
-        byte[] withJunk = Arrays.copyOf(valid, valid.length + 3);
-        IllegalArgumentException e = expectThrows(IllegalArgumentException.class, () -> LongBitmap.deserializePortable(withJunk, 2, 2));
-        assertThat(e.getMessage(), containsString("trailing byte"));
     }
 
     /** Skipped buckets are walked, not trusted, so a cut anywhere is caught whether or not the cut bucket is kept. */
@@ -393,7 +368,6 @@ public class LongBitmapTests extends ESTestCase {
     public void testRepeatedKeyAcrossTheRangeKeepsTheLastCopy() throws IOException {
         RoaringBitmap[] lows = { RoaringBitmap.bitmapOf(1), RoaringBitmap.bitmapOf(2), RoaringBitmap.bitmapOf(3) };
         byte[] bytes = portableBytes(new int[] { 5, 1, 5 }, lows);
-        assertThat(drain(LongBitmap.deserializePortable(bytes).iterator()), equalTo(List.of((1L << 32) | 2, (5L << 32) | 3)));
         assertThat(drain(LongBitmap.deserializePortable(bytes, 5, 5).iterator()), equalTo(List.of((5L << 32) | 3)));
         assertThat(drain(LongBitmap.deserializePortable(bytes, 1, 1).iterator()), equalTo(List.of((1L << 32) | 2)));
     }

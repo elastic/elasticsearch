@@ -55,10 +55,17 @@ public final class HeapEstimates {
      */
     public static long columnBytes(DatasetField field) {
         long bytes = columnBytes(field.name().length());
-        for (DatasetField child : field.children().values()) {
-            bytes += columnBytes(child);
-        }
-        return bytes;
+        return switch (field) {
+            case ValueDatasetField value -> bytes;
+            case StructDatasetField struct -> {
+                for (DatasetField child : struct.fields().values()) {
+                    bytes += columnBytes(child);
+                }
+                yield bytes;
+            }
+            case ListDatasetField list -> bytes + columnBytes(list.element());
+            case MapDatasetField map -> bytes + columnBytes(map.key()) + columnBytes(map.value());
+        };
     }
 
     /**
@@ -68,16 +75,19 @@ public final class HeapEstimates {
      * planning column, this is the shape of the field itself.
      */
     public static long fieldBytes(DatasetField field) {
-        long bytes = stringBytes(field.name()) + switch (field) {
-            case ValueDatasetField value -> VALUE_FIELD_SHELL_BYTES;
-            case StructDatasetField struct -> STRUCT_FIELD_SHELL_BYTES + mapShapeBytes(struct.fields());
-            case ListDatasetField list -> LIST_FIELD_SHELL_BYTES;
-            case MapDatasetField map -> MAP_FIELD_SHELL_BYTES;
+        long name = stringBytes(field.name());
+        return switch (field) {
+            case ValueDatasetField value -> VALUE_FIELD_SHELL_BYTES + name;
+            case StructDatasetField struct -> {
+                long bytes = STRUCT_FIELD_SHELL_BYTES + name + mapShapeBytes(struct.fields());
+                for (DatasetField child : struct.fields().values()) {
+                    bytes += fieldBytes(child);
+                }
+                yield bytes;
+            }
+            case ListDatasetField list -> LIST_FIELD_SHELL_BYTES + name + fieldBytes(list.element());
+            case MapDatasetField map -> MAP_FIELD_SHELL_BYTES + name + fieldBytes(map.key()) + fieldBytes(map.value());
         };
-        for (DatasetField child : field.children().values()) {
-            bytes += fieldBytes(child);
-        }
-        return bytes;
     }
 
     /**

@@ -17,7 +17,6 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
-import static org.elasticsearch.xpack.esql.EsqlTestUtils.elementOf;
 import static org.hamcrest.Matchers.anEmptyMap;
 import static org.hamcrest.Matchers.contains;
 import static org.hamcrest.Matchers.containsInAnyOrder;
@@ -111,6 +110,22 @@ public class DatasetFieldTests extends ESTestCase {
         assertThat(renamed, equalTo(DatasetField.struct("line_items", false, children)));
         assertThat(items.name(), equalTo("items"));
         assertThat(DatasetField.value("a", DataType.LONG, true).withName("b"), equalTo(DatasetField.value("b", DataType.LONG, true)));
+        ListDatasetField list = DatasetField.list("l", true, LONG_VALUE);
+        assertEquals(DatasetField.list("renamed", true, LONG_VALUE), list.withName("renamed"));
+    }
+
+    /** A field renamed to its own name, or given the nullability it has, is the same field and not a copy. */
+    public void testUnchangedNameOrNullabilityGivesTheSameField() {
+        DatasetField key = DatasetField.value("k", DataType.KEYWORD, false);
+        for (DatasetField field : List.of(
+            LONG_VALUE,
+            DatasetField.struct("s", false, Map.of("n", LONG_VALUE)),
+            DatasetField.list("l", true, LONG_VALUE),
+            DatasetField.map("m", false, key, LONG_VALUE)
+        )) {
+            assertThat(field.typeName(), field.withName(field.name()), sameInstance(field));
+            assertThat(field.typeName(), field.withNullability(field.nullable()), sameInstance(field));
+        }
     }
 
     /** {@code withNullability} sets nullability either way and keeps the name, type and children. */
@@ -121,6 +136,8 @@ public class DatasetFieldTests extends ESTestCase {
         assertThat(items.withNullability(true), equalTo(DatasetField.struct("items", true, children)));
         assertThat(items.withNullability(true).withNullability(false), equalTo(items));
         assertFalse(items.nullable());
+        ListDatasetField list = DatasetField.list("l", true, LONG_VALUE);
+        assertEquals(DatasetField.list("l", false, LONG_VALUE), list.withNullability(false));
     }
 
     /** A field without children has an empty map that cannot be changed, and a struct's does not follow the caller's map. */
@@ -155,11 +172,11 @@ public class DatasetFieldTests extends ESTestCase {
 
         DatasetField city = DatasetField.value("city", DataType.KEYWORD, true);
         DatasetField addr = DatasetField.struct("addr", true, Map.of("city", city));
-        DatasetField items = DatasetField.list("items", true, DatasetField.struct("element", true, Map.of("addr", addr, "id", leaf)));
+        ListDatasetField items = DatasetField.list("items", true, DatasetField.struct("element", true, Map.of("addr", addr, "id", leaf)));
         assertThat(
             HeapEstimates.columnBytes(items),
             equalTo(
-                HeapEstimates.columnBytes(5) + HeapEstimates.columnBytes(elementOf(items).name().length()) + HeapEstimates.columnBytes(4)
+                HeapEstimates.columnBytes(5) + HeapEstimates.columnBytes(items.element().name().length()) + HeapEstimates.columnBytes(4)
                     + HeapEstimates.columnBytes(4) + HeapEstimates.columnBytes(2)
             )
         );
@@ -180,10 +197,10 @@ public class DatasetFieldTests extends ESTestCase {
 
         DatasetField city = DatasetField.value("city", DataType.KEYWORD, true);
         DatasetField addr = DatasetField.struct("addr", true, Map.of("city", city));
-        DatasetField items = DatasetField.list("items", true, DatasetField.struct("element", true, Map.of("addr", addr, "id", leaf)));
+        ListDatasetField items = DatasetField.list("items", true, DatasetField.struct("element", true, Map.of("addr", addr, "id", leaf)));
         long addrBytes = STRUCT_SHELL + HeapEstimates.stringBytes("addr") + HeapEstimates.mapShapeBytes(addr.children()) + HeapEstimates
             .fieldBytes(city);
-        DatasetField element = elementOf(items);
+        DatasetField element = items.element();
         long elementBytes = STRUCT_SHELL + HeapEstimates.stringBytes(element.name()) + HeapEstimates.mapShapeBytes(element.children())
             + addrBytes + HeapEstimates.fieldBytes(leaf);
         assertThat(HeapEstimates.fieldBytes(items), equalTo(LIST_SHELL + HeapEstimates.stringBytes("items") + elementBytes));
@@ -218,31 +235,28 @@ public class DatasetFieldTests extends ESTestCase {
     }
 
     public void testListHasItsElementAsItsOneChild() {
-        DatasetField list = DatasetField.list("l", true, LONG_VALUE);
-        assertThat(list, instanceOf(ListDatasetField.class));
+        ListDatasetField list = DatasetField.list("l", true, LONG_VALUE);
         assertEquals(DataType.UNSUPPORTED, list.dataType());
         assertEquals(1, list.children().size());
-        assertEquals(LONG_VALUE.withName(DatasetField.ELEMENT_NAME), elementOf(list));
-        assertEquals(Map.of(DatasetField.ELEMENT_NAME, elementOf(list)), list.children());
+        assertEquals(LONG_VALUE.withName(DatasetField.ELEMENT_NAME), list.element());
+        assertEquals(Map.of(DatasetField.ELEMENT_NAME, list.element()), list.children());
     }
 
     public void testMapHasItsKeyAndItsValueAsItsChildren() {
         DatasetField key = DatasetField.value("k", DataType.KEYWORD, true);
-        DatasetField map = DatasetField.map("m", true, key, LONG_VALUE);
-        assertThat(map, instanceOf(MapDatasetField.class));
+        MapDatasetField map = DatasetField.map("m", true, key, LONG_VALUE);
         assertEquals(DataType.UNSUPPORTED, map.dataType());
         assertEquals(2, map.children().size());
-        MapDatasetField typed = (MapDatasetField) map;
-        assertEquals(key.withName(DatasetField.KEY_NAME), typed.key());
-        assertEquals(LONG_VALUE.withName(DatasetField.VALUE_NAME), typed.value());
-        assertEquals(Map.of(DatasetField.KEY_NAME, typed.key(), DatasetField.VALUE_NAME, typed.value()), map.children());
+        assertEquals(key.withName(DatasetField.KEY_NAME), map.key());
+        assertEquals(LONG_VALUE.withName(DatasetField.VALUE_NAME), map.value());
+        assertEquals(Map.of(DatasetField.KEY_NAME, map.key(), DatasetField.VALUE_NAME, map.value()), map.children());
     }
 
     /** A struct may hold a field named as a list's element is. The class tells the struct from the list. */
     public void testStructFieldNamedAsAListsElementIsNotAList() {
-        DatasetField list = DatasetField.list("x", true, LONG_VALUE);
-        String elementName = elementOf(list).name();
-        DatasetField struct = DatasetField.struct("x", true, Map.of(elementName, elementOf(list)));
+        ListDatasetField list = DatasetField.list("x", true, LONG_VALUE);
+        String elementName = list.element().name();
+        DatasetField struct = DatasetField.struct("x", true, Map.of(elementName, list.element()));
         assertThat(struct, instanceOf(StructDatasetField.class));
         assertEquals(list.children(), struct.children());
         assertNotEquals(list, struct);
@@ -348,14 +362,6 @@ public class DatasetFieldTests extends ESTestCase {
             fields.put(field.name(), field);
         }
         return DatasetField.list("items", true, DatasetField.struct("e", true, fields));
-    }
-
-    public void testRenamingAndNullabilityKeepTheKind() {
-        DatasetField list = DatasetField.list("l", true, LONG_VALUE);
-        assertEquals(DatasetField.list("renamed", true, LONG_VALUE), list.withName("renamed"));
-        assertEquals(DatasetField.list("l", false, LONG_VALUE), list.withNullability(false));
-        DatasetField map = DatasetField.map("m", true, DatasetField.value("k", DataType.KEYWORD, true), LONG_VALUE);
-        assertThat(map.withName("renamed").withNullability(false), instanceOf(MapDatasetField.class));
     }
 
     /** A struct stays only for the children kept below it, never for its own name. A list or a map is one child. */

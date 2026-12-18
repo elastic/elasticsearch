@@ -2000,6 +2000,35 @@ public class SchemaReconciliationTests extends ESTestCase {
         );
     }
 
+    /**
+     * A field that the files describe as a list, a struct and a list again is unsupported from the second file on. It keeps
+     * what the merge knew before the second file: it is in all three files and required in each, so it stays required, and
+     * it becomes nullable as soon as one file has it nullable. A field that one file lacks is nullable.
+     */
+    public void testUnionKeepsCountAndNullabilityWhenAFieldTurnsUnsupported() {
+        for (boolean nullableInTheMiddle : new boolean[] { false, true }) {
+            DatasetField asList = DatasetField.list("a", false, below("e", DataType.LONG));
+            DatasetField asStruct = DatasetField.struct("a", nullableInTheMiddle, Map.of("n", below("n", DataType.LONG)));
+            DatasetField b = DatasetField.value("b", DataType.LONG, false);
+            Map<StoragePath, SourceMetadata> metadata = new LinkedHashMap<>();
+            metadata.put(path("s3://b/a.parquet"), meta(List.of(listOfStructs("x", asList, b))));
+            metadata.put(path("s3://b/b.parquet"), meta(List.of(listOfStructs("x", asStruct, b))));
+            metadata.put(path("s3://b/c.parquet"), meta(List.of(listOfStructs("x", asList))));
+            assertEquals(
+                new ExternalSchema(
+                    List.of(
+                        listOfStructs(
+                            "x",
+                            DatasetField.value("a", DataType.UNSUPPORTED, nullableInTheMiddle),
+                            DatasetField.value("b", DataType.LONG, true)
+                        )
+                    )
+                ),
+                SchemaReconciliation.reconcileUnionByName(metadata, WarningSinks.FAILING).unifiedSchema()
+            );
+        }
+    }
+
     /** A merge of too many columns is refused when the column that passes the cap is added: the files after that are not looked at. */
     public void testUnionOfTooManyColumnsStopsBeforeTheRemainingFiles() {
         SourceMetadata neverRead = new SimpleMetadata(List.of(), "parquet", List.of()) {

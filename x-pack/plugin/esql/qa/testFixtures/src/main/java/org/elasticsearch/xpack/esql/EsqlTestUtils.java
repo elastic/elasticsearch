@@ -364,8 +364,11 @@ public final class EsqlTestUtils {
     }
 
     /** The element of a field that is a list, which only a {@link ListDatasetField} has. */
-    public static DatasetField elementOf(DatasetField list) {
-        return ((ListDatasetField) list).element();
+    public static DatasetField elementOf(DatasetField field) {
+        if (field instanceof ListDatasetField list) {
+            return list.element();
+        }
+        throw new AssertionError("field [" + field.name() + "] is not a list but a " + field.typeName());
     }
 
     /** One column of a dataset's schema: a name, a type and whether it can be null. */

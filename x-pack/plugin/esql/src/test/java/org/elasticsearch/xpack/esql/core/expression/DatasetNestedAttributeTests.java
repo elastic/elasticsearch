@@ -96,14 +96,6 @@ public class DatasetNestedAttributeTests extends ESTestCase {
         assertThat(e.getMessage(), equalTo("DatasetNestedAttribute obtains its type from the contained DatasetField."));
     }
 
-    /** A value or a struct is no {@link NestedDatasetField}, so an attribute of one does not compile. */
-    public void testFieldIsAListOrAMap() {
-        DatasetField key = DatasetField.value("k", DataType.KEYWORD, false);
-        DatasetField value = DatasetField.value("v", DataType.LONG, true);
-        assertThat(attribute(DatasetField.map("tags", true, key, value)).name(), equalTo("tags"));
-        assertThat(attribute(ANSWERS).name(), equalTo("answers"));
-    }
-
     public void testAliasKeepsField() {
         DatasetNestedAttribute attr = attribute(ANSWERS);
         Attribute renamed = new Alias(Source.EMPTY, "a", attr).toAttribute();

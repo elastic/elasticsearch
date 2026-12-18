@@ -425,6 +425,73 @@ fork1         | a
 fork2         | d
 ;
 
+keyOnlyNamedInJoinSubquerySort
+skip_flattened_rewrite: join_subquery_on_rejects_flattened
+required_capability: flattened_keys_subquery_scope
+required_capability: inner_join_on_subquery
+
+FROM flattened_paths_mapped
+| WHERE id == "f2"
+| INNER JOIN (
+    FROM flattened_paths_keyword
+    | SORT attributes.host
+    | EVAL id = "f2", val = "ok"
+    | KEEP id, val
+    | LIMIT 100
+  ) ON id
+| KEEP id, attributes*, val
+;
+
+id:keyword | attributes:flattened | val:keyword
+f2         | "{""host"":""c""}"   | ok
+;
+
+keyOnlyNamedInSelfJoinSubquery
+skip_flattened_rewrite: join_subquery_on_rejects_flattened
+required_capability: flattened_keys_subquery_scope
+required_capability: join_on_subquery
+
+FROM flattened_paths_mapped
+| LEFT OUTER JOIN (
+    FROM flattened_paths_mapped
+    | EVAL host = attributes.host
+    | KEEP id, host
+  ) ON id
+| KEEP id, attributes*, host
+| SORT id
+;
+
+id:keyword | attributes:flattened                   | host:keyword
+f1         | "{""env"":""prod"",""host"":""a""}"    | a
+f2         | "{""host"":""c""}"                     | c
+;
+
+keyNamedAfterJoinComesFromSubquery
+required_capability: flattened_keys_subquery_scope
+required_capability: join_on_subquery
+
+ROW id = "f2"
+| LEFT OUTER JOIN (FROM flattened_paths_mapped) ON id
+| KEEP attributes.host
+;
+
+attributes.host:keyword
+c
+;
+
+keyOnlyNamedInMembershipSubquery
+required_capability: flattened_keys_subquery_scope
+required_capability: where_in_subquery_without_view
+
+FROM flattened_paths_mapped
+| WHERE id IN (FROM flattened_paths_mapped | WHERE attributes.host == "c" | KEEP id)
+| KEEP id, attributes*
+;
+
+id:keyword | attributes:flattened
+f2         | "{""host"":""c""}"
+;
+
 // The name keeps reading the field of the main index: a lookup index contributes no keys
 keywordWithLookupJoin
 required_capability: flattened_keys

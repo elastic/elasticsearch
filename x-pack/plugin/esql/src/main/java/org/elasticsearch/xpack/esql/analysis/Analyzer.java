@@ -339,6 +339,7 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                 new ResolveTable(),
                 new ResolveViewShadow(),
                 new ResolveDatasetShadow(),
+                new ScopeFlattenedKeys(),
                 new StripDatasetShadowRelations(),
                 // Freezes _class/_name into literal Evals while every Subquery/NamedSubquery wrapper is still exactly as
                 // the parser and ViewResolver left it — BEFORE compaction below may lift or merge branches. Compaction
@@ -1024,6 +1025,49 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                 esIndex.indexProperties(),
                 attributes.isEmpty() ? NO_FIELDS : attributes
             );
+        }
+    }
+
+    /**
+     * Field caps is shared by all reads of an index, including both sides of a self-join. A flattened key, unlike a mapped
+     * field, is a column only where the query names it. Restrict the keys before projections and joins bind their inputs.
+     */
+    private static class ScopeFlattenedKeys extends ParameterizedRule<LogicalPlan, LogicalPlan, AnalyzerContext> {
+        @Override
+        public LogicalPlan apply(LogicalPlan plan, AnalyzerContext context) {
+            if (context.configuration().flattenedKeys() == false || plan.anyMatch(IndependentSubqueryJoin.class::isInstance) == false) {
+                return plan;
+            }
+            // A mapped keyword on one side can be equal to a key on the other side.
+            Set<EsField> keys = Collections.newSetFromMap(new IdentityHashMap<>());
+            Stream.concat(context.indexResolution().values().stream(), context.linkedResolution().values().stream())
+                .filter(IndexResolution::isValid)
+                .forEach(r -> keys.addAll(r.get().flattenedKeys()));
+            return keys.isEmpty() ? plan : scope(plan, keys, new HashSet<>());
+        }
+
+        private static LogicalPlan scope(LogicalPlan plan, Set<EsField> keys, Set<String> names) {
+            IndependentSubqueryJoin.forEachDownInMainScope(
+                plan,
+                LogicalPlan.class,
+                node -> node.forEachExpression(UnresolvedAttribute.class, attr -> names.add(attr.name()))
+            );
+            return plan.transformUpSkipBranch(IndependentSubqueryJoin::isSubqueryBranch, node -> {
+                if (node instanceof EsRelation relation) {
+                    List<Attribute> output = new ArrayList<>(relation.output());
+                    boolean removed = output.removeIf(
+                        a -> a instanceof FieldAttribute f && keys.contains(f.field()) && names.contains(a.name()) == false
+                    );
+                    return removed ? relation.withAttributes(output) : relation;
+                }
+                if (node instanceof IndependentSubqueryJoin join) {
+                    // Only a JOIN can pass right-hand columns through to commands above it. IN consumes the subquery on its own.
+                    Set<String> rightNames = node instanceof SubqueryJoin ? new HashSet<>(names) : new HashSet<>();
+                    LogicalPlan right = scope(join.right(), keys, rightNames);
+                    return right == join.right() ? node : node.replaceChildren(List.of(join.left(), right));
+                }
+                return node;
+            });
         }
     }
 

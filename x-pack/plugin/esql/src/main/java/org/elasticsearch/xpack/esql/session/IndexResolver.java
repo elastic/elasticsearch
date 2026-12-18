@@ -635,11 +635,12 @@ public class IndexResolver {
         }
 
         // For each field name, store a list of the field caps responses from each index
+        Set<String> keyNames = fieldsInfo.keyNames();
         var collectedFieldCaps = collectFieldCaps(
             fieldsInfo.caps,
             trackUnmappedFieldIndices,
             fieldsInfo.objectsAreNotLeaves(),
-            fieldsInfo.keyNames(),
+            keyNames,
             fieldsInfo.nestedScope()
         );
         Map<String, IndexFieldCapabilitiesWithSourceHash> fieldsCaps = collectedFieldCaps.fieldsCaps;
@@ -649,6 +650,7 @@ public class IndexResolver {
         String[] names = fieldsCaps.keySet().toArray(new String[0]);
         Arrays.sort(names);
         Map<String, EsField> rootFields = new HashMap<>();
+        List<EsField> flattenedKeys = keyNames.isEmpty() ? List.of() : new ArrayList<>();
         Map<String, FieldSemantics> fieldSemantics = fieldsInfo.needsFieldSemantics()
             ? Maps.newMapWithExpectedSize(names.length)
             : Map.of();
@@ -701,6 +703,9 @@ public class IndexResolver {
                 field = wrapIfPartiallyUnmapped(field, name, fullName, mappedIndices, numberOfIndices, indexDedupCache);
             }
             fields.put(name, field);
+            if (field.getDataType() == KEYWORD && keyNames.contains(fullName)) {
+                flattenedKeys.add(field);
+            }
         }
 
         EsField nestedNamespace = fieldsInfo.nestedScope()
@@ -717,7 +722,7 @@ public class IndexResolver {
                     indexDedupCache,
                     true
                 ),
-                fieldsInfo.keyNames(),
+                keyNames,
                 (name, fields) -> {
                     IndexFieldCapabilities root = flattenedRoot(fields, name);
                     return root != null && NestedScopeField.inNestedScope(root, fields) ? key(name, root) : null;
@@ -760,7 +765,8 @@ public class IndexResolver {
             // once all remotes support it (v9.3+)
             originalIndexExtractor.apply(indexPattern, fieldsInfo.caps),
             concreteIndices,
-            fieldSemantics
+            fieldSemantics,
+            flattenedKeys
         );
         var failures = EsqlCCSUtils.groupFailuresPerCluster(fieldsInfo.caps.getFailures());
         return IndexResolution.valid(index, indexProperties.keySet(), failures);

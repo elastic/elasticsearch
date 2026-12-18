@@ -96,7 +96,8 @@ public class FieldNameUtils {
     private static final String HIGHLIGHT_MATCH_PHRASE = "match_phrase";
 
     /**
-     * The names the query uses as fields, which a {@code flattened} field may hold as keys.
+     * The names the query uses as fields, which a {@code flattened} field may hold as keys. Index resolution is shared
+     * across subqueries, so it needs every name. The analyzer limits each relation to the keys named in its scope.
      */
     public static Set<String> namedFields(LogicalPlan parsed) {
         Set<String> names = new HashSet<>();

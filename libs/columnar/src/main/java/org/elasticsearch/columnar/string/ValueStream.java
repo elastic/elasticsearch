@@ -410,6 +410,11 @@ public final class ValueStream {
             return numValues;
         }
 
+        /** The most heap reading these values can hold; see {@link ChunkedBytesReader}. */
+        public long bytesToCharge() {
+            return chunks == null ? 0 : chunks.bytesToCharge();
+        }
+
         /** Prefetches the blocks holding the values at {@code valueAddresses[0, count)}, which it sorts. */
         public void prefetch(long[] valueAddresses, int count) throws IOException {
             Arrays.sort(valueAddresses, 0, count);

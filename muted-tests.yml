@@ -570,11 +570,6 @@ tests:
   - :x-pack:plugin:searchable-snapshots:heapPressureTest
   method: testHeldRequestCacheHitsDoNotKillTheDataNode
   issue: https://github.com/elastic/elasticsearch/issues/170726
-- class: org.elasticsearch.xpack.stateless.cache.SearchShardRecoveryWarmingTests
-  tasks:
-  - :x-pack:plugin:stateless:test
-  method: testEarlyEngineOpenNoWaitCleansUpPendingEntry
-  issue: https://github.com/elastic/elasticsearch/issues/170970
 - class: org.elasticsearch.indices.breaker.HierarchyCircuitBreakerServiceTests
   tasks:
   - :server:test
@@ -600,3 +595,13 @@ tests:
   - :x-pack:plugin:esql:test
   method: testFanOutCoordinatorCloseThrowAtEofAndFailureCompletesListenerOnce
   issue: https://github.com/elastic/elasticsearch/issues/170992
+- class: org.elasticsearch.xpack.esql.datasources.FileSplitProviderPagedListingTests
+  tasks:
+  - :x-pack:plugin:esql:test
+  method: testParquetAndOrcSafeLimitShapesPageAndDropResumeOnCoveredPageOne
+  issue: https://github.com/elastic/elasticsearch/issues/171004
+- class: org.elasticsearch.xpack.esql.action.IntoIT
+  tasks:
+  - :x-pack:plugin:esql:internalClusterTest
+  method: testApproximatedRowsAreWritten
+  issue: https://github.com/elastic/elasticsearch/issues/171011

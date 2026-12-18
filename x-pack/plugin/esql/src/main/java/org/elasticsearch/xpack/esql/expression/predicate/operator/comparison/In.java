@@ -46,7 +46,7 @@ import org.elasticsearch.xpack.esql.expression.function.FunctionInfo;
 import org.elasticsearch.xpack.esql.expression.function.Param;
 import org.elasticsearch.xpack.esql.expression.function.scalar.EsqlScalarFunction;
 import org.elasticsearch.xpack.esql.expression.function.scalar.math.Cast;
-import org.elasticsearch.xpack.esql.expression.function.scalar.string.FieldExtract;
+import org.elasticsearch.xpack.esql.expression.function.scalar.string.FlattenedKeyExpression;
 import org.elasticsearch.xpack.esql.io.stream.PlanStreamInput;
 import org.elasticsearch.xpack.esql.optimizer.rules.physical.local.LucenePushdownPredicates;
 import org.elasticsearch.xpack.esql.planner.TranslatorHandler;
@@ -556,7 +556,7 @@ public class In extends EsqlScalarFunction implements TranslationAware.SingleVal
             // The field answers over the values it keeps, which the expression asks it for on the shard.
             return FieldValueQueries.pushable(pushdownPredicates.minTransportVersion()) ? Translatable.YES : Translatable.NO;
         }
-        if (value instanceof FieldExtract fe && fe.tryAsKeyedSubfieldName(pushdownPredicates).isPresent()) {
+        if (value instanceof FlattenedKeyExpression fe && fe.tryAsKeyedSubfieldName(pushdownPredicates).isPresent()) {
             // Candidate terms query against the keyed sub-field; RECHECK keeps the predicate in the
             // FilterOperator to null out multi-valued documents the candidate matched.
             return Translatable.RECHECK;
@@ -569,7 +569,7 @@ public class In extends EsqlScalarFunction implements TranslationAware.SingleVal
         if (LucenePushdownPredicates.pushesOverValuesOnly(pushdownPredicates, value)) {
             return FieldValueQueries.over(source(), handler.nameOf((TypedAttribute) value), this);
         }
-        if (value() instanceof FieldExtract fe) {
+        if (value() instanceof FlattenedKeyExpression fe) {
             var keyedName = fe.tryAsKeyedSubfieldName(pushdownPredicates);
             if (keyedName.isPresent()) {
                 return translateFieldExtractIn(keyedName.get());

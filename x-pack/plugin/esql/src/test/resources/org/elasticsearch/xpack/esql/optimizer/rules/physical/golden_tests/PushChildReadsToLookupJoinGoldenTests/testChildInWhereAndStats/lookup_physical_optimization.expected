@@ -1,0 +1,8 @@
+ProjectExec[[$$Positions$${r}#0, $$attributes.env$temp_name$0{r$}#1, $$attributes.zone$temp_name$1{r$}#2]]
+\_EvalExec[[$$attributes$EXTRACT_FLATTENED_SUBFIELD$2{f$}#3 AS $$attributes.env$temp_name$0#1, $$attributes$EXTRACT_FLATTENED_SUBFIELD$3{f$}#4 AS $$attributes.zone$temp_name$1#2]]
+  \_FieldExtractExec[[$$attributes$EXTRACT_FLATTENED_SUBFIELD$2{f$}#3]<[],[],[]>,_doc{f}#5]
+    \_FilterExec[$$attributes$EXTRACT_FLATTENED_SUBFIELD$3{f$}#4 == L[KEYWORD]]
+      \_FieldExtractExec[[$$attributes$EXTRACT_FLATTENED_SUBFIELD$3{f$}#4]<[],[],[]>,_doc{f}#5]
+        \_BulkLookupMvFilterExec[id{f}#6]
+          \_FieldExtractExec[[id{f}#6]<[],[],[]>,_doc{f}#5]
+            \_ParameterizedQueryExec[[_doc{f}#5, $$Positions$${r}#0],[MatchConfig[fieldName=id, channel=0, type=KEYWORD]],null,null,false,id{r}#7,id{f}#6]

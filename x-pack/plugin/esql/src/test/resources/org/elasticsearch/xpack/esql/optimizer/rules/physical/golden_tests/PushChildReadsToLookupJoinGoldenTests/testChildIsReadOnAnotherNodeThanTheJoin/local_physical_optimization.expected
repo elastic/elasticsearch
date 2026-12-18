@@ -1,0 +1,11 @@
+ProjectExec[[id{f}#0, zone{r}#1]]
+\_EvalExec[[CHILDREAD(attributes{f}#2,zone) AS zone#1]]
+  \_TopNExec[[Order[id{f}#0,ASC,LAST]],3[INTEGER],null]
+    \_ExchangeExec[[id{f}#0, attributes{f}#2],false]
+      \_ProjectExec[[id{f}#0, attributes{f}#2]]
+        \_TopNExec[[Order[id{f}#0,ASC,LAST]],3[INTEGER],1094]
+          \_LookupJoinExec[[id{f}#0],[id{f}#3],[attributes{f}#2],null]
+            |_FieldExtractExec[[id{f}#0]<[],[],[]>,_doc{f}#4]
+            | \_EsQueryExec[flattened_paths_keyword], indexMode[standard], [_doc{f}#4], limit[], sort[] estimatedRowSize[1078] queryBuilderAndTags [[QueryBuilderAndTags[query=null, tags=[]]]]
+            \_FragmentExec[filter=null, estimatedRowSize=0, reducer=[], fragment=[<>
+EsRelation[flattened_paths_lookup][LOOKUP][attributes{f}#2, id{f}#3]<>]]

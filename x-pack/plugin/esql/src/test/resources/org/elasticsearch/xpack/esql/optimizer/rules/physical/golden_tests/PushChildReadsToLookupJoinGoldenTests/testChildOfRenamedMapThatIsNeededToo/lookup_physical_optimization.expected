@@ -1,0 +1,5 @@
+ProjectExec[[$$Positions$${r}#0, attributes{f}#1]]
+\_FieldExtractExec[[attributes{f}#1]<[],[],[]>,_doc{f}#2]
+  \_BulkLookupMvFilterExec[id{f}#3]
+    \_FieldExtractExec[[id{f}#3]<[],[],[]>,_doc{f}#2]
+      \_ParameterizedQueryExec[[_doc{f}#2, $$Positions$${r}#0],[MatchConfig[fieldName=id, channel=0, type=KEYWORD]],null,null,false,id{r}#4,id{f}#3]

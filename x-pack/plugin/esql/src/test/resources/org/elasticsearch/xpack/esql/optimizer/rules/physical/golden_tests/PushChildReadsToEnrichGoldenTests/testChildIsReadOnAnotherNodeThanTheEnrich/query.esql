@@ -1,0 +1,6 @@
+FROM flattened_paths_keyword
+| ENRICH flattened_attributes_policy ON id
+| SORT id
+| LIMIT 3
+| EVAL zone = attributes.zone
+| KEEP id, zone

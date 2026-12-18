@@ -1,0 +1,13 @@
+ProjectExec[[left_id{r}#0, zone{r}#1]]
+\_EvalExec[[$$attributes.zone$temp_name$0{r$}#2 AS zone#1]]
+  \_LimitExec[1000[INTEGER],null]
+    \_LookupJoinExec[[left_id{r}#0],[id{f}#3],[$$attributes.zone$temp_name$0{r$}#2, id{f}#3],left_id{r}#0 == id{f}#3 AND id{f}#3 != k1[KEYWORD]]
+      |_EvalExec[[CONCAT(id{f}#4,[KEYWORD]) AS left_id#0]]
+      | \_LimitExec[1000[INTEGER],null]
+      |   \_ExchangeExec[[id{f}#4],false]
+      |     \_ProjectExec[[id{f}#4]]
+      |       \_FieldExtractExec[[id{f}#4]<[],[],[]>,_doc{f}#5]
+      |         \_EsQueryExec[flattened_paths_keyword], indexMode[standard], [_doc{f}#5], limit[1000], sort[] estimatedRowSize[54] queryBuilderAndTags [[QueryBuilderAndTags[query=null, tags=[]]]]
+      \_FragmentExec[filter=null, estimatedRowSize=0, reducer=[], fragment=[<>
+Eval[[CHILDREAD(attributes{f}#6,zone) AS $$attributes.zone$temp_name$0#2]]
+\_EsRelation[flattened_paths_lookup][LOOKUP][attributes{f}#6, id{f}#3]<>]]

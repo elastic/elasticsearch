@@ -1,0 +1,6 @@
+FROM flattened_paths_keyword
+| EVAL left_id = CONCAT(id, "")
+| KEEP left_id
+| LOOKUP JOIN flattened_paths_lookup ON left_id == id AND id != "k1"
+| EVAL zone = attributes.zone
+| KEEP left_id, zone

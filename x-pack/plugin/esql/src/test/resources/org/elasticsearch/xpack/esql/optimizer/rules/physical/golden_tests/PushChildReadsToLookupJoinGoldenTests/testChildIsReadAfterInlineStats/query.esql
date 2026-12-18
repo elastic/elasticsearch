@@ -1,0 +1,5 @@
+FROM flattened_paths_keyword
+| LOOKUP JOIN flattened_paths_lookup ON id
+| INLINE STATS c = COUNT(*) BY env = attributes.env
+| EVAL zone = attributes.zone
+| KEEP id, env, c, zone

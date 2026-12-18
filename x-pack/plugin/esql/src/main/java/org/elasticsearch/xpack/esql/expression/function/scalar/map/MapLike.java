@@ -78,6 +78,15 @@ public interface MapLike extends ChildTypes {
     }
 
     /**
+     * The key under which a field of this type keeps the child at {@code path} by itself in an index, so that the child can be
+     * loaded and queried without the rest of the map, or {@code null} when it does not keep that child by itself.
+     */
+    @Nullable
+    default String keyInIndex(String path) {
+        return null;
+    }
+
+    /**
      * What knows the children of the value of {@code expression}, or {@code null} when it has none: the schema it carries when
      * it is a column whose children a schema defines, and otherwise its type when that is map-like. This is the one place to
      * ask which children there are and of what type, whatever the expression is.

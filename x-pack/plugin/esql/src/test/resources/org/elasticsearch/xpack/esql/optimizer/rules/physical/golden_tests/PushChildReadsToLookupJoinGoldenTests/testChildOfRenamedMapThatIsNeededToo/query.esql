@@ -1,0 +1,5 @@
+FROM flattened_paths_keyword
+| LOOKUP JOIN flattened_paths_lookup ON id
+| RENAME attributes AS a
+| EVAL zone = a.zone
+| KEEP id, a, zone

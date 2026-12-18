@@ -1,0 +1,4 @@
+FROM flattened_paths_keyword
+| ENRICH flattened_attributes_policy ON id
+| WHERE attributes.zone == "L"
+| STATS c = COUNT(*) BY attributes.env

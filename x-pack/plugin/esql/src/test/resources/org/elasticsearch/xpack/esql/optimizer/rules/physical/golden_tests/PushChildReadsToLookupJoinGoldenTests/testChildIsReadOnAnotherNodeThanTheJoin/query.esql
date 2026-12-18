@@ -1,0 +1,6 @@
+FROM flattened_paths_keyword
+| LOOKUP JOIN flattened_paths_lookup ON id
+| SORT id
+| LIMIT 3
+| EVAL zone = attributes.zone
+| KEEP id, zone

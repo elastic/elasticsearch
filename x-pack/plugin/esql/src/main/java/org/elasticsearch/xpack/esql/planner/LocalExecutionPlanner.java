@@ -210,6 +210,7 @@ import org.elasticsearch.xpack.esql.into.IntoMergeStatsOperator;
 import org.elasticsearch.xpack.esql.into.IntoOperator;
 import org.elasticsearch.xpack.esql.into.IntoPageWriter;
 import org.elasticsearch.xpack.esql.optimizer.rules.physical.ProjectAwayColumns;
+import org.elasticsearch.xpack.esql.optimizer.rules.physical.PushChildReadsToLookup;
 import org.elasticsearch.xpack.esql.plan.QuerySettings;
 import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
 import org.elasticsearch.xpack.esql.plan.logical.Grok;
@@ -1972,6 +1973,9 @@ public class LocalExecutionPlanner {
     }
 
     private PhysicalOperation planEnrich(EnrichExec enrich, LocalExecutionPlannerContext context) {
+        if (PushChildReadsToLookup.readsChildren(enrich) && enrichLookupService.loadsChildren() == false) {
+            return plan(PushChildReadsToLookup.readChildrenAboveEnrich(enrich), context);
+        }
         PhysicalOperation source = plan(enrich.child(), context);
         Layout.Builder layoutBuilder = source.layout.builder();
         layoutBuilder.append(enrich.enrichFields());
@@ -2199,13 +2203,6 @@ public class LocalExecutionPlanner {
     }
 
     private PhysicalOperation planLookupJoin(LookupJoinExec join, LocalExecutionPlannerContext context) {
-        PhysicalOperation source = plan(join.left(), context);
-        Layout.Builder layoutBuilder = source.layout.builder();
-        for (Attribute f : join.addedFields()) {
-            layoutBuilder.append(f);
-        }
-        Layout layout = layoutBuilder.build();
-
         EsRelation esRelation = findEsRelation(join.lookup());
         if (esRelation == null || esRelation.indexMode() != IndexMode.LOOKUP) {
             throw new IllegalArgumentException("can't plan [" + join + "]");
@@ -2241,6 +2238,22 @@ public class LocalExecutionPlanner {
             );
         }
         String indexName = indexSplit.indexExpression();
+        boolean useStreamingOperator = shouldUseStreamingOperator(lookupFromIndexService, indexName);
+        if (useStreamingOperator == false) {
+            // Only the streaming lookup has the lookup side of the join planned by the node that holds the lookup index
+            PhysicalPlan returnsMaps = PushChildReadsToLookup.readChildrenAboveJoin(join);
+            if (returnsMaps != join) {
+                return plan(returnsMaps, context);
+            }
+            PushChildReadsToLookup.checkNothingToEvaluateOnLookupSide(join);
+        }
+
+        PhysicalOperation source = plan(join.left(), context);
+        Layout.Builder layoutBuilder = source.layout.builder();
+        for (Attribute f : join.addedFields()) {
+            layoutBuilder.append(f);
+        }
+        Layout layout = layoutBuilder.build();
         if (join.leftFields().size() != join.rightFields().size()) {
             throw new IllegalArgumentException("can't plan [" + join + "]: mismatching left and right field count");
         }
@@ -2273,7 +2286,6 @@ public class LocalExecutionPlanner {
             }
             matchFields.add(new MatchConfig(fieldName, input));
         }
-        boolean useStreamingOperator = shouldUseStreamingOperator(lookupFromIndexService, indexName);
         return source.with(
             new LookupFromIndexOperator.Factory(
                 matchFields,

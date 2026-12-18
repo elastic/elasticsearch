@@ -1,0 +1,13 @@
+ProjectExec[[id{f}#0, c{r}#1]]
+\_LimitExec[1000[INTEGER],null]
+  \_FilterExec[$$attributes.zone$temp_name$0{r$}#2 == L[KEYWORD]]
+    \_LookupJoinExec[[id{f}#0],[id{f}#3],[$$attributes.zone$temp_name$0{r$}#2],null]
+      |_AggregateExec[[id{f}#0],[COUNT(*[KEYWORD],true[BOOLEAN],PT0S[TIME_DURATION]) AS c#1, id{f}#0],FINAL,[id{f}#0, $$c$count{r}#4, $$c$seen{r}#5],null]
+      | \_ExchangeExec[[id{f}#0, $$c$count{r}#4, $$c$seen{r}#5],true]
+      |   \_FragmentExec[filter=null, estimatedRowSize=0, reducer=[], fragment=[<>
+Aggregate[[id{f}#0],[COUNT(*[KEYWORD],true[BOOLEAN],PT0S[TIME_DURATION]) AS c#1, id{f}#0]]
+\_EsRelation[flattened_paths_keyword][attributes.host{f}#6, id{f}#0, notes{f}#7, notes.text{f}#8]<>]]
+      \_FragmentExec[filter=null, estimatedRowSize=0, reducer=[], fragment=[<>
+Eval[[CHILDREAD(attributes{f}#9,zone) AS $$attributes.zone$temp_name$0#2]]
+\_Filter[CHILDREAD(attributes{f}#9,zone) == L[KEYWORD]]
+  \_EsRelation[flattened_paths_lookup][LOOKUP][attributes{f}#9, id{f}#3]<>]]

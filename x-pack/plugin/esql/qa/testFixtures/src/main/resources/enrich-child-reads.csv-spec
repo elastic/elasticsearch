@@ -1,0 +1,432 @@
+// The children of a map-like field (flattened) that an ENRICH adds. Where the query reads only children of the map after the
+// enrich, the enrich index loads them and the enrich returns no map. The results are those of reading the children from the
+// map that the enrich returns.
+//
+// [flattened_children_policy] matches on [id] and adds [attributes], which is flattened, and [note]:
+//   f1 has two hosts, a zone and the key [labels.team]
+//   f2 matches two rows, one without a host, so that its row has two maps
+//   u1 has no [attributes] at all
+//   d1 matches two rows that both have the host a
+//   d2 has the keys [host] and [host.name]
+// The main indices have the ids f1 and f2 ([flattened_paths_mapped]) and u1 ([flattened_paths_unmapped]). They have an
+// [attributes] of their own, whose keys are columns that the enrich does not hide. So the queries keep only the [id] of the
+// main indices, and the only [attributes] is the one of the enrich policy.
+
+childrenOfTheMapOfAnEnrichPolicy
+skip_flattened_rewrite: enrich_on_rejects_flattened
+required_capability: flattened_keys
+required_capability: flattened_key_reads
+required_capability: enrich_load
+
+FROM flattened_paths_mapped, flattened_paths_unmapped
+| KEEP id
+| ENRICH flattened_children_policy ON id
+| EVAL host = MV_SORT(attributes.host), zone = MV_SORT(attributes.zone), team = attributes.labels.team, none = attributes.none
+| KEEP id, host, zone, team, none
+| SORT id
+;
+
+id:keyword | host:keyword | zone:keyword | team:keyword | none:keyword
+f1         | [a, b]       | z1           | red          | null
+f2         | c            | [z2, z3]     | null         | null
+u1         | null         | null         | null         | null
+;
+
+// The aggregation makes the data node run the enrich
+childOfTheMapOfAnEnrichPolicyInStats
+skip_flattened_rewrite: enrich_on_rejects_flattened
+required_capability: flattened_keys
+required_capability: flattened_key_reads
+required_capability: enrich_load
+
+FROM flattened_paths_mapped, flattened_paths_unmapped
+| KEEP id
+| ENRICH flattened_children_policy ON id
+| STATS c = COUNT(*), hosts = MV_SORT(VALUES(attributes.host)) BY zone = attributes.zone
+| SORT zone
+;
+
+c:long | hosts:keyword | zone:keyword
+1      | [a, b]        | z1
+1      | c             | z2
+1      | c             | z3
+1      | null          | null
+;
+
+childOfTheMapOfAnEnrichPolicyInWhere
+skip_flattened_rewrite: enrich_on_rejects_flattened
+required_capability: flattened_keys
+required_capability: flattened_key_reads
+required_capability: enrich_load
+
+FROM flattened_paths_mapped, flattened_paths_unmapped
+| KEEP id
+| ENRICH flattened_children_policy ON id
+| WHERE MV_COUNT(attributes.zone) == 2 OR MV_COUNT(attributes.host) == 2
+| KEEP id
+| SORT id
+;
+
+id:keyword
+f1
+f2
+;
+
+// A row whose maps do not hold the child, or that has no map, has no child
+missingChildOfTheMapOfAnEnrichPolicyInWhere
+skip_flattened_rewrite: enrich_on_rejects_flattened
+required_capability: flattened_keys
+required_capability: flattened_key_reads
+required_capability: enrich_load
+
+FROM flattened_paths_mapped, flattened_paths_unmapped
+| KEEP id
+| ENRICH flattened_children_policy ON id
+| WHERE attributes.host IS NULL
+| KEEP id
+;
+
+id:keyword
+u1
+;
+
+childOfTheMapOfAnEnrichPolicyInSort
+skip_flattened_rewrite: enrich_on_rejects_flattened
+required_capability: flattened_keys
+required_capability: flattened_key_reads
+required_capability: enrich_load
+
+FROM flattened_paths_mapped, flattened_paths_unmapped
+| KEEP id
+| ENRICH flattened_children_policy ON id
+| SORT attributes.zone DESC NULLS LAST
+| LIMIT 1
+| KEEP id
+;
+
+id:keyword
+f2
+;
+
+// The data node returns the map with its top rows, and the coordinator reads the child from it
+childOfTheMapOfAnEnrichPolicyAfterTopN
+skip_flattened_rewrite: enrich_on_rejects_flattened
+required_capability: flattened_keys
+required_capability: flattened_key_reads
+required_capability: enrich_load
+
+FROM flattened_paths_mapped, flattened_paths_unmapped
+| KEEP id
+| ENRICH flattened_children_policy ON id
+| SORT id
+| LIMIT 2
+| EVAL host = MV_SORT(attributes.host), zone = MV_SORT(attributes.zone)
+| KEEP id, host, zone
+;
+
+id:keyword | host:keyword | zone:keyword
+f1         | [a, b]       | z1
+f2         | c            | [z2, z3]
+;
+
+// The query returns the map too, so the child is read from the map that the enrich returns
+childAndTheMapOfAnEnrichPolicy
+skip_flattened_rewrite: enrich_on_rejects_flattened
+required_capability: flattened_keys
+required_capability: flattened_key_reads
+required_capability: enrich_load
+
+FROM flattened_paths_mapped
+| KEEP id
+| WHERE id == "f1"
+| ENRICH flattened_children_policy ON id
+| EVAL host = attributes.host
+| KEEP id, host, attributes
+;
+
+id:keyword | host:keyword | attributes:flattened
+f1         | [a, b]       | "{""host"":[""a"",""b""],""labels.team"":""red"",""zone"":""z1""}"
+;
+
+childOfTheRenamedMapOfAnEnrichPolicy
+skip_flattened_rewrite: enrich_on_rejects_flattened
+required_capability: flattened_keys
+required_capability: flattened_key_reads
+required_capability: enrich_load
+
+FROM flattened_paths_mapped, flattened_paths_unmapped
+| KEEP id
+| ENRICH flattened_children_policy ON id WITH a = attributes
+| EVAL host = MV_SORT(a.host), zone = MV_SORT(a.zone)
+| KEEP id, host, zone
+| SORT id
+;
+
+id:keyword | host:keyword | zone:keyword
+f1         | [a, b]       | z1
+f2         | c            | [z2, z3]
+u1         | null         | null
+;
+
+// Only the map that the query returns is loaded as a whole
+childOfAMapOfAnEnrichPolicyThatIsAddedTwice
+skip_flattened_rewrite: enrich_on_rejects_flattened
+required_capability: flattened_keys
+required_capability: flattened_key_reads
+required_capability: enrich_load
+
+FROM flattened_paths_mapped
+| KEEP id
+| WHERE id == "f1"
+| ENRICH flattened_children_policy ON id WITH a = attributes, b = attributes
+| EVAL zone = a.zone, host = b.host
+| KEEP id, zone, host, b
+;
+
+id:keyword | zone:keyword | host:keyword | b:flattened
+f1         | z1           | [a, b]       | "{""host"":[""a"",""b""],""labels.team"":""red"",""zone"":""z1""}"
+;
+
+childrenOfTheMapsOfTwoEnriches
+skip_flattened_rewrite: enrich_on_rejects_flattened
+required_capability: flattened_keys
+required_capability: flattened_key_reads
+required_capability: enrich_load
+
+FROM flattened_paths_mapped, flattened_paths_unmapped
+| KEEP id
+| ENRICH flattened_children_policy ON id
+| EVAL zone = MV_SORT(attributes.zone)
+| KEEP id, zone
+| ENRICH flattened_children_policy ON id
+| EVAL host = MV_SORT(attributes.host)
+| KEEP id, zone, host
+| SORT id
+;
+
+id:keyword | zone:keyword | host:keyword
+f1         | z1           | [a, b]
+f2         | [z2, z3]     | c
+u1         | null         | null
+;
+
+childrenOfTheMapsOfAnEnrichPolicyAndALookupIndex
+skip_flattened_rewrite: enrich_on_rejects_flattened
+required_capability: flattened_keys
+required_capability: flattened_key_reads
+required_capability: enrich_load
+required_capability: join_lookup_v12
+
+FROM flattened_paths_mapped, flattened_paths_unmapped
+| KEEP id
+| ENRICH flattened_children_policy ON id
+| EVAL zone = MV_SORT(attributes.zone)
+| KEEP id, zone
+| LOOKUP JOIN flattened_paths_lookup ON id
+| EVAL lookup_zone = attributes.zone
+| KEEP id, zone, lookup_zone
+| SORT id
+;
+
+id:keyword | zone:keyword | lookup_zone:keyword
+f1         | z1           | L
+f2         | [z2, z3]     | null
+u1         | null         | null
+;
+
+childOfTheMapThatHidesAColumnBelowTheEnrich
+skip_flattened_rewrite: enrich_on_rejects_flattened
+required_capability: flattened_keys
+required_capability: flattened_key_reads
+required_capability: enrich_load
+
+FROM flattened_paths_mapped, flattened_paths_unmapped
+| KEEP id
+| EVAL attributes = "below"
+| ENRICH flattened_children_policy ON id
+| EVAL zone = MV_SORT(attributes.zone)
+| KEEP id, zone
+| SORT id
+;
+
+id:keyword | zone:keyword
+f1         | z1
+f2         | [z2, z3]
+u1         | null
+;
+
+childOfTheMapOfAnEnrichPolicyOnTheCoordinator
+skip_flattened_rewrite: enrich_on_rejects_flattened
+required_capability: flattened_keys
+required_capability: flattened_key_reads
+required_capability: enrich_load
+
+FROM flattened_paths_mapped, flattened_paths_unmapped
+| KEEP id
+| ENRICH _coordinator:flattened_children_policy ON id
+| EVAL host = MV_SORT(attributes.host), zone = MV_SORT(attributes.zone)
+| KEEP id, host, zone
+| SORT id
+;
+
+id:keyword | host:keyword | zone:keyword
+f1         | [a, b]       | z1
+f2         | c            | [z2, z3]
+u1         | null         | null
+;
+
+childOfTheMapOfARemoteEnrichPolicy
+skip_flattened_rewrite: enrich_on_rejects_flattened
+required_capability: flattened_keys
+required_capability: flattened_key_reads
+required_capability: enrich_load
+
+FROM flattened_paths_mapped, flattened_paths_unmapped
+| KEEP id
+| ENRICH _remote:flattened_children_policy ON id
+| STATS hosts = MV_SORT(VALUES(attributes.host)), zones = MV_SORT(VALUES(attributes.zone))
+;
+
+hosts:keyword | zones:keyword
+[a, b, c]     | [z1, z2, z3]
+;
+
+// The values of the rows that match come in the order of the rows, and a value that several rows have comes several times.
+// That is the same for a child that the enrich index loads and for one that is read from the maps that the enrich returns.
+childrenOfSeveralRowsOfAnEnrichPolicy
+skip_flattened_rewrite: enrich_on_rejects_flattened
+required_capability: flattened_keys
+required_capability: flattened_key_reads
+required_capability: enrich_load
+
+ROW id = "d1"
+| ENRICH flattened_children_policy ON id WITH loaded = attributes, returned = attributes
+| EVAL from_index = loaded.host, from_map = returned.host, maps = MV_COUNT(returned)
+| KEEP from_index, from_map, maps
+;
+
+from_index:keyword | from_map:keyword | maps:integer
+[a, b, a]          | [a, b, a]        | 2
+;
+
+childrenOfAnEnrichPolicyWhoseNamesNest
+skip_flattened_rewrite: enrich_on_rejects_flattened
+required_capability: flattened_keys
+required_capability: flattened_key_reads
+required_capability: enrich_load
+
+ROW id = "d2"
+| ENRICH flattened_children_policy ON id
+| EVAL host = attributes.host, name = attributes.host.name
+| KEEP host, name
+;
+
+host:keyword | name:keyword
+h            | hn
+;
+
+childOfTheMapOfAnEnrichPolicyInFork
+skip_flattened_rewrite: enrich_on_rejects_flattened
+required_capability: flattened_keys
+required_capability: flattened_key_reads
+required_capability: enrich_load
+required_capability: fork_v9
+
+FROM flattened_paths_mapped, flattened_paths_unmapped
+| KEEP id
+| ENRICH flattened_children_policy ON id
+| FORK (WHERE MV_COUNT(attributes.host) == 2 | EVAL v = attributes.host)
+       (WHERE MV_COUNT(attributes.zone) == 2 | EVAL v = attributes.zone)
+| EVAL v = MV_SORT(v)
+| KEEP _fork, id, v
+| SORT _fork
+;
+
+_fork:keyword | id:keyword | v:keyword
+fork1         | f1         | [a, b]
+fork2         | f2         | [z2, z3]
+;
+
+childOfTheMapOfAnEnrichPolicyInInlineStats
+skip_flattened_rewrite: enrich_on_rejects_flattened
+required_capability: flattened_keys
+required_capability: flattened_key_reads
+required_capability: enrich_load
+required_capability: inline_stats
+
+FROM flattened_paths_mapped, flattened_paths_unmapped
+| KEEP id
+| ENRICH flattened_children_policy ON id
+| INLINE STATS zones = COUNT(attributes.zone)
+| EVAL host = MV_SORT(attributes.host)
+| KEEP id, zones, host
+| SORT id
+;
+
+id:keyword | zones:long | host:keyword
+f1         | 3          | [a, b]
+f2         | 3          | c
+u1         | 3          | null
+;
+
+childOfTheMapOfAnEnrichPolicyInMvExpand
+skip_flattened_rewrite: enrich_on_rejects_flattened
+required_capability: flattened_keys
+required_capability: flattened_key_reads
+required_capability: enrich_load
+
+ROW id = "f2"
+| ENRICH flattened_children_policy ON id
+| EVAL zone = attributes.zone
+| MV_EXPAND zone
+| KEEP id, zone
+| SORT zone
+;
+
+id:keyword | zone:keyword
+f2         | z2
+f2         | z3
+;
+
+childOfTheMapOfAnEnrichPolicyThatIsRenamedAfterwards
+skip_flattened_rewrite: enrich_on_rejects_flattened
+required_capability: flattened_keys
+required_capability: flattened_key_reads
+required_capability: enrich_load
+
+FROM flattened_paths_mapped, flattened_paths_unmapped
+| KEEP id
+| ENRICH flattened_children_policy ON id
+| RENAME attributes AS a
+| EVAL zone = MV_SORT(a.zone)
+| KEEP id, zone
+| SORT id
+;
+
+id:keyword | zone:keyword
+f1         | z1
+f2         | [z2, z3]
+u1         | null
+;
+
+// The enrich adds the map under the name of a column below it, which it hides
+childOfTheMapOfAnEnrichPolicyUnderTheNameOfAColumn
+skip_flattened_rewrite: enrich_on_rejects_flattened
+required_capability: flattened_keys
+required_capability: flattened_key_reads
+required_capability: enrich_load
+
+FROM flattened_paths_mapped, flattened_paths_unmapped
+| KEEP id
+| EVAL note = "below"
+| ENRICH flattened_children_policy ON id WITH note = attributes
+| EVAL zone = MV_SORT(note.zone)
+| KEEP id, zone
+| SORT id
+;
+
+id:keyword | zone:keyword
+f1         | z1
+f2         | [z2, z3]
+u1         | null
+;

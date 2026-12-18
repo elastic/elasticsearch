@@ -7,18 +7,38 @@
 
 package org.elasticsearch.xpack.countedkeyword;
 
+import org.apache.lucene.index.DirectoryReader;
+import org.apache.lucene.index.FilterDirectoryReader;
+import org.apache.lucene.index.FilterLeafReader;
+import org.apache.lucene.index.FilterSortedSetDocValues;
 import org.apache.lucene.index.IndexWriter;
+import org.apache.lucene.index.IndexWriterConfig;
 import org.apache.lucene.index.IndexableField;
+import org.apache.lucene.index.LeafReader;
+import org.apache.lucene.index.NoMergePolicy;
+import org.apache.lucene.index.SortedSetDocValues;
+import org.apache.lucene.store.Directory;
 import org.elasticsearch.common.Strings;
+import org.elasticsearch.common.lucene.index.ElasticsearchDirectoryReader;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.core.CheckedConsumer;
+import org.elasticsearch.core.CheckedRunnable;
 import org.elasticsearch.core.Tuple;
+import org.elasticsearch.index.Index;
+import org.elasticsearch.index.fielddata.FieldDataContext;
+import org.elasticsearch.index.fielddata.IndexFieldDataCache;
+import org.elasticsearch.index.fielddata.IndexOrdinalsFieldData;
+import org.elasticsearch.index.fielddata.LeafOrdinalsFieldData;
 import org.elasticsearch.index.mapper.DocumentMapper;
 import org.elasticsearch.index.mapper.DocumentParsingException;
 import org.elasticsearch.index.mapper.MappedFieldType;
 import org.elasticsearch.index.mapper.Mapper;
+import org.elasticsearch.index.mapper.MapperService;
 import org.elasticsearch.index.mapper.MapperTestCase;
 import org.elasticsearch.index.mapper.ParsedDocument;
+import org.elasticsearch.index.shard.ShardId;
+import org.elasticsearch.indices.breaker.NoneCircuitBreakerService;
+import org.elasticsearch.indices.fielddata.cache.IndicesFieldDataCache;
 import org.elasticsearch.plugins.Plugin;
 import org.elasticsearch.search.lookup.SourceFilter;
 import org.elasticsearch.test.ESTestCase;
@@ -27,11 +47,13 @@ import org.elasticsearch.xcontent.XContentFactory;
 import org.junit.AssumptionViolatedException;
 
 import java.io.IOException;
+import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Stream;
 
 import static org.hamcrest.Matchers.containsString;
@@ -232,5 +254,118 @@ public class CountedKeywordFieldMapperTests extends MapperTestCase {
         DocumentMapper mapper = createDocumentMapper(fieldMapping(this::minimalMapping));
         String value = randomAlphanumericOfLength(IndexWriter.MAX_TERM_LENGTH);
         assertNotNull(mapper.parse(source(b -> b.field("field", value))).rootDoc().getField("field"));
+    }
+
+    public void testOrdinalsReadersFromOneLeafKeepIndependentState() throws IOException {
+        MapperService mapperService = createMapperService(fieldMapping(this::minimalMapping));
+        ParsedDocument first = mapperService.documentMapper().parse(source(b -> b.array("field", "a", "a", "b")));
+        ParsedDocument second = mapperService.documentMapper().parse(source(b -> b.array("field", "x", "y")));
+        withLuceneIndex(mapperService, iw -> {
+            iw.addDocument(first.rootDoc());
+            iw.addDocument(second.rootDoc());
+        }, reader -> {
+            IndexOrdinalsFieldData fieldData = (IndexOrdinalsFieldData) mapperService.fieldType("field")
+                .fielddataBuilder(FieldDataContext.noRuntimeFields("test", "test"))
+                .build(new IndexFieldDataCache.None(), new NoneCircuitBreakerService());
+            AtomicReference<CheckedRunnable<IOException>> afterNextOrd = new AtomicReference<>();
+            LeafReader interleavingReader = interleavingReader(reader.leaves().get(0).reader(), afterNextOrd);
+            LeafOrdinalsFieldData leafData = fieldData.load(interleavingReader.getContext());
+            SortedSetDocValues firstReader = leafData.getOrdinalsValues();
+            SortedSetDocValues secondReader = leafData.getOrdinalsValues();
+
+            afterNextOrd.set(() -> assertTrue(secondReader.advanceExact(1)));
+            assertTrue(firstReader.advanceExact(0));
+
+            assertEquals(List.of("a", "a", "b"), values(firstReader));
+            assertEquals(List.of("x", "y"), values(secondReader));
+        });
+    }
+
+    public void testGlobalOrdinalsConsumersKeepIndependentState() throws IOException {
+        MapperService mapperService = createMapperService(fieldMapping(this::minimalMapping));
+        ParsedDocument first = mapperService.documentMapper().parse(source(b -> b.array("field", "a", "a", "b")));
+        ParsedDocument second = mapperService.documentMapper().parse(source(b -> b.array("field", "x", "y")));
+        try (Directory directory = newDirectory()) {
+            try (IndexWriter iw = new IndexWriter(directory, new IndexWriterConfig().setMergePolicy(NoMergePolicy.INSTANCE))) {
+                iw.addDocument(first.rootDoc());
+                iw.commit();
+                iw.addDocument(second.rootDoc());
+                iw.commit();
+            }
+            AtomicReference<CheckedRunnable<IOException>> afterNextOrd = new AtomicReference<>();
+            DirectoryReader interleavingReader = new FilterDirectoryReader(
+                DirectoryReader.open(directory),
+                new FilterDirectoryReader.SubReaderWrapper() {
+                    @Override
+                    public LeafReader wrap(LeafReader reader) {
+                        return interleavingReader(reader, afterNextOrd);
+                    }
+                }
+            ) {
+                @Override
+                protected DirectoryReader doWrapDirectoryReader(DirectoryReader in) {
+                    throw new UnsupportedOperationException();
+                }
+
+                @Override
+                public CacheHelper getReaderCacheHelper() {
+                    return in.getReaderCacheHelper();
+                }
+            };
+            try (DirectoryReader reader = ElasticsearchDirectoryReader.wrap(interleavingReader, new ShardId("index", "uuid", 0))) {
+                assertEquals(2, reader.leaves().size());
+                IndexFieldDataCache cache = new IndicesFieldDataCache(Settings.EMPTY, new IndexFieldDataCache.Listener() {})
+                    .buildIndexFieldDataCache(new IndexFieldDataCache.Listener() {}, new Index("index", "uuid"), "field");
+                IndexOrdinalsFieldData fieldData = (IndexOrdinalsFieldData) mapperService.fieldType("field")
+                    .fielddataBuilder(FieldDataContext.noRuntimeFields("test", "test"))
+                    .build(cache, new NoneCircuitBreakerService());
+                SortedSetDocValues firstConsumer = fieldData.loadGlobal(reader).load(reader.leaves().get(0)).getOrdinalsValues();
+                SortedSetDocValues secondConsumer = fieldData.loadGlobal(reader).load(reader.leaves().get(0)).getOrdinalsValues();
+
+                afterNextOrd.set(() -> assertTrue(secondConsumer.advanceExact(0)));
+                assertTrue(firstConsumer.advanceExact(0));
+
+                assertEquals(List.of("a", "a", "b"), values(firstConsumer));
+                assertEquals(List.of("a", "a", "b"), values(secondConsumer));
+            }
+        }
+    }
+
+    private static LeafReader interleavingReader(LeafReader in, AtomicReference<CheckedRunnable<IOException>> afterNextOrd) {
+        return new FilterLeafReader(in) {
+            @Override
+            public SortedSetDocValues getSortedSetDocValues(String field) throws IOException {
+                SortedSetDocValues values = super.getSortedSetDocValues(field);
+                return values == null ? null : new FilterSortedSetDocValues(values) {
+                    @Override
+                    public long nextOrd() throws IOException {
+                        long ord = super.nextOrd();
+                        CheckedRunnable<IOException> hook = afterNextOrd.getAndSet(null);
+                        if (hook != null) {
+                            hook.run();
+                        }
+                        return ord;
+                    }
+                };
+            }
+
+            @Override
+            public CacheHelper getCoreCacheHelper() {
+                return in.getCoreCacheHelper();
+            }
+
+            @Override
+            public CacheHelper getReaderCacheHelper() {
+                return in.getReaderCacheHelper();
+            }
+        };
+    }
+
+    private static List<String> values(SortedSetDocValues docValues) throws IOException {
+        List<String> values = new ArrayList<>();
+        for (int i = 0, count = docValues.docValueCount(); i < count; i++) {
+            values.add(docValues.lookupOrd(docValues.nextOrd()).utf8ToString());
+        }
+        return values;
     }
 }

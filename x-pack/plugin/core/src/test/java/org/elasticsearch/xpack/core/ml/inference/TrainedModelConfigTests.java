@@ -31,6 +31,7 @@ import org.elasticsearch.xpack.core.ml.inference.trainedmodel.InferenceConfig;
 import org.elasticsearch.xpack.core.ml.inference.trainedmodel.ModelPackageConfigTests;
 import org.elasticsearch.xpack.core.ml.inference.trainedmodel.NerConfigTests;
 import org.elasticsearch.xpack.core.ml.inference.trainedmodel.NlpConfig;
+import org.elasticsearch.xpack.core.ml.inference.trainedmodel.PassThroughConfig;
 import org.elasticsearch.xpack.core.ml.inference.trainedmodel.PassThroughConfigTests;
 import org.elasticsearch.xpack.core.ml.inference.trainedmodel.QuestionAnsweringConfigTests;
 import org.elasticsearch.xpack.core.ml.inference.trainedmodel.RegressionConfigTests;
@@ -44,10 +45,12 @@ import org.elasticsearch.xpack.core.ml.utils.ToXContentParams;
 import org.junit.Before;
 
 import java.io.IOException;
+import java.math.BigInteger;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -267,6 +270,65 @@ public class TrainedModelConfigTests extends AbstractBWCSerializationTestCase<Tr
             IllegalArgumentException ex = expectThrows(IllegalArgumentException.class, () -> TrainedModelConfig.fromXContent(parser, true));
             assertThat(ex.getCause().getMessage(), equalTo("both [compressed_definition] and [definition] cannot be set."));
         }
+    }
+
+    public void testMalformedStoredDeploymentMemoryShouldUseDefaultEstimate() throws IOException {
+        try (XContentParser parser = createParser(XContentType.JSON.xContent(), """
+            {
+              "model_id": "test-model",
+              "model_type": "pytorch",
+              "input": { "field_names": ["text_field"] },
+              "metadata": { "per_deployment_memory_bytes": "invalid" }
+            }
+            """)) {
+            TrainedModelConfig config = TrainedModelConfig.fromXContent(parser, true).build();
+            assertEquals(0L, config.getPerDeploymentMemoryBytes());
+        }
+    }
+
+    public void testMalformedMemoryEstimatesShouldBeRejectedOnlyOnCreation() {
+        for (Object value : Arrays.asList(null, "1024", -1, 1.5, 0x1.0p63, new BigInteger("9223372036854775808"))) {
+            Map<String, Object> metadata = new HashMap<>();
+            metadata.put("per_deployment_memory_bytes", value);
+            metadata.put("per_allocation_memory_bytes", value);
+            TrainedModelConfig.Builder builder = createPytorchModelConfigBuilder().setMetadata(metadata);
+            TrainedModelConfig storedConfig = builder.validate().build();
+            assertEquals(0L, storedConfig.getPerDeploymentMemoryBytes());
+            assertEquals(0L, storedConfig.getPerAllocationMemoryBytes());
+
+            ActionRequestValidationException e = expectThrows(ActionRequestValidationException.class, () -> builder.validate(true));
+            assertEquals(
+                List.of(
+                    "[metadata.per_deployment_memory_bytes] must be a non-negative integer number of bytes",
+                    "[metadata.per_allocation_memory_bytes] must be a non-negative integer number of bytes"
+                ),
+                e.validationErrors()
+            );
+        }
+    }
+
+    public void testValidMemoryEstimatesShouldBeAccepted() {
+        TrainedModelConfig.Builder builder = createPytorchModelConfigBuilder();
+        TrainedModelConfig withoutEstimates = builder.validate(true).build();
+        assertEquals(0L, withoutEstimates.getPerDeploymentMemoryBytes());
+        assertEquals(0L, withoutEstimates.getPerAllocationMemoryBytes());
+
+        for (Number deploymentEstimate : List.of(1024, 1024L, 1024.0, BigInteger.valueOf(1024))) {
+            TrainedModelConfig withEstimates = builder.setMetadata(
+                Map.of("per_deployment_memory_bytes", deploymentEstimate, "per_allocation_memory_bytes", 5_000_000_000L, "custom", false)
+            ).validate(true).build();
+            assertEquals(1024L, withEstimates.getPerDeploymentMemoryBytes());
+            assertEquals(5_000_000_000L, withEstimates.getPerAllocationMemoryBytes());
+            assertEquals(Boolean.FALSE, withEstimates.getMetadata().get("custom"));
+        }
+    }
+
+    private static TrainedModelConfig.Builder createPytorchModelConfigBuilder() {
+        return TrainedModelConfig.builder()
+            .setModelId("test-model")
+            .setModelType(TrainedModelType.PYTORCH)
+            .setInput(new TrainedModelInput(List.of("text_field")))
+            .setInferenceConfig(new PassThroughConfig(null, null, null));
     }
 
     public void testValidateWithBothDefinitionAndLocation() {

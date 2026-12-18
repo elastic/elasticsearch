@@ -26,6 +26,8 @@ import org.elasticsearch.xcontent.XContentType;
 import org.elasticsearch.xcontent.json.JsonXContent;
 
 import java.io.IOException;
+import java.math.BigDecimal;
+import java.math.BigInteger;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -440,11 +442,19 @@ public class EscfEncoderTests extends ESTestCase {
         // Half of the values render in a few characters (12.5), half in up to 24 (-1.2345678901234567E8).
         double value = randomBoolean() ? between(-100_000, 100_000) / 100.0 : randomDoubleBetween(-1e9, 1e9, true);
         String canonical = Double.toString(value);
-        if (randomBoolean()) {
-            return canonical;
-        }
-        // The same value, just add a 0 or replace E with e to make it non canonical.
-        return canonical.indexOf('E') < 0 ? canonical + "0" : canonical.replace('E', 'e');
+        return switch (between(0, 5)) {
+            case 0, 1 -> canonical;
+            // The same value, just add a 0 or replace E with e to make it non canonical.
+            case 2 -> canonical.indexOf('E') < 0 ? canonical + "0" : canonical.replace('E', 'e');
+            // A sign or a leading zero in the exponent, or a plain rendering of what renders with one.
+            case 3 -> canonical.indexOf('E') < 0 ? canonical + "0" : canonical.replace("E", "E+");
+            // Up to 17 digits, as a client that does not round sends them, in either notation.
+            case 4 -> {
+                BigDecimal decimal = new BigDecimal(new BigInteger(randomLongBetween(1, Long.MAX_VALUE) + ""), between(1, 25));
+                yield randomBoolean() ? decimal.toPlainString() : decimal.toString();
+            }
+            default -> BigDecimal.valueOf(between(-10_000_000, 10_000_000), between(1, 4)).toPlainString();
+        };
     }
 
     /** Elements that are not numbers keep their types at a float element path, so the shard can reject them as before. */

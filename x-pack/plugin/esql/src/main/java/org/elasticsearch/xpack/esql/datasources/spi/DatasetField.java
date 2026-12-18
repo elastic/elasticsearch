@@ -20,6 +20,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.SortedMap;
 import java.util.TreeMap;
+import java.util.function.Predicate;
 
 /**
  * One field of a dataset's schema: its name, its kind, the Elasticsearch type it has, whether it can be missing, and the
@@ -122,6 +123,36 @@ public record DatasetField(String name, Kind kind, DataType dataType, boolean nu
     @Nullable
     public DatasetField value() {
         return kind == Kind.MAP ? children.get(VALUE_NAME) : null;
+    }
+
+    /**
+     * Returns this list of structs with only the child fields that {@code keep} accepts, and any other field unchanged.
+     * {@code keep} sees each child's path as {@link #childFields()} gives it, such as {@code meta.code}. A struct below
+     * the element stays only when a child below it stays; its own path is never tested. A list or a map below the element
+     * is one child, kept whole or dropped. The element always stays, even with no child left.
+     */
+    public DatasetField withChildFields(Predicate<String> keep) {
+        if (isListOfStructs() == false) {
+            return this;
+        }
+        DatasetField element = element();
+        return new DatasetField(name, kind, dataType, nullable, Map.of(element.name(), element.keepBelow("", keep)));
+    }
+
+    private DatasetField keepBelow(String prefix, Predicate<String> keep) {
+        Map<String, DatasetField> kept = new HashMap<>();
+        for (DatasetField child : children.values()) {
+            String path = prefix + child.name();
+            if (child.kind == Kind.STRUCT) {
+                DatasetField narrowed = child.keepBelow(path + ".", keep);
+                if (narrowed.children.isEmpty() == false) {
+                    kept.put(child.name(), narrowed);
+                }
+            } else if (keep.test(path)) {
+                kept.put(child.name(), child);
+            }
+        }
+        return new DatasetField(name, kind, dataType, nullable, kept);
     }
 
     /** Whether this is a list whose element is a struct, which is the list a query can expand. */

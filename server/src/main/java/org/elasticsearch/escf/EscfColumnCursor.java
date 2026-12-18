@@ -166,9 +166,13 @@ public abstract class EscfColumnCursor {
 
     /**
      * The {@link SourceValueType} of the current row, which is known to be present. Only the cursors of columns without a
-     * {@link EscfColumn#constantTypeByte} answer it; the others are answered from the constant and throw if called.
+     * {@link EscfColumn#constantTypeByte} override it; the others are answered from the constant and throw if called.
      */
-    abstract byte typeByteForPresent();
+    byte typeByteForPresent() {
+        throw new IllegalStateException(
+            "typeByteForPresent must never be called for " + EscfColumnKind.name(column.kind()) + " columns, which have a constant type"
+        );
+    }
 
     public boolean booleanValue() {
         throw notA("boolean");
@@ -218,7 +222,7 @@ public abstract class EscfColumnCursor {
     }
 
     /**
-     * The number elements of the current array narrowed to floats, read in bulk, or {@code null} when the column does not keep that
+     * The numeric elements of the current array narrowed to floats, read in bulk, or {@code null} when the column does not keep that
      * array as a run of numbers (only an ARRAY column of a {@code LONG}, {@code DOUBLE} or {@code FLOAT} element kind does) or when
      * the array does not have exactly {@code length} elements. Callers that get {@code null} read the array element by element with
      * {@link #arrayValue()}, which can stop at the first element past what they expect, so an overlong array is never decoded, or

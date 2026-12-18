@@ -87,9 +87,6 @@ abstract class AbstractFixed64Column extends EscfColumn {
         return isAbsent(row) ? 0 : Long.BYTES;
     }
 
-    @Override
-    public abstract Fixed64Cursor cursor();
-
     /** The cursor of a fixed-64 column, which decodes the raw 8-byte slot of the row it is on. */
     abstract static class Fixed64Cursor extends EscfColumnCursor {
 

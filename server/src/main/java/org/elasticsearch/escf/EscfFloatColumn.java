@@ -83,7 +83,7 @@ final class EscfFloatColumn extends EscfColumn {
     }
 
     @Override
-    public FloatCursor cursor() {
+    public EscfColumnCursor cursor() {
         return new FloatCursor(this);
     }
 
@@ -105,11 +105,6 @@ final class EscfFloatColumn extends EscfColumn {
         @Override
         public FloatCursor copy() {
             return new FloatCursor(this);
-        }
-
-        @Override
-        byte typeByteForPresent() {
-            throw new IllegalStateException("typeByteForPresent must never be called for FLOAT columns, which have a constant type");
         }
 
         /** The raw little-endian 4-byte slot of the current row: the value's {@link Float#floatToRawIntBits} bits. */

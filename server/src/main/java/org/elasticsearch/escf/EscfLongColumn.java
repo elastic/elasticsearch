@@ -45,10 +45,11 @@ public final class EscfLongColumn extends AbstractFixed64Column {
     }
 
     @Override
-    public Fixed64Cursor cursor() {
+    public EscfColumnCursor cursor() {
         return new LongCursor(this);
     }
 
+    /** The cursor of a LONG column, which reads the raw 8-byte slot of the row it is on as a long. */
     private static final class LongCursor extends Fixed64Cursor {
 
         LongCursor(EscfLongColumn column) {
@@ -62,11 +63,6 @@ public final class EscfLongColumn extends AbstractFixed64Column {
         @Override
         public LongCursor copy() {
             return new LongCursor(this);
-        }
-
-        @Override
-        byte typeByteForPresent() {
-            throw new IllegalStateException("typeByteForPresent must never be called for LONG columns, which have a constant type");
         }
 
         @Override

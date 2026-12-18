@@ -247,7 +247,7 @@ public class EscfColumnCursorTests extends ESTestCase {
         b.addDouble(1000.0, utf8("1e3"));
         final EscfDoubleColumn column = (EscfDoubleColumn) EscfColumn.from(b.finish(4));
 
-        final EscfDoubleColumn.DoubleCursor cursor = column.cursor();
+        final EscfDoubleColumn.DoubleCursor cursor = (EscfDoubleColumn.DoubleCursor) column.cursor();
         assertTrue(cursor.next());
         assertEquals(SourceValueType.DOUBLE, cursor.typeByte());
         assertEquals(1.5, cursor.doubleValue(), 0.0);

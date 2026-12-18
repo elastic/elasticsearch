@@ -78,7 +78,7 @@ final class EscfDoubleColumn extends AbstractFixed64Column {
     }
 
     @Override
-    public DoubleCursor cursor() {
+    public EscfColumnCursor cursor() {
         return new DoubleCursor(this);
     }
 
@@ -93,7 +93,7 @@ final class EscfDoubleColumn extends AbstractFixed64Column {
 
         DoubleCursor(EscfDoubleColumn column) {
             super(column);
-            this.lexicalForms = column.lexicalForms == null ? null : column.lexicalForms.cursor();
+            this.lexicalForms = column.lexicalForms == null ? null : new AbstractVarColumn.VarCursor(column.lexicalForms);
         }
 
         private DoubleCursor(DoubleCursor other) {
@@ -104,11 +104,6 @@ final class EscfDoubleColumn extends AbstractFixed64Column {
         @Override
         public DoubleCursor copy() {
             return new DoubleCursor(this);
-        }
-
-        @Override
-        byte typeByteForPresent() {
-            throw new IllegalStateException("typeByteForPresent must never be called for DOUBLE columns, which have a constant type");
         }
 
         @Override

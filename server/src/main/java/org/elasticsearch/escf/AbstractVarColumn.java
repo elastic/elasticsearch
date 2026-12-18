@@ -87,7 +87,7 @@ abstract class AbstractVarColumn extends EscfColumn {
     }
 
     @Override
-    public final VarCursor cursor() {
+    public final EscfColumnCursor cursor() {
         return new VarCursor(this);
     }
 
@@ -112,18 +112,11 @@ abstract class AbstractVarColumn extends EscfColumn {
         }
 
         @Override
-        byte typeByteForPresent() {
-            throw new IllegalStateException(
-                "typeByteForPresent must never be called for STRING or BINARY columns, which have a constant type"
-            );
-        }
-
-        @Override
         public BytesRef binaryValue() {
             final int row = current();
             final AbstractVarColumn column = column();
             final int off = intAt(column.offsets, row);
-            // TODO: benchmark and potentially optimiez this:
+            // TODO: benchmark and potentially optimize this:
             // * we should allow passing in a BytesRef scratch to keep this allocation free
             // * we should consider adding a cursor over BytesReference to more efficiently traverse the pages as we do it only ascending
             // here
@@ -144,10 +137,6 @@ abstract class AbstractVarColumn extends EscfColumn {
             return column().valueLength(current());
         }
 
-        /**
-         * Absent rows need no special casing: the column builder writes no payload for them and repeats the running offset, so
-         * their offset delta is zero.
-         */
         @Override
         int sizeOfPresent() {
             return valueLength();

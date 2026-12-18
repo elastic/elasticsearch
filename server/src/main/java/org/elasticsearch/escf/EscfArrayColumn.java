@@ -133,11 +133,6 @@ final class EscfArrayColumn extends EscfColumn {
         }
 
         @Override
-        byte typeByteForPresent() {
-            throw new IllegalStateException("typeByteForPresent must never be called for ARRAY columns, which have a constant type");
-        }
-
-        @Override
         public ArrayReader arrayValue() {
             return column().getArrayValue(current());
         }

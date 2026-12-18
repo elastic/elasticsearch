@@ -118,6 +118,10 @@ public class KeyedFlattenedFieldTypeTests extends FieldTypeTestCase {
         assertTrue(accepts(caseInsensitive, "key\0VaLuE"));
         assertFalse(accepts(caseInsensitive, "KEY\0value"));
         assertFalse(accepts(caseInsensitive, "key\0values"));
+        assertFalse(accepts(caseInsensitive, "key\0valu"));
+        assertFalse(accepts(caseInsensitive, "key\0"));
+        // final sigma folds to sigma, which lower-casing and upper-casing alone do not give
+        assertTrue(accepts(ft.termQueryCaseInsensitive("\u03c3", null), "key\0\u03c2"));
 
         // an empty value matches the key with an empty value
         Query caseInsensitiveEmpty = ft.termQueryCaseInsensitive("", null);

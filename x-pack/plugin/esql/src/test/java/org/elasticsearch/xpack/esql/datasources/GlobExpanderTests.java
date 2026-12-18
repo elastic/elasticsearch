@@ -4431,6 +4431,119 @@ public class GlobExpanderTests extends ESTestCase {
         );
     }
 
+    public void testRewriteGlobWithTemplateCompositeLiteralPrefixSplice() {
+        var yearHint = List.of(hint("year", PartitionFilterHintExtractor.Operator.EQUALS, 2026));
+        PartitionConfig dtConfig = new PartitionConfig(PartitionConfig.Strategy.TEMPLATE, "dt={year}-{month}-{day}");
+        assertEquals(
+            "s3://bucket/data/dt=*/*.parquet",
+            GlobExpander.rewriteGlobWithHints("s3://bucket/data/*/*.parquet", yearHint, dtConfig)
+        );
+
+        // Empty mandatory literal prefix leaves * unchanged (never exact-value splice).
+        PartitionConfig bareComposite = new PartitionConfig(PartitionConfig.Strategy.TEMPLATE, "{year}-{month}-{day}");
+        assertEquals(
+            "s3://bucket/data/*/*.parquet",
+            GlobExpander.rewriteGlobWithHints("s3://bucket/data/*/*.parquet", yearHint, bareComposite)
+        );
+
+        // Mixed whole + composite: unrelated region predicate leaves composite * unspliced (so null-bound folders
+        // like us-east-1/_temporary/ survive); constraining a composite column splices its mandatory prefix.
+        var regionHint = List.of(hint("region", PartitionFilterHintExtractor.Operator.EQUALS, "us-east-1"));
+        PartitionConfig mixedConfig = new PartitionConfig(PartitionConfig.Strategy.TEMPLATE, "{region}/dt={year}-{month}-{day}");
+        assertEquals(
+            "s3://bucket/data/us-east-1/*/*.parquet",
+            GlobExpander.rewriteGlobWithHints("s3://bucket/data/*/*/*.parquet", regionHint, mixedConfig)
+        );
+        var regionAndYearHints = List.of(
+            hint("region", PartitionFilterHintExtractor.Operator.EQUALS, "us-east-1"),
+            hint("year", PartitionFilterHintExtractor.Operator.EQUALS, 2026)
+        );
+        assertEquals(
+            "s3://bucket/data/us-east-1/dt=*/*.parquet",
+            GlobExpander.rewriteGlobWithHints("s3://bucket/data/*/*/*.parquet", regionAndYearHints, mixedConfig)
+        );
+
+        // y={year}/m={month}/d={day} splices only constrained segments.
+        PartitionConfig ymdConfig = new PartitionConfig(PartitionConfig.Strategy.TEMPLATE, "y={year}/m={month}/d={day}");
+        assertEquals(
+            "s3://bucket/data/y=*/*/*/*.parquet",
+            GlobExpander.rewriteGlobWithHints("s3://bucket/data/*/*/*/*.parquet", yearHint, ymdConfig)
+        );
+        var ymdHints = List.of(
+            hint("year", PartitionFilterHintExtractor.Operator.EQUALS, 2026),
+            hint("month", PartitionFilterHintExtractor.Operator.EQUALS, 8),
+            hint("day", PartitionFilterHintExtractor.Operator.EQUALS, 29)
+        );
+        assertEquals(
+            "s3://bucket/data/y=*/m=*/d=*/*.parquet",
+            GlobExpander.rewriteGlobWithHints("s3://bucket/data/*/*/*/*.parquet", ymdHints, ymdConfig)
+        );
+    }
+
+    public void testCompositeUnrelatedPredicatePreservesNullBoundRow() throws IOException {
+        ListingWalkHarness provider = new ListingWalkHarness(
+            List.of(
+                ListingWalkHarness.entry("s3://bucket/data/us/dt=2026-08/a.parquet"),
+                ListingWalkHarness.entry("s3://bucket/data/us/_temporary/b.parquet"),
+                ListingWalkHarness.entry("s3://bucket/data/eu/dt=2026-08/c.parquet")
+            )
+        );
+        Map<String, Object> config = Map.of(
+            PartitionConfig.CONFIG_PARTITIONING_DETECTION,
+            "template",
+            PartitionConfig.CONFIG_PARTITIONING_PATH,
+            "{region}/dt={year}-{month}",
+            "file_exclusions",
+            List.of()
+        );
+        List<PartitionFilterHintExtractor.PartitionFilterHint> regionOnly = List.of(
+            hint("region", PartitionFilterHintExtractor.Operator.EQUALS, "us")
+        );
+        FileList listed = GlobExpander.expand("s3://bucket/data/*/*/*.parquet", provider, regionOnly, config, MAX, MAX);
+        assertEquals(List.of("s3://bucket/data/us/_temporary/b.parquet", "s3://bucket/data/us/dt=2026-08/a.parquet"), paths(listed));
+        assertEquals("us", listed.partitionMetadata().getValue(0, "region"));
+        assertNull(listed.partitionMetadata().getValue(0, "year"));
+        assertEquals(2026, listed.partitionMetadata().getValue(1, "year"));
+    }
+
+    public void testAutoMixedTemplateIsWalkableForHiveAndOverCapDegradesLeniently() throws IOException {
+        ListingWalkHarness walkProvider = new ListingWalkHarness(
+            List.of(
+                ListingWalkHarness.entry("s3://bucket/data/region=us/dt=2026-08/a.parquet"),
+                ListingWalkHarness.entry("s3://bucket/data/region=eu/dt=2026-09/b.parquet")
+            )
+        );
+        List<PartitionFilterHintExtractor.PartitionFilterHint> hints = List.of(
+            hint("region", PartitionFilterHintExtractor.Operator.EQUALS, "us")
+        );
+        Map<String, Object> autoMixed = Map.of(
+            PartitionConfig.CONFIG_PARTITIONING_DETECTION,
+            "auto",
+            PartitionConfig.CONFIG_PARTITIONING_PATH,
+            "{region}/dt={year}-{month}"
+        );
+        FileList result = GlobExpander.expand("s3://bucket/data/region=*/*/*.parquet", walkProvider, hints, autoMixed, MAX, MAX);
+        assertEquals(Set.of("region", "dt"), result.partitionMetadata().partitionColumns().keySet());
+        assertEquals(1, result.fileCount());
+        assertFalse("mixed AUTO must walk Hive rather than flat-listing root", walkProvider.listedPrefixes().contains("s3://bucket/data/"));
+
+        // Over-cap inline template degrades cleanly to Literal without throwing.
+        Map<String, Object> overCap = Map.of(
+            PartitionConfig.CONFIG_PARTITIONING_DETECTION,
+            "template",
+            PartitionConfig.CONFIG_PARTITIONING_PATH,
+            "{a}-{b}-{c}-{d}-{e}-{f}-{g}-{h}-{i}"
+        );
+        ListingWalkHarness overCapProvider = new ListingWalkHarness(
+            List.of(
+                ListingWalkHarness.entry("s3://bucket/data/region=us/dt=2026-08/a.parquet"),
+                ListingWalkHarness.entry("s3://bucket/data/region=eu/dt=2026-09/b.parquet")
+            )
+        );
+        FileList overCapResult = GlobExpander.expand("s3://bucket/data/*/*/*.parquet", overCapProvider, null, overCap, MAX, MAX);
+        assertEquals(Set.of("region", "dt"), overCapResult.partitionMetadata().partitionColumns().keySet());
+    }
+
     /**
      * Lists only the entries under the requested prefix, as a real provider does. {@link StubProvider} returns its
      * whole listing whatever the prefix, which makes a glob narrowed onto a missing folder indistinguishable from an

@@ -7,14 +7,21 @@
 
 package org.elasticsearch.xpack.esql.action;
 
+import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.cluster.metadata.DatasetFieldMapping;
 import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.common.util.concurrent.ThreadContext;
 import org.elasticsearch.compute.operator.LocalSourceOperator;
+import org.elasticsearch.index.query.QueryBuilder;
+import org.elasticsearch.index.query.QueryBuilders;
 import org.elasticsearch.plugins.Plugin;
+import org.elasticsearch.transport.TransportService;
 import org.elasticsearch.xpack.esql.datasource.csv.CsvDataSourcePlugin;
 import org.elasticsearch.xpack.esql.datasources.AsyncExternalSourceOperator;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
 import org.elasticsearch.xpack.esql.plugin.QueryPragmas;
+import org.junit.After;
+import org.junit.Before;
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
@@ -24,17 +31,26 @@ import java.time.Instant;
 import java.time.LocalDate;
 import java.time.ZoneOffset;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.getValuesList;
 import static org.elasticsearch.xpack.esql.action.EsqlQueryRequest.syncEsqlQueryRequest;
+import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.either;
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.greaterThanOrEqualTo;
+import static org.hamcrest.Matchers.hasItem;
+import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.lessThanOrEqualTo;
 
 /**
@@ -60,6 +76,12 @@ public class ExternalPartitionSpecPruningIT extends AbstractExternalDataSourceIT
     @Override
     protected Collection<Class<? extends Plugin>> formatPlugins() {
         return List.of(CsvDataSourcePlugin.class);
+    }
+
+    @Before
+    @After
+    public void resetCountingStorageProvider() {
+        CountingStorageProvider.reset();
     }
 
     public void testAtTimestampSpecPrunesLikeTs() throws Exception {
@@ -641,12 +663,356 @@ public class ExternalPartitionSpecPruningIT extends AbstractExternalDataSourceIT
         return v < 10 ? "0" + v : Integer.toString(v);
     }
 
-    /**
-     * Default VPC Flow Logs v2 layout so {@code start} is {@code col10}. Only {@code start} is declared
+    /** Default VPC Flow Logs v2 layout so {@code start} is {@code col10}. Only {@code start} is declared
      * (non-strict overlay), matching the docs PUT.
      */
     private static String vpcHeaderlessRow(int id, Instant start) {
         long epoch = start.getEpochSecond();
         return "2 123456789012 eni-aaaaaaaa 10.0.0.1 10.0.0.2 12345 80 6 1 " + id + " " + epoch + " " + (epoch + 1) + " ACCEPT OK\n";
+    }
+
+    public void testCompositeAllSixLayoutsAndYmdhmWithSpecPruning() throws Exception {
+        internalCluster().ensureAtLeastNumDataNodes(2);
+        record LayoutCase(
+            String name,
+            String template,
+            String spec,
+            String globSuffix,
+            String[] folders,
+            String[] timestamps,
+            String filterClause,
+            List<Long> expectedIds
+        ) {}
+        List<LayoutCase> cases = List.of(
+            new LayoutCase(
+                "comp_dt_ymd",
+                "dt={year}-{month}-{day}",
+                "year(ts), month(ts), day(ts)",
+                "/*/*.csv",
+                new String[] { "dt=2026-08-28", "dt=2026-08-29", "dt=2026-08-30" },
+                new String[] { "2026-08-28T12:00:00Z", "2026-08-29T12:00:00Z", "2026-08-30T12:00:00Z" },
+                "WHERE ts >= \"2026-08-29T00:00:00Z\" AND ts < \"2026-08-30T00:00:00Z\"",
+                List.of(2L)
+            ),
+            new LayoutCase(
+                "comp_dt_ymdh",
+                "dt={year}-{month}-{day}-{hour}",
+                "year(ts), month(ts), day(ts), hour(ts)",
+                "/*/*.csv",
+                new String[] { "dt=2026-08-29-10", "dt=2026-08-29-11", "dt=2026-08-30-00" },
+                new String[] { "2026-08-29T10:15:00Z", "2026-08-29T11:15:00Z", "2026-08-30T00:15:00Z" },
+                "WHERE ts >= \"2026-08-29T11:00:00Z\" AND ts < \"2026-08-29T12:00:00Z\"",
+                List.of(2L)
+            ),
+            new LayoutCase(
+                "comp_bare_ymd",
+                "{year}-{month}-{day}",
+                "year(ts), month(ts), day(ts)",
+                "/*/*.csv",
+                new String[] { "2026-08-28", "2026-08-29", "2026-08-30" },
+                new String[] { "2026-08-28T12:00:00Z", "2026-08-29T12:00:00Z", "2026-08-30T12:00:00Z" },
+                "WHERE ts >= \"2026-08-29T00:00:00Z\" AND ts < \"2026-08-30T00:00:00Z\"",
+                List.of(2L)
+            ),
+            new LayoutCase(
+                "comp_compact_ymd",
+                "{year}{month}{day}",
+                "year(ts), month(ts), day(ts)",
+                "/*/*.csv",
+                new String[] { "20260828", "20260829", "20260830" },
+                new String[] { "2026-08-28T12:00:00Z", "2026-08-29T12:00:00Z", "2026-08-30T12:00:00Z" },
+                "WHERE ts >= \"2026-08-29T00:00:00Z\" AND ts < \"2026-08-30T00:00:00Z\"",
+                List.of(2L)
+            ),
+            new LayoutCase(
+                "comp_compact_ymdh",
+                "{year}{month}{day}{hour}",
+                "year(ts), month(ts), day(ts), hour(ts)",
+                "/*/*.csv",
+                new String[] { "2026082910", "2026082911", "2026083000" },
+                new String[] { "2026-08-29T10:15:00Z", "2026-08-29T11:15:00Z", "2026-08-30T00:15:00Z" },
+                "WHERE ts >= \"2026-08-29T11:00:00Z\" AND ts < \"2026-08-29T12:00:00Z\"",
+                List.of(2L)
+            ),
+            new LayoutCase(
+                "comp_ymd_slash_h",
+                "{year}-{month}-{day}/{hour}",
+                "year(ts), month(ts), day(ts), hour(ts)",
+                "/*/*/*.csv",
+                new String[] { "2026-08-29/10", "2026-08-29/11", "2026-08-30/00" },
+                new String[] { "2026-08-29T10:15:00Z", "2026-08-29T11:15:00Z", "2026-08-30T00:15:00Z" },
+                "WHERE ts >= \"2026-08-29T11:00:00Z\" AND ts < \"2026-08-29T12:00:00Z\"",
+                List.of(2L)
+            ),
+            new LayoutCase(
+                "comp_prefixed_ymdhm",
+                "y={year}/m={month}/d={day}/h={hour}/m={minute}",
+                "year(ts), month(ts), day(ts), hour(ts)",
+                "/*/*/*/*/*/*.csv",
+                new String[] { "y=2026/m=08/d=29/h=10/m=15", "y=2026/m=08/d=29/h=11/m=30", "y=2026/m=08/d=30/h=00/m=45" },
+                new String[] { "2026-08-29T10:15:00Z", "2026-08-29T11:30:00Z", "2026-08-30T00:45:00Z" },
+                "WHERE ts >= \"2026-08-29T11:00:00Z\" AND ts < \"2026-08-29T12:00:00Z\"",
+                List.of(2L)
+            )
+        );
+        for (LayoutCase lc : cases) {
+            Path root = createTempDir().resolve(lc.name());
+            for (int i = 0; i < lc.folders().length; i++) {
+                Path dir = root.resolve(lc.folders()[i]);
+                Files.createDirectories(dir);
+                Files.writeString(
+                    dir.resolve("f.csv"),
+                    "id:integer,ts:datetime\n" + (i + 1) + "," + lc.timestamps()[i] + "\n",
+                    StandardCharsets.UTF_8
+                );
+            }
+            String glob = StoragePath.fileUri(root) + lc.globSuffix();
+            String dataset = registerDataset(
+                lc.name(),
+                glob,
+                Map.of("partition_detection", "template", "partition_path", lc.template(), "partition_spec", lc.spec())
+            );
+            assertPrune(dataset, lc.filterClause(), 3, 1, lc.expectedIds());
+            if ("comp_prefixed_ymdhm".equals(lc.name())) {
+                List<List<Object>> monthMinute = runPruned(dataset, lc.filterClause() + " | KEEP id, month, minute | SORT id ASC", 3, 1);
+                assertEquals(List.of(List.of(2, 8, 30)), monthMinute);
+            }
+        }
+    }
+
+    public void testCompositeWhereLagLeadAndRequestFilterPruning() throws Exception {
+        internalCluster().ensureAtLeastNumDataNodes(2);
+        Path root = createTempDir().resolve("comp_lag_lead_rf");
+        String[] folders = { "dt=2026-08-29-09", "dt=2026-08-29-10", "dt=2026-08-29-11", "dt=2026-08-29-12" };
+        String[] times = { "2026-08-29T09:15:00Z", "2026-08-29T10:15:00Z", "2026-08-29T11:15:00Z", "2026-08-29T12:15:00Z" };
+        for (int i = 0; i < folders.length; i++) {
+            Path dir = root.resolve(folders[i]);
+            Files.createDirectories(dir);
+            Files.writeString(
+                dir.resolve("f.csv"),
+                "id:integer,@timestamp:datetime\n" + (i + 1) + "," + times[i] + "\n",
+                StandardCharsets.UTF_8
+            );
+        }
+        String glob = StoragePath.fileUri(root) + "/*/*.csv";
+        String datasetLagLead = registerDataset(
+            "comp_lag_lead",
+            glob,
+            Map.of(
+                "partition_detection",
+                "template",
+                "partition_path",
+                "dt={year}-{month}-{day}-{hour}",
+                "partition_spec",
+                "year(@timestamp), month(@timestamp), day(@timestamp), hour(@timestamp), lag(@timestamp, 1h), lead(@timestamp, 1h)"
+            )
+        );
+        // [10:00, 11:00) + lag(1h) + lead(1h) widens folder scan to 09, 10, 11 (3 of 4 files), skipping 12.
+        assertPrune(
+            datasetLagLead,
+            "WHERE @timestamp >= \"2026-08-29T10:00:00Z\" AND @timestamp < \"2026-08-29T11:00:00Z\"",
+            4,
+            3,
+            List.of(2L)
+        );
+
+        String datasetRf = registerDataset(
+            "comp_rf",
+            glob,
+            Map.of(
+                "partition_detection",
+                "template",
+                "partition_path",
+                "dt={year}-{month}-{day}-{hour}",
+                "partition_spec",
+                "year(@timestamp), month(@timestamp), day(@timestamp), hour(@timestamp)"
+            )
+        );
+        List<List<Object>> rfRows = runPrunedWithFilter(
+            datasetRf,
+            "KEEP id | SORT id ASC",
+            QueryBuilders.rangeQuery("@timestamp").gte("2026-08-29T10:05:00Z").lt("2026-08-29T10:45:00Z"),
+            4,
+            1
+        );
+        assertEquals(List.of(List.of(2)), rfRows);
+    }
+
+    public void testCompositeAutoRegistrationRejectedAndHiveLegacyKeepsDt() throws Exception {
+        internalCluster().ensureAtLeastNumDataNodes(2);
+        Path root = createTempDir().resolve("comp_auto_legacy");
+        Path dir = root.resolve("dt=2026-08-29");
+        Files.createDirectories(dir);
+        Files.writeString(dir.resolve("f.csv"), "id:integer\n1\n", StandardCharsets.UTF_8);
+        String glob = StoragePath.fileUri(root) + "/*/*.csv";
+
+        Exception rejected = expectThrows(
+            Exception.class,
+            () -> registerLocalFileDataset(
+                "comp_auto_bad",
+                glob,
+                Map.of("partition_detection", "auto", "partition_path", "dt={year}-{month}-{day}")
+            )
+        );
+        assertThat(rejected.getMessage(), containsString("template"));
+
+        // A pre-existing stored AUTO dataset with a composite partition_path keeps legacy Hive columns (dt).
+        String storedAutoDs = registerDataset(
+            "comp_auto_stored_legacy",
+            glob,
+            Map.of("partition_detection", "auto", "partition_path", "dt={year}-{month}-{day}")
+        );
+        List<List<Object>> autoRows = runPruned(storedAutoDs, "KEEP id, dt", 1, 1);
+        assertEquals(List.of(List.of(1, "2026-08-29")), autoRows);
+    }
+
+    public void testCompositeStrayTemporaryAndBadFolderKeepsGoodRowsAndEmitsSingleWarning() throws Exception {
+        internalCluster().ensureAtLeastNumDataNodes(2);
+        Path root = createTempDir().resolve("comp_stray");
+        String[] folders = { "dt=2026-08-28", "dt=2026-08-29", "dt=bad", "_temporary" };
+        for (int i = 0; i < folders.length; i++) {
+            Path dir = root.resolve(folders[i]);
+            Files.createDirectories(dir);
+            Files.writeString(dir.resolve("f.csv"), "id:integer\n" + (i + 1) + "\n", StandardCharsets.UTF_8);
+        }
+        String glob = CountingStorageProvider.location(root) + "/*/*.csv"; // countfs:// via SPI CountingDataSourcePlugin
+        String dataset = registerDataset(
+            "comp_stray_ds",
+            glob,
+            Map.of("partition_detection", "template", "partition_path", "dt={year}-{month}-{day}", "file_exclusions", List.of())
+        );
+
+        // Filtered query rewrites * to dt=* (skipping _temporary), prunes dt=2026-08-28, and keeps dt=bad as safe superset (2 of 4 files).
+        List<List<Object>> filtered = runPruned(
+            dataset,
+            "WHERE year == 2026 AND day == 29 | KEEP id, year, month, day | SORT id ASC",
+            4,
+            2
+        );
+        assertEquals(List.of(List.of(2, 2026, 8, 29)), filtered);
+
+        // Unfiltered query returns all 4 rows (good rows keep columns, stray folders read null) + 1 bounded warning.
+        CountingStorageProvider.reset();
+        List<String> warnings = new CopyOnWriteArrayList<>();
+        List<List<Object>> allRows = runCapturingWarnings("FROM " + dataset + " | KEEP id, year | SORT id ASC", warnings);
+        assertEquals(List.of(List.of(1, 2026), List.of(2, 2026), Arrays.asList(3, null), Arrays.asList(4, null)), allRows);
+        assertThat(warnings, hasSize(1));
+        assertThat(warnings, hasItem(containsString("did not match")));
+        assertThat(CountingStorageProvider.listingPasses() + CountingStorageProvider.childListings(), greaterThan(0L));
+
+        // Warm-cache repeat query hits the listing cache (zero new LIST calls) and still emits 1 warning.
+        CountingStorageProvider.reset();
+        List<String> warmWarnings = new CopyOnWriteArrayList<>();
+        List<List<Object>> warmRows = runCapturingWarnings("FROM " + dataset + " | KEEP id, year | SORT id ASC", warmWarnings);
+        assertEquals(allRows, warmRows);
+        assertThat(CountingStorageProvider.listingPasses(), equalTo(0L));
+        assertThat(CountingStorageProvider.listingPages(), equalTo(0L));
+        assertThat(CountingStorageProvider.backendListingPages(), equalTo(0L));
+        assertThat(CountingStorageProvider.childListings(), equalTo(0L));
+        assertThat(warmWarnings, hasSize(1));
+        assertThat(warmWarnings, hasItem(containsString("did not match")));
+    }
+
+    public void testCompositeMixedUnrelatedPredicatePreservesNullBoundRowAndOverCapQuery() throws Exception {
+        internalCluster().ensureAtLeastNumDataNodes(2);
+        Path root = createTempDir().resolve("comp_mixed_p1");
+        String[] paths = { "us/dt=2026-08", "us/_temporary", "eu/dt=2026-08" };
+        for (int i = 0; i < paths.length; i++) {
+            Path dir = root.resolve(paths[i]);
+            Files.createDirectories(dir);
+            Files.writeString(dir.resolve("f.csv"), "id:integer\n" + (i + 1) + "\n", StandardCharsets.UTF_8);
+        }
+        String glob = StoragePath.fileUri(root) + "/*/*/*.csv";
+        String dataset = registerDataset(
+            "comp_mixed_p1_ds",
+            glob,
+            Map.of("partition_detection", "template", "partition_path", "{region}/dt={year}-{month}", "file_exclusions", List.of())
+        );
+        // Unrelated WHERE region == "us" must NOT splice dt=* and must preserve the us/_temporary null-bound row.
+        List<List<Object>> usRows = runPruned(dataset, "WHERE region == \"us\" | KEEP id, region, year, month | SORT id ASC", 3, 2);
+        assertEquals(List.of(List.of(1, "us", 2026, 8), Arrays.asList(2, "us", null, null)), usRows);
+
+        // Over-cap (>8 placeholders) query path degrades leniently to Literal without failing.
+        String overCapTemplate = "{a}-{b}-{c}-{d}-{e}-{f}-{g}-{h}-{i}";
+        String overCapDs = registerDataset(
+            "comp_over_cap_ds",
+            glob,
+            Map.of("partition_detection", "template", "partition_path", overCapTemplate, "file_exclusions", List.of())
+        );
+        assertEquals(List.of(List.of(1), List.of(2), List.of(3)), runPruned(overCapDs, "KEEP id | SORT id ASC", 3, 3));
+        if (EsqlCapabilities.Cap.EXTERNAL_COMMAND.isEnabled()) {
+            try (
+                var response = run(
+                    syncEsqlQueryRequest(
+                        "EXTERNAL \""
+                            + glob
+                            + "\" WITH {\"partition_detection\":\"template\",\"partition_path\":\""
+                            + overCapTemplate
+                            + "\"} | KEEP id | SORT id ASC"
+                    )
+                )
+            ) {
+                assertEquals(List.of(List.of(1), List.of(3)), getValuesList(response));
+            }
+        }
+    }
+
+    private List<List<Object>> runPrunedWithFilter(
+        String dataset,
+        String tail,
+        QueryBuilder filter,
+        int totalFiles,
+        int expectedFilesScanned
+    ) {
+        QueryPragmas pragmas = new QueryPragmas(Settings.builder().put(QueryPragmas.EXTERNAL_DISTRIBUTION.getKey(), "round_robin").build());
+        var request = syncEsqlQueryRequest("FROM " + dataset + " | " + tail);
+        request.pragmas(pragmas);
+        request.acceptedPragmaRisks(true);
+        request.profile(true);
+        request.filter(filter);
+        try (var response = run(request)) {
+            assertThat(
+                "[" + tail + "] must scan exactly " + expectedFilesScanned + " of " + totalFiles + " files",
+                response.getExecutionInfo().queryProfile().filesScanned(),
+                equalTo(expectedFilesScanned)
+            );
+            return getValuesList(response);
+        }
+    }
+
+    private List<List<Object>> runCapturingWarnings(String query, List<String> warnings) throws Exception {
+        CountDownLatch latch = new CountDownLatch(1);
+        AtomicReference<Exception> failure = new AtomicReference<>();
+        AtomicReference<List<List<Object>>> rows = new AtomicReference<>();
+        String coordinator = internalCluster().getNodeNames()[0];
+        ThreadContext threadContext = internalCluster().getInstance(TransportService.class, coordinator).getThreadPool().getThreadContext();
+        try (ThreadContext.StoredContext ignored = threadContext.stashContext()) {
+            client(coordinator).execute(EsqlQueryAction.INSTANCE, syncEsqlQueryRequest(query), new ActionListener<>() {
+                @Override
+                public void onResponse(EsqlQueryResponse response) {
+                    try {
+                        rows.set(getValuesList(response));
+                        threadContext.getResponseHeaders()
+                            .getOrDefault("Warning", List.of())
+                            .stream()
+                            .filter(w -> w.contains("did not match"))
+                            .forEach(warnings::add);
+                    } finally {
+                        latch.countDown();
+                    }
+                }
+
+                @Override
+                public void onFailure(Exception e) {
+                    failure.set(e);
+                    latch.countDown();
+                }
+            });
+            assertTrue("query did not complete within timeout", latch.await(30, TimeUnit.SECONDS));
+        }
+        if (failure.get() != null) {
+            throw failure.get();
+        }
+        return rows.get();
     }
 }

@@ -44,7 +44,6 @@ public class PushChildReadsToEnrichGoldenTests extends GoldenTestCase {
     @Before
     public void checkCapabilities() {
         assumeTrue("requires reads of the children of a flattened column", EsqlCapabilities.Cap.FLATTENED_KEY_READS.isEnabled());
-        assumeTrue("requires the load of a key of a flattened field", EsqlCapabilities.Cap.FIELD_EXTRACT_FLATTENED_PUSHDOWN.isEnabled());
     }
 
     private void run(String query, EnumSet<Stage> stages) {
@@ -182,5 +181,19 @@ public class PushChildReadsToEnrichGoldenTests extends GoldenTestCase {
             | EVAL zone = attributes.zone
             | KEEP id, zone
             """, COORDINATOR);
+    }
+
+    /**
+     * The data nodes run the enrich and the coordinator reads the child after the {@code INLINE STATS}, from the map that the data
+     * nodes return.
+     */
+    public void testChildIsReadAfterInlineStats() {
+        run("""
+            FROM flattened_paths_keyword
+            | ENRICH flattened_attributes_policy ON id
+            | INLINE STATS c = COUNT(*) BY env = attributes.env
+            | EVAL zone = attributes.zone
+            | KEEP id, env, c, zone
+            """, EnumSet.of(Stage.PHYSICAL_OPTIMIZATION));
     }
 }

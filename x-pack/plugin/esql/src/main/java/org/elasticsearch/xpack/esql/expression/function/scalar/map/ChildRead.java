@@ -23,7 +23,6 @@ import org.elasticsearch.core.Nullable;
 import org.elasticsearch.index.mapper.blockloader.BlockLoaderFunctionConfig;
 import org.elasticsearch.index.mapper.flattened.ExtractFlattenedSubfieldConfig;
 import org.elasticsearch.xpack.esql.EsqlIllegalArgumentException;
-import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
 import org.elasticsearch.xpack.esql.core.expression.AnyNullIsNull;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.Expressions;
@@ -290,7 +289,7 @@ public class ChildRead extends EsqlScalarFunction implements FlattenedKeyExpress
      */
     @Nullable
     public BlockLoaderFunctionConfig childLoad() {
-        if (EsqlCapabilities.Cap.FIELD_EXTRACT_FLATTENED_PUSHDOWN.isEnabled() == false || MapLike.isMapLike(map.dataType()) == false) {
+        if (MapLike.isMapLike(map.dataType()) == false) {
             return null;
         }
         String key = MapLike.of(map.dataType()).keyInIndex(path);

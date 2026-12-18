@@ -214,4 +214,18 @@ public class PushChildReadsToLookupJoinGoldenTests extends GoldenTestCase {
             | KEEP id, zone
             """).stages(DATA_NODE).flattenedKeys().since(FLATTENED_KEYS).searchStats(new EsqlTestUtils.TestSearchStats(false)).run();
     }
+
+    /**
+     * The data nodes run the join and the coordinator reads the child after the {@code INLINE STATS}, from the map that the data
+     * nodes return.
+     */
+    public void testChildIsReadAfterInlineStats() {
+        run("""
+            FROM flattened_paths_keyword
+            | LOOKUP JOIN flattened_paths_lookup ON id
+            | INLINE STATS c = COUNT(*) BY env = attributes.env
+            | EVAL zone = attributes.zone
+            | KEEP id, env, c, zone
+            """, EnumSet.of(Stage.PHYSICAL_OPTIMIZATION));
+    }
 }

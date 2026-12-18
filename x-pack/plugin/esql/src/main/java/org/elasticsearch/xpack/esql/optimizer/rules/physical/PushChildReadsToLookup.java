@@ -285,10 +285,20 @@ public class PushChildReadsToLookup extends Rule<PhysicalPlan, PhysicalPlan> {
     }
 
     /**
+     * Whether {@link #apply} moved a read of a child to {@code enrich}.
+     */
+    public static boolean readsChildren(EnrichExec enrich) {
+        return enrich.enrichFields().stream().anyMatch(field -> field instanceof Alias alias && alias.child() instanceof ChildRead);
+    }
+
+    /**
      * The same enrich with the reads that {@link #apply} moved to it on top of it instead, so that the enrich returns the maps:
      * for an enrich lookup that cannot load a child by itself. Returns {@code enrich} itself when no read was moved.
      */
     public static PhysicalPlan readChildrenAboveEnrich(EnrichExec enrich) {
+        if (readsChildren(enrich) == false) {
+            return enrich;
+        }
         List<NamedExpression> fields = new ArrayList<>(enrich.enrichFields().size());
         Map<Expression, Attribute> maps = new HashMap<>();
         List<Alias> reads = new ArrayList<>();
@@ -306,9 +316,6 @@ public class PushChildReadsToLookup extends Rule<PhysicalPlan, PhysicalPlan> {
             } else {
                 fields.add(field);
             }
-        }
-        if (reads.isEmpty()) {
-            return enrich;
         }
         EvalExec readsAbove = new EvalExec(enrich.source(), withFields(enrich, fields), reads);
         return new ProjectExec(enrich.source(), readsAbove, enrich.output());

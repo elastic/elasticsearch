@@ -375,3 +375,23 @@ n1           | z1           | 3
 n2           | z2           | 3
 n3           | z3           | 3
 ;
+
+// The filter on a field of the lookup index is one of the lookup too, below the read of the child
+childOfTheMapOfALookupIndexWithAFilterOnTheLookupIndex
+required_capability: flattened_keys
+required_capability: flattened_key_reads
+required_capability: join_lookup_v12
+
+ROW id = ["f1", "f2"]
+| MV_EXPAND id
+| LOOKUP JOIN flattened_children_lookup ON id
+| WHERE note != "n2"
+| EVAL zone = attributes.zone
+| KEEP id, note, zone
+| SORT note
+;
+
+id:keyword | note:keyword | zone:keyword
+f1         | n1           | z1
+f2         | n3           | z3
+;

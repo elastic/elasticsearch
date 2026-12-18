@@ -545,6 +545,7 @@ public abstract class AbstractLookupService<R extends AbstractLookupService.Requ
                     shardContext.context,
                     driverContext,
                     request.extractFields,
+                    request.shardId.getIndexName(),
                     directoryBytesRead
                 );
                 releasables.add(extractFieldsOperator);
@@ -631,6 +632,7 @@ public abstract class AbstractLookupService<R extends AbstractLookupService.Requ
         EsPhysicalOperationProviders.ShardContext shardContext,
         DriverContext driverContext,
         List<NamedExpression> extractFields,
+        String index,
         LongSupplier directoryBytesRead
     ) {
         List<ValuesSourceReaderOperator.FieldInfo> fields = new ArrayList<>(extractFields.size());
@@ -642,7 +644,7 @@ public abstract class AbstractLookupService<R extends AbstractLookupService.Requ
                 fieldName,
                 extractField.dataType() == DataType.UNSUPPORTED,
                 MappedFieldType.FieldExtractPreference.NONE,
-                childLoad(extractField, fieldName, shardContext),
+                childLoad(extractField, fieldName, index, shardContext),
                 null,
                 plannerSettings.blockLoaderSizeOrdinals(),
                 plannerSettings.blockLoaderSizeScript()
@@ -713,6 +715,7 @@ public abstract class AbstractLookupService<R extends AbstractLookupService.Requ
     private static BlockLoaderFunctionConfig childLoad(
         NamedExpression extractField,
         String fieldName,
+        String index,
         EsPhysicalOperationProviders.ShardContext shardContext
     ) {
         if (extractField instanceof Alias alias && alias.child() instanceof ChildRead read) {
@@ -721,7 +724,9 @@ public abstract class AbstractLookupService<R extends AbstractLookupService.Requ
             if (childLoad == null
                 || fieldType != null
                     && fieldType.supportsBlockLoaderConfig(childLoad, MappedFieldType.FieldExtractPreference.NONE) == false) {
-                throw new IllegalStateException("cannot load [" + read.path() + "] of [" + fieldName + "] without the rest of the field");
+                throw new IllegalStateException(
+                    "cannot load [" + read.path() + "] of field [" + fieldName + "] of [" + index + "] without the rest of the field"
+                );
             }
             return childLoad;
         }

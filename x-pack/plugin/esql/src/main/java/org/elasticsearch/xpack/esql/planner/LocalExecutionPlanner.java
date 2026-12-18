@@ -1973,9 +1973,8 @@ public class LocalExecutionPlanner {
     }
 
     private PhysicalOperation planEnrich(EnrichExec enrich, LocalExecutionPlannerContext context) {
-        PhysicalPlan returnsMaps = PushChildReadsToLookup.readChildrenAboveEnrich(enrich);
-        if (returnsMaps != enrich && enrichLookupService.loadsChildren() == false) {
-            return plan(returnsMaps, context);
+        if (PushChildReadsToLookup.readsChildren(enrich) && enrichLookupService.loadsChildren() == false) {
+            return plan(PushChildReadsToLookup.readChildrenAboveEnrich(enrich), context);
         }
         PhysicalOperation source = plan(enrich.child(), context);
         Layout.Builder layoutBuilder = source.layout.builder();

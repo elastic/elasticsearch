@@ -397,7 +397,6 @@ public class EnrichIT extends AbstractEsqlIntegTestCase {
      */
     public void testChildrenOfEnrichMap() {
         assumeTrue("requires reads of the children of a flattened column", EsqlCapabilities.Cap.FLATTENED_KEY_READS.isEnabled());
-        assumeTrue("requires the load of a key of a flattened field", EsqlCapabilities.Cap.FIELD_EXTRACT_FLATTENED_PUSHDOWN.isEnabled());
         assertAcked(client().admin().indices().prepareCreate("hosts").setMapping("id", "type=keyword", "attrs", "type=flattened"));
         client().prepareIndex("hosts").setSource(Map.of("id", "h1", "attrs", Map.of("name", List.of("a", "b"), "zone", "z1"))).get();
         client().prepareIndex("hosts").setSource(Map.of("id", "h2", "attrs", Map.of("zone", "z2"))).get();
@@ -438,7 +437,8 @@ public class EnrichIT extends AbstractEsqlIntegTestCase {
                 }
             }
         } finally {
-            client().execute(DeleteEnrichPolicyAction.INSTANCE, new DeleteEnrichPolicyAction.Request(TEST_REQUEST_TIMEOUT, "hosts"));
+            client().execute(DeleteEnrichPolicyAction.INSTANCE, new DeleteEnrichPolicyAction.Request(TEST_REQUEST_TIMEOUT, "hosts"))
+                .actionGet();
         }
     }
 

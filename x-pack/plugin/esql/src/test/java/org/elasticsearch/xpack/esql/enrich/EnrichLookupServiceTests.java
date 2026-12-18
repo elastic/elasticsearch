@@ -7,14 +7,35 @@
 
 package org.elasticsearch.xpack.esql.enrich;
 
+import org.elasticsearch.TransportVersion;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
+import org.elasticsearch.common.io.stream.BytesStreamOutput;
+import org.elasticsearch.common.io.stream.NamedWriteableAwareStreamInput;
+import org.elasticsearch.common.io.stream.StreamInput;
+import org.elasticsearch.compute.data.Page;
+import org.elasticsearch.compute.test.TestBlockFactory;
 import org.elasticsearch.index.IndexVersion;
+import org.elasticsearch.index.shard.ShardId;
 import org.elasticsearch.indices.SystemIndices;
 import org.elasticsearch.test.ESTestCase;
+import org.elasticsearch.test.TransportVersionUtils;
 import org.elasticsearch.xpack.core.enrich.EnrichPolicy;
+import org.elasticsearch.xpack.esql.SerializationTestUtils;
+import org.elasticsearch.xpack.esql.core.expression.Alias;
+import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
+import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
+import org.elasticsearch.xpack.esql.core.tree.Source;
+import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.expression.function.scalar.map.ChildRead;
 
+import java.io.IOException;
 import java.util.List;
 import java.util.Map;
+
+import static org.hamcrest.Matchers.containsString;
+import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.hasSize;
+import static org.hamcrest.Matchers.instanceOf;
 
 public class EnrichLookupServiceTests extends ESTestCase {
 
@@ -61,6 +82,80 @@ public class EnrichLookupServiceTests extends ESTestCase {
 
     public void testMissingIndexIsRejected() {
         assertFalse(EnrichLookupService.isEnrichPolicyIndex(POLICIES, null));
+    }
+
+    /**
+     * A field to extract that is the read of a child of a map-like field arrives as it was sent.
+     */
+    public void testRequestWithReadOfChild() throws IOException {
+        NamedExpression child = childOfAttributes();
+        EnrichLookupService.TransportRequest received = roundTrip(request(List.of(child)), TransportVersion.current());
+        try {
+            // A name id is not the same on the node that reads it
+            assertThat(received.extractFields, hasSize(1));
+            NamedExpression receivedChild = received.extractFields.get(0);
+            assertThat(receivedChild.name(), equalTo(child.name()));
+            assertThat(receivedChild.dataType(), equalTo(DataType.KEYWORD));
+            assertThat(receivedChild, instanceOf(Alias.class));
+            assertThat(((Alias) receivedChild).child(), instanceOf(ChildRead.class));
+            ChildRead read = (ChildRead) ((Alias) receivedChild).child();
+            assertThat(read.path(), equalTo("zone"));
+            assertThat(read.map().dataType(), equalTo(DataType.FLATTENED));
+            assertThat(AbstractLookupService.extractFieldName(receivedChild), equalTo("attributes"));
+        } finally {
+            received.decRef();
+        }
+    }
+
+    /**
+     * A node that predates the load of a child is never asked for one, and a request that would is not sent.
+     */
+    public void testRequestWithReadOfChildIsNotSentToOldNode() throws IOException {
+        TransportVersion oldVersion = TransportVersionUtils.getPreviousVersion(EnrichLookupService.ESQL_ENRICH_CHILD_READS);
+        EnrichLookupService.TransportRequest withChild = request(List.of(childOfAttributes()));
+        Exception e = expectThrows(IllegalArgumentException.class, () -> roundTrip(withChild, oldVersion));
+        assertThat(e.getMessage(), containsString("read of a child"));
+
+        NamedExpression field = new ReferenceAttribute(Source.EMPTY, "attributes", DataType.FLATTENED);
+        EnrichLookupService.TransportRequest received = roundTrip(request(List.of(field)), oldVersion);
+        try {
+            assertThat(received.extractFields, hasSize(1));
+            assertThat(received.extractFields.get(0).name(), equalTo("attributes"));
+            assertThat(received.extractFields.get(0), instanceOf(ReferenceAttribute.class));
+        } finally {
+            received.decRef();
+        }
+    }
+
+    private static NamedExpression childOfAttributes() {
+        ReferenceAttribute attributes = new ReferenceAttribute(Source.EMPTY, "attributes", DataType.FLATTENED);
+        return new Alias(Source.EMPTY, "$$attributes.zone", new ChildRead(Source.EMPTY, attributes, "zone", DataType.KEYWORD));
+    }
+
+    private static EnrichLookupService.TransportRequest request(List<NamedExpression> extractFields) {
+        ShardId shardId = new ShardId(".enrich-users-1700000000000", randomUUID(), 0);
+        return new EnrichLookupService.TransportRequest(
+            "session",
+            shardId,
+            DataType.KEYWORD,
+            "match",
+            "id",
+            new Page(0),
+            null,
+            extractFields,
+            Source.EMPTY
+        );
+    }
+
+    private static EnrichLookupService.TransportRequest roundTrip(EnrichLookupService.TransportRequest request, TransportVersion version)
+        throws IOException {
+        try (BytesStreamOutput out = new BytesStreamOutput()) {
+            out.setTransportVersion(version);
+            request.writeTo(out);
+            StreamInput in = new NamedWriteableAwareStreamInput(out.bytes().streamInput(), SerializationTestUtils.writableRegistry());
+            in.setTransportVersion(version);
+            return EnrichLookupService.TransportRequest.readFrom(in, TestBlockFactory.getNonBreakingInstance());
+        }
     }
 
     private static boolean isEnrichPolicyIndex(String index, String mapping) {

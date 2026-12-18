@@ -4289,7 +4289,7 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
      * <li>Update the attributes referencing the updated UnionAll output</li>
      * </ol>
      */
-    private static class ResolveUnionTypesInUnionAll extends ParameterizedRule<LogicalPlan, LogicalPlan, AnalyzerContext> {
+    static class ResolveUnionTypesInUnionAll extends ParameterizedRule<LogicalPlan, LogicalPlan, AnalyzerContext> {
 
         @Override
         public LogicalPlan apply(LogicalPlan plan, AnalyzerContext context) {
@@ -4629,12 +4629,11 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
             List<Attribute> updatedUnionAllOutput,
             Configuration configuration
         ) {
-            // build a map of UnionAll output to a list of LogicalPlan that reference this output
-            Map<Attribute, List<LogicalPlan>> outputToPlans = outputToPlans(unionAll, plan);
-
             List<List<Attribute>> outputs = unionAll.children().stream().map(LogicalPlan::output).toList();
             // only do implicit casting for date and date_nanos types for now, to be consistent with queries without subqueries
             List<DataType> commonTypes = commonTypes(outputs);
+            // build a map of UnionAll output to a list of LogicalPlan that reference this output
+            Map<Attribute, List<LogicalPlan>> outputToPlans = outputToPlans(unionAll, plan, commonTypes);
 
             // Collect UnsupportedAttributes by column index so that rebuildUnionAllOutput
             // can use them for the UnionAll output, preserving original_types metadata.
@@ -4682,18 +4681,28 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
         /**
          * Build a map of UnionAll output to a list of LogicalPlan that reference this output
          */
-        private static Map<Attribute, List<LogicalPlan>> outputToPlans(UnionAll unionAll, LogicalPlan plan) {
+        static Map<Attribute, List<LogicalPlan>> outputToPlans(UnionAll unionAll, LogicalPlan plan, List<DataType> commonTypes) {
+            if (commonTypes.stream().noneMatch(type -> type == null)) {
+                return Map.of();
+            }
+            Map<NameId, List<Attribute>> unionOutputById = new HashMap<>();
+            for (Attribute output : unionAll.output()) {
+                unionOutputById.computeIfAbsent(output.id(), k -> new ArrayList<>(1)).add(output);
+            }
             Map<Attribute, List<LogicalPlan>> outputToPlans = new HashMap<>();
-            plan.forEachDown(p -> p.forEachExpression(Attribute.class, attr -> {
+            plan.forEachDown(p -> {
                 if (p instanceof UnionAll == false && p instanceof Project == false) {
-                    // get the attribute from the UnionAll output by name and id
-                    unionAll.output()
-                        .stream()
-                        .filter(a -> a.name().equals(attr.name()) && a.id() == attr.id())
-                        .findFirst()
-                        .ifPresent(unionAllAttr -> outputToPlans.computeIfAbsent(attr, k -> new ArrayList<>()).add(p));
+                    p.forEachExpression(Attribute.class, attr -> {
+                        // get the attribute from the UnionAll output by name and id
+                        for (Attribute unionAllAttr : unionOutputById.getOrDefault(attr.id(), List.of())) {
+                            if (unionAllAttr.name().equals(attr.name()) && unionAllAttr.id() == attr.id()) {
+                                outputToPlans.computeIfAbsent(attr, k -> new ArrayList<>()).add(p);
+                                break;
+                            }
+                        }
+                    });
                 }
-            }));
+            });
             return outputToPlans;
         }
 

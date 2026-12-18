@@ -37,9 +37,11 @@ import org.apache.lucene.search.Query;
 import org.apache.lucene.search.TermInSetQuery;
 import org.apache.lucene.search.TermQuery;
 import org.apache.lucene.search.WildcardQuery;
+import org.apache.lucene.util.Accountable;
 import org.apache.lucene.util.BytesRef;
 import org.apache.lucene.util.BytesRefBuilder;
 import org.apache.lucene.util.IntsRef;
+import org.apache.lucene.util.RamUsageEstimator;
 import org.apache.lucene.util.automaton.Automata;
 import org.apache.lucene.util.automaton.Automaton;
 import org.apache.lucene.util.automaton.CharacterRunAutomaton;
@@ -47,6 +49,7 @@ import org.apache.lucene.util.automaton.FiniteStringsIterator;
 import org.apache.lucene.util.automaton.Operations;
 import org.apache.lucene.util.automaton.RegExp;
 import org.elasticsearch.ElasticsearchParseException;
+import org.elasticsearch.common.breaker.ChildMemoryCircuitBreaker;
 import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.geo.ShapeRelation;
 import org.elasticsearch.common.lucene.BytesRefs;
@@ -1309,18 +1312,21 @@ public class WildcardFieldMapper extends FieldMapper {
         @Override
         public Query termQuery(Object value, SearchExecutionContext context) {
             String searchTerm = BytesRefs.toString(value);
+            // Unlike the terms of a terms query, this copy is the query's own, so no one else has charged for it.
+            final BytesRef term = new BytesRef(searchTerm);
+            if (context != null) {
+                context.addCircuitBreakerMemory(
+                    RamUsageEstimator.shallowSizeOf(term) + RamUsageEstimator.sizeOf(term.bytes),
+                    ChildMemoryCircuitBreaker.CATEGORY_TERMS
+                );
+            }
             BooleanQuery.Builder rewritten = new BooleanQuery.Builder();
             Integer numClauses = getApproxWildCardQuery(escapeWildcardSyntax(searchTerm), rewritten, caseSensitiveNgrams);
             if (numClauses != null && numClauses > 0) {
                 Query approxQuery = rewritten.build();
-                return BinaryDvConfirmedQuery.fromTerms(approxQuery, name(), arrayOrderBinaryDocValues, new BytesRef(searchTerm));
+                return BinaryDvConfirmedQuery.fromTerms(approxQuery, name(), arrayOrderBinaryDocValues, term);
             } else {
-                return BinaryDvConfirmedQuery.fromTerms(
-                    Queries.ALL_DOCS_INSTANCE,
-                    name(),
-                    arrayOrderBinaryDocValues,
-                    new BytesRef(searchTerm)
-                );
+                return BinaryDvConfirmedQuery.fromTerms(Queries.ALL_DOCS_INSTANCE, name(), arrayOrderBinaryDocValues, term);
             }
         }
 
@@ -1362,7 +1368,17 @@ public class WildcardFieldMapper extends FieldMapper {
                 }
                 aproxQuery = new TermInSetQuery(name(), tokenList);
             }
-            return BinaryDvConfirmedQuery.fromTerms(new ConstantScoreQuery(aproxQuery), name(), arrayOrderBinaryDocValues, terms);
+            final Query confirmed = BinaryDvConfirmedQuery.fromTerms(
+                new ConstantScoreQuery(aproxQuery),
+                name(),
+                arrayOrderBinaryDocValues,
+                terms
+            );
+            if (context != null && confirmed instanceof Accountable accountable) {
+                context.addCircuitBreakerMemory(accountable.ramBytesUsed(), ChildMemoryCircuitBreaker.CATEGORY_TERMS);
+                context.markQueryMemoryPreCharged(confirmed);
+            }
+            return confirmed;
         }
 
         private static BytesRef getMiddleToken(Set<String> tokens) {

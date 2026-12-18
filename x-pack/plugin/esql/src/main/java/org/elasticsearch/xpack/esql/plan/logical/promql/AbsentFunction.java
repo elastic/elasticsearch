@@ -146,6 +146,11 @@ public final class AbsentFunction extends PromqlFunctionCall {
         return labels;
     }
 
+    /** Whether the result has no series at any step: an argument that reads no source has an element at every step. */
+    public boolean holdsNoSeries() {
+        return readsSource(child()) == false;
+    }
+
     @Override
     public FunctionType functionType() {
         return FunctionType.METADATA_MANIPULATION;

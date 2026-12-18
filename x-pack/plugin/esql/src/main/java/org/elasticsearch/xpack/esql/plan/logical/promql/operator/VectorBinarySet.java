@@ -61,8 +61,8 @@ public final class VectorBinarySet extends VectorBinaryOperator {
     /**
      * A set operator combines series from both operands, so its output schema is the union of both label sets
      * (deduplicated by name, left operand first). This differs from arithmetic/comparison operators, which
-     * require matching label sets. Only {@code or} (UNION) is currently translated; {@code and}/{@code unless}
-     * are rejected by the verifier before reaching translation.
+     * require matching label sets. {@code and}/{@code unless} keep the left operand's series, so a label only the
+     * right operand declares is absent from every one of them.
      */
     @Override
     public List<Attribute> output() {

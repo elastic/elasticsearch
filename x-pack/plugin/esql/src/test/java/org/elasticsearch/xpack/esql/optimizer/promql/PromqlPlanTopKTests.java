@@ -206,7 +206,8 @@ public class PromqlPlanTopKTests extends AbstractPromqlPlanOptimizerTests {
         var topNBy = as(plan.collect(TopNBy.class).getFirst(), TopNBy.class);
         assertThat(groupingNames(topNBy), equalTo(List.of("step", TranslationContext.SIGNATURE)));
         assertThat(as(topNBy.order().getFirst().child(), Attribute.class).name(), equalTo("_timeseries$pod"));
-        assertThat(partitionLeavesOut(plan), equalTo(List.of("pod")));
+        // without leaves the metric name out of the partition too, as Prometheus does, where the branches of an or could write it.
+        assertThat(partitionLeavesOut(plan), equalTo(List.of(LabelMatcher.NAME, "pod")));
         assertThat(plan.output().stream().map(Attribute::name).toList(), hasItem("_timeseries$pod"));
     }
 
@@ -224,7 +225,8 @@ public class PromqlPlanTopKTests extends AbstractPromqlPlanOptimizerTests {
         );
         var topNBy = as(plan.collect(TopNBy.class).getFirst(), TopNBy.class);
         assertThat(groupingNames(topNBy), equalTo(List.of("step", TranslationContext.SIGNATURE, "cluster")));
-        assertThat(partitionLeavesOut(plan), equalTo(List.of("pod")));
+        // without leaves the metric name out of the partition too, as Prometheus does, where the branches of an or could write it.
+        assertThat(partitionLeavesOut(plan), equalTo(List.of(LabelMatcher.NAME, "pod")));
         assertThat(plan.output().stream().map(Attribute::name).toList(), hasItem(MetadataAttribute.TIMESERIES));
     }
 

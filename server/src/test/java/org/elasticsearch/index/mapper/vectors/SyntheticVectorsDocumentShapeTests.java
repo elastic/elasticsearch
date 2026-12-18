@@ -169,6 +169,43 @@ public class SyntheticVectorsDocumentShapeTests extends MapperServiceTestCase {
         assertTrue(e.getMessage(), e.getMessage().contains("dotted key"));
     }
 
+    /** The sources where {@code obj.nst} and {@code obj} are two keys for the same nested field, with a vector in either of them. */
+    private static final List<String> MIXED_KEYS_SOURCES = List.of("""
+        {"obj.nst":[{"name":"a","vector7":[1.5,2.5,3.5]}],"obj":{"nst":[{"name":"b"}]}}""", """
+        {"obj.nst":[{"name":"a"}],"obj":{"nst":[{"name":"b","vector7":[1.5,2.5,3.5]}]}}""", """
+        {"obj":{"nst":[{"name":"a","vector7":[1.5,2.5,3.5]}]},"obj.nst":[{"name":"b"}]}""", """
+        {"obj":{"nst":[{"name":"a"}]},"obj.nst":[{"name":"b","vector7":[1.5,2.5,3.5]}]}""", """
+        {"obj.nst":[{"name":"a","vector7":[1.5,2.5,3.5]}],"obj":{"nst":[{"name":"b","vector7":[4.5,5.5,6.5]}]}}""");
+
+    /**
+     * The nested documents are in the order of the keys. Looking the field up by its key returns the objects under the shorter key
+     * first, which is not that order when the longer one is first.
+     */
+    public void testNestedFieldReachedByDottedKeyAndByObject() throws IOException {
+        for (String source : MIXED_KEYS_SOURCES) {
+            assertVectorsRestored(source, source, 2);
+        }
+        String several = """
+            {"obj.nst":[{"name":"a","vector7":[1.5,2.5,3.5]},{"name":"b"}],"obj":{"nst":[{"name":"c","vector7":[4.5,5.5,6.5]}]}}""";
+        assertVectorsRestored(several, several, 3);
+    }
+
+    public void testFilteredSourceDoesNotKeepOrderOfMixedKeys() {
+        for (String source : MIXED_KEYS_SOURCES) {
+            IllegalStateException e = expectThrows(
+                IllegalStateException.class,
+                () -> assertVectorsRestored(MAPPING_WITH_WILDCARD_EXCLUDES, source, source, 2)
+            );
+            assertTrue(e.getMessage(), e.getMessage().contains("order"));
+        }
+    }
+
+    public void testFilteredSourceWithPlainExcludeKeepsOrderOfMixedKeys() throws IOException {
+        for (String source : MIXED_KEYS_SOURCES) {
+            assertVectorsRestored(MAPPING_WITH_EXCLUDES, source, source, 2);
+        }
+    }
+
     public void testFilteredSourceDoesNotKeepOrderOfKeys() {
         String source = """
             {"nst.obj":{"label":"a"},"nst":[{"name":"b","vector7":[1.5,2.5,3.5]}]}""";

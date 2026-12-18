@@ -622,22 +622,25 @@ public interface SourceLoader {
         boolean sourceKeysReordered
     ) {
         for (SyntheticVectorPatch patch : patches) {
-            if (patch instanceof LeafSyntheticVectorPath leaf) {
-                String key = extractRelativePath(rootPath, leaf.fullPath());
-                XContentMapValues.insertValue(key, map, leaf.value(), false);
+            if (patch instanceof LeafSyntheticVectorPath(String fullPath, Object value)) {
+                String key = extractRelativePath(rootPath, fullPath);
+                XContentMapValues.insertValue(key, map, value, false);
             } else if (patch instanceof NestedSyntheticVectorPath nested) {
                 String nestedPath = extractRelativePath(rootPath, nested.fullPath());
                 List<Map<?, ?>> nestedMaps = XContentMapValues.extractNestedSources(nestedPath, map);
-                if (nestedMaps == null || nestedMaps.size() < nested.children().size()) {
-                    // There are nested documents that are not an object under the key of the nested field, so their offsets cannot
-                    // be looked up there. That used to fail.
+                if (nestedMaps == null
+                    || nestedMaps.size() < nested.children().size()
+                    || hasSeveralKeysForPath(nestedPath.split("\\."), 0, map)) {
+                    // either there are nested documents that are not an object under the key of the nested field, so their offsets
+                    // cannot be looked up there, or the lookup does not return the objects in the order of their
+                    // nested documents.
                     applyNestedPatchesInParserOrder(nestedPath, map, nested, sourceKeysReordered);
                     continue;
                 }
                 for (SyntheticVectorPatch childPatch : nested.children()) {
-                    if (childPatch instanceof NestedOffsetSyntheticVectorPath offsetPatch) {
-                        Map<String, Object> nestedMap = XContentMapValues.nodeMapValue(nestedMaps.get(offsetPatch.offset()), nestedPath);
-                        applyPatches(nested.fullPath(), nestedMap, offsetPatch.children(), sourceKeysReordered);
+                    if (childPatch instanceof NestedOffsetSyntheticVectorPath(int offset, List<SyntheticVectorPatch> children)) {
+                        Map<String, Object> nestedMap = XContentMapValues.nodeMapValue(nestedMaps.get(offset), nestedPath);
+                        applyPatches(nested.fullPath(), nestedMap, children, sourceKeysReordered);
                     } else {
                         throw new IllegalStateException(
                             "Unexpected child patch type of " + patch.getClass().getSimpleName() + " in nested structure."
@@ -651,7 +654,8 @@ public interface SourceLoader {
     }
 
     /**
-     * Applies the patches of a nested field when there are fewer objects under its key than nested documents, which used to fail.
+     * Applies the patches of a nested field when there are fewer objects under its key than nested documents, which used to fail, or
+     * when several keys spell its path ({@code "obj.nst"} and {@code "obj"}), which the lookup by key does not return in order.
      * A nested document made from a dotted key ({@code "nst.name": "x"}) is not one of them, and one whose content is all vectors
      * is not in {@code _source} at all once they are removed.
      * <p>
@@ -783,6 +787,42 @@ public interface SourceLoader {
                 addNestedObjects(element, objects);
             }
         }
+    }
+
+    /**
+     * Whether a map on the way to a nested field has more than one key that spells a prefix of its path, such as {@code "obj.nst"}
+     * next to {@code "obj"} for the path {@code obj.nst}. {@link XContentMapValues#extractNestedSources} returns the objects of the
+     * shortest prefix first then, and not in the order of the keys, which is the order of the nested documents. It takes a lookup
+     * for each prefix and does not go through the keys of the maps.
+     */
+    private static boolean hasSeveralKeysForPath(String[] pathElements, int index, Object current) {
+        if (current instanceof List<?> list) {
+            for (Object element : list) {
+                if (hasSeveralKeysForPath(pathElements, index, element)) {
+                    return true;
+                }
+            }
+        } else if (current instanceof Map<?, ?> map) {
+            String key = "";
+            int found = 0;
+            int foundAt = -1;
+            Object foundValue = null;
+            for (int i = index; i < pathElements.length; i++) {
+                key = i == index ? pathElements[i] : key + "." + pathElements[i];
+                if (map.containsKey(key)) {
+                    found++;
+                    foundAt = i;
+                    foundValue = map.get(key);
+                }
+            }
+            if (found > 1) {
+                return true;
+            }
+            if (found == 1 && foundAt + 1 < pathElements.length) {
+                return hasSeveralKeysForPath(pathElements, foundAt + 1, foundValue);
+            }
+        }
+        return false;
     }
 
     private static String extractRelativePath(String rootPath, String fullPath) {

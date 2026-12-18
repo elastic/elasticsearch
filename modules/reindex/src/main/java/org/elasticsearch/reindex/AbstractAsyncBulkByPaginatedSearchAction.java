@@ -726,9 +726,7 @@ public abstract class AbstractAsyncBulkByPaginatedSearchAction<
                  */
                 cleanup.close();
                 cleanupHandedOff = true;
-                if (pageHasMoreHits == false) {
-                    recordBulksPerPage(asyncResponse);
-                }
+                recordBulksPerPage(asyncResponse, pageHasMoreHits);
                 notifyDone(thisBatchStartTimeNS, asyncResponse, 0);
                 return;
             }
@@ -758,15 +756,18 @@ public abstract class AbstractAsyncBulkByPaginatedSearchAction<
                 request.estimatedSizeInBytes()
             );
         }
-        if (pageHasMoreHits == false) {
-            recordBulksPerPage(asyncResponse);
-        }
+        recordBulksPerPage(asyncResponse, pageHasMoreHits);
     }
 
     /**
-     * Records how many bulks the page was sent as, if it sent any. A page that sent nothing records nothing.
+     * Records how many bulks the page was sent as, once its last bulk is known. A page that still has hits, or that sent nothing,
+     * records nothing. {@code pageHasMoreHits} must be the value read before the page was put back, as a concurrent
+     * {@code finishHim} can make a later {@code hasRemainingHits()} read wrong.
      */
-    private void recordBulksPerPage(PaginatedSearchConsumableHitsResponse asyncResponse) {
+    private void recordBulksPerPage(PaginatedSearchConsumableHitsResponse asyncResponse, boolean pageHasMoreHits) {
+        if (pageHasMoreHits) {
+            return;
+        }
         final int bulksSent = asyncResponse.bulksSent();
         if (bulkByPaginatedSearchBulkMetrics != null && bulksSent > 0) {
             bulkByPaginatedSearchBulkMetrics.recordBulksPerPage(bulkByPaginatedSearchTaskKind, bulksSent);

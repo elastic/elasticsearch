@@ -1,0 +1,385 @@
+// NESTED_EXPAND over generated Parquet files whose lists a CSV cannot describe. NestedParquetFixtureGenerator writes them.
+//
+// nested_shapes: id, name and items, a list of {sku, qty, meta {code, note}, tags list, attrs map}, two rows to a row group.
+// Row 1: {x, 1, meta {10, m1}, tags [t1], attrs {k: 1}} and {y, 2} with no meta. Row 2: a null list. Row 3: an empty list.
+// Row 4: a null element, then {z, 3, meta {null, m4}}. Row 5: {null, null, meta {30, null}}. Row 6: {w, 6, meta {60, m6}}.
+// A null list, an empty list and a null element each give one row with null element fields.
+//
+// nested_types: items, a list of structs with one field of each Parquet type, and a top-level column t_<field> holding the
+// first element's value. Row 1: the largest values, the smallest, and an element of nulls. Row 2: a null list. Row 3: one
+// element with the high bit of each unsigned type set.
+
+shapesEveryRowShape
+required_capability: dataset_in_from_command
+required_capability: nested_expand
+required_capability: nested_expand_dataset
+dataset: nested_shapes_ds: "{{nested_shapes}}"
+
+FROM nested_shapes_ds
+| NESTED_EXPAND items
+| KEEP id, items.sku, items.qty
+| SORT id, items.sku NULLS LAST
+;
+
+id:long | items.sku:keyword | items.qty:long
+1       | x                 | 1
+1       | y                 | 2
+2       | null              | null
+3       | null              | null
+4       | z                 | 3
+4       | null              | null
+5       | null              | null
+6       | w                 | 6
+;
+
+shapesCounts
+required_capability: dataset_in_from_command
+required_capability: nested_expand
+required_capability: nested_expand_dataset
+dataset: nested_shapes_ds: "{{nested_shapes}}"
+
+FROM nested_shapes_ds
+| NESTED_EXPAND items
+| STATS rows = COUNT(*), skus = COUNT(items.sku), qtys = COUNT(items.qty), s = SUM(items.qty)
+;
+
+rows:long | skus:long | qtys:long | s:long
+8         | 4         | 4         | 12
+;
+
+shapesStructInsideElement
+required_capability: dataset_in_from_command
+required_capability: nested_expand
+required_capability: nested_expand_dataset
+dataset: nested_shapes_ds: "{{nested_shapes}}"
+
+FROM nested_shapes_ds
+| NESTED_EXPAND items
+| KEEP id, items.meta.code, items.meta.note
+| SORT id, items.meta.code NULLS LAST, items.meta.note NULLS LAST
+;
+
+id:long | items.meta.code:integer | items.meta.note:keyword
+1       | 10                      | m1
+1       | null                    | null
+2       | null                    | null
+3       | null                    | null
+4       | null                    | m4
+4       | null                    | null
+5       | 30                      | null
+6       | 60                      | m6
+;
+
+shapesFilterOnStructInsideElement
+required_capability: dataset_in_from_command
+required_capability: nested_expand
+required_capability: nested_expand_dataset
+dataset: nested_shapes_ds: "{{nested_shapes}}"
+
+FROM nested_shapes_ds
+| NESTED_EXPAND items
+| WHERE items.meta.code >= 30
+| KEEP id
+| SORT id
+;
+
+id:long
+5
+6
+;
+
+shapesStatsOnStructInsideElement
+required_capability: dataset_in_from_command
+required_capability: nested_expand
+required_capability: nested_expand_dataset
+dataset: nested_shapes_ds: "{{nested_shapes}}"
+
+FROM nested_shapes_ds
+| NESTED_EXPAND items
+| STATS c = COUNT(items.meta.code), s = SUM(items.meta.code)
+;
+
+c:long | s:long
+3      | 100
+;
+
+shapesNoteOfStructInsideElement
+required_capability: dataset_in_from_command
+required_capability: nested_expand
+required_capability: nested_expand_dataset
+dataset: nested_shapes_ds: "{{nested_shapes}}"
+
+FROM nested_shapes_ds
+| NESTED_EXPAND items
+| WHERE items.meta.note IS NOT NULL
+| KEEP id, items.meta.note, items.sku
+| SORT id
+;
+
+id:long | items.meta.note:keyword | items.sku:keyword
+1       | m1                      | x
+4       | m4                      | z
+6       | m6                      | w
+;
+
+shapesNullSkuRows
+required_capability: dataset_in_from_command
+required_capability: nested_expand
+required_capability: nested_expand_dataset
+dataset: nested_shapes_ds: "{{nested_shapes}}"
+
+FROM nested_shapes_ds
+| NESTED_EXPAND items
+| WHERE items.sku IS NULL
+| KEEP id, name
+| SORT id
+;
+
+id:long | name:keyword
+2       | n2
+3       | n3
+4       | n4
+5       | n5
+;
+
+shapesRowsByParent
+required_capability: dataset_in_from_command
+required_capability: nested_expand
+required_capability: nested_expand_dataset
+dataset: nested_shapes_ds: "{{nested_shapes}}"
+
+FROM nested_shapes_ds
+| NESTED_EXPAND items
+| STATS c = COUNT(*), q = COUNT(items.qty) BY name
+| SORT name
+;
+
+c:long | q:long | name:keyword
+2      | 2      | n1
+1      | 0      | n2
+1      | 0      | n3
+2      | 1      | n4
+1      | 0      | n5
+1      | 1      | n6
+;
+
+shapesLimitInsideRowGroups
+required_capability: dataset_in_from_command
+required_capability: nested_expand
+required_capability: nested_expand_dataset
+dataset: nested_shapes_ds: "{{nested_shapes}}"
+
+FROM nested_shapes_ds
+| NESTED_EXPAND items
+| LIMIT 3
+| STATS c = COUNT(*)
+;
+
+c:long
+3
+;
+
+shapesLimitAboveRowsAfterParentFilter
+required_capability: dataset_in_from_command
+required_capability: nested_expand
+required_capability: nested_expand_dataset
+dataset: nested_shapes_ds: "{{nested_shapes}}"
+
+FROM nested_shapes_ds
+| WHERE id >= 4
+| NESTED_EXPAND items
+| LIMIT 10
+| STATS c = COUNT(*), q = SUM(items.qty)
+;
+
+c:long | q:long
+4      | 9
+;
+
+shapesSortOnChildWithLimit
+required_capability: dataset_in_from_command
+required_capability: nested_expand
+required_capability: nested_expand_dataset
+dataset: nested_shapes_ds: "{{nested_shapes}}"
+
+FROM nested_shapes_ds
+| NESTED_EXPAND items
+| SORT items.qty DESC NULLS LAST, id
+| LIMIT 3
+| KEEP id, items.qty, items.meta.code
+;
+
+id:long | items.qty:long | items.meta.code:integer
+6       | 6              | 60
+4       | 3              | null
+1       | 2              | null
+;
+
+typesBooleanAndSigned
+required_capability: dataset_in_from_command
+required_capability: nested_expand
+required_capability: nested_expand_dataset
+dataset: nested_types_ds: "{{nested_types}}"
+
+FROM nested_types_ds
+| NESTED_EXPAND items
+| KEEP id, items.b, items.i32, items.i64
+| SORT id, items.i32 DESC NULLS LAST
+;
+
+id:long | items.b:boolean | items.i32:integer | items.i64:long
+1       | true            | 2147483647        | 9223372036854775807
+1       | false           | -2147483648       | -9223372036854775808
+1       | null            | null              | null
+2       | null            | null              | null
+3       | true            | 0                 | 0
+;
+
+typesUnsigned
+required_capability: dataset_in_from_command
+required_capability: nested_expand
+required_capability: nested_expand_dataset
+dataset: nested_types_ds: "{{nested_types}}"
+
+FROM nested_types_ds
+| NESTED_EXPAND items
+| KEEP id, items.u32, items.u64
+| SORT id, items.u32 DESC NULLS LAST
+;
+
+id:long | items.u32:long | items.u64:unsigned_long
+1       | 4294967295     | 18446744073709551615
+1       | 0              | 0
+1       | null           | null
+2       | null           | null
+3       | 2147483648     | 9223372036854775808
+;
+
+typesUnsignedAgreesWithTheTopLevelColumn
+required_capability: dataset_in_from_command
+required_capability: nested_expand
+required_capability: nested_expand_dataset
+dataset: nested_types_ds: "{{nested_types}}"
+
+FROM nested_types_ds
+| KEEP id, t_u32, t_u64
+| SORT id
+;
+
+id:long | t_u32:long | t_u64:unsigned_long
+1       | 4294967295 | 18446744073709551615
+2       | null       | null
+3       | 2147483648 | 9223372036854775808
+;
+
+typesFloatingAndDecimal
+required_capability: dataset_in_from_command
+required_capability: nested_expand
+required_capability: nested_expand_dataset
+dataset: nested_types_ds: "{{nested_types}}"
+
+FROM nested_types_ds
+| NESTED_EXPAND items
+| KEEP id, items.f, items.d, items.dec
+| SORT id, items.f DESC NULLS LAST
+;
+
+id:long | items.f:double | items.d:double          | items.dec:double
+1       | 1.5            | 1.7976931348623157E308  | 123.45
+1       | -0.25          | 4.9E-324                | -0.01
+1       | null           | null                    | null
+2       | null           | null                    | null
+3       | 0.0            | 0.0                     | 0.0
+;
+
+typesStrings
+required_capability: dataset_in_from_command
+required_capability: nested_expand
+required_capability: nested_expand_dataset
+dataset: nested_types_ds: "{{nested_types}}"
+
+FROM nested_types_ds
+| NESTED_EXPAND items
+| EVAL s_len = LENGTH(items.s), raw_len = LENGTH(items.raw)
+| KEEP id, items.s, s_len, items.uuid, items.raw, raw_len
+| SORT id, items.uuid NULLS LAST
+;
+
+id:long | items.s:keyword | s_len:integer | items.uuid:keyword                   | items.raw:keyword | raw_len:integer
+1       | héllo           | 5             | 01234567-89ab-cdef-fedc-ba9876543210 | raw0              | 4
+1       | ""              | 0             | ffffffff-ffff-ffff-ffff-ffffffffffff | ""                | 0
+1       | null            | null          | null                                 | null              | null
+2       | null            | null          | null                                 | null              | null
+3       | z               | 1             | 00000000-0000-0000-0000-000000000000 | r                 | 1
+;
+
+typesDates
+required_capability: dataset_in_from_command
+required_capability: nested_expand
+required_capability: nested_expand_dataset
+dataset: nested_types_ds: "{{nested_types}}"
+
+FROM nested_types_ds
+| NESTED_EXPAND items
+| KEEP id, items.dt, items.ts_ms
+| SORT id, items.ts_ms DESC NULLS LAST
+;
+
+id:long | items.dt:datetime        | items.ts_ms:datetime
+1       | 2022-01-08T00:00:00.000Z | 2023-11-14T22:13:20.123Z
+1       | 1969-12-31T00:00:00.000Z | 1969-12-31T23:59:59.999Z
+1       | null                     | null
+2       | null                     | null
+3       | 1970-01-01T00:00:00.000Z | 1970-01-01T00:00:00.000Z
+;
+
+typesNanos
+required_capability: dataset_in_from_command
+required_capability: nested_expand
+required_capability: nested_expand_dataset
+dataset: nested_types_ds: "{{nested_types}}"
+
+FROM nested_types_ds
+| NESTED_EXPAND items
+| KEEP id, items.ts_us, items.ts_ns
+| SORT id, items.ts_ns DESC NULLS LAST
+;
+
+id:long | items.ts_us:date_nanos           | items.ts_ns:date_nanos
+1       | 2023-11-14T22:13:20.123456000Z   | 2023-11-14T22:13:20.123456789Z
+1       | 1970-01-01T00:00:00.000000000Z   | 1970-01-01T00:00:00.000000001Z
+1       | null                             | null
+2       | null                             | null
+3       | 1970-01-01T00:00:00.000000000Z   | 1970-01-01T00:00:00.000000000Z
+;
+
+typesFilterOnUnsignedAndNanos
+required_capability: dataset_in_from_command
+required_capability: nested_expand
+required_capability: nested_expand_dataset
+dataset: nested_types_ds: "{{nested_types}}"
+
+FROM nested_types_ds
+| NESTED_EXPAND items
+| WHERE items.u64 > 9223372036854775807::unsigned_long AND items.ts_ns < "2000-01-01T00:00:00Z"::date_nanos
+| KEEP id, items.u64
+;
+
+id:long | items.u64:unsigned_long
+3       | 9223372036854775808
+;
+
+typesStatsOverEveryType
+required_capability: dataset_in_from_command
+required_capability: nested_expand
+required_capability: nested_expand_dataset
+dataset: nested_types_ds: "{{nested_types}}"
+
+FROM nested_types_ds
+| NESTED_EXPAND items
+| STATS rows = COUNT(*), bs = COUNT(items.b), mx64 = MAX(items.u64), mn32 = MIN(items.i32), dts = COUNT(items.dt), ns = MAX(items.ts_ns), uuids = COUNT_DISTINCT(items.uuid)
+;
+
+rows:long | bs:long | mx64:unsigned_long   | mn32:integer | dts:long | ns:date_nanos                  | uuids:long
+5         | 3       | 18446744073709551615 | -2147483648  | 3        | 2023-11-14T22:13:20.123456789Z | 3
+;

@@ -165,6 +165,7 @@ import org.elasticsearch.xpack.esql.plan.QuerySettings;
 import org.elasticsearch.xpack.esql.plan.ResolvedSettings;
 import org.elasticsearch.xpack.esql.plan.SettingsValidationContext;
 import org.elasticsearch.xpack.esql.plan.logical.BranchPlan;
+import org.elasticsearch.xpack.esql.plan.logical.Describe;
 import org.elasticsearch.xpack.esql.plan.logical.Enrich;
 import org.elasticsearch.xpack.esql.plan.logical.EqlRelation;
 import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
@@ -175,6 +176,7 @@ import org.elasticsearch.xpack.esql.plan.logical.InlineStats;
 import org.elasticsearch.xpack.esql.plan.logical.Into;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.Row;
+import org.elasticsearch.xpack.esql.plan.logical.UnaryPlan;
 import org.elasticsearch.xpack.esql.plan.logical.UnresolvedEqlRelation;
 import org.elasticsearch.xpack.esql.plan.logical.UnresolvedExternalRelation;
 import org.elasticsearch.xpack.esql.plan.logical.UnresolvedIpLocation;
@@ -893,6 +895,11 @@ public class EsqlSession {
         // For EXPLAIN (detected and unwrapped right after parsing), enable profile to capture plans from all nodes
         final Configuration finalConfiguration = explainContext != null ? configuration.withExplainOnly() : configuration;
         final FoldContext foldContext = finalConfiguration.newFoldContext();
+        // A query whose result is a DESCRIBE reads no data, so the optimizer doesn't approximate it.
+        // DESCRIBE checks approximation on the query it describes.
+        final Configuration optimizerConfiguration = isDescribe(plan)
+            ? finalConfiguration.withSetting(QuerySettings.APPROXIMATION, ApproximationSettings.EXPLICIT_NULL)
+            : finalConfiguration;
         // Extract timestamp bounds eagerly from the request filter so they can be threaded through to the analyzer
         // and to listing, even when index resolution is retried without the filter (e.g. because the filter covers
         // an empty time range). Extraction uses configuration::absoluteStartedTimeInMillis, the query's now.
@@ -1015,7 +1022,7 @@ public class EsqlSession {
                         new LogicalPreOptimizerContext(foldContext, inferenceService, minimumVersion)
                     );
                     var logicalPlanOptimizer = new LogicalPlanOptimizer(
-                        new LogicalOptimizerContext(finalConfiguration, foldContext, minimumVersion, flags)
+                        new LogicalOptimizerContext(optimizerConfiguration, foldContext, minimumVersion, flags)
                     );
                     var physicalPlanOptimizer = new PhysicalPlanOptimizer(new PhysicalOptimizerContext(configuration, minimumVersion));
 
@@ -4004,6 +4011,17 @@ public class EsqlSession {
         // physical plan we built.
         planSnapshot = planSnapshot.withPhysical(physicalPlan);
         return physicalPlan;
+    }
+
+    /**
+     * Whether the result of {@code plan} is a {@code DESCRIBE}, possibly followed by commands on its rows.
+     */
+    private static boolean isDescribe(LogicalPlan plan) {
+        LogicalPlan p = plan;
+        while (p instanceof UnaryPlan unary && p instanceof Describe == false) {
+            p = unary.child();
+        }
+        return p instanceof Describe;
     }
 
     private LogicalPlan analyzedPlan(

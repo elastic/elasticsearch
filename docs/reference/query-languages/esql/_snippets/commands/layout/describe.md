@@ -38,6 +38,7 @@ DESCRIBE
     * `metadata`: a metadata field, such as `_index`.
     * `unmapped`: a field that no index maps.
     * `unsupported`: a field of a type that {{esql}} does not support.
+    * `approximation`: a column that [query approximation](/reference/query-languages/esql/esql-query-approximation.md) adds, such as `_approximation_confidence_interval(c)`.
 
 `metric_type`
 :   The `time_series_metric` of the field, such as `gauge` or `counter`. `mixed` means the indices disagree.
@@ -59,6 +60,12 @@ DESCRIBE
 
 `suggested_cast`
 :   The type to cast an unsupported column to, as reported by the `suggested_cast` of the column in the response.
+
+`approximation.type`
+:   For a column that query approximation adds, what it reports: `confidence_interval` or `certified`.
+
+`approximation.column`
+:   For a column that query approximation adds, the column it reports on.
 
 ## Examples
 

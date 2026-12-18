@@ -23,6 +23,7 @@ import org.elasticsearch.common.settings.Setting;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.core.Tuple;
 import org.elasticsearch.env.Environment;
+import org.elasticsearch.gateway.GatewayMetaState;
 import org.elasticsearch.gateway.PersistedClusterStateService;
 
 import java.io.IOException;
@@ -43,6 +44,17 @@ public class UnsafeBootstrapMasterCommand extends ElasticsearchNodeCommand {
         + "cluster state (term, version) pair.\n"
         + "\n"
         + "Do you want to proceed?\n";
+
+    static final String STALE_STATE_CONFIRMATION_MSG = DELIMITER + """
+
+        This node was not master-eligible the last time it was part of the cluster,
+        so its local cluster state is unsuitable for unsafe cluster bootstrapping.
+        Proceeding might not work as you expect, and can cause substantial data
+        loss. You should only run this tool on a node that was master-eligible when
+        the cluster failed.
+
+        Are you sure you want to proceed?
+        """;
 
     static final String NOT_MASTER_NODE_MSG = "unsafe-bootstrap tool can only be run on master eligible node";
 
@@ -126,6 +138,11 @@ public class UnsafeBootstrapMasterCommand extends ElasticsearchNodeCommand {
                 Terminal.Verbosity.VERBOSE,
                 "[old cluster state = " + oldClusterState + ", new cluster state = " + newClusterState + "]"
             );
+        }
+
+        if (coordinationMetadata.getLastCommittedConfiguration().getNodeIds().contains(GatewayMetaState.STALE_STATE_CONFIG_NODE_ID)
+            || coordinationMetadata.getLastAcceptedConfiguration().getNodeIds().contains(GatewayMetaState.STALE_STATE_CONFIG_NODE_ID)) {
+                confirm(terminal, STALE_STATE_CONFIRMATION_MSG);
         }
 
         confirm(terminal, CONFIRMATION_MSG);

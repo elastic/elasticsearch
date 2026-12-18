@@ -72,11 +72,6 @@ tests:
   - :x-pack:plugin:ml:internalClusterTest
   method: testScheduledEventsForJobs
   issue: https://github.com/elastic/elasticsearch/issues/166086
-- class: org.elasticsearch.smoketest.DocsClientYamlTestSuiteIT
-  tasks:
-  - :docs:yamlRestTest
-  method: test {yaml=reference/search/retriever/line_983}
-  issue: https://github.com/elastic/elasticsearch/issues/167204
 - class: org.elasticsearch.nativeaccess.PreallocateTests
   tasks:
   - :libs:native:test

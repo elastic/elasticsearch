@@ -424,3 +424,8 @@ tests:
   - :x-pack:plugin:stateless-sigterm:javaRestTest
   method: testShutdown
   issue: https://github.com/elastic/elasticsearch/issues/170925
+- class: org.elasticsearch.xpack.stateless.recovery.IndexingShardRelocationIT
+  tasks:
+  - :x-pack:plugin:stateless:internalClusterTest
+  method: testRelocatingIndexShardFetchesFirstRegionOnly
+  issue: https://github.com/elastic/elasticsearch/issues/170927

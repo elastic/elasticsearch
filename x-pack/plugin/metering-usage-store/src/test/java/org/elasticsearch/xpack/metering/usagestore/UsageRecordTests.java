@@ -11,63 +11,54 @@ import org.elasticsearch.test.ESTestCase;
 
 import java.time.Instant;
 
-import static org.elasticsearch.xpack.metering.usagestore.UsageRecord.Violation.EMPTY_ID;
-import static org.elasticsearch.xpack.metering.usagestore.UsageRecord.Violation.ID_TOO_LONG;
-import static org.elasticsearch.xpack.metering.usagestore.UsageRecord.Violation.INVALID_ID;
-import static org.elasticsearch.xpack.metering.usagestore.UsageRecord.Violation.INVALID_TYPE;
-import static org.elasticsearch.xpack.metering.usagestore.UsageRecord.Violation.TYPE_TOO_LONG;
+import static org.elasticsearch.xpack.metering.usagestore.StoreUsageAction.UsageRecord.Violation.EMPTY_ID;
+import static org.elasticsearch.xpack.metering.usagestore.StoreUsageAction.UsageRecord.Violation.ID_TOO_LONG;
+import static org.elasticsearch.xpack.metering.usagestore.StoreUsageAction.UsageRecord.Violation.TYPE_TOO_LONG;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.nullValue;
 
 public class UsageRecordTests extends ESTestCase {
 
-    public void testDocumentIdIsPrefixedWithTheTypeOnce() {
-        assertThat(new UsageRecord("workflows", "abc", Instant.EPOCH, 1).documentId(), equalTo("workflows:abc"));
-        assertThat(new UsageRecord("workflows", "workflows:abc", Instant.EPOCH, 1).documentId(), equalTo("workflows:abc"));
-        assertThat(new UsageRecord("workflows", "workflowsabc", Instant.EPOCH, 1).documentId(), equalTo("workflows:workflowsabc"));
-        assertThat(new UsageRecord("workflows", "workflows", Instant.EPOCH, 1).documentId(), equalTo("workflows:workflows"));
-        assertThat(new UsageRecord("workflows", "agents:abc", Instant.EPOCH, 1).documentId(), equalTo("workflows:agents:abc"));
-    }
-
     public void testAValidRecordHasNoViolation() {
         assertThat(record("workflows", "abc").violation(), nullValue());
-        assertThat(new UsageRecord("workflows", "abc", Instant.EPOCH, -1).violation(), nullValue());
+        assertThat(new StoreUsageAction.UsageRecord("workflows", "abc", Instant.EPOCH, -1).violation(), nullValue());
     }
 
     public void testEmptyId() {
         assertThat(record("workflows", "").violation(), equalTo(EMPTY_ID));
     }
 
-    public void testIdLengthIncludesThePrefix() {
-        // "t:" takes 2 of the 512 characters
-        assertThat(record("t", "a".repeat(510)).violation(), nullValue());
-        assertThat(record("t", "a".repeat(511)).violation(), equalTo(ID_TOO_LONG));
-        // a prefix of the id itself isn't added again
-        assertThat(record("t", "t:" + "a".repeat(510)).violation(), nullValue());
-        assertThat(record("t", "t:" + "a".repeat(511)).violation(), equalTo(ID_TOO_LONG));
+    public void testIdLength() {
+        // the type isn't part of the id
+        assertThat(record("workflows", "a".repeat(512)).violation(), nullValue());
+        assertThat(record("workflows", "a".repeat(513)).violation(), equalTo(ID_TOO_LONG));
     }
 
     public void testTypeLength() {
-        // fits a term, but no type this long fits the document id
-        assertThat(record("a".repeat(32766), "x").violation(), equalTo(ID_TOO_LONG));
+        assertThat(record("a".repeat(32766), "x").violation(), nullValue());
         assertThat(record("a".repeat(32767), "x").violation(), equalTo(TYPE_TOO_LONG));
+        // reported before the id, which at REST holds the type
+        assertThat(record("a".repeat(32767), "a".repeat(513)).violation(), equalTo(TYPE_TOO_LONG));
     }
 
-    public void testOnlyPrintableAscii() {
-        assertThat(record("work-flows_1.0", " !~id:/").violation(), nullValue());
-        for (String invalid : new String[] { "é", "€", "\uD83D\uDE00", "\uD83D", "\uDE00", "\t", "\n", "\u0000", "\u007F" }) {
-            assertThat(invalid, record("workflows", "a" + invalid + "b").violation(), equalTo(INVALID_ID));
-            assertThat(invalid, record("a" + invalid + "b", "x").violation(), equalTo(INVALID_TYPE));
-        }
+    /** The REST rules don't apply to internal callers, but the characters do: any ASCII in the id, such as the separator. */
+    public void testEmptyTypeAndControlCharactersInIdPassThrough() {
+        assertThat(record("", "x").violation(), nullValue());
+        assertThat(record("workflows", "workflows\u001Fid-1").violation(), nullValue());
+        assertThat(record("workflows", "id-\u0000\n\u007F").violation(), nullValue());
     }
 
-    public void testTypeMustNotContainAColon() {
-        assertThat(record("workflows", "sub:1").violation(), nullValue());
-        assertThat(record("workflows:sub", "1").violation(), equalTo(INVALID_TYPE));
-        assertThat(record(":", "1").violation(), equalTo(INVALID_TYPE));
+    /** A type of anything but printable ASCII, or an id beyond ASCII, is a bug of the caller. */
+    public void testOtherCharactersTripAnAssertion() {
+        expectThrows(AssertionError.class, () -> record("workflows-€", "x").violation());
+        expectThrows(AssertionError.class, () -> record("work\u001Fflows", "x").violation());
+        expectThrows(AssertionError.class, () -> record("workflows\u007F", "x").violation());
+        expectThrows(AssertionError.class, () -> record("workflows", "id-€").violation());
+        expectThrows(AssertionError.class, () -> record("workflows", "id-\u0080").violation());
+        expectThrows(AssertionError.class, () -> record("workflows", "id-\ud83d").violation());
     }
 
-    private static UsageRecord record(String type, String id) {
-        return new UsageRecord(type, id, Instant.EPOCH, 1);
+    private static StoreUsageAction.UsageRecord record(String type, String id) {
+        return new StoreUsageAction.UsageRecord(type, id, Instant.EPOCH, 1);
     }
 }

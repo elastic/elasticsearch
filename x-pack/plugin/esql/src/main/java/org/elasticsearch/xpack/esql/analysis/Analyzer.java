@@ -53,7 +53,7 @@ import org.elasticsearch.xpack.esql.core.expression.Alias;
 import org.elasticsearch.xpack.esql.core.expression.AnalyzedTextExpression;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.AttributeSet;
-import org.elasticsearch.xpack.esql.core.expression.DatasetFieldAttribute;
+import org.elasticsearch.xpack.esql.core.expression.DatasetNestedAttribute;
 import org.elasticsearch.xpack.esql.core.expression.EmptyAttribute;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.Expressions;
@@ -319,6 +319,14 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
     public static final List<Attribute> NO_FIELDS = List.of(
         new ReferenceAttribute(Source.EMPTY, null, NO_FIELDS_NAME, NULL, Nullability.TRUE, null, true)
     );
+
+    /**
+     * Whether {@code attr} is the {@link #NO_FIELDS} placeholder. Matched by name, not identity: deserialization, as on the data
+     * node, makes a new instance with a new name id.
+     */
+    public static boolean isNoFieldsPlaceholder(Attribute attr) {
+        return attr instanceof ReferenceAttribute && attr.synthetic() && NO_FIELDS_NAME.equals(attr.name());
+    }
 
     @Override
     protected List<Batch<LogicalPlan>> batches() {
@@ -771,10 +779,13 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
      * <p>
      *     Public for testing.
      * </p>
+     * TODO: One path. The parent of nested objects is no column here, and its children are the private nested schema. When
+     * its field is a {@code NestedEsField}, it is a column that a query can name, and the nested commands find it as they
+     * find a dataset's list, see {@code NestedAttribute#of}.
      */
     public static List<Attribute> mappingAsAttributes(Source source, Map<String, EsField> mapping) {
         var list = new ArrayList<Attribute>();
-        mappingAsAttributes(list, source, null, mapping);
+        FieldAttribute.forEachMappedField(source, null, mapping, list::add);
         list.sort(Comparator.comparing(Attribute::name));
         return list;
     }
@@ -795,65 +806,7 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
      * The attribute a query plans with for one dataset column: the single-field form of {@link #datasetFieldsAsAttributes}.
      */
     public static ReferenceAttribute datasetFieldAsAttribute(Source source, DatasetField field) {
-        // Not synthetic: dataset columns are user-addressable, and name resolution skips synthetic attributes.
-        return switch (field.kind()) {
-            case VALUE, STRUCT -> new ReferenceAttribute(
-                source,
-                null,
-                field.name(),
-                field.dataType(),
-                datasetFieldNullability(field),
-                null,
-                false
-            );
-            case LIST, MAP -> new DatasetFieldAttribute(source, null, field.name(), field, datasetFieldNullability(field), null, false);
-        };
-    }
-
-    /**
-     * The nullability of the attribute {@link #datasetFieldAsAttribute} builds for a dataset column.
-     */
-    public static Nullability datasetFieldNullability(DatasetField field) {
-        return field.nullable() ? Nullability.TRUE : Nullability.FALSE;
-    }
-
-    private static FieldAttribute fieldAttribute(Source source, String parentName, String name, EsField field, boolean synthetic) {
-        if (field instanceof UnsupportedEsField uef) {
-            return UnsupportedAttribute.ofUnsupportedType(source, name, uef);
-        }
-        if (field instanceof InvalidMappedTsField imtf) {
-            // Convert the TS role conflict directly to an UnsupportedAttribute with a meaningful message.
-            // The original types don't matter. We pass a custom error message, anyway, which will fail the query in the verifier.
-            var carrier = new UnsupportedEsField(imtf.getName(), List.of(), null, imtf.getProperties());
-            return new UnsupportedAttribute(source, name, carrier, imtf.errorMessage());
-        }
-        return new FieldAttribute(source, parentName, null, name, field, synthetic);
-    }
-
-    private static void mappingAsAttributes(List<Attribute> list, Source source, String parentName, Map<String, EsField> mapping) {
-        for (Map.Entry<String, EsField> entry : mapping.entrySet()) {
-            String name = entry.getKey();
-            EsField t = entry.getValue();
-
-            if (t != null) {
-                name = parentName == null ? name : parentName + "." + name;
-                var fieldProperties = t.getProperties();
-                t = t.withWidenedSmallNumeric();
-                var type = t.getDataType();
-
-                // Nested-scope fields exist only for NESTED_EXPAND. Marking them synthetic keeps them out of name
-                // resolution and out of the query output.
-                FieldAttribute attribute = fieldAttribute(source, parentName, name, t, t instanceof NestedScopeField);
-                // primitive branch
-                if (DataType.isPrimitive(type)) {
-                    list.add(attribute);
-                }
-                // allow compound object even if they are unknown
-                if (fieldProperties.isEmpty() == false) {
-                    mappingAsAttributes(list, source, attribute.name(), fieldProperties);
-                }
-            }
-        }
+        return DatasetNestedAttribute.column(source, field);
     }
 
     /**
@@ -2065,7 +2018,7 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
             }
             String name = target.name();
             for (Attribute attribute : childrenOutput) {
-                if (attribute instanceof DatasetFieldAttribute column && column.name().equals(name)) {
+                if (attribute instanceof DatasetNestedAttribute column && column.name().equals(name)) {
                     return expandDatasetColumn(expand, column);
                 }
             }
@@ -2132,7 +2085,7 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                 String relative = child.name().substring(NestedScopeField.PREFIX.length() + path.length() + 1);
                 String childName = path + "." + relative;
                 String parentName = childName.substring(0, childName.lastIndexOf('.'));
-                FieldAttribute expandedChild = fieldAttribute(
+                FieldAttribute expandedChild = FieldAttribute.ofMappedField(
                     expand.source(),
                     parentName,
                     childName,
@@ -2195,7 +2148,7 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                     .filter(a -> a.name().equals(name))
                     .toList();
                 // A column renamed since is only known by its type
-                return inBranches.isEmpty() ? unsupported : inBranches.stream().anyMatch(DatasetFieldAttribute.class::isInstance);
+                return inBranches.isEmpty() ? unsupported : inBranches.stream().anyMatch(DatasetNestedAttribute.class::isInstance);
             });
         }
 
@@ -2205,38 +2158,23 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
         }
 
         /** Binds {@code NESTED_EXPAND} to a dataset's list column, whose field describes the elements. */
-        private static LogicalPlan expandDatasetColumn(NestedExpand expand, DatasetFieldAttribute column) {
-            String name = column.name();
-            DatasetField element = column.field().element();
-            if (element == null || element.kind() != DatasetField.Kind.STRUCT) {
+        private static LogicalPlan expandDatasetColumn(NestedExpand expand, DatasetNestedAttribute column) {
+            if (column.isExpandable() == false) {
                 throw notAListOfStructs(expand, "");
             }
             // The same instance, as a rename leaves the field alone and two lists can have equal fields
             if (expand.child()
                 .anyMatch(
                     p -> p instanceof DatasetNestedExpand outer
-                        && outer.expanded().stream().anyMatch(a -> a instanceof DatasetFieldAttribute d && d.field() == column.field())
+                        && outer.expanded().stream().anyMatch(a -> a instanceof DatasetNestedAttribute d && d.field() == column.field())
                 )) {
                 throw nestedExpandError(expand.target(), "NESTED_EXPAND supports one nesting level");
             }
             checkNestedExpandReadsInputRows(expand.child(), expand.target(), "list");
-            SortedMap<String, List<DatasetField>> leaves = element.leaves();
-            List<Attribute> expanded = new ArrayList<>();
-            for (Map.Entry<String, List<DatasetField>> leaf : leaves.entrySet()) {
-                String childName = name + "." + leaf.getKey();
-                List<DatasetField> fields = leaf.getValue();
-                if (fields.size() == 1) {
-                    // Nullable whatever the field says: a row whose list has no elements is kept with nulls
-                    expanded.add(datasetFieldAsAttribute(expand.source(), fields.getFirst().withNullability(true)).withName(childName));
-                    continue;
-                }
-                // A struct `a` with a field `b` next to a field named `a.b`. As for an index's ambiguous child, the expansion does
-                // not stop, and using the name is an error
-                String message = "NESTED_EXPAND cannot read [" + childName + "]: [" + name + "] has more than one field of that name";
-                List<String> types = fields.stream().map(f -> f.dataType().typeName()).distinct().sorted().toList();
-                expanded.add(new UnsupportedAttribute(expand.source(), childName, new UnsupportedEsField(childName, types), message));
-            }
-            return new DatasetNestedExpand(expand.source(), expand.child(), column, expanded, List.copyOf(leaves.keySet()));
+            // A path that two fields of the element have is one attribute that cannot be used. The expansion does not stop
+            SortedMap<String, Attribute> children = column.children(expand.source());
+            List<Attribute> expanded = List.copyOf(children.values());
+            return new DatasetNestedExpand(expand.source(), expand.child(), column, expanded, List.copyOf(children.keySet()));
         }
 
         /**

@@ -353,10 +353,7 @@ public final class SubPlans {
     private List<Integer> sharedWith(int id, Map<Integer, LogicalPlan> runnable) {
         Pending subPlan = pending.get(id);
         LogicalPlan plan = runnable.get(id);
-        if (subPlan.isSubqueryJoin == false
-            || runnable.size() == 1
-            || SameQuery.canBeCompared(plan) == false
-            || SameQuery.runsOnceForAll(plan) == false) {
+        if (subPlan.isSubqueryJoin == false || runnable.size() == 1 || SameQuery.runsOnceForAll(plan) == false) {
             return List.of();
         }
         int key = key(id, plan);

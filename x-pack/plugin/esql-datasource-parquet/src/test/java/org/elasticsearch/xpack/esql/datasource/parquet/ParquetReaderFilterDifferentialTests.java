@@ -2360,8 +2360,8 @@ public class ParquetReaderFilterDifferentialTests extends ESTestCase {
      * <p>Compares surviving row {@code id} sets only (never {@code Warning} headers). Under
      * {@link ErrorPolicy.Mode#SKIP_ROW}, filter pushdown is withheld whenever
      * {@link ParquetFormatReader#dropsRowsUnderPushedFilter()} is {@code false} (mirroring
-     * {@code PushFiltersToSource}), so the production path compares against the unpushed path
-     * rather than pushing into late materialization. Note on oracle aliasing: the pure-Java oracle
+     * {@code PushFiltersToSource}); Parquet answers {@code true}, so the pushed path, which drops
+     * failed rows in late materialization, is compared against the unpushed one. Note on oracle aliasing: the pure-Java oracle
      * parses strings with {@link StringUtils#parseIP}, the same parser used by
      * {@code DeclaredTypeCoercions.castBlock} ({@code DeclaredTypeCoercions.java:692}), so this
      * harness catches pushdown, pruning, and coercion-wiring bugs rather than IP parser bugs.
@@ -2574,8 +2574,8 @@ public class ParquetReaderFilterDifferentialTests extends ESTestCase {
      * at id=2, {@code ::1 -> "0:0::1"} at id=7), alias-only {@code IN}, {@code !=}, {@code NOT IN},
      * {@code IS NULL} / {@code IS NOT NULL}, {@code NOT(AND(ip, LIKE))}, and dirty {@code STRICT}
      * failure vs keyword-pruned success. Under {@link ErrorPolicy.Mode#SKIP_ROW}, pushdown is
-     * withheld while {@link ParquetFormatReader#dropsRowsUnderPushedFilter()} is {@code false}
-     * (mirroring {@code PushFiltersToSource}).
+     * withheld only if {@link ParquetFormatReader#dropsRowsUnderPushedFilter()} is {@code false}
+     * (mirroring {@code PushFiltersToSource}); Parquet answers {@code true}.
      *
      * <p>Generated with {@code pyarrow 23.0.0}:
      * <pre>{@code
@@ -3074,6 +3074,130 @@ public class ParquetReaderFilterDifferentialTests extends ESTestCase {
         assertIpPruningCounters(parquetBytes, not(in(SRC_IP, DataType.IP, "10.0.0.1", "10.0.0.2")), expectedIds, 3L, 2L, 0L);
     }
 
+    /**
+     * Acceptance test: null-free 3-group dictionary fixture prunes to 1 group with
+     * {@code rowGroupsDictionaryFilterSkipped == 0} for single-block, multi-block, and no-slash
+     * {@code CIDR_MATCH} predicates.
+     */
+    public void testCidrMatchMultiGroupDictionaryPruningAcceptance() throws IOException {
+        MessageType schema = ipSchema(
+            Types.optional(PrimitiveType.PrimitiveTypeName.BINARY).as(LogicalTypeAnnotation.stringType()).named("src_ip")
+        );
+        int rowsPerGroup = 30;
+        List<String> rawIps = new ArrayList<>(rowsPerGroup * 3);
+        // Group 0: 10.0.0.x (includes non-canonical ::ffff:10.0.0.1)
+        rawIps.add("::ffff:10.0.0.1");
+        for (int i = 1; i < rowsPerGroup; i++) {
+            rawIps.add("10.0.0." + (2 + (i % 4)));
+        }
+        // Group 1: 192.168.1.x
+        for (int i = 0; i < rowsPerGroup; i++) {
+            rawIps.add("192.168.1." + (1 + (i % 4)));
+        }
+        // Group 2: 2001:db8::x
+        for (int i = 0; i < rowsPerGroup; i++) {
+            rawIps.add("2001:db8::" + Integer.toHexString(1 + (i % 4)));
+        }
+
+        byte[] parquetBytes = writeMultiGroupDictIpParquet(schema, rowsPerGroup, rawIps);
+        assertThreeDictRowGroups(parquetBytes);
+
+        List<Long> group0Ids = new ArrayList<>(rowsPerGroup);
+        for (int i = 0; i < rowsPerGroup; i++) {
+            group0Ids.add((long) i);
+        }
+        List<Long> group1Ids = new ArrayList<>(rowsPerGroup);
+        for (int i = rowsPerGroup; i < rowsPerGroup * 2; i++) {
+            group1Ids.add((long) i);
+        }
+        List<Long> group2Ids = new ArrayList<>(rowsPerGroup);
+        for (int i = rowsPerGroup * 2; i < rowsPerGroup * 3; i++) {
+            group2Ids.add((long) i);
+        }
+
+        // Single-block IPv4 CIDR (matches ::ffff:10.0.0.1 and 10.0.0.x in group 0 only)
+        assertIpPruningCounters(parquetBytes, cidrMatch(SRC_IP, "10.0.0.0/24"), group0Ids, 3L, 1L, 0L);
+
+        // Multi-block IPv4 + IPv6 CIDR (only group 2 matches 2001:db8::/32, plus disjoint 172.16.0.0/16)
+        assertIpPruningCounters(parquetBytes, cidrMatch(SRC_IP, "172.16.0.0/16", "2001:db8::/32"), group2Ids, 3L, 1L, 0L);
+
+        // No-slash single-address CIDR (matches ::ffff:10.0.0.1 at id 0 in group 0 only)
+        assertIpPruningCounters(parquetBytes, cidrMatch(SRC_IP, "10.0.0.1"), List.of(0L), 3L, 1L, 0L);
+
+        // Control: single-block matching group 1 only
+        assertIpPruningCounters(parquetBytes, cidrMatch(SRC_IP, "192.168.1.0/24"), group1Ids, 3L, 1L, 0L);
+
+        // Compound AND(..., CIDR_MATCH(...)) kept unsplit also prunes groups 1 and 2 via dictionary pruning;
+        // OR and NOT remain conservatively unpushed.
+        Expression nonSelectiveId = new GreaterThanOrEqual(Source.EMPTY, ID, new Literal(Source.EMPTY, 0L, DataType.LONG), null);
+        Expression cidr = cidrMatch(SRC_IP, "10.0.0.0/24");
+        Expression andCidr = new And(Source.EMPTY, nonSelectiveId, cidr);
+        FilterPushdownSupport support = new ParquetFilterPushdownSupport();
+        FilterPushdownSupport.PushdownResult andPush = support.pushFilters(List.of(andCidr));
+        assertTrue(andPush.hasPushedFilter());
+        ParquetFormatReader andReader = (ParquetFormatReader) new ParquetFormatReader(blockFactory, true).withDeclaredTypeColumns(
+            Set.of("src_ip")
+        ).withPushedFilter(andPush.pushedFilter());
+        ParquetReaderCounters andCounters = (ParquetReaderCounters) andReader.newReadCounters();
+        FormatReadContext andCtx = FormatReadContext.builder()
+            .readSchema(ExternalSchema.fieldsOf(IP_ONLY_READ_SCHEMA))
+            .errorPolicy(ErrorPolicy.STRICT)
+            .informationalWarningSink(w -> {})
+            .batchSize(READ_BATCH_SIZE)
+            .readCounters(andCounters)
+            .build();
+        List<Long> andIds = collectIds(
+            andReader,
+            parquetBytes,
+            andCtx,
+            andPush.remainder(),
+            (page, rowIndex) -> ipPageRowToMap(page, IP_ONLY_READ_SCHEMA, rowIndex)
+        );
+        assertEquals(group0Ids, andIds);
+        ParquetReaderStatus andStatus = andCounters.snapshot();
+        assertEquals(3L, andStatus.rowGroupsTotal());
+        assertEquals(1L, andStatus.rowGroupsKept());
+        assertEquals(0L, andStatus.rowGroupsDictionaryFilterSkipped());
+
+        assertFalse(support.pushFilters(List.of(new Or(Source.EMPTY, nonSelectiveId, cidr))).hasPushedFilter());
+        assertNull(new ParquetPushedExpressions(List.of(not(cidr))).toFilterPredicate(schema));
+    }
+
+    /**
+     * <b>Guard test</b>: invalid CIDRs decline pushdown without producing an empty match;
+     * {@code NOT CIDR_MATCH} with nulls and unparseables matches unpushed.
+     */
+    public void testCidrMatchGuards() throws IOException {
+        MessageType stringSchema = ipSchema(
+            Types.optional(PrimitiveType.PrimitiveTypeName.BINARY).as(LogicalTypeAnnotation.stringType()).named("src_ip")
+        );
+        byte[] mixedBytes = writeIpParquet(stringSchema, 4, (i, g) -> {
+            if (i == 0) {
+                g.add("src_ip", "10.0.0.1");
+            } else if (i == 2) {
+                g.add("src_ip", "not-an-ip");
+            } else if (i == 3) {
+                g.add("src_ip", "192.168.1.1");
+            }
+        });
+
+        ParquetFilterPushdownSupport support = new ParquetFilterPushdownSupport();
+        for (String badSpec : List.of("::ffff:10.0.0.0/104", "999.0.0.0/8")) {
+            Expression badCidr = cidrMatch(SRC_IP, badSpec);
+            assertFalse("Invalid CIDR must decline pushdown: " + badSpec, support.pushFilters(List.of(badCidr)).hasPushedFilter());
+            assertNull(new ParquetPushedExpressions(List.of(badCidr)).toFilterPredicate(stringSchema));
+            assertEquals(List.of(0L, 1L, 2L, 3L), readAllIdsRawWithoutRemainderEval(mixedBytes, badCidr, true));
+        }
+
+        // NOT CIDR_MATCH with nulls and unparseables matches unpushed and pure-Java
+        Expression notCidr = not(cidrMatch(SRC_IP, "10.0.0.0/8"));
+        assertEquals(
+            readDeclaredIp(mixedBytes, notCidr, IP_ONLY_READ_SCHEMA, ErrorPolicy.PERMISSIVE, false),
+            readDeclaredIp(mixedBytes, notCidr, IP_ONLY_READ_SCHEMA, ErrorPolicy.PERMISSIVE, true)
+        );
+        assertEquals(List.of(3L), readDeclaredIp(mixedBytes, notCidr, IP_ONLY_READ_SCHEMA, ErrorPolicy.PERMISSIVE, true));
+    }
+
     private void assertIpPruningCounters(
         byte[] parquetBytes,
         Expression filter,
@@ -3081,6 +3205,26 @@ public class ParquetReaderFilterDifferentialTests extends ESTestCase {
         long expectedTotalGroups,
         long expectedKeptGroups,
         long expectedDictSkipped
+    ) throws IOException {
+        assertIpPruningCounters(
+            parquetBytes,
+            filter,
+            expectedIds,
+            expectedTotalGroups,
+            expectedKeptGroups,
+            expectedDictSkipped,
+            ErrorPolicy.STRICT
+        );
+    }
+
+    private void assertIpPruningCounters(
+        byte[] parquetBytes,
+        Expression filter,
+        List<Long> expectedIds,
+        long expectedTotalGroups,
+        long expectedKeptGroups,
+        long expectedDictSkipped,
+        ErrorPolicy policy
     ) throws IOException {
         ParquetFormatReader reader = (ParquetFormatReader) new ParquetFormatReader(blockFactory, true).withDeclaredTypeColumns(
             Set.of("src_ip")
@@ -3093,7 +3237,7 @@ public class ParquetReaderFilterDifferentialTests extends ESTestCase {
         ParquetReaderCounters counters = (ParquetReaderCounters) reader.newReadCounters();
         FormatReadContext ctx = FormatReadContext.builder()
             .readSchema(ExternalSchema.fieldsOf(IP_ONLY_READ_SCHEMA))
-            .errorPolicy(ErrorPolicy.STRICT)
+            .errorPolicy(policy)
             .informationalWarningSink(w -> {})
             .batchSize(READ_BATCH_SIZE)
             .readCounters(counters)
@@ -3915,6 +4059,23 @@ public class ParquetReaderFilterDifferentialTests extends ESTestCase {
                 nonFooterOverlapBytes(topNStorage, idCi.getOffset(), idCi.getLength()) > 0
             );
         }
+
+        // 5. Standalone CIDR_MATCH predicate, no TopN: no ColumnIndex read and page_index_used == false
+        var cidrStorage = new ParquetLimitIoClipTests.RecordingStorageObject(parquetBytes);
+        ParquetReaderCounters cidrCounters = runPlainIpQuery(
+            noFooterCache,
+            cidrStorage,
+            cidrMatch(SRC_IP, "10.0.0.0/24"),
+            IP_ONLY_READ_SCHEMA,
+            FormatReader.NO_LIMIT,
+            List.of(150L)
+        );
+        assertFalse("Standalone CIDR_MATCH UDP must not mark page_index_used", cidrCounters.snapshot().pageIndexUsed());
+        assertEquals(
+            "Standalone CIDR_MATCH UDP must not read src_ip ColumnIndex",
+            0L,
+            nonFooterOverlapBytes(cidrStorage, ipCi.getOffset(), ipCi.getLength())
+        );
     }
 
     private static long nonFooterOverlapBytes(ParquetLimitIoClipTests.RecordingStorageObject storage, long offset, long length) {
@@ -3969,5 +4130,550 @@ public class ParquetReaderFilterDifferentialTests extends ESTestCase {
         }
         assertEquals(expectedIds, actualIds);
         return counters;
+    }
+
+    public void testNumericUint32IpPruningAndDifferential() throws IOException {
+        MessageType schema = ipSchema(
+            Types.optional(PrimitiveType.PrimitiveTypeName.INT32).as(LogicalTypeAnnotation.intType(32, false)).named("src_ip")
+        );
+        Integer[] values = {
+            0x0A000001,
+            0x0A000002,
+            null,
+            0x0A000003,
+            (int) 0x80000001L,
+            (int) 0x80000002L,
+            (int) 0x80000003L,
+            (int) 0x80000004L,
+            (int) 0xC0A80101L,
+            (int) 0xC0A80102L,
+            (int) 0xC0A80103L,
+            (int) 0xC0A80104L };
+        byte[] parquetBytes = writeMultiGroupPlainIpParquet(schema, 4, values.length, (i, g) -> {
+            if (values[i] != null) {
+                g.add("src_ip", values[i]);
+            }
+        });
+        assertThreePlainRowGroups(parquetBytes);
+
+        // Pruning counters + differential checks on key operators across 0x80000000 sign boundary
+        List<Expression> extraDifferential = List.of(
+            eq(SRC_IP, "2001:db8::1", DataType.IP),
+            not(eq(SRC_IP, "2001:db8::1", DataType.IP)),
+            neq(SRC_IP, "128.0.0.1", DataType.IP),
+            lt(SRC_IP, "128.0.0.2", DataType.IP),
+            in(SRC_IP, DataType.IP, "10.0.0.1", "2001:db8::1"),
+            not(in(SRC_IP, DataType.IP, "10.0.0.1", "2001:db8::1")),
+            not(in(SRC_IP, DataType.IP, "2001:db8::1")),
+            isNotNull(SRC_IP),
+            cidrMatch(SRC_IP, "2001:db8::/32"),
+            not(cidrMatch(SRC_IP, "10.0.0.0/8")),
+            mvContains(SRC_IP, "128.0.0.1", DataType.IP),
+            mvIntersects(SRC_IP, DataType.IP, "10.0.0.1", "192.168.1.1")
+        );
+        assertIpCounterAndDiff(
+            parquetBytes,
+            "UINT32_PLAIN",
+            eq(SRC_IP, "10.0.0.1", DataType.IP),
+            List.of(0L),
+            3L,
+            1L,
+            3L,
+            ErrorPolicy.STRICT
+        );
+        assertIpCounterAndDiff(
+            parquetBytes,
+            "UINT32_PLAIN",
+            gt(SRC_IP, "128.0.0.4", DataType.IP),
+            List.of(8L, 9L, 10L, 11L),
+            3L,
+            1L,
+            3L,
+            ErrorPolicy.STRICT
+        );
+        assertIpCounterAndDiff(
+            parquetBytes,
+            "UINT32_PLAIN",
+            in(SRC_IP, DataType.IP, "10.0.0.1", "128.0.0.1"),
+            List.of(0L, 4L),
+            3L,
+            2L,
+            3L,
+            ErrorPolicy.STRICT
+        );
+        assertIpCounterAndDiff(
+            parquetBytes,
+            "UINT32_PLAIN",
+            in(SRC_IP, DataType.IP, "128.0.0.1", "192.168.1.1"),
+            List.of(4L, 8L),
+            3L,
+            2L,
+            3L,
+            ErrorPolicy.STRICT
+        );
+        assertIpCounterAndDiff(
+            parquetBytes,
+            "UINT32_PLAIN",
+            in(SRC_IP, DataType.IP, "10.0.0.1", "192.168.1.1"),
+            List.of(0L, 8L),
+            3L,
+            3L,
+            3L,
+            ErrorPolicy.STRICT
+        );
+        assertIpCounterAndDiff(
+            parquetBytes,
+            "UINT32_PLAIN",
+            cidrMatch(SRC_IP, "192.168.0.0/16"),
+            List.of(8L, 9L, 10L, 11L),
+            3L,
+            1L,
+            3L,
+            ErrorPolicy.STRICT
+        );
+        assertIpCounterAndDiff(
+            parquetBytes,
+            "UINT32_PLAIN",
+            cidrMatch(SRC_IP, "128.0.0.0/1"),
+            List.of(4L, 5L, 6L, 7L, 8L, 9L, 10L, 11L),
+            3L,
+            2L,
+            3L,
+            ErrorPolicy.STRICT
+        );
+        assertIpCounterAndDiff(parquetBytes, "UINT32_PLAIN", isNull(SRC_IP), List.of(2L), 3L, 1L, 3L, ErrorPolicy.STRICT);
+        for (ErrorPolicy policy : List.of(ErrorPolicy.STRICT, ErrorPolicy.PERMISSIVE)) {
+            for (Expression filter : extraDifferential) {
+                checkIp(
+                    "UINT32_PLAIN",
+                    policy,
+                    filter,
+                    "pushed-vs-unpushed",
+                    readDeclaredIp(parquetBytes, filter, IP_ONLY_READ_SCHEMA, policy, true),
+                    readDeclaredIp(parquetBytes, filter, IP_ONLY_READ_SCHEMA, policy, false)
+                );
+            }
+        }
+    }
+
+    public void testNumericInt64IpPruningAndDifferential() throws IOException {
+        MessageType schema = ipSchema(Types.optional(PrimitiveType.PrimitiveTypeName.INT64).named("src_ip"));
+        Long[] values = {
+            0x0A000001L,
+            0x0A000002L,
+            null,
+            0x0A000003L,
+            -5L,
+            5_000_000_000L,
+            0x80000001L,
+            -1L,
+            0xC0A80101L,
+            0xC0A80102L,
+            0xC0A80103L,
+            0xC0A80104L };
+        byte[] parquetBytes = writeMultiGroupPlainIpParquet(schema, 4, values.length, (i, g) -> {
+            if (values[i] != null) {
+                g.add("src_ip", values[i]);
+            }
+        });
+        assertThreePlainRowGroups(parquetBytes);
+
+        assertIpCounterAndDiff(
+            parquetBytes,
+            "INT64_PLAIN",
+            eq(SRC_IP, "10.0.0.1", DataType.IP),
+            List.of(0L),
+            3L,
+            2L,
+            3L,
+            ErrorPolicy.PERMISSIVE
+        );
+        assertIpCounterAndDiff(
+            parquetBytes,
+            "INT64_PLAIN",
+            lt(SRC_IP, "10.0.0.1", DataType.IP),
+            List.of(),
+            3L,
+            1L,
+            3L,
+            ErrorPolicy.PERMISSIVE
+        );
+        assertIpCounterAndDiff(
+            parquetBytes,
+            "INT64_PLAIN",
+            neq(SRC_IP, "192.168.1.1", DataType.IP),
+            List.of(0L, 1L, 3L, 6L, 9L, 10L, 11L),
+            3L,
+            3L,
+            3L,
+            ErrorPolicy.PERMISSIVE
+        );
+        assertIpCounterAndDiff(
+            parquetBytes,
+            "INT64_PLAIN",
+            not(lt(SRC_IP, "192.168.1.1", DataType.IP)),
+            List.of(8L, 9L, 10L, 11L),
+            3L,
+            2L,
+            3L,
+            ErrorPolicy.PERMISSIVE
+        );
+        assertIpCounterAndDiff(
+            parquetBytes,
+            "INT64_PLAIN",
+            cidrMatch(SRC_IP, "192.168.0.0/16"),
+            List.of(8L, 9L, 10L, 11L),
+            3L,
+            2L,
+            3L,
+            ErrorPolicy.PERMISSIVE
+        );
+        assertNull(new ParquetPushedExpressions(List.of(isNull(SRC_IP))).toFilterPredicate(schema));
+        assertIpCounterAndDiff(parquetBytes, "INT64_PLAIN", isNull(SRC_IP), List.of(2L, 4L, 5L, 7L), 0L, 0L, 0L, ErrorPolicy.PERMISSIVE);
+
+        for (Expression filter : List.of(
+            eq(SRC_IP, "2001:db8::1", DataType.IP),
+            gt(SRC_IP, "128.0.0.1", DataType.IP),
+            in(SRC_IP, DataType.IP, "10.0.0.1", "192.168.1.1"),
+            in(SRC_IP, DataType.IP, "10.0.0.1", "2001:db8::1"),
+            not(in(SRC_IP, DataType.IP, "10.0.0.1", "2001:db8::1")),
+            isNotNull(SRC_IP),
+            cidrMatch(SRC_IP, "10.0.0.0/8"),
+            not(cidrMatch(SRC_IP, "10.0.0.0/8"))
+        )) {
+            checkIp(
+                "INT64_PLAIN",
+                ErrorPolicy.PERMISSIVE,
+                filter,
+                "pushed-vs-unpushed",
+                readDeclaredIp(parquetBytes, filter, IP_ONLY_READ_SCHEMA, ErrorPolicy.PERMISSIVE, true),
+                readDeclaredIp(parquetBytes, filter, IP_ONLY_READ_SCHEMA, ErrorPolicy.PERMISSIVE, false)
+            );
+        }
+
+        // Under STRICT, an unpruned invalid group fails coercion
+        expectThrows(
+            Exception.class,
+            () -> readDeclaredIp(parquetBytes, eq(SRC_IP, "128.0.0.1", DataType.IP), IP_ONLY_READ_SCHEMA, ErrorPolicy.STRICT, true)
+        );
+    }
+
+    private void assertIpCounterAndDiff(
+        byte[] parquetBytes,
+        String tag,
+        Expression filter,
+        List<Long> expectedIds,
+        long expectedTotalGroups,
+        long expectedKeptGroups,
+        long expectedDictSkipped,
+        ErrorPolicy policy
+    ) throws IOException {
+        assertIpPruningCounters(parquetBytes, filter, expectedIds, expectedTotalGroups, expectedKeptGroups, expectedDictSkipped, policy);
+        checkIp(
+            tag,
+            policy,
+            filter,
+            "pushed-vs-unpushed",
+            expectedIds,
+            readDeclaredIp(parquetBytes, filter, IP_ONLY_READ_SCHEMA, policy, false)
+        );
+    }
+
+    private void assertThreePlainRowGroups(byte[] parquetBytes) throws IOException {
+        try (
+            ParquetFileReader pf = ParquetFileReader.open(
+                new ParquetStorageObjectAdapter(inMemoryStorageObject(parquetBytes), footerByteCache, blockFactory.breaker()),
+                PlainParquetReadOptions.builder(new PlainCompressionCodecFactory()).build()
+            )
+        ) {
+            List<BlockMetaData> rowGroups = pf.getFooter().getBlocks();
+            assertEquals(3, rowGroups.size());
+            for (int i = 0; i < rowGroups.size(); i++) {
+                ColumnChunkMetaData col = findColumnChunk(rowGroups.get(i), "src_ip");
+                assertNotNull(col);
+                assertFalse("Expected PLAIN encoding in group " + i, col.getEncodingStats().hasDictionaryEncodedPages());
+            }
+        }
+    }
+
+    private static byte[] writeMultiGroupPlainIpParquet(
+        MessageType schema,
+        int rowsPerGroup,
+        int rowCount,
+        BiConsumer<Integer, Group> populateRow
+    ) throws IOException {
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        SimpleGroupFactory factory = new SimpleGroupFactory(schema);
+        try (
+            ParquetWriter<Group> writer = ExampleParquetWriter.builder(outputFile(out))
+                .withConf(new PlainParquetConfiguration())
+                .withCodecFactory(new PlainCompressionCodecFactory())
+                .withType(schema)
+                .withRowGroupSize(64 * 1024 * 1024L)
+                .withRowGroupRowCountLimit(rowsPerGroup)
+                .withPageSize(4 * 1024)
+                .withDictionaryEncoding(false)
+                .withCompressionCodec(CompressionCodecName.UNCOMPRESSED)
+                .build()
+        ) {
+            for (int i = 0; i < rowCount; i++) {
+                Group g = factory.newGroup();
+                g.add("id", (long) i);
+                populateRow.accept(i, g);
+                writer.write(g);
+            }
+        }
+        return out.toByteArray();
+    }
+
+    /**
+     * Differential and pruning test for raw binary IP physical encodings ({@code FLBA(16)},
+     * {@code UUID}, and {@code FLBA(4)}): verifies pushed == unpushed across comparisons, null
+     * checks, {@code IN}/{@code NOT IN}, {@code CIDR_MATCH}, and {@code NOT(...)} guards
+     * (including high-bit IPv4 {@code >= 128.0.0.0} and pure-IPv6 literals on {@code FLBA(4)}),
+     * plus actual row-group and ColumnIndex page skipping.
+     */
+    public void testRawBinaryIpFlba16UuidAndFlba4DifferentialAndPruning() throws IOException {
+        int rowsPerGroup = 300;
+        int totalRows = rowsPerGroup * 3;
+        String pad = "p".repeat(256);
+
+        // 1. FLBA(16) and UUID: 3 sorted row groups (RG0: 10.0.0-2.x + nulls, RG1: 192.168.0-2.x, RG2: 2001:db8::x + fe80::x)
+        List<String> v16Values = new ArrayList<>(totalRows);
+        for (int i = 0; i < totalRows; i++) {
+            int rg = i / rowsPerGroup;
+            int off = i % rowsPerGroup;
+            if (rg == 0) {
+                v16Values.add(off % 75 == 0 ? null : "10.0." + (off / 100) + "." + ((off % 100) + 1));
+            } else if (rg == 1) {
+                v16Values.add("192.168." + (off / 100) + "." + ((off % 100) + 1));
+            } else if (off < 150) {
+                v16Values.add("2001:db8:" + (off / 100) + "::" + Integer.toHexString((off % 100) + 1));
+            } else {
+                v16Values.add("fe80::" + Integer.toHexString(off - 149));
+            }
+        }
+
+        List<MessageType> v16Schemas = List.of(
+            new MessageType(
+                "flba16_ip_schema",
+                Types.required(PrimitiveType.PrimitiveTypeName.INT64).named("id"),
+                Types.optional(PrimitiveType.PrimitiveTypeName.FIXED_LEN_BYTE_ARRAY).length(16).named("src_ip"),
+                Types.optional(PrimitiveType.PrimitiveTypeName.BINARY).as(LogicalTypeAnnotation.stringType()).named("payload")
+            ),
+            new MessageType(
+                "uuid_ip_schema",
+                Types.required(PrimitiveType.PrimitiveTypeName.INT64).named("id"),
+                Types.optional(PrimitiveType.PrimitiveTypeName.FIXED_LEN_BYTE_ARRAY)
+                    .length(16)
+                    .as(LogicalTypeAnnotation.uuidType())
+                    .named("src_ip"),
+                Types.optional(PrimitiveType.PrimitiveTypeName.BINARY).as(LogicalTypeAnnotation.stringType()).named("payload")
+            )
+        );
+
+        List<Expression> v16Filters = List.of(
+            eq(SRC_IP, "192.168.1.5", DataType.IP),
+            eq(SRC_IP, "fe80::5", DataType.IP),
+            neq(SRC_IP, "10.0.0.2", DataType.IP),
+            lt(SRC_IP, "fe80::5", DataType.IP),
+            lte(SRC_IP, "192.168.0.10", DataType.IP),
+            gt(SRC_IP, "fe80::1", DataType.IP),
+            gte(SRC_IP, "2001:db8::1", DataType.IP),
+            isNull(SRC_IP),
+            isNotNull(SRC_IP),
+            not(isNotNull(SRC_IP)),
+            in(SRC_IP, DataType.IP, "10.0.0.2", "fe80::5"),
+            not(in(SRC_IP, DataType.IP, "10.0.0.2", "192.168.1.5")),
+            not(eq(SRC_IP, "192.168.1.5", DataType.IP)),
+            not(lt(SRC_IP, "192.168.0.5", DataType.IP)),
+            cidrMatch(SRC_IP, "192.168.1.0/24"),
+            cidrMatch(SRC_IP, "10.0.0.1", "fe80::/64"),
+            cidrMatch(SRC_IP, "192.168.1.5"),
+            not(cidrMatch(SRC_IP, "10.0.0.0/8")),
+            new Or(
+                Source.EMPTY,
+                new And(Source.EMPTY, gte(ID, 100L, DataType.LONG), cidrMatch(SRC_IP, "192.168.1.0/24")),
+                eq(SRC_IP, "fe80::5", DataType.IP)
+            )
+        );
+
+        for (MessageType schema : v16Schemas) {
+            byte[] parquetBytes = writeMultiGroupRawIpParquet(schema, rowsPerGroup, 1024, totalRows, (i, g) -> {
+                String ip = v16Values.get(i);
+                if (ip != null) {
+                    g.add("src_ip", Binary.fromConstantByteArray(StringUtils.parseIP(ip).bytes));
+                }
+                g.add("payload", i + "_" + pad);
+            });
+            for (Expression filter : v16Filters) {
+                List<Long> unpushed = readDeclaredIp(parquetBytes, filter, IP_ONLY_READ_SCHEMA, ErrorPolicy.PERMISSIVE, false);
+                List<Long> pushed = readDeclaredIp(parquetBytes, filter, IP_ONLY_READ_SCHEMA, ErrorPolicy.PERMISSIVE, true);
+                assertEquals("Mismatch on " + schema.getName() + " for " + filter, unpushed, pushed);
+            }
+            assertRawBinaryIpPruning(parquetBytes, eq(SRC_IP, "192.168.1.5", DataType.IP), List.of(404L), 3, 1, true);
+            assertRawBinaryIpPruning(parquetBytes, isNull(SRC_IP), List.of(0L, 75L, 150L, 225L), 3, 1, false);
+            assertRawBinaryIpPruning(
+                parquetBytes,
+                cidrMatch(SRC_IP, "192.168.1.0/24"),
+                readDeclaredIp(parquetBytes, cidrMatch(SRC_IP, "192.168.1.0/24"), IP_ONLY_READ_SCHEMA, ErrorPolicy.PERMISSIVE, false),
+                3,
+                1,
+                true
+            );
+        }
+
+        // 2. FLBA(4): 3 sorted row groups including high-bit >= 128.0.0.0
+        List<String> v4Values = new ArrayList<>(totalRows);
+        for (int i = 0; i < totalRows; i++) {
+            int rg = i / rowsPerGroup;
+            int off = i % rowsPerGroup;
+            if (rg == 0) {
+                v4Values.add(off % 75 == 0 ? null : "10.0." + (off / 100) + "." + ((off % 100) + 1));
+            } else if (rg == 1) {
+                v4Values.add("128.0." + (off / 100) + "." + ((off % 100) + 1));
+            } else {
+                v4Values.add("192.168." + (off / 100) + "." + ((off % 100) + 1));
+            }
+        }
+        MessageType flba4Schema = new MessageType(
+            "flba4_ip_schema",
+            Types.required(PrimitiveType.PrimitiveTypeName.INT64).named("id"),
+            Types.optional(PrimitiveType.PrimitiveTypeName.FIXED_LEN_BYTE_ARRAY).length(4).named("src_ip"),
+            Types.optional(PrimitiveType.PrimitiveTypeName.BINARY).as(LogicalTypeAnnotation.stringType()).named("payload")
+        );
+        byte[] flba4Bytes = writeMultiGroupRawIpParquet(flba4Schema, rowsPerGroup, 1024, totalRows, (i, g) -> {
+            String ip = v4Values.get(i);
+            if (ip != null) {
+                byte[] ip16 = StringUtils.parseIP(ip).bytes;
+                g.add("src_ip", Binary.fromConstantByteArray(Arrays.copyOfRange(ip16, 12, 16)));
+            }
+            g.add("payload", i + "_" + pad);
+        });
+
+        List<Expression> flba4Filters = List.of(
+            eq(SRC_IP, "128.0.1.5", DataType.IP),
+            eq(SRC_IP, "2001:db8::1", DataType.IP),
+            neq(SRC_IP, "192.168.1.5", DataType.IP),
+            lt(SRC_IP, "128.0.1.5", DataType.IP),
+            lte(SRC_IP, "192.168.0.10", DataType.IP),
+            gt(SRC_IP, "192.168.1.5", DataType.IP),
+            gte(SRC_IP, "128.0.0.1", DataType.IP),
+            lt(SRC_IP, "2001:db8::1", DataType.IP),
+            gt(SRC_IP, "2001:db8::1", DataType.IP),
+            isNull(SRC_IP),
+            isNotNull(SRC_IP),
+            not(isNotNull(SRC_IP)),
+            in(SRC_IP, DataType.IP, "10.0.0.2", "192.168.1.5"),
+            in(SRC_IP, DataType.IP, "128.0.1.5", "2001:db8::1"),
+            in(SRC_IP, DataType.IP, "2001:db8::1", "::1"),
+            not(in(SRC_IP, DataType.IP, "10.0.0.2", "192.168.1.5")),
+            not(in(SRC_IP, DataType.IP, "128.0.1.5", "2001:db8::1")),
+            not(in(SRC_IP, DataType.IP, "2001:db8::1")),
+            not(eq(SRC_IP, "2001:db8::1", DataType.IP)),
+            not(lt(SRC_IP, "2001:db8::1", DataType.IP)),
+            not(eq(SRC_IP, "192.168.1.5", DataType.IP)),
+            cidrMatch(SRC_IP, "192.168.1.0/24"),
+            cidrMatch(SRC_IP, "128.0.1.5"),
+            cidrMatch(SRC_IP, "2001:db8::/32"),
+            cidrMatch(SRC_IP, "2001:db8::/32", "128.0.1.0/24"),
+            not(cidrMatch(SRC_IP, "128.0.0.0/16"))
+        );
+        for (Expression filter : flba4Filters) {
+            List<Long> unpushed = readDeclaredIp(flba4Bytes, filter, IP_ONLY_READ_SCHEMA, ErrorPolicy.PERMISSIVE, false);
+            List<Long> pushed = readDeclaredIp(flba4Bytes, filter, IP_ONLY_READ_SCHEMA, ErrorPolicy.PERMISSIVE, true);
+            assertEquals("Mismatch on FLBA(4) for " + filter, unpushed, pushed);
+        }
+        assertRawBinaryIpPruning(flba4Bytes, eq(SRC_IP, "128.0.1.5", DataType.IP), List.of(404L), 3, 1, true);
+        assertRawBinaryIpPruning(flba4Bytes, isNull(SRC_IP), List.of(0L, 75L, 150L, 225L), 3, 1, false);
+        assertRawBinaryIpPruning(
+            flba4Bytes,
+            cidrMatch(SRC_IP, "192.168.1.0/24"),
+            readDeclaredIp(flba4Bytes, cidrMatch(SRC_IP, "192.168.1.0/24"), IP_ONLY_READ_SCHEMA, ErrorPolicy.PERMISSIVE, false),
+            3,
+            1,
+            true
+        );
+    }
+
+    private void assertRawBinaryIpPruning(
+        byte[] parquetBytes,
+        Expression filter,
+        List<Long> expectedIds,
+        long expectedTotalGroups,
+        long expectedKeptGroups,
+        boolean expectColumnIndexNarrowing
+    ) throws IOException {
+        ParquetFormatReader reader = (ParquetFormatReader) new ParquetFormatReader(blockFactory, true).withDeclaredTypeColumns(
+            Set.of("src_ip")
+        );
+        List<Expression> remainder = splitTopLevelAnd(filter);
+        FilterPushdownSupport.PushdownResult result = new ParquetFilterPushdownSupport().pushFilters(remainder);
+        assertTrue("Expected pushed filter for " + filter, result.hasPushedFilter());
+        reader = reader.withPushedFilter(result.pushedFilter());
+        remainder = result.remainder();
+        ParquetReaderCounters counters = (ParquetReaderCounters) reader.newReadCounters();
+        FormatReadContext ctx = FormatReadContext.builder()
+            .readSchema(ExternalSchema.fieldsOf(IP_ONLY_READ_SCHEMA))
+            .errorPolicy(ErrorPolicy.STRICT)
+            .informationalWarningSink(w -> {})
+            .batchSize(READ_BATCH_SIZE)
+            .readCounters(counters)
+            .build();
+        List<Long> actualIds = collectIds(
+            reader,
+            parquetBytes,
+            ctx,
+            remainder,
+            (page, rowIndex) -> ipPageRowToMap(page, IP_ONLY_READ_SCHEMA, rowIndex)
+        );
+        assertEquals("Matched IDs for " + filter, expectedIds, actualIds);
+        ParquetReaderStatus status = counters.snapshot();
+        assertEquals("rowGroupsTotal for " + filter, expectedTotalGroups, status.rowGroupsTotal());
+        assertEquals("rowGroupsKept for " + filter, expectedKeptGroups, status.rowGroupsKept());
+        if (expectColumnIndexNarrowing) {
+            assertTrue("Expected ColumnIndex usage for " + filter, status.pageIndexUsed());
+            assertTrue(
+                "Expected ColumnIndex to narrow rows ("
+                    + status.rowsAfterPageIndex()
+                    + " < "
+                    + status.rowsInKeptRowGroups()
+                    + ") for "
+                    + filter,
+                status.rowsAfterPageIndex() < status.rowsInKeptRowGroups()
+            );
+        }
+    }
+
+    private static byte[] writeMultiGroupRawIpParquet(
+        MessageType schema,
+        int rowsPerGroup,
+        int pageSize,
+        int rowCount,
+        BiConsumer<Integer, Group> rowPopulator
+    ) throws IOException {
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        SimpleGroupFactory factory = new SimpleGroupFactory(schema);
+        try (
+            ParquetWriter<Group> writer = ExampleParquetWriter.builder(outputFile(out))
+                .withConf(new PlainParquetConfiguration())
+                .withCodecFactory(new PlainCompressionCodecFactory())
+                .withType(schema)
+                .withRowGroupSize(64 * 1024 * 1024L)
+                .withRowGroupRowCountLimit(rowsPerGroup)
+                .withPageSize(pageSize)
+                .withPageRowCountLimit(100)
+                .withDictionaryEncoding(false)
+                .withCompressionCodec(CompressionCodecName.UNCOMPRESSED)
+                .build()
+        ) {
+            for (int i = 0; i < rowCount; i++) {
+                Group g = factory.newGroup();
+                g.add("id", (long) i);
+                rowPopulator.accept(i, g);
+                writer.write(g);
+            }
+        }
+        return out.toByteArray();
     }
 }

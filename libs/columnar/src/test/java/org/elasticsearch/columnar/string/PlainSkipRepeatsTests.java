@@ -23,6 +23,8 @@ import java.io.IOException;
 import java.util.Arrays;
 import java.util.Locale;
 
+import static org.hamcrest.Matchers.greaterThan;
+
 public class PlainSkipRepeatsTests extends ColumnarStringTestCase {
 
     private enum Order {
@@ -51,6 +53,51 @@ public class PlainSkipRepeatsTests extends ColumnarStringTestCase {
                 assertEquals("only the slots not reported as repeats are read", numValues(docSlots) - counts.reported, counts.reads);
             }
         }
+    }
+
+    /** Long runs of one value in small chunks, so that many repeats open a chunk. Ascending or in no order. */
+    private static BytesRef[][] longRuns(boolean ascending) {
+        final int distinct = between(5, 40);
+        final BytesRef[][] docSlots = new BytesRef[between(1500, 3000)][];
+        int run = 0;
+        int term = 0;
+        for (int doc = 0; doc < docSlots.length; doc++) {
+            if (run == 0) {
+                run = between(1, 150);
+                term = ascending ? Math.min(term + 1, distinct - 1) : randomIntBetween(0, distinct - 1);
+            }
+            run--;
+            docSlots[doc] = new BytesRef[] { new BytesRef(String.format(Locale.ROOT, "value-%06d", term)) };
+        }
+        return docSlots;
+    }
+
+    private static StringColumnOptions filtered() {
+        return PlainStringColumnSkipperTests.plain(false, PlainStringColumnSkipperTests.sizes(128, 1024, 64)).withMembershipFilter(10);
+    }
+
+    public void testRepeatsReportedByAMergeStillGoIntoTheFilterOfTheChunkTheyOpen() throws IOException {
+        for (int iter = 0; iter < 10; iter++) {
+            final BytesRef[][] docSlots = longRuns(false);
+            final Counts counts = new Counts();
+            withColumn(docSlots, () -> new ReportsRepeats(cursor(docSlots), randomBoolean(), counts), filtered(), (metadata, reader) -> {
+                assertNotNull(((StringColumnMetadata.Plain) metadata).skipper());
+                assertThat(counts.reported, greaterThan(0));
+                for (int d = 0; d < docSlots.length; d += 7) {
+                    final BytesRef term = docSlots[d][0];
+                    StringMatchOracle.assertMatches(docSlots, term::equals, () -> reader.matchTerm(term));
+                }
+            });
+        }
+    }
+
+    public void testRepeatsReportedByAMergeDoNotUnorderAnAscendingColumn() throws IOException {
+        final BytesRef[][] docSlots = longRuns(true);
+        final Counts counts = new Counts();
+        withColumn(docSlots, () -> new ReportsRepeats(cursor(docSlots), true, counts), filtered(), (metadata, reader) -> {
+            assertThat(counts.reported, greaterThan(0));
+            assertNull("an ascending column takes no filters", ((StringColumnMetadata.Plain) metadata).skipper());
+        });
     }
 
     private static void write(

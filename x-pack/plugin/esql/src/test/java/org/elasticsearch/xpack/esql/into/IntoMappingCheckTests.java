@@ -71,6 +71,28 @@ public class IntoMappingCheckTests extends ESTestCase {
         assertThat(failures(mapping, column("o", SOURCE), column("o.x", KEYWORD)), empty());
     }
 
+    /** A destination that maps a column of such a type on its own maps it as an object, which the same query then writes again. */
+    public void testColumnThatIsWrittenAsAnObjectIsWrittenToAnObject() {
+        IntoDestinationMapping mapping = mapping("""
+            {"properties": {"p": {"properties": {"lat": {"type": "float"}, "lon": {"type": "float"}}}}}""");
+        for (DataType type : List.of(
+            DataType.GEO_POINT,
+            DataType.DATE_RANGE,
+            DataType.DOUBLE_RANGE,
+            DataType.AGGREGATE_METRIC_DOUBLE,
+            DataType.HISTOGRAM,
+            DataType.EXPONENTIAL_HISTOGRAM,
+            DataType.TDIGEST,
+            DataType.FLATTENED
+        )) {
+            assertThat(type.typeName(), failures(mapping, column("p", type)), empty());
+        }
+        assertThat(
+            failures(mapping, column("p", DataType.CARTESIAN_POINT)),
+            contains("INTO cannot write column [p] of type [cartesian_point] to object field [p] in [dest]")
+        );
+    }
+
     // A prefix only carries the settings of the flattened fields below it, so a leaf of the same name may sit next to them
     public void testScalarNamedAsAPrefixIsNotWrittenToAnObject() {
         IntoDestinationMapping mapping = mapping("""
@@ -199,6 +221,39 @@ public class IntoMappingCheckTests extends ESTestCase {
     }
 
     // What a leaf takes below it is up to the destination, and the mapping lists neither a multi-field nor a flattened key
+    /**
+     * A value of these types is written as its fields, such as {@code p.lat} and {@code p.lon} for a point, which are not fields of
+     * the mapping. A field of the type of the column takes them, so the column is checked by its own name.
+     */
+    public void testColumnThatIsWrittenAsAnObjectIsWrittenToAFieldOfItsType() {
+        for (DataType type : List.of(
+            DataType.GEO_POINT,
+            DataType.DATE_RANGE,
+            DataType.DOUBLE_RANGE,
+            DataType.AGGREGATE_METRIC_DOUBLE,
+            DataType.HISTOGRAM,
+            DataType.EXPONENTIAL_HISTOGRAM,
+            DataType.TDIGEST,
+            DataType.FLATTENED
+        )) {
+            IntoDestinationMapping mapping = mapping(
+                "{\"dynamic\": \"strict\", \"properties\": {\"p\": {\"type\": \"" + type.esType() + "\"}}}"
+            );
+            assertThat(type.typeName(), failures(mapping, column("p", type)), empty());
+            assertThat(type.typeName(), warnings(mapping, column("p", type)), empty());
+        }
+    }
+
+    /**
+     * The fields that such a value is written as are not looked up in an object that the column is written to. One that does not
+     * map them and is strict refuses the rows when they are written, as for any value that a field does not take.
+     */
+    public void testFieldsOfAColumnThatIsWrittenAsAnObjectAreLeftToTheDestination() {
+        IntoDestinationMapping mapping = mapping("""
+            {"dynamic": "strict", "properties": {"p": {"properties": {"x": {"type": "keyword"}}}}}""");
+        assertThat(failures(mapping, column("p", DataType.GEO_POINT)), empty());
+    }
+
     public void testColumnBelowALeafIsMapped() {
         IntoDestinationMapping mapping = mapping("""
             {"dynamic": "strict", "properties": {

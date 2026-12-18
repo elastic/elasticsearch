@@ -124,7 +124,7 @@ public class NestedScopeResolutionTests extends ESTestCase {
     }
 
     public void testExemplarDataStreamsKeepTheNestedFilter() {
-        resolver.resolveExemplarDataStreamsVersioned("exemplars", null, TransportVersion.current(), ignoreResult());
+        resolver.resolveExemplarDataStreamsVersioned("exemplars", null, TransportVersion.current(), false, ignoreResult());
         assertThat(captured.get().filters(), arrayContaining("-nested"));
     }
 

@@ -49,6 +49,7 @@ public abstract class AbstractEsqlSpecExemplarsSmokeIT extends AbstractEsqlSpecI
     private static final Pattern LEADING_SET_STATEMENTS = Pattern.compile("(?is)^(\\s*SET\\s[^;]*;)+\\s*");
     private static final Pattern TS_WITH_STATS = Pattern.compile("(?is)^TS\\s.*\\bSTATS\\b.*");
     private static final Pattern PROMQL = Pattern.compile("(?is)^PROMQL\\s.*");
+    private static final Pattern DESCRIBE = Pattern.compile("(?i)\\|\\s*DESCRIBE\\b");
     /**
      * The {@code k8s} index as the (only) source of a {@code TS} or {@code PROMQL index=} command. Patterns and multi-index
      * expressions are left alone.
@@ -92,6 +93,8 @@ public abstract class AbstractEsqlSpecExemplarsSmokeIT extends AbstractEsqlSpecI
                 && testCase.datasetSources.isEmpty()
                 // The redirect to the exemplars fixture doesn't see a PROMQL index passed as a query parameter.
                 && testCase.hasPromqlIndexParam() == false
+                // DESCRIBE returns a description of the exemplars query, not its columns.
+                && DESCRIBE.matcher(testCase.query).find() == false
         );
     }
 

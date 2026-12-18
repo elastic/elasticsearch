@@ -3681,6 +3681,7 @@ public class EsqlSession {
             exemplarIndexPattern,
             requestFilter,
             result.minimumTransportVersion(),
+            preAnalysis.needsFieldSemantics(),
             listener.delegateFailureAndWrap((l, indexResolution) -> {
                 EsqlCCSUtils.updateExecutionInfoWithUnavailableClusters(executionInfo, indexResolution.inner().failures());
                 l.onResponse(
@@ -4106,6 +4107,40 @@ public class EsqlSession {
         return all;
     }
 
+    /**
+     * The first {@code DESCRIBE} of {@code plan}, which is the last one above its input, or null. A {@code DESCRIBE} of a subquery
+     * is another query's.
+     */
+    @Nullable
+    private static Describe firstDescribe(LogicalPlan plan) {
+        Holder<Describe> described = new Holder<>();
+        IndependentSubqueryJoin.forEachDownInMainScope(plan, Describe.class, described::set);
+        return described.get();
+    }
+
+    /**
+     * The query that exemplars are selected for: the input of the first {@code DESCRIBE}, else of the {@code INTO}, else
+     * {@code plan}. {@code DESCRIBE} and {@code INTO} apply to the exemplars, not to this query.
+     */
+    private static LogicalPlan metricsQuery(LogicalPlan plan) {
+        Describe describe = firstDescribe(plan);
+        if (describe != null) {
+            return describe.child();
+        }
+        return plan instanceof Into into ? into.child() : plan;
+    }
+
+    /**
+     * {@code plan} with {@code exemplars} as its {@link #metricsQuery}.
+     */
+    private static LogicalPlan replaceMetricsQuery(LogicalPlan plan, LogicalPlan exemplars) {
+        Describe describe = firstDescribe(plan);
+        if (describe != null) {
+            return plan.transformUp(Describe.class, d -> d == describe ? d.replaceChild(exemplars) : d);
+        }
+        return plan instanceof Into into ? into.replaceChild(exemplars) : exemplars;
+    }
+
     private LogicalPlan analyzedPlan(
         LogicalPlan parsed,
         UnmappedResolution unmappedResolution,
@@ -4138,22 +4173,23 @@ public class EsqlSession {
         );
         Analyzer analyzer = new Analyzer(analyzerContext, verifier);
         ExemplarsSettings exemplarsSettings = QuerySettings.EXEMPLARS.get(configuration.resolvedSettings());
-        // With exemplars, an INTO is not part of the metrics query: it writes the exemplars, so it is left out of the analysis of the
-        // metrics query, whose columns it would otherwise be checked against, and goes on top of the exemplars query.
-        Into exemplarsInto = exemplarsSettings.enabled() && parsed instanceof Into into ? into : null;
-        LogicalPlan plan = analyzer.analyze(exemplarsInto == null ? parsed : exemplarsInto.child());
+        LogicalPlan plan;
         if (exemplarsSettings.enabled()) {
             // The analyzed metrics query is not executed. It is replaced with a query over the resolved exemplar data streams for the
-            // metrics it aggregates; that query is analyzed in turn to resolve its fields. An INTO writes every row it is given, with
-            // no default limit, so the exemplars are then unlimited unless the setting limits them.
+            // metrics it aggregates, analyzed in turn to resolve its fields. A DESCRIBE or an INTO stays on top of the exemplars. An
+            // INTO writes every row it is given, so the exemplars are unlimited unless the setting limits them.
+            LogicalPlan metricsQuery = metricsQuery(parsed);
+            boolean writesExemplars = parsed instanceof Into && firstDescribe(parsed) == null;
             LogicalPlan exemplars = ExemplarsRewriter.exemplarsQuery(
-                plan,
+                analyzer.analyze(metricsQuery),
                 r.indexResolution().values(),
                 r.exemplarsResolution(),
                 exemplarsSettings,
-                configuration.unlimitedResults() || exemplarsInto != null
+                configuration.unlimitedResults() || writesExemplars
             );
-            plan = analyzer.analyze(exemplarsInto == null ? exemplars : exemplarsInto.replaceChild(exemplars));
+            plan = analyzer.analyze(replaceMetricsQuery(parsed, exemplars));
+        } else {
+            plan = analyzer.analyze(parsed);
         }
         plan.setAnalyzed();
         if (plan instanceof Into into) {

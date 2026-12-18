@@ -64,6 +64,8 @@ public class AnalyzerContext {
     private final Map<String, ViewQuerySettings> viewSettings;
     private final EsqlFlags flags;
     private final Set<String> fieldNames;
+    @Nullable
+    private final IndexResolution exemplarsResolution;
 
     public AnalyzerContext(
         Configuration configuration,
@@ -136,7 +138,56 @@ public class AnalyzerContext {
         Map<IndexPattern, FieldCapabilitiesResponse> eqlFieldCaps,
         Set<String> fieldNames
     ) {
+        this(
+            configuration,
+            functionRegistry,
+            promqlFunctionRegistry,
+            analysisRegistry,
+            projectMetadata,
+            indexResolution,
+            lookupResolution,
+            linkedResolution,
+            enrichResolution,
+            inferenceResolution,
+            externalSourceResolution,
+            minimumVersion,
+            unmappedResolution,
+            timestampBounds,
+            ipLocationResolution,
+            preserveViewBoundaries,
+            viewSettings,
+            flags,
+            eqlFieldCaps,
+            fieldNames,
+            null
+        );
+    }
+
+    private AnalyzerContext(
+        Configuration configuration,
+        EsqlFunctionRegistry functionRegistry,
+        PromqlFunctionRegistry promqlFunctionRegistry,
+        AnalysisRegistry analysisRegistry,
+        ProjectMetadata projectMetadata,
+        Map<IndexPattern, IndexResolution> indexResolution,
+        Map<String, IndexResolution> lookupResolution,
+        Map<LinkedIndexPattern, IndexResolution> linkedResolution,
+        EnrichResolution enrichResolution,
+        InferenceResolution inferenceResolution,
+        ExternalSourceResolution externalSourceResolution,
+        TransportVersion minimumVersion,
+        UnmappedResolution unmappedResolution,
+        @Nullable TimestampBounds timestampBounds,
+        IpLocationResolution ipLocationResolution,
+        boolean preserveViewBoundaries,
+        Map<String, ViewQuerySettings> viewSettings,
+        EsqlFlags flags,
+        Map<IndexPattern, FieldCapabilitiesResponse> eqlFieldCaps,
+        Set<String> fieldNames,
+        @Nullable IndexResolution exemplarsResolution
+    ) {
         this.fieldNames = fieldNames;
+        this.exemplarsResolution = exemplarsResolution;
         this.configuration = configuration;
         this.functionRegistry = functionRegistry;
         this.promqlFunctionRegistry = promqlFunctionRegistry;
@@ -198,6 +249,7 @@ public class AnalyzerContext {
         this.viewSettings = other.viewSettings;
         this.flags = other.flags;
         this.fieldNames = other.fieldNames;
+        this.exemplarsResolution = other.exemplarsResolution;
     }
 
     // for testing only
@@ -266,6 +318,14 @@ public class AnalyzerContext {
 
     public Map<String, IndexResolution> lookupResolution() {
         return lookupResolution;
+    }
+
+    /**
+     * The exemplar data streams of the metrics query, with {@code SET exemplars}, or null.
+     */
+    @Nullable
+    public IndexResolution exemplarsResolution() {
+        return exemplarsResolution;
     }
 
     /**
@@ -464,7 +524,8 @@ public class AnalyzerContext {
             viewSettings,
             flags,
             result.eqlFieldCaps(),
-            result.fieldNames()
+            result.fieldNames(),
+            result.exemplarsResolution()
         );
     }
 }

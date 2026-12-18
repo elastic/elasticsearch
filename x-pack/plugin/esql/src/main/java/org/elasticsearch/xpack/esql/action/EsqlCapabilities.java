@@ -5219,6 +5219,11 @@ public class EsqlCapabilities {
         DESCRIBE_APPROXIMATION_COLUMNS,
 
         /**
+         * With {@code SET exemplars}, {@code DESCRIBE} describes the exemplars query instead of the metrics query.
+         */
+        DESCRIBE_EXEMPLARS,
+
+        /**
          * Fixes a bug in the planner where {@code TS} queries failed with an {@link IllegalStateException} when an aggregation
          * with a filter combined several aggregate functions, such as {@code max(...) - min(...) WHERE ...}.
          */

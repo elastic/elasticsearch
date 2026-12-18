@@ -71,8 +71,11 @@ public final class PostingsReaderHeapEstimator {
     static final class ObjectLayout {
 
         static final long REFERENCE_BYTES = RamUsageEstimator.NUM_BYTES_OBJECT_REF;
-        /** Rounding an array up to the alignment adds this on average when its length is not known in advance. */
-        static final long AVERAGE_ARRAY_PADDING_BYTES = RamUsageEstimator.NUM_BYTES_OBJECT_ALIGNMENT / 2;
+        /**
+         * The most that rounding an array up to the alignment adds. A one byte term pays it in full, so the upper end is charged
+         * where the length is not known in advance, like every other size that spans a range.
+         */
+        static final long MAX_ARRAY_PADDING_BYTES = RamUsageEstimator.NUM_BYTES_OBJECT_ALIGNMENT - 1;
 
         /**
          * A {@code HashMap} entry, sized as the tree node that a bucket of eight entries with colliding hashes turns its nodes
@@ -94,7 +97,7 @@ public final class PostingsReaderHeapEstimator {
          * are the unpadded length that {@link TrackingPostingsInMemoryBytesCodec} records in the segment attribute.
          */
         static final long BYTES_REF_HOLDER_BYTES = RamUsageEstimator.shallowSizeOfInstance(BytesRef.class)
-            + RamUsageEstimator.NUM_BYTES_ARRAY_HEADER + AVERAGE_ARRAY_PADDING_BYTES;
+            + RamUsageEstimator.NUM_BYTES_ARRAY_HEADER + MAX_ARRAY_PADDING_BYTES;
         /**
          * The start of the Lucene 9.0 block tree root code, the FST empty output: a vlong with the file pointer of the root block
          * and its two flag bits. A vlong takes at most 9 bytes.

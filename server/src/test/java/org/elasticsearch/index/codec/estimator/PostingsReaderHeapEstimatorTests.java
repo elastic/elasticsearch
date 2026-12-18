@@ -120,10 +120,10 @@ public class PostingsReaderHeapEstimatorTests extends ESTestCase {
         + RamUsageEstimator.shallowSizeOfInstance(PairOutputs.class) + RamUsageEstimator.shallowSizeOfInstance(PairOutputs.Pair.class);
 
     // NOTE: the rounding the estimate applies on purpose, restated here so that a changed production constant moves only the
-    // estimate: three hash slots per entry, half an alignment of padding per array, and the root code encoding of the Lucene
+    // estimate: three hash slots per entry, the full alignment of padding per array, and the root code encoding of the Lucene
     // 9.0 block tree at its largest.
     private static final long ASSUMED_HASH_SLOTS_PER_ENTRY = 3;
-    private static final long ASSUMED_ARRAY_PADDING_BYTES = RamUsageEstimator.NUM_BYTES_OBJECT_ALIGNMENT / 2;
+    private static final long ASSUMED_ARRAY_PADDING_BYTES = RamUsageEstimator.NUM_BYTES_OBJECT_ALIGNMENT - 1;
     private static final long ROOT_POINTER_VLONG_BYTES = 9;
     private static final long FLOOR_COUNT_VINT_BYTES = 2;
     private static final long FLOOR_BLOCK_LABEL_AND_VLONG_BYTES = 1 + 5;
@@ -231,6 +231,20 @@ public class PostingsReaderHeapEstimatorTests extends ESTestCase {
             documents.add(document);
         }
         assertEstimateMatchesRetainedHeap(measure(format, documents));
+    }
+
+    public void testOneByteTermsAreCovered() throws IOException {
+        for (int numFields : fieldCounts()) {
+            List<Document> documents = new ArrayList<>(2);
+            for (String value : List.of("a", "b")) {
+                Document document = new Document();
+                for (int field = 0; field < numFields; field++) {
+                    document.add(new StringField("field_" + field, value, Store.NO));
+                }
+                documents.add(document);
+            }
+            assertEstimateMatchesRetainedHeap(measure(randomFrom(new Lucene104PostingsFormat(), new ES812PostingsFormat()), documents));
+        }
     }
 
     public void testSingleTermFieldsAreChargedTwoHolders() throws IOException {

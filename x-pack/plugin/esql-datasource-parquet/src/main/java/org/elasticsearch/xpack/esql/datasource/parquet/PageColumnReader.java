@@ -1779,13 +1779,53 @@ final class PageColumnReader implements Releasable {
                 if (isUuid == false && canBulkAppendPlain()) {
                     assert ipDecode == null;
                     if (fromPage > 0) {
-                        int chunkBytes = plainDecoder.plainPayloadBytes(fromPage);
-                        int[] ends = new int[fromPage];
-                        if (array == null && (flat.isEmpty() || flat.fits(chunkBytes))) {
+                        int[] ends = buffers.ends(fromPage);
+                        assert ends.length >= fromPage;
+                        int off = 0;
+                        int chunkBytes = 0;
+                        byte[] bytes = null;
+                        boolean haveFlatChunk = false;
+                        boolean rewound = false;
+                        if (array == null && plainDecoder.hasArray()) {
                             assert flat.isEmpty() || (constant == null && flat.count() == produced);
-                            int off = flat.reserve(chunkBytes);
-                            byte[] bytes = flat.bytes();
-                            plainDecoder.copyPlainPayloads(bytes, off, ends, fromPage);
+                            int chunkStartPos = plainDecoder.position();
+                            int avail = availableInPage();
+                            long bound = Math.max(0L, (long) plainDecoder.remainingBytes() - (long) Integer.BYTES * avail);
+                            long meanTotal = (bound * fromPage + avail - 1L) / avail;
+                            int initialEst = (int) Math.min(Integer.MAX_VALUE, Math.min(bound, meanTotal + (meanTotal >>> 4) + 64L));
+                            if (flat.isEmpty() == false) {
+                                initialEst = flat.clampToRemainingCap(initialEst);
+                            }
+                            off = flat.reserve(initialEst);
+                            int copied = plainDecoder.copyPlainPayloads(flat.bytes(), off, ends, 0, fromPage);
+                            while (copied < fromPage) {
+                                int copiedBytes = copied == 0 ? 0 : ends[copied - 1];
+                                int nextLength = plainDecoder.peekNextLength();
+                                if (flat.isEmpty() == false && flat.fits((long) copiedBytes + nextLength) == false) {
+                                    plainDecoder.seek(chunkStartPos);
+                                    rewound = true;
+                                    break;
+                                }
+                                flat.growTail(copiedBytes, nextLength);
+                                copied = plainDecoder.copyPlainPayloads(flat.bytes(), off, ends, copied, fromPage);
+                            }
+                            if (rewound == false) {
+                                chunkBytes = ends[fromPage - 1];
+                                bytes = flat.bytes();
+                                haveFlatChunk = true;
+                            }
+                        }
+                        if (haveFlatChunk == false) {
+                            chunkBytes = plainDecoder.plainPayloadBytes(fromPage);
+                            if (array == null && rewound == false && (flat.isEmpty() || flat.fits(chunkBytes))) {
+                                assert flat.isEmpty() || (constant == null && flat.count() == produced);
+                                off = flat.reserve(chunkBytes);
+                                bytes = flat.bytes();
+                                plainDecoder.copyPlainPayloads(bytes, off, ends, fromPage);
+                                haveFlatChunk = true;
+                            }
+                        }
+                        if (haveFlatChunk) {
                             if (Utf8Sanitizer.isPackedWellFormed(bytes, off, chunkBytes, ends, fromPage) == false) {
                                 long hint = Math.max(chunkBytes, fromPage * 3L);
                                 array = startSlowBytesBatch(flat, constant, produced, hint, fromPage, maxRows, blockFactory);
@@ -1941,7 +1981,8 @@ final class PageColumnReader implements Releasable {
                     boolean committedToFlat = false;
                     if (nonNull > 0) {
                         int chunkBytes = plainDecoder.plainPayloadBytes(nonNull);
-                        ends = new int[nonNull];
+                        ends = buffers.ends(nonNull);
+                        assert ends.length >= nonNull;
                         // flat holds every value so far only while no null has been seen: then its count is produced.
                         boolean intoFlat = builder == null && nonNull == fromPage && flat.count() == produced && flat.fits(chunkBytes);
                         int packedOff = 0;

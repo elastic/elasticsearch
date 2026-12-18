@@ -282,7 +282,8 @@ public class ResolveUnmapped extends ParameterizedRule<LogicalPlan, LogicalPlan,
         if (plan instanceof UnaryPlan unary) {
             return ChildReads.mayBeChild(name, scopeOf(unary, name));
         }
-        // A join resolves a name against one of its sides
+        // A join asks each of its sides on its own: a map on either one makes the name a child. A column of that name on the
+        // other side does not hide the map, as it would in the merged output of both sides.
         for (int i = 0; i < plan.children().size(); i++) {
             if (isOtherScope(plan, i) == false && ChildReads.mayBeChild(name, plan.children().get(i).output())) {
                 return true;

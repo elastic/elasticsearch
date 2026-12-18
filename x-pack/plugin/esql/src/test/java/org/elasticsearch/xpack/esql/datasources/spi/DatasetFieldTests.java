@@ -358,6 +358,10 @@ public class DatasetFieldTests extends ESTestCase {
         DatasetField pruned = items.prunedToChildPaths(List.of("parts"));
         assertThat(pruned.element().children(), equalTo(Map.of("parts", parts)));
         assertThat(pruned.element().children().get("parts"), sameInstance(parts));
+
+        // A path that reaches inside the inner list is no child field of this one, so it keeps nothing.
+        assertThat(items.prunedToChildPaths(List.of("parts.pn")).element().children(), equalTo(Map.of()));
+        assertThat(items.prunedToChildPaths(List.of("attrs._key")).element().children(), equalTo(Map.of()));
     }
 
     /** A path two fields share keeps both: which one a query may read is decided where it is read. */

@@ -12,8 +12,8 @@ import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 
 import java.io.IOException;
+import java.util.Collection;
 import java.util.HashMap;
-import java.util.List;
 import java.util.Map;
 
 /**
@@ -42,7 +42,7 @@ public final class DatasetFieldSerialization {
         out.writeEnum(field.kind());
         field.dataType().writeTo(out);
         out.writeBoolean(field.nullable());
-        List<DatasetField> children = List.copyOf(field.children().values());
+        Collection<DatasetField> children = field.children().values();
         out.writeVInt(children.size());
         for (DatasetField child : children) {
             write(out, child, depth + 1);

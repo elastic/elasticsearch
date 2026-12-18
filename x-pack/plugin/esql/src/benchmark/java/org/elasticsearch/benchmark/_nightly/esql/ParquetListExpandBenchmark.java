@@ -116,9 +116,12 @@ public class ParquetListExpandBenchmark {
 
     @Setup(Level.Trial)
     public void setup() throws IOException {
+        setup(fixture());
+    }
+
+    private void setup(byte[] bytes) {
         BenchmarkLogging.configure();
         blockFactory = DatasourceBenchmarks.newBlockFactory();
-        byte[] bytes = fixture();
         fixtureBytes = bytes.length;
         storageObject = DatasourceBenchmarks.inMemoryStorageObject(bytes, "memory://list-expand.parquet", "1");
         projection = List.of("bucket", "name", isList() ? "items.x" : "x");
@@ -165,8 +168,10 @@ public class ParquetListExpandBenchmark {
             for (String elements : Utils.possibleValues(ParquetListExpandBenchmark.class, "elements")) {
                 for (String child : Utils.possibleValues(ParquetListExpandBenchmark.class, "child")) {
                     for (String pageSize : Utils.possibleValues(ParquetListExpandBenchmark.class, "pageSize")) {
+                        // The file does not depend on the query, so the queries share one.
+                        byte[] file = null;
                         for (String query : Utils.possibleValues(ParquetListExpandBenchmark.class, "query")) {
-                            selfTest(layout, Integer.parseInt(elements), child, pageSize, query);
+                            file = selfTest(layout, Integer.parseInt(elements), child, pageSize, query, file);
                         }
                     }
                 }
@@ -174,7 +179,8 @@ public class ParquetListExpandBenchmark {
         }
     }
 
-    private static void selfTest(String layout, int elements, String child, String pageSize, String query) {
+    /** @param file the file of an earlier query of this cell, or {@code null} to write it; returned for the next */
+    private static byte[] selfTest(String layout, int elements, String child, String pageSize, String query, byte[] file) {
         ParquetListExpandBenchmark bench = new ParquetListExpandBenchmark();
         // A hundred lists of a hundred elements, so that each bucket has a row.
         bench.outputRows = 10_000;
@@ -193,7 +199,10 @@ public class ParquetListExpandBenchmark {
         };
         String cell = "ParquetListExpandBenchmark[" + String.join("/", layout, Integer.toString(elements), child, pageSize, query) + "]";
         try {
-            bench.setup();
+            if (file == null) {
+                file = bench.fixture();
+            }
+            bench.setup(file);
             // The first read has no footer cached, so the content is checked on it.
             // A child that the reader cannot resolve reads as null, with the right number of rows.
             // And the repeated column, which a row count does not show: where every row is read, each output row has the name of its
@@ -232,6 +241,7 @@ public class ParquetListExpandBenchmark {
             if (warm != expected) {
                 throw new AssertionError(cell + " read " + warm + " rows, expected " + expected);
             }
+            return file;
         } catch (IOException e) {
             throw new AssertionError(cell + " failed", e);
         }

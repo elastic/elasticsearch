@@ -393,3 +393,32 @@ FROM nested_big_ds
 c:long | q:long | mx:long
 1000   | 1      | 4999000003
 ;
+
+bigCountWithoutTheExpansion
+required_capability: dataset_in_from_command
+required_capability: nested_expand
+required_capability: nested_expand_dataset
+dataset: nested_big_ds: "{{nested_big}}"
+
+FROM nested_big_ds
+| STATS c = COUNT(*), i = COUNT(id), mn = MIN(id), mx = MAX(id)
+;
+
+c:long | i:long | mn:long | mx:long
+5000   | 5000   | 0       | 4999
+;
+
+bigParentStatsOverTheExpansion
+required_capability: dataset_in_from_command
+required_capability: nested_expand
+required_capability: nested_expand_dataset
+dataset: nested_big_ds: "{{nested_big}}"
+
+FROM nested_big_ds
+| NESTED_EXPAND items
+| STATS c = COUNT(*), i = COUNT(id), n = COUNT(name), mn = MIN(id), mx = MAX(id)
+;
+
+c:long | i:long | n:long | mn:long | mx:long
+30999  | 30999  | 30999  | 0       | 4999
+;

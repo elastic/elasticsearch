@@ -120,6 +120,30 @@ public class AndScorerTests extends AbstractRuntimeSearchEvaluatorTests {
         assertEquals(created.get(), closed.get());
     }
 
+    /**
+     * When the scorer of the right side cannot be created, such as on a circuit breaker trip, the scorer of the left side that was
+     * already created is closed.
+     */
+    public void testClosesTheLeftSideWhenTheRightSideCannotBeCreated() {
+        Match left = runtimeMatch("quick");
+        Match right = runtimeMatch("fox");
+        And and = and(left, right);
+        AtomicInteger created = new AtomicInteger();
+        AtomicInteger closed = new AtomicInteger();
+        EvaluatorMapper.ToEvaluator toEvaluator = new FixedToEvaluator() {
+            @Override
+            public ExpressionEvaluator.Factory apply(Expression expression) {
+                return expression == right.field() ? CANNOT_BE_CREATED : countingField(created, closed);
+            }
+        };
+
+        ExpressionEvaluator.Factory factory = ScoreMapper.toScorer(and, EmptyIndexedByShardId.instance(), toEvaluator);
+        DriverContext context = driverContext();
+        expectThrows(CircuitBreakingException.class, () -> factory.get(context));
+        assertTrue("the left side created its evaluator", created.get() > 0);
+        assertEquals(created.get(), closed.get());
+    }
+
     /** Scores {@code and} over a page whose evaluation of the truth value of {@code and} trips the circuit breaker. */
     private void expectFailure(And and) {
         EvaluatorMapper.ToEvaluator toEvaluator = new FixedToEvaluator() {

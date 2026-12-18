@@ -25,6 +25,7 @@ import org.elasticsearch.tasks.CancellableTask;
 import org.elasticsearch.tasks.TaskCancelledException;
 import org.elasticsearch.xpack.esql.action.ColumnInfoImpl;
 import org.elasticsearch.xpack.esql.action.StreamHeader;
+import org.elasticsearch.xpack.esql.action.StreamedQueryStats;
 import org.elasticsearch.xpack.esql.plugin.TransportReadStreamPagesAction;
 
 import java.io.IOException;
@@ -147,11 +148,10 @@ public class StoredStreamPageProducer {
                     null,
                     metadata.zoneId(),
                     StreamId.decode(request.streamId()),
-                    () -> tookMillis(latest),
-                    () -> isPartial(latest),
-                    () -> new LinkedHashSet<>(latest.warnings()),
+                    stats(metadata),
                     Map.of()
                 ),
+                () -> stats(latest),
                 publisher
             );
         // The listener of the result stream may have failed the stream without subscribing, and then nothing will ever close the
@@ -426,6 +426,10 @@ public class StoredStreamPageProducer {
 
     private static long tookMillis(StreamMetadata metadata) {
         return metadata.completionInfo() == null ? 0L : metadata.completionInfo().tookMillis();
+    }
+
+    private static StreamedQueryStats stats(StreamMetadata metadata) {
+        return new StreamedQueryStats(isPartial(metadata), tookMillis(metadata), List.copyOf(new LinkedHashSet<>(metadata.warnings())));
     }
 
     /**

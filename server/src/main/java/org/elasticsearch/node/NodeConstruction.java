@@ -1490,6 +1490,7 @@ class NodeConstruction {
             resourcesToClose.add(throttlingRecoveryService);
             resourcesToClose.add(peerRecovery);
 
+            b.bind(RecoverySettings.class).toInstance(recoverySettings);
             b.bind(RecoveryMetricsCollector.class).toInstance(recoveryMetricsCollector);
             b.bind(CompositeRecoverySchedulingListener.class).toInstance(recoverySchedulingListeners);
             b.bind(RecoveryGateMonitor.class).toInstance(recoveryGateMonitor);

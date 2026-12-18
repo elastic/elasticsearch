@@ -32,6 +32,8 @@ public final class ExternalPlanningReservation implements Releasable {
 
     private final CircuitBreaker breaker;
     private final AtomicLong queryHeld = new AtomicLong();
+    private final AtomicLong totalHeld = new AtomicLong();
+    private final AtomicLong peakHeld = new AtomicLong();
     private final ConcurrentLinkedQueue<Run> runs = new ConcurrentLinkedQueue<>();
     private final AtomicBoolean closed = new AtomicBoolean();
     private final ExternalPlanningIo planningIo = new ExternalPlanningIo();
@@ -52,6 +54,10 @@ public final class ExternalPlanningReservation implements Releasable {
 
     public long queryHeld() {
         return queryHeld.get();
+    }
+
+    long peakHeld() {
+        return peakHeld.get();
     }
 
     /** One compute execution, or one reconcile gather. */
@@ -84,6 +90,8 @@ public final class ExternalPlanningReservation implements Releasable {
         synchronized (releasedAlready) {
             if (releasedAlready.get() == false) {
                 held.addAndGet(bytes);
+                long total = totalHeld.addAndGet(bytes);
+                peakHeld.accumulateAndGet(total, Math::max);
                 kept = true;
             }
         }
@@ -118,6 +126,9 @@ public final class ExternalPlanningReservation implements Releasable {
         // own bytes. The flag is already set by the caller, which is what makes the second outcome safe.
         synchronized (releasedAlready) {
             bytes = held.getAndSet(0);
+            if (bytes > 0) {
+                totalHeld.addAndGet(-bytes);
+            }
         }
         if (bytes > 0) {
             breaker.addWithoutBreaking(-bytes, EsqlExecutionInfo.EXTERNAL_PLANNING_LABEL);
@@ -189,6 +200,7 @@ public final class ExternalPlanningReservation implements Releasable {
                     return;
                 }
             }
+            totalHeld.addAndGet(-bytes);
             breaker.addWithoutBreaking(-bytes, EsqlExecutionInfo.EXTERNAL_PLANNING_LABEL);
         }
 
@@ -214,6 +226,7 @@ public final class ExternalPlanningReservation implements Releasable {
                     held.addAndGet(bytes);
                     toRefund = 0;
                 } else {
+                    totalHeld.addAndGet(-bytes);
                     toRefund = bytes;
                 }
             }

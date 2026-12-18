@@ -22,6 +22,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.function.Consumer;
+import java.util.function.Supplier;
 
 /**
  * Turns the rows of a read into one row per element of a list. {@link ListExpander} reads the children, one row group at a
@@ -182,8 +183,8 @@ final class RowExpansion implements RowEmitter {
                         blocks[col] = blockFactory.newConstantNullBlock(1);
                     }
                 }
-                // Whether the row is kept was decided where it started, so no kept rows are named.
-                try (ListExpander.Expanded expanded = readChildren(null, 1)) {
+                // Whether the row is kept was decided where it started.
+                try (ListExpander.Expanded expanded = readChildren(() -> expander.readRestOfRow(blockFactory))) {
                     if (expanded.lastRowGoesOn()) {
                         holdRow(blocks, 0);
                     }
@@ -203,7 +204,7 @@ final class RowExpansion implements RowEmitter {
         @Override
         public Emitted emit(Block[] blocks, ReadRows rows) {
             assert expander.continuesRow() == false : "a batch that continues a row is the rest of that row";
-            try (ListExpander.Expanded expanded = readChildren(rows.kept(), rows.keptCount())) {
+            try (ListExpander.Expanded expanded = readChildren(() -> expander.read(rows.kept(), rows.keptCount(), blockFactory))) {
                 releaseHeldRow();
                 if (expanded.lastRowGoesOn()) {
                     holdRow(blocks, rows.keptCount() - 1);
@@ -229,9 +230,9 @@ final class RowExpansion implements RowEmitter {
             return new Page(expanded.rows().length, blocks);
         }
 
-        private ListExpander.Expanded readChildren(@Nullable int[] keptRows, int keptCount) {
+        private ListExpander.Expanded readChildren(Supplier<ListExpander.Expanded> read) {
             try {
-                return expander.read(keptRows, keptCount, blockFactory);
+                return read.get();
             } catch (RuntimeException e) {
                 throw failure(e);
             }

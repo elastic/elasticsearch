@@ -46,6 +46,7 @@ record ExpansionPlan(
     boolean elementOptional,
     List<Field> fields,
     ColumnInfo reference,
+    int innerListDefLevel,
     List<SharedStruct> sharedStructs
 ) {
 
@@ -157,7 +158,8 @@ record ExpansionPlan(
             .min(Comparator.comparingInt(info -> widthRank(info.parquetType())))
             .orElseGet(() -> countLeaf(fileColumns, elementPath, column, fileLocation));
         List<SharedStruct> shared = sharedStructs(fileSchema, column, elementPath, fields);
-        ExpansionPlan plan = new ExpansionPlan(column, elementDef, elementOptional, List.copyOf(fields), reference, shared);
+        int innerList = innerListDefLevel(fileSchema, elementPath, reference.descriptor());
+        ExpansionPlan plan = new ExpansionPlan(column, elementDef, elementOptional, List.copyOf(fields), reference, innerList, shared);
         checkUnambiguous(fileColumns, plan, fileLocation);
         return new Resolved(plan, Set.copyOf(childrenInFile), List.copyOf(nullReasons));
     }
@@ -271,6 +273,21 @@ record ExpansionPlan(
             return null;
         }
         return ColumnInfo.of(fileSchema.getColumnDescription(path), wanted, null);
+    }
+
+    /**
+     * The definition level from which the first list or repeated field between the element and {@code leaf} has an entry,
+     * or 0 when the leaf is in none. A level that goes on in that list is valid only where it has one.
+     */
+    private static int innerListDefLevel(MessageType fileSchema, String[] elementPath, ColumnDescriptor leaf) {
+        String[] path = leaf.getPath();
+        for (int depth = elementPath.length + 1; depth <= path.length; depth++) {
+            String[] node = Arrays.copyOf(path, depth);
+            if (fileSchema.getType(node).isRepetition(Type.Repetition.REPEATED)) {
+                return fileSchema.getMaxDefinitionLevel(node);
+            }
+        }
+        return 0;
     }
 
     /**

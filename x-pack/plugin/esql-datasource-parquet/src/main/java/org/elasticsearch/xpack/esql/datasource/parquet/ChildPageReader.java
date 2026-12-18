@@ -47,6 +47,8 @@ final class ChildPageReader implements PageReader, Releasable {
 
     private final Levels rows;
     private final Entries entries;
+    /** Whether the list inside the element had no entry at the last level read, for the first level of the next word. */
+    private long lastWithoutInnerEntry;
 
     /** @param missing what the definition levels of each page say of the list and its element; closed with this */
     ChildPageReader(PageReader pages, ColumnDescriptor descriptor, String name, CircuitBreaker breaker, MissingElements missing) {
@@ -184,6 +186,13 @@ final class ChildPageReader implements PageReader, Releasable {
                 if (levelsRead == 0 && left == count && w == 0 && (entry & 1L) == 0) {
                     throw new IllegalArgumentException("the row group starts inside a list of an element");
                 }
+                // A level that is no entry goes on in a list inside the element, which must have an entry there and before.
+                long goesOn = ~entry & (-1L >>> -bits);
+                long without = missing.withoutInnerEntry(w);
+                if ((goesOn & (without | (without << 1) | lastWithoutInnerEntry)) != 0) {
+                    throw new IllegalArgumentException("a list inside an element goes on where it has no entry");
+                }
+                lastWithoutInnerEntry = (without >>> (bits - 1)) & 1L;
                 rowStarts.appendSelected(rows.word(0, w), entry);
                 missing.append(w, entry);
             }

@@ -9,6 +9,7 @@ package org.elasticsearch.xpack.esql.datasources;
 import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.support.ContextPreservingActionListener;
+import org.elasticsearch.action.support.SubscribableListener;
 import org.elasticsearch.cluster.metadata.DatasetFieldMapping;
 import org.elasticsearch.cluster.metadata.DatasetMapping;
 import org.elasticsearch.common.breaker.CircuitBreakingException;
@@ -18,6 +19,7 @@ import org.elasticsearch.common.util.concurrent.EsExecutors;
 import org.elasticsearch.common.util.concurrent.EsRejectedExecutionException;
 import org.elasticsearch.common.util.concurrent.ThreadContext;
 import org.elasticsearch.common.util.concurrent.ThrottledIterator;
+import org.elasticsearch.core.CheckedConsumer;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Releasable;
 import org.elasticsearch.core.Releasables;
@@ -1688,10 +1690,25 @@ public class ExternalSourceResolver {
                 );
                 return;
             }
+            // A FIRST_FILE_WINS sample is bounded, so it lists in provider order (a bound implies the default file order):
+            // its first kept file is the anchor unless the listing reorders, so its read can start while the listing runs.
+            AtomicReference<AnchorSpeculation> speculation = new AtomicReference<>();
+            StorageProvider listingProvider = schemaResolution == FormatReader.SchemaResolution.FIRST_FILE_WINS && extents.boundsFileSet()
+                ? GlobExpander.observeFirstKept(
+                    provider,
+                    path,
+                    hints,
+                    fileConfig,
+                    folderRange,
+                    entry -> speculation.set(
+                        speculateAnchor(entry, storageIdentity, secretIdentity, fileConfig, cacheable, declaredMapping)
+                    )
+                )
+                : provider;
             listAndRecordAsync(
                 path,
                 storagePath,
-                provider,
+                listingProvider,
                 storageIdentity,
                 secretIdentity,
                 hints,
@@ -1739,15 +1756,11 @@ public class ExternalSourceResolver {
                         StoragePath anchorPath = listing.path(0);
                         long anchorMtime = listing.lastModifiedMillis(0);
 
-                        // Glob expansion / cache listing above can be slow on wide globs; re-check before the anchor footer read.
+                        // Glob expansion / cache listing above can be slow on wide globs; re-check before adopting or starting the
+                        // anchor read.
                         throwIfCancelled();
 
-                        // The anchor's length/mtime are already known from the listing, so seed a ListingHint and resolve it on the
-                        // async footer-read path (like the fan-out) rather than a synchronous resolveSingleSource. This both skips
-                        // the existence/HEAD + length probe and, more importantly, avoids pinning the metadata-read executor thread
-                        // across the anchor footer read. Unlike the single-file {@code getOrComputeSchema} path this does not
-                        // coalesce concurrent misses for the same anchor key; that matches the fan-out's peek/put trade-off and is
-                        // safe because footer resolution is idempotent (see cachedResolveSingleSourceAsync).
+                        // The anchor's length/mtime are already known from the listing; see resolveAnchorAsync.
                         ListingHint anchorHint = new ListingHint(listing.size(0), anchorMtime, 1, listing.version(0));
                         ActionListener<ExternalSourceMetadata> anchorListener = ActionListener.wrap(
                             anchorMetadata -> completeFirstFileWins(
@@ -1764,32 +1777,22 @@ public class ExternalSourceResolver {
                             ),
                             listener::onFailure
                         );
-                        if (cacheable) {
-                            // cachedResolveSingleSourceAsync always completes with the ExternalSourceMetadata built by
-                            // buildMetadataFromCache, so the cast is safe.
-                            cachedResolveSingleSourceAsync(
+                        adoptOrResolveAnchor(
+                            speculation.get(),
+                            anchorPath,
+                            anchorHint,
+                            l -> resolveAnchorAsync(
                                 anchorPath,
                                 anchorHint,
                                 storageIdentity,
                                 secretIdentity,
                                 fileConfig,
-                                null,
-                                // The anchor resolve is what DECIDES the bound read, so there is no bound read to address
-                                // statistics by yet. Its own schema record is the right answer for it either way: the file it
-                                // describes and the file the query will read at that schema are the same file.
-                                null,
-                                anchorListener.map(meta -> (ExternalSourceMetadata) meta)
-                            );
-                        } else {
-                            resolveSingleSourceAsync(
-                                anchorPath.toString(),
-                                anchorHint,
-                                fileConfig,
-                                anchorListener.map(
-                                    meta -> wrapAsExternalSourceMetadata(meta, fileConfig, declaredReadSpecOf(declaredMapping))
-                                )
-                            );
-                        }
+                                cacheable,
+                                declaredMapping,
+                                l
+                            ),
+                            anchorListener
+                        );
                     } catch (Exception e) {
                         listener.onFailure(e);
                     }
@@ -1801,6 +1804,99 @@ public class ExternalSourceResolver {
         } catch (Exception e) {
             StorageProviderCache.closeLease(provider);
             listener.onFailure(e);
+        }
+    }
+
+    /** An anchor read started on the listing's first kept file, before the listing completed. */
+    record AnchorSpeculation(StoragePath path, ListingHint hint, SubscribableListener<ExternalSourceMetadata> result) {}
+
+    /**
+     * Starts the anchor read for {@code entry} from the listing thread. Only the call's setup runs here: the read itself
+     * is async ({@link FormatReader#metadataAsync}), exactly as when the continuation starts it. While the listing is
+     * open the read competes with it for the scheme's storage permits; under a saturated limit it waits for one, as any
+     * other read of this query would.
+     */
+    private AnchorSpeculation speculateAnchor(
+        StorageEntry entry,
+        String storageIdentity,
+        String secretIdentity,
+        Map<String, Object> config,
+        boolean cacheable,
+        @Nullable DatasetMapping declaredMapping
+    ) {
+        ListingHint hint = new ListingHint(entry.length(), entry.lastModified().toEpochMilli(), 1, entry.version());
+        return new AnchorSpeculation(
+            entry.path(),
+            hint,
+            SubscribableListener.newForked(
+                l -> resolveAnchorAsync(entry.path(), hint, storageIdentity, secretIdentity, config, cacheable, declaredMapping, l)
+            )
+        );
+    }
+
+    /**
+     * Completes {@code listener} with the anchor read. A speculation on the same path and file version is the very call
+     * {@code resolve} would make, so its result, or its failure, is the anchor's. One on another file (the listing
+     * reordered, or an evicted cached listing was re-listed unbounded) is waited out before {@code resolve} runs, so
+     * nothing it does outlives the resolve; its notices are still delivered with this resolve. That costs latency, and
+     * possibly a notice about the guessed file, only on this rare path.
+     */
+    static void adoptOrResolveAnchor(
+        @Nullable AnchorSpeculation speculation,
+        StoragePath anchorPath,
+        ListingHint anchorHint,
+        CheckedConsumer<ActionListener<ExternalSourceMetadata>, Exception> resolve,
+        ActionListener<ExternalSourceMetadata> listener
+    ) {
+        if (speculation == null) {
+            ActionListener.run(listener, resolve);
+        } else if (speculation.path().equals(anchorPath) && speculation.hint().equals(anchorHint)) {
+            speculation.result().addListener(listener);
+        } else {
+            speculation.result().addListener(ActionListener.running(() -> ActionListener.run(listener, resolve)));
+        }
+    }
+
+    /**
+     * Reads the FIRST_FILE_WINS anchor on the async metadata path. Its length/mtime come from the listing, so the
+     * {@link ListingHint} skips the existence/HEAD + length probe, and no metadata-read thread is pinned across the read.
+     * Unlike the single-file {@code getOrComputeSchema} path this does not coalesce concurrent misses for the same anchor
+     * key; that matches the fan-out's peek/put trade-off and is safe because footer resolution is idempotent (see
+     * {@link #cachedResolveSingleSourceAsync}).
+     */
+    private void resolveAnchorAsync(
+        StoragePath anchorPath,
+        ListingHint anchorHint,
+        String storageIdentity,
+        String secretIdentity,
+        Map<String, Object> fileConfig,
+        boolean cacheable,
+        @Nullable DatasetMapping declaredMapping,
+        ActionListener<ExternalSourceMetadata> listener
+    ) {
+        if (cacheable) {
+            // cachedResolveSingleSourceAsync always completes with the ExternalSourceMetadata built by
+            // buildMetadataFromCache, so the cast is safe.
+            cachedResolveSingleSourceAsync(
+                anchorPath,
+                anchorHint,
+                storageIdentity,
+                secretIdentity,
+                fileConfig,
+                null,
+                // The anchor resolve is what DECIDES the bound read, so there is no bound read to address
+                // statistics by yet. Its own schema record is the right answer for it either way: the file it
+                // describes and the file the query will read at that schema are the same file.
+                null,
+                listener.map(meta -> (ExternalSourceMetadata) meta)
+            );
+        } else {
+            resolveSingleSourceAsync(
+                anchorPath.toString(),
+                anchorHint,
+                fileConfig,
+                listener.map(meta -> wrapAsExternalSourceMetadata(meta, fileConfig, declaredReadSpecOf(declaredMapping)))
+            );
         }
     }
 

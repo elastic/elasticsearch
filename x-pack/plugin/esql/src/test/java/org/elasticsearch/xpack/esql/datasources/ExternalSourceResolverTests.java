@@ -12,6 +12,7 @@ import org.apache.logging.log4j.core.LogEvent;
 import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.support.PlainActionFuture;
+import org.elasticsearch.action.support.SubscribableListener;
 import org.elasticsearch.cluster.metadata.DatasetFieldMapping;
 import org.elasticsearch.cluster.metadata.DatasetMapping;
 import org.elasticsearch.common.breaker.CircuitBreaker;
@@ -85,6 +86,7 @@ import org.elasticsearch.xpack.esql.datasources.spi.FormatReader;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReaderFactory;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatSpec;
 import org.elasticsearch.xpack.esql.datasources.spi.HeapEstimates;
+import org.elasticsearch.xpack.esql.datasources.spi.ListingHint;
 import org.elasticsearch.xpack.esql.datasources.spi.NoConfigFormatReader;
 import org.elasticsearch.xpack.esql.datasources.spi.PassThroughRowPositionStrategy;
 import org.elasticsearch.xpack.esql.datasources.spi.RangeAwareFormatReader;
@@ -114,6 +116,7 @@ import org.junit.Before;
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.UncheckedIOException;
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.util.ArrayList;
@@ -129,6 +132,7 @@ import java.util.NoSuchElementException;
 import java.util.Optional;
 import java.util.OptionalLong;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.CyclicBarrier;
@@ -11748,6 +11752,243 @@ public class ExternalSourceResolverTests extends ESTestCase {
         );
 
         return new ExternalSourceResolver(EsExecutors.DIRECT_EXECUTOR_SERVICE, module, Settings.EMPTY, cacheService);
+    }
+
+    // ===== FIRST_FILE_WINS anchor read overlapping the listing =====
+
+    /**
+     * Phase 1 of a FIRST_FILE_WINS sample starts the anchor read on page 1 of a three-page listing whose first page
+     * leads with Spark litter. The listing then names the same anchor, which adopts the read in flight: the anchor is
+     * read once and the schema is unchanged. Both the cacheable and the uncached rail.
+     */
+    public void testFirstFileWinsAnchorReadStartsBeforeListingCompletes() throws Exception {
+        for (boolean cacheable : new boolean[] { false, true }) {
+            AnchorReadFixture fixture = new AnchorReadFixture(Set.of());
+            try (ExternalSourceCacheService cache = cacheable ? new ExternalSourceCacheService(cacheEnabledSettings()) : null) {
+                PlainActionFuture<ExternalSourceResolution> future = fixture.resolve(cache);
+                assertThat(fixture.events.indexOf("read:" + AnchorReadFixture.ANCHOR), lessThan(fixture.events.indexOf("page:2")));
+                assertTrue(fixture.events.contains("list:end"));
+                assertFalse("adopted while the read is still in flight", future.isDone());
+
+                fixture.release(AnchorReadFixture.ANCHOR, null);
+                ExternalSourceResolution.ResolvedSource resolved = soleResolvedSource(future.actionGet(10, TimeUnit.SECONDS), GLOB);
+                assertEquals(AnchorReadFixture.ANCHOR, resolved.fileList().path(0).toString());
+                assertEquals(AnchorReadFixture.SCHEMA, resolved.metadata().schema());
+                assertEquals("rail cacheable=" + cacheable, Map.of(AnchorReadFixture.ANCHOR, 1), fixture.reads);
+            }
+        }
+    }
+
+    /**
+     * The adopted read's failure is the resolve's failure, as when the anchor is read after the listing. (A later read of
+     * the anchor is {@code resolveWithFactory} falling through to the next claiming factory, as without the overlap.)
+     */
+    public void testFirstFileWinsAdoptedAnchorReadFailureFailsTheResolve() {
+        IllegalStateException unreadable = new IllegalStateException("anchor unreadable");
+        AnchorReadFixture control = new AnchorReadFixture(null);
+        control.failReadsWith(unreadable);
+        expectThrows(Exception.class, () -> control.resolve(null).actionGet(10, TimeUnit.SECONDS));
+
+        AnchorReadFixture fixture = new AnchorReadFixture(Set.of());
+        PlainActionFuture<ExternalSourceResolution> future = fixture.resolve(null);
+        fixture.release(AnchorReadFixture.ANCHOR, unreadable);
+        Exception e = expectThrows(Exception.class, () -> future.actionGet(10, TimeUnit.SECONDS));
+        assertThat(ExceptionsHelper.stackTrace(e), containsString("anchor unreadable"));
+        assertThat(fixture.events.indexOf("read:" + AnchorReadFixture.ANCHOR), lessThan(fixture.events.indexOf("list:end")));
+        assertEquals("read as often as after the listing: once per claiming factory", control.reads, fixture.reads);
+    }
+
+    /** A listing that fails after the anchor read started fails the resolve; settling the orphaned read afterwards is a no-op. */
+    public void testFirstFileWinsListingFailureAfterTheAnchorReadStarted() {
+        AnchorReadFixture fixture = new AnchorReadFixture(Set.of());
+        fixture.failOnPage = 2;
+        PlainActionFuture<ExternalSourceResolution> future = fixture.resolve(null);
+        Exception e = expectThrows(Exception.class, () -> future.actionGet(10, TimeUnit.SECONDS));
+        assertThat(ExceptionsHelper.stackTrace(e), containsString("page 2 unavailable"));
+        assertEquals(Map.of(AnchorReadFixture.ANCHOR, 1), fixture.reads);
+        fixture.release(AnchorReadFixture.ANCHOR, null);
+        assertEquals("settling the orphan reads nothing more", Map.of(AnchorReadFixture.ANCHOR, 1), fixture.reads);
+        assertThat(
+            ExceptionsHelper.stackTrace(expectThrows(Exception.class, () -> future.actionGet(10, TimeUnit.SECONDS))),
+            containsString("page 2 unavailable")
+        );
+    }
+
+    /** An unbounded (eager-stats) listing is not watched: the anchor is read only after the listing completed. */
+    public void testFirstFileWinsUnboundedListingReadsTheAnchorAfterTheListing() {
+        AnchorReadFixture fixture = new AnchorReadFixture(null);
+        PlainActionFuture<ExternalSourceResolution> future = fixture.resolve(null);
+        for (int round = 0; round < 10 && future.isDone() == false; round++) {
+            fixture.releaseAll();
+        }
+        assertNotNull(soleResolvedSource(future.actionGet(10, TimeUnit.SECONDS), GLOB));
+        assertThat(fixture.events.indexOf("list:end"), lessThan(fixture.events.indexOf("read:" + AnchorReadFixture.ANCHOR)));
+    }
+
+    /**
+     * A speculation on another file, or another version of the anchor, is waited out whatever its outcome, then the
+     * listed anchor is read; one on the same file and version is adopted, failure included.
+     */
+    public void testAnchorSpeculationIsAdoptedOnlyForTheListedAnchor() {
+        StoragePath anchor = StoragePath.of("s3://bucket/data/a.parquet");
+        ListingHint hint = new ListingHint(100, 7, 1, "v1");
+        List<ExternalSourceResolver.AnchorSpeculation> misses = List.of(
+            new ExternalSourceResolver.AnchorSpeculation(StoragePath.of("s3://bucket/data/b.parquet"), hint, new SubscribableListener<>()),
+            new ExternalSourceResolver.AnchorSpeculation(anchor, new ListingHint(100, 7, 1, "v2"), new SubscribableListener<>())
+        );
+        for (ExternalSourceResolver.AnchorSpeculation miss : misses) {
+            AtomicInteger resolves = new AtomicInteger();
+            PlainActionFuture<ExternalSourceMetadata> future = new PlainActionFuture<>();
+            ExternalSourceResolver.adoptOrResolveAnchor(miss, anchor, hint, l -> {
+                resolves.incrementAndGet();
+                l.onResponse(null);
+            }, future);
+            assertFalse("waits for the guess to settle", future.isDone());
+            miss.result().onFailure(new IllegalStateException("guess failed"));
+            assertNull("the listed anchor's own read answers", future.actionGet(10, TimeUnit.SECONDS));
+            assertEquals(1, resolves.get());
+        }
+
+        ExternalSourceResolver.AnchorSpeculation hit = new ExternalSourceResolver.AnchorSpeculation(
+            anchor,
+            hint,
+            new SubscribableListener<>()
+        );
+        PlainActionFuture<ExternalSourceMetadata> future = new PlainActionFuture<>();
+        ExternalSourceResolver.adoptOrResolveAnchor(hit, anchor, hint, l -> fail("an adopted speculation is not read again"), future);
+        hit.result().onFailure(new IllegalStateException("anchor unreadable"));
+        assertEquals(
+            "anchor unreadable",
+            expectThrows(IllegalStateException.class, () -> future.actionGet(10, TimeUnit.SECONDS)).getMessage()
+        );
+    }
+
+    /**
+     * A listing of {@code s3://bucket/data/} in pages of two, Spark litter first, whose metadata reads are parked until
+     * released. {@code events} records each page fetch, the end of the listing, and each read start, in order.
+     */
+    private final class AnchorReadFixture {
+        static final String ANCHOR = "s3://bucket/data/part-0.parquet";
+        static final List<DatasetField> SCHEMA = List.of(attr("emp_no", DataType.INTEGER));
+        private static final int PAGE = 2;
+
+        final List<String> events = Collections.synchronizedList(new ArrayList<>());
+        final Map<String, Integer> reads = new ConcurrentHashMap<>();
+        private final Map<String, ActionListener<SourceMetadata>> parked = new ConcurrentHashMap<>();
+        private final Map<String, StorageObject> parkedObjects = new ConcurrentHashMap<>();
+        private final Map<String, List<DatasetField>> schemas = new HashMap<>();
+        private final List<StorageEntry> listing = new ArrayList<>(List.of(entry("s3://bucket/data/_SUCCESS", 0)));
+        @Nullable
+        private final Set<String> pathsRequiringStats;
+        int failOnPage = -1;
+        /** Once a read was released with a failure, later reads fail with it at once (a fall-through factory re-reads). */
+        @Nullable
+        private volatile Exception failure;
+
+        /** @param pathsRequiringStats {@code Set.of()} for a bounded schema sample, {@code null} for an eager-stats (unbounded) listing */
+        AnchorReadFixture(@Nullable Set<String> pathsRequiringStats) {
+            this.pathsRequiringStats = pathsRequiringStats;
+            for (int i = 0; i < 5; i++) {
+                String path = "s3://bucket/data/part-" + i + ".parquet";
+                listing.add(entry(path, 100 + i));
+                schemas.put(path, SCHEMA);
+            }
+        }
+
+        PlainActionFuture<ExternalSourceResolution> resolve(@Nullable ExternalSourceCacheService cache) {
+            StubStorageProvider provider = new StubStorageProvider(Map.of(PREFIX, listing), schemas) {
+                @Override
+                public StorageIterator listObjects(StoragePath prefix, boolean recursive) {
+                    StorageIterator entries = super.listObjects(prefix, recursive);
+                    return new StorageIterator() {
+                        private int served;
+                        private int fetchedPages;
+                        private boolean ended;
+
+                        @Override
+                        public boolean hasNext() {
+                            if (served == fetchedPages * PAGE && ended == false) {
+                                int page = fetchedPages + 1;
+                                if (page == failOnPage) {
+                                    throw new UncheckedIOException(new IOException("page " + page + " unavailable"));
+                                }
+                                fetchedPages = page;
+                                events.add("page:" + page);
+                            }
+                            boolean more = entries.hasNext();
+                            if (more == false && ended == false) {
+                                ended = true;
+                                events.add("list:end");
+                            }
+                            return more;
+                        }
+
+                        @Override
+                        public StorageEntry next() {
+                            served++;
+                            return entries.next();
+                        }
+
+                        @Override
+                        public void close() throws IOException {
+                            entries.close();
+                        }
+                    };
+                }
+            };
+            StubFormatReader reader = new StubFormatReader(schemas) {
+                @Override
+                public void metadataAsync(StorageObject object, Executor executor, ActionListener<SourceMetadata> listener) {
+                    String path = object.path().toString();
+                    events.add("read:" + path);
+                    reads.merge(path, 1, Integer::sum);
+                    if (failure != null) {
+                        listener.onFailure(failure);
+                        return;
+                    }
+                    parkedObjects.put(path, object);
+                    parked.put(path, listener);
+                }
+            };
+            PlainActionFuture<ExternalSourceResolution> future = new PlainActionFuture<>();
+            resolvePaths(
+                createResolverWithReader(provider, reader, cache),
+                List.of(GLOB),
+                Map.of(GLOB, new HashMap<>(configFor(FormatReader.SchemaResolution.FIRST_FILE_WINS))),
+                null,
+                null,
+                pathsRequiringStats,
+                future
+            );
+            return future;
+        }
+
+        /** Completes the parked read of {@code path} with its metadata, or with {@code failure}. */
+        void release(String path, @Nullable Exception failure) {
+            ActionListener<SourceMetadata> listener = parked.remove(path);
+            assertNotNull("no read of " + path + " is parked", listener);
+            if (failure != null) {
+                this.failure = failure;
+                listener.onFailure(failure);
+            } else {
+                ActionListener.completeWith(listener, () -> metadata(parkedObjects.get(path)));
+            }
+        }
+
+        /** Fails every read from now on, as a reader of an unreadable anchor would. */
+        void failReadsWith(Exception e) {
+            failure = e;
+        }
+
+        void releaseAll() {
+            for (String path : List.copyOf(parked.keySet())) {
+                release(path, null);
+            }
+        }
+
+        private SourceMetadata metadata(StorageObject object) {
+            return new StubFormatReader(schemas).metadata(object);
+        }
     }
 
     // ===== Async fan-out tests =====

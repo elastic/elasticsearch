@@ -9451,6 +9451,70 @@ public class GlobExpanderTests extends ESTestCase {
         }
     }
 
+    /**
+     * Drift guard for {@link GlobExpander#observeFirstKept}: over random litter (directory markers, excluded names, other
+     * extensions) and an optional {@code _file.size} hint, the probe fires at most once, on the file the real flat
+     * listing puts first, and leaves the listing unchanged. It stays silent only when nothing passes the filters, and
+     * the listing is then empty or promoted a hint-failing file as its schema anchor.
+     */
+    public void testObserveFirstKeptFiresOnTheListingsFirstFile() throws IOException {
+        List<StorageEntry> entries = new ArrayList<>();
+        int count = between(0, 30);
+        for (int i = 0; i < count; i++) {
+            String name = randomFrom("_", ".", "f", "sub/") + i + randomFrom(".parquet", ".parquet.crc", ".csv", "/");
+            entries.add(entry("s3://bucket/data/" + name, i));
+        }
+        long minSize = between(0, 30);
+        List<PartitionFilterHintExtractor.PartitionFilterHint> hints = randomBoolean()
+            ? null
+            : List.of(hint("_file.size", PartitionFilterHintExtractor.Operator.GREATER_THAN_OR_EQUAL, minSize));
+        String glob = "s3://bucket/data/*.parquet";
+        FileList expected = GlobExpander.expand(glob, new TreeStubProvider(entries), hints, HIVE_ON, MAX, MAX);
+
+        List<StorageEntry> fired = new ArrayList<>();
+        StorageProvider observed = GlobExpander.observeFirstKept(new TreeStubProvider(entries), glob, hints, HIVE_ON, null, fired::add);
+        FileList actual = GlobExpander.expand(glob, observed, hints, HIVE_ON, MAX, MAX);
+
+        assertEquals("observing must not change the listing", paths(expected), paths(actual));
+        if (fired.isEmpty()) {
+            assertTrue(expected.fileCount() == 0 || (hints != null && expected.size(0) < minSize));
+        } else {
+            assertEquals(List.of(expected.path(0).toString()), fired.stream().map(e -> e.path().toString()).toList());
+        }
+    }
+
+    /** A probe or callback that throws is only a lost guess: the listing it watches is unaffected, and it is not retried. */
+    public void testObserveFirstKeptSwallowsCallbackFailures() throws IOException {
+        List<StorageEntry> entries = List.of(entry("s3://bucket/data/a.parquet", 1), entry("s3://bucket/data/b.parquet", 2));
+        AtomicInteger calls = new AtomicInteger();
+        StorageProvider observed = GlobExpander.observeFirstKept(
+            new TreeStubProvider(entries),
+            "s3://bucket/data/*.parquet",
+            null,
+            HIVE_ON,
+            null,
+            e -> {
+                calls.incrementAndGet();
+                throw new IllegalStateException("guess failed");
+            }
+        );
+        FileList listing = GlobExpander.expand("s3://bucket/data/*.parquet", observed, null, HIVE_ON, MAX, MAX);
+        assertEquals(List.of("s3://bucket/data/a.parquet", "s3://bucket/data/b.parquet"), paths(listing));
+        assertEquals(1, calls.get());
+    }
+
+    /** Shapes not listed by one prefix LIST in provider order are not observed: comma lists, key probes, partition walks. */
+    public void testObserveFirstKeptLeavesOtherShapesUnobserved() {
+        StorageProvider provider = new TreeStubProvider(List.of());
+        List<PartitionFilterHintExtractor.PartitionFilterHint> year = List.of(
+            hint("year", PartitionFilterHintExtractor.Operator.EQUALS, 2025)
+        );
+        for (String path : List.of("s3://bucket/a/*.parquet,s3://bucket/b/*.parquet", "s3://bucket/data/{a,b}.parquet")) {
+            assertSame(path, provider, GlobExpander.observeFirstKept(provider, path, null, HIVE_ON, null, e -> fail()));
+        }
+        assertSame(provider, GlobExpander.observeFirstKept(provider, "s3://bucket/data/**", year, HIVE_ON, null, e -> fail()));
+    }
+
     private static class TreeStubProvider implements StorageProvider {
         protected final List<StorageEntry> allEntries;
         final List<String> listedPrefixes = Collections.synchronizedList(new ArrayList<>());

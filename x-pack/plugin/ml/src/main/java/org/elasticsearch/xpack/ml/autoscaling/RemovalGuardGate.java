@@ -11,8 +11,10 @@ import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.elasticsearch.common.util.FeatureFlag;
 import org.elasticsearch.core.TimeValue;
+import org.elasticsearch.xpack.core.ml.autoscaling.MlAutoscalingStats.NodeDeletionCost;
 import org.elasticsearch.xpack.ml.autoscaling.RemovalGuard.Denial;
 
+import java.util.List;
 import java.util.function.LongSupplier;
 import java.util.function.Supplier;
 
@@ -59,11 +61,24 @@ public final class RemovalGuardGate {
         try {
             denial = check.get();
         } catch (RuntimeException e) {
-            reportFailure(e);
+            reportFailure(e, "The removal is " + (enabled ? "denied." : "not denied because the guard is not enabled."));
             return enabled == false;
         }
         report(denial);
         return denial == Denial.NONE || enabled == false;
+    }
+
+    /**
+     * Returns the deletion costs of the ML nodes. The costs steer Kubernetes and do not depend on the flag.
+     * A failing check is logged and no costs are sent, so Kubernetes keeps its default order.
+     */
+    List<NodeDeletionCost> deletionCosts(Supplier<List<NodeDeletionCost>> costs) {
+        try {
+            return costs.get();
+        } catch (RuntimeException e) {
+            reportFailure(e, "No node deletion costs are sent.");
+            return List.of();
+        }
     }
 
     /** Logs INFO when a denial starts, changes or ends, and every {@link #RENOTIFY_INTERVAL} while it lasts. Otherwise DEBUG. */
@@ -89,11 +104,9 @@ public final class RemovalGuardGate {
     }
 
     /** Logs WARN at most once per {@link #RENOTIFY_INTERVAL}. */
-    private synchronized void reportFailure(RuntimeException e) {
+    private synchronized void reportFailure(RuntimeException e, String outcome) {
         long now = relativeTimeMillis.getAsLong();
-        String message = LOG_MARKER
-            + " Checking whether an ML node can be removed failed. The removal is "
-            + (enabled ? "denied." : "not denied because the guard is not enabled.");
+        String message = LOG_MARKER + " Checking which ML node can be removed failed. " + outcome;
         if (failureLogged == false || now - lastFailureLogMillis >= RENOTIFY_INTERVAL.millis()) {
             failureLogged = true;
             lastFailureLogMillis = now;

@@ -12,6 +12,7 @@ import org.elasticsearch.persistent.PersistentTasksCustomMetadata.PersistentTask
 import org.elasticsearch.xpack.core.ml.MlTasks;
 import org.elasticsearch.xpack.core.ml.action.OpenJobAction;
 import org.elasticsearch.xpack.core.ml.action.StartDataFrameAnalyticsAction;
+import org.elasticsearch.xpack.core.ml.autoscaling.MlAutoscalingStats.NodeDeletionCost;
 import org.elasticsearch.xpack.core.ml.inference.assignment.RoutingInfo;
 import org.elasticsearch.xpack.core.ml.inference.assignment.TrainedModelAssignment;
 import org.elasticsearch.xpack.core.ml.job.snapshot.upgrade.SnapshotUpgradeState;
@@ -28,9 +29,9 @@ import java.util.Comparator;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Optional;
 import java.util.Set;
 import java.util.function.Function;
+import java.util.function.ToIntFunction;
 import java.util.stream.Stream;
 
 import static org.elasticsearch.xpack.ml.job.JobNodeSelector.AWAITING_LAZY_ASSIGNMENT;
@@ -58,16 +59,17 @@ final class RemovalGuard {
         }
     }
 
+    /** The deletion cost of a node that cannot be removed safely. Safe nodes have lower costs. */
+    static final int UNSAFE_NODE_COST = 1000;
+
     /**
      * The outcome of the check.
      *
-     * @param retiringNode the node to remove, or null if there is none to name: the tier has no jobs to check or the removal is denied
+     * @param retiringNode  the node to remove, or null if there is none to name: the tier has no jobs to check or the removal is denied
+     * @param deletionCosts one entry per ML node, sorted by node id: 0 for the retiring node, 1, 2, … for the other safe nodes in the
+     *                      same order, {@link #UNSAFE_NODE_COST} for unsafe nodes, and 0 for all nodes if no node was ranked
      */
-    record Assessment(Denial denial, DiscoveryNode retiringNode) {
-        static Assessment denied(Denial denial) {
-            return new Assessment(denial, null);
-        }
-    }
+    record Assessment(Denial denial, DiscoveryNode retiringNode, List<NodeDeletionCost> deletionCosts) {}
 
     /** A job to re-place: what the allocator would require for it and which nodes it accepts. */
     private record JobDemand(long memoryBytes, Function<DiscoveryNode, String> nodeFilter) {}
@@ -76,6 +78,7 @@ final class RemovalGuard {
 
     /**
      * Picks the retiring node: the node with a receiving node and the least job memory to move, then the fewest jobs, then the name.
+     * The other nodes are ranked by the same order for the deletion costs.
      * Tiers without anomaly detection, data frame analytics or snapshot upgrade work have no retiring node and no denial:
      * inference allocations may be spread over several nodes, so they are left to the legacy check.
      * On a node with jobs, the inference deployments that run on it and not on the receiving node are charged to the receiving node,
@@ -98,22 +101,22 @@ final class RemovalGuard {
             context.snapshotUpgradeTasks
         ).flatMap(Collection::stream).filter(RemovalGuard::consumesMemory).toList();
         if (tasks.isEmpty()) {
-            return new Assessment(Denial.NONE, null);
+            return unranked(Denial.NONE, context);
         }
         // A shutdown or a state save that cannot restart is no time for a discretionary removal.
         if (context.mlNodes.stream().anyMatch(node -> shuttingDownNodeIds.contains(node.getId()))) {
-            return Assessment.denied(Denial.SHUTDOWN);
+            return unranked(Denial.SHUTDOWN, context);
         }
         if (context.snapshotUpgradeTasks.stream()
             .anyMatch(task -> SnapshotUpgradeState.SAVING_NEW_STATE.equals(MlTasks.getSnapshotUpgradeState(task)))) {
-            return Assessment.denied(Denial.SAVING_NEW_STATE);
+            return unranked(Denial.SAVING_NEW_STATE, context);
         }
 
         Map<String, NodeLoad> loadByNodeId = new HashMap<>();
         for (DiscoveryNode node : context.mlNodes) {
             NodeLoad load = nodeLoadOf.apply(node);
             if (load.getError() != null || load.isUseMemory() == false || load.getMaxMlMemory() <= 0) {
-                return Assessment.denied(Denial.UNRESOLVED);
+                return unranked(Denial.UNRESOLVED, context);
             }
             loadByNodeId.put(node.getId(), load);
         }
@@ -125,20 +128,42 @@ final class RemovalGuard {
             Function<DiscoveryNode, String> nodeFilter = nodeFilter(task);
             Long memory = memoryTracker.getJobMemoryRequirement(task.getTaskName(), ((MlTaskParams) task.getParams()).getMlId());
             if (nodeFilter == null || memory == null || loadByNodeId.containsKey(task.getExecutorNode()) == false) {
-                return Assessment.denied(Denial.UNRESOLVED);
+                return unranked(Denial.UNRESOLVED, context);
             }
             jobsByNodeId.computeIfAbsent(task.getExecutorNode(), k -> new ArrayList<>()).add(new JobDemand(memory, nodeFilter));
         }
 
         Function<DiscoveryNode, List<JobDemand>> jobsOf = node -> jobsByNodeId.getOrDefault(node.getId(), List.of());
-        Optional<DiscoveryNode> retiringNode = context.mlNodes.stream()
+        List<DiscoveryNode> safeNodes = context.mlNodes.stream()
             .filter(node -> hasReceivingNode(node, jobsOf.apply(node), context, loadByNodeId))
-            .min(
+            .sorted(
                 Comparator.comparingLong((DiscoveryNode node) -> jobsOf.apply(node).stream().mapToLong(JobDemand::memoryBytes).sum())
                     .thenComparingInt(node -> jobsOf.apply(node).size())
                     .thenComparing(DiscoveryNode::getName)
-            );
-        return retiringNode.map(node -> new Assessment(Denial.NONE, node)).orElseGet(() -> Assessment.denied(Denial.NO_RECEIVING_NODE));
+            )
+            .toList();
+        Map<String, Integer> costByNodeId = new HashMap<>();
+        context.mlNodes.forEach(node -> costByNodeId.put(node.getId(), UNSAFE_NODE_COST));
+        for (int rank = 0; rank < safeNodes.size(); rank++) {
+            costByNodeId.put(safeNodes.get(rank).getId(), Math.min(rank, UNSAFE_NODE_COST - 1));
+        }
+        List<NodeDeletionCost> costs = deletionCosts(context, node -> costByNodeId.get(node.getId()));
+        if (safeNodes.isEmpty()) {
+            return new Assessment(Denial.NO_RECEIVING_NODE, null, costs);
+        }
+        return new Assessment(Denial.NONE, safeNodes.get(0), costs);
+    }
+
+    /** No node is ranked: every node gets the same cost, which also overwrites costs sent earlier. */
+    private static Assessment unranked(Denial denial, MlAutoscalingContext context) {
+        return new Assessment(denial, null, deletionCosts(context, node -> 0));
+    }
+
+    private static List<NodeDeletionCost> deletionCosts(MlAutoscalingContext context, ToIntFunction<DiscoveryNode> costOf) {
+        return context.mlNodes.stream()
+            .sorted(Comparator.comparing(DiscoveryNode::getId))
+            .map(node -> new NodeDeletionCost(node.getId(), node.getName(), costOf.applyAsInt(node)))
+            .toList();
     }
 
     /**

@@ -18,6 +18,7 @@ import org.elasticsearch.cluster.node.DiscoveryNodeRole;
 import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.settings.ClusterSettings;
 import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.common.util.LazyInitializable;
 import org.elasticsearch.core.Tuple;
 import org.elasticsearch.xpack.core.ml.MlTasks;
 import org.elasticsearch.xpack.core.ml.action.OpenJobAction;
@@ -131,6 +132,11 @@ public final class MlAutoscalingResourceTracker {
         );
         var shuttingDownNodeIds = clusterState.metadata().nodeShutdowns().getAllNodeIds();
 
+        // The assessment feeds both the removal check and the deletion costs, and is computed at most once per call.
+        var assessment = new LazyInitializable<RemovalGuard.Assessment, RuntimeException>(
+            () -> RemovalGuard.assess(autoscalingContext, mlMemoryTracker, shuttingDownNodeIds, nodeLoadOf)
+        );
+
         getMemoryAndProcessors(
             autoscalingContext,
             mlMemoryTracker,
@@ -141,8 +147,12 @@ public final class MlAutoscalingResourceTracker {
             mlDummyAutoscalingEntity,
             clusterSettings.get(MachineLearning.ALLOCATED_PROCESSORS_SCALE),
             removalGuardGate,
-            () -> RemovalGuard.assess(autoscalingContext, mlMemoryTracker, shuttingDownNodeIds, nodeLoadOf).denial(),
-            listener
+            () -> assessment.getOrCompute().denial(),
+            listener.delegateFailureAndWrap(
+                (l, stats) -> l.onResponse(
+                    stats.withNodeDeletionCosts(removalGuardGate.deletionCosts(() -> assessment.getOrCompute().deletionCosts()))
+                )
+            )
         );
     }
 

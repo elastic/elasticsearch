@@ -427,7 +427,8 @@ public class MlAutoscalingResourceTrackerParameterizedTests extends ESTestCase {
             @Override
             public void onResponse(MlAutoscalingStats mlAutoscalingStats) {
                 executeCalled.set(true);
-                testCase.verificationListener.onResponse(mlAutoscalingStats);
+                // The cases compare the scaling fields. The deletion costs have their own tests.
+                testCase.verificationListener.onResponse(mlAutoscalingStats.withNodeDeletionCosts(List.of()));
             }
 
             @Override

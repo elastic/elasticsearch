@@ -10,8 +10,10 @@ package org.elasticsearch.xpack.ml.autoscaling;
 import org.apache.logging.log4j.Level;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.test.MockLog;
+import org.elasticsearch.xpack.core.ml.autoscaling.MlAutoscalingStats.NodeDeletionCost;
 import org.elasticsearch.xpack.ml.autoscaling.RemovalGuard.Denial;
 
+import java.util.List;
 import java.util.concurrent.atomic.AtomicLong;
 
 import static org.hamcrest.Matchers.equalTo;
@@ -48,6 +50,22 @@ public class RemovalGuardGateTests extends ESTestCase {
             assertThat(gate.allowRemoval(() -> { throw new IllegalStateException("test"); }), equalTo(false));
             mockLog.assertAllExpectationsMatched();
         }
+    }
+
+    public void testDeletionCostsAreDroppedWhenTheCheckFails() {
+        RemovalGuardGate gate = new RemovalGuardGate(randomBoolean(), now::get);
+        try (MockLog mockLog = MockLog.capture(RemovalGuardGate.class)) {
+            mockLog.addExpectation(
+                new MockLog.SeenEventExpectation("failure", LOGGER, Level.WARN, MARKER + " Checking*No node deletion costs are sent.")
+            );
+            assertThat(gate.deletionCosts(() -> { throw new IllegalStateException("test"); }), equalTo(List.of()));
+            mockLog.assertAllExpectationsMatched();
+        }
+    }
+
+    public void testDeletionCostsPassThrough() {
+        List<NodeDeletionCost> costs = List.of(new NodeDeletionCost("id", "name", 3));
+        assertThat(new RemovalGuardGate(randomBoolean(), now::get).deletionCosts(() -> costs), equalTo(costs));
     }
 
     public void testDenialIsLoggedWhenItStartsChangesAndEndsAndOnceInAWhile() {

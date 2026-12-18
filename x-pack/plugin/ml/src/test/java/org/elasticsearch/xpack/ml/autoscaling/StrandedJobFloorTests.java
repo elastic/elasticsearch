@@ -241,7 +241,8 @@ public class StrandedJobFloorTests extends ESTestCase {
             stats.wantedExtraModelMemoryBytes(),
             stats.wantedExtraProcessors(),
             stats.unwantedNodeMemoryBytesToRemove(),
-            stats.currentPerNodeMemoryOverheadBytes()
+            stats.currentPerNodeMemoryOverheadBytes(),
+            stats.nodeDeletionCosts()
         );
     }
 

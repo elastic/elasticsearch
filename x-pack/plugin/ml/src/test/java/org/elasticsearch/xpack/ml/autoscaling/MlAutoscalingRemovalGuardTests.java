@@ -29,6 +29,7 @@ import org.elasticsearch.xpack.core.ml.action.OpenJobAction;
 import org.elasticsearch.xpack.core.ml.action.StartDataFrameAnalyticsAction;
 import org.elasticsearch.xpack.core.ml.action.StartTrainedModelDeploymentAction;
 import org.elasticsearch.xpack.core.ml.autoscaling.MlAutoscalingStats;
+import org.elasticsearch.xpack.core.ml.autoscaling.MlAutoscalingStats.NodeDeletionCost;
 import org.elasticsearch.xpack.core.ml.inference.assignment.Priority;
 import org.elasticsearch.xpack.core.ml.inference.assignment.RoutingInfo;
 import org.elasticsearch.xpack.core.ml.inference.assignment.RoutingState;
@@ -47,8 +48,10 @@ import org.elasticsearch.xpack.ml.process.MlMemoryTracker;
 
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.stream.IntStream;
 
 import static org.elasticsearch.xpack.core.ml.MachineLearningField.USE_AUTO_MACHINE_MEMORY_PERCENT;
 import static org.elasticsearch.xpack.ml.MachineLearning.MAX_MACHINE_MEMORY_PERCENT;
@@ -289,7 +292,8 @@ public class MlAutoscalingRemovalGuardTests extends ESTestCase {
             base.wantedExtraModelMemoryBytes(),
             base.wantedExtraProcessors(),
             0L,
-            base.currentPerNodeMemoryOverheadBytes()
+            base.currentPerNodeMemoryOverheadBytes(),
+            base.nodeDeletionCosts()
         );
     }
 
@@ -472,6 +476,53 @@ public class MlAutoscalingRemovalGuardTests extends ESTestCase {
         var params = new OpenJobAction.JobParams(id);
         params.setJob(job);
         anomalyDetectionJob(id, nodeId, fraction(share), params);
+    }
+
+    /** The costs of the three nodes, in the order of the node ids. */
+    private static List<NodeDeletionCost> costs(int... costOfNode) {
+        return IntStream.range(0, costOfNode.length).mapToObj(i -> new NodeDeletionCost("node-" + i, "node-" + i, costOfNode[i])).toList();
+    }
+
+    public void testSafeNodesAreRankedByTheRetiringOrder() {
+        // Job memory to move: node-0 0.1, node-1 and node-2 0.3. The tie goes to the node name.
+        removableScenario();
+        assertThat(stats(RemovalGuardGate.NOOP).nodeDeletionCosts(), equalTo(costs(0, 1, 2)));
+    }
+
+    public void testUnsafeNodesGetTheHighestCost() {
+        // Node-0 cannot move its job to an old node. Node-1 and node-2 can swap jobs.
+        nodesWithOldConfigVersion.addAll(Set.of("node-1", "node-2"));
+        snapshotBoundJob("node-0-job", "node-0", 0.1);
+        jobs("node-1", 1, 0.3);
+        jobs("node-2", 1, 0.3);
+        assertThat(stats(RemovalGuardGate.NOOP).nodeDeletionCosts(), equalTo(costs(RemovalGuard.UNSAFE_NODE_COST, 0, 1)));
+    }
+
+    public void testEveryNodeIsUnsafe() {
+        reviewScenario();
+        assertThat(
+            stats(RemovalGuardGate.NOOP).nodeDeletionCosts(),
+            equalTo(costs(RemovalGuard.UNSAFE_NODE_COST, RemovalGuard.UNSAFE_NODE_COST, RemovalGuard.UNSAFE_NODE_COST))
+        );
+    }
+
+    public void testCostsDoNotDependOnTheFlag() {
+        removableScenario();
+        assertThat(stats(new RemovalGuardGate(true, () -> 0L)).nodeDeletionCosts(), equalTo(costs(0, 1, 2)));
+        assertThat(stats(new RemovalGuardGate(false, () -> 0L)).nodeDeletionCosts(), equalTo(costs(0, 1, 2)));
+    }
+
+    public void testNodesAreNotRankedWithoutAnythingToCheck() {
+        // Equal costs also overwrite the costs of an earlier scale-down.
+        assertThat(stats(RemovalGuardGate.NOOP).nodeDeletionCosts(), equalTo(costs(0, 0, 0)));
+        deployModel("node-0", fraction(0.1));
+        assertThat(stats(RemovalGuardGate.NOOP).nodeDeletionCosts(), equalTo(costs(0, 0, 0)));
+    }
+
+    public void testNodesAreNotRankedWhileDenied() {
+        removableScenario();
+        shutDown("node-1");
+        assertThat(stats(RemovalGuardGate.NOOP).nodeDeletionCosts(), equalTo(costs(0, 0, 0)));
     }
 
     public void testJobsNextToInferenceAreChecked() {

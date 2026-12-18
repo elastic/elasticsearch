@@ -12,8 +12,10 @@ import org.elasticsearch.action.ActionRequest;
 import org.elasticsearch.action.support.ActionFilters;
 import org.elasticsearch.action.support.TestPlainActionFuture;
 import org.elasticsearch.client.internal.Client;
+import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.bytes.BytesArray;
 import org.elasticsearch.common.util.concurrent.ThreadContext;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.inference.TaskType;
 import org.elasticsearch.inference.UnparsedModel;
@@ -23,6 +25,7 @@ import org.elasticsearch.threadpool.TestThreadPool;
 import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.transport.TransportService;
 import org.elasticsearch.xcontent.XContentType;
+import org.elasticsearch.xpack.core.inference.InferenceCaller;
 import org.elasticsearch.xpack.core.inference.InferenceContext;
 import org.elasticsearch.xpack.core.inference.InferenceContextTests;
 import org.elasticsearch.xpack.core.inference.action.BaseInferenceActionRequest;
@@ -33,6 +36,8 @@ import org.elasticsearch.xpack.core.inference.action.InferenceAction;
 import org.elasticsearch.xpack.core.inference.action.InferenceActionProxy;
 import org.elasticsearch.xpack.core.inference.action.RerankAction;
 import org.elasticsearch.xpack.core.inference.action.UnifiedCompletionAction;
+import org.elasticsearch.xpack.core.security.authc.AuthenticationTestHelper;
+import org.elasticsearch.xpack.core.security.user.User;
 import org.elasticsearch.xpack.inference.registry.ModelRegistry;
 import org.junit.After;
 import org.junit.Before;
@@ -40,6 +45,7 @@ import org.mockito.ArgumentCaptor;
 
 import java.util.Collections;
 import java.util.List;
+import java.util.Map;
 
 import static org.elasticsearch.xpack.core.ClientHelper.INFERENCE_ORIGIN;
 import static org.elasticsearch.xpack.core.inference.action.BaseInferenceActionRequest.TIMEOUT_NOT_DETERMINED;
@@ -73,6 +79,38 @@ public class TransportInferenceActionProxyTests extends ESTestCase {
     @After
     public void shutdownThreadPool() throws Exception {
         terminate(threadPool);
+    }
+
+    public void testSetsTheCallerOnTheRequest() throws Exception {
+        var user = new User("alice", Strings.EMPTY_ARRAY, null, "alice@example.com", Map.of(), true);
+        assertThat(callerSetOnRequest(user), is(new InferenceCaller("alice", "alice@example.com")));
+    }
+
+    public void testSetsNoCaller_WhenThereIsNoAuthentication() throws Exception {
+        assertThat(callerSetOnRequest(null), nullValue());
+    }
+
+    private InferenceCaller callerSetOnRequest(@Nullable User user) throws Exception {
+        var threadContext = threadPool.getThreadContext();
+
+        try (var ignored = threadContext.stashContext()) {
+            if (user != null) {
+                AuthenticationTestHelper.builder().realm().user(user).build(false).writeToContext(threadContext);
+            }
+            var request = new InferenceActionProxy.Request(
+                TaskType.CHAT_COMPLETION,
+                "id",
+                new BytesArray("{\"messages\": [{\"role\": \"user\", \"content\": \"hello\"}]}"),
+                XContentType.JSON,
+                null,
+                true,
+                InferenceContext.EMPTY_INSTANCE
+            );
+            action.doExecute(mock(Task.class), request, new TestPlainActionFuture<>());
+        }
+        var captor = ArgumentCaptor.forClass(UnifiedCompletionAction.Request.class);
+        verify(client).execute(eq(UnifiedCompletionAction.INSTANCE), captor.capture(), any());
+        return captor.getValue().getCaller();
     }
 
     public void testExecutesAUnifiedCompletionRequest_WhenTaskTypeIsChatCompletion_InRequest_TimeoutSpecified() {

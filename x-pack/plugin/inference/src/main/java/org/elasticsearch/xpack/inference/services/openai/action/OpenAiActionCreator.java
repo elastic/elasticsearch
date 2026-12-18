@@ -73,7 +73,8 @@ public class OpenAiActionCreator implements OpenAiActionVisitor {
 
     @Override
     public ExecutableAction create(OpenAiChatCompletionModel model, Map<String, Object> taskSettings) {
-        var overriddenModel = OpenAiChatCompletionModel.of(model, taskSettings);
+        var overriddenModel = OpenAiChatCompletionModel.of(model, taskSettings)
+            .withRequestUser(serviceComponents.threadPool().getThreadContext());
         var manager = new GenericRequestManager<>(
             serviceComponents.threadPool(),
             overriddenModel,

@@ -29,6 +29,7 @@ import org.elasticsearch.telemetry.metric.LongHistogram;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.transport.TransportService;
+import org.elasticsearch.xpack.core.inference.InferenceCaller;
 import org.elasticsearch.xpack.core.inference.InferenceContext;
 import org.elasticsearch.xpack.core.inference.InferenceContextTests;
 import org.elasticsearch.xpack.core.inference.action.BaseInferenceActionRequest;
@@ -351,6 +352,24 @@ public abstract class BaseTransportInferenceActionTestCase<Request extends BaseI
             anyLong(),
             eq(Map.of(SERVICE_ATTRIBUTE, serviceId, TASK_TYPE_ATTRIBUTE, taskType.toString(), STATUS_CODE_ATTRIBUTE, 200))
         );
+    }
+
+    public void testStoresTheCallerInTheThreadContext() {
+        var threadContext = new ThreadContext(Settings.EMPTY);
+        when(threadPool.getThreadContext()).thenReturn(threadContext);
+        mockInferenceEndpointRegistry(taskType);
+        mockService(listener -> listener.onResponse(mock()));
+
+        var caller = new InferenceCaller("alice", "alice@example.com");
+        Request request = createRequest();
+        when(request.getContext()).thenReturn(InferenceContext.EMPTY_INSTANCE);
+        when(request.getCaller()).thenReturn(caller);
+        when(request.getInferenceEntityId()).thenReturn(inferenceId);
+        when(request.getTaskType()).thenReturn(taskType);
+
+        action.doExecute(mock(), request, ActionListener.noop());
+
+        assertThat(InferenceCaller.get(threadContext), is(caller));
     }
 
     public void testAttributionHeadersPresentInThreadContextIfPresent() {

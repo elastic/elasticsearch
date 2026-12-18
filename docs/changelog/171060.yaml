@@ -1,0 +1,5 @@
+area: ES|QL
+issues: []
+pr: 171060
+summary: "ES|QL|DS: Simplify data source test API to 200/400"
+type: enhancement

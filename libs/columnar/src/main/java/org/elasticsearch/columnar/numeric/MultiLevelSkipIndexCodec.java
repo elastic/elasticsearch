@@ -14,6 +14,7 @@ import org.apache.lucene.store.ByteBuffersDataOutput;
 import org.apache.lucene.store.DataOutput;
 import org.apache.lucene.store.IndexInput;
 import org.apache.lucene.store.IndexOutput;
+import org.elasticsearch.columnar.substrate.BlockWindows;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
@@ -25,14 +26,14 @@ import java.util.List;
  * and doc-id range are recorded. Intervals are aggregated into a small tree so a range query can skip
  * whole subtrees whose bounds miss the query.
  *
- * <p>An interval normally holds {@link #INTERVAL_SIZE} documents, but a dense run of one constant value
- * is kept together in a single (larger) interval so constant columns stay maximally skippable. Level-0
- * entries are a fixed 29 bytes, which is what lets {@link NumericColumnSkipper} jump a level in a
- * constant number of bytes.
+ * <p>On a column written in document order, an interval is a slice of {@link #INTERVAL_SIZE} doc ids of a
+ * {@link BlockWindows block window}, or a run of whole windows. On any other column an interval holds
+ * {@link #INTERVAL_SIZE} documents, extended while it stays a dense run of one constant value. Level-0 entries are a
+ * fixed 29 bytes, which is what lets {@link NumericColumnSkipper} jump a level in a constant number of bytes.
  */
 public final class MultiLevelSkipIndexCodec implements SkipIndexCodec {
 
-    /** Documents per skip interval (before the constant-run extension). */
+    /** Documents per skip interval (before the constant-run extension), and doc ids per slice of a window. */
     public static final int INTERVAL_SIZE = 4096;
     /** Number of levels in the skip tree. */
     public static final int MAX_LEVEL = 4;
@@ -47,8 +48,8 @@ public final class MultiLevelSkipIndexCodec implements SkipIndexCodec {
     }
 
     @Override
-    public Writer writer() {
-        return new MultiLevelWriter();
+    public Writer writer(BlockWindows windows) {
+        return windows.docOrdered() ? new WindowWriter(windows) : new CountWriter();
     }
 
     @Override
@@ -56,11 +57,10 @@ public final class MultiLevelSkipIndexCodec implements SkipIndexCodec {
         return new NumericColumnSkipper(meta, data);
     }
 
-    /** The incremental {@link Writer}; skip bytes accumulate in {@link #buffer} until {@link #finish}. */
-    private static final class MultiLevelWriter implements Writer {
+    /** Buffers the encoded levels of the intervals it is given, and the column's totals, until {@link #finish}. */
+    private abstract static class IntervalWriter implements Writer {
         private final ByteBuffersDataOutput buffer = new ByteBuffersDataOutput();
         private final List<SkipAccumulator> accumulators = new ArrayList<>();
-        private SkipAccumulator accumulator;
 
         private long globalMaxValue = Long.MIN_VALUE;
         private long globalMinValue = Long.MAX_VALUE;
@@ -68,12 +68,12 @@ public final class MultiLevelSkipIndexCodec implements SkipIndexCodec {
         private int maxDocId = -1;
         private int globalMaxValueCount = 0;
 
-        private int currentDoc;
-        private int currentValueCount;
+        int currentDoc;
+        int currentValueCount;
         private int valueIndex;
 
         @Override
-        public void startDoc(int doc, int valueCount) {
+        public final void startDoc(int doc, int valueCount) {
             currentDoc = doc;
             currentValueCount = valueCount;
             valueIndex = 0;
@@ -81,41 +81,44 @@ public final class MultiLevelSkipIndexCodec implements SkipIndexCodec {
         }
 
         @Override
-        public void add(long value) {
+        public final void add(long value) {
             if (valueIndex == 0) {
-                // The interval boundary is decided from the document's first value.
-                if (accumulator != null && accumulator.isDone(currentValueCount, value, currentDoc)) {
-                    globalMaxValue = Math.max(globalMaxValue, accumulator.maxValue);
-                    globalMinValue = Math.min(globalMinValue, accumulator.minValue);
-                    globalDocCount += accumulator.docCount;
-                    maxDocId = accumulator.maxDocID;
-                    accumulator = null;
-                    if (accumulators.size() == MAX_ACCUMULATORS) {
-                        try {
-                            writeLevels(accumulators, buffer);
-                        } catch (IOException e) {
-                            throw new UncheckedIOException(e);
-                        }
-                        accumulators.clear();
-                    }
-                }
-                if (accumulator == null) {
-                    accumulator = new SkipAccumulator(currentDoc);
-                    accumulators.add(accumulator);
-                }
-                accumulator.nextDoc(currentDoc);
+                startValues(value);
             }
-            accumulator.accumulate(value);
             valueIndex++;
+            current().accumulate(value);
+        }
+
+        /** Places the current document, whose first value is {@code firstValue}, in an interval. */
+        abstract void startValues(long firstValue);
+
+        /** The interval the current document is in. */
+        abstract SkipAccumulator current();
+
+        /** Closes the intervals still open. */
+        abstract void flush();
+
+        /** Appends an interval, in document order. */
+        final void emit(SkipAccumulator interval) {
+            globalMaxValue = Math.max(globalMaxValue, interval.maxValue);
+            globalMinValue = Math.min(globalMinValue, interval.minValue);
+            globalDocCount += interval.docCount;
+            maxDocId = interval.maxDocID;
+            accumulators.add(interval);
+            if (accumulators.size() == MAX_ACCUMULATORS) {
+                try {
+                    writeLevels(accumulators, buffer);
+                } catch (IOException e) {
+                    throw new UncheckedIOException(e);
+                }
+                accumulators.clear();
+            }
         }
 
         @Override
-        public NumericColumnMetadata.Skipper finish(IndexOutput data) throws IOException {
+        public final NumericColumnMetadata.Skipper finish(IndexOutput data) throws IOException {
+            flush();
             if (accumulators.isEmpty() == false) {
-                globalMaxValue = Math.max(globalMaxValue, accumulator.maxValue);
-                globalMinValue = Math.min(globalMinValue, accumulator.minValue);
-                globalDocCount += accumulator.docCount;
-                maxDocId = accumulator.maxDocID;
                 writeLevels(accumulators, buffer);
             }
             final long start = data.getFilePointer();
@@ -130,6 +133,127 @@ public final class MultiLevelSkipIndexCodec implements SkipIndexCodec {
                 globalMaxValueCount,
                 MULTI_LEVEL_ID
             );
+        }
+    }
+
+    /** Intervals of {@link #INTERVAL_SIZE} documents, for a column not written in document order. */
+    private static final class CountWriter extends IntervalWriter {
+        private SkipAccumulator accumulator;
+
+        @Override
+        void startValues(long firstValue) {
+            // The interval boundary is decided from the document's first value.
+            if (accumulator != null && accumulator.isDone(currentValueCount, firstValue, currentDoc)) {
+                emit(accumulator);
+                accumulator = null;
+            }
+            if (accumulator == null) {
+                accumulator = new SkipAccumulator(currentDoc);
+            }
+            accumulator.nextDoc(currentDoc, currentValueCount);
+        }
+
+        @Override
+        SkipAccumulator current() {
+            return accumulator;
+        }
+
+        @Override
+        void flush() {
+            if (accumulator != null) {
+                emit(accumulator);
+                accumulator = null;
+            }
+        }
+    }
+
+    /**
+     * Intervals on the block windows, decided once a window is over: a window holding at least half an interval's
+     * documents gives an interval per slice, sparser windows share a run until it holds that many, and full windows of
+     * one constant value share a run.
+     */
+    private static final class WindowWriter extends IntervalWriter {
+        private final BlockWindows windows;
+        private final int sliceShift;
+        private final List<SkipAccumulator> slices = new ArrayList<>();
+        private int window = -1;
+        private int slice = -1;
+        /** A run of whole windows not written yet, or null. */
+        private SkipAccumulator run;
+        private boolean constantRun;
+
+        WindowWriter(BlockWindows windows) {
+            this.windows = windows;
+            this.sliceShift = Integer.numberOfTrailingZeros(Math.min(windows.size(), INTERVAL_SIZE));
+        }
+
+        @Override
+        void startValues(long firstValue) {
+            final int docWindow = windows.windowOf(currentDoc);
+            if (docWindow != window) {
+                closeWindow();
+                window = docWindow;
+            }
+            final int docSlice = currentDoc >>> sliceShift;
+            if (docSlice != slice) {
+                slices.add(new SkipAccumulator(currentDoc));
+                slice = docSlice;
+            }
+            current().nextDoc(currentDoc, currentValueCount);
+        }
+
+        @Override
+        SkipAccumulator current() {
+            return slices.getLast();
+        }
+
+        @Override
+        void flush() {
+            closeWindow();
+            closeRun();
+        }
+
+        private void closeWindow() {
+            if (slices.isEmpty()) {
+                return;
+            }
+            final SkipAccumulator whole = SkipAccumulator.merge(slices, 0, slices.size());
+            if (whole.docCount == windows.size() && whole.multiValued == false && whole.minValue == whole.maxValue) {
+                if (run == null || constantRun == false || run.minValue != whole.minValue || run.maxDocID + 1 != whole.minDocID) {
+                    closeRun();
+                    run = whole;
+                    constantRun = true;
+                } else {
+                    run.accumulate(whole);
+                }
+            } else if (whole.docCount >= INTERVAL_SIZE / 2) {
+                closeRun();
+                for (SkipAccumulator s : slices) {
+                    emit(s);
+                }
+            } else {
+                if (constantRun) {
+                    closeRun();
+                }
+                if (run == null) {
+                    run = whole;
+                } else {
+                    run.accumulate(whole);
+                }
+                if (run.docCount >= INTERVAL_SIZE / 2) {
+                    closeRun();
+                }
+            }
+            slices.clear();
+            slice = -1;
+        }
+
+        private void closeRun() {
+            if (run != null) {
+                emit(run);
+                run = null;
+            }
+            constantRun = false;
         }
     }
 
@@ -180,6 +304,7 @@ public final class MultiLevelSkipIndexCodec implements SkipIndexCodec {
         int minDocID;
         int maxDocID;
         int docCount;
+        boolean multiValued;
         long minValue = Long.MAX_VALUE;
         long maxValue = Long.MIN_VALUE;
 
@@ -205,11 +330,13 @@ public final class MultiLevelSkipIndexCodec implements SkipIndexCodec {
             minValue = Math.min(minValue, other.minValue);
             maxValue = Math.max(maxValue, other.maxValue);
             docCount += other.docCount;
+            multiValued |= other.multiValued;
         }
 
-        void nextDoc(int docID) {
+        void nextDoc(int docID, int valueCount) {
             maxDocID = docID;
             docCount++;
+            multiValued |= valueCount > 1;
         }
 
         static SkipAccumulator merge(List<SkipAccumulator> list, int index, int length) {

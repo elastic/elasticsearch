@@ -93,12 +93,8 @@ public class DirectIOIT extends ESIntegTestCase {
         return List.of(InternalSettingsPlugin.class, LocalStateDiskBBQ.class);
     }
 
-    private String indexVectors(boolean directIO) {
-        return indexVectors(directIO, false);
-    }
-
-    private String indexVectors(boolean directIO, boolean onDiskMerge) {
-        String indexName = "test-vectors-" + directIO + "-" + onDiskMerge;
+    private String indexVectors(boolean onDiskRescore, boolean onDiskMerge) {
+        String indexName = "test-vectors-" + onDiskRescore + "-" + onDiskMerge;
         assertAcked(
             prepareCreate(indexName).setSettings(Settings.builder().put(InternalSettingsPlugin.USE_COMPOUND_FILE.getKey(), false))
                 .setMapping(Strings.format("""
@@ -118,7 +114,7 @@ public class DirectIOIT extends ESIntegTestCase {
                         }
                       }
                     }
-                    """, type, directIO, onDiskMerge))
+                    """, type, onDiskRescore, onDiskMerge))
         );
         ensureGreen(indexName);
 
@@ -134,34 +130,6 @@ public class DirectIOIT extends ESIntegTestCase {
         var response = indicesAdmin().prepareGetFieldMappings(indexName).setFields("fooVector").get();
         var map = (Map<?, ?>) response.fieldMappings(indexName, "fooVector").sourceAsMap().get("fooVector");
         assertThat(((Map<?, ?>) map.get("index_options")).get("type"), is(equalTo(type)));
-    }
-
-    @TestLogging(value = "org.elasticsearch.index.store.FsDirectoryFactory:DEBUG", reason = "to capture trace logging for direct IO")
-    public void testDirectIOUsed() {
-        try (MockLog mockLog = MockLog.capture(FsDirectoryFactory.class)) {
-            // we're just looking for some evidence direct IO is used (or not)
-            MockLog.LoggingExpectation expectation = SUPPORTED
-                ? new MockLog.PatternSeenEventExpectation(
-                    "Direct IO used",
-                    FsDirectoryFactory.class.getCanonicalName(),
-                    Level.DEBUG,
-                    "Opening .*\\.vec with direct IO"
-                )
-                : new MockLog.PatternSeenEventExpectation(
-                    "Direct IO not used",
-                    FsDirectoryFactory.class.getCanonicalName(),
-                    Level.DEBUG,
-                    "Could not open .*\\.vec with direct IO"
-                );
-            mockLog.addExpectation(expectation);
-
-            String indexName = indexVectors(true);
-
-            // do a search
-            var knn = List.of(new KnnSearchBuilder("fooVector", VectorData.fromBytes(new byte[64]), 10, 20, 10f, null, null));
-            assertHitCount(prepareSearch(indexName).setKnnSearch(knn), 10);
-            mockLog.assertAllExpectationsMatched();
-        }
     }
 
     @TestLogging(value = "org.elasticsearch.index.store.FsDirectoryFactory:DEBUG", reason = "to capture trace logging for direct IO")
@@ -192,7 +160,7 @@ public class DirectIOIT extends ESIntegTestCase {
                 )
             );
 
-            String indexName = indexVectors(false, false);
+            String indexName = indexVectors(randomBoolean(), false);
 
             // do a search
             var knn = List.of(new KnnSearchBuilder("fooVector", VectorData.fromBytes(new byte[64]), 10, 20, 10f, null, null));
@@ -211,7 +179,7 @@ public class DirectIOIT extends ESIntegTestCase {
         try (MockLog mockLog = MockLog.capture(FsDirectoryFactory.class)) {
             // the plugin builds the bbq_disk format, so this is the path a real distribution takes: the merged raw
             // vector file is created with direct IO when the field asks for it (or the attempt is logged where the
-            // filesystem declines); rescoring is off
+            // filesystem declines)
             MockLog.LoggingExpectation expectation = SUPPORTED
                 ? new MockLog.PatternSeenEventExpectation(
                     "Direct IO used for the merge",
@@ -226,7 +194,7 @@ public class DirectIOIT extends ESIntegTestCase {
                     "Could not create .*\\.vec with direct IO"
                 );
             mockLog.addExpectation(expectation);
-            String indexName = indexVectors(false, true);
+            String indexName = indexVectors(randomBoolean(), true);
             indexDoc(indexName, "extra", "fooVector", IntStream.range(0, 64).mapToDouble(d -> randomFloat()).toArray());
             refresh();
             assertNoFailures(indicesAdmin().prepareForceMerge(indexName).setMaxNumSegments(1).get());

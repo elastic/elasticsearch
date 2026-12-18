@@ -36,13 +36,13 @@ public class HybridDirectoryMappingTests extends ESSingleNodeTestCase {
                 },
                 "rescored": {
                   "type": "dense_vector", "dims": 64,
-                  "index_options": { "type": "bbq_hnsw", "on_disk_rescore": true }
+                  "index_options": { "type": "bbq_hnsw", "on_disk_rescore": false }
                 },
                 "outer": {
                   "properties": {
                     "inner": {
                       "type": "dense_vector", "dims": 64,
-                      "index_options": { "type": "bbq_hnsw", "on_disk_merge": true, "on_disk_rescore": true }
+                      "index_options": { "type": "bbq_hnsw", "on_disk_merge": true, "on_disk_rescore": false }
                     }
                   }
                 },
@@ -50,10 +50,10 @@ public class HybridDirectoryMappingTests extends ESSingleNodeTestCase {
               }
             }""");
 
-        assertOptions(directory, "plain", false, false);
-        assertOptions(directory, "merged", false, true);
-        assertOptions(directory, "rescored", true, false);
-        assertOptions(directory, "outer.inner", true, true);
+        assertOptions(directory, "plain", true, false);
+        assertOptions(directory, "merged", true, true);
+        assertOptions(directory, "rescored", false, false);
+        assertOptions(directory, "outer.inner", false, true);
         assertNull(directory.vectorIndexOptions("text"));
         assertNull(directory.vectorIndexOptions("absent"));
     }
@@ -74,7 +74,7 @@ public class HybridDirectoryMappingTests extends ESSingleNodeTestCase {
               }
             }""").get();
 
-        assertOptions(directory, "added", false, true);
+        assertOptions(directory, "added", true, true);
     }
 
     /** Turning the options on and off again reaches the directory each time. */

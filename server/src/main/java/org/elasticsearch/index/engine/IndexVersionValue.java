@@ -19,10 +19,22 @@ final class IndexVersionValue extends VersionValue {
     private static final long RAM_BYTES_USED = RamUsageEstimator.shallowSizeOfInstance(IndexVersionValue.class);
 
     private final Translog.OperationLocation operationLocation;
+    // True when this entry records an in-place doc-values update rather than a newly indexed generation. Such an update patches the
+    // existing generation instead of creating a new one, so a reader that trails it is not behind a pending reindex.
+    private final boolean docValuesUpdate;
 
     IndexVersionValue(Translog.OperationLocation operationLocation, long version, long seqNo, long term) {
+        this(operationLocation, version, seqNo, term, false);
+    }
+
+    IndexVersionValue(Translog.OperationLocation operationLocation, long version, long seqNo, long term, boolean docValuesUpdate) {
         super(version, seqNo, term);
         this.operationLocation = operationLocation;
+        this.docValuesUpdate = docValuesUpdate;
+    }
+
+    boolean isDocValuesUpdate() {
+        return docValuesUpdate;
     }
 
     @Override
@@ -38,17 +50,27 @@ final class IndexVersionValue extends VersionValue {
         if (o == null || getClass() != o.getClass()) return false;
         if (super.equals(o) == false) return false;
         IndexVersionValue that = (IndexVersionValue) o;
-        return Objects.equals(operationLocation, that.operationLocation);
+        return docValuesUpdate == that.docValuesUpdate && Objects.equals(operationLocation, that.operationLocation);
     }
 
     @Override
     public int hashCode() {
-        return Objects.hash(super.hashCode(), operationLocation);
+        return Objects.hash(super.hashCode(), operationLocation, docValuesUpdate);
     }
 
     @Override
     public String toString() {
-        return "IndexVersionValue{version=" + version + ", seqNo=" + seqNo + ", term=" + term + ", location=" + operationLocation + '}';
+        return "IndexVersionValue{version="
+            + version
+            + ", seqNo="
+            + seqNo
+            + ", term="
+            + term
+            + ", location="
+            + operationLocation
+            + ", docValuesUpdate="
+            + docValuesUpdate
+            + '}';
     }
 
     @Override

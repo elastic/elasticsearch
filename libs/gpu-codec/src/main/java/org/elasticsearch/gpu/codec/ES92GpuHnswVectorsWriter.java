@@ -854,7 +854,7 @@ final class ES92GpuHnswVectorsWriter extends IndexingKnnVectorsWriter {
             fieldInfo.getVectorDimension()
         );
 
-        // bbq_hnsw's on_disk_rescore and on_disk_merge don't rule out the fast path: floatVectorValues reads sequentially,
+        // bbq_hnsw's on_disk_merge doesn't rule out the fast path: floatVectorValues reads sequentially,
         // for which the directory never uses direct I/O outside a merge context, so the merged raw vectors are mmapped.
         // With on_disk_merge they were written with direct I/O, so this read is cold, see the TODO in
         // ES97GpuHnswBBQVectorsFormat

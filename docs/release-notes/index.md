@@ -10,6 +10,8 @@ Review the changes, fixes, and more in each version of Elasticsearch.
 
 To check for security updates, go to [Security announcements for the Elastic stack](https://discuss.elastic.co/c/announcements/security-announcements/31).
 
+For Elastic's statement on post-quantum cryptography readiness and PQC support across the stack, see [Post-quantum security blog](https://www.elastic.co/blog/post-quantum-security-how-elastic-is-prepared).
+
 % Release notes include only features, enhancements, and fixes. Add breaking changes, deprecations, and known issues to the applicable release notes sections.
 
 % ## version.next [elasticsearch-next-release-notes]

@@ -14,6 +14,7 @@ import org.apache.lucene.util.BytesRef;
 import org.apache.lucene.util.BytesRefIterator;
 import org.apache.lucene.util.FixedBitSet;
 import org.elasticsearch.common.bytes.BytesReference;
+import org.elasticsearch.common.bytes.BytesReferenceCursor;
 import org.elasticsearch.common.bytes.ReleasableBytesReference;
 import org.elasticsearch.common.util.ByteUtils;
 import org.elasticsearch.plugins.internal.MeteringModel;
@@ -90,16 +91,16 @@ final class EscfFloatColumn extends EscfColumn {
     /** The cursor of a FLOAT column, which decodes the raw 4-byte slot of the row it is on. */
     static final class FloatCursor extends EscfColumnCursor {
 
+        private final BytesReferenceCursor data;
+
         FloatCursor(EscfFloatColumn column) {
             super(column);
+            this.data = column.dataCursor();
         }
 
         private FloatCursor(FloatCursor other) {
             super(other);
-        }
-
-        private EscfFloatColumn column() {
-            return (EscfFloatColumn) column;
+            this.data = other.data.copy();
         }
 
         @Override
@@ -109,7 +110,7 @@ final class EscfFloatColumn extends EscfColumn {
 
         /** The raw little-endian 4-byte slot of the current row: the value's {@link Float#floatToRawIntBits} bits. */
         int rawBits() {
-            return column().data.getIntLE(current() * Float.BYTES);
+            return data.getIntLE(current() * Float.BYTES);
         }
 
         @Override
@@ -244,6 +245,11 @@ final class EscfFloatColumn extends EscfColumn {
     @Override
     EscfColumn sliceInternal(int from, int count) {
         return new EscfFloatColumn(count, windowValidity(validity, from, count), data.slice(from * Float.BYTES, count * Float.BYTES));
+    }
+
+    @Override
+    BytesReference payload() {
+        return data;
     }
 
     @Override

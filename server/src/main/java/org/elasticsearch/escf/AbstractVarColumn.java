@@ -18,6 +18,7 @@ import org.apache.lucene.util.BytesRefIterator;
 import org.apache.lucene.util.FixedBitSet;
 import org.apache.lucene.util.IntsRef;
 import org.elasticsearch.common.bytes.BytesReference;
+import org.elasticsearch.common.bytes.BytesReferenceCursor;
 import org.elasticsearch.common.bytes.ReleasableBytesReference;
 import org.elasticsearch.plugins.internal.MeteringModel;
 import org.elasticsearch.sourcebatch.SourceValueType;
@@ -94,12 +95,16 @@ abstract class AbstractVarColumn extends EscfColumn {
     /** The cursor of a STRING or BINARY column, which reads the payload of the row it is on between its offset fence posts. */
     static final class VarCursor extends EscfColumnCursor {
 
+        private final BytesReferenceCursor data;
+
         VarCursor(AbstractVarColumn column) {
             super(column);
+            this.data = column.dataCursor();
         }
 
         private VarCursor(VarCursor other) {
             super(other);
+            this.data = other.data.copy();
         }
 
         private AbstractVarColumn column() {
@@ -114,13 +119,9 @@ abstract class AbstractVarColumn extends EscfColumn {
         @Override
         public BytesRef binaryValue(BytesRef scratch) {
             final int row = current();
-            final AbstractVarColumn column = column();
-            final int off = intAt(column.offsets, row);
-            // TODO: benchmark and potentially optimize this:
-            // * we should return the scratch, repointed at the value, to keep this allocation free, once BytesReference supports that
-            // * we should consider adding a cursor over BytesReference to more efficiently traverse the pages as we do it only ascending
-            // here
-            return column.data.slice(off, intAt(column.offsets, row + 1) - off).toBytesRef();
+            final IntsRef offsets = column().offsets;
+            final int off = intAt(offsets, row);
+            return data.bytesRef(off, intAt(offsets, row + 1) - off, scratch);
         }
 
         @Override
@@ -128,7 +129,8 @@ abstract class AbstractVarColumn extends EscfColumn {
             if (column.constantTypeByte != SourceValueType.STRING) {
                 throw notA("string");
             }
-            // The new BytesRef() here shouldn't matter as after inlining it won't escape and will be scalar replaced
+            // The new BytesRef() here shouldn't matter as after inlining it won't escape and will be scalar replaced, unless the JIT
+            // did not inline BytesReferenceCursor#bytesRefSpanning, which values spanning pages go through, as then it escapes there
             final BytesRef ref = binaryValue(new BytesRef());
             return new Text(new XContentString.UTF8Bytes(ref.bytes, ref.offset, ref.length));
         }
@@ -205,6 +207,11 @@ abstract class AbstractVarColumn extends EscfColumn {
     final EscfColumn sliceInternal(int from, int count) {
         // data is kept full/shared; the slice is expressed by adjusting dataOffsets.offset.
         return newSlice(count, windowValidity(validity, from, count), data, sliceOffsets(offsets, from, count));
+    }
+
+    @Override
+    final BytesReference payload() {
+        return data;
     }
 
     @Override

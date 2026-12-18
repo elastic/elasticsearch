@@ -1,0 +1,5 @@
+area: Security
+issues: []
+pr: 171134
+summary: Upgrade json-smart to 2.6.1
+type: upgrade

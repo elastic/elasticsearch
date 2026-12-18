@@ -11,11 +11,13 @@ package org.elasticsearch.search.scheduling;
 
 import org.elasticsearch.core.Releasable;
 import org.elasticsearch.core.Releasables;
+import org.elasticsearch.tasks.Task;
 import org.elasticsearch.telemetry.metric.LongAsyncGauge;
 import org.elasticsearch.telemetry.metric.LongHistogram;
 import org.elasticsearch.telemetry.metric.MeterRegistry;
 
 import java.util.List;
+import java.util.Map;
 import java.util.stream.IntStream;
 import java.util.stream.Stream;
 
@@ -24,6 +26,10 @@ import java.util.stream.Stream;
  * whose coordination part is still open. The memory gauge is the total bytes all queries on this node hold through
  * their query circuit breakers, which leaves out bytes charged straight to the node request breaker. The histogram is
  * the most bytes one query held at once, recorded once when that query is forgotten.
+ * <p>
+ * Each series carries {@link #LANGUAGE_ATTRIBUTE}. The values are the ones the shared query metrics use: {@link #DSL}
+ * for {@code _search} and {@link #ESQL} for ES|QL. A series is the part of the node total for that language, so the
+ * series add up to the value admission reads.
  */
 public final class QueryAdmissionMetrics implements Releasable {
 
@@ -36,6 +42,25 @@ public final class QueryAdmissionMetrics implements Releasable {
     public static final String COORDINATING_QUERIES_CURRENT = "es.query.admission.coordinating_queries.current";
     public static final String MEMORY_USAGE = "es.query.admission.memory.usage";
     public static final String MEMORY_PEAK_HISTOGRAM = "es.query.admission.memory.peak.histogram";
+
+    /** Query language, {@link #DSL} or {@link #ESQL}. The same attribute the shared {@code es.query.*} metrics use. */
+    public static final String LANGUAGE_ATTRIBUTE = "es_query_language";
+    /** {@code _search}. */
+    public static final String DSL = "dsl";
+    /** ES|QL. */
+    public static final String ESQL = "esql";
+
+    /**
+     * The language of {@code task}, from its action. An action under {@code /esql} is {@link #ESQL}; every other
+     * admitted action, including {@code _search}, is {@link #DSL}.
+     */
+    public static String languageOf(Task task) {
+        String action = task.getAction();
+        if (action != null && action.contains("/esql")) {
+            return ESQL;
+        }
+        return DSL;
+    }
 
     private final LongAsyncGauge coordinatingQueriesCurrent;
     private final LongAsyncGauge memoryUsage;
@@ -56,19 +81,19 @@ public final class QueryAdmissionMetrics implements Releasable {
             "By",
             QUERY_PEAK_MEMORY_BUCKETS
         );
-        scheduler.onQueryForgotten(queryPeakMemory::record);
+        scheduler.onQueryForgotten((peak, language) -> queryPeakMemory.record(peak, Map.of(LANGUAGE_ATTRIBUTE, language)));
         return new QueryAdmissionMetrics(
             meterRegistry.registerLongAsyncGauge(
                 COORDINATING_QUERIES_CURRENT,
-                "Coordinating queries whose coordination part is still open on this node",
+                "Coordinating queries whose coordination part is still open on this node, by query language",
                 "count",
-                () -> scheduler.coordinatingQueries()
+                scheduler::recordCoordinatingQueries
             ),
             meterRegistry.registerLongAsyncGauge(
                 MEMORY_USAGE,
-                "Total bytes all queries on this node hold through their query circuit breakers",
+                "Total bytes all queries on this node hold through their query circuit breakers, by query language",
                 "By",
-                () -> scheduler.memoryBytes()
+                scheduler::recordQueryMemory
             )
         );
     }

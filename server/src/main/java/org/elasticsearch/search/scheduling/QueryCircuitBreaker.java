@@ -32,6 +32,7 @@ final class QueryCircuitBreaker implements CircuitBreaker {
     private final AtomicLong peak = new AtomicLong();
     private final LongAdder totalMemory;
     private final LongAdder effectiveMemory;
+    private final LongAdder languageMemory;
     private final Runnable onReleased;
 
     /**
@@ -48,9 +49,23 @@ final class QueryCircuitBreaker implements CircuitBreaker {
      * @param onReleased      called when a release leaves the query with no bytes
      */
     QueryCircuitBreaker(CircuitBreaker parent, LongAdder totalMemory, LongAdder effectiveMemory, Runnable onReleased) {
+        this(parent, totalMemory, effectiveMemory, new LongAdder(), onReleased);
+    }
+
+    /**
+     * @param languageMemory the bytes queries of one language hold, a part of {@code totalMemory}
+     */
+    QueryCircuitBreaker(
+        CircuitBreaker parent,
+        LongAdder totalMemory,
+        LongAdder effectiveMemory,
+        LongAdder languageMemory,
+        Runnable onReleased
+    ) {
         this.parent = parent;
         this.totalMemory = totalMemory;
         this.effectiveMemory = effectiveMemory;
+        this.languageMemory = languageMemory;
         this.onReleased = onReleased;
     }
 
@@ -112,6 +127,7 @@ final class QueryCircuitBreaker implements CircuitBreaker {
             // Debit totalMemory before updating used so every concurrent release's adder debit
             // happens-before the used update that reaches 0 and triggers onReleased.
             totalMemory.add(bytes);
+            languageMemory.add(bytes);
         }
         final long current;
         synchronized (stateLock) {
@@ -126,6 +142,7 @@ final class QueryCircuitBreaker implements CircuitBreaker {
         assert current >= 0 : "the query released more than it charged: " + current;
         if (bytes > 0) {
             totalMemory.add(bytes);
+            languageMemory.add(bytes);
             updatePeak(current);
         } else if (bytes < 0 && current == 0) {
             onReleased.run();

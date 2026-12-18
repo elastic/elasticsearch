@@ -3447,14 +3447,14 @@ public class SearchService extends AbstractLifecycleComponent implements IndexEv
      * Opens a part of the query that {@code task} runs for. It closes at the latest when {@code task} is removed.
      */
     public QueryScheduler.QueryPart queryPart(Task task) {
-        return queryScheduler.part(queryId(task), task.getId());
+        return queryScheduler.part(queryId(task), task.getId(), QueryAdmissionMetrics.languageOf(task));
     }
 
     /**
      * Opens a part of the query {@code queryId}. It closes at the latest when {@code owner} is removed.
      */
     public QueryScheduler.QueryPart queryPart(TaskId queryId, Task owner) {
-        return queryScheduler.part(queryId, owner.getId());
+        return queryScheduler.part(queryId, owner.getId(), QueryAdmissionMetrics.languageOf(owner));
     }
 
     /**
@@ -3471,7 +3471,7 @@ public class SearchService extends AbstractLifecycleComponent implements IndexEv
         String localNodeId = clusterService.localNode().getId();
         TaskId queryId = new TaskId(localNodeId, task.getId());
         if (hasTrackedLocalAncestor(task)) {
-            return queryScheduler.coordinate(queryId, task.getId());
+            return queryScheduler.coordinate(queryId, task.getId(), QueryAdmissionMetrics.languageOf(task));
         }
         return queryScheduler.admit(queryId, task);
     }

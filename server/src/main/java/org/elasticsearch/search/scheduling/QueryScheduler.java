@@ -27,6 +27,7 @@ import org.elasticsearch.monitor.jvm.JvmInfo;
 import org.elasticsearch.tasks.CancellableTask;
 import org.elasticsearch.tasks.RemovedTaskListener;
 import org.elasticsearch.tasks.TaskId;
+import org.elasticsearch.telemetry.metric.LongAsyncMeasurement;
 import org.elasticsearch.threadpool.Scheduler;
 
 import java.util.ArrayDeque;
@@ -43,7 +44,6 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.atomic.LongAdder;
 import java.util.function.BooleanSupplier;
-import java.util.function.LongConsumer;
 import java.util.function.LongPredicate;
 import java.util.function.LongSupplier;
 
@@ -138,8 +138,10 @@ public final class QueryScheduler {
     private final LongAdder effectiveMemory = new LongAdder();
     /** Queries this node coordinates, admitted or exempt, whose coordination part is still open. */
     private final AtomicInteger coordinatingQueries = new AtomicInteger();
+    /** The same counts and bytes as the node totals, split by query language. */
+    private final ConcurrentHashMap<String, LanguageTotals> byLanguage = new ConcurrentHashMap<>();
     /** Records a query's peak bytes once, when the query is forgotten. */
-    private volatile LongConsumer queryPeak = value -> {};
+    private volatile ForgottenQuery queryPeak = (peak, language) -> {};
     /** {@code -1} does not limit how many coordinating queries may be reserved. */
     private volatile int maxInFlightQueries = -1;
     /** Byte limit for memory charged through query circuit breakers. {@code -1} does not limit them. */
@@ -215,6 +217,9 @@ public final class QueryScheduler {
         this.timeoutScheduler = timeoutScheduler;
         this.isOwnerLive = isOwnerLive;
         this.totalMemory = totalMemory;
+        // both series exist before any query, so a node with no ES|QL still reports that language as zero
+        languageTotals(QueryAdmissionMetrics.DSL);
+        languageTotals(QueryAdmissionMetrics.ESQL);
     }
 
     /**
@@ -259,7 +264,14 @@ public final class QueryScheduler {
      * Removing the owner after the part opened closes it too.
      */
     public QueryPart part(TaskId queryId, long ownerId) {
-        return openPart(queryId, ownerId, false, 0L);
+        return part(queryId, ownerId, QueryAdmissionMetrics.DSL);
+    }
+
+    /**
+     * Opens a part of the query {@code queryId} for {@code language}. The first part of a query sets its language.
+     */
+    public QueryPart part(TaskId queryId, long ownerId, String language) {
+        return openPart(queryId, ownerId, false, 0L, language);
     }
 
     /**
@@ -267,8 +279,15 @@ public final class QueryScheduler {
      * ancestor uses this, so the count can pass the limit. The count ends when this part closes.
      */
     public QueryPart coordinate(TaskId queryId, long ownerId) {
+        return coordinate(queryId, ownerId, QueryAdmissionMetrics.DSL);
+    }
+
+    /**
+     * {@link #coordinate(TaskId, long)} for a query of {@code language}.
+     */
+    public QueryPart coordinate(TaskId queryId, long ownerId, String language) {
         coordinatingQueries.incrementAndGet();
-        return openPart(queryId, ownerId, true, 0L);
+        return openPart(queryId, ownerId, true, 0L, language);
     }
 
     /**
@@ -325,7 +344,7 @@ public final class QueryScheduler {
             int current = coordinatingQueries.get();
             while (current < maxQueries) {
                 if (coordinatingQueries.compareAndSet(current, current + 1)) {
-                    return openPart(queryId, ownerId, true, 0L);
+                    return openPart(queryId, ownerId, true, 0L, QueryAdmissionMetrics.languageOf(task));
                 }
                 current = coordinatingQueries.get();
             }
@@ -335,7 +354,7 @@ public final class QueryScheduler {
             );
         }
         coordinatingQueries.incrementAndGet();
-        return openPart(queryId, ownerId, true, 0L);
+        return openPart(queryId, ownerId, true, 0L, QueryAdmissionMetrics.languageOf(task));
     }
 
     /**
@@ -408,7 +427,7 @@ public final class QueryScheduler {
             } else if (maxMemory < 0) {
                 waiterCount = waiterCount - 1;
                 waiter = null;
-                QueryPart part = openPartWithTicketLocked(queryId, task.getId(), 0L);
+                QueryPart part = openPartWithTicketLocked(queryId, task, 0L);
                 if (isOwnerLive.test(task.getId()) == false) {
                     partToClose = part;
                     immediatePart = null;
@@ -429,7 +448,7 @@ public final class QueryScheduler {
                 waiterCount = waiterCount - 1;
                 waiter = null;
                 long ticket = Math.min(estimatedBytes, maxMemory);
-                QueryPart part = openPartWithTicketLocked(queryId, task.getId(), ticket);
+                QueryPart part = openPartWithTicketLocked(queryId, task, ticket);
                 if (isOwnerLive.test(task.getId()) == false) {
                     partToClose = part;
                     immediatePart = null;
@@ -519,8 +538,8 @@ public final class QueryScheduler {
         deliver(toFail);
     }
 
-    private QueryPart openPartWithTicketLocked(TaskId queryId, long ownerId, long ticketBytes) {
-        QueryPart part = openPart(queryId, ownerId, false, ticketBytes);
+    private QueryPart openPartWithTicketLocked(TaskId queryId, org.elasticsearch.tasks.Task task, long ticketBytes) {
+        QueryPart part = openPart(queryId, task.getId(), false, ticketBytes, QueryAdmissionMetrics.languageOf(task));
         if (ticketBytes > 0) {
             part.query.ticketBytes += ticketBytes;
             part.breaker.setTicket(part.query.ticketBytes);
@@ -616,7 +635,7 @@ public final class QueryScheduler {
             waiterCount = waiterCount - 1;
             // Register the part in partsByOwner before removing head from waitersByOwner so lock-free owner removal
             // never misses the handoff.
-            QueryPart part = openPartWithTicketLocked(head.queryId, head.task.getId(), ticket);
+            QueryPart part = openPartWithTicketLocked(head.queryId, head.task, ticket);
             removeWaiterForOwnerLocked(head);
             if (outcomes == null) {
                 outcomes = new ArrayList<>(1);
@@ -810,7 +829,7 @@ public final class QueryScheduler {
         return effectiveMemory.sum();
     }
 
-    private QueryPart openPart(TaskId queryId, long ownerId, boolean coordinatedByThisNode, long ticketBytes) {
+    private QueryPart openPart(TaskId queryId, long ownerId, boolean coordinatedByThisNode, long ticketBytes, String language) {
         assert queryId.isSet() : "query id must be set";
         QueryPart part = new QueryPart(ownerId, coordinatedByThisNode, ticketBytes);
         while (true) {
@@ -821,9 +840,17 @@ public final class QueryScheduler {
                     queries.remove(queryId, query);
                     continue;
                 }
+                if (query.language == null) {
+                    query.language = language;
+                    query.languageTotals = languageTotals(language);
+                } else {
+                    assert query.language.equals(language) : "query [" + queryId + "] is [" + query.language + "] and [" + language + "]";
+                }
                 if (coordinatedByThisNode) {
                     assert query.coordinatedByThisNode == false : "query [" + queryId + "] is already coordinated by this node";
                     query.coordinatedByThisNode = true;
+                    int added = query.languageTotals.coordinating.incrementAndGet();
+                    assert added > 0 : added;
                 }
                 query.openParts++;
                 if (query.breaker == null) {
@@ -831,6 +858,7 @@ public final class QueryScheduler {
                         requestBreaker,
                         totalMemory,
                         effectiveMemory,
+                        query.languageTotals.memory,
                         () -> onQueryMemoryReleased(query)
                     );
                 }
@@ -946,8 +974,44 @@ public final class QueryScheduler {
     /**
      * Where a query's peak bytes are recorded once {@link #untrack} forgets it.
      */
-    void onQueryForgotten(LongConsumer queryPeak) {
+    void onQueryForgotten(ForgottenQuery queryPeak) {
         this.queryPeak = queryPeak;
+    }
+
+    /**
+     * Reports {@link #coordinatingQueries()} split by {@link QueryAdmissionMetrics#LANGUAGE_ATTRIBUTE}. The series add
+     * up to that count.
+     */
+    public void recordCoordinatingQueries(LongAsyncMeasurement measurement) {
+        for (var language : byLanguage.entrySet()) {
+            measurement.record(language.getValue().coordinating.get(), Map.of(QueryAdmissionMetrics.LANGUAGE_ATTRIBUTE, language.getKey()));
+        }
+    }
+
+    /**
+     * Reports {@link #memoryBytes()} split by {@link QueryAdmissionMetrics#LANGUAGE_ATTRIBUTE}. The series add up to
+     * that total.
+     */
+    public void recordQueryMemory(LongAsyncMeasurement measurement) {
+        for (var language : byLanguage.entrySet()) {
+            measurement.record(language.getValue().memory.sum(), Map.of(QueryAdmissionMetrics.LANGUAGE_ATTRIBUTE, language.getKey()));
+        }
+    }
+
+    private LanguageTotals languageTotals(String language) {
+        return byLanguage.computeIfAbsent(language, ignored -> new LanguageTotals());
+    }
+
+    /** The coordinating count and query-breaker bytes of one query language. */
+    private static final class LanguageTotals {
+        final AtomicInteger coordinating = new AtomicInteger();
+        final LongAdder memory = new LongAdder();
+    }
+
+    /** Records one forgotten query's peak bytes and its language. */
+    @FunctionalInterface
+    interface ForgottenQuery {
+        void record(long peakBytes, String language);
     }
 
     /**
@@ -957,11 +1021,13 @@ public final class QueryScheduler {
     private void untrack(Query query) {
         queries.remove(query.id, query);
         long peak;
+        String language;
         synchronized (query) {
             peak = query.breaker == null ? -1 : query.breaker.peakBytes();
+            language = query.language;
         }
         if (peak >= 0) {
-            queryPeak.accept(peak);
+            queryPeak.record(peak, language);
         }
     }
 
@@ -1127,6 +1193,8 @@ public final class QueryScheduler {
                 if (holdsAdmissionSlot) {
                     int left = coordinatingQueries.decrementAndGet();
                     assert left >= 0 : left;
+                    int languageLeft = query.languageTotals.coordinating.decrementAndGet();
+                    assert languageLeft >= 0 : languageLeft;
                 }
                 forget = query.forgetIfIdle();
             }
@@ -1341,6 +1409,10 @@ public final class QueryScheduler {
         int openParts;
         /** Whether a coordination part was opened for this query on this node. */
         boolean coordinatedByThisNode;
+        /** Set by the first part. {@link QueryAdmissionMetrics#DSL} or {@link QueryAdmissionMetrics#ESQL}. */
+        String language;
+        /** The per-language counters of {@link #language}. */
+        LanguageTotals languageTotals;
         /** Whether the query had no task, no open part and no memory left, and is no longer tracked. */
         boolean forgotten;
         /** Created by its first part. */

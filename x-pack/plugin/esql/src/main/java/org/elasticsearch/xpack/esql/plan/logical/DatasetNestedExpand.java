@@ -44,12 +44,6 @@ public final class DatasetNestedExpand extends AbstractNestedExpand implements P
         return column;
     }
 
-    /** Only the dataset's scan reads the elements, so the expansion stays with the scan. */
-    @Override
-    public String mustRunWhere() {
-        return "where the dataset is read";
-    }
-
     @Override
     public DatasetNestedExpand with(List<Attribute> newExpanded, List<String> newPaths) {
         return new DatasetNestedExpand(source(), child(), column, newExpanded, newPaths);

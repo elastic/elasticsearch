@@ -48,12 +48,6 @@ public abstract class AbstractNestedExpand extends UnaryPlan implements SortAgno
     /** Whether the expansion puts its child columns in the place of {@code attribute}. */
     protected abstract boolean replaces(Attribute attribute);
 
-    /**
-     * Where the command must run. It fills the error for a plan that puts the command after one that runs on the
-     * coordinator, such as {@code NESTED_EXPAND must run on the data nodes, so it cannot follow [LIMIT 2]}.
-     */
-    public abstract String mustRunWhere();
-
     @Override
     public List<Attribute> output() {
         if (output == null) {

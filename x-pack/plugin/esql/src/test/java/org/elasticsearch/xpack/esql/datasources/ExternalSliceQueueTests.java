@@ -2237,4 +2237,220 @@ public class ExternalSliceQueueTests extends ESTestCase {
             assertSame(failure, expectThrows(AssertionError.class, action::run));
         }
     }
+
+    public void testSkipPlanStopsNextSplitAndRefillViaCloseDistinctFromSplitThresholdSkip() throws Exception {
+        SharedNumericThreshold.Supplier supplier = new SharedNumericThreshold.Supplier(true, false);
+        try (SharedNumericThreshold threshold = supplier.get()) {
+            DynamicThreshold dynamic = new DynamicThreshold("v", ElementType.LONG, true, false, threshold);
+            AtomicInteger pageLeaseReleased = new AtomicInteger();
+            AtomicInteger listCalls = new AtomicInteger();
+            ExternalSliceQueue queue = new ExternalSliceQueue(
+                List.of(
+                    splitWithLongRange("s3://bucket/a.parquet", "v", 1L, 5L),
+                    splitWithLongRange("s3://bucket/b.parquet", "v", 10L, 15L),
+                    splitWithLongRange("s3://bucket/c.parquet", "v", 20L, 30L)
+                ),
+                continuation("tok-1", null, pageLeaseReleased::incrementAndGet),
+                1,
+                0
+            );
+            queue.reorder(SplitThresholdSkip.bestFirstOrder("v", ElementType.LONG, true, false));
+            queue.setThresholdSkip(split -> SplitThresholdSkip.dominated(split, dynamic));
+            queue.setSkipPlan(threshold::noFurtherCandidates);
+            queue.setRefill((cont, cancelled, listener) -> {
+                listCalls.incrementAndGet();
+                listener.onResponse(pageOf("s3://bucket/c.parquet", null));
+            });
+
+            assertNotNull(queue.nextSplit());
+            assertEquals("lease stays held while b.parquet remains pending", 0, pageLeaseReleased.get());
+
+            threshold.markNoFurtherCandidates();
+            assertNull("skipPlan must stop before draining b.parquet", queue.nextSplit());
+            assertTrue("nextSplits must return empty after skipPlan", queue.nextSplits(2).isEmpty());
+            assertEquals(
+                "TopN page-stop must close queue instead of counting pending splits as SplitThresholdSkip",
+                0,
+                queue.skippedByThreshold()
+            );
+            assertTrue("refill with skipPlan must settle immediately", queue.refill(() -> false).isDone());
+            assertEquals("skipPlan must not issue subsequent LISTs", 0, listCalls.get());
+            assertEquals("queue.close() must refund held page lease", 1, pageLeaseReleased.get());
+            assertEquals(0, queue.remaining());
+            assertEquals(0, queue.residentFiles());
+            assertFalse(queue.hasContinuation());
+        }
+    }
+
+    public void testLowWaterKickWithJoinedWaiterSettlesCleanlyOnExplicitCloseAndLateCancel() throws Exception {
+        AtomicInteger pageLeaseReleased = new AtomicInteger();
+        AtomicBoolean lateTaskCancel = new AtomicBoolean(false);
+        ExternalSliceQueue queue = new ExternalSliceQueue(
+            List.of(fileSplit("s3://bucket/a.parquet"), fileSplit("s3://bucket/b.parquet")),
+            continuation("tok-1", null, pageLeaseReleased::incrementAndGet),
+            1,
+            0
+        );
+        queue.setCancelled(lateTaskCancel::get);
+        AtomicReference<BooleanSupplier> recordedCancelled = new AtomicReference<>();
+        AtomicReference<ActionListener<SplitDiscoveryResult>> callback = new AtomicReference<>();
+        queue.setRefill((cont, cancelled, listener) -> {
+            recordedCancelled.set(cancelled);
+            callback.set(listener);
+        });
+
+        assertNotNull(queue.nextSplit());
+        assertTrue("low-water poll must start refill", queue.isRefillInFlight());
+        assertEquals("page lease must stay held while b.parquet remains pending", 0, pageLeaseReleased.get());
+
+        PlainActionFuture<Void> joinedWaiter = new PlainActionFuture<>();
+        queue.refill(() -> false).addListener(joinedWaiter);
+        assertFalse(joinedWaiter.isDone());
+
+        queue.close();
+        assertEquals("close must release held page lease", 1, pageLeaseReleased.get());
+        assertEquals(0, queue.residentFiles());
+        assertEquals(0, queue.remaining());
+        assertTrue("in-flight refill cancellation signal must observe close", recordedCancelled.get().getAsBoolean());
+
+        callback.get().onFailure(new TaskCancelledException("cancelled"));
+        assertTrue("joined waiter must settle on late cancellation callback", joinedWaiter.isDone());
+        assertNull("explicit close must not fail joined waiter as cancelled", joinedWaiter.actionGet(1, TimeUnit.SECONDS));
+    }
+
+    public void testSkipPlanThrowingCloseSettlesDemandRefillListener() throws Exception {
+        for (Throwable failure : new Throwable[] { new RuntimeException("abort boom"), new AssertionError("abort assert boom") }) {
+            // 1. finishAppend drop path on skipPlan:
+            AtomicInteger finishFanOut = new AtomicInteger(), finishPageLease = new AtomicInteger();
+            AtomicBoolean finishSkip = new AtomicBoolean(false);
+            ExternalSliceQueue finishQueue = new ExternalSliceQueue(
+                List.of(),
+                continuation("tok-1", finishFanOut::incrementAndGet, finishPageLease::incrementAndGet),
+                1,
+                0
+            );
+            finishQueue.setSkipPlan(finishSkip::get);
+            AtomicReference<ActionListener<SplitDiscoveryResult>> finishCallback = new AtomicReference<>();
+            finishQueue.setRefill((cont, cancelled, listener) -> {
+                finishQueue.registerPrefetchCancel(throwingAbortHook(failure));
+                finishCallback.set(listener);
+            });
+            PlainActionFuture<Void> finishWaiter = new PlainActionFuture<>();
+            finishQueue.refill(() -> false).addListener(finishWaiter);
+            finishSkip.set(true);
+            runExpectingAbortFailure(failure, () -> finishCallback.get().onResponse(pageOf("s3://bucket/drop.parquet", null)));
+            assertEquals(1, finishFanOut.get());
+            assertEquals(1, finishPageLease.get());
+            assertTrue("demand refill waiter must settle when finishAppend close throws", finishWaiter.isDone());
+            assertNull(finishWaiter.actionGet(1, TimeUnit.SECONDS));
+
+            // 2. handleAsyncRefillFailure path on skipPlan:
+            AtomicInteger failFanOut = new AtomicInteger(), failPageLease = new AtomicInteger();
+            AtomicBoolean failSkip = new AtomicBoolean(false);
+            ExternalSliceQueue cancelQueue = new ExternalSliceQueue(
+                List.of(),
+                continuation("tok-2", failFanOut::incrementAndGet, failPageLease::incrementAndGet),
+                1,
+                0
+            );
+            cancelQueue.setSkipPlan(failSkip::get);
+            AtomicReference<ActionListener<SplitDiscoveryResult>> cancelCallback = new AtomicReference<>();
+            cancelQueue.setRefill((cont, cancelled, listener) -> {
+                cancelQueue.registerPrefetchCancel(throwingAbortHook(failure));
+                cancelCallback.set(listener);
+            });
+            PlainActionFuture<Void> cancelWaiter = new PlainActionFuture<>();
+            cancelQueue.refill(() -> false).addListener(cancelWaiter);
+            failSkip.set(true);
+            runExpectingAbortFailure(failure, () -> cancelCallback.get().onFailure(new TaskCancelledException("cancelled")));
+            assertEquals(1, failFanOut.get());
+            assertEquals(1, failPageLease.get());
+            assertTrue("demand refill waiter must settle when handleAsyncRefillFailure close throws", cancelWaiter.isDone());
+            assertNull(cancelWaiter.actionGet(1, TimeUnit.SECONDS));
+        }
+    }
+
+    public void testSkipPlanCancellationInFlightSettlesCleanlyWhileTaskCancelFails() throws Exception {
+        AtomicInteger released = new AtomicInteger();
+        AtomicBoolean skip = new AtomicBoolean(false);
+        ExternalSliceQueue q = new ExternalSliceQueue(List.of(), continuation("tok-1", null, released::incrementAndGet), 1, 0);
+        q.setSkipPlan(skip::get);
+        CountDownLatch inList = new CountDownLatch(1), releaseList = new CountDownLatch(1);
+        AtomicBoolean sawCancelled = new AtomicBoolean(false);
+        AtomicReference<Thread> listThread = new AtomicReference<>();
+        q.setRefill((cont, cancelled, listener) -> {
+            inList.countDown();
+            Thread t = new Thread(() -> {
+                try {
+                    assertTrue(releaseList.await(10, TimeUnit.SECONDS));
+                    sawCancelled.set(cancelled.getAsBoolean());
+                    if (cancelled.getAsBoolean()) {
+                        listener.onFailure(new TaskCancelledException("cancelled"));
+                    } else {
+                        listener.onResponse(pageOf("s3://bucket/never.parquet", null));
+                    }
+                } catch (Exception e) {
+                    listener.onFailure(e);
+                }
+            });
+            listThread.set(t);
+            t.start();
+        });
+        PlainActionFuture<Void> future = new PlainActionFuture<>();
+        q.refill(() -> false).addListener(future);
+        assertTrue(inList.await(10, TimeUnit.SECONDS));
+        skip.set(true);
+        releaseList.countDown();
+        listThread.get().join(10_000);
+        assertTrue("in-flight refill cancellation supplier must observe skipPlan", sawCancelled.get());
+        assertNull("skipPlan cancellation without task cancel must settle cleanly", future.actionGet(10, TimeUnit.SECONDS));
+        assertEquals(0, q.residentFiles());
+
+        // Real task cancel (isCancelled == true) must still fail with TaskCancelledException even if closed.
+        AtomicInteger cancelReleased = new AtomicInteger();
+        ExternalSliceQueue cancelQ = new ExternalSliceQueue(List.of(), continuation("tok-2", null, cancelReleased::incrementAndGet), 1, 0);
+        cancelQ.setRefill((cont, cancelled, listener) -> listener.onFailure(new TaskCancelledException("task cancelled")));
+        PlainActionFuture<Void> cancelFuture = new PlainActionFuture<>();
+        cancelQ.refill(() -> true).addListener(cancelFuture);
+        Exception thrown = expectThrows(Exception.class, () -> cancelFuture.actionGet(10, TimeUnit.SECONDS));
+        assertNotNull(org.elasticsearch.ExceptionsHelper.unwrap(thrown, TaskCancelledException.class));
+        cancelQ.close();
+    }
+
+    public void testDetachedCloseOnlyCancelPrefersDetachedLeaseReleaseFailure() {
+        ExternalSliceQueue queue = new ExternalSliceQueue(List.of(), continuation("tok-1"), 1, 0);
+        AtomicInteger leaseCloseCount = new AtomicInteger();
+        Releasable throwingLease = () -> {
+            leaseCloseCount.incrementAndGet();
+            throw new RuntimeException("lease close boom");
+        };
+        ExternalSliceQueue.PrefetchedPage prefetchedPage = new ExternalSliceQueue.PrefetchedPage(
+            FileList.EMPTY,
+            new ListingResume("tok-2", 2, 2),
+            List.of(),
+            continuation("tok-1").resume(),
+            throwingLease,
+            null,
+            null
+        );
+        queue.setRefill((cont, cancelled, listener) -> listener.onResponse(pageOf("s3://bucket/a.csv", "tok-1")));
+        setPrefetch(queue, (cont, cancelled, listener) -> listener.onResponse(prefetchedPage));
+        queue.setPlanPage((page, cont, cancelled, listener) -> {
+            queue.close();
+            throw new TaskCancelledException("close-only cancel");
+        });
+        assertTrue(queue.refill(() -> false).isDone());
+        assertTrue(queue.hasPrefetchedPage());
+        assertNotNull(queue.nextSplit());
+
+        SubscribableListener<Void> refill = queue.refill(() -> false);
+        assertTrue(refill.isDone());
+        assertFalse(queue.isRefillInFlight());
+        assertEquals(1, leaseCloseCount.get());
+        PlainActionFuture<Void> future = new PlainActionFuture<>();
+        refill.addListener(future);
+        RuntimeException seen = expectThrows(RuntimeException.class, () -> future.actionGet(1, TimeUnit.SECONDS));
+        assertEquals("lease close boom", seen.getMessage());
+        assertEquals(0, seen.getSuppressed().length);
+    }
 }

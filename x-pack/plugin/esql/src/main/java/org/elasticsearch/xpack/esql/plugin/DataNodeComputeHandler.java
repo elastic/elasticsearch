@@ -36,6 +36,7 @@ import org.elasticsearch.common.util.concurrent.ConcurrentCollections;
 import org.elasticsearch.common.util.concurrent.EsExecutors;
 import org.elasticsearch.common.util.concurrent.TaskLoadAttribution;
 import org.elasticsearch.common.util.concurrent.ThreadContext;
+import org.elasticsearch.compute.data.DocOrigin;
 import org.elasticsearch.compute.lucene.EmptyIndexedByShardId;
 import org.elasticsearch.compute.lucene.IndexedByShardId;
 import org.elasticsearch.compute.lucene.query.SharedSortBound;
@@ -66,6 +67,7 @@ import org.elasticsearch.logging.Logger;
 import org.elasticsearch.node.NodeClosedException;
 import org.elasticsearch.search.SearchContextMissingException;
 import org.elasticsearch.search.SearchService;
+import org.elasticsearch.search.SearchShardTarget;
 import org.elasticsearch.search.internal.AliasFilter;
 import org.elasticsearch.search.internal.ReaderContext;
 import org.elasticsearch.search.internal.SearchContext;
@@ -80,6 +82,7 @@ import org.elasticsearch.tasks.TaskId;
 import org.elasticsearch.threadpool.Scheduler;
 import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.transport.ConnectTransportException;
+import org.elasticsearch.transport.RemoteClusterAware;
 import org.elasticsearch.transport.RemoteClusterPortSettings;
 import org.elasticsearch.transport.Transport;
 import org.elasticsearch.transport.TransportChannel;
@@ -262,7 +265,8 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
         Consumer<DriverCompletionInfo> onFailureUsage,
         ActionListener<ComputeResponse> outListener
     ) {
-        assert snapshot == null || fetchContexts == null : "the fetch phase doesn't read snapshots";
+        assert snapshot == null || fetchContexts == null
+            : "the fetch phase reads the readers of the query's snapshot, not contexts of its own";
         // the keep-alive of _search, like a scroll
         final TimeValue readerContextKeepAlive = fetchContexts == null
             ? null
@@ -1996,7 +2000,7 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
         private ExchangeSink exchangeSink(Runnable onPageAdded) {
             return internalExchange != null
                 ? internalExchange.exchangeSink(onPageAdded)
-                : leavingTheNode(externalSink.createExchangeSink(onPageAdded), searchContexts, fetchContexts);
+                : leavingTheNode(externalSink.createExchangeSink(onPageAdded), searchContexts, fetchContexts, request.readsSnapshot());
         }
 
         private boolean exchangeFinished() {
@@ -2344,7 +2348,12 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
                         request.configuration(),
                         new FoldContext(request.pragmas().foldLimit().getBytes()),
                         internalExchange::exchangeSource,
-                        () -> leavingTheNode(externalSink.createExchangeSink(() -> {}), searchContexts, fetchContexts),
+                        () -> leavingTheNode(
+                            externalSink.createExchangeSink(() -> {}),
+                            searchContexts,
+                            fetchContexts,
+                            request.readsSnapshot()
+                        ),
                         request.singleNodeOptimizations(),
                         null,
                         reduceLoad(request.shards(), searchContexts),
@@ -2656,29 +2665,59 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
     }
 
     /**
-     * Documents that leave the node must name contexts that the fetch phase finds again.
+     * Documents that leave the node must name readers that the fetch phase finds again: the fetch contexts the request
+     * keeps, or the readers of the query's snapshot.
      */
     static void validateFetchContexts(PhysicalPlan plan, DataNodeRequest request) {
-        if (request.keepFetchContexts() == false && plan.output().stream().anyMatch(EsQueryExec::isDocAttribute)) {
-            throw new IllegalStateException("documents can only leave their node for a fetch, but the request kept no fetch contexts");
+        if (request.keepFetchContexts() || request.readsSnapshot()) {
+            return;
+        }
+        if (plan.output().stream().anyMatch(EsQueryExec::isDocAttribute)) {
+            throw new IllegalStateException(
+                "documents can only leave their node for a fetch, but the request kept no fetch contexts and reads no snapshot"
+            );
         }
     }
 
     /**
      * The sink of the pages that leave this node. A query with a fetch phase sends {@code _doc} to the coordinator, which
-     * loads the other columns of the winners later, so the documents get the origin of their shard. Asking for the origin
-     * makes the node keep the reader context after the request, unless the sink discards the page.
+     * loads the other columns of the winners later, so the documents get the origin of their shard.
+     * <p>
+     * With fetch contexts, asking for the origin makes the node keep the reader context after the request, unless the
+     * sink discards the page. A request that reads the query's snapshot keeps nothing: the origin names the snapshot's
+     * reader, which the snapshot keeps open until the query ends. A page without documents passes through unchanged.
      */
     private static ExchangeSink leavingTheNode(
         ExchangeSink sink,
         AcquiredSearchContexts searchContexts,
-        @Nullable NodeFetchContexts fetchContexts
+        @Nullable NodeFetchContexts fetchContexts,
+        boolean readsSnapshot
     ) {
-        if (fetchContexts == null) {
-            return sink;
-        }
         IndexedByShardId<ComputeSearchContext> contexts = searchContexts.globalView();
-        return new DetachingExchangeSink(sink, slot -> fetchContexts.originOf(contexts.get(slot).searchContext()));
+        if (fetchContexts != null) {
+            return new DetachingExchangeSink(sink, slot -> fetchContexts.originOf(contexts.get(slot).searchContext()));
+        }
+        if (readsSnapshot) {
+            return new DetachingExchangeSink(sink, slot -> {
+                SearchContext searchContext = contexts.get(slot).searchContext();
+                return snapshotOrigin(searchContext.shardTarget(), searchContext.request());
+            });
+        }
+        return sink;
+    }
+
+    /**
+     * The origin of the rows a shard read from the query's snapshot. It names the snapshot's reader, from the shard's request,
+     * and not the reader context the rows were read through: a copy that no longer holds the snapshot's reader reopens it
+     * under another id and frees it after the read. The fetch phase then reopens the snapshot's reader the same way.
+     */
+    static DocOrigin snapshotOrigin(SearchShardTarget target, ShardSearchRequest request) {
+        ShardSearchContextId readerId = request.readerId();
+        if (readerId == null) {
+            throw new IllegalStateException("shard " + target.getShardId() + " doesn't read the query's snapshot");
+        }
+        String clusterAlias = target.getClusterAlias() == null ? RemoteClusterAware.LOCAL_CLUSTER_GROUP_KEY : target.getClusterAlias();
+        return new DocOrigin(clusterAlias, target.getNodeId(), target.getShardId(), readerId);
     }
 
     /**

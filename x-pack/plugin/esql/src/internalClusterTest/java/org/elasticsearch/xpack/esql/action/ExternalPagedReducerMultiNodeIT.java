@@ -11,7 +11,6 @@ import org.elasticsearch.Build;
 import org.elasticsearch.ElasticsearchTimeoutException;
 import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.TransportVersion;
-import org.elasticsearch.action.ActionFuture;
 import org.elasticsearch.action.ActionListenerResponseHandler;
 import org.elasticsearch.action.admin.cluster.node.tasks.cancel.CancelTasksRequest;
 import org.elasticsearch.action.admin.cluster.node.tasks.cancel.TransportCancelTasksAction;
@@ -20,6 +19,8 @@ import org.elasticsearch.cluster.node.DiscoveryNode;
 import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.compute.operator.exchange.ExchangeService;
+import org.elasticsearch.core.Nullable;
+import org.elasticsearch.core.Releasables;
 import org.elasticsearch.indices.breaker.CircuitBreakerService;
 import org.elasticsearch.indices.breaker.HierarchyCircuitBreakerService;
 import org.elasticsearch.plugins.Plugin;
@@ -136,7 +137,7 @@ public class ExternalPagedReducerMultiNodeIT extends AbstractExternalDataSourceI
         EsqlQueryRequest request = syncEsqlQueryRequest(q);
         request.pragmas(pagedReducers(1)).acceptedPragmaRisks(true);
         request.profile(true);
-        ActionFuture<EsqlQueryResponse> future = client(coordinator).execute(EsqlQueryAction.INSTANCE, request);
+        CleanupQueryFuture future = executeTrackedQuery(coordinator, request);
         try {
             assertTrue("Page 2 LIST must be requested", CountingStorageProvider.resumeArrived().await(30, TimeUnit.SECONDS));
             assertBusy(
@@ -158,7 +159,7 @@ public class ExternalPagedReducerMultiNodeIT extends AbstractExternalDataSourceI
 
         List<List<Object>> pagedRows;
         EsqlQueryProfile profile;
-        try (EsqlQueryResponse response = future.actionGet(60, TimeUnit.SECONDS)) {
+        try (EsqlQueryResponse response = future.awaitResponse(60, TimeUnit.SECONDS)) {
             pagedRows = getValuesList(response);
             assertThat(CountingStorageProvider.listingPages(), greaterThan(1L));
             profile = response.getExecutionInfo().queryProfile();
@@ -385,7 +386,7 @@ public class ExternalPagedReducerMultiNodeIT extends AbstractExternalDataSourceI
         String q = "// " + marker + "\nFROM " + dataset + " | STATS c = COUNT(*) BY grp";
         EsqlQueryRequest request = syncEsqlQueryRequest(q);
         request.pragmas(pagedReducers(1)).acceptedPragmaRisks(true);
-        ActionFuture<EsqlQueryResponse> future = client(coordinator).execute(EsqlQueryAction.INSTANCE, request);
+        CleanupQueryFuture future = executeTrackedQuery(coordinator, request);
         try {
             assertTrue(CountingStorageProvider.resumeArrived().await(30, TimeUnit.SECONDS));
             assertTrue("a pull RPC must park on the broker while Page 2 LIST is held", parkedPullArrived.await(30, TimeUnit.SECONDS));
@@ -396,7 +397,7 @@ public class ExternalPagedReducerMultiNodeIT extends AbstractExternalDataSourceI
             );
             CountingStorageProvider.resumeRelease().countDown();
             Exception thrown = expectThrows(Exception.class, () -> {
-                try (var ignored = future.actionGet(60, TimeUnit.SECONDS)) {
+                try (var ignored = future.awaitResponse(60, TimeUnit.SECONDS)) {
                     fail("cancel must fail the multi-node STATS query parked on refill");
                 }
             });
@@ -413,9 +414,7 @@ public class ExternalPagedReducerMultiNodeIT extends AbstractExternalDataSourceI
             });
             awaitRequestBreakerZero(coordinator);
         } finally {
-            if (CountingStorageProvider.resumeRelease() != null) {
-                CountingStorageProvider.resumeRelease().countDown();
-            }
+            settleCancelled(future, CountingStorageProvider.resumeRelease());
         }
     }
 
@@ -470,7 +469,7 @@ public class ExternalPagedReducerMultiNodeIT extends AbstractExternalDataSourceI
         String q = "FROM " + dataset + " | STATS c = COUNT(*), s = SUM(id) BY grp | SORT grp";
         EsqlQueryRequest request = syncEsqlQueryRequest(q);
         request.pragmas(pagedReducers(1)).acceptedPragmaRisks(true);
-        ActionFuture<EsqlQueryResponse> future = client(coordinator).execute(EsqlQueryAction.INSTANCE, request);
+        CleanupQueryFuture future = executeTrackedQuery(coordinator, request);
         List<List<Object>> pagedRows;
         try {
             assertTrue(CountingStorageProvider.resumeArrived().await(30, TimeUnit.SECONDS));
@@ -504,7 +503,7 @@ public class ExternalPagedReducerMultiNodeIT extends AbstractExternalDataSourceI
             assertFalse("query must still await Page 2 LIST after probe cancellation", future.isDone());
 
             CountingStorageProvider.resumeRelease().countDown();
-            try (EsqlQueryResponse response = future.actionGet(60, TimeUnit.SECONDS)) {
+            try (EsqlQueryResponse response = future.awaitResponse(60, TimeUnit.SECONDS)) {
                 pagedRows = getValuesList(response);
             }
         } catch (Throwable t) {
@@ -568,12 +567,12 @@ public class ExternalPagedReducerMultiNodeIT extends AbstractExternalDataSourceI
 
         EsqlQueryRequest request = syncEsqlQueryRequest(q);
         request.pragmas(pagedReducers(1)).acceptedPragmaRisks(true);
-        ActionFuture<EsqlQueryResponse> future = client(coordinator).execute(EsqlQueryAction.INSTANCE, request);
+        CleanupQueryFuture future = executeTrackedQuery(coordinator, request);
         try {
             assertTrue("victim must have pulled splits from broker", gate.victimPullSeen().await(30, TimeUnit.SECONDS));
             assertTrue("victim node must stop cleanly", internalCluster().stopNode(victim));
             Exception failure = expectThrows(Exception.class, () -> {
-                try (var ignored = future.actionGet(60, TimeUnit.SECONDS)) {
+                try (var ignored = future.awaitResponse(60, TimeUnit.SECONDS)) {
                     fail("stopping worker after pulling splits must fail the query cleanly");
                 }
             });
@@ -648,7 +647,7 @@ public class ExternalPagedReducerMultiNodeIT extends AbstractExternalDataSourceI
                     .build()
             )
         ).acceptedPragmaRisks(true);
-        ActionFuture<EsqlQueryResponse> future = client(coordinator).execute(EsqlQueryAction.INSTANCE, request);
+        CleanupQueryFuture future = executeTrackedQuery(coordinator, request);
         try {
             assertTrue("victim must have pulled splits from broker", gate.victimPullSeen().await(30, TimeUnit.SECONDS));
             assertTrue("victim must request at least a 2nd exchange page", secondPageRequested.await(30, TimeUnit.SECONDS));
@@ -656,7 +655,7 @@ public class ExternalPagedReducerMultiNodeIT extends AbstractExternalDataSourceI
             victimDisconnected.set(true);
             coordinatorTransport.disconnectFromNode(victimTransport.getLocalNode());
             Exception failure = expectThrows(Exception.class, () -> {
-                try (var ignored = future.actionGet(30, TimeUnit.SECONDS)) {
+                try (var ignored = future.awaitResponse(30, TimeUnit.SECONDS)) {
                     fail("worker failure after pagesFetched > 0 must fail the query rather than rerouting");
                 }
             });
@@ -715,7 +714,7 @@ public class ExternalPagedReducerMultiNodeIT extends AbstractExternalDataSourceI
         String q = "FROM " + dataset + " | WHERE id >= 0 | STATS c = COUNT(*), s = SUM(id)";
         EsqlQueryRequest request = syncEsqlQueryRequest(q);
         request.pragmas(pagedReducers(1)).acceptedPragmaRisks(true);
-        ActionFuture<EsqlQueryResponse> future = client(coordinator).execute(EsqlQueryAction.INSTANCE, request);
+        CleanupQueryFuture future = executeTrackedQuery(coordinator, request);
         List<List<Object>> pagedRows;
         try {
             assertTrue("gated worker open must arrive", openSeen.await(30, TimeUnit.SECONDS));
@@ -745,7 +744,7 @@ public class ExternalPagedReducerMultiNodeIT extends AbstractExternalDataSourceI
             );
 
             CountingStorageProvider.resumeRelease().countDown();
-            try (EsqlQueryResponse response = future.actionGet(60, TimeUnit.SECONDS)) {
+            try (EsqlQueryResponse response = future.awaitResponse(60, TimeUnit.SECONDS)) {
                 pagedRows = getValuesList(response);
             }
         } catch (Throwable t) {
@@ -809,7 +808,7 @@ public class ExternalPagedReducerMultiNodeIT extends AbstractExternalDataSourceI
         String q = "FROM " + dataset + " | WHERE id >= 0 | STATS c = COUNT(*), s = SUM(id)";
         EsqlQueryRequest request = syncEsqlQueryRequest(q);
         request.pragmas(pagedReducers(1)).acceptedPragmaRisks(true);
-        ActionFuture<EsqlQueryResponse> future = client(coordinator).execute(EsqlQueryAction.INSTANCE, request);
+        CleanupQueryFuture future = executeTrackedQuery(coordinator, request);
         try {
             assertTrue("worker open must arrive", anyOpenSeen.await(30, TimeUnit.SECONDS));
             long heldBeforeCancel = requestBreakerUsed(coordinator);
@@ -835,7 +834,11 @@ public class ExternalPagedReducerMultiNodeIT extends AbstractExternalDataSourceI
                 }
                 deferredOpens.clear();
             }
-            Exception failure = expectThrows(Exception.class, () -> future.actionGet(30, TimeUnit.SECONDS));
+            Exception failure = expectThrows(Exception.class, () -> {
+                try (var ignored = future.awaitResponse(30, TimeUnit.SECONDS)) {
+                    fail("cancelled query must fail with TaskCancelledException");
+                }
+            });
             assertThat(
                 "cancelled query must fail with TaskCancelledException, not timeout",
                 ExceptionsHelper.unwrap(failure, TaskCancelledException.class),
@@ -1022,7 +1025,43 @@ public class ExternalPagedReducerMultiNodeIT extends AbstractExternalDataSourceI
         };
     }
 
-    private static void settleCancelled(ActionFuture<?> future, CountDownLatch... latches) {
+    private CleanupQueryFuture executeTrackedQuery(String coordinator, EsqlQueryRequest request) {
+        CleanupQueryFuture future = new CleanupQueryFuture();
+        client(coordinator).execute(EsqlQueryAction.INSTANCE, request, future);
+        return future;
+    }
+
+    private static final class CleanupQueryFuture extends PlainActionFuture<EsqlQueryResponse> {
+        private final AtomicBoolean closeOwned = new AtomicBoolean();
+        private final AtomicReference<EsqlQueryResponse> unclosed = new AtomicReference<>();
+
+        @Override
+        public void onResponse(@Nullable EsqlQueryResponse response) {
+            if (response != null) {
+                response.mustIncRef();
+                unclosed.set(response);
+            }
+            boolean stored = set(response);
+            if (stored == false || closeOwned.get() || isCancelled()) {
+                Releasables.closeExpectNoException(unclosed.getAndSet(null));
+            }
+        }
+
+        @Nullable
+        EsqlQueryResponse awaitResponse(long timeout, TimeUnit unit) {
+            EsqlQueryResponse response = actionGet(timeout, unit);
+            EsqlQueryResponse owned = unclosed.getAndSet(null);
+            return owned != null ? owned : response;
+        }
+
+        void closeOwnedResponse() {
+            closeOwned.set(true);
+            Releasables.closeExpectNoException(unclosed.getAndSet(null));
+        }
+    }
+
+    private static void settleCancelled(CleanupQueryFuture future, CountDownLatch... latches) {
+        future.closeOwned.set(true);
         for (CountDownLatch latch : latches) {
             if (latch != null) {
                 latch.countDown();
@@ -1034,6 +1073,7 @@ public class ExternalPagedReducerMultiNodeIT extends AbstractExternalDataSourceI
             // Ensure query task and breaker settle before test finishes.
         } finally {
             future.cancel(true);
+            future.closeOwnedResponse();
         }
     }
 

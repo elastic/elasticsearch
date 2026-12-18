@@ -31,6 +31,7 @@ import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.operator.CloseableIterator;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
+import org.elasticsearch.xpack.esql.datasources.spi.ExpansionRequest;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReadContext;
 
 import java.io.IOException;
@@ -255,23 +256,40 @@ public class ChildPageReaderTests extends ListReadTestCase {
         return type.getFieldCount() == 1 && type.getType(0).isPrimitive() == false ? entry.addGroup(0) : entry;
     }
 
-    /** Below three lists, read for the second: a level below 3 starts an entry of it. */
+    /** Below three lists, read for the second: a level below 3 starts an entry of it, which has an element from level 2. */
     public void testEntriesOfTheSecondListAroundAThird() {
         MessageType schema = MessageTypeParser.parseMessageType(
             "message m { required group a (LIST) { repeated group list { required group element { "
                 + "required group b (LIST) { repeated group list { required group element { "
                 + "required group c (LIST) { repeated group list { required int64 element; } } } } } } } } }"
         );
-        ColumnDescriptor leaf = schema.getColumns().get(0);
+        DatasetField b = DatasetField.list("b", true, DatasetField.struct("element", true, Map.of()));
+        DatasetField a = DatasetField.list("a", true, DatasetField.struct("element", true, Map.of("b", b)));
+        ExpansionPlan plan = ExpansionPlan.resolve(schema, ExpansionRequest.ofChain(a), FILE).plan();
+        // No child of b is asked for, so the plan counts its entries on the one column of its element.
+        ColumnDescriptor leaf = plan.reference().descriptor();
+        assertEquals(schema.getColumns().get(0), leaf);
         assertEquals(3, leaf.getMaxRepetitionLevel());
-        DataPage page = v1(reps(0, 3, 2, 1, 3, 0), 2, defs(3, 3, 3, 3, 3, 3), 0);
-        try (ChildPageReader pages = new ChildPageReader(pages(page), leaf, "a.b", 2, breaker, MissingElements.of(plan(), breaker))) {
+        assertEquals(3, leaf.getMaxDefinitionLevel());
+        ExpansionPlan.Step list = plan.innermost();
+        assertEquals("a.b", list.column());
+        assertEquals(2, list.depth());
+        // Two elements of b and then one, an element of a with an empty b, an element of b with an empty c, and an empty a.
+        int[] reps = reps(0, 3, 2, 1, 3, 0, 1, 0);
+        int[] defs = defs(3, 3, 3, 3, 3, 1, 2, 0);
+        DataPage page = v1(leaf, reps, defs, 0);
+        MissingElements missing = MissingElements.of(plan, breaker);
+        try (ChildPageReader pages = new ChildPageReader(pages(page), leaf, list.column(), list.depth(), breaker, missing)) {
             pages.readPage();
-            assertEquals(4, pages.rowStarts().size());
-            assertTrue(pages.rowStarts().get(0));
-            assertFalse(pages.rowStarts().get(1));
-            assertFalse(pages.rowStarts().get(2));
-            assertTrue(pages.rowStarts().get(3));
+            assertEquals(6, pages.rowStarts().size());
+            List<Boolean> starts = new ArrayList<>();
+            List<Boolean> none = new ArrayList<>();
+            for (int i = 0; i < 6; i++) {
+                starts.add(pages.rowStarts().get(i));
+                none.add(missing.isMissing(i));
+            }
+            assertEquals(List.of(true, false, false, true, false, true), starts);
+            assertEquals(List.of(false, false, false, true, false, true), none);
         }
     }
 

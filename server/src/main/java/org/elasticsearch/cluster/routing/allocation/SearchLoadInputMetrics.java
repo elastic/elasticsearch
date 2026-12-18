@@ -38,7 +38,7 @@ import java.util.function.ToIntFunction;
  * Publishes which search nodes and copies have not reported demand or capacity, and how far each search node's demand sits from an
  * equal split.
  */
-public class SearchLoadMetrics {
+public class SearchLoadInputMetrics {
 
     public static final String NODES_MISSING_CAPACITY_METRIC_NAME =
         "es.allocator.search_load.input_coverage.nodes_missing_capacity.current";
@@ -66,7 +66,7 @@ public class SearchLoadMetrics {
     private final AtomicReference<InputCoverage> pendingThreadsNetDeflection = new AtomicReference<>();
     private final AtomicReference<InputCoverage> pendingThreadsAbsoluteDeflection = new AtomicReference<>();
 
-    public SearchLoadMetrics(MeterRegistry meterRegistry, ClusterService clusterService) {
+    public SearchLoadInputMetrics(MeterRegistry meterRegistry, ClusterService clusterService) {
         this.clusterService = clusterService;
         meterRegistry.registerLongAsyncGauge(
             NODES_MISSING_CAPACITY_METRIC_NAME,

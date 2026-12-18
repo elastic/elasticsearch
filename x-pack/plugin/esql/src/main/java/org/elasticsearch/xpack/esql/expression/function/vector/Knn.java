@@ -97,7 +97,8 @@ public class Knn extends SingleFieldFullTextFunction implements OptionalArgument
             "runtime_similarity_function",
             "single_dimension_query_vector",
             "k_option_without_limit", // an explicit k option satisfies the k requirement without a LIMIT after KNN.
-            "inline_dense_vector_conversion_fix"
+            "inline_dense_vector_conversion_fix",
+            "runtime_score_similarity_threshold" // a runtime knn scores zero for a row below its similarity threshold.
         )
         .name("knn");
 

@@ -5499,12 +5499,6 @@ public class EsqlCapabilities {
          */
         NO_FIELDS_ON_DATA_NODE,
 
-        /**
-         * A runtime {@code KNN} with a {@code similarity} threshold scores zero for a row below the threshold. It used to
-         * score the row as if it had passed, which an {@code OR} could keep through its other side.
-         */
-        FIX_RUNTIME_KNN_SCORE_SIMILARITY_THRESHOLD,
-
         // Last capability should still have a comma for fewer merge conflicts when adding new ones :)
         // This comment prevents the semicolon from being on the previous capability when Spotless formats the file.
         ;

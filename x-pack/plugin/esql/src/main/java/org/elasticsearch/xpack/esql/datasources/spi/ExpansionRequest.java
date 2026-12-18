@@ -32,10 +32,6 @@ public final class ExpansionRequest {
     private final ExpansionRequest inner;
     private final SortedMap<String, DatasetField> allChildren;
 
-    private ExpansionRequest(String column, SortedMap<String, DatasetField> children) {
-        this(column, children, null);
-    }
-
     private ExpansionRequest(String column, SortedMap<String, DatasetField> children, @Nullable ExpansionRequest inner) {
         this.column = column;
         this.children = Collections.unmodifiableSortedMap(children);

@@ -69,6 +69,12 @@ public final class DatasetNestedAttribute extends ReferenceAttribute implements 
         };
     }
 
+    /** A list of structs, whatever type its column has. */
+    @Override
+    public boolean isCollection() {
+        return field.isCollection();
+    }
+
     @Override
     public SortedMap<String, List<DatasetField>> childFields() {
         SortedMap<String, List<DatasetField>> childFields = lazyChildFields;

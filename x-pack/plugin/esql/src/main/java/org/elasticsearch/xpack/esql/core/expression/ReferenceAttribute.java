@@ -201,8 +201,8 @@ public sealed class ReferenceAttribute extends TypedAttribute implements Analyze
     }
 
     /**
-     * A copy of a collection column, or a column of a merge of such columns, has the nested type. A dataset's list of structs still
-     * has the unsupported type and stays a value column until datasets use the nested type too.
+     * A copy of a collection column, or a column of a merge of such columns, no longer has the field that says so, and is a collection
+     * by its nested type. The nested columns, which carry their field, ask it instead.
      */
     @Override
     public boolean isCollection() {

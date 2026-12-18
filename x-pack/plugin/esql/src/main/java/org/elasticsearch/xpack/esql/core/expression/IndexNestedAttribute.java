@@ -57,6 +57,11 @@ public final class IndexNestedAttribute extends ReferenceAttribute implements Ne
     }
 
     @Override
+    public boolean isCollection() {
+        return field.isCollection();
+    }
+
+    @Override
     public SortedMap<String, List<EsField>> childFields() {
         SortedMap<String, List<EsField>> childFields = lazyChildFields;
         if (childFields == null) {

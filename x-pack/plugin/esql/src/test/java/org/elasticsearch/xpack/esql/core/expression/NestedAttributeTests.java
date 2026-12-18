@@ -421,7 +421,7 @@ public class NestedAttributeTests extends ESTestCase {
 
     /**
      * The mapped parent, a copy of it and a column of a merge of such columns are collection columns, as is the parent where a node
-     * does not know the nested type yet. A dataset's list of structs still has the unsupported type, and is not one yet.
+     * does not know the nested type yet. A dataset's list of structs is one by its field, although its column has the unsupported type.
      */
     public void testIsCollection() {
         FieldAttribute parent = new FieldAttribute(Source.EMPTY, "items", ITEMS);
@@ -441,6 +441,11 @@ public class NestedAttributeTests extends ESTestCase {
             true,
             DatasetField.struct("e", true, Map.of("v", DatasetField.value("v", DataType.LONG, true)))
         );
-        assertFalse(DatasetNestedAttribute.column(Source.EMPTY, structs).isCollection());
+        Attribute structsColumn = DatasetNestedAttribute.column(Source.EMPTY, structs);
+        assertThat(structsColumn.dataType(), equalTo(DataType.UNSUPPORTED));
+        assertTrue(structsColumn.isCollection());
+        assertTrue(attribute(ITEMS).isCollection());
+        DatasetField values = DatasetField.list("tags", true, DatasetField.value("e", DataType.KEYWORD, true));
+        assertFalse(DatasetNestedAttribute.column(Source.EMPTY, values).isCollection());
     }
 }

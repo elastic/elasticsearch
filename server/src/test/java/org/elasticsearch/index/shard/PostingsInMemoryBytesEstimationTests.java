@@ -39,25 +39,26 @@ public class PostingsInMemoryBytesEstimationTests extends IndexShardTestCase {
             .put(IndexSettings.INDEX_REFRESH_INTERVAL_SETTING.getKey(), TimeValue.MINUS_ONE)
             .build();
         IndexShard shard = newShard(true, settings);
-        recoverShardFromStore(shard);
-
-        int numSegments = randomIntBetween(1, 3);
-        for (int segment = 0; segment < numSegments; segment++) {
-            for (int doc = 0; doc < randomIntBetween(1, 10); doc++) {
-                indexDoc(shard, "_doc", segment + "_" + doc, """
-                    {
-                        "f1": "foo",
-                        "f2": "bar"
-                    }
-                    """);
+        try {
+            recoverShardFromStore(shard);
+            int numSegments = randomIntBetween(1, 3);
+            for (int segment = 0; segment < numSegments; segment++) {
+                for (int doc = 0; doc < randomIntBetween(1, 10); doc++) {
+                    indexDoc(shard, "_doc", segment + "_" + doc, """
+                        {
+                            "f1": "foo",
+                            "f2": "bar"
+                        }
+                        """);
+                }
+                shard.refresh("test");
             }
-            shard.refresh("test");
+            ShardFieldStats stats = shard.getShardFieldStats();
+            assertThat(stats.numSegments(), equalTo(numSegments));
+            assertPostingsInMemoryBytes(shard, stats);
+        } finally {
+            closeShards(shard);
         }
-        ShardFieldStats stats = shard.getShardFieldStats();
-        assertThat(stats.numSegments(), equalTo(numSegments));
-        assertPostingsInMemoryBytes(shard, stats);
-
-        closeShards(shard);
     }
 
     private static void assertPostingsInMemoryBytes(IndexShard shard, ShardFieldStats stats) throws IOException {

@@ -8,13 +8,15 @@
 package org.elasticsearch.xpack.esql.plan.logical;
 
 import org.elasticsearch.common.io.stream.StreamOutput;
-import org.elasticsearch.xpack.esql.capabilities.PostOptimizationVerificationAware;
+import org.elasticsearch.core.Nullable;
+import org.elasticsearch.xpack.esql.common.Failure;
 import org.elasticsearch.xpack.esql.common.Failures;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.AttributeSet;
 import org.elasticsearch.xpack.esql.core.expression.DatasetNestedAttribute;
 import org.elasticsearch.xpack.esql.core.tree.NodeInfo;
 import org.elasticsearch.xpack.esql.core.tree.Source;
+import org.elasticsearch.xpack.esql.datasources.DatasetExpansionChain;
 
 import java.util.List;
 import java.util.Objects;
@@ -23,9 +25,12 @@ import static org.elasticsearch.xpack.esql.common.Failure.fail;
 
 /**
  * {@code NESTED_EXPAND} of a dataset's list of structs, whose objects are the elements of a list in the parent row. It reads
- * that list's column and replaces it.
+ * that list's column and replaces it. It stays a separate step until the last rule of the local physical optimizer moves it
+ * into the dataset's scan. For now the coordinator refuses every dataset expansion: {@link #checkCanMoveIntoScan} adds a
+ * failure for each one, saying why that rule could not move it when there is a reason, and that it is not supported yet
+ * otherwise.
  */
-public final class DatasetNestedExpand extends AbstractNestedExpand implements PostOptimizationVerificationAware {
+public final class DatasetNestedExpand extends AbstractNestedExpand {
     private final DatasetNestedAttribute column;
 
     public DatasetNestedExpand(
@@ -39,7 +44,7 @@ public final class DatasetNestedExpand extends AbstractNestedExpand implements P
         this.column = column;
     }
 
-    /** The list whose elements become the rows. */
+    /** The column to expand, a list of structs whose elements become the rows. */
     public DatasetNestedAttribute column() {
         return column;
     }
@@ -74,10 +79,48 @@ public final class DatasetNestedExpand extends AbstractNestedExpand implements P
         return attribute.semanticEquals(column);
     }
 
-    /** No operator reads the elements of a list yet. */
-    @Override
-    public void postOptimizationVerification(Failures failures) {
-        failures.add(fail(this, "NESTED_EXPAND is not supported on a dataset yet: [{}]", sourceText()));
+    /**
+     * Refuses every expansion of a dataset's column in {@code plan}. When an expansion could not move into the dataset's scan,
+     * the failure says why. Otherwise it says that dataset expansion is not supported yet.
+     * <p>
+     * The rows the query needs come from a limit just above each expansion, so this checks the whole plan, not one node. It
+     * runs only on the coordinator: a data node's plan is the coordinator's plan, optimized again.
+     */
+    public static void checkCanMoveIntoScan(LogicalPlan plan, Failures failures) {
+        if (plan instanceof DatasetNestedExpand expand) {
+            check(expand, DatasetExpansionChain.rowsNeededAbove(null), failures);
+        }
+        plan.forEachDown(parent -> {
+            for (LogicalPlan child : parent.children()) {
+                if (child instanceof DatasetNestedExpand expand) {
+                    check(expand, DatasetExpansionChain.rowsNeededAbove(DatasetExpansionChain.step(parent)), failures);
+                }
+            }
+        });
+    }
+
+    private static void check(DatasetNestedExpand expand, long needed, Failures failures) {
+        Failure failure = whyNot(expand, needed);
+        failures.add(
+            failure != null ? failure : fail(expand, "NESTED_EXPAND is not supported on a dataset yet: [{}]", expand.sourceText())
+        );
+    }
+
+    @Nullable
+    private static Failure whyNot(DatasetNestedExpand expand, long needed) {
+        // No dataset is left below, as after LIMIT 0, so there is no move to check
+        if (expand.child().anyMatch(ExternalRelation.class::isInstance) == false) {
+            return null;
+        }
+        return DatasetExpansionChain.check(
+            expand,
+            expand.column(),
+            expand.expanded(),
+            expand.paths(),
+            expand.child(),
+            needed,
+            DatasetExpansionChain::step
+        );
     }
 
     /** It is refused on the coordinator, before a plan is sent. */

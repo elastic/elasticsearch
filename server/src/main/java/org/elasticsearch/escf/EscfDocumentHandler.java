@@ -207,7 +207,8 @@ final class EscfDocumentHandler implements JsonDocumentHandler {
 
     @Override
     public void rawStringField(String fieldName, Utf8Value value) {
-        assert EscfColumnBuilder.StringPadding.BYTES > 0 : "raw string values need padding past each string they are copied into";
+        assert value.needsDestinationPadding() == false || EscfColumnBuilder.StringPadding.BYTES > 0
+            : "raw string values need padding past each string they are copied into";
         if (kvDepth > 0) {
             kvWriter.writeStringField(fieldName, value);
             return;
@@ -355,7 +356,8 @@ final class EscfDocumentHandler implements JsonDocumentHandler {
 
     @Override
     public void rawArrayElemString(Utf8Value value) {
-        assert EscfColumnBuilder.StringPadding.BYTES > 0 : "raw string values need padding past each string they are copied into";
+        assert value.needsDestinationPadding() == false || EscfColumnBuilder.StringPadding.BYTES > 0
+            : "raw string values need padding past each string they are copied into";
         ensureArrayCapacity();
         elemTypes[elemCount] = RAW_STRING_ELEMENT;
         elemVar[elemCount] = value;

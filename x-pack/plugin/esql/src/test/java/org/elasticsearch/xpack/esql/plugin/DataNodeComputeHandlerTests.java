@@ -10,11 +10,14 @@ package org.elasticsearch.xpack.esql.plugin;
 import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.ActionListenerResponseHandler;
+import org.elasticsearch.action.OriginalIndices;
+import org.elasticsearch.action.search.SearchRequest;
 import org.elasticsearch.action.support.IndicesOptions;
 import org.elasticsearch.action.support.PlainActionFuture;
 import org.elasticsearch.action.support.SubscribableListener;
 import org.elasticsearch.cluster.node.DiscoveryNode;
 import org.elasticsearch.cluster.node.DiscoveryNodeUtils;
+import org.elasticsearch.cluster.routing.SplitShardCountSummary;
 import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.breaker.NoopCircuitBreaker;
 import org.elasticsearch.common.bytes.BytesArray;
@@ -23,14 +26,20 @@ import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.concurrent.EsExecutors;
 import org.elasticsearch.common.util.concurrent.EsRejectedExecutionException;
 import org.elasticsearch.common.util.concurrent.ThreadContext;
+import org.elasticsearch.compute.data.DocOrigin;
 import org.elasticsearch.compute.operator.DriverCompletionInfo;
 import org.elasticsearch.compute.operator.exchange.ExchangeResponse;
 import org.elasticsearch.compute.operator.exchange.ExchangeSinkHandler;
 import org.elasticsearch.compute.operator.exchange.RemoteSink;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.TimeValue;
+import org.elasticsearch.index.shard.ShardId;
 import org.elasticsearch.monitor.jvm.JvmInfo;
 import org.elasticsearch.search.SearchService;
+import org.elasticsearch.search.SearchShardTarget;
+import org.elasticsearch.search.internal.AliasFilter;
+import org.elasticsearch.search.internal.ShardSearchContextId;
+import org.elasticsearch.search.internal.ShardSearchRequest;
 import org.elasticsearch.search.scheduling.QueryLoad;
 import org.elasticsearch.search.scheduling.QueryScheduler;
 import org.elasticsearch.tasks.CancellableTask;
@@ -46,6 +55,7 @@ import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.transport.ConnectTransportException;
 import org.elasticsearch.transport.NodeDisconnectedException;
 import org.elasticsearch.transport.NodeNotConnectedException;
+import org.elasticsearch.transport.RemoteClusterAware;
 import org.elasticsearch.transport.RemoteClusterPortSettings;
 import org.elasticsearch.transport.RemoteTransportException;
 import org.elasticsearch.transport.SendRequestTransportException;
@@ -92,20 +102,70 @@ import static org.hamcrest.Matchers.sameInstance;
 public class DataNodeComputeHandlerTests extends ESTestCase {
 
     /**
-     * Documents that leave a data node name a context the fetch phase finds again. A request without fetch contexts
-     * would name contexts that close with the request.
+     * Documents that leave a data node name a reader the fetch phase finds again: a fetch context the request keeps, or the
+     * reader of the query's snapshot. A request with neither would name contexts that close with the request.
      */
-    public void testDocumentsLeaveTheirNodeOnlyWithFetchContexts() {
+    public void testDocumentsLeaveTheirNodeOnlyWithFetchContextsOrASnapshot() {
         Attribute doc = new MetadataAttribute(Source.EMPTY, MetadataAttribute.DOC, DataType.DOC_DATA_TYPE, false);
         ExchangeSourceExec source = new ExchangeSourceExec(Source.EMPTY, List.of(doc), false);
         ExchangeSinkExec plan = new ExchangeSinkExec(Source.EMPTY, source.output(), false, source);
+        ShardId shardId = new ShardId("idx", "uuid", 0);
+        DataNodeRequest.Shard latest = new DataNodeRequest.Shard(shardId, SplitShardCountSummary.UNSET, null);
+        DataNodeRequest.Shard snapshot = new DataNodeRequest.Shard(shardId, SplitShardCountSummary.UNSET, snapshotReader());
+
+        for (List<DataNodeRequest.Shard> shards : List.of(List.<DataNodeRequest.Shard>of(), List.of(latest))) {
+            IllegalStateException e = expectThrows(
+                IllegalStateException.class,
+                () -> DataNodeComputeHandler.validateFetchContexts(plan, request(plan, null, shards))
+            );
+            assertThat(
+                e.getMessage(),
+                equalTo("documents can only leave their node for a fetch, but the request kept no fetch contexts and reads no snapshot")
+            );
+        }
+        DataNodeComputeHandler.validateFetchContexts(plan, request(plan, randomPositiveTimeValue()));
+        DataNodeComputeHandler.validateFetchContexts(plan, request(plan, null, List.of(snapshot)));
+    }
+
+    /**
+     * The documents a shard read from the query's snapshot name the snapshot's reader from the shard's request. The reader
+     * context they were read through can be one the copy reopened under another id, and freed after the read.
+     */
+    public void testDocumentsOfTheSnapshotNameItsReader() {
+        ShardId shardId = new ShardId("idx", "uuid", 0);
+        ShardSearchContextId reader = snapshotReader();
+        SearchShardTarget target = new SearchShardTarget("node-1", shardId, null);
+
+        DocOrigin origin = DataNodeComputeHandler.snapshotOrigin(target, shardRequest(shardId, reader));
+        assertThat(origin, equalTo(new DocOrigin(RemoteClusterAware.LOCAL_CLUSTER_GROUP_KEY, "node-1", shardId, reader)));
 
         IllegalStateException e = expectThrows(
             IllegalStateException.class,
-            () -> DataNodeComputeHandler.validateFetchContexts(plan, request(plan, null))
+            () -> DataNodeComputeHandler.snapshotOrigin(target, shardRequest(shardId, null))
         );
-        assertThat(e.getMessage(), equalTo("documents can only leave their node for a fetch, but the request kept no fetch contexts"));
-        DataNodeComputeHandler.validateFetchContexts(plan, request(plan, randomPositiveTimeValue()));
+        assertThat(e.getMessage(), equalTo("shard [idx][0] doesn't read the query's snapshot"));
+    }
+
+    private static ShardSearchContextId snapshotReader() {
+        return new ShardSearchContextId(randomAlphaOfLength(8), randomNonNegativeLong(), randomAlphaOfLength(8));
+    }
+
+    private static ShardSearchRequest shardRequest(ShardId shardId, @Nullable ShardSearchContextId readerId) {
+        return new ShardSearchRequest(
+            OriginalIndices.NONE,
+            new SearchRequest().allowPartialSearchResults(true),
+            shardId,
+            -1,
+            -1,
+            AliasFilter.EMPTY,
+            1.0f,
+            0L,
+            null,
+            readerId,
+            null,
+            SplitShardCountSummary.UNSET,
+            true
+        );
     }
 
     /**
@@ -488,12 +548,20 @@ public class DataNodeComputeHandlerTests extends ESTestCase {
     }
 
     private static DataNodeRequest request(ExchangeSinkExec plan, @Nullable TimeValue readerContextKeepAlive) {
+        return request(plan, readerContextKeepAlive, List.of());
+    }
+
+    private static DataNodeRequest request(
+        ExchangeSinkExec plan,
+        @Nullable TimeValue readerContextKeepAlive,
+        List<DataNodeRequest.Shard> shards
+    ) {
         return new DataNodeRequest(
             "session",
             TaskId.EMPTY_TASK_ID,
             EsqlTestUtils.TEST_CFG,
             "",
-            List.of(),
+            shards,
             Map.of(),
             plan,
             new String[0],
@@ -503,7 +571,8 @@ public class DataNodeComputeHandlerTests extends ESTestCase {
             false,
             List.of(),
             0L,
-            readerContextKeepAlive
+            readerContextKeepAlive,
+            null
         );
     }
 

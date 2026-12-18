@@ -4380,18 +4380,13 @@ public class DenseVectorFieldMapper extends FieldMapper {
 
         @Override
         public boolean supportsBlockLoaderConfig(BlockLoaderFunctionConfig config, FieldExtractPreference preference) {
-            if (dims == null) {
-                // No data has been indexed yet
-                return true;
-            }
-
-            if (indexed) {
-                return switch (config.function()) {
-                    case V_COSINE, V_DOT_PRODUCT, V_HAMMING, V_L1NORM, V_L2NORM -> true;
-                    default -> false;
-                };
-            }
-            return false;
+            boolean similarity = switch (config.function()) {
+                case V_COSINE, V_DOT_PRODUCT, V_HAMMING, V_L1NORM, V_L2NORM -> true;
+                default -> false;
+            };
+            // With no data indexed yet, blockLoader returns all nulls. That is right for a similarity,
+            // but not for other functions such as IS_NOT_NULL, which must be false.
+            return similarity && (dims == null || indexed);
         }
 
     }

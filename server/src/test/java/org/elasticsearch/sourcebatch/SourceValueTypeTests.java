@@ -90,10 +90,11 @@ public class SourceValueTypeTests extends ESTestCase {
         assertEquals("LONG", SourceValueType.name(SourceValueType.LONG));
         assertEquals("DOUBLE", SourceValueType.name(SourceValueType.DOUBLE));
         assertEquals("DOUBLE_TEXT", SourceValueType.name(SourceValueType.DOUBLE_TEXT));
+        assertEquals("NONE", SourceValueType.name(SourceValueType.NONE));
     }
 
     public void testNameForUnknownType() {
-        String name = SourceValueType.name((byte) 0xFF);
+        String name = SourceValueType.name((byte) 0x7F);
         assertTrue(name.startsWith("UNKNOWN"));
     }
 

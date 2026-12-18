@@ -208,7 +208,7 @@ import org.elasticsearch.xpack.esql.into.IntoMergeStatsOperator;
 import org.elasticsearch.xpack.esql.into.IntoOperator;
 import org.elasticsearch.xpack.esql.into.IntoPageWriter;
 import org.elasticsearch.xpack.esql.optimizer.rules.physical.ProjectAwayColumns;
-import org.elasticsearch.xpack.esql.optimizer.rules.physical.PushChildReadsToLookupJoin;
+import org.elasticsearch.xpack.esql.optimizer.rules.physical.PushChildReadsToLookup;
 import org.elasticsearch.xpack.esql.plan.QuerySettings;
 import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
 import org.elasticsearch.xpack.esql.plan.logical.Grok;
@@ -1962,6 +1962,10 @@ public class LocalExecutionPlanner {
     }
 
     private PhysicalOperation planEnrich(EnrichExec enrich, LocalExecutionPlannerContext context) {
+        PhysicalPlan returnsMaps = PushChildReadsToLookup.readChildrenAboveEnrich(enrich);
+        if (returnsMaps != enrich && enrichLookupService.loadsChildren() == false) {
+            return plan(returnsMaps, context);
+        }
         PhysicalOperation source = plan(enrich.child(), context);
         Layout.Builder layoutBuilder = source.layout.builder();
         layoutBuilder.append(enrich.enrichFields());
@@ -2227,11 +2231,11 @@ public class LocalExecutionPlanner {
         boolean useStreamingOperator = shouldUseStreamingOperator(lookupFromIndexService, indexName);
         if (useStreamingOperator == false) {
             // Only the streaming lookup has the lookup side of the join planned by the node that holds the lookup index
-            PhysicalPlan returnsMaps = PushChildReadsToLookupJoin.readChildrenAboveJoin(join);
+            PhysicalPlan returnsMaps = PushChildReadsToLookup.readChildrenAboveJoin(join);
             if (returnsMaps != join) {
                 return plan(returnsMaps, context);
             }
-            PushChildReadsToLookupJoin.checkNothingToEvaluateOnLookupSide(join);
+            PushChildReadsToLookup.checkNothingToEvaluateOnLookupSide(join);
         }
 
         PhysicalOperation source = plan(join.left(), context);

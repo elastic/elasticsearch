@@ -19,7 +19,7 @@ import java.util.EnumSet;
 
 /**
  * The plans of queries that read children of a map-like field of the lookup index of a {@code LOOKUP JOIN}, see
- * {@link PushChildReadsToLookupJoin}: the plan of the node that runs the join, and the plan of the node that holds the lookup
+ * {@link PushChildReadsToLookup}: the plan of the node that runs the join, and the plan of the node that holds the lookup
  * index.
  * <p>
  * {@code flattened_paths_lookup} maps {@code attributes} as {@code flattened}. Where the read is moved, the join adds a column

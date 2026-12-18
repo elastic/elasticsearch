@@ -12,7 +12,7 @@ import org.elasticsearch.xpack.esql.common.Failures;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.optimizer.rules.physical.InsertPartialWindowAggregates;
 import org.elasticsearch.xpack.esql.optimizer.rules.physical.ProjectAwayColumns;
-import org.elasticsearch.xpack.esql.optimizer.rules.physical.PushChildReadsToLookupJoin;
+import org.elasticsearch.xpack.esql.optimizer.rules.physical.PushChildReadsToLookup;
 import org.elasticsearch.xpack.esql.optimizer.rules.physical.ReplaceSampledStatsBySampleAndStats;
 import org.elasticsearch.xpack.esql.plan.physical.FragmentExec;
 import org.elasticsearch.xpack.esql.plan.physical.PhysicalPlan;
@@ -59,7 +59,7 @@ public class PhysicalPlanOptimizer extends ParameterizedRuleExecutor<PhysicalPla
                 "Plan Boundary",
                 Limiter.ONCE,
                 new ProjectAwayColumns(),
-                new PushChildReadsToLookupJoin(),
+                new PushChildReadsToLookup(),
                 new ReplaceSampledStatsBySampleAndStats(() -> approximationApplied.set(true)),
                 new InsertPartialWindowAggregates()
             )

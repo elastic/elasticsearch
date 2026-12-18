@@ -6,17 +6,19 @@
 //   f1 has two hosts, a zone and the key [labels.team]
 //   f2 matches two rows, one without a host
 //   u1 has no [attributes] at all
-// The main indices have the ids f1 and f2 ([flattened_paths_mapped]) and u1 ([flattened_paths_unmapped]). They have an
-// [attributes] of their own, whose keys are columns that the join does not hide, see [keyOfTheMainIndexWins]. So the queries
-// keep only the [id] of the main indices, and the only [attributes] is the one of the lookup index.
+// Most queries join rows that a ROW makes, and the coordinator runs the join. The ones that have a data node run the join, or
+// send the map to the coordinator, read the ids f1 and f2 from [flattened_paths_mapped] and u1 from [flattened_paths_unmapped].
+// These indices have an [attributes] of their own, whose keys are columns that the join does not hide, see
+// [keyOfTheMainIndexWins]. So those queries keep only the [id] of the main indices, and the only [attributes] is the one of
+// the lookup index.
 
 childrenOfTheMapOfALookupIndex
 required_capability: flattened_keys
 required_capability: flattened_key_reads
 required_capability: join_lookup_v12
 
-FROM flattened_paths_mapped, flattened_paths_unmapped
-| KEEP id
+ROW id = ["f1", "f2", "u1"]
+| MV_EXPAND id
 | LOOKUP JOIN flattened_children_lookup ON id
 | EVAL host = attributes.host, zone = attributes.zone, team = attributes.labels.team, none = attributes.none
 | KEEP id, note, host, zone, team, none
@@ -56,8 +58,8 @@ required_capability: flattened_keys
 required_capability: flattened_key_reads
 required_capability: join_lookup_v12
 
-FROM flattened_paths_mapped, flattened_paths_unmapped
-| KEEP id
+ROW id = ["f1", "f2", "u1"]
+| MV_EXPAND id
 | LOOKUP JOIN flattened_children_lookup ON id
 | WHERE attributes.zone == "z2" OR attributes.host == "c"
 | KEEP id, note
@@ -77,8 +79,8 @@ required_capability: flattened_keys
 required_capability: flattened_key_reads
 required_capability: join_lookup_v12
 
-FROM flattened_paths_mapped, flattened_paths_unmapped
-| KEEP id
+ROW id = ["f1", "f2", "u1"]
+| MV_EXPAND id
 | LOOKUP JOIN flattened_children_lookup ON id
 | WHERE attributes.host IS NULL
 | STATS notes = MV_SORT(VALUES(note))
@@ -133,8 +135,8 @@ required_capability: flattened_keys
 required_capability: flattened_key_reads
 required_capability: join_lookup_v12
 
-FROM flattened_paths_mapped
-| KEEP id
+ROW id = ["f1", "f2"]
+| MV_EXPAND id
 | LOOKUP JOIN flattened_children_lookup ON id
 | EVAL host = attributes.host
 | KEEP note, host, attributes
@@ -152,8 +154,8 @@ required_capability: flattened_keys
 required_capability: flattened_key_reads
 required_capability: join_lookup_v12
 
-FROM flattened_paths_mapped
-| KEEP id
+ROW id = ["f1", "f2"]
+| MV_EXPAND id
 | LOOKUP JOIN flattened_children_lookup ON id
 | RENAME attributes AS a
 | EVAL host = a.host, team = a.labels.team
@@ -173,8 +175,8 @@ required_capability: flattened_keys
 required_capability: flattened_key_reads
 required_capability: join_lookup_v12
 
-FROM flattened_paths_mapped
-| KEEP id
+ROW id = ["f1", "f2"]
+| MV_EXPAND id
 | LOOKUP JOIN flattened_children_lookup ON id
 | EVAL a = attributes
 | EVAL host = a.host, zone = attributes.zone
@@ -193,8 +195,8 @@ required_capability: flattened_keys
 required_capability: flattened_key_reads
 required_capability: join_lookup_v12
 
-FROM flattened_paths_mapped
-| KEEP id
+ROW id = ["f1", "f2"]
+| MV_EXPAND id
 | LOOKUP JOIN flattened_children_lookup ON id
 | EVAL zone = attributes.zone, host = attributes.host
 | LOOKUP JOIN flattened_paths_lookup ON id
@@ -253,8 +255,8 @@ required_capability: flattened_keys
 required_capability: flattened_key_reads
 required_capability: join_lookup_v12
 
-FROM flattened_paths_mapped
-| KEEP id
+ROW id = ["f1", "f2"]
+| MV_EXPAND id
 | EVAL attributes = "left"
 | LOOKUP JOIN flattened_children_lookup ON id
 | EVAL host = attributes.host, zone = attributes.zone
@@ -274,8 +276,8 @@ required_capability: flattened_keys
 required_capability: flattened_key_reads
 required_capability: join_lookup_v12
 
-FROM flattened_paths_mapped
-| KEEP id
+ROW id = ["f1", "f2"]
+| MV_EXPAND id
 | LOOKUP JOIN flattened_children_lookup ON id
 | EVAL zone = attributes.zone
 | EVAL attributes = "hides"
@@ -295,8 +297,8 @@ required_capability: flattened_keys
 required_capability: flattened_key_reads
 required_capability: join_lookup_v12
 
-FROM flattened_paths_mapped
-| KEEP id
+ROW id = ["f1", "f2"]
+| MV_EXPAND id
 | LOOKUP JOIN flattened_children_lookup ON id
 | EVAL first_zone = attributes.zone
 | KEEP id, first_zone
@@ -320,18 +322,17 @@ required_capability: flattened_key_reads
 required_capability: join_lookup_v12
 required_capability: lookup_join_on_boolean_expression
 
-FROM flattened_paths_mapped
-| EVAL left_id = id
-| KEEP left_id
-| LOOKUP JOIN flattened_children_lookup ON left_id == id AND note != "n2"
+ROW left_id = ["f1", "f2"]
+| MV_EXPAND left_id
+| LOOKUP JOIN flattened_children_lookup ON left_id == id AND id != "f2"
 | EVAL zone = attributes.zone
 | KEEP left_id, note, zone
-| SORT note
+| SORT left_id
 ;
 
 left_id:keyword | note:keyword | zone:keyword
 f1              | n1           | z1
-f2              | n3           | z3
+f2              | null         | null
 ;
 
 childOfTheMapOfALookupIndexInFork

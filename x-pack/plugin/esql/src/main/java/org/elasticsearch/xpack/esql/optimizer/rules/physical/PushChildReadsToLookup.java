@@ -13,9 +13,11 @@ import org.elasticsearch.xpack.esql.core.expression.AttributeSet;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.Expressions;
 import org.elasticsearch.xpack.esql.core.expression.NameId;
+import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
 import org.elasticsearch.xpack.esql.expression.function.scalar.map.ChildRead;
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.TemporaryNameGenerator;
 import org.elasticsearch.xpack.esql.plan.logical.Eval;
+import org.elasticsearch.xpack.esql.plan.physical.EnrichExec;
 import org.elasticsearch.xpack.esql.plan.physical.EvalExec;
 import org.elasticsearch.xpack.esql.plan.physical.FragmentExec;
 import org.elasticsearch.xpack.esql.plan.physical.LookupJoinExec;
@@ -32,9 +34,9 @@ import java.util.Map;
 import java.util.Set;
 
 /**
- * Moves the reads of the children of a map-like column that a {@code LOOKUP JOIN} adds to the lookup side of the join, so that
- * the join returns the children and not the map. The node that holds the lookup index can then load a child without the rest of
- * the map, see {@code PushExpressionsToFieldLoad}.
+ * Moves the reads of the children of a map-like column that a {@code LOOKUP JOIN} or an {@code ENRICH} adds to the lookup, so
+ * that the lookup returns the children and not the map. The node that holds the lookup index can then load a child without
+ * the rest of the map.
  * <p>
  * {@code LOOKUP JOIN lk ON k | EVAL h = attrs.host | KEEP h}, where {@code attrs} is a map of {@code lk}, becomes
  * <pre>{@code
@@ -46,27 +48,40 @@ import java.util.Set;
  *                    \_EsRelation[lk][k, attrs]]
  * }</pre>
  * <p>
- * This only happens for a map of which nothing but children is read above the join. A map that is needed as a whole, as in
- * {@code KEEP attrs}, {@code EVAL a = attrs} or as the output of the plan, is returned by the join as before and its children
- * are read from it.
+ * The lookup side of a join is a plan, see {@code PushExpressionsToFieldLoad} for how the lookup index loads the child. An
+ * {@code ENRICH} has fields and no plan, and a moved read is one of its fields: {@code ENRICH policy | EVAL h = attrs.host}
+ * becomes
+ * <pre>{@code
+ * EvalExec[h = $$attrs.host]
+ * \_EnrichExec[fields: $$attrs.host = attrs.host]
+ * }</pre>
+ * That only happens for a child that a field of the type of the map keeps by itself, as the enrich lookup cannot read a child
+ * from a map.
+ * <p>
+ * A read is only moved for a map of which nothing but children is read above the lookup. A map that is needed as a whole, as
+ * in {@code KEEP attrs}, {@code EVAL a = attrs} or as the output of the plan, is returned by the lookup as before and its
+ * children are read from it.
  * <p>
  * The plan this sees is the part of the query that one node runs. A read that a later node runs, as after a {@code SORT} on
  * the coordinator, needs the map in the output of this plan and so is not moved.
  */
-public class PushChildReadsToLookupJoin extends Rule<PhysicalPlan, PhysicalPlan> {
+public class PushChildReadsToLookup extends Rule<PhysicalPlan, PhysicalPlan> {
 
     @Override
     public PhysicalPlan apply(PhysicalPlan plan) {
-        AttributeSet.Builder fromLookups = AttributeSet.builder();
-        plan.forEachDown(LookupJoinExec.class, join -> {
-            if (join.right() instanceof FragmentExec) {
-                fromLookups.addAll(join.addedFields());
+        AttributeSet.Builder fromJoins = AttributeSet.builder();
+        AttributeSet.Builder fromEnriches = AttributeSet.builder();
+        plan.forEachDown(node -> {
+            if (node instanceof LookupJoinExec join && join.right() instanceof FragmentExec) {
+                fromJoins.addAll(join.addedFields());
+            } else if (node instanceof EnrichExec enrich) {
+                fromEnriches.addAll(Expressions.asAttributes(enrich.enrichFields()));
             }
         });
-        if (fromLookups.isEmpty()) {
+        if (fromJoins.isEmpty() && fromEnriches.isEmpty()) {
             return plan;
         }
-        AttributeSet candidates = fromLookups.build();
+        Candidates candidates = new Candidates(fromJoins.build(), fromEnriches.build());
 
         Set<NameId> neededWhole = new HashSet<>();
         plan.output().forEach(a -> neededWhole.add(a.id()));
@@ -79,6 +94,9 @@ public class PushChildReadsToLookupJoin extends Rule<PhysicalPlan, PhysicalPlan>
                 if (join.joinOnConditions() != null) {
                     join.joinOnConditions().references().forEach(a -> neededWhole.add(a.id()));
                 }
+            } else if (node instanceof EnrichExec enrich) {
+                // The fields that it adds are no use of them
+                enrich.matchField().references().forEach(a -> neededWhole.add(a.id()));
             } else {
                 for (Expression expression : node.expressions()) {
                     collect(expression, candidates, neededWhole, readsByMap);
@@ -91,10 +109,13 @@ public class PushChildReadsToLookupJoin extends Rule<PhysicalPlan, PhysicalPlan>
         }
 
         Map<ChildRead, Attribute> pushed = new HashMap<>();
-        // The joins are below the nodes that read what they add, and so they are visited first
+        // The lookups are below the nodes that read what they add, and so they are visited first
         return plan.transformUp(PhysicalPlan.class, node -> {
             if (node instanceof LookupJoinExec join) {
                 return push(join, readsByMap, pushed);
+            }
+            if (node instanceof EnrichExec enrich) {
+                return push(enrich, readsByMap, pushed);
             }
             return node.transformExpressionsOnly(ChildRead.class, read -> {
                 Attribute child = pushed.get(read);
@@ -104,15 +125,25 @@ public class PushChildReadsToLookupJoin extends Rule<PhysicalPlan, PhysicalPlan>
     }
 
     /**
+     * The columns that lookups add, of which a read of a child can be moved to the lookup.
+     */
+    private record Candidates(AttributeSet fromJoins, AttributeSet fromEnriches) {
+        boolean canMove(ChildRead read, Attribute map) {
+            // A join reads any child on its lookup side. An enrich lookup only loads a child that the field keeps by itself.
+            return fromJoins.contains(map) || fromEnriches.contains(map) && read.childLoad() != null;
+        }
+    }
+
+    /**
      * Collects the columns that {@code expression} needs as a whole and the children it reads from a column of {@code candidates}.
      */
     private static void collect(
         Expression expression,
-        AttributeSet candidates,
+        Candidates candidates,
         Set<NameId> neededWhole,
         Map<NameId, Set<ChildRead>> readsByMap
     ) {
-        if (expression instanceof ChildRead read && read.map() instanceof Attribute map && candidates.contains(map)) {
+        if (expression instanceof ChildRead read && read.map() instanceof Attribute map && candidates.canMove(read, map)) {
             readsByMap.computeIfAbsent(map.id(), id -> new LinkedHashSet<>()).add(read);
         } else if (expression instanceof Attribute attribute) {
             neededWhole.add(attribute.id());
@@ -137,9 +168,7 @@ public class PushChildReadsToLookupJoin extends Rule<PhysicalPlan, PhysicalPlan>
                 continue;
             }
             for (ChildRead read : readsOfMap) {
-                // The name is unique, as a join drops the columns of its left side that have the name of a field it adds
-                String name = TemporaryNameGenerator.locallyUniqueTemporaryName(added.name() + "." + read.path());
-                Alias alias = new Alias(read.source(), name, read, null, true);
+                Alias alias = child(added.name(), read, read);
                 reads.add(alias);
                 addedFields.add(alias.toAttribute());
                 pushed.put(read, alias.toAttribute());
@@ -156,6 +185,48 @@ public class PushChildReadsToLookupJoin extends Rule<PhysicalPlan, PhysicalPlan>
             join.rightFields(),
             addedFields,
             join.joinOnConditions()
+        );
+    }
+
+    private static PhysicalPlan push(EnrichExec enrich, Map<NameId, Set<ChildRead>> readsByMap, Map<ChildRead, Attribute> pushed) {
+        List<NamedExpression> fields = new ArrayList<>(enrich.enrichFields().size());
+        for (NamedExpression field : enrich.enrichFields()) {
+            Set<ChildRead> readsOfMap = readsByMap.get(field.id());
+            if (readsOfMap == null) {
+                fields.add(field);
+                continue;
+            }
+            // ENRICH ... WITH a = attrs has the field of the enrich index under the column that the query reads
+            Expression map = field instanceof Alias renamed ? renamed.child() : field;
+            for (ChildRead read : readsOfMap) {
+                Alias alias = child(field.name(), read, new ChildRead(read.source(), map, read.path(), read.dataType()));
+                fields.add(alias);
+                pushed.put(read, alias.toAttribute());
+            }
+        }
+        return pushed.isEmpty() ? enrich : withFields(enrich, fields);
+    }
+
+    /**
+     * The column of a child that a lookup returns. Its name is unique, as a lookup drops the columns below it that have the
+     * name of a column it adds.
+     */
+    private static Alias child(String map, ChildRead read, ChildRead readByLookup) {
+        String name = TemporaryNameGenerator.locallyUniqueTemporaryName(map + "." + read.path());
+        return new Alias(read.source(), name, readByLookup, null, true);
+    }
+
+    private static EnrichExec withFields(EnrichExec enrich, List<NamedExpression> fields) {
+        return new EnrichExec(
+            enrich.source(),
+            enrich.child(),
+            enrich.mode(),
+            enrich.matchType(),
+            enrich.matchField(),
+            enrich.policyName(),
+            enrich.policyMatchField(),
+            enrich.concreteIndices(),
+            fields
         );
     }
 
@@ -211,5 +282,35 @@ public class PushChildReadsToLookupJoin extends Rule<PhysicalPlan, PhysicalPlan>
         // A map can hide a column of the left side that the join with the children lets through. Nothing reads that column.
         AttributeSet available = readsAbove.outputSet();
         return new ProjectExec(join.source(), readsAbove, join.output().stream().filter(available::contains).toList());
+    }
+
+    /**
+     * The same enrich with the reads that {@link #apply} moved to it on top of it instead, so that the enrich returns the maps:
+     * for an enrich lookup that cannot load a child by itself. Returns {@code enrich} itself when no read was moved.
+     */
+    public static PhysicalPlan readChildrenAboveEnrich(EnrichExec enrich) {
+        List<NamedExpression> fields = new ArrayList<>(enrich.enrichFields().size());
+        Map<Expression, Attribute> maps = new HashMap<>();
+        List<Alias> reads = new ArrayList<>();
+        for (NamedExpression field : enrich.enrichFields()) {
+            if (field instanceof Alias alias && alias.child() instanceof ChildRead read) {
+                // The map gets a name of its own, so that it hides no column below the enrich
+                Attribute map = maps.computeIfAbsent(read.map(), m -> {
+                    String name = TemporaryNameGenerator.locallyUniqueTemporaryName(Expressions.name(m));
+                    Alias returned = new Alias(m.source(), name, m, null, true);
+                    fields.add(returned);
+                    return returned.toAttribute();
+                });
+                ChildRead readAbove = new ChildRead(read.source(), map, read.path(), read.dataType());
+                reads.add(new Alias(alias.source(), alias.name(), readAbove, alias.id(), alias.synthetic()));
+            } else {
+                fields.add(field);
+            }
+        }
+        if (reads.isEmpty()) {
+            return enrich;
+        }
+        EvalExec readsAbove = new EvalExec(enrich.source(), withFields(enrich, fields), reads);
+        return new ProjectExec(enrich.source(), readsAbove, enrich.output());
     }
 }

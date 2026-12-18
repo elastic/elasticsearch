@@ -30,6 +30,7 @@ import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.test.TransportVersionUtils;
 import org.elasticsearch.test.junit.listener.ReproduceInfoPrinter;
 import org.elasticsearch.transport.RemoteClusterAware;
+import org.elasticsearch.xpack.core.enrich.EnrichPolicy;
 import org.elasticsearch.xpack.esql.CsvTestsDataLoader;
 import org.elasticsearch.xpack.esql.EsqlTestUtils;
 import org.elasticsearch.xpack.esql.LoadMapping;
@@ -66,6 +67,7 @@ import org.elasticsearch.xpack.esql.optimizer.rules.physical.local.ExtractDimens
 import org.elasticsearch.xpack.esql.plan.EsqlStatement;
 import org.elasticsearch.xpack.esql.plan.IndexPattern;
 import org.elasticsearch.xpack.esql.plan.QueryPlan;
+import org.elasticsearch.xpack.esql.plan.logical.Enrich;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.join.HashJoin;
 import org.elasticsearch.xpack.esql.plan.logical.local.EmptyLocalSupplier;
@@ -874,6 +876,21 @@ public abstract class GoldenTestCase extends ESTestCase {
                 .addMultiColumnJoinableLookup()
                 .addLookupIndex("flattened_paths_lookup", "mapping-flattened_paths_lookup.json")
                 .addAnalysisTestsEnrichResolution()
+                .addEnrichPolicy(
+                    EnrichPolicy.MATCH_TYPE,
+                    "flattened_attributes_policy",
+                    "id",
+                    "flattened_paths_lookup",
+                    "mapping-flattened_paths_lookup.json"
+                )
+                .addEnrichPolicy(
+                    Enrich.Mode.COORDINATOR,
+                    EnrichPolicy.MATCH_TYPE,
+                    "flattened_attributes_policy",
+                    "id",
+                    "flattened_paths_lookup",
+                    "mapping-flattened_paths_lookup.json"
+                )
                 .addAnalysisTestsInferenceResolution()
                 .minimumTransportVersion(transportVersion)
                 .externalSourceResolution(externalSourceResolution)

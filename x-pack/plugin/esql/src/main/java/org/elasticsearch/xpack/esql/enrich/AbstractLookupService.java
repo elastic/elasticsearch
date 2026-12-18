@@ -67,6 +67,7 @@ import org.elasticsearch.core.Releasables;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.index.mapper.BlockLoader;
 import org.elasticsearch.index.mapper.MappedFieldType;
+import org.elasticsearch.index.mapper.blockloader.BlockLoaderFunctionConfig;
 import org.elasticsearch.index.query.SearchExecutionContext;
 import org.elasticsearch.index.shard.ShardId;
 import org.elasticsearch.indices.IndicesService;
@@ -94,6 +95,7 @@ import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
 import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.expression.function.scalar.map.ChildRead;
 import org.elasticsearch.xpack.esql.planner.EsPhysicalOperationProviders;
 import org.elasticsearch.xpack.esql.planner.PlannerSettings;
 import org.elasticsearch.xpack.esql.planner.PlannerUtils;
@@ -637,7 +639,7 @@ public abstract class AbstractLookupService<R extends AbstractLookupService.Requ
                 fieldName,
                 extractField.dataType() == DataType.UNSUPPORTED,
                 MappedFieldType.FieldExtractPreference.NONE,
-                null,
+                childLoad(extractField, fieldName, shardContext),
                 null,
                 plannerSettings.blockLoaderSizeOrdinals(),
                 plannerSettings.blockLoaderSizeScript()
@@ -692,8 +694,35 @@ public abstract class AbstractLookupService<R extends AbstractLookupService.Requ
 
     public static String extractFieldName(NamedExpression extractField) {
         return extractField instanceof FieldAttribute fa ? fa.fieldName().string()
-            : extractField instanceof Alias a ? extractFieldName((NamedExpression) a.child())
+            : extractField instanceof Alias a
+                ? extractFieldName((NamedExpression) (a.child() instanceof ChildRead read ? read.map() : a.child()))
             : extractField.name();
+    }
+
+    /**
+     * How the field is loaded for an {@code extractField} that is the read of a child of a map-like field, as an {@code ENRICH}
+     * asks for when the query only reads the child: only the child is loaded. {@code null} for any other field.
+     * <p>
+     * This lookup runs no expression, so it cannot read the child from the map instead. Whoever asks for a child asks for one
+     * that a field of the type keeps by itself, and a field that does not is a failure and no {@code null} child.
+     */
+    @Nullable
+    private static BlockLoaderFunctionConfig childLoad(
+        NamedExpression extractField,
+        String fieldName,
+        EsPhysicalOperationProviders.ShardContext shardContext
+    ) {
+        if (extractField instanceof Alias alias && alias.child() instanceof ChildRead read) {
+            BlockLoaderFunctionConfig childLoad = read.childLoad();
+            MappedFieldType fieldType = shardContext.fieldType(fieldName);
+            if (childLoad == null
+                || fieldType != null
+                    && fieldType.supportsBlockLoaderConfig(childLoad, MappedFieldType.FieldExtractPreference.NONE) == false) {
+                throw new IllegalStateException("cannot load [" + read.path() + "] of [" + fieldName + "] without the rest of the field");
+            }
+            return childLoad;
+        }
+        return null;
     }
 
     /**

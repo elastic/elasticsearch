@@ -62,6 +62,7 @@ import org.junit.Before;
 
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
@@ -78,9 +79,11 @@ import java.util.function.Function;
 import static java.util.Collections.emptyList;
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertAcked;
 import static org.elasticsearch.transport.AbstractSimpleTransportTestCase.IGNORE_DESERIALIZATION_ERRORS_SETTING;
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.getValuesList;
 import static org.elasticsearch.xpack.esql.action.EsqlQueryRequest.syncEsqlQueryRequest;
 import static org.hamcrest.Matchers.closeTo;
 import static org.hamcrest.Matchers.containsInAnyOrder;
+import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.greaterThanOrEqualTo;
@@ -386,6 +389,56 @@ public class EnrichIT extends AbstractEsqlIntegTestCase {
             assertThat(enrichOperatorStatuses, not(emptyList()));
             long enrichBytesRead = enrichOperatorStatuses.stream().mapToLong(OperatorStatus::bytesRead).sum();
             assertThat(enrichBytesRead, greaterThan(0L));
+        }
+    }
+
+    /**
+     * A query that only reads children of a map-like enrich field asks the enrich index for the children and not for the field.
+     */
+    public void testChildrenOfEnrichMap() {
+        assumeTrue("requires reads of the children of a flattened column", EsqlCapabilities.Cap.FLATTENED_KEY_READS.isEnabled());
+        assumeTrue("requires the load of a key of a flattened field", EsqlCapabilities.Cap.FIELD_EXTRACT_FLATTENED_PUSHDOWN.isEnabled());
+        assertAcked(client().admin().indices().prepareCreate("hosts").setMapping("id", "type=keyword", "attrs", "type=flattened"));
+        client().prepareIndex("hosts").setSource(Map.of("id", "h1", "attrs", Map.of("name", List.of("a", "b"), "zone", "z1"))).get();
+        client().prepareIndex("hosts").setSource(Map.of("id", "h2", "attrs", Map.of("zone", "z2"))).get();
+        client().admin().indices().prepareRefresh("hosts").get();
+        EnrichPolicy hosts = new EnrichPolicy("match", null, List.of("hosts"), "id", List.of("attrs"));
+        client().execute(PutEnrichPolicyAction.INSTANCE, new PutEnrichPolicyAction.Request(TEST_REQUEST_TIMEOUT, "hosts", hosts))
+            .actionGet();
+        client().execute(ExecuteEnrichPolicyAction.INSTANCE, new ExecuteEnrichPolicyAction.Request(TEST_REQUEST_TIMEOUT, "hosts"))
+            .actionGet();
+        try {
+            String query = """
+                ROW id = ["h1", "h2", "h3"]
+                | MV_EXPAND id
+                | ENRICH hosts ON id
+                | EVAL name = attrs.name, zone = attrs.zone
+                | KEEP id, name, zone
+                | SORT id
+                """;
+            try (EsqlQueryResponse resp = run(syncEsqlQueryRequest(query).profile(true))) {
+                assertThat(
+                    getValuesList(resp),
+                    equalTo(
+                        List.of(List.of("h1", List.of("a", "b"), "z1"), Arrays.asList("h2", null, "z2"), Arrays.asList("h3", null, null))
+                    )
+                );
+                List<String> enrichOperators = resp.profile()
+                    .drivers()
+                    .stream()
+                    .flatMap(d -> d.operators().stream())
+                    .map(OperatorStatus::operator)
+                    .filter(operator -> operator.startsWith("EnrichOperator"))
+                    .toList();
+                assertThat(enrichOperators, not(emptyList()));
+                for (String operator : enrichOperators) {
+                    assertThat(operator, containsString("enrich_fields=[attrs.name AS $$attrs.name$temp_name$"));
+                    assertThat(operator, containsString(", attrs.zone AS $$attrs.zone$temp_name$"));
+                    assertThat(operator, not(containsString("attrs{r}")));
+                }
+            }
+        } finally {
+            client().execute(DeleteEnrichPolicyAction.INSTANCE, new DeleteEnrichPolicyAction.Request(TEST_REQUEST_TIMEOUT, "hosts"));
         }
     }
 

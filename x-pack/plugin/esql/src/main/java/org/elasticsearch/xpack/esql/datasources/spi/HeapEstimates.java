@@ -31,10 +31,10 @@ public final class HeapEstimates {
     private static final long COLUMN_SHELL_BYTES = 128L;
 
     /** Shallow size of each {@link DatasetField} record on this JVM. They differ: each holds only what its kind has. */
-    private static final long VALUE_FIELD_SHELL_BYTES = RamUsageEstimator.shallowSizeOfInstance(DatasetField.ValueField.class);
-    private static final long STRUCT_FIELD_SHELL_BYTES = RamUsageEstimator.shallowSizeOfInstance(DatasetField.StructField.class);
-    private static final long LIST_FIELD_SHELL_BYTES = RamUsageEstimator.shallowSizeOfInstance(DatasetField.ListField.class);
-    private static final long MAP_FIELD_SHELL_BYTES = RamUsageEstimator.shallowSizeOfInstance(DatasetField.MapField.class);
+    private static final long VALUE_FIELD_SHELL_BYTES = RamUsageEstimator.shallowSizeOfInstance(ValueDatasetField.class);
+    private static final long STRUCT_FIELD_SHELL_BYTES = RamUsageEstimator.shallowSizeOfInstance(StructDatasetField.class);
+    private static final long LIST_FIELD_SHELL_BYTES = RamUsageEstimator.shallowSizeOfInstance(ListDatasetField.class);
+    private static final long MAP_FIELD_SHELL_BYTES = RamUsageEstimator.shallowSizeOfInstance(MapDatasetField.class);
 
     private HeapEstimates() {}
 
@@ -68,19 +68,16 @@ public final class HeapEstimates {
      * planning column, this is the shape of the field itself.
      */
     public static long fieldBytes(DatasetField field) {
-        long name = stringBytes(field.name());
-        return switch (field) {
-            case DatasetField.ValueField value -> VALUE_FIELD_SHELL_BYTES + name;
-            case DatasetField.StructField struct -> {
-                long bytes = STRUCT_FIELD_SHELL_BYTES + name + mapShapeBytes(struct.fields());
-                for (DatasetField child : struct.fields().values()) {
-                    bytes += fieldBytes(child);
-                }
-                yield bytes;
-            }
-            case DatasetField.ListField list -> LIST_FIELD_SHELL_BYTES + name + fieldBytes(list.element());
-            case DatasetField.MapField map -> MAP_FIELD_SHELL_BYTES + name + fieldBytes(map.key()) + fieldBytes(map.value());
+        long bytes = stringBytes(field.name()) + switch (field) {
+            case ValueDatasetField value -> VALUE_FIELD_SHELL_BYTES;
+            case StructDatasetField struct -> STRUCT_FIELD_SHELL_BYTES + mapShapeBytes(struct.fields());
+            case ListDatasetField list -> LIST_FIELD_SHELL_BYTES;
+            case MapDatasetField map -> MAP_FIELD_SHELL_BYTES;
         };
+        for (DatasetField child : field.children().values()) {
+            bytes += fieldBytes(child);
+        }
+        return bytes;
     }
 
     /**

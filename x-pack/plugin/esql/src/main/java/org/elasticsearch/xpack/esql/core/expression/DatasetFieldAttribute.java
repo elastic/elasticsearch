@@ -12,6 +12,9 @@ import org.elasticsearch.xpack.esql.core.tree.NodeInfo;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
+import org.elasticsearch.xpack.esql.datasources.spi.NestedDatasetField;
+import org.elasticsearch.xpack.esql.datasources.spi.StructDatasetField;
+import org.elasticsearch.xpack.esql.datasources.spi.ValueDatasetField;
 
 import java.util.Objects;
 
@@ -57,9 +60,37 @@ public sealed class DatasetFieldAttribute extends ReferenceAttribute permits Dat
      */
     public static DatasetFieldAttribute column(Source source, DatasetField field) {
         Nullability nullability = nullability(field);
-        return switch (field.kind()) {
-            case VALUE, STRUCT -> new DatasetFieldAttribute(source, null, field.name(), field, field.name(), nullability, null, false);
-            case LIST, MAP -> new DatasetNestedAttribute(source, null, field.name(), field, field.name(), nullability, null, false);
+        return switch (field) {
+            case ValueDatasetField value -> new DatasetFieldAttribute(
+                source,
+                null,
+                value.name(),
+                value,
+                value.name(),
+                nullability,
+                null,
+                false
+            );
+            case StructDatasetField struct -> new DatasetFieldAttribute(
+                source,
+                null,
+                struct.name(),
+                struct,
+                struct.name(),
+                nullability,
+                null,
+                false
+            );
+            case NestedDatasetField nested -> new DatasetNestedAttribute(
+                source,
+                null,
+                nested.name(),
+                nested,
+                nested.name(),
+                nullability,
+                null,
+                false
+            );
         };
     }
 

@@ -55,6 +55,7 @@ import org.elasticsearch.xpack.esql.datasources.ExternalSchema;
 import org.elasticsearch.xpack.esql.datasources.SchemaReconciliation;
 import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.FileList;
+import org.elasticsearch.xpack.esql.datasources.spi.NestedDatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
 import org.elasticsearch.xpack.esql.enrich.MatchConfig;
 import org.elasticsearch.xpack.esql.expression.AnyParam;
@@ -689,7 +690,7 @@ public class EsqlNodeSubclassTests<T extends B, B extends Node<B>> extends NodeS
                 )
             );
         }
-        if (argClass == DatasetField.class) {
+        if (argClass == DatasetField.class || argClass == NestedDatasetField.class) {
             return DatasetField.list(randomAlphaOfLength(5), randomBoolean(), DatasetField.value("e", randomFrom(DataType.types()), true));
         }
         if (argClass == EsIndex.class) {

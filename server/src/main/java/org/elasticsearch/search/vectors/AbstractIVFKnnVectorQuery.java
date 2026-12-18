@@ -240,7 +240,12 @@ abstract class AbstractIVFKnnVectorQuery extends Query implements QueryProfilerP
         // A post-filter delegate's pool is filtered before it is scored, so rescoring here would be thrown
         // away: PostFilterKnnQuery applies the exact pass afterwards through finalizeTopK instead.
         if (ivfQueryConfigResolver.isAutoCalibrate() && postFilterDelegate == false) {
-            return getAutoRescoreQuery(indexSearcher, approxTopN, k, mergeK);
+            Query rescoreQuery = getAutoRescoreQuery(indexSearcher, approxTopN, k, mergeK);
+            if (rescoreQuery != null) {
+                // The rescore query is never profiled, so count its exact comparisons here.
+                vectorOpsCount += topK.scoreDocs.length;
+            }
+            return rescoreQuery;
         }
         return approxTopN;
     }

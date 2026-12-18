@@ -15,8 +15,10 @@ import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.elementOf;
+import static org.hamcrest.Matchers.anEmptyMap;
 import static org.hamcrest.Matchers.contains;
 import static org.hamcrest.Matchers.containsInAnyOrder;
 import static org.hamcrest.Matchers.equalTo;
@@ -163,10 +165,10 @@ public class DatasetFieldTests extends ESTestCase {
         );
     }
 
-    private static final long VALUE_SHELL = RamUsageEstimator.shallowSizeOfInstance(DatasetField.ValueField.class);
-    private static final long STRUCT_SHELL = RamUsageEstimator.shallowSizeOfInstance(DatasetField.StructField.class);
-    private static final long LIST_SHELL = RamUsageEstimator.shallowSizeOfInstance(DatasetField.ListField.class);
-    private static final long MAP_SHELL = RamUsageEstimator.shallowSizeOfInstance(DatasetField.MapField.class);
+    private static final long VALUE_SHELL = RamUsageEstimator.shallowSizeOfInstance(ValueDatasetField.class);
+    private static final long STRUCT_SHELL = RamUsageEstimator.shallowSizeOfInstance(StructDatasetField.class);
+    private static final long LIST_SHELL = RamUsageEstimator.shallowSizeOfInstance(ListDatasetField.class);
+    private static final long MAP_SHELL = RamUsageEstimator.shallowSizeOfInstance(MapDatasetField.class);
 
     /**
      * {@link HeapEstimates#fieldBytes} is the record of the field's own class and its name and, recursively, each child. A
@@ -210,14 +212,14 @@ public class DatasetFieldTests extends ESTestCase {
 
     public void testStructIsAnObject() {
         DatasetField struct = DatasetField.struct("s", true, Map.of("n", LONG_VALUE));
-        assertEquals(DatasetField.Kind.STRUCT, struct.kind());
+        assertThat(struct, instanceOf(StructDatasetField.class));
         assertEquals(DataType.OBJECT, struct.dataType());
         assertTrue(DatasetField.struct("s", true, Map.of()).children().isEmpty());
     }
 
     public void testListHasItsElementAsItsOneChild() {
         DatasetField list = DatasetField.list("l", true, LONG_VALUE);
-        assertEquals(DatasetField.Kind.LIST, list.kind());
+        assertThat(list, instanceOf(ListDatasetField.class));
         assertEquals(DataType.UNSUPPORTED, list.dataType());
         assertEquals(1, list.children().size());
         assertEquals(LONG_VALUE.withName(DatasetField.ELEMENT_NAME), elementOf(list));
@@ -227,52 +229,46 @@ public class DatasetFieldTests extends ESTestCase {
     public void testMapHasItsKeyAndItsValueAsItsChildren() {
         DatasetField key = DatasetField.value("k", DataType.KEYWORD, true);
         DatasetField map = DatasetField.map("m", true, key, LONG_VALUE);
-        assertEquals(DatasetField.Kind.MAP, map.kind());
+        assertThat(map, instanceOf(MapDatasetField.class));
         assertEquals(DataType.UNSUPPORTED, map.dataType());
         assertEquals(2, map.children().size());
-        DatasetField.MapField typed = (DatasetField.MapField) map;
+        MapDatasetField typed = (MapDatasetField) map;
         assertEquals(key.withName(DatasetField.KEY_NAME), typed.key());
         assertEquals(LONG_VALUE.withName(DatasetField.VALUE_NAME), typed.value());
         assertEquals(Map.of(DatasetField.KEY_NAME, typed.key(), DatasetField.VALUE_NAME, typed.value()), map.children());
     }
 
-    /** A struct may hold a field named as a list's element is. The kind tells the struct from the list. */
+    /** A struct may hold a field named as a list's element is. The class tells the struct from the list. */
     public void testStructFieldNamedAsAListsElementIsNotAList() {
         DatasetField list = DatasetField.list("x", true, LONG_VALUE);
         String elementName = elementOf(list).name();
         DatasetField struct = DatasetField.struct("x", true, Map.of(elementName, elementOf(list)));
-        assertEquals(DatasetField.Kind.STRUCT, struct.kind());
+        assertThat(struct, instanceOf(StructDatasetField.class));
         assertEquals(list.children(), struct.children());
         assertNotEquals(list, struct);
     }
 
     /**
-     * Only a {@link DatasetField.ListField} has an {@code element()} and only a {@link DatasetField.MapField} a {@code key()}
+     * Only a {@link ListDatasetField} has an {@code element()} and only a {@link MapDatasetField} a {@code key()}
      * and a {@code value()}, so asking another kind for one does not compile, and neither does a value with children, a list
      * with no element or two, or a struct that is not an object. What is left to check is that each factory gives its class.
      */
-    public void testEachFactoryGivesItsClassAndItsKind() {
+    public void testEachFactoryGivesItsClass() {
         // A struct's field may have the name a list's element has: that does not make the struct a list.
         DatasetField named = LONG_VALUE.withName(DatasetField.ELEMENT_NAME);
-        Map<DatasetField, DatasetField.Kind> kinds = Map.of(
+        Map<DatasetField, Class<? extends DatasetField>> classes = Map.of(
             LONG_VALUE,
-            DatasetField.Kind.VALUE,
+            ValueDatasetField.class,
             DatasetField.struct("s", true, Map.of(named.name(), named)),
-            DatasetField.Kind.STRUCT,
+            StructDatasetField.class,
             DatasetField.list("l", true, LONG_VALUE),
-            DatasetField.Kind.LIST,
+            ListDatasetField.class,
             DatasetField.map("m", true, LONG_VALUE, LONG_VALUE),
-            DatasetField.Kind.MAP
+            MapDatasetField.class
         );
-        kinds.forEach((field, kind) -> {
-            assertEquals(kind, field.kind());
-            assertThat(field, instanceOf(switch (kind) {
-                case VALUE -> DatasetField.ValueField.class;
-                case STRUCT -> DatasetField.StructField.class;
-                case LIST -> DatasetField.ListField.class;
-                case MAP -> DatasetField.MapField.class;
-            }));
-            assertEquals(kind, field.withName("renamed").withNullability(field.nullable() == false).kind());
+        classes.forEach((field, fieldClass) -> {
+            assertThat(field, instanceOf(fieldClass));
+            assertThat(field.withName("renamed").withNullability(field.nullable() == false), instanceOf(fieldClass));
         });
     }
 
@@ -286,15 +282,13 @@ public class DatasetFieldTests extends ESTestCase {
     private static void assertNoNulls(DatasetField field) {
         assertNotNull(field.name());
         assertNotNull(field.name(), field.dataType());
-        assertNotNull(field.name(), field.kind());
         assertNotNull(field.name(), field.typeName());
-        assertNotNull(field.name(), field.childFields());
         assertNotNull(field.name(), field.children());
         switch (field) {
-            case DatasetField.ValueField value -> assertTrue(value.children().isEmpty());
-            case DatasetField.StructField struct -> assertEquals(struct.fields(), struct.children());
-            case DatasetField.ListField list -> assertEquals(DatasetField.ELEMENT_NAME, list.element().name());
-            case DatasetField.MapField map -> {
+            case ValueDatasetField value -> assertTrue(value.children().isEmpty());
+            case StructDatasetField struct -> assertEquals(struct.fields(), struct.children());
+            case ListDatasetField list -> assertEquals(DatasetField.ELEMENT_NAME, list.element().name());
+            case MapDatasetField map -> {
                 assertEquals(DatasetField.KEY_NAME, map.key().name());
                 assertEquals(DatasetField.VALUE_NAME, map.value().name());
             }
@@ -361,7 +355,76 @@ public class DatasetFieldTests extends ESTestCase {
         assertEquals(DatasetField.list("renamed", true, LONG_VALUE), list.withName("renamed"));
         assertEquals(DatasetField.list("l", false, LONG_VALUE), list.withNullability(false));
         DatasetField map = DatasetField.map("m", true, DatasetField.value("k", DataType.KEYWORD, true), LONG_VALUE);
-        assertEquals(DatasetField.Kind.MAP, map.withName("renamed").withNullability(false).kind());
+        assertThat(map.withName("renamed").withNullability(false), instanceOf(MapDatasetField.class));
+    }
+
+    /** A struct stays only for the children kept below it, never for its own name. A list or a map is one child. */
+    public void testWithChildFields() {
+        DatasetField code = LONG_VALUE.withName("code");
+        DatasetField meta = DatasetField.struct("meta", true, Map.of("code", code, "at", LONG_VALUE.withName("at")));
+        DatasetField tags = DatasetField.list("tags", true, LONG_VALUE.withName("e"));
+        DatasetField attrs = DatasetField.map("attrs", true, DatasetField.value("k", DataType.KEYWORD, false), LONG_VALUE);
+        ListDatasetField items = DatasetField.list(
+            "items",
+            true,
+            DatasetField.struct("e", true, Map.of("meta", meta, "tags", tags, "attrs", attrs, "sku", LONG_VALUE.withName("sku")))
+        );
+
+        ListDatasetField narrowed = items.withChildFields(Set.of("meta.code", "tags", "sku")::contains);
+        assertThat(narrowed.element().children().keySet(), containsInAnyOrder("meta", "tags", "sku"));
+        assertThat(narrowed.element().children().get("meta").children().keySet(), contains("code"));
+        assertEquals(tags, narrowed.element().children().get("tags"));
+        // keep sees the same paths that childFields() returns
+        assertEquals(Set.of("meta.code", "tags", "sku"), narrowed.childFields().keySet());
+        // A struct's own path keeps nothing. Neither does a path into a list or a map, such as attrs._key
+        assertThat(items.withChildFields(Set.of("meta", "tags._element", "attrs._key")::contains).element().children(), anEmptyMap());
+    }
+
+    /** A struct with no child left is dropped, however deep the accepted path pointed into it. */
+    public void testWithChildFieldsKeepsNoEmptyStruct() {
+        DatasetField inner = DatasetField.struct("b", true, Map.of("c", LONG_VALUE.withName("c")));
+        DatasetField map = DatasetField.map("m", true, DatasetField.value("k", DataType.KEYWORD, false), LONG_VALUE);
+        DatasetField outer = DatasetField.struct("a", true, Map.of("m", map, "b", inner));
+        ListDatasetField items = DatasetField.list(
+            "items",
+            true,
+            DatasetField.struct("e", true, Map.of("a", outer, "qty", LONG_VALUE.withName("qty")))
+        );
+        for (String name : List.of("a.m._key", "a.b", "a")) {
+            ListDatasetField narrowed = items.withChildFields(Set.of("qty", name)::contains);
+            assertThat(name, narrowed.element().children().keySet(), contains("qty"));
+            assertEquals(name, narrowed, narrowed.withChildFields(Set.of("qty", name)::contains));
+        }
+    }
+
+    public void testWithChildFieldsAlwaysKeepsTheElementAndLeavesAListOfValuesAlone() {
+        ListDatasetField items = DatasetField.list(
+            "items",
+            true,
+            DatasetField.struct("e", true, Map.of("sku", LONG_VALUE.withName("sku")))
+        );
+        ListDatasetField none = items.withChildFields(path -> false);
+        assertThat(none.element(), instanceOf(StructDatasetField.class));
+        assertThat(none.element().children(), anEmptyMap());
+        ListDatasetField numbers = DatasetField.list("numbers", true, LONG_VALUE.withName("e"));
+        assertSame(numbers, numbers.withChildFields(path -> false));
+    }
+
+    /** A field named {@code a.b} and the field {@code b} in the struct {@code a} share a path. Both stay or neither does. */
+    public void testWithChildFieldsWhenANameHoldsADot() {
+        DatasetField inA = LONG_VALUE.withName("b");
+        DatasetField dotted = LONG_VALUE.withName("a.b");
+        ListDatasetField items = DatasetField.list(
+            "items",
+            true,
+            DatasetField.struct(
+                "e",
+                true,
+                Map.of("a", DatasetField.struct("a", true, Map.of("b", inA)), "a.b", dotted, "c", LONG_VALUE.withName("c"))
+            )
+        );
+        assertThat(items.withChildFields("a.b"::equals).element().children().keySet(), containsInAnyOrder("a", "a.b"));
+        assertThat(items.withChildFields("c"::equals).element().children().keySet(), contains("c"));
     }
 
     /** A value is named by its type, and a struct, a list or a map by its kind. */
@@ -380,23 +443,21 @@ public class DatasetFieldTests extends ESTestCase {
         DatasetField meta = DatasetField.struct("meta", true, Map.of("code", code));
         DatasetField sku = LONG_VALUE.withName("sku");
         DatasetField element = DatasetField.struct("e", true, Map.of("sku", sku, "meta", meta));
-        DatasetField items = DatasetField.list("items", true, element);
+        ListDatasetField items = DatasetField.list("items", true, element);
         assertThat(items.childFields(), equalTo(Map.of("meta.code", List.of(code), "sku", List.of(sku))));
         assertThat(items.childFields().keySet(), contains("meta.code", "sku"));
     }
 
-    /** Only a list of structs has child fields: its element, a map, a list of values and a value have none. */
+    /** Only a list of structs has child fields: a map, a list of values and a list of lists have none. */
     public void testOnlyAListOfStructsHasChildFields() {
         DatasetField meta = DatasetField.struct("meta", true, Map.of("code", DatasetField.value("code", DataType.KEYWORD, true)));
-        DatasetField items = DatasetField.list("items", true, meta);
+        ListDatasetField items = DatasetField.list("items", true, meta);
         assertTrue(items.isListOfStructs());
         assertFalse(items.childFields().isEmpty());
-        for (DatasetField other : List.of(
-            elementOf(items),
+        for (NestedDatasetField other : List.of(
             DatasetField.map("attrs", true, DatasetField.value("k", DataType.KEYWORD, false), meta),
             DatasetField.list("tags", true, LONG_VALUE),
-            DatasetField.list("lists", true, items),
-            LONG_VALUE
+            DatasetField.list("lists", true, items)
         )) {
             assertFalse(other.name(), other.isListOfStructs());
             assertTrue(other.name(), other.childFields().isEmpty());
@@ -410,20 +471,20 @@ public class DatasetFieldTests extends ESTestCase {
         DatasetField dotted = DatasetField.value("a.b", DataType.KEYWORD, true);
         DatasetField a = DatasetField.struct("a", true, Map.of("b", b));
         DatasetField element = DatasetField.struct("e", true, Map.of("a", a, "a.b", dotted, "c", LONG_VALUE.withName("c")));
-        DatasetField items = DatasetField.list("items", true, element);
+        ListDatasetField items = DatasetField.list("items", true, element);
         assertThat(items.childFields().keySet(), contains("a.b", "c"));
         assertThat(items.childFields().get("a.b"), containsInAnyOrder(b, dotted));
     }
 
     public void testChildFieldsStopAtAnInnerList() {
         DatasetField tags = DatasetField.list("tags", true, DatasetField.struct("t", true, Map.of("x", LONG_VALUE.withName("x"))));
-        DatasetField items = DatasetField.list("items", true, DatasetField.struct("e", true, Map.of("tags", tags)));
+        ListDatasetField items = DatasetField.list("items", true, DatasetField.struct("e", true, Map.of("tags", tags)));
         assertThat(items.childFields(), equalTo(Map.of("tags", List.of(tags))));
     }
 
     public void testChildFieldsStopAtAnInnerMap() {
         DatasetField attrs = DatasetField.map("attrs", true, DatasetField.value("k", DataType.KEYWORD, false), LONG_VALUE);
-        DatasetField items = DatasetField.list("items", true, DatasetField.struct("e", true, Map.of("attrs", attrs)));
+        ListDatasetField items = DatasetField.list("items", true, DatasetField.struct("e", true, Map.of("attrs", attrs)));
         assertThat(items.childFields(), equalTo(Map.of("attrs", List.of(attrs))));
     }
 }

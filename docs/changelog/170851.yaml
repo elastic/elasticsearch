@@ -1,0 +1,5 @@
+area: ES|QL
+issues: []
+pr: 170851
+summary: Page Parquet and ORC coordinator reducers
+type: enhancement

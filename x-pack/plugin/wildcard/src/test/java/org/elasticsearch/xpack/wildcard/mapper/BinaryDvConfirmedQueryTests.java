@@ -51,6 +51,7 @@ import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.greaterThanOrEqualTo;
 import static org.hamcrest.Matchers.instanceOf;
+import static org.hamcrest.Matchers.lessThanOrEqualTo;
 
 public class BinaryDvConfirmedQueryTests extends ESTestCase {
 
@@ -276,5 +277,23 @@ public class BinaryDvConfirmedQueryTests extends ESTestCase {
                 return null;
             }
         };
+    }
+
+    /**
+     * The terms belong to the caller, and a terms query builder charges them once for every shard that shares them, so the query
+     * reports only its array of references: a reference or two per term, and none of the term bytes.
+     */
+    public void testTermsQueryReportsItsArrayAndNotTheSharedTerms() {
+        final BytesRef[] few = { new BytesRef("a") };
+        final BytesRef[] many = new BytesRef[1_000];
+        for (int i = 0; i < many.length; i++) {
+            many[i] = new BytesRef("a-term-of-some-length-" + i);
+        }
+        final long one = ((Accountable) BinaryDvConfirmedQuery.fromTerms(Queries.ALL_DOCS_INSTANCE, "field", false, few)).ramBytesUsed();
+        final long thousand = ((Accountable) BinaryDvConfirmedQuery.fromTerms(Queries.ALL_DOCS_INSTANCE, "field", false, many))
+            .ramBytesUsed();
+        final long growth = thousand - one;
+        assertThat(growth, greaterThanOrEqualTo(many.length * 4L - 8L));
+        assertThat(growth, lessThanOrEqualTo(many.length * 8L));
     }
 }

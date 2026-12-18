@@ -281,19 +281,9 @@ public class PushExpressionsToFieldLoadTests extends AbstractLocalPhysicalPlanOp
             FROM test
             | WHERE last_name IS NOT NULL
             | KEEP emp_no
-            """, """
-            FROM test
-            | EVAL has = salary IS NOT NULL
-            | SORT emp_no
-            | LIMIT 10
-            | KEEP has
             """)) {
             PhysicalPlan plan = plannerOptimizer.plan(query);
-            List<FieldAttribute> pushed = new ArrayList<>();
-            for (String field : List.of("last_name", "salary")) {
-                pushed.addAll(findPushedFields(plan, field, BlockLoaderFunctionConfig.Function.IS_NOT_NULL));
-            }
-            assertThat(query, pushed, empty());
+            assertThat(query, findPushedFields(plan, "last_name", BlockLoaderFunctionConfig.Function.IS_NOT_NULL), empty());
         }
     }
 

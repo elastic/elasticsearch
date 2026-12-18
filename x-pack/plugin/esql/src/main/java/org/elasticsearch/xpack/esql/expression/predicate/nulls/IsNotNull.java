@@ -175,13 +175,12 @@ public class IsNotNull extends UnaryScalarFunction
     }
 
     /**
-     * {@code keyword_field IS NOT NULL} can be answered by positioning the field's doc values on each
-     * document, without reading the value. Only a plain keyword field qualifies; the mapper decides whether its
-     * doc values support it.
+     * {@code field IS NOT NULL} can be answered by positioning the field's doc values on each document,
+     * without reading the value. The field's mapper decides whether it can load that presence.
      */
     @Override
     public PushedBlockLoaderExpression tryPushToFieldLoading(SearchStats stats) {
-        if (field() instanceof FieldAttribute f && f.dataType() == DataType.KEYWORD) {
+        if (field() instanceof FieldAttribute f) {
             return new PushedBlockLoaderExpression(f, BlockLoaderFunctionConfig.Function.IS_NOT_NULL);
         }
         return null;

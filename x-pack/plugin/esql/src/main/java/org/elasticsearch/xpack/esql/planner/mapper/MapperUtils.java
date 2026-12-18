@@ -12,7 +12,6 @@ import org.elasticsearch.xpack.esql.EsqlIllegalArgumentException;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.MetadataAttribute;
 import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
-import org.elasticsearch.xpack.esql.core.util.CollectionUtils;
 import org.elasticsearch.xpack.esql.expression.predicate.nulls.IsNotNull;
 import org.elasticsearch.xpack.esql.plan.logical.Aggregate;
 import org.elasticsearch.xpack.esql.plan.logical.ChangePoint;
@@ -95,6 +94,7 @@ import org.elasticsearch.xpack.esql.plan.physical.inference.DenseVectorExec;
 import org.elasticsearch.xpack.esql.plan.physical.inference.RerankExec;
 import org.elasticsearch.xpack.esql.planner.AbstractPhysicalOperationProviders;
 
+import java.util.ArrayList;
 import java.util.List;
 
 /**
@@ -468,8 +468,9 @@ public class MapperUtils {
      */
     static PhysicalPlan mapHashJoinUnprojected(HashJoin hashJoin, PhysicalPlan left, LocalSourceExec right) {
         ReferenceAttribute marker = Mapper.newJoinMarker(hashJoin.source());
+        List<Attribute> addedFields = new ArrayList<>(hashJoin.addedFields());
         // The lookup operator appends the match position before the column loaders append the build values.
-        List<Attribute> addedFields = CollectionUtils.prependToCopy(marker, hashJoin.addedFields());
+        addedFields.addFirst(marker);
         PhysicalPlan join = new HashJoinExec(
             hashJoin.source(),
             left,

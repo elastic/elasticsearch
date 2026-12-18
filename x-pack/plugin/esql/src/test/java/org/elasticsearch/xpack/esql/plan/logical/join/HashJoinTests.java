@@ -192,33 +192,18 @@ public class HashJoinTests extends ESTestCase {
     }
 
     public void testOutputMatchesKeysByIdAcrossNullabilityChange() {
-        ReferenceAttribute leftKey = new ReferenceAttribute(Source.EMPTY, null, "k", DataType.INTEGER, Nullability.FALSE, null, false);
-        ReferenceAttribute leftKeyNullable = new ReferenceAttribute(
-            Source.EMPTY,
-            null,
-            "k",
-            DataType.INTEGER,
-            Nullability.TRUE,
-            leftKey.id(),
-            false
-        );
+        ReferenceAttribute leftKey = new ReferenceAttribute(Source.EMPTY, null, "k", DataType.INTEGER);
+        Attribute leftKeyNullable = leftKey.withNullability(Nullability.TRUE);
         ReferenceAttribute leftVal = new ReferenceAttribute(Source.EMPTY, null, "lv", DataType.KEYWORD);
-        ReferenceAttribute rightKey = new ReferenceAttribute(Source.EMPTY, null, "k", DataType.INTEGER, Nullability.FALSE, null, false);
-        ReferenceAttribute rightKeyNullable = new ReferenceAttribute(
-            Source.EMPTY,
-            null,
-            "k",
-            DataType.INTEGER,
-            Nullability.TRUE,
-            rightKey.id(),
-            false
-        );
+        ReferenceAttribute rightKey = new ReferenceAttribute(Source.EMPTY, null, "k", DataType.INTEGER);
         ReferenceAttribute rightVal = new ReferenceAttribute(Source.EMPTY, null, "rv", DataType.KEYWORD);
+        List<Attribute> leftOutput = List.of(leftKeyNullable, leftVal);
+        List<Attribute> rightOutput = List.of(rightKey.withNullability(Nullability.TRUE), rightVal);
 
         HashJoin hashJoin = new HashJoin(
             Source.EMPTY,
-            localRelation(List.of(leftKeyNullable, leftVal)),
-            localRelation(List.of(rightKeyNullable, rightVal)),
+            localRelation(leftOutput),
+            localRelation(rightOutput),
             List.of(leftKey),
             List.of(rightKey),
             List.of(rightVal),
@@ -228,8 +213,8 @@ public class HashJoinTests extends ESTestCase {
 
         HashJoinExec hashJoinExec = new HashJoinExec(
             Source.EMPTY,
-            new LocalSourceExec(Source.EMPTY, List.of(leftKeyNullable, leftVal), LocalSupplier.of(new Page(0))),
-            new LocalSourceExec(Source.EMPTY, List.of(rightKeyNullable, rightVal), LocalSupplier.of(new Page(0))),
+            new LocalSourceExec(Source.EMPTY, leftOutput, LocalSupplier.of(new Page(0))),
+            new LocalSourceExec(Source.EMPTY, rightOutput, LocalSupplier.of(new Page(0))),
             List.of(leftKey),
             List.of(rightKey),
             List.of(rightVal),

@@ -16,7 +16,6 @@ import org.elasticsearch.xpack.esql.core.expression.Nullability;
 import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
-import org.elasticsearch.xpack.esql.core.util.CollectionUtils;
 import org.elasticsearch.xpack.esql.expression.function.grouping.GroupingFunction;
 import org.elasticsearch.xpack.esql.expression.function.scalar.nested.AbstractNestedPredicate;
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.TemporaryNameGenerator;
@@ -327,7 +326,7 @@ public class Mapper {
                 List<Attribute> addedFields = join.rightOutputFields();
                 if (inlineStats) {
                     // Let the INLINE STATS projection drop the match position and move grouping keys last in one pass.
-                    addedFields = CollectionUtils.prependToCopy(newJoinMarker(join.source()), addedFields);
+                    addedFields.addFirst(newJoinMarker(join.source()));
                 }
                 var hashJoin = new HashJoinExec(
                     join.source(),

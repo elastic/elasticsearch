@@ -2818,51 +2818,7 @@ public class LocalExecutionPlannerTests extends MapperServiceTestCase {
 
     public void testRepeatedKeyHashJoinWithKeyNullabilityMismatch() throws IOException {
         for (JoinType type : List.of(JoinTypes.LEFT, JoinTypes.INNER)) {
-            ReferenceAttribute probeKey = new ReferenceAttribute(Source.EMPTY, null, "k", DataType.LONG, Nullability.FALSE, null, false);
-            ReferenceAttribute probeKeyNullable = new ReferenceAttribute(
-                Source.EMPTY,
-                null,
-                "k",
-                DataType.LONG,
-                Nullability.TRUE,
-                probeKey.id(),
-                false
-            );
-            ReferenceAttribute probeValue = new ReferenceAttribute(Source.EMPTY, "lv", DataType.LONG);
-            LocalRelation probe = new LocalRelation(
-                Source.EMPTY,
-                List.of(probeKeyNullable, probeValue),
-                LocalSupplier.of(new Page(longs(1, 2), longs(10, 20)))
-            );
-
-            ReferenceAttribute buildKey = new ReferenceAttribute(Source.EMPTY, null, "k", DataType.LONG, Nullability.FALSE, null, false);
-            ReferenceAttribute buildKeyNullable = new ReferenceAttribute(
-                Source.EMPTY,
-                null,
-                "k",
-                DataType.LONG,
-                Nullability.TRUE,
-                buildKey.id(),
-                false
-            );
-            ReferenceAttribute buildValue = new ReferenceAttribute(Source.EMPTY, "rv", DataType.LONG);
-            LocalRelation build = new LocalRelation(
-                Source.EMPTY,
-                List.of(buildKeyNullable, buildValue),
-                LocalSupplier.of(new Page(longColumn((Object) null), longs(100)))
-            );
-
-            HashJoin.Kind kind = type == JoinTypes.LEFT ? HashJoin.Kind.ESQL_LEFT_OUTER_JOIN : HashJoin.Kind.ESQL_INNER_JOIN;
-            HashJoin join = new HashJoin(
-                new Source(1, 0, "join"),
-                probe,
-                build,
-                List.of(probeKey),
-                List.of(buildKey),
-                List.of(buildValue),
-                kind
-            );
-
+            HashJoin join = repeatedKeyHashJoin(type, longs(1, 2), longs(10, 20), longColumn((Object) null), longs(100), Nullability.TRUE);
             List<List<Long>> expected = type == JoinTypes.LEFT
                 ? List.of(Arrays.asList(1L, 10L, null), Arrays.asList(2L, 20L, null))
                 : List.of();
@@ -2883,15 +2839,26 @@ public class LocalExecutionPlannerTests extends MapperServiceTestCase {
      * {@code buildValues} is null, a build value.
      */
     private static HashJoin repeatedKeyHashJoin(JoinType type, Block probeKeys, Block probeValues, Block buildKeys, Block buildValues) {
+        return repeatedKeyHashJoin(type, probeKeys, probeValues, buildKeys, buildValues, Nullability.FALSE);
+    }
+
+    private static HashJoin repeatedKeyHashJoin(
+        JoinType type,
+        Block probeKeys,
+        Block probeValues,
+        Block buildKeys,
+        Block buildValues,
+        Nullability relationKeyNullability
+    ) {
         ReferenceAttribute probeKey = new ReferenceAttribute(Source.EMPTY, "k", DataType.LONG);
         ReferenceAttribute probeValue = new ReferenceAttribute(Source.EMPTY, "lv", DataType.LONG);
         LocalRelation probe = new LocalRelation(
             Source.EMPTY,
-            List.of(probeKey, probeValue),
+            List.of(probeKey.withNullability(relationKeyNullability), probeValue),
             LocalSupplier.of(new Page(probeKeys, probeValues))
         );
         ReferenceAttribute buildKey = new ReferenceAttribute(Source.EMPTY, "k", DataType.LONG);
-        List<Attribute> buildOutput = new ArrayList<>(List.of(buildKey));
+        List<Attribute> buildOutput = new ArrayList<>(List.of(buildKey.withNullability(relationKeyNullability)));
         List<Attribute> addedFields = new ArrayList<>();
         Page buildPage = new Page(buildKeys);
         if (buildValues != null) {

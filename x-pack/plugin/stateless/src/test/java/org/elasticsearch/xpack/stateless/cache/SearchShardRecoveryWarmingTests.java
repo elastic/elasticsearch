@@ -821,6 +821,7 @@ public class SearchShardRecoveryWarmingTests extends ESTestCase {
 
     private void assertShardLifecycleOutcome(IndexShard shard, SearchRecoveryWaitOutcome expectedOutcome) {
         final var meterRegistry = new RecordingMeterRegistry();
+        final var recoveryCancelled = new AtomicBoolean();
         try (var threadPool = new ReevaluationThreadPool(getTestName())) {
             var service = newWarmingService(threadPool, telemetryProvider(meterRegistry));
             var resume = new PlainActionFuture<Void>();
@@ -833,7 +834,7 @@ public class SearchShardRecoveryWarmingTests extends ESTestCase {
                 shard,
                 mockDirectory(),
                 randomNonNegativeLong(),
-                new AtomicBoolean(),
+                recoveryCancelled,
                 resume
             );
             final var expiry = threadPool.drainTask();
@@ -861,6 +862,8 @@ public class SearchShardRecoveryWarmingTests extends ESTestCase {
             TimeoutContext.NON_RELOCATION_ANOTHER_ACTIVE_COPY,
             "<=100MiB"
         );
+        // only a cancelled recovery makes the warming stop: a closed shard does not, as closing its store stops the warming anyway
+        assertThat(recoveryCancelled.get(), is(expectedOutcome == SearchRecoveryWaitOutcome.RECOVERY_CANCELLED));
     }
 
     /// Deterministic regression test for https://github.com/elastic/elasticsearch/issues/154033: the timeout command fires first

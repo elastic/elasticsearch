@@ -62,6 +62,7 @@ import org.elasticsearch.xpack.esql.plan.IndexPattern;
 import org.elasticsearch.xpack.esql.plan.ResolvedSettings;
 import org.elasticsearch.xpack.esql.plan.SettingsValidationContext;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
+import org.elasticsearch.xpack.esql.plan.logical.UnionAll;
 import org.elasticsearch.xpack.esql.plugin.QueryPragmas;
 import org.elasticsearch.xpack.esql.session.Configuration;
 import org.elasticsearch.xpack.esql.telemetry.Metrics;
@@ -137,6 +138,10 @@ public abstract class ViewResolutionBenchmarkBase {
 
     protected abstract String getQueryFilter();
 
+    protected int getFieldCount() {
+        return 5;
+    }
+
     private ViewResolver viewResolver;
     private LogicalPlan preParsedPlan;
     private String queryString;
@@ -161,7 +166,7 @@ public abstract class ViewResolutionBenchmarkBase {
         viewParser = (query, viewName) -> parser.parseView(query, new QueryParams(), validationCtx, inferenceSettings, viewName).plan();
 
         LinkedHashMap<String, EsField> mapping = new LinkedHashMap<>();
-        for (int i = 0; i < 5; i++) {
+        for (int i = 0; i < getFieldCount(); i++) {
             String name = "field" + i;
             mapping.put(name, new EsField(name, LONG, emptyMap(), true, EsField.TimeSeriesFieldType.NONE));
         }
@@ -197,7 +202,12 @@ public abstract class ViewResolutionBenchmarkBase {
                 functionRegistry,
                 PromqlFunctionRegistry.INSTANCE,
                 EsqlTestUtils.TEST_ANALYSIS_REGISTRY,
-                Map.of(new IndexPattern(Source.EMPTY, esIndex.name()), IndexResolution.valid(esIndex)),
+                Map.of(
+                    new IndexPattern(Source.EMPTY, esIndex.name()),
+                    IndexResolution.valid(esIndex),
+                    new IndexPattern(Source.EMPTY, "*"),
+                    IndexResolution.valid(esIndex)
+                ),
                 Map.of(),
                 new EnrichResolution(),
                 InferenceResolution.EMPTY,
@@ -229,6 +239,29 @@ public abstract class ViewResolutionBenchmarkBase {
                 viewMetadata = new ViewMetadata(Map.of("some_view", new View("some_view", "FROM other")));
                 queryString = "FROM test" + outerFilterSuffix;
             }
+            case "wide_views", "wide_views_conflict" -> {
+                viewsEnabled = true;
+                Map<String, View> views = new HashMap<>();
+                for (int i = 0; i < 3; i++) {
+                    String name = "wide_view_" + i;
+                    String body = "FROM test | WHERE field0 >= " + i;
+                    if (scenario.equals("wide_views_conflict") && i == 0) {
+                        body += " | EVAL field0 = TO_STRING(field0)";
+                    }
+                    views.put(name, new View(name, body));
+                }
+                viewMetadata = new ViewMetadata(views);
+                queryString = "FROM * | LIMIT 0";
+            }
+            case "wide_subqueries", "wide_subqueries_conflict" -> {
+                viewsEnabled = true;
+                viewMetadata = ViewMetadata.EMPTY;
+                String body = "FROM test | WHERE field0 >= 0";
+                if (scenario.equals("wide_subqueries_conflict")) {
+                    body += " | EVAL field0 = TO_STRING(field0)";
+                }
+                queryString = "FROM test, (" + body + ") | LIMIT 0";
+            }
             default -> {
                 viewsEnabled = true;
                 boolean hasFilter = scenario.endsWith("_filter");
@@ -240,6 +273,12 @@ public abstract class ViewResolutionBenchmarkBase {
 
         preParsedPlan = parsePlan(queryString);
         viewResolver = createResolver(viewsEnabled, viewMetadata);
+        if (scenario.startsWith("wide_")) {
+            LogicalPlan analyzed = analyzeQuery();
+            if (analyzed.anyMatch(p -> p instanceof UnionAll) == false || analyzed.output().size() != getFieldCount() + 11) {
+                throw new IllegalStateException("wide scenario must retain its union and all mapped columns");
+            }
+        }
     }
 
     @TearDown
@@ -317,15 +356,17 @@ public abstract class ViewResolutionBenchmarkBase {
     /** Measures the full pipeline: parse &rarr; resolve views &rarr; analyze &rarr; optimize. */
     @Benchmark
     public void queryPlanning(Blackhole blackhole) {
+        blackhole.consume(optimizer.optimize(analyzeQuery()));
+    }
+
+    private LogicalPlan analyzeQuery() {
         LogicalPlan parsed = parsePlan(queryString);
 
         PlainActionFuture<ViewResolver.ViewResolutionResult> future = new PlainActionFuture<>();
         viewResolver.replaceViews(parsed, null, viewParser, future);
         LogicalPlan resolved = future.actionGet().plan();
 
-        LogicalPlan analyzed = analyzer.analyze(resolved);
-        LogicalPlan optimized = optimizer.optimize(analyzed);
-        blackhole.consume(optimized);
+        return analyzer.analyze(resolved);
     }
 
     /**

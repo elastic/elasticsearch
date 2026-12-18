@@ -35,7 +35,6 @@ public class MistralChatCompletionRequestEntityTests extends ESTestCase {
                     }
                 ],
                 "model": "test-endpoint",
-                "n": 1,
                 "stream": true
             }
             """);
@@ -51,7 +50,6 @@ public class MistralChatCompletionRequestEntityTests extends ESTestCase {
                     }
                 ],
                 "model": "test-endpoint",
-                "n": 1,
                 "stream": false
             }
             """);
@@ -66,7 +64,6 @@ public class MistralChatCompletionRequestEntityTests extends ESTestCase {
                         "role": "user"
                     }
                 ],
-                "n": 1,
                 "stream": true
             }
             """);
@@ -81,7 +78,6 @@ public class MistralChatCompletionRequestEntityTests extends ESTestCase {
                         "role": "user"
                     }
                 ],
-                "n": 1,
                 "stream": false
             }
             """);

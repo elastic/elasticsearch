@@ -46,6 +46,7 @@ import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.time.DateTimeException;
 import java.time.Duration;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.Objects;
@@ -174,6 +175,11 @@ final class ParquetColumnDecoding {
     static boolean decodeCanNull(PrimitiveType primitiveType, DataType declaredType, @Nullable String declaredFormat) {
         if (declaredFormat != null) {
             return true; // a format parse can fail per value
+        }
+        if (declaredType == DataType.IP && ipDecodeFor(primitiveType) != IpDecode.STRING_CAST) {
+            // RAW_FLBA_16 (unannotated FLBA(16), UUID) and RAW_FLBA_4 (unannotated FLBA(4)) are
+            // total encodings and never null a non-null physical value.
+            return false;
         }
         if (primitiveType.getPrimitiveTypeName() == PrimitiveType.PrimitiveTypeName.INT32) {
             // Every route an INT32 takes to a temporal block is total. DatetimeDecode gives it two arms over three
@@ -722,6 +728,18 @@ final class ParquetColumnDecoding {
             return DataType.IP;
         }
         return ParquetFormatReader.convertParquetTypeToEsql(primitiveType);
+    }
+
+    /** Extracts the 4-byte IPv4 suffix when {@code ip16} is an IPv4-mapped 16-byte address, or {@code null} otherwise. */
+    @Nullable
+    static byte[] extractIpv4Bytes(byte[] ip16) {
+        if (ip16.length != InetAddressPoint.BYTES) {
+            return null;
+        }
+        if (Arrays.equals(ip16, 0, IPV4_PREFIX.length, IPV4_PREFIX, 0, IPV4_PREFIX.length) == false) {
+            return null;
+        }
+        return Arrays.copyOfRange(ip16, IPV4_PREFIX.length, InetAddressPoint.BYTES);
     }
 
     /**

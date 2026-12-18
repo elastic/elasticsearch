@@ -1291,21 +1291,34 @@ public class BatchBulkIT extends ESIntegTestCase {
         );
         assertThat(pipelineRejection.getMessage(), containsString("cannot run ingest pipelines"));
         assertBusy(() -> assertThat(requestBreaker.getUsed(), equalTo(0L)));
+    }
 
-        BulkRequest batchIndexingOff = preBuiltBatchBulkRequestFromNodeRecycler(coordinatingNode, index, numDocs, null);
+    /**
+     * A bulk whose batch was built while {@code indices.batch_indexing} was on is not failed when the setting is turned off before the
+     * bulk is routed: the shards index its rows one document at a time, and the pages of the batch are released.
+     */
+    public void testPreBuiltBatchIsIndexedWhenSettingIsTurnedOffAfterItWasBuilt() throws Exception {
+        String index = randomIndexName();
+        createBatchIndex(index, randomIntBetween(1, 3), 0);
+        String coordinatingNode = findCoordinatingNode();
+        CircuitBreaker requestBreaker = awaitRequestBreakerIdle(coordinatingNode);
+        int numDocs = randomIntBetween(10, 40);
+
+        BulkRequest bulkRequest = preBuiltBatchBulkRequestFromNodeRecycler(coordinatingNode, index, numDocs, null);
         assertThat(requestBreaker.getUsed(), greaterThan(0L));
         updateClusterSettings(Settings.builder().put(BatchIndexingEnabled.BATCH_INDEXING.getKey(), false));
         try {
-            var routerRejection = safeAwaitFailure(
-                IllegalStateException.class,
-                BulkResponse.class,
-                l -> client(coordinatingNode).bulk(batchIndexingOff, l)
-            );
-            assertThat(routerRejection.getMessage(), containsString("batch indexing is not supported"));
+            assertNoFailures(safeGet(client(coordinatingNode).bulk(bulkRequest)));
         } finally {
             updateClusterSettings(Settings.builder().putNull(BatchIndexingEnabled.BATCH_INDEXING.getKey()));
         }
         assertBusy(() -> assertThat(requestBreaker.getUsed(), equalTo(0L)));
+
+        refresh(index);
+        assertResponse(prepareSearch(index).setTrackTotalHits(true), response -> {
+            assertNoFailures(response);
+            assertThat(response.getHits().getTotalHits().value(), equalTo((long) numDocs));
+        });
     }
 
     private CircuitBreaker awaitRequestBreakerIdle(String node) throws Exception {
@@ -5276,19 +5289,18 @@ public class BatchBulkIT extends ESIntegTestCase {
     }
 
     /**
-     * A mapping with a {@code nested} field keeps batch indexing for a batch that has no value for it, and sends a batch with nested
-     * values to the sequential path, because the batch path cannot write child documents yet (Phase 1 of
-     * elastic/elasticsearch#167077). The next steps of Phase 1 turn the second expectation around.
+     * A mapping with a {@code nested} field keeps batch indexing, for a batch that has nested values and for one that has none
+     * (Phase 1 of elastic/elasticsearch#167077).
      */
-    public void testNestedMappingFallsBackFromBatchMode() throws IOException {
+    public void testNestedMappingTakesBatchMode() throws IOException {
         final IndexMode mode = randomFrom(IndexMode.COLUMNAR, IndexMode.LOGSDB_COLUMNAR, IndexMode.VECTORDB_COLUMNAR);
         final SourceFieldMapper.Mode sourceMode = randomFrom(SourceFieldMapper.Mode.SYNTHETIC, SourceFieldMapper.Mode.COLUMNAR_STORED);
-        final String withNested = "test-nested-fallback";
+        final String withNested = "test-nested-batched-values";
         final String rootOnly = "test-nested-root-only";
         createNestedIndex(withNested, mode, sourceMode);
         createNestedIndex(rootOnly, mode, sourceMode);
 
-        assertNestedBulkFallsBack(withNested, nestedSources(mode, 20));
+        assertNestedBulkIsBatched(withNested, nestedSources(mode, 20));
         final Map<String, String> rootOnlySources = new LinkedHashMap<>();
         for (int i = 0; i < 20; i++) {
             rootOnlySources.put("doc-" + i, withTimestamp(mode, "\"host\":\"host-" + i + "\""));
@@ -5308,8 +5320,8 @@ public class BatchBulkIT extends ESIntegTestCase {
     /**
      * What a nested mapping does on the sequential path, which the batch path must match once it takes nested values: {@code _source},
      * nested queries and {@code inner_hits}. The second index is written with batch indexing off, so the write path is the one thing
-     * that changes between the two, and the sequential path is the oracle. Today both go through it, so the test passes; it is the net
-     * for Phase 1 of elastic/elasticsearch#167077, and it carries no log expectation for that reason.
+     * that changes between the two, and the sequential path is the oracle. The batch path must take the first index, which the test
+     * asserts through its log.
      */
     public void testNestedBatchMatchesRowPath() throws IOException {
         final IndexMode mode = randomFrom(IndexMode.COLUMNAR, IndexMode.LOGSDB_COLUMNAR, IndexMode.VECTORDB_COLUMNAR);
@@ -5322,7 +5334,7 @@ public class BatchBulkIT extends ESIntegTestCase {
         final Map<String, String> sources = nestedSources(mode, 50);
         sources.put("doc-control", crossChildControlSource(mode));
         final String coordinatingNode = findCoordinatingNode();
-        assertNoFailures(client(coordinatingNode).bulk(bulkOf(batched, sources)).actionGet());
+        assertNestedBulkIsBatched(batched, sources);
         updateClusterSettings(Settings.builder().put(BatchIndexingEnabled.BATCH_INDEXING.getKey(), false));
         try {
             assertNoFailures(client(coordinatingNode).bulk(bulkOf(sequential, sources)).actionGet());
@@ -5400,41 +5412,61 @@ public class BatchBulkIT extends ESIntegTestCase {
     }
 
     /**
-     * Bulk-indexes {@code sources} and asserts that the batch path refused them because they have nested values. Later steps of
-     * Phase 1 replace this assertion with one that batch indexing is enabled.
+     * In {@code logsdb_columnar}, which has an index sort, a bulk without nested values is written by {@code addBatch}, and a bulk with
+     * nested values by {@code addDocuments} as blocks, into the same shard. A sorted merge of them must keep the blocks, which needs
+     * the parent field on every root document. The twin index, written with batch indexing off, is the oracle.
      */
-    private void assertNestedBulkFallsBack(String index, Map<String, String> sources) {
-        final Logger mapperLogger = LogManager.getLogger(ShardBatchMapper.class);
-        final Logger indexerLogger = LogManager.getLogger(ShardBatchIndexer.class);
-        final Level origMapperLevel = mapperLogger.getLevel();
-        final Level origIndexerLevel = indexerLogger.getLevel();
-        Loggers.setLevel(mapperLogger, Level.DEBUG);
-        Loggers.setLevel(indexerLogger, Level.TRACE);
-        try (var mapperLog = MockLog.capture(ShardBatchMapper.class); var indexerLog = MockLog.capture(ShardBatchIndexer.class)) {
-            mapperLog.addExpectation(
-                new MockLog.SeenEventExpectation(
-                    "nested values disable the batch path",
-                    ShardBatchMapper.class.getName(),
-                    Level.DEBUG,
-                    "columnar batch mapping disabled: the chunk has values for nested objects"
-                )
-            );
-            indexerLog.addExpectation(
-                new MockLog.UnseenEventExpectation(
-                    "no batch indexed on primary",
-                    ShardBatchIndexer.class.getName(),
-                    Level.TRACE,
-                    "batch indexed * operations on primary shard *"
-                )
-            );
-            final BulkResponse response = client(findCoordinatingNode()).bulk(bulkOf(index, sources)).actionGet();
-            assertNoFailures(response);
-            assertThat(response.getItems().length, equalTo(sources.size()));
-            mapperLog.assertAllExpectationsMatched();
-            indexerLog.assertAllExpectationsMatched();
+    public void testNestedBlocksAndFlatDocumentsSurviveASortedMerge() throws IOException {
+        final IndexMode mode = IndexMode.LOGSDB_COLUMNAR;
+        final SourceFieldMapper.Mode sourceMode = randomFrom(SourceFieldMapper.Mode.SYNTHETIC, SourceFieldMapper.Mode.COLUMNAR_STORED);
+        final String batched = "test-nested-sorted-merge-batched";
+        final String sequential = "test-nested-sorted-merge-sequential";
+        createNestedIndex(batched, mode, sourceMode);
+        createNestedIndex(sequential, mode, sourceMode);
+
+        // The sort key is @timestamp, so each bulk gets timestamps that interleave with the other two: flat-a is every 4th second, flat-b
+        // every 4th second plus 2, and the nested bulk the odd seconds. The segments are then not in order, and the merge reorders blocks.
+        final Map<String, String> flatA = new LinkedHashMap<>();
+        final Map<String, String> flatB = new LinkedHashMap<>();
+        for (int i = 0; i < 10; i++) {
+            final String host = "\"host\":\"host-" + (i % 7) + "\"";
+            flatA.put("flat-a-" + i, withTimestamp(mode, host).replace(DEFAULT_TIMESTAMP, timestampAtSecond(4 * i)));
+            flatB.put("flat-b-" + i, withTimestamp(mode, host).replace(DEFAULT_TIMESTAMP, timestampAtSecond(4 * i + 2)));
+        }
+        final Map<String, String> nested = new LinkedHashMap<>();
+        int nestedIdx = 0;
+        for (Map.Entry<String, String> doc : nestedSources(mode, 20).entrySet()) {
+            nested.put(doc.getKey(), doc.getValue().replace(DEFAULT_TIMESTAMP, timestampAtSecond(2 * nestedIdx++ + 1)));
+        }
+        final List<Map<String, String>> bulks = List.of(flatA, nested, flatB);
+
+        final String coordinatingNode = findCoordinatingNode();
+        for (Map<String, String> bulk : bulks) {
+            assertNestedBulkIsBatched(batched, bulk);
+            refresh(batched);
+        }
+        updateClusterSettings(Settings.builder().put(BatchIndexingEnabled.BATCH_INDEXING.getKey(), false));
+        try {
+            for (Map<String, String> bulk : bulks) {
+                assertNoFailures(client(coordinatingNode).bulk(bulkOf(sequential, bulk)).actionGet());
+                refresh(sequential);
+            }
         } finally {
-            Loggers.setLevel(mapperLogger, origMapperLevel);
-            Loggers.setLevel(indexerLogger, origIndexerLevel);
+            updateClusterSettings(Settings.builder().putNull(BatchIndexingEnabled.BATCH_INDEXING.getKey()));
+        }
+
+        assertNoFailures(indicesAdmin().prepareForceMerge(batched, sequential).setMaxNumSegments(1).get());
+        refresh(batched, sequential);
+
+        final QueryBuilder byAuthor = QueryBuilders.nestedQuery(
+            "comments",
+            QueryBuilders.termQuery("comments.author", "author-1"),
+            ScoreMode.None
+        );
+        assertSameHits(batched, sequential, byAuthor, "nested term query after the merge");
+        assertSameHits(batched, sequential, QueryBuilders.matchAllQuery(), "match all after the merge");
+        for (String id : nested.keySet()) {
+            assertThat("source of [" + id + "]", sourceOf(batched, id), equalTo(sourceOf(sequential, id)));
         }
     }
 
@@ -5532,9 +5564,15 @@ public class BatchBulkIT extends ESIntegTestCase {
         );
     }
 
+    private static final String DEFAULT_TIMESTAMP = "2025-01-01T00:00:00Z";
+
+    private static String timestampAtSecond(int second) {
+        return Strings.format("2025-01-01T00:00:%02dZ", second);
+    }
+
     /** {@code members} as a JSON object, with an {@code @timestamp} where the index mode needs one. */
     private static String withTimestamp(IndexMode mode, String members) {
-        return mode == IndexMode.LOGSDB_COLUMNAR ? "{\"@timestamp\":\"2025-01-01T00:00:00Z\"," + members + "}" : "{" + members + "}";
+        return mode == IndexMode.LOGSDB_COLUMNAR ? "{\"@timestamp\":\"" + DEFAULT_TIMESTAMP + "\"," + members + "}" : "{" + members + "}";
     }
 
     private Map<String, Object> sourceOf(String index, String id) {

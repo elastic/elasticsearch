@@ -156,7 +156,28 @@ final class TopFieldWithTiesCollector extends TopDocsCollector<Entry> {
      * Removes up to {@code max} of the buffered ties and returns their global doc ids, in no particular order.
      */
     int[] drainTies(int max) {
-        int from = Math.max(0, tieCount - max);
+        return drainTies(max, 0, Integer.MAX_VALUE);
+    }
+
+    /**
+     * The global doc id of the tie that {@link #drainTies} removes first. Only valid when {@link #tieCount} isn't {@code 0}.
+     */
+    int lastTie() {
+        return ties[tieCount - 1];
+    }
+
+    /**
+     * Removes the most recently buffered ties, stopping after {@code max} of them or at the first whose global doc id is
+     * outside of {@code [minDoc, maxDoc)}. Asking for the doc ids of one segment gives the caller documents that it can
+     * load the fields of as cheaply as the ones a scan of that segment produces: ties are buffered in the order they are
+     * collected, which is the order of their doc ids inside of a segment.
+     */
+    int[] drainTies(int max, int minDoc, int maxDoc) {
+        int lowest = Math.max(0, tieCount - max);
+        int from = tieCount;
+        while (from > lowest && ties[from - 1] >= minDoc && ties[from - 1] < maxDoc) {
+            from--;
+        }
         int[] drained = Arrays.copyOfRange(ties, from, tieCount);
         tieCount = from;
         return drained;

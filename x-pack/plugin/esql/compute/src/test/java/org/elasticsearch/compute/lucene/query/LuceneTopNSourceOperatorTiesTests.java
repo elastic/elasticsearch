@@ -70,12 +70,15 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CopyOnWriteArrayList;
 
+import static org.hamcrest.Matchers.both;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.everyItem;
+import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.greaterThanOrEqualTo;
 import static org.hamcrest.Matchers.hasItems;
 import static org.hamcrest.Matchers.in;
+import static org.hamcrest.Matchers.lessThan;
 import static org.hamcrest.Matchers.lessThanOrEqualTo;
 
 /**
@@ -372,6 +375,20 @@ public class LuceneTopNSourceOperatorTiesTests extends ComputeTestCase {
     }
 
     private static void drain(Index index, TopFieldWithTiesCollector collector, List<Integer> drained) throws IOException {
+        if (collector.tieCount() > 0 && randomBoolean()) {
+            // The way the operator drains: the ties of the segment of the last one, in the order they were collected
+            List<LeafReaderContext> leaves = index.reader.leaves();
+            LeafReaderContext leaf = leaves.get(ReaderUtil.subIndex(collector.lastTie(), leaves));
+            int before = collector.tieCount();
+            int[] ties = collector.drainTies(between(1, 100), leaf.docBase, leaf.docBase + leaf.reader().maxDoc());
+            assertThat(ties.length, greaterThan(0));
+            assertThat(collector.tieCount(), equalTo(before - ties.length));
+            for (int doc : ties) {
+                assertThat(doc, both(greaterThanOrEqualTo(leaf.docBase)).and(lessThan(leaf.docBase + leaf.reader().maxDoc())));
+                drained.add(index.id(doc));
+            }
+            return;
+        }
         for (int doc : collector.drainTies(between(1, 100))) {
             drained.add(index.id(doc));
         }

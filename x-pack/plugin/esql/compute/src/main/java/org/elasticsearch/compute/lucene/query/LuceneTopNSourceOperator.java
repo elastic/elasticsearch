@@ -578,8 +578,35 @@ public final class LuceneTopNSourceOperator extends LuceneOperator {
      */
     private Page emitTies() {
         assert needsScore == false : "ties aren't kept with scores";
-        int[] ties = perShardCollector.drainTies(maxPageSize);
-        return buildPage(ties.length, i -> ties[i], null);
+        ShardContext shardContext = perShardCollector.shardContext;
+        List<LeafReaderContext> leafContexts = shardContext.searcher().getLeafContexts();
+        /*
+         * Send the ties of one segment at a time, like LuceneSourceOperator does with the documents it scans. Readers of
+         * the page load fields much faster from a single segment, and faster again when the doc ids don't decrease, which
+         * they rarely do here because ties are buffered in the order they are collected.
+         */
+        LeafReaderContext leaf = leafContexts.get(ReaderUtil.subIndex(perShardCollector.lastTie(), leafContexts));
+        int[] ties = perShardCollector.drainTies(maxPageSize, leaf.docBase, leaf.docBase + leaf.reader().maxDoc());
+        IntVector shard = null;
+        IntVector segment = null;
+        IntVector docs = null;
+        Page page = null;
+        try (IntVector.Builder docsBuilder = blockFactory.newIntVectorFixedBuilder(ties.length)) {
+            for (int tie : ties) {
+                docsBuilder.appendInt(tie - leaf.docBase);
+            }
+            int shardId = shardContext.index();
+            shardRowsEmitted[shardId] += ties.length;
+            shard = blockFactory.newConstantIntVector(shardId, ties.length);
+            segment = blockFactory.newConstantIntVector(leaf.ord, ties.length);
+            docs = docsBuilder.build();
+            page = new Page(ties.length, new DocVector(refCounteds, shard, segment, docs, DocVector.config()).asBlock());
+        } finally {
+            if (page == null) {
+                Releasables.closeExpectNoException(shard, segment, docs);
+            }
+        }
+        return page;
     }
 
     /**
@@ -883,10 +910,18 @@ public final class LuceneTopNSourceOperator extends LuceneOperator {
         }
 
         /**
-         * Removes up to {@code max} of the buffered ties and returns their doc ids in the shard.
+         * Removes up to {@code max} of the most recently buffered ties whose doc ids in the shard are in
+         * {@code [minDoc, maxDoc)} and returns those doc ids.
          */
-        int[] drainTies(int max) {
-            return ((TopFieldWithTiesCollector) collector).drainTies(max);
+        int[] drainTies(int max, int minDoc, int maxDoc) {
+            return ((TopFieldWithTiesCollector) collector).drainTies(max, minDoc, maxDoc);
+        }
+
+        /**
+         * The doc id in the shard of the tie that {@link #drainTies} removes first.
+         */
+        int lastTie() {
+            return ((TopFieldWithTiesCollector) collector).lastTie();
         }
 
         /**

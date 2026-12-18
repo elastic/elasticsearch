@@ -246,17 +246,12 @@ public class InetAddresses {
                     hextetIndex++;
                 }
                 currentHextetStart = i + 1;
-            } else if (c >= '0' && c <= '9') {
-                // Valid hex digit
-                currentHextet = currentHextet * 16 + (c - '0');
-            } else if (c >= 'a' && c <= 'f') {
-                // Valid hex digit in lowercase
-                currentHextet = currentHextet * 16 + (c - 'a' + 10);
-            } else if (c >= 'A' && c <= 'F') {
-                // Valid hex digit in uppercase
-                currentHextet = currentHextet * 16 + (c - 'A' + 10);
             } else {
-                return null; // Invalid character
+                int digit = Character.digit(c, 16);
+                if (digit < 0) {
+                    return null;
+                }
+                currentHextet = currentHextet * 16 + digit;
             }
         }
         // Handle the last hextet unless the IP address ends with ::

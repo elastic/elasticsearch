@@ -83,6 +83,7 @@ public class InetAddressesTests extends ESTestCase {
             "3ffe:0:0:0:0:0:0:0:1",  // too many parts (9 instead of 8)
             "3ffe::10000",  // hextet exceeds 16 bits
             "3ffe::goog",
+            "3ffe::\uFF21",  // fullwidth A is not an ASCII hex digit
             "3ffe::-0",
             "3ffe::+0",
             "3ffe::-1",
@@ -231,6 +232,7 @@ public class InetAddressesTests extends ESTestCase {
     public void testWithOffsets() throws UnknownHostException {
         List<String> ipStrings = List.of(
             "1:2:3:4:5:6:7:8",
+            "2001:dB8::aBcD:EF01",
             "2001:0:0:4::8",
             "2001::4:5:6:7:8",
             "2001:0:3:4:5:6:7:8",

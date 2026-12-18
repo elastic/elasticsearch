@@ -30,6 +30,8 @@ import java.util.Map;
 
 /** Appends the answers of one decision request per row. */
 public class DecisionOperator extends InferenceOperator {
+    /** Each row is its own request, so this matches the inference plugin's default connections per host. */
+    static final int MAX_OUTSTANDING_REQUESTS = 20;
 
     DecisionOperator(
         DriverContext driverContext,
@@ -45,7 +47,9 @@ public class DecisionOperator extends InferenceOperator {
             requestsFactory,
             new DecisionOutputBuilder(driverContext.blockFactory(), columns),
             source,
-            tolerateFailures
+            tolerateFailures,
+            DEFAULT_MAX_OUTSTANDING_PAGES,
+            MAX_OUTSTANDING_REQUESTS
         );
     }
 

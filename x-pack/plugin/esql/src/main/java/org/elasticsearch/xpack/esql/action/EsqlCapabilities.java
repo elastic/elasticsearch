@@ -5245,6 +5245,13 @@ public class EsqlCapabilities {
         NESTED_EXPAND(EsqlPlugin.NESTED_FEATURE_FLAG),
 
         /**
+         * A full-text function over a child of {@code NESTED_EXPAND} searches, and scores, the child documents with the mapping of the
+         * field, as it does inside {@code NESTED_ANY}. Nodes without this reject it, so a mixed cluster must not run tests of the
+         * new behavior.
+         */
+        NESTED_EXPAND_CHILD_SEARCH(EsqlPlugin.NESTED_FEATURE_FLAG),
+
+        /**
          * {@code NESTED_EXPAND} repeats a runtime field named under its nested path on each child row, and {@code NESTED_ANY}
          * rejects it.
          */
@@ -5484,6 +5491,19 @@ public class EsqlCapabilities {
          * See <a href="https://github.com/elastic/elasticsearch/issues/160616">#160616</a>.
          */
         FIX_SCORE_FILTER_PUSHDOWN,
+
+        /**
+         * CHANGE_POINT uses the input grouping column even when an output alias shadows it.
+         * See <a href="https://github.com/elastic/elasticsearch/issues/148617">#148617</a>.
+         */
+        FIX_CHANGE_POINT_GROUPING_SHADOW,
+
+        /**
+         * {@code FROM} over an index whose mapping has no fields no longer fails on the data node with
+         * "optimized incorrectly due to missing references [{@code <no-fields>}]".
+         * See https://github.com/elastic/elasticsearch/issues/111545.
+         */
+        NO_FIELDS_ON_DATA_NODE,
 
         // Last capability should still have a comma for fewer merge conflicts when adding new ones :)
         // This comment prevents the semicolon from being on the previous capability when Spotless formats the file.

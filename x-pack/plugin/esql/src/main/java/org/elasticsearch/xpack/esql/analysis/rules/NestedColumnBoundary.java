@@ -7,7 +7,6 @@
 
 package org.elasticsearch.xpack.esql.analysis.rules;
 
-import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.xpack.esql.VerificationException;
 import org.elasticsearch.xpack.esql.analysis.AnalyzerContext;
 import org.elasticsearch.xpack.esql.common.Failure;
@@ -46,9 +45,10 @@ import java.util.TreeMap;
  * or a {@code FORK} branch, is rejected. Copying or moving it is not reading it.
  * <p>
  * Where every node reads the value at {@link NestedEsField#ESQL_NESTED_CONTAINER}, the parent of an index's nested objects and its
- * copies are returned with the nested objects of their row, which the data node reads from the child documents. The other collection
- * columns, of a merge or of a {@code LOOKUP JOIN} index, and all of them on an older cluster, have no value yet: they are not part of
- * the result. No collection column is part of the rows {@code INTO} writes.
+ * copies are returned with the nested objects of their row, which the data node reads from the child documents, and the parent of a
+ * {@code LOOKUP JOIN} index with those of the matched lookup document, which the lookup node reads. The columns of a merge, and all of
+ * them on an older cluster, have no value yet: they are not part of the result. No collection column is part of the rows {@code INTO}
+ * writes.
  * <p>
  * The children a collection column carries are read while the plan is analyzed and, for the value, by the data node. This is the last
  * rule that reads them, so it leaves the plan with what the data node reads: the path and type of each child of a parent whose value
@@ -86,9 +86,9 @@ public final class NestedColumnBoundary extends ParameterizedRule<LogicalPlan, L
     }
 
     /**
-     * The ids of the columns that hold the nested objects of an index the query reads with {@code FROM}: the parent column as the
-     * index maps it, and its copies by {@code EVAL} or {@code RENAME}. A merge or a {@code LOOKUP JOIN} index gives other columns.
-     * The column that a {@code NESTED_EXPAND} expanded has no value above it yet: there it stands for the current nested object.
+     * The ids of the columns that hold the nested objects of an index the query reads, with {@code FROM} or {@code LOOKUP JOIN}: the
+     * parent column as the index maps it, and its copies by {@code EVAL} or {@code RENAME}. A merge gives other columns. The column
+     * that a {@code NESTED_EXPAND} expanded has no value above it yet: there it stands for the current nested object.
      */
     private static Set<NameId> indexParentColumns(LogicalPlan plan) {
         Set<NameId> ids = new HashSet<>();
@@ -101,7 +101,7 @@ public final class NestedColumnBoundary extends ParameterizedRule<LogicalPlan, L
                     }
                 }
             }
-            if (p instanceof EsRelation relation && relation.indexMode() != IndexMode.LOOKUP) {
+            if (p instanceof EsRelation relation) {
                 for (Attribute column : relation.output()) {
                     if (column instanceof FieldAttribute field && field.dataType() == DataType.NESTED) {
                         ids.add(column.id());

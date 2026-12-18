@@ -58,6 +58,7 @@ import static org.hamcrest.Matchers.hasItem;
 import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.is;
+import static org.hamcrest.Matchers.notNullValue;
 
 /**
  * The logical rules that move other commands past {@code NESTED_EXPAND} or narrow it. The index is the one
@@ -193,6 +194,28 @@ public class NestedExpandOptimizerTests extends AbstractLogicalPlanOptimizerTest
         var expand = as(asLimit(project.child(), 1000).child(), NestedExpand.class);
         assertThat(expand.expanded(), empty());
         assertThat(expand.paths(), empty());
+    }
+
+    public void testALookupExpansionIsPrunedLikeAnIndexExpansionWhenNoChildColumnIsRead() {
+        NestedExpand expand = onlyExpand(lookupPlan("FROM ne_orders | LOOKUP JOIN ne_lookup ON id | NESTED_EXPAND items | KEEP id"));
+        assertThat(expand.expanded(), empty());
+        assertThat(expand.container(), notNullValue());
+    }
+
+    public void testALookupExpansionKeepsTheChildColumnsThatAreRead() {
+        NestedExpand expand = onlyExpand(
+            lookupPlan("FROM ne_orders | LOOKUP JOIN ne_lookup_two ON id | NESTED_EXPAND items | KEEP id, items.qty")
+        );
+        assertThat(names(expand.expanded()), contains("items.qty"));
+        assertThat(expand.container(), notNullValue());
+    }
+
+    public void testALookupExpansionAfterARenameKeepsItsContainer() {
+        NestedExpand expand = onlyExpand(
+            lookupPlan("FROM ne_orders | LOOKUP JOIN ne_lookup_two ON id | RENAME items AS i | NESTED_EXPAND i | KEEP id, i.qty, i.sku")
+        );
+        assertThat(names(expand.expanded()), containsInAnyOrder("i.qty", "i.sku"));
+        assertThat(expand.container().name(), equalTo("i"));
     }
 
     public void testChildOfAnyTypeIsAColumn() {
@@ -528,6 +551,17 @@ public class NestedExpandOptimizerTests extends AbstractLogicalPlanOptimizerTest
 
     private static ExternalRelation relation(LogicalPlan plan) {
         return plan.collect(ExternalRelation.class).getFirst();
+    }
+
+    private LogicalPlan lookupPlan(String query) {
+        return optimize(nestedAnalyzer(NestedEsField.ESQL_NESTED_CONTAINER).query(query));
+    }
+
+    private static NestedExpand onlyExpand(LogicalPlan plan) {
+        List<NestedExpand> expands = new ArrayList<>();
+        plan.forEachDown(NestedExpand.class, expands::add);
+        assertThat(expands, hasSize(1));
+        return expands.getFirst();
     }
 
     private String error(String query) {

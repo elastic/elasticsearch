@@ -44,6 +44,7 @@ import org.elasticsearch.xpack.esql.expression.predicate.nulls.IsNotNull;
 import org.elasticsearch.xpack.esql.expression.predicate.nulls.IsNull;
 import org.elasticsearch.xpack.esql.io.stream.PlanStreamInput;
 import org.elasticsearch.xpack.esql.plan.QueryPlan;
+import org.elasticsearch.xpack.esql.plan.logical.NestedExpand;
 import org.elasticsearch.xpack.esql.planner.EsPhysicalOperationProviders;
 import org.elasticsearch.xpack.esql.planner.Layout;
 import org.elasticsearch.xpack.esql.planner.PlannerSettings;
@@ -55,6 +56,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.stream.IntStream;
 
 /**
  * A {@link NestedAny} lowered to one boolean per parent, {@code null} where no child is {@code true} and one is {@code null}. Its
@@ -85,6 +87,13 @@ public final class NestedPredicate extends EsqlConfigurationFunction {
      */
     @Nullable
     private final QueryBuilder queryBuilder;
+    /**
+     * The column whose value holds the nested objects when they are not child documents of the rows the plan reads, as the nested
+     * parent of a {@code LOOKUP JOIN} index is, or {@code null} when they are read through the row's {@code _doc}. It is not a child
+     * of this expression, so rewrites of the body leave it alone, but {@link #references()} names it.
+     */
+    @Nullable
+    private final Attribute container;
 
     public NestedPredicate(
         Source source,
@@ -95,12 +104,26 @@ public final class NestedPredicate extends EsqlConfigurationFunction {
         @Nullable QueryBuilder queryBuilder,
         Configuration configuration
     ) {
+        this(source, path, body, inputs, relativePaths, queryBuilder, null, configuration);
+    }
+
+    public NestedPredicate(
+        Source source,
+        String path,
+        Expression body,
+        List<Attribute> inputs,
+        List<String> relativePaths,
+        @Nullable QueryBuilder queryBuilder,
+        @Nullable Attribute container,
+        Configuration configuration
+    ) {
         super(source, List.of(body), configuration);
         this.path = path;
         this.body = body;
         this.inputs = List.copyOf(inputs);
         this.relativePaths = List.copyOf(relativePaths);
         this.queryBuilder = queryBuilder;
+        this.container = container;
     }
 
     private NestedPredicate(StreamInput in) throws IOException {
@@ -111,6 +134,7 @@ public final class NestedPredicate extends EsqlConfigurationFunction {
             in.readNamedWriteableCollectionAsList(Attribute.class),
             in.readStringCollectionAsList(),
             null,
+            NestedExpand.readContainer(in),
             ((PlanStreamInput) in).configuration()
         );
     }
@@ -119,6 +143,13 @@ public final class NestedPredicate extends EsqlConfigurationFunction {
     public static boolean usedBy(QueryPlan<?> plan) {
         boolean[] found = { false };
         plan.forEachExpression(NestedPredicate.class, predicate -> found[0] = true);
+        return found[0];
+    }
+
+    /** Whether an expression of this node, not of its children, reads child documents through the row's {@code _doc}. */
+    public static boolean readsDocs(QueryPlan<?> plan) {
+        boolean[] found = { false };
+        plan.forEachExpression(NestedPredicate.class, predicate -> found[0] |= predicate.container == null);
         return found[0];
     }
 
@@ -136,6 +167,7 @@ public final class NestedPredicate extends EsqlConfigurationFunction {
         out.writeNamedWriteable(body);
         out.writeNamedWriteableCollection(inputs);
         out.writeStringCollection(relativePaths);
+        NestedExpand.writeContainer(out, container, "NESTED_ANY");
     }
 
     @Override
@@ -164,8 +196,14 @@ public final class NestedPredicate extends EsqlConfigurationFunction {
         return queryBuilder;
     }
 
+    /** The column whose value holds the nested objects, or {@code null} when they are read through the row's {@code _doc}. */
+    @Nullable
+    public Attribute container() {
+        return container;
+    }
+
     public NestedPredicate withQueryBuilder(QueryBuilder queryBuilder) {
-        return new NestedPredicate(source(), path, body, inputs, relativePaths, queryBuilder, configuration());
+        return new NestedPredicate(source(), path, body, inputs, relativePaths, queryBuilder, container, configuration());
     }
 
     /**
@@ -240,18 +278,22 @@ public final class NestedPredicate extends EsqlConfigurationFunction {
 
     @Override
     protected NodeInfo<NestedPredicate> info() {
-        return NodeInfo.create(this, NestedPredicate::new, path, body, inputs, relativePaths, queryBuilder, configuration());
+        return NodeInfo.create(this, NestedPredicate::new, path, body, inputs, relativePaths, queryBuilder, container, configuration());
     }
 
     @Override
     public NestedPredicate replaceChildren(List<Expression> newChildren) {
-        return new NestedPredicate(source(), path, newChildren.getFirst(), inputs, relativePaths, queryBuilder, configuration());
+        return new NestedPredicate(source(), path, newChildren.getFirst(), inputs, relativePaths, queryBuilder, container, configuration());
     }
 
-    /** The inputs are loaded from the child documents by {@link NestedChildren}, so they are not columns of the parent row. */
+    /**
+     * The inputs are loaded from the child documents by {@link NestedChildren}, or from the value of the {@link #container}, so they
+     * are not columns of the parent row. The container is.
+     */
     @Override
     public AttributeSet references() {
-        return body.references().subtract(AttributeSet.of(inputs));
+        AttributeSet read = body.references().subtract(AttributeSet.of(inputs));
+        return container == null ? read : read.combine(AttributeSet.of(container));
     }
 
     @Override
@@ -262,16 +304,20 @@ public final class NestedPredicate extends EsqlConfigurationFunction {
             && body.equals(other.body)
             && inputs.equals(other.inputs)
             && relativePaths.equals(other.relativePaths)
-            && Objects.equals(queryBuilder, other.queryBuilder);
+            && Objects.equals(queryBuilder, other.queryBuilder)
+            && Objects.equals(container, other.container);
     }
 
     @Override
     public int hashCode() {
-        return Objects.hash(super.hashCode(), path, body, inputs, relativePaths, queryBuilder);
+        return Objects.hash(super.hashCode(), path, body, inputs, relativePaths, queryBuilder, container);
     }
 
     @Override
     public ExpressionEvaluator.Factory toEvaluator(EvaluatorMapper.ToEvaluator toEvaluator) {
+        if (container != null) {
+            return fromContainer(toEvaluator);
+        }
         if (queryBuilder != null) {
             return new LuceneQueryExpressionEvaluator.Factory(
                 toEvaluator.shardContexts().map(shard -> new ShardConfig(shard.toQuery(queryBuilder), shard.searcher()))
@@ -298,9 +344,32 @@ public final class NestedPredicate extends EsqlConfigurationFunction {
         return new ExpressionEvaluator.Factory() {
             @Override
             public ExpressionEvaluator get(DriverContext context) {
-                NestedChildren read = children.get(context);
+                ChildPages read = new SourceChildPages(children.get(context));
                 ExpressionEvaluator eval = predicate.get(context);
                 return new NestedPredicateEvaluator(context, read, eval, fieldChannels);
+            }
+        };
+    }
+
+    /** Evaluates the body over the nested objects the value of the {@link #container} holds, which no shard has documents for. */
+    private ExpressionEvaluator.Factory fromContainer(EvaluatorMapper.ToEvaluator toEvaluator) {
+        Layout layout = new Layout.Builder().append(inputs).build();
+        ExpressionEvaluator.Factory predicate = EvalMapper.toEvaluatorContext(layout, toEvaluator).apply(body);
+        ExpressionEvaluator.Factory carried = toEvaluator.apply(container);
+        List<DataType> types = inputs.stream().map(Attribute::dataType).toList();
+        // The nested objects' fields follow the position of their parent in the pages the container gives.
+        int[] fieldChannels = IntStream.rangeClosed(1, inputs.size()).toArray();
+        return new ExpressionEvaluator.Factory() {
+            @Override
+            public ExpressionEvaluator get(DriverContext context) {
+                ChildPages read = new ContainerChildPages(
+                    context,
+                    carried.get(context),
+                    relativePaths,
+                    types,
+                    ContainerChildPages.DEFAULT_PAGE_SIZE
+                );
+                return new NestedPredicateEvaluator(context, read, predicate.get(context), fieldChannels);
             }
         };
     }

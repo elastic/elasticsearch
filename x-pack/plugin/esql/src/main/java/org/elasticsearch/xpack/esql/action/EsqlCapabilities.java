@@ -5265,10 +5265,15 @@ public class EsqlCapabilities {
 
         /**
          * The column of an index's nested parent holds the nested objects of its row: every query discovers it, and the result returns
-         * it, and its copies, as an array of the objects. The nested parent of a merge or of a {@code LOOKUP JOIN} index is not in the
-         * result yet.
+         * it, and its copies, as an array of the objects. The nested parent of a merge is not in the result yet.
          */
         NESTED_COLLECTION_VALUE(NESTED_EXPAND.isEnabled()),
+
+        /**
+         * The nested parent of the lookup index of a {@code LOOKUP JOIN} holds the nested objects of the matched lookup document,
+         * which the lookup node reads. The result returns it, and {@code NESTED_EXPAND} and {@code NESTED_ANY} read them from it.
+         */
+        NESTED_EXPAND_LOOKUP_JOIN(NESTED_EXPAND.isEnabled()),
 
         /**
          * A full-text function over a child of {@code NESTED_EXPAND} searches, and scores, the child documents with the mapping of the

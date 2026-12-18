@@ -31,6 +31,7 @@ import org.elasticsearch.xpack.esql.expression.predicate.logical.Not;
 import org.elasticsearch.xpack.esql.expression.predicate.logical.Or;
 import org.elasticsearch.xpack.esql.expression.predicate.nulls.IsNull;
 import org.elasticsearch.xpack.esql.optimizer.LocalPhysicalOptimizerContext;
+import org.elasticsearch.xpack.esql.plan.logical.NestedExpandSerializationTests;
 import org.elasticsearch.xpack.esql.plan.logical.local.EmptyLocalSupplier;
 import org.elasticsearch.xpack.esql.plan.physical.EsQueryExec;
 import org.elasticsearch.xpack.esql.plan.physical.EvalExec;
@@ -182,6 +183,25 @@ public class NestedPredicateLuceneTests extends ESTestCase {
         assertThat(PushNestedPredicateToSource.translate(onAChild, CHILDREN, refusing), is(nullValue()));
         assertThat(PushNestedPredicateToSource.translate(onTheCollection, CHILDREN, refusing), is(nullValue()));
         assertThat(PushNestedPredicateToSource.push(onAChild, false, CHILDREN, refusing), is(nullValue()));
+    }
+
+    /** The nested objects of a lookup document are no documents of these shards, even where the shards map the same path. */
+    public void testAPredicateOverTheValueOfALookupParentDoesNotTranslate() {
+        NestedPredicate onTheShards = predicate(EQUALS_A);
+        NestedPredicate onAValue = new NestedPredicate(
+            onTheShards.source(),
+            onTheShards.path(),
+            onTheShards.body(),
+            onTheShards.inputs(),
+            onTheShards.relativePaths(),
+            null,
+            NestedExpandSerializationTests.randomContainer(),
+            onTheShards.configuration()
+        );
+        SearchStats stats = stats(queryableAsRead(onTheShards));
+
+        assertThat(PushNestedPredicateToSource.translate(onTheShards, CHILDREN, stats), is(notNullValue()));
+        assertThat(PushNestedPredicateToSource.translate(onAValue, CHILDREN, stats), is(nullValue()));
     }
 
     public void testEachChildFieldIsCheckedOnTheShardsOnceHoweverManyConjunctsReadIt() {

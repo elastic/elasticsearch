@@ -18,6 +18,7 @@ import org.elasticsearch.xpack.esql.core.expression.AttributeSet;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.core.type.NestedEsField;
 import org.elasticsearch.xpack.esql.core.type.NestedScopeField;
 import org.elasticsearch.xpack.esql.core.type.TextEsField;
 import org.elasticsearch.xpack.esql.core.type.UnionTypeEsField;
@@ -501,8 +502,12 @@ public class AnalyzerNestedAnyTests extends AnalyzerTestCase {
         );
     }
 
+    /**
+     * A node that cannot read the value of a nested parent cannot read a lookup document's nested objects, see
+     * {@link AnalyzerNestedLookupTests}.
+     */
     public void testCollectionOfALookupIndexIsRejected() {
-        nestedAnalyzer().error(
+        nestedAnalyzer(TransportVersionUtils.getPreviousVersion(NestedEsField.ESQL_NESTED_CONTAINER)).error(
             "FROM ne_orders | LOOKUP JOIN ne_lookup ON id | WHERE NESTED_ANY(items.qty > 1)",
             containsString("NESTED_ANY cannot read [items.qty] from a LOOKUP JOIN index")
         );
@@ -533,8 +538,12 @@ public class AnalyzerNestedAnyTests extends AnalyzerTestCase {
         assertThat(predicate(plan).path(), equalTo("items"));
     }
 
+    /**
+     * A node that cannot read the value of a nested parent cannot read a lookup document's nested objects, see
+     * {@link AnalyzerNestedLookupTests}.
+     */
     public void testNamedCollectionOfALookupIndexIsRejected() {
-        nestedAnalyzer().error(
+        nestedAnalyzer(TransportVersionUtils.getPreviousVersion(NestedEsField.ESQL_NESTED_CONTAINER)).error(
             "FROM ne_orders | LOOKUP JOIN ne_lookup ON id | WHERE NESTED_ANY(items, true)",
             containsString("NESTED_ANY cannot read [items] from a LOOKUP JOIN index")
         );

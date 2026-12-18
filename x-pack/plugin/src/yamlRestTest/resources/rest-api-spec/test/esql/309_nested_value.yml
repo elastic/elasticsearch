@@ -180,6 +180,64 @@ setup:
   - match: { values: [ [ "3", "aaaa", [ { "name": "d.example", "ttl": 30, "type": "AAAA" } ] ] ] }
 
 ---
+"The nested objects of a lookup document are returned after a LOOKUP JOIN":
+  - requires:
+      test_runner_features: [capabilities, allowed_warnings_regex]
+      capabilities:
+        - method: POST
+          path: /_query
+          parameters: []
+          capabilities: [nested_expand_lookup_join]
+      reason: "the value of a lookup index's nested parent"
+  - do:
+      indices.create:
+        index: dns_hosts
+        body:
+          settings:
+            index:
+              mode: lookup
+          mappings:
+            properties:
+              id:
+                type: keyword
+              host_note:
+                type: keyword
+              answers:
+                type: nested
+                properties:
+                  host:
+                    type: keyword
+                  port:
+                    type: integer
+  - do:
+      bulk:
+        refresh: true
+        body:
+          - { "index": { "_index": "dns_hosts", "_id": "1" } }
+          - { "id": "1", "host_note": "two", "answers": [ { "host": "h1", "port": 80 }, { "host": "h2" } ] }
+          - { "index": { "_index": "dns_hosts", "_id": "3" } }
+          - { "id": "3", "answers": [] }
+  - do:
+      allowed_warnings_regex:
+        - "No limit defined, adding default limit of \\[.*\\]"
+      esql.query:
+        body:
+          query: 'FROM dns | KEEP id | LOOKUP JOIN dns_hosts ON id | KEEP id, answers, host_note | SORT id'
+
+  - match: { columns: [{name: id, type: keyword}, {name: answers, type: nested}, {name: host_note, type: keyword}] }
+  - match: { values: [ [ "1", [ { "host": "h1", "port": 80 }, { "host": "h2" } ], "two" ], [ "2", null, null ], [ "3", null, null ], [ "4", null, null ] ] }
+
+  # The lookup index's parent replaces the main index's column of the same name, as any other field of a lookup index does
+  - do:
+      allowed_warnings_regex:
+        - "No limit defined, adding default limit of \\[.*\\]"
+      esql.query:
+        body:
+          query: 'FROM dns | LOOKUP JOIN dns_hosts ON id | WHERE id == "1" | KEEP id, answers'
+
+  - match: { values: [ [ "1", [ { "host": "h1", "port": 80 }, { "host": "h2" } ] ] ] }
+
+---
 "NESTED_ANY filters the rows whose nested objects are returned":
   - do:
       allowed_warnings_regex:

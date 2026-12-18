@@ -24,6 +24,7 @@ import org.elasticsearch.xpack.esql.common.Failures;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.core.type.NestedEsField;
 import org.elasticsearch.xpack.esql.core.type.NestedScopeField;
 import org.elasticsearch.xpack.esql.core.type.UnionTypeEsField;
 import org.elasticsearch.xpack.esql.index.IndexResolution;
@@ -505,9 +506,13 @@ public class AnalyzerNestedExpandTests extends AnalyzerTestCase {
         );
     }
 
-    /** The lookup index's documents are not the rows being read, so the collection it brings has no children for them. */
+    /**
+     * The lookup index's documents are not the rows being read, so the collection it brings has no children for them, and a node
+     * that cannot read the value of a nested parent cannot read them from that value either. {@link AnalyzerNestedLookupTests}
+     * covers the clusters that can.
+     */
     public void testCollectionOfALookupIndex() {
-        nestedAnalyzer().error(
+        nestedAnalyzer(TransportVersionUtils.getPreviousVersion(NestedEsField.ESQL_NESTED_CONTAINER)).error(
             "FROM ne_orders | LOOKUP JOIN ne_lookup ON id | NESTED_EXPAND items",
             equalTo("1:62: NESTED_EXPAND cannot read [items] from a LOOKUP JOIN index; that index's documents are not the rows being read")
         );
@@ -844,6 +849,20 @@ public class AnalyzerNestedExpandTests extends AnalyzerTestCase {
                 resolution(
                     "ne_lookup",
                     index("ne_lookup", IndexMode.LOOKUP, field("id", "keyword"), field("items", "nested"), field("items.qty", "long"))
+                )
+            )
+            .addLookupIndex(
+                "ne_lookup_two",
+                resolution(
+                    "ne_lookup_two",
+                    index(
+                        "ne_lookup_two",
+                        IndexMode.LOOKUP,
+                        field("id", "keyword"),
+                        field("items", "nested"),
+                        field("items.qty", "long"),
+                        field("items.sku", "keyword")
+                    )
                 )
             )
             .addLookupIndex(

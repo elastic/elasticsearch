@@ -19,6 +19,7 @@ import org.elasticsearch.xpack.esql.core.expression.Literal;
 import org.elasticsearch.xpack.esql.core.expression.Nullability;
 import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.core.type.NestedEsField;
 import org.elasticsearch.xpack.esql.core.type.NestedScopeField;
 import org.elasticsearch.xpack.esql.datasources.ExternalSourceMetadata;
 import org.elasticsearch.xpack.esql.datasources.ExternalSourceResolution;
@@ -175,7 +176,10 @@ public class AnalyzerNestedExpandDatasetTests extends AnalyzerTestCase {
         assertError("FROM ds | NESTED_EXPAND items | DROP items", containsString("1:38: Unknown column [items]"));
     }
 
-    /** These fail for an index as well, at the same place and with the same words. */
+    /**
+     * These fail for an index as well, at the same place and with the same words. Over an index, a lookup index's collection fails
+     * only where a node cannot read the value of a nested parent, see {@link AnalyzerNestedLookupTests}.
+     */
     public void testSameErrorsAsAnIndex() {
         for (String tail : List.of(
             "KEEP id | NESTED_EXPAND items",
@@ -184,7 +188,7 @@ public class AnalyzerNestedExpandDatasetTests extends AnalyzerTestCase {
             "NESTED_EXPAND missing"
         )) {
             String index = withoutSuggestions(
-                expectThrows(VerificationException.class, () -> nestedAnalyzer().query("FROM ne | " + tail)).getMessage()
+                expectThrows(VerificationException.class, () -> nestedAnalyzerWithoutValues().query("FROM ne | " + tail)).getMessage()
             );
             String dataset = withoutSuggestions(expectThrows(VerificationException.class, () -> analyze("FROM ds | " + tail)).getMessage());
             assertThat(tail, dataset, equalTo(index));
@@ -463,6 +467,14 @@ public class AnalyzerNestedExpandDatasetTests extends AnalyzerTestCase {
 
     private TestAnalyzer nestedAnalyzer() {
         return AnalyzerNestedExpandTests.nestedAnalyzer(minimumVersionAtLeast(NestedExpand.VERSION));
+    }
+
+    private TestAnalyzer nestedAnalyzerWithoutValues() {
+        TransportVersion version = minimumVersionAtLeast(NestedExpand.VERSION);
+        if (version.supports(NestedEsField.ESQL_NESTED_CONTAINER)) {
+            version = TransportVersionUtils.getPreviousVersion(NestedEsField.ESQL_NESTED_CONTAINER);
+        }
+        return AnalyzerNestedExpandTests.nestedAnalyzer(version);
     }
 
     private void assertError(String query, Matcher<String> message) {

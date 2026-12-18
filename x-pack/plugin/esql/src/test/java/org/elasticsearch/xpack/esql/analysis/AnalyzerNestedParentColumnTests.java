@@ -156,11 +156,10 @@ public class AnalyzerNestedParentColumnTests extends AnalyzerTestCase {
         assertThat(names(nestedAnalyzerWithoutValues().statement("FROM ne")), not(hasItems("items", "events")));
     }
 
-    public void testTheCollectionsOfAMergeOrALookupIndexAreNotInTheOutputYet() {
+    public void testTheCollectionsOfAMergeAreNotInTheOutputYet() {
         for (String query : List.of(
             "FROM ne | FORK (WHERE id == \"1\") (WHERE id == \"2\") | KEEP id, items",
-            "FROM (FROM ne), (FROM ne) | KEEP id, items",
-            "FROM ne_orders | LOOKUP JOIN ne_lookup ON id | KEEP id, items"
+            "FROM (FROM ne), (FROM ne) | KEEP id, items"
         )) {
             assertThat(query, names(nestedAnalyzerWithValues().statement(query)), equalTo(List.of("id")));
         }

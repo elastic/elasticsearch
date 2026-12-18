@@ -16,6 +16,7 @@ import org.elasticsearch.action.fieldcaps.FieldCapabilitiesRequest;
 import org.elasticsearch.index.query.MultiMatchQueryBuilder;
 import org.elasticsearch.index.query.QueryBuilders;
 import org.elasticsearch.test.ESTestCase;
+import org.elasticsearch.test.TransportVersionUtils;
 import org.elasticsearch.test.client.NoOpClient;
 import org.elasticsearch.threadpool.TestThreadPool;
 import org.elasticsearch.threadpool.ThreadPool;
@@ -25,6 +26,7 @@ import org.elasticsearch.xpack.esql.action.EsqlResolveFieldsAction;
 import org.elasticsearch.xpack.esql.action.EsqlResolveFieldsRequest;
 import org.elasticsearch.xpack.esql.analysis.InSubqueryResolver;
 import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.core.type.NestedEsField;
 import org.elasticsearch.xpack.esql.session.EsqlSession.PreAnalysisResult;
 import org.elasticsearch.xpack.esql.view.IndexViewOrigins;
 import org.junit.After;
@@ -117,11 +119,28 @@ public class NestedScopeResolutionTests extends ESTestCase {
         assertThat(captured.get().filters(), arrayContaining("-nested", "+dimension"));
     }
 
-    public void testLookupIndicesKeepTheNestedFilterWhateverTheQueryNames() {
+    public void testLookupIndicesKeepTheNestedFilterWithoutNestedScope() {
         resolver.resolveLookupIndices("lookup", NESTED_NAMES, TransportVersion.current(), ignoreResult());
         assertThat(captured.get().filters(), arrayContaining("-nested"));
         resolver.resolveLookupIndices("lookup", NESTED_NAMES, true, TransportVersion.current(), ignoreResult());
         assertThat(captured.get().filters(), arrayContaining("-nested"));
+    }
+
+    public void testLookupIndicesFollowNestedScope() {
+        resolver.resolveLookupIndices("lookup", NESTED_NAMES, false, true, TransportVersion.current(), ignoreResult());
+        assertThat(captured.get().filters(), is(new String[0]));
+        assertThat(Set.of(captured.get().fields()), equalTo(NESTED_NAMES));
+        resolver.resolveLookupIndices("lookup", NESTED_NAMES, false, false, TransportVersion.current(), ignoreResult());
+        assertThat(captured.get().filters(), arrayContaining("-nested"));
+    }
+
+    public void testLookupIndicesFollowNestedScopeOnlyWhereEveryNodeReadsNestedValues() {
+        assumeTrue("NESTED_EXPAND needs the nested feature flag", EsqlCapabilities.Cap.NESTED_EXPAND.isEnabled());
+        PreAnalysisResult result = resolveFieldNames("FROM ne | LOOKUP JOIN ne_lookup ON id | NESTED_EXPAND items");
+        assertThat(result.nestedScope(), is(true));
+        TransportVersion beforeValues = TransportVersionUtils.getPreviousVersion(NestedEsField.ESQL_NESTED_CONTAINER);
+        assertThat(EsqlSession.lookupNestedScope(result.withMinimumTransportVersion(NestedEsField.ESQL_NESTED_CONTAINER)), is(true));
+        assertThat(EsqlSession.lookupNestedScope(result.withMinimumTransportVersion(beforeValues)), is(false));
     }
 
     public void testExemplarDataStreamsKeepTheNestedFilter() {

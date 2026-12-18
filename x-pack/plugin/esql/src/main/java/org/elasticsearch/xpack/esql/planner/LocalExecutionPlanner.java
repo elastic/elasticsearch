@@ -197,6 +197,7 @@ import org.elasticsearch.xpack.esql.expression.function.grouping.Bucket;
 import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedChildSearch;
 import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedChildren;
 import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedContainerPackOperator;
+import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedExpandFromContainerOperator;
 import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedExpandOperator;
 import org.elasticsearch.xpack.esql.expression.predicate.Predicates;
 import org.elasticsearch.xpack.esql.index.IndexProperties;
@@ -3784,6 +3785,16 @@ public class LocalExecutionPlanner {
 
     private PhysicalOperation planNestedExpand(NestedExpandExec expand, LocalExecutionPlannerContext context) {
         PhysicalOperation source = plan(expand.child(), context);
+        if (expand.container() != null) {
+            return source.with(
+                new NestedExpandFromContainerOperator.Factory(
+                    source.layout.get(expand.container().id()).channel(),
+                    expand.paths(),
+                    expand.expanded().stream().map(Attribute::dataType).toList()
+                ),
+                source.layout.builder().append(expand.expanded()).build()
+            );
+        }
         ReferenceAttribute childDocs = context.childDocsByExpansion().get(expand);
         int docChannel = -1;
         for (Attribute attribute : expand.child().output()) {

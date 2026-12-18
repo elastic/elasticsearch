@@ -30,11 +30,12 @@ import org.elasticsearch.cluster.routing.AllocationId;
 import org.elasticsearch.cluster.routing.allocation.command.AllocateEmptyPrimaryAllocationCommand;
 import org.elasticsearch.cluster.routing.allocation.command.AllocateStalePrimaryAllocationCommand;
 import org.elasticsearch.cluster.routing.allocation.command.AllocationCommands;
+import org.elasticsearch.common.CheckedBiConsumer;
 import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.UUIDs;
 import org.elasticsearch.common.lucene.Lucene;
 import org.elasticsearch.common.settings.Settings;
-import org.elasticsearch.core.CheckedConsumer;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.PathUtils;
 import org.elasticsearch.core.SuppressForbidden;
 import org.elasticsearch.core.Tuple;
@@ -56,6 +57,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Arrays;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Map;
 import java.util.Objects;
 
@@ -103,7 +105,7 @@ public class RemoveCorruptedShardDataCommand extends ElasticsearchNodeCommand {
         Environment environment,
         Path[] dataPaths,
         ClusterState clusterState,
-        CheckedConsumer<ShardPath, IOException> consumer
+        CheckedBiConsumer<ShardPath, IndexMetadata, IOException> consumer
     ) throws IOException {
         final Settings settings = environment.settings();
 
@@ -126,7 +128,7 @@ public class RemoveCorruptedShardDataCommand extends ElasticsearchNodeCommand {
                 && NodeEnvironment.INDICES_FOLDER.equals(shardParentParent.getFileName().toString()) // `indices` check
             ) {
                 shardId = Integer.parseInt(shardIdFileName);
-                indexMetadata = clusterState.metadata()
+                final IndexMetadata clusterIndexMetadata = clusterState.metadata()
                     .getProject()
                     .indices()
                     .values()
@@ -134,6 +136,9 @@ public class RemoveCorruptedShardDataCommand extends ElasticsearchNodeCommand {
                     .filter(imd -> imd.getIndexUUID().equals(indexUUIDFolderName))
                     .findFirst()
                     .orElse(null);
+                indexMetadata = clusterIndexMetadata == null
+                    ? loadLocalIndexMetadata(dataPaths, indexUUIDFolderName)
+                    : clusterIndexMetadata;
             } else {
                 throw new ElasticsearchException(
                     "Unable to resolve shard id. Wrong folder structure at [ "
@@ -145,11 +150,12 @@ public class RemoveCorruptedShardDataCommand extends ElasticsearchNodeCommand {
             // otherwise resolve shardPath based on the index name and shard id
             String indexName = Objects.requireNonNull(indexNameOption.value(options), "Index name is required");
             shardId = Objects.requireNonNull(shardIdOption.value(options), "Shard ID is required");
-            indexMetadata = clusterState.metadata().getProject().index(indexName);
+            final IndexMetadata clusterIndexMetadata = clusterState.metadata().getProject().index(indexName);
+            indexMetadata = clusterIndexMetadata == null ? findLocalIndexMetadata(dataPaths, indexName) : clusterIndexMetadata;
         }
 
         if (indexMetadata == null) {
-            throw new ElasticsearchException("Unable to find index in cluster state");
+            throw new ElasticsearchException("Unable to find index metadata in the cluster state or local index files");
         }
 
         final IndexSettings indexSettings = new IndexSettings(indexMetadata, settings);
@@ -169,11 +175,52 @@ public class RemoveCorruptedShardDataCommand extends ElasticsearchNodeCommand {
                     dataPath
                 );
                 if (shardPath != null) {
-                    consumer.accept(shardPath);
+                    consumer.accept(shardPath, indexMetadata);
                     return;
                 }
             }
         }
+    }
+
+    @Nullable
+    private static IndexMetadata loadLocalIndexMetadata(Path[] dataPaths, String indexUUID) throws IOException {
+        final Path[] indexPaths = Arrays.stream(dataPaths)
+            .map(dataPath -> dataPath.resolve(NodeEnvironment.INDICES_FOLDER).resolve(indexUUID))
+            .toArray(Path[]::new);
+        final IndexMetadata metadata = IndexMetadata.FORMAT.loadLatestState(logger, namedXContentRegistry, indexPaths);
+        if (metadata != null && indexUUID.equals(metadata.getIndexUUID()) == false) {
+            throw new ElasticsearchException(
+                "Index metadata for [" + metadata.getIndex() + "] does not match index folder [" + indexUUID + "]"
+            );
+        }
+        return metadata;
+    }
+
+    @Nullable
+    private static IndexMetadata findLocalIndexMetadata(Path[] dataPaths, String indexName) throws IOException {
+        final var indexUUIDs = new HashSet<String>();
+        for (Path dataPath : dataPaths) {
+            final Path indicesPath = dataPath.resolve(NodeEnvironment.INDICES_FOLDER);
+            if (Files.isDirectory(indicesPath)) {
+                try (var indexFolders = Files.newDirectoryStream(indicesPath, Files::isDirectory)) {
+                    for (Path indexFolder : indexFolders) {
+                        indexUUIDs.add(indexFolder.getFileName().toString());
+                    }
+                }
+            }
+        }
+
+        IndexMetadata match = null;
+        for (String indexUUID : indexUUIDs) {
+            final IndexMetadata metadata = loadLocalIndexMetadata(dataPaths, indexUUID);
+            if (metadata != null && indexName.equals(metadata.getIndex().getName())) {
+                if (match != null) {
+                    throw new ElasticsearchException("Multiple local indices match [" + indexName + "]. Use --dir to select the shard.");
+                }
+                match = metadata;
+            }
+        }
+        return match;
     }
 
     public static boolean isCorruptMarkerFileIsPresent(final Directory directory) throws IOException {
@@ -243,7 +290,7 @@ public class RemoveCorruptedShardDataCommand extends ElasticsearchNodeCommand {
             environment
         ).v2();
 
-        findAndProcessShardPath(options, environment, dataPaths, clusterState, shardPath -> {
+        findAndProcessShardPath(options, environment, dataPaths, clusterState, (shardPath, indexMetadata) -> {
             final Path indexPath = shardPath.resolveIndex();
             final Path translogPath = shardPath.resolveTranslog();
             if (Files.exists(translogPath) == false || Files.isDirectory(translogPath) == false) {
@@ -292,7 +339,7 @@ public class RemoveCorruptedShardDataCommand extends ElasticsearchNodeCommand {
                         terminal.println("Opening translog at " + translogPath);
                         terminal.println("");
                         try {
-                            translogCleanStatus = TruncateTranslogAction.getCleanStatus(shardPath, clusterState, indexDir);
+                            translogCleanStatus = TruncateTranslogAction.getCleanStatus(shardPath, indexMetadata, indexDir);
                         } catch (Exception e) {
                             terminal.println(e.getMessage());
                             throw e;

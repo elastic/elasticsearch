@@ -62,9 +62,11 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -404,24 +406,59 @@ public class RemoveCorruptedShardDataCommandTests extends IndexShardTestCase {
         final RemoveCorruptedShardDataCommand command = new RemoveCorruptedShardDataCommand();
         final OptionParser parser = command.getParser();
 
-        // `--index index_name --shard-id 0` has to be resolved to indexPath
-        final OptionSet options = parser.parse("--index", shardId.getIndex().getName(), "--shard-id", Integer.toString(shardId.id()));
+        final var stateWithoutIndexMetadata = ClusterState.builder(clusterState.getClusterName()).build();
 
-        command.findAndProcessShardPath(
-            options,
-            environment,
-            dataPaths,
-            clusterState,
-            shardPath -> assertThat(shardPath.resolveIndex(), equalTo(indexPath))
-        );
+        final OptionSet byName = parser.parse("--index", shardId.getIndex().getName(), "--shard-id", Integer.toString(shardId.id()));
+        final OptionSet byDirectory = parser.parse("--dir", indexPath.toAbsolutePath().toString());
+        for (OptionSet options : List.of(byName, byDirectory)) {
+            assertThat(
+                expectThrows(
+                    ElasticsearchException.class,
+                    () -> command.findAndProcessShardPath(
+                        options,
+                        environment,
+                        dataPaths,
+                        stateWithoutIndexMetadata,
+                        (shardPath, resolvedMetadata) -> fail("expected missing index metadata to prevent shard resolution")
+                    )
+                ).getMessage(),
+                containsString("Unable to find index metadata")
+            );
+        }
 
-        final OptionSet options2 = parser.parse("--dir", indexPath.toAbsolutePath().toString());
-        command.findAndProcessShardPath(
-            options2,
-            environment,
-            dataPaths,
-            clusterState,
-            shardPath -> assertThat(shardPath.resolveIndex(), equalTo(indexPath))
+        final Path indexFolder = indexPath.getParent().getParent();
+        IndexMetadata.FORMAT.writeAndCleanup(indexMetadata, indexFolder);
+        for (ClusterState state : List.of(clusterState, stateWithoutIndexMetadata)) {
+            for (OptionSet options : List.of(byName, byDirectory)) {
+                final var called = new AtomicBoolean();
+                command.findAndProcessShardPath(options, environment, dataPaths, state, (shardPath, resolvedMetadata) -> {
+                    assertThat(shardPath.resolveIndex(), equalTo(indexPath));
+                    assertEquals(indexMetadata.getIndex(), resolvedMetadata.getIndex());
+                    assertEquals(indexMetadata.getSettings(), resolvedMetadata.getSettings());
+                    assertEquals(indexMetadata.primaryTerm(shardId.id()), resolvedMetadata.primaryTerm(shardId.id()));
+                    assertTrue(called.compareAndSet(false, true));
+                });
+                assertTrue(called.get());
+            }
+        }
+
+        final String otherIndexUUID = UUIDs.randomBase64UUID();
+        final var otherIndexMetadata = IndexMetadata.builder(indexMetadata)
+            .settings(Settings.builder().put(indexMetadata.getSettings()).put(IndexMetadata.SETTING_INDEX_UUID, otherIndexUUID))
+            .build();
+        IndexMetadata.FORMAT.writeAndCleanup(otherIndexMetadata, indexFolder.resolveSibling(otherIndexUUID));
+        assertThat(
+            expectThrows(
+                ElasticsearchException.class,
+                () -> command.findAndProcessShardPath(
+                    byName,
+                    environment,
+                    dataPaths,
+                    stateWithoutIndexMetadata,
+                    (shardPath, resolvedMetadata) -> fail("expected an ambiguous index name to prevent shard resolution")
+                )
+            ).getMessage(),
+            containsString("Use --dir to select the shard")
         );
     }
 

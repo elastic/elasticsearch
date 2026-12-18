@@ -290,12 +290,15 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
         ) {
             @Override
             boolean isQueryFinished() {
-                return exchangeSource.isFinished();
+                // A query whose inputs were stopped is winding down: it takes what the nodes that run it finish with, and no more
+                return exchangeSource.isFinished() || exchangeSource.inputsStopped();
             }
 
             @Override
             void addQueryFinishedListener(ActionListener<Void> listener) {
-                exchangeSource.addCompletionListener(listener);
+                ActionListener<Void> once = ActionListener.notifyOnce(listener);
+                exchangeSource.addCompletionListener(once);
+                exchangeSource.addInputsStoppedListener(once);
             }
 
             @Override
@@ -305,7 +308,7 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
                 Map<Index, AliasFilter> aliasFilters,
                 NodeListener nodeListener
             ) {
-                if (exchangeSource.isFinished()) {
+                if (exchangeSource.isFinished() || exchangeSource.inputsStopped()) {
                     nodeListener.onSkip();
                     return;
                 }
@@ -392,7 +395,8 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
                                 sameNodeAsCoordinator && queryPragmas.singleNodeOptimizations() && Strings.isEmpty(clusterAlias),
                                 List.of(),
                                 0L,
-                                readerContextKeepAlive
+                                readerContextKeepAlive,
+                                null
                             );
                             ThreadContext threadContext = transportService.getThreadPool().getThreadContext();
                             final var sinkPart = computeService.remoteSinkPart(computeService.queryId(parentTask), groupTask);
@@ -946,6 +950,16 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
         });
     }
 
+    /** What the id of the session that a data node runs its drivers in adds to the id of the exchange that they fill. */
+    private static final String INTERNAL_SESSION_SUFFIX = "[n]";
+
+    /** The id of the exchange that the drivers of {@code sessionId} fill on a data node, which is what its coordinator knows it by. */
+    static String exchangeIdOf(String sessionId) {
+        return sessionId.endsWith(INTERNAL_SESSION_SUFFIX)
+            ? sessionId.substring(0, sessionId.length() - INTERNAL_SESSION_SUFFIX.length())
+            : sessionId;
+    }
+
     /**
      * Wraps the remote sink of a data node so that the first failure of a page fetch that is one of the node's own is recorded, as
      * the transport delivered it, before it goes on into the exchange source; {@link #nodeRequestListener} reads the result. The
@@ -962,6 +976,11 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
                     }
                     l.onFailure(e);
                 }));
+            }
+
+            @Override
+            public void stopInputs(ActionListener<Boolean> listener) {
+                remoteSink.stopInputs(listener);
             }
 
             @Override
@@ -1095,6 +1114,7 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
             false,
             splits,
             requiredClusterStateVersion,
+            null,
             null
         );
     }
@@ -1432,7 +1452,7 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
          * the failure that made the walk move on, {@code null} for attempt 0 on a worker resolved at dispatch.
          */
         private void advance(int attempt, @Nullable Exception cause) {
-            if (dispatch.exchangeSource().isFinished()) {
+            if (dispatch.exchangeSource().isFinished() || dispatch.exchangeSource().inputsStopped()) {
                 // the query needs no more results, as the shard path skips a node then
                 endQuietly();
                 return;
@@ -2346,7 +2366,7 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
         }
         final String sessionId = request.sessionId();
         request = new DataNodeRequest(
-            sessionId + "[n]", // internal session
+            sessionId + INTERNAL_SESSION_SUFFIX, // internal session
             queryId(request, task),
             request.configuration(),
             request.clusterAlias(),
@@ -2360,7 +2380,8 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
             request.singleNodeOptimizations(),
             request.externalSplits(),
             request.requiredClusterStateVersion(),
-            request.readerContextKeepAlive()
+            request.readerContextKeepAlive(),
+            request.dynamicSplitSourceRef()
         );
         // the sender doesn't support retry on shard failures, so we need to fail fast here. Also when writing, since the other
         // shards would otherwise keep writing for a query that is bound to fail.
@@ -2895,7 +2916,7 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
                 computeListener.acquireCompute()
             );
             try {
-                String internalSessionId = sessionId + "[n]";
+                String internalSessionId = sessionId + INTERNAL_SESSION_SUFFIX;
                 var computeContext = new ComputeContext(
                     internalSessionId,
                     queryId(request, task),

@@ -143,10 +143,20 @@ public final class IntoMergeStatsOperator implements Operator {
     @Nullable
     private volatile String refreshWarning;
 
+    // Set by an async STOP, on the thread that stops the query, and read by the driver.
+    private volatile boolean stopped;
+
     private IntoMergeStatsOperator(DriverContext driverContext, @Nullable Refresher refresher) {
         this.driverContext = driverContext;
         this.blockFactory = driverContext.blockFactory();
         this.refresher = refresher;
+        if (refresher != null) {
+            // Stops no write of its own, so it never reports a cut
+            driverContext.addStopHook(() -> {
+                stopped = true;
+                return false;
+            });
+        }
     }
 
     @Override
@@ -173,7 +183,15 @@ public final class IntoMergeStatsOperator implements Operator {
         finished = true;
         // Replaced documents need the refresh too; rows kept as version conflicts changed nothing.
         if (refresher != null && documentsWritten() > 0) {
-            startRefresh(refresher);
+            if (stopped) {
+                // A stopped query answers as soon as it can, and a refresh can take long on a cluster that is busy indexing
+                refreshWarning = Strings.format(
+                    "INTO [%s] was stopped, so the destination was not refreshed and the documents may not be searchable yet",
+                    refresher.destination()
+                );
+            } else {
+                startRefresh(refresher);
+            }
         }
     }
 

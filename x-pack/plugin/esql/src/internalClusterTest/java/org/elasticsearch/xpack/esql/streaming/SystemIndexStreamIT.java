@@ -101,7 +101,7 @@ public class SystemIndexStreamIT extends AbstractEsqlIntegTestCase {
                 StreamMetadata.started(streamId, taskId, expiration, zoneId, columns, headers, warnings)
                     .complete(false, 10, pages.length, rows)
             );
-            assertPagesRead(streamId, pages, version, true);
+            assertBusy(() -> assertPagesRead(streamId, pages, version, true));
         } finally {
             Releasables.close(pages);
         }

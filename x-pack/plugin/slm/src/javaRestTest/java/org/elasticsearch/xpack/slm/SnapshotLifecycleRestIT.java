@@ -89,6 +89,9 @@ public class SnapshotLifecycleRestIT extends ESRestTestCase {
         .setting("xpack.searchable.snapshot.shared_cache.size", "16MB")
         .setting("xpack.searchable.snapshot.shared_cache.region_size", "256KB")
         .setting("indices.lifecycle.poll_interval", "1000ms")
+        // #156849 causes the SLM history index to wait 5s before flushing, or until es.indices.slm.history.bulk.size bytes are
+        // queued. There is no setting to control the 5s delay, so to speed up tests, we shrink the bulk size flush limit instead.
+        .systemProperty("es.indices.slm.history.bulk.size", "1b")
         .build();
 
     @ClassRule
@@ -260,7 +263,7 @@ public class SnapshotLifecycleRestIT extends ESRestTestCase {
             int totalFailed = (int) stats.get(SnapshotLifecycleStats.TOTAL_FAILED.getPreferredName());
             assertThat(snapsFailed, greaterThanOrEqualTo(1));
             assertThat(totalFailed, greaterThanOrEqualTo(1));
-        });
+        }, 30, TimeUnit.SECONDS);
     }
 
     @SuppressWarnings("unchecked")
@@ -375,7 +378,7 @@ public class SnapshotLifecycleRestIT extends ESRestTestCase {
                 } catch (ResponseException e) {
                     fail("expected snapshot to exist but it does not: " + EntityUtils.toString(e.getResponse().getEntity()));
                 }
-            });
+            }, 30, TimeUnit.SECONDS);
 
             // Sleep for up to a second, but at least 1 second since we scheduled the policy so we can
             // ensure it *would* have run if SLM were running

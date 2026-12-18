@@ -14,6 +14,7 @@ import org.elasticsearch.simdjson.JsonDocumentHandler;
 import org.elasticsearch.simdjson.JsonParsingException;
 import org.elasticsearch.simdjson.SimdJsonSupport;
 import org.elasticsearch.simdjson.Utf8Value;
+import org.elasticsearch.sourcebatch.CanonicalDoubleToken;
 import org.elasticsearch.sourcebatch.FloatNarrowing;
 import org.elasticsearch.sourcebatch.KeyValueWriter;
 import org.elasticsearch.sourcebatch.LeafSink;
@@ -473,25 +474,10 @@ final class EscfDocumentHandler implements JsonDocumentHandler {
      */
     @Nullable
     private XContentString.UTF8Bytes lexicalForm(double value, byte[] srcBuf, int srcOff, int srcLen) {
-        // Check if we need to store the spelling, comparing the rendering against the token bytes in place.
-        doubleBuffer.setLength(0);
-        if (isCanonical(doubleBuffer.append(value), srcBuf, srcOff, srcLen)) {
+        if (CanonicalDoubleToken.isCanonical(srcBuf, srcOff, srcLen, value, doubleBuffer)) {
             return null;
         }
         return new XContentString.UTF8Bytes(srcBuf, srcOff, srcLen);
-    }
-
-    /** Whether the {@code len} ASCII bytes at {@code off} read exactly as {@code canonical}. */
-    private static boolean isCanonical(CharSequence canonical, byte[] bytes, int off, int len) {
-        if (canonical.length() != len) {
-            return false;
-        }
-        for (int i = 0; i < len; i++) {
-            if (canonical.charAt(i) != (char) (bytes[off + i] & 0xFF)) {
-                return false;
-            }
-        }
-        return true;
     }
 
     @Override

@@ -1,5 +1,5 @@
 area: Columnar
 issues: []
 pr: 168927
-summary: "Add optional chunk value bounds for unordered plain string columns, disabled by default"
+summary: "Skip chunks of range and prefix queries on keyword fields without an index that sort after the primary index sort field"
 type: enhancement

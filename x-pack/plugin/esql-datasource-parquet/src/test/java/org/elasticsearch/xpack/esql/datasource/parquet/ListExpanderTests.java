@@ -1036,6 +1036,20 @@ public class ListExpanderTests extends ListReadTestCase {
         assertEquals(List.of("0: [1, 1]", "2: [5, 5]"), expand(plan(), pages::get, 3, 0, 100, row -> row != 1, blockFactory));
     }
 
+    /** A kept row that continues keeps its elements on the next page, also when a row before it in the batch is dropped. */
+    public void testKeptRowThatContinuesAfterADroppedRow() {
+        Map<String, PageReader> pages = Map.of(
+            "x",
+            pages(v1(reps(0, 0, 1), defs(4, 4, 4), 1), v1(reps(1, 0), defs(4, 4), 4)),
+            "y",
+            pages(v1(reps(0, 0, 1, 1, 0), defs(4, 4, 4, 4, 4), 1))
+        );
+        assertEquals(
+            List.of("1: [2, 2]", "1: [3, 3]", "1: [4, 4]", "2: [5, 5]"),
+            expand(plan(), pages::get, 3, 0, 100, row -> row != 0, blockFactory)
+        );
+    }
+
     private static List<String> concat(List<String> first, List<String> middle, List<String> last) {
         return Stream.of(first, middle, last).flatMap(List::stream).toList();
     }

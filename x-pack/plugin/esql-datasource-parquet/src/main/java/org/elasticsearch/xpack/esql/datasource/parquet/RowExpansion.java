@@ -208,7 +208,7 @@ final class RowExpansion implements RowEmitter {
                 if (expanded.lastRowGoesOn()) {
                     holdRow(blocks, rows.keptCount() - 1);
                 }
-                continuedRowIsError = expanded.lastRowLosesElements();
+                continuedRowIsError = expanded.lastRowGoesOn() && expanded.lastRowLosesElements();
                 return new Emitted(expand(blocks, expanded), rows.read(), rows.failed() + expanded.rowsLosingElements());
             }
         }

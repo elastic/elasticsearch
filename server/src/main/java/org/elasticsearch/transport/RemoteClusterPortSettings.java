@@ -15,7 +15,9 @@ import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.unit.ByteSizeUnit;
 import org.elasticsearch.common.unit.ByteSizeValue;
 
+import java.util.Iterator;
 import java.util.List;
+import java.util.Map;
 import java.util.function.Function;
 
 import static org.elasticsearch.common.settings.Setting.boolSetting;
@@ -40,6 +42,9 @@ import static org.elasticsearch.transport.TransportSettings.TCP_SEND_BUFFER_SIZE
 public class RemoteClusterPortSettings {
 
     public static final String REMOTE_CLUSTER_PROFILE = "_remote_cluster";
+    /** The first request header on the remote cluster wire, so the receiver can authenticate before reading an oversized header. */
+    public static final String CROSS_CLUSTER_ACCESS_CREDENTIALS_HEADER = "_cross_cluster_access_credentials";
+
     public static final String REMOTE_CLUSTER_PREFIX = "remote_cluster.";
 
     public static final Setting<Boolean> REMOTE_CLUSTER_SERVER_ENABLED = boolSetting(
@@ -141,6 +146,54 @@ public class RemoteClusterPortSettings {
         ByteSizeValue.of(64, ByteSizeUnit.KB), // should cover typical querying user/key authn serialized to the fulfilling cluster
         ByteSizeValue.of(64, ByteSizeUnit.BYTES), // toBytes must be higher than fixed header length
         ByteSizeValue.of(2, ByteSizeUnit.GB), // toBytes must be lower than INT_MAX (>2 GB)
+        Setting.Property.NodeScope
+    );
+
+    /**
+     * The largest request header accepted on the remote cluster port from a sender whose cross-cluster credentials authenticate.
+     * A header larger than {@link #MAX_REQUEST_HEADER_SIZE} is only accepted if its first request header carries the credentials, and
+     * the rest of it is only read after they authenticate. Defaults to whichever of 1MB and {@link #MAX_REQUEST_HEADER_SIZE} is larger,
+     * and must not be less than {@link #MAX_REQUEST_HEADER_SIZE}. Setting it equal to {@link #MAX_REQUEST_HEADER_SIZE} rejects every
+     * header above that limit, as if this setting did not exist.
+     */
+    public static final Setting<ByteSizeValue> MAX_AUTHENTICATED_REQUEST_HEADER_SIZE = new Setting<>(
+        REMOTE_CLUSTER_PREFIX + "max_authenticated_request_header_size",
+        settings -> ByteSizeValue.ofBytes(
+            Math.max(ByteSizeValue.of(1, ByteSizeUnit.MB).getBytes(), MAX_REQUEST_HEADER_SIZE.get(settings).getBytes())
+        ).getStringRep(),
+        s -> Setting.parseByteSize(
+            s,
+            ByteSizeValue.of(64, ByteSizeUnit.BYTES), // toBytes must be higher than fixed header length
+            ByteSizeValue.of(2, ByteSizeUnit.GB), // toBytes must be lower than INT_MAX (>2 GB)
+            REMOTE_CLUSTER_PREFIX + "max_authenticated_request_header_size"
+        ),
+        new Setting.Validator<>() {
+            @Override
+            public void validate(ByteSizeValue value) {}
+
+            @Override
+            public Iterator<Setting<?>> settings() {
+                return List.<Setting<?>>of(MAX_REQUEST_HEADER_SIZE).iterator();
+            }
+
+            @Override
+            public void validate(ByteSizeValue value, Map<Setting<?>, Object> settings) {
+                final ByteSizeValue maxRequestHeaderSize = (ByteSizeValue) settings.get(MAX_REQUEST_HEADER_SIZE);
+                if (maxRequestHeaderSize != null && value.getBytes() < maxRequestHeaderSize.getBytes()) {
+                    throw new IllegalArgumentException(
+                        "["
+                            + REMOTE_CLUSTER_PREFIX
+                            + "max_authenticated_request_header_size] ("
+                            + value
+                            + ") must not be less than ["
+                            + MAX_REQUEST_HEADER_SIZE.getKey()
+                            + "] ("
+                            + maxRequestHeaderSize
+                            + ")"
+                    );
+                }
+            }
+        },
         Setting.Property.NodeScope
     );
 

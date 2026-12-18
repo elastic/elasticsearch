@@ -21,6 +21,7 @@ import org.elasticsearch.common.bytes.ReleasableBytesReference;
 import org.elasticsearch.common.io.stream.MockBytesRefRecycler;
 import org.elasticsearch.common.io.stream.RecyclerBytesStreamOutput;
 import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.common.util.concurrent.ThreadContext;
 import org.elasticsearch.core.Releasable;
 import org.elasticsearch.core.Releasables;
@@ -45,6 +46,7 @@ import static org.hamcrest.Matchers.instanceOf;
 public class InboundPipelineTests extends ESTestCase {
 
     private static final int BYTE_THRESHOLD = 128 * 1024;
+    private static final String OVERSIZED_HEADER_CREDENTIALS = "test-credentials";
     private final ThreadContext threadContext = new ThreadContext(Settings.EMPTY);
 
     private MockBytesRefRecycler recycler;
@@ -323,6 +325,96 @@ public class InboundPipelineTests extends ESTestCase {
             );
             assertTrue(bodyReleased.get());
         }
+    }
+
+    public void testOversizedHeaderIsDecodedOnceAuthorized() throws IOException {
+        final List<String> credentialsToAuthorize = new ArrayList<>();
+        final List<String> receivedActions = new ArrayList<>();
+        final String credentials = randomAlphaOfLength(40);
+        final InboundPipeline pipeline = oversizedHeaderPipeline(credentialsToAuthorize, receivedActions);
+
+        try (RecyclerBytesStreamOutput streamOutput = new RecyclerBytesStreamOutput(recycler)) {
+            pipeline.handleBytes(
+                new FakeTcpChannel(),
+                ReleasableBytesReference.wrap(serializeOversizedHeaderRequest(streamOutput, credentials))
+            );
+            assertEquals(List.of(credentials), credentialsToAuthorize);
+            assertEquals(List.of(), receivedActions);
+
+            pipeline.oversizedHeaderAuthorized();
+            assertEquals(List.of("actionName"), receivedActions);
+        } finally {
+            pipeline.close();
+        }
+    }
+
+    public void testOversizedHeaderAuthorizedAfterCloseDoesNothing() throws IOException {
+        final List<String> credentialsToAuthorize = new ArrayList<>();
+        final List<String> receivedActions = new ArrayList<>();
+        final String credentials = randomAlphaOfLength(40);
+        final InboundPipeline pipeline = oversizedHeaderPipeline(credentialsToAuthorize, receivedActions);
+
+        try (RecyclerBytesStreamOutput streamOutput = new RecyclerBytesStreamOutput(recycler)) {
+            pipeline.handleBytes(
+                new FakeTcpChannel(),
+                ReleasableBytesReference.wrap(serializeOversizedHeaderRequest(streamOutput, credentials))
+            );
+            assertEquals(List.of(credentials), credentialsToAuthorize);
+
+            pipeline.close();
+            pipeline.oversizedHeaderAuthorized();
+            assertEquals(List.of(), receivedActions);
+        }
+    }
+
+    /**
+     * A pipeline whose decoder accepts headers above 1kb, up to 8kb, once the leading credentials are authorized. It records the
+     * credentials it is asked to authorize and the actions of the messages it receives.
+     */
+    private InboundPipeline oversizedHeaderPipeline(List<String> credentialsToAuthorize, List<String> receivedActions) {
+        final InboundDecoder decoder = new InboundDecoder(
+            recycler,
+            ByteSizeValue.ofKb(1),
+            ByteSizeValue.ofKb(8),
+            OVERSIZED_HEADER_CREDENTIALS,
+            InboundDecoder.ChannelType.SERVER
+        );
+        final InboundAggregator aggregator = new InboundAggregator(
+            () -> NoopCircuitBreaker.INSTANCE,
+            (Predicate<String>) action -> true,
+            id -> TransportResponseHandler.empty(TransportResponseHandler.TRANSPORT_WORKER, ActionListener.noop())
+        );
+        final BiConsumer<TcpChannel, InboundMessage> messageHandler = (c, m) -> {
+            try (m) {
+                receivedActions.add(m.getHeader().getActionName());
+            }
+        };
+        return new InboundPipeline(new StatsTracker(), () -> TimeValue.nsecToMSec(System.nanoTime()), decoder, aggregator, messageHandler) {
+            @Override
+            protected void oversizedHeaderAuthorizationRequired(String credentials) {
+                credentialsToAuthorize.add(credentials);
+            }
+        };
+    }
+
+    /**
+     * A request whose header exceeds 1kb, with the credentials header serialized first.
+     */
+    private BytesReference serializeOversizedHeaderRequest(RecyclerBytesStreamOutput streamOutput, String credentials) throws IOException {
+        threadContext.putHeader(OVERSIZED_HEADER_CREDENTIALS, credentials);
+        threadContext.putHeader("_large", randomAlphaOfLength(4096));
+        return OutboundHandler.serialize(
+            OutboundHandler.MessageDirection.REQUEST,
+            "actionName",
+            randomNonNegativeLong(),
+            false,
+            TransportVersion.current(),
+            null,
+            new TestRequest(randomAlphaOfLength(100)),
+            out -> threadContext.writeTo(out, OVERSIZED_HEADER_CREDENTIALS),
+            streamOutput,
+            recycler
+        );
     }
 
     private record MessageData(

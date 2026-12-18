@@ -663,6 +663,12 @@ public sealed interface StringColumnMetadata extends ColumnMetadata permits Stri
                 final Plain.Skipper skipper = formatVersion.onOrAfter(FormatVersion.VERSION_SKIP_INDEX_PLAIN)
                     ? Plain.Skipper.readOptionally(in, values.numValues(), formatVersion)
                     : null;
+                if (skipper != null && skipper.kind() == ChunkRangeSkip.ID) {
+                    throw new CorruptIndexException(
+                        "the skip region that serves terms and order of a plain column has the skip kind [" + skipper.kind() + "]",
+                        in
+                    );
+                }
                 final Plain.Skipper chunkRanges = formatVersion.onOrAfter(FormatVersion.VERSION_PLAIN_CHUNK_RANGES)
                     ? Plain.Skipper.readOptionally(in, values.numValues(), formatVersion)
                     : null;

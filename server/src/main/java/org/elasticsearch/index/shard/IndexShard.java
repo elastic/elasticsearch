@@ -2954,6 +2954,9 @@ public class IndexShard extends AbstractIndexShardComponent implements IndicesCl
                                             // In case an ongoing flush was detected, revert active flag so that a next flushOnIdle request
                                             // will retry (#87888)
                                             active.set(true);
+                                        } else {
+                                            // after the flush, which can add to what the codecs hold while the shard is written to
+                                            store.releaseTransientCodecState();
                                         }
                                         periodicFlushMetric.inc();
                                     }
@@ -4269,7 +4272,12 @@ public class IndexShard extends AbstractIndexShardComponent implements IndicesCl
                 this.warmer.warm(reader);
             }
         };
-        final boolean isTimeBasedIndex = mapperService == null ? false : mapperService.mappingLookup().getTimestampFieldType() != null;
+        final MappingLookup mappingLookup = mapperService == null ? MappingLookup.EMPTY : mapperService.mappingLookup();
+        final boolean hasTimestampField = mappingLookup.getTimestampFieldType() != null;
+        // A @timestamp field alone doesn't imply that documents are appended in time order.
+        final boolean isTimeBasedIndex = hasTimestampField
+            && (mappingLookup.isDataStreamTimestampFieldEnabled()
+                || indexSettings.getIndexVersionCreated().before(IndexVersions.TIME_BASED_MERGE_POLICY_REQUIRES_DATA_STREAM));
         return EngineConfig.builder()
             .shardId(shardId)
             .threadPool(threadPool)
@@ -4294,7 +4302,7 @@ public class IndexShard extends AbstractIndexShardComponent implements IndicesCl
             .retentionLeasesSupplier(replicationTracker::getRetentionLeases)
             .primaryTermSupplier(this::getOperationPrimaryTerm)
             .snapshotCommitSupplier(snapshotCommitSupplier)
-            .leafSorter(isTimeBasedIndex ? TIMESERIES_LEAF_READERS_SORTER : null)
+            .leafSorter(hasTimestampField ? TIMESERIES_LEAF_READERS_SORTER : null)
             .relativeTimeInNanosSupplier(relativeTimeInNanosSupplier)
             .indexCommitListener(indexCommitListener)
             .promotableToPrimary(routingEntry().isPromotableToPrimary())

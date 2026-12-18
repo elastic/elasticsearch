@@ -485,17 +485,20 @@ public final class ExternalSourceSettings {
      * <p>
      * Coordinator listing memory bounds across shapes:
      * <ul>
-     * <li><b>Phase 1 bounded prefix</b> ({@code first_file_wins} or declared schema, no stats,
-     * default file order): {@code N = min(partition_sample_size, maxDiscoveredFiles)} files, charged
-     * {@link ExternalSourceResolver#listingPlanningCharge}
+     * <li><b>Phase 1 bounded prefix</b> (unfiltered {@code first_file_wins} or declared schema, no
+     * stats, default file order): {@code N = min(partition_sample_size, maxDiscoveredFiles)} kept
+     * files, charged {@link ExternalSourceResolver#listingPlanningCharge}
      * ({@code max(N * 700, planningBytes()) + N * 320}; {@code ~1.02 MB (~0.97 MiB)} at default
-     * flat {@code N = 1,000}).</li>
+     * flat {@code N = 1,000}); filtered flat listings can also retain one-way reservations for
+     * rejected partition-value or folder-range entries while finding {@code N} kept files.</li>
      * <li><b>Phase 2 single-prefix paged</b> ({@link ExternalSliceQueue}): {@code <= 3} pages (at
-     * most 2 planned plus 1 unplanned prefetch) for FIFO queues when
+     * most 2 planned plus 1 unplanned prefetch) on live single-prefix FIFO queues when
      * {@code lowWater <= splitsPerPage} (such as {@code LIMIT} with {@code lowWater = 0} or
-     * standard 1,000-file pages); when {@code lowWater > splitsPerPage}, or when ranked/best-first
-     * polling retains partially-drained pages across refills, additional planned pages can overlap
-     * until pending splits exceed {@code lowWater} or retained pages drain.</li>
+     * standard 1,000-file pages), whereas warm-cache single-prefix scans
+     * ({@code openWarmPageOne} / {@code CachedListingPager}) also retain the cached listing
+     * snapshot reservation until close; when {@code lowWater > splitsPerPage}, or when
+     * ranked/best-first polling retains partially-drained pages across refills, additional planned
+     * pages can overlap until pending splits exceed {@code lowWater} or retained pages drain.</li>
      * <li><b>Phase 2 fan-out paged</b> ({@link FileSplitProvider.SlotListingCoordinator}):
      * {@code C = 16} when blob-store permits are disabled ({@code <= 0}), otherwise
      * {@code min(16, blobStoreConcurrency) <= 16}, holding {@code <= C + 3} pages (at most 2

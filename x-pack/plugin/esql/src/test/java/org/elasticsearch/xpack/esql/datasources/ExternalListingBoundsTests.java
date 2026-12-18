@@ -66,6 +66,7 @@ import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.IntSupplier;
 
@@ -174,6 +175,153 @@ public class ExternalListingBoundsTests extends ESTestCase {
             reservation.close();
             assertEquals(0L, reservation.queryHeld());
             assertEquals(baseline, breaker.getUsed());
+        }
+    }
+
+    public void testPhase2SinglePrefixFifoPagedBoundsAndEarlyStopRefund() throws Exception {
+        int numPages = 6;
+        int pageFiles = 8;
+        int lowWater = 2;
+        String pattern = "s3://bucket/data/*.csv";
+        List<StorageEntry> files = new ArrayList<>(numPages * pageFiles);
+        for (int i = 0; i < numPages * pageFiles; i++) {
+            files.add(entry(String.format(Locale.ROOT, "s3://bucket/data/part-%04d.csv", i)));
+        }
+        ListingWalkHarness harness = new ListingWalkHarness(files, pageFiles);
+        AtomicInteger pageCalls = new AtomicInteger();
+        CountDownLatch page4InFlight = new CountDownLatch(1);
+        CountDownLatch allowPage4 = new CountDownLatch(1);
+        harness.setOnListObjectsPageExit(prefix -> {
+            if (pageCalls.incrementAndGet() == 4) {
+                page4InFlight.countDown();
+                awaitQuietly(allowPage4);
+            }
+        });
+
+        LimitedBreaker breaker = new LimitedBreaker("test", ByteSizeValue.ofMb(64));
+        ExternalPlanningReservation reservation = new ExternalPlanningReservation(breaker);
+        ExternalPlanningReservation.Run run = reservation.openRun();
+        AtomicLong peakHeld = new AtomicLong();
+        PlanningMemory trackingMemory = new PlanningMemory() {
+            @Override
+            public void reserve(long bytes) {
+                run.reserve(bytes);
+                peakHeld.accumulateAndGet(run.held(), Math::max);
+            }
+
+            @Override
+            public Releasable reservePage(long bytes) {
+                Releasable r = run.reservePage(bytes);
+                peakHeld.accumulateAndGet(run.held(), Math::max);
+                return r;
+            }
+        };
+
+        Settings settings = Settings.EMPTY;
+        ExecutorService io = Executors.newFixedThreadPool(2);
+        try (StorageProviderRegistry reg = registry(harness, settings)) {
+            FileSourceFactory factory = new FileSourceFactory(
+                reg,
+                csvFormats(),
+                new DecompressionCodecRegistry(),
+                settings,
+                null,
+                LocalFileAccess.UNRESTRICTED,
+                ExternalSourceMetrics.NOOP
+            );
+            FileSplitProvider fsp = (FileSplitProvider) factory.splitProvider();
+            SplitDiscoveryContext ctx = new SplitDiscoveryContext(
+                new SimpleSourceMetadata(List.of(), "csv", pattern),
+                GlobExpander.truncatedFileListOf(List.of(files.getFirst()), pattern),
+                Map.of(),
+                FFW,
+                PartitionMetadata.EMPTY,
+                List.of(),
+                ExternalSchema.EMPTY
+            ).withPagedListing(true).withReducingScan(true).withLive(() -> false, trackingMemory);
+
+            PlainActionFuture<SplitDiscoveryResult> p1Future = new PlainActionFuture<>();
+            fsp.discoverSplitsAsync(ctx, io, p1Future);
+            SplitDiscoveryResult p1 = p1Future.actionGet(10, TimeUnit.SECONDS);
+            assertNotNull(p1.resume());
+            assertFalse(p1.resume().hasFanOut());
+
+            long pagePhase2Bytes = Phase2Reservation.bytesForDiscovered(
+                ctx.querySchema(),
+                ctx.metadataColumnNames(),
+                p1.fileSet(),
+                pageFiles
+            );
+            long expectedMaxHeld = 2L * ((long) pageFiles * FileList.LISTING_BYTES_PER_ENTRY + pagePhase2Bytes) + (long) pageFiles
+                * FileList.LISTING_BYTES_PER_ENTRY;
+
+            ExternalSliceQueue queue = new ExternalSliceQueue(
+                p1.splits(),
+                new ListingContinuation(ctx, p1.resume(), null, p1.planningReservation(), false),
+                lowWater,
+                0
+            );
+            factory.operatorFactory().create(wiredOpCtx(io, queue, pattern));
+            queue.kickPrefetch();
+            assertBusy(() -> assertTrue(queue.hasPrefetchedPage()));
+
+            Runnable assertBounds = () -> {
+                ExternalSliceQueue.QueuePageSnapshot snap = queue.pageSnapshotForTest();
+                assertThat("single-prefix FIFO planned pages must stay <= 2", snap.plannedPages(), lessThanOrEqualTo(2));
+                assertThat("single-prefix FIFO prefetched pages must stay <= 1", snap.prefetchedPages(), lessThanOrEqualTo(1));
+                assertThat("single-prefix FIFO total pages must stay <= 3", snap.totalPages(), lessThanOrEqualTo(3));
+            };
+
+            // Claim down to lowWater: plans page 2 (2 planned) and publishes prefetch of page 3 (1 prefetched -> 3 total).
+            for (int i = 0; i < pageFiles - lowWater; i++) {
+                assertNotNull(queue.nextSplit());
+                assertBounds.run();
+            }
+            assertBusy(() -> {
+                ExternalSliceQueue.QueuePageSnapshot snap = queue.pageSnapshotForTest();
+                assertEquals("lowWater overlap must hold 2 planned pages", 2, snap.plannedPages());
+                assertEquals("lowWater overlap must publish 1 prefetched page", 1, snap.prefetchedPages());
+                assertEquals(3, snap.totalPages());
+            });
+
+            // Advance through page 2 until page 4 LIST parks, then release page 4 and stop early before page 6.
+            for (int i = 0; i < pageFiles; i++) {
+                assertNotNull(queue.nextSplit());
+                assertBounds.run();
+            }
+            assertTrue("page 4 prefetch must start once page 3 plans", page4InFlight.await(10, TimeUnit.SECONDS));
+            assertBounds.run();
+            allowPage4.countDown();
+            for (int claimed = 0; claimed < pageFiles; claimed++) {
+                ExternalSplit split = queue.nextSplit();
+                if (split == null) {
+                    assertTrue(queue.needsRefill());
+                    PlainActionFuture<Void> refill = new PlainActionFuture<>();
+                    queue.refill(() -> false).addListener(refill);
+                    refill.actionGet(10, TimeUnit.SECONDS);
+                    split = queue.nextSplit();
+                    assertNotNull(split);
+                }
+                assertBounds.run();
+            }
+
+            assertThat(
+                "peak held() must stay within 2 * (pageFiles * 700 + Phase2Reservation(pageFiles)) + 1 * (pageFiles * 700)",
+                peakHeld.get(),
+                lessThanOrEqualTo(expectedMaxHeld)
+            );
+
+            // Early stop before exhausting all 6 pages must release all held bytes.
+            queue.close();
+            assertBusy(() -> {
+                assertEquals(0L, run.held());
+                assertEquals(0L, breaker.getUsed());
+            });
+        } finally {
+            allowPage4.countDown();
+            Releasables.close(run, reservation);
+            io.shutdownNow();
+            assertTrue(io.awaitTermination(10, TimeUnit.SECONDS));
         }
     }
 

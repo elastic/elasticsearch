@@ -51,7 +51,8 @@ class TSDBSyntheticIdDocValuesHolder {
     private final int maxDocs;
     private final boolean hasTsIdSkipper;
     private final boolean hasTimestampSkipper;
-    private final TsIdSkipIndex.Lazy tsIdSkipIndex;
+    // null when the holder never seeks _tsid ordinals
+    private final @Nullable TsIdSkipIndex.Lazy tsIdSkipIndex;
 
     private SortedNumericDocValues timestampDocValues; // sorted desc. order
     private SortedDocValues routingHashDocValues; // sorted asc. order
@@ -63,7 +64,7 @@ class TSDBSyntheticIdDocValuesHolder {
     private boolean randomAccessTimestampsResolved;
     private RandomAccessNumericValues randomAccessTsIdOrds;
     private boolean randomAccessTsIdOrdsResolved;
-    // The skipper interval of the latest ordinal looked up, see seekTsIdInterval.
+    // The skipper intervals of the two latest ordinals looked up, see seekTsIdInterval.
     private int tsIdIntervalOrd = -1;
     private int tsIdIntervalStart;
     private int tsIdIntervalEnd;
@@ -78,7 +79,7 @@ class TSDBSyntheticIdDocValuesHolder {
         FieldInfos fieldInfos,
         DocValuesProducer docValuesProducer,
         int maxDocs,
-        TsIdSkipIndex.Lazy tsIdSkipIndex
+        @Nullable TsIdSkipIndex.Lazy tsIdSkipIndex
     ) {
         this.maxDocs = maxDocs;
         this.tsIdSkipIndex = tsIdSkipIndex;
@@ -248,7 +249,7 @@ class TSDBSyntheticIdDocValuesHolder {
         if (tsIdIntervalOrd == tsIdOrd) {
             return;
         }
-        final TsIdSkipIndex index = tsIdSkipIndex.get();
+        final TsIdSkipIndex index = tsIdSkipIndex == null ? null : tsIdSkipIndex.get();
         if (index != null) {
             final int interval = index.intervalFor(tsIdOrd);
             tsIdIntervalStart = interval < 0 ? DocIdSetIterator.NO_MORE_DOCS : index.minDocID(interval);

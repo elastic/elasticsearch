@@ -9,12 +9,26 @@
 
 package org.elasticsearch.index.codec.tsdb;
 
+import org.apache.lucene.codecs.Codec;
+import org.apache.lucene.codecs.DocValuesConsumer;
+import org.apache.lucene.codecs.DocValuesFormat;
+import org.apache.lucene.codecs.DocValuesProducer;
+import org.apache.lucene.codecs.FilterCodec;
 import org.apache.lucene.codecs.lucene104.Lucene104Codec;
+import org.apache.lucene.index.BinaryDocValues;
 import org.apache.lucene.index.DirectoryReader;
+import org.apache.lucene.index.DocValuesSkipper;
+import org.apache.lucene.index.FieldInfo;
 import org.apache.lucene.index.IndexWriter;
 import org.apache.lucene.index.IndexWriterConfig;
 import org.apache.lucene.index.IndexableField;
+import org.apache.lucene.index.NumericDocValues;
 import org.apache.lucene.index.PostingsEnum;
+import org.apache.lucene.index.SegmentReadState;
+import org.apache.lucene.index.SegmentWriteState;
+import org.apache.lucene.index.SortedDocValues;
+import org.apache.lucene.index.SortedNumericDocValues;
+import org.apache.lucene.index.SortedSetDocValues;
 import org.apache.lucene.index.Term;
 import org.apache.lucene.index.TermState;
 import org.apache.lucene.index.Terms;
@@ -76,6 +90,8 @@ import java.util.Locale;
 import java.util.TreeMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.UnaryOperator;
 import java.util.stream.Collectors;
 
 import static org.elasticsearch.common.time.FormatNames.STRICT_DATE_OPTIONAL_TIME;
@@ -1006,6 +1022,25 @@ public class TSDBSyntheticIdPostingsFormatTests extends ESTestCase {
         });
     }
 
+    public void testTermsEnumsOfASegmentShareOneTsIdSkipIndex() throws IOException {
+        // We rely on skippers being enabled
+        final var tsIdSkippers = new AtomicInteger();
+        runTest(false, newDirectory(), codec -> new TsIdSkipperCountingCodec(codec, tsIdSkippers), (writer, parser) -> {
+            final var segment = indexMultiBlockSegment(writer, parser);
+            try (var reader = DirectoryReader.open(writer)) {
+                assertThat(reader.leaves(), hasSize(1));
+                final var leaf = reader.leaves().getFirst().reader();
+                for (int enums = 0; enums < 3; enums++) {
+                    final var termsEnum = leaf.terms(IdFieldMapper.NAME).iterator();
+                    for (var id : randomSubsetOf(20, segment.ids())) {
+                        assertThat(termsEnum.seekCeil(id), is(TermsEnum.SeekStatus.FOUND));
+                    }
+                }
+            }
+            assertThat(tsIdSkippers.get(), equalTo(1));
+        });
+    }
+
     public void testSeekCeilMatchesLinearScanWithTimestampGapsAndBlockEncodedOrdinals() throws IOException {
         // Many short series keep the _tsid ordinals block encoded, so their bisection uses random access reads.
         final var layout = new int[2 + 300];
@@ -1281,6 +1316,15 @@ public class TSDBSyntheticIdPostingsFormatTests extends ESTestCase {
         Directory directory,
         CheckedBiConsumer<IndexWriter, TestDocParser, IOException> test
     ) throws IOException {
+        runTest(disableSkippers, directory, UnaryOperator.identity(), test);
+    }
+
+    private static void runTest(
+        boolean disableSkippers,
+        Directory directory,
+        UnaryOperator<Codec> codecWrapper,
+        CheckedBiConsumer<IndexWriter, TestDocParser, IOException> test
+    ) throws IOException {
         final var indexName = randomIdentifier();
         final var indexSettings = buildIndexSettings(indexName, disableSkippers);
         final var mapperService = buildMapperService(indexSettings);
@@ -1289,14 +1333,16 @@ public class TSDBSyntheticIdPostingsFormatTests extends ESTestCase {
         try (directory) {
             final var indexWriterConfig = newIndexWriterConfig();
             indexWriterConfig.setCodec(
-                new ES93TSDBDefaultCompressionLucene103Codec(
-                    new PerFieldMapperCodec(
-                        Lucene104Codec.Mode.BEST_SPEED,
-                        ElasticsearchStoredFieldsFormat.Mode.LUCENE,
-                        ElasticsearchStoredFieldsFormat.Mode.LUCENE,
-                        mapperService,
-                        BigArrays.NON_RECYCLING_INSTANCE,
-                        null
+                codecWrapper.apply(
+                    new ES93TSDBDefaultCompressionLucene103Codec(
+                        new PerFieldMapperCodec(
+                            Lucene104Codec.Mode.BEST_SPEED,
+                            ElasticsearchStoredFieldsFormat.Mode.LUCENE,
+                            ElasticsearchStoredFieldsFormat.Mode.LUCENE,
+                            mapperService,
+                            BigArrays.NON_RECYCLING_INSTANCE,
+                            null
+                        )
                     )
                 )
             );
@@ -1637,6 +1683,76 @@ public class TSDBSyntheticIdPostingsFormatTests extends ESTestCase {
     }
 
     private record MultiBlockSegment(List<BytesRef> ids, BytesRef idInTimestampGap) {}
+
+    // Counts the skippers requested for _tsid by the doc values producers of the segments it reads
+    private static final class TsIdSkipperCountingCodec extends FilterCodec {
+        private final AtomicInteger tsIdSkippers;
+
+        TsIdSkipperCountingCodec(Codec delegate, AtomicInteger tsIdSkippers) {
+            super(delegate.getName(), delegate);
+            this.tsIdSkippers = tsIdSkippers;
+        }
+
+        @Override
+        public DocValuesFormat docValuesFormat() {
+            final var delegateFormat = super.docValuesFormat();
+            return new DocValuesFormat(delegateFormat.getName()) {
+                @Override
+                public DocValuesConsumer fieldsConsumer(SegmentWriteState state) throws IOException {
+                    return delegateFormat.fieldsConsumer(state);
+                }
+
+                @Override
+                public DocValuesProducer fieldsProducer(SegmentReadState state) throws IOException {
+                    final var delegateProducer = delegateFormat.fieldsProducer(state);
+                    return new DocValuesProducer() {
+                        @Override
+                        public NumericDocValues getNumeric(FieldInfo field) throws IOException {
+                            return delegateProducer.getNumeric(field);
+                        }
+
+                        @Override
+                        public BinaryDocValues getBinary(FieldInfo field) throws IOException {
+                            return delegateProducer.getBinary(field);
+                        }
+
+                        @Override
+                        public SortedDocValues getSorted(FieldInfo field) throws IOException {
+                            return delegateProducer.getSorted(field);
+                        }
+
+                        @Override
+                        public SortedNumericDocValues getSortedNumeric(FieldInfo field) throws IOException {
+                            return delegateProducer.getSortedNumeric(field);
+                        }
+
+                        @Override
+                        public SortedSetDocValues getSortedSet(FieldInfo field) throws IOException {
+                            return delegateProducer.getSortedSet(field);
+                        }
+
+                        @Override
+                        public DocValuesSkipper getSkipper(FieldInfo field) throws IOException {
+                            if (TSDBSyntheticIdPostingsFormat.TS_ID.equals(field.name)) {
+                                tsIdSkippers.incrementAndGet();
+                            }
+                            return delegateProducer.getSkipper(field);
+                        }
+
+                        @Override
+                        public void checkIntegrity() throws IOException {
+                            delegateProducer.checkIntegrity();
+                        }
+
+                        @Override
+                        public void close() throws IOException {
+                            delegateProducer.close();
+                        }
+                    };
+                }
+            };
+        }
+    }
 
     private static MultiBlockSegment indexMultiBlockSegment(IndexWriter writer, TestDocParser parser) throws IOException {
         writer.getConfig().setRAMBufferSizeMB(64);

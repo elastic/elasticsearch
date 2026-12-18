@@ -91,13 +91,7 @@ public class TSDBSyntheticIdStoredFieldsReader extends StoredFieldsReader {
         this.context = Objects.requireNonNull(context);
         this.docValuesProducer = Objects.requireNonNull(docValuesProducer);
         this.fieldInfo = Objects.requireNonNull(fieldInfo);
-        this.docValuesHolder = new TSDBSyntheticIdDocValuesHolder(
-            fieldInfos,
-            docValuesProducer,
-            segmentInfo.maxDoc(),
-            // never built: this reader does not seek ordinals
-            new TsIdSkipIndex.Lazy(docValuesProducer, fieldInfos, segmentInfo.maxDoc())
-        );
+        this.docValuesHolder = new TSDBSyntheticIdDocValuesHolder(fieldInfos, docValuesProducer, segmentInfo.maxDoc(), null);
         this.ownsDocValuesProducer = ownsDocValuesProducer;
     }
 

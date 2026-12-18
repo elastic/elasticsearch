@@ -489,6 +489,23 @@ public class InsertExternalFieldExtractionTests extends ESTestCase {
         assertSame(topN, applyRule(topN, columnExtractorAwareRegistry()));
     }
 
+    /** A Top-N over a scan that reads one row per element defers nothing: a late read finds its row by file row. */
+    public void testNothingIsDeferredFromAScanThatReadsElements() {
+        Attribute id = field("id", DataType.LONG);
+        List<Attribute> schema = List.of(
+            id,
+            field("a", DataType.KEYWORD),
+            field("b", DataType.KEYWORD),
+            field("c", DataType.INTEGER),
+            field("items.qty", DataType.LONG)
+        );
+        ExternalSourceExec source = parquetSource(schema, null);
+        assertThat(applyRule(topN(id, 100, source), columnExtractorAwareRegistry()), instanceOf(ExternalFieldExtractExec.class));
+
+        TopNExec topN = topN(id, 100, source.withExpandedColumns(List.of(DatasetExpansionFixtures.ITEMS)));
+        assertSame(topN, applyRule(topN, columnExtractorAwareRegistry()));
+    }
+
     public void testIdDoesNotPinDataColumn() {
         Attribute sortKey = field("ts", DataType.DATETIME);
         Attribute id = new ExternalMetadataAttribute(Source.EMPTY, ExternalMetadataColumns.ID, DataType.KEYWORD);

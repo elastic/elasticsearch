@@ -9,36 +9,74 @@ package org.elasticsearch.xpack.esql.optimizer;
 
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.esql.core.expression.FoldContext;
+import org.elasticsearch.xpack.esql.optimizer.rules.physical.local.ExtractDimensionFieldsAfterAggregation;
+import org.elasticsearch.xpack.esql.optimizer.rules.physical.local.InjectRowPositionForRecordRef;
+import org.elasticsearch.xpack.esql.optimizer.rules.physical.local.InsertExternalFieldExtraction;
+import org.elasticsearch.xpack.esql.optimizer.rules.physical.local.InsertFieldExtraction;
+import org.elasticsearch.xpack.esql.optimizer.rules.physical.local.LoadNestedFromIndex;
+import org.elasticsearch.xpack.esql.optimizer.rules.physical.local.PushExpressionsToFieldLoad;
 import org.elasticsearch.xpack.esql.optimizer.rules.physical.local.PushNestedExpandToExternalSource;
+import org.elasticsearch.xpack.esql.optimizer.rules.physical.local.SpatialDocValuesExtraction;
+import org.elasticsearch.xpack.esql.optimizer.rules.physical.local.SpatialShapeDocValuesExtraction;
 import org.elasticsearch.xpack.esql.plan.physical.PhysicalPlan;
 import org.elasticsearch.xpack.esql.planner.PlannerSettings;
 import org.elasticsearch.xpack.esql.plugin.EsqlFlags;
 import org.elasticsearch.xpack.esql.rule.Rule;
 import org.elasticsearch.xpack.esql.rule.RuleExecutor;
 
+import java.util.ArrayList;
 import java.util.List;
 
+import static org.hamcrest.Matchers.contains;
+import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.instanceOf;
 
 /**
- * The rule that moves a dataset's expansion into the scan is alone in the last batch of the local physical optimizer. So no
- * other rule ever sees a scan that expands a column. That is why rules that read a scan's statistics, filters or columns,
- * such as {@code PushStatsToExternalSource}, {@code PushFiltersToSource} and {@code InsertExternalFieldExtraction}, do not
- * check for one. A rule added after the push must first decide what to do with such a scan.
+ * The rule that moves a dataset's expansion into the scan runs alone in its batch, after the pushdowns. Every rule before it
+ * sees a scan that reads file rows. Every rule after it may see a scan that reads elements, so this test lists them: a rule
+ * added after the move fails it until someone decides what the rule does with such a scan and adds it here.
  */
 public class DatasetExpansionBatchTests extends ESTestCase {
 
-    public void testTheExpansionIsMovedLastOfAll() {
-        LocalPhysicalPlanOptimizer optimizer = new LocalPhysicalPlanOptimizer(
+    public void testRulesAfterTheExpansionMoves() {
+        List<RuleExecutor.Batch<PhysicalPlan>> batches = new LocalPhysicalPlanOptimizer(
             new LocalPhysicalOptimizerContext(PlannerSettings.DEFAULTS, new EsqlFlags(true), null, FoldContext.small(), null)
-        );
-        List<RuleExecutor.Batch<PhysicalPlan>> batches = optimizer.batches();
-        RuleExecutor.Batch<PhysicalPlan> last = batches.getLast();
-        assertEquals("no rule may run beside the push in its batch: " + last.name(), 1, last.rules().length);
-        assertThat("no batch may run after the push", last.rules()[0], instanceOf(PushNestedExpandToExternalSource.class));
-        for (RuleExecutor.Batch<PhysicalPlan> batch : batches.subList(0, batches.size() - 1)) {
+        ).batches();
+        List<String> names = batches.stream().map(RuleExecutor.Batch::name).toList();
+        assertThat(names, contains("Push to ES", "Substitute RoundTo with QueryAndTags", "Expand in the dataset scan", "Field extraction"));
+
+        RuleExecutor.Batch<PhysicalPlan> expansion = batches.get(names.indexOf("Expand in the dataset scan"));
+        assertEquals("no rule may run beside the move in its batch", 1, expansion.rules().length);
+        assertThat(expansion.rules()[0], instanceOf(PushNestedExpandToExternalSource.class));
+
+        List<Class<?>> after = new ArrayList<>();
+        for (RuleExecutor.Batch<PhysicalPlan> batch : batches.subList(names.indexOf("Expand in the dataset scan") + 1, batches.size())) {
             for (Rule<?, PhysicalPlan> rule : batch.rules()) {
-                assertFalse(batch.name(), rule instanceof PushNestedExpandToExternalSource);
+                after.add(rule.getClass());
+            }
+        }
+        // The rules up to SpatialShapeDocValuesExtraction do not refer to an external scan. InsertExternalFieldExtraction leaves a
+        // scan that reads elements alone. InjectRowPositionForRecordRef is right on elements: each element row has the record
+        // reference of its file row.
+        assertThat(
+            after,
+            equalTo(
+                List.of(
+                    PushExpressionsToFieldLoad.class,
+                    LoadNestedFromIndex.class,
+                    ExtractDimensionFieldsAfterAggregation.class,
+                    InsertFieldExtraction.class,
+                    SpatialDocValuesExtraction.class,
+                    SpatialShapeDocValuesExtraction.class,
+                    InsertExternalFieldExtraction.class,
+                    InjectRowPositionForRecordRef.class
+                )
+            )
+        );
+
+        for (RuleExecutor.Batch<PhysicalPlan> batch : batches) {
+            for (Rule<?, PhysicalPlan> rule : batch.rules()) {
+                assertEquals(batch.name(), batch == expansion, rule instanceof PushNestedExpandToExternalSource);
             }
         }
     }

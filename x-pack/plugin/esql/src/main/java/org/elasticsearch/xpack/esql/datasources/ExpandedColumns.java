@@ -9,6 +9,7 @@ package org.elasticsearch.xpack.esql.datasources;
 
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
+import org.elasticsearch.xpack.esql.core.expression.Nullability;
 import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.ExpansionRequest;
 
@@ -135,6 +136,41 @@ public final class ExpandedColumns {
         // Only after the loop above: a column below another one to expand would also fail the check of each column
         for (DatasetField expanded : expandedColumns) {
             check(expanded, columns, renames);
+        }
+        for (DatasetField expanded : expandedColumns) {
+            checkElementColumns(expanded, columns, renames);
+        }
+    }
+
+    /**
+     * Fails when an element field's column does not have the field's type, or says it is never null. A file row whose list
+     * is empty or missing gives one row with a null in every element field, so such a column can always be null.
+     */
+    private static void checkElementColumns(DatasetField expanded, List<Attribute> columns, Map<String, String> renames) {
+        Map<String, DatasetField> fields = ExpansionRequest.of(expanded).children();
+        for (Attribute column : columns) {
+            DatasetField field = fields.get(PhysicalNames.translate(column.name(), renames));
+            if (field == null) {
+                continue;
+            }
+            if (column.dataType() != field.dataType()) {
+                throw new IllegalStateException(
+                    "a scan that expands ["
+                        + expanded.name()
+                        + "] cannot read ["
+                        + column.name()
+                        + "] as ["
+                        + column.dataType().typeName()
+                        + "], the field is ["
+                        + field.dataType().typeName()
+                        + "]"
+                );
+            }
+            if (column.nullable() == Nullability.FALSE) {
+                throw new IllegalStateException(
+                    "a scan that expands [" + expanded.name() + "] cannot read [" + column.name() + "] as a column that is never null"
+                );
+            }
         }
     }
 

@@ -26,6 +26,7 @@ import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.Literal;
 import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
+import org.elasticsearch.xpack.esql.core.expression.Nullability;
 import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
@@ -1287,5 +1288,32 @@ public class ExternalSourceAggregatePushdownTests extends ESTestCase {
 
         @Override
         public void close() {}
+    }
+
+    /**
+     * A scan that reads one row per element answers no aggregate from its statistics, which count file rows. The hint lookup
+     * still finds it.
+     */
+    public void testExtractExternalSourceRefusesAScanThatReadsElements() {
+        ReferenceAttribute qty = new ReferenceAttribute(Source.EMPTY, null, "items.qty", DataType.LONG, Nullability.TRUE, null, false);
+        ExternalSourceExec scan = new ExternalSourceExec(
+            Source.EMPTY,
+            "file:///test.parquet",
+            "parquet",
+            List.of(qty),
+            Map.of(),
+            statsMetadata(1000L, null, null),
+            null
+        );
+        ExternalSourceExec expanding = scan.withExpandedColumns(List.of(DatasetExpansionFixtures.ITEMS));
+        FilterExec filtered = new FilterExec(Source.EMPTY, scan, greaterThanOf(qty, of(1L)));
+        FilterExec filteredExpanding = new FilterExec(Source.EMPTY, expanding, greaterThanOf(qty, of(1L)));
+
+        assertNotNull(ExternalSourceAggregatePushdown.extractExternalSource(scan));
+        assertNotNull(ExternalSourceAggregatePushdown.extractExternalSource(filtered));
+        assertNull(ExternalSourceAggregatePushdown.extractExternalSource(expanding));
+        assertNull(ExternalSourceAggregatePushdown.extractExternalSource(filteredExpanding));
+        assertSame(expanding, ExternalSourceAggregatePushdown.findExternalSource(expanding));
+        assertSame(expanding, ExternalSourceAggregatePushdown.findExternalSource(filteredExpanding));
     }
 }

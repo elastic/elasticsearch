@@ -16,6 +16,8 @@ import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.Literal;
 import org.elasticsearch.xpack.esql.core.expression.MetadataAttribute;
+import org.elasticsearch.xpack.esql.core.expression.Nullability;
+import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.EsField;
@@ -511,6 +513,49 @@ public class ExternalSourceExecTests extends ESTestCase {
         assertTrue(insideStruct.isBelowExpandedColumns("order.items.qty"));
         assertFalse(insideStruct.isBelowExpandedColumns("order.id"));
         assertFalse(insideStruct.isBelowExpandedColumns("items.qty"));
+    }
+
+    /**
+     * An element field's column has the field's type, and it can be null: a file row whose list is empty or missing gives a
+     * row with a null in every element field.
+     */
+    public void testElementColumnsHaveTheFieldsTypeAndCanBeNull() {
+        ExternalSourceExec wrongType = new ExternalSourceExec(
+            Source.EMPTY,
+            "s3://bucket/file.parquet",
+            "parquet",
+            List.of(field("id", DataType.LONG), field("items.qty", DataType.KEYWORD)),
+            Map.of(),
+            Map.of(),
+            10
+        );
+        IllegalStateException e = expectThrows(IllegalStateException.class, () -> wrongType.withExpandedColumns(List.of(ITEMS)));
+        assertEquals("a scan that expands [items] cannot read [items.qty] as [keyword], the field is [long]", e.getMessage());
+
+        ExternalSourceExec neverNull = new ExternalSourceExec(
+            Source.EMPTY,
+            "s3://bucket/file.parquet",
+            "parquet",
+            List.of(field("id", DataType.LONG), new ReferenceAttribute(Source.EMPTY, "items.qty", DataType.LONG)),
+            Map.of(),
+            Map.of(),
+            10
+        );
+        assertEquals(Nullability.FALSE, neverNull.output().getLast().nullable());
+        e = expectThrows(IllegalStateException.class, () -> neverNull.withExpandedColumns(List.of(ITEMS)));
+        assertEquals("a scan that expands [items] cannot read [items.qty] as a column that is never null", e.getMessage());
+
+        // A file column, such as id, may be never null
+        ExternalSourceExec idNeverNull = new ExternalSourceExec(
+            Source.EMPTY,
+            "s3://bucket/file.parquet",
+            "parquet",
+            List.of(new ReferenceAttribute(Source.EMPTY, "id", DataType.LONG), field("items.qty", DataType.LONG)),
+            Map.of(),
+            Map.of(),
+            10
+        );
+        assertEquals(List.of(ITEMS), idNeverNull.withExpandedColumns(List.of(ITEMS)).expandedColumns());
     }
 
     private static FieldAttribute field(String name, DataType type) {

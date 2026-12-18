@@ -1452,6 +1452,14 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
         return expandedColumns;
     }
 
+    /**
+     * True when this scan gives one row per element of a list it expands, not one row per file row. A rule that counts rows,
+     * reads them from file statistics or reads columns by file row asks this first.
+     */
+    public boolean rowsAreElements() {
+        return expandedColumns.isEmpty() == false;
+    }
+
     private List<String> expandedColumnNames() {
         return expandedColumns.stream().map(DatasetField::name).toList();
     }

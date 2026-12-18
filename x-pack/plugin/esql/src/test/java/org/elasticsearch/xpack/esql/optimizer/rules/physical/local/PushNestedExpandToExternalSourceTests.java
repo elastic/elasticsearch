@@ -7,7 +7,9 @@
 
 package org.elasticsearch.xpack.esql.optimizer.rules.physical.local;
 
+import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.TransportVersion;
+import org.elasticsearch.common.io.stream.BytesStreamOutput;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.operator.CloseableIterator;
 import org.elasticsearch.rest.RestStatus;
@@ -19,6 +21,7 @@ import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.ExternalMetadataAttribute;
 import org.elasticsearch.xpack.esql.core.expression.FoldContext;
 import org.elasticsearch.xpack.esql.core.expression.Literal;
+import org.elasticsearch.xpack.esql.core.expression.Nullability;
 import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
@@ -72,6 +75,7 @@ import org.elasticsearch.xpack.esql.plugin.EsqlFlags;
 import org.elasticsearch.xpack.esql.session.Versioned;
 import org.junit.Before;
 
+import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -88,14 +92,15 @@ import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.hasItem;
 import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.not;
+import static org.hamcrest.Matchers.startsWith;
 
 /**
  * The datasets are those of {@link AnalyzerNestedExpandDatasetTests}. A plan here is what a node that reads the dataset makes
  * of the coordinator's optimized plan. It is mapped by {@link LocalMapper} and runs through the whole local physical
- * optimizer, whose last rule is the one under test.
+ * optimizer, which runs the rule under test after its pushdowns.
  * <p>
  * {@link DatasetExpansionRefusalTests} has the plans the coordinator refuses with a reason. Most of them are also checked
- * here, on a node that gets them anyway: the rule leaves the expansion in each.
+ * here, on a node that gets them anyway: the node refuses each with the coordinator's reason, or leaves the expansion.
  */
 public class PushNestedExpandToExternalSourceTests extends AbstractLogicalPlanOptimizerTests {
 
@@ -352,7 +357,7 @@ public class PushNestedExpandToExternalSourceTests extends AbstractLogicalPlanOp
             Map.of(),
             null
         );
-        DatasetNestedExpandExec expand = DatasetExpansionFixtures.expandItems(scan);
+        DatasetNestedExpandExec expand = expandItems(scan);
         PhysicalPlan before = new ProjectExec(Source.EMPTY, new LimitExec(Source.EMPTY, expand, literal(5), null), expand.output());
         PhysicalPlan plan = localOptimizer().localOptimize(before);
 
@@ -364,7 +369,7 @@ public class PushNestedExpandToExternalSourceTests extends AbstractLogicalPlanOp
         assertThat(plan.output(), equalTo(expand.output()));
     }
 
-    /** Running the rule again on a moved plan changes nothing. A plan the rule cannot move stays as it is. */
+    /** Running the rule again on a moved plan changes nothing. */
     public void testIdempotent() {
         ExternalSourceExec scan = new ExternalSourceExec(
             Source.EMPTY,
@@ -375,15 +380,11 @@ public class PushNestedExpandToExternalSourceTests extends AbstractLogicalPlanOp
             Map.of(),
             null
         );
-        PhysicalPlan plan = new LimitExec(Source.EMPTY, DatasetExpansionFixtures.expandItems(scan), literal(5), null);
+        PhysicalPlan plan = new LimitExec(Source.EMPTY, expandItems(scan), literal(5), null);
         PhysicalPlan once = applyRule(plan);
         assertNotEquals(plan, once);
         assertMoved(once);
         assertEquals(once, applyRule(once));
-
-        PhysicalPlan refused = fragmentPlan(analyze("FROM ds | LIMIT 2 | NESTED_EXPAND items | LIMIT 5"));
-        assertThat(refused.collect(DatasetNestedExpandExec.class), hasSize(1));
-        assertSame(refused, applyRule(refused));
     }
 
     /**
@@ -392,7 +393,7 @@ public class PushNestedExpandToExternalSourceTests extends AbstractLogicalPlanOp
      */
     public void testScanThatAlreadyExpandsIsLeftAlone() {
         ExternalSourceExec scan = scanExpandingTags();
-        PhysicalPlan plan = new LimitExec(Source.EMPTY, DatasetExpansionFixtures.expandItems(scan), literal(5), null);
+        PhysicalPlan plan = new LimitExec(Source.EMPTY, expandItems(scan), literal(5), null);
         assertSame(plan, applyRule(plan));
     }
 
@@ -401,7 +402,7 @@ public class PushNestedExpandToExternalSourceTests extends AbstractLogicalPlanOp
         ExternalSourceExec scan = scanExpandingTags();
         List<Attribute> kept = scan.output().stream().filter(a -> a.name().equals("tags.code") == false).toList();
         ProjectExec project = new ProjectExec(Source.EMPTY, scan, kept);
-        PhysicalPlan plan = new LimitExec(Source.EMPTY, DatasetExpansionFixtures.expandItems(project), literal(5), null);
+        PhysicalPlan plan = new LimitExec(Source.EMPTY, expandItems(project), literal(5), null);
         assertSame(plan, applyRule(plan));
     }
 
@@ -414,7 +415,7 @@ public class PushNestedExpandToExternalSourceTests extends AbstractLogicalPlanOp
             "parquet",
             List.of(
                 new ReferenceAttribute(Source.EMPTY, "id", DataType.KEYWORD),
-                new ReferenceAttribute(Source.EMPTY, "tags.code", DataType.KEYWORD),
+                nullable("tags.code", DataType.KEYWORD),
                 DatasetExpansionFixtures.itemsColumn()
             ),
             Map.of(),
@@ -449,7 +450,7 @@ public class PushNestedExpandToExternalSourceTests extends AbstractLogicalPlanOp
         scans.forEach((name, unfiltered) -> {
             Attribute below = new ReferenceAttribute(Source.EMPTY, name, DataType.LONG);
             ExternalSourceExec filtered = unfiltered.withPushedFilterAndExpressions("f", List.of(new IsNotNull(Source.EMPTY, below)));
-            PhysicalPlan plan = new LimitExec(Source.EMPTY, DatasetExpansionFixtures.expandItems(filtered), literal(5), null);
+            PhysicalPlan plan = new LimitExec(Source.EMPTY, expandItems(filtered), literal(5), null);
             assertSame(name, plan, applyRule(plan));
         });
     }
@@ -465,7 +466,7 @@ public class PushNestedExpandToExternalSourceTests extends AbstractLogicalPlanOp
             Map.of(),
             null
         ).withPushedFilter("f");
-        PhysicalPlan plan = new LimitExec(Source.EMPTY, DatasetExpansionFixtures.expandItems(scan), literal(5), null);
+        PhysicalPlan plan = new LimitExec(Source.EMPTY, expandItems(scan), literal(5), null);
         assertSame(plan, applyRule(plan));
     }
 
@@ -511,8 +512,11 @@ public class PushNestedExpandToExternalSourceTests extends AbstractLogicalPlanOp
         assertThat(plan.output(), equalTo(analyzed.output()));
     }
 
-    /** The plans {@link DatasetExpansionRefusalTests} refuses for a reason, on a node that gets them anyway. */
-    public void testRefusedPlansStayOnANode() {
+    /**
+     * The plans {@link DatasetExpansionRefusalTests} refuses for a reason, on a node that gets them anyway. A command between
+     * the expansion and the scan stops the move, and the node refuses the query with the coordinator's reason.
+     */
+    public void testRefusedPlansOnANode() {
         List<LogicalPlan> plans = new ArrayList<>();
         for (String query : List.of(
             "FROM ds | LIMIT 2 | NESTED_EXPAND items",
@@ -523,8 +527,6 @@ public class PushNestedExpandToExternalSourceTests extends AbstractLogicalPlanOp
             "FROM ds | SAMPLE 0.5 | NESTED_EXPAND items",
             "FROM ds | MV_EXPAND id | NESTED_EXPAND items",
             "FROM ds | NESTED_EXPAND items | NESTED_EXPAND events",
-            "FROM ds | WHERE items IS NOT NULL | NESTED_EXPAND items",
-            "FROM ds | WHERE items IS NOT NULL | RENAME items AS i | NESTED_EXPAND i",
             "FROM ds_dots | WHERE items.sku > 1 | NESTED_EXPAND items | KEEP items.sku",
             "FROM ds_dots | RENAME items AS i | NESTED_EXPAND i | KEEP i.sku",
             "FROM ds_dots | EVAL x = items.sku + 1 | NESTED_EXPAND items | KEEP x",
@@ -540,7 +542,42 @@ public class PushNestedExpandToExternalSourceTests extends AbstractLogicalPlanOp
         plans.add(withRenames(analyze("FROM ds | WHERE id == \"1\" | NESTED_EXPAND items | KEEP items.sku"), Map.of("id", "items.total")));
         plans.add(withRenames(analyze("FROM ds | NESTED_EXPAND items | KEEP items.sku"), Map.of("id", "items")));
         for (LogicalPlan plan : plans) {
-            assertThat(plan.toString(), fragmentPlan(plan).collect(DatasetNestedExpandExec.class), not(empty()));
+            String reasons = expectThrows(VerificationException.class, () -> coordinatorOptimize(plan)).getMessage();
+            VerificationException e = expectThrows(VerificationException.class, () -> fragmentPlan(plan));
+            // The node checks one expansion at a time, so its one reason is among the coordinator's
+            assertThat(plan.toString(), e.getMessage(), startsWith("Found 1 problem\n"));
+            assertThat(plan.toString(), reasons, containsString(e.getMessage().substring(e.getMessage().indexOf('\n') + 1)));
+            assertThat(e.status(), equalTo(RestStatus.BAD_REQUEST));
+        }
+    }
+
+    /**
+     * A filter on the column to expand. The node optimized the plan again, and refuses it for another reason than the
+     * coordinator's.
+     */
+    public void testFilterOnTheColumnToExpandIsRefusedOnANode() {
+        for (String query : List.of(
+            "FROM ds | WHERE items IS NOT NULL | NESTED_EXPAND items",
+            "FROM ds | WHERE items IS NOT NULL | RENAME items AS i | NESTED_EXPAND i"
+        )) {
+            LogicalPlan plan = analyze(query);
+            assertCoordinatorRefuses(plan, "[WHERE items IS NOT NULL] cannot use [items]");
+            VerificationException e = expectThrows(VerificationException.class, () -> fragmentPlan(plan));
+            assertThat(query, e.status(), equalTo(RestStatus.BAD_REQUEST));
+        }
+    }
+
+    /** A node sends its refusal back to the coordinator, which answers the query with the refusal's own status. */
+    public void testRefusalOnANodeIsABadRequestAfterTransport() throws IOException {
+        VerificationException e = expectThrows(
+            VerificationException.class,
+            () -> fragmentPlan(analyze("FROM ds | LIMIT 2 | NESTED_EXPAND items"))
+        );
+        try (BytesStreamOutput out = new BytesStreamOutput()) {
+            out.writeException(e);
+            Exception received = out.bytes().streamInput().readException();
+            assertThat(received.getMessage(), containsString("[LIMIT 2] cannot run before [NESTED_EXPAND items]"));
+            assertThat(ExceptionsHelper.status(received), equalTo(RestStatus.BAD_REQUEST));
         }
     }
 
@@ -747,6 +784,20 @@ public class PushNestedExpandToExternalSourceTests extends AbstractLogicalPlanOp
                 ? AggregatePushdownSupport.Pushability.YES
                 : AggregatePushdownSupport.Pushability.NO;
         }
+    }
+
+    /**
+     * {@code NESTED_EXPAND items} above {@code child}, as {@link DatasetExpansionFixtures#expandItems} builds it, but with
+     * {@code items.qty} nullable, as the analyzer makes every element column.
+     */
+    private static DatasetNestedExpandExec expandItems(PhysicalPlan child) {
+        DatasetNestedExpandExec expand = DatasetExpansionFixtures.expandItems(child);
+        Attribute qty = nullable("items.qty", DataType.LONG);
+        return new DatasetNestedExpandExec(expand.source(), expand.child(), expand.column(), List.of(qty), expand.paths());
+    }
+
+    private static ReferenceAttribute nullable(String name, DataType type) {
+        return new ReferenceAttribute(Source.EMPTY, null, name, type, Nullability.TRUE, null, false);
     }
 
     /** The scan's only column to expand. The rule moves one expansion into a scan. */

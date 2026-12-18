@@ -200,6 +200,29 @@ public class PlainStringColumnChunkRangeTests extends ColumnarStringTestCase {
         withColumn(docSlots, options, (metadata, reader) -> assertEquals(SortedSeparatorsSkip.ID, skipperOf(metadata).kind()));
     }
 
+    public void testADocumentWhoseValuesSitInARuledOutChunkAndAKeptOneMatchesOnce() throws IOException {
+        final String filler = "-" + "x".repeat(96);
+        final BytesRef[][] docSlots = new BytesRef[24][];
+        for (int doc = 0; doc < docSlots.length; doc++) {
+            docSlots[doc] = new BytesRef[] {
+                new BytesRef(String.format(Locale.ROOT, "%s%02d%s", doc < 12 ? "zebra" : "apple", doc, filler)) };
+        }
+        final BytesRef[] spanning = new BytesRef[50];
+        for (int i = 0; i < spanning.length; i++) {
+            spanning[i] = new BytesRef((i < 40 ? "banana" : "mango") + String.format(Locale.ROOT, "%02d", i) + filler);
+        }
+        docSlots[12] = spanning;
+        final BytesRef prefix = new BytesRef("mango");
+        withColumn(docSlots, withBounds(PlainStringColumnSkipperTests.sizes(128, 1024)), (metadata, reader) -> {
+            assertThat(chunkRangesOf(metadata).entryCount(), greaterThan(4));
+            assertEquals(List.of(12), StringMatchOracle.matched(reader.matchPrefix(prefix)));
+            assertEquals(
+                List.of(12),
+                StringMatchOracle.matched(reader.matchRange(new BytesRef("mango"), true, new BytesRef("mangp"), false))
+            );
+        });
+    }
+
     private static StringColumnOptions withBounds(StringColumnOptions.Sizes sizes) {
         return PlainStringColumnSkipperTests.plain(false, sizes).withChunkRanges(true);
     }

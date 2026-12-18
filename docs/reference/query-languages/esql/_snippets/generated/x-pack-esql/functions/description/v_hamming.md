@@ -2,5 +2,5 @@
 
 ## Description
 
-Calculates the Hamming distance between two dense vectors.
+Calculates the Hamming distance between two dense vectors. Vector elements must be integers in the signed byte range `[-128, 127]`.
 

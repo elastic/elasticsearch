@@ -4384,9 +4384,16 @@ public class DenseVectorFieldMapper extends FieldMapper {
                 return true;
             }
 
-            if (indexed) {
+            if (indexed && config instanceof VectorSimilarityFunctionConfig similarityConfig) {
                 return switch (config.function()) {
-                    case V_COSINE, V_DOT_PRODUCT, V_HAMMING, V_L1NORM, V_L2NORM -> true;
+                    case V_COSINE, V_DOT_PRODUCT, V_L1NORM, V_L2NORM -> switch (element.elementType()) {
+                        case FLOAT, BFLOAT16 -> similarityConfig.hasFloatVector();
+                        case BYTE, BIT -> similarityConfig.hasByteVector();
+                    };
+                    case V_HAMMING -> switch (element.elementType()) {
+                        case FLOAT, BFLOAT16 -> false;
+                        case BYTE, BIT -> similarityConfig.hasByteVector();
+                    };
                     default -> false;
                 };
             }
@@ -5204,6 +5211,7 @@ public class DenseVectorFieldMapper extends FieldMapper {
         }
 
         public VectorSimilarityFunctionConfig(SimilarityFunction similarityFunction, byte[] vectorAsBytes) {
+            Objects.requireNonNull(vectorAsBytes);
             this.similarityFunction = similarityFunction;
             this.vector = null;
             this.vectorAsBytes = vectorAsBytes;
@@ -5212,6 +5220,14 @@ public class DenseVectorFieldMapper extends FieldMapper {
         @Override
         public Function function() {
             return similarityFunction.function();
+        }
+
+        public boolean hasByteVector() {
+            return vectorAsBytes != null;
+        }
+
+        public boolean hasFloatVector() {
+            return vector != null;
         }
 
         public byte[] vectorAsBytes() {

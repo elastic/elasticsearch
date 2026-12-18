@@ -15,6 +15,7 @@ import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.expression.function.FunctionName;
 import org.elasticsearch.xpack.esql.expression.function.TestCaseSupplier;
 
+import java.util.ArrayList;
 import java.util.List;
 import java.util.function.Supplier;
 
@@ -32,7 +33,22 @@ public class HammingTests extends AbstractVectorSimilarityFunctionTestCase {
 
     @ParametersFactory
     public static Iterable<Object[]> parameters() {
-        return similarityParameters(Hamming.class.getSimpleName(), Hamming.EVALUATOR_SIMILARITY_FUNCTION);
+        return similarityParameters(
+            Hamming.class.getSimpleName(),
+            Hamming.EVALUATOR_SIMILARITY_FUNCTION,
+            HammingTests::randomHammingVector
+        );
+    }
+
+    /**
+     * Hamming only accepts signed byte integers in [-128, 127]; {@code randomDenseVector} produces floats in [0, 1) which are not valid.
+     */
+    private static List<Float> randomHammingVector(int dimensions) {
+        List<Float> vector = new ArrayList<>(dimensions);
+        for (int i = 0; i < dimensions; i++) {
+            vector.add((float) between(Byte.MIN_VALUE, Byte.MAX_VALUE));
+        }
+        return vector;
     }
 
     @Override

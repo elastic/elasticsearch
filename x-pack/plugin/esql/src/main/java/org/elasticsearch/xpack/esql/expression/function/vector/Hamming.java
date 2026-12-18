@@ -37,7 +37,7 @@ public class Hamming extends VectorSimilarityFunction {
 
         @Override
         public float calculateSimilarity(float[] leftVector, float[] rightVector) {
-            throw new UnsupportedOperationException("Hamming distance is not supported for float vectors");
+            throw new IllegalArgumentException("Hamming distance is not supported for float vectors");
         }
 
         @Override
@@ -59,15 +59,7 @@ public class Hamming extends VectorSimilarityFunction {
 
             @Override
             public float calculateSimilarity(float[] leftVector, float[] rightVector) {
-                byte[] a = new byte[leftVector.length];
-                for (int i = 0; i < leftVector.length; i++) {
-                    a[i] = (byte) leftVector[i];
-                }
-                byte[] b = new byte[rightVector.length];
-                for (int i = 0; i < rightVector.length; i++) {
-                    b[i] = (byte) rightVector[i];
-                }
-                return Hamming.calculateSimilarity(a, b);
+                return Hamming.calculateSimilarity(toBytes(leftVector), toBytes(rightVector));
             }
 
             @Override
@@ -79,7 +71,8 @@ public class Hamming extends VectorSimilarityFunction {
     @FunctionInfo(
         returnType = "double",
         briefSummary = "Calculates the Hamming distance between two dense vectors.",
-        description = "Calculates the Hamming distance between two dense vectors.",
+        description = "Calculates the Hamming distance between two dense vectors. "
+            + "Vector elements must be integers in the signed byte range `[-128, 127]`.",
         examples = { @Example(file = "vector-hamming", tag = "vector-hamming") },
         appliesTo = {
             @FunctionAppliesTo(lifeCycle = FunctionAppliesToLifecycle.PREVIEW, version = "9.3.0"),
@@ -107,6 +100,11 @@ public class Hamming extends VectorSimilarityFunction {
     }
 
     @Override
+    protected boolean supportsFloatVectorPushdown() {
+        return false;
+    }
+
+    @Override
     public DenseVectorFieldMapper.SimilarityFunction getSimilarityFunction() {
         return SIMILARITY_FUNCTION;
     }
@@ -128,6 +126,18 @@ public class Hamming extends VectorSimilarityFunction {
     @Override
     public String getWriteableName() {
         return ENTRY.name;
+    }
+
+    /**
+     * Validates the vector against the mapper's signed byte bounds before narrowing to {@code byte[]}.
+     */
+    private static byte[] toBytes(float[] vector) {
+        DenseVectorFieldMapper.BYTE_ELEMENT.checkVectorBounds(vector);
+        byte[] bytes = new byte[vector.length];
+        for (int i = 0; i < vector.length; i++) {
+            bytes[i] = (byte) vector[i];
+        }
+        return bytes;
     }
 
     public static float calculateSimilarity(byte[] leftScratch, byte[] rightScratch) {

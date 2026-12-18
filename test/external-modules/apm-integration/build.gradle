@@ -43,8 +43,8 @@ dependencies {
   javaRestTestImplementation "io.grpc:grpc-netty:1.78.0"
   javaRestTestImplementation project(':test:fixtures:tls-utils')
   javaRestTestRuntimeOnly "io.grpc:grpc-core:1.78.0"
-  javaRestTestRuntimeOnly "io.netty:netty-codec-http2:${versions.netty}"
-  javaRestTestRuntimeOnly "io.netty:netty-handler-proxy:${versions.netty}"
+  javaRestTestRuntimeOnly libs.netty.codec.http2
+  javaRestTestRuntimeOnly libs.netty.handler.proxy
   javaRestTestRuntimeOnly "com.google.guava:guava:33.7.2-jre" // required by grpc-java (unrelated to the okhttp sender used on the ES side)
   javaRestTestRuntimeOnly "com.google.guava:failureaccess:1.0.3"
 }

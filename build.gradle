@@ -18,6 +18,7 @@ import org.elasticsearch.gradle.VersionProperties
 import org.elasticsearch.gradle.internal.BwcVersions
 import org.elasticsearch.gradle.internal.ResolveAllDependencies
 import org.elasticsearch.gradle.internal.checks.ValidateBuildGradleScriptsTask
+import org.elasticsearch.gradle.internal.checks.ValidateVersionCatalogUsageTask
 import org.elasticsearch.gradle.internal.info.DevelopmentBranchesValueSource
 import org.elasticsearch.gradle.util.GradleUtils
 
@@ -633,10 +634,22 @@ tasks.register("validateBuildGradleScripts", ValidateBuildGradleScriptsTask).con
   ])
 }
 
+def validateVersionCatalogUsage = tasks.register("validateVersionCatalogUsage", ValidateVersionCatalogUsageTask) {
+  catalogFile.set(layout.settingsDirectory.file("gradle/libs.versions.toml"))
+  scriptFiles.from(fileTree(project.layout.settingsDirectory) {
+    include "**/*.gradle"
+    exclude "**/build/**"
+    exclude "**/src/**/resources/**"
+    exclude ".gradle/**"
+  })
+  markerFile.set(layout.buildDirectory.file("markers/validateVersionCatalogUsage"))
+}
+
 tasks.register("checkBuildLogic").configure {
   dependsOn gradle.includedBuild('build-tools').task(':check')
   dependsOn gradle.includedBuild('build-tools-internal').task(':check')
   dependsOn tasks.named("validateBuildGradleScripts")
+  dependsOn validateVersionCatalogUsage
 }
 
 [

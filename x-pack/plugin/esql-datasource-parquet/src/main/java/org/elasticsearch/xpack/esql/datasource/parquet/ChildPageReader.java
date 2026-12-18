@@ -61,6 +61,7 @@ final class ChildPageReader implements PageReader, Releasable {
         boolean innerList = descriptor.getMaxRepetitionLevel() > 1;
         this.rows = new Levels("repetition", innerList ? new int[] { 1, 2 } : new int[] { 1 }, breaker);
         this.entries = innerList ? Entries.AROUND_AN_INNER_LIST : Entries.ALL;
+        assert innerList == false || missing.knowsInnerList() : name + " is in a list of the element that its levels are not read for";
     }
 
     /** Which of the entries read and not yet dropped start a row. */
@@ -186,13 +187,7 @@ final class ChildPageReader implements PageReader, Releasable {
                 if (levelsRead == 0 && left == count && w == 0 && (entry & 1L) == 0) {
                     throw new IllegalArgumentException("the row group starts inside a list of an element");
                 }
-                // A level that is no entry goes on in a list inside the element, which must have an entry there and before.
-                long goesOn = ~entry & (-1L >>> -bits);
-                long without = missing.withoutInnerEntry(w);
-                if ((goesOn & (without | (without << 1) | lastWithoutInnerEntry)) != 0) {
-                    throw new IllegalArgumentException("a list inside an element goes on where it has no entry");
-                }
-                lastWithoutInnerEntry = (without >>> (bits - 1)) & 1L;
+                lastWithoutInnerEntry = entries.lastWithoutInnerEntry(entry, missing.withoutInnerEntry(w), lastWithoutInnerEntry, bits);
                 rowStarts.appendSelected(rows.word(0, w), entry);
                 missing.append(w, entry);
             }
@@ -212,6 +207,11 @@ final class ChildPageReader implements PageReader, Releasable {
             long word(Levels repetition, int index, int count) {
                 return -1L >>> -count;
             }
+
+            @Override
+            long lastWithoutInnerEntry(long entries, long without, long last, int count) {
+                return 0;
+            }
         },
         /** A level above 1 continues an element's inner list, and is no entry of the expanded one. */
         AROUND_AN_INNER_LIST {
@@ -219,10 +219,30 @@ final class ChildPageReader implements PageReader, Releasable {
             long word(Levels repetition, int index, int count) {
                 return repetition.word(1, index);
             }
+
+            @Override
+            long lastWithoutInnerEntry(long entries, long without, long last, int count) {
+                // A level that is no entry goes on in the list inside the element, which must have an entry there and before.
+                long goesOn = ~entries & (-1L >>> -count);
+                if ((goesOn & (without | (without << 1) | last)) != 0) {
+                    throw new IllegalArgumentException("a list inside an element goes on where it has no entry");
+                }
+                return (without >>> (count - 1)) & 1L;
+            }
         };
 
         /** The {@code index}th 64 levels of the chunk, of which it has {@code count}. */
         abstract long word(Levels repetition, int index, int count);
+
+        /**
+         * Checks 64 levels, of which {@code count} are read, against the list inside the element, when the leaf is in one.
+         *
+         * @param entries which of them are entries
+         * @param without at which of them that list has no entry
+         * @param last    whether it had none at the level before these
+         * @return whether it has none at the last of these
+         */
+        abstract long lastWithoutInnerEntry(long entries, long without, long last, int count);
     }
 
     /**

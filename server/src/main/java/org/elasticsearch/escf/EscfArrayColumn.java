@@ -31,7 +31,7 @@ final class EscfArrayColumn extends EscfColumn {
     private final IntsRef rowOffsets;
 
     EscfArrayColumn(int docCount, FixedBitSet validity, EscfColumn child, IntsRef rowOffsets) {
-        super(docCount, validity);
+        super(docCount, validity, SourceValueType.FIXED_ARRAY);
         this.child = child;
         this.rowOffsets = rowOffsets;
     }
@@ -105,6 +105,54 @@ final class EscfArrayColumn extends EscfColumn {
     @Override
     public int sizeInBytes(int row) {
         return isAbsent(row) ? 0 : elementsSizeInBytes(child.kind(), intAt(rowOffsets, row), intAt(rowOffsets, row + 1));
+    }
+
+    @Override
+    public EscfColumnCursor cursor() {
+        return new ArrayCursor(this);
+    }
+
+    /** The cursor of an ARRAY column, which reads the run of child elements the row it is on holds. */
+    private static final class ArrayCursor extends EscfColumnCursor {
+
+        ArrayCursor(EscfArrayColumn column) {
+            super(column);
+        }
+
+        private ArrayCursor(ArrayCursor other) {
+            super(other);
+        }
+
+        private EscfArrayColumn column() {
+            return (EscfArrayColumn) column;
+        }
+
+        @Override
+        public ArrayCursor copy() {
+            return new ArrayCursor(this);
+        }
+
+        @Override
+        byte typeByteForPresent() {
+            throw new IllegalStateException("typeByteForPresent must never be called for ARRAY columns, which have a constant type");
+        }
+
+        @Override
+        public ArrayReader arrayValue() {
+            return column().getArrayValue(current());
+        }
+
+        @Override
+        public float[] numericArrayAsFloats(int length) {
+            return column().numericArrayAsFloats(current(), length);
+        }
+
+        @Override
+        int sizeOfPresent() {
+            final int row = current();
+            final EscfArrayColumn column = column();
+            return column.elementsSizeInBytes(column.child.kind(), intAt(column.rowOffsets, row), intAt(column.rowOffsets, row + 1));
+        }
     }
 
     @Override

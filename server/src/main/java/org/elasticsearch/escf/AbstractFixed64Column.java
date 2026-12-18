@@ -31,8 +31,8 @@ abstract class AbstractFixed64Column extends EscfColumn {
 
     protected final BytesReference data;
 
-    AbstractFixed64Column(int docCount, FixedBitSet validity, BytesReference data) {
-        super(docCount, validity);
+    AbstractFixed64Column(int docCount, FixedBitSet validity, BytesReference data, byte constantTypeByte) {
+        super(docCount, validity, constantTypeByte);
         assert assertDataValid(docCount, data);
         // We do not handle lifecycle here. Unwrap to reduce indirection.
         this.data = ReleasableBytesReference.unwrap(data);
@@ -85,6 +85,38 @@ abstract class AbstractFixed64Column extends EscfColumn {
     @Override
     public final int sizeInBytes(int row) {
         return isAbsent(row) ? 0 : Long.BYTES;
+    }
+
+    @Override
+    public abstract Fixed64Cursor cursor();
+
+    /** The cursor of a fixed-64 column, which decodes the raw 8-byte slot of the row it is on. */
+    abstract static class Fixed64Cursor extends EscfColumnCursor {
+
+        Fixed64Cursor(AbstractFixed64Column column) {
+            super(column);
+        }
+
+        Fixed64Cursor(Fixed64Cursor other) {
+            super(other);
+        }
+
+        private AbstractFixed64Column column() {
+            return (AbstractFixed64Column) column;
+        }
+
+        @Override
+        public abstract Fixed64Cursor copy();
+
+        /** The raw little-endian 8-byte slot of the current row. */
+        final long rawLong() {
+            return column().data.getLongLE(current() * 8);
+        }
+
+        @Override
+        final int sizeOfPresent() {
+            return Long.BYTES;
+        }
     }
 
     @Override

@@ -37,6 +37,7 @@ import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.FoldContext;
 import org.elasticsearch.xpack.esql.core.util.CollectionUtils;
+import org.elasticsearch.xpack.esql.datasources.DynamicSplitSourceRef;
 import org.elasticsearch.xpack.esql.optimizer.LogicalPlanOptimizer;
 import org.elasticsearch.xpack.esql.optimizer.PhysicalOptimizerContext;
 import org.elasticsearch.xpack.esql.optimizer.PhysicalPlanOptimizer;
@@ -135,7 +136,8 @@ public class DataNodeRequestSerializationTests extends AbstractWireSerializingTe
             randomBoolean(),
             List.of(),
             randomNonNegativeLong(),
-            randomBoolean() ? randomPositiveTimeValue() : null
+            randomBoolean() ? randomPositiveTimeValue() : null,
+            null
         );
         request.setParentTask(randomAlphaOfLength(10), randomNonNegativeLong());
         return request;
@@ -189,6 +191,44 @@ public class DataNodeRequestSerializationTests extends AbstractWireSerializingTe
         assertThat(e.getMessage(), containsString("for fetch contexts"));
     }
 
+    public void testDynamicSplitSourceRefRoundTripsAndNeverReachesOlderNode() throws IOException {
+        TransportVersion older = TransportVersionUtils.getPreviousVersion(DynamicSplitSourceRef.ESQL_EXTERNAL_SPLIT_BROKER);
+        DataNodeRequest base = withDynamicSplitSourceRef(withReaderContextKeepAlive(createTestInstance(), null), null);
+        assertThat(copyInstance(base, older).dynamicSplitSourceRef(), nullValue());
+
+        DynamicSplitSourceRef ref = new DynamicSplitSourceRef("sess-1", "coord-1", 4);
+        DataNodeRequest withRef = withDynamicSplitSourceRef(base, ref);
+        DataNodeRequest copied = copyInstance(withRef, TransportVersion.current());
+        assertThat(copied.dynamicSplitSourceRef(), equalTo(ref));
+        assertThat(copied.getDescription(), containsString("dynamicSplitSourceRef=" + ref));
+
+        IllegalStateException e = expectThrows(IllegalStateException.class, () -> copyInstance(withRef, older));
+        assertThat(e.getMessage(), containsString("dynamic external split pull"));
+    }
+
+    private static DataNodeRequest withDynamicSplitSourceRef(DataNodeRequest in, @Nullable DynamicSplitSourceRef ref) {
+        DataNodeRequest request = new DataNodeRequest(
+            in.sessionId(),
+            in.queryId(),
+            in.configuration(),
+            in.clusterAlias(),
+            in.shards(),
+            in.aliasFilters(),
+            in.plan(),
+            in.indices(),
+            in.indicesOptions(),
+            in.runNodeLevelReduction(),
+            in.reductionLateMaterialization(),
+            in.singleNodeOptimizations(),
+            in.externalSplits(),
+            in.requiredClusterStateVersion(),
+            in.readerContextKeepAlive(),
+            ref
+        );
+        request.setParentTask(in.getParentTask());
+        return request;
+    }
+
     private static DataNodeRequest withReaderContextKeepAlive(DataNodeRequest in, @Nullable TimeValue readerContextKeepAlive) {
         DataNodeRequest request = new DataNodeRequest(
             in.sessionId(),
@@ -205,7 +245,8 @@ public class DataNodeRequestSerializationTests extends AbstractWireSerializingTe
             in.singleNodeOptimizations(),
             in.externalSplits(),
             in.requiredClusterStateVersion(),
-            readerContextKeepAlive
+            readerContextKeepAlive,
+            null
         );
         request.setParentTask(in.getParentTask());
         return request;
@@ -397,7 +438,8 @@ public class DataNodeRequestSerializationTests extends AbstractWireSerializingTe
                 template.singleNodeOptimizations(),
                 List.of(),
                 template.requiredClusterStateVersion(),
-                template.readerContextKeepAlive()
+                template.readerContextKeepAlive(),
+                null
             );
             assertThat(extractPruning(copyInstance(request, TransportVersion.current())), equalTo(PruningConditions.of(conds)));
             assertThat(extractPruning(copyInstance(request, before)), equalTo(PruningConditions.EMPTY));
@@ -516,7 +558,8 @@ public class DataNodeRequestSerializationTests extends AbstractWireSerializingTe
             singleNodeOptimizations,
             List.of(),
             requiredClusterStateVersion,
-            readerContextKeepAlive
+            readerContextKeepAlive,
+            null
         );
         request.setParentTask(parentTask);
         return request;

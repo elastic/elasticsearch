@@ -101,7 +101,8 @@ public class BinaryLogicScorerFailureTests extends AbstractRuntimeSearchEvaluato
 
     /**
      * A runtime {@code knn} has no score for a row whose vector has other dimensions than the query vector: its scorer
-     * returns null. The side adds nothing for that row, and the other side's score stands.
+     * returns null. The side adds nothing for that row, and for an {@code OR} the other side's score stands. An {@code AND}
+     * with a side that has no score is null, not true, so it adds nothing at all.
      */
     public void testNullSideAddsNothing() {
         ReferenceAttribute vector = new ReferenceAttribute(Source.EMPTY, "vector", DataType.DENSE_VECTOR);
@@ -113,7 +114,27 @@ public class BinaryLogicScorerFailureTests extends AbstractRuntimeSearchEvaluato
         Expression right = twoDimOnLeft ? threeDimKnn : twoDimKnn;
         BinaryLogic logic = randomBoolean() ? new And(Source.EMPTY, left, right) : new Or(Source.EMPTY, left, right);
 
-        ExpressionEvaluator.Factory factory = ScoreMapper.toScorer(logic, EmptyIndexedByShardId.instance(), toEvaluator());
+        // The scorer of a conjunction also asks whether the conjunction is true. A knn that has no score warns and gives
+        // null, so the conjunction is null for every row.
+        EvaluatorMapper.ToEvaluator delegate = toEvaluator();
+        EvaluatorMapper.ToEvaluator toEvaluator = new EvaluatorMapper.ToEvaluator() {
+            @Override
+            public ExpressionEvaluator.Factory apply(Expression expression) {
+                return expression == logic ? NULL_CONJUNCTION : delegate.apply(expression);
+            }
+
+            @Override
+            public FoldContext foldCtx() {
+                return delegate.foldCtx();
+            }
+
+            @Override
+            public Analyzer getAnalyzer(String name) {
+                return delegate.getAnalyzer(name);
+            }
+        };
+
+        ExpressionEvaluator.Factory factory = ScoreMapper.toScorer(logic, EmptyIndexedByShardId.instance(), toEvaluator);
         DriverContext context = driverContext();
         Block field;
         try (FloatBlock.Builder builder = context.blockFactory().newFloatBlockBuilder(5)) {
@@ -128,14 +149,31 @@ public class BinaryLogicScorerFailureTests extends AbstractRuntimeSearchEvaluato
             try (DoubleBlock scores = (DoubleBlock) scorer.eval(page)) {
                 assertEquals(2, scores.getPositionCount());
                 assertFalse(scores.mayHaveNulls());
-                assertEquals(1.0, scores.getDouble(0), 0.0);
-                assertEquals(1.0, scores.getDouble(1), 0.0);
+                double expected = logic instanceof And ? 0.0 : 1.0;
+                assertEquals(expected, scores.getDouble(0), 0.0);
+                assertEquals(expected, scores.getDouble(1), 0.0);
             } finally {
                 page.releaseBlocks();
             }
         }
         assertEquals(0, context.breaker().getUsed());
     }
+
+    /** Whether a conjunction is true, for a conjunction that has a side with no score: null for every row. */
+    private static final ExpressionEvaluator.Factory NULL_CONJUNCTION = context -> new ExpressionEvaluator() {
+        @Override
+        public Block eval(Page page) {
+            return context.blockFactory().newConstantNullBlock(page.getPositionCount());
+        }
+
+        @Override
+        public long baseRamBytesUsed() {
+            return 0;
+        }
+
+        @Override
+        public void close() {}
+    };
 
     private static Match runtimeMatch(String query, MapExpression options) {
         ReferenceAttribute field = new ReferenceAttribute(Source.EMPTY, "field", DataType.TEXT);

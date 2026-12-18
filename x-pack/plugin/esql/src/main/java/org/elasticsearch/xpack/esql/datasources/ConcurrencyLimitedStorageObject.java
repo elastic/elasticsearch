@@ -218,36 +218,34 @@ class ConcurrencyLimitedStorageObject implements StorageObject, ResumeBypassingS
         boolean countGets = scope != null && scope.countGets;
         BooleanSupplier cancel = StorageRetryCancellation.current() == null ? () -> false : StorageRetryCancellation.current();
         AtomicBoolean cancelled = new AtomicBoolean();
-        AtomicBoolean permitReleased = new AtomicBoolean();
+        PermitGuard guard = new PermitGuard(limiter::release);
         AtomicReference<Releasable> getHandle = new AtomicReference<>();
         SubscribableListener<Void> ticket = limiter.acquireAsync(() -> cancelled.get() || cancel.getAsBoolean(), executor);
         ticket.addListener(new ActionListener<>() {
             @Override
             public void onResponse(Void unused) {
                 if (cancelled.get()) {
-                    releaseLimiterOnce(permitReleased);
-                    listener.onFailure(new TaskCancelledException("Cancelled while waiting for a concurrency permit"));
+                    guard.fail(listener, new TaskCancelledException("Cancelled while waiting for a concurrency permit"));
                     return;
                 }
                 try {
                     StorageRetryCancellation.runWithCancellation(cancel, () -> {
                         if (scope != null) {
                             try (StorageIoAffinity.Scope ignored = StorageIoAffinity.open(lease, countGets)) {
-                                startDelegate(position, length, factory, executor, listener, permitReleased, getHandle, cancelled);
+                                startDelegate(position, length, factory, executor, listener, guard, getHandle, cancelled);
                             }
                         } else {
-                            startDelegate(position, length, factory, executor, listener, permitReleased, getHandle, cancelled);
+                            startDelegate(position, length, factory, executor, listener, guard, getHandle, cancelled);
                         }
                     });
                 } catch (Exception e) {
-                    releaseLimiterOnce(permitReleased);
-                    listener.onFailure(e);
+                    guard.finishSubscriberStartFailure(listener, e);
                 }
             }
 
             @Override
             public void onFailure(Exception e) {
-                listener.onFailure(e);
+                guard.failWithoutPermit(listener, e);
             }
         });
         return () -> {
@@ -273,32 +271,21 @@ class ConcurrencyLimitedStorageObject implements StorageObject, ResumeBypassingS
             listener.onFailure(e);
             return () -> {};
         }
+        PermitGuard guard = new PermitGuard(limiter::release);
         try {
             return delegate.startReadBytesAsync(position, length, factory, executor, new ActionListener<>() {
                 @Override
                 public void onResponse(DirectReadBuffer result) {
-                    limiter.release();
-                    try {
-                        listener.onResponse(result);
-                    } catch (Exception e) {
-                        try {
-                            result.close();
-                        } catch (Exception closeFailure) {
-                            e.addSuppressed(closeFailure);
-                        }
-                        throw ExceptionsHelper.convertToRuntime(e);
-                    }
+                    guard.complete(listener, result);
                 }
 
                 @Override
                 public void onFailure(Exception e) {
-                    limiter.release();
-                    listener.onFailure(e);
+                    guard.fail(listener, e);
                 }
             });
         } catch (Exception e) {
-            limiter.release();
-            listener.onFailure(e);
+            guard.finishSyncStartFailure(listener, e);
             return () -> {};
         }
     }
@@ -319,7 +306,7 @@ class ConcurrencyLimitedStorageObject implements StorageObject, ResumeBypassingS
         DirectBufferFactory factory,
         Executor executor,
         ActionListener<DirectReadBuffer> listener,
-        AtomicBoolean permitReleased,
+        PermitGuard guard,
         AtomicReference<Releasable> getHandle,
         AtomicBoolean cancelled
     ) {
@@ -327,23 +314,12 @@ class ConcurrencyLimitedStorageObject implements StorageObject, ResumeBypassingS
             Releasable handle = delegate.startReadBytesAsync(position, length, factory, executor, new ActionListener<>() {
                 @Override
                 public void onResponse(DirectReadBuffer result) {
-                    releaseLimiterOnce(permitReleased);
-                    try {
-                        listener.onResponse(result);
-                    } catch (Exception e) {
-                        try {
-                            result.close();
-                        } catch (Exception closeFailure) {
-                            e.addSuppressed(closeFailure);
-                        }
-                        throw ExceptionsHelper.convertToRuntime(e);
-                    }
+                    guard.complete(listener, result);
                 }
 
                 @Override
                 public void onFailure(Exception e) {
-                    releaseLimiterOnce(permitReleased);
-                    listener.onFailure(e);
+                    guard.fail(listener, e);
                 }
             });
             getHandle.set(handle);
@@ -351,14 +327,7 @@ class ConcurrencyLimitedStorageObject implements StorageObject, ResumeBypassingS
                 handle.close();
             }
         } catch (Exception e) {
-            releaseLimiterOnce(permitReleased);
-            listener.onFailure(e);
-        }
-    }
-
-    private void releaseLimiterOnce(AtomicBoolean permitReleased) {
-        if (permitReleased.compareAndSet(false, true)) {
-            limiter.release();
+            guard.finishSubscriberStartFailure(listener, e);
         }
     }
 

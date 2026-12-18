@@ -76,6 +76,7 @@ import static org.hamcrest.Matchers.hasItem;
 import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.lessThanOrEqualTo;
+import static org.hamcrest.Matchers.not;
 import static org.hamcrest.Matchers.sameInstance;
 
 public class PlanFetchTests extends ESTestCase {
@@ -88,6 +89,9 @@ public class PlanFetchTests extends ESTestCase {
 
     private static final String BASIC =
         "FROM employees | WHERE salary > 1000 | SORT hire_date DESC | LIMIT 10 | KEEP first_name, emp_no, hire_date";
+
+    private static final String FORK =
+        "FROM employees | FORK (WHERE salary > 1000) (WHERE salary < 500) | SORT hire_date | LIMIT 10 | KEEP first_name";
 
     /**
      * The data nodes send the documents and the sort key, and the coordinator fetches the other columns for the
@@ -347,6 +351,61 @@ public class PlanFetchTests extends ESTestCase {
         assertThat(relation.output().getFirst(), equalTo(fetch.doc()));
     }
 
+    /**
+     * The relation produces a {@code _doc} of its own and every projection keeps it, so it reaches the root of a plan
+     * whose commands pass the columns of their input on.
+     */
+    public void testEveryProjectionKeepsTheDocOfItsRelation() {
+        LogicalPlan eager = logicalPlan("FROM employees | EVAL x = salary + 1 | SORT x | LIMIT 10 | KEEP first_name, x", DISABLED);
+        LogicalPlan carried = PlanFetch.carryDocs(eager);
+        assertThat(names(carried.output()), equalTo(List.of("_doc", "first_name", "x")));
+        assertThat(single(carried, EsRelation.class).output().getFirst(), equalTo(carried.output().getFirst()));
+    }
+
+    /** An aggregation builds each row from several documents. Its output is its own, so it drops {@code _doc}. */
+    public void testAnAggregationDropsTheDoc() {
+        LogicalPlan carried = PlanFetch.carryDocs(logicalPlan("FROM employees | STATS m = MAX(salary) BY hire_date | LIMIT 10", DISABLED));
+        assertThat(names(carried.output()), equalTo(List.of("m", "hire_date")));
+        assertThat(names(single(carried, EsRelation.class).output()), hasItem("_doc"));
+    }
+
+    /**
+     * Each branch of a {@code FORK} reads a relation of its own, which produces a {@code _doc} of its own. The merge
+     * has an output of its own, so it drops them.
+     */
+    public void testEveryRelationProducesADocOfItsOwn() {
+        LogicalPlan carried = PlanFetch.carryDocs(logicalPlan(FORK, DISABLED));
+        List<Attribute> docs = carried.collect(EsRelation.class).stream().map(relation -> relation.output().getFirst()).toList();
+        assertThat(names(docs), equalTo(List.of("_doc", "_doc")));
+        assertThat(docs.getFirst().id(), not(equalTo(docs.getLast().id())));
+        assertThat(names(carried.output()), equalTo(List.of("first_name")));
+    }
+
+    /** A plan stays eager when no {@code _doc} reaches the cut, and the rule logs the command that drops it. */
+    @TestLogging(value = "org.elasticsearch.xpack.esql.optimizer.rules.logical.fetch.PlanFetch:DEBUG", reason = "asserts the DEBUG event")
+    public void testLogsTheCommandThatDropsTheDoc() {
+        MockLog.assertThatLogger(
+            () -> assertEager(plan("FROM employees | STATS m = MAX(salary) BY hire_date | SORT m | LIMIT 10")),
+            PlanFetch.class,
+            new MockLog.SeenEventExpectation(
+                "an aggregation",
+                PlanFetch.class.getCanonicalName(),
+                Level.DEBUG,
+                "fetch phase not planned: [Aggregate] drops [_doc] before the cut"
+            )
+        );
+        MockLog.assertThatLogger(
+            () -> assertEager(plan(FORK)),
+            PlanFetch.class,
+            new MockLog.SeenEventExpectation(
+                "a merge",
+                PlanFetch.class.getCanonicalName(),
+                Level.DEBUG,
+                "fetch phase not planned: [Fork] drops [_doc] before the cut"
+            )
+        );
+    }
+
     /** A plan the rule declines is returned as it came in, so the query plans exactly as without the fetch phase. */
     public void testDeclinedPlansAreUntouched() {
         LogicalPlan eager = logicalPlan("FROM employees | STATS m = MAX(salary) BY hire_date | SORT m | LIMIT 10", DISABLED);
@@ -541,6 +600,28 @@ public class PlanFetchTests extends ESTestCase {
         );
         assertEager(plan(BASIC, ALWAYS, configuration(Settings.EMPTY), old));
         assertThat(plan(BASIC, ALWAYS, configuration(Settings.EMPTY), PlanFetch.PLANNER_MINIMUM).collect(FetchExec.class), hasSize(1));
+    }
+
+    /**
+     * A query that reads a snapshot loads every column eagerly: the fetch phase reads reader contexts of its own.
+     */
+    @TestLogging(value = "org.elasticsearch.xpack.esql.optimizer.rules.logical.fetch.PlanFetch:DEBUG", reason = "asserts the DEBUG event")
+    public void testAQueryThatReadsASnapshotStaysEager() {
+        assumeTrue("needs the query snapshot", EsqlFlags.QUERY_SNAPSHOT_FEATURE_FLAG.isEnabled());
+        Map<String, IndexProperties> properties = Map.of("employees", new IndexProperties(IndexMode.STANDARD, 1));
+        TestAnalyzer employees = EsqlTestUtils.analyzer()
+            .addIndex(new EsIndex("employees", mapping(), properties, Map.of("", List.of("employees")), Map.of("", List.of("employees"))))
+            .minimumTransportVersion(TransportVersion.current());
+        MockLog.assertThatLogger(
+            () -> assertEager(plan(employees, "FROM employees | INLINE STATS m = MAX(emp_no) | SORT emp_no | LIMIT 10")),
+            PlanFetch.class,
+            new MockLog.SeenEventExpectation(
+                "a snapshot",
+                PlanFetch.class.getCanonicalName(),
+                Level.DEBUG,
+                "fetch phase not planned: the query reads a snapshot"
+            )
+        );
     }
 
     private static void assertEager(PhysicalPlan plan) {

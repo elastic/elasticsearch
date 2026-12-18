@@ -55,7 +55,7 @@ public class NestedExpandOperatorTests extends NestedIndexOperatorTestCase {
         return factory(pageSize);
     }
 
-    private NestedExpandOperator.Factory factory(int pageSize) {
+    protected final NestedExpandOperator.Factory factory(int pageSize) {
         return factory(pageSize, PlannerSettings.DEFAULTS);
     }
 
@@ -69,7 +69,16 @@ public class NestedExpandOperatorTests extends NestedIndexOperatorTestCase {
             settings,
             EsqlTestUtils.TEST_CFG
         );
-        return new NestedExpandOperator.Factory(0, children, "items", pageSize);
+        return new NestedExpandOperator.Factory(0, children, "items", pageSize, appendsChildDocs());
+    }
+
+    /** Whether the operators these tests run append the document each row reads. */
+    protected boolean appendsChildDocs() {
+        return false;
+    }
+
+    private int expectedBlockCount(int blocks) {
+        return appendsChildDocs() ? blocks + 1 : blocks;
     }
 
     @Override
@@ -136,10 +145,10 @@ public class NestedExpandOperatorTests extends NestedIndexOperatorTestCase {
         Page input = parents(context.blockFactory(), 0, parents);
         List<Page> results = new TestDriverRunner().builder(context)
             .input(List.of(input))
-            .run(new NestedExpandOperator.Factory(0, children, "items", pageSize).get(context));
+            .run(new NestedExpandOperator.Factory(0, children, "items", pageSize, appendsChildDocs()).get(context));
         int rows = 0;
         for (Page page : results) {
-            assertThat(page.getBlockCount(), equalTo(1));
+            assertThat(page.getBlockCount(), equalTo(expectedBlockCount(1)));
             rows += page.getPositionCount();
             page.releaseBlocks();
         }
@@ -279,7 +288,11 @@ public class NestedExpandOperatorTests extends NestedIndexOperatorTestCase {
     private long breakerUsedWhileOperatorIdle(int size) {
         var context = driverContext();
         long[] used = new long[3];
-        try (Operator operator = new NestedExpandOperator.Factory(0, childrenWithoutColumns(), "items", size).get(context)) {
+        try (
+            Operator operator = new NestedExpandOperator.Factory(0, childrenWithoutColumns(), "items", size, appendsChildDocs()).get(
+                context
+            )
+        ) {
             int[][] ranges = { { 0, 6 }, { 6, 10 }, { 10, 11 } };
             for (int r = 0; r < ranges.length; r++) {
                 operator.addInput(parents(context.blockFactory(), ranges[r][0], ranges[r][1] - ranges[r][0]));
@@ -568,7 +581,7 @@ public class NestedExpandOperatorTests extends NestedIndexOperatorTestCase {
                 List<List<Object>> actual = new ArrayList<>();
                 for (Page page : results) {
                     assertThat(page.getPositionCount(), lessThanOrEqualTo(size));
-                    assertThat(page.getBlockCount(), equalTo(5));
+                    assertThat(page.getBlockCount(), equalTo(expectedBlockCount(5)));
                     LongBlock marks = page.getBlock(1);
                     BytesRefBlock names = page.getBlock(2);
                     LongBlock prices = page.getBlock(3);

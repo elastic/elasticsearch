@@ -113,15 +113,12 @@ public class WeightedTokensQueryBuilder extends LeafQueryBuilder<WeightedTokensQ
 
     @Override
     protected QueryBuilder doIndexMetadataRewrite(QueryRewriteContext context) {
-        if (context.getFieldType(fieldName) == null) {
+        final MappedFieldType fieldType = context.getFieldType(fieldName);
+        if (fieldType == null) {
             return new MatchNoneQueryBuilder(UNMAPPED_FIELD_REASON);
         }
-        return this;
-    }
-
-    @Override
-    protected QueryBuilder doSearchRewrite(SearchExecutionContext context) {
-        validateFieldType(context.getFieldType(fieldName));
+        // doSearchRewrite delegates here by default, so this also runs on the shard before the query is built.
+        validateFieldType(fieldType);
         return this;
     }
 
@@ -138,8 +135,8 @@ public class WeightedTokensQueryBuilder extends LeafQueryBuilder<WeightedTokensQ
             : WeightedTokensUtils.queryBuilderWithPrunedTokens(fieldName, tokenPruningConfig, tokens, ft, context);
     }
 
-    private void validateFieldType(@Nullable MappedFieldType fieldType) {
-        if (fieldType != null && ALLOWED_FIELD_TYPES.contains(fieldType.typeName()) == false) {
+    private void validateFieldType(MappedFieldType fieldType) {
+        if (ALLOWED_FIELD_TYPES.contains(fieldType.typeName()) == false) {
             throw new ElasticsearchParseException(
                 "[{}] is not an appropriate field type for this query. Allowed field types are [{}]. Field [{}].",
                 fieldType.typeName(),

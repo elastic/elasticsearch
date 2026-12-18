@@ -46,6 +46,8 @@ public class SnapshotRetentionServiceTests extends ESTestCase {
     static {
         Set<Setting<?>> internalSettings = new HashSet<>(ClusterSettings.BUILT_IN_CLUSTER_SETTINGS);
         internalSettings.add(LifecycleSettings.SLM_RETENTION_SCHEDULE_SETTING);
+        internalSettings.add(LifecycleSettings.SLM_RETENTION_INTERVAL_SETTING);
+        internalSettings.add(LifecycleSettings.SLM_MINIMUM_INTERVAL_SETTING);
         clusterSettings = new ClusterSettings(Settings.EMPTY, internalSettings);
     }
 
@@ -92,7 +94,7 @@ public class SnapshotRetentionServiceTests extends ESTestCase {
         ) {
             service.init(clusterService);
             service.onMaster();
-            service.setUpdateSchedule("30m");
+            service.setUpdateInterval(TimeValue.timeValueMinutes(30));
             assertThat(service.getScheduler().scheduledJobIds(), containsInAnyOrder(SnapshotRetentionService.SLM_RETENTION_JOB_ID));
 
             service.offMaster();
@@ -118,7 +120,7 @@ public class SnapshotRetentionServiceTests extends ESTestCase {
             );
             service.init(clusterService);
             service.onMaster();
-            service.setUpdateSchedule("30m");
+            service.setUpdateInterval(TimeValue.timeValueMinutes(30));
             assertThat(service.getScheduler().scheduledJobIds(), containsInAnyOrder(SnapshotRetentionService.SLM_RETENTION_JOB_ID));
 
             // a change of master does not stop the job from being scheduled again
@@ -167,29 +169,90 @@ public class SnapshotRetentionServiceTests extends ESTestCase {
         assertThat(offsets.size(), greaterThan(clusters * 9 / 10));
     }
 
-    public void testRetentionScheduleSettingValidation() {
-        for (String valid : List.of(
-            "0 30 1 * * ?",
-            "0 0/30 * * * ?",
-            "0\t0/30\t*\t*\t*\t?",
-            "0 30 1 ? * \n",
-            "1h",
-            "30m",
-            "30 m",
-            "90s",
-            ""
-        )) {
-            Settings settings = Settings.builder().put(LifecycleSettings.SLM_RETENTION_SCHEDULE, valid).build();
-            assertThat(LifecycleSettings.SLM_RETENTION_SCHEDULE_SETTING.get(settings), equalTo(valid));
+    /**
+     * The interval takes precedence over the cron schedule, and retention is only unscheduled when neither is set.
+     */
+    public void testIntervalTakesPrecedenceOverSchedule() throws InterruptedException {
+        ClockMock clock = new ClockMock();
+
+        ThreadPool threadPool = new TestThreadPool("test");
+        try (
+            ClusterService clusterService = ClusterServiceUtils.createClusterService(threadPool, clusterSettings);
+            SnapshotRetentionService service = new SnapshotRetentionService(Settings.EMPTY, FakeRetentionTask::new, clock)
+        ) {
+            service.init(clusterService);
+            service.onMaster();
+            // the default cron schedule is in effect
+            assertThat(service.getScheduler().scheduledJobIds(), containsInAnyOrder(SnapshotRetentionService.SLM_RETENTION_JOB_ID));
+
+            // an interval replaces the cron schedule rather than adding a second job
+            service.setUpdateInterval(TimeValue.timeValueMinutes(30));
+            assertThat(service.getScheduler().scheduledJobIds(), containsInAnyOrder(SnapshotRetentionService.SLM_RETENTION_JOB_ID));
+
+            // the interval is still used when the cron schedule is unset
+            service.setUpdateSchedule("");
+            assertThat(service.getScheduler().scheduledJobIds(), containsInAnyOrder(SnapshotRetentionService.SLM_RETENTION_JOB_ID));
+
+            // with neither there is nothing to schedule
+            service.setUpdateInterval(LifecycleSettings.SLM_RETENTION_INTERVAL_DISABLED);
+            assertThat(service.getScheduler().jobCount(), equalTo(0));
+
+            // unsetting the interval falls back to the cron schedule
+            service.setUpdateSchedule(SnapshotLifecyclePolicyMetadataTests.randomCronSchedule());
+            assertThat(service.getScheduler().scheduledJobIds(), containsInAnyOrder(SnapshotRetentionService.SLM_RETENTION_JOB_ID));
+            service.setUpdateInterval(TimeValue.timeValueMinutes(30));
+            service.setUpdateInterval(LifecycleSettings.SLM_RETENTION_INTERVAL_DISABLED);
+            assertThat(service.getScheduler().scheduledJobIds(), containsInAnyOrder(SnapshotRetentionService.SLM_RETENTION_JOB_ID));
+        } finally {
+            threadPool.shutdownNow();
+            threadPool.awaitTermination(10, TimeUnit.SECONDS);
         }
-        for (String invalid : List.of("not a schedule", "0", "-1", "0h", "5 5", "0 30 1 * *", "0 0 25 * * ?")) {
-            Settings settings = Settings.builder().put(LifecycleSettings.SLM_RETENTION_SCHEDULE, invalid).build();
-            IllegalArgumentException e = expectThrows(
-                IllegalArgumentException.class,
-                () -> LifecycleSettings.SLM_RETENTION_SCHEDULE_SETTING.get(settings)
+    }
+
+    public void testRetentionIntervalSettingValidation() {
+        // not set
+        assertThat(
+            LifecycleSettings.SLM_RETENTION_INTERVAL_SETTING.get(Settings.EMPTY),
+            equalTo(LifecycleSettings.SLM_RETENTION_INTERVAL_DISABLED)
+        );
+        // the default slm.minimum_interval is 15 minutes
+        for (String valid : List.of("-1", "15m", "30m", "1h", "7d")) {
+            Settings settings = Settings.builder().put(LifecycleSettings.SLM_RETENTION_INTERVAL, valid).build();
+            assertThat(
+                LifecycleSettings.SLM_RETENTION_INTERVAL_SETTING.get(settings),
+                equalTo(TimeValue.parseTimeValue(valid, LifecycleSettings.SLM_RETENTION_INTERVAL))
             );
-            assertThat(e.getMessage(), containsString("invalid cron expression or interval [" + invalid + "]"));
         }
+        for (String invalid : List.of("0", "-2", "0h", "1ms", "14m", "1m", "not an interval", "30")) {
+            Settings settings = Settings.builder().put(LifecycleSettings.SLM_RETENTION_INTERVAL, invalid).build();
+            expectThrows(IllegalArgumentException.class, () -> LifecycleSettings.SLM_RETENTION_INTERVAL_SETTING.get(settings));
+        }
+
+        // the lower bound follows slm.minimum_interval
+        Settings lowered = Settings.builder()
+            .put(LifecycleSettings.SLM_MINIMUM_INTERVAL, "1m")
+            .put(LifecycleSettings.SLM_RETENTION_INTERVAL, "5m")
+            .build();
+        assertThat(LifecycleSettings.SLM_RETENTION_INTERVAL_SETTING.get(lowered), equalTo(TimeValue.timeValueMinutes(5)));
+        Settings raised = Settings.builder()
+            .put(LifecycleSettings.SLM_MINIMUM_INTERVAL, "2h")
+            .put(LifecycleSettings.SLM_RETENTION_INTERVAL, "1h")
+            .build();
+        IllegalArgumentException e = expectThrows(
+            IllegalArgumentException.class,
+            () -> LifecycleSettings.SLM_RETENTION_INTERVAL_SETTING.get(raised)
+        );
+        assertThat(e.getMessage(), containsString("must not be less than [slm.minimum_interval]"));
+    }
+
+    /**
+     * The cron schedule setting accepts exactly what it always did: an interval is not a valid value for it.
+     */
+    public void testRetentionScheduleSettingStaysCronOnly() {
+        Settings cron = Settings.builder().put(LifecycleSettings.SLM_RETENTION_SCHEDULE, "0 0/30 * * * ?").build();
+        assertThat(LifecycleSettings.SLM_RETENTION_SCHEDULE_SETTING.get(cron), equalTo("0 0/30 * * * ?"));
+        Settings interval = Settings.builder().put(LifecycleSettings.SLM_RETENTION_SCHEDULE, "1h").build();
+        expectThrows(IllegalArgumentException.class, () -> LifecycleSettings.SLM_RETENTION_SCHEDULE_SETTING.get(interval));
     }
 
     public void testManualTriggering() throws InterruptedException {

@@ -202,12 +202,6 @@ import static org.elasticsearch.xpack.core.watcher.support.Exceptions.illegalArg
  * @author Refactoring from CronTrigger to CronExpression by Aaron Craven
  */
 public class Cron implements ToXContentFragment {
-    /**
-     * The characters that separate the fields of a cron expression. Only space and tab: other whitespace (e.g. a newline) is part of a
-     * field. Anything that needs to count or split the fields of an expression must use these to agree with the parser.
-     */
-    public static final String FIELD_SEPARATORS = " \t";
-
     protected static final TimeZone UTC = TimeZone.getTimeZone(ZoneOffset.UTC);
     protected static final DateFormatter formatter = DateFormatter.forPattern("yyyy-MM-dd'T'HH:mm:ss");
 
@@ -832,7 +826,7 @@ public class Cron implements ToXContentFragment {
 
             int exprOn = SECOND;
 
-            StringTokenizer exprsTok = new StringTokenizer(expression, FIELD_SEPARATORS, false);
+            StringTokenizer exprsTok = new StringTokenizer(expression, " \t", false);
 
             while (exprsTok.hasMoreTokens() && exprOn <= YEAR) {
                 String expr = exprsTok.nextToken().trim();

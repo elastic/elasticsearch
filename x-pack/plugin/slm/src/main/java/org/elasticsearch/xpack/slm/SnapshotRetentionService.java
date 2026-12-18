@@ -17,7 +17,9 @@ import org.elasticsearch.common.scheduler.SchedulerEngine;
 import org.elasticsearch.common.scheduler.TimeValueSchedule;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.core.Nullable;
+import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.xpack.core.ilm.LifecycleSettings;
+import org.elasticsearch.xpack.core.scheduler.CronSchedule;
 import org.elasticsearch.xpack.core.slm.SnapshotLifecyclePolicy;
 
 import java.io.Closeable;
@@ -44,6 +46,7 @@ public class SnapshotRetentionService implements LocalNodeMasterListener, Closea
     private final AtomicBoolean running = new AtomicBoolean(true);
 
     private volatile String slmRetentionSchedule;
+    private volatile TimeValue slmRetentionInterval;
     private volatile boolean isMaster = false;
     private volatile ClusterService clusterService;
 
@@ -53,6 +56,7 @@ public class SnapshotRetentionService implements LocalNodeMasterListener, Closea
         this.retentionTask = taskSupplier.get();
         this.scheduler.register(this.retentionTask);
         this.slmRetentionSchedule = LifecycleSettings.SLM_RETENTION_SCHEDULE_SETTING.get(settings);
+        this.slmRetentionInterval = LifecycleSettings.SLM_RETENTION_INTERVAL_SETTING.get(settings);
     }
 
     /**
@@ -63,6 +67,14 @@ public class SnapshotRetentionService implements LocalNodeMasterListener, Closea
         clusterService.addLocalNodeMasterListener(this);
         clusterService.getClusterSettings()
             .addSettingsUpdateConsumer(LifecycleSettings.SLM_RETENTION_SCHEDULE_SETTING, this::setUpdateSchedule);
+        clusterService.getClusterSettings()
+            .addSettingsUpdateConsumer(LifecycleSettings.SLM_RETENTION_INTERVAL_SETTING, this::setUpdateInterval);
+    }
+
+    void setUpdateInterval(TimeValue retentionInterval) {
+        this.slmRetentionInterval = retentionInterval;
+        // The interval has changed, which takes precedence over the cron schedule, so reschedule the retention job
+        rescheduleRetentionJob();
     }
 
     void setUpdateSchedule(String retentionSchedule) {
@@ -88,21 +100,28 @@ public class SnapshotRetentionService implements LocalNodeMasterListener, Closea
         cancelRetentionJob();
     }
 
+    /**
+     * Schedules retention by {@link LifecycleSettings#SLM_RETENTION_INTERVAL_SETTING} if it is set, which takes precedence, and otherwise
+     * by the cron {@link LifecycleSettings#SLM_RETENTION_SCHEDULE_SETTING}. With neither, retention is not scheduled.
+     */
     private void rescheduleRetentionJob() {
+        final TimeValue interval = this.slmRetentionInterval;
         final String schedule = this.slmRetentionSchedule;
-        if (this.running.get() && this.isMaster && Strings.hasText(schedule)) {
-            final SchedulerEngine.Schedule parsedSchedule = LifecycleSettings.parseRetentionSchedule(schedule);
-            final SchedulerEngine.Job retentionJob = new SchedulerEngine.Job(
-                SLM_RETENTION_JOB_ID,
-                parsedSchedule,
-                parsedSchedule instanceof TimeValueSchedule intervalSchedule ? intervalStartTime(intervalSchedule) : null
-            );
-            logger.debug("scheduling SLM retention job for [{}]", schedule);
-            this.scheduler.add(retentionJob);
-        } else {
-            // The schedule has been unset, so cancel the scheduled retention job
-            cancelRetentionJob();
+        if (this.running.get() && this.isMaster) {
+            if (interval.equals(LifecycleSettings.SLM_RETENTION_INTERVAL_DISABLED) == false) {
+                logger.debug("scheduling SLM retention job every [{}]", interval);
+                this.scheduler.add(
+                    new SchedulerEngine.Job(SLM_RETENTION_JOB_ID, new TimeValueSchedule(interval), intervalStartTime(interval))
+                );
+                return;
+            } else if (Strings.hasText(schedule)) {
+                logger.debug("scheduling SLM retention job for [{}]", schedule);
+                this.scheduler.add(new SchedulerEngine.Job(SLM_RETENTION_JOB_ID, new CronSchedule(schedule)));
+                return;
+            }
         }
+        // Not the master, or no schedule or interval is set, so cancel the scheduled retention job
+        cancelRetentionJob();
     }
 
     /**
@@ -116,7 +135,7 @@ public class SnapshotRetentionService implements LocalNodeMasterListener, Closea
      *         UUID is not known yet (it will be corrected the next time the job is rescheduled)
      */
     @Nullable
-    private Long intervalStartTime(TimeValueSchedule schedule) {
+    private Long intervalStartTime(TimeValue interval) {
         final ClusterService clusterService = this.clusterService;
         if (clusterService == null) {
             return null;
@@ -125,7 +144,7 @@ public class SnapshotRetentionService implements LocalNodeMasterListener, Closea
         if (Metadata.UNKNOWN_CLUSTER_UUID.equals(clusterUuid)) {
             return null;
         }
-        return alignedStartTime(clusterUuid, schedule.getInterval().millis(), clock.millis());
+        return alignedStartTime(clusterUuid, interval.millis(), clock.millis());
     }
 
     /**

@@ -8,14 +8,13 @@ package org.elasticsearch.xpack.core.ilm;
 
 import org.elasticsearch.cluster.metadata.IndexMetadata;
 import org.elasticsearch.common.Strings;
-import org.elasticsearch.common.scheduler.SchedulerEngine;
-import org.elasticsearch.common.scheduler.TimeValueSchedule;
 import org.elasticsearch.common.settings.Setting;
 import org.elasticsearch.core.TimeValue;
-import org.elasticsearch.xpack.core.scheduler.Cron;
 import org.elasticsearch.xpack.core.scheduler.CronSchedule;
 
-import java.util.StringTokenizer;
+import java.util.Iterator;
+import java.util.List;
+import java.util.Map;
 
 /**
  * Class encapsulating settings related to Index Lifecycle Management X-Pack Plugin
@@ -31,6 +30,7 @@ public class LifecycleSettings {
 
     public static final String SLM_HISTORY_INDEX_ENABLED = "slm.history_index_enabled";
     public static final String SLM_RETENTION_SCHEDULE = "slm.retention_schedule";
+    public static final String SLM_RETENTION_INTERVAL = "slm.retention_interval";
     public static final String SLM_RETENTION_DURATION = "slm.retention_duration";
     public static final String SLM_MINIMUM_INTERVAL = "slm.minimum_interval";
     public static final String SLM_HEALTH_FAILED_SNAPSHOT_WARN_THRESHOLD = "slm.health.failed_snapshot_warn_threshold";
@@ -94,12 +94,6 @@ public class LifecycleSettings {
         Setting.Property.Dynamic,
         Setting.Property.NodeScope
     );
-    /**
-     * Setting for when the SLM retention task runs. Like the {@code schedule} of an SLM policy, the value is either a cron expression
-     * or an interval (e.g. {@code 1h}). An interval runs on a fixed grid of times whose offset is derived from the cluster UUID. The
-     * schedule therefore does not restart when the master changes, and different clusters run at different times rather than all at the
-     * same wall-clock time.
-     */
     public static final Setting<String> SLM_RETENTION_SCHEDULE_SETTING = Setting.simpleString(
         SLM_RETENTION_SCHEDULE,
         // Default to 1:30am every day
@@ -107,12 +101,12 @@ public class LifecycleSettings {
         str -> {
             try {
                 if (Strings.hasText(str)) {
-                    // Test that the setting is a valid cron expression or interval
-                    parseRetentionSchedule(str);
+                    // Test that the setting is a valid cron syntax
+                    new CronSchedule(str);
                 }
             } catch (Exception e) {
                 throw new IllegalArgumentException(
-                    "invalid cron expression or interval [" + str + "] for SLM retention schedule [" + SLM_RETENTION_SCHEDULE + "]",
+                    "invalid cron expression [" + str + "] for SLM retention schedule [" + SLM_RETENTION_SCHEDULE + "]",
                     e
                 );
             }
@@ -122,30 +116,64 @@ public class LifecycleSettings {
     );
 
     /**
-     * A cron expression has at least this many fields (seconds, minutes, hours, day-of-month, month, day-of-week), and the cron parser
-     * rejects anything shorter. An interval has at most two (a number and a unit, e.g. {@code 30 m}), so the field count tells the two
-     * apart.
-     */
-    private static final int MIN_CRON_FIELDS = 6;
-
-    /**
-     * Parses a value of {@link #SLM_RETENTION_SCHEDULE_SETTING}: a cron expression if it has at least {@link #MIN_CRON_FIELDS}
-     * fields, otherwise an interval such as {@code 1h}, mirroring how the schedule of an SLM policy is interpreted. Whichever it is
-     * decided to be, only that parser's error is reported.
+     * Runs the SLM retention task on a fixed interval instead of on the cron {@link #SLM_RETENTION_SCHEDULE_SETTING}, when set. The
+     * runs of an interval fall on a grid whose offset is derived from the cluster UUID, so the schedule does not restart when the master
+     * changes and different clusters run at different times rather than all at the same wall-clock time.
      * <p>
-     * Fields are counted with {@link Cron#FIELD_SEPARATORS}, exactly as the cron parser splits them. This must stay so: every value
-     * that was accepted as a cron expression before intervals were supported (e.g. one with a trailing newline as its last field) has
-     * to keep being accepted, because a setting that is already in the cluster state and later fails validation stops a node from
-     * applying cluster states.
-     *
-     * @throws IllegalArgumentException if the value is not a valid cron expression or a positive interval
+     * This is a separate setting from {@link #SLM_RETENTION_SCHEDULE_SETTING} on purpose: an older node that does not know this setting
+     * ignores it, whereas an older node would fail to apply a cluster state in which {@code slm.retention_schedule} held a value that is
+     * not a cron expression. That makes it safe to set while a cluster is being upgraded. Being new, it also carries no values that
+     * were valid before, so it can be validated strictly.
      */
-    public static SchedulerEngine.Schedule parseRetentionSchedule(String schedule) {
-        if (new StringTokenizer(schedule, Cron.FIELD_SEPARATORS).countTokens() >= MIN_CRON_FIELDS) {
-            return new CronSchedule(schedule);
-        }
-        return new TimeValueSchedule(TimeValue.parseTimeValue(schedule, SLM_RETENTION_SCHEDULE));
-    }
+    public static final Setting<TimeValue> SLM_RETENTION_INTERVAL_SETTING = new Setting<>(
+        SLM_RETENTION_INTERVAL,
+        "-1",
+        value -> TimeValue.parseTimeValue(value, SLM_RETENTION_INTERVAL),
+        new Setting.Validator<>() {
+            @Override
+            public void validate(TimeValue interval) {
+                if (interval.millis() != SLM_RETENTION_INTERVAL_DISABLED.millis() && interval.millis() <= 0) {
+                    throw new IllegalArgumentException(
+                        "["
+                            + SLM_RETENTION_INTERVAL
+                            + "] must be a positive time value, or [-1] to run retention according to ["
+                            + SLM_RETENTION_SCHEDULE
+                            + "], but was ["
+                            + interval.getStringRep()
+                            + "]"
+                    );
+                }
+            }
+
+            @Override
+            public void validate(TimeValue interval, Map<Setting<?>, Object> settings) {
+                final TimeValue minimum = (TimeValue) settings.get(SLM_MINIMUM_INTERVAL_SETTING);
+                if (interval.millis() != SLM_RETENTION_INTERVAL_DISABLED.millis() && interval.compareTo(minimum) < 0) {
+                    throw new IllegalArgumentException(
+                        "["
+                            + SLM_RETENTION_INTERVAL
+                            + "] ["
+                            + interval.getStringRep()
+                            + "] must not be less than ["
+                            + SLM_MINIMUM_INTERVAL
+                            + "] ["
+                            + minimum.getStringRep()
+                            + "]"
+                    );
+                }
+            }
+
+            @Override
+            public Iterator<Setting<?>> settings() {
+                return List.<Setting<?>>of(SLM_MINIMUM_INTERVAL_SETTING).iterator();
+            }
+        },
+        Setting.Property.Dynamic,
+        Setting.Property.NodeScope
+    );
+
+    /** The value of {@link #SLM_RETENTION_INTERVAL_SETTING} that means no interval is configured. */
+    public static final TimeValue SLM_RETENTION_INTERVAL_DISABLED = TimeValue.MINUS_ONE;
 
     public static final Setting<TimeValue> SLM_RETENTION_DURATION_SETTING = Setting.timeSetting(
         SLM_RETENTION_DURATION,

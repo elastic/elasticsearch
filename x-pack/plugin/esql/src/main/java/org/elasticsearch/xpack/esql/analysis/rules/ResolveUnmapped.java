@@ -324,7 +324,9 @@ public class ResolveUnmapped extends ParameterizedRule<LogicalPlan, LogicalPlan,
                     }
                     Attribute renamed = scope.stream().filter(column -> column.name().equals(from.name())).findFirst().orElse(null);
                     scope.remove(renamed);
-                    define(scope, renamed != null ? renamed.withName(alias.name()) : new UnresolvedAttribute(alias.source(), alias.name()));
+                    // A renamed name that is not resolved yet stays one under its new name
+                    boolean pending = renamed == null || renamed instanceof UnresolvedAttribute;
+                    define(scope, pending ? new UnresolvedAttribute(alias.source(), alias.name()) : renamed.withName(alias.name()));
                 }
             }
         }

@@ -3747,14 +3747,19 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                 evalFieldNames.add(f.name());
             }
             List<Attribute> allResolvedInputs = new ArrayList<>(initialInputs);
+            // What a child is looked up in: an earlier field that is not resolved yet is in here too, as an unresolved name, and
+            // hides the input column of its name. What is under such a name is only known once it is resolved.
+            List<Attribute> childScope = children ? new ArrayList<>(initialInputs) : allResolvedInputs;
             List<Alias> newFields = new ArrayList<>();
             boolean changed = false;
             for (Alias field : fields) {
                 Alias result = (Alias) field.transformUp(UnresolvedAttribute.class, ua -> {
-                    Expression resolved = orChildRead(resolveAttribute(ua, allResolvedInputs), ua, allResolvedInputs, children);
+                    Expression resolved = orChildRead(resolveAttribute(ua, allResolvedInputs), ua, childScope, children);
                     // If the unresolved attribute references another EVAL field, give it another opportunity to resolve
                     // in the next pass (after implicit casting has run). If we set customMessage() it won't try to resolve again
-                    if (resolved instanceof UnresolvedAttribute u && u.customMessage() && evalFieldNames.contains(ua.name())) {
+                    if (resolved instanceof UnresolvedAttribute u
+                        && u.customMessage()
+                        && (evalFieldNames.contains(ua.name()) || children && ChildReads.mayBeChild(ua, childScope))) {
                         return ua;
                     }
                     return resolved;
@@ -3773,6 +3778,10 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                         allResolvedInputs.remove(existing);
                     }
                     allResolvedInputs.add(result.toAttribute());
+                }
+                if (children) {
+                    childScope.removeIf(hidden -> hidden.name().equals(result.name()));
+                    childScope.add(result.toAttribute());
                 }
             }
             return changed ? newFields : null;

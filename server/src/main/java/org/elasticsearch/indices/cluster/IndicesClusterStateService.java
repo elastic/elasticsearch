@@ -129,10 +129,10 @@ public class IndicesClusterStateService extends AbstractLifecycleComponent imple
         Setting.Property.NodeScope
     );
 
-    /// How long a new copy of a shard waits for the shard lock before a warning is logged, which describes what is holding the lock, and
-    /// how often the warning is repeated after that while it is still waiting. It is independent of
-    /// [#SHARD_LOCK_RETRY_TIMEOUT_SETTING], so that waits that are slow enough to be a problem remain visible however long the timeout
-    /// is. The wait is polled every [#SHARD_LOCK_RETRY_INTERVAL_SETTING], so this is rounded down to a multiple of that.
+    /// How long a new copy of a shard waits for the shard lock before a warning is logged, and how often that warning is repeated while it
+    /// is still waiting. The warning describes what is holding the lock. This is independent of [#SHARD_LOCK_RETRY_TIMEOUT_SETTING], so
+    /// that waits that are slow enough to be a problem remain visible however long the timeout is. The wait is polled every
+    /// [#SHARD_LOCK_RETRY_INTERVAL_SETTING], so this is rounded down to a multiple of that.
     public static final Setting<TimeValue> SHARD_LOCK_RETRY_WARN_INTERVAL_SETTING = Setting.timeSetting(
         "indices.store.shard_lock_retry.warn_interval",
         TimeValue.timeValueSeconds(25),

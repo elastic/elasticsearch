@@ -640,12 +640,15 @@ public class PromqlCommand extends UnaryPlan implements TelemetryAware, Timestam
                                 }
                     }
                     if (binaryOperator instanceof VectorBinaryComparison comp) {
-                        if (comp.match() == VectorMatch.NONE && root.get() == false) {
+                        // With the time series metadata functions a comparison filters in place or joins like any operator.
+                        if (comp.match() == VectorMatch.NONE && root.get() == false && enableTsMetaFunctions == false) {
                             failures.add(
                                 fail(lp, "comparison operators are only supported at the top-level at this time [{}]", lp.sourceText())
                             );
                         }
-                        if (comp.match() == VectorMatch.NONE && comp.right() instanceof LiteralSelector == false) {
+                        if (comp.match() == VectorMatch.NONE
+                            && comp.right() instanceof LiteralSelector == false
+                            && enableTsMetaFunctions == false) {
                             failures.add(
                                 fail(
                                     lp,
@@ -1095,6 +1098,13 @@ public class PromqlCommand extends UnaryPlan implements TelemetryAware, Timestam
         LogicalPlan left = binaryOperator.left();
         LogicalPlan right = binaryOperator.right();
         if (usesWithoutGrouping(left) || usesWithoutGrouping(right)) {
+            return false;
+        }
+        // Without them a comparison compares a vector with a literal, and only at the top level: beside a scalar reading no
+        // source it stays one pipeline, beside anything else it joins.
+        if (binaryOperator.anyMatch(VectorBinaryComparison.class::isInstance)
+            && isConstantScalar(left) == false
+            && isConstantScalar(right) == false) {
             return false;
         }
         if (hasSourceBackedExpression(left) && hasSourceBackedExpression(right)) {

@@ -64,7 +64,9 @@ public class PromqlPlanSortTests extends AbstractPromqlPlanOptimizerTests {
         assumeTrue("sort below the top level requires the label container functions", containerFunctions());
         for (String query : List.of(
             "label_replace(sort(sum by (cluster) (network.bytes_in)), \"dst\", \"$1\", \"cluster\", \"(.*)\")",
-            "sort(network.bytes_in) > 100"
+            "sort(network.bytes_in) > 100",
+            "100 < sort_desc(network.bytes_in)",
+            "sort(network.bytes_in) > network.cost"
         )) {
             assertEquals(query, 1, planInstant(query).collect(OrderBy.class).size());
         }

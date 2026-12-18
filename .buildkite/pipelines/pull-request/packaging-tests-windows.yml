@@ -17,7 +17,7 @@ steps:
         agents:
           provider: gcp
           image: family/elasticsearch-{{matrix.image}}
-          machineType: n4d-standard-16
+          machineType: ${GCP_SPOT_MACHINE_FAMILY?}-standard-16
           diskType: hyperdisk-balanced
           diskSizeGb: 350
           preemptible: true

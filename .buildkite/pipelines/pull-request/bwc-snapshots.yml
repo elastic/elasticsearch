@@ -18,7 +18,7 @@ steps:
         agents:
           provider: gcp
           image: family/elasticsearch-ubuntu-2404
-          machineType: n4d-standard-16
+          machineType: ${GCP_SPOT_MACHINE_FAMILY?}-standard-16
           preemptible: true
           spotZones: '${GCP_SPOT_ZONES?}'
           diskType: hyperdisk-balanced
@@ -33,7 +33,7 @@ steps:
         agents:
           provider: gcp
           image: family/elasticsearch-ubuntu-2404
-          machineType: n4d-standard-16
+          machineType: ${GCP_SPOT_MACHINE_FAMILY?}-standard-16
           preemptible: true
           spotZones: '${GCP_SPOT_ZONES?}'
           diskType: hyperdisk-balanced
@@ -48,7 +48,7 @@ steps:
         agents:
           provider: gcp
           image: family/elasticsearch-ubuntu-2404
-          machineType: n4d-standard-16
+          machineType: ${GCP_SPOT_MACHINE_FAMILY?}-standard-16
           preemptible: true
           spotZones: '${GCP_SPOT_ZONES?}'
           diskType: hyperdisk-balanced
@@ -63,7 +63,7 @@ steps:
         agents:
           provider: gcp
           image: family/elasticsearch-ubuntu-2404
-          machineType: n4d-standard-16
+          machineType: ${GCP_SPOT_MACHINE_FAMILY?}-standard-16
           preemptible: true
           spotZones: '${GCP_SPOT_ZONES?}'
           diskType: hyperdisk-balanced
@@ -78,7 +78,7 @@ steps:
         agents:
           provider: gcp
           image: family/elasticsearch-ubuntu-2404
-          machineType: n4d-standard-16
+          machineType: ${GCP_SPOT_MACHINE_FAMILY?}-standard-16
           preemptible: true
           spotZones: '${GCP_SPOT_ZONES?}'
           diskType: hyperdisk-balanced
@@ -93,7 +93,7 @@ steps:
         agents:
           provider: gcp
           image: family/elasticsearch-ubuntu-2404
-          machineType: n4d-standard-16
+          machineType: ${GCP_SPOT_MACHINE_FAMILY?}-standard-16
           preemptible: true
           spotZones: '${GCP_SPOT_ZONES?}'
           diskType: hyperdisk-balanced

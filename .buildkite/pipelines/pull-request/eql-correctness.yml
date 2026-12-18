@@ -5,7 +5,7 @@ steps:
     agents:
       provider: gcp
       image: family/elasticsearch-ubuntu-2404
-      machineType: n4d-custom-32-98304
+      machineType: ${GCP_SPOT_MACHINE_FAMILY?}-custom-32-98304
       diskType: hyperdisk-balanced
       buildDirectory: /dev/shm/bk
       preemptible: true

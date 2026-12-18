@@ -12,7 +12,8 @@ steps:
         agents:
           provider: gcp
           image: family/elasticsearch-ubuntu-2404
-          machineType: n1-standard-32
+          machineType: ${GCP_SPOT_MACHINE_FAMILY?}-standard-32
+          diskType: hyperdisk-balanced
           buildDirectory: /dev/shm/bk
           preemptible: true
           spotZones: '${GCP_SPOT_ZONES?}'
@@ -32,7 +33,8 @@ steps:
         agents:
           provider: gcp
           image: family/elasticsearch-ubuntu-2404
-          machineType: n1-standard-32
+          machineType: ${GCP_SPOT_MACHINE_FAMILY?}-standard-32
+          diskType: hyperdisk-balanced
           buildDirectory: /dev/shm/bk
           preemptible: true
           spotZones: '${GCP_SPOT_ZONES?}'
@@ -52,7 +54,8 @@ steps:
         agents:
           provider: gcp
           image: family/elasticsearch-ubuntu-2404
-          machineType: n1-standard-32
+          machineType: ${GCP_SPOT_MACHINE_FAMILY?}-standard-32
+          diskType: hyperdisk-balanced
           buildDirectory: /dev/shm/bk
           preemptible: true
           spotZones: '${GCP_SPOT_ZONES?}'
@@ -72,7 +75,8 @@ steps:
         agents:
           provider: gcp
           image: family/elasticsearch-ubuntu-2404
-          machineType: n1-standard-32
+          machineType: ${GCP_SPOT_MACHINE_FAMILY?}-standard-32
+          diskType: hyperdisk-balanced
           buildDirectory: /dev/shm/bk
           preemptible: true
           spotZones: '${GCP_SPOT_ZONES?}'
@@ -92,7 +96,8 @@ steps:
         agents:
           provider: gcp
           image: family/elasticsearch-ubuntu-2404
-          machineType: n1-standard-32
+          machineType: ${GCP_SPOT_MACHINE_FAMILY?}-standard-32
+          diskType: hyperdisk-balanced
           buildDirectory: /dev/shm/bk
           preemptible: true
           spotZones: '${GCP_SPOT_ZONES?}'
@@ -112,7 +117,8 @@ steps:
         agents:
           provider: gcp
           image: family/elasticsearch-ubuntu-2404
-          machineType: n1-standard-32
+          machineType: ${GCP_SPOT_MACHINE_FAMILY?}-standard-32
+          diskType: hyperdisk-balanced
           buildDirectory: /dev/shm/bk
           preemptible: true
           spotZones: '${GCP_SPOT_ZONES?}'
@@ -132,7 +138,8 @@ steps:
         agents:
           provider: gcp
           image: family/elasticsearch-ubuntu-2404
-          machineType: n1-standard-32
+          machineType: ${GCP_SPOT_MACHINE_FAMILY?}-standard-32
+          diskType: hyperdisk-balanced
           buildDirectory: /dev/shm/bk
           preemptible: true
           spotZones: '${GCP_SPOT_ZONES?}'
@@ -152,7 +159,8 @@ steps:
         agents:
           provider: gcp
           image: family/elasticsearch-ubuntu-2404
-          machineType: n1-standard-32
+          machineType: ${GCP_SPOT_MACHINE_FAMILY?}-standard-32
+          diskType: hyperdisk-balanced
           buildDirectory: /dev/shm/bk
           preemptible: true
           spotZones: '${GCP_SPOT_ZONES?}'
@@ -172,7 +180,8 @@ steps:
         agents:
           provider: gcp
           image: family/elasticsearch-ubuntu-2404
-          machineType: n1-standard-32
+          machineType: ${GCP_SPOT_MACHINE_FAMILY?}-standard-32
+          diskType: hyperdisk-balanced
           buildDirectory: /dev/shm/bk
           preemptible: true
           spotZones: '${GCP_SPOT_ZONES?}'
@@ -192,7 +201,8 @@ steps:
         agents:
           provider: gcp
           image: family/elasticsearch-ubuntu-2404
-          machineType: n1-standard-32
+          machineType: ${GCP_SPOT_MACHINE_FAMILY?}-standard-32
+          diskType: hyperdisk-balanced
           buildDirectory: /dev/shm/bk
           preemptible: true
           spotZones: '${GCP_SPOT_ZONES?}'
@@ -212,7 +222,8 @@ steps:
         agents:
           provider: gcp
           image: family/elasticsearch-ubuntu-2404
-          machineType: n1-standard-32
+          machineType: ${GCP_SPOT_MACHINE_FAMILY?}-standard-32
+          diskType: hyperdisk-balanced
           buildDirectory: /dev/shm/bk
           preemptible: true
           spotZones: '${GCP_SPOT_ZONES?}'
@@ -232,7 +243,8 @@ steps:
         agents:
           provider: gcp
           image: family/elasticsearch-ubuntu-2404
-          machineType: n1-standard-32
+          machineType: ${GCP_SPOT_MACHINE_FAMILY?}-standard-32
+          diskType: hyperdisk-balanced
           buildDirectory: /dev/shm/bk
           preemptible: true
           spotZones: '${GCP_SPOT_ZONES?}'
@@ -252,7 +264,8 @@ steps:
         agents:
           provider: gcp
           image: family/elasticsearch-ubuntu-2404
-          machineType: n1-standard-32
+          machineType: ${GCP_SPOT_MACHINE_FAMILY?}-standard-32
+          diskType: hyperdisk-balanced
           buildDirectory: /dev/shm/bk
           preemptible: true
           spotZones: '${GCP_SPOT_ZONES?}'
@@ -272,7 +285,8 @@ steps:
         agents:
           provider: gcp
           image: family/elasticsearch-ubuntu-2404
-          machineType: n1-standard-32
+          machineType: ${GCP_SPOT_MACHINE_FAMILY?}-standard-32
+          diskType: hyperdisk-balanced
           buildDirectory: /dev/shm/bk
           preemptible: true
           spotZones: '${GCP_SPOT_ZONES?}'
@@ -292,7 +306,8 @@ steps:
         agents:
           provider: gcp
           image: family/elasticsearch-ubuntu-2404
-          machineType: n1-standard-32
+          machineType: ${GCP_SPOT_MACHINE_FAMILY?}-standard-32
+          diskType: hyperdisk-balanced
           buildDirectory: /dev/shm/bk
           preemptible: true
           spotZones: '${GCP_SPOT_ZONES?}'
@@ -312,7 +327,8 @@ steps:
         agents:
           provider: gcp
           image: family/elasticsearch-ubuntu-2404
-          machineType: n1-standard-32
+          machineType: ${GCP_SPOT_MACHINE_FAMILY?}-standard-32
+          diskType: hyperdisk-balanced
           buildDirectory: /dev/shm/bk
           preemptible: true
           spotZones: '${GCP_SPOT_ZONES?}'
@@ -332,7 +348,8 @@ steps:
         agents:
           provider: gcp
           image: family/elasticsearch-ubuntu-2404
-          machineType: n1-standard-32
+          machineType: ${GCP_SPOT_MACHINE_FAMILY?}-standard-32
+          diskType: hyperdisk-balanced
           buildDirectory: /dev/shm/bk
           preemptible: true
           spotZones: '${GCP_SPOT_ZONES?}'
@@ -352,7 +369,8 @@ steps:
         agents:
           provider: gcp
           image: family/elasticsearch-ubuntu-2404
-          machineType: n1-standard-32
+          machineType: ${GCP_SPOT_MACHINE_FAMILY?}-standard-32
+          diskType: hyperdisk-balanced
           buildDirectory: /dev/shm/bk
           preemptible: true
           spotZones: '${GCP_SPOT_ZONES?}'
@@ -372,7 +390,8 @@ steps:
         agents:
           provider: gcp
           image: family/elasticsearch-ubuntu-2404
-          machineType: n1-standard-32
+          machineType: ${GCP_SPOT_MACHINE_FAMILY?}-standard-32
+          diskType: hyperdisk-balanced
           buildDirectory: /dev/shm/bk
           preemptible: true
           spotZones: '${GCP_SPOT_ZONES?}'
@@ -392,7 +411,8 @@ steps:
         agents:
           provider: gcp
           image: family/elasticsearch-ubuntu-2404
-          machineType: n1-standard-32
+          machineType: ${GCP_SPOT_MACHINE_FAMILY?}-standard-32
+          diskType: hyperdisk-balanced
           buildDirectory: /dev/shm/bk
           preemptible: true
           spotZones: '${GCP_SPOT_ZONES?}'
@@ -412,7 +432,8 @@ steps:
         agents:
           provider: gcp
           image: family/elasticsearch-ubuntu-2404
-          machineType: n1-standard-32
+          machineType: ${GCP_SPOT_MACHINE_FAMILY?}-standard-32
+          diskType: hyperdisk-balanced
           buildDirectory: /dev/shm/bk
           preemptible: true
           spotZones: '${GCP_SPOT_ZONES?}'
@@ -432,7 +453,8 @@ steps:
         agents:
           provider: gcp
           image: family/elasticsearch-ubuntu-2404
-          machineType: n1-standard-32
+          machineType: ${GCP_SPOT_MACHINE_FAMILY?}-standard-32
+          diskType: hyperdisk-balanced
           buildDirectory: /dev/shm/bk
           preemptible: true
           spotZones: '${GCP_SPOT_ZONES?}'
@@ -452,7 +474,8 @@ steps:
         agents:
           provider: gcp
           image: family/elasticsearch-ubuntu-2404
-          machineType: n1-standard-32
+          machineType: ${GCP_SPOT_MACHINE_FAMILY?}-standard-32
+          diskType: hyperdisk-balanced
           buildDirectory: /dev/shm/bk
           preemptible: true
           spotZones: '${GCP_SPOT_ZONES?}'
@@ -472,7 +495,8 @@ steps:
         agents:
           provider: gcp
           image: family/elasticsearch-ubuntu-2404
-          machineType: n1-standard-32
+          machineType: ${GCP_SPOT_MACHINE_FAMILY?}-standard-32
+          diskType: hyperdisk-balanced
           buildDirectory: /dev/shm/bk
           preemptible: true
           spotZones: '${GCP_SPOT_ZONES?}'
@@ -492,7 +516,8 @@ steps:
         agents:
           provider: gcp
           image: family/elasticsearch-ubuntu-2404
-          machineType: n1-standard-32
+          machineType: ${GCP_SPOT_MACHINE_FAMILY?}-standard-32
+          diskType: hyperdisk-balanced
           buildDirectory: /dev/shm/bk
           preemptible: true
           spotZones: '${GCP_SPOT_ZONES?}'
@@ -512,7 +537,8 @@ steps:
         agents:
           provider: gcp
           image: family/elasticsearch-ubuntu-2404
-          machineType: n1-standard-32
+          machineType: ${GCP_SPOT_MACHINE_FAMILY?}-standard-32
+          diskType: hyperdisk-balanced
           buildDirectory: /dev/shm/bk
           preemptible: true
           spotZones: '${GCP_SPOT_ZONES?}'
@@ -532,7 +558,8 @@ steps:
         agents:
           provider: gcp
           image: family/elasticsearch-ubuntu-2404
-          machineType: n1-standard-32
+          machineType: ${GCP_SPOT_MACHINE_FAMILY?}-standard-32
+          diskType: hyperdisk-balanced
           buildDirectory: /dev/shm/bk
           preemptible: true
           spotZones: '${GCP_SPOT_ZONES?}'
@@ -552,7 +579,8 @@ steps:
         agents:
           provider: gcp
           image: family/elasticsearch-ubuntu-2404
-          machineType: n1-standard-32
+          machineType: ${GCP_SPOT_MACHINE_FAMILY?}-standard-32
+          diskType: hyperdisk-balanced
           buildDirectory: /dev/shm/bk
           preemptible: true
           spotZones: '${GCP_SPOT_ZONES?}'

@@ -359,6 +359,20 @@ public class ListExpanderTests extends ListReadTestCase {
             expectThrows(IllegalArgumentException.class, expander::hasMore);
             expectThrows(IllegalStateException.class, expander::hasMore);
         }
+        // A refusal of nextBatch itself: the row group says it has one row, and its page starts two.
+        Map<String, PageReader> twoRows = Map.of(
+            "x",
+            pages(v1(reps(0, 0), defs(VALUE, VALUE), 1)),
+            "y",
+            pages(v1(reps(0, 0), defs(VALUE, VALUE), 1))
+        );
+        try (
+            ListExpander expander = expander(plan(), leaf -> twoRows.get(leaf.getPath()[leaf.getPath().length - 1]), 1, 100, blockFactory)
+        ) {
+            expectThrows(IllegalArgumentException.class, () -> expander.nextBatch(64));
+            expectThrows(IllegalStateException.class, () -> expander.read(blockFactory));
+            expectThrows(IllegalStateException.class, expander::hasMore);
+        }
     }
 
     public void testChildrenDisagreeingOnEntryCountsFail() {

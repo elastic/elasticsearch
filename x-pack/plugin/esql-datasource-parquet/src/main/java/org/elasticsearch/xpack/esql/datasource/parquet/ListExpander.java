@@ -161,9 +161,7 @@ final class ListExpander implements Releasable {
     private final List<Child> children = new ArrayList<>();
     /** The leaf that drives the batches. */
     private final Leaf reference;
-    /** The leaves other than {@link #reference}, which are checked against it. */
-    private final List<Leaf> others;
-    /** The children other than {@link #reference}. */
+    /** The leaves other than {@link #reference}, which are checked against it: children all, as it is a child when any is read. */
     private final List<Child> otherChildren;
     /** The child read for each field of the plan that has one. */
     private final Child[] childOf;
@@ -208,7 +206,6 @@ final class ListExpander implements Releasable {
         this.childOf = new Child[plan.fields().size()];
         try {
             this.reference = readLeaves(pages, breaker, coercionWarnings, informationalWarningSink);
-            this.others = leaves.stream().filter(leaf -> leaf != reference).toList();
             this.otherChildren = children.stream().filter(child -> child != reference).toList();
             long expected = reference.pages.getTotalValueCount();
             for (Leaf child : leaves) {
@@ -336,7 +333,7 @@ final class ListExpander implements Releasable {
 
     private void checkAllRowsRead() {
         // The reference read on to find no page left. A page that another leaf still has is past that leaf's count.
-        for (Leaf leaf : others) {
+        for (Leaf leaf : otherChildren) {
             try {
                 leaf.readOn();
             } catch (RuntimeException e) {
@@ -378,10 +375,13 @@ final class ListExpander implements Releasable {
             if (continuesRow == false) {
                 reference.pages.rowStarts().rowOfEach(rowOf, entries);
             }
+            // Each child is checked as soon as it is read, so that a child that disagrees fails before the next is decoded.
             for (Child child : children) {
                 blocks[child.slot] = child.read(blockFactory);
+                if (child != reference) {
+                    checkRowStarts(child);
+                }
             }
-            otherChildren.forEach(this::checkRowStarts);
             otherChildren.forEach(this::checkMissingElements);
             plan.sharedStructs().forEach(this::checkSharedStruct);
             checkListsWithoutElements();

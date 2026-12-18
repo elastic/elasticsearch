@@ -1075,9 +1075,9 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
     }
 
     /**
-     * Only the optimized iterator expands; a read that would use the baseline one is refused. So is a read that expands
-     * together with a pushed filter or a sort's threshold, a row limit or {@code skip_row}, and one whose projection names
-     * the list or a field of its element that is not among the children to read.
+     * Only the optimized iterator expands; a read that would use the baseline one is refused. So is a read with a pushed
+     * filter or a sort's threshold on the list or a name below it, and one whose projection names the list or a field of its
+     * element that is not among the children to read.
      */
     @Override
     public ParquetFormatReader withExpansion(List<DatasetField> columns) {
@@ -2723,7 +2723,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
         }
         if (expansion != null) {
             // A condition on a name below the list must not bind to a top-level column of the same dotted name, read or not.
-            for (String name : pruningExpressions.predicateColumnNames()) {
+            for (String name : pruningExpressions.referencedColumnNames()) {
                 if (expansion.covers(name)) {
                     boundPhysicalPaths.put(name, null);
                 }
@@ -3518,10 +3518,16 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
             boolean useOptimized = optimizedReader && forceBaselinePath == false;
             ExpansionPlan.Resolved resolvedExpansion = ExpansionPlan.Resolved.NONE;
             if (expansion != null) {
-                checkExpansion(useOptimized, projectedColumns, rowLimit, errorPolicy);
+                checkExpansion(useOptimized, projectedColumns);
                 String fileLocation = safeObjectName(object.path());
                 // Only the children that are projected are decoded: one that is asked for and not read cannot fail the read.
-                resolvedExpansion = ExpansionPlan.resolve(parquetSchema, expansion.reading(projectedColumns), fileLocation);
+                resolvedExpansion = ExpansionPlan.resolve(
+                    parquetSchema,
+                    expansion.reading(projectedColumns),
+                    fileLocation,
+                    declaredTypeColumns,
+                    declaredDateFormats
+                );
                 // Once for each split of the file, and the query is told through its warnings: not for the node's log.
                 resolvedExpansion.nullReasons().forEach(reason -> logger.debug("In [{}], {}", fileLocation, reason));
             }
@@ -3583,9 +3589,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
                 List<BlockMetaData> blocks = reader.getRowGroups();
                 boolean[] pruningSurvivors = computePruningSurvivors(reader, blocks, pruningPredicate);
                 // The count depends on the list even though no column of it is read. A file that gives no row has none to warn of.
-                if (resolvedExpansion.nullReasons().isEmpty() == false && rowCount(blocks, pruningSurvivors) > 0) {
-                    warnReadsNull(safeObjectName(object.path()), resolvedExpansion.nullReasons(), warningSink);
-                }
+                warnReadsNull(safeObjectName(object.path()), nullReasonsWithRows(resolvedExpansion, blocks, pruningSurvivors), warningSink);
                 if (counters != null && pruningSurvivors != null) {
                     for (boolean kept : pruningSurvivors) {
                         counters.addRowGroupFiltered(kept);
@@ -3697,9 +3701,8 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
             declaredTypeColumns,
             errorPolicy,
             // A file that gives no row has no row whose list reads null, as on the read that needs no columns.
-            resolvedExpansion.nullReasons().isEmpty() || rowCount(blocks, pruningSurvivors) > 0
-                ? resolvedExpansion.nullReasons()
-                : List.of(),
+            nullReasonsWithRows(resolvedExpansion, blocks, pruningSurvivors),
+            resolvedExpansion.unconvertible(),
             warningSink
         );
         if (dropReason != null) {
@@ -4690,8 +4693,11 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
         return encodings.isEmpty();
     }
 
-    /** Refuses what an expanding read would answer wrongly. */
-    private void checkExpansion(boolean useOptimized, @Nullable List<String> projectedColumns, int rowLimit, ErrorPolicy errorPolicy) {
+    /**
+     * Refuses what an expanding read would answer wrongly. A name below the list is taken for a field of an element by the
+     * name alone, as {@link ExpansionRequest#covers} says: what it means must not change with what a file happens to hold.
+     */
+    private void checkExpansion(boolean useOptimized, @Nullable List<String> projectedColumns) {
         String list = expansion.column();
         if (useOptimized == false) {
             throw new IllegalStateException("the baseline Parquet iterator cannot expand [" + list + "]");
@@ -4706,14 +4712,32 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
                 );
             }
         }
-        if (pushedExpressions != null || FilterCompat.isFilteringRequired(pushedFilter) || dynamicThreshold != null) {
-            throw new IllegalStateException("a filter cannot be pushed to a read that expands [" + list + "]");
+        if (pushedExpressions != null) {
+            for (String name : pushedExpressions.referencedColumnNames()) {
+                if (expansion.covers(name)) {
+                    throw new IllegalStateException("a filter on [" + name + "] cannot be pushed to a read that expands [" + list + "]");
+                }
+            }
         }
-        if (rowLimit != NO_LIMIT) {
-            throw new IllegalStateException("a row limit cannot be pushed to a read that expands [" + list + "]");
+        if (pushedFilter instanceof FilterCompat.FilterPredicateCompat parquetFilter) {
+            for (ColumnPath column : FilterColumns.of(parquetFilter.getFilterPredicate())) {
+                if (expansion.covers(column.toDotString())) {
+                    throw new IllegalStateException(
+                        "a filter on [" + column.toDotString() + "] cannot be pushed to a read that expands [" + list + "]"
+                    );
+                }
+            }
+        } else if (FilterCompat.isFilteringRequired(pushedFilter)) {
+            // Its columns cannot be listed, so it cannot be shown to leave the list alone.
+            throw new IllegalStateException("a filter that is not a predicate cannot be pushed to a read that expands [" + list + "]");
         }
-        if (errorPolicy.mode() == ErrorPolicy.Mode.SKIP_ROW) {
-            throw new IllegalStateException("a read that expands [" + list + "] cannot skip rows");
+        if (dynamicThreshold != null) {
+            String name = dynamicThreshold.columnName();
+            if (expansion.covers(name)) {
+                throw new IllegalStateException(
+                    "a sort's threshold on [" + name + "] cannot be pushed to a read that expands [" + list + "]"
+                );
+            }
         }
     }
 
@@ -5640,12 +5664,12 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
         Set<String> declaredTypeColumns,
         ErrorPolicy errorPolicy,
         List<String> otherNullDetails,
+        List<ExpansionPlan.Unconvertible> unconvertibleChildren,
         @Nullable Consumer<String> warningSink
     ) {
         MessageType fullSchema = reader.getFileMetaData().getSchema();
         List<String> nullDetails = new ArrayList<>(otherNullDetails);
-        SkipWarnings dropWarnings = null;
-        String dropReason = null;
+        List<ExpansionPlan.Unconvertible> unconvertible = new ArrayList<>();
         for (int i = 0; i < attributes.size(); i++) {
             if (columnInfos[i] == null) {
                 continue;
@@ -5661,39 +5685,54 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
             DataType actualInFile = convertParquetTypeToEsql(resolved);
             // The lossy-narrowing coercion escape is reserved for DECLARED columns; an inferred target may only widen.
             boolean declared = declaredTypeColumns.contains(attr.name());
-            boolean declaredCoercible = declared && supportsParquetDeclaredCoercion(actualInFile, attr.dataType());
-            if (plannerTypeCompatibleWithFileDerivedType(attr.dataType(), actualInFile) == false && declaredCoercible == false) {
-                String outcome = "returning null";
-                if (declared && errorPolicy.isStrict()) {
-                    DeclaredTypeCoercions.onUncoercibleColumn(attr.name(), fileLocation, actualInFile, attr.dataType(), null);
-                } else if (declared && errorPolicy.mode() == ErrorPolicy.Mode.SKIP_ROW) {
-                    if (dropWarnings == null) {
-                        dropWarnings = new SkipWarnings(DeclaredTypeCoercions.uncoercibleColumnsDropSummary(fileLocation), warningSink);
-                    }
-                    DeclaredTypeCoercions.onUncoercibleColumn(attr.name(), fileLocation, actualInFile, attr.dataType(), dropWarnings);
-                    if (dropReason == null) {
-                        dropReason = DeclaredTypeCoercions.uncoercibleColumnDetail(attr.name(), actualInFile, attr.dataType());
-                    }
-                    outcome = "skipping the file's rows";
-                } else {
-                    nullDetails.add(DeclaredTypeCoercions.uncoercibleColumnDetail(attr.name(), actualInFile, attr.dataType()));
-                }
-                logger.warn(
-                    "Column [{}] in [{}] is [{}] in the file, [{}] in the query; {}",
-                    attr.name(),
-                    fileLocation,
-                    actualInFile.typeName(),
-                    attr.dataType().typeName(),
-                    outcome
-                );
+            if (readableAs(attr.dataType(), actualInFile, declared) == false) {
+                unconvertible.add(new ExpansionPlan.Unconvertible(attr.name(), actualInFile, attr.dataType(), declared));
                 columnInfos[i] = null;
             }
+        }
+        // A child of an expanded list with a declared type follows the same rule as a column outside the list.
+        unconvertible.addAll(unconvertibleChildren);
+        SkipWarnings dropWarnings = null;
+        String dropReason = null;
+        for (ExpansionPlan.Unconvertible column : unconvertible) {
+            String outcome = "returning null";
+            if (column.declared() && errorPolicy.isStrict()) {
+                DeclaredTypeCoercions.onUncoercibleColumn(column.name(), fileLocation, column.inFile(), column.wanted(), null);
+            } else if (column.declared() && errorPolicy.mode() == ErrorPolicy.Mode.SKIP_ROW) {
+                if (dropWarnings == null) {
+                    dropWarnings = new SkipWarnings(DeclaredTypeCoercions.uncoercibleColumnsDropSummary(fileLocation), warningSink);
+                }
+                DeclaredTypeCoercions.onUncoercibleColumn(column.name(), fileLocation, column.inFile(), column.wanted(), dropWarnings);
+                if (dropReason == null) {
+                    dropReason = DeclaredTypeCoercions.uncoercibleColumnDetail(column.name(), column.inFile(), column.wanted());
+                }
+                outcome = "skipping the file's rows";
+            } else {
+                nullDetails.add(DeclaredTypeCoercions.uncoercibleColumnDetail(column.name(), column.inFile(), column.wanted()));
+            }
+            logger.warn(
+                "Column [{}] in [{}] is [{}] in the file, [{}] in the query; {}",
+                column.name(),
+                fileLocation,
+                column.inFile().typeName(),
+                column.wanted().typeName(),
+                outcome
+            );
         }
         // Only if no declared column drops the file's rows: a column of rows that never reach the page does not read null.
         if (dropReason == null) {
             warnReadsNull(fileLocation, nullDetails, warningSink);
         }
         return dropReason;
+    }
+
+    /** Why the list or a child reads null, for a file that gives rows; a file that gives none has no row to warn of. */
+    private static List<String> nullReasonsWithRows(
+        ExpansionPlan.Resolved expansion,
+        List<BlockMetaData> blocks,
+        @Nullable boolean[] pruningSurvivors
+    ) {
+        return expansion.nullReasons().isEmpty() || rowCount(blocks, pruningSurvivors) == 0 ? List.of() : expansion.nullReasons();
     }
 
     private static void warnReadsNull(String fileLocation, List<String> details, @Nullable Consumer<String> warningSink) {
@@ -5730,6 +5769,15 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
     static boolean plannerTypeCompatibleWithFileDerivedType(DataType planner, DataType fileDerived) {
         DataType unified = EsqlDataTypeConverter.commonType(planner, fileDerived);
         return unified != null && unified.equals(planner);
+    }
+
+    /**
+     * Whether a column that the file has as {@code inFile} can be read as {@code wanted}: by widening, or, when the dataset
+     * declares the column's type, by any conversion a declared type allows. One rule for a column and for a child of an
+     * expanded list.
+     */
+    static boolean readableAs(DataType wanted, DataType inFile, boolean declared) {
+        return plannerTypeCompatibleWithFileDerivedType(wanted, inFile) || (declared && supportsParquetDeclaredCoercion(inFile, wanted));
     }
 
     /**
@@ -5965,6 +6013,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
                 columnInfos,
                 declaredTypeColumns,
                 errorPolicy,
+                List.of(),
                 List.of(),
                 warningSink
             );

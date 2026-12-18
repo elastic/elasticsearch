@@ -282,6 +282,15 @@ public class DatasetExpansionRefusalTests extends AbstractLogicalPlanOptimizerTe
         );
     }
 
+    /** A list column whose name in the file is another column's name in the query is refused. */
+    public void testListColumnNamedInTheFileLikeAnotherColumn() {
+        // id is code in the file, so only its name in the query clashes
+        assertRefused(
+            withRenames(analyze("FROM ds | NESTED_EXPAND items | KEEP items.sku"), Map.of("items", "id", "id", "code")),
+            "[NESTED_EXPAND items] cannot expand [items]: its name in the dataset is [id], which the column [id] also uses"
+        );
+    }
+
     /** The second expansion is named as the query names it, after a rename. */
     public void testTwoColumnsAfterARename() {
         assertRefused(

@@ -1,0 +1,282 @@
+/*
+ * Copyright Elasticsearch B.V. and/or licensed to Elasticsearch B.V. under one
+ * or more contributor license agreements. Licensed under the Elastic License
+ * 2.0; you may not use this file except in compliance with the Elastic License
+ * 2.0.
+ */
+
+package org.elasticsearch.xpack.esql.action;
+
+import org.apache.parquet.example.data.Group;
+import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.plugins.Plugin;
+import org.elasticsearch.test.ESIntegTestCase;
+import org.elasticsearch.xpack.esql.datasource.parquet.ParquetDataSourcePlugin;
+import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
+import org.elasticsearch.xpack.esql.plugin.QueryPragmas;
+
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collection;
+import java.util.List;
+import java.util.Map;
+
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.getValuesList;
+import static org.elasticsearch.xpack.esql.action.EsqlQueryRequest.syncEsqlQueryRequest;
+import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.hasSize;
+import static org.hamcrest.Matchers.notNullValue;
+
+/**
+ * {@code NESTED_EXPAND} of a Parquet list of structs on two data nodes, over datasets of several files, so that each node
+ * reads some of them and gets the expansion in its plan from the coordinator.
+ */
+@ESIntegTestCase.ClusterScope(numDataNodes = 2)
+public class ExternalParquetNestedExpandDistributedIT extends AbstractExternalDataSourceIT {
+
+    private static final String ITEMS = """
+        optional group items (LIST) {
+          repeated group list {
+            optional group element {
+              optional binary sku (UTF8);
+              optional int64 qty;
+            }
+          }
+        }
+        """;
+
+    @Override
+    protected Collection<Class<? extends Plugin>> formatPlugins() {
+        return List.of(ParquetDataSourcePlugin.class);
+    }
+
+    @Override
+    protected QueryPragmas getPragmas() {
+        return QueryPragmas.EMPTY;
+    }
+
+    /** Row {@code r} of a file has {@code r % 3} elements; element {@code k} of row {@code id} has {@code qty = id * 10 + k}. */
+    public void testOneRowPerElementAcrossFiles() throws Exception {
+        Path dir = createTempDir().resolve("across");
+        Files.createDirectories(dir);
+        int files = 6;
+        int rowsPerFile = 10;
+        List<List<Object>> expected = new ArrayList<>();
+        for (int f = 0; f < files; f++) {
+            int base = f * rowsPerFile;
+            writeParquet(
+                dir.resolve("part-" + f + ".parquet"),
+                "message m { required int64 id; " + ITEMS + " }",
+                rowsPerFile,
+                1024,
+                (g, r) -> {
+                    long id = base + r;
+                    g.add("id", id);
+                    addItems(g, id, r % 3);
+                }
+            );
+            for (int r = 0; r < rowsPerFile; r++) {
+                long id = base + r;
+                if (r % 3 == 0) {
+                    expected.add(row(id, null));
+                }
+                for (int k = 0; k < r % 3; k++) {
+                    expected.add(row(id, id * 10 + k));
+                }
+            }
+        }
+        String dataset = registerDataset("across", glob(dir), Map.of());
+        assertRows("FROM " + dataset + " | NESTED_EXPAND items | SORT id, items.qty | KEEP id, items.qty | LIMIT 1000", expected);
+        assertRows("FROM " + dataset + " | NESTED_EXPAND items | STATS c = COUNT(*)", List.of(List.of((long) expected.size())));
+        assertRows(
+            "FROM " + dataset + " | NESTED_EXPAND items | WHERE items.qty IS NOT NULL | STATS c = COUNT(*)",
+            List.of(List.of(expected.stream().filter(r -> r.get(1) != null).count()))
+        );
+    }
+
+    /**
+     * Some files have a column {@code b} that the others lack, and a condition on {@code id} is given to the reader. Each
+     * file's columns are matched to the scan's by name, although the expansion changed the scan's columns.
+     */
+    public void testFilesWithOtherColumnsAndAConditionOnAParentColumn() throws Exception {
+        Path dir = createTempDir().resolve("other_columns");
+        Files.createDirectories(dir);
+        List<List<Object>> expected = new ArrayList<>();
+        for (int f = 0; f < 4; f++) {
+            boolean hasB = f % 2 == 0;
+            int base = f * 10;
+            String b = "b" + f;
+            String schema = "message m { required int64 id; " + (hasB ? "optional binary b (UTF8); " : "") + ITEMS + " }";
+            writeParquet(dir.resolve("part-" + f + ".parquet"), schema, 10, 1024, (g, r) -> {
+                long id = base + r;
+                g.add("id", id);
+                if (hasB) {
+                    g.add("b", b);
+                }
+                addItems(g, id, 2);
+            });
+            for (int r = 0; r < 10; r++) {
+                long id = base + r;
+                if (id > 5) {
+                    expected.add(row(id, hasB ? b : null, id * 10));
+                    expected.add(row(id, hasB ? b : null, id * 10 + 1));
+                }
+            }
+        }
+        String dataset = registerDataset("other_columns", glob(dir), Map.of("schema_resolution", "union_by_name"));
+        String before = "FROM " + dataset + " | WHERE id > 5 | NESTED_EXPAND items";
+        String after = "FROM " + dataset + " | NESTED_EXPAND items | WHERE id > 5";
+        for (String start : List.of(before, after)) {
+            assertRows(start + " | SORT id, items.qty | KEEP id, b, items.qty | LIMIT 1000", expected);
+            // No element column is read, so the scan reads only b
+            assertRows(start + " | STATS c = COUNT(*) BY b | SORT b", List.of(row(8L, "b0"), row(20L, "b2"), row(40L, null)));
+        }
+    }
+
+    /** A file without the list gives one row for each of its rows, with null element columns. */
+    public void testAFileWithoutTheList() throws Exception {
+        Path dir = createTempDir().resolve("no_list");
+        Files.createDirectories(dir);
+        writeParquet(dir.resolve("part-0.parquet"), "message m { required int64 id; " + ITEMS + " }", 3, 1024, (g, r) -> {
+            g.add("id", (long) r);
+            addItems(g, r, 2);
+        });
+        writeParquet(dir.resolve("part-1.parquet"), "message m { required int64 id; }", 3, 1024, (g, r) -> g.add("id", 10L + r));
+        String dataset = registerDataset("no_list", glob(dir), Map.of("schema_resolution", "union_by_name"));
+        List<List<Object>> expected = List.of(
+            row(0L, 0L),
+            row(0L, 1L),
+            row(1L, 10L),
+            row(1L, 11L),
+            row(2L, 20L),
+            row(2L, 21L),
+            row(10L, null),
+            row(11L, null),
+            row(12L, null)
+        );
+        assertRows("FROM " + dataset + " | NESTED_EXPAND items | SORT id, items.qty | KEEP id, items.qty", expected);
+    }
+
+    /**
+     * The first file has only empty lists. Each of its rows still gives a row, so a limit is met from it alone. With a
+     * condition on an element column above the expansion, the rows come from the other files.
+     */
+    public void testAFirstFileOfEmptyListsUnderALimit() throws Exception {
+        Path dir = createTempDir().resolve("empty_first");
+        Files.createDirectories(dir);
+        writeParquet(dir.resolve("part-0.parquet"), "message m { required int64 id; " + ITEMS + " }", 20, 1024, (g, r) -> {
+            g.add("id", (long) r);
+            g.addGroup("items");
+        });
+        for (int f = 1; f < 3; f++) {
+            int base = f * 100;
+            writeParquet(dir.resolve("part-" + f + ".parquet"), "message m { required int64 id; " + ITEMS + " }", 5, 1024, (g, r) -> {
+                g.add("id", (long) base + r);
+                addItems(g, base + r, 1);
+            });
+        }
+        String dataset = registerDataset("empty_first", glob(dir), Map.of());
+        for (int limit : new int[] { 5, 20, 25, 30, 40 }) {
+            List<List<Object>> rows = rows("FROM " + dataset + " | NESTED_EXPAND items | LIMIT " + limit + " | KEEP id, items.qty");
+            assertThat("limit " + limit, rows, hasSize(Math.min(limit, 30)));
+        }
+        List<List<Object>> withQty = rows(
+            "FROM " + dataset + " | NESTED_EXPAND items | WHERE items.qty IS NOT NULL | LIMIT 5 | KEEP items.qty"
+        );
+        assertThat(withQty, hasSize(5));
+        for (List<Object> row : withQty) {
+            assertThat(row.getFirst(), notNullValue());
+        }
+    }
+
+    /** Two files give the element field {@code qty} different types. */
+    public void testFilesThatDisagreeOnAnElementFieldsType() throws Exception {
+        Path dir = createTempDir().resolve("widened");
+        Files.createDirectories(dir);
+        writeParquet(dir.resolve("part-0.parquet"), itemsWithQty("int32"), 2, 1024, (g, r) -> {
+            g.add("id", (long) r);
+            g.addGroup("items").addGroup("list").addGroup("element").append("qty", r);
+        });
+        writeParquet(dir.resolve("part-1.parquet"), itemsWithQty("int64"), 2, 1024, (g, r) -> {
+            g.add("id", 10L + r);
+            g.addGroup("items").addGroup("list").addGroup("element").append("qty", 100L + r);
+        });
+        String dataset = registerDataset("widened", glob(dir), Map.of("schema_resolution", "union_by_name"));
+        assertColumns("FROM " + dataset + " | NESTED_EXPAND items | KEEP id, items.qty", List.of("id:LONG", "items.qty:LONG"));
+        assertRows(
+            "FROM " + dataset + " | NESTED_EXPAND items | SORT id | KEEP id, items.qty",
+            List.of(row(0L, 0L), row(1L, 1L), row(10L, 100L), row(11L, 101L))
+        );
+    }
+
+    /**
+     * One file has {@code qty} as an integer and another as a string. The two types merge to a keyword, and the file whose
+     * {@code qty} is an integer reads null for it. A top-level column of these two types would read the integers as text.
+     */
+    public void testFilesWithANumberAndAStringForAnElementField() throws Exception {
+        Path dir = createTempDir().resolve("number_and_string");
+        Files.createDirectories(dir);
+        writeParquet(dir.resolve("part-0.parquet"), itemsWithQty("int64"), 2, 1024, (g, r) -> {
+            g.add("id", (long) r);
+            g.addGroup("items").addGroup("list").addGroup("element").append("qty", 100L + r);
+        });
+        writeParquet(dir.resolve("part-1.parquet"), itemsWithQty("binary"), 2, 1024, (g, r) -> {
+            g.add("id", 10L + r);
+            g.addGroup("items").addGroup("list").addGroup("element").append("qty", "s" + r);
+        });
+        String dataset = registerDataset("number_and_string", glob(dir), Map.of("schema_resolution", "union_by_name"));
+        String query = "FROM " + dataset + " | NESTED_EXPAND items | SORT id | KEEP id, items.qty";
+        assertColumns(query, List.of("id:LONG", "items.qty:KEYWORD"));
+        assertRows(query, List.of(row(0L, null), row(1L, null), row(10L, "s0"), row(11L, "s1")));
+    }
+
+    private static String itemsWithQty(String type) {
+        String qty = type.equals("binary") ? "optional binary qty (UTF8);" : "optional " + type + " qty;";
+        return "message m { required int64 id; optional group items (LIST) { repeated group list { optional group element { "
+            + qty
+            + " } } } }";
+    }
+
+    /** Adds {@code count} elements to {@code items}: element {@code k} has {@code sku = "s<k>"} and {@code qty = id * 10 + k}. */
+    private static void addItems(Group group, long id, int count) {
+        Group items = group.addGroup("items");
+        for (int k = 0; k < count; k++) {
+            items.addGroup("list").addGroup("element").append("sku", "s" + k).append("qty", id * 10 + k);
+        }
+    }
+
+    private static String glob(Path dir) {
+        String uri = StoragePath.fileUri(dir);
+        return (uri.endsWith("/") ? uri : uri + "/") + "*.parquet";
+    }
+
+    /** A request that reads the dataset's files on every data node. */
+    private static EsqlQueryRequest request(String query) {
+        EsqlQueryRequest request = syncEsqlQueryRequest(query);
+        request.pragmas(new QueryPragmas(Settings.builder().put(QueryPragmas.EXTERNAL_DISTRIBUTION.getKey(), "round_robin").build()));
+        request.acceptedPragmaRisks(true);
+        return request;
+    }
+
+    private List<List<Object>> rows(String query) {
+        try (var response = run(request(query), TIMEOUT)) {
+            return getValuesList(response);
+        }
+    }
+
+    private void assertRows(String query, List<List<Object>> expected) {
+        assertThat(query, rows(query), equalTo(expected));
+    }
+
+    private void assertColumns(String query, List<String> expected) {
+        try (var response = run(request(query), TIMEOUT)) {
+            assertThat(query, response.columns().stream().map(c -> c.name() + ":" + c.type()).toList(), equalTo(expected));
+        }
+    }
+
+    private static List<Object> row(Object... values) {
+        return Arrays.asList(values);
+    }
+}

@@ -842,7 +842,7 @@ public class TransportKnnEvalActionTests extends ESTestCase {
         client.searchFailure = new SearchPhaseExecutionException(
             "fetch",
             "all shards failed",
-            List.of(new ShardSearchFailure(new TaskCancelledException("cancelled")))
+            new ShardSearchFailure[] { new ShardSearchFailure(new TaskCancelledException("cancelled")) }
         );
         PlainActionFuture<KnnEvalResponse> future = new PlainActionFuture<>();
 

@@ -679,9 +679,14 @@ final class FileSourceFactory implements ExternalSourceFactory {
                     // coordinator keeps such files whole, but an older coordinator does not): bind a headered file as it
                     // does, so one result never mixes rows bound by name with rows bound by position.
                     .withHeaderBindingByProvenance(bindsHeaderByProvenance(context.minTransportVersion()));
+                boolean expands = context.expandedColumns().isEmpty() == false;
                 List<Expression> pruningConditions = physicalPruningConditions(context);
                 if (pruningConditions.isEmpty() == false) {
                     format = format.withPruningConditions(pruningConditions);
+                }
+                // Set on the base reader, so every per-file reader the operator factory derives from it keeps the expansion.
+                if (expands) {
+                    format = format.withExpansion(context.expandedColumns());
                 }
                 ErrorPolicy errorPolicy = resolveErrorPolicy(config, format);
 
@@ -746,12 +751,15 @@ final class FileSourceFactory implements ExternalSourceFactory {
                 // Additionally, deferred extraction is disabled when skip_row is active with declared-type
                 // coercion columns: the extractor runs after the page shape is fixed and cannot drop rows
                 // that fail coercion; the columnar iterator must do the filtering at emit time instead.
+                // A read that expands defers no column either: every column is read together with the elements.
                 boolean deferredExtraction = format instanceof ColumnExtractorAware
                     && context.deferredExtraction()
-                    && dropsRowsOnCoercionFailure == false;
+                    && dropsRowsOnCoercionFailure == false
+                    && expands == false;
 
-                // Once per read, so the two stats arguments below cannot straddle a toggle.
-                boolean harvestStatistics = externalSourceCacheEnabled.getAsBoolean();
+                // Once per read, so the two stats arguments below cannot straddle a toggle. A read that expands harvests
+                // nothing. Its rows are elements, so their count recorded as the file's row count would break a later COUNT(*).
+                boolean harvestStatistics = externalSourceCacheEnabled.getAsBoolean() && expands == false;
 
                 wirePagedRefill(context);
 
@@ -791,6 +799,7 @@ final class FileSourceFactory implements ExternalSourceFactory {
                     .deferredExtraction(deferredExtraction)
                     // Declared `path` renames, applied to reader-facing names (projection + read schema) at the last mile.
                     .renames(context.declaredReadSpec().renames())
+                    .expandedColumns(context.expandedColumns())
                     // How a file's bytes get interpreted, bound to this query's declaration and applied per file by
                     // the operator factory. Computed here because the declared spec lives here; derived rather than
                     // shipped, so both sides reach the same value from what the coordinator already minted.
@@ -819,7 +828,7 @@ final class FileSourceFactory implements ExternalSourceFactory {
             public void onResponse(SplitDiscoveryResult result) {
                 final SplitDiscoveryResult coalesced;
                 try {
-                    coalesced = coalesceRefillPage(result, queue.coalesceFloor());
+                    coalesced = queue.hasPagedStatsFold() ? result : coalesceRefillPage(result, queue.coalesceFloor());
                 } catch (Throwable t) {
                     try {
                         Releasables.close(result.planningReservation());
@@ -854,13 +863,21 @@ final class FileSourceFactory implements ExternalSourceFactory {
      * Page warnings ride {@link SplitDiscoveryResult#warnings()} to the producer thread.
      */
     private void wirePagedRefill(SourceOperatorContext context) {
-        ExternalSliceQueue queue = context.sliceQueue();
+        Executor fileIo = context.fileReadExecutor() != null ? context.fileReadExecutor() : context.executor();
+        wirePagedRefill(context.sliceQueue(), fileIo);
+    }
+
+    /**
+     * Wires paged refill, prefetch, and page planning onto a slice queue that still holds a
+     * listing continuation. Used both by {@link #wirePagedRefill(SourceOperatorContext)} on a
+     * single-node scan and by the coordinator split broker on a multi-node paged reducing scan.
+     */
+    void wirePagedRefill(@Nullable ExternalSliceQueue queue, @Nullable Executor ioExecutor) {
         if (queue == null || queue.hasContinuation() == false) {
             return;
         }
         SplitProvider provider = splitProvider();
-        Executor fileIo = context.fileReadExecutor() != null ? context.fileReadExecutor() : context.executor();
-        final Executor io = fileIo != null ? fileIo : Runnable::run;
+        Executor io = ioExecutor != null ? ioExecutor : Runnable::run;
         ThreadContext threadContext = storageRegistry.threadContext();
         Supplier<ThreadContext.StoredContext> restorable = threadContext == null ? null : threadContext.newRestorableContext(true);
         queue.setRefill((cont, cancelled, listener) -> {
@@ -868,7 +885,7 @@ final class FileSourceFactory implements ExternalSourceFactory {
                 SplitDiscoveryContext ctx = cont.refillContext(cancelled, cont.seed().listingMemory());
                 files.listListingPageAsync(
                     ctx,
-                    discoveredCapPrior(queue),
+                    queue.strictResidency() ? 0 : discoveredCapPrior(queue),
                     io,
                     restorable,
                     cont.planningIo(),
@@ -882,6 +899,11 @@ final class FileSourceFactory implements ExternalSourceFactory {
                             listed.listingReservation(),
                             wrapped,
                             claimLease -> {
+                                if (queue.deferListedPageIfCapExceeded(cont, listed)) {
+                                    claimLease.run();
+                                    listener.onResponse(null);
+                                    return;
+                                }
                                 files.enforceResidentDiscoveredCap(discoveredCapPrior(queue), listed.files().fileCount());
                                 claimLease.run();
                                 files.planListedPageAsync(ctx, listed, io, wrapped);
@@ -894,7 +916,20 @@ final class FileSourceFactory implements ExternalSourceFactory {
             runPagedIo(io, restorable, cancelled, cont, listener, () -> {
                 SplitDiscoveryContext ctx = cont.refillContext(cancelled, cont.seed().listingMemory());
                 if (provider instanceof FileSplitProvider files) {
-                    FileSplitProvider.ListedPage listed = files.listListingPage(ctx, discoveredCapPrior(queue), cancelled);
+                    int listPrior = queue.strictResidency() ? 0 : discoveredCapPrior(queue);
+                    FileSplitProvider.ListedPage listed = files.listListingPage(ctx, listPrior, cancelled);
+                    if (queue.deferListedPageIfCapExceeded(cont, listed)) {
+                        listener.onResponse(null);
+                        return;
+                    }
+                    if (queue.strictResidency()) {
+                        try {
+                            files.enforceResidentDiscoveredCap(discoveredCapPrior(queue), listed.files().fileCount());
+                        } catch (Throwable t) {
+                            Releasables.close(listed.listingReservation());
+                            throw t;
+                        }
+                    }
                     files.planListedPageAsync(ctx, listed, io, coalescingRefillListener(cont, queue, listener));
                 } else {
                     listener.onResponse(provider.discoverSplits(ctx));
@@ -962,24 +997,37 @@ final class FileSourceFactory implements ExternalSourceFactory {
                 );
             });
             queue.setPrefetchPublisher(files::publishPrefetchedPage);
+            if (queue.strictResidency()) {
+                queue.setMaxDiscoveredFiles(files::maxDiscoveredFiles);
+            }
         }
     }
 
     /**
-     * Streamed reducers ({@code lowWater > 0}) count resident unclaimed files. Paged LIMIT keeps
-     * the cumulative {@code keptSoFar} counter.
+     * Streamed reducers ({@code lowWater > 0}) normally count resident unclaimed files. When paged
+     * footer-stats folding is active, they use cumulative {@link ExternalSliceQueue#admittedFiles()}
+     * so {@code max_discovered_files} matches eager discovery even after unservable splits are
+     * claimed and their page leases released. Paged LIMIT keeps the cumulative
+     * {@code keptSoFar} counter.
      */
     private static int discoveredCapPrior(ExternalSliceQueue queue) {
-        return queue.lowWater() > 0 ? queue.residentFiles() : FileSplitProvider.CUMULATIVE_DISCOVERED_CAP;
+        if (queue.lowWater() > 0) {
+            return queue.hasPagedStatsFold() ? queue.admittedFiles() : queue.residentFiles();
+        }
+        return FileSplitProvider.CUMULATIVE_DISCOVERED_CAP;
     }
 
     /**
-     * Prefetch LIST for LIMIT uses the cumulative cap. Reducers LIST with prior 0 so page N's
-     * remainder does not trip before the page is planned; {@link FileSplitProvider#enforceResidentDiscoveredCap}
-     * then checks remainder plus the prefetched page.
+     * Prefetch LIST for LIMIT uses the cumulative cap. Reducers LIST with prior 0 (or cumulative
+     * {@link ExternalSliceQueue#admittedFiles()} when paged footer-stats folding is active) so
+     * normal page N's remainder does not trip before the page is planned while folded queries still
+     * enforce total discovered files across mixed pages.
      */
     static int prefetchCapPrior(ExternalSliceQueue queue) {
-        return queue.lowWater() > 0 ? 0 : FileSplitProvider.CUMULATIVE_DISCOVERED_CAP;
+        if (queue.lowWater() > 0) {
+            return queue.hasPagedStatsFold() ? queue.admittedFiles() : 0;
+        }
+        return FileSplitProvider.CUMULATIVE_DISCOVERED_CAP;
     }
 
     /**
@@ -1058,9 +1106,14 @@ final class FileSourceFactory implements ExternalSourceFactory {
             return List.of();
         }
         Set<String> partitionCols = context.partitionColumnNames();
+        Map<String, String> renames = context.declaredReadSpec().renames();
         Map<NameId, Attribute> bindings = new HashMap<>(attrs.size());
         for (Attribute attr : attrs) {
-            if (isDataFieldBinding(attr) && (partitionCols == null || partitionCols.contains(attr.name()) == false)) {
+            // A column below a column to expand, such as items.qty, binds no condition. The reader matches conditions
+            // against the file's own columns and statistics, and those do not include it.
+            if (isDataFieldBinding(attr)
+                && (partitionCols == null || partitionCols.contains(attr.name()) == false)
+                && ExpandedColumns.isBelow(context.expandedColumns(), attr.name(), renames) == false) {
                 bindings.put(attr.id(), attr);
             }
         }
@@ -1085,7 +1138,7 @@ final class FileSourceFactory implements ExternalSourceFactory {
                 bound.add(expr.transformDown(Attribute.class, a -> bindings.get(a.id())));
             }
         }
-        return bound.isEmpty() ? List.of() : PhysicalNames.translateExpressionNames(bound, context.declaredReadSpec().renames());
+        return bound.isEmpty() ? List.of() : PhysicalNames.translateExpressionNames(bound, renames);
     }
 
     private static boolean isDataFieldBinding(Attribute attr) {

@@ -13,7 +13,7 @@ import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.xpack.esql.analysis.Analyzer;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
-import org.elasticsearch.xpack.esql.core.expression.DatasetFieldAttribute;
+import org.elasticsearch.xpack.esql.core.expression.DatasetNestedAttribute;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
 import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
@@ -335,7 +335,7 @@ public class ExternalRelation extends LeafPlan implements ExecutesOn.Coordinator
             Attribute same = outputByName.get(field.name());
             if (same instanceof ReferenceAttribute
                 && same.dataType() == field.dataType()
-                && same.nullable() == DatasetFieldAttribute.nullability(field)) {
+                && same.nullable() == DatasetNestedAttribute.nullability(field)) {
                 attributes.add(same);
             } else {
                 attributes.add(Analyzer.datasetFieldAsAttribute(Source.EMPTY, field));
@@ -543,7 +543,18 @@ public class ExternalRelation extends LeafPlan implements ExecutesOn.Coordinator
         // metadata.config() may carry SecureString (dataset path) or plaintext String (inline
         // EXTERNAL path) secrets. Keep them out of EXPLAIN / debug-log
         // output. fileList and schemaMap are coordinator-only state, also omitted here.
-        return List.of(sourcePath, output);
+        // SameQuery compares these properties to decide whether subqueries can share a result.
+        // Within one query, the dataset name identifies the read settings even when two datasets share a path and schema.
+        List<Object> properties = new ArrayList<>(4);
+        properties.add(sourcePath);
+        properties.add(output);
+        if (datasetName != null) {
+            properties.add(datasetName);
+        }
+        if (pruningConditions.isEmpty() == false) {
+            properties.add(pruningConditions);
+        }
+        return List.copyOf(properties);
     }
 
     @Override

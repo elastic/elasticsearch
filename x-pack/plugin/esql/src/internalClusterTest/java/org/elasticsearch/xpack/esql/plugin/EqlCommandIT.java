@@ -205,6 +205,26 @@ public class EqlCommandIT extends AbstractEsqlIntegTestCase {
         }
     }
 
+    public void testRowsConvertedOneRowPerPageMatchTheDefaultPages() {
+        QueryPragmas onePerPage = new QueryPragmas(Settings.builder().put(QueryPragmas.PAGE_SIZE.getKey(), 1).build());
+        String sequence = "\"sequence by process.pid [process where true] [network where true]\"";
+        for (String query : List.of(
+            "EQL " + INDEX + " \"any where true\"",
+            "EQL " + INDEX + " " + sequence,
+            "EQL " + INDEX + " " + sequence + " | LIMIT 1",
+            "EQL " + INDEX + " \"sample by process.pid [process where true] [network where true]\""
+        )) {
+            List<List<Object>> expected;
+            try (EsqlQueryResponse resp = run(syncEsqlQueryRequest(query))) {
+                expected = getValuesList(resp);
+            }
+            assertThat(query, expected, not(empty()));
+            try (EsqlQueryResponse resp = run(syncEsqlQueryRequest(query).pragmas(onePerPage))) {
+                assertThat(query, getValuesList(resp), equalTo(expected));
+            }
+        }
+    }
+
     public void testEventQueryMetadataColumns() {
         String query = "EQL " + INDEX + " \"process where true\" METADATA _index, _id, _source | KEEP process.name, _index, _id, _source";
         try (EsqlQueryResponse resp = run(query)) {

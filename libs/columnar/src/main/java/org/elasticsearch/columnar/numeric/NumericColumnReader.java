@@ -41,8 +41,11 @@ public final class NumericColumnReader implements ColumnPrefetcher.Column {
     private final LongValues blockOffsets;
     private final LongValues valueAddresses;
     private final long valuesOffset;
-    private final NumericBlockEncoder encoder;
-    private final long[] blockBuffer;
+    // Built on the first block decoded, not when the reader opens: a query opens a reader for every
+    // clause of a disjunction and only then asks the circuit breaker whether there is room to read
+    // them.
+    private NumericBlockEncoder encoder;
+    private long[] blockBuffer = new long[0];
 
     /** A block holds a power of two values, so the block a value is in and where it sits are shifts. */
     private final int blockShift;
@@ -66,8 +69,6 @@ public final class NumericColumnReader implements ColumnPrefetcher.Column {
             this.blockOffsets = null;
             this.valueAddresses = null;
             this.valuesOffset = 0;
-            this.encoder = null;
-            this.blockBuffer = new long[0];
             return;
         }
         this.blockOffsets = MonotonicReader.open(
@@ -87,9 +88,6 @@ public final class NumericColumnReader implements ColumnPrefetcher.Column {
             )
             : null;
         this.valuesOffset = meta.valuesOffset();
-        NumericPipeline pipeline = NumericPipeline.Registry.rebuild(meta.terminalId(), meta.transformIds(), meta.blockSize());
-        this.encoder = new NumericBlockEncoder(pipeline, meta.blockSize());
-        this.blockBuffer = new long[meta.blockSize()];
     }
 
     /** A fresh iterator over the documents that have a value; positioned by {@link ColumnIterator#rank()}. */
@@ -180,6 +178,15 @@ public final class NumericColumnReader implements ColumnPrefetcher.Column {
         return meta.blockSize();
     }
 
+    /**
+     * The heap a block holds when it is decoded: the block of values, and the bytes it is decoded
+     * from. The scratch some pipeline stages allocate is not counted, such as the arrays of an ALP
+     * transform.
+     */
+    public long bytesToCharge() {
+        return meta.numDocsWithField() == 0 ? 0 : 2L * meta.blockSize() * Long.BYTES;
+    }
+
     /** Total number of values across all documents. */
     public long numValues() {
         return meta.numValues();
@@ -202,6 +209,11 @@ public final class NumericColumnReader implements ColumnPrefetcher.Column {
     private void ensureBlock(long block) throws IOException {
         if (block == cachedBlock) {
             return;
+        }
+        if (encoder == null) {
+            final NumericPipeline pipeline = NumericPipeline.Registry.rebuild(meta.terminalId(), meta.transformIds(), meta.blockSize());
+            encoder = new NumericBlockEncoder(pipeline, meta.blockSize());
+            blockBuffer = new long[meta.blockSize()];
         }
         long blockStart = valuesOffset + blockOffsets.get(block);
         long blockEnd = valuesOffset + blockOffsets.get(block + 1);

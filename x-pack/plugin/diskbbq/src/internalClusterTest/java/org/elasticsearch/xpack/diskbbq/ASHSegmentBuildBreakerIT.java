@@ -82,10 +82,11 @@ public class ASHSegmentBuildBreakerIT extends ESIntegTestCase {
         createIndex();
         indexAndFlush();
 
-        CircuitBreakerStats stats = segmentBuildStats();
-        assertThat(stats.getTrippedCount(), equalTo(0L));
-        assertThat(stats.getEstimated(), equalTo(0L));
+        assertThat(segmentBuildStats().getTrippedCount(), equalTo(0L));
         assertSearchable();
+        // the flush learned its own W and started the shard's sum, which stays reserved until the shard's store closes
+        assertAcked(indicesAdmin().prepareDelete(INDEX));
+        assertBusy(() -> assertThat(segmentBuildStats().getEstimated(), equalTo(0L)));
     }
 
     public void testFlushThatTheBreakerRefusesCompletesAndReleasesItsReservation() throws Exception {

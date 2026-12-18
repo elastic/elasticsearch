@@ -22,7 +22,7 @@ import java.util.Map;
 
 /**
  * A dataset's column to expand, {@code items}: a list of structs with one field, {@code qty}. Also its expansion as a separate
- * step above a scan. The rule tests use these to show what each rule does before the expansion moves into the scan.
+ * step above a scan. The rule tests use these to show what each rule does to a scan with the expansion above it.
  */
 public final class DatasetExpansionFixtures {
     public static final DatasetField ITEMS = DatasetField.list(

@@ -126,7 +126,7 @@ public abstract class AbstractLogicalPlanOptimizerTests extends ESTestCase {
 
     /**
      * Runs the optimizer's rules on {@code plan} without the verification that follows them. The coordinator refuses every
-     * dataset expansion for now, so a test of what happens to one after optimization needs this.
+     * dataset expansion left in the optimized plan for now, so a test of what happens to one after optimization needs this.
      */
     public static LogicalPlan optimizeWithoutVerification(LogicalOptimizerContext context, LogicalPlan plan) {
         return new LogicalPlanOptimizer(context) {

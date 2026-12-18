@@ -91,7 +91,7 @@ final class ChunkRangeSkip implements PlainSkipKind {
         if (boundBytes == 0) {
             throw new IllegalStateException("a kind made for reading has no bound length to write with");
         }
-        return new ChunkRangeWriter(numValues, boundBytes);
+        return new ChunkRangeWriter(directory, context, dataName, numValues, boundBytes);
     }
 
     @Override

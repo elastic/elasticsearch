@@ -46,6 +46,7 @@ import java.util.Set;
 import static org.elasticsearch.columnar.ColumnarTestUtils.columnarBinaryFieldType;
 import static org.elasticsearch.columnar.ColumnarTestUtils.columnarCodec;
 import static org.hamcrest.Matchers.greaterThan;
+import static org.hamcrest.Matchers.lessThan;
 
 public class PlainStringColumnLifecycleTests extends ESTestCase {
 
@@ -263,6 +264,52 @@ public class PlainStringColumnLifecycleTests extends ESTestCase {
             merge(dir, oneChunkPerBlock(), docSlots, new boolean[docSlots.length], FormatVersion.CURRENT);
             assertBounds(dir, docSlots, new int[] { 0 }, pool, true);
         }
+    }
+
+    /**
+     * Each flushed segment keeps the bounds of its chunks in memory, and the merged column holds more than the writer keeps
+     * in memory, so the merge stages them in temporary files. Both answer queries, and no staged file is left.
+     */
+    public void testBoundsInMemoryAtFlushAndStagedAtMergeAnswerTheSameQueries() throws IOException {
+        final int perSegment = 60_000;
+        final BytesRef[][] docSlots = new BytesRef[2 * perSegment][];
+        for (int doc = 0; doc < docSlots.length; doc++) {
+            docSlots[doc] = new BytesRef[] { new BytesRef(scattered(doc)) };
+        }
+        final BytesRef[] pool = sample(docSlots);
+        try (Directory dir = newDirectory()) {
+            final int[] starts = writeSegments(dir, docSlots, 2, List.of(oneChunkPerBlock()), FormatVersion.CURRENT);
+            for (long bytes : skipBytesPerSegment(dir)) {
+                assertThat("a flushed region stays under the limit", bytes, lessThan(ChunkRangeWriter.MAX_BUFFERED_BYTES));
+            }
+            assertBounds(dir, docSlots, starts, pool, true);
+
+            merge(dir, oneChunkPerBlock(), docSlots, new boolean[docSlots.length], FormatVersion.CURRENT);
+            assertThat(
+                "the merged region outgrows the limit",
+                skipBytesPerSegment(dir).get(0),
+                greaterThan(ChunkRangeWriter.MAX_BUFFERED_BYTES)
+            );
+            assertBounds(dir, docSlots, new int[] { 0 }, pool, true);
+            for (String file : dir.listAll()) {
+                assertFalse("no staged file is left: " + file, file.contains("columnar-plain-chunk-range"));
+            }
+        }
+    }
+
+    /** 64 characters with no order and no shared prefix between neighbours. */
+    private static String scattered(int doc) {
+        final StringBuilder value = new StringBuilder(64);
+        long x = doc * 0x9E3779B97F4A7C15L + 1;
+        for (int i = 0; i < 4; i++) {
+            x ^= x >>> 30;
+            x *= 0xBF58476D1CE4E5B9L;
+            x ^= x >>> 27;
+            x *= 0x94D049BB133111EBL;
+            x ^= x >>> 31;
+            value.append(String.format(java.util.Locale.ROOT, "%016x", x));
+        }
+        return value.toString();
     }
 
     private static StringColumnOptions oneChunkPerBlock() {

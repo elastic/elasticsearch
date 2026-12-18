@@ -13,16 +13,23 @@ import org.apache.lucene.store.Directory;
 import org.apache.lucene.store.IOContext;
 import org.apache.lucene.store.IndexInput;
 import org.apache.lucene.store.IndexOutput;
+import org.apache.lucene.tests.util.RamUsageTester;
 import org.apache.lucene.util.BytesRef;
 import org.apache.lucene.util.StringHelper;
 import org.elasticsearch.test.ESTestCase;
 import org.junit.Before;
 
 import java.io.IOException;
+import java.lang.reflect.Field;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.List;
+import java.util.Map;
+import java.util.Set;
+
+import static org.hamcrest.Matchers.lessThan;
 
 public class ChunkRangeSkipTests extends ESTestCase {
 
@@ -229,7 +236,7 @@ public class ChunkRangeSkipTests extends ESTestCase {
             column.values[slot] = repeated;
         }
         try (Directory directory = newDirectory()) {
-            final ChunkRangeWriter writer = new ChunkRangeWriter(column.values.length, boundBytes);
+            final ChunkRangeWriter writer = new ChunkRangeWriter(directory, IOContext.DEFAULT, "test", column.values.length, boundBytes);
             for (int slot = 0; slot < column.values.length; slot++) {
                 if (slot >= 4 && slot < 8) {
                     writer.addRepeat(slot, slot, column.chunkOfSlot[slot], repeated);
@@ -314,12 +321,102 @@ public class ChunkRangeSkipTests extends ESTestCase {
         }
     }
 
+    public void testPastItsLimitTheHeapOfTheWriterDoesNotGrowWithTheNumberOfChunks() throws IOException {
+        try (Directory directory = newDirectory()) {
+            final long many = heapOfWriterAfter(directory, 100_000);
+            final long manyMore = heapOfWriterAfter(directory, 300_000);
+            assertThat("heap after 100,000 chunks " + many + " and after 300,000 " + manyMore, manyMore - many, lessThan(64L * 1024));
+        }
+    }
+
+    public void testASmallColumnCreatesNoFileAndALargeOneStagesItsEntries() throws IOException {
+        try (Directory directory = newDirectory()) {
+            final ChunkRangeWriter small = new ChunkRangeWriter(directory, IOContext.DEFAULT, "test", 100, boundBytes);
+            for (int chunk = 0; chunk < 100; chunk++) {
+                small.add(chunk, chunk, chunk, new BytesRef(padded(100 - chunk)), false);
+            }
+            assertEquals("a small column stays in memory", 0, directory.listAll().length);
+            small.close();
+
+            final int chunks = 60_000;
+            final ChunkRangeWriter large = new ChunkRangeWriter(directory, IOContext.DEFAULT, "test", chunks, boundBytes);
+            for (int chunk = 0; chunk < chunks; chunk++) {
+                large.add(chunk, chunk, chunk, new BytesRef(padded(chunks - chunk)), false);
+            }
+            assertEquals("a large column is staged in a directory file and a payload file", 2, directory.listAll().length);
+            final StringColumnMetadata.Plain.Skipper skipper;
+            try (IndexOutput out = directory.createOutput(SKIP_FILE, IOContext.DEFAULT)) {
+                skipper = large.finish(out);
+            }
+            assertEquals(Set.of(SKIP_FILE), Set.of(directory.listAll()));
+            try (IndexInput in = directory.openInput(SKIP_FILE, IOContext.DEFAULT)) {
+                final PlainSkipKind.Reader reader = ChunkRangeSkip.INSTANCE.newReader(skipper, chunks, in);
+                assertEquals(chunks, reader.entryCount());
+                final int entry = between(0, chunks - 1);
+                final BytesRef value = new BytesRef(padded(chunks - entry));
+                final PlainSkipQuery query = PlainSkipQuery.range(value, true, value, true);
+                assertFalse(reader.excludes(entry, query));
+                assertTrue(reader.excludes((entry + 1) % chunks, query));
+            }
+        }
+    }
+
+    public void testNoStagedFileOutlivesTheWriter() throws IOException {
+        for (boolean finish : new boolean[] { false, true }) {
+            for (boolean ascending : new boolean[] { false, true }) {
+                try (Directory directory = newDirectory()) {
+                    final int chunks = randomBoolean() ? between(2, 40) : 40_000;
+                    final ChunkRangeWriter writer = new ChunkRangeWriter(directory, IOContext.DEFAULT, "test", chunks, boundBytes);
+                    for (int chunk = 0; chunk < chunks; chunk++) {
+                        final int rank = ascending ? chunk : chunks - chunk;
+                        writer.add(chunk, chunk, chunk, new BytesRef(padded(rank)), false);
+                    }
+                    if (finish) {
+                        try (IndexOutput out = directory.createOutput(SKIP_FILE, IOContext.DEFAULT)) {
+                            assertEquals(ascending, writer.finish(out) == null);
+                        }
+                        assertEquals(Set.of(SKIP_FILE), Set.of(directory.listAll()));
+                    } else {
+                        writer.close();
+                        assertEquals(Set.of(), Set.of(directory.listAll()));
+                    }
+                }
+            }
+        }
+    }
+
+    /** The heap the writer holds after it took {@code chunks} chunks of one value each, without the files it stages. */
+    private long heapOfWriterAfter(Directory directory, int chunks) throws IOException {
+        try (ChunkRangeWriter writer = new ChunkRangeWriter(directory, IOContext.DEFAULT, "test", chunks, boundBytes)) {
+            for (int chunk = 0; chunk < chunks; chunk++) {
+                writer.add(chunk, chunk, chunk, new BytesRef(padded(chunks - chunk)), false);
+            }
+            return RamUsageTester.ramUsed(writer, new RamUsageTester.Accumulator() {
+                @Override
+                public long accumulateObject(Object o, long shallowSize, Map<Field, Object> fieldValues, Collection<Object> queue) {
+                    for (Object value : fieldValues.values()) {
+                        if (value instanceof Directory == false && value instanceof IndexOutput == false) {
+                            queue.add(value);
+                        }
+                    }
+                    return shallowSize;
+                }
+            });
+        }
+    }
+
     public void testTheWriterRefusesSlotsOutOfOrderOrMissing() throws IOException {
-        final ChunkRangeWriter writer = new ChunkRangeWriter(4, AdaptivePlainSkip.DEFAULT_BOUND_BYTES);
-        writer.add(0, 0, 3, new BytesRef("a"), false);
-        expectThrows(IllegalStateException.class, () -> writer.add(2, 2, 3, new BytesRef("b"), false));
-        expectThrows(IllegalStateException.class, () -> writer.add(1, 1, 2, new BytesRef("b"), false));
         try (Directory directory = newDirectory(); IndexOutput out = directory.createOutput(SKIP_FILE, IOContext.DEFAULT)) {
+            final ChunkRangeWriter writer = new ChunkRangeWriter(
+                directory,
+                IOContext.DEFAULT,
+                "test",
+                4,
+                AdaptivePlainSkip.DEFAULT_BOUND_BYTES
+            );
+            writer.add(0, 0, 3, new BytesRef("a"), false);
+            expectThrows(IllegalStateException.class, () -> writer.add(2, 2, 3, new BytesRef("b"), false));
+            expectThrows(IllegalStateException.class, () -> writer.add(1, 1, 2, new BytesRef("b"), false));
             expectThrows(IllegalStateException.class, () -> writer.finish(out));
         }
     }
@@ -384,6 +481,11 @@ public class ChunkRangeSkipTests extends ESTestCase {
         return new Column(values, chunkOfSlot);
     }
 
+    /** A value that sorts like its number. */
+    private static String padded(int number) {
+        return String.format(java.util.Locale.ROOT, "%08d", number);
+    }
+
     private static String format(int chunk) {
         return String.format(java.util.Locale.ROOT, "%03d", 500 - chunk);
     }
@@ -423,7 +525,7 @@ public class ChunkRangeSkipTests extends ESTestCase {
     }
 
     private StringColumnMetadata.Plain.Skipper write(Directory directory, Column column) throws IOException {
-        final ChunkRangeWriter writer = new ChunkRangeWriter(column.values.length, boundBytes);
+        final ChunkRangeWriter writer = new ChunkRangeWriter(directory, IOContext.DEFAULT, "test", column.values.length, boundBytes);
         BytesRef previous = null;
         for (int slot = 0; slot < column.values.length; slot++) {
             final BytesRef value = column.values[slot];

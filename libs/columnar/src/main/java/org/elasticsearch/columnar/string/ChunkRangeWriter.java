@@ -8,9 +8,15 @@
  */
 package org.elasticsearch.columnar.string;
 
+import org.apache.lucene.store.ByteBuffersDataOutput;
+import org.apache.lucene.store.DataOutput;
+import org.apache.lucene.store.Directory;
+import org.apache.lucene.store.IOContext;
+import org.apache.lucene.store.IndexInput;
 import org.apache.lucene.store.IndexOutput;
 import org.apache.lucene.util.BytesRef;
 import org.apache.lucene.util.BytesRefBuilder;
+import org.apache.lucene.util.IOUtils;
 
 import java.io.IOException;
 import java.util.Arrays;
@@ -20,36 +26,49 @@ import java.util.Arrays;
  * documents keep a search from bisecting it. Every other column keeps one: the writer does not judge whether the
  * bounds will rule chunks out, because whoever enables them chose the column.
  *
- * <p>The region is written once all slots have arrived, so the entries are held on the heap until then: two arrays of
- * at most {@link ChunkRangeSkip#MAX_SHARED_BYTES} plus {@link AdaptivePlainSkip#boundBytes()} bytes per compressed
- * chunk of the column.
+ * <p>Each chunk is serialized when it closes. The bytes stay in memory up to {@link #MAX_BUFFERED_BYTES}, and beyond that
+ * they go to temporary files, so the heap does not grow with the column and a small column creates no file. {@code finish}
+ * appends them to the skip index. That a column ascends is known only at the end, and then they are dropped.
  */
 final class ChunkRangeWriter implements PlainSkipKind.Writer {
 
+    /** The most bytes of directory and payload a writer keeps in memory before it stages them in temporary files. */
+    static final long MAX_BUFFERED_BYTES = 1L << 20;
+
+    private final Directory directory;
+    private final IOContext context;
+    private final String dataName;
     private final long numValues;
     private final int boundBytes;
     private final ValueOrder order = new ValueOrder();
     private final BytesRefBuilder minimum = new BytesRefBuilder();
     private final BytesRefBuilder maximum = new BytesRefBuilder();
 
-    private long[] firstSlots = new long[16];
-    private int[] firstDocs = new int[16];
-    private byte[] flags = new byte[16];
-    private byte[][] lowers = new byte[16][];
-    private byte[][] uppers = new byte[16][];
+    private ByteBuffersDataOutput directoryBuffer = new ByteBuffersDataOutput();
+    private ByteBuffersDataOutput payloadBuffer = new ByteBuffersDataOutput();
+    private IndexOutput directoryOutput;
+    private IndexOutput payloadOutput;
+    private String directoryName;
+    private String payloadName;
+    private long payloadLength;
     private int entries;
+    private long entrySlot;
+    private int entryDoc;
     private boolean entryOpen;
     private boolean entryHasValue;
     private int ownerChunk = -1;
     private long nextAddress;
 
-    ChunkRangeWriter(long numValues, int boundBytes) {
+    ChunkRangeWriter(Directory directory, IOContext context, String dataName, long numValues, int boundBytes) {
+        this.directory = directory;
+        this.context = context;
+        this.dataName = dataName;
         this.numValues = numValues;
         this.boundBytes = boundBytes;
     }
 
     @Override
-    public void add(long address, int doc, int chunk, BytesRef value, boolean repeat) {
+    public void add(long address, int doc, int chunk, BytesRef value, boolean repeat) throws IOException {
         if (address != nextAddress) {
             throw new IllegalStateException("slot [" + address + "] arrived when [" + nextAddress + "] was expected");
         }
@@ -59,7 +78,10 @@ final class ChunkRangeWriter implements PlainSkipKind.Writer {
         nextAddress++;
         if (chunk != ownerChunk) {
             sealEntry();
-            startEntry(address, doc);
+            entrySlot = address;
+            entryDoc = doc;
+            entryOpen = true;
+            entryHasValue = false;
             ownerChunk = chunk;
         }
         if (value == null) {
@@ -83,7 +105,7 @@ final class ChunkRangeWriter implements PlainSkipKind.Writer {
     }
 
     @Override
-    public void addRepeat(long address, int doc, int chunk, BytesRef previous) {
+    public void addRepeat(long address, int doc, int chunk, BytesRef previous) throws IOException {
         add(address, doc, chunk, previous, true);
     }
 
@@ -98,46 +120,75 @@ final class ChunkRangeWriter implements PlainSkipKind.Writer {
             throw new IllegalStateException("took [" + nextAddress + "] slots for [" + numValues + "] expected");
         }
         sealEntry();
-        if (order.ascending()) {
-            return null;
+        try {
+            if (order.ascending() || entries == 0) {
+                return null;
+            }
+            final long offset = skipIndex.getFilePointer();
+            if (directoryOutput == null) {
+                directoryBuffer.copyTo(skipIndex);
+                payloadBuffer.copyTo(skipIndex);
+            } else {
+                final IndexOutput directoryStaged = directoryOutput;
+                final IndexOutput payloadStaged = payloadOutput;
+                directoryOutput = null;
+                payloadOutput = null;
+                IOUtils.close(directoryStaged, payloadStaged);
+                append(directoryName, skipIndex);
+                append(payloadName, skipIndex);
+            }
+            return new StringColumnMetadata.Plain.Skipper(ChunkRangeSkip.ID, offset, entries, payloadLength);
+        } finally {
+            close();
         }
-        return entries == 0 ? null : append(skipIndex);
     }
 
     @Override
-    public void close() {}
-
-    private void startEntry(long slot, int doc) {
-        if (entries == firstSlots.length) {
-            final int size = entries * 2;
-            firstSlots = Arrays.copyOf(firstSlots, size);
-            firstDocs = Arrays.copyOf(firstDocs, size);
-            flags = Arrays.copyOf(flags, size);
-            lowers = Arrays.copyOf(lowers, size);
-            uppers = Arrays.copyOf(uppers, size);
+    public void close() throws IOException {
+        directoryBuffer = null;
+        payloadBuffer = null;
+        final IndexOutput directoryStaged = directoryOutput;
+        final IndexOutput payloadStaged = payloadOutput;
+        directoryOutput = null;
+        payloadOutput = null;
+        try {
+            IOUtils.close(directoryStaged, payloadStaged);
+        } finally {
+            // Both names outlive the outputs, so a failed copy still removes both files.
+            if (directoryName != null) {
+                IOUtils.deleteFilesIgnoringExceptions(directory, directoryName);
+            }
+            if (payloadName != null) {
+                IOUtils.deleteFilesIgnoringExceptions(directory, payloadName);
+            }
+            directoryName = null;
+            payloadName = null;
         }
-        firstSlots[entries] = slot;
-        firstDocs[entries] = doc;
-        entryOpen = true;
-        entryHasValue = false;
     }
 
-    private void sealEntry() {
+    private void append(String staged, IndexOutput skipIndex) throws IOException {
+        try (IndexInput in = directory.openInput(staged, IOContext.READONCE)) {
+            skipIndex.copyBytes(in, in.length());
+        } finally {
+            IOUtils.deleteFilesIgnoringExceptions(directory, staged);
+        }
+    }
+
+    private void sealEntry() throws IOException {
         if (entryOpen == false) {
             return;
         }
-        final int entry = entries++;
         entryOpen = false;
         if (entryHasValue == false) {
-            flags[entry] = ChunkRangeSkip.NO_VALUES;
+            write(ChunkRangeSkip.NO_VALUES, null, null);
             return;
         }
         final BytesRef min = minimum.get();
         final BytesRef max = maximum.get();
         final int length = Math.min(sharedLength(min, max), ChunkRangeSkip.MAX_SHARED_BYTES) + boundBytes;
-        lowers[entry] = prefix(min, length);
+        final byte[] lower = prefix(min, length);
         if (max.length <= length) {
-            uppers[entry] = prefix(max, length);
+            write((byte) 0, lower, prefix(max, length));
             return;
         }
         int end = length;
@@ -145,40 +196,50 @@ final class ChunkRangeWriter implements PlainSkipKind.Writer {
             end--;
         }
         if (end == 0) {
-            flags[entry] = ChunkRangeSkip.UNBOUNDED_ABOVE;
+            write(ChunkRangeSkip.UNBOUNDED_ABOVE, lower, null);
             return;
         }
         final byte[] rounded = prefix(max, end);
         rounded[end - 1]++;
-        uppers[entry] = rounded;
+        write((byte) 0, lower, rounded);
     }
 
-    private StringColumnMetadata.Plain.Skipper append(IndexOutput skipIndex) throws IOException {
-        final long offset = skipIndex.getFilePointer();
-        long payload = 0;
-        for (int e = 0; e < entries; e++) {
-            final int shared = sharedLength(lowers[e], uppers[e]);
-            final int lower = lowers[e] == null ? 0 : lowers[e].length - shared;
-            final int upper = uppers[e] == null ? 0 : uppers[e].length - shared;
-            skipIndex.writeLong(firstSlots[e]);
-            skipIndex.writeInt(firstDocs[e]);
-            skipIndex.writeByte(flags[e]);
-            skipIndex.writeShort((short) shared);
-            skipIndex.writeShort((short) lower);
-            skipIndex.writeShort((short) upper);
-            skipIndex.writeLong(payload);
-            payload += shared + lower + upper;
+    private void write(byte flags, byte[] lower, byte[] upper) throws IOException {
+        final int shared = sharedLength(lower, upper);
+        final int lowerRest = lower == null ? 0 : lower.length - shared;
+        final int upperRest = upper == null ? 0 : upper.length - shared;
+        final DataOutput directoryTarget = directoryOutput == null ? directoryBuffer : directoryOutput;
+        final DataOutput payloadTarget = payloadOutput == null ? payloadBuffer : payloadOutput;
+        directoryTarget.writeLong(entrySlot);
+        directoryTarget.writeInt(entryDoc);
+        directoryTarget.writeByte(flags);
+        directoryTarget.writeShort((short) shared);
+        directoryTarget.writeShort((short) lowerRest);
+        directoryTarget.writeShort((short) upperRest);
+        directoryTarget.writeLong(payloadLength);
+        if (lower != null) {
+            payloadTarget.writeBytes(lower, 0, lower.length);
         }
-        for (int e = 0; e < entries; e++) {
-            final int shared = sharedLength(lowers[e], uppers[e]);
-            if (lowers[e] != null) {
-                skipIndex.writeBytes(lowers[e], 0, lowers[e].length);
-            }
-            if (uppers[e] != null) {
-                skipIndex.writeBytes(uppers[e], shared, uppers[e].length - shared);
-            }
+        if (upper != null) {
+            payloadTarget.writeBytes(upper, shared, upper.length - shared);
         }
-        return new StringColumnMetadata.Plain.Skipper(ChunkRangeSkip.ID, offset, entries, payload);
+        payloadLength += shared + lowerRest + upperRest;
+        entries++;
+        if (directoryOutput == null && directoryBuffer.size() + payloadBuffer.size() > MAX_BUFFERED_BYTES) {
+            stage();
+        }
+    }
+
+    /** Moves what is buffered to temporary files, where the entries that follow go as well. */
+    private void stage() throws IOException {
+        directoryOutput = directory.createTempOutput(dataName, "columnar-plain-chunk-range-directory", context);
+        directoryName = directoryOutput.getName();
+        payloadOutput = directory.createTempOutput(dataName, "columnar-plain-chunk-range-payload", context);
+        payloadName = payloadOutput.getName();
+        directoryBuffer.copyTo(directoryOutput);
+        payloadBuffer.copyTo(payloadOutput);
+        directoryBuffer = null;
+        payloadBuffer = null;
     }
 
     private static byte[] prefix(BytesRef value, int length) {

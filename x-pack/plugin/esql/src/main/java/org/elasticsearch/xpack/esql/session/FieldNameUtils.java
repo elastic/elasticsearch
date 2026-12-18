@@ -172,9 +172,10 @@ public class FieldNameUtils {
      * {@link PreAnalysisResult#nestedScope()} tells the resolution of the main source to keep those fields in a private schema
      * instead of turning them into ordinary columns.
      * <p>
-     * An expansion reads every field of its collection, so the collection and all the names under it are asked for. A
-     * {@code NESTED_ANY} reads only the fields it names, which are asked for with the objects that hold them. A name under a column
-     * that an EVAL or a RENAME made of a collection is also asked for under the name it copies.
+     * An expansion reads every field of its collection, so the name it expands and all the names under it are asked for. Where
+     * that name is a copy that an EVAL or a RENAME made, the collection it copies is a name the query reads, which is asked for with
+     * the names under it like any other. A {@code NESTED_ANY} reads only the fields it names, which are asked for with the objects
+     * that hold them, also under the name a copied collection has in the mapping.
      */
     private static PreAnalysisResult addNestedExpand(LogicalPlan parsed, PreAnalysisResult result) {
         Set<String> collections = new HashSet<>();
@@ -193,7 +194,6 @@ public class FieldNameUtils {
         if (collections.isEmpty() && children.isEmpty()) {
             return result;
         }
-        addAliasSources(parsed, collections);
         if (result.fieldNames().contains(WILDCARD)) {
             return new PreAnalysisResult(result.fieldNames(), result.parentPaths(), true, result.wildcardJoinIndices());
         }
@@ -212,22 +212,6 @@ public class FieldNameUtils {
             fieldNames.addAll(parentPrefixes(collection));
         }
         return new PreAnalysisResult(fieldNames, result.parentPaths(), true, result.wildcardJoinIndices());
-    }
-
-    /** Adds the source of each EVAL or RENAME assignment that defines one of {@code collections}, and so on along the chain. */
-    private static void addAliasSources(LogicalPlan parsed, Set<String> collections) {
-        List<Alias> assignments = new ArrayList<>();
-        parsed.forEachDown(Eval.class, eval -> assignments.addAll(eval.fields()));
-        parsed.forEachDown(Rename.class, rename -> assignments.addAll(rename.renamings()));
-        boolean added = true;
-        while (added) {
-            added = false;
-            for (Alias assignment : assignments) {
-                if (collections.contains(assignment.name()) && assignment.child() instanceof UnresolvedAttribute source) {
-                    added |= collections.add(source.name());
-                }
-            }
-        }
     }
 
     private static PreAnalysisResult collectFieldNames(LogicalPlan parsed, boolean hasEnriches, boolean includePrefixFields) {

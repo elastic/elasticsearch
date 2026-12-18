@@ -18,6 +18,7 @@ import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Expressions;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.FoldContext;
+import org.elasticsearch.xpack.esql.expression.function.fulltext.ChildQueryString;
 import org.elasticsearch.xpack.esql.expression.function.fulltext.Match;
 import org.elasticsearch.xpack.esql.expression.function.fulltext.MatchOperator;
 import org.elasticsearch.xpack.esql.expression.function.fulltext.MatchPhrase;
@@ -52,6 +53,7 @@ import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.hasItem;
+import static org.hamcrest.Matchers.hasItems;
 import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.is;
@@ -278,6 +280,51 @@ public class NestedExpandOptimizerTests extends AbstractLogicalPlanOptimizerTest
         assertThat(filters, hasSize(1));
         NestedExpand expand = as(filters.get(0).child(), NestedExpand.class);
         assertThat(expand.expanded().stream().anyMatch(column -> column.name().equals("items.sku")), is(true));
+    }
+
+    public void testQueryStringOnChildrenStaysAboveTheExpansion() {
+        Filter filter = filterAboveExpansion("FROM ne | NESTED_EXPAND items | WHERE QSTR(\"items.sku:a AND items.qty:1\")" + KEEP);
+        ChildQueryString search = as(filter.condition(), ChildQueryString.class);
+        assertThat(Expressions.names(search.columns()), contains("items.qty", "items.sku"));
+        assertThat(search.isRuntimeSearch(), is(false));
+        assertThat(
+            filter.condition().references().stream().map(attribute -> attribute.name()).toList(),
+            hasItems("items.qty", "items.sku")
+        );
+    }
+
+    public void testQueryStringOnChildrenStaysAboveTheExpansionWhileAParentConditionMovesBelow() {
+        LogicalPlan plan = nestedPlan("FROM ne | NESTED_EXPAND items | WHERE QSTR(\"items.sku:a\") AND id == \"1\"" + KEEP);
+        List<Filter> filters = new ArrayList<>();
+        plan.forEachDown(Filter.class, filters::add);
+        assertThat(filters, hasSize(2));
+        Filter above = filters.getFirst();
+        as(above.condition(), ChildQueryString.class);
+        NestedExpand expand = as(above.child(), NestedExpand.class);
+        Filter below = filters.getLast();
+        assertThat(expand.anyMatch(below::equals), is(true));
+        assertThat(below.condition().anyMatch(ChildQueryString.class::isInstance), is(false));
+    }
+
+    public void testQueryStringOnAColumnOfAnEarlierExpansionMovesBelowTheLaterExpansion() {
+        LogicalPlan plan = nestedPlan("FROM ne | NESTED_EXPAND items | NESTED_EXPAND events | WHERE QSTR(\"items.sku:a\")" + KEEP);
+        List<Filter> filters = new ArrayList<>();
+        plan.forEachDown(Filter.class, filters::add);
+        assertThat(filters, hasSize(1));
+        as(filters.getFirst().condition(), ChildQueryString.class);
+        NestedExpand expand = as(filters.getFirst().child(), NestedExpand.class);
+        assertThat(expand.expanded().stream().anyMatch(column -> column.name().equals("items.sku")), is(true));
+    }
+
+    /** The filter reads a column the join adds, so it stays above the join, where the child documents of the rows are not read. */
+    public void testQueryStringOnAChildInAFilterLeftAboveALookupJoinIsRefusedBeforeDispatch() {
+        assertThat(
+            error(
+                "FROM ne | NESTED_EXPAND items | LOOKUP JOIN ne_lookup_rt ON id "
+                    + "| WHERE QSTR(\"items.sku:a\") OR items.calc == 1 | KEEP id, items.sku"
+            ),
+            containsString("only the fields of the NESTED_EXPAND that directly precedes the WHERE can be searched")
+        );
     }
 
     public void testSearchOfAChildInAFilterAboveAnEvalItReadsIsAccepted() {

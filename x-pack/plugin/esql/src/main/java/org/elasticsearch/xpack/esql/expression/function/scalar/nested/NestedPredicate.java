@@ -36,6 +36,7 @@ import org.elasticsearch.xpack.esql.core.type.EsField;
 import org.elasticsearch.xpack.esql.evaluator.EvalMapper;
 import org.elasticsearch.xpack.esql.evaluator.mapper.EvaluatorMapper;
 import org.elasticsearch.xpack.esql.expression.function.fulltext.FullTextFunction;
+import org.elasticsearch.xpack.esql.expression.function.fulltext.QueryString;
 import org.elasticsearch.xpack.esql.expression.function.fulltext.SingleFieldFullTextFunction;
 import org.elasticsearch.xpack.esql.expression.function.scalar.EsqlConfigurationFunction;
 import org.elasticsearch.xpack.esql.expression.predicate.Predicates;
@@ -316,9 +317,11 @@ public final class NestedPredicate extends EsqlConfigurationFunction {
 
     /** The error for a search the child documents cannot serve, named after the {@code command} that expands them. */
     public static IllegalArgumentException cannotSearch(String command, SingleFieldFullTextFunction function, String field, String reason) {
-        return new IllegalArgumentException(
-            Strings.format("%s cannot search [%s] with [%s]: %s", command, field, function.functionName(), reason)
-        );
+        return cannotSearch(command, function.functionName(), field, reason);
+    }
+
+    public static IllegalArgumentException cannotSearch(String command, String functionName, String field, String reason) {
+        return new IllegalArgumentException(Strings.format("%s cannot search [%s] with [%s]: %s", command, field, functionName, reason));
     }
 
     static void checkSearchesIndexedChildren(
@@ -328,18 +331,27 @@ public final class NestedPredicate extends EsqlConfigurationFunction {
     ) {
         body.forEachDown(SingleFieldFullTextFunction.class, function -> {
             if (function.field() instanceof FieldAttribute child) {
-                for (EsPhysicalOperationProviders.ShardContext shard : shards.iterable()) {
-                    if (shard.fieldType(child.fieldName().string()) instanceof AbstractScriptFieldType) {
-                        throw cannotSearch(
-                            command,
-                            function,
-                            child.fieldName().string(),
-                            Strings.format("it is a runtime field in [%s]", shard.shardIdentifier())
-                        );
-                    }
-                }
+                checkIndexed(command, shards, child.fieldName().string(), function.functionName());
             }
         });
+        body.forEachDown(QueryString.class, function -> {
+            for (String field : QueryStringFields.of(command, function)) {
+                checkIndexed(command, shards, field, function.functionName());
+            }
+        });
+    }
+
+    private static void checkIndexed(
+        String command,
+        IndexedByShardId<? extends EsPhysicalOperationProviders.ShardContext> shards,
+        String field,
+        String functionName
+    ) {
+        for (EsPhysicalOperationProviders.ShardContext shard : shards.iterable()) {
+            if (shard.fieldType(field) instanceof AbstractScriptFieldType) {
+                throw cannotSearch(command, functionName, field, Strings.format("it is a runtime field in [%s]", shard.shardIdentifier()));
+            }
+        }
     }
 
     /**

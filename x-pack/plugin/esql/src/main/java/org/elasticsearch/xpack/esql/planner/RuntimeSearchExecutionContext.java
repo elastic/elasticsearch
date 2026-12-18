@@ -49,10 +49,10 @@ import java.util.stream.Collectors;
  * match-none query rather than failing; implicit HIGHLIGHT queries borrowed from an upstream WHERE use this. Direct
  * {@link #getFieldType} lookups return {@code null} for unmapped names, as required by the base contract.
  */
-public final class RuntimeSearchExecutionContext extends SearchExecutionContext {
+public class RuntimeSearchExecutionContext extends SearchExecutionContext {
 
     // QueryStringQueryParser requires a default search analyzer.
-    private static final String DEFAULT_ANALYZER_KEY = "default";
+    protected static final String DEFAULT_ANALYZER_KEY = "default";
 
     // SearchExecutionContext requires non-null search stats.
     private static final ShardSearchStats SHARD_SEARCH_STATS = new ShardSearchStats(
@@ -105,8 +105,7 @@ public final class RuntimeSearchExecutionContext extends SearchExecutionContext 
         Map<String, MappedFieldType> fields = new LinkedHashMap<>();
         Map<String, NamedAnalyzer> analyzers = new LinkedHashMap<>();
         fieldAnalyzers.forEach((name, analyzer) -> {
-            TextSearchInfo tsi = new TextSearchInfo(TextFieldMapper.Defaults.FIELD_TYPE, null, analyzer, analyzer);
-            fields.put(name, new TextFieldMapper.TextFieldType(name, true, false, tsi, false, false, null, Map.of(), false, false));
+            fields.put(name, textField(name, analyzer));
             analyzers.putIfAbsent(analyzer.name(), analyzer);
         });
         extraAnalyzers.forEach(analyzers::putIfAbsent);
@@ -116,6 +115,12 @@ public final class RuntimeSearchExecutionContext extends SearchExecutionContext 
             analyzers.putIfAbsent(DEFAULT_ANALYZER_KEY, fieldAnalyzers.values().iterator().next());
         }
         return new RuntimeSearchExecutionContext(fields, IndexAnalyzers.of(analyzers), lenientFields);
+    }
+
+    /** A text field searched with {@code analyzer}, as the fields of this context are. */
+    protected static MappedFieldType textField(String name, NamedAnalyzer analyzer) {
+        TextSearchInfo tsi = new TextSearchInfo(TextFieldMapper.Defaults.FIELD_TYPE, null, analyzer, analyzer);
+        return new TextFieldMapper.TextFieldType(name, true, false, tsi, false, false, null, Map.of(), false, false);
     }
 
     private static IndexSettings syntheticIndexSettings() {
@@ -130,7 +135,7 @@ public final class RuntimeSearchExecutionContext extends SearchExecutionContext 
         return new IndexSettings(meta, Settings.EMPTY);
     }
 
-    private RuntimeSearchExecutionContext(Map<String, MappedFieldType> fields, IndexAnalyzers indexAnalyzers, boolean lenientFields) {
+    protected RuntimeSearchExecutionContext(Map<String, MappedFieldType> fields, IndexAnalyzers indexAnalyzers, boolean lenientFields) {
         super(
             0,                              // shardId
             0,                              // shardRequestIndex

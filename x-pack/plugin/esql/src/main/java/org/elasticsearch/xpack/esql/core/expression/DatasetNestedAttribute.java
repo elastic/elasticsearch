@@ -15,6 +15,8 @@ import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.ListDatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.MapDatasetField;
+import org.elasticsearch.xpack.esql.datasources.spi.StructDatasetField;
+import org.elasticsearch.xpack.esql.datasources.spi.ValueDatasetField;
 
 import java.util.Collections;
 import java.util.List;
@@ -65,9 +67,12 @@ public final class DatasetNestedAttribute extends ReferenceAttribute implements 
 
     private static ReferenceAttribute column(Source source, DatasetField field, String name, String fieldPath) {
         Nullability nullability = nullability(field);
-        return field instanceof ListDatasetField || field instanceof MapDatasetField
-            ? new DatasetNestedAttribute(source, null, name, field, fieldPath, nullability, null, false)
-            : new ReferenceAttribute(source, null, name, field.dataType(), nullability, null, false);
+        return switch (field) {
+            case ValueDatasetField value -> new ReferenceAttribute(source, null, name, value.dataType(), nullability, null, false);
+            case StructDatasetField struct -> new ReferenceAttribute(source, null, name, struct.dataType(), nullability, null, false);
+            case ListDatasetField list -> new DatasetNestedAttribute(source, null, name, list, fieldPath, nullability, null, false);
+            case MapDatasetField map -> new DatasetNestedAttribute(source, null, name, map, fieldPath, nullability, null, false);
+        };
     }
 
     /** A list whose element is a struct. A list of values or of lists, and a map, cannot be expanded. */

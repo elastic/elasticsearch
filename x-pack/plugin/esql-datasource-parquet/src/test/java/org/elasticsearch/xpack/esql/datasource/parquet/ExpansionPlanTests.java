@@ -828,11 +828,11 @@ public class ExpansionPlanTests extends ESTestCase {
         for (DatasetField field : fields.values()) {
             String path = prefix + field.name();
             switch (field) {
-                case ValueDatasetField value -> out.put(path, DatasetField.value(path, field.dataType(), field.nullable()));
+                case ValueDatasetField value -> out.put(path, value.withName(path));
                 case StructDatasetField struct -> collectByPath(path + ".", struct.fields(), out);
                 // A list or a map inside the element is one field a request cannot read, whatever inference says is in it.
-                case ListDatasetField list -> out.put(path, DatasetField.value(path, DataType.UNSUPPORTED, field.nullable()));
-                case MapDatasetField map -> out.put(path, DatasetField.value(path, DataType.UNSUPPORTED, field.nullable()));
+                case ListDatasetField list -> out.put(path, DatasetField.value(path, DataType.UNSUPPORTED, list.nullable()));
+                case MapDatasetField map -> out.put(path, DatasetField.value(path, DataType.UNSUPPORTED, map.nullable()));
             }
         }
     }

@@ -55,10 +55,17 @@ public final class HeapEstimates {
      */
     public static long columnBytes(DatasetField field) {
         long bytes = columnBytes(field.name().length());
-        for (DatasetField child : field.children().values()) {
-            bytes += columnBytes(child);
-        }
-        return bytes;
+        return switch (field) {
+            case ValueDatasetField value -> bytes;
+            case StructDatasetField struct -> {
+                for (DatasetField child : struct.fields().values()) {
+                    bytes += columnBytes(child);
+                }
+                yield bytes;
+            }
+            case ListDatasetField list -> bytes + columnBytes(list.element());
+            case MapDatasetField map -> bytes + columnBytes(map.key()) + columnBytes(map.value());
+        };
     }
 
     /**

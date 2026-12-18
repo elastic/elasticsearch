@@ -918,7 +918,7 @@ public class ExternalDistributionTests extends ESTestCase {
         ExternalSplitBrokerRegistry registry = new ExternalSplitBrokerRegistry();
         AtomicReference<ExternalSplitBroker> existingRef = new AtomicReference<>();
 
-        DynamicSplitSourceRef firstRef = ComputeService.setupSplitBroker(
+        ComputeService.SplitBrokerSetup firstSetup = ComputeService.setupSplitBroker(
             "sess-1",
             "coord-0",
             dataNodePlan,
@@ -930,9 +930,12 @@ public class ExternalDistributionTests extends ESTestCase {
             registry,
             existingRef
         );
-        assertEquals("sess-1", firstRef.sessionId());
-        assertEquals("broker drops page-1 reservation immediately for O(1) memory", 1, page1Closes.get());
+        assertEquals("sess-1", firstSetup.splitSourceRef().sessionId());
+        assertNotNull("broker setup must hand first-page reservation to dispatch", firstSetup.firstPageReservation());
+        assertEquals("broker setup must retain page-1 reservation until dispatch handoff", 0, page1Closes.get());
         assertEquals("continuation fanOut stays open while broker is active", 0, fanOutCloses.get());
+        firstSetup.firstPageReservation().close();
+        assertEquals(1, page1Closes.get());
 
         // Duplicate registration throws and must close the newly created queue + page-1 reservation without evicting existing broker.
         AtomicInteger dupPage1Closes = new AtomicInteger();

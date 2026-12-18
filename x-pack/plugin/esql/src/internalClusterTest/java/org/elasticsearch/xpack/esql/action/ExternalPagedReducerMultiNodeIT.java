@@ -67,6 +67,7 @@ import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.greaterThanOrEqualTo;
+import static org.hamcrest.Matchers.lessThan;
 import static org.hamcrest.Matchers.notNullValue;
 
 /**
@@ -667,6 +668,157 @@ public class ExternalPagedReducerMultiNodeIT extends AbstractExternalDataSourceI
             if (secondPage != null) {
                 victimTransport.getThreadPool().executor(ThreadPool.Names.SEARCH).execute(secondPage);
             }
+        }
+    }
+
+    /**
+     * With the broker queue empty of page-1 splits, coordinator dispatch retains the first-page
+     * breaker reservation until every walk carrying initial splits hands off its {@code DataNodeRequest},
+     * then releases it immediately without waiting for page-2 listing or query completion.
+     */
+    public void testFirstPageReservationRetainedUntilInitialSplitHandoff() throws Exception {
+        assumeTrue("external_paged_reducers is snapshot-only", Build.current().isSnapshot());
+        String dataset = registerCsvDataset("page1_breaker_handoff", FILES, ROWS_PER_FILE, 3);
+        String coordinator = coordinatorNode();
+        String gatedWorker = pickNonCoordinatorNonMaster(internalCluster().getNodeNames(), coordinator);
+        awaitRequestBreakerZero(coordinator);
+
+        CountingStorageProvider.reset();
+        CountingStorageProvider.listPageSize(PAGE_SIZE);
+        CountingStorageProvider.holdOnResume();
+
+        CountDownLatch openSeen = new CountDownLatch(1);
+        AtomicBoolean gatedOnce = new AtomicBoolean();
+        AtomicReference<Runnable> deferredOpen = new AtomicReference<>();
+        MockTransportService workerTransport = MockTransportService.getInstance(gatedWorker);
+        workerTransport.addRequestHandlingBehavior(ExchangeService.OPEN_EXCHANGE_ACTION_NAME, (handler, request, channel, task) -> {
+            if (gatedOnce.compareAndSet(false, true)) {
+                deferredOpen.set(() -> dispatchSafely(handler, request, channel, task));
+                openSeen.countDown();
+                return;
+            }
+            handler.messageReceived(request, channel, task);
+        });
+
+        String q = "FROM " + dataset + " | WHERE id >= 0 | STATS c = COUNT(*), s = SUM(id)";
+        EsqlQueryRequest request = syncEsqlQueryRequest(q);
+        request.pragmas(pagedReducers(1)).acceptedPragmaRisks(true);
+        ActionFuture<EsqlQueryResponse> future = client(coordinator).execute(EsqlQueryAction.INSTANCE, request);
+        List<List<Object>> pagedRows;
+        try {
+            assertTrue("gated worker open must arrive", openSeen.await(30, TimeUnit.SECONDS));
+            assertTrue(
+                "Page 2 LIST must park while other workers pull",
+                CountingStorageProvider.resumeArrived().await(30, TimeUnit.SECONDS)
+            );
+
+            long heldBeforeHandoff = requestBreakerUsed(coordinator);
+            assertThat(
+                "coordinator request breaker must retain page-1 reservation while a walk still holds initial splits",
+                heldBeforeHandoff,
+                greaterThan(0L)
+            );
+            assertFalse("query cannot complete while Page 2 LIST is parked", future.isDone());
+
+            Runnable open = deferredOpen.getAndSet(null);
+            assertThat(open, notNullValue());
+            workerTransport.getThreadPool().executor(ThreadPool.Names.SEARCH).execute(open);
+
+            assertBusy(
+                () -> assertThat(
+                    "page-1 reservation must release once all initial splits are handed off even while Page 2 is parked",
+                    requestBreakerUsed(coordinator),
+                    lessThan(heldBeforeHandoff)
+                )
+            );
+
+            CountingStorageProvider.resumeRelease().countDown();
+            try (EsqlQueryResponse response = future.actionGet(60, TimeUnit.SECONDS)) {
+                pagedRows = getValuesList(response);
+            }
+        } catch (Throwable t) {
+            Runnable open = deferredOpen.getAndSet(null);
+            if (open != null) {
+                workerTransport.getThreadPool().executor(ThreadPool.Names.SEARCH).execute(open);
+            }
+            settleCancelled(future, CountingStorageProvider.resumeRelease(), openSeen);
+            throw t;
+        } finally {
+            Runnable open = deferredOpen.getAndSet(null);
+            if (open != null) {
+                workerTransport.getThreadPool().executor(ThreadPool.Names.SEARCH).execute(open);
+            }
+            if (CountingStorageProvider.resumeRelease() != null) {
+                CountingStorageProvider.resumeRelease().countDown();
+            }
+        }
+
+        for (String node : internalCluster().getNodeNames()) {
+            awaitRequestBreakerZero(node);
+        }
+        try (EsqlQueryResponse eager = query(coordinator, q, eagerPragmas())) {
+            assertThat(pagedRows, equalTo(getValuesList(eager)));
+        }
+    }
+
+    /**
+     * Cancelling a multi-node paged query before any worker receives its initial {@code DataNodeRequest}
+     * still releases the first-page breaker reservation and leaves every node's request breaker at zero.
+     */
+    public void testFirstPageReservationReleasedOnCancelBeforeInitialHandoff() throws Exception {
+        assumeTrue("external_paged_reducers is snapshot-only", Build.current().isSnapshot());
+        String dataset = registerCsvDataset("page1_breaker_cancel", FILES, ROWS_PER_FILE, 3);
+        String coordinator = coordinatorNode();
+        awaitRequestBreakerZero(coordinator);
+
+        CountingStorageProvider.reset();
+        CountingStorageProvider.listPageSize(PAGE_SIZE);
+
+        CountDownLatch anyOpenSeen = new CountDownLatch(1);
+        List<Runnable> deferredOpens = new ArrayList<>();
+        for (String node : internalCluster().getNodeNames()) {
+            if (node.equals(coordinator)) {
+                continue;
+            }
+            MockTransportService workerTransport = MockTransportService.getInstance(node);
+            workerTransport.addRequestHandlingBehavior(ExchangeService.OPEN_EXCHANGE_ACTION_NAME, (handler, request, channel, task) -> {
+                synchronized (deferredOpens) {
+                    deferredOpens.add(
+                        () -> workerTransport.getThreadPool()
+                            .executor(ThreadPool.Names.SEARCH)
+                            .execute(() -> dispatchSafely(handler, request, channel, task))
+                    );
+                }
+                anyOpenSeen.countDown();
+            });
+        }
+
+        String q = "FROM " + dataset + " | WHERE id >= 0 | STATS c = COUNT(*), s = SUM(id)";
+        EsqlQueryRequest request = syncEsqlQueryRequest(q);
+        request.pragmas(pagedReducers(1)).acceptedPragmaRisks(true);
+        ActionFuture<EsqlQueryResponse> future = client(coordinator).execute(EsqlQueryAction.INSTANCE, request);
+        try {
+            assertTrue("worker open must arrive", anyOpenSeen.await(30, TimeUnit.SECONDS));
+            assertThat(
+                "coordinator request breaker must hold page-1 reservation before initial handoff",
+                requestBreakerUsed(coordinator),
+                greaterThan(0L)
+            );
+
+            cancelQuery(coordinator, "page1_breaker_cancel");
+            expectThrows(Exception.class, () -> future.actionGet(30, TimeUnit.SECONDS));
+        } finally {
+            synchronized (deferredOpens) {
+                for (Runnable open : deferredOpens) {
+                    open.run();
+                }
+                deferredOpens.clear();
+            }
+            settleCancelled(future, anyOpenSeen);
+        }
+
+        for (String node : internalCluster().getNodeNames()) {
+            awaitRequestBreakerZero(node);
         }
     }
 

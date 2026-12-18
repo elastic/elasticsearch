@@ -2590,6 +2590,7 @@ public class ComputeService {
         // what every group and the drivers of this node report to is what the cap on the CPU of the query adds up while this runs
         final AtomicReference<Releasable> trackedCpu = new AtomicReference<>();
         final AtomicReference<ExternalSplitBroker> splitBrokerRef = new AtomicReference<>();
+        final AtomicReference<Releasable> firstPageReservationRef = new AtomicReference<>();
         boolean handedToListener = false;
         try {
             final DynamicSplitSourceRef splitSourceRef;
@@ -2598,7 +2599,7 @@ public class ComputeService {
                 && distributionPlan.nodeAssignments().keySet().equals(Set.of(clusterService.localNode().getId())) == false;
             if (useSplitBroker) {
                 int batchSize = Math.max(1, configuration.pragmas().taskConcurrency(clusterService.getSettings()));
-                splitSourceRef = setupSplitBroker(
+                SplitBrokerSetup brokerSetup = setupSplitBroker(
                     sessionId,
                     clusterService.localNode().getId(),
                     dataNodePlan,
@@ -2610,6 +2611,8 @@ public class ComputeService {
                     externalSplitBrokerRegistry,
                     splitBrokerRef
                 );
+                splitSourceRef = brokerSetup.splitSourceRef();
+                firstPageReservationRef.set(brokerSetup.firstPageReservation());
                 dispatchDataNodePlan = (ExchangeSinkExec) withoutPagedListing(dataNodePlan);
             } else {
                 splitSourceRef = null;
@@ -2663,6 +2666,8 @@ public class ComputeService {
                     computeListener.acquireCompute()
                 );
                 trackedCpu.set(execInfo.trackPhaseCpu(computeListener::executionCpuNanosSoFar));
+                // Hand ownership of firstPageReservation to dispatch once startExternalComputeOnDataNodes is entered.
+                Releasable firstPageReservation = firstPageReservationRef.getAndSet(null);
                 // Dispatch to each data node with its assigned splits
                 dataNodeComputeHandler.startExternalComputeOnDataNodes(
                     sessionId,
@@ -2675,17 +2680,24 @@ public class ComputeService {
                     exchangeSource,
                     cancelQueryOnFailure,
                     computeListener,
-                    splitSourceRef
+                    splitSourceRef,
+                    firstPageReservation
                 );
             }
         } finally {
-            if (handedToListener == false) {
-                closeSplitBrokerSafely(sessionId, externalSplitBrokerRegistry, splitBrokerRef.get());
+            try {
+                Releasables.close(firstPageReservationRef.getAndSet(null));
+            } finally {
+                if (handedToListener == false) {
+                    closeSplitBrokerSafely(sessionId, externalSplitBrokerRegistry, splitBrokerRef.get());
+                }
             }
         }
     }
 
-    static DynamicSplitSourceRef setupSplitBroker(
+    record SplitBrokerSetup(DynamicSplitSourceRef splitSourceRef, @Nullable Releasable firstPageReservation) {}
+
+    static SplitBrokerSetup setupSplitBroker(
         String sessionId,
         String coordinatorNodeId,
         ExchangeSinkExec dataNodePlan,
@@ -2705,8 +2717,12 @@ public class ComputeService {
         if (FileSplitProvider.hasSpeculativeLookAhead(listingSource.continuation().resume().fanOut())) {
             throw new IllegalStateException("split broker cannot accept continuation with speculative look-ahead");
         }
-        ExternalSliceQueue coordinatorQueue = new ExternalSliceQueue(List.of(), listingSource.continuation(), coalesceFloor, coalesceFloor);
+        ListingContinuation continuation = listingSource.continuation();
+        Releasable firstPageReservation = continuation.planningReservation();
+        ListingContinuation queueContinuation = firstPageReservation == null ? continuation : continuation.withoutPlanningReservation();
+        ExternalSliceQueue coordinatorQueue = null;
         try {
+            coordinatorQueue = new ExternalSliceQueue(List.of(), queueContinuation, coalesceFloor, coalesceFloor);
             coordinatorQueue.setCancelled(isCancelled);
             coordinatorQueue.enableStrictResidency();
             if (operatorFactoryRegistry != null) {
@@ -2715,14 +2731,24 @@ public class ComputeService {
             ExternalSplitBroker broker = new ExternalSplitBroker(coordinatorQueue, distributionPlan.nodeAssignments().size(), isCancelled);
             splitBrokerRef.set(broker);
             registry.register(sessionId, broker);
+            coordinatorQueue.kickPrefetch();
         } catch (Throwable t) {
-            if (splitBrokerRef.get() == null) {
-                coordinatorQueue.close();
+            try {
+                if (coordinatorQueue != null && splitBrokerRef.get() == null) {
+                    try {
+                        coordinatorQueue.close();
+                    } catch (Throwable closeErr) {
+                        if (closeErr != t) {
+                            t.addSuppressed(closeErr);
+                        }
+                    }
+                }
+            } finally {
+                Releasables.closeWhileHandlingException(firstPageReservation);
             }
             throw t;
         }
-        coordinatorQueue.kickPrefetch();
-        return new DynamicSplitSourceRef(sessionId, coordinatorNodeId, batchSize);
+        return new SplitBrokerSetup(new DynamicSplitSourceRef(sessionId, coordinatorNodeId, batchSize), firstPageReservation);
     }
 
     static void cleanupExternalDistribution(

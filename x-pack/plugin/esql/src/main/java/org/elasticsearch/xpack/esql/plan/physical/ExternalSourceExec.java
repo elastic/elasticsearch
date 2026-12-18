@@ -1098,7 +1098,8 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
             matchInitialPage,
             null,
             false,
-            pruningConditions
+            pruningConditions,
+            expandedColumns
         );
     }
 

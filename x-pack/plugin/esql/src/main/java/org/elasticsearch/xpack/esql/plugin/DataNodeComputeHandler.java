@@ -461,9 +461,13 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
         ExchangeSourceHandler exchangeSource,
         Runnable runOnTaskFailure,
         ComputeListener parentComputeListener,
-        @Nullable DynamicSplitSourceRef dynamicSplitSourceRef
+        @Nullable DynamicSplitSourceRef dynamicSplitSourceRef,
+        @Nullable Releasable initialSplitsReservation
     ) {
         final var keepAlive = new ExchangeSourceLinkKeepAlive(exchangeSource);
+        final RefCountingRunnable initialSplitsHold = initialSplitsReservation == null
+            ? null
+            : new RefCountingRunnable(() -> Releasables.closeExpectNoException(initialSplitsReservation));
         try {
             ExternalDispatchResolution beforeReassign = resolveExternalAssignments(
                 distributionPlan.nodeAssignments(),
@@ -537,18 +541,48 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
             );
             final List<ExternalWalkSeed> seeds = externalWalkSeeds(resolution);
             for (int i = 0; i < seeds.size(); i++) {
+                ExternalWalkSeed seed = seeds.get(i);
                 keepAlive.track();
-                final ActionListener<Void> walkDone = ActionListener.notifyOnce(
-                    ActionListener.runAfter(parentComputeListener.acquireAvoid(), keepAlive::done)
-                );
+                // Retain the first-page breaker reservation while any walk still holds initial splits not yet handed to a worker.
+                final Releasable walkInitialSplitsHold = initialSplitsHold == null || seed.splits().isEmpty()
+                    ? null
+                    : Releasables.releaseOnce(initialSplitsHold.acquire());
+                final ActionListener<Void> walkDone;
                 try {
-                    startExternalWalk(dispatch, i, seeds.get(i), runOnTaskFailure, parentComputeListener, walkDone);
+                    walkDone = ActionListener.notifyOnce(ActionListener.runAfter(parentComputeListener.acquireAvoid(), () -> {
+                        try {
+                            Releasables.closeExpectNoException(walkInitialSplitsHold);
+                        } finally {
+                            keepAlive.done();
+                        }
+                    }));
+                } catch (Throwable t) {
+                    try {
+                        Releasables.closeWhileHandlingException(walkInitialSplitsHold);
+                    } finally {
+                        keepAlive.done();
+                    }
+                    throw t;
+                }
+                try {
+                    startExternalWalk(dispatch, i, seed, runOnTaskFailure, parentComputeListener, walkDone, walkInitialSplitsHold);
                 } catch (Exception e) {
                     walkDone.onFailure(e);
+                } catch (Throwable t) {
+                    try {
+                        Releasables.closeWhileHandlingException(walkInitialSplitsHold);
+                    } finally {
+                        keepAlive.done();
+                    }
+                    throw t;
                 }
             }
         } finally {
-            keepAlive.done();
+            try {
+                Releasables.close(initialSplitsHold);
+            } finally {
+                keepAlive.done();
+            }
         }
     }
 
@@ -563,7 +597,8 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
         ExternalWalkSeed seed,
         Runnable runOnTaskFailure,
         ComputeListener parentComputeListener,
-        ActionListener<Void> walkDone
+        ActionListener<Void> walkDone,
+        @Nullable Releasable initialSplitsHold
     ) {
         // The node the splits currently run on, for the group task's description: empty until a worker is chosen.
         final AtomicReference<DiscoveryNode> currentNode = new AtomicReference<>();
@@ -610,7 +645,7 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
                 outerL.onFailure(e);
             }
         }), failedUsage::set)) {
-            new ExternalSplitWalk(dispatch, index, seed, groupTask, computeListener, currentNode).start();
+            new ExternalSplitWalk(dispatch, index, seed, groupTask, computeListener, currentNode, initialSplitsHold).start();
         }
     }
 
@@ -1209,6 +1244,8 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
         private final ComputeListener computeListener;
         /** The node the splits currently run on, for the group task's description. */
         private final AtomicReference<DiscoveryNode> currentNode;
+        @Nullable
+        private final Releasable initialSplitsHold;
         private final AtomicLong pagesFetched = new AtomicLong();
         private final ComputeCompletionListener response;
         /** What the attempts that failed did before they failed, as their workers reported it: see {@link FailedComputeUsageHeader}. */
@@ -1239,7 +1276,8 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
             ExternalWalkSeed seed,
             CancellableTask groupTask,
             ComputeListener computeListener,
-            AtomicReference<DiscoveryNode> currentNode
+            AtomicReference<DiscoveryNode> currentNode,
+            @Nullable Releasable initialSplitsHold
         ) {
             this.dispatch = dispatch;
             this.index = index;
@@ -1249,6 +1287,7 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
             this.groupTask = groupTask;
             this.computeListener = computeListener;
             this.currentNode = currentNode;
+            this.initialSplitsHold = initialSplitsHold;
             // Each completed exactly once, whichever step of whichever attempt ends the walk, and a step that throws after
             // the attempt's response handler was registered must not complete them a second time.
             this.response = ComputeCompletionListener.notifyOnce(computeListener.acquireCompute());
@@ -1669,6 +1708,7 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
                     searchExecutor
                 )
             );
+            Releasables.closeExpectNoException(initialSplitsHold);
             // failFast would abort the shared exchange before a further hop can attach a replacement sink
             dispatch.exchangeSource()
                 .addRemoteSink(

@@ -42,6 +42,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CompletionException;
 import java.util.function.IntFunction;
 
 import static org.hamcrest.Matchers.containsString;
@@ -721,6 +722,33 @@ public class ChildPageReaderTests extends ListReadTestCase {
         try (ChildPageReader x = childPages(broken, plan().reference().descriptor(), "items.x", MissingElements.of(plan(), breaker))) {
             Exception e = expectThrows(ParquetDecodingException.class, x::readDictionaryPage);
             assertEquals("Failed to read Parquet column [items.x] in file [" + FILE + "]: could not decompress", e.getMessage());
+        }
+    }
+
+    /** A page source that fails inside a join: the failure is named once, as one thrown directly. */
+    public void testFailureInsideAJoinIsNamedOnce() {
+        PageReader broken = new PageReader() {
+            @Override
+            public DictionaryPage readDictionaryPage() {
+                throw new CompletionException(new ParquetDecodingException("could not decompress"));
+            }
+
+            @Override
+            public long getTotalValueCount() {
+                return 1;
+            }
+
+            @Override
+            public DataPage readPage() {
+                return null;
+            }
+        };
+        try (ChildPageReader x = childPages(broken, plan().reference().descriptor(), "items.x", MissingElements.of(plan(), breaker))) {
+            ParquetReadFailures.Placed e = (ParquetReadFailures.Placed) expectThrows(ParquetDecodingException.class, x::readDictionaryPage);
+            assertEquals(
+                "Failed to read Parquet column [items.x] in file [" + FILE + "]: could not decompress",
+                ((Exception) e).getMessage()
+            );
         }
     }
 

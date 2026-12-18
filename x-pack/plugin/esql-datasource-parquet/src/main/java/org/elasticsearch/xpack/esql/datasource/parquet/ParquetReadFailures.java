@@ -155,7 +155,7 @@ final class ParquetReadFailures {
         return detail;
     }
 
-    private static Throwable unwrapJoin(Throwable t) {
+    static Throwable unwrapJoin(Throwable t) {
         Throwable current = t;
         while (current instanceof CompletionException || current instanceof ExecutionException) {
             Throwable next = current.getCause();

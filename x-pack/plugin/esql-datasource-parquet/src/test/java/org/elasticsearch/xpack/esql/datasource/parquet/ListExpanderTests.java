@@ -406,6 +406,27 @@ public class ListExpanderTests extends ListReadTestCase {
             expectThrows(IllegalArgumentException.class, expander::hasMore);
             expectThrows(IllegalStateException.class, expander::hasMore);
         }
+        // A refusal of nextBatch itself: the row group says it has one row, and its page starts two.
+        Map<String, PageReader> twoRows = Map.of(
+            "x",
+            pages(v1(reps(0, 0), defs(VALUE, VALUE), 1)),
+            "y",
+            pages(v1(reps(0, 0), defs(VALUE, VALUE), 1))
+        );
+        try (
+            ListExpander expander = expander(
+                plan(),
+                leaf -> twoRows.get(leaf.getPath()[leaf.getPath().length - 1]),
+                true,
+                1,
+                100,
+                blockFactory
+            )
+        ) {
+            expectThrows(IllegalArgumentException.class, () -> expander.nextBatch(64));
+            expectThrows(IllegalStateException.class, () -> expander.read(null, 0, blockFactory));
+            expectThrows(IllegalStateException.class, expander::hasMore);
+        }
     }
 
     /** A plan for a list and the list inside its element is refused: this reads the entries of one list. */

@@ -111,11 +111,12 @@ final class ChildPageReader implements PageReader, Releasable {
     }
 
     /**
-     * A failure to read this leaf, with the column and the file in its message, of a kind that whoever catches it does not
-     * place again. Its levels, its pages and the values decoded from them all fail through this.
+     * A failure to read this leaf, with the column and the file in its message, of a kind that {@link ParquetReadFailures#wrap}
+     * gives back as it is. Its levels, its pages and the values decoded from them all fail through this.
      */
-    RuntimeException failure(Exception e) {
+    RuntimeException failure(Exception failure) {
         String context = "Failed to read Parquet column [" + name + "] in file [" + fileLocation + "]";
+        Throwable e = ParquetReadFailures.unwrapJoin(failure);
         return switch (e) {
             case ParquetReadFailures.Placed placed when e instanceof RuntimeException complete -> complete;
             case IllegalArgumentException damaged -> new ListExpansionException(

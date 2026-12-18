@@ -58,8 +58,8 @@ public class Describe extends UnaryPlan implements TelemetryAware {
         new Column("description", DataType.KEYWORD),
         new Column("original_types", DataType.KEYWORD),
         new Column("suggested_cast", DataType.KEYWORD),
-        new Column("approximation", DataType.KEYWORD),
-        new Column("approximates", DataType.KEYWORD)
+        new Column("approximation.type", DataType.KEYWORD),
+        new Column("approximation.column", DataType.KEYWORD)
     );
 
     private record Column(String name, DataType type) {}
@@ -144,8 +144,8 @@ public class Describe extends UnaryPlan implements TelemetryAware {
             assert reports != null : column;
             Object[] row = row(column);
             row[index("origin")] = "approximation";
-            row[index("approximation")] = reports.type();
-            row[index("approximates")] = reports.column();
+            row[index("approximation.type")] = reports.type();
+            row[index("approximation.column")] = reports.column();
             rows.add(row);
         }
         ElementType[] elementTypes = new ElementType[COLUMNS.size()];

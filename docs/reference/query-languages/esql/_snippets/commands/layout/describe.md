@@ -61,10 +61,10 @@ DESCRIBE
 `suggested_cast`
 :   The type to cast an unsupported column to, as reported by the `suggested_cast` of the column in the response.
 
-`approximation`
+`approximation.type`
 :   For a column that query approximation adds, what it reports: `confidence_interval` or `certified`.
 
-`approximates`
+`approximation.column`
 :   For a column that query approximation adds, the column it reports on.
 
 ## Examples

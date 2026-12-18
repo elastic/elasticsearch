@@ -1526,12 +1526,23 @@ public class AnalyzerTests extends AnalyzerTestCase {
         }
     }
 
-    public void testImplicitMaxLimitAfterDescribeAndLimit() {
+    /**
+     * The implicit limit of DESCRIBE goes above the user's LIMIT, which stays, also when streaming with no other implicit limit.
+     */
+    public void testImplicitLimitOnDescribeAndLimit() {
+        int columns = basic().query("from test | limit 0").output().size();
         for (int explicit : List.of(1, MAX_LIMIT + 1)) {
-            var limit = as(basic().query("from test | describe | sort name | limit " + explicit), Limit.class);
-            assertThat(as(limit.limit(), Literal.class).value(), equalTo(MAX_LIMIT));
-            limit = as(limit.child(), Limit.class);
-            assertThat(as(limit.limit(), Literal.class).value(), equalTo(explicit));
+            for (String query : List.of(
+                "from test | describe | limit " + explicit,
+                "from test | describe | sort name | limit " + explicit
+            )) {
+                for (TestAnalyzer analyzer : List.of(basic(), withUnlimitedResults(basic(), query))) {
+                    var limit = as(analyzer.query(query), Limit.class);
+                    assertThat(query, as(limit.limit(), Literal.class).value(), equalTo(columns));
+                    limit = as(limit.child(), Limit.class);
+                    assertThat(query, as(limit.limit(), Literal.class).value(), equalTo(explicit));
+                }
+            }
         }
     }
 

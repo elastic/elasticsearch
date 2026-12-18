@@ -5180,7 +5180,7 @@ public class EsqlCapabilities {
 
         /**
          * With approximation on, {@code DESCRIBE} reports the columns that approximation adds, with {@code origin: approximation}
-         * and the {@code approximation} and {@code approximates} columns.
+         * and the {@code approximation.type} and {@code approximation.column} columns.
          */
         DESCRIBE_APPROXIMATION_COLUMNS,
 

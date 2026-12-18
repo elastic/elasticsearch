@@ -270,6 +270,7 @@ import static org.elasticsearch.xpack.esql.EsqlTestUtils.TEST_CFG;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.as;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.fieldAttribute;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.greaterThanOf;
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.lessThanOf;
 import static org.elasticsearch.xpack.esql.analysis.AnalyzerNestedExpandTests.nestedAnalyzer;
 import static org.elasticsearch.xpack.esql.datasources.ExpandedColumnsFixtures.itemsWithQty;
 import static org.elasticsearch.xpack.esql.datasources.ExpandedColumnsFixtures.listOfStructs;
@@ -3119,6 +3120,29 @@ public class LocalExecutionPlannerTests extends MapperServiceTestCase {
         List<Double> scores = scoresAfterFilter(new And(Source.EMPTY, runtimeMatch("fox"), nested), "quick fox", "lazy fox");
         // "quick fox" passes only because _score counts both the "fox" and "quick" matches.
         assertThat(scores, contains(foxScore + quickScore));
+    }
+
+    public void testScorePredicateInOrBranchSeesAllItsSearchScores() throws IOException {
+        double foxScore = matchScore("fox", "quick fox");
+        double quickScore = matchScore("quick", "quick fox");
+        Expression branch = new And(Source.EMPTY, matchAndScoreAbove("fox", foxScore + quickScore / 2), runtimeMatch("quick"));
+        List<Double> scores = scoresAfterFilter(new Or(Source.EMPTY, branch, runtimeMatch("dog")), "quick fox", "lazy fox", "lazy dog");
+        // "quick fox" passes only because _score counts the matches on both sides of it. "lazy fox" has one and is dropped.
+        assertThat(scores, contains(foxScore + quickScore, matchScore("dog", "lazy dog")));
+    }
+
+    public void testScorePredicateInOrBranchIgnoresOtherBranchSearchScore() throws IOException {
+        double foxScore = matchScore("fox", "fox dog");
+        double dogScore = matchScore("dog", "fox dog");
+        Expression foxBranch = new And(
+            Source.EMPTY,
+            runtimeMatch("fox"),
+            lessThanOf(SCORE, new Literal(Source.EMPTY, foxScore + dogScore / 2, DataType.DOUBLE))
+        );
+        Expression dogBranch = new And(Source.EMPTY, runtimeMatch("dog"), runtimeMatch("cat"));
+        List<Double> scores = scoresAfterFilter(new Or(Source.EMPTY, foxBranch, dogBranch), "fox dog");
+        // "fox dog" passes because _score counts its "fox" match but not the "dog" match in the other branch.
+        assertThat(scores, hasSize(1));
     }
 
     public void testConditionWithoutSearchBeforeScorePredicateIsNotScored() throws IOException {

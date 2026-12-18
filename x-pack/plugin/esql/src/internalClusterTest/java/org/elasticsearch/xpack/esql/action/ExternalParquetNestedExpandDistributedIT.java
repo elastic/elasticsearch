@@ -14,6 +14,7 @@ import org.elasticsearch.test.ESIntegTestCase;
 import org.elasticsearch.xpack.esql.datasource.parquet.ParquetDataSourcePlugin;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
 import org.elasticsearch.xpack.esql.plugin.QueryPragmas;
+import org.junit.Before;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -55,6 +56,11 @@ public class ExternalParquetNestedExpandDistributedIT extends AbstractExternalDa
     @Override
     protected QueryPragmas getPragmas() {
         return QueryPragmas.EMPTY;
+    }
+
+    @Before
+    public void requireCapability() {
+        assumeTrue("NESTED_EXPAND needs the nested feature flag", EsqlCapabilities.Cap.NESTED_EXPAND_DATASET.isEnabled());
     }
 
     /** Row {@code r} of a file has {@code r % 3} elements; element {@code k} of row {@code id} has {@code qty = id * 10 + k}. */

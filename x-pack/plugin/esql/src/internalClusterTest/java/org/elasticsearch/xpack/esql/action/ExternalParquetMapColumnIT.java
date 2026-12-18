@@ -374,7 +374,10 @@ public class ExternalParquetMapColumnIT extends AbstractExternalDataSourceIT {
         }
     }
 
-    /** Every row of {@code items}, sorted by {@code id} and {@code items.qty}: {@code id}, {@code name}, {@code items.sku}, {@code items.qty}. */
+    /**
+     * Every row of {@code items}, sorted by {@code id} and {@code items.qty}: {@code id}, {@code name}, {@code items.sku} and
+     * {@code items.qty}.
+     */
     private static final List<List<Object>> ALL_ROWS = List.of(
         row(1L, "a", "x", 1L),
         row(1L, "a", "y", 2L),
@@ -394,6 +397,7 @@ public class ExternalParquetMapColumnIT extends AbstractExternalDataSourceIT {
      * null list, row 3 an empty list, and row 4 a null element and then one more.
      */
     private void registerItems() throws IOException {
+        assumeTrue("NESTED_EXPAND needs the nested feature flag", EsqlCapabilities.Cap.NESTED_EXPAND_DATASET.isEnabled());
         MessageType schema = MessageTypeParser.parseMessageType(ITEMS_SCHEMA);
         ByteArrayOutputStream baos = new ByteArrayOutputStream();
         SimpleGroupFactory factory = new SimpleGroupFactory(schema);

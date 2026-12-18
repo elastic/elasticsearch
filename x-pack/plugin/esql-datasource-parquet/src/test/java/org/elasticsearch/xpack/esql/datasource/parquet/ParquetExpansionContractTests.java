@@ -18,13 +18,24 @@ import org.apache.parquet.schema.MessageType;
 import org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName;
 import org.apache.parquet.schema.Type;
 import org.apache.parquet.schema.Types;
+import org.elasticsearch.compute.data.BlockUtils;
+import org.elasticsearch.compute.data.Page;
+import org.elasticsearch.compute.operator.CloseableIterator;
+import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
+import org.elasticsearch.xpack.esql.datasources.spi.ErrorPolicy;
 import org.elasticsearch.xpack.esql.datasources.spi.ExpansionContractTestCase;
+import org.elasticsearch.xpack.esql.datasources.spi.FormatReadContext;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReader;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageObject;
 
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
+
+import static org.hamcrest.Matchers.containsString;
 
 /** Runs the shared expansion cases against {@link ParquetFormatReader}, on files written here. */
 public class ParquetExpansionContractTests extends ExpansionContractTestCase {
@@ -54,6 +65,68 @@ public class ParquetExpansionContractTests extends ExpansionContractTestCase {
             }
         }
         return ExpansionPlanTests.storageObject(bytes.toByteArray());
+    }
+
+    /**
+     * Under {@code skip_row}, an element whose {@code qty} does not fit the type the column to expand gives it is dropped: a
+     * negative {@code qty} read as an unsigned long. A file row whose every element is dropped gives no row. A row limit is
+     * still met by the rows that remain, when the file has that many.
+     */
+    public void testRowLimitIsMetByTheRowsThatAreNotDropped() throws IOException {
+        List<Row> rows = new ArrayList<>();
+        List<Long> kept = new ArrayList<>();
+        for (long id = 0; id < 40; id++) {
+            if (id % 4 == 0) {
+                rows.add(new Row(id, "a", elements(element(-1L, "bad"), element(id, "good"))));
+                kept.add(id);
+            } else {
+                rows.add(new Row(id, "a", elements(element(-1L, "bad"))));
+            }
+        }
+        StorageObject file = writeFile(rows);
+        DatasetField unsignedQty = DatasetField.list(
+            "items",
+            true,
+            DatasetField.struct("element", true, Map.of("qty", DatasetField.value("qty", DataType.UNSIGNED_LONG, true)))
+        );
+        int all = kept.size();
+        for (int limit : new int[] { 1, between(2, all - 1), all, all + 5, FormatReader.NO_LIMIT }) {
+            List<Long> expected = limit == FormatReader.NO_LIMIT ? kept : kept.subList(0, Math.min(limit, all));
+            List<String> warnings = new ArrayList<>();
+            assertEquals("limit " + limit, expected, readIdsSkippingRows(file, unsignedQty, limit, warnings));
+            assertThat("limit " + limit, String.join(";", warnings), containsString("skipping their rows"));
+        }
+    }
+
+    /** The {@code id} of each row a {@code skip_row} read of {@code id} and {@code items.qty} returns. Its warnings go to {@code warnings}. */
+    private List<Long> readIdsSkippingRows(StorageObject file, DatasetField column, int rowLimit, List<String> warnings)
+        throws IOException {
+        List<String> projection = List.of("id", "items.qty");
+        FormatReadContext context = FormatReadContext.builder()
+            .projectedColumns(projection)
+            .batchSize(between(1, 5))
+            .rowLimit(rowLimit)
+            .errorPolicy(ErrorPolicy.LENIENT)
+            .informationalWarningSink(warnings::add)
+            .build();
+        List<Long> ids = new ArrayList<>();
+        try (
+            FormatReader reader = newReader();
+            FormatReader expanding = reader.withExpansion(List.of(column));
+            CloseableIterator<Page> pages = expanding.read(file, context)
+        ) {
+            while (pages.hasNext()) {
+                Page page = pages.next();
+                try {
+                    for (int p = 0; p < page.getPositionCount(); p++) {
+                        ids.add((Long) BlockUtils.toJavaObject(page.getBlock(0), p));
+                    }
+                } finally {
+                    page.releaseBlocks();
+                }
+            }
+        }
+        return ids;
     }
 
     private static MessageType schema(ItemsShape shape) {

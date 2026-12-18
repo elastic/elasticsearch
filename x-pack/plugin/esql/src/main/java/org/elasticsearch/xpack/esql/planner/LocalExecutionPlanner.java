@@ -193,6 +193,7 @@ import org.elasticsearch.xpack.esql.expression.Foldables;
 import org.elasticsearch.xpack.esql.expression.Order;
 import org.elasticsearch.xpack.esql.expression.function.fulltext.FullTextFunction;
 import org.elasticsearch.xpack.esql.expression.function.grouping.Bucket;
+import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedChildSearch;
 import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedChildren;
 import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedExpandOperator;
 import org.elasticsearch.xpack.esql.expression.predicate.Predicates;
@@ -579,7 +580,8 @@ public class LocalExecutionPlanner {
             new Holder<>(),
             singleNodeOptimizations,
             sortBound,
-            reducingExternalScan
+            reducingExternalScan,
+            new IdentityHashMap<>()
         );
 
         // workaround for https://github.com/elastic/elasticsearch/issues/99782
@@ -2823,6 +2825,7 @@ public class LocalExecutionPlanner {
             .sourceMetadata(externalSource.sourceMetadata())
             .pushedFilter(externalSource.pushedFilter())
             .pushedExpressions(externalSource.pushedExpressions())
+            .pruningConditions(externalSource.pruningConditions())
             .fileList(fileList)
             .schemaMap(externalSource.schemaMap())
             .partitionColumnNames(partitionColumnNames)
@@ -2951,7 +2954,33 @@ public class LocalExecutionPlanner {
         return source.with(new ProjectOperatorFactory(projectionList), layout.build());
     }
 
+    /**
+     * Plans a filter that searches children of the expansion below it, see {@link NestedChildSearch}: the expansion also gives the
+     * child document of each row, which the searches read, and the filter drops that column.
+     */
+    private PhysicalOperation planChildSearchFilter(
+        FilterExec filter,
+        NestedChildSearch.Search search,
+        LocalExecutionPlannerContext context
+    ) {
+        ReferenceAttribute childDocs = new ReferenceAttribute(
+            Source.EMPTY,
+            null,
+            Attribute.rawTemporaryName("child_doc"),
+            DataType.DOC_DATA_TYPE
+        );
+        context.childDocsByExpansion().put(search.expand(), childDocs);
+        FilterExec childSearch = new FilterExec(filter.source(), filter.child(), search.wrap(filter.condition(), childDocs));
+        PhysicalOperation filtered = planFilter(childSearch, context);
+        List<Integer> channels = filter.output().stream().map(attribute -> filtered.layout.get(attribute.id()).channel()).toList();
+        return filtered.with(new ProjectOperatorFactory(channels), new Layout.Builder().append(filter.output()).build());
+    }
+
     private PhysicalOperation planFilter(FilterExec filter, LocalExecutionPlannerContext context) {
+        NestedChildSearch.Search search = NestedChildSearch.of(filter);
+        if (search != null) {
+            return planChildSearchFilter(filter, search, context);
+        }
         PhysicalOperation source = plan(filter.child(), context);
         // Scoring normally needs a data node, which can run the query against the resulting docs. A runtime search is the
         // exception: it scores per row from the values in the page, so it also contributes on the coordinator.
@@ -3700,6 +3729,7 @@ public class LocalExecutionPlanner {
 
     private PhysicalOperation planNestedExpand(NestedExpandExec expand, LocalExecutionPlannerContext context) {
         PhysicalOperation source = plan(expand.child(), context);
+        ReferenceAttribute childDocs = context.childDocsByExpansion().get(expand);
         int docChannel = -1;
         for (Attribute attribute : expand.child().output()) {
             if (EsQueryExec.isDocAttribute(attribute)) {
@@ -3712,6 +3742,9 @@ public class LocalExecutionPlanner {
         }
         Layout.Builder layout = source.layout.builder();
         layout.append(expand.expanded());
+        if (childDocs != null) {
+            layout.append(childDocs);
+        }
         List<DataType> types = expand.expanded().stream().map(Attribute::dataType).toList();
         // Enumeration does not depend on how many child columns remain after pruning.
         NestedChildren.Factory children = NestedChildren.factory(
@@ -3724,7 +3757,13 @@ public class LocalExecutionPlanner {
             configuration
         );
         return source.with(
-            new NestedExpandOperator.Factory(docChannel, children, expand.path(), context.pageSize(expand, expand.estimatedRowSize())),
+            new NestedExpandOperator.Factory(
+                docChannel,
+                children,
+                expand.path(),
+                context.pageSize(expand, expand.estimatedRowSize()),
+                childDocs != null
+            ),
             layout.build()
         );
     }
@@ -4127,7 +4166,8 @@ public class LocalExecutionPlanner {
         Holder<LuceneMinCompetitiveTimestampTopN> luceneMinCompetitivePilot,
         boolean singleNodeOptimizations,
         @Nullable SharedSortBound sortBound,
-        boolean reducingExternalScan
+        boolean reducingExternalScan,
+        Map<NestedExpandExec, ReferenceAttribute> childDocsByExpansion
     ) {
         void addDriverFactory(DriverFactory driverFactory) {
             driverFactories.add(driverFactory);
@@ -4153,10 +4193,32 @@ public class LocalExecutionPlanner {
             }
             if (timeSeries && node instanceof EsQueryExec) {
                 return TimeSeriesSourceOperator.pageSize(estimatedRowSize, plannerSettings.valuesLoadingJumboSize().getBytes());
+            } else if (node instanceof EsQueryExec) {
+                return sourcePageSize(
+                    estimatedRowSize,
+                    plannerSettings.valuesLoadingJumboSize().getBytes(),
+                    plannerSettings.wideRowPageSize()
+                );
             } else {
                 return Math.max(SourceOperator.MIN_TARGET_PAGE_SIZE, SourceOperator.TARGET_PAGE_SIZE / estimatedRowSize);
             }
         }
+    }
+
+    /**
+     * Rows per Lucene source page: enough for {@link SourceOperator#TARGET_PAGE_SIZE} bytes, but at least
+     * {@code wideRowPageSize} rows while the page stays below {@code maxPageSizeInBytes},
+     * and never fewer than {@link SourceOperator#MIN_TARGET_PAGE_SIZE}. Uses estimated sizes.
+     */
+    static int sourcePageSize(long estimateRowSizeInBytes, long maxPageSizeInBytes, int wideRowPageSize) {
+        int byTarget = Math.toIntExact(SourceOperator.TARGET_PAGE_SIZE / estimateRowSizeInBytes);
+        long byMaxPageSize = maxPageSizeInBytes / estimateRowSizeInBytes;
+        int floor = Math.clamp(
+            byMaxPageSize,
+            SourceOperator.MIN_TARGET_PAGE_SIZE,
+            Math.max(SourceOperator.MIN_TARGET_PAGE_SIZE, wideRowPageSize)
+        );
+        return Math.max(byTarget, floor);
     }
 
     record DriverSupplier(

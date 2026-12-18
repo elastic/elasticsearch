@@ -16,8 +16,9 @@ import java.util.List;
 
 /**
  * Which chunk owns each slot of a plain column, worked out from the rules of the chunk writer alone: a chunk is
- * flushed when it holds the byte cap, or at the start of a block of values that would push it past the value cap
- * while it holds bytes. A slot is owned by the chunk being filled once any flush at its start has happened.
+ * flushed when it holds the byte cap, before a value that does not fit in what is left of it, or at the start of a
+ * block of values that would push it past the value cap while it holds bytes. A slot is owned by the chunk being
+ * filled once any flush at its start has happened.
  */
 final class PlainChunkModel {
 
@@ -41,6 +42,17 @@ final class PlainChunkModel {
 
     /** The owner of every slot of a column written the way {@code StringColumnWriter} writes it. */
     static int[] owners(List<BytesRef> slots, ChunkBounds bounds, int valuesPerBlock, int lengthBlockSize) {
+        return run(slots, bounds, valuesPerBlock, lengthBlockSize).owners;
+    }
+
+    /** The number of chunks of a column written the way {@code StringColumnWriter} writes it. */
+    static int chunks(List<BytesRef> slots, ChunkBounds bounds, int valuesPerBlock, int lengthBlockSize) {
+        return run(slots, bounds, valuesPerBlock, lengthBlockSize).chunks;
+    }
+
+    private record Run(int[] owners, int chunks) {}
+
+    private static Run run(List<BytesRef> slots, ChunkBounds bounds, int valuesPerBlock, int lengthBlockSize) {
         boolean constantLength = true;
         int length = -1;
         for (BytesRef slot : slots) {
@@ -55,7 +67,7 @@ final class PlainChunkModel {
         for (int slot = 0; slot < owners.length; slot++) {
             owners[slot] = model.next(slots.get(slot), slot > 0 ? slots.get(slot - 1) : null);
         }
-        return owners;
+        return new Run(owners, model.emittedChunks());
     }
 
     int next(BytesRef value, BytesRef previous) {
@@ -68,12 +80,17 @@ final class PlainChunkModel {
             }
             pendingValues += values;
         }
-        final int owner = chunk;
         final boolean repeat = repeatsAllowed
             && value != null
             && previous != null
             && previous.bytesEquals(value)
             && count % lengthBlockSize != 0;
+        if (value != null && repeat == false && pendingBytes > 0 && value.length > bounds.targetBytes() - pendingBytes) {
+            chunk++;
+            pendingBytes = 0;
+            pendingValues = 0;
+        }
+        final int owner = chunk;
         if (value != null && repeat == false) {
             int remaining = value.length;
             while (remaining > 0) {

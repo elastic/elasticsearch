@@ -761,7 +761,7 @@ public class XContentHelper {
             builder.map(source);
             return createParserNotCompressed(config, BytesReference.bytes(builder), builder.contentType());
         } catch (IOException e) {
-            throw new ElasticsearchGenerationException("Failed to generate [" + source + "]", e);
+            throw new ElasticsearchGenerationException("Failed to generate the source", e);
         }
     }
 }

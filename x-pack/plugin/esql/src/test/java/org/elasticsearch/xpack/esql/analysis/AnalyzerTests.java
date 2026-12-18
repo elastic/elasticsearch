@@ -119,6 +119,8 @@ import org.elasticsearch.xpack.esql.index.IndexResolution;
 import org.elasticsearch.xpack.esql.parser.ParsingException;
 import org.elasticsearch.xpack.esql.parser.QueryParams;
 import org.elasticsearch.xpack.esql.plan.IndexPattern;
+import org.elasticsearch.xpack.esql.plan.QuerySettings;
+import org.elasticsearch.xpack.esql.plan.ResolvedSettings;
 import org.elasticsearch.xpack.esql.plan.logical.Aggregate;
 import org.elasticsearch.xpack.esql.plan.logical.Dedup;
 import org.elasticsearch.xpack.esql.plan.logical.Dissect;
@@ -153,6 +155,8 @@ import org.elasticsearch.xpack.esql.plan.logical.join.LookupJoin;
 import org.elasticsearch.xpack.esql.plan.logical.join.MarkJoin;
 import org.elasticsearch.xpack.esql.plan.logical.join.SemiJoin;
 import org.elasticsearch.xpack.esql.session.Configuration;
+import org.elasticsearch.xpack.esql.session.ConfigurationBuilder;
+import org.elasticsearch.xpack.esql.session.ExemplarsSettings;
 import org.elasticsearch.xpack.esql.session.IndexResolver;
 import org.junit.After;
 
@@ -280,6 +284,28 @@ public class AnalyzerTests extends AnalyzerTestCase {
 
     public void testFailOnUnresolvedIndex() {
         analyzer().addIndex("idx", IndexResolution.invalid("Unknown index [idx]")).error("FROM idx", containsString("Unknown index [idx]"));
+    }
+
+    /**
+     * The analyzer types each known {@code METADATA} name: the relation's last columns, in the order written, of the registered type
+     * and with the name's own token as source.
+     */
+    public void testKnownMetadataNamesResolveInDeclaredOrder() {
+        LogicalPlan plan = analyzer().addDefaultIndex().query("FROM test METADATA _index, _id");
+        List<EsRelation> relations = plan.collect(EsRelation.class);
+        assertThat(relations, hasSize(1));
+        List<Attribute> output = relations.get(0).output();
+        List<Attribute> metadata = output.subList(output.size() - 2, output.size());
+        assertThat(metadata.stream().map(Attribute::name).toList(), contains(MetadataAttribute.INDEX, "_id"));
+        for (Attribute attribute : metadata) {
+            MetadataAttribute typed = as(attribute, MetadataAttribute.class);
+            MetadataAttribute registered = as(MetadataAttribute.create(Source.EMPTY, typed.name()), MetadataAttribute.class);
+            assertThat(typed.dataType(), equalTo(registered.dataType()));
+            assertThat(typed.searchable(), equalTo(registered.searchable()));
+            assertThat(typed.source().text(), equalTo(typed.name()));
+        }
+        assertThat(metadata.get(0).source().columnNumber(), equalTo(20));
+        assertThat(metadata.get(1).source().columnNumber(), equalTo(28));
     }
 
     /**
@@ -1516,6 +1542,23 @@ public class AnalyzerTests extends AnalyzerTestCase {
         var limit = as(withUnlimitedResults(basic(), query).query(query), Limit.class);
         assertThat(as(limit.limit(), Literal.class).value(), equalTo(MAX_LIMIT + 1));
         as(limit.child(), EsRelation.class);
+    }
+
+    /**
+     * With {@code SET exemplars} the analyzed metrics query is replaced by the exemplars query, so its SORT is never executed and the
+     * unbounded SORT check does not apply. Without exemplars the same query is still rejected.
+     */
+    public void testUnlimitedResultsWithExemplarsAcceptsAnUnboundedSort() {
+        String query = "TS test | STATS avg = AVG(network.bytes_in) BY host | SORT avg";
+        for (ExemplarsSettings settings : List.of(ExemplarsSettings.ENABLED, new ExemplarsSettings(true, 2, false))) {
+            Configuration configuration = new ConfigurationBuilder(configuration(query)).unlimitedResults(true)
+                .resolvedSettings(ResolvedSettings.EMPTY.withOverride(QuerySettings.EXEMPLARS, settings))
+                .build();
+            // query() fails the test if the analysis reports any verification failure
+            assertNotNull(tsdb().configuration(configuration).query(query));
+        }
+
+        withUnlimitedResults(tsdb(), query).error(query, containsString("without a LIMIT is not supported"));
     }
 
     public void testUnlimitedResultsRejectsAnUnboundedSort() {

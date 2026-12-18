@@ -84,15 +84,15 @@ public class ES970DiskASHVectorsWriterTests extends ESTestCase {
     public void testInheritsProjectionOnlyWhenThereIsSomethingToInherit() {
         // without reduction and without Procrustes iterations the projection is the same seeded rotation everywhere
         int dims = randomIntBetween(2, 4096);
-        var fullRotation = IvfSegmentConfig.AshConfig.of(2, 4, 1.0f, Integer.MAX_VALUE);
+        var fullRotation = IvfSegmentConfig.AshConfig.of(2, 1.0f, Integer.MAX_VALUE);
         assertThat(ES970DiskASHVectorsWriter.inheritsProjection(fullRotation, dims), is(false));
 
         // Procrustes iterations refine even a full rotation
-        var refinedRotation = new IvfSegmentConfig.AshConfig(1.0f, Integer.MAX_VALUE, 2, 4, 2, 10);
+        var refinedRotation = new IvfSegmentConfig.AshConfig(1.0f, Integer.MAX_VALUE, 2, 2, 10);
         assertThat(ES970DiskASHVectorsWriter.inheritsProjection(refinedRotation, dims), is(true));
 
         // a reduced projection is learned from the data
-        var halfProjection = IvfSegmentConfig.AshConfig.of(2, 4, 0.5f, Integer.MAX_VALUE);
+        var halfProjection = IvfSegmentConfig.AshConfig.of(2, 0.5f, Integer.MAX_VALUE);
         assertThat(ES970DiskASHVectorsWriter.inheritsProjection(halfProjection, dims), is(true));
     }
 

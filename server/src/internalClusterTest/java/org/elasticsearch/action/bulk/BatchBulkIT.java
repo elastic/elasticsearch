@@ -1291,21 +1291,34 @@ public class BatchBulkIT extends ESIntegTestCase {
         );
         assertThat(pipelineRejection.getMessage(), containsString("cannot run ingest pipelines"));
         assertBusy(() -> assertThat(requestBreaker.getUsed(), equalTo(0L)));
+    }
 
-        BulkRequest batchIndexingOff = preBuiltBatchBulkRequestFromNodeRecycler(coordinatingNode, index, numDocs, null);
+    /**
+     * A bulk whose batch was built while {@code indices.batch_indexing} was on is not failed when the setting is turned off before the
+     * bulk is routed: the shards index its rows one document at a time, and the pages of the batch are released.
+     */
+    public void testPreBuiltBatchIsIndexedWhenSettingIsTurnedOffAfterItWasBuilt() throws Exception {
+        String index = randomIndexName();
+        createBatchIndex(index, randomIntBetween(1, 3), 0);
+        String coordinatingNode = findCoordinatingNode();
+        CircuitBreaker requestBreaker = awaitRequestBreakerIdle(coordinatingNode);
+        int numDocs = randomIntBetween(10, 40);
+
+        BulkRequest bulkRequest = preBuiltBatchBulkRequestFromNodeRecycler(coordinatingNode, index, numDocs, null);
         assertThat(requestBreaker.getUsed(), greaterThan(0L));
         updateClusterSettings(Settings.builder().put(BatchIndexingEnabled.BATCH_INDEXING.getKey(), false));
         try {
-            var routerRejection = safeAwaitFailure(
-                IllegalStateException.class,
-                BulkResponse.class,
-                l -> client(coordinatingNode).bulk(batchIndexingOff, l)
-            );
-            assertThat(routerRejection.getMessage(), containsString("batch indexing is not supported"));
+            assertNoFailures(safeGet(client(coordinatingNode).bulk(bulkRequest)));
         } finally {
             updateClusterSettings(Settings.builder().putNull(BatchIndexingEnabled.BATCH_INDEXING.getKey()));
         }
         assertBusy(() -> assertThat(requestBreaker.getUsed(), equalTo(0L)));
+
+        refresh(index);
+        assertResponse(prepareSearch(index).setTrackTotalHits(true), response -> {
+            assertNoFailures(response);
+            assertThat(response.getHits().getTotalHits().value(), equalTo((long) numDocs));
+        });
     }
 
     private CircuitBreaker awaitRequestBreakerIdle(String node) throws Exception {
@@ -1751,6 +1764,32 @@ public class BatchBulkIT extends ESIntegTestCase {
             assertEquals(items[i].getFailureMessage(), i == 2, items[i].isFailed());
         }
         assertThat(items[2].getFailure().getStatus(), equalTo(RestStatus.BAD_REQUEST));
+    }
+
+    public void testDoubleOverflowInAnArrayFailsOnlyThatItem() {
+        String index = "test-batch-double-overflow";
+        assertAcked(
+            indicesAdmin().prepareCreate(index)
+                .setSettings(
+                    Settings.builder()
+                        .put("index.number_of_shards", 1)
+                        .put("index.number_of_replicas", 0)
+                        .put(IndexSettings.MODE.getKey(), IndexMode.COLUMNAR.getName())
+                        .put(IndexSettings.RECOVERY_USE_SYNTHETIC_SOURCE_SETTING.getKey(), true)
+                )
+                .setMapping("""
+                    {"properties":{"f":{"type":"double"}}}""")
+        );
+        ensureGreen(index);
+        BulkRequest bulkRequest = new BulkRequest();
+        for (String f : List.of("[0.1,0.2]", "[1e309,0.1]")) {
+            bulkRequest.add(new IndexRequest(index).opType(DocWriteRequest.OpType.CREATE).source("{\"f\":" + f + "}", XContentType.JSON));
+        }
+        BulkItemResponse[] items = client(findCoordinatingNode()).bulk(bulkRequest).actionGet().getItems();
+        assertFalse(items[0].getFailureMessage(), items[0].isFailed());
+        assertTrue("[1e309,0.1] was indexed into a double field", items[1].isFailed());
+        assertThat(items[1].getFailure().getStatus(), equalTo(RestStatus.BAD_REQUEST));
+        assertThat(items[1].getFailureMessage(), containsString("failed to parse field [f] of type [double]"));
     }
 
     public void testBatchModeWithParseFailures() throws IOException {

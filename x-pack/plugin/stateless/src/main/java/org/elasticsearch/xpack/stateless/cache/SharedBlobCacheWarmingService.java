@@ -42,6 +42,7 @@ import org.elasticsearch.core.Releasable;
 import org.elasticsearch.core.Releasables;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.index.shard.IndexShard;
+import org.elasticsearch.index.shard.IndexShardClosedException;
 import org.elasticsearch.index.shard.IndexShardState;
 import org.elasticsearch.index.shard.ShardId;
 import org.elasticsearch.index.store.LuceneFilesExtensions;
@@ -422,7 +423,7 @@ public class SharedBlobCacheWarmingService {
     /// change of the setting overlap, up to twice that limit of byte-range fetches can be in flight.
     public static final Setting<Boolean> SEARCH_OFFLINE_WARMING_EARLY_REGIONS_FIRST_ENABLED_SETTING = Setting.boolSetting(
         SEARCH_OFFLINE_WARMING_SETTING_PREFIX_NAME + ".early_regions_first.enabled",
-        false,
+        true,
         Setting.Property.NodeScope,
         Setting.Property.Dynamic
     );
@@ -487,6 +488,7 @@ public class SharedBlobCacheWarmingService {
     private final LongCounter doneBccBlobsMetric;
     private final LongCounter warmingRequestedBytesTotalMetric;
     private final long prewarmingRangeMinimizationStep;
+    private volatile boolean openEngineDuringWarmingEnabled;
     private volatile boolean searchOfflineWarmingEarlyRegionsFirstEnabled;
     private volatile boolean prewarmIndexShardForIdLookupsEnabled;
     private volatile long maxUploadPrewarmSize;
@@ -502,6 +504,13 @@ public class SharedBlobCacheWarmingService {
     // package-private for tests
     final ConcurrentMap<IndexShard, SubscribableListener<SearchRecoveryWaitOutcome>> shardsAwaitingRecoveryWarming = ConcurrentCollections
         .newConcurrentMap();
+
+    /// Per-recovery offline-warming completion listener when [#SEARCH_OFFLINE_WARMING_OPEN_ENGINE_DURING_WARMING_ENABLED_SETTING]
+    /// is enabled. Populated by [#startSearchRecoveryWarmingWithEarlyEngineOpen] and awaited by [#awaitSearchRecoveryOfflineWarming].
+    /// Entries are removed automatically whenever the warming listener completes — normally, on timeout, on failure, or when the shard
+    /// closes — so there is intentionally no separate abort path if recovery fails before `awaitSearchRecoveryOfflineWarming`.
+    // package-private for tests
+    final ConcurrentMap<IndexShard, SubscribableListener<Void>> pendingOfflineWarmings = ConcurrentCollections.newConcurrentMap();
 
     public SharedBlobCacheWarmingService(
         StatelessSharedBlobCacheService cacheService,
@@ -624,6 +633,10 @@ public class SharedBlobCacheWarmingService {
                 "bytes"
             );
         this.prewarmingRangeMinimizationStep = clusterSettings.get(PREWARMING_RANGE_MINIMIZATION_STEP).getBytes();
+        clusterSettings.initializeAndWatch(SEARCH_OFFLINE_WARMING_OPEN_ENGINE_DURING_WARMING_ENABLED_SETTING, value -> {
+            logger.info("Search shards offline warming open engine during warming is now {}", value ? "enabled" : "disabled");
+            this.openEngineDuringWarmingEnabled = value;
+        });
         clusterSettings.initializeAndWatch(
             SEARCH_OFFLINE_WARMING_EARLY_REGIONS_FIRST_ENABLED_SETTING,
             value -> this.searchOfflineWarmingEarlyRegionsFirstEnabled = value
@@ -856,6 +869,68 @@ public class SharedBlobCacheWarmingService {
         ActionListener<Void> listener
     ) {
         warmCacheForShardOpen(type, indexShard, commit, directory, preWarmForIdLookup, listener);
+    }
+
+    public boolean isOpenEngineDuringWarmingEnabled() {
+        return openEngineDuringWarmingEnabled;
+    }
+
+    /// Starts shard-open (header/footer) warming and offline byte-range warming in parallel, completing `shardOpenReadyListener` as soon
+    /// as shard-open warming finishes (or the shared timeout expires) while holding full warming completion in [#pendingOfflineWarmings]
+    /// for [#awaitSearchRecoveryOfflineWarming(IndexShard, ActionListener)].
+    public void startSearchRecoveryWarmingWithEarlyEngineOpen(
+        Supplier<ClusterState> clusterStateSupplier,
+        IndexShard indexShard,
+        StatelessCompoundCommit commit,
+        BlobStoreCacheDirectory directory,
+        WarmingRatioProvider warmingRatioProvider,
+        @Nullable Map<BccBlob, WarmTarget> endTargetsToWarm,
+        SourceShardWarmingInfo sourceShardWarmingInfo,
+        ActionListener<Void> shardOpenReadyListener
+    ) {
+        final var allWarmingDone = new SubscribableListener<Void>();
+        allWarmingDone.addListener(ActionListener.running(() -> pendingOfflineWarmings.remove(indexShard, allWarmingDone)));
+        final var previous = pendingOfflineWarmings.put(indexShard, allWarmingDone);
+        assert previous == null : "duplicate pending offline warming for " + indexShard.shardId();
+        final ActionListener<Void> fullWarmingListener = ActionListener.wrap(ignored -> allWarmingDone.onResponse(null), e -> {
+            logger.warn(() -> indexShard.shardId() + " search recovery offline warming failed", e);
+            allWarmingDone.onResponse(null);
+        });
+        try {
+            warmCacheForSearchShardRecovery(
+                clusterStateSupplier,
+                indexShard,
+                commit,
+                directory,
+                warmingRatioProvider,
+                endTargetsToWarm,
+                sourceShardWarmingInfo,
+                shardOpenReadyListener,
+                fullWarmingListener
+            );
+        } catch (Throwable t) {
+            pendingOfflineWarmings.remove(indexShard, allWarmingDone);
+            throw t;
+        }
+    }
+
+    public void awaitSearchRecoveryOfflineWarming(IndexShard indexShard, ActionListener<Void> listener) {
+        if (indexShard.state() == IndexShardState.CLOSED) {
+            listener.onFailure(new IndexShardClosedException(indexShard.shardId()));
+            return;
+        }
+        final SubscribableListener<Void> pending = pendingOfflineWarmings.get(indexShard);
+        if (pending == null) {
+            listener.onResponse(null);
+            return;
+        }
+        pending.addListener(listener.delegateFailureAndWrap((l, ignored) -> {
+            if (indexShard.state() == IndexShardState.CLOSED) {
+                l.onFailure(new IndexShardClosedException(indexShard.shardId()));
+            } else {
+                l.onResponse(null);
+            }
+        }), threadPool.generic(), null);
     }
 
     /**

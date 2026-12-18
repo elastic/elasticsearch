@@ -55,6 +55,7 @@ import java.util.List;
 import java.util.function.BiFunction;
 import java.util.function.Function;
 import java.util.function.LongSupplier;
+import java.util.function.Predicate;
 import java.util.function.Supplier;
 
 import static org.apache.lucene.search.ScoreMode.COMPLETE;
@@ -205,7 +206,7 @@ public class LuceneSourceOperator extends LuceneOperator {
         /**
          * Cost-aware {@link DataPartitioning#AUTO} strategy for the unsorted source. A no-limit scan (e.g. {@code STATS})
          * visits every matching doc, so it shares the {@link #autoPartitioning} rule with count and TopN: costly →
-         * SEGMENT, cheap ({@code cost < minCostForDoc}) → SEGMENT, else DOC.
+         * SEGMENT, cheap ({@code cost < minCostForDoc}) → SEGMENT, else DOC. Exception: see {@link #unlimitedScanAutoStrategy}.
          * <p>
          * A query with a {@code limit} keeps {@link PartitioningStrategy#SHARD} unless it is a guaranteed full scan:
          * costly-to-build clauses (BKD point ranges, multi-term) keep {@code SHARD} because a single shard-level walk
@@ -220,8 +221,27 @@ public class LuceneSourceOperator extends LuceneOperator {
          */
         public static DataPartitioning.AutoStrategy autoStrategy(long minCostForDoc) {
             return limit -> limit == NO_LIMIT
-                ? (ctx, query) -> autoPartitioning(ctx, query, DOC, minCostForDoc, SEGMENT)
+                ? (ctx, query) -> unlimitedScanAutoStrategy(ctx, query, minCostForDoc)
                 : (ctx, query) -> limitedScanAutoStrategy(ctx, query, minCostForDoc);
+        }
+
+        /**
+         * The no-limit branch of {@link #autoStrategy(long)}: the {@link #autoPartitioning} rule, except that a point range
+         * (a range on a date or number) is not costly, whether required or under {@code MUST_NOT}. SEGMENT never cuts a
+         * segment and sizes slices by segment docs, not matching docs, so a time window over recent data lands on few
+         * drivers. DOC walks the point tree again in each slice, but Lucene answers a segment that lies inside the range with
+         * a match-all scorer.
+         * <p>
+         * A point set (an {@code IN} list on a number) and a costly multi-term clause (terms, wildcard) still keep SEGMENT:
+         * each DOC slice would build their set over the whole segment again. The cost estimate of a sparse point set is
+         * also coarse, and can clear {@code minCostForDoc} with few or no matches.
+         */
+        private static PartitioningStrategy unlimitedScanAutoStrategy(ShardContext ctx, Query query, long minCostForDoc) {
+            return autoPartitioning(ctx, query, DOC, minCostForDoc, SEGMENT, containsClause(query, Factory::buildsSetPerSlice));
+        }
+
+        private static boolean buildsSetPerSlice(Query query) {
+            return CostlyMultiTermQueries.isCostlyMultiTermQuery(query) || query instanceof PointInSetQuery;
         }
 
         private static PartitioningStrategy limitedScanAutoStrategy(ShardContext ctx, Query query, long minCostForDoc) {
@@ -293,6 +313,18 @@ public class LuceneSourceOperator extends LuceneOperator {
             long minCostForDoc,
             PartitioningStrategy cheap
         ) {
+            return autoPartitioning(ctx, query, matchAll, minCostForDoc, cheap, containsCostlyClause(query));
+        }
+
+        /** The same, with {@code costly} decided by the caller. */
+        private static PartitioningStrategy autoPartitioning(
+            ShardContext ctx,
+            Query query,
+            PartitioningStrategy matchAll,
+            long minCostForDoc,
+            PartitioningStrategy cheap,
+            boolean costly
+        ) {
             Query unwrapped = unwrapQuery(query);
             if (unwrapped instanceof MatchAllDocsQuery) {
                 return matchAll;
@@ -300,7 +332,7 @@ public class LuceneSourceOperator extends LuceneOperator {
             if (unwrapped instanceof MatchNoDocsQuery) {
                 return cheap;
             }
-            if (containsCostlyClause(query)) {
+            if (costly) {
                 return SEGMENT;
             }
             try {
@@ -341,32 +373,37 @@ public class LuceneSourceOperator extends LuceneOperator {
          * walk via {@link Query#visit}.
          */
         static boolean containsCostlyClause(Query query) {
+            return containsClause(query, Factory::isCostlyToBuildScorer);
+        }
+
+        /** {@code true} if {@code predicate} matches any sub-query, including under {@code MUST_NOT}. */
+        private static boolean containsClause(Query query, Predicate<Query> predicate) {
             boolean[] found = { false };
             query.visit(new QueryVisitor() {
                 @Override
                 public void consumeTerms(Query q, Term... terms) {
-                    if (isCostlyToBuildScorer(q)) {
+                    if (predicate.test(q)) {
                         found[0] = true;
                     }
                 }
 
                 @Override
                 public void consumeTermsMatching(Query q, String field, Supplier<ByteRunAutomaton> automaton) {
-                    if (isCostlyToBuildScorer(q)) {
+                    if (predicate.test(q)) {
                         found[0] = true;
                     }
                 }
 
                 @Override
                 public void visitLeaf(Query q) {
-                    if (isCostlyToBuildScorer(q)) {
+                    if (predicate.test(q)) {
                         found[0] = true;
                     }
                 }
 
                 @Override
                 public QueryVisitor getSubVisitor(BooleanClause.Occur occur, Query parent) {
-                    if (isCostlyToBuildScorer(parent)) {
+                    if (predicate.test(parent)) {
                         found[0] = true;
                     }
                     // Visit every branch including MUST_NOT — a costly negated clause still has to be

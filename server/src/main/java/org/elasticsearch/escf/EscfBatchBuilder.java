@@ -206,7 +206,7 @@ public final class EscfBatchBuilder implements Releasable {
                 if (rowBuffer.isFloatArray(col)) {
                     builder.addFloatArray(type, (byte[]) rowBuffer.scratchVar(col));
                 } else {
-                    builder.addArray(type, (byte[]) rowBuffer.scratchVar(col));
+                    builder.addArray(type, (byte[]) rowBuffer.scratchVar(col), rowBuffer.scratchLexicalForms(col));
                 }
             }
             case SourceValueType.KEY_VALUE -> builder.addKeyValue((byte[]) rowBuffer.scratchVar(col));

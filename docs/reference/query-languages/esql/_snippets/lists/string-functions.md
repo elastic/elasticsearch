@@ -10,13 +10,13 @@
 * [`CONCAT`](../../functions-operators/string-functions/concat.md)
   :::{include} ../generated/x-pack-esql/functions/briefSummary/concat.md
   :::
-* [`CONTAINS`](../../functions-operators/string-functions/contains.md) {applies_to}`stack: ga 9.2`
+* [`CONTAINS`](../../functions-operators/string-functions/contains.md) {applies_to}`stack: ga 9.2` {applies_to}`serverless: ga`
   :::{include} ../generated/x-pack-esql/functions/briefSummary/contains.md
   :::
 * [`ENDS_WITH`](../../functions-operators/string-functions/ends_with.md)
   :::{include} ../generated/x-pack-esql/functions/briefSummary/ends_with.md
   :::
-* [`FIELD_EXTRACT`](../../functions-operators/string-functions/field_extract.md) {applies_to}`stack: preview 9.5, ga 9.6`
+* [`FIELD_EXTRACT`](../../functions-operators/string-functions/field_extract.md) {applies_to}`stack: preview 9.5, ga 9.6` {applies_to}`serverless: ga`
   :::{include} ../generated/x-pack-esql/functions/briefSummary/field_extract.md
   :::
 * [`FROM_BASE64`](../../functions-operators/string-functions/from_base64.md)
@@ -25,10 +25,10 @@
 * [`HASH`](../../functions-operators/string-functions/hash.md)
   :::{include} ../generated/x-pack-esql/functions/briefSummary/hash.md
   :::
-* [`JSON_EXTRACT`](../../functions-operators/string-functions/json_extract.md) {applies_to}`stack: preview =9.4, ga 9.5+`
+* [`JSON_EXTRACT`](../../functions-operators/string-functions/json_extract.md) {applies_to}`stack: preview =9.4, ga 9.5+` {applies_to}`serverless: ga`
   :::{include} ../generated/x-pack-esql/functions/briefSummary/json_extract.md
   :::
-* [`JSON_STRING`](../../functions-operators/string-functions/json_string.md) {applies_to}`stack: ga 9.6+`
+* [`JSON_STRING`](../../functions-operators/string-functions/json_string.md) {applies_to}`stack: ga 9.6+` {applies_to}`serverless: ga`
   :::{include} ../generated/x-pack-esql/functions/briefSummary/json_string.md
   :::
 * [`LEFT`](../../functions-operators/string-functions/left.md)
@@ -91,12 +91,12 @@
 * [`TRIM`](../../functions-operators/string-functions/trim.md)
   :::{include} ../generated/x-pack-esql/functions/briefSummary/trim.md
   :::
-* [`URL_DECODE`](../../functions-operators/string-functions/url_decode.md) {applies_to}`stack: ga 9.2`
+* [`URL_DECODE`](../../functions-operators/string-functions/url_decode.md) {applies_to}`stack: ga 9.2` {applies_to}`serverless: ga`
   :::{include} ../generated/x-pack-esql/functions/briefSummary/url_decode.md
   :::
-* [`URL_ENCODE`](../../functions-operators/string-functions/url_encode.md) {applies_to}`stack: ga 9.2`
+* [`URL_ENCODE`](../../functions-operators/string-functions/url_encode.md) {applies_to}`stack: ga 9.2` {applies_to}`serverless: ga`
   :::{include} ../generated/x-pack-esql/functions/briefSummary/url_encode.md
   :::
-* [`URL_ENCODE_COMPONENT`](../../functions-operators/string-functions/url_encode_component.md) {applies_to}`stack: ga 9.2`
+* [`URL_ENCODE_COMPONENT`](../../functions-operators/string-functions/url_encode_component.md) {applies_to}`stack: ga 9.2` {applies_to}`serverless: ga`
   :::{include} ../generated/x-pack-esql/functions/briefSummary/url_encode_component.md
   :::

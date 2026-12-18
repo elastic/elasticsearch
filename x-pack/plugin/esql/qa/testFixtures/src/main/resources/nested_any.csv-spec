@@ -561,6 +561,159 @@ id:keyword
 7
 ;
 
+// NESTED_ANY over nested_notes: a has the notes "hello world" (tag x1) and "goodbye" (tag y), b "say Hello there" (x2), c none, d "nothing" (x1).
+
+matchOnATextChild
+required_capability: fn_nested_any_full_text
+
+FROM nested_notes
+| WHERE NESTED_ANY(MATCH(items.note, "hello"))
+| KEEP id
+| SORT id
+;
+
+id:keyword
+a
+b
+;
+
+matchOnATextChildOfTheSameChildAsAComparison
+required_capability: fn_nested_any_full_text
+
+FROM nested_notes
+| WHERE NESTED_ANY(MATCH(items.note, "hello") AND items.tag == "x1")
+| KEEP id
+| SORT id
+;
+
+id:keyword
+a
+;
+
+matchOnATextChildDoesNotSpanChildren
+required_capability: fn_nested_any_full_text
+
+FROM nested_notes
+| WHERE NESTED_ANY(MATCH(items.note, "hello") AND items.tag == "y")
+| KEEP id
+;
+
+id:keyword
+;
+
+matchPhraseOnATextChild
+required_capability: fn_nested_any_full_text
+
+FROM nested_notes
+| WHERE NESTED_ANY(MATCH_PHRASE(items.note, "hello world"))
+| KEEP id
+| SORT id
+;
+
+id:keyword
+a
+;
+
+matchOperatorOnATextChild
+required_capability: fn_nested_any_full_text
+
+FROM nested_notes
+| WHERE NESTED_ANY(items.note : "hello")
+| KEEP id
+| SORT id
+;
+
+id:keyword
+a
+b
+;
+
+matchOnAKeywordChild
+required_capability: fn_nested_any_full_text
+
+FROM nested_notes
+| WHERE NESTED_ANY(MATCH(items.tag, "x1"))
+| KEEP id
+| SORT id
+;
+
+id:keyword
+a
+d
+;
+
+notMatchOnAChildKeepsTheParentsWithAnotherChild
+required_capability: fn_nested_any_full_text
+
+FROM nested_notes
+| WHERE NESTED_ANY(NOT MATCH(items.note, "hello"))
+| KEEP id
+| SORT id
+;
+
+id:keyword
+a
+d
+;
+
+notAroundNestedAnyOfMatchKeepsParentsWithoutAMatchOrWithoutChildren
+required_capability: fn_nested_any_full_text
+
+FROM nested_notes
+| WHERE NOT NESTED_ANY(MATCH(items.note, "hello"))
+| KEEP id
+| SORT id
+;
+
+id:keyword
+c
+d
+;
+
+matchInEval
+required_capability: fn_nested_any_full_text
+
+FROM nested_notes
+| EVAL hit = NESTED_ANY(MATCH(items.note, "hello"))
+| KEEP id, hit
+| SORT id
+;
+
+id:keyword | hit:boolean
+a          | true
+b          | true
+c          | false
+d          | false
+;
+
+matchBesideAConjunctLuceneDoesNotPush
+required_capability: fn_nested_any_full_text
+
+FROM nested_notes
+| WHERE NESTED_ANY(MATCH(items.note, "hello") AND LENGTH(items.tag) == 2)
+| KEEP id
+| SORT id
+;
+
+id:keyword
+a
+b
+;
+
+matchInADisjunctionWithAParentCondition
+required_capability: fn_nested_any_full_text
+
+FROM nested_notes
+| WHERE NESTED_ANY(MATCH(items.note, "goodbye")) OR id == "d"
+| KEEP id
+| SORT id
+;
+
+id:keyword
+a
+d
+;
+
 renameParentBeforeNestedAny
 required_capability: fn_nested_any
 
@@ -642,6 +795,58 @@ FROM nested_orders, (FROM nested_orders | RENAME id AS order | WHERE NESTED_ANY(
 ;
 
 order:keyword
+1
+3
+;
+
+// A node below NESTED_ANY that is unresolved until an unmapped field is loaded must not make a name under the collection look like one.
+dropUnmappedBeforeNestedAnyNullify
+required_capability: fn_nested_any
+required_capability: optional_fields_nullify_tech_preview
+
+SET unmapped_fields="nullify"\;
+FROM nested_orders
+| DROP does_not_exist
+| WHERE NESTED_ANY(items.qty > 1)
+| KEEP id
+| SORT id
+;
+
+id:keyword
+1
+3
+;
+
+dropUnmappedBeforeNestedAnyLoad
+required_capability: fn_nested_any
+required_capability: optional_fields_v5
+
+SET unmapped_fields="load"\;
+FROM nested_orders
+| DROP does_not_exist
+| WHERE NESTED_ANY(items.qty > 1)
+| KEEP id
+| SORT id
+;
+
+id:keyword
+1
+3
+;
+
+dropUnmappedBeforeNestedAnyLoadAll
+required_capability: fn_nested_any
+required_capability: optional_fields_load_all_single_source_column
+
+SET unmapped_fields="LOAD_ALL"\;
+FROM nested_orders
+| DROP does_not_exist
+| WHERE NESTED_ANY(items.qty > 1)
+| KEEP id
+| SORT id
+;
+
+id:keyword
 1
 3
 ;

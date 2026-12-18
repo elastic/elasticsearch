@@ -1964,7 +1964,7 @@ public class RBACEngineTests extends ESTestCase {
                                 IndicesPrivileges.builder().indices("metrics-apm.*").privileges("read", "read_cross_cluster").build(),
                                 IndicesPrivileges.builder()
                                     .indices("metrics-endpoint.metadata_current_*")
-                                    .privileges("read", "read_cross_cluster")
+                                    .privileges("read", "read_cross_cluster", "view_index_metadata")
                                     .build(),
                                 IndicesPrivileges.builder()
                                     .indices("metrics-endpoint.policy-*")

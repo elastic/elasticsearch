@@ -1026,6 +1026,23 @@ public class EsqlQueryRequestTests extends ESTestCase {
         assertNull(request.validate());
     }
 
+    public void testSourcePassPragmaOnlyOnSnapshot() throws IOException {
+        String json = """
+            {
+                "query": "ROW x = 1",
+                "pragma": {"source_pass": true}
+            }
+            """;
+
+        EsqlQueryRequest request = parseEsqlQueryRequest(json, randomBoolean());
+        request.onSnapshotBuild(true);
+        assertNull(request.validate());
+
+        request.onSnapshotBuild(false);
+        assertNotNull(request.validate());
+        assertThat(request.validate().getMessage(), containsString("[pragma] only allowed in snapshot builds"));
+    }
+
     public void testTablesKeyword() throws IOException {
         String json = """
             {

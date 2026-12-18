@@ -5505,6 +5505,12 @@ public class EsqlCapabilities {
          */
         NO_FIELDS_ON_DATA_NODE,
 
+        /**
+         * Triple-quoted string literals ({@code """..."""}) may contain raw {@code \r} and {@code \n} characters.
+         * See <a href="https://github.com/elastic/esql-planning/issues/3097">esql-planning#3097</a>.
+         */
+        MULTILINE_TRIPLE_QUOTED_STRINGS,
+
         // Last capability should still have a comma for fewer merge conflicts when adding new ones :)
         // This comment prevents the semicolon from being on the previous capability when Spotless formats the file.
         ;

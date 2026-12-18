@@ -44,6 +44,8 @@ public class LuceneChangesSnapshotPreloadTests extends EngineTestCase {
     private static final int NUM_DOCS = 6_000;
     private static final int NUM_FLUSHES = 3;
     private static final int NUM_HOSTS = 8;
+    // one window holds every document, and the test mapping has no columnar ids
+    private static final long ARRAY_BYTES = LuceneChangesSnapshot.estimatedWindowBytes(NUM_DOCS, false);
 
     public void testOperationsAreCorrectWhateverIsReadAheadOfTime() throws Exception {
         indexScatteredHistory();
@@ -59,7 +61,7 @@ public class LuceneChangesSnapshotPreloadTests extends EngineTestCase {
         var breaker = new CountingBreaker(Long.MAX_VALUE);
         assertEveryOperationIsCorrect(Long.MAX_VALUE, 1024, breaker);
         assertThat(breaker.getUsed(), equalTo(0L));
-        assertTrue("the read-ahead must be accounted", breaker.peakUsed > 0);
+        assertThat("the read-ahead must be accounted", breaker.peakUsed, greaterThan(ARRAY_BYTES));
     }
 
     public void testBreakerBytesAreReleasedWhenTheSnapshotClosesEarly() throws Exception {
@@ -67,36 +69,36 @@ public class LuceneChangesSnapshotPreloadTests extends EngineTestCase {
         var breaker = new CountingBreaker(Long.MAX_VALUE);
         try (var snapshot = newSnapshot(Long.MAX_VALUE, 1024, breaker)) {
             assertNotNull(snapshot.next());
-            assertThat(breaker.getUsed(), greaterThan(0L));
+            assertThat(breaker.getUsed(), greaterThan(ARRAY_BYTES));
         }
         assertThat(breaker.getUsed(), equalTo(0L));
     }
 
     public void testLackOfBreakerHeadroomFallsBackToReadingWhenNeeded() throws Exception {
         indexScatteredHistory();
-        final long arrayBytes = accountedArrayBytes();
+        final long arrayBytes = ARRAY_BYTES;
         var breaker = new CountingBreaker(arrayBytes + 2_000);
         assertEveryOperationIsCorrect(Long.MAX_VALUE, 1024, breaker);
         assertThat("the fallback must not be recorded as a trip", breaker.trips, equalTo(0));
-        assertTrue("some sources must have been read ahead", breaker.peakUsed > 0);
+        assertThat("some sources must have been read ahead", breaker.peakUsed, greaterThan(arrayBytes));
         assertThat(breaker.peakUsed, lessThanOrEqualTo(arrayBytes + 2_000L));
         assertThat(breaker.getUsed(), equalTo(0L));
     }
 
     public void testBreakerOverheadIsIncludedInTheHeadroom() throws Exception {
         indexScatteredHistory();
-        final long arrayBytes = accountedArrayBytes();
+        final long arrayBytes = ARRAY_BYTES;
         var breaker = new CountingBreaker((arrayBytes + 1_000) * 2);
         breaker.overhead = 2.0;
         assertEveryOperationIsCorrect(Long.MAX_VALUE, 1024, breaker);
         assertThat(breaker.trips, equalTo(0));
-        assertTrue("some sources must have been read ahead", breaker.peakUsed > 0);
+        assertThat("some sources must have been read ahead", breaker.peakUsed, greaterThan(arrayBytes));
         assertThat(breaker.peakUsed, lessThanOrEqualTo(arrayBytes + 1_000L));
     }
 
     public void testParentBreakerRefusalFallsBackToReadingWhenNeeded() throws Exception {
         indexScatteredHistory();
-        final long arrayBytes = accountedArrayBytes();
+        final long arrayBytes = ARRAY_BYTES;
         var breaker = new CountingBreaker(Long.MAX_VALUE);
         breaker.parentLimit = arrayBytes + 2_000;
         assertEveryOperationIsCorrect(Long.MAX_VALUE, 1024, breaker);
@@ -109,23 +111,17 @@ public class LuceneChangesSnapshotPreloadTests extends EngineTestCase {
         indexScatteredHistory();
         var breaker = new CountingBreaker(Long.MAX_VALUE);
         assertEveryOperationIsCorrect(0, 1024, breaker);
-        assertThat("only the arrays are accounted", breaker.peakUsed, equalTo(accountedArrayBytes()));
+        assertThat("only the arrays are accounted", breaker.peakUsed, equalTo(ARRAY_BYTES));
         assertThat(breaker.getUsed(), equalTo(0L));
     }
 
-    public void testSnapshotFailsAndReleasesEverythingWhenTheArraysDoNotFit() throws Exception {
+    public void testArraysAreCountedButNeverRefused() throws Exception {
         indexScatteredHistory();
-        var breaker = new CountingBreaker(accountedArrayBytes() - 1);
-        try (Engine.Searcher searcher = engine.acquireSearcher("test", Engine.SearcherScope.INTERNAL)) {
-            expectThrows(CircuitBreakingException.class, () -> newSnapshot(searcher, Long.MAX_VALUE, 1024, breaker));
-        }
+        var breaker = new CountingBreaker(ARRAY_BYTES - 1);
+        assertEveryOperationIsCorrect(Long.MAX_VALUE, 1024, breaker);
+        assertThat(breaker.trips, equalTo(0));
+        assertThat("no source fits, so only the arrays are counted", breaker.peakUsed, equalTo(ARRAY_BYTES));
         assertThat(breaker.getUsed(), equalTo(0L));
-    }
-
-    private long accountedArrayBytes() throws IOException {
-        var breaker = new CountingBreaker(Long.MAX_VALUE);
-        assertEveryOperationIsCorrect(0, 1024, breaker);
-        return breaker.peakUsed;
     }
 
     private void indexScatteredHistory() throws IOException {

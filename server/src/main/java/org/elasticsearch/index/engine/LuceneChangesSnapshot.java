@@ -181,9 +181,9 @@ public final class LuceneChangesSnapshot extends SearchBasedChangesSnapshot {
         if (size > 0) {
             // repeated sequence numbers can make a window larger than the arrays we have
             if (size > parallelArray.docID.length) {
-                final long arrayBytes = ParallelArray.estimatedBytes(size, columnarId);
-                breaker.addEstimateBytesAndMaybeBreak(arrayBytes, "changes_snapshot_window");
-                breaker.addWithoutBreaking(-reservedArrayBytes);
+                // The arrays are needed to read any operation, so they are counted but never refused
+                final long arrayBytes = estimatedWindowBytes(size, columnarId);
+                breaker.addWithoutBreaking(arrayBytes - reservedArrayBytes);
                 reservedArrayBytes = arrayBytes;
                 parallelArray = new ParallelArray(size, columnarId);
                 preloadedFields = new FieldsVisitor[size];
@@ -287,6 +287,10 @@ public final class LuceneChangesSnapshot extends SearchBasedChangesSnapshot {
         }
         reservedBreakerBytes += bytes;
         return true;
+    }
+
+    static long estimatedWindowBytes(int size, boolean columnarId) {
+        return ParallelArray.estimatedBytes(size, columnarId);
     }
 
     private void releasePreloadedSources() {

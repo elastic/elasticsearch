@@ -88,8 +88,8 @@ public final class HoistProjects extends OptimizerRules.OptimizerRule<LogicalPla
     }
 
     /**
-     * If a {@link Project} is found in the left child of a left {@link Join}, perform it after. Due to requiring the projected attributes
-     * later, field extractions can also happen later, making joins cheaper to execute on data nodes.
+     * If a {@link Project} is found in the left child of a left or inner {@link Join}, perform it after. Due to requiring the projected
+     * attributes later, field extractions can also happen later, making joins cheaper to execute on data nodes.
      * E.g. {@code ... | RENAME field AS otherfield | LOOKUP JOIN lu_idx ON key}
      * becomes {@code ... | LOOKUP JOIN lu_idx ON key | RENAME field AS otherfield }.
      * When a {@code LOOKUP JOIN}'s lookup fields shadow the previous fields, we need to leave an {@link Eval} in place of the
@@ -107,7 +107,7 @@ public final class HoistProjects extends OptimizerRules.OptimizerRule<LogicalPla
             // TODO: figure out how to push down in case of INLINE STATS
             return join;
         }
-        if (join.config().type() != JoinTypes.LEFT) {
+        if (join.config().type() != JoinTypes.LEFT && join.config().type() != JoinTypes.INNER) {
             return join;
         }
 

@@ -982,6 +982,11 @@ public abstract class MapperServiceTestCase extends FieldTypeTestCase {
             }
 
             @Override
+            public String parentPath(String fullName) {
+                return mapperService.mappingLookup().parentField(fullName);
+            }
+
+            @Override
             public void close() {
                 throw new UnsupportedOperationException();
             }

@@ -465,7 +465,7 @@ public record TestConfiguration(
         private int ivfClusterSize = ESNextDiskBBQVectorsFormat.DEFAULT_VECTORS_PER_CLUSTER;
         private List<Float> overSamplingFactor = List.of(0f);
         private int hnswM = 16;
-        private int hnswEfConstruction = 200;
+        private int hnswEfConstruction = 100;
         private List<Integer> searchThreads = List.of(1);
         private List<Integer> numSearchers = List.of(1);
         private int indexThreads = 1;

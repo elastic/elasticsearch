@@ -12,6 +12,7 @@ package org.elasticsearch.action.support.replication;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.support.PlainActionFuture;
 import org.elasticsearch.action.support.RetryableAction;
+import org.elasticsearch.action.support.SubscribableListener;
 import org.elasticsearch.common.UUIDs;
 import org.elasticsearch.common.util.concurrent.EsExecutors;
 import org.elasticsearch.core.TimeValue;
@@ -23,6 +24,9 @@ import org.junit.After;
 import org.junit.Before;
 
 import java.util.Collections;
+import java.util.Set;
+
+import static org.hamcrest.Matchers.instanceOf;
 
 public class PendingReplicationActionsTests extends ESTestCase {
 
@@ -74,13 +78,37 @@ public class PendingReplicationActionsTests extends ESTestCase {
 
     public void testAllocationIdActionWillBeCancelledOnClose() {
         String allocationId = UUIDs.randomBase64UUID();
-        PlainActionFuture<Void> future = new PlainActionFuture<>();
+        SubscribableListener<Void> future = new SubscribableListener<>();
         pendingReplication.acceptNewTrackedAllocationIds(Collections.singleton(allocationId));
         TestAction action = new TestAction(future, false);
         pendingReplication.addPendingAction(allocationId, action);
         action.run();
         pendingReplication.close();
-        expectThrows(IndexShardClosedException.class, future::actionGet);
+        assertThat(safeAwaitFailure(Void.class, future::addListener), instanceOf(PendingReplicationActions.PrimaryClosedException.class));
+    }
+
+    public void testActionAddedAfterCloseWillBeCancelledWithPrimaryClosed() {
+        final String allocationId = UUIDs.randomBase64UUID();
+        if (randomBoolean()) {
+            pendingReplication.acceptNewTrackedAllocationIds(Collections.singleton(allocationId));
+        }
+        pendingReplication.close();
+        final SubscribableListener<Void> future = new SubscribableListener<>();
+        pendingReplication.addPendingAction(allocationId, new TestAction(future));
+        assertThat(safeAwaitFailure(Void.class, future::addListener), instanceOf(PendingReplicationActions.PrimaryClosedException.class));
+    }
+
+    /**
+     * Assert an action added for an allocation id of a replication group accepted after the close is cancelled with a primary closed
+     * exception.
+     */
+    public void testActionAddedForGroupAcceptedAfterCloseWillBeCancelledWithPrimaryClosed() {
+        final Set<String> allocationIds = Set.copyOf(randomList(1, 5, UUIDs::randomBase64UUID));
+        pendingReplication.close();
+        pendingReplication.acceptNewTrackedAllocationIds(allocationIds);
+        final SubscribableListener<Void> future = new SubscribableListener<>();
+        pendingReplication.addPendingAction(randomFrom(allocationIds), new TestAction(future));
+        assertThat(safeAwaitFailure(Void.class, future::addListener), instanceOf(PendingReplicationActions.PrimaryClosedException.class));
     }
 
     private class TestAction extends RetryableAction<Void> {

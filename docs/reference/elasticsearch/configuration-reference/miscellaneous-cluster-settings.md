@@ -126,7 +126,7 @@ The cluster state maintains index tombstones to explicitly denote indices that h
 
 If {{es}} encounters index data that is absent from the current cluster state, those indices are considered to be dangling. For example, this can happen if you delete more than `cluster.indices.tombstones.size` indices while an {{es}} node is offline.
 
-You can use the [Dangling indices API](https://www.elastic.co/docs/api/doc/elasticsearch/group/endpoint-indices) to manage this situation.
+Use the [Dangling indices APIs]({{es-apis}}operation/operation-dangling-indices-list-dangling-indices) to identify and delete such dangling indices. Do not re-import dangling indices which were previously deleted, because importing dangling indices risks failure or silent arbitrary data loss. Instead, restore older indices from a snapshot. Refer to [Dangling indices](/reference/elasticsearch/configuration-reference/local-gateway.md#dangling-indices-settings) for further information.
 
 
 ## Logger [cluster-logger]

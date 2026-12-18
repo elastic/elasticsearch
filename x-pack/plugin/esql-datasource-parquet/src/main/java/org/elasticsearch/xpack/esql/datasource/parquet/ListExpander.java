@@ -372,8 +372,10 @@ final class ListExpander implements Releasable {
             for (Leaf leaf : leaves) {
                 leaf.pages.drop(entries);
             }
+            // Before the blocks are the caller's: an allocation that fails here still releases them.
+            Expanded expanded = new Expanded(blocks, rowOf, rowMayContinue, rowsCharge);
             success = true;
-            return new Expanded(blocks, rowOf, rowMayContinue, rowsCharge);
+            return expanded;
         } finally {
             if (success == false) {
                 readFailed = true;
@@ -411,6 +413,9 @@ final class ListExpander implements Releasable {
      * where the other has none, or that the list is null where the other has an empty one or a null element.
      */
     private void checkMissingElements(Child child) {
+        if (child == reference) {
+            return;
+        }
         MissingElements expected = reference.pages.missing();
         MissingElements missing = child.pages.missing();
         int entry = missing.firstDifference(expected, entries);

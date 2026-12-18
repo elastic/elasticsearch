@@ -16,6 +16,7 @@ import org.apache.lucene.index.LeafReaderContext;
 import org.apache.lucene.index.SortedDocValues;
 import org.apache.lucene.index.StoredFields;
 import org.apache.lucene.util.BytesRef;
+import org.apache.lucene.util.RamUsageEstimator;
 import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.breaker.CircuitBreakingException;
 import org.elasticsearch.common.bytes.BytesReference;
@@ -43,6 +44,8 @@ import java.util.List;
  * A {@link Translog.Snapshot} from changes in a Lucene index
  */
 public final class LuceneChangesSnapshot extends SearchBasedChangesSnapshot {
+    private static final int COLUMNAR_ID_ALLOWANCE = 64;
+
     private long lastSeenSeqNo;
     private int skippedOperations;
     private final boolean singleConsumer;
@@ -54,6 +57,7 @@ public final class LuceneChangesSnapshot extends SearchBasedChangesSnapshot {
     private final long maxPreloadedSourceBytes;
     private final CircuitBreaker breaker;
     private long reservedBreakerBytes;
+    private long reservedArrayBytes;
 
     private int storedFieldsReaderOrd = -1;
     private StoredFieldsReader storedFieldsReader = null;
@@ -93,6 +97,7 @@ public final class LuceneChangesSnapshot extends SearchBasedChangesSnapshot {
         super(mapperService, engineSearcher, searchBatchSize, fromSeqNo, toSeqNo, requiredFullRange, accessStats);
         this.maxPreloadedSourceBytes = maxPreloadedSourceBytes;
         this.breaker = breaker;
+        assert breaker != null;
         this.creationThread = Assertions.ENABLED ? Thread.currentThread() : null;
         this.singleConsumer = singleConsumer;
         // sized for the first window when it is filled
@@ -107,7 +112,7 @@ public final class LuceneChangesSnapshot extends SearchBasedChangesSnapshot {
         try {
             fillParallelArray(window);
         } catch (Exception e) {
-            releasePreloadedSources();
+            releaseMemory();
             throw e;
         }
     }
@@ -116,7 +121,7 @@ public final class LuceneChangesSnapshot extends SearchBasedChangesSnapshot {
     public void close() throws IOException {
         assert assertAccessingThread();
         try {
-            releasePreloadedSources();
+            releaseMemory();
         } finally {
             super.close();
         }
@@ -176,12 +181,12 @@ public final class LuceneChangesSnapshot extends SearchBasedChangesSnapshot {
         if (size > 0) {
             // repeated sequence numbers can make a window larger than the arrays we have
             if (size > parallelArray.docID.length) {
+                final long arrayBytes = ParallelArray.estimatedBytes(size, columnarId);
+                breaker.addEstimateBytesAndMaybeBreak(arrayBytes, "changes_snapshot_window");
+                breaker.addWithoutBreaking(-reservedArrayBytes);
+                reservedArrayBytes = arrayBytes;
                 parallelArray = new ParallelArray(size, columnarId);
-            }
-            if (size > preloadedFields.length) {
                 preloadedFields = new FieldsVisitor[size];
-            } else {
-                Arrays.fill(preloadedFields, null);
             }
             parallelArray.useSequentialStoredFieldsReader = singleConsumer && size >= 10 && batch.hasConsecutiveDocs();
             if (parallelArray.useSequentialStoredFieldsReader == false) {
@@ -255,10 +260,9 @@ public final class LuceneChangesSnapshot extends SearchBasedChangesSnapshot {
                     final FieldsVisitor fields = new FieldsVisitor(true, sourceFieldName(parallelArray.hasRecoverySource[index]));
                     leafStoredFields.document(segmentDocID, fields);
                     final int sourceLength = fields.source() == null ? 0 : fields.source().length();
-                    if (reserveBreakerBytes(sourceLength)) {
+                    if (preloadedSourceBytes + sourceLength <= maxPreloadedSourceBytes && tryReserveBreakerBytes(sourceLength)) {
                         preloadedFields[index] = fields;
                         preloadedSourceBytes += sourceLength;
-                        preloadStoredFields = preloadedSourceBytes < maxPreloadedSourceBytes;
                     } else {
                         preloadStoredFields = false;
                     }
@@ -271,7 +275,7 @@ public final class LuceneChangesSnapshot extends SearchBasedChangesSnapshot {
     // request breaker is checked first, as it would check itself, so that running out of its own
     // headroom is not recorded as a trip. The reservation still goes through the breaker, so that the
     // parent breaker is consulted; it can only refuse when the node is really short of memory.
-    private boolean reserveBreakerBytes(int bytes) {
+    private boolean tryReserveBreakerBytes(int bytes) {
         final long limit = breaker.getLimit();
         if (limit >= 0 && (breaker.getUsed() + bytes) * breaker.getOverhead() > limit) {
             return false;
@@ -286,9 +290,20 @@ public final class LuceneChangesSnapshot extends SearchBasedChangesSnapshot {
     }
 
     private void releasePreloadedSources() {
+        Arrays.fill(preloadedFields, null);
         if (reservedBreakerBytes > 0) {
             breaker.addWithoutBreaking(-reservedBreakerBytes);
             reservedBreakerBytes = 0;
+        }
+    }
+
+    private void releaseMemory() {
+        releasePreloadedSources();
+        parallelArray = new ParallelArray(0, columnarId);
+        preloadedFields = new FieldsVisitor[0];
+        if (reservedArrayBytes > 0) {
+            breaker.addWithoutBreaking(-reservedArrayBytes);
+            reservedArrayBytes = 0;
         }
     }
 
@@ -319,7 +334,8 @@ public final class LuceneChangesSnapshot extends SearchBasedChangesSnapshot {
         final FieldsVisitor preloaded = preloadedFields[docIndex];
         final FieldsVisitor fields;
         if (preloaded != null) {
-            // release the buffered source as soon as it is consumed
+            // release the buffered source as soon as it is consumed; the circuit breaker bytes remain reserved
+            // until the next window is loaded or the snapshot is closed
             preloadedFields[docIndex] = null;
             fields = preloaded;
             setNextSyntheticFieldsReader(leaf);
@@ -466,6 +482,13 @@ public final class LuceneChangesSnapshot extends SearchBasedChangesSnapshot {
         final int[] routingOrdinals;
         final BytesRef[] columnarIds;
         boolean useSequentialStoredFieldsReader = false;
+
+        // per document: the arrays below, the reference in preloadedFields and an allowance for a copied id
+        static long estimatedBytes(int size, boolean columnarId) {
+            final long perDoc = 2L * Integer.BYTES + 3L * Long.BYTES + 2 + 2L * RamUsageEstimator.NUM_BYTES_OBJECT_REF;
+            final long columnarIdPerDoc = columnarId ? RamUsageEstimator.NUM_BYTES_OBJECT_REF + COLUMNAR_ID_ALLOWANCE : 0;
+            return size * (perDoc + columnarIdPerDoc);
+        }
 
         ParallelArray(int size, boolean columnarId) {
             docID = new int[size];

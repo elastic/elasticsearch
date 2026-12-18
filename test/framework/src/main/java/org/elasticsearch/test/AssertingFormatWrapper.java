@@ -35,7 +35,6 @@ import org.elasticsearch.index.codec.FilterDocValuesProducer;
 import org.elasticsearch.lucene.store.DocValuesDiskUsage;
 
 import java.io.IOException;
-import java.lang.reflect.Field;
 
 class AssertingFormatWrapper extends ElasticsearchCodec.FormatWrapper {
     public PostingsFormat wrap(PostingsFormat format) {
@@ -74,56 +73,101 @@ class AssertingFormatWrapper extends ElasticsearchCodec.FormatWrapper {
 
     /**
      * {@link AssertingDocValuesFormat} plus {@link DocValuesDiskUsage} forwarded to the producer it wraps.
+     * <p>
+     * The asserting producer keeps its delegate private, and reading that field is a forbidden API. This format opens
+     * the delegate itself and hands that same instance to the asserting wrapper, so disk-usage accounting can see bloom
+     * filters without reflecting.
      */
     private static final class DiskUsageAssertingDocValuesFormat extends DocValuesFormat {
-        private final AssertingDocValuesFormat asserting;
+        private final DocValuesFormat in;
 
         DiskUsageAssertingDocValuesFormat(DocValuesFormat in) {
             super("Asserting");
-            this.asserting = new AssertingDocValuesFormat(in);
+            this.in = in;
         }
 
         @Override
         public DocValuesConsumer fieldsConsumer(SegmentWriteState state) throws IOException {
-            return asserting.fieldsConsumer(state);
+            return new AssertingDocValuesFormat(in).fieldsConsumer(state);
         }
 
         @Override
         public DocValuesProducer fieldsProducer(SegmentReadState state) throws IOException {
-            return new Producer(asserting.fieldsProducer(state));
+            OpenedProducerFormat opened = new OpenedProducerFormat(in);
+            DocValuesProducer asserted = new AssertingDocValuesFormat(opened).fieldsProducer(state);
+            return new Producer(asserted, opened.recording);
         }
 
-        private static final class Producer extends FilterDocValuesProducer {
-            private final DocValuesProducer raw;
+        /**
+         * Opens the real producer and returns it. {@link AssertingDocValuesFormat} only accepts a format, so this is
+         * how the caller keeps the instance that the asserting producer would otherwise hide.
+         */
+        private static final class OpenedProducerFormat extends DocValuesFormat {
+            private final DocValuesFormat in;
+            private MergeRecordingProducer recording;
 
-            Producer(DocValuesProducer asserted) {
-                super(asserted);
-                this.raw = unwrap(asserted);
+            OpenedProducerFormat(DocValuesFormat in) {
+                super(in.getName());
+                this.in = in;
             }
 
             @Override
-            public boolean visitDiskUsage(FieldInfo field, DocValuesDiskUsage.Visitor visitor) throws IOException {
-                return raw instanceof DocValuesDiskUsage diskUsage && diskUsage.visitDiskUsage(field, visitor);
+            public DocValuesConsumer fieldsConsumer(SegmentWriteState state) {
+                throw new UnsupportedOperationException();
             }
 
             @Override
-            public long bloomFilterBytes(FieldInfo field) throws IOException {
-                return raw instanceof DocValuesDiskUsage diskUsage ? diskUsage.bloomFilterBytes(field) : 0L;
+            public DocValuesProducer fieldsProducer(SegmentReadState state) throws IOException {
+                recording = new MergeRecordingProducer(in.fieldsProducer(state));
+                return recording;
+            }
+        }
+
+        /**
+         * Forwards disk usage to the real producer and remembers the instance {@code getMergeInstance} returned,
+         * which is the delegate the asserting merge producer wraps.
+         */
+        private static final class MergeRecordingProducer extends FilterDocValuesProducer {
+            private MergeRecordingProducer mergeInstance;
+
+            MergeRecordingProducer(DocValuesProducer in) {
+                super(in);
             }
 
             @Override
             public DocValuesProducer getMergeInstance() {
-                return new Producer(getIn().getMergeInstance());
+                if (mergeInstance == null) {
+                    mergeInstance = new MergeRecordingProducer(getIn().getMergeInstance());
+                }
+                return mergeInstance;
+            }
+        }
+
+        private static final class Producer extends FilterDocValuesProducer {
+            private final MergeRecordingProducer raw;
+
+            Producer(DocValuesProducer asserted, MergeRecordingProducer raw) {
+                super(asserted);
+                this.raw = raw;
             }
 
-            private static DocValuesProducer unwrap(DocValuesProducer asserted) {
-                try {
-                    Field field = asserted.getClass().getDeclaredField("in");
-                    field.setAccessible(true);
-                    return (DocValuesProducer) field.get(asserted);
-                } catch (ReflectiveOperationException e) {
-                    throw new AssertionError("asserting doc values producer has no delegate", e);
+            @Override
+            public boolean visitDiskUsage(FieldInfo field, DocValuesDiskUsage.Visitor visitor) throws IOException {
+                return raw.visitDiskUsage(field, visitor);
+            }
+
+            @Override
+            public long bloomFilterBytes(FieldInfo field) throws IOException {
+                return raw.bloomFilterBytes(field);
+            }
+
+            @Override
+            public DocValuesProducer getMergeInstance() {
+                DocValuesProducer assertedMerge = getIn().getMergeInstance();
+                if (raw.getMergeInstance() instanceof MergeRecordingProducer rawMerge) {
+                    return new Producer(assertedMerge, rawMerge);
                 }
+                throw new AssertionError("asserting merge instance has no recorded delegate");
             }
         }
     }

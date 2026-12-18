@@ -12,13 +12,17 @@ package org.elasticsearch.repositories.azure;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.ByteBufAllocator;
 import io.netty.util.ReferenceCountUtil;
+import reactor.core.Exceptions;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
 import reactor.core.scheduler.Schedulers;
 
 import com.azure.core.http.HttpHeaderName;
+import com.azure.core.http.HttpHeaders;
 import com.azure.core.http.HttpMethod;
 import com.azure.core.http.HttpRequest;
+import com.azure.core.http.policy.AddHeadersFromContextPolicy;
+import com.azure.core.http.rest.Response;
 import com.azure.core.util.BinaryData;
 import com.azure.core.util.polling.LongRunningOperationStatus;
 import com.azure.core.util.polling.PollResponse;
@@ -56,6 +60,7 @@ import org.apache.logging.log4j.Logger;
 import org.apache.logging.log4j.core.util.Throwables;
 import org.elasticsearch.cluster.metadata.ProjectId;
 import org.elasticsearch.cluster.metadata.RepositoryMetadata;
+import org.elasticsearch.common.CheckedSupplier;
 import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.UUIDs;
 import org.elasticsearch.common.blobstore.BlobContainer;
@@ -79,6 +84,7 @@ import org.elasticsearch.core.IOUtils;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Releasable;
 import org.elasticsearch.core.Releasables;
+import org.elasticsearch.core.SuppressForbidden;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.core.Tuple;
 import org.elasticsearch.repositories.RepositoriesMetrics;
@@ -522,9 +528,8 @@ public class AzureBlobStore implements BlobStore {
         return Collections.unmodifiableMap(childrenBuilder);
     }
 
-    public void writeBlob(OperationPurpose purpose, String blobName, BytesReference bytes, boolean failIfAlreadyExists) {
-        Flux<ByteBuffer> byteBufferFlux = Flux.fromArray(BytesReference.toByteBuffers(bytes));
-        executeSingleUpload(purpose, blobName, byteBufferFlux, bytes.length(), failIfAlreadyExists);
+    public void writeBlob(OperationPurpose purpose, String blobName, BytesReference bytes, boolean failIfAlreadyExists) throws IOException {
+        executeSingleUpload(purpose, blobName, inMemoryBody(bytes), failIfAlreadyExists);
     }
 
     public void writeBlob(
@@ -541,18 +546,17 @@ public class AzureBlobStore implements BlobStore {
             try (ChunkedBlobOutputStream<String> out = new ChunkedBlobOutputStream<>(bigArrays, getUploadBlockSize()) {
 
                 @Override
-                protected void flushBuffer() {
+                protected void flushBuffer() throws IOException {
                     if (buffer.size() == 0) {
                         return;
                     }
                     final String blockId = makeMultipartBlockId();
-                    blockBlobAsyncClient.stageBlock(blockId, Flux.fromArray(BytesReference.toByteBuffers(buffer.bytes())), buffer.size())
-                        .block();
+                    blockAndUnwrap(stageBlockChecked(blockBlobAsyncClient, blobName, blockId, inMemoryBody(buffer.bytes())));
                     finishPart(blockId);
                 }
 
                 @Override
-                protected void onCompletion() {
+                protected void onCompletion() throws IOException {
                     if (flushedBytes == 0L) {
                         writeBlob(purpose, blobName, buffer.bytes(), failIfAlreadyExists);
                     } else {
@@ -586,20 +590,18 @@ public class AzureBlobStore implements BlobStore {
         final boolean failIfAlreadyExists
     ) throws IOException {
         try {
-            final List<MultiPart> multiParts;
-            if (blobSize <= getLargeBlobThresholdInBytes()) {
-                multiParts = null;
+            if (blobSize == 0L) {
+                // Azure does not accept an empty block, and an empty body has nothing that could be corrupted
+                executeSingleUpload(purpose, blobName, inMemoryBody(BytesArray.EMPTY), failIfAlreadyExists);
             } else {
-                multiParts = computeMultiParts(blobSize, getUploadBlockSize());
-            }
-            if (multiParts == null || multiParts.size() == 1) {
-                logger.debug("{}: uploading blob of size [{}] as single upload", blobName, blobSize);
-                var flux = toFlux(blobName, provider, 0L, blobSize, DEFAULT_UPLOAD_BUFFERS_SIZE, 0);
-                executeSingleUpload(purpose, blobName, flux, blobSize, failIfAlreadyExists);
-            } else {
+                // An atomic write's streamed body is only sent as blocks, which stay invisible until the block list is committed, so every
+                // block is checked before the blob exists. A blob up to the single-part threshold is sent as one block holding all of it.
+                final List<MultiPart> multiParts = blobSize <= getLargeBlobThresholdInBytes()
+                    ? List.of(new MultiPart(0, makeMultipartBlockId(), 0L, blobSize, true))
+                    : computeMultiParts(blobSize, getUploadBlockSize());
                 logger.debug("{}: uploading blob of size [{}] using [{}] parts", blobName, blobSize, multiParts.size());
-                assert blobSize == ((multiParts.size() - 1) * getUploadBlockSize()) + multiParts.getLast().blockSize();
-                assert multiParts.size() > 1;
+                assert multiParts.size() == 1
+                    || blobSize == ((multiParts.size() - 1) * getUploadBlockSize()) + multiParts.getLast().blockSize();
 
                 try (var client = getAzureBlobServiceClientClient(purpose)) {
                     final var asyncClient = client.getAsyncClient()
@@ -641,7 +643,7 @@ public class AzureBlobStore implements BlobStore {
             }
             throw new IOException("Unable to write blob " + blobName, e);
         } catch (Exception e) {
-            throw new IOException("Unable to write blob " + blobName, e);
+            throw new IOException("Unable to write blob " + blobName, Exceptions.unwrap(e));
         }
     }
 
@@ -683,16 +685,14 @@ public class AzureBlobStore implements BlobStore {
             multiPart.blockSize(),
             multiPart.blockOffset()
         );
-        return asyncClient.stageBlock(
+        return stageBlockChecked(
+            asyncClient,
+            blobName,
             multiPart.blockId(),
-            toFlux(blobName, provider, multiPart.blockOffset(), multiPart.blockSize(), DEFAULT_UPLOAD_BUFFERS_SIZE, multiPart.part()),
-            multiPart.blockSize()
+            providerBody(blobName, provider, multiPart.blockOffset(), multiPart.blockSize(), multiPart.part())
+        ).doOnSuccess(
+            unused -> logger.debug(() -> format("%s: part [%s] of size [%s] uploaded", blobName, multiPart.part(), multiPart.blockSize()))
         )
-            .doOnSuccess(
-                unused -> logger.debug(
-                    () -> format("%s: part [%s] of size [%s] uploaded", blobName, multiPart.part(), multiPart.blockSize())
-                )
-            )
             .doOnCancel(
                 () -> logger.warn(() -> format("%s: part [%s] of size [%s] cancelled", blobName, multiPart.part(), multiPart.blockSize()))
             )
@@ -704,15 +704,47 @@ public class AzureBlobStore implements BlobStore {
 
     public void writeBlob(OperationPurpose purpose, String blobName, InputStream inputStream, long blobSize, boolean failIfAlreadyExists)
         throws IOException {
+        writeStream(purpose, blobName, inputStream, blobSize, failIfAlreadyExists, false);
+    }
+
+    /**
+     * Like {@link #writeBlob(OperationPurpose, String, InputStream, long, boolean)}, but the blob only appears once all of it has passed
+     * the CRC-64 check, as for {@link #writeBlobAtomic(OperationPurpose, String, long, BlobMultiPartInputStreamProvider, boolean)}.
+     */
+    public void writeBlobAtomic(
+        OperationPurpose purpose,
+        String blobName,
+        InputStream inputStream,
+        long blobSize,
+        boolean failIfAlreadyExists
+    ) throws IOException {
+        writeStream(purpose, blobName, inputStream, blobSize, failIfAlreadyExists, true);
+    }
+
+    private void writeStream(
+        OperationPurpose purpose,
+        String blobName,
+        InputStream inputStream,
+        long blobSize,
+        boolean failIfAlreadyExists,
+        boolean atomic
+    ) throws IOException {
         assert inputStream.markSupported()
             : "Should not be used with non-mark supporting streams as their retry handling in the SDK is broken";
-        logger.trace(() -> format("writeBlob(%s, stream, %s)", blobName, blobSize));
+        logger.trace(() -> format("writeBlob(%s, stream, %s, atomic=%s)", blobName, blobSize, atomic));
         try {
-            if (blobSize <= getLargeBlobThresholdInBytes()) {
-                final Flux<ByteBuffer> byteBufferFlux = convertStreamToByteBuffer(inputStream, blobSize, DEFAULT_UPLOAD_BUFFERS_SIZE);
-                executeSingleUpload(purpose, blobName, byteBufferFlux, blobSize, failIfAlreadyExists);
+            if (blobSize > getLargeBlobThresholdInBytes()) {
+                executeMultipartUpload(purpose, blobName, inputStream, blobSize, getUploadBlockSize(), failIfAlreadyExists);
+            } else if (atomic == false) {
+                // A non-atomic write's blob is not used until the write returns, so one Put Blob is enough: it is checked as soon as Azure
+                // stores it, and a mismatch fails the write before anything can use the blob.
+                executeSingleUpload(purpose, blobName, markedStreamBody(inputStream, blobSize), failIfAlreadyExists);
+            } else if (blobSize == 0L) {
+                // Azure does not accept an empty block, and an empty body has nothing that could be corrupted
+                executeSingleUpload(purpose, blobName, inMemoryBody(BytesArray.EMPTY), failIfAlreadyExists);
             } else {
-                executeMultipartUpload(purpose, blobName, inputStream, blobSize, failIfAlreadyExists);
+                // one block holding the whole body, checked before the block list makes the blob visible
+                executeMultipartUpload(purpose, blobName, inputStream, blobSize, blobSize, failIfAlreadyExists);
             }
         } catch (final BlobStorageException e) {
             if (failIfAlreadyExists
@@ -725,30 +757,32 @@ public class AzureBlobStore implements BlobStore {
             throw new IOException("Unable to write blob " + blobName, e);
         }
 
-        logger.trace(() -> format("writeBlob(%s, stream, %s) - done", blobName, blobSize));
+        logger.trace(() -> format("writeBlob(%s, stream, %s, atomic=%s) - done", blobName, blobSize, atomic));
     }
 
-    private void executeSingleUpload(
-        OperationPurpose purpose,
-        String blobName,
-        Flux<ByteBuffer> byteBufferFlux,
-        long blobSize,
-        boolean failIfAlreadyExists
-    ) {
+    /**
+     * Uploads {@code body} with a single Put Blob and fails unless Azure stored exactly the bytes we read into it. An in-memory body's
+     * CRC-64 goes in the request, so Azure refuses to store anything else. A streamed body's CRC-64 is only known once it has been
+     * sent, and Put Blob makes the blob visible straight away, so a mismatched streamed body is stored before the check fails the
+     * upload. Atomic writes therefore send streamed bodies as blocks instead.
+     */
+    @SuppressForbidden(reason = "the one Put Blob, checked by sendChecked")
+    private void executeSingleUpload(OperationPurpose purpose, String blobName, UploadBody body, boolean failIfAlreadyExists)
+        throws IOException {
         try (var client = getAzureBlobServiceClientClient(purpose)) {
             final BlobServiceAsyncClient asyncClient = client.getAsyncClient();
 
             final BlobAsyncClient blobAsyncClient = asyncClient.getBlobContainerAsyncClient(container).getBlobAsyncClient(blobName);
             final BlockBlobAsyncClient blockBlobAsyncClient = blobAsyncClient.getBlockBlobAsyncClient();
 
-            final BlockBlobSimpleUploadOptions options = new BlockBlobSimpleUploadOptions(byteBufferFlux, blobSize);
+            final BlockBlobSimpleUploadOptions options = new BlockBlobSimpleUploadOptions(body.flux(), body.length());
             resolveAccessTier(purpose).ifPresent(options::setTier);
             BlobRequestConditions requestConditions = new BlobRequestConditions();
             if (failIfAlreadyExists) {
                 requestConditions.setIfNoneMatch("*");
             }
             options.setRequestConditions(requestConditions);
-            blockBlobAsyncClient.uploadWithResponse(options).block();
+            blockAndUnwrap(sendChecked(blobName, "upload", body, blockBlobAsyncClient.uploadWithResponse(options)));
         }
     }
 
@@ -757,14 +791,14 @@ public class AzureBlobStore implements BlobStore {
         String blobName,
         InputStream inputStream,
         long blobSize,
+        long partSize,
         boolean failIfAlreadyExists
-    ) {
+    ) throws IOException {
         try (var client = getAzureBlobServiceClientClient(purpose)) {
             final BlobServiceAsyncClient asyncClient = client.getAsyncClient();
             final BlobAsyncClient blobAsyncClient = asyncClient.getBlobContainerAsyncClient(container).getBlobAsyncClient(blobName);
             final BlockBlobAsyncClient blockBlobAsyncClient = blobAsyncClient.getBlockBlobAsyncClient();
 
-            final long partSize = getUploadBlockSize();
             final Tuple<Long, Long> multiParts = numberOfMultiparts(blobSize, partSize);
             final int nbParts = multiParts.v1().intValue();
             final long lastPartSize = multiParts.v2();
@@ -773,11 +807,8 @@ public class AzureBlobStore implements BlobStore {
             final List<String> blockIds = new ArrayList<>(nbParts);
             for (int i = 0; i < nbParts; i++) {
                 final long length = i < nbParts - 1 ? partSize : lastPartSize;
-                Flux<ByteBuffer> byteBufferFlux = convertStreamToByteBuffer(inputStream, length, DEFAULT_UPLOAD_BUFFERS_SIZE);
-
                 final String blockId = makeMultipartBlockId();
-
-                blockBlobAsyncClient.stageBlock(blockId, byteBufferFlux, length).block();
+                blockAndUnwrap(stageBlockChecked(blockBlobAsyncClient, blobName, blockId, markedStreamBody(inputStream, length)));
                 blockIds.add(blockId);
             }
 
@@ -859,26 +890,13 @@ public class AzureBlobStore implements BlobStore {
     /**
      * Converts the provided input stream into a Flux of ByteBuffer. To avoid having large amounts of outstanding
      * memory this Flux reads the InputStream into ByteBuffers of {@code chunkSize} size.
-     * @param delegate the InputStream to convert
+     * @param inputStream the InputStream to convert. Its synchronized methods are the read barrier that makes the stream's state
+     *                    visible across the threads that read it.
      * @param length the InputStream length
      * @param chunkSize the chunk size in bytes
      * @return a Flux of ByteBuffers
      */
-    private Flux<ByteBuffer> convertStreamToByteBuffer(InputStream delegate, long length, int chunkSize) {
-        assert delegate.markSupported() : "An InputStream with mark support was expected";
-        // We need to introduce a read barrier in order to provide visibility for the underlying
-        // input stream state as the input stream can be read from different threads.
-        final InputStream inputStream = new FilterInputStream(delegate) {
-            @Override
-            public synchronized int read(byte[] b, int off, int len) throws IOException {
-                return super.read(b, off, len);
-            }
-
-            @Override
-            public synchronized int read() throws IOException {
-                return super.read();
-            }
-        };
+    private static Flux<ByteBuffer> convertStreamToByteBuffer(Crc64InputStream inputStream, long length, int chunkSize) {
         // We need to mark the InputStream as it's possible that we need to retry for the same chunk
         inputStream.mark(Integer.MAX_VALUE);
         return Flux.defer(() -> {
@@ -941,19 +959,144 @@ public class AzureBlobStore implements BlobStore {
                                                      // we read the input stream (i.e. when it's rate limited)
     }
 
+    private static final HttpHeaderName X_MS_CONTENT_CRC64 = HttpHeaderName.fromString("x-ms-content-crc64");
+    private static final BlobErrorCode CRC64_MISMATCH = BlobErrorCode.fromString("Crc64Mismatch");
+
     /**
-     * Opens a fresh stream from {@code provider} on each subscribe (including Azure SDK retries)
-     * and reads it into {@link ByteBuffer}s without {@link InputStream#mark}/{@link InputStream#reset}.
+     * The body of one Put Block or Put Blob request.
+     *
+     * @param flux             the buffers the SDK sends, subscribed again for every attempt
+     * @param length           the number of bytes in the body
+     * @param crcBeforeSending the CRC-64 of the body in Azure's base64 form if it is known before sending, as it is for bytes already
+     *                         in memory, so that it can go in the request; {@code null} for a body streamed as it is read
+     * @param crcOfRead        the CRC-64 of the bytes read into the body by its latest attempt, failing if that attempt did not read
+     *                         exactly {@code length} bytes
      */
-    private static Flux<ByteBuffer> toFlux(
+    record UploadBody(
+        Flux<ByteBuffer> flux,
+        long length,
+        @Nullable String crcBeforeSending,
+        CheckedSupplier<Long, IOException> crcOfRead
+    ) {}
+
+    private static UploadBody inMemoryBody(BytesReference bytes) {
+        final long crc = Crc64.of(bytes);
+        return new UploadBody(Flux.fromArray(BytesReference.toByteBuffers(bytes)), bytes.length(), Crc64.toBase64(crc), () -> crc);
+    }
+
+    /**
+     * A body read from a stream that {@code provider} opens afresh for every attempt, including the Azure SDK's retries. Each attempt
+     * hashes its own stream, and we check the latest one, which is the attempt whose response we get.
+     */
+    // package-private for testing
+    static UploadBody providerBody(
         String blobName,
         BlobContainer.BlobMultiPartInputStreamProvider provider,
         long offset,
         long length,
-        int byteBufferSize,
         int part
     ) {
-        return toFlux(() -> wrapInputStream(blobName, provider.apply(offset, length), part), length, byteBufferSize);
+        final AtomicReference<Crc64InputStream> latestStream = new AtomicReference<>();
+        final Flux<ByteBuffer> flux = toFlux(() -> {
+            final Crc64InputStream stream = new Crc64InputStream(provider.apply(offset, length), length);
+            latestStream.set(stream);
+            return wrapInputStream(blobName, stream, part);
+        }, length, DEFAULT_UPLOAD_BUFFERS_SIZE);
+        return new UploadBody(flux, length, null, () -> {
+            final Crc64InputStream stream = latestStream.get();
+            if (stream == null) {
+                throw new IOException("upload did not open its stream");
+            }
+            return stream.finish();
+        });
+    }
+
+    /**
+     * A body read from the current position of a stream that every attempt resets to its mark, so all attempts share one stream and
+     * the CRC-64 restarts with each reset.
+     */
+    // package-private for testing
+    static UploadBody markedStreamBody(InputStream delegate, long length) {
+        assert delegate.markSupported() : "An InputStream with mark support was expected";
+        final Crc64InputStream stream = new Crc64InputStream(delegate, length);
+        return new UploadBody(convertStreamToByteBuffer(stream, length, DEFAULT_UPLOAD_BUFFERS_SIZE), length, null, stream::finish);
+    }
+
+    /**
+     * Stages one block and fails unless Azure stored exactly the bytes we read into it. Every block of every upload goes through here,
+     * so a block list is only ever committed once each of its blocks has been checked.
+     */
+    @SuppressForbidden(reason = "the one Put Block, checked by sendChecked")
+    private static Mono<Void> stageBlockChecked(BlockBlobAsyncClient client, String blobName, String blockId, UploadBody body) {
+        return sendChecked(
+            blobName,
+            "block [" + blockId + "]",
+            body,
+            client.stageBlockWithResponse(blockId, body.flux(), body.length(), null, null)
+        ).then();
+    }
+
+    /**
+     * Sends {@code request}, which uploads {@code body}, and fails unless Azure stored exactly the bytes we read into the body. A body
+     * already in memory carries its CRC-64 in the request, so Azure refuses to store anything else. For any body, we compare our
+     * CRC-64 with the one Azure computed and returned.
+     */
+    private static <T extends Response<?>> Mono<T> sendChecked(String blobName, String what, UploadBody body, Mono<T> request) {
+        final Mono<T> sent = body.crcBeforeSending() == null
+            ? request
+            // added to this one request only: the policy adds these headers to every request made with this context
+            : request.contextWrite(
+                context -> context.put(
+                    AddHeadersFromContextPolicy.AZURE_REQUEST_HTTP_HEADERS_KEY,
+                    new HttpHeaders().set(X_MS_CONTENT_CRC64, body.crcBeforeSending())
+                )
+            );
+        return sent.onErrorMap(
+            e -> e instanceof BlobStorageException bse && CRC64_MISMATCH.equals(bse.getErrorCode()),
+            e -> uploadCheckFailed(blobName, what, "Azure rejected our CRC-64 [" + body.crcBeforeSending() + "]", e)
+        ).handle((response, sink) -> {
+            try {
+                checkCrc(blobName, what, body, response);
+                sink.next(response);
+            } catch (IOException e) {
+                sink.error(e);
+            }
+        });
+    }
+
+    private static void checkCrc(String blobName, String what, UploadBody body, Response<?> response) throws IOException {
+        final String azureCrc = response.getHeaders().getValue(X_MS_CONTENT_CRC64);
+        if (azureCrc == null && body.crcBeforeSending() != null) {
+            return; // Azure checked the CRC-64 we sent
+        }
+        final String ourCrc;
+        try {
+            ourCrc = Crc64.toBase64(body.crcOfRead().get());
+        } catch (IOException e) {
+            throw uploadCheckFailed(blobName, what, e.getMessage(), e);
+        }
+        if (ourCrc.equals(azureCrc) == false) {
+            throw uploadCheckFailed(blobName, what, format("we read bytes with CRC-64 [%s] but Azure stored [%s]", ourCrc, azureCrc), null);
+        }
+    }
+
+    /** Logs and returns the exception for an upload whose body Azure did not store exactly as we read it. */
+    private static IOException uploadCheckFailed(String blobName, String what, String detail, @Nullable Throwable cause) {
+        final String message = format("%s of blob [%s] failed its CRC-64 check: %s", what, blobName, detail);
+        logger.warn("{}", message);
+        return new IOException(message, cause);
+    }
+
+    /** Blocks on {@code mono} and rethrows an {@link IOException} it failed with as it is, rather than wrapped by Reactor. */
+    private static <T> T blockAndUnwrap(Mono<T> mono) throws IOException {
+        try {
+            return mono.block();
+        } catch (RuntimeException e) {
+            if (Exceptions.unwrap(e) instanceof IOException ioException) {
+                throw ioException;
+            }
+            throw e;
+        }
     }
 
     /**
@@ -1536,6 +1679,7 @@ public class AzureBlobStore implements BlobStore {
         );
     }
 
+    @SuppressForbidden(reason = "register values are a few bytes uploaded straight from memory, not through our stream adapters")
     private static void uploadRegisterBlob(BytesReference blobContents, BlobClient blobClient, BlobRequestConditions requestConditions)
         throws IOException {
         blobClient.uploadWithResponse(

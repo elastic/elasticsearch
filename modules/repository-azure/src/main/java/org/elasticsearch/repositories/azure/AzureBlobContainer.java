@@ -113,16 +113,18 @@ public class AzureBlobContainer extends AbstractBlobContainer {
         long blobSize,
         boolean failIfAlreadyExists
     ) throws IOException {
-        writeBlob(purpose, blobName, inputStream, blobSize, failIfAlreadyExists);
+        logger.trace("writeBlobAtomic({}, stream, {})", buildKey(blobName), blobSize);
+        blobStore.writeBlobAtomic(purpose, buildKey(blobName), inputStream, blobSize, failIfAlreadyExists);
     }
 
     @Override
-    public void writeBlobAtomic(OperationPurpose purpose, String blobName, BytesReference bytes, boolean failIfAlreadyExists) {
+    public void writeBlobAtomic(OperationPurpose purpose, String blobName, BytesReference bytes, boolean failIfAlreadyExists)
+        throws IOException {
         writeBlob(purpose, blobName, bytes, failIfAlreadyExists);
     }
 
     @Override
-    public void writeBlob(OperationPurpose purpose, String blobName, BytesReference bytes, boolean failIfAlreadyExists) {
+    public void writeBlob(OperationPurpose purpose, String blobName, BytesReference bytes, boolean failIfAlreadyExists) throws IOException {
         blobStore.writeBlob(purpose, buildKey(blobName), bytes, failIfAlreadyExists);
     }
 

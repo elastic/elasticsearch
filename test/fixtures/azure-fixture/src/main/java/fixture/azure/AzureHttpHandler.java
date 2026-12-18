@@ -14,6 +14,8 @@ import com.sun.net.httpserver.HttpHandler;
 
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
+import org.apache.lucene.util.BytesRef;
+import org.apache.lucene.util.BytesRefIterator;
 import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.io.Streams;
@@ -37,6 +39,7 @@ import java.time.ZoneOffset;
 import java.time.ZonedDateTime;
 import java.time.format.DateTimeFormatter;
 import java.util.Arrays;
+import java.util.Base64;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
@@ -64,6 +67,7 @@ public class AzureHttpHandler implements HttpHandler {
     static final String X_MS_BLOB_CONTENT_LENGTH = "x-ms-blob-content-length";
     static final String X_MS_COPY_SOURCE = "x-ms-copy-source";
     static final String X_MS_ACCESS_TIER = "x-ms-access-tier";
+    static final String X_MS_CONTENT_CRC64 = "x-ms-content-crc64";
 
     private final String account;
     private final String container;
@@ -146,7 +150,10 @@ public class AzureHttpHandler implements HttpHandler {
 
                 final String blockId = params.get("blockid");
                 assert assertValidBlockId(blockId);
-                mockAzureBlobStore.putBlock(blobPath(exchange), blockId, Streams.readFully(exchange.getRequestBody()), leaseId(exchange));
+                final BytesReference contents = Streams.readFully(exchange.getRequestBody());
+                final String contentCrc64 = checkContentCrc64(exchange, contents);
+                mockAzureBlobStore.putBlock(blobPath(exchange), blockId, contents, leaseId(exchange));
+                exchange.getResponseHeaders().add(X_MS_CONTENT_CRC64, contentCrc64);
                 exchange.sendResponseHeaders(RestStatus.CREATED.getStatus(), -1);
 
             } else if (Regex.simpleMatch("PUT /" + account + "/" + container + "/*comp=blocklist*", request)) {
@@ -227,6 +234,7 @@ public class AzureHttpHandler implements HttpHandler {
                     exchange.sendResponseHeaders(RestStatus.ACCEPTED.getStatus(), -1);
                 } else {
                     String blobType = requireHeader(exchange, X_MS_BLOB_TYPE);
+                    final String contentCrc64 = checkContentCrc64(exchange, contents);
                     mockAzureBlobStore.putBlob(
                         blobPath(exchange),
                         contents,
@@ -237,6 +245,7 @@ public class AzureHttpHandler implements HttpHandler {
                         accessTier(exchange)
                     );
                     exchange.getResponseHeaders().add("x-ms-request-server-encrypted", "false");
+                    exchange.getResponseHeaders().add(X_MS_CONTENT_CRC64, contentCrc64);
                     exchange.sendResponseHeaders(RestStatus.CREATED.getStatus(), -1);
                 }
 
@@ -605,6 +614,59 @@ public class AzureHttpHandler implements HttpHandler {
 
     public Map<String, BytesReference> blobs() {
         return mockAzureBlobStore.blobs();
+    }
+
+    /**
+     * Computes the CRC-64 of a Put Block or Put Blob body the way Azure does, and rejects the request as Azure does if it carries a
+     * CRC-64 that does not match. Returns the value for the {@code x-ms-content-crc64} response header.
+     */
+    private static String checkContentCrc64(HttpExchange exchange, BytesReference contents) {
+        final String contentCrc64 = contentCrc64(contents);
+        final String requestCrc64 = exchange.getRequestHeaders().getFirst(X_MS_CONTENT_CRC64);
+        if (requestCrc64 != null && requestCrc64.equals(contentCrc64) == false) {
+            throw new MockAzureBlobStore.BadRequestException(
+                "Crc64Mismatch",
+                "The CRC64 value specified in the request did not match with the CRC64 value calculated by the server."
+            );
+        }
+        return contentCrc64;
+    }
+
+    private static final long[] CRC64_TABLE = new long[256];
+
+    static {
+        for (int i = 0; i < CRC64_TABLE.length; i++) {
+            long crc = i;
+            for (int bit = 0; bit < 8; bit++) {
+                crc = (crc & 1) != 0 ? (crc >>> 1) ^ 0x9A6C9329AC4BC9B5L : crc >>> 1;
+            }
+            CRC64_TABLE[i] = crc;
+        }
+    }
+
+    /**
+     * The CRC-64/NVME of {@code contents}, base64-encoded with its least significant byte first, as Azure returns it in
+     * {@code x-ms-content-crc64}. Written one byte at a time and separately from the repository's own implementation, so that the two
+     * check each other.
+     */
+    public static String contentCrc64(BytesReference contents) {
+        long crc = -1L;
+        try {
+            final BytesRefIterator iterator = contents.iterator();
+            for (BytesRef ref = iterator.next(); ref != null; ref = iterator.next()) {
+                for (int i = ref.offset; i < ref.offset + ref.length; i++) {
+                    crc = CRC64_TABLE[(int) (crc ^ ref.bytes[i]) & 0xff] ^ (crc >>> 8);
+                }
+            }
+        } catch (IOException e) {
+            throw new AssertionError(e);
+        }
+        crc = ~crc;
+        final byte[] bytes = new byte[Long.BYTES];
+        for (int i = 0; i < bytes.length; i++) {
+            bytes[i] = (byte) (crc >>> (8 * i));
+        }
+        return Base64.getEncoder().encodeToString(bytes);
     }
 
     public static void sendError(HttpExchange exchange, MockAzureBlobStore.AzureBlobStoreError error) throws IOException {

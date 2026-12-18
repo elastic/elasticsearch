@@ -372,3 +372,7 @@ tasks.named("check") {
   dependsOn("managedIdentityYamlRestTest")
   dependsOn("workloadIdentityYamlRestTest")
 }
+
+tasks.named('forbiddenApisMain').configure {
+  signaturesFiles += files('forbidden/azure-signatures.txt')
+}

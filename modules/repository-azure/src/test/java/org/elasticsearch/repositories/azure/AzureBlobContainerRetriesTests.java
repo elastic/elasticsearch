@@ -30,6 +30,7 @@ import org.elasticsearch.common.blobstore.BlobPath;
 import org.elasticsearch.common.blobstore.BlobVersionMismatchException;
 import org.elasticsearch.common.bytes.BytesArray;
 import org.elasticsearch.common.bytes.BytesReference;
+import org.elasticsearch.common.bytes.CompositeBytesReference;
 import org.elasticsearch.common.hash.MessageDigests;
 import org.elasticsearch.common.io.Streams;
 import org.elasticsearch.common.lucene.store.ByteArrayIndexInput;
@@ -323,16 +324,37 @@ public class AzureBlobContainerRetriesTests extends AbstractBlobContainerRetries
 
         final BlobContainer blobContainer = createBlobContainer(maxRetries);
         final byte[] bytes = randomBlobContent();
+        final Map<String, BytesReference> blocks = new ConcurrentHashMap<>();
         httpServer.createContext(downloadStorageEndpoint(blobContainer, "write_blob_max_retries"), exchange -> {
             if ("PUT".equals(exchange.getRequestMethod())) {
-                if (countDown.countDown()) {
-                    final BytesReference body = Streams.readFully(exchange.getRequestBody());
-                    if (Objects.deepEquals(bytes, BytesReference.toBytes(body))) {
+                // writeBlobAtomic sends a blob up to the single-part threshold as one block then commits it, writeBlob as one Put Blob
+                // whose URI has no query string
+                final var params = RequestParams.fromQueryString(Objects.requireNonNullElse(exchange.getRequestURI().getRawQuery(), ""));
+                if ("blocklist".equals(params.get("comp"))) {
+                    final BytesReference committed = CompositeBytesReference.of(
+                        parseBlockList(exchange).stream().map(blocks::get).toArray(BytesReference[]::new)
+                    );
+                    if (Objects.deepEquals(bytes, BytesReference.toBytes(committed))) {
                         exchange.getResponseHeaders().add("x-ms-request-server-encrypted", "false");
                         exchange.sendResponseHeaders(RestStatus.CREATED.getStatus(), -1);
                     } else {
                         AzureHttpHandler.sendError(exchange, RestStatus.BAD_REQUEST);
                     }
+                    exchange.close();
+                    return;
+                }
+                if (countDown.countDown()) {
+                    final BytesReference body = Streams.readFully(exchange.getRequestBody());
+                    final String blockId = params.get("blockid");
+                    if (blockId != null) {
+                        blocks.put(blockId, body);
+                    } else if (Objects.deepEquals(bytes, BytesReference.toBytes(body)) == false) {
+                        AzureHttpHandler.sendError(exchange, RestStatus.BAD_REQUEST);
+                        exchange.close();
+                        return;
+                    }
+                    exchange.getResponseHeaders().add("x-ms-content-crc64", AzureHttpHandler.contentCrc64(body));
+                    exchange.sendResponseHeaders(RestStatus.CREATED.getStatus(), -1);
                     exchange.close();
                     return;
                 }
@@ -404,7 +426,9 @@ public class AzureBlobContainerRetriesTests extends AbstractBlobContainerRetries
                     if (Strings.hasText(blockId)
                         && uploadAttemptsPerBlock.computeIfAbsent(blockId, k -> new AtomicInteger()).incrementAndGet() >= nbErrors) {
                         logger.info("--> succeeding block {}, attempts: {}", blockId, uploadAttemptsPerBlock.get(blockId));
-                        blocks.put(blockId, Streams.readFully(exchange.getRequestBody()));
+                        final BytesReference blockData = Streams.readFully(exchange.getRequestBody());
+                        blocks.put(blockId, blockData);
+                        exchange.getResponseHeaders().add("x-ms-content-crc64", AzureHttpHandler.contentCrc64(blockData));
                         exchange.sendResponseHeaders(RestStatus.CREATED.getStatus(), -1);
                         exchange.close();
                         return;
@@ -517,6 +541,7 @@ public class AzureBlobContainerRetriesTests extends AbstractBlobContainerRetries
                     final BytesReference blockData = Streams.readFully(exchange.getRequestBody());
                     blocks.put(blockId, blockData);
                     bytesReceived.addAndGet(blockData.length());
+                    exchange.getResponseHeaders().add("x-ms-content-crc64", AzureHttpHandler.contentCrc64(blockData));
                     exchange.sendResponseHeaders(RestStatus.CREATED.getStatus(), -1);
                     exchange.close();
                     return;
@@ -776,6 +801,14 @@ public class AzureBlobContainerRetriesTests extends AbstractBlobContainerRetries
                 )
             );
         }
+    }
+
+    private static List<String> parseBlockList(HttpExchange exchange) throws IOException {
+        final String blockList = Streams.copyToString(new InputStreamReader(exchange.getRequestBody(), UTF_8));
+        return Arrays.stream(blockList.split("<Latest>"))
+            .filter(line -> line.contains("</Latest>"))
+            .map(line -> line.substring(0, line.indexOf("</Latest>")))
+            .toList();
     }
 
     private BlobContainer createBlobContainer(int maxRetries, String secondaryHost, LocationMode locationMode) {

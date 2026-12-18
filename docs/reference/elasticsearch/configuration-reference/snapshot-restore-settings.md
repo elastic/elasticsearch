@@ -52,6 +52,11 @@ $$$slm-retention-schedule$$$
 `slm.retention_schedule`
 :   ([Dynamic](docs-content://deploy-manage/stack-settings.md#dynamic-cluster-setting), [cron scheduler value](docs-content://explore-analyze/alerts-cases/watcher/schedule-types.md#schedule-cron)) Controls when the [retention task](docs-content://deploy-manage/tools/snapshot-and-restore/create-snapshots.md#slm-retention-task) runs. Can be a periodic or absolute time schedule. Supports all values supported by the [cron scheduler](docs-content://explore-analyze/alerts-cases/watcher/schedule-types.md#schedule-cron). Defaults to daily at 1:30am UTC: `0 30 1 * * ?`.
 
+$$$slm-retention-interval$$$
+
+`slm.retention_interval`
+:   {applies_to}`stack: ga 9.7+` ([Dynamic](docs-content://deploy-manage/stack-settings.md#dynamic-cluster-setting), [time value](/reference/elasticsearch/rest-apis/api-conventions.md#time-units)) Runs the [retention task](docs-content://deploy-manage/tools/snapshot-and-restore/create-snapshots.md#slm-retention-task) repeatedly at this interval, such as `1h` or `30m`, instead of on the [`slm.retention_schedule`](#slm-retention-schedule). When this is set, it takes precedence over `slm.retention_schedule`. The runs are spaced evenly from a point in time that is derived from the cluster's UUID, so the schedule doesn't restart when the elected master changes, and different clusters run at different times. The interval can't be less than `slm.minimum_interval`. Defaults to `-1`, which means the retention task runs according to `slm.retention_schedule`.
+
 $$$slm-retention-duration$$$
 
 `slm.retention_duration`

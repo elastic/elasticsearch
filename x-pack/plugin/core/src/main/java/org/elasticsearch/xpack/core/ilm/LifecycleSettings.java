@@ -12,6 +12,10 @@ import org.elasticsearch.common.settings.Setting;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.xpack.core.scheduler.CronSchedule;
 
+import java.util.Iterator;
+import java.util.List;
+import java.util.Map;
+
 /**
  * Class encapsulating settings related to Index Lifecycle Management X-Pack Plugin
  */
@@ -26,6 +30,7 @@ public class LifecycleSettings {
 
     public static final String SLM_HISTORY_INDEX_ENABLED = "slm.history_index_enabled";
     public static final String SLM_RETENTION_SCHEDULE = "slm.retention_schedule";
+    public static final String SLM_RETENTION_INTERVAL = "slm.retention_interval";
     public static final String SLM_RETENTION_DURATION = "slm.retention_duration";
     public static final String SLM_MINIMUM_INTERVAL = "slm.minimum_interval";
     public static final String SLM_HEALTH_FAILED_SNAPSHOT_WARN_THRESHOLD = "slm.health.failed_snapshot_warn_threshold";
@@ -109,6 +114,67 @@ public class LifecycleSettings {
         Setting.Property.Dynamic,
         Setting.Property.NodeScope
     );
+
+    /**
+     * Runs the SLM retention task on a fixed interval instead of on the cron {@link #SLM_RETENTION_SCHEDULE_SETTING}, when set. The
+     * runs of an interval fall on a grid whose offset is derived from the cluster UUID, so the schedule does not restart when the master
+     * changes and different clusters run at different times rather than all at the same wall-clock time.
+     * <p>
+     * This is a separate setting from {@link #SLM_RETENTION_SCHEDULE_SETTING} on purpose: an older node that does not know this setting
+     * ignores it, whereas an older node would fail to apply a cluster state in which {@code slm.retention_schedule} held a value that is
+     * not a cron expression. That makes it safe to set while a cluster is being upgraded. Being new, it also carries no values that
+     * were valid before, so it can be validated strictly.
+     */
+    public static final Setting<TimeValue> SLM_RETENTION_INTERVAL_SETTING = new Setting<>(
+        SLM_RETENTION_INTERVAL,
+        "-1",
+        value -> TimeValue.parseTimeValue(value, SLM_RETENTION_INTERVAL),
+        new Setting.Validator<>() {
+            @Override
+            public void validate(TimeValue interval) {
+                if (interval.millis() != SLM_RETENTION_INTERVAL_DISABLED.millis() && interval.millis() <= 0) {
+                    throw new IllegalArgumentException(
+                        "["
+                            + SLM_RETENTION_INTERVAL
+                            + "] must be a positive time value, or [-1] to run retention according to ["
+                            + SLM_RETENTION_SCHEDULE
+                            + "], but was ["
+                            + interval.getStringRep()
+                            + "]"
+                    );
+                }
+            }
+
+            @Override
+            public void validate(TimeValue interval, Map<Setting<?>, Object> settings) {
+                final TimeValue minimum = (TimeValue) settings.get(SLM_MINIMUM_INTERVAL_SETTING);
+                if (interval.millis() != SLM_RETENTION_INTERVAL_DISABLED.millis() && interval.compareTo(minimum) < 0) {
+                    throw new IllegalArgumentException(
+                        "["
+                            + SLM_RETENTION_INTERVAL
+                            + "] ["
+                            + interval.getStringRep()
+                            + "] must not be less than ["
+                            + SLM_MINIMUM_INTERVAL
+                            + "] ["
+                            + minimum.getStringRep()
+                            + "]"
+                    );
+                }
+            }
+
+            @Override
+            public Iterator<Setting<?>> settings() {
+                return List.<Setting<?>>of(SLM_MINIMUM_INTERVAL_SETTING).iterator();
+            }
+        },
+        Setting.Property.Dynamic,
+        Setting.Property.NodeScope
+    );
+
+    /** The value of {@link #SLM_RETENTION_INTERVAL_SETTING} that means no interval is configured. */
+    public static final TimeValue SLM_RETENTION_INTERVAL_DISABLED = TimeValue.MINUS_ONE;
+
     public static final Setting<TimeValue> SLM_RETENTION_DURATION_SETTING = Setting.timeSetting(
         SLM_RETENTION_DURATION,
         TimeValue.timeValueHours(1),

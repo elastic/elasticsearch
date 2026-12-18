@@ -194,7 +194,7 @@ public abstract class AbstractEsqlSpecExemplarsSmokeIT extends AbstractEsqlSpecI
 
     /**
      * An exemplars query either has no columns at all, when no exemplar data stream could be derived from the indices of the metrics
-     * query, or the exemplar columns followed by {@code _timeseries} if requested and the {@code _source} of the exemplars.
+     * query, or the exemplar columns followed by {@code _timeseries} if requested and the source of the exemplars.
      */
     private static void assertExemplarColumns(Map<String, Object> answer, boolean includeTimeseries) {
         @SuppressWarnings("unchecked")
@@ -211,11 +211,11 @@ public abstract class AbstractEsqlSpecExemplarsSmokeIT extends AbstractEsqlSpecI
         if (includeTimeseries) {
             expected.add("_timeseries");
         }
-        expected.add("_source");
+        expected.add("exemplar_source");
         assertThat(names, equalTo(expected));
         // Columns the exemplar data streams do not map are nullified.
         for (Map<String, String> column : columns) {
-            if (column.get("name").equals("_source") == false) {
+            if (column.get("name").equals("exemplar_source") == false) {
                 assertThat(column.get("type"), anyOf(equalTo("null"), equalTo(expectedType(column.get("name")))));
             }
         }

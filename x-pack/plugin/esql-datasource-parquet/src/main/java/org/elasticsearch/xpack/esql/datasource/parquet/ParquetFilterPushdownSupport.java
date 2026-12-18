@@ -21,7 +21,8 @@ import org.elasticsearch.xpack.esql.expression.function.scalar.multivalue.MvComp
 import org.elasticsearch.xpack.esql.expression.function.scalar.multivalue.MvContains;
 import org.elasticsearch.xpack.esql.expression.function.scalar.multivalue.MvInRange;
 import org.elasticsearch.xpack.esql.expression.function.scalar.multivalue.MvIntersects;
-import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedPredicate;
+import org.elasticsearch.xpack.esql.expression.function.scalar.nested.AbstractNestedPredicate;
+import org.elasticsearch.xpack.esql.expression.function.scalar.nested.DatasetNestedPredicate;
 import org.elasticsearch.xpack.esql.expression.function.scalar.string.Contains;
 import org.elasticsearch.xpack.esql.expression.function.scalar.string.EndsWith;
 import org.elasticsearch.xpack.esql.expression.function.scalar.string.StartsWith;
@@ -150,7 +151,8 @@ public class ParquetFilterPushdownSupport implements FilterPushdownSupport {
      */
     private static ParquetNestedQuery.Translation translateNested(Expression expr) {
         Expression inner = expr instanceof Not not ? not.field() : expr;
-        if (inner instanceof NestedPredicate predicate && predicate.body().anyMatch(NestedPredicate.class::isInstance) == false) {
+        if (inner instanceof DatasetNestedPredicate predicate
+            && predicate.body().anyMatch(AbstractNestedPredicate.class::isInstance) == false) {
             return ParquetNestedQuery.translate(predicate, expr instanceof Not);
         }
         return null;

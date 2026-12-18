@@ -7,13 +7,8 @@
 
 package org.elasticsearch.xpack.esql.datasources.spi;
 
-import org.elasticsearch.xpack.esql.core.expression.Attribute;
-import org.elasticsearch.xpack.esql.core.expression.Nullability;
-import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedPredicate;
+import org.elasticsearch.xpack.esql.expression.function.scalar.nested.DatasetNestedPredicate;
 
-import java.util.LinkedHashMap;
-import java.util.List;
-import java.util.Map;
 import java.util.Objects;
 
 /**
@@ -22,11 +17,11 @@ import java.util.Objects;
  * nested predicate reads the elements of a list that no column names.
  *
  * @param level the rows the filter drops: empty for file rows. A filter below an expansion would name the expanded list
- * @param list the list of structs the predicate reads, keeping only the element fields its body uses
+ * @param list the dataset's own list of structs, keeping only the element fields the predicate's body uses
  * @param predicate the predicate, as the query wrote it
  * @param negated whether the filter keeps the rows for which the predicate is {@code false} instead of {@code true}
  */
-public record NestedFilter(String level, DatasetField list, NestedPredicate predicate, boolean negated) {
+public record NestedFilter(String level, DatasetField list, DatasetNestedPredicate predicate, boolean negated) {
 
     public static final String FILE_ROWS = "";
 
@@ -40,32 +35,8 @@ public record NestedFilter(String level, DatasetField list, NestedPredicate pred
         }
     }
 
-    /** The filter of file rows for {@code predicate}, with the list built from the element fields its body reads. */
-    public static NestedFilter of(NestedPredicate predicate, boolean negated) {
-        Node element = new Node();
-        List<Attribute> inputs = predicate.inputs();
-        for (int i = 0; i < inputs.size(); i++) {
-            Node node = element;
-            for (String step : predicate.relativePaths().get(i).split("\\.")) {
-                node = node.children.computeIfAbsent(step, name -> new Node());
-            }
-            node.leaf = inputs.get(i);
-        }
-        DatasetField list = DatasetField.list(predicate.path(), true, element.field(DatasetField.ELEMENT_NAME));
-        return new NestedFilter(FILE_ROWS, list, predicate, negated);
-    }
-
-    private static final class Node {
-        private final Map<String, Node> children = new LinkedHashMap<>();
-        private Attribute leaf;
-
-        DatasetField field(String name) {
-            if (leaf != null) {
-                return DatasetField.value(name, leaf.dataType(), leaf.nullable() != Nullability.FALSE);
-            }
-            Map<String, DatasetField> fields = new LinkedHashMap<>();
-            children.forEach((childName, child) -> fields.put(childName, child.field(childName)));
-            return DatasetField.struct(name, true, fields);
-        }
+    /** The filter of file rows for {@code predicate}, over the list it carries. */
+    public static NestedFilter of(DatasetNestedPredicate predicate, boolean negated) {
+        return new NestedFilter(FILE_ROWS, predicate.list(), predicate, negated);
     }
 }

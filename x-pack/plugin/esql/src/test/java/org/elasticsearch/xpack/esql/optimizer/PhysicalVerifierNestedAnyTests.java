@@ -20,7 +20,8 @@ import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.EsField;
 import org.elasticsearch.xpack.esql.datasources.spi.NestedFilter;
-import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedPredicate;
+import org.elasticsearch.xpack.esql.expression.function.scalar.nested.DatasetNestedPredicate;
+import org.elasticsearch.xpack.esql.expression.function.scalar.nested.DatasetNestedPredicates;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.Equals;
 import org.elasticsearch.xpack.esql.plan.physical.EsQueryExec;
 import org.elasticsearch.xpack.esql.plan.physical.EvalExec;
@@ -79,7 +80,7 @@ public class PhysicalVerifierNestedAnyTests extends ESTestCase {
     }
 
     public void testPredicateTheScanTookLeavesNothingToFail() {
-        NestedPredicate predicate = predicate();
+        DatasetNestedPredicate predicate = predicate();
         PhysicalPlan plan = new ProjectExec(SRC, scan().withNestedFilters(List.of(NestedFilter.of(predicate, false))), List.of(salary));
 
         Failures failures = verify(plan);
@@ -102,18 +103,17 @@ public class PhysicalVerifierNestedAnyTests extends ESTestCase {
         return new ExternalSourceExec(SRC, "file:///test.parquet", "parquet", List.of(salary), Map.of(), Map.of(), null, null);
     }
 
-    private NestedPredicate predicate() {
+    private DatasetNestedPredicate predicate() {
         return predicate("answers");
     }
 
-    private NestedPredicate predicate(String path) {
-        return new NestedPredicate(
+    private DatasetNestedPredicate predicate(String path) {
+        return DatasetNestedPredicates.of(
             SRC,
             path,
             new Equals(SRC, ttl, new Literal(SRC, 60L, DataType.LONG)),
             List.of(ttl),
             List.of("ttl"),
-            null,
             EsqlTestUtils.TEST_CFG
         );
     }

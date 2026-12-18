@@ -174,8 +174,9 @@ import org.elasticsearch.xpack.esql.eql.EqlSourceOperator;
 import org.elasticsearch.xpack.esql.expression.Order;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.Count;
 import org.elasticsearch.xpack.esql.expression.function.fulltext.Match;
+import org.elasticsearch.xpack.esql.expression.function.scalar.nested.DatasetNestedPredicate;
+import org.elasticsearch.xpack.esql.expression.function.scalar.nested.DatasetNestedPredicates;
 import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedExpandOperator;
-import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedPredicate;
 import org.elasticsearch.xpack.esql.expression.function.scalar.nulls.Coalesce;
 import org.elasticsearch.xpack.esql.expression.predicate.logical.And;
 import org.elasticsearch.xpack.esql.expression.predicate.logical.Or;
@@ -1365,13 +1366,12 @@ public class LocalExecutionPlannerTests extends MapperServiceTestCase {
         };
         OperatorFactoryRegistry operatorFactoryRegistry = new OperatorFactoryRegistry(Map.of("flight", connector), Map.of(), Runnable::run);
         Attribute ttl = new ReferenceAttribute(Source.EMPTY, "answers.ttl", DataType.LONG);
-        NestedPredicate predicate = new NestedPredicate(
+        DatasetNestedPredicate predicate = DatasetNestedPredicates.of(
             Source.EMPTY,
             "answers",
             new Equals(Source.EMPTY, ttl, new Literal(Source.EMPTY, 60L, DataType.LONG)),
             List.of(ttl),
             List.of("ttl"),
-            null,
             EsqlTestUtils.TEST_CFG
         );
         ExternalSourceExec exec = new ExternalSourceExec(

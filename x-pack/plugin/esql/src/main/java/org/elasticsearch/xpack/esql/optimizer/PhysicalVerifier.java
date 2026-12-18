@@ -12,7 +12,7 @@ import org.elasticsearch.xpack.esql.common.Failures;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Expressions;
 import org.elasticsearch.xpack.esql.core.expression.NameId;
-import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedPredicate;
+import org.elasticsearch.xpack.esql.expression.function.scalar.nested.AbstractNestedPredicate;
 import org.elasticsearch.xpack.esql.optimizer.rules.PlanConsistencyChecker;
 import org.elasticsearch.xpack.esql.plan.logical.ExecutesOn;
 import org.elasticsearch.xpack.esql.plan.physical.EsQueryExec;
@@ -109,7 +109,7 @@ public final class PhysicalVerifier extends PostOptimizationPhasePlanVerifier<Ph
             }
             if (below instanceof ExternalSourceExec scan) {
                 unary.forEachExpression(
-                    NestedPredicate.class,
+                    AbstractNestedPredicate.class,
                     predicate -> failures.add(
                         fail(predicate, "NESTED_ANY over [{}] cannot be pushed to the [{}] source", predicate.path(), scan.sourceType())
                     )

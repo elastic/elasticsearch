@@ -62,7 +62,8 @@ import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageProvider;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageProviderFactory;
 import org.elasticsearch.xpack.esql.datasources.spi.StripeColumnScope;
-import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedPredicate;
+import org.elasticsearch.xpack.esql.expression.function.scalar.nested.DatasetNestedPredicate;
+import org.elasticsearch.xpack.esql.expression.function.scalar.nested.DatasetNestedPredicates;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.Equals;
 
 import java.io.InputStream;
@@ -570,13 +571,12 @@ public class FileSourceFactoryTests extends ESTestCase {
 
     private static NestedFilter nestedFilter() {
         Attribute ttl = new ReferenceAttribute(Source.EMPTY, "answers.ttl", DataType.LONG);
-        NestedPredicate predicate = new NestedPredicate(
+        DatasetNestedPredicate predicate = DatasetNestedPredicates.of(
             Source.EMPTY,
             "answers",
             new Equals(Source.EMPTY, ttl, new Literal(Source.EMPTY, 60L, DataType.LONG)),
             List.of(ttl),
             List.of("ttl"),
-            null,
             EsqlTestUtils.TEST_CFG
         );
         return NestedFilter.of(predicate, false);

@@ -14,7 +14,7 @@ import org.elasticsearch.xpack.esql.datasources.spi.FilterPushdownSupport;
 import org.elasticsearch.xpack.esql.datasources.spi.FilterPushdownSupport.Pushability;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReader;
 import org.elasticsearch.xpack.esql.datasources.spi.NestedFilter;
-import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedPredicate;
+import org.elasticsearch.xpack.esql.expression.function.scalar.nested.DatasetNestedPredicate;
 import org.elasticsearch.xpack.esql.expression.predicate.Predicates;
 import org.elasticsearch.xpack.esql.expression.predicate.logical.Not;
 import org.elasticsearch.xpack.esql.optimizer.LocalPhysicalOptimizerContext;
@@ -87,7 +87,7 @@ public class PushNestedAnyToExternalSource extends PhysicalOptimizerRules.Parame
     private static NestedFilter takenBy(FilterPushdownSupport support, Expression conjunct) {
         boolean negated = conjunct instanceof Not;
         Expression inner = negated ? ((Not) conjunct).field() : conjunct;
-        if (inner instanceof NestedPredicate predicate && support.canPush(conjunct) == Pushability.YES) {
+        if (inner instanceof DatasetNestedPredicate predicate && support.canPush(conjunct) == Pushability.YES) {
             return NestedFilter.of(predicate, negated);
         }
         return null;

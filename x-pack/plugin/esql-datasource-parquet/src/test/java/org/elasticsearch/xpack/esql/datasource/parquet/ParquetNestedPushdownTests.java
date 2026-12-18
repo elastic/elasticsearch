@@ -20,7 +20,8 @@ import org.elasticsearch.xpack.esql.core.type.EsField;
 import org.elasticsearch.xpack.esql.core.type.MultiTypeEsField;
 import org.elasticsearch.xpack.esql.datasources.spi.FilterPushdownSupport.Pushability;
 import org.elasticsearch.xpack.esql.datasources.spi.FilterPushdownSupport.PushdownResult;
-import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedPredicate;
+import org.elasticsearch.xpack.esql.expression.function.scalar.nested.DatasetNestedPredicate;
+import org.elasticsearch.xpack.esql.expression.function.scalar.nested.DatasetNestedPredicates;
 import org.elasticsearch.xpack.esql.expression.function.scalar.string.StartsWith;
 import org.elasticsearch.xpack.esql.expression.predicate.logical.And;
 import org.elasticsearch.xpack.esql.expression.predicate.logical.Not;
@@ -53,7 +54,7 @@ public class ParquetNestedPushdownTests extends ESTestCase {
 
     /** An exact predicate is answered {@code YES}, but it is never pushed: it stays in the filter until a rule moves it into the scan. */
     public void testExactPredicateIsAnsweredYesAndStaysInTheRemainder() {
-        NestedPredicate predicate = predicate(startsWithC(), type, ttl);
+        DatasetNestedPredicate predicate = predicate(startsWithC(), type, ttl);
         assertThat(pushdown.canPush(predicate), equalTo(Pushability.YES));
 
         PushdownResult result = pushdown.pushFilters(List.of(predicate));
@@ -66,10 +67,9 @@ public class ParquetNestedPushdownTests extends ESTestCase {
     public void testExactTranslationNamesTheConjunctsAndTheFieldsItReads() {
         ParquetNestedQuery query = ParquetNestedQuery.translate(predicate(startsWithC(), type, ttl), false).filter();
 
-        assertThat(query.path(), equalTo("answers"));
         assertThat(query.negated(), equalTo(false));
         assertThat(query.conjuncts(), equalTo(List.of(startsWithC())));
-        assertThat(query.fields().stream().map(ParquetNestedQuery.Field::path).toList(), equalTo(List.of("type")));
+        assertThat(query.fields(), equalTo(List.of(type)));
     }
 
     public void testNegatedExactPredicateIsAnsweredYesAndStaysInTheRemainder() {
@@ -170,7 +170,7 @@ public class ParquetNestedPushdownTests extends ESTestCase {
     }
 
     public void testOrdinaryConjunctIsPushedBesideAPredicateThatStays() {
-        NestedPredicate predicate = predicate(startsWithC(), type);
+        DatasetNestedPredicate predicate = predicate(startsWithC(), type);
         Expression ordinary = new LessThan(Source.EMPTY, question, keyword("q"), null);
 
         PushdownResult result = pushdown.pushFilters(List.of(predicate, ordinary));
@@ -182,12 +182,12 @@ public class ParquetNestedPushdownTests extends ESTestCase {
     }
 
     public void testTranslatedConjunctsAndFieldsKeepTheirOrder() {
-        NestedPredicate predicate = predicate(new And(Source.EMPTY, startsWithC(), codeStartsWithA()), type, code);
+        DatasetNestedPredicate predicate = predicate(new And(Source.EMPTY, startsWithC(), codeStartsWithA()), type, code);
 
         ParquetNestedQuery query = ParquetNestedQuery.translate(predicate, false).filter();
 
         assertThat(query.conjuncts(), equalTo(List.of(startsWithC(), codeStartsWithA())));
-        assertThat(query.fields().stream().map(ParquetNestedQuery.Field::attribute).toList(), equalTo(List.of(type, code)));
+        assertThat(query.fields(), equalTo(List.of(type, code)));
     }
 
     /** A body that is {@code TRUE} for every element reads no field, so the reader has nothing to decode for it. */
@@ -199,8 +199,8 @@ public class ParquetNestedPushdownTests extends ESTestCase {
     }
 
     public void testTwoPredicatesBothStayInTheRemainderInOrder() {
-        NestedPredicate answers = predicate(startsWithC(), type);
-        NestedPredicate other = predicate(codeStartsWithA(), code);
+        DatasetNestedPredicate answers = predicate(startsWithC(), type);
+        DatasetNestedPredicate other = predicate(codeStartsWithA(), code);
 
         PushdownResult result = pushdown.pushFilters(List.of(answers, other));
 
@@ -289,9 +289,9 @@ public class ParquetNestedPushdownTests extends ESTestCase {
         return new Literal(Source.EMPTY, new BytesRef(value), DataType.KEYWORD);
     }
 
-    private static NestedPredicate predicate(Expression body, Attribute... inputs) {
+    private static DatasetNestedPredicate predicate(Expression body, Attribute... inputs) {
         List<String> relative = List.of(inputs).stream().map(input -> input.name().substring("answers.".length())).toList();
-        return new NestedPredicate(Source.EMPTY, "answers", body, List.of(inputs), relative, null, TEST_CFG);
+        return DatasetNestedPredicates.of(Source.EMPTY, "answers", body, List.of(inputs), relative, TEST_CFG);
     }
 
 }

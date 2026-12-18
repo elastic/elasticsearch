@@ -36,7 +36,8 @@ import org.elasticsearch.xpack.esql.datasources.spi.PassThroughRowPositionStrate
 import org.elasticsearch.xpack.esql.datasources.spi.RowPositionStrategy;
 import org.elasticsearch.xpack.esql.datasources.spi.SourceMetadata;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageObject;
-import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedPredicate;
+import org.elasticsearch.xpack.esql.expression.function.scalar.nested.DatasetNestedPredicate;
+import org.elasticsearch.xpack.esql.expression.function.scalar.nested.DatasetNestedPredicates;
 import org.elasticsearch.xpack.esql.expression.function.scalar.string.StartsWith;
 import org.elasticsearch.xpack.esql.expression.predicate.logical.And;
 import org.elasticsearch.xpack.esql.expression.predicate.logical.Not;
@@ -68,7 +69,7 @@ import static org.hamcrest.Matchers.sameInstance;
 public class PushNestedAnyToExternalSourceTests extends ESTestCase {
 
     public void testExactPredicateMovesIntoTheScanAndTheFilterGoes() {
-        NestedPredicate predicate = predicate();
+        DatasetNestedPredicate predicate = predicate();
 
         PhysicalPlan planned = applyRule(new FilterExec(SRC, externalSource(), predicate), registry(Pushability.YES));
 
@@ -76,8 +77,17 @@ public class PushNestedAnyToExternalSourceTests extends ESTestCase {
         assertThat(scan.nestedFilters(), equalTo(List.of(NestedFilter.of(predicate, false))));
     }
 
+    public void testTheEntryCarriesTheListOfThePredicateAsGiven() {
+        DatasetNestedPredicate predicate = predicate();
+
+        PhysicalPlan planned = applyRule(new FilterExec(SRC, externalSource(), predicate), registry(Pushability.YES));
+
+        NestedFilter moved = as(planned, ExternalSourceExec.class).nestedFilters().getFirst();
+        assertThat(moved.list(), sameInstance(predicate.list()));
+    }
+
     public void testNegatedExactPredicateMovesWithTheNegation() {
-        NestedPredicate predicate = predicate();
+        DatasetNestedPredicate predicate = predicate();
 
         PhysicalPlan planned = applyRule(new FilterExec(SRC, externalSource(), new Not(SRC, predicate)), registry(Pushability.YES));
 
@@ -120,8 +130,8 @@ public class PushNestedAnyToExternalSourceTests extends ESTestCase {
     }
 
     public void testUnmovedPredicateStaysBesideAMovedOne() {
-        NestedPredicate answers = predicate();
-        NestedPredicate tags = tagsPredicate();
+        DatasetNestedPredicate answers = predicate();
+        DatasetNestedPredicate tags = tagsPredicate();
         FormatReaderRegistry registry = registry(filter -> filter.equals(answers) ? Pushability.YES : Pushability.RECHECK, true);
 
         PhysicalPlan planned = applyRule(new FilterExec(SRC, externalSource(), new And(SRC, answers, tags)), registry);
@@ -132,8 +142,8 @@ public class PushNestedAnyToExternalSourceTests extends ESTestCase {
     }
 
     public void testTwoExactPredicatesBothMoveInOrder() {
-        NestedPredicate answers = predicate();
-        NestedPredicate tags = tagsPredicate();
+        DatasetNestedPredicate answers = predicate();
+        DatasetNestedPredicate tags = tagsPredicate();
 
         PhysicalPlan planned = applyRule(new FilterExec(SRC, externalSource(), new And(SRC, answers, tags)), registry(Pushability.YES));
 
@@ -144,9 +154,9 @@ public class PushNestedAnyToExternalSourceTests extends ESTestCase {
     }
 
     public void testFiltersAlreadyOnTheScanAreKept() {
-        NestedPredicate answers = predicate();
+        DatasetNestedPredicate answers = predicate();
         ExternalSourceExec scan = externalSource().withNestedFilters(List.of(NestedFilter.of(answers, false)));
-        NestedPredicate tags = tagsPredicate();
+        DatasetNestedPredicate tags = tagsPredicate();
 
         PhysicalPlan planned = applyRule(new FilterExec(SRC, scan, tags), registry(Pushability.YES));
 
@@ -222,13 +232,12 @@ public class PushNestedAnyToExternalSourceTests extends ESTestCase {
 
     public void testNestedFieldsOfTheBodyBecomeNestedStructs() {
         Attribute code = new ReferenceAttribute(SRC, "answers.meta.code", DataType.KEYWORD);
-        NestedPredicate predicate = new NestedPredicate(
+        DatasetNestedPredicate predicate = DatasetNestedPredicates.of(
             SRC,
             "answers",
             new StartsWith(SRC, code, new Literal(SRC, new BytesRef("a"), DataType.KEYWORD)),
             List.of(code),
             List.of("meta.code"),
-            null,
             EsqlTestUtils.TEST_CFG
         );
 
@@ -261,18 +270,18 @@ public class PushNestedAnyToExternalSourceTests extends ESTestCase {
     );
 
     /** A bound {@code NESTED_ANY} as the dataset bind leaves it: element fields as synthetic references of the body. */
-    private static NestedPredicate predicate() {
+    private static DatasetNestedPredicate predicate() {
         Expression body = new And(
             SRC,
             new StartsWith(SRC, TYPE, new Literal(SRC, new BytesRef("c"), DataType.KEYWORD)),
             new Equals(SRC, TTL, new Literal(SRC, 60L, DataType.LONG))
         );
-        return new NestedPredicate(SRC, "answers", body, List.of(TYPE, TTL), List.of("type", "ttl"), null, EsqlTestUtils.TEST_CFG);
+        return DatasetNestedPredicates.of(SRC, "answers", body, List.of(TYPE, TTL), List.of("type", "ttl"), EsqlTestUtils.TEST_CFG);
     }
 
-    private static NestedPredicate tagsPredicate() {
+    private static DatasetNestedPredicate tagsPredicate() {
         Expression body = new Equals(SRC, TAG, new Literal(SRC, new BytesRef("x"), DataType.KEYWORD));
-        return new NestedPredicate(SRC, "tags", body, List.of(TAG), List.of("name"), null, EsqlTestUtils.TEST_CFG);
+        return DatasetNestedPredicates.of(SRC, "tags", body, List.of(TAG), List.of("name"), EsqlTestUtils.TEST_CFG);
     }
 
     private static ExternalSourceExec externalSource() {
@@ -322,7 +331,7 @@ public class PushNestedAnyToExternalSourceTests extends ESTestCase {
             @Override
             public Pushability canPush(Expression expr) {
                 Expression inner = expr instanceof Not not ? not.field() : expr;
-                return inner instanceof NestedPredicate ? nested.apply(inner) : Pushability.NO;
+                return inner instanceof DatasetNestedPredicate ? nested.apply(inner) : Pushability.NO;
             }
         };
         FormatReader reader = new StubReader(support, dropsRowsUnderPushedFilter);

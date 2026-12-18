@@ -40,8 +40,9 @@ public interface ObjectFieldSink {
     void doubleArrayField(ObjectField field, long[] rawBits, int count);
 
     /**
-     * Starts the object that is the field {@code field}: the fields that are written until {@link #endObject()} are fields of
-     * that object. An object that no field is written to is absent, or empty, depending on the sink.
+     * Starts the object that is the field {@code field}: the fields that are written until {@link #endObject()} are those whose
+     * {@link ObjectField#parent() parent} it is. An object that no field is written to is absent, or empty, depending on the
+     * sink.
      */
     void startObject(ObjectField field);
 

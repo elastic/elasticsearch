@@ -209,11 +209,11 @@ public class EscfObjectColumnsTests extends ESTestCase {
     public void testObjectsWithinTheObject() throws IOException {
         ObjectField top = new ObjectField("top", 0);
         ObjectField first = new ObjectField("first", 1);
-        ObjectField firstValue = new ObjectField("value", 2);
-        ObjectField inner = new ObjectField("inner", 3);
-        ObjectField innerValue = new ObjectField("value", 4);
+        ObjectField firstValue = new ObjectField("value", 2, first);
+        ObjectField inner = new ObjectField("inner", 3, first);
+        ObjectField innerValue = new ObjectField("value", 4, inner);
         ObjectField second = new ObjectField("second", 5);
-        ObjectField secondValue = new ObjectField("value", 6);
+        ObjectField secondValue = new ObjectField("value", 6, second);
         ObjectField last = new ObjectField("last", 7);
         Map<String, Object> expected = asMap("""
             {"top": 1, "first": {"value": 2, "inner": {"value": 3}}, "second": {"value": 4}, "last": 5}""");
@@ -260,6 +260,30 @@ public class EscfObjectColumnsTests extends ESTestCase {
                 assertThat(leafs(batch), equalTo(List.of("o.a")));
                 assertThat(reconstruct(batch, 0), equalTo(asMap("{\"o\": {\"a\": 1}}")));
             }
+        }
+    }
+
+    /** The columns go by the parent of their field, so the objects are only started and ended to be checked. */
+    public void testFieldOutsideItsObjectTripsAnAssertion() {
+        ObjectField object = new ObjectField("object", 0);
+        ObjectField value = new ObjectField("value", 1, object);
+        ObjectField other = new ObjectField("other", 2);
+        try (EscfColumnBatchBuilder builder = newBuilder()) {
+            EscfObjectColumns columns = builder.objectColumns("o");
+            columns.row(0);
+            AssertionError e = expectThrows(AssertionError.class, () -> columns.longField(value, 1));
+            assertThat(e.getMessage(), equalTo("field [value] written outside the object that holds it"));
+
+            columns.startObject(object);
+            e = expectThrows(AssertionError.class, () -> columns.longField(other, 1));
+            assertThat(e.getMessage(), equalTo("field [other] written outside the object that holds it"));
+            e = expectThrows(AssertionError.class, () -> columns.startObject(object));
+            assertThat(e.getMessage(), equalTo("object [object] started outside the object that holds it"));
+            e = expectThrows(AssertionError.class, () -> columns.row(1));
+            assertThat(e.getMessage(), equalTo("row set within the object [object], which is not ended"));
+            columns.endObject();
+            e = expectThrows(AssertionError.class, columns::endObject);
+            assertThat(e.getMessage(), equalTo("no object to end"));
         }
     }
 

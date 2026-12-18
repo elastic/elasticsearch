@@ -15,6 +15,8 @@ import org.elasticsearch.sourcebatch.ObjectField;
 import org.elasticsearch.sourcebatch.ObjectFieldSink;
 import org.elasticsearch.xcontent.XContentString;
 
+import java.util.Objects;
+
 /**
  * The columns of an {@link EscfColumnBatchBuilder} that the values of one field are written to, when a value is an object:
  * a column for each field of the object, under an object with the name of the field. As an {@link ObjectFieldSink}, it
@@ -38,9 +40,11 @@ public final class EscfObjectColumns implements ObjectFieldSink {
     private EscfColumnBuilder[] columns = new EscfColumnBuilder[4];
     /** The field of each column, to tell the fields of two field types apart. Only kept when assertions are enabled. */
     private ObjectField[] fields = new ObjectField[4];
-    /** The objects within the object that were started and not ended, outermost first, by their index in the batch. */
-    private int[] open = new int[2];
-    private int depth;
+    /** The index in the batch of each object within the object, by the id of its field, or 0 while it has none. */
+    private int[] objects = new int[4];
+    /** The object that is started and not ended, to check that a field is written within its parent. Only kept by assertions. */
+    @Nullable
+    private ObjectField started;
     @Nullable
     private EscfColumnBuilder whole;
 
@@ -52,7 +56,7 @@ public final class EscfObjectColumns implements ObjectFieldSink {
     /** Sets the row of the batch that the next fields are written for. Rows are written in order. */
     public void row(int row) {
         assert row >= this.row : "row [" + row + "] is before row [" + this.row + "]";
-        assert depth == 0 : "row set within an object that is not ended";
+        assert started == null : "row set within the object [" + started.name() + "], which is not ended";
         this.row = row;
     }
 
@@ -78,11 +82,12 @@ public final class EscfObjectColumns implements ObjectFieldSink {
         }
         EscfColumnBuilder column = columns[id];
         if (column == null) {
-            column = batch.sparseColumn(depth == 0 ? object() : open[depth - 1], field.name());
+            column = batch.sparseColumn(objectOf(field.parent()), field.name());
             columns[id] = column;
             fields[id] = field;
         }
         assert fields[id].equals(field) : "fields [" + fields[id].name() + "] and [" + field.name() + "] share the id [" + id + "]";
+        assert Objects.equals(field.parent(), started) : "field [" + field.name() + "] written outside the object that holds it";
         return at(column);
     }
 
@@ -112,22 +117,48 @@ public final class EscfObjectColumns implements ObjectFieldSink {
     }
 
     /**
-     * Starts an object within the object. It is added to the batch with its first field, so one without fields is absent.
+     * The index in the batch of the object that is the field {@code parent}, or of the object itself for {@code null}. An object
+     * within the object is added to the batch here, with the first column below it, and looked up by its name only then.
+     */
+    private int objectOf(@Nullable ObjectField parent) {
+        if (parent == null) {
+            return object();
+        }
+        int id = parent.id();
+        if (id >= objects.length) {
+            objects = ArrayUtil.grow(objects, id + 1);
+        }
+        // The root of the batch is 0, which is no object within this one
+        if (objects[id] == 0) {
+            objects[id] = batch.object(objectOf(parent.parent()), parent.name());
+        }
+        return objects[id];
+    }
+
+    /**
+     * Does nothing but check, when assertions are enabled, that the objects are started and ended in order: a column is found by
+     * its field, which says what its parent is, so an object without fields is absent.
      */
     @Override
     public void startObject(ObjectField field) {
-        if (depth == open.length) {
-            open = ArrayUtil.grow(open, depth + 1);
-        }
-        // The index of an object is looked up by its name, which is once for each of the few objects of a value
-        open[depth] = batch.object(depth == 0 ? object() : open[depth - 1], field.name());
-        depth++;
+        assert started(field);
     }
 
     @Override
     public void endObject() {
-        assert depth > 0 : "no object to end";
-        depth--;
+        assert ended();
+    }
+
+    private boolean started(ObjectField field) {
+        assert Objects.equals(field.parent(), started) : "object [" + field.name() + "] started outside the object that holds it";
+        started = field;
+        return true;
+    }
+
+    private boolean ended() {
+        assert started != null : "no object to end";
+        started = started.parent();
+        return true;
     }
 
     @Override

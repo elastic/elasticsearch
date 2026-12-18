@@ -84,14 +84,14 @@ public record ExponentialHistogramEscfSchema(
     private static final ObjectField MIN = new ObjectField(MIN_FIELD, 2);
     private static final ObjectField MAX = new ObjectField(MAX_FIELD, 3);
     private static final ObjectField ZERO = new ObjectField(ZERO_FIELD, 4);
-    private static final ObjectField ZERO_COUNT = new ObjectField(ZERO_COUNT_FIELD, 5);
-    private static final ObjectField ZERO_THRESHOLD = new ObjectField(ZERO_THRESHOLD_FIELD, 6);
+    private static final ObjectField ZERO_COUNT = new ObjectField(ZERO_COUNT_FIELD, 5, ZERO);
+    private static final ObjectField ZERO_THRESHOLD = new ObjectField(ZERO_THRESHOLD_FIELD, 6, ZERO);
     private static final ObjectField POSITIVE = new ObjectField(POSITIVE_FIELD, 7);
-    private static final ObjectField POSITIVE_INDICES = new ObjectField(BUCKET_INDICES_FIELD, 8);
-    private static final ObjectField POSITIVE_COUNTS = new ObjectField(BUCKET_COUNTS_FIELD, 9);
+    private static final ObjectField POSITIVE_INDICES = new ObjectField(BUCKET_INDICES_FIELD, 8, POSITIVE);
+    private static final ObjectField POSITIVE_COUNTS = new ObjectField(BUCKET_COUNTS_FIELD, 9, POSITIVE);
     private static final ObjectField NEGATIVE = new ObjectField(NEGATIVE_FIELD, 10);
-    private static final ObjectField NEGATIVE_INDICES = new ObjectField(BUCKET_INDICES_FIELD, 11);
-    private static final ObjectField NEGATIVE_COUNTS = new ObjectField(BUCKET_COUNTS_FIELD, 12);
+    private static final ObjectField NEGATIVE_INDICES = new ObjectField(BUCKET_INDICES_FIELD, 11, NEGATIVE);
+    private static final ObjectField NEGATIVE_COUNTS = new ObjectField(BUCKET_COUNTS_FIELD, 12, NEGATIVE);
 
     /**
      * Writes {@code exponential_histogram} values to an {@link ObjectFieldSink}, with the fields that

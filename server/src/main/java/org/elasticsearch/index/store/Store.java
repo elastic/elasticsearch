@@ -810,11 +810,13 @@ public class Store extends AbstractIndexShardComponent implements Closeable, Ref
     }
 
     /// Records progress of closing the shard that owns this store, for diagnosing a close that keeps the shard lock for a long time.
-    /// The events are included, in the order they happened, in the details of the shard lock after [#beforeClose()] has been called. These
-    /// details are included in the message of a [ShardLockObtainFailedException] when another copy of the shard cannot get the lock, along
-    /// with the number of references to this store that are still held as it is when the message is built. The time since the close began is
-    /// the state age that [ShardLockObtainFailedException] reports, as these details are set only once. Events can be recorded by different threads, and the details list all of them, so that a thread that is waiting
-    /// or stuck is not hidden by another that has since moved on.
+    /// The events are included, in the order they happened, in the details of the shard lock after [#beforeClose()] has been called.
+    /// These details are included in the message of a [ShardLockObtainFailedException] when another copy of the shard cannot get the
+    /// lock, along with the number of references to this store that are still held as it is when the message is built. The time since
+    /// the close began is the state age that [ShardLockObtainFailedException] reports, as these details are set only once.
+    ///
+    /// Events can be recorded by different threads, and the details list all of them, so that a thread that is waiting or stuck is not
+    /// hidden by another that has since moved on.
     ///
     /// Does nothing unless [#beforeClose()] has been called. Never throws.
     ///

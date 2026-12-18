@@ -428,11 +428,6 @@ tests:
   - :x-pack:plugin:stateless:test
   method: testTransportBlobReaderChunkSettingByReadingOneChunk
   issue: https://github.com/elastic/elasticsearch/issues/170497
-- class: org.elasticsearch.backwards.MixedClusterClientYamlTestSuiteIT
-  tasks:
-  - :qa:mixed-cluster:v9.5.9#yamlRestTest
-  method: test {yaml=search/380_sort_segments_on_timestamp/Test that index segments are NOT sorted on timestamp field when @timestamp field is dynamically added}
-  issue: https://github.com/elastic/elasticsearch/issues/170512
 - class: org.elasticsearch.xpack.deprecation.logging.DeprecationIndexingComponentTests
   tasks:
   - :x-pack:plugin:deprecation:test

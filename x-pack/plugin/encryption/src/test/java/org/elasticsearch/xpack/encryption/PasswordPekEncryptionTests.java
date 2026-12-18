@@ -10,14 +10,18 @@ import org.apache.logging.log4j.Level;
 import org.elasticsearch.ElasticsearchException;
 import org.elasticsearch.cluster.ClusterName;
 import org.elasticsearch.cluster.ClusterState;
+import org.elasticsearch.cluster.metadata.Metadata;
 import org.elasticsearch.common.settings.MockSecureSettings;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.test.MockLog;
+import org.elasticsearch.xcontent.ToXContent;
+import org.elasticsearch.xpack.encryption.ProjectEncryptionKeyMetadata.KeyEntry;
 import org.elasticsearch.xpack.encryption.ProjectEncryptionKeyMetadata.PekEncryption.WrappedKey;
 
 import java.io.IOException;
 import java.util.Arrays;
+import java.util.Map;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.hamcrest.Matchers.containsString;
@@ -205,6 +209,59 @@ public class PasswordPekEncryptionTests extends ESTestCase {
     private static Settings activePasswordIdOnly(String passwordId) {
         MockSecureSettings secure = new MockSecureSettings();
         secure.setString(ProjectEncryptionKeyPasswordSettings.ACTIVE_PASSWORD_ID_KEY, passwordId);
+        return Settings.builder().setSecureSettings(secure).build();
+    }
+
+    /** The reload check decrypts this node's copy with the given settings, not the ones in use. */
+    public void testCanReadGatewayKeysWithGivenSettings() {
+        Settings right = settingsWithPassword("v1", "right-password-fips-ok-v1");
+        PasswordPekEncryption enc = new PasswordPekEncryption(() -> right);
+        assertFalse("no copy yet", enc.canReadGatewayKeysWith(right));
+
+        byte[] plaintext = new byte[PasswordBasedEncryption.PEK_LENGTH_BYTES];
+        random().nextBytes(plaintext);
+        new ProjectEncryptionKeyMetadata(Map.of("k1", new KeyEntry(plaintext, 1L)), "k1", "v1", Map.of(), enc).toXContentChunked(
+            new ToXContent.MapParams(Map.of(Metadata.CONTEXT_MODE_PARAM, Metadata.CONTEXT_MODE_GATEWAY))
+        );
+
+        assertTrue(enc.canReadGatewayKeysWith(right));
+        assertFalse(enc.canReadGatewayKeysWith(settingsWithPassword("v1", "wrong-password-fips-ok-v1")));
+        assertFalse(enc.canReadGatewayKeysWith(settingsWithPassword("v2", "right-password-fips-ok-v1")));
+        assertEquals(true, enc.canReadGatewayKeys());
+    }
+
+    /** Removing the copy's password, or changing its value, is rejected; keeping it, or correcting a wrong value, is allowed. */
+    public void testValidateReloadKeepsCopyReadable() {
+        String v1 = "right-password-fips-ok-v1";
+        String v2 = "right-password-fips-ok-v2";
+        Settings current = settings("v1", Map.of("v1", v1));
+        PasswordPekEncryption enc = new PasswordPekEncryption(() -> current);
+        enc.validateReloadKeepsCopyReadable(current, settings("v2", Map.of("v2", v2)));
+
+        byte[] plaintext = new byte[PasswordBasedEncryption.PEK_LENGTH_BYTES];
+        random().nextBytes(plaintext);
+        new ProjectEncryptionKeyMetadata(Map.of("k1", new KeyEntry(plaintext, 1L)), "k1", "v1", Map.of(), enc).toXContentChunked(
+            new ToXContent.MapParams(Map.of(Metadata.CONTEXT_MODE_PARAM, Metadata.CONTEXT_MODE_GATEWAY))
+        );
+
+        for (Settings updated : new Settings[] {
+            settings("v2", Map.of("v2", v2)),
+            settings("v2", Map.of("v1", "another-password-fips-ok-v1", "v2", v2)) }) {
+            IllegalArgumentException e = expectThrows(
+                IllegalArgumentException.class,
+                () -> enc.validateReloadKeepsCopyReadable(current, updated)
+            );
+            assertThat(e.getMessage(), containsString("[" + ProjectEncryptionKeyPasswordSettings.PASSWORD_PREFIX + "v1]"));
+            assertThat(e.getMessage(), containsString("keeping the previous settings"));
+        }
+        enc.validateReloadKeepsCopyReadable(current, settings("v2", Map.of("v1", v1, "v2", v2)));
+        enc.validateReloadKeepsCopyReadable(settings("v1", Map.of("v1", "wrong-password-fips-ok-v1")), current);
+    }
+
+    private static Settings settings(String activePasswordId, Map<String, String> passwords) {
+        MockSecureSettings secure = new MockSecureSettings();
+        secure.setString(ProjectEncryptionKeyPasswordSettings.ACTIVE_PASSWORD_ID_KEY, activePasswordId);
+        passwords.forEach((id, password) -> secure.setString(ProjectEncryptionKeyPasswordSettings.PASSWORD_PREFIX + id, password));
         return Settings.builder().setSecureSettings(secure).build();
     }
 }

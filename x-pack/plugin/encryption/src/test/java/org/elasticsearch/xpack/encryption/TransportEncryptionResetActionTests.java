@@ -120,8 +120,11 @@ public class TransportEncryptionResetActionTests extends ESTestCase {
         expectThrows(IllegalStateException.class, () -> TransportEncryptionResetAction.applyDestructiveReset(builder, project, badHandler));
     }
 
+    /** Also the last resort when the elected master holds no key and no node can read its copy. */
     public void testExecuteResetRemovesPekCustom() {
-        ProjectEncryptionKeyMetadata pek = somePek();
+        ProjectEncryptionKeyMetadata pek = randomBoolean()
+            ? somePek()
+            : ProjectEncryptionKeyMetadata.degraded("k1", "v1", NO_OP_ENCRYPTION, "no node can read its copy");
         ClusterState state = stateWithPek(pek);
         var task = resetTask(List.of());
 

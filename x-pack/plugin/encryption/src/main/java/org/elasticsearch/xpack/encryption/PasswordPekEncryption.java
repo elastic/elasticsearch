@@ -43,11 +43,18 @@ final class PasswordPekEncryption implements ProjectEncryptionKeyMetadata.PekEnc
         }
     }
 
+    private final ProjectEncryptionKeyMetadata.GatewayKeys gatewayKeys = new ProjectEncryptionKeyMetadata.GatewayKeys();
+
     private Settings checkedSettings;
     private String wrapFailure;
 
     PasswordPekEncryption(Supplier<Settings> settingsSupplier) {
         this.settingsSupplier = settingsSupplier;
+    }
+
+    @Override
+    public ProjectEncryptionKeyMetadata.GatewayKeys gatewayKeys() {
+        return gatewayKeys;
     }
 
     /**
@@ -88,6 +95,40 @@ final class PasswordPekEncryption implements ProjectEncryptionKeyMetadata.PekEnc
             checkedSettings = settings;
         }
         return wrapFailure;
+    }
+
+    /** Returns whether this node can decrypt its {@link ProjectEncryptionKeyMetadata.GatewayKeys}, or {@code null} if it holds none. */
+    @Nullable
+    Boolean canReadGatewayKeys() {
+        return canReadGatewayKeys(settingsSupplier.get());
+    }
+
+    /** Returns whether the passwords in {@code settings} decrypt this node's {@link ProjectEncryptionKeyMetadata.GatewayKeys}. */
+    boolean canReadGatewayKeysWith(Settings settings) {
+        return Boolean.TRUE.equals(canReadGatewayKeys(settings));
+    }
+
+    /**
+     * Rejects a reload whose settings could no longer decrypt this node's copy of the key, which it needs after a restart. Checked by
+     * decrypting the copy, so a reload that corrects a wrong password is allowed.
+     */
+    void validateReloadKeepsCopyReadable(Settings current, Settings updated) {
+        if (canReadGatewayKeysWith(current) && canReadGatewayKeysWith(updated) == false) {
+            String setting = ProjectEncryptionKeyPasswordSettings.PASSWORD_PREFIX + gatewayKeys.passwordId();
+            throw new IllegalArgumentException(
+                "cannot reload cluster state encryption settings: this node's on-disk copy of the cluster state encryption key is wrapped"
+                    + " with ["
+                    + setting
+                    + "], which the reloaded secure settings remove or change; keeping the previous settings. Keep ["
+                    + setting
+                    + "] unchanged until this node has persisted cluster state with the new password"
+            );
+        }
+    }
+
+    @Nullable
+    private Boolean canReadGatewayKeys(Settings settings) {
+        return gatewayKeys.canRead(settings, (wrappedPek, passwordId) -> unwrap(settings, wrappedPek, passwordId));
     }
 
     @Override
@@ -163,7 +204,11 @@ final class PasswordPekEncryption implements ProjectEncryptionKeyMetadata.PekEnc
 
     @Override
     public byte[] unwrap(byte[] wrappedPek, String passwordId) {
-        try (SecureString password = ProjectEncryptionKeyPasswordSettings.getPassword(settingsSupplier.get(), passwordId)) {
+        return unwrap(settingsSupplier.get(), wrappedPek, passwordId);
+    }
+
+    private static byte[] unwrap(Settings settings, byte[] wrappedPek, String passwordId) {
+        try (SecureString password = ProjectEncryptionKeyPasswordSettings.getPassword(settings, passwordId)) {
             if (password == null) {
                 throw new ElasticsearchException(
                     "cannot unwrap PEK from disk: secure setting ["

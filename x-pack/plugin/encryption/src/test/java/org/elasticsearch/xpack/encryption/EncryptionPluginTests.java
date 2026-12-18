@@ -18,6 +18,7 @@ import org.elasticsearch.cluster.node.DiscoveryNodeUtils;
 import org.elasticsearch.cluster.node.DiscoveryNodes;
 import org.elasticsearch.cluster.project.DefaultProjectResolver;
 import org.elasticsearch.cluster.service.ClusterService;
+import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.settings.ClusterSettings;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.concurrent.EsExecutors;
@@ -27,10 +28,17 @@ import org.elasticsearch.node.NodeRoleSettings;
 import org.elasticsearch.plugins.Plugin;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.threadpool.ThreadPool;
+import org.elasticsearch.xcontent.NamedXContentRegistry;
+import org.elasticsearch.xcontent.ToXContent;
+import org.elasticsearch.xcontent.XContentBuilder;
+import org.elasticsearch.xcontent.XContentParser;
+import org.elasticsearch.xcontent.XContentParserConfiguration;
+import org.elasticsearch.xcontent.json.JsonXContent;
 import org.elasticsearch.xpack.encryption.ProjectEncryptionKeyMetadata.KeyEntry;
 import org.junit.Before;
 
 import java.io.IOException;
+import java.util.Iterator;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicReference;
@@ -69,18 +77,7 @@ public class EncryptionPluginTests extends ESTestCase {
     public void testNodeWithoutPasswordJoinsWhileThereIsNoUsableKey() {
         plugin.getJoinValidator().accept(localNode, stateWith(null));
         plugin.getJoinValidator()
-            .accept(
-                localNode,
-                stateWith(
-                    ProjectEncryptionKeyMetadata.degraded(
-                        "k1",
-                        "v1",
-                        TestPekEncryption.NO_OP,
-                        "no",
-                        new ProjectEncryptionKeyMetadata.DegradedBlobHolder()
-                    )
-                )
-            );
+            .accept(localNode, stateWith(ProjectEncryptionKeyMetadata.degraded("k1", "v1", TestPekEncryption.NO_OP, "no")));
     }
 
     /** The master runs the join validators too, for the joining node, which its own settings say nothing about. */
@@ -99,6 +96,71 @@ public class EncryptionPluginTests extends ESTestCase {
 
         // it still has the password, so it can join a cluster with a key
         plugin.getJoinValidator().accept(localNode, stateWith(key()));
+    }
+
+    /**
+     * After a rotation to v2, the copy on disk stays wrapped with v1 until this node persists the key again, and it needs v1 to read it
+     * after a restart. Dropping v1 too early would leave a master that restarts holding no key.
+     */
+    public void testPasswordTheKeyOnDiskIsWrappedWithCannotBeReloadedAway() throws IOException {
+        Settings v1 = EncryptionIntegTestUtils.passwordSettings("v1", "test-password-fips");
+        plugin.reload(v1);
+        readKeyFromDisk(v1);
+
+        Settings onlyV2 = EncryptionIntegTestUtils.passwordSettings("v2", "another-password-fips");
+        IllegalArgumentException e = expectThrows(IllegalArgumentException.class, () -> plugin.reload(onlyV2));
+        assertThat(e.getMessage(), containsString("[" + ProjectEncryptionKeyPasswordSettings.PASSWORD_PREFIX + "v1]"));
+    }
+
+    /**
+     * On stateless only the elected master writes the key, so a former master's copy goes stale once another master rewraps the stored
+     * key. Only the elected master's copy is checked on reload.
+     */
+    public void testOnStatelessOnlyTheElectedMastersCopyIsCheckedOnReload() throws IOException {
+        plugin = new EncryptionPlugin(
+            Settings.builder()
+                .put(DiscoveryNode.STATELESS_ENABLED_SETTING_NAME, true)
+                .putList(NodeRoleSettings.NODE_ROLES_SETTING.getKey(), DiscoveryNodeRole.MASTER_ROLE.roleName())
+                .build()
+        );
+        plugin.createComponents(pluginServices());
+        Settings v1 = EncryptionIntegTestUtils.passwordSettings("v1", "test-password-fips");
+        plugin.reload(v1);
+        readKeyFromDisk(v1);
+        Settings onlyV2 = EncryptionIntegTestUtils.passwordSettings("v2", "another-password-fips");
+
+        state.set(
+            ClusterState.builder(state.get()).nodes(DiscoveryNodes.builder(state.get().nodes()).masterNodeId(localNode.getId())).build()
+        );
+        expectThrows(IllegalArgumentException.class, () -> plugin.reload(onlyV2));
+
+        state.set(stateWith(null));
+        plugin.reload(onlyV2);
+    }
+
+    /** Parses a key wrapped with {@code passwords} through the plugin's registry, as at startup. */
+    private void readKeyFromDisk(Settings passwords) throws IOException {
+        ProjectEncryptionKeyMetadata key = key();
+        ProjectEncryptionKeyMetadata wrapped = new ProjectEncryptionKeyMetadata(
+            key.getKeys(),
+            key.getActiveKeyId(),
+            "v1",
+            Map.of(),
+            new PasswordPekEncryption(() -> passwords)
+        );
+        ToXContent.Params gateway = new ToXContent.MapParams(Map.of(Metadata.CONTEXT_MODE_PARAM, Metadata.CONTEXT_MODE_GATEWAY));
+        XContentBuilder builder = JsonXContent.contentBuilder().startObject();
+        for (Iterator<? extends ToXContent> chunks = wrapped.toXContentChunked(gateway); chunks.hasNext();) {
+            chunks.next().toXContent(builder, gateway);
+        }
+        builder.endObject();
+        XContentParserConfiguration config = XContentParserConfiguration.EMPTY.withRegistry(
+            new NamedXContentRegistry(plugin.getNamedXContent())
+        );
+        try (XContentParser parser = createParser(config, JsonXContent.jsonXContent, BytesReference.bytes(builder))) {
+            parser.nextToken();
+            parser.namedObject(Metadata.ProjectCustom.class, ProjectEncryptionKeyMetadata.TYPE, null);
+        }
     }
 
     /** A node that doesn't persist cluster state, such as a coordinating-only node, needs no password, so it can reload it away. */

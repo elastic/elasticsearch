@@ -61,8 +61,6 @@ steps:
               - checkPart6
               - checkPart7
               - checkPart8
-              - checkPart9
-              - checkPart10
               - checkRestCompat
         agents:
           provider: gcp
@@ -101,8 +99,6 @@ steps:
               - checkPart6
               - checkPart7
               - checkPart8
-              - checkPart9
-              - checkPart10
               - checkRestCompat
         agents:
           provider: aws

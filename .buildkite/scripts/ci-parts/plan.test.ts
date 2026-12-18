@@ -4,7 +4,7 @@ import { buildAssignment, formatAssignment, plan, projectOf, projectWork, taskSe
 
 const TEST = "org.gradle.api.tasks.testing.Test";
 const REST = "org.elasticsearch.gradle.internal.test.RestIntegTestTask";
-const row = (path: string, seconds: number, type = TEST): TaskRow => ({ path, type, p50Ms: seconds * 1000 });
+const row = (path: string, seconds: number, type = TEST, runs = 100): TaskRow => ({ path, type, p50Ms: seconds * 1000, runs });
 const CHECK = { testsOnly: false, foldVersions: false };
 const BWC = { testsOnly: true, foldVersions: true };
 /** Projects whose work is one task each. */
@@ -44,6 +44,25 @@ describe("plan", () => {
       BWC
     );
     expect(Object.fromEntries(tasks)).toEqual({ ":qa:rolling-upgrade:bwcTest": 1000, ":qa:rolling-upgrade:oldClusterTest": 100 });
+  });
+
+  test("rows with few runs next to a busier row of the same task are left out", () => {
+    // PR branches not merged with main for a while still run old variants of a task: under a task type main no longer
+    // uses, or for a BWC version main no longer tests. A handful of such runs must not set the task's duration.
+    const tasks = taskSeconds(
+      [
+        row(":qa:rolling-upgrade:v9.7.0#bwcTest", 1200, TEST, 300),
+        row(":qa:rolling-upgrade:v9.7.0#bwcTest", 3000, REST, 1),
+        row(":qa:rolling-upgrade:v9.6.0#bwcTest", 2500, TEST, 10),
+        row(":qa:rolling-upgrade:v9.6.1#bwcTest", 1100, TEST, 80),
+        row(":qa:full-cluster-restart:v9.7.0#bwcTest", 30, TEST, 2),
+      ],
+      BWC
+    );
+    expect(Object.fromEntries(tasks)).toEqual({ ":qa:rolling-upgrade:bwcTest": 1200, ":qa:full-cluster-restart:bwcTest": 30 });
+    expect(Object.fromEntries(taskSeconds([row(":c:csvSpecTests", 1300, TEST, 400), row(":c:csvSpecTests", 1500, REST, 1)], CHECK))).toEqual({
+      ":c:csvSpecTests": 1300,
+    });
   });
 
   test("a project's work is its tasks' total and its longest task", () => {

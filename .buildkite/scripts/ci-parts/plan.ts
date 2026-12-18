@@ -19,11 +19,12 @@ export const SHARED_PREREQUISITE_TYPES = new Set([
   "org.gradle.language.jvm.tasks.ProcessResources",
 ]);
 
-/** Median executed duration (ms) of one Gradle task path in the part jobs. */
+/** Median executed duration (ms) of one Gradle task path and type in the part jobs, and how many runs it is from. */
 export interface TaskRow {
   path: string;
   type: string;
   p50Ms: number;
+  runs: number;
 }
 
 /** Which of the jobs' tasks are the suite's own work. */
@@ -61,16 +62,30 @@ export const projectOf = (taskPath: string): string => {
 const VERSION_PREFIX = /:v\d+\.\d+\.\d+#/;
 
 /**
- * Duration (s) of each of a suite's tasks. A task path can come with more than one type (REST test tasks show up as
- * both `Test` and their own class over the window); it counts once, at its longest median.
+ * Rows of a task with fewer runs than this share of its busiest row are left out. PR branches not merged with main for
+ * a while still run old variants of a task, under a task type main no longer uses or for a BWC version main no longer
+ * tests, and a handful of such runs must not set the task's duration.
+ */
+export const MIN_RUN_SHARE = 0.25;
+
+/**
+ * Duration (s) of each of a suite's tasks. A task can come in more than one row: REST test tasks show up as both
+ * `Test` and their own class over the window, and BWC tasks once per version when folded. Of the rows with at least
+ * MIN_RUN_SHARE of the busiest row's runs, the task counts once, at the longest median.
  */
 export const taskSeconds = (rows: TaskRow[], selection: TaskSelection): Map<string, number> => {
+  const wanted = rows.flatMap((row) => {
+    const keep = selection.testsOnly ? TEST_TASK_TYPES.has(row.type) : !SHARED_PREREQUISITE_TYPES.has(row.type);
+    return keep ? [{ task: selection.foldVersions ? row.path.replace(VERSION_PREFIX, ":") : row.path, row }] : [];
+  });
+  const busiest = new Map<string, number>();
+  for (const { task, row } of wanted) {
+    busiest.set(task, Math.max(busiest.get(task) ?? 0, row.runs));
+  }
   const tasks = new Map<string, number>();
-  for (const row of rows) {
-    const wanted = selection.testsOnly ? TEST_TASK_TYPES.has(row.type) : !SHARED_PREREQUISITE_TYPES.has(row.type);
-    if (wanted) {
-      const path = selection.foldVersions ? row.path.replace(VERSION_PREFIX, ":") : row.path;
-      tasks.set(path, Math.max(tasks.get(path) ?? 0, row.p50Ms / 1000));
+  for (const { task, row } of wanted) {
+    if (row.runs >= MIN_RUN_SHARE * (busiest.get(task) ?? 0)) {
+      tasks.set(task, Math.max(tasks.get(task) ?? 0, row.p50Ms / 1000));
     }
   }
   return tasks;

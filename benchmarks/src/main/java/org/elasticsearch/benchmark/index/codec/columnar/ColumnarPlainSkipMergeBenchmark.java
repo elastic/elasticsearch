@@ -14,7 +14,6 @@ import org.apache.lucene.store.Directory;
 import org.apache.lucene.store.IOContext;
 import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.benchmark.internal.BenchmarkLogging;
-import org.elasticsearch.columnar.string.ChunkRangeOptions;
 import org.openjdk.jmh.annotations.Benchmark;
 import org.openjdk.jmh.annotations.BenchmarkMode;
 import org.openjdk.jmh.annotations.Fork;
@@ -73,10 +72,10 @@ public class ColumnarPlainSkipMergeBenchmark {
     public void writeInputs() throws IOException {
         final BytesRef[] column = values.generate(numDocs, 42);
         inputs = new ByteBuffersDirectory();
-        chunks.writeSegments(inputs, column, segments, ChunkRangeOptions.of(false));
+        chunks.writeSegments(inputs, column, segments, false);
         // The size is the same for every invocation, so it is printed once. A JMH counter would be summed over iterations.
         try (Directory merged = copyOfInputs()) {
-            chunks.merge(merged, ChunkRangeOptions.of(bounds));
+            chunks.merge(merged, bounds);
             System.out.println("skip index bytes after a merge: " + PlainSkipChunks.skipBytes(merged));
         }
     }
@@ -97,7 +96,7 @@ public class ColumnarPlainSkipMergeBenchmark {
 
     @Benchmark
     public long merge() throws IOException {
-        chunks.merge(merging, ChunkRangeOptions.of(bounds));
+        chunks.merge(merging, bounds);
         return merging.listAll().length;
     }
 

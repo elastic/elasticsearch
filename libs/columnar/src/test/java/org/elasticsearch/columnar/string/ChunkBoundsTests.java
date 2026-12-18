@@ -63,7 +63,7 @@ public class ChunkBoundsTests extends ESTestCase {
             final BytesRef second = randomBytes();
             final BytesRef min = first.compareTo(second) <= 0 ? first : second;
             final BytesRef max = min == first ? second : first;
-            final int boundBytes = between(ChunkRangeOptions.MIN_BOUND_BYTES, ChunkRangeOptions.MAX_BOUND_BYTES);
+            final int boundBytes = between(1, 256);
 
             final ChunkBounds bounds = ChunkBounds.of(min, max, boundBytes);
 

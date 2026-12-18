@@ -39,7 +39,7 @@ public class PlainSkipWritersStagingTests extends ESTestCase {
         return List.of(
             new Kind("separators", SortedSeparatorsSkip.INSTANCE, true),
             new Kind("filters", BloomSkip.forWriting(10), false),
-            new Kind("bounds", ChunkRangeSkip.forWriting(ChunkRangeOptions.DEFAULT_BOUND_BYTES), false)
+            new Kind("bounds", ChunkRangeSkip.INSTANCE, false)
         );
     }
 

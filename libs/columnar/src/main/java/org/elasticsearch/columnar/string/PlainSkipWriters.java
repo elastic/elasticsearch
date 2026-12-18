@@ -53,8 +53,7 @@ final class PlainSkipWriters implements Closeable {
                 region = plan.skipKind().newWriter(directory, context, dataName, numValues);
             }
             if (plan.chunkRanges()) {
-                chunkRanges = ChunkRangeSkip.forWriting(options.chunkRangeOptions().boundBytes())
-                    .newWriter(directory, context, dataName, numValues);
+                chunkRanges = ChunkRangeSkip.INSTANCE.newWriter(directory, context, dataName, numValues);
             }
         } catch (IOException | RuntimeException e) {
             IOUtils.closeWhileHandlingException(region, chunkRanges);

@@ -20,7 +20,7 @@ import java.io.IOException;
  *
  * <p>With {@code s} the number of bytes the smallest and the largest value of an entry share, capped at
  * {@link #MAX_SHARED_BYTES}, both bounds are cut to {@code s + b} bytes, where {@code b} is
- * {@link ChunkRangeOptions#boundBytes()}. A lower bound is a prefix, so it is never above the smallest value. An upper
+ * {@link #BOUND_BYTES}. A lower bound is a prefix, so it is never above the smallest value. An upper
  * bound that was cut is rounded up, so it is never below the largest value. Cutting after the shared part keeps entries
  * apart whose values start with the same long text.
  *
@@ -42,15 +42,21 @@ final class ChunkRangeSkip implements PlainSkipKind {
 
     static final byte ID = 4;
 
-    /** Reads any region; it has no bound length, so it cannot write. */
-    static final ChunkRangeSkip INSTANCE = new ChunkRangeSkip(0);
+    static final ChunkRangeSkip INSTANCE = new ChunkRangeSkip();
+
+    /**
+     * The bytes of a bound beyond what the smallest and the largest value of an entry share. It is a heuristic and was not
+     * tuned: more bytes tell apart entries whose values start alike, at the cost of bytes in the region and in the buffer
+     * the writer keeps.
+     */
+    static final int BOUND_BYTES = 64;
 
     /** The most bytes of the prefix that the smallest and the largest value share that a bound is extended by. */
     static final int MAX_SHARED_BYTES = 256;
 
     /**
      * The longest bound a region can hold. A reader rejects a longer one as corrupt, so this is part of the format and may
-     * not shrink. The writer's limits, {@link #MAX_SHARED_BYTES} and {@link ChunkRangeOptions#MAX_BOUND_BYTES}, may change
+     * not shrink. The writer's limits, {@link #MAX_SHARED_BYTES} and {@link #BOUND_BYTES}, may change
      * as long as their sum stays within it.
      */
     static final int MAX_BOUND_LENGTH = 512;
@@ -70,16 +76,7 @@ final class ChunkRangeSkip implements PlainSkipKind {
     static final int UPPER_LENGTH_FIELD = LOWER_LENGTH_FIELD + Short.BYTES;
     static final int OFFSET_FIELD = UPPER_LENGTH_FIELD + Short.BYTES;
 
-    private final int boundBytes;
-
-    private ChunkRangeSkip(int boundBytes) {
-        this.boundBytes = boundBytes;
-    }
-
-    /** The kind that writes bounds of {@code boundBytes} bytes beyond what the smallest and the largest value share. */
-    static ChunkRangeSkip forWriting(int boundBytes) {
-        return new ChunkRangeSkip(boundBytes);
-    }
+    private ChunkRangeSkip() {}
 
     @Override
     public byte id() {
@@ -88,10 +85,7 @@ final class ChunkRangeSkip implements PlainSkipKind {
 
     @Override
     public Writer newWriter(Directory directory, IOContext context, String dataName, long numValues) {
-        if (boundBytes == 0) {
-            throw new IllegalStateException("a kind made for reading has no bound length to write with");
-        }
-        return new ChunkRangeWriter(directory, context, dataName, numValues, boundBytes);
+        return new ChunkRangeWriter(directory, context, dataName, numValues);
     }
 
     @Override

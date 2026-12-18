@@ -25,7 +25,6 @@ import org.elasticsearch.columnar.ColumNARDocValuesFormat;
 import org.elasticsearch.columnar.ColumnarFieldType;
 import org.elasticsearch.columnar.FormatVersion;
 import org.elasticsearch.columnar.numeric.NumericPipeline;
-import org.elasticsearch.columnar.string.ChunkRangeOptions;
 import org.elasticsearch.columnar.string.DictionaryPolicy;
 import org.elasticsearch.columnar.string.StringColumnOptions;
 import org.elasticsearch.columnar.string.StringColumnOptionsSelector;
@@ -52,13 +51,13 @@ public enum PlainSkipChunks {
     }
 
     /** Writes {@code values} as one plain segment with these chunks and the given chunk bound settings. */
-    void write(Directory directory, BytesRef[] values, ChunkRangeOptions skip) throws IOException {
-        writeSegments(directory, values, 1, skip);
+    void write(Directory directory, BytesRef[] values, boolean chunkRanges) throws IOException {
+        writeSegments(directory, values, 1, chunkRanges);
     }
 
     /** Writes {@code values} as {@code segments} plain segments of equal size, in order. */
-    void writeSegments(Directory directory, BytesRef[] values, int segments, ChunkRangeOptions skip) throws IOException {
-        final IndexWriterConfig config = config(skip).setMergePolicy(NoMergePolicy.INSTANCE)
+    void writeSegments(Directory directory, BytesRef[] values, int segments, boolean chunkRanges) throws IOException {
+        final IndexWriterConfig config = config(chunkRanges).setMergePolicy(NoMergePolicy.INSTANCE)
             .setMaxBufferedDocs(Integer.MAX_VALUE)
             .setRAMBufferSizeMB(IndexWriterConfig.DISABLE_AUTO_FLUSH);
         final FieldType type = new FieldType();
@@ -78,10 +77,10 @@ public enum PlainSkipChunks {
     }
 
     /** Merges the segments in {@code directory} into one, keeping the order of their documents. */
-    void merge(Directory directory, ChunkRangeOptions skip) throws IOException {
+    void merge(Directory directory, boolean chunkRanges) throws IOException {
         final LogByteSizeMergePolicy policy = new LogByteSizeMergePolicy();
         policy.setNoCFSRatio(0.0);
-        try (IndexWriter writer = new IndexWriter(directory, config(skip).setMergePolicy(policy))) {
+        try (IndexWriter writer = new IndexWriter(directory, config(chunkRanges).setMergePolicy(policy))) {
             writer.forceMerge(1);
         }
     }
@@ -97,7 +96,7 @@ public enum PlainSkipChunks {
         return bytes;
     }
 
-    private IndexWriterConfig config(ChunkRangeOptions skip) {
+    private IndexWriterConfig config(boolean chunkRanges) {
         final StringColumnOptions.Sizes defaults = StringColumnOptions.DEFAULT_SIZES;
         final StringColumnOptions options = StringColumnOptions.DEFAULT.withPolicies(DictionaryPolicy.NONE, SummaryPolicy.NONE)
             .withSizes(
@@ -112,7 +111,7 @@ public enum PlainSkipChunks {
                     defaults.lengthBlockSize()
                 )
             )
-            .withChunkRangeOptions(skip);
+            .withChunkRanges(chunkRanges);
         final DocValuesFormat format = new ColumNARDocValuesFormat(
             (field, type) -> NumericPipeline::defaultPipeline,
             field -> ColumnarFieldType.STRING,

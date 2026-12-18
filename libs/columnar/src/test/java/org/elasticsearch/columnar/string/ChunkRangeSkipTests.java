@@ -21,7 +21,6 @@ import org.apache.lucene.util.BytesRef;
 import org.apache.lucene.util.StringHelper;
 import org.elasticsearch.core.CheckedConsumer;
 import org.elasticsearch.test.ESTestCase;
-import org.junit.Before;
 
 import java.io.IOException;
 import java.lang.reflect.Field;
@@ -43,17 +42,8 @@ public class ChunkRangeSkipTests extends ESTestCase {
 
     private record Column(BytesRef[] values, int[] chunkOfSlot) {}
 
-    private int boundBytes;
-
-    @Before
-    public void chooseBoundBytes() {
-        boundBytes = randomBoolean()
-            ? ChunkRangeOptions.DEFAULT_BOUND_BYTES
-            : between(ChunkRangeOptions.MIN_BOUND_BYTES, ChunkRangeOptions.MAX_BOUND_BYTES);
-    }
-
     public void testTheLongestBoundTheWriterCutsFitsTheFormat() {
-        assertTrue(ChunkRangeSkip.MAX_SHARED_BYTES + ChunkRangeOptions.MAX_BOUND_BYTES <= ChunkRangeSkip.MAX_BOUND_LENGTH);
+        assertTrue(ChunkRangeSkip.MAX_SHARED_BYTES + ChunkRangeSkip.BOUND_BYTES <= ChunkRangeSkip.MAX_BOUND_LENGTH);
     }
 
     public void testAnEntryIsExcludedOnlyWhenNoValueItOwnsCanMatch() throws IOException {
@@ -106,14 +96,12 @@ public class ChunkRangeSkipTests extends ESTestCase {
         for (int round = 0; round < 20; round++) {
             assertBoundsHold(clusteredColumn());
         }
-        boundBytes = between(ChunkRangeOptions.MIN_BOUND_BYTES, 32);
         final byte[] shared = new byte[ChunkRangeSkip.MAX_SHARED_BYTES + 44];
         random().nextBytes(shared);
         assertBoundsHold(descendingChunks(12, (chunk, i) -> randomValue(shared, 30 - chunk)));
     }
 
     public void testLongestBound() throws IOException {
-        boundBytes = ChunkRangeOptions.MAX_BOUND_BYTES;
         final byte[] shared = new byte[ChunkRangeSkip.MAX_SHARED_BYTES + 44];
         random().nextBytes(shared);
         final Column column = descendingChunks(12, (chunk, i) -> {
@@ -191,7 +179,7 @@ public class ChunkRangeSkipTests extends ESTestCase {
     }
 
     public void testAnUpperBoundThatCannotBeRoundedUpHasNoEnd() throws IOException {
-        final byte[] ones = new byte[boundBytes + between(1, 40)];
+        final byte[] ones = new byte[ChunkRangeSkip.BOUND_BYTES + between(1, 40)];
         Arrays.fill(ones, (byte) 0xFF);
         final Column column = descendingChunks(
             12,
@@ -242,7 +230,7 @@ public class ChunkRangeSkipTests extends ESTestCase {
             column.values[slot] = repeated;
         }
         try (Directory directory = newDirectory()) {
-            final ChunkRangeWriter writer = new ChunkRangeWriter(directory, IOContext.DEFAULT, "test", column.values.length, boundBytes);
+            final ChunkRangeWriter writer = new ChunkRangeWriter(directory, IOContext.DEFAULT, "test", column.values.length);
             for (int slot = 0; slot < column.values.length; slot++) {
                 if (slot >= 4 && slot < 8) {
                     writer.addRepeat(slot, slot, column.chunkOfSlot[slot], repeated);
@@ -400,7 +388,7 @@ public class ChunkRangeSkipTests extends ESTestCase {
 
     public void testASmallColumnCreatesNoFileAndALargeOneStagesItsEntries() throws IOException {
         try (Directory directory = newDirectory()) {
-            final ChunkRangeWriter small = new ChunkRangeWriter(directory, IOContext.DEFAULT, "test", 100, boundBytes);
+            final ChunkRangeWriter small = new ChunkRangeWriter(directory, IOContext.DEFAULT, "test", 100);
             for (int chunk = 0; chunk < 100; chunk++) {
                 small.add(chunk, chunk, chunk, new BytesRef(padded(100 - chunk)), false);
             }
@@ -408,7 +396,7 @@ public class ChunkRangeSkipTests extends ESTestCase {
             small.close();
 
             final int chunks = 60_000;
-            final ChunkRangeWriter large = new ChunkRangeWriter(directory, IOContext.DEFAULT, "test", chunks, boundBytes);
+            final ChunkRangeWriter large = new ChunkRangeWriter(directory, IOContext.DEFAULT, "test", chunks);
             for (int chunk = 0; chunk < chunks; chunk++) {
                 large.add(chunk, chunk, chunk, new BytesRef(padded(chunks - chunk)), false);
             }
@@ -435,7 +423,7 @@ public class ChunkRangeSkipTests extends ESTestCase {
             for (boolean ascending : new boolean[] { false, true }) {
                 try (Directory directory = newDirectory()) {
                     final int chunks = randomBoolean() ? between(2, 40) : 40_000;
-                    final ChunkRangeWriter writer = new ChunkRangeWriter(directory, IOContext.DEFAULT, "test", chunks, boundBytes);
+                    final ChunkRangeWriter writer = new ChunkRangeWriter(directory, IOContext.DEFAULT, "test", chunks);
                     for (int chunk = 0; chunk < chunks; chunk++) {
                         final int rank = ascending ? chunk : chunks - chunk;
                         writer.add(chunk, chunk, chunk, new BytesRef(padded(rank)), false);
@@ -468,7 +456,7 @@ public class ChunkRangeSkipTests extends ESTestCase {
                 }
             };
             final int chunks = 40_000;
-            final ChunkRangeWriter writer = new ChunkRangeWriter(failing, IOContext.DEFAULT, "test", chunks, boundBytes);
+            final ChunkRangeWriter writer = new ChunkRangeWriter(failing, IOContext.DEFAULT, "test", chunks);
             expectThrows(IOException.class, () -> {
                 for (int chunk = 0; chunk < chunks; chunk++) {
                     writer.add(chunk, chunk, chunk, new BytesRef(padded(chunks - chunk)), false);
@@ -482,7 +470,7 @@ public class ChunkRangeSkipTests extends ESTestCase {
     public void testAFailedCopyToTheSkipIndexLeavesNoStagedFile() throws IOException {
         try (Directory directory = newDirectory()) {
             final int chunks = 40_000;
-            final ChunkRangeWriter writer = new ChunkRangeWriter(directory, IOContext.DEFAULT, "test", chunks, boundBytes);
+            final ChunkRangeWriter writer = new ChunkRangeWriter(directory, IOContext.DEFAULT, "test", chunks);
             for (int chunk = 0; chunk < chunks; chunk++) {
                 writer.add(chunk, chunk, chunk, new BytesRef(padded(chunks - chunk)), false);
             }
@@ -508,7 +496,7 @@ public class ChunkRangeSkipTests extends ESTestCase {
 
     /** The heap the writer holds after it took {@code chunks} chunks of one value each, without the files it stages. */
     private long heapOfWriterAfter(Directory directory, int chunks) throws IOException {
-        try (ChunkRangeWriter writer = new ChunkRangeWriter(directory, IOContext.DEFAULT, "test", chunks, boundBytes)) {
+        try (ChunkRangeWriter writer = new ChunkRangeWriter(directory, IOContext.DEFAULT, "test", chunks)) {
             for (int chunk = 0; chunk < chunks; chunk++) {
                 writer.add(chunk, chunk, chunk, new BytesRef(padded(chunks - chunk)), false);
             }
@@ -528,13 +516,7 @@ public class ChunkRangeSkipTests extends ESTestCase {
 
     public void testTheWriterRefusesSlotsOutOfOrderOrMissing() throws IOException {
         try (Directory directory = newDirectory(); IndexOutput out = directory.createOutput(SKIP_FILE, IOContext.DEFAULT)) {
-            final ChunkRangeWriter writer = new ChunkRangeWriter(
-                directory,
-                IOContext.DEFAULT,
-                "test",
-                4,
-                ChunkRangeOptions.DEFAULT_BOUND_BYTES
-            );
+            final ChunkRangeWriter writer = new ChunkRangeWriter(directory, IOContext.DEFAULT, "test", 4);
             writer.add(0, 0, 3, new BytesRef("a"), false);
             expectThrows(IllegalStateException.class, () -> writer.add(2, 2, 3, new BytesRef("b"), false));
             expectThrows(IllegalStateException.class, () -> writer.add(1, 1, 2, new BytesRef("b"), false));
@@ -563,8 +545,7 @@ public class ChunkRangeSkipTests extends ESTestCase {
     }
 
     public void testACutUpperBoundCarriesPastTrailingOnes() throws IOException {
-        boundBytes = between(2, 16);
-        final byte[] largest = new byte[boundBytes + 4];
+        final byte[] largest = new byte[ChunkRangeSkip.BOUND_BYTES + 4];
         Arrays.fill(largest, (byte) 0xFF);
         largest[0] = 'z';
         largest[1] = 0x02;
@@ -646,7 +627,7 @@ public class ChunkRangeSkipTests extends ESTestCase {
     }
 
     private StringColumnMetadata.Plain.Skipper write(Directory directory, Column column) throws IOException {
-        final ChunkRangeWriter writer = new ChunkRangeWriter(directory, IOContext.DEFAULT, "test", column.values.length, boundBytes);
+        final ChunkRangeWriter writer = new ChunkRangeWriter(directory, IOContext.DEFAULT, "test", column.values.length);
         BytesRef previous = null;
         for (int slot = 0; slot < column.values.length; slot++) {
             final BytesRef value = column.values[slot];
@@ -733,7 +714,7 @@ public class ChunkRangeSkipTests extends ESTestCase {
         while (common < Math.min(min.length, max.length) && min[common] == max[common]) {
             common++;
         }
-        final int length = Math.min(common, ChunkRangeSkip.MAX_SHARED_BYTES) + boundBytes;
+        final int length = Math.min(common, ChunkRangeSkip.MAX_SHARED_BYTES) + ChunkRangeSkip.BOUND_BYTES;
         assertArrayEquals(Arrays.copyOf(min, Math.min(min.length, length)), lower);
         if (max.length <= length) {
             assertEquals(0, flags);

@@ -39,7 +39,6 @@ final class ChunkRangeWriter implements PlainSkipKind.Writer {
     private final IOContext context;
     private final String dataName;
     private final long numValues;
-    private final int boundBytes;
     private final ValueOrder order = new ValueOrder();
     private final BytesRefBuilder minimum = new BytesRefBuilder();
     private final BytesRefBuilder maximum = new BytesRefBuilder();
@@ -59,12 +58,11 @@ final class ChunkRangeWriter implements PlainSkipKind.Writer {
     private int ownerChunk = -1;
     private long nextAddress;
 
-    ChunkRangeWriter(Directory directory, IOContext context, String dataName, long numValues, int boundBytes) {
+    ChunkRangeWriter(Directory directory, IOContext context, String dataName, long numValues) {
         this.directory = directory;
         this.context = context;
         this.dataName = dataName;
         this.numValues = numValues;
-        this.boundBytes = boundBytes;
     }
 
     @Override
@@ -183,7 +181,7 @@ final class ChunkRangeWriter implements PlainSkipKind.Writer {
             write(ChunkRangeSkip.NO_VALUES, null, null);
             return;
         }
-        final ChunkBounds bounds = ChunkBounds.of(minimum.get(), maximum.get(), boundBytes);
+        final ChunkBounds bounds = ChunkBounds.of(minimum.get(), maximum.get(), ChunkRangeSkip.BOUND_BYTES);
         write(bounds.upper() == null ? ChunkRangeSkip.UNBOUNDED_ABOVE : (byte) 0, bounds.lower(), bounds.upper());
     }
 

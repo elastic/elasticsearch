@@ -12,7 +12,6 @@ package org.elasticsearch.benchmark.index.codec.columnar;
 import org.apache.lucene.store.ByteBuffersDirectory;
 import org.apache.lucene.store.Directory;
 import org.apache.lucene.util.BytesRef;
-import org.elasticsearch.columnar.string.ChunkRangeOptions;
 import org.elasticsearch.test.ESTestCase;
 
 import java.io.IOException;
@@ -38,15 +37,15 @@ public class PlainSkipChunksTests extends ESTestCase {
 
     private static long flushedSkipBytes(BytesRef[] values, boolean bounds) throws IOException {
         try (Directory directory = new ByteBuffersDirectory()) {
-            PlainSkipChunks.SMALL_32K_128.write(directory, values, ChunkRangeOptions.of(bounds));
+            PlainSkipChunks.SMALL_32K_128.write(directory, values, bounds);
             return PlainSkipChunks.skipBytes(directory);
         }
     }
 
     private static long mergedSkipBytes(BytesRef[] values, boolean bounds) throws IOException {
         try (Directory directory = new ByteBuffersDirectory()) {
-            PlainSkipChunks.SMALL_32K_128.writeSegments(directory, values, SEGMENTS, ChunkRangeOptions.of(false));
-            PlainSkipChunks.SMALL_32K_128.merge(directory, ChunkRangeOptions.of(bounds));
+            PlainSkipChunks.SMALL_32K_128.writeSegments(directory, values, SEGMENTS, false);
+            PlainSkipChunks.SMALL_32K_128.merge(directory, bounds);
             return PlainSkipChunks.skipBytes(directory);
         }
     }

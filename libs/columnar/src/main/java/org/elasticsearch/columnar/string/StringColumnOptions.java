@@ -30,7 +30,7 @@ import org.elasticsearch.columnar.substrate.ChunkCodec;
  *                     each interval of documents, which a range query uses to skip intervals
  * @param enablePlainSkipIndex whether a plain column expected in order writes the separators of its compressed
  *                     chunks, which a query uses to skip chunks
- * @param chunkRangeOptions how any other plain column records the bounds of the values each compressed chunk owns,
+ * @param chunkRangesEnabled whether any other plain column records the bounds of the values each compressed chunk owns,
  *                     which a range or prefix query uses to skip chunks. A column with separators does not record them
  * @param membershipBitsPerValue bits a plain column spends per value on a Bloom filter of each compressed chunk, which a
  *                     term query uses to skip chunks that cannot hold the term; zero writes none. A column with separators
@@ -44,7 +44,7 @@ public record StringColumnOptions(
     boolean singleValued,
     boolean enableSkipIndex,
     boolean enablePlainSkipIndex,
-    ChunkRangeOptions chunkRangeOptions,
+    boolean chunkRangesEnabled,
     int membershipBitsPerValue
 ) {
 
@@ -58,7 +58,7 @@ public record StringColumnOptions(
         boolean enableSkipIndex,
         boolean enablePlainSkipIndex
     ) {
-        this(dictionary, summary, chunkCodec, sizes, singleValued, enableSkipIndex, enablePlainSkipIndex, ChunkRangeOptions.of(false), 0);
+        this(dictionary, summary, chunkCodec, sizes, singleValued, enableSkipIndex, enablePlainSkipIndex, false, 0);
     }
 
     /**
@@ -227,7 +227,7 @@ public record StringColumnOptions(
 
     /**
      * Off for a column that does not ask, because collecting the bounds of every chunk costs time at flush and at merge
-     * whether or not the column helps. The mapping layer asks for the columns that do. See {@link ChunkRangeOptions}.
+     * whether or not the column helps. The mapping layer asks for the columns that do. See {@link ChunkRangeSkip}.
      */
     public static final boolean DEFAULT_CHUNK_RANGES_ENABLED = false;
 
@@ -239,7 +239,7 @@ public record StringColumnOptions(
         DEFAULT_SINGLE_VALUED,
         DEFAULT_ENABLE_SKIP_INDEX,
         DEFAULT_ENABLE_PLAIN_SKIP_INDEX,
-        ChunkRangeOptions.of(DEFAULT_CHUNK_RANGES_ENABLED),
+        DEFAULT_CHUNK_RANGES_ENABLED,
         0
     );
 
@@ -267,7 +267,7 @@ public record StringColumnOptions(
         DEFAULT_SINGLE_VALUED,
         DEFAULT_ENABLE_SKIP_INDEX,
         DEFAULT_ENABLE_PLAIN_SKIP_INDEX,
-        ChunkRangeOptions.of(false),
+        false,
         0
     );
 
@@ -283,9 +283,6 @@ public record StringColumnOptions(
         }
         if (sizes == null) {
             throw new IllegalArgumentException("sizes are required; use StringColumnOptions.DEFAULT_SIZES for the measured ones");
-        }
-        if (chunkRangeOptions == null) {
-            throw new IllegalArgumentException("chunk range options are required; use ChunkRangeOptions.of(false) to record no bounds");
         }
         if (membershipBitsPerValue < 0) {
             throw new IllegalArgumentException("membershipBitsPerValue must not be negative, got " + membershipBitsPerValue);
@@ -306,7 +303,7 @@ public record StringColumnOptions(
             singleValued,
             enableSkipIndex,
             enablePlainSkipIndex,
-            chunkRangeOptions,
+            chunkRangesEnabled,
             membershipBitsPerValue
         );
     }
@@ -321,7 +318,7 @@ public record StringColumnOptions(
             singleValued,
             enableSkipIndex,
             enablePlainSkipIndex,
-            chunkRangeOptions,
+            chunkRangesEnabled,
             membershipBitsPerValue
         );
     }
@@ -336,7 +333,7 @@ public record StringColumnOptions(
             singleValued,
             enableSkipIndex,
             enablePlainSkipIndex,
-            chunkRangeOptions,
+            chunkRangesEnabled,
             membershipBitsPerValue
         );
     }
@@ -351,7 +348,7 @@ public record StringColumnOptions(
             singleValued,
             false,
             enablePlainSkipIndex,
-            chunkRangeOptions,
+            chunkRangesEnabled,
             membershipBitsPerValue
         );
     }
@@ -365,18 +362,13 @@ public record StringColumnOptions(
             singleValued,
             enableSkipIndex,
             enablePlainSkipIndex,
-            chunkRangeOptions,
+            chunkRangesEnabled,
             membershipBitsPerValue
         );
     }
 
     /** These options with plain columns that are not in order recording the bounds of their chunks, or not. */
     public StringColumnOptions withChunkRanges(boolean chunkRangesEnabled) {
-        return withChunkRangeOptions(chunkRangeOptions.withEnabled(chunkRangesEnabled));
-    }
-
-    /** These options with different settings for the bounds of the chunks of a plain column that is not in order. */
-    public StringColumnOptions withChunkRangeOptions(ChunkRangeOptions other) {
         return new StringColumnOptions(
             dictionary,
             summary,
@@ -385,14 +377,9 @@ public record StringColumnOptions(
             singleValued,
             enableSkipIndex,
             enablePlainSkipIndex,
-            other,
+            chunkRangesEnabled,
             membershipBitsPerValue
         );
-    }
-
-    /** Whether any plain column that is not in order may record the bounds of its chunks. */
-    public boolean chunkRangesEnabled() {
-        return chunkRangeOptions.enabled();
     }
 
     /** These options for a field whose plain chunks each get a Bloom filter of this many bits per value; zero for none. */
@@ -405,7 +392,7 @@ public record StringColumnOptions(
             singleValued,
             enableSkipIndex,
             enablePlainSkipIndex,
-            chunkRangeOptions,
+            chunkRangesEnabled,
             membershipBitsPerValue
         );
     }

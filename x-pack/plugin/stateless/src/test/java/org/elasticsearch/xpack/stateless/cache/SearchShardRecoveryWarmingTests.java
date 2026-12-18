@@ -806,23 +806,32 @@ public class SearchShardRecoveryWarmingTests extends ESTestCase {
     /// `TIMEOUT_NOT_EXTENDED`, recovery is resumed, and no "timed out" warning is logged.
     public void testSearchRecoveryWarmingListenerRecordsShardClosedOutcome() {
         final var shard = randomMockIndexShard();
+        final var shardState = new AtomicReference<>(IndexShardState.RECOVERING);
         // the mock shard is stubbed because the lifecycle state is what the expiring task must react to
-        when(shard.state()).thenReturn(IndexShardState.CLOSED);
-        assertShardLifecycleOutcome(shard, SearchRecoveryWaitOutcome.SHARD_CLOSED);
+        when(shard.state()).thenAnswer(invocation -> shardState.get());
+        // not closed when the wait is registered (that would end it at once), closed by the time the scheduled command fires
+        assertShardLifecycleOutcome(shard, () -> shardState.set(IndexShardState.CLOSED), SearchRecoveryWaitOutcome.SHARD_CLOSED);
     }
 
     /// When the scheduled command fires for a shard whose recovery was cancelled, the wait ends with `RECOVERY_CANCELLED` instead of
     /// `TIMEOUT_NOT_EXTENDED`, recovery is resumed, and no "timed out" warning is logged.
     public void testSearchRecoveryWarmingListenerRecordsRecoveryCancelledOutcome() {
         final var shard = randomMockIndexShard();
+        final var cancellationRequested = new AtomicBoolean();
         // the mock shard is stubbed because the lifecycle state is what the expiring task must react to
         when(shard.state()).thenReturn(IndexShardState.RECOVERING);
+        when(shard.isRecoveryCancellationRequested()).thenAnswer(invocation -> cancellationRequested.get());
         // not cancelled when the wait is registered (that would end it at once), cancelled by the time the scheduled command fires
-        when(shard.isRecoveryCancellationRequested()).thenReturn(false, true);
-        assertShardLifecycleOutcome(shard, SearchRecoveryWaitOutcome.RECOVERY_CANCELLED);
+        assertShardLifecycleOutcome(shard, () -> cancellationRequested.set(true), SearchRecoveryWaitOutcome.RECOVERY_CANCELLED);
     }
 
-    private void assertShardLifecycleOutcome(IndexShard shard, SearchRecoveryWaitOutcome expectedOutcome) {
+    /// Registers the wait, then runs `changeShardBeforeTimeout`, so that the shard changes only after the registration, and then fires the
+    /// scheduled timeout command, which must end the wait with `expectedOutcome`.
+    private void assertShardLifecycleOutcome(
+        IndexShard shard,
+        Runnable changeShardBeforeTimeout,
+        SearchRecoveryWaitOutcome expectedOutcome
+    ) {
         final var meterRegistry = new RecordingMeterRegistry();
         final var recoveryCancelled = new AtomicBoolean();
         try (var threadPool = new ReevaluationThreadPool(getTestName())) {
@@ -842,6 +851,12 @@ public class SearchShardRecoveryWarmingTests extends ESTestCase {
             );
             final var expiry = threadPool.drainTask();
             assertThat(expiry, notNullValue());
+            assertThat(
+                "the wait must still be open after registration, so that the timeout task is what ends it",
+                service.shardsAwaitingRecoveryWarming.containsKey(shard),
+                is(true)
+            );
+            changeShardBeforeTimeout.run();
             assertThatLogger(() -> {
                 expiry.run();
                 safeGet(resume);

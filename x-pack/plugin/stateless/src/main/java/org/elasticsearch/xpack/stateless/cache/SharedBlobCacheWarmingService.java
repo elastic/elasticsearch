@@ -978,6 +978,11 @@ public class SharedBlobCacheWarmingService {
      * runs fire-and-forget via {@link ActionListener#noop()}. {@code sourceShardWarmingInfo} is the shutting-down relocation source's
      * answer for the warm-amount heuristic, if any.
      *
+     * If the recovery is cancelled while it waits for warming, the wait ends at once and the warming stops early, instead of reading
+     * from the object store for a recovery that is going to fail. The cache is then only partially warmed, so a caller whose recovery
+     * resumes after the wait must check for cancellation before it goes on, and fail instead of starting the shard (see
+     * {@code TransportStatelessUnpromotableRelocationAction}).
+     *
      * Notice that this may synchronously invoke the listeners.
      */
     public void warmCacheForSearchShardRecovery(
@@ -1849,6 +1854,8 @@ public class SharedBlobCacheWarmingService {
                 || (indexShard.state() != IndexShardState.RECOVERING
                     && warmingRun.type != Type.UNHOLLOWING
                     && warmingRun.type != Type.HOLLOWING)
+                // for search recovery this warming is part of what the recovery waits on, together with the offline warming: it stops
+                // once that wait has ended because the recovery was cancelled
                 || recoveryCancelled.getAsBoolean();
         }
 

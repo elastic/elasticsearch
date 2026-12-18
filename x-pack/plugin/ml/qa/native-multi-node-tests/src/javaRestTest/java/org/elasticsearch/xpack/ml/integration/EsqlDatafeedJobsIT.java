@@ -10,6 +10,7 @@ import org.elasticsearch.action.bulk.BulkItemResponse;
 import org.elasticsearch.action.bulk.BulkRequestBuilder;
 import org.elasticsearch.action.bulk.BulkResponse;
 import org.elasticsearch.action.index.IndexRequest;
+import org.elasticsearch.action.support.IndicesOptions;
 import org.elasticsearch.action.support.WriteRequest;
 import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.bytes.BytesArray;
@@ -28,6 +29,7 @@ import org.elasticsearch.xpack.core.ml.job.config.DataDescription;
 import org.elasticsearch.xpack.core.ml.job.config.Detector;
 import org.elasticsearch.xpack.core.ml.job.config.Job;
 import org.elasticsearch.xpack.core.ml.job.config.JobState;
+import org.elasticsearch.xpack.core.ml.job.persistence.AnomalyDetectorsIndex;
 import org.elasticsearch.xpack.core.ml.job.process.autodetect.state.DataCounts;
 import org.elasticsearch.xpack.core.ml.job.results.Bucket;
 import org.elasticsearch.xpack.core.ml.utils.Intervals;
@@ -174,6 +176,7 @@ public class EsqlDatafeedJobsIT extends MlNativeAutodetectIntegTestCase {
         // The skip must not drop the still open bucket that holds the last record.
         GetBucketsAction.Request lastRecordBucketRequest = new GetBucketsAction.Request(jobId);
         lastRecordBucketRequest.setTimestamp(Long.toString(lastRecordBucket));
+        refreshJobResults(jobId);
         List<Bucket> buckets = getBuckets(lastRecordBucketRequest);
         assertThat(buckets.size(), equalTo(1));
         assertThat(buckets.get(0).getEventCount(), equalTo((long) lastBucketRecords));
@@ -235,7 +238,15 @@ public class EsqlDatafeedJobsIT extends MlNativeAutodetectIntegTestCase {
         closeJob(jobId);
     }
 
+    // Flushes do not refresh the results index, and each shard copy refreshes on its own, so refresh before reading buckets.
+    private void refreshJobResults(String jobId) {
+        indicesAdmin().prepareRefresh(AnomalyDetectorsIndex.jobResultsAliasedName(jobId))
+            .setIndicesOptions(IndicesOptions.LENIENT_EXPAND_OPEN_HIDDEN)
+            .get();
+    }
+
     private long bucketCount(String jobId, long start, long end) {
+        refreshJobResults(jobId);
         GetBucketsAction.Request request = new GetBucketsAction.Request(jobId);
         request.setStart(Long.toString(start));
         request.setEnd(Long.toString(end));

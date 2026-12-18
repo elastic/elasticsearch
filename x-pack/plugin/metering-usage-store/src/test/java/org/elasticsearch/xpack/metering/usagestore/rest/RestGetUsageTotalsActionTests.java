@@ -5,7 +5,7 @@
  * 2.0.
  */
 
-package org.elasticsearch.xpack.metering.usagestore;
+package org.elasticsearch.xpack.metering.usagestore.rest;
 
 import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.rest.RestRequest;
@@ -13,6 +13,7 @@ import org.elasticsearch.rest.RestStatus;
 import org.elasticsearch.test.rest.FakeRestChannel;
 import org.elasticsearch.test.rest.FakeRestRequest;
 import org.elasticsearch.test.rest.RestActionTestCase;
+import org.elasticsearch.xpack.metering.usagestore.transport.GetUsageTotalsAction;
 
 import java.time.LocalDate;
 import java.util.List;

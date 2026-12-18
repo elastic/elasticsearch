@@ -1189,7 +1189,7 @@ public class StoredStreamPageProducerIT extends AbstractEsqlIntegTestCase {
         }
 
         @Override
-        public void onNext(Page page) {
+        public void onNext(StreamedQueryStats stats, Page page) {
             rows.addAndGet(page.getPositionCount());
             page.releaseBlocks();
             CountDownLatch block = blockNext;

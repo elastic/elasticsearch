@@ -299,16 +299,16 @@ public class ResolveUnmapped extends ParameterizedRule<LogicalPlan, LogicalPlan,
     private static List<Attribute> scopeOf(UnaryPlan plan, UnresolvedAttribute name) {
         List<Attribute> scope = new ArrayList<>(plan.child().output());
         if (plan instanceof Eval eval) {
-            // A field sees the fields before it
+            // A field sees the names of the fields before it: stop at the field that the name is written in
             for (Alias field : eval.fields()) {
-                if (contains(field, name)) {
+                if (isWrittenIn(field, name)) {
                     break;
                 }
                 define(scope, field.toAttribute());
             }
         } else if (plan instanceof Aggregate aggregate) {
             // An aggregate sees the groupings, a grouping does not
-            if (aggregate.groupings().stream().noneMatch(grouping -> contains(grouping, name))) {
+            if (aggregate.groupings().stream().noneMatch(grouping -> isWrittenIn(grouping, name))) {
                 for (Expression grouping : aggregate.groupings()) {
                     if (grouping instanceof NamedExpression named) {
                         define(scope, named.toAttribute());
@@ -333,7 +333,8 @@ public class ResolveUnmapped extends ParameterizedRule<LogicalPlan, LogicalPlan,
         return scope;
     }
 
-    private static boolean contains(Expression expression, UnresolvedAttribute name) {
+    /** Whether this very occurrence of {@code name} is in {@code expression}; another name spelled the same does not count. */
+    private static boolean isWrittenIn(Expression expression, UnresolvedAttribute name) {
         return expression.anyMatch(e -> e == name);
     }
 

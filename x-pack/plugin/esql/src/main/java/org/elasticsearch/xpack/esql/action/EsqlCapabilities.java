@@ -5076,6 +5076,11 @@ public class EsqlCapabilities {
         SCORE_IN_OR_SEES_OTHER_SEARCHES,
 
         /**
+         * A {@code _score} predicate ANDed with a search inside an {@code OR} or {@code NOT} sees that search's score.
+         */
+        SCORE_SEES_OR_BRANCH,
+
+        /**
          * Folding a function that returns {@code null} if any argument is {@code null} no longer fails when an
          * argument is a constant expression folding to {@code null}, like {@code CASE} without a match, {@code 1/0}
          * or a typed {@code null}. See <a href="https://github.com/elastic/elasticsearch/issues/162639">#162639</a>.

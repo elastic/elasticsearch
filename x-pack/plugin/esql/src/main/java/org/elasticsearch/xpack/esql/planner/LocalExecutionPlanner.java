@@ -3062,7 +3062,8 @@ public class LocalExecutionPlanner {
         List<Expression> searchConditions = new ArrayList<>();
         List<Expression> searchConditionsReadingScore = new ArrayList<>();
         List<Expression> scorePredicates = new ArrayList<>();
-        for (Expression conjunct : Predicates.splitAnd(filter.condition())) {
+        for (Expression topLevel : Predicates.splitAnd(filter.condition())) {
+            Expression conjunct = FullTextFunction.withBranchScores(topLevel, List.of(), configuration);
             if (holdsSearch == false || conjunct.anyMatch(MetadataAttribute::isScoreAttribute) == false) {
                 searchConditions.add(conjunct);
             } else if (FullTextFunction.containsScoringSearch(conjunct)) {

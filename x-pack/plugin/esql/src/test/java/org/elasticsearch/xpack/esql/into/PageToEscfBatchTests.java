@@ -11,6 +11,7 @@ import org.apache.lucene.document.InetAddressPoint;
 import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.action.index.IndexSource;
 import org.elasticsearch.common.Strings;
+import org.elasticsearch.common.bytes.BytesArray;
 import org.elasticsearch.common.io.stream.BytesStreamOutput;
 import org.elasticsearch.common.network.InetAddresses;
 import org.elasticsearch.common.settings.Settings;
@@ -26,15 +27,21 @@ import org.elasticsearch.compute.data.BooleanBlock;
 import org.elasticsearch.compute.data.BytesRefBlock;
 import org.elasticsearch.compute.data.DoubleBlock;
 import org.elasticsearch.compute.data.DoubleRangeBlockBuilder;
+import org.elasticsearch.compute.data.ExponentialHistogramBlockBuilder;
 import org.elasticsearch.compute.data.FloatBlock;
 import org.elasticsearch.compute.data.IntBlock;
 import org.elasticsearch.compute.data.LongBlock;
 import org.elasticsearch.compute.data.LongRangeBlockBuilder;
 import org.elasticsearch.compute.data.Page;
+import org.elasticsearch.compute.data.TDigestBlockBuilder;
+import org.elasticsearch.compute.data.TDigestHolder;
+import org.elasticsearch.compute.test.BlockTestUtils;
 import org.elasticsearch.compute.test.ComputeTestCase;
 import org.elasticsearch.escf.EscfBatch;
 import org.elasticsearch.escf.EscfColumnBatchBuilder;
 import org.elasticsearch.escf.EscfColumnKind;
+import org.elasticsearch.exponentialhistogram.ExponentialHistogram;
+import org.elasticsearch.exponentialhistogram.ExponentialHistogramCircuitBreaker;
 import org.elasticsearch.xcontent.XContentBuilder;
 import org.elasticsearch.xcontent.XContentType;
 import org.elasticsearch.xcontent.json.JsonXContent;
@@ -43,6 +50,7 @@ import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.util.NumericUtils;
 import org.elasticsearch.xpack.esql.core.util.SpatialCoordinateTypes;
 import org.elasticsearch.xpack.esql.planner.PlannerUtils;
+import org.elasticsearch.xpack.esql.type.EsqlDataTypeConverter;
 
 import java.io.IOException;
 import java.math.BigInteger;
@@ -509,6 +517,86 @@ public class PageToEscfBatchTests extends ComputeTestCase {
                 )
             )
         );
+    }
+
+    /**
+     * An exponential histogram is written from its value, with the fields that ES|QL shows it with, the nested ones included. It
+     * has no limit on its buckets, which the text that ES|QL shows has.
+     */
+    public void testExponentialHistogramsAreWrittenAsEsqlShowsThem() throws IOException {
+        int count = between(1, 20);
+        List<Map<String, Object>> expected = new ArrayList<>();
+        try (ExponentialHistogramBlockBuilder b = blockFactory().newExponentialHistogramBlockBuilder(count)) {
+            for (int i = 0; i < count; i++) {
+                ExponentialHistogram histogram = BlockTestUtils.randomExponentialHistogram();
+                b.append(histogram);
+                expected.add(Map.of("c0", parse(EsqlDataTypeConverter.exponentialHistogramToString(histogram))));
+            }
+            assertThat(rows(List.of(DataType.EXPONENTIAL_HISTOGRAM), b.build()), equalTo(expected));
+        }
+    }
+
+    public void testExponentialHistogramLeafs() {
+        ExponentialHistogram histogram = ExponentialHistogram.create(
+            10,
+            ExponentialHistogramCircuitBreaker.noop(),
+            new double[] { -2, -1, 0, 0, 1, 2, 3 }
+        );
+        try (ExponentialHistogramBlockBuilder b = blockFactory().newExponentialHistogramBlockBuilder(1)) {
+            assertThat(
+                leafs(List.of(DataType.EXPONENTIAL_HISTOGRAM), b.append(histogram).build()),
+                equalTo(
+                    List.of(
+                        "c0.scale",
+                        "c0.sum",
+                        "c0.min",
+                        "c0.max",
+                        "c0.zero.count",
+                        "c0.positive.indices",
+                        "c0.positive.counts",
+                        "c0.negative.indices",
+                        "c0.negative.counts"
+                    )
+                )
+            );
+        }
+    }
+
+    /** A t-digest is written from its centroids, with the fields that ES|QL shows it with. */
+    public void testTDigestsAreWrittenAsEsqlShowsThem() throws IOException {
+        int count = between(1, 20);
+        List<Map<String, Object>> expected = new ArrayList<>();
+        try (TDigestBlockBuilder b = blockFactory().newTDigestBlockBuilder(count)) {
+            for (int i = 0; i < count; i++) {
+                TDigestHolder digest = rarely() ? TDigestHolder.empty() : BlockTestUtils.randomTDigest();
+                b.appendTDigest(digest);
+                expected.add(Map.of("c0", parse(EsqlDataTypeConverter.tDigestToString(digest))));
+            }
+            assertThat(rows(List.of(DataType.TDIGEST), b.build()), equalTo(expected));
+        }
+    }
+
+    /** A digest without centroids has empty arrays, which a column cannot tell the type of, so it is written whole. */
+    public void testTDigestWithoutCentroidsIsWrittenWhole() throws IOException {
+        try (TDigestBlockBuilder b = blockFactory().newTDigestBlockBuilder(2)) {
+            assertThat(leafs(List.of(DataType.TDIGEST), b.appendTDigest(TDigestHolder.empty()).build()), equalTo(List.of("c0")));
+        }
+        try (TDigestBlockBuilder b = blockFactory().newTDigestBlockBuilder(1)) {
+            assertThat(
+                rows(List.of(DataType.TDIGEST), b.appendTDigest(TDigestHolder.empty()).build()),
+                equalTo(List.of(Map.of("c0", Map.of("centroids", List.of(), "counts", List.of()))))
+            );
+        }
+        try (TDigestBlockBuilder b = blockFactory().newTDigestBlockBuilder(1)) {
+            assertThat(
+                leafs(List.of(DataType.TDIGEST), b.appendTDigest(BlockTestUtils.randomTDigest()).build()),
+                equalTo(List.of("c0.min", "c0.max", "c0.sum", "c0.centroids", "c0.counts"))
+            );
+        }
+    }
+
+    private static Map<String, Object> parse(String json) {
+        return XContentHelper.convertToMap(new BytesArray(json), false, XContentType.JSON).v2();
     }
 
     public void testHistogramIsAnObjectOfItsValuesAndCounts() throws IOException {

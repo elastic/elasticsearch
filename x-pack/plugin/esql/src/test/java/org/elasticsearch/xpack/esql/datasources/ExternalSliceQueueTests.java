@@ -7,6 +7,7 @@
 
 package org.elasticsearch.xpack.esql.datasources;
 
+import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.support.PlainActionFuture;
 import org.elasticsearch.action.support.SubscribableListener;
@@ -19,6 +20,8 @@ import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Releasable;
 import org.elasticsearch.tasks.TaskCancelledException;
 import org.elasticsearch.test.ESTestCase;
+import org.elasticsearch.xpack.esql.datasources.glob.DiscoveredFilesLimitException;
+import org.elasticsearch.xpack.esql.datasources.glob.GlobExpander;
 import org.elasticsearch.xpack.esql.datasources.glob.PlanningMemory;
 import org.elasticsearch.xpack.esql.datasources.spi.DynamicThreshold;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalPlanningIo;
@@ -31,6 +34,7 @@ import org.elasticsearch.xpack.esql.datasources.spi.SplitDiscoveryResult;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
 
 import java.io.IOException;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
@@ -1797,6 +1801,413 @@ public class ExternalSliceQueueTests extends ESTestCase {
         listener.onFailure(new TaskCancelledException("seed cancelled"));
 
         expectThrows(TaskCancelledException.class, () -> refillFuture.actionGet(10, TimeUnit.SECONDS));
+    }
+
+    public void testForRemotePullStreamsBatchesWarningsAndEof() throws Exception {
+        FileSplit initial = fileSplit("s3://bucket/init.parquet");
+        FileSplit b1 = fileSplit("s3://bucket/b1.parquet");
+        FileSplit b2 = fileSplit("s3://bucket/b2.parquet");
+        BlockingQueue<ActionListener<ExternalSliceQueue.RemoteBatch>> refills = new LinkedBlockingQueue<>();
+        ExternalSliceQueue queue = ExternalSliceQueue.forRemotePull(List.of(initial), (cancelled, listener) -> refills.add(listener), 0);
+
+        assertSame(initial, queue.nextSplit());
+        assertNull(queue.nextSplit());
+        assertTrue(queue.needsRefill());
+
+        PlainActionFuture<Void> f1 = new PlainActionFuture<>();
+        queue.refill(() -> false).addListener(f1);
+        ActionListener<ExternalSliceQueue.RemoteBatch> l1 = refills.poll(5, TimeUnit.SECONDS);
+        assertNotNull(l1);
+        l1.onResponse(new ExternalSliceQueue.RemoteBatch(List.of(), false, List.of()));
+        f1.actionGet(5, TimeUnit.SECONDS);
+        assertNull(queue.nextSplit());
+        assertTrue(queue.needsRefill());
+
+        PlainActionFuture<Void> f2 = new PlainActionFuture<>();
+        queue.refill(() -> false).addListener(f2);
+        ActionListener<ExternalSliceQueue.RemoteBatch> l2 = refills.poll(5, TimeUnit.SECONDS);
+        assertNotNull(l2);
+        l2.onResponse(new ExternalSliceQueue.RemoteBatch(List.of(b1, b2), false, List.of("warn-remote")));
+        f2.actionGet(5, TimeUnit.SECONDS);
+        assertEquals(List.of("warn-remote"), queue.takePageWarnings());
+        assertSame(b1, queue.nextSplit());
+        assertSame(b2, queue.nextSplit());
+        assertNull(queue.nextSplit());
+        assertTrue(queue.needsRefill());
+
+        PlainActionFuture<Void> f3 = new PlainActionFuture<>();
+        queue.refill(() -> false).addListener(f3);
+        ActionListener<ExternalSliceQueue.RemoteBatch> l3 = refills.poll(5, TimeUnit.SECONDS);
+        assertNotNull(l3);
+        l3.onResponse(new ExternalSliceQueue.RemoteBatch(List.of(), true, List.of()));
+        f3.actionGet(5, TimeUnit.SECONDS);
+        assertFalse(queue.needsRefill());
+        assertEquals(3, queue.totalSlices());
+        queue.close();
+    }
+
+    public void testForRemotePullFailureAndClose() {
+        ExternalSliceQueue queue = ExternalSliceQueue.forRemotePull(
+            List.of(),
+            (cancelled, listener) -> listener.onFailure(new IOException("broker down")),
+            1
+        );
+        PlainActionFuture<Void> future = new PlainActionFuture<>();
+        queue.refill(() -> false).addListener(future);
+        UncategorizedExecutionException thrown = expectThrows(
+            UncategorizedExecutionException.class,
+            () -> future.actionGet(5, TimeUnit.SECONDS)
+        );
+        Throwable cause = ExceptionsHelper.unwrap(thrown, IOException.class);
+        assertNotNull(cause);
+        assertEquals("broker down", cause.getMessage());
+        assertTrue("failRefill keeps needsRefill true so subsequent callers observe the failure", queue.needsRefill());
+        queue.close();
+    }
+
+    public void testForRemotePullCloseSetsLoaderCancellationSupplier() throws Exception {
+        AtomicReference<BooleanSupplier> loaderCancel = new AtomicReference<>();
+        AtomicReference<ActionListener<ExternalSliceQueue.RemoteBatch>> pending = new AtomicReference<>();
+        ExternalSliceQueue queue = ExternalSliceQueue.forRemotePull(List.of(), (cancelled, listener) -> {
+            loaderCancel.set(cancelled);
+            pending.set(listener);
+        }, 0);
+
+        PlainActionFuture<Void> refillFuture = new PlainActionFuture<>();
+        queue.refill(() -> false).addListener(refillFuture);
+        assertNotNull(loaderCancel.get());
+        assertFalse(loaderCancel.get().getAsBoolean());
+
+        queue.close();
+        assertTrue(
+            "closing a remote-pull queue must mark loader cancellation supplier true even when caller isCancelled is false",
+            loaderCancel.get().getAsBoolean()
+        );
+        pending.get().onFailure(new TaskCancelledException("closed"));
+        refillFuture.actionGet(5, TimeUnit.SECONDS);
+    }
+
+    public void testNextSplitsForBrokerDoesNotRegisterLocalClaims() {
+        FileSplit s1 = fileSplit("s3://bucket/s1.parquet");
+        FileSplit s2 = fileSplit("s3://bucket/s2.parquet");
+        AtomicInteger p1Released = new AtomicInteger();
+        AtomicInteger p2Released = new AtomicInteger();
+        ExternalSliceQueue queue = new ExternalSliceQueue(List.of(), continuation("tok-1", null, p1Released::incrementAndGet), 0, 1);
+        assertEquals(1, p1Released.get());
+
+        queue.appendPageForTest(
+            new SplitDiscoveryResult(List.of(s1, s2), 2, false, 0L, null, null, List.of()).withPlanningReservation(
+                p2Released::incrementAndGet
+            )
+        );
+        assertEquals(2, queue.residentFiles());
+
+        assertEquals(List.of(s1), queue.nextSplitsForBroker(1));
+        assertEquals(0, queue.claimed());
+        assertTrue(queue.waitForNoClaimed().isDone());
+        assertEquals(1, queue.residentFiles());
+        assertEquals(0, p2Released.get());
+
+        assertEquals(List.of(s2), queue.nextSplitsForBroker(1));
+        assertEquals(0, queue.claimed());
+        assertTrue(queue.waitForNoClaimed().isDone());
+        assertEquals(0, queue.residentFiles());
+        assertEquals(1, p2Released.get());
+        queue.close();
+    }
+
+    public void testEmptyInitialQueueReleasesPageOneLeaseAndNextSplitsBoundsResidentFiles() {
+        FileSplit s1 = fileSplit("s3://bucket/s1.parquet");
+        FileSplit s2 = fileSplit("s3://bucket/s2.parquet");
+        FileSplit s3 = fileSplit("s3://bucket/s3.parquet");
+        AtomicInteger p1Released = new AtomicInteger();
+        AtomicInteger p2Released = new AtomicInteger();
+        AtomicInteger p3Released = new AtomicInteger();
+        ExternalSliceQueue queue = new ExternalSliceQueue(List.of(), continuation("tok-1", null, p1Released::incrementAndGet), 0, 1);
+        assertEquals("empty initial queue must release page-1 lease immediately", 1, p1Released.get());
+        assertEquals(0, queue.remaining());
+        assertEquals(0, queue.residentFiles());
+        assertTrue(queue.needsRefill());
+
+        queue.appendPageForTest(
+            new SplitDiscoveryResult(List.of(s1, s2), 2, false, 0L, null, null, List.of()).withResume(new ListingResume("tok-2", 2, 2))
+                .withPlanningReservation(p2Released::incrementAndGet)
+        );
+        assertEquals(2, queue.residentFiles());
+        assertEquals(0, p2Released.get());
+
+        assertEquals(List.of(s1), queue.nextSplits(1));
+        assertEquals(1, queue.residentFiles());
+        assertEquals(0, p2Released.get());
+
+        assertEquals(List.of(s2), queue.nextSplits(1));
+        assertEquals(0, queue.residentFiles());
+        assertEquals(1, p2Released.get());
+
+        queue.appendPageForTest(
+            new SplitDiscoveryResult(List.of(s3), 1, false, 0L, null, null, List.of()).withPlanningReservation(p3Released::incrementAndGet)
+        );
+        assertEquals(1, queue.residentFiles());
+        assertEquals(0, p3Released.get());
+
+        assertEquals(List.of(s3), queue.nextSplits(2));
+        assertEquals(0, queue.residentFiles());
+        assertEquals(1, p3Released.get());
+        assertFalse(queue.needsRefill());
+        queue.close();
+    }
+
+    public void testLowWaterNeverExceedsTwoActivePagesOrThreeResidentPages() {
+        ExternalSliceQueue queue = new ExternalSliceQueue(List.of(), continuation("tok-2"), 3, 0);
+        queue.enableStrictResidency();
+        AtomicInteger nextPage = new AtomicInteger(2);
+        AtomicInteger prefetchLeases = new AtomicInteger();
+        AtomicInteger planLeases = new AtomicInteger();
+        queue.setRefill((cont, cancelled, listener) -> {
+            int p = nextPage.getAndIncrement();
+            listener.onResponse(twoFilePage(p, p < 6 ? "tok-" + (p + 1) : null, planLeases));
+        });
+        setPrefetch(queue, (cont, cancelled, listener) -> {
+            int p = nextPage.getAndIncrement();
+            listener.onResponse(twoFilePrefetch(p, p < 6 ? "tok-" + (p + 1) : null, cont.resume(), prefetchLeases));
+        });
+        queue.setPlanPage((page, cont, cancelled, listener) -> {
+            int p = Integer.parseInt(page.files().path(0).toString().replaceAll(".*page-(\\d+)-.*", "$1"));
+            Releasable res = page.listingReservation();
+            if (res != null) {
+                res.close();
+            }
+            listener.onResponse(twoFilePage(p, page.resume() == null ? null : page.resume().token(), planLeases));
+        });
+
+        int peakActive = 0;
+        int peakResidentPages = 0;
+        int peakResidentFiles = 0;
+        List<ExternalSplit> served = new ArrayList<>();
+        while (true) {
+            ExternalSliceQueue.ListingState state = queue.listingState();
+            if (state.remaining() == 0) {
+                if (state.needsRefill() == false) {
+                    break;
+                }
+                assertNull(failureOf(queue.refill(() -> false)));
+            } else {
+                served.addAll(queue.nextSplits(1));
+            }
+            peakActive = Math.max(peakActive, queue.activePageCount());
+            peakResidentPages = Math.max(peakResidentPages, queue.activePageCount() + (queue.hasPrefetchedPage() ? 1 : 0));
+            peakResidentFiles = Math.max(peakResidentFiles, queue.residentFiles());
+        }
+
+        assertEquals(10, served.size());
+        assertTrue("expected <= 2 active pages, got " + peakActive, peakActive <= 2);
+        assertTrue("expected <= 3 resident pages, got " + peakResidentPages, peakResidentPages <= 3);
+        assertTrue("expected <= 4 resident files, got " + peakResidentFiles, peakResidentFiles <= 4);
+        assertEquals(0, queue.residentFiles());
+        assertEquals(0, queue.activePageCount());
+        assertEquals(0, prefetchLeases.get());
+        assertEquals(0, planLeases.get());
+        queue.close();
+    }
+
+    public void testTightDiscoveredCapDefersSpeculativePromotionAndBackgroundRefill() {
+        // Subcase A: prefetched page stays deferred while pending holds splits and cap == pageSize (2).
+        ExternalSliceQueue prefetchedQueue = new ExternalSliceQueue(List.of(), continuation("tok-2"), 3, 0);
+        prefetchedQueue.enableStrictResidency();
+        prefetchedQueue.setMaxDiscoveredFiles(() -> 2);
+        AtomicInteger nextPage = new AtomicInteger(2);
+        AtomicInteger prefetchLeases = new AtomicInteger();
+        AtomicInteger planLeases = new AtomicInteger();
+        prefetchedQueue.setRefill((cont, cancelled, listener) -> {
+            int p = nextPage.getAndIncrement();
+            listener.onResponse(twoFilePage(p, p < 6 ? "tok-" + (p + 1) : null, planLeases));
+        });
+        setPrefetch(prefetchedQueue, (cont, cancelled, listener) -> {
+            int p = nextPage.getAndIncrement();
+            listener.onResponse(twoFilePrefetch(p, p < 6 ? "tok-" + (p + 1) : null, cont.resume(), prefetchLeases));
+        });
+        prefetchedQueue.setPlanPage((page, cont, cancelled, listener) -> {
+            if (prefetchedQueue.residentFiles() + page.files().fileCount() > 2) {
+                listener.onFailure(new DiscoveredFilesLimitException(prefetchedQueue.residentFiles() + page.files().fileCount(), 2, true));
+                return;
+            }
+            int p = Integer.parseInt(page.files().path(0).toString().replaceAll(".*page-(\\d+)-.*", "$1"));
+            Releasable res = page.listingReservation();
+            if (res != null) {
+                res.close();
+            }
+            listener.onResponse(twoFilePage(p, page.resume() == null ? null : page.resume().token(), planLeases));
+        });
+
+        List<ExternalSplit> served = new ArrayList<>();
+        int peakResidentFiles = 0;
+        while (true) {
+            ExternalSliceQueue.ListingState state = prefetchedQueue.listingState();
+            if (state.remaining() == 0) {
+                if (state.needsRefill() == false) {
+                    break;
+                }
+                assertNull(failureOf(prefetchedQueue.refill(() -> false)));
+            } else {
+                served.addAll(prefetchedQueue.nextSplits(1));
+            }
+            peakResidentFiles = Math.max(peakResidentFiles, prefetchedQueue.residentFiles());
+        }
+        assertEquals(10, served.size());
+        assertEquals(2, peakResidentFiles);
+        assertEquals(0, prefetchLeases.get());
+        assertEquals(0, planLeases.get());
+        prefetchedQueue.close();
+
+        // Subcase B: background direct refill hitting resident + page > cap retains the listed page in prefetched
+        // instead of discarding and re-listing a stateful slot.
+        ExternalSliceQueue bgQueue = new ExternalSliceQueue(
+            List.of(fileSplit("s3://bucket/p1-a.csv"), fileSplit("s3://bucket/p1-b.csv")),
+            continuation("tok-2"),
+            2,
+            0
+        );
+        bgQueue.enableStrictResidency();
+        bgQueue.setMaxDiscoveredFiles(() -> 2);
+        AtomicInteger bgCalls = new AtomicInteger();
+        AtomicInteger listedLeases = new AtomicInteger();
+        AtomicInteger bgPlanLeases = new AtomicInteger();
+        bgQueue.setRefill((cont, cancelled, listener) -> {
+            if (bgCalls.incrementAndGet() > 1) {
+                throw new AssertionError("stateful slot [" + cont.resume().token() + "] must not be re-listed");
+            }
+            ExternalSliceQueue.PrefetchedPage page2 = twoFilePrefetch(2, null, cont.resume(), listedLeases);
+            FileSplitProvider.ListedPage listed = new FileSplitProvider.ListedPage(
+                page2.files(),
+                page2.resume(),
+                page2.warnings(),
+                page2.listingReservation()
+            );
+            assertTrue(bgQueue.deferListedPageIfCapExceeded(cont, listed));
+            listener.onResponse(null);
+        });
+        bgQueue.setPlanPage((page, cont, cancelled, listener) -> {
+            assertTrue(bgQueue.residentFiles() + page.files().fileCount() <= 2);
+            Releasable res = page.listingReservation();
+            if (res != null) {
+                res.close();
+            }
+            listener.onResponse(twoFilePage(2, null, bgPlanLeases));
+        });
+
+        assertNotNull(bgQueue.nextSplit());
+        assertEquals("background refill ran once and retained listed page in prefetched", 1, bgCalls.get());
+        assertTrue(bgQueue.hasPrefetchedPage());
+        assertEquals("retained listed page keeps its reservation until planned", 1, listedLeases.get());
+        assertNotNull(bgQueue.nextSplit());
+        assertEquals("draining page 1 planned retained page without re-invoking refill", 1, bgCalls.get());
+        assertFalse(bgQueue.hasPrefetchedPage());
+        assertEquals(0, listedLeases.get());
+        assertEquals(2, bgQueue.residentFiles());
+        assertEquals(2, bgQueue.nextSplits(2).size());
+        assertEquals(0, bgQueue.residentFiles());
+        assertEquals(0, bgPlanLeases.get());
+        assertFalse(bgQueue.needsRefill());
+        bgQueue.close();
+    }
+
+    public void testDefaultNonStrictResidencyPreservesSingleNodeOverlap() {
+        ExternalSliceQueue queue = new ExternalSliceQueue(List.of(fileSplit("s3://bucket/p1-a.csv")), continuation("tok-2"), 2, 0);
+        assertFalse(queue.strictResidency());
+        queue.appendPageForTest(twoFilePage(2, "tok-3", new AtomicInteger()));
+        assertEquals(2, queue.activePageCount());
+
+        AtomicInteger prefetchCalls = new AtomicInteger();
+        setPrefetch(queue, (cont, cancelled, listener) -> {
+            prefetchCalls.incrementAndGet();
+            listener.onResponse(twoFilePrefetch(3, null, cont.resume(), new AtomicInteger()));
+        });
+        queue.kickPrefetch();
+        assertEquals("non-strict queue still prefetches with 2 active pages", 1, prefetchCalls.get());
+        assertTrue(queue.hasPrefetchedPage());
+        queue.close();
+    }
+
+    private static SplitDiscoveryResult twoFilePage(int pageNum, @Nullable String nextToken, AtomicInteger heldLeases) {
+        heldLeases.incrementAndGet();
+        List<ExternalSplit> splits = List.of(
+            fileSplit("s3://bucket/page-" + pageNum + "-a.csv"),
+            fileSplit("s3://bucket/page-" + pageNum + "-b.csv")
+        );
+        SplitDiscoveryResult result = new SplitDiscoveryResult(splits, 2, false, 0L, null, null, List.of()).withPlanningReservation(
+            heldLeases::decrementAndGet
+        );
+        return nextToken == null ? result : result.withResume(new ListingResume(nextToken, pageNum * 2, pageNum * 2));
+    }
+
+    private static ExternalSliceQueue.PrefetchedPage twoFilePrefetch(
+        int pageNum,
+        @Nullable String nextToken,
+        ListingResume listedFrom,
+        AtomicInteger heldLeases
+    ) {
+        heldLeases.incrementAndGet();
+        FileList files = GlobExpander.truncatedFileListOf(
+            List.of(
+                new StorageEntry(StoragePath.of("s3://bucket/page-" + pageNum + "-a.csv"), 10, Instant.EPOCH),
+                new StorageEntry(StoragePath.of("s3://bucket/page-" + pageNum + "-b.csv"), 10, Instant.EPOCH)
+            ),
+            "s3://bucket/*.csv"
+        );
+        ListingResume resume = nextToken == null ? null : new ListingResume(nextToken, pageNum * 2, pageNum * 2);
+        return new ExternalSliceQueue.PrefetchedPage(files, resume, List.of(), listedFrom, heldLeases::decrementAndGet, null, null);
+    }
+
+    public void testFinishAppendNullResumeAbandonsPrefetchAndClosesFanOut() throws Exception {
+        // Case A: planPage returns covered-demand (resume == null) after consuming prefetch -> closes fanOut & clears continuation.
+        AtomicInteger fanOutA = new AtomicInteger();
+        ExternalSliceQueue qA = new ExternalSliceQueue(
+            List.of(fileSplit("s3://bucket/a.csv")),
+            continuation("tok-1", fanOutA::incrementAndGet),
+            1,
+            0
+        );
+        AtomicInteger planReleaseA = new AtomicInteger();
+        setPrefetch(qA, (cont, cancelled, listener) -> listener.onResponse(prefetchedWithRes("tok-2", cont.resume(), planReleaseA)));
+        qA.setPlanPage((page, cont, cancelled, listener) -> {
+            if (page.listingReservation() != null) {
+                page.listingReservation().close();
+            }
+            listener.onResponse(pageOf("s3://bucket/b.csv", null));
+        });
+        qA.kickPrefetch();
+        assertTrue(qA.hasPrefetchedPage());
+        assertNotNull(qA.nextSplit());
+        PlainActionFuture<Void> futA = new PlainActionFuture<>();
+        qA.refill(() -> false).addListener(futA);
+        futA.actionGet(10, TimeUnit.SECONDS);
+        assertFalse(qA.hasContinuation());
+        assertEquals("covered-demand null resume must close fanOut", 1, fanOutA.get());
+        assertEquals(1, planReleaseA.get());
+        qA.close();
+
+        // Case B: stored prefetch still present when loadAndAppend finishes with null resume -> must drop prefetch & release its lease.
+        AtomicInteger fanOutB = new AtomicInteger();
+        AtomicInteger prefetchLeaseB = new AtomicInteger();
+        ExternalSliceQueue qB = new ExternalSliceQueue(
+            List.of(fileSplit("s3://bucket/a.csv")),
+            continuation("tok-1", fanOutB::incrementAndGet),
+            1,
+            0
+        );
+        setPrefetch(qB, (cont, cancelled, listener) -> listener.onResponse(prefetchedWithRes("tok-2", cont.resume(), prefetchLeaseB)));
+        qB.setRefill((cont, cancelled, listener) -> listener.onResponse(pageOf("s3://bucket/b.csv", null)));
+        qB.kickPrefetch();
+        assertTrue(qB.hasPrefetchedPage());
+        assertNotNull(qB.nextSplit());
+        PlainActionFuture<Void> futB = new PlainActionFuture<>();
+        qB.refill(() -> false).addListener(futB);
+        futB.actionGet(10, TimeUnit.SECONDS);
+        assertFalse(qB.hasContinuation());
+        assertFalse("null resume must drop any stored prefetch", qB.hasPrefetchedPage());
+        assertEquals("dropped prefetch must release its listing reservation", 1, prefetchLeaseB.get());
+        assertEquals("null resume must close fanOut", 1, fanOutB.get());
+        qB.close();
     }
 
     private static ExternalSliceQueue abortHookQueue(Throwable failure, AtomicInteger fanOut, AtomicInteger pageLease) {

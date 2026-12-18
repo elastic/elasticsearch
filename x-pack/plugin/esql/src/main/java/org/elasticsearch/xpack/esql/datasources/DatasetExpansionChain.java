@@ -46,21 +46,11 @@ import java.util.function.Function;
 import static org.elasticsearch.xpack.esql.common.Failure.fail;
 
 /**
- * Decides which commands may sit between a dataset's {@code NESTED_EXPAND} and the dataset, so that the expansion can move
- * into the dataset's scan. After the move the scan reads one row per element, and the commands in between run on element
- * rows. So only commands that give the same answer on element rows are allowed.
+ * Decides which commands may sit between a dataset's {@code NESTED_EXPAND} and the dataset if the expansion is to move into
+ * the dataset's scan. A scan that expands reads one row per element, so the commands in between would run on element rows.
+ * So only commands that give the same answer on element rows are allowed.
  * <p>
- * Two places walk their plan with {@link #check}: the coordinator, in {@link DatasetNestedExpand#checkCanMoveIntoScan}, and
- * the local physical rule that does the move, {@code PushNestedExpandToExternalSource}. So both accept the same commands.
- * The rule can still decline a plan for a reason it only sees where the scan is built. The query then fails when that plan
- * is turned into operators. The rule declines when:
- * <ul>
- *     <li>a filter given to the reader reads the column to expand or a column below it. The coordinator refuses every query
- *     that leads to one, but the node that reads the dataset optimizes the plan again first;</li>
- *     <li>the scan already expands a column.</li>
- * </ul>
- * The two walks also see different schemas: the coordinator's has the partition columns and the scan's does not. So a name
- * that only a partition column takes is refused on the coordinator alone.
+ * The coordinator walks its plan with {@link #check}, in {@link DatasetNestedExpand#checkCanMoveIntoScan}.
  */
 public final class DatasetExpansionChain {
     /** The rows needed when nothing above the expansion limits them. It is above every limit, so no limit keeps them all. */
@@ -69,10 +59,12 @@ public final class DatasetExpansionChain {
     /** What a command between the expansion and the dataset does to the rows the expansion reads. */
     public sealed interface Step {
         /**
-         * Whether the command only passes columns on. Such a command cannot use the column to expand: it can only pass it on,
-         * possibly under another name. Any other command must not read it.
+         * Whether {@code command}, the command of this step, reads {@code column}. The expansion cannot move below a command
+         * that reads the column to expand.
          */
-        boolean onlyPassesColumns();
+        default boolean readsColumn(QueryPlan<?> command, Attribute column) {
+            return command.references().contains(column);
+        }
 
         /** A command the expansion can always move below. */
         sealed interface MovesBelow extends Step {
@@ -85,33 +77,27 @@ public final class DatasetExpansionChain {
             /** How many rows below the command are enough when {@code needed} rows are needed above it, or nothing. */
             OptionalLong rowsNeededBelow(long needed);
 
-            /** Why the expansion cannot move below {@code command}, when {@link #rowsNeededBelow} gives nothing. */
+            /**
+             * Why the expansion cannot move below {@code command}, when {@link #rowsNeededBelow} gives nothing. {@code column}
+             * is the column to expand, under the name the expansion gives it.
+             */
             Failure cannotMoveBelow(Node<?> expansion, Node<?> command, Attribute column);
         }
 
         /**
-         * Passes the column to expand on, possibly under another name. It cannot give the column a second name: that takes
-         * an {@code EVAL}, and the analyzer refuses {@code EVAL} for the column's type.
+         * Passes the column to expand on, possibly under another name, and keeps every row. It cannot give the column a
+         * second name: that takes an {@code EVAL}, and the analyzer refuses {@code EVAL} for the column's type. So it does
+         * not read the column, though it names it.
          */
-        record PassesColumn(List<? extends NamedExpression> projections) implements MovesBelow {
+        record PassesColumn(List<? extends NamedExpression> projections) implements Step {
             @Override
-            public boolean onlyPassesColumns() {
-                return true;
-            }
-
-            @Override
-            public long rowsNeededBelow(long needed) {
-                return needed;
+            public boolean readsColumn(QueryPlan<?> command, Attribute column) {
+                return false;
             }
         }
 
         /** Decides on each row alone, so it gives the same answer on the element rows. */
         record EachRow() implements MovesBelow {
-            @Override
-            public boolean onlyPassesColumns() {
-                return false;
-            }
-
             @Override
             public long rowsNeededBelow(long needed) {
                 return needed;
@@ -120,11 +106,6 @@ public final class DatasetExpansionChain {
 
         /** Drops rows, so below it any number of rows can be needed. */
         record DropsRows() implements MovesBelow {
-            @Override
-            public boolean onlyPassesColumns() {
-                return false;
-            }
-
             @Override
             public long rowsNeededBelow(long needed) {
                 return ALL_ROWS;
@@ -137,11 +118,6 @@ public final class DatasetExpansionChain {
          * giving an element row, which is false under {@code skip_row}.
          */
         record KeepsFirst(int rows) implements MayStop {
-            @Override
-            public boolean onlyPassesColumns() {
-                return false;
-            }
-
             /** A smaller limit chooses which rows are expanded. */
             @Override
             public OptionalLong rowsNeededBelow(long needed) {
@@ -150,25 +126,22 @@ public final class DatasetExpansionChain {
 
             @Override
             public Failure cannotMoveBelow(Node<?> expansion, Node<?> command, Attribute column) {
-                return cannotRunBefore(expansion, command);
+                return fail(
+                    expansion,
+                    "[{}] cannot run before [{}] on a dataset unless a LIMIT of at most {} comes right after the expansion, "
+                        + "with no WHERE between the two limits",
+                    text(command),
+                    expansion.sourceText(),
+                    rows
+                );
             }
         }
 
         /** The dataset, at the end of the chain. */
-        record Dataset(Iterable<String> schema, List<Attribute> read, Map<String, String> renames) implements Step {
-            @Override
-            public boolean onlyPassesColumns() {
-                return false;
-            }
-        }
+        record Dataset(Iterable<String> schema, List<Attribute> read, Map<String, String> renames) implements Step {}
 
         /** Another expansion of a dataset's column. */
         record AnotherExpansion(String column) implements MayStop {
-            @Override
-            public boolean onlyPassesColumns() {
-                return false;
-            }
-
             @Override
             public OptionalLong rowsNeededBelow(long needed) {
                 return OptionalLong.empty();
@@ -181,15 +154,14 @@ public final class DatasetExpansionChain {
         }
 
         /**
-         * A view kept as a merge of one branch, such as {@code FROM lists_view} sent with a request filter. In the physical
-         * plan it becomes a merge over an exchange. The expansion stays above it and the scan is below it, so the
-         * rule cannot move the expansion into the scan. The physical plan has no such step: the rule never sees the merge.
-         * Like a projection, the merge only passes its branch's columns on.
+         * A view kept as a merge of one branch, such as {@code FROM lists_view} sent with a request filter. The expansion does
+         * not move through the merge, so a column read through such a view cannot be expanded yet. Like a projection, the
+         * merge only passes its branch's columns on, so it does not read the column.
          */
         record ThroughView(String view) implements MayStop {
             @Override
-            public boolean onlyPassesColumns() {
-                return true;
+            public boolean readsColumn(QueryPlan<?> command, Attribute column) {
+                return false;
             }
 
             @Override
@@ -206,18 +178,13 @@ public final class DatasetExpansionChain {
         /** Any other command. */
         record Other() implements MayStop {
             @Override
-            public boolean onlyPassesColumns() {
-                return false;
-            }
-
-            @Override
             public OptionalLong rowsNeededBelow(long needed) {
                 return OptionalLong.empty();
             }
 
             @Override
             public Failure cannotMoveBelow(Node<?> expansion, Node<?> command, Attribute column) {
-                return cannotRunBefore(expansion, command);
+                return fail(expansion, "[{}] cannot run before [{}] on a dataset", text(command), expansion.sourceText());
             }
         }
     }
@@ -296,7 +263,7 @@ public final class DatasetExpansionChain {
      * @param paths     their paths in the element
      * @param below     the expansion's child
      * @param needed    how many of the expansion's rows the query needs, from {@link #rowsNeededAbove}
-     * @param stepOf    the {@code step} method for the plan's type
+     * @param stepOf    classifies each command below the expansion, such as {@link #step(LogicalPlan)}
      */
     @Nullable
     public static <P extends QueryPlan<P>> Failure check(
@@ -313,30 +280,23 @@ public final class DatasetExpansionChain {
         P plan = below;
         while (true) {
             Step step = stepOf.apply(plan);
-            if (step instanceof Step.Dataset dataset) {
-                Failure failure = checkSource(expansion, column, expanded, paths, dataset);
-                if (failure != null) {
-                    return failure;
-                }
-            }
             if (first == null) {
                 first = checkCommand(expansion, plan, step, current, expanded);
             }
             switch (step) {
                 case Step.Dataset dataset -> {
-                    return first;
+                    Failure clash = checkSource(expansion, column, expanded, paths, dataset);
+                    return clash != null ? clash : first;
                 }
+                case Step.PassesColumn passes -> current = columnBelow(passes.projections(), current);
                 case Step.MovesBelow moves -> needed = moves.rowsNeededBelow(needed);
                 case Step.MayStop stops -> {
                     OptionalLong neededBelow = stops.rowsNeededBelow(needed);
                     if (neededBelow.isEmpty()) {
-                        return first != null ? first : stops.cannotMoveBelow(expansion, plan, current);
+                        return first != null ? first : stops.cannotMoveBelow(expansion, plan, column);
                     }
                     needed = neededBelow.getAsLong();
                 }
-            }
-            if (step instanceof Step.PassesColumn passes) {
-                current = columnBelow(passes.projections(), current);
             }
             plan = plan.children().getFirst();
         }
@@ -365,14 +325,10 @@ public final class DatasetExpansionChain {
                 );
             }
         }
-        if (step.onlyPassesColumns() == false && command.references().contains(column)) {
+        if (step.readsColumn(command, column)) {
             return fail(expansion, "[{}] cannot use [{}], which [{}] expands", text(command), column.name(), expansion.sourceText());
         }
         return null;
-    }
-
-    private static Failure cannotRunBefore(Node<?> expansion, Node<?> command) {
-        return fail(expansion, "[{}] cannot run before [{}] on a dataset", text(command), expansion.sourceText());
     }
 
     /**

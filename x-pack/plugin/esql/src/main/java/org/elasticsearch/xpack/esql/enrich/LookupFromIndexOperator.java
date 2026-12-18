@@ -231,6 +231,8 @@ public final class LookupFromIndexOperator extends AsyncOperator<LookupFromIndex
         );
         lookupService.lookupAsync(request, parentTask, listener.map(response -> {
             totalBytesRead.addAndGet(response.bytesRead());
+            // Bill the thread CPU time of the (possibly remote) lookup driver to this driver.
+            driverContext().addRemoteCpuNanos(response.cpuNanos());
             // Replay warnings accumulated by the (possibly remote) lookup driver.
             for (String warning : response.warnings()) {
                 driverContext().addWarning(warning);

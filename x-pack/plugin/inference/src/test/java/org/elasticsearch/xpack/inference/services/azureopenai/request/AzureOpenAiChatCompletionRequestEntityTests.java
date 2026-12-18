@@ -38,7 +38,6 @@ public class AzureOpenAiChatCompletionRequestEntityTests extends ESTestCase {
                         "role": "%s"
                     }
                 ],
-                "n": 1,
                 "stream": %b,
                 "stream_options": {
                     "include_usage": true
@@ -57,7 +56,6 @@ public class AzureOpenAiChatCompletionRequestEntityTests extends ESTestCase {
                         "role": "%s"
                     }
                 ],
-                "n": 1,
                 "stream": %b,
                 "stream_options": {
                     "include_usage": true
@@ -75,7 +73,6 @@ public class AzureOpenAiChatCompletionRequestEntityTests extends ESTestCase {
                         "role": "%s"
                     }
                 ],
-                "n": 1,
                 "stream": %b,
                 "user": "%s"
             }
@@ -91,7 +88,6 @@ public class AzureOpenAiChatCompletionRequestEntityTests extends ESTestCase {
                         "role": "%s"
                     }
                 ],
-                "n": 1,
                 "stream": %b
             }
             """, INPUT_VALUE, ROLE_VALUE, isStreaming));

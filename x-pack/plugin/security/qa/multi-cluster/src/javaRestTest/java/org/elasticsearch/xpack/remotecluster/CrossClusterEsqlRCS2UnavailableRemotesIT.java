@@ -189,6 +189,7 @@ public class CrossClusterEsqlRCS2UnavailableRemotesIT extends AbstractRemoteClus
             fulfillingCluster.start();
             closeFulfillingClusterClient();
             initFulfillingClusterClient();
+            removeRemoteCluster("my_remote_cluster");
         }
     }
 
@@ -217,6 +218,7 @@ public class CrossClusterEsqlRCS2UnavailableRemotesIT extends AbstractRemoteClus
             fulfillingCluster.start();
             closeFulfillingClusterClient();
             initFulfillingClusterClient();
+            removeRemoteCluster("my_remote_cluster");
         }
     }
 

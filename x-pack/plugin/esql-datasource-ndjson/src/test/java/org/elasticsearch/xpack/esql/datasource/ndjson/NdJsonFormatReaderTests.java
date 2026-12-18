@@ -48,6 +48,7 @@ import java.util.Map;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.datasetColumn;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.not;
 
@@ -834,6 +835,54 @@ public class NdJsonFormatReaderTests extends ESTestCase {
     }
 
     // -- helpers --
+
+    /**
+     * An object that is not text is reported as not an NDJSON file instead of resolving to no columns; empty, blank and
+     * {@code {}} objects are text and still resolve to none. https://github.com/elastic/esql-planning/issues/2115
+     */
+    public void testNonTextObjectIsRejectedAsNotNdjson() throws IOException {
+        NdJsonFormatReader reader = new NdJsonFormatReader(null, blockFactory);
+        byte[] zipAndGzip = { 'P', 'K', 0x03, 0x04, 0x14, 0x00, '\n', 0x1f, (byte) 0x8b, 0x08, 0x00, '\n' };
+        for (byte[] bytes : List.of(zipAndGzip, new byte[4096], "\u00ff\u00fe\n".repeat(40).getBytes(StandardCharsets.ISO_8859_1))) {
+            ExternalClientException e = expectThrows(ExternalClientException.class, () -> reader.metadata(new BytesObject(bytes)));
+            assertThat(e.getMessage(), Matchers.containsString("is not an NDJSON file"));
+        }
+        for (String text : List.of("", "\n  \n", "{}\n")) {
+            assertEquals(0, reader.metadata(new BytesObject(text.getBytes(StandardCharsets.UTF_8))).schema().size());
+        }
+    }
+
+    /** The first split's read refuses a non-text object even when a declared schema means nothing sampled the body. */
+    public void testNonTextObjectIsRejectedOnFirstSplitRead() {
+        NdJsonFormatReader reader = new NdJsonFormatReader(null, blockFactory);
+        byte[] bytes = { 'P', 'K', 0x03, 0x04, 0x14, 0x00, '\n' };
+        FormatReadContext context = FormatReadContext.builder()
+            .firstSplit(true)
+            .batchSize(10)
+            .readSchema(List.of(datasetColumn("a", DataType.KEYWORD, true)))
+            .build();
+        ExternalClientException e = expectThrows(ExternalClientException.class, () -> reader.read(new BytesObject(bytes), context));
+        assertThat(e.getMessage(), Matchers.containsString("is not an NDJSON file"));
+    }
+
+    /**
+     * A split that starts mid-object is not checked: its bytes may begin in the middle of a character, and the first
+     * split already answered for the object.
+     */
+    public void testLaterSplitIsNotCheckedForText() throws IOException {
+        NdJsonFormatReader reader = new NdJsonFormatReader(null, blockFactory);
+        byte[] bytes = { 'P', 'K', 0x03, 0x04, 0x14, 0x00, '\n', '{', '"', 'a', '"', ':', '1', '}', '\n' };
+        FormatReadContext context = FormatReadContext.builder()
+            .firstSplit(false)
+            .batchSize(10)
+            .readSchema(List.of(datasetColumn("a", DataType.LONG, true)))
+            .build();
+        try (var pages = reader.read(new BytesObject(bytes), context)) {
+            while (pages.hasNext()) {
+                pages.next().releaseBlocks();
+            }
+        }
+    }
 
     private static class BytesObject extends AbstractTestStorageObject {
         protected final byte[] bytes;

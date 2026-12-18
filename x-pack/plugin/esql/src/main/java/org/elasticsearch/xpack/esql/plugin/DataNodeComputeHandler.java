@@ -14,6 +14,7 @@ import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.ActionListenerResponseHandler;
 import org.elasticsearch.action.ActionRunnable;
 import org.elasticsearch.action.OriginalIndices;
+import org.elasticsearch.action.search.SearchType;
 import org.elasticsearch.action.support.ChannelActionListener;
 import org.elasticsearch.action.support.IndicesOptions;
 import org.elasticsearch.action.support.RefCountingRunnable;
@@ -23,7 +24,6 @@ import org.elasticsearch.cluster.ClusterStateObserver;
 import org.elasticsearch.cluster.node.DiscoveryNode;
 import org.elasticsearch.cluster.node.DiscoveryNodeRole;
 import org.elasticsearch.cluster.project.ProjectResolver;
-import org.elasticsearch.cluster.routing.SplitShardCountSummary;
 import org.elasticsearch.cluster.service.ClusterService;
 import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.breaker.CircuitBreakingException;
@@ -36,6 +36,7 @@ import org.elasticsearch.common.util.concurrent.ConcurrentCollections;
 import org.elasticsearch.common.util.concurrent.EsExecutors;
 import org.elasticsearch.common.util.concurrent.TaskLoadAttribution;
 import org.elasticsearch.common.util.concurrent.ThreadContext;
+import org.elasticsearch.compute.data.DocOrigin;
 import org.elasticsearch.compute.lucene.EmptyIndexedByShardId;
 import org.elasticsearch.compute.lucene.IndexedByShardId;
 import org.elasticsearch.compute.lucene.query.SharedSortBound;
@@ -58,14 +59,19 @@ import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.core.Tuple;
 import org.elasticsearch.index.Index;
 import org.elasticsearch.index.SliceSelection;
+import org.elasticsearch.index.seqno.SequenceNumbers;
 import org.elasticsearch.index.shard.IndexShard;
 import org.elasticsearch.index.shard.ShardId;
 import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
 import org.elasticsearch.node.NodeClosedException;
+import org.elasticsearch.search.SearchContextMissingException;
 import org.elasticsearch.search.SearchService;
+import org.elasticsearch.search.SearchShardTarget;
 import org.elasticsearch.search.internal.AliasFilter;
+import org.elasticsearch.search.internal.ReaderContext;
 import org.elasticsearch.search.internal.SearchContext;
+import org.elasticsearch.search.internal.ShardSearchContextId;
 import org.elasticsearch.search.internal.ShardSearchRequest;
 import org.elasticsearch.search.scheduling.QueryLoad;
 import org.elasticsearch.search.scheduling.QueryScheduler;
@@ -76,6 +82,7 @@ import org.elasticsearch.tasks.TaskId;
 import org.elasticsearch.threadpool.Scheduler;
 import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.transport.ConnectTransportException;
+import org.elasticsearch.transport.RemoteClusterAware;
 import org.elasticsearch.transport.RemoteClusterPortSettings;
 import org.elasticsearch.transport.Transport;
 import org.elasticsearch.transport.TransportChannel;
@@ -190,6 +197,52 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
         transportService.registerRequestHandler(ComputeService.DATA_ACTION_NAME, searchExecutor, DataNodeRequest::new, this);
     }
 
+    /**
+     * The reader {@code readerId} if this node holds it, or {@code null} if it has to reopen it.
+     */
+    @Nullable
+    private ReaderContext heldReader(ShardSearchContextId readerId, ShardSearchRequest request) {
+        try {
+            return searchService.findReaderContext(readerId, request, request.shardId());
+        } catch (SearchContextMissingException e) {
+            return null;
+        }
+    }
+
+    /**
+     * The request for a shard's reader in the query's snapshot.
+     */
+    private static ShardSearchRequest snapshotShardRequest(
+        DataNodeRequest.Shard shard,
+        AliasFilter aliasFilter,
+        String clusterAlias,
+        Configuration configuration
+    ) {
+        return new ShardSearchRequest(
+            OriginalIndices.NONE,
+            shard.shardId(),
+            -1,
+            -1,
+            SearchType.QUERY_THEN_FETCH,
+            null,
+            null,
+            aliasFilter,
+            1.0f,
+            true,
+            null,
+            configuration.absoluteStartedTimeInMillis(),
+            clusterAlias,
+            shard.readerId(),
+            null,
+            SequenceNumbers.UNASSIGNED_SEQ_NO,
+            SearchService.NO_TIMEOUT,
+            false,
+            shard.splitShardCountSummary(),
+            null,
+            true
+        );
+    }
+
     void startComputeOnDataNodes(
         String sessionId,
         String clusterAlias,
@@ -202,10 +255,14 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
         ExchangeSourceHandler exchangeSource,
         // Non-null when documents leave the data nodes: each data node keeps the fetch contexts of the rows that left it
         @Nullable FetchContextTracker fetchContexts,
+        // Non-null when the query reads a snapshot: the readers it holds on this cluster
+        @Nullable SnapshotReaders snapshot,
         Runnable runOnTaskFailure,
         Consumer<DriverCompletionInfo> onFailureUsage,
         ActionListener<ComputeResponse> outListener
     ) {
+        assert snapshot == null || fetchContexts == null
+            : "the fetch phase reads the readers of the query's snapshot, not contexts of its own";
         // the keep-alive of _search, like a scroll
         final TimeValue readerContextKeepAlive = fetchContexts == null
             ? null
@@ -222,6 +279,7 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
             originalIndices,
             PlannerUtils.canMatchFilter(flags, configuration, clusterService.state().getMinTransportVersion(), dataNodePlan),
             PlannerUtils.sliceSelection(dataNodePlan),
+            snapshot,
             clusterAlias,
             configuration.allowPartialResults(),
             maxConcurrentNodesPerCluster == null ? -1 : maxConcurrentNodesPerCluster,
@@ -232,12 +290,15 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
         ) {
             @Override
             boolean isQueryFinished() {
-                return exchangeSource.isFinished();
+                // A query whose inputs were stopped is winding down: it takes what the nodes that run it finish with, and no more
+                return exchangeSource.isFinished() || exchangeSource.inputsStopped();
             }
 
             @Override
             void addQueryFinishedListener(ActionListener<Void> listener) {
-                exchangeSource.addCompletionListener(listener);
+                ActionListener<Void> once = ActionListener.notifyOnce(listener);
+                exchangeSource.addCompletionListener(once);
+                exchangeSource.addInputsStoppedListener(once);
             }
 
             @Override
@@ -247,7 +308,7 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
                 Map<Index, AliasFilter> aliasFilters,
                 NodeListener nodeListener
             ) {
-                if (exchangeSource.isFinished()) {
+                if (exchangeSource.isFinished() || exchangeSource.inputsStopped()) {
                     nodeListener.onSkip();
                     return;
                 }
@@ -334,7 +395,8 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
                                 sameNodeAsCoordinator && queryPragmas.singleNodeOptimizations() && Strings.isEmpty(clusterAlias),
                                 List.of(),
                                 0L,
-                                readerContextKeepAlive
+                                readerContextKeepAlive,
+                                null
                             );
                             ThreadContext threadContext = transportService.getThreadPool().getThreadContext();
                             final var sinkPart = computeService.remoteSinkPart(computeService.queryId(parentTask), groupTask);
@@ -888,6 +950,16 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
         });
     }
 
+    /** What the id of the session that a data node runs its drivers in adds to the id of the exchange that they fill. */
+    private static final String INTERNAL_SESSION_SUFFIX = "[n]";
+
+    /** The id of the exchange that the drivers of {@code sessionId} fill on a data node, which is what its coordinator knows it by. */
+    static String exchangeIdOf(String sessionId) {
+        return sessionId.endsWith(INTERNAL_SESSION_SUFFIX)
+            ? sessionId.substring(0, sessionId.length() - INTERNAL_SESSION_SUFFIX.length())
+            : sessionId;
+    }
+
     /**
      * Wraps the remote sink of a data node so that the first failure of a page fetch that is one of the node's own is recorded, as
      * the transport delivered it, before it goes on into the exchange source; {@link #nodeRequestListener} reads the result. The
@@ -904,6 +976,11 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
                     }
                     l.onFailure(e);
                 }));
+            }
+
+            @Override
+            public void stopInputs(ActionListener<Boolean> listener) {
+                remoteSink.stopInputs(listener);
             }
 
             @Override
@@ -1037,6 +1114,7 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
             false,
             splits,
             requiredClusterStateVersion,
+            null,
             null
         );
     }
@@ -1374,7 +1452,7 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
          * the failure that made the walk move on, {@code null} for attempt 0 on a worker resolved at dispatch.
          */
         private void advance(int attempt, @Nullable Exception cause) {
-            if (dispatch.exchangeSource().isFinished()) {
+            if (dispatch.exchangeSource().isFinished() || dispatch.exchangeSource().inputsStopped()) {
                 // the query needs no more results, as the shard path skips a node then
                 endQuietly();
                 return;
@@ -1713,7 +1791,7 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
         private ExchangeSink exchangeSink(Runnable onPageAdded) {
             return internalExchange != null
                 ? internalExchange.exchangeSink(onPageAdded)
-                : leavingTheNode(externalSink.createExchangeSink(onPageAdded), searchContexts, fetchContexts);
+                : leavingTheNode(externalSink.createExchangeSink(onPageAdded), searchContexts, fetchContexts, request.readsSnapshot());
         }
 
         private boolean exchangeFinished() {
@@ -1840,13 +1918,13 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
             QueryLoad load,
             ActionListener<IndexedByShardId<ComputeSearchContext>> listener
         ) {
-            final List<Tuple<IndexShard, SplitShardCountSummary>> targetShards = new ArrayList<>();
+            final List<Tuple<IndexShard, DataNodeRequest.Shard>> targetShards = new ArrayList<>();
             for (DataNodeRequest.Shard shard : shards) {
                 try {
                     var indexShard = searchService.getIndicesService()
                         .indexServiceSafe(shard.shardId().getIndex())
                         .getShard(shard.shardId().id());
-                    targetShards.add(new Tuple<>(indexShard, shard.splitShardCountSummary()));
+                    targetShards.add(new Tuple<>(indexShard, shard));
                 } catch (Exception e) {
                     if (addShardLevelFailure(shard.shardId(), e) == false) {
                         listener.onFailure(e);
@@ -1859,19 +1937,45 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
                 // that completed the previous batch runs it
                 TaskLoadAttribution.retarget(load.charging(shardsLoad(shards)), System.nanoTime());
                 var newContexts = new ArrayList<SearchContext>();
-                for (Tuple<IndexShard, SplitShardCountSummary> targetShard : targetShards) {
+                for (Tuple<IndexShard, DataNodeRequest.Shard> targetShard : targetShards) {
                     SearchContext context = null;
                     IndexShard indexShard = targetShard.v1();
+                    ShardSearchContextId readerId = targetShard.v2().readerId();
                     try {
                         var aliasFilter = aliasFilters.getOrDefault(indexShard.shardId().getIndex(), AliasFilter.EMPTY);
-                        var shardRequest = new ShardSearchRequest(
-                            indexShard.shardId(),
-                            configuration.absoluteStartedTimeInMillis(),
-                            aliasFilter,
-                            clusterAlias,
-                            targetShard.v2()
-                        );
-                        if (fetchContexts != null) {
+                        var shardRequest = readerId == null
+                            ? new ShardSearchRequest(
+                                indexShard.shardId(),
+                                configuration.absoluteStartedTimeInMillis(),
+                                aliasFilter,
+                                clusterAlias,
+                                targetShard.v2().splitShardCountSummary()
+                            )
+                            : snapshotShardRequest(targetShard.v2(), aliasFilter, clusterAlias, configuration);
+                        if (readerId != null) {
+                            // the reader of the query's snapshot, which its owner keeps alive
+                            // a reader this copy reopens is freed after this read: the snapshot only closes the ones it holds
+                            ReaderContext held = heldReader(readerId, shardRequest);
+                            boolean reopened = held == null;
+                            ReaderContext readerContext = reopened
+                                ? searchService.createOrGetReaderContext(shardRequest, parentTask)
+                                : held;
+                            Releasable free = reopened || readerContext.singleSession()
+                                ? () -> searchService.freeReaderContext(readerContext.id())
+                                : () -> {};
+                            try {
+                                context = searchService.createSearchContext(
+                                    readerContext,
+                                    shardRequest,
+                                    SearchService.NO_TIMEOUT,
+                                    searchService.queryPart(request.queryId(), parentTask)
+                                );
+                            } catch (Exception e) {
+                                free.close();
+                                throw e;
+                            }
+                            context.addReleasable(free);
+                        } else if (fetchContexts != null) {
                             // a registered context that the fetch phase can find again after the response
                             context = fetchContexts.open(shardRequest, searchService.queryPart(request.queryId(), parentTask));
                         } else {
@@ -1906,7 +2010,7 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
                     doAcquire.run();
                 }
             })) {
-                for (Tuple<IndexShard, SplitShardCountSummary> targetShard : targetShards) {
+                for (Tuple<IndexShard, DataNodeRequest.Shard> targetShard : targetShards) {
                     final Releasable ref = refs.acquire();
                     targetShard.v1().ensureShardSearchActive(await -> {
                         try (ref) {
@@ -2033,7 +2137,12 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
                         request.configuration(),
                         new FoldContext(request.pragmas().foldLimit().getBytes()),
                         internalExchange::exchangeSource,
-                        () -> leavingTheNode(externalSink.createExchangeSink(() -> {}), searchContexts, fetchContexts),
+                        () -> leavingTheNode(
+                            externalSink.createExchangeSink(() -> {}),
+                            searchContexts,
+                            fetchContexts,
+                            request.readsSnapshot()
+                        ),
                         request.singleNodeOptimizations(),
                         null,
                         reduceLoad(request.shards(), searchContexts),
@@ -2257,7 +2366,7 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
         }
         final String sessionId = request.sessionId();
         request = new DataNodeRequest(
-            sessionId + "[n]", // internal session
+            sessionId + INTERNAL_SESSION_SUFFIX, // internal session
             queryId(request, task),
             request.configuration(),
             request.clusterAlias(),
@@ -2271,7 +2380,8 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
             request.singleNodeOptimizations(),
             request.externalSplits(),
             request.requiredClusterStateVersion(),
-            request.readerContextKeepAlive()
+            request.readerContextKeepAlive(),
+            request.dynamicSplitSourceRef()
         );
         // the sender doesn't support retry on shard failures, so we need to fail fast here. Also when writing, since the other
         // shards would otherwise keep writing for a query that is bound to fail.
@@ -2332,29 +2442,59 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
     }
 
     /**
-     * Documents that leave the node must name contexts that the fetch phase finds again.
+     * Documents that leave the node must name readers that the fetch phase finds again: the fetch contexts the request
+     * keeps, or the readers of the query's snapshot.
      */
     static void validateFetchContexts(PhysicalPlan plan, DataNodeRequest request) {
-        if (request.keepFetchContexts() == false && plan.output().stream().anyMatch(EsQueryExec::isDocAttribute)) {
-            throw new IllegalStateException("documents can only leave their node for a fetch, but the request kept no fetch contexts");
+        if (request.keepFetchContexts() || request.readsSnapshot()) {
+            return;
+        }
+        if (plan.output().stream().anyMatch(EsQueryExec::isDocAttribute)) {
+            throw new IllegalStateException(
+                "documents can only leave their node for a fetch, but the request kept no fetch contexts and reads no snapshot"
+            );
         }
     }
 
     /**
      * The sink of the pages that leave this node. A query with a fetch phase sends {@code _doc} to the coordinator, which
-     * loads the other columns of the winners later, so the documents get the origin of their shard. Asking for the origin
-     * makes the node keep the reader context after the request, unless the sink discards the page.
+     * loads the other columns of the winners later, so the documents get the origin of their shard.
+     * <p>
+     * With fetch contexts, asking for the origin makes the node keep the reader context after the request, unless the
+     * sink discards the page. A request that reads the query's snapshot keeps nothing: the origin names the snapshot's
+     * reader, which the snapshot keeps open until the query ends. A page without documents passes through unchanged.
      */
     private static ExchangeSink leavingTheNode(
         ExchangeSink sink,
         AcquiredSearchContexts searchContexts,
-        @Nullable NodeFetchContexts fetchContexts
+        @Nullable NodeFetchContexts fetchContexts,
+        boolean readsSnapshot
     ) {
-        if (fetchContexts == null) {
-            return sink;
-        }
         IndexedByShardId<ComputeSearchContext> contexts = searchContexts.globalView();
-        return new DetachingExchangeSink(sink, slot -> fetchContexts.originOf(contexts.get(slot).searchContext()));
+        if (fetchContexts != null) {
+            return new DetachingExchangeSink(sink, slot -> fetchContexts.originOf(contexts.get(slot).searchContext()));
+        }
+        if (readsSnapshot) {
+            return new DetachingExchangeSink(sink, slot -> {
+                SearchContext searchContext = contexts.get(slot).searchContext();
+                return snapshotOrigin(searchContext.shardTarget(), searchContext.request());
+            });
+        }
+        return sink;
+    }
+
+    /**
+     * The origin of the rows a shard read from the query's snapshot. It names the snapshot's reader, from the shard's request,
+     * and not the reader context the rows were read through: a copy that no longer holds the snapshot's reader reopens it
+     * under another id and frees it after the read. The fetch phase then reopens the snapshot's reader the same way.
+     */
+    static DocOrigin snapshotOrigin(SearchShardTarget target, ShardSearchRequest request) {
+        ShardSearchContextId readerId = request.readerId();
+        if (readerId == null) {
+            throw new IllegalStateException("shard " + target.getShardId() + " doesn't read the query's snapshot");
+        }
+        String clusterAlias = target.getClusterAlias() == null ? RemoteClusterAware.LOCAL_CLUSTER_GROUP_KEY : target.getClusterAlias();
+        return new DocOrigin(clusterAlias, target.getNodeId(), target.getShardId(), readerId);
     }
 
     /**
@@ -2776,7 +2916,7 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
                 computeListener.acquireCompute()
             );
             try {
-                String internalSessionId = sessionId + "[n]";
+                String internalSessionId = sessionId + INTERNAL_SESSION_SUFFIX;
                 var computeContext = new ComputeContext(
                     internalSessionId,
                     queryId(request, task),

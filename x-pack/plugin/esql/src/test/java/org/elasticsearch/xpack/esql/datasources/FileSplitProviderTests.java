@@ -152,6 +152,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.BiPredicate;
 import java.util.function.BooleanSupplier;
 import java.util.function.Function;
 import java.util.function.LongConsumer;
@@ -7715,6 +7716,101 @@ public class FileSplitProviderTests extends ESTestCase {
         assertEquals(2L, ((Number) stats.get(SourceStatisticsSerializer.STATS_ROW_COUNT)).longValue());
     }
 
+    /**
+     * Physical INT64 with mixed valid and invalid IPv4 values declared as {@code ip} must publish
+     * unknown counts and numeric bounds across {@code normalizeSplitStats} branches, never zero
+     * non-null values.
+     */
+    public void testDeclaredLongToIpMixedRangeStatsStayUnknownAndNotAllNull() throws Exception {
+        Map<String, Object> rawStats = harvestStats("ip", -1L, 4_294_967_296L);
+        ExternalSchema ipSchema = new ExternalSchema(List.of(datasetColumn("ip", DataType.IP, false)));
+        DeclaredReadSpec declaredSpec = DeclaredReadSpec.of(Map.of(), Map.of(), Set.of("ip"));
+        StorageEntry entry = new StorageEntry(StoragePath.of("s3://b/part-a.parquet"), 2000, Instant.EPOCH);
+        Map<String, DataType> inferred = Map.of("ip", DataType.LONG);
+
+        // 1. Sync range-aware discovery (normalizeSplitStats declared-overlay branch).
+        RangeAwareFormatReader syncReader = createMockRangeReader(
+            List.of(new SplitRange(100, 500, rawStats)),
+            () -> {},
+            new AtomicInteger(),
+            false,
+            (from, to) -> from == DataType.LONG && to == DataType.IP
+        );
+        SplitDiscoveryContext syncCtx = new SplitDiscoveryContext(
+            null,
+            GlobExpander.fileListOf(List.of(entry), "s3://b/*.parquet"),
+            Map.of(entry.path(), new SchemaReconciliation.FileSchemaInfo(ipSchema, null, null, inferred)),
+            Map.of("schema_resolution", "first_file_wins"),
+            PartitionMetadata.EMPTY,
+            List.of(),
+            ipSchema,
+            ipSchema,
+            SegmentableFormatReader.DEFAULT_MAX_RECORD_BYTES,
+            () -> false,
+            declaredSpec
+        );
+        Map<String, Object> syncStats = ((FileSplit) splitterFor(syncReader).discoverSplits(syncCtx).splits().get(0)).statistics();
+        assertUnknownColumnStats(syncStats, "ip", 2L);
+        assertNull("sync split must not claim 0 non-null values", syncStats.get(SourceStatisticsSerializer.columnValueCountKey("ip")));
+
+        // 2. Cached range path (planResultFromCachedRanges -> addRangeAwareSplits -> normalizeSplitStats).
+        RangeAwareFormatReader cachedReader = createMockRangeReader(
+            List.of(new SplitRange(0, 2000, rawStats)),
+            () -> {},
+            new AtomicInteger(),
+            true,
+            (from, to) -> from == DataType.LONG && to == DataType.IP
+        );
+        PlainActionFuture<SplitDiscoveryResult> cachedFuture = new PlainActionFuture<>();
+        rangeAwareProvider(cachedReader, EsExecutors.DIRECT_EXECUTOR_SERVICE).discoverSplitsAsync(
+            syncCtx,
+            EsExecutors.DIRECT_EXECUTOR_SERVICE,
+            cachedFuture
+        );
+        Map<String, Object> cachedStats = ((FileSplit) cachedFuture.actionGet(30, TimeUnit.SECONDS).splits().get(0)).statistics();
+        assertUnknownColumnStats(cachedStats, "ip", 2L);
+        assertNull("cached split must not claim 0 non-null values", cachedStats.get(SourceStatisticsSerializer.columnValueCountKey("ip")));
+
+        // 3. Unreconciled early-return branch (readSchema != null, reconciledSchema == null) with poisoned fold metadata.
+        Map<String, Object> poisonedFold = SourceStatisticsSerializer.overlayDeclaredSchemaOnStats(rawStats, Map.of(), Set.of("ip"));
+        SourceMetadata foldedMeta = new SimpleSourceMetadata(
+            ipSchema.attributes(),
+            "parquet",
+            "s3://b/*.parquet",
+            null,
+            null,
+            poisonedFold,
+            Map.of()
+        );
+        SplitDiscoveryContext noReconciledCtx = new SplitDiscoveryContext(
+            foldedMeta,
+            GlobExpander.fileListOf(List.of(entry), "s3://b/*.parquet"),
+            Map.of(entry.path(), new SchemaReconciliation.FileSchemaInfo(ipSchema, null, null, inferred)),
+            Map.of("schema_resolution", "first_file_wins"),
+            PartitionMetadata.EMPTY,
+            List.of(),
+            ipSchema,
+            null,
+            SegmentableFormatReader.DEFAULT_MAX_RECORD_BYTES,
+            () -> false,
+            declaredSpec
+        );
+        RangeAwareFormatReader noReconciledReader = createMockRangeReader(
+            List.of(new SplitRange(100, 500, rawStats)),
+            () -> {},
+            new AtomicInteger(),
+            false,
+            (from, to) -> from == DataType.LONG && to == DataType.IP
+        );
+        Map<String, Object> earlyStats = ((FileSplit) splitterFor(noReconciledReader).discoverSplits(noReconciledCtx).splits().get(0))
+            .statistics();
+        assertUnknownColumnStats(earlyStats, "ip", 2L);
+        assertNull(
+            "early-branch split must not claim 0 non-null values",
+            earlyStats.get(SourceStatisticsSerializer.columnValueCountKey("ip"))
+        );
+    }
+
     private static Map<String, Object> harvestStats(String column, long min, long max) {
         Map<String, Object> rawStats = new HashMap<>();
         rawStats.put(SourceStatisticsSerializer.STATS_ROW_COUNT, 2L);
@@ -9400,6 +9496,93 @@ public class FileSplitProviderTests extends ESTestCase {
     }
 
     /**
+     * Unfiltered LIMIT stops async planning once the first file's footer covers {@code rowLimit}
+     * without planning or emitting splits for trailing files.
+     */
+    public void testEagerPlanSplitsAsyncUnfilteredLimitStopsAtDemand() throws Exception {
+        AtomicInteger opened = new AtomicInteger();
+        SplitDiscoveryContext base = rangeAwareContext(12);
+        SplitDiscoveryResult result = discoverAsync(
+            rangeAwareProvider(countingRowCountReader(opened, 100), EsExecutors.DIRECT_EXECUTOR_SERVICE),
+            contextWithLimits(base, 2, 1, false)
+        );
+        assertEquals("dense file 0 covers LIMIT 1; trailing files must emit no splits", 1, result.splits().size());
+        assertEquals(1, opened.get());
+    }
+
+    /**
+     * All-cache-hit filtered LIMIT plans only wave 1 from cached footer ranges and emits whole-file
+     * splits for files at or past {@code planWave}.
+     */
+    public void testEagerPlanSplitsAsyncFilteredLimitWithAllCachedFootersEmitsWholeFileTail() throws Exception {
+        int files = 12;
+        int taskConcurrency = 2;
+        AtomicInteger opened = new AtomicInteger();
+        List<SplitRange> ranges = List.of(new SplitRange(0, 2000, Map.of(SourceStatisticsSerializer.STATS_ROW_COUNT, 100L)));
+        SplitDiscoveryResult result = discoverAsync(
+            rangeAwareProvider(
+                createMockRangeReader(ranges, opened::incrementAndGet, new AtomicInteger(), true),
+                EsExecutors.DIRECT_EXECUTOR_SERVICE
+            ),
+            contextWithFilteredLimit(files, taskConcurrency)
+        );
+        assertEquals("all-cache-hit wave 1 plus whole-file tail must emit one split per file", files, result.splits().size());
+        assertEquals("all files in wave 1 must be satisfied from cachedSplitRanges", 0, opened.get());
+    }
+
+    /**
+     * Guard against pre-filter row counts dropping tail files: even if {@code rowLimit} and
+     * {@code filteredLimit} are both supplied, async discovery matches sync and emits the whole-file tail.
+     */
+    public void testEagerPlanSplitsAsyncFilteredLimitWithRowLimitStillEmitsWholeFileTail() throws Exception {
+        int files = 12;
+        int taskConcurrency = 2;
+        AtomicInteger opened = new AtomicInteger();
+        FileSplitProvider provider = rangeAwareProvider(countingRowCountReader(opened, 100), EsExecutors.DIRECT_EXECUTOR_SERVICE);
+        SplitDiscoveryContext ctx = contextWithLimits(rangeAwareContext(files), taskConcurrency, 1, true);
+        SplitDiscoveryResult sync = provider.discoverSplits(ctx);
+        assertEquals(files, sync.splits().size());
+        assertEquals(taskConcurrency, opened.getAndSet(0));
+        SplitDiscoveryResult async = discoverAsync(provider, ctx);
+        assertEquals(files, async.splits().size());
+        assertEquals(taskConcurrency, opened.get());
+    }
+
+    private static SplitDiscoveryResult discoverAsync(FileSplitProvider provider, SplitDiscoveryContext ctx) throws Exception {
+        PlainActionFuture<SplitDiscoveryResult> future = new PlainActionFuture<>();
+        provider.discoverSplitsAsync(ctx, EsExecutors.DIRECT_EXECUTOR_SERVICE, future);
+        return future.actionGet(30, TimeUnit.SECONDS);
+    }
+
+    private static SplitDiscoveryContext contextWithLimits(
+        SplitDiscoveryContext base,
+        int taskConcurrency,
+        int rowLimit,
+        boolean filteredLimit
+    ) {
+        return new SplitDiscoveryContext(
+            base.metadata(),
+            base.fileList(),
+            base.schemaMap(),
+            base.config(),
+            base.partitionInfo(),
+            base.filterHints(),
+            base.querySchema(),
+            base.unifiedSchema(),
+            base.maxRecordBytes(),
+            base.isCancelled(),
+            base.declaredReadSpec(),
+            base.metadataColumnNames(),
+            base.retainedPartitionKeys(),
+            rowLimit,
+            null,
+            taskConcurrency,
+            TransportVersion.current(),
+            filteredLimit
+        );
+    }
+
+    /**
      * Text has no footer, so the filtered-LIMIT plan wave must not collapse files past
      * {@code taskConcurrency} into whole-file splits. Each CSV file large enough to range-split
      * still produces record-aligned macro splits: sequential {@code executor == null},
@@ -9518,6 +9701,60 @@ public class FileSplitProviderTests extends ESTestCase {
         FormatReader resolved = registry.byName("parquet").withConfig(Map.of());
         assertThat(resolved, instanceOf(RangeAwareFormatReader.class));
         assertEquals(2, FileSplitProvider.filteredLimitPlanWave(ctx, 8, resolved));
+    }
+
+    public void testFilteredLimitPlanWaveCoversPagedNonReducingUnboundedLimits() {
+        RangeAwareFormatReader parquet = countingRowCountReader(new AtomicInteger(), 10);
+        CsvFormatReader csv = new CsvFormatReader(
+            BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(NoopCircuitBreaker.INSTANCE).build()
+        );
+        FormatReader splittable = new CompressionDelegatingFormatReader(csv, new FakeSplittableCodec(new long[] { 0L }));
+        FormatReader gzip = new CompressionDelegatingFormatReader(csv, new GzipDecompressionCodec());
+
+        // Paged non-reducing LIMIT without usable RowBudget (e.g. MV_EXPAND | LIMIT): waves for range-aware & splittable.
+        SplitDiscoveryContext mvExpandPaged = pagedWaveContext(contextWithRowLimit(8, FormatReader.NO_LIMIT), FormatReader.NO_LIMIT);
+        assertEquals(2, FileSplitProvider.filteredLimitPlanWave(mvExpandPaged, 8, parquet));
+        assertEquals(2, FileSplitProvider.filteredLimitPlanWave(mvExpandPaged, 8, splittable));
+        assertEquals(8, FileSplitProvider.filteredLimitPlanWave(mvExpandPaged, 8, csv));
+        assertEquals(8, FileSplitProvider.filteredLimitPlanWave(mvExpandPaged, 8, gzip));
+        assertEquals(8, FileSplitProvider.filteredLimitPlanWave(mvExpandPaged, 8, null));
+
+        // Paged non-reducing LIMIT with error_mode: skip_row: RowBudget is unusable, so wave applies.
+        SplitDiscoveryContext skipRowPaged = pagedWaveContext(withConfig(contextWithRowLimit(8, 10), Map.of("error_mode", "skip_row")), 10);
+        assertEquals(2, FileSplitProvider.filteredLimitPlanWave(skipRowPaged, 8, parquet));
+
+        // Paged fail-fast LIMIT 10: RowBudget is usable, so no wave cap (budget stops once demand is covered).
+        SplitDiscoveryContext failFastLimitPaged = pagedWaveContext(contextWithRowLimit(8, 10), 10);
+        assertEquals(8, FileSplitProvider.filteredLimitPlanWave(failFastLimitPaged, 8, parquet));
+
+        // Paged reducing scan (STATS / SORT): never waves.
+        assertEquals(8, FileSplitProvider.filteredLimitPlanWave(mvExpandPaged.withReducingScan(true), 8, parquet));
+
+        // Non-paged eager without filteredLimit: never waves (even with skip_row or NO_LIMIT).
+        assertEquals(8, FileSplitProvider.filteredLimitPlanWave(skipRowPaged.withPagedListing(false), 8, parquet));
+    }
+
+    private static SplitDiscoveryContext pagedWaveContext(SplitDiscoveryContext base, int rowLimit) {
+        return new SplitDiscoveryContext(
+            base.metadata(),
+            base.fileList(),
+            base.schemaMap(),
+            base.config(),
+            base.partitionInfo(),
+            base.filterHints(),
+            base.querySchema(),
+            base.unifiedSchema(),
+            base.maxRecordBytes(),
+            base.isCancelled(),
+            base.declaredReadSpec(),
+            base.metadataColumnNames(),
+            base.retainedPartitionKeys(),
+            rowLimit,
+            null,
+            2,
+            TransportVersion.current(),
+            false
+        ).withPagedListing(true);
     }
 
     /**
@@ -10112,7 +10349,23 @@ public class FileSplitProviderTests extends ESTestCase {
         AtomicInteger discoverCalls,
         boolean serveCachedRanges
     ) {
+        return createMockRangeReader(ranges, onDiscover, discoverCalls, serveCachedRanges, null);
+    }
+
+    private static RangeAwareFormatReader createMockRangeReader(
+        List<SplitRange> ranges,
+        Runnable onDiscover,
+        AtomicInteger discoverCalls,
+        boolean serveCachedRanges,
+        @Nullable BiPredicate<DataType, DataType> extraDeclaredCoercions
+    ) {
         return new RangeAwareFormatReader() {
+
+            @Override
+            public boolean supportsDeclaredCoercion(DataType from, DataType to) {
+                return (extraDeclaredCoercions != null && extraDeclaredCoercions.test(from, to))
+                    || RangeAwareFormatReader.super.supportsDeclaredCoercion(from, to);
+            }
 
             @Override
             public Configured<FormatReader> withConfigTrackingConsumedKeys(Map<String, Object> config) {

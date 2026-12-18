@@ -74,7 +74,7 @@ final class ListExpander implements Releasable {
 
         Leaf(String name, ColumnDescriptor descriptor, PageReader pages, CircuitBreaker breaker, MissingElements missing) {
             this.name = name;
-            this.pages = new ChildPageReader(pages, descriptor, name, breaker, missing);
+            this.pages = new ChildPageReader(pages, descriptor, name, fileLocation, breaker, missing);
         }
 
         /** Takes the levels out of the next page; {@code false} after the last. Nothing decodes the values of this leaf. */
@@ -97,11 +97,9 @@ final class ListExpander implements Releasable {
                     }
                 }
             } catch (RuntimeException e) {
-                readFailed = true;
                 throw readFailure(e);
             }
             if (allPages && starts.size() == 0 && pages.allPagesRead() == false) {
-                readFailed = true;
                 throw endsEarly(this);
             }
             return starts.size();
@@ -109,10 +107,9 @@ final class ListExpander implements Releasable {
 
         RuntimeException readFailure(RuntimeException e) {
             // A decoder that runs off its buffer was given a page shorter than the page says: the file's fault, like bad levels.
-            RuntimeException cause = e instanceof BufferUnderflowException
-                ? new IllegalArgumentException("the page ends before its values", e)
-                : e;
-            return ParquetReadFailures.wrap(cause, "Failed to read Parquet column [" + name + "] in file [" + fileLocation + "]");
+            return pages.failure(
+                e instanceof BufferUnderflowException ? new IllegalArgumentException("the page ends before its values", e) : e
+            );
         }
 
         @Override
@@ -283,6 +280,8 @@ final class ListExpander implements Releasable {
     private final List<Child> children = new ArrayList<>();
     /** The leaf that drives the batches. */
     private final Leaf reference;
+    /** The leaves other than {@link #reference}, which are checked against it: children all, as it is a child when any is read. */
+    private final List<Child> otherChildren;
     /** The child read for each field of the plan that has one. */
     private final Child[] childOf;
 
@@ -335,6 +334,7 @@ final class ListExpander implements Releasable {
         this.childOf = new Child[plan.fields().size()];
         try {
             this.reference = readLeaves(pages, breaker, dropsFailed, coercionWarnings, informationalWarningSink);
+            this.otherChildren = children.stream().filter(child -> child != reference).toList();
             long expected = reference.pages.getTotalValueCount();
             for (Leaf child : leaves) {
                 if (allPages && child.pages.getTotalValueCount() != expected) {
@@ -410,13 +410,23 @@ final class ListExpander implements Releasable {
     }
 
     /**
-     * Moves to the next batch, of {@code maxEntries} entries or fewer; {@code false} after the last. It has fewer only to end
-     * where a row does, or with the row group: the pages of the file do not end a batch. A row is split over batches only
-     * when it has more entries than that.
+     * Moves to the next batch, of {@code maxEntries} entries or fewer; {@code false} after the last. It has fewer to end
+     * where a row does, or where a page of any child that is read does: the levels of every child are compared before a
+     * value is decoded, and no page is read before the values of the one before are decoded. A row is split over batches
+     * when it has more entries than that, or goes on in the next page of a child.
      */
     boolean nextBatch(int maxEntries) {
         assert maxEntries > 0;
         checkNoReadFailed();
+        try {
+            return advance(maxEntries);
+        } catch (RuntimeException e) {
+            readFailed = true;
+            throw e;
+        }
+    }
+
+    private boolean advance(int maxEntries) {
         // What is left of one page: where it ends before the batch is full, the batch is the smaller.
         int left = reference.entriesKnown();
         EntryBits starts = reference.pages.rowStarts();
@@ -434,14 +444,12 @@ final class ListExpander implements Releasable {
         }
         // The levels of every child are compared before a value is decoded, so the batch ends where a page of any child does.
         int inPages = left;
-        for (Child child : children) {
-            if (child != reference) {
-                int known = child.entriesKnown();
-                if (known == 0) {
-                    throw fewerEntries(child, 0);
-                }
-                inPages = Math.min(inPages, known);
+        for (Child child : otherChildren) {
+            int known = child.entriesKnown();
+            if (known == 0) {
+                throw fewerEntries(child, 0);
             }
+            inPages = Math.min(inPages, known);
         }
         int count = Math.min(maxEntries, inPages);
         if (continuesRow) {
@@ -473,11 +481,16 @@ final class ListExpander implements Releasable {
      */
     boolean hasMore() {
         checkNoReadFailed();
-        if (reference.entriesKnown() > 0) {
-            return true;
+        try {
+            if (reference.entriesKnown() > 0) {
+                return true;
+            }
+            checkEnd();
+            return false;
+        } catch (RuntimeException e) {
+            readFailed = true;
+            throw e;
         }
-        checkEnd();
-        return false;
     }
 
     /** After the last entry. With only the first pages, the rows and the pages after them are not here to check. */
@@ -486,13 +499,11 @@ final class ListExpander implements Releasable {
             return;
         }
         // The reference read on to find no page left. A page that another leaf still has is past that leaf's count.
-        for (Leaf leaf : leaves) {
-            if (leaf != reference) {
-                try {
-                    leaf.readOn();
-                } catch (RuntimeException e) {
-                    throw leaf.readFailure(e);
-                }
+        for (Leaf leaf : otherChildren) {
+            try {
+                leaf.readOn();
+            } catch (RuntimeException e) {
+                throw leaf.readFailure(e);
             }
         }
         if (rowsRead != rowsInGroup) {
@@ -517,15 +528,30 @@ final class ListExpander implements Releasable {
     }
 
     /**
-     * Reads the children of the batch.
+     * Reads the children of a batch that starts rows.
      *
      * @param keptRows  ascending positions, among the {@link #rows} of the batch, of the ones to keep. Not read when all or
-     *                  none are kept. A batch that continues a row follows what was decided for the row.
+     *                  none are kept.
      * @param keptCount how many rows are kept
      */
     Expanded read(@Nullable int[] keptRows, int keptCount, BlockFactory blockFactory) {
         checkNoReadFailed();
-        boolean keepsAll = continuesRow ? lastRowKept : keptCount == rows;
+        assert continuesRow == false : "a batch that continues a row is the rest of that row";
+        assert keptRows != null || keptCount == 0 || keptCount == rows : "[" + keptCount + "] of [" + rows + "] rows";
+        boolean keepsAll = keptCount == rows;
+        lastRowKept = keepsAll || (keptCount > 0 && keptRows[keptCount - 1] == rows - 1);
+        return readBatch(rowOf -> keepsAll ? allEntries(rowOf) : entriesOf(keptRows, keptCount, rowOf), blockFactory);
+    }
+
+    /** Reads the children of a batch that holds more of the last batch's last row: all of it when that row is kept, else none. */
+    Expanded readRestOfRow(BlockFactory blockFactory) {
+        checkNoReadFailed();
+        assert continuesRow : "a batch that starts rows is read with the rows to keep";
+        return readBatch(rowOf -> lastRowKept ? KeptEntries.of(null, entries, entries) : KeptEntries.None.NONE, blockFactory);
+    }
+
+    /** @param keep the entries to keep, given {@code rowOf} to fill for each of them with its place among the kept rows */
+    private Expanded readBatch(Function<int[], KeptEntries> keep, BlockFactory blockFactory) {
         long rowBytes = (long) entries * Integer.BYTES;
         failed.clear();
         Block[] blocks = new Block[plan.fields().size()];
@@ -535,10 +561,10 @@ final class ListExpander implements Releasable {
         breaker.addEstimateBytesAndMaybeBreak(rowBytes, ROWS_LABEL);
         try {
             int[] rowOf = new int[entries];
-            KeptEntries kept = keepsAll ? allEntries(rowOf) : continuesRow ? KeptEntries.None.NONE : entriesOf(keptRows, keptCount, rowOf);
+            KeptEntries kept = keep.apply(rowOf);
             // The levels of the batch first, of every child, and every check of them: no value of a damaged file is decoded or
             // converted, so none fails the read in another way or warns.
-            children.forEach(this::checkLevels);
+            otherChildren.forEach(this::checkLevels);
             plan.sharedStructs().forEach(this::checkSharedStruct);
             checkListsWithoutElements();
             for (Child child : children) {
@@ -548,9 +574,6 @@ final class ListExpander implements Releasable {
                 Block inFile = blocks[child.slot];
                 blocks[child.slot] = null;
                 blocks[child.slot] = child.convert(inFile, blockFactory);
-            }
-            if (continuesRow == false) {
-                lastRowKept = keepsAll || (keptCount > 0 && keptRows[keptCount - 1] == rows - 1);
             }
             // Counted before the failed elements are taken out, while each still has its row.
             int rowsLosingElements = 0;
@@ -594,9 +617,7 @@ final class ListExpander implements Releasable {
 
     /** Every entry of the batch, and in {@code rowOf} the row of each. */
     private KeptEntries allEntries(int[] rowOf) {
-        if (continuesRow == false) {
-            reference.pages.rowStarts().rowOfEach(rowOf, entries);
-        }
+        reference.pages.rowStarts().rowOfEach(rowOf, entries);
         return KeptEntries.of(null, entries, entries);
     }
 
@@ -627,9 +648,6 @@ final class ListExpander implements Releasable {
      * with the reference's. The pages are the ones its values are decoded from afterwards: the levels are not read twice.
      */
     private void checkLevels(Child child) {
-        if (child == reference) {
-            return;
-        }
         int known = child.pages.rowStarts().size();
         if (known < entries) {
             throw fewerEntries(child, known);
@@ -697,9 +715,6 @@ final class ListExpander implements Releasable {
      * where the other has none, or that the list is null where the other has an empty one or a null element.
      */
     private void checkMissingElements(Child child) {
-        if (child == reference) {
-            return;
-        }
         MissingElements expected = reference.pages.missing();
         MissingElements missing = child.pages.missing();
         int entry = missing.firstDifference(expected, entries);

@@ -117,6 +117,21 @@ public class AnalyzerNestedExpandDatasetTests extends AnalyzerTestCase {
         parts()
     );
 
+    /** One instance of a non-nullable list, used both as a column and inside the element of another. */
+    private static final DatasetField SHARED = DatasetField.list("parts", false, struct(DatasetField.value("pn", KEYWORD, false)));
+    private static final List<DatasetField> DS_SHARED = List.of(
+        DatasetField.value("id", KEYWORD, false),
+        DatasetField.list("items", true, struct(DatasetField.value("sku", KEYWORD, true), SHARED)),
+        SHARED
+    );
+
+    /** A top-level list whose name is the path of a list inside another column. */
+    private static final List<DatasetField> DS_COLLIDE = List.of(
+        DatasetField.value("id", KEYWORD, false),
+        DatasetField.list("items", true, struct(DatasetField.value("sku", KEYWORD, true), parts())),
+        DatasetField.list("items.parts", true, struct(DatasetField.value("pn", KEYWORD, true)))
+    );
+
     private static DatasetField parts() {
         return DatasetField.list("parts", true, struct(DatasetField.value("pn", KEYWORD, true)));
     }
@@ -336,6 +351,24 @@ public class AnalyzerNestedExpandDatasetTests extends AnalyzerTestCase {
         AnalyzerNestedExpandTests.assertConsistent(plan);
     }
 
+    /**
+     * A source may describe two lists with one field instance. Where a list sits is what makes it a second level, not which
+     * object describes it.
+     */
+    public void testTwoListsFromOneFieldInstance() {
+        DatasetNestedExpand parts = expand(analyze("FROM ds_shared | NESTED_EXPAND items | NESTED_EXPAND parts"));
+        assertThat(names(parts.expanded()), contains("parts.pn"));
+    }
+
+    /**
+     * A top-level list may be named like the path of a list inside another column. It is still its own column, and a rename
+     * leaves it one, so expanding it is not a second level.
+     */
+    public void testTopLevelListNamedLikeAPathInsideAnother() {
+        DatasetNestedExpand p = expand(analyze("FROM ds_collide | RENAME items.parts AS p | NESTED_EXPAND items | NESTED_EXPAND p"));
+        assertThat(names(p.expanded()), contains("p.pn"));
+    }
+
     /** A list in the element that looks the same does not make this one a second level. */
     public void testTwoListsWithEqualFields() {
         DatasetNestedExpand parts = expand(analyze("FROM ds_dots | NESTED_EXPAND items | NESTED_EXPAND parts"));
@@ -485,7 +518,11 @@ public class AnalyzerNestedExpandDatasetTests extends AnalyzerTestCase {
                     new ExternalSourceSpec(PATH, config("ds")),
                     resolvedSource(DS),
                     new ExternalSourceSpec(PATH, config("ds_dots")),
-                    resolvedSource(DS_DOTS)
+                    resolvedSource(DS_DOTS),
+                    new ExternalSourceSpec(PATH, config("ds_shared")),
+                    resolvedSource(DS_SHARED),
+                    new ExternalSourceSpec(PATH, config("ds_collide")),
+                    resolvedSource(DS_COLLIDE)
                 )
             )
         ).buildAnalyzer().analyze(plan);

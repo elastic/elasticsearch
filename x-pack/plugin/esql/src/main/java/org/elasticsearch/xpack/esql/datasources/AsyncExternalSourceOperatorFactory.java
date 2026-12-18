@@ -1914,6 +1914,22 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
     }
 
     /**
+     * Checks {@link #noFurtherCandidates()} and closes any paged {@link ExternalSliceQueue}
+     * immediately so TopN dominance or satisfied LIMIT drops prefetches and refunds page leases
+     * without waiting for the last driver operator close. Must not be called while holding
+     * {@code sliceQueue}'s monitor or {@code this} monitor.
+     */
+    private boolean stopIfNoFurtherCandidates() {
+        if (noFurtherCandidates() == false) {
+            return false;
+        }
+        if (sliceQueue != null) {
+            sliceQueue.close();
+        }
+        return true;
+    }
+
+    /**
      * Row cap to hand a reader that is about to open a unit already gated by
      * {@link #noFurtherCandidates()}. Strict pushed LIMIT may prefetch-clip at
      * {@code remaining()}. Non-strict policies ({@code skip_row}) pass
@@ -2013,7 +2029,7 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
         }
         ActionListener<Void> started = ActionListener.runAfter(finishBuffer, this::onFilteredLimitProducerFinished);
         ParkedProducer candidate = new ParkedProducer(state, finishBuffer);
-        FilteredLimitReaderRamp.Submit submit = readerRamp.submit(candidate, noFurtherCandidates() || state.buffer.noMoreInputs());
+        FilteredLimitReaderRamp.Submit submit = readerRamp.submit(candidate, stopIfNoFurtherCandidates() || state.buffer.noMoreInputs());
         switch (submit) {
             case START -> {
                 try {
@@ -2053,7 +2069,7 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
      * accept no new hits start the rest at once.
      */
     private void maybeRampAfterUnit(ProducerState state) {
-        if (filteredLimitRamp() == false || noFurtherCandidates()) {
+        if (filteredLimitRamp() == false || stopIfNoFurtherCandidates()) {
             return;
         }
         // A pushed LIMIT is charged in deliverPage. An observed one is not until LimitOperator sees the page:
@@ -2422,7 +2438,7 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
                         }
                         SubscribableListener<Void> refill = state.refillSignal;
                         state.refillSignal = null;
-                        if (refill == null || noFurtherCandidates() || state.buffer.noMoreInputs()) {
+                        if (refill == null || stopIfNoFurtherCandidates() || state.buffer.noMoreInputs()) {
                             state.buffer.commitInFlightBytes();
                             snapshotFormatReaderStatus(state);
                             completeProducer(state, completionListener);
@@ -2645,7 +2661,7 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
             if (state.producerFinished.get()) {
                 return DrainResult.DONE;
             }
-            if (noFurtherCandidates()) {
+            if (stopIfNoFurtherCandidates()) {
                 return DrainResult.DONE;
             }
             if (buffer.noMoreInputs()) {
@@ -2691,7 +2707,7 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
                 pages.revokeOvershootOnPark();
                 return parkUntilReadyWithPage(space, page, state, completionListener);
             }
-            if (buffer.noMoreInputs() || noFurtherCandidates()) {
+            if (buffer.noMoreInputs() || stopIfNoFurtherCandidates()) {
                 page.releaseBlocks();
                 return DrainResult.DONE;
             }
@@ -2773,7 +2789,7 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
         state.buffer.waitForReadyOrFinished(signal).addListener(ActionListener.wrap(v -> {
             boolean consumed = false;
             try {
-                if (state.buffer.noMoreInputs() || noFurtherCandidates()) {
+                if (state.buffer.noMoreInputs() || stopIfNoFurtherCandidates()) {
                     consumed = true;
                     page.releaseBlocks();
                 } else {
@@ -2963,7 +2979,7 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
 
     private boolean advanceToNextUnitUnguarded(ProducerState state) throws IOException {
         while (true) {
-            if (noFurtherCandidates()) {
+            if (stopIfNoFurtherCandidates()) {
                 return false;
             }
             if (state.buffer.noMoreInputs()) {
@@ -3000,7 +3016,7 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
      * disagree. Always calling {@link ExternalSliceQueue#refill} here would skip the quiesce wait.
      */
     private void maybeStartRefill(ProducerState state) {
-        if (noFurtherCandidates() || state.buffer.noMoreInputs()) {
+        if (stopIfNoFurtherCandidates() || state.buffer.noMoreInputs()) {
             return;
         }
         ExternalSliceQueue.ListingState listing = state.queue.listingState();
@@ -3053,7 +3069,7 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
         class Arm implements ActionListener<Void> {
             @Override
             public void onResponse(Void ignored) {
-                if (state.buffer.noMoreInputs() || noFurtherCandidates()) {
+                if (state.buffer.noMoreInputs() || stopIfNoFurtherCandidates()) {
                     done.onResponse(null);
                     return;
                 }
@@ -3113,14 +3129,14 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
      */
     private boolean openNextSliceQueueLeaf(ProducerState state) throws IOException {
         if (batchReadCapable && state.leaves == null) {
-            if (noFurtherCandidates()) {
+            if (stopIfNoFurtherCandidates()) {
                 return false;
             }
             return openNextBatch(state);
         }
         ExternalSplit leaf;
         while (true) {
-            if (noFurtherCandidates()) {
+            if (stopIfNoFurtherCandidates()) {
                 return false;
             }
             if (state.leaves == null || state.leafIndex >= state.leaves.size()) {
@@ -3411,7 +3427,7 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
      * this method is currently never entered.
      */
     private boolean openNextBatch(ProducerState state) throws IOException {
-        if (noFurtherCandidates()) {
+        if (stopIfNoFurtherCandidates()) {
             return false;
         }
         int remaining = state.queue.remaining();

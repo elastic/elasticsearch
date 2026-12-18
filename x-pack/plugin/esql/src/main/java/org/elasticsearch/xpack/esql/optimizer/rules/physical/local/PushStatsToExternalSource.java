@@ -22,14 +22,18 @@ import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
 import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.datasources.FormatReaderRegistry;
+import org.elasticsearch.xpack.esql.datasources.ListingContinuation;
+import org.elasticsearch.xpack.esql.datasources.PagedStatsFoldSpec;
 import org.elasticsearch.xpack.esql.datasources.pushdown.PushdownLiteralConversion;
 import org.elasticsearch.xpack.esql.datasources.pushdown.PushdownPredicates;
 import org.elasticsearch.xpack.esql.datasources.spi.AggregatePushdownSupport;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalSplit;
 import org.elasticsearch.xpack.esql.datasources.spi.FilterPushdownSupport;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReader;
+import org.elasticsearch.xpack.esql.datasources.spi.RangeAwareFormatReader;
 import org.elasticsearch.xpack.esql.datasources.spi.SplitStats;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.AggregateFunction;
+import org.elasticsearch.xpack.esql.expression.function.aggregate.Count;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.Max;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.Min;
 import org.elasticsearch.xpack.esql.expression.predicate.Predicates;
@@ -147,9 +151,11 @@ public class PushStatsToExternalSource extends PhysicalOptimizerRules.Parameteri
         }
 
         // Stats describe the splits currently on the plan. A ListingContinuation means later pages
-        // exist, so folding now would answer COUNT/MIN/MAX from page 1 only.
+        // exist, so folding at plan time would answer COUNT/MIN/MAX from page 1 only. Instead, stamp
+        // eligibility for runtime footer-stats folding in ExternalSliceQueue when strictly unfiltered
+        // ungrouped COUNT/MIN/MAX qualifies.
         if (externalExec.listingContinuation() != null) {
-            return aggregateExec;
+            return stampPagedStatsFoldIfEligible(aggregateExec, externalExec, aliasReplacedBy, filterCondition, mode, formatReader);
         }
 
         // Per-aggregate WHERE (COUNT(*) WHERE x) is not the query FilterExec. MATCH of a covering
@@ -226,7 +232,7 @@ public class PushStatsToExternalSource extends PhysicalOptimizerRules.Parameteri
         // externalExec.fileList() is UNRESOLVED, so COUNT(partition_col) would otherwise fold to 0 there.
         Set<String> pathDerivedColumns = externalExec.partitionColumnNames();
         ExternalSourceAggregatePushdown.FilteredStats filteredStats = null;
-        org.elasticsearch.xpack.esql.datasources.spi.SplitStats stats;
+        SplitStats stats;
         if (filterForClassification != null) {
             filteredStats = ExternalSourceAggregatePushdown.resolveFilteredStats(
                 externalExec,
@@ -260,19 +266,9 @@ public class PushStatsToExternalSource extends PhysicalOptimizerRules.Parameteri
             return aggregateExec;
         }
         List<? extends NamedExpression> aggregates = aggregateExec.aggregates();
-
-        // Resolve each aggregate's alias children back to the source columns once (identity for the direct
-        // ExternalSourceExec shape), so both the format type-gate below and the value loop see the true columns.
-        List<Expression> resolvedAggExprs = new ArrayList<>(aggregates.size());
-        for (NamedExpression agg : aggregates) {
-            if (agg instanceof Alias == false) {
-                return aggregateExec;
-            }
-            Expression aggExpr = ((Alias) agg).child();
-            if (aliasReplacedBy.isEmpty() == false) {
-                aggExpr = aggExpr.transformDown(ReferenceAttribute.class, r -> aliasReplacedBy.resolve(r, r));
-            }
-            resolvedAggExprs.add(aggExpr);
+        List<Expression> resolvedAggExprs = resolveAliasedAggregates(aggregates, aliasReplacedBy);
+        if (resolvedAggExprs == null) {
+            return aggregateExec;
         }
 
         // Consult the format's declared aggregate pushability before touching stats — each pushdown path (this
@@ -302,7 +298,8 @@ public class PushStatsToExternalSource extends PhysicalOptimizerRules.Parameteri
                 implicitNullsForAbsentColumn,
                 pathDerivedColumns
             );
-            if (value == null && noValuesExtremum(aggExpr, stats, pathDerivedColumns, sourceOutput) == false) {
+            if (value == null
+                && ExternalSourceAggregatePushdown.noValuesExtremum(aggExpr, stats, pathDerivedColumns, sourceOutput) == false) {
                 return aggregateExec;
             }
             values.add(value);
@@ -333,37 +330,94 @@ public class PushStatsToExternalSource extends PhysicalOptimizerRules.Parameteri
         return new LocalSourceExec(aggregateExec.source(), outputAttrs, LocalSupplier.of(new Page(blocks)));
     }
 
-    /**
-     * {@code true} when {@code MIN}/{@code MAX} over {@code stats} is SQL null: the split has no rows, or the
-     * column was observed and every value is null. An absent column on a non-empty split is not this case
-     * (the stat may simply be unharvested). The field must be a source attribute: a computed alias can share
-     * the column's name ({@code EVAL age = COALESCE(age, 0)}) and must not inherit its null count.
-     * A null from {@code resolveFromStats} is otherwise "do not fold".
-     */
-    private static boolean noValuesExtremum(
-        Expression aggExpr,
-        SplitStats stats,
-        Set<String> pathDerivedColumns,
-        AttributeSet sourceOutput
+    private static List<Expression> resolveAliasedAggregates(
+        List<? extends NamedExpression> aggregates,
+        AttributeMap<Attribute> aliasReplacedBy
     ) {
-        Expression field = switch (aggExpr) {
-            case Min min -> min.field();
-            case Max max -> max.field();
-            default -> null;
-        };
-        if (field instanceof Attribute ref) {
-            if (PushdownPredicates.isVirtualColumn(ref) || pathDerivedColumns.contains(ref.name())) {
-                return false;
+        List<Expression> resolved = new ArrayList<>(aggregates.size());
+        for (NamedExpression agg : aggregates) {
+            if (agg instanceof Alias == false) {
+                return null;
             }
-            if (stats.rowCount() == 0) {
+            Expression aggExpr = ((Alias) agg).child();
+            if (aliasReplacedBy.isEmpty() == false) {
+                aggExpr = aggExpr.transformDown(ReferenceAttribute.class, r -> aliasReplacedBy.resolve(r, r));
+            }
+            resolved.add(aggExpr);
+        }
+        return resolved;
+    }
+
+    /**
+     * Stamps {@link PagedStatsFoldSpec} on {@link ListingContinuation} when an ungrouped unfiltered
+     * {@code COUNT}/{@code MIN}/{@code MAX} over a footer-capable paged continuation is eligible for
+     * runtime folding in {@code ExternalSliceQueue}.
+     */
+    private static PhysicalPlan stampPagedStatsFoldIfEligible(
+        AggregateExec aggregateExec,
+        ExternalSourceExec externalExec,
+        AttributeMap<Attribute> aliasReplacedBy,
+        Expression filterCondition,
+        AggregatorMode mode,
+        FormatReader formatReader
+    ) {
+        ListingContinuation continuation = externalExec.listingContinuation();
+        if (continuation == null
+            || continuation.pagedStatsFoldSpec() != null
+            || formatReader instanceof RangeAwareFormatReader == false
+            || mode != AggregatorMode.INITIAL
+            || filterCondition != null
+            || aggregateExec.groupings().isEmpty() == false
+            || hasScanOnlyPushedPredicates(externalExec, null, formatReader)) {
+            return aggregateExec;
+        }
+        List<? extends NamedExpression> aggregates = aggregateExec.aggregates();
+        if (aggregates.isEmpty()) {
+            return aggregateExec;
+        }
+        List<Expression> resolvedAggExprs = resolveAliasedAggregates(aggregates, aliasReplacedBy);
+        if (resolvedAggExprs == null) {
+            return aggregateExec;
+        }
+        Set<String> pathDerivedColumns = externalExec.partitionColumnNames();
+        AttributeSet sourceOutput = externalExec.outputSet();
+        List<DataType> dataTypes = new ArrayList<>(resolvedAggExprs.size());
+        for (Expression aggExpr : resolvedAggExprs) {
+            if (aggExpr instanceof AggregateFunction af && af.hasFilter()) {
+                return aggregateExec;
+            }
+            boolean supportedKind = (aggExpr instanceof Count c && c.parameters().isEmpty())
+                || (aggExpr instanceof Min min && min.field() instanceof Attribute)
+                || (aggExpr instanceof Max max && max.field() instanceof Attribute);
+            if (supportedKind == false
+                || referencesOutsideSource(aggExpr, sourceOutput)
+                || referencesVirtualColumn(aggExpr)
+                || referencesAnyColumn(aggExpr, pathDerivedColumns)) {
+                return aggregateExec;
+            }
+            dataTypes.add(((AggregateFunction) aggExpr).dataType());
+        }
+        if (formatReader.aggregatePushdownSupport()
+            .canPushAggregates(resolvedAggExprs, List.of()) != AggregatePushdownSupport.Pushability.YES) {
+            return aggregateExec;
+        }
+        PagedStatsFoldSpec spec = new PagedStatsFoldSpec(
+            resolvedAggExprs,
+            dataTypes,
+            formatReader.aggregatePushdownSupport().appliesImplicitNullsForAbsentColumn(),
+            pathDerivedColumns,
+            sourceOutput
+        );
+        PhysicalPlan newChild = aggregateExec.child()
+            .transformUp(ExternalSourceExec.class, e -> e.withListingContinuation(continuation.withPagedStatsFoldSpec(spec)));
+        return aggregateExec.replaceChild(newChild);
+    }
+
+    private static boolean referencesAnyColumn(Expression expr, Set<String> columnNames) {
+        for (Attribute ref : expr.references()) {
+            if (columnNames.contains(ref.name())) {
                 return true;
             }
-            // Identity, not name: EVAL age = COALESCE(age, 0) reuses the name and is not this column.
-            if (sourceOutput.contains(ref) == false || stats.hasColumn(ref.name()) == false) {
-                return false;
-            }
-            long nulls = stats.columnNullCount(ref.name());
-            return nulls >= 0 && nulls == stats.rowCount();
         }
         return false;
     }

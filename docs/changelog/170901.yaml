@@ -1,0 +1,5 @@
+area: ES|QL
+issues: []
+pr: 170901
+summary: Fold paged footer stats for external STATS
+type: enhancement

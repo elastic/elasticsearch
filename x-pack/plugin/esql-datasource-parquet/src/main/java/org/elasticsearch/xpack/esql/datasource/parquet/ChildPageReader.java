@@ -15,6 +15,7 @@ import org.apache.parquet.column.page.DataPageV1;
 import org.apache.parquet.column.page.DataPageV2;
 import org.apache.parquet.column.page.DictionaryPage;
 import org.apache.parquet.column.page.PageReader;
+import org.apache.parquet.io.ParquetDecodingException;
 import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Releasable;
@@ -50,15 +51,29 @@ final class ChildPageReader implements PageReader, Releasable {
     /** Whether the list inside the element had no entry at the last level read, for the first level of the next word. */
     private long lastWithoutInnerEntry;
 
+    private final String name;
+    private final String fileLocation;
+
     /** @param missing what the definition levels of each page say of the list and its element; closed with this */
-    ChildPageReader(PageReader pages, ColumnDescriptor descriptor, String name, CircuitBreaker breaker, MissingElements missing) {
+    ChildPageReader(
+        PageReader pages,
+        ColumnDescriptor descriptor,
+        String name,
+        String fileLocation,
+        CircuitBreaker breaker,
+        MissingElements missing
+    ) {
         assert descriptor.getMaxRepetitionLevel() >= 1 : name + " is not below a list";
         this.pages = pages;
         this.descriptor = descriptor;
+        this.name = name;
+        this.fileLocation = fileLocation;
         this.totalLevels = pages.getTotalValueCount();
         this.rowStarts = new EntryBits(breaker);
         this.missing = missing;
-        boolean innerList = descriptor.getMaxRepetitionLevel() > 1;
+        // The plan says whether the leaf is in a list of the element, and the levels say where that list has entries.
+        boolean innerList = missing.knowsInnerList();
+        assert innerList == descriptor.getMaxRepetitionLevel() > 1 : name + " in an inner list is " + innerList;
         this.rows = new Levels("repetition", innerList ? new int[] { 1, 2 } : new int[] { 1 }, breaker);
         this.entries = innerList ? Entries.AROUND_AN_INNER_LIST : Entries.ALL;
     }
@@ -84,7 +99,32 @@ final class ChildPageReader implements PageReader, Releasable {
 
     @Override
     public DictionaryPage readDictionaryPage() {
-        return pages.readDictionaryPage();
+        try {
+            return pages.readDictionaryPage();
+        } catch (RuntimeException e) {
+            throw failure(e);
+        }
+    }
+
+    /**
+     * A failure to read this leaf, with the column and the file in its message, of a kind that {@link ParquetReadFailures#wrap}
+     * gives back as it is. Its levels, its pages and the values decoded from them all fail through this.
+     */
+    RuntimeException failure(Exception failure) {
+        String context = "Failed to read Parquet column [" + name + "] in file [" + fileLocation + "]";
+        Throwable e = ParquetReadFailures.unwrapJoin(failure);
+        return switch (e) {
+            case ParquetReadFailures.Placed placed when e instanceof RuntimeException complete -> complete;
+            case IllegalArgumentException damaged -> new ListExpansionException(
+                context + ": " + ParquetReadFailures.detailOf(damaged),
+                damaged
+            );
+            case ParquetDecodingException undecodable -> new ListDecodingException(
+                context + ": " + ParquetReadFailures.detailOf(undecodable),
+                undecodable
+            );
+            default -> ParquetReadFailures.wrap(e, context);
+        };
     }
 
     @Override
@@ -98,7 +138,13 @@ final class ChildPageReader implements PageReader, Releasable {
      */
     @Override
     public DataPage readPage() {
-        return flattened(pages.readPage());
+        DataPage page;
+        try {
+            page = pages.readPage();
+        } catch (RuntimeException e) {
+            throw failure(e);
+        }
+        return flattened(page);
     }
 
     @Nullable
@@ -113,7 +159,7 @@ final class ChildPageReader implements PageReader, Releasable {
                 default -> throw new IllegalArgumentException("Unexpected page type: " + page.getClass().getName());
             };
         } catch (IOException | IllegalArgumentException e) {
-            throw ParquetReadFailures.wrap(e, "Failed to read the levels");
+            throw failure(e);
         }
     }
 
@@ -186,13 +232,7 @@ final class ChildPageReader implements PageReader, Releasable {
                 if (levelsRead == 0 && left == count && w == 0 && (entry & 1L) == 0) {
                     throw new IllegalArgumentException("the row group starts inside a list of an element");
                 }
-                // A level that is no entry goes on in a list inside the element, which must have an entry there and before.
-                long goesOn = ~entry & (-1L >>> -bits);
-                long without = missing.withoutInnerEntry(w);
-                if ((goesOn & (without | (without << 1) | lastWithoutInnerEntry)) != 0) {
-                    throw new IllegalArgumentException("a list inside an element goes on where it has no entry");
-                }
-                lastWithoutInnerEntry = (without >>> (bits - 1)) & 1L;
+                lastWithoutInnerEntry = entries.lastWithoutInnerEntry(entry, missing.withoutInnerEntry(w), lastWithoutInnerEntry, bits);
                 rowStarts.appendSelected(rows.word(0, w), entry);
                 missing.append(w, entry);
             }
@@ -212,6 +252,11 @@ final class ChildPageReader implements PageReader, Releasable {
             long word(Levels repetition, int index, int count) {
                 return -1L >>> -count;
             }
+
+            @Override
+            long lastWithoutInnerEntry(long entries, long without, long last, int count) {
+                return 0;
+            }
         },
         /** A level above 1 continues an element's inner list, and is no entry of the expanded one. */
         AROUND_AN_INNER_LIST {
@@ -219,10 +264,30 @@ final class ChildPageReader implements PageReader, Releasable {
             long word(Levels repetition, int index, int count) {
                 return repetition.word(1, index);
             }
+
+            @Override
+            long lastWithoutInnerEntry(long entries, long without, long last, int count) {
+                // A level that is no entry goes on in the list inside the element, which must have an entry there and before.
+                long goesOn = ~entries & (-1L >>> -count);
+                if ((goesOn & (without | (without << 1) | last)) != 0) {
+                    throw new IllegalArgumentException("a list inside an element goes on where it has no entry");
+                }
+                return (without >>> (count - 1)) & 1L;
+            }
         };
 
         /** The {@code index}th 64 levels of the chunk, of which it has {@code count}. */
         abstract long word(Levels repetition, int index, int count);
+
+        /**
+         * Checks 64 levels, of which {@code count} are read, against the list inside the element, when the leaf is in one.
+         *
+         * @param entries which of them are entries
+         * @param without at which of them that list has no entry
+         * @param last    whether it had none at the level before these
+         * @return whether it has none at the last of these
+         */
+        abstract long lastWithoutInnerEntry(long entries, long without, long last, int count);
     }
 
     /**

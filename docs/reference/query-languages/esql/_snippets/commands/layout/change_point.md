@@ -1,8 +1,3 @@
-```yaml {applies_to}
-serverless: ga
-stack: preview =9.1, ga 9.2+
-```
-
 :::{note}
 The `CHANGE_POINT` command requires a [platinum license](https://www.elastic.co/subscriptions).
 :::

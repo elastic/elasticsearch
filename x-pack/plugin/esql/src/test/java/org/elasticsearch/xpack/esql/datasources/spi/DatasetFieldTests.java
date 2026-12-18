@@ -342,6 +342,7 @@ public class DatasetFieldTests extends ESTestCase {
         DatasetField meta = DatasetField.struct("meta", true, Map.of("code", DatasetField.value("code", DataType.KEYWORD, true)));
         DatasetField items = DatasetField.list("items", true, meta);
         assertTrue(items.isListOfStructs());
+        assertTrue(items.isCollection());
         assertFalse(items.childFields().isEmpty());
         for (DatasetField other : List.of(
             items.element(),
@@ -351,6 +352,7 @@ public class DatasetFieldTests extends ESTestCase {
             LONG_VALUE
         )) {
             assertFalse(other.name(), other.isListOfStructs());
+            assertFalse(other.name(), other.isCollection());
             assertTrue(other.name(), other.childFields().isEmpty());
             assertNull(other.name(), other.childType("code"));
         }

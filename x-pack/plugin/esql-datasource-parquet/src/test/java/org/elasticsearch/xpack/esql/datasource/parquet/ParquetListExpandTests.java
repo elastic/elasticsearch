@@ -13,6 +13,7 @@ import org.apache.parquet.column.ParquetProperties.WriterVersion;
 import org.apache.parquet.conf.PlainParquetConfiguration;
 import org.apache.parquet.example.data.Group;
 import org.apache.parquet.example.data.simple.SimpleGroupFactory;
+import org.apache.parquet.filter.UnboundRecordFilter;
 import org.apache.parquet.filter2.compat.FilterCompat;
 import org.apache.parquet.filter2.predicate.FilterApi;
 import org.apache.parquet.filter2.predicate.FilterPredicate;
@@ -70,7 +71,9 @@ import org.elasticsearch.xpack.esql.datasources.spi.FormatReader;
 import org.elasticsearch.xpack.esql.datasources.spi.RangeReadContext;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageObject;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
+import org.elasticsearch.xpack.esql.expression.function.scalar.ip.CIDRMatch;
 import org.elasticsearch.xpack.esql.expression.predicate.logical.And;
+import org.elasticsearch.xpack.esql.expression.predicate.logical.Not;
 import org.elasticsearch.xpack.esql.expression.predicate.logical.Or;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.Equals;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.GreaterThanOrEqual;
@@ -165,7 +168,7 @@ public class ParquetListExpandTests extends ESTestCase {
                 }
             }
             List<String> expected = expected(rows, columns, keep);
-            int limit = randomBoolean() ? FormatReader.NO_LIMIT : between(1, expected.size() + 5);
+            int limit = randomBoolean() ? FormatReader.NO_LIMIT : between(0, expected.size() + 5);
             if (limit != FormatReader.NO_LIMIT) {
                 expected = expected.subList(0, Math.min(limit, expected.size()));
             }
@@ -230,6 +233,10 @@ public class ParquetListExpandTests extends ESTestCase {
         warnings.clear();
         FormatReader pruned = reader().withPruningConditions(List.of(equalsId(1000)));
         assertEquals(List.of(), read(pruned, storage(file), context(List.of(), 7)));
+        assertEquals(List.of(), warnings);
+        // The same when the read has columns to decode.
+        FormatReader prunedChild = reader(X).withPruningConditions(List.of(equalsId(1000)));
+        assertEquals(List.of(), read(prunedChild, storage(file), context(List.of("id", "items.x"), 7)));
         assertEquals(List.of(), warnings);
     }
 
@@ -1351,7 +1358,9 @@ public class ParquetListExpandTests extends ESTestCase {
         Exception e = expectThrows(Exception.class, () -> read(reader, storage(file), strict));
         assertThat(ExceptionsHelper.stackTrace(e), containsString("[items.x]"));
         FormatReadContext permissive = contextBuilder(columns, 4).errorPolicy(ErrorPolicy.PERMISSIVE).build();
-        assertEquals(20, read(reader, storage(file), permissive).size());
+        // The child that cannot be converted reads null, and the other keeps its values.
+        List<String> nulls = IntStream.range(0, 20).mapToObj(i -> i % 2 == 0 ? "null,a" : "null,b").toList();
+        assertEquals(nulls, read(reader, storage(file), permissive));
         assertThat(warnings, hasItem(containsString("items.x")));
         // The file is dropped, and is its ten rows in the budget.
         assertEquals(List.of(), read(reader, storage(file), contextBuilder(columns, 4).errorPolicy(new ErrorPolicy(10, false)).build()));
@@ -1364,6 +1373,13 @@ public class ParquetListExpandTests extends ESTestCase {
 
     public void testRefusals() throws IOException {
         byte[] file = write("standard", randomRows(10, true), 3, 10, i -> "c" + i);
+        // A filter whose columns cannot be listed cannot be shown to leave the list alone.
+        FilterCompat.Filter unbound = FilterCompat.get((UnboundRecordFilter) readers -> null);
+        IllegalStateException notAPredicate = expectThrows(
+            IllegalStateException.class,
+            () -> reader(X).withPushedFilter(unbound).read(storage(file), context(List.of("id", "items.x"), 4))
+        );
+        assertEquals("a filter that is not a predicate cannot be pushed to a read that expands [items]", notAPredicate.getMessage());
         IllegalStateException asColumn = expectThrows(
             IllegalStateException.class,
             () -> reader(X).read(storage(file), context(List.of("id", "items"), 4))
@@ -1486,6 +1502,22 @@ public class ParquetListExpandTests extends ESTestCase {
             );
             assertEquals("a filter on [items.meta.flag] cannot be pushed to a read that expands [items]", e.getMessage());
         }
+        // A column that no level of the filter evaluates is still one the filter is on.
+        Expression notInRange = new Not(
+            Source.EMPTY,
+            new CIDRMatch(
+                Source.EMPTY,
+                new ReferenceAttribute(Source.EMPTY, "items.ip", DataType.IP),
+                List.of(new Literal(Source.EMPTY, new BytesRef("10.0.0.0/8"), DataType.KEYWORD))
+            )
+        );
+        FormatReader nested = reader(X).withPushedFilter(
+            new ParquetPushedExpressions(List.of(new And(Source.EMPTY, notInRange, notInRange)))
+        );
+        assertEquals(
+            "a filter on [items.ip] cannot be pushed to a read that expands [items]",
+            expectThrows(IllegalStateException.class, () -> nested.read(storage(file), context(List.of("items.x"), 4))).getMessage()
+        );
         IllegalStateException e = expectThrows(
             IllegalStateException.class,
             () -> reader(X).read(storage(file), context(List.of("items.x", "items.meta.flag"), 4))

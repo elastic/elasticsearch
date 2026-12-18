@@ -87,6 +87,8 @@ import org.elasticsearch.xpack.esql.datasources.spi.FormatSpec;
 import org.elasticsearch.xpack.esql.datasources.spi.HeapEstimates;
 import org.elasticsearch.xpack.esql.datasources.spi.NoConfigFormatReader;
 import org.elasticsearch.xpack.esql.datasources.spi.PassThroughRowPositionStrategy;
+import org.elasticsearch.xpack.esql.datasources.spi.RangeAwareFormatReader;
+import org.elasticsearch.xpack.esql.datasources.spi.RangeReadContext;
 import org.elasticsearch.xpack.esql.datasources.spi.RowPositionStrategy;
 import org.elasticsearch.xpack.esql.datasources.spi.SimpleSourceMetadata;
 import org.elasticsearch.xpack.esql.datasources.spi.SkipWarnings;
@@ -220,7 +222,7 @@ public class ExternalSourceResolverTests extends ESTestCase {
         if (paths == null) {
             // A null path list is an empty resolution rather than a failure, which is what a caller with nothing
             // to resolve passes. Pinned by testNullPathListReturnsEmptyResolution.
-            resolver.resolve(null, null, declaredMappings, null, null, null, listener);
+            resolver.resolve(null, null, declaredMappings, null, null, null, false, listener);
             return;
         }
         List<ExternalSourceSpec> specs = new ArrayList<>(paths.size());
@@ -244,7 +246,7 @@ public class ExternalSourceResolverTests extends ESTestCase {
                 specsReadingNoRows.add(spec);
             }
         }
-        resolver.resolve(specs, specHints, declaredMappings, specsRequiringStats, specsReadingNoRows, null, listener);
+        resolver.resolve(specs, specHints, declaredMappings, specsRequiringStats, specsReadingNoRows, null, false, listener);
     }
 
     /**
@@ -937,7 +939,7 @@ public class ExternalSourceResolverTests extends ESTestCase {
         Map<String, Object> capped = new HashMap<>(configFor(FormatReader.SchemaResolution.UNION_BY_NAME));
         capped.put("schema_max_fields", 3);
         Exception e = expectThrows(Exception.class, () -> resolveMultiFileWithConfig(DECLARED_GLOB, schemasByPath, listing, capped));
-        assertThat(e.getMessage(), containsString("the union of the files' columns has more than [3] columns"));
+        assertThat(e.getMessage(), containsString("the union of the files' columns has more than [3] fields"));
         assertEquals(RestStatus.BAD_REQUEST, ExceptionsHelper.status(e));
 
         capped.put("schema_max_fields", 4);
@@ -1452,7 +1454,8 @@ public class ExternalSourceResolverTests extends ESTestCase {
             Map.of("x", DataType.LONG),
             Map.of("x", DataType.INTEGER),
             true,
-            Set.of()
+            Set.of(),
+            DeclaredTypeCoercions::supports
         );
 
         assertNotSame(frozen, aligned);
@@ -1476,7 +1479,8 @@ public class ExternalSourceResolverTests extends ESTestCase {
             Map.of("x", DataType.LONG),
             Map.of("x", DataType.UNSIGNED_LONG),
             true,
-            Set.of()
+            Set.of(),
+            DeclaredTypeCoercions::supports
         );
 
         assertEquals(DeclaredTypeCoercions.coerceToUnsignedLong(0L), aligned.get(SourceStatisticsSerializer.columnMinKey("x")));
@@ -1505,7 +1509,8 @@ public class ExternalSourceResolverTests extends ESTestCase {
                 Map.of("x", DataType.UNSIGNED_LONG),
                 Map.of("x", DataType.DOUBLE),
                 implicitNulls,
-                Set.of()
+                Set.of(),
+                DeclaredTypeCoercions::supports
             );
             assertNull(aligned.get(SourceStatisticsSerializer.columnMinKey("x")));
             assertNull(aligned.get(SourceStatisticsSerializer.columnMaxKey("x")));
@@ -1536,7 +1541,8 @@ public class ExternalSourceResolverTests extends ESTestCase {
             Map.of("x", DataType.LONG),
             Map.of("x", DataType.UNSIGNED_LONG),
             true,
-            Set.of()
+            Set.of(),
+            DeclaredTypeCoercions::supports
         );
 
         assertNull(aligned.get(SourceStatisticsSerializer.columnMinKey("x")));
@@ -1565,7 +1571,8 @@ public class ExternalSourceResolverTests extends ESTestCase {
                 Map.of("x", DataType.LONG),
                 Map.of("x", DataType.INTEGER),
                 false,
-                Set.of()
+                Set.of(),
+                DeclaredTypeCoercions::supports
             )
         );
     }
@@ -1585,7 +1592,8 @@ public class ExternalSourceResolverTests extends ESTestCase {
                 Map.of("x", DataType.LONG),
                 Map.of("x", DataType.INTEGER),
                 true,
-                Set.of("x")
+                Set.of("x"),
+                DeclaredTypeCoercions::supports
             )
         );
     }
@@ -2694,6 +2702,245 @@ public class ExternalSourceResolverTests extends ESTestCase {
     }
 
     /**
+     * The same where the file has the declared column as unsupported, such as a map: the merged column is unsupported, and
+     * the declared type is still read from the file that has it as a value.
+     */
+    public void testNonStrictOverlayUnsupportedInOneFileFollowsErrorMode() throws Exception {
+        String readablePath = "s3://bucket/data/a.parquet";
+        String unsupportedPath = "s3://bucket/data/b.parquet";
+        for (String errorMode : List.of("fail_fast", "null_field", "skip_row")) {
+            Map<String, List<DatasetField>> schemas = new HashMap<>();
+            schemas.put(readablePath, List.of(attr("x", DataType.KEYWORD)));
+            schemas.put(unsupportedPath, List.of(attr("x", DataType.UNSUPPORTED)));
+            ThreeFileStats stats = new ThreeFileStats(schemas, Map.of(readablePath, 2L, unsupportedPath, 2L));
+            List<StorageEntry> listing = List.of(entry(readablePath, 100), entry(unsupportedPath, 200));
+            CountingStorageProvider provider = new CountingStorageProvider(Map.of(PREFIX, listing), schemas);
+            ExternalSourceResolver resolver = buildStatsResolver(provider, stats, null, null);
+            DatasetMapping mapping = new DatasetMapping(
+                new DatasetMapping.Mappings(DatasetMapping.Dynamic.TRUE, Map.of("x", new DatasetFieldMapping("keyword", null)))
+            );
+            Map<String, Object> config = new HashMap<>(configFor(FormatReader.SchemaResolution.UNION_BY_NAME));
+            config.put("error_mode", errorMode);
+
+            PlainActionFuture<ExternalSourceResolution> future = new PlainActionFuture<>();
+            resolvePaths(resolver, List.of(GLOB), Map.of(GLOB, config), null, Map.of(GLOB, mapping), Set.of(), future);
+            if (errorMode.equals("fail_fast")) {
+                IllegalArgumentException e = expectThrows(IllegalArgumentException.class, future::actionGet);
+                assertEquals(
+                    DeclaredTypeCoercions.uncoercibleColumnFailure("x", "b.parquet", DataType.UNSUPPORTED, DataType.KEYWORD),
+                    e.getMessage()
+                );
+            } else {
+                ExternalSourceResolution.ResolvedSource resolved = soleResolvedSource(future.actionGet(), GLOB);
+                assertEquals(DataType.KEYWORD, resolved.metadata().schema().get(0).dataType());
+                assertEquals(0, resolved.schemaMap().get(StoragePath.of(readablePath)).mapping().localIndex(0));
+            }
+        }
+    }
+
+    /** Files that disagree on one column change nothing for another: a declared type no value of it converts to is refused. */
+    public void testNonStrictOverlayStillChecksTheColumnsTheFilesAgreeOn() throws Exception {
+        String first = "s3://bucket/data/a.parquet";
+        String second = "s3://bucket/data/b.parquet";
+        Map<String, List<DatasetField>> schemas = Map.of(
+            first,
+            List.of(attr("x", DataType.LONG), attr("other", DataType.KEYWORD)),
+            second,
+            List.of(attr("x", DataType.LONG), attr("other", DataType.UNSUPPORTED))
+        );
+        ThreeFileStats stats = new ThreeFileStats(schemas, Map.of(first, 2L, second, 2L));
+        List<StorageEntry> listing = List.of(entry(first, 100), entry(second, 200));
+        CountingStorageProvider provider = new CountingStorageProvider(Map.of(PREFIX, listing), schemas);
+        ExternalSourceResolver resolver = buildStatsResolver(provider, stats, null, null);
+        DatasetMapping mapping = new DatasetMapping(
+            new DatasetMapping.Mappings(DatasetMapping.Dynamic.TRUE, Map.of("x", new DatasetFieldMapping("ip", null)))
+        );
+        Map<String, Object> config = new HashMap<>(configFor(FormatReader.SchemaResolution.UNION_BY_NAME));
+        config.put("error_mode", "null_field");
+
+        PlainActionFuture<ExternalSourceResolution> future = new PlainActionFuture<>();
+        resolvePaths(resolver, List.of(GLOB), Map.of(GLOB, config), null, Map.of(GLOB, mapping), Set.of(), future);
+        IllegalArgumentException e = expectThrows(IllegalArgumentException.class, future::actionGet);
+        assertThat(e.getMessage(), containsString("declared type [ip] for column [x] cannot be read from the file's type [long]"));
+    }
+
+    /** Resolver asks the format reader, so Parquet admits declared long->ip while ORC continues to reject it. */
+    public void testParquetSupportsDeclaredLongToIpWhileOrcRejects() throws Exception {
+        String parquetFile = "s3://bucket/data/a.parquet";
+        String orcFile = "s3://bucket/data/a.orc";
+        Map<String, List<DatasetField>> schemas = Map.of(
+            parquetFile,
+            List.of(attr("ip", DataType.LONG)),
+            orcFile,
+            List.of(attr("ip", DataType.LONG))
+        );
+        Map<String, Long> rowCounts = Map.of(parquetFile, 2L, orcFile, 2L);
+        CountingStorageProvider provider = new CountingStorageProvider(
+            Map.of(parquetFile, List.of(entry(parquetFile, 100)), orcFile, List.of(entry(orcFile, 100))),
+            schemas
+        );
+        StubFormatReaderWithStats parquetReader = new StubFormatReaderWithStats(schemas, rowCounts) {
+            @Override
+            public boolean supportsDeclaredCoercion(DataType from, DataType to) {
+                return (from == DataType.LONG && to == DataType.IP) || super.supportsDeclaredCoercion(from, to);
+            }
+        };
+        StubFormatReaderWithStats orcReader = new StubFormatReaderWithStats(schemas, rowCounts) {
+            @Override
+            public String formatName() {
+                return "orc";
+            }
+
+            @Override
+            public List<String> fileExtensions() {
+                return List.of(".orc");
+            }
+        };
+        ExternalSourceResolver resolver = buildResolver(
+            provider,
+            Set.of(FormatSpec.of("parquet", ".parquet"), FormatSpec.of("orc", ".orc")),
+            Map.of("parquet", (s, bf) -> parquetReader, "orc", (s, bf) -> orcReader),
+            null,
+            Settings.EMPTY
+        );
+        DatasetMapping mapping = new DatasetMapping(
+            new DatasetMapping.Mappings(DatasetMapping.Dynamic.TRUE, Map.of("ip", new DatasetFieldMapping("ip", null)))
+        );
+
+        PlainActionFuture<ExternalSourceResolution> parquetFuture = new PlainActionFuture<>();
+        resolvePaths(
+            resolver,
+            List.of(parquetFile),
+            Map.of(parquetFile, Map.of("format", "parquet")),
+            null,
+            Map.of(parquetFile, mapping),
+            Set.of(),
+            parquetFuture
+        );
+        ExternalSourceResolution.ResolvedSource resolved = soleResolvedSource(parquetFuture.actionGet(), parquetFile);
+        assertEquals(DataType.IP, resolved.metadata().schema().get(0).dataType());
+
+        PlainActionFuture<ExternalSourceResolution> orcFuture = new PlainActionFuture<>();
+        resolvePaths(
+            resolver,
+            List.of(orcFile),
+            Map.of(orcFile, Map.of("format", "orc")),
+            null,
+            Map.of(orcFile, mapping),
+            Set.of(),
+            orcFuture
+        );
+        IllegalArgumentException e = expectThrows(IllegalArgumentException.class, orcFuture::actionGet);
+        assertThat(e.getMessage(), containsString("declared type [ip] for column [ip] cannot be read from the file's type [long] — [orc]"));
+    }
+
+    /** Multi-file FIRST_FILE_WINS threads the format predicate so Parquet LONG->IP does not rewrite file stats to all-null. */
+    public void testFirstFileWinsMultiFileStatsRespectsFormatCoercionPredicate() throws Exception {
+        String firstFile = PREFIX + "a.parquet";
+        String secondFile = PREFIX + "b.parquet";
+        Map<String, List<DatasetField>> schemas = Map.of(
+            firstFile,
+            List.of(attr("ip", DataType.IP)),
+            secondFile,
+            List.of(attr("ip", DataType.LONG))
+        );
+        Map<String, Long> rowCounts = Map.of(firstFile, 2L, secondFile, 3L);
+        CountingStorageProvider provider = new CountingStorageProvider(
+            Map.of(PREFIX, List.of(entry(firstFile, 100), entry(secondFile, 100))),
+            schemas
+        );
+        StubFormatReaderWithStats parquetReader = new StubFormatReaderWithStats(schemas, rowCounts) {
+            @Override
+            public boolean supportsDeclaredCoercion(DataType from, DataType to) {
+                return (from == DataType.LONG && to == DataType.IP) || super.supportsDeclaredCoercion(from, to);
+            }
+
+            @Override
+            Optional<Map<String, SourceStatistics.ColumnStatistics>> columnsFor(String path) {
+                long rows = rowCounts.get(path);
+                return Optional.of(Map.of("ip", new SourceStatistics.ColumnStatistics() {
+                    @Override
+                    public OptionalLong nullCount() {
+                        return OptionalLong.of(0L);
+                    }
+
+                    @Override
+                    public OptionalLong valueCount() {
+                        return OptionalLong.of(rows);
+                    }
+
+                    @Override
+                    public OptionalLong distinctCount() {
+                        return OptionalLong.empty();
+                    }
+
+                    @Override
+                    public Optional<Object> minValue() {
+                        return Optional.empty();
+                    }
+
+                    @Override
+                    public Optional<Object> maxValue() {
+                        return Optional.empty();
+                    }
+                }));
+            }
+        };
+        ExternalSourceResolver resolver = buildResolver(
+            provider,
+            Set.of(FormatSpec.of("parquet", ".parquet")),
+            Map.of("parquet", (s, bf) -> parquetReader),
+            null,
+            Settings.EMPTY
+        );
+        DatasetMapping mapping = new DatasetMapping(
+            new DatasetMapping.Mappings(DatasetMapping.Dynamic.TRUE, Map.of("ip", new DatasetFieldMapping("ip", null)))
+        );
+
+        PlainActionFuture<ExternalSourceResolution> future = new PlainActionFuture<>();
+        resolvePaths(
+            resolver,
+            List.of(GLOB),
+            Map.of(GLOB, configFor(FormatReader.SchemaResolution.FIRST_FILE_WINS)),
+            null,
+            Map.of(GLOB, mapping),
+            Set.of(GLOB),
+            future
+        );
+        ExternalSourceResolution.ResolvedSource resolved = soleResolvedSource(future.actionGet(), GLOB);
+        Map<String, Object> stats = resolved.metadata().sourceMetadata();
+        assertEquals(5L, ((Number) stats.get(SourceStatisticsSerializer.STATS_ROW_COUNT)).longValue());
+        // File 1 has an IP anchor (2 non-null values); file 2 (LONG -> IP) is admitted by Parquet's format
+        // predicate so its counts are dropped as unknown rather than rewritten to all-null (value_count=2, null_count=3).
+        assertNull(stats.get(SourceStatisticsSerializer.columnValueCountKey("ip")));
+        assertNull(stats.get(SourceStatisticsSerializer.columnNullCountKey("ip")));
+    }
+
+    /** A declared column that is unsupported in every file is refused whatever the error mode: no file can be read as declared. */
+    public void testNonStrictOverlayUnsupportedInEveryFileIsRefused() throws Exception {
+        Map<String, List<DatasetField>> schemas = Map.of(
+            "s3://bucket/data/a.parquet",
+            List.of(attr("x", DataType.UNSUPPORTED)),
+            "s3://bucket/data/b.parquet",
+            List.of(attr("x", DataType.UNSUPPORTED))
+        );
+        ThreeFileStats stats = new ThreeFileStats(schemas, Map.of("s3://bucket/data/a.parquet", 2L, "s3://bucket/data/b.parquet", 2L));
+        List<StorageEntry> listing = List.of(entry("s3://bucket/data/a.parquet", 100), entry("s3://bucket/data/b.parquet", 200));
+        CountingStorageProvider provider = new CountingStorageProvider(Map.of(PREFIX, listing), schemas);
+        ExternalSourceResolver resolver = buildStatsResolver(provider, stats, null, null);
+        DatasetMapping mapping = new DatasetMapping(
+            new DatasetMapping.Mappings(DatasetMapping.Dynamic.TRUE, Map.of("x", new DatasetFieldMapping("keyword", null)))
+        );
+        Map<String, Object> config = new HashMap<>(configFor(FormatReader.SchemaResolution.UNION_BY_NAME));
+        config.put("error_mode", "null_field");
+
+        PlainActionFuture<ExternalSourceResolution> future = new PlainActionFuture<>();
+        resolvePaths(resolver, List.of(GLOB), Map.of(GLOB, config), null, Map.of(GLOB, mapping), Set.of(), future);
+        IllegalArgumentException e = expectThrows(IllegalArgumentException.class, future::actionGet);
+        assertThat(e.getMessage(), containsString("cannot be read from the file's type [unsupported]"));
+    }
+
+    /**
      * Under first_file_wins a later file whose declared column drifts to an uncoercible type is left to the readers
      * even under fail_fast, also when the eager stats gather has recorded that file's own types: a plan-time check on
      * them would fail a query only for the shapes (or cache states) that gather, whether or not it reads the column.
@@ -3302,6 +3549,1056 @@ public class ExternalSourceResolverTests extends ESTestCase {
     }
 
     /**
+     * Wildcard-folder CSV {@code EAGER_STATS} with {@code external_paged_reducers = true} must bound
+     * Phase 1 to {@code partition_sample_size} (whether 1 or >1, reading only the anchor file) instead of
+     * holding the full listing on {@link ExternalPlanningReservation}, for both inferred FFW and strict
+     * declared CSV — including a {@link RangeAwareFormatReader} whose {@link AggregatePushdownSupport}
+     * does not apply implicit nulls (text reader with byte-range splits). With
+     * {@code external_paged_reducers = false} or a footer-stats reader (Parquet), {@code EAGER_STATS}
+     * still lists {@code UNBOUNDED}.
+     */
+    public void testWildcardCsvEagerStatsBoundsPhase1ToSampleSizeWhenPagedReducersEnabled() throws Exception {
+        String csvGlob = "s3://bucket/csv/*/*.csv";
+        String rangeTextGlob = "s3://bucket/rangetext/*/*.rcsv";
+        String pqGlob = "s3://bucket/pq/*/*.parquet";
+        List<StorageEntry> csvFiles = new ArrayList<>();
+        List<StorageEntry> rangeTextFiles = new ArrayList<>();
+        List<StorageEntry> pqFiles = new ArrayList<>();
+        Map<String, List<DatasetField>> schemas = new HashMap<>();
+        List<DatasetField> schema = List.of(attr("x", DataType.INTEGER));
+        for (int folder = 0; folder < 10; folder++) {
+            for (int f = 0; f < 4; f++) {
+                String csvPath = String.format(Locale.ROOT, "s3://bucket/csv/f%02d/part-%02d.csv", folder, f);
+                csvFiles.add(entry(csvPath, 100));
+                schemas.put(csvPath, schema);
+                String rangeTextPath = String.format(Locale.ROOT, "s3://bucket/rangetext/f%02d/part-%02d.rcsv", folder, f);
+                rangeTextFiles.add(entry(rangeTextPath, 100));
+                schemas.put(rangeTextPath, schema);
+                String pqPath = String.format(Locale.ROOT, "s3://bucket/pq/f%02d/part-%02d.parquet", folder, f);
+                pqFiles.add(entry(pqPath, 100));
+                schemas.put(pqPath, schema);
+            }
+        }
+        Map<String, List<StorageEntry>> listings = Map.of(
+            "s3://bucket/csv/",
+            csvFiles,
+            "s3://bucket/rangetext/",
+            rangeTextFiles,
+            "s3://bucket/pq/",
+            pqFiles
+        );
+        CircuitBreaker wide = requestBreaker("1gb");
+        BlockFactory factory = BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(wide).build();
+        StubStorageProvider storageProvider = new StubStorageProvider(listings, schemas);
+        AtomicInteger csvReads = new AtomicInteger();
+        AtomicInteger pqReads = new AtomicInteger();
+        StubFormatReader csvReader = new StubFormatReader(schemas) {
+            @Override
+            public SourceMetadata metadata(StorageObject object) {
+                csvReads.incrementAndGet();
+                return new SimpleSourceMetadata(schemas.get(object.path().toString()), "csv", object.path().toString());
+            }
+
+            @Override
+            public AggregatePushdownSupport aggregatePushdownSupport() {
+                return new TextAggregatePushdownSupport();
+            }
+
+            @Override
+            public String formatName() {
+                return "csv";
+            }
+
+            @Override
+            public List<String> fileExtensions() {
+                return List.of(".csv");
+            }
+        };
+        class StubRangeReader extends StubFormatReader implements RangeAwareFormatReader {
+            private final AggregatePushdownSupport pushdownSupport;
+            private final String format;
+            private final List<String> exts;
+
+            StubRangeReader(
+                Map<String, List<DatasetField>> schemasByPath,
+                AggregatePushdownSupport pushdownSupport,
+                String format,
+                List<String> exts
+            ) {
+                super(schemasByPath);
+                this.pushdownSupport = pushdownSupport;
+                this.format = format;
+                this.exts = exts;
+            }
+
+            @Override
+            public SourceMetadata metadata(StorageObject object) {
+                pqReads.incrementAndGet();
+                return new SimpleSourceMetadata(schemas.get(object.path().toString()), format, object.path().toString());
+            }
+
+            @Override
+            public AggregatePushdownSupport aggregatePushdownSupport() {
+                return pushdownSupport;
+            }
+
+            @Override
+            public String formatName() {
+                return format;
+            }
+
+            @Override
+            public List<String> fileExtensions() {
+                return exts;
+            }
+
+            @Override
+            public List<SplitRange> discoverSplitRanges(StorageObject object) {
+                return List.of();
+            }
+
+            @Override
+            public CloseableIterator<Page> readRange(StorageObject object, RangeReadContext context) {
+                throw new UnsupportedOperationException();
+            }
+        }
+        StubRangeReader rangeTextReader = new StubRangeReader(schemas, new TextAggregatePushdownSupport(), "rcsv", List.of(".rcsv"));
+        StubRangeReader pqReader = new StubRangeReader(
+            schemas,
+            (aggregates, groupings) -> AggregatePushdownSupport.Pushability.YES,
+            "parquet",
+            List.of(".parquet")
+        );
+        DataSourcePlugin plugin = new DataSourcePlugin() {
+            @Override
+            public Set<String> supportedSchemes() {
+                return Set.of("s3");
+            }
+
+            @Override
+            public Set<FormatSpec> formatSpecs() {
+                return Set.of(FormatSpec.of("csv", ".csv"), FormatSpec.of("rcsv", ".rcsv"), FormatSpec.of("parquet", ".parquet"));
+            }
+
+            @Override
+            public Map<String, StorageProviderFactory> storageProviders(Settings settings) {
+                return Map.of("s3", stubStorageProviderFactory(storageProvider));
+            }
+
+            @Override
+            public Map<String, FormatReaderFactory> formatReaders(Settings settings) {
+                return Map.of("csv", (s, bf) -> csvReader, "rcsv", (s, bf) -> rangeTextReader, "parquet", (s, bf) -> pqReader);
+            }
+        };
+        List<DataSourcePlugin> plugins = List.of(plugin);
+        DataSourceModule module = new DataSourceModule(
+            plugins,
+            DataSourceCapabilities.build(plugins),
+            Settings.EMPTY,
+            factory,
+            EsExecutors.DIRECT_EXECUTOR_SERVICE,
+            new DataSourceCredentials(ENCRYPTION_SERVICE),
+            () -> false
+        );
+
+        // Baseline: CSV EAGER_STATS with externalPagedReducers=false lists UNBOUNDED (40 files).
+        ExternalSourceResolver unpaged = new ExternalSourceResolver(EsExecutors.DIRECT_EXECUTOR_SERVICE, module, Settings.EMPTY, null);
+        ExternalPlanningReservation unpagedRes = bindPlanning(
+            unpaged,
+            new EsqlExecutionInfo(Predicates.always(), EsqlExecutionInfo.IncludeExecutionMetadata.NEVER),
+            wide
+        );
+        ExternalSourceSpec csvSample1 = new ExternalSourceSpec(
+            csvGlob,
+            Map.of("format", "csv", "schema_resolution", "first_file_wins", "partition_sample_size", 1)
+        );
+        PlainActionFuture<ExternalSourceResolution> unpagedFut = new PlainActionFuture<>();
+        unpaged.resolve(List.of(csvSample1), null, null, Set.of(csvSample1), Set.of(), null, false, unpagedFut);
+        FileList unpagedList = soleResolvedSource(unpagedFut.actionGet(), csvGlob).fileList();
+        assertEquals(40, unpagedList.fileCount());
+        assertFalse(unpagedList.isTruncated());
+        long fullCsvHeld = unpagedRes.queryHeld();
+        unpagedRes.close();
+
+        // Paged CSV EAGER_STATS with sample_size=1 bounds listing to 1 file and queryHeld below full listing.
+        ExternalSourceResolver paged1 = new ExternalSourceResolver(EsExecutors.DIRECT_EXECUTOR_SERVICE, module, Settings.EMPTY, null);
+        ExternalPlanningReservation paged1Res = bindPlanning(
+            paged1,
+            new EsqlExecutionInfo(Predicates.always(), EsqlExecutionInfo.IncludeExecutionMetadata.NEVER),
+            wide
+        );
+        csvReads.set(0);
+        PlainActionFuture<ExternalSourceResolution> paged1Fut = new PlainActionFuture<>();
+        paged1.resolve(List.of(csvSample1), null, null, Set.of(csvSample1), Set.of(), null, true, paged1Fut);
+        ExternalSourceResolution.ResolvedSource paged1Src = soleResolvedSource(paged1Fut.actionGet(), csvGlob);
+        assertEquals(1, paged1Src.fileList().fileCount());
+        assertTrue(paged1Src.fileList().isTruncated());
+        assertEquals(Boolean.TRUE, paged1Src.metadata().sourceMetadata().get(SourceStatisticsSerializer.STATS_PARTIAL));
+        assertEquals(1, csvReads.get());
+        assertThat(paged1Res.queryHeld(), lessThan(fullCsvHeld));
+        paged1Res.close();
+
+        // sample_size=2 bounds listing to 2 files and still reads only the anchor (no stats gather on truncated prefix).
+        ExternalSourceResolver paged2 = new ExternalSourceResolver(EsExecutors.DIRECT_EXECUTOR_SERVICE, module, Settings.EMPTY, null);
+        ExternalSourceSpec csvSample2 = new ExternalSourceSpec(
+            csvGlob,
+            Map.of("format", "csv", "schema_resolution", "first_file_wins", "partition_sample_size", 2)
+        );
+        csvReads.set(0);
+        PlainActionFuture<ExternalSourceResolution> paged2Fut = new PlainActionFuture<>();
+        paged2.resolve(List.of(csvSample2), null, null, Set.of(csvSample2), Set.of(), null, true, paged2Fut);
+        ExternalSourceResolution.ResolvedSource paged2Src = soleResolvedSource(paged2Fut.actionGet(), csvGlob);
+        assertEquals(2, paged2Src.fileList().fileCount());
+        assertTrue(paged2Src.fileList().isTruncated());
+        assertEquals(Boolean.TRUE, paged2Src.metadata().sourceMetadata().get(SourceStatisticsSerializer.STATS_PARTIAL));
+        assertEquals(1, csvReads.get());
+
+        // Strict declared CSV also bounds Phase 1 to sample_size when externalPagedReducers=true.
+        ExternalSourceResolver strictPaged = new ExternalSourceResolver(EsExecutors.DIRECT_EXECUTOR_SERVICE, module, Settings.EMPTY, null);
+        DatasetMapping strictMapping = new DatasetMapping(
+            new DatasetMapping.Mappings(DatasetMapping.Dynamic.FALSE, Map.of("x", new DatasetFieldMapping("integer", null)))
+        );
+        PlainActionFuture<ExternalSourceResolution> strictFut = new PlainActionFuture<>();
+        strictPaged.resolve(List.of(csvSample1), null, Map.of(csvGlob, strictMapping), Set.of(csvSample1), Set.of(), null, true, strictFut);
+        ExternalSourceResolution.ResolvedSource strictSrc = soleResolvedSource(strictFut.actionGet(), csvGlob);
+        assertEquals(1, strictSrc.fileList().fileCount());
+        assertTrue(strictSrc.fileList().isTruncated());
+        assertEquals(Boolean.TRUE, strictSrc.metadata().sourceMetadata().get(SourceStatisticsSerializer.STATS_PARTIAL));
+
+        // Guard: RangeAwareFormatReader with TextAggregatePushdownSupport keeps paging Phase 1.
+        ExternalSourceResolver rangeTextPaged = new ExternalSourceResolver(
+            EsExecutors.DIRECT_EXECUTOR_SERVICE,
+            module,
+            Settings.EMPTY,
+            null
+        );
+        ExternalSourceSpec rangeTextSpec = new ExternalSourceSpec(
+            rangeTextGlob,
+            Map.of("format", "rcsv", "schema_resolution", "first_file_wins", "partition_sample_size", 1)
+        );
+        PlainActionFuture<ExternalSourceResolution> rangeTextFut = new PlainActionFuture<>();
+        rangeTextPaged.resolve(List.of(rangeTextSpec), null, null, Set.of(rangeTextSpec), Set.of(), null, true, rangeTextFut);
+        ExternalSourceResolution.ResolvedSource rangeTextSrc = soleResolvedSource(rangeTextFut.actionGet(), rangeTextGlob);
+        assertEquals(1, rangeTextSrc.fileList().fileCount());
+        assertTrue(rangeTextSrc.fileList().isTruncated());
+
+        // Footer-stats reader (Parquet) also bounds Phase 1 when externalPagedReducers=true,
+        // and stays UNBOUNDED when externalPagedReducers=false.
+        ExternalSourceResolver pqPaged = new ExternalSourceResolver(EsExecutors.DIRECT_EXECUTOR_SERVICE, module, Settings.EMPTY, null);
+        ExternalSourceSpec pqSpec = new ExternalSourceSpec(
+            pqGlob,
+            Map.of("format", "parquet", "schema_resolution", "first_file_wins", "partition_sample_size", 1)
+        );
+        PlainActionFuture<ExternalSourceResolution> pqFut = new PlainActionFuture<>();
+        pqPaged.resolve(List.of(pqSpec), null, null, Set.of(pqSpec), Set.of(), null, true, pqFut);
+        FileList pqList = soleResolvedSource(pqFut.actionGet(), pqGlob).fileList();
+        assertEquals(1, pqList.fileCount());
+        assertTrue(pqList.isTruncated());
+
+        PlainActionFuture<ExternalSourceResolution> pqEagerFut = new PlainActionFuture<>();
+        pqPaged.resolve(List.of(pqSpec), null, null, Set.of(pqSpec), Set.of(), null, false, pqEagerFut);
+        FileList pqEagerList = soleResolvedSource(pqEagerFut.actionGet(), pqGlob).fileList();
+        assertEquals(40, pqEagerList.fileCount());
+        assertFalse(pqEagerList.isTruncated());
+    }
+
+    public void testThrowingFindByNameReleasesProviderLeaseAndCompletesOnce() throws Exception {
+        AtomicInteger providersCreated = new AtomicInteger();
+        AtomicInteger providersClosed = new AtomicInteger();
+        StorageProviderFactory trackedFactory = new StorageProviderFactory() {
+            @Override
+            public StorageProvider create(Settings settings) {
+                return new StubStorageProvider(Map.of(), Map.of());
+            }
+
+            @Override
+            public Configured<StorageProvider> createTrackingConsumedKeys(Settings settings, Map<String, Object> config) {
+                providersCreated.incrementAndGet();
+                StubStorageProvider provider = new StubStorageProvider(Map.of(), Map.of()) {
+                    @Override
+                    public void close() {
+                        providersClosed.incrementAndGet();
+                    }
+                };
+                return new Configured<>(
+                    provider,
+                    Set.copyOf(config.keySet()),
+                    Configured.identityOf(config, Set.of("endpoint", "region")),
+                    ""
+                );
+            }
+        };
+        DataSourcePlugin plugin = new DataSourcePlugin() {
+            @Override
+            public Set<String> supportedSchemes() {
+                return Set.of("s3");
+            }
+
+            @Override
+            public Set<FormatSpec> formatSpecs() {
+                return Set.of(FormatSpec.of("csv", ".csv"), FormatSpec.of("boom", ".boom"));
+            }
+
+            @Override
+            public Map<String, StorageProviderFactory> storageProviders(Settings settings) {
+                return Map.of("s3", trackedFactory);
+            }
+
+            @Override
+            public Map<String, FormatReaderFactory> formatReaders(Settings settings) {
+                return Map.of(
+                    "csv",
+                    (s, bf) -> new StubFormatReader(Map.of()),
+                    "boom",
+                    (s, bf) -> { throw new IllegalStateException("lazy boom"); }
+                );
+            }
+        };
+        CircuitBreaker wide = requestBreaker("1gb");
+        BlockFactory factory = BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(wide).build();
+        List<DataSourcePlugin> plugins = List.of(plugin);
+        DataSourceModule module = new DataSourceModule(
+            plugins,
+            DataSourceCapabilities.build(plugins),
+            Settings.EMPTY,
+            factory,
+            EsExecutors.DIRECT_EXECUTOR_SERVICE,
+            new DataSourceCredentials(ENCRYPTION_SERVICE),
+            () -> false
+        );
+        ExternalSourceResolver resolver = new ExternalSourceResolver(EsExecutors.DIRECT_EXECUTOR_SERVICE, module, Settings.EMPTY, null);
+        ExternalSourceSpec spec = new ExternalSourceSpec(
+            "s3://bucket/data/*.csv,s3://bucket/data/*.boom",
+            Map.of("region", "us-east-1", "schema_resolution", "first_file_wins")
+        );
+        AtomicInteger completions = new AtomicInteger();
+        AtomicReference<Exception> failure = new AtomicReference<>();
+        ActionListener<ExternalSourceResolution> listener = ActionListener.wrap(r -> completions.incrementAndGet(), e -> {
+            completions.incrementAndGet();
+            failure.set(e);
+        });
+        resolver.resolve(List.of(spec), null, null, Set.of(spec), Set.of(), null, true, listener);
+        assertEquals("listener must complete exactly once", 1, completions.get());
+        assertNotNull(failure.get());
+        assertThat(failure.get().getMessage(), containsString("lazy boom"));
+
+        module.close();
+        assertEquals("must fail format resolution before borrowing storage provider", 0, providersCreated.get());
+        assertEquals(
+            "pooled storage provider lease must be released when format resolution fails",
+            providersCreated.get(),
+            providersClosed.get()
+        );
+    }
+
+    public void testPagedCsvEagerStatsInferredPartitionsCompressedAndExactSample() throws Exception {
+        String inferredGlob = "s3://bucket/inferred/*/*.csv";
+        String mismatchGlob = "s3://bucket/mismatch/*/*.csv";
+        String gzGlob = "s3://bucket/csvgz/*/*.csv.gz";
+        String eqWalkGlob = "s3://bucket/eqwalk/**" + "/*.csv";
+        String eqFlatGlob = "s3://bucket/eqflat/*/*.csv";
+
+        List<StorageEntry> inferredFiles = List.of(
+            entry("s3://bucket/inferred/p=1/a.csv", 100),
+            entry("s3://bucket/inferred/p=us/b.csv", 100)
+        );
+        List<StorageEntry> mismatchFiles = List.of(
+            entry("s3://bucket/mismatch/p=1/a.csv", 100),
+            entry("s3://bucket/mismatch/q=us/b.csv", 100)
+        );
+        List<StorageEntry> gzFiles = List.of(
+            entry("s3://bucket/csvgz/f00/part-00.csv.gz", 100),
+            entry("s3://bucket/csvgz/f00/part-01.csv.gz", 100),
+            entry("s3://bucket/csvgz/f01/part-00.csv.gz", 100),
+            entry("s3://bucket/csvgz/f01/part-01.csv.gz", 100)
+        );
+        List<StorageEntry> eqWalk2024 = List.of(
+            entry("s3://bucket/eqwalk/year=2024/part-00.csv", 100),
+            entry("s3://bucket/eqwalk/year=2024/part-01.csv", 100),
+            entry("s3://bucket/eqwalk/year=2024/part-02.csv", 100),
+            entry("s3://bucket/eqwalk/year=2024/part-03.csv", 100)
+        );
+        List<StorageEntry> eqWalk2023 = List.of(entry("s3://bucket/eqwalk/year=2023/other.csv", 100));
+        List<StorageEntry> eqWalkAll = new ArrayList<>(eqWalk2024);
+        eqWalkAll.addAll(eqWalk2023);
+        List<StorageEntry> eqFlatFiles = List.of(
+            entry("s3://bucket/eqflat/f00/part-00.csv", 100),
+            entry("s3://bucket/eqflat/f00/part-01.csv", 100),
+            entry("s3://bucket/eqflat/f01/part-00.csv", 100),
+            entry("s3://bucket/eqflat/f01/part-01.csv", 100)
+        );
+
+        Map<String, List<DatasetField>> schemas = new HashMap<>();
+        List<DatasetField> schema = List.of(attr("x", DataType.INTEGER));
+        List<DatasetField> mismatchSchema = List.of(attr("p", DataType.INTEGER), attr("id", DataType.INTEGER));
+        for (StorageEntry e : inferredFiles) {
+            schemas.put(e.path().toString(), schema);
+        }
+        for (StorageEntry e : mismatchFiles) {
+            schemas.put(e.path().toString(), mismatchSchema);
+        }
+        for (StorageEntry e : gzFiles) {
+            schemas.put(e.path().toString(), schema);
+        }
+        for (StorageEntry e : eqWalkAll) {
+            schemas.put(e.path().toString(), schema);
+        }
+        for (StorageEntry e : eqFlatFiles) {
+            schemas.put(e.path().toString(), schema);
+        }
+
+        Map<String, List<StorageEntry>> listings = Map.of(
+            "s3://bucket/inferred/",
+            inferredFiles,
+            "s3://bucket/mismatch/",
+            mismatchFiles,
+            "s3://bucket/csvgz/",
+            gzFiles,
+            "s3://bucket/eqwalk/",
+            eqWalkAll,
+            "s3://bucket/eqwalk/year=2024/",
+            eqWalk2024,
+            "s3://bucket/eqwalk/year=2023/",
+            eqWalk2023,
+            "s3://bucket/eqflat/",
+            eqFlatFiles
+        );
+        CircuitBreaker wide = requestBreaker("1gb");
+        StubStorageProvider storageProvider = new StubStorageProvider(listings, schemas) {
+            @Override
+            public StorageIterator listObjects(StoragePath prefix, boolean recursive) {
+                String p = prefix.toString().endsWith("/") ? prefix.toString() : prefix.toString() + "/";
+                return super.listObjects(StoragePath.of(p), recursive);
+            }
+
+            @Override
+            public StorageChildren listChildren(StoragePath prefix, int limit) {
+                String p = prefix.toString().endsWith("/") ? prefix.toString() : prefix.toString() + "/";
+                if ("s3://bucket/eqwalk/".equals(p)) {
+                    return new StorageChildren(
+                        List.of(),
+                        List.of(StoragePath.of("s3://bucket/eqwalk/year=2024"), StoragePath.of("s3://bucket/eqwalk/year=2023"))
+                    );
+                }
+                if ("s3://bucket/eqwalk/year=2024/".equals(p)) {
+                    return new StorageChildren(eqWalk2024, List.of());
+                }
+                if ("s3://bucket/eqwalk/year=2023/".equals(p)) {
+                    return new StorageChildren(eqWalk2023, List.of());
+                }
+                return null;
+            }
+        };
+        AtomicInteger csvReads = new AtomicInteger();
+        StubFormatReader csvReader = csvStatsStubReader(schemas, csvReads);
+        DataSourceModule module = csvDataSourceModule(storageProvider, csvReader, wide, true);
+
+        // 1a. Inferred partition column (p=1, p=us) drops the bound and resolves eagerly.
+        ExternalSourceSpec inferredSpec = new ExternalSourceSpec(
+            inferredGlob,
+            Map.of("format", "csv", "schema_resolution", "first_file_wins", "partition_sample_size", 1)
+        );
+        ExternalSourceResolver unpagedInferred = newResolver(module);
+        ExternalPlanningReservation unpagedRes = bindPlanning(
+            unpagedInferred,
+            new EsqlExecutionInfo(Predicates.always(), EsqlExecutionInfo.IncludeExecutionMetadata.NEVER),
+            wide
+        );
+        PlainActionFuture<ExternalSourceResolution> unpagedFut = new PlainActionFuture<>();
+        unpagedInferred.resolve(List.of(inferredSpec), null, null, Set.of(inferredSpec), Set.of(), null, false, unpagedFut);
+        long expectedUnboundedHeld = unpagedRes.queryHeld();
+        unpagedRes.close();
+
+        ExternalSourceResolver pagedInferred = newResolver(module);
+        ExternalPlanningReservation pagedRes = bindPlanning(
+            pagedInferred,
+            new EsqlExecutionInfo(Predicates.always(), EsqlExecutionInfo.IncludeExecutionMetadata.NEVER),
+            wide
+        );
+        PlainActionFuture<ExternalSourceResolution> pagedInferredFut = new PlainActionFuture<>();
+        pagedInferred.resolve(List.of(inferredSpec), null, null, Set.of(inferredSpec), Set.of(), null, true, pagedInferredFut);
+        ExternalSourceResolution.ResolvedSource inferredSrc = soleResolvedSource(pagedInferredFut.actionGet(), inferredGlob);
+        assertEquals(2, inferredSrc.fileList().fileCount());
+        assertFalse(inferredSrc.fileList().isTruncated());
+        assertNull(inferredSrc.metadata().sourceMetadata().get(SourceStatisticsSerializer.STATS_PARTIAL));
+        assertEquals(
+            DataType.KEYWORD,
+            inferredSrc.metadata().schema().stream().filter(f -> "p".equals(f.name())).findFirst().orElseThrow().dataType()
+        );
+        assertEquals(expectedUnboundedHeld, pagedRes.queryHeld());
+        pagedRes.close();
+
+        // 1b. Uniform declared partition_types also drops the Phase 1 bound when partition keys are detected.
+        ExternalSourceSpec declaredSpec = new ExternalSourceSpec(
+            inferredGlob,
+            Map.of("format", "csv", "schema_resolution", "first_file_wins", "partition_sample_size", 1, "partition_types", "p:keyword")
+        );
+        PlainActionFuture<ExternalSourceResolution> declaredFut = new PlainActionFuture<>();
+        newResolver(module).resolve(List.of(declaredSpec), null, null, Set.of(declaredSpec), Set.of(), null, true, declaredFut);
+        ExternalSourceResolution.ResolvedSource declaredSrc = soleResolvedSource(declaredFut.actionGet(), inferredGlob);
+        assertEquals(2, declaredSrc.fileList().fileCount());
+        assertFalse(declaredSrc.fileList().isTruncated());
+        assertNull(declaredSrc.metadata().sourceMetadata().get(SourceStatisticsSerializer.STATS_PARTIAL));
+
+        // 1c. Mismatched partition keys (p=1 vs q=us) with declared partition_types=p:keyword and physical field p also fall back.
+        ExternalSourceSpec mismatchSpec = new ExternalSourceSpec(
+            mismatchGlob,
+            Map.of("format", "csv", "schema_resolution", "first_file_wins", "partition_sample_size", 1, "partition_types", "p:keyword")
+        );
+        PlainActionFuture<ExternalSourceResolution> mismatchFut = new PlainActionFuture<>();
+        newResolver(module).resolve(List.of(mismatchSpec), null, null, Set.of(mismatchSpec), Set.of(), null, true, mismatchFut);
+        ExternalSourceResolution.ResolvedSource mismatchSrc = soleResolvedSource(mismatchFut.actionGet(), mismatchGlob);
+        assertEquals(2, mismatchSrc.fileList().fileCount());
+        assertFalse(mismatchSrc.fileList().isTruncated());
+        assertTrue(mismatchSrc.fileList().partitionMetadata() == null || mismatchSrc.fileList().partitionMetadata().isEmpty());
+        assertEquals(
+            DataType.INTEGER,
+            mismatchSrc.metadata().schema().stream().filter(f -> "p".equals(f.name())).findFirst().orElseThrow().dataType()
+        );
+
+        // 2. Compressed .csv.gz without explicit format bounds Phase 1 when externalPagedReducers=true.
+        ExternalSourceSpec gzSpec = new ExternalSourceSpec(
+            gzGlob,
+            Map.of("schema_resolution", "first_file_wins", "partition_sample_size", 1)
+        );
+        PlainActionFuture<ExternalSourceResolution> gzFut = new PlainActionFuture<>();
+        newResolver(module).resolve(List.of(gzSpec), null, null, Set.of(gzSpec), Set.of(), null, true, gzFut);
+        ExternalSourceResolution.ResolvedSource gzSrc = soleResolvedSource(gzFut.actionGet(), gzGlob);
+        assertEquals(1, gzSrc.fileList().fileCount());
+        assertTrue(gzSrc.fileList().isTruncated());
+        assertEquals(Boolean.TRUE, gzSrc.metadata().sourceMetadata().get(SourceStatisticsSerializer.STATS_PARTIAL));
+
+        // 3a. Exact-size sample on walk with known EOF keeps complete listing and stats shortcut (no relist).
+        ExternalSourceSpec eqWalkSpec = new ExternalSourceSpec(
+            eqWalkGlob,
+            Map.of("format", "csv", "schema_resolution", "first_file_wins", "partition_sample_size", 4, "partition_types", "year:integer")
+        );
+        var yearHint = new PartitionFilterHintExtractor.PartitionFilterHint(
+            "year",
+            PartitionFilterHintExtractor.Operator.EQUALS,
+            List.of(2024)
+        );
+        csvReads.set(0);
+        PlainActionFuture<ExternalSourceResolution> eqWalkFut = new PlainActionFuture<>();
+        newResolver(module).resolve(
+            List.of(eqWalkSpec),
+            Map.of(eqWalkSpec, List.of(yearHint)),
+            null,
+            Set.of(eqWalkSpec),
+            Set.of(),
+            null,
+            true,
+            eqWalkFut
+        );
+        ExternalSourceResolution.ResolvedSource eqWalkSrc = soleResolvedSource(eqWalkFut.actionGet(), eqWalkGlob);
+        assertEquals(4, eqWalkSrc.fileList().fileCount());
+        assertFalse(eqWalkSrc.fileList().isTruncated());
+        assertNull(eqWalkSrc.metadata().sourceMetadata().get(SourceStatisticsSerializer.STATS_PARTIAL));
+        assertEquals(5, csvReads.get());
+
+        // 3b. Exact-size sample on flat drain (EOF unknown at kept == maxFiles) stays truncated and skips full stats.
+        ExternalSourceSpec eqFlatSpec = new ExternalSourceSpec(
+            eqFlatGlob,
+            Map.of("format", "csv", "schema_resolution", "first_file_wins", "partition_sample_size", 4)
+        );
+        csvReads.set(0);
+        PlainActionFuture<ExternalSourceResolution> eqFlatFut = new PlainActionFuture<>();
+        newResolver(module).resolve(List.of(eqFlatSpec), null, null, Set.of(eqFlatSpec), Set.of(), null, true, eqFlatFut);
+        ExternalSourceResolution.ResolvedSource eqFlatSrc = soleResolvedSource(eqFlatFut.actionGet(), eqFlatGlob);
+        assertEquals(4, eqFlatSrc.fileList().fileCount());
+        assertTrue(eqFlatSrc.fileList().isTruncated());
+        assertEquals(Boolean.TRUE, eqFlatSrc.metadata().sourceMetadata().get(SourceStatisticsSerializer.STATS_PARTIAL));
+        assertEquals(1, csvReads.get());
+    }
+
+    public void testPagedCsvEagerStatsSampleBreakerRefundAndFailureRelease() throws Exception {
+        String partitionedGlob = "s3://bucket/inferred/*/*.csv";
+        String flatGlob = "s3://bucket/flat/*/*.csv";
+        List<StorageEntry> partitionedFiles = List.of(
+            entry("s3://bucket/inferred/p=1/a.csv", 100),
+            entry("s3://bucket/inferred/p=us/b.csv", 100)
+        );
+        List<StorageEntry> flatFiles = List.of(entry("s3://bucket/flat/f00/a.csv", 100), entry("s3://bucket/flat/f01/b.csv", 100));
+        Map<String, List<DatasetField>> schemas = new HashMap<>();
+        List<DatasetField> schema = List.of(attr("x", DataType.INTEGER));
+        for (StorageEntry e : partitionedFiles) {
+            schemas.put(e.path().toString(), schema);
+        }
+        for (StorageEntry e : flatFiles) {
+            schemas.put(e.path().toString(), schema);
+        }
+        Map<String, List<StorageEntry>> listings = Map.of("s3://bucket/inferred/", partitionedFiles, "s3://bucket/flat/", flatFiles);
+
+        // Measure the peak breaker usage of the full listing + stats gather on a wide breaker.
+        CircuitBreaker baseWide = requestBreaker("1gb");
+        AtomicLong widePeak = new AtomicLong();
+        CircuitBreaker wide = trackingBreaker(baseWide, widePeak, new AtomicInteger());
+        ExternalSourceResolver wideResolver = newResolver(
+            csvDataSourceModule(new StubStorageProvider(listings, schemas), csvStatsStubReader(schemas, new AtomicInteger()), wide, false)
+        );
+        ExternalPlanningReservation wideRes = bindPlanning(
+            wideResolver,
+            new EsqlExecutionInfo(Predicates.always(), EsqlExecutionInfo.IncludeExecutionMetadata.NEVER),
+            wide
+        );
+        ExternalSourceSpec partSpec = new ExternalSourceSpec(
+            partitionedGlob,
+            Map.of("format", "csv", "schema_resolution", "first_file_wins", "partition_sample_size", 1)
+        );
+        PlainActionFuture<ExternalSourceResolution> wideFut = new PlainActionFuture<>();
+        wideResolver.resolve(List.of(partSpec), null, null, Set.of(partSpec), Set.of(), null, false, wideFut);
+        soleResolvedSource(wideFut.actionGet(), partitionedGlob);
+        long fullListBytes = wideRes.queryHeld();
+        long fullPeakBytes = widePeak.get();
+        wideRes.close();
+
+        // 1. Tight breaker that only fits the full listing once the sample is refunded; assert 0 used at re-list entry.
+        CircuitBreaker tight = requestBreaker(fullPeakBytes + "b");
+        List<Long> usedAtListEntry = new ArrayList<>();
+        StubStorageProvider tightProvider = new StubStorageProvider(listings, schemas) {
+            @Override
+            public StorageIterator listObjects(StoragePath prefix, boolean recursive) {
+                usedAtListEntry.add(tight.getUsed());
+                return super.listObjects(prefix, recursive);
+            }
+        };
+        ExternalSourceResolver tightResolver = newResolver(
+            csvDataSourceModule(tightProvider, csvStatsStubReader(schemas, new AtomicInteger()), tight, false)
+        );
+        ExternalPlanningReservation tightRes = bindPlanning(
+            tightResolver,
+            new EsqlExecutionInfo(Predicates.always(), EsqlExecutionInfo.IncludeExecutionMetadata.NEVER),
+            tight
+        );
+        PlainActionFuture<ExternalSourceResolution> tightFut = new PlainActionFuture<>();
+        tightResolver.resolve(List.of(partSpec), null, null, Set.of(partSpec), Set.of(), null, true, tightFut);
+        assertEquals(2, soleResolvedSource(tightFut.actionGet(), partitionedGlob).fileList().fileCount());
+        assertEquals(2, usedAtListEntry.size());
+        assertEquals("sample charge must be refunded before re-list entry", 0L, usedAtListEntry.get(1).longValue());
+        assertEquals(fullListBytes, tight.getUsed());
+        tightRes.close();
+        assertEquals(0L, tight.getUsed());
+
+        // 2. Failed sample after retaining entries against sampleRun must release sample charge before query cleanup.
+        // GlobExpander reserves listing memory in batches of 1000, so sample size 1002 over 1003 files charges
+        // sampleRun at seen == 1001 before failing mid-sample.
+        String failGlob = "s3://bucket/fail/*/*.csv";
+        List<StorageEntry> failFiles = new ArrayList<>(1003);
+        Map<String, List<DatasetField>> failSchemas = new HashMap<>(1003);
+        for (int i = 0; i < 1003; i++) {
+            String path = String.format(Locale.ROOT, "s3://bucket/fail/f%04d/a.csv", i);
+            failFiles.add(entry(path, 100));
+            failSchemas.put(path, schema);
+        }
+        CircuitBreaker failBreaker = requestBreaker("1gb");
+        StubStorageProvider failingProvider = new StubStorageProvider(Map.of("s3://bucket/fail/", failFiles), failSchemas) {
+            @Override
+            public StorageIterator listObjects(StoragePath prefix, boolean recursive) {
+                StorageIterator delegate = super.listObjects(prefix, recursive);
+                return new StorageIterator() {
+                    int seen = 0;
+
+                    @Override
+                    public boolean hasNext() {
+                        if (seen >= 1001) {
+                            assertThat("sample run must hold breaker bytes before failing", failBreaker.getUsed(), greaterThan(0L));
+                            throw new RuntimeException("sample list boom");
+                        }
+                        return delegate.hasNext();
+                    }
+
+                    @Override
+                    public StorageEntry next() {
+                        seen++;
+                        return delegate.next();
+                    }
+
+                    @Override
+                    public void close() throws IOException {
+                        delegate.close();
+                    }
+                };
+            }
+        };
+        ExternalSourceResolver failResolver = newResolver(
+            csvDataSourceModule(failingProvider, csvStatsStubReader(failSchemas, new AtomicInteger()), failBreaker, false)
+        );
+        ExternalPlanningReservation failRes = bindPlanning(
+            failResolver,
+            new EsqlExecutionInfo(Predicates.always(), EsqlExecutionInfo.IncludeExecutionMetadata.NEVER),
+            failBreaker
+        );
+        ExternalSourceSpec failSpec = new ExternalSourceSpec(
+            failGlob,
+            Map.of("format", "csv", "schema_resolution", "first_file_wins", "partition_sample_size", 1002)
+        );
+        PlainActionFuture<ExternalSourceResolution> failFut = new PlainActionFuture<>();
+        failResolver.resolve(List.of(failSpec), null, null, Set.of(failSpec), Set.of(), null, true, failFut);
+        RuntimeException err = expectThrows(RuntimeException.class, failFut::actionGet);
+        assertThat(err.getMessage(), containsString("sample list boom"));
+        assertEquals("failed sample must release breaker usage before query cleanup", 0L, failBreaker.getUsed());
+        assertEquals(0L, failRes.queryHeld());
+        failRes.close();
+
+        // 3. Accepted bounded sample adopts reservation continuously without refunding and re-admitting.
+        CircuitBreaker baseAcceptedBreaker = requestBreaker("1gb");
+        AtomicInteger negativeAdjustments = new AtomicInteger();
+        CircuitBreaker trackingBreaker = trackingBreaker(baseAcceptedBreaker, new AtomicLong(), negativeAdjustments);
+        ExternalSourceResolver acceptedResolver = newResolver(
+            csvDataSourceModule(
+                new StubStorageProvider(listings, schemas),
+                csvStatsStubReader(schemas, new AtomicInteger()),
+                trackingBreaker,
+                false
+            )
+        );
+        ExternalPlanningReservation acceptedRes = bindPlanning(
+            acceptedResolver,
+            new EsqlExecutionInfo(Predicates.always(), EsqlExecutionInfo.IncludeExecutionMetadata.NEVER),
+            trackingBreaker
+        );
+        ExternalSourceSpec flatSpec = new ExternalSourceSpec(
+            flatGlob,
+            Map.of("format", "csv", "schema_resolution", "first_file_wins", "partition_sample_size", 1)
+        );
+        PlainActionFuture<ExternalSourceResolution> acceptedFut = new PlainActionFuture<>();
+        acceptedResolver.resolve(List.of(flatSpec), null, null, Set.of(flatSpec), Set.of(), null, true, acceptedFut);
+        assertTrue(soleResolvedSource(acceptedFut.actionGet(), flatGlob).fileList().isTruncated());
+        assertEquals("accepted sample must keep its breaker reservation without refunding and re-admitting", 0, negativeAdjustments.get());
+        assertThat(acceptedRes.queryHeld(), greaterThan(0L));
+        acceptedRes.close();
+        assertEquals(0L, baseAcceptedBreaker.getUsed());
+    }
+
+    /**
+     * Two Phase-1 bounding refinements for paged text {@code EAGER_STATS}:
+     * (1) When an {@code UNBOUNDED} listing is already cached, Phase 1 backs off to
+     * {@code ListingExtents#UNBOUNDED} so warm dataset-aggregate cache hits stay intact with zero
+     * extra reads or list calls; (2) when {@code partition_types} or {@code TEMPLATE} partitioning is
+     * configured, {@code listingExtentsFor} starts {@code UNBOUNDED} up front, avoiding a throwaway
+     * sample while non-stats queries still keep the prefix bound.
+     */
+    public void testPagedCsvEagerStatsWarmUnboundedCacheAndPartitionConfigSkipSample() throws Exception {
+        String flatGlob = "s3://bucket/warmflat/*/*.csv";
+        List<StorageEntry> flatFiles = new ArrayList<>();
+        Map<String, List<DatasetField>> schemas = new HashMap<>();
+        List<DatasetField> schema = List.of(attr("x", DataType.INTEGER));
+        for (int folder = 0; folder < 4; folder++) {
+            for (int f = 0; f < 3; f++) {
+                String path = String.format(Locale.ROOT, "s3://bucket/warmflat/f%02d/part-%02d.csv", folder, f);
+                flatFiles.add(entry(path, 100));
+                schemas.put(path, schema);
+            }
+        }
+        String coldGlob = "s3://bucket/coldflat/*/*.csv";
+        List<StorageEntry> coldFiles = List.of(
+            entry("s3://bucket/coldflat/f00/a.csv", 100),
+            entry("s3://bucket/coldflat/f01/b.csv", 100),
+            entry("s3://bucket/coldflat/f02/c.csv", 100)
+        );
+        for (StorageEntry e : coldFiles) {
+            schemas.put(e.path().toString(), schema);
+        }
+        String typedGlob = "s3://bucket/typed/*/*.csv";
+        List<StorageEntry> typedFiles = List.of(
+            entry("s3://bucket/typed/p=1/a.csv", 100),
+            entry("s3://bucket/typed/p=2/b.csv", 100),
+            entry("s3://bucket/typed/p=3/c.csv", 100)
+        );
+        for (StorageEntry e : typedFiles) {
+            schemas.put(e.path().toString(), schema);
+        }
+        String templateGlob = "s3://bucket/tmpl/*/*.csv";
+        List<StorageEntry> templateFiles = List.of(
+            entry("s3://bucket/tmpl/2024/a.csv", 100),
+            entry("s3://bucket/tmpl/2025/b.csv", 100),
+            entry("s3://bucket/tmpl/2026/c.csv", 100)
+        );
+        for (StorageEntry e : templateFiles) {
+            schemas.put(e.path().toString(), schema);
+        }
+
+        CountingStorageProvider countingProvider = new CountingStorageProvider(
+            Map.of(
+                "s3://bucket/warmflat/",
+                flatFiles,
+                "s3://bucket/coldflat/",
+                coldFiles,
+                "s3://bucket/typed/",
+                typedFiles,
+                "s3://bucket/tmpl/",
+                templateFiles
+            ),
+            schemas
+        );
+        AtomicInteger csvReads = new AtomicInteger();
+        StubFormatReader csvReader = csvStatsStubReader(schemas, csvReads);
+        CircuitBreaker wide = requestBreaker("1gb");
+        DataSourceModule module = csvDataSourceModule(countingProvider, csvReader, wide, false);
+
+        try (ExternalSourceCacheService cacheService = new ExternalSourceCacheService(cacheEnabledSettings())) {
+            ExternalSourceResolver resolver = new ExternalSourceResolver(
+                EsExecutors.DIRECT_EXECUTOR_SERVICE,
+                module,
+                Settings.EMPTY,
+                cacheService
+            );
+
+            // 1. Cold unpaged resolve populates the UNBOUNDED listing + dataset aggregate (12 files * 10 rows = 120).
+            ExternalSourceSpec warmSpec = new ExternalSourceSpec(
+                flatGlob,
+                Map.of("format", "csv", "schema_resolution", "first_file_wins", "partition_sample_size", 1)
+            );
+            PlainActionFuture<ExternalSourceResolution> coldFut = new PlainActionFuture<>();
+            resolver.resolve(List.of(warmSpec), null, null, Set.of(warmSpec), Set.of(), null, false, coldFut);
+            ExternalSourceResolution.ResolvedSource coldSrc = soleResolvedSource(coldFut.actionGet(), flatGlob);
+            assertEquals(12, coldSrc.fileList().fileCount());
+            assertEquals(120L, coldSrc.metadata().sourceMetadata().get(SourceStatisticsSerializer.STATS_ROW_COUNT));
+            int listsBeforeWarm = countingProvider.listCallCount.get();
+            int readsBeforeWarm = csvReads.get();
+
+            // Warm paged EAGER_STATS must detect the cached UNBOUNDED listing, back off to UNBOUNDED,
+            // and hit the cached dataset aggregate with 0 extra listObjects and 0 extra metadata reads.
+            PlainActionFuture<ExternalSourceResolution> warmFut = new PlainActionFuture<>();
+            resolver.resolve(List.of(warmSpec), null, null, Set.of(warmSpec), Set.of(), null, true, warmFut);
+            ExternalSourceResolution.ResolvedSource warmSrc = soleResolvedSource(warmFut.actionGet(), flatGlob);
+            assertEquals(12, warmSrc.fileList().fileCount());
+            assertFalse(warmSrc.fileList().isTruncated());
+            assertNull(warmSrc.metadata().sourceMetadata().get(SourceStatisticsSerializer.STATS_PARTIAL));
+            assertEquals(120L, warmSrc.metadata().sourceMetadata().get(SourceStatisticsSerializer.STATS_ROW_COUNT));
+            assertEquals("warm UNBOUNDED backoff must issue 0 extra list calls", listsBeforeWarm, countingProvider.listCallCount.get());
+            assertEquals("warm UNBOUNDED backoff must issue 0 extra metadata reads", readsBeforeWarm, csvReads.get());
+
+            // Cold uncached dataset still bounds Phase 1 to partition_sample_size = 1.
+            ExternalSourceSpec coldPagedSpec = new ExternalSourceSpec(
+                coldGlob,
+                Map.of("format", "csv", "schema_resolution", "first_file_wins", "partition_sample_size", 1)
+            );
+            PlainActionFuture<ExternalSourceResolution> coldPagedFut = new PlainActionFuture<>();
+            resolver.resolve(List.of(coldPagedSpec), null, null, Set.of(coldPagedSpec), Set.of(), null, true, coldPagedFut);
+            ExternalSourceResolution.ResolvedSource coldPagedSrc = soleResolvedSource(coldPagedFut.actionGet(), coldGlob);
+            assertEquals(1, coldPagedSrc.fileList().fileCount());
+            assertTrue(coldPagedSrc.fileList().isTruncated());
+        }
+
+        // 2a. Explicit partition_types skips the throwaway sample (1 list call, UNBOUNDED) for EAGER_STATS.
+        ExternalSourceResolver noCacheResolver = newResolver(module);
+        countingProvider.listCallCount.set(0);
+        ExternalSourceSpec typedSpec = new ExternalSourceSpec(
+            typedGlob,
+            Map.of("format", "csv", "schema_resolution", "first_file_wins", "partition_sample_size", 1, "partition_types", "p:keyword")
+        );
+        PlainActionFuture<ExternalSourceResolution> typedFut = new PlainActionFuture<>();
+        noCacheResolver.resolve(List.of(typedSpec), null, null, Set.of(typedSpec), Set.of(), null, true, typedFut);
+        ExternalSourceResolution.ResolvedSource typedSrc = soleResolvedSource(typedFut.actionGet(), typedGlob);
+        assertEquals(3, typedSrc.fileList().fileCount());
+        assertFalse(typedSrc.fileList().isTruncated());
+        assertEquals("partition_types must skip throwaway sample", 1, countingProvider.listCallCount.get());
+
+        // 2b. Strategy.TEMPLATE also skips the throwaway sample (1 list call, UNBOUNDED) for EAGER_STATS.
+        countingProvider.listCallCount.set(0);
+        ExternalSourceSpec templateSpec = new ExternalSourceSpec(
+            templateGlob,
+            Map.of(
+                "format",
+                "csv",
+                "schema_resolution",
+                "first_file_wins",
+                "partition_sample_size",
+                1,
+                "partition_detection",
+                "template",
+                "partition_path",
+                "{year}"
+            )
+        );
+        PlainActionFuture<ExternalSourceResolution> templateFut = new PlainActionFuture<>();
+        noCacheResolver.resolve(List.of(templateSpec), null, null, Set.of(templateSpec), Set.of(), null, true, templateFut);
+        ExternalSourceResolution.ResolvedSource templateSrc = soleResolvedSource(templateFut.actionGet(), templateGlob);
+        assertEquals(3, templateSrc.fileList().fileCount());
+        assertFalse(templateSrc.fileList().isTruncated());
+        assertEquals("TEMPLATE partitioning must skip throwaway sample", 1, countingProvider.listCallCount.get());
+
+        // 2c. Non-stats query with partition_types still keeps Phase 1 bounded to partition_sample_size.
+        PlainActionFuture<ExternalSourceResolution> scanFut = new PlainActionFuture<>();
+        noCacheResolver.resolve(List.of(typedSpec), null, null, Set.of(), Set.of(), null, true, scanFut);
+        ExternalSourceResolution.ResolvedSource scanSrc = soleResolvedSource(scanFut.actionGet(), typedGlob);
+        assertEquals(1, scanSrc.fileList().fileCount());
+        assertTrue(scanSrc.fileList().isTruncated());
+    }
+
+    private ExternalSourceResolver newResolver(DataSourceModule module) {
+        return new ExternalSourceResolver(EsExecutors.DIRECT_EXECUTOR_SERVICE, module, Settings.EMPTY, null);
+    }
+
+    private static CircuitBreaker trackingBreaker(CircuitBreaker delegate, AtomicLong peakUsed, AtomicInteger negativeAdjustments) {
+        return new CircuitBreaker() {
+            @Override
+            public void circuitBreak(String fieldName, long bytesNeeded) {
+                delegate.circuitBreak(fieldName, bytesNeeded);
+            }
+
+            @Override
+            public void addEstimateBytesAndMaybeBreak(long bytes, String label) throws CircuitBreakingException {
+                delegate.addEstimateBytesAndMaybeBreak(bytes, label);
+                peakUsed.accumulateAndGet(delegate.getUsed(), Math::max);
+            }
+
+            @Override
+            public void addWithoutBreaking(long bytes) {
+                if (bytes < 0) {
+                    negativeAdjustments.incrementAndGet();
+                }
+                delegate.addWithoutBreaking(bytes);
+                peakUsed.accumulateAndGet(delegate.getUsed(), Math::max);
+            }
+
+            @Override
+            public void addWithoutBreaking(long bytes, String label) {
+                if (bytes < 0) {
+                    negativeAdjustments.incrementAndGet();
+                }
+                delegate.addWithoutBreaking(bytes, label);
+                peakUsed.accumulateAndGet(delegate.getUsed(), Math::max);
+            }
+
+            @Override
+            public long getUsed() {
+                return delegate.getUsed();
+            }
+
+            @Override
+            public long getLimit() {
+                return delegate.getLimit();
+            }
+
+            @Override
+            public double getOverhead() {
+                return delegate.getOverhead();
+            }
+
+            @Override
+            public long getTrippedCount() {
+                return delegate.getTrippedCount();
+            }
+
+            @Override
+            public String getName() {
+                return delegate.getName();
+            }
+
+            @Override
+            public Durability getDurability() {
+                return delegate.getDurability();
+            }
+
+            @Override
+            public void setLimitAndOverhead(long limit, double overhead) {
+                delegate.setLimitAndOverhead(limit, overhead);
+            }
+        };
+    }
+
+    private StubFormatReader csvStatsStubReader(Map<String, List<DatasetField>> schemas, AtomicInteger csvReads) {
+        SourceStatistics csvStats = new SourceStatistics() {
+            @Override
+            public OptionalLong rowCount() {
+                return OptionalLong.of(10L);
+            }
+
+            @Override
+            public OptionalLong sizeInBytes() {
+                return OptionalLong.of(100L);
+            }
+
+            @Override
+            public Optional<Map<String, ColumnStatistics>> columnStatistics() {
+                return Optional.empty();
+            }
+        };
+        return new StubFormatReader(schemas) {
+            @Override
+            public SourceMetadata metadata(StorageObject object) {
+                csvReads.incrementAndGet();
+                return new SimpleSourceMetadata(schemas.get(object.path().toString()), "csv", object.path().toString(), csvStats, null);
+            }
+
+            @Override
+            public String formatName() {
+                return "csv";
+            }
+
+            @Override
+            public List<String> fileExtensions() {
+                return List.of(".csv");
+            }
+        };
+    }
+
+    private DataSourceModule csvDataSourceModule(
+        StorageProvider storageProvider,
+        FormatReader csvReader,
+        CircuitBreaker breaker,
+        boolean withGzip
+    ) {
+        BlockFactory factory = BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(breaker).build();
+        DataSourcePlugin plugin = new DataSourcePlugin() {
+            @Override
+            public Set<String> supportedSchemes() {
+                return Set.of("s3");
+            }
+
+            @Override
+            public Set<FormatSpec> formatSpecs() {
+                return Set.of(FormatSpec.of("csv", ".csv"));
+            }
+
+            @Override
+            public Map<String, StorageProviderFactory> storageProviders(Settings settings) {
+                return Map.of("s3", stubStorageProviderFactory(storageProvider));
+            }
+
+            @Override
+            public Map<String, FormatReaderFactory> formatReaders(Settings settings) {
+                return Map.of("csv", (s, bf) -> csvReader);
+            }
+
+            @Override
+            public List<DecompressionCodec> decompressionCodecs(Settings settings) {
+                if (withGzip == false) {
+                    return List.of();
+                }
+                return List.of(new DecompressionCodec() {
+                    @Override
+                    public String name() {
+                        return "gzip";
+                    }
+
+                    @Override
+                    public List<String> extensions() {
+                        return List.of(".gz");
+                    }
+
+                    @Override
+                    public InputStream decompress(InputStream raw) {
+                        return raw;
+                    }
+                });
+            }
+        };
+        List<DataSourcePlugin> plugins = List.of(plugin);
+        return new DataSourceModule(
+            plugins,
+            DataSourceCapabilities.build(plugins),
+            Settings.EMPTY,
+            factory,
+            EsExecutors.DIRECT_EXECUTOR_SERVICE,
+            new DataSourceCredentials(ENCRYPTION_SERVICE),
+            () -> false
+        );
+    }
+
+    /**
      * The same dashboard filters as {@link #testVpcHourlyHiveFoldedHintsListTwentyFourFilesOnDefaultFfw}, written the
      * way a dashboard actually sends them: the timestamp is {@code TO_DATETIME("...")} rather than an already-folded
      * {@code DATETIME} literal. That sibling fixture models the plan after conversion, so it never exercised the
@@ -3516,7 +4813,22 @@ public class ExternalSourceResolverTests extends ESTestCase {
         Settings settings
     ) {
         StubFormatReaderWithStats formatReader = new StubFormatReaderWithStats(stats.schemas(), stats.rowCounts(), metadataReadCounter);
+        return buildResolver(
+            storageProvider,
+            Set.of(FormatSpec.of("parquet", ".parquet")),
+            Map.of("parquet", (s, bf) -> formatReader),
+            cacheService,
+            settings
+        );
+    }
 
+    private ExternalSourceResolver buildResolver(
+        StorageProvider storageProvider,
+        Set<FormatSpec> formatSpecs,
+        Map<String, FormatReaderFactory> formatReaders,
+        ExternalSourceCacheService cacheService,
+        Settings settings
+    ) {
         DataSourcePlugin plugin = new DataSourcePlugin() {
             @Override
             public Set<String> supportedSchemes() {
@@ -3525,7 +4837,7 @@ public class ExternalSourceResolverTests extends ESTestCase {
 
             @Override
             public Set<FormatSpec> formatSpecs() {
-                return Set.of(FormatSpec.of("parquet", ".parquet"));
+                return formatSpecs;
             }
 
             @Override
@@ -3535,7 +4847,7 @@ public class ExternalSourceResolverTests extends ESTestCase {
 
             @Override
             public Map<String, FormatReaderFactory> formatReaders(Settings settings) {
-                return Map.of("parquet", (s, bf) -> formatReader);
+                return formatReaders;
             }
         };
 
@@ -7873,7 +9185,7 @@ public class ExternalSourceResolverTests extends ESTestCase {
             ExternalSourceResolver resolver = createResolverWithCache(countingProvider, schemasByPath, cacheService);
 
             PlainActionFuture<ExternalSourceResolution> future = new PlainActionFuture<>();
-            resolver.resolve(List.of(asFirstFileWins, asUnionByName), null, null, null, null, null, future);
+            resolver.resolve(List.of(asFirstFileWins, asUnionByName), null, null, null, null, null, false, future);
             ExternalSourceResolution resolution = future.actionGet();
 
             assertThat(

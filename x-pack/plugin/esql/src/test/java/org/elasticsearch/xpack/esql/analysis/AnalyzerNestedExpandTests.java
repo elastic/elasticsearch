@@ -67,6 +67,9 @@ import static org.hamcrest.Matchers.startsWith;
  *     <li>{@code ne_lookup_rt}: a lookup index with {@code id}, a runtime {@code long} {@code items.qty} and a {@code long}
  *     {@code items.calc}, resolved without nested fields as every lookup index is.</li>
  *     <li>{@code ne_conflict}: two indices, one maps {@code items.sub} as an object and the other as nested.</li>
+ *     <li>{@code ne_text}: nested {@code items} with {@code note}, a {@code text} field that reports the {@code standard} analyzer,
+ *     {@code legacy}, a {@code text} field that reports none, {@code gapped}, one with a {@code position_increment_gap} of 7, and
+ *     {@code title}, one with the {@code english} analyzer and a {@code position_increment_gap} of 50.</li>
  *     <li>{@code ne_rt}: nested {@code items} with {@code sku}, and a runtime {@code long} {@code items.calc}.</li>
  *     <li>{@code ne_rt_mix}: two indices, one defines {@code items.calc} as a runtime field and the other maps it as a child of
  *     nested {@code items}.</li>
@@ -283,31 +286,106 @@ public class AnalyzerNestedExpandTests extends AnalyzerTestCase {
         );
     }
 
-    public void testMatchOnExpandedChildIsRejected() {
+    public void testMatchOnKeywordExpandedChildIsAccepted() {
+        nestedAnalyzer().query("FROM ne | NESTED_EXPAND items | WHERE MATCH(items.sku, \"a\") | KEEP id");
+    }
+
+    public void testMatchPhraseOnKeywordExpandedChildIsAccepted() {
+        nestedAnalyzer().query("FROM ne | NESTED_EXPAND items | WHERE MATCH_PHRASE(items.sku, \"a\") | KEEP id");
+    }
+
+    public void testMatchOperatorOnKeywordExpandedChildIsAccepted() {
+        nestedAnalyzer().query("FROM ne | NESTED_EXPAND items | WHERE items.sku : \"a\" | KEEP id");
+    }
+
+    public void testMatchOnRenamedExpandedChildIsAccepted() {
+        nestedAnalyzer().query("FROM ne | NESTED_EXPAND items | RENAME items.sku AS s | WHERE MATCH(s, \"a\") | KEEP id");
+    }
+
+    public void testMatchOnTextExpandedChildIsAcceptedWhateverAnalyzerTheIndicesReport() {
+        nestedAnalyzer().query("FROM ne_text | NESTED_EXPAND items | WHERE MATCH(items.note, \"a\") | KEEP id");
+        nestedAnalyzer().query("FROM ne_text | NESTED_EXPAND items | WHERE MATCH(items.legacy, \"a\") | KEEP id");
+    }
+
+    public void testMatchOnNumericExpandedChildIsAccepted() {
+        nestedAnalyzer().query("FROM ne | NESTED_EXPAND items | WHERE MATCH(items.qty, 1) | KEEP id");
+    }
+
+    public void testMatchOnExpandedChildInADisjunctionIsAccepted() {
+        nestedAnalyzer().query("FROM ne | NESTED_EXPAND items | WHERE MATCH(items.sku, \"a\") OR NOT MATCH(id, \"b\") | KEEP id");
+    }
+
+    public void testMatchOnExpandedChildAfterAnotherCommandBeforeTheExpansionsWhereIsAccepted() {
+        nestedAnalyzer().query("FROM ne | NESTED_EXPAND items | EVAL a = 1 | SORT id | WHERE MATCH(items.sku, \"a\") | KEEP id");
+    }
+
+    public void testMatchOnTheFieldsOfTheNearestExpansionIsAccepted() {
+        nestedAnalyzer().query("FROM ne | NESTED_EXPAND items | NESTED_EXPAND events | WHERE MATCH(events.start, 1) | KEEP id");
+    }
+
+    public void testMatchOnExpandedChildAfterALookupJoinIsAccepted() {
+        nestedAnalyzer().query("FROM ne | NESTED_EXPAND items | LOOKUP JOIN ne_lookup ON id | WHERE MATCH(items.sku, \"a\") | KEEP id");
+    }
+
+    public void testMatchOnExpandedChildInAStatsFilterIsRejected() {
         nestedAnalyzer().error(
-            "FROM ne | NESTED_EXPAND items | WHERE MATCH(items.sku, \"a\") | KEEP id",
-            containsString("Full-text matching on expanded nested fields is not supported yet")
+            "FROM ne | NESTED_EXPAND items | STATS c = COUNT(*) WHERE MATCH(items.sku, \"a\")",
+            containsString(
+                "[MATCH] function cannot search [items.sku]: it is a field of an expanded nested field, searched outside a WHERE"
+            )
         );
     }
 
-    public void testMatchPhraseOnExpandedChildIsRejected() {
+    public void testMatchOnExpandedChildInAScoreIsRejected() {
         nestedAnalyzer().error(
-            "FROM ne | NESTED_EXPAND items | WHERE MATCH_PHRASE(items.sku, \"a\") | KEEP id",
-            containsString("Full-text matching on expanded nested fields is not supported yet")
+            "FROM ne METADATA _score | NESTED_EXPAND items | EVAL s = SCORE(MATCH(items.sku, \"a\")) | KEEP id, s",
+            containsString("outside a WHERE")
         );
     }
 
-    public void testMatchOperatorOnExpandedChildIsRejected() {
+    public void testMatchOnAnExpressionOverAnExpandedChildIsRejected() {
         nestedAnalyzer().error(
-            "FROM ne | NESTED_EXPAND items | WHERE items.sku : \"a\" | KEEP id",
-            containsString("Full-text matching on expanded nested fields is not supported yet")
+            "FROM ne | NESTED_EXPAND items | WHERE MATCH(items.sku::keyword, \"a\") | KEEP id",
+            containsString("only a field of an expanded nested field itself can be searched")
+        );
+        nestedAnalyzer().error(
+            "FROM ne | NESTED_EXPAND items | WHERE MATCH(TO_STRING(items.sku), \"a\") | KEEP id",
+            containsString("only a field of an expanded nested field itself can be searched")
         );
     }
 
-    public void testMatchOnRenamedExpandedChildIsRejected() {
+    public void testMatchOnExpandedChildAfterALimitIsRejected() {
         nestedAnalyzer().error(
-            "FROM ne | NESTED_EXPAND items | RENAME items.sku AS s | WHERE MATCH(s, \"a\") | KEEP id",
-            containsString("Full-text matching on expanded nested fields is not supported yet")
+            "FROM ne | NESTED_EXPAND items | LIMIT 10 | WHERE MATCH(items.sku, \"a\") | KEEP id",
+            containsString("[MATCH] function cannot be used after LIMIT")
+        );
+    }
+
+    public void testMatchOnExpandedChildAfterAnMvExpandIsRejected() {
+        nestedAnalyzer().error(
+            "FROM ne | NESTED_EXPAND items | MV_EXPAND items.qty | WHERE MATCH(items.sku, \"a\") OR items.qty == 1 | KEEP id",
+            containsString("[MATCH] function cannot be used after MV_EXPAND")
+        );
+    }
+
+    public void testMatchOnExpandedChildAfterAStatsIsRejected() {
+        nestedAnalyzer().error(
+            "FROM ne | NESTED_EXPAND items | STATS c = COUNT(*) BY items.sku | WHERE MATCH(items.sku, \"a\")",
+            containsString("[MATCH] function cannot be used after STATS")
+        );
+    }
+
+    public void testQueryStringOnExpandedChildIsRejected() {
+        nestedAnalyzer().error(
+            "FROM ne | NESTED_EXPAND items | WHERE QSTR(\"items.sku:a\") | KEEP id",
+            containsString("[QSTR] function cannot be used after NESTED_EXPAND")
+        );
+    }
+
+    public void testKqlOnExpandedChildIsRejected() {
+        nestedAnalyzer().error(
+            "FROM ne | NESTED_EXPAND items | WHERE KQL(\"items.sku:a\") | KEEP id",
+            containsString("[KQL] function cannot be used after NESTED_EXPAND")
         );
     }
 
@@ -759,6 +837,7 @@ public class AnalyzerNestedExpandTests extends AnalyzerTestCase {
                     )
                 )
             )
+            .addIndex("ne_text", resolution("ne_text", textIndex()))
             .addIndex("ne_ts", resolution("ne_ts", timeSeriesIndex()))
             .addLookupIndex(
                 "ne_lookup",
@@ -801,6 +880,23 @@ public class AnalyzerNestedExpandTests extends AnalyzerTestCase {
             field("items.parts.pn", "keyword"),
             field("events", "nested"),
             field("events.start", "long")
+        );
+    }
+
+    private static FieldCapabilitiesIndexResponse textIndex() {
+        return index(
+            "ne_text",
+            IndexMode.STANDARD,
+            field("id", "keyword"),
+            field("items", "nested"),
+            new IndexFieldCapabilitiesBuilder("items.note", "text").indexAnalyzer("standard")
+                .indexAnalyzerPositionIncrementGap(100)
+                .build(),
+            field("items.legacy", "text"),
+            new IndexFieldCapabilitiesBuilder("items.gapped", "text").indexAnalyzer("standard")
+                .indexAnalyzerPositionIncrementGap(7)
+                .build(),
+            new IndexFieldCapabilitiesBuilder("items.title", "text").indexAnalyzer("english").indexAnalyzerPositionIncrementGap(50).build()
         );
     }
 

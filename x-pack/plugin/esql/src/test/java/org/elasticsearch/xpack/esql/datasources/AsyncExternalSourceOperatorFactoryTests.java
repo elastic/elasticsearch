@@ -115,6 +115,7 @@ import java.util.zip.GZIPOutputStream;
 
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.datasetColumn;
 import static org.hamcrest.Matchers.contains;
+import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.greaterThanOrEqualTo;
@@ -1217,6 +1218,51 @@ public class AsyncExternalSourceOperatorFactoryTests extends ESTestCase {
         }
         driverContext.finish();
         assertThat(driverContext.warnings(), contains(SkipWarnings.absentColumnMessage("city")));
+        Releasables.close(driverContext.getSnapshot());
+    }
+
+    /**
+     * Same zero-split arm, where the files disagree about {@code x} and the query has it as unsupported. This file has it as
+     * a number: the reader is asked for an unsupported column, the rows read null, and nothing says the file lacks it.
+     */
+    public void testZeroSplitTypedColumnTheQueryHasAsUnsupportedReadsNull() throws Exception {
+        StoragePath filePath = StoragePath.of("s3://bucket/data/f1.parquet");
+        List<StorageEntry> entries = List.of(new StorageEntry(filePath, 100, Instant.EPOCH));
+        FileList fileList = GlobExpander.fileListOf(entries, "s3://bucket/data/*.parquet");
+
+        ExternalSchema fileSchema = new ExternalSchema(List.of(datasetColumn("x", DataType.LONG, true)));
+        ColumnMapping mapping = new ColumnMapping(new int[] { -1 }, null);
+        DriverContext driverContext = new DriverContext(BigArrays.NON_RECYCLING_INSTANCE, TEST_BLOCK_FACTORY, null);
+        AsyncExternalSourceOperatorFactory factory = AsyncExternalSourceOperatorFactory.builder(
+            new StubMultiFileStorageProvider(),
+            new SinglePageReader(() -> new Page(TEST_BLOCK_FACTORY.newConstantNullBlock(2))),
+            filePath,
+            List.of(ref("x", DataType.UNSUPPORTED)),
+            100,
+            10,
+            (Runnable r) -> r.run()
+        ).fileList(fileList).schemaMap(Map.of(filePath, new SchemaReconciliation.FileSchemaInfo(fileSchema, mapping, null))).build();
+
+        List<Page> pages = new ArrayList<>();
+        SourceOperator operator = factory.get(driverContext);
+        try {
+            while (operator.isFinished() == false) {
+                Page page = operator.getOutput();
+                if (page != null) {
+                    pages.add(page);
+                }
+            }
+            assertEquals(1, pages.size());
+            assertEquals(2, pages.get(0).getPositionCount());
+            assertTrue(pages.get(0).getBlock(0).areAllValuesNull());
+        } finally {
+            for (Page p : pages) {
+                p.releaseBlocks();
+            }
+            operator.close();
+        }
+        driverContext.finish();
+        assertThat(driverContext.warnings(), empty());
         Releasables.close(driverContext.getSnapshot());
     }
 
@@ -5798,7 +5844,7 @@ public class AsyncExternalSourceOperatorFactoryTests extends ESTestCase {
             datasetColumn("age", DataType.INTEGER, true)
         );
         List<String> queryProjection = List.of("name", "age", "city");
-        List<String> result = AsyncExternalSourceOperatorFactory.perFileQueryProjection(queryProjection, fileSchema);
+        List<String> result = AsyncExternalSourceOperatorFactory.perFileQueryProjection(queryProjection, fileSchema, List.of(), Map.of());
         assertEquals(List.of("name", "age"), result);
     }
 
@@ -5814,7 +5860,7 @@ public class AsyncExternalSourceOperatorFactoryTests extends ESTestCase {
             datasetColumn("city", DataType.KEYWORD, true)
         );
         List<String> queryProjection = List.of("name", "city");
-        List<String> result = AsyncExternalSourceOperatorFactory.perFileQueryProjection(queryProjection, fileSchema);
+        List<String> result = AsyncExternalSourceOperatorFactory.perFileQueryProjection(queryProjection, fileSchema, List.of(), Map.of());
         assertEquals(List.of("name", "city"), result);
     }
 
@@ -5824,7 +5870,7 @@ public class AsyncExternalSourceOperatorFactoryTests extends ESTestCase {
      */
     public void testPerFileQueryProjectionPassesThroughWhenReadSchemaNull() {
         List<String> queryProjection = List.of("a", "b", "c");
-        assertSame(queryProjection, AsyncExternalSourceOperatorFactory.perFileQueryProjection(queryProjection, null));
+        assertSame(queryProjection, AsyncExternalSourceOperatorFactory.perFileQueryProjection(queryProjection, null, List.of(), Map.of()));
     }
 
     /**
@@ -5838,7 +5884,7 @@ public class AsyncExternalSourceOperatorFactoryTests extends ESTestCase {
             datasetColumn("city", DataType.KEYWORD, true)
         );
         List<String> queryProjection = List.of("name", "age", "city");
-        List<String> result = AsyncExternalSourceOperatorFactory.perFileQueryProjection(queryProjection, fileSchema);
+        List<String> result = AsyncExternalSourceOperatorFactory.perFileQueryProjection(queryProjection, fileSchema, List.of(), Map.of());
         assertEquals(List.of("name", "age", "city"), result);
     }
 

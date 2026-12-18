@@ -23,7 +23,6 @@ import org.apache.parquet.hadoop.metadata.BlockMetaData;
 import org.apache.parquet.hadoop.metadata.ColumnChunkMetaData;
 import org.apache.parquet.hadoop.metadata.ColumnPath;
 import org.apache.parquet.io.api.Binary;
-import org.apache.parquet.schema.LogicalTypeAnnotation;
 import org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.logging.LogManager;
@@ -57,6 +56,9 @@ final class DictionaryPruning {
 
     /** Test hook. Counts dictionary pages {@link #canDrop} actually reads, per column path. */
     static final ThreadLocal<Map<String, Integer>> decodedPagesForTests = new ThreadLocal<>();
+
+    /** Test hook. When {@code true}, {@link #allMatch} proves nothing, so a test can read with the shortcut off. */
+    static final ThreadLocal<Boolean> allMatchDisabledForTests = new ThreadLocal<>();
 
     /** Test hook. Counts plain numeric pages scanned without a {@link DictionaryFilter} set, per column path. */
     static final ThreadLocal<Map<String, Integer>> directScansForTests = new ThreadLocal<>();
@@ -103,6 +105,190 @@ final class DictionaryPruning {
         return rest == MUST_DROP || (rest != MUST_KEEP && DictionaryFilter.canDrop(rest, block.getColumns(), selected));
     }
 
+    /**
+     * The per-row-group answers of {@link #allMatch}, filled by the reader, and the columns whose decode the
+     * statistics proof guards (a matching stored value could decode to a non-matching one): the dictionary proof skips
+     * those columns.
+     */
+    record DictionaryAllMatch(boolean[] groups, Set<ColumnPath> temporalBoundsColumns, Set<ColumnPath> nonNegativeLongColumns) {}
+
+    /**
+     * {@code true} when every row in {@code block} matches {@code predicate}, so the scan can take the
+     * trivially-passes path. Each top-level conjunct is proven either by footer statistics
+     * ({@link TriviallyPassesChecker}) or by the dictionary pages already {@code fetched} for pruning: no entry
+     * satisfies the conjunct's negation, its columns hold no null, and every data page is dictionary-encoded, so the
+     * dictionary holds every value. A non-contiguous {@code IN} that covers every entry is the typical case. Reads no
+     * page outside {@code fetched}.
+     */
+    static boolean allMatch(
+        FilterPredicate predicate,
+        BlockMetaData block,
+        Set<String> fetched,
+        DictionaryAllMatch guards,
+        DictionaryPageReadStore store
+    ) {
+        if (Boolean.TRUE.equals(allMatchDisabledForTests.get())) {
+            return false;
+        }
+        Map<ColumnPath, ColumnChunkMetaData> chunks = new HashMap<>();
+        for (ColumnChunkMetaData chunk : block.getColumns()) {
+            chunks.put(chunk.getPath(), chunk);
+        }
+        return conjunctsMatch(predicate, block, chunks, guards, new SelectedStore(store, fetched));
+    }
+
+    private static boolean conjunctsMatch(
+        FilterPredicate predicate,
+        BlockMetaData block,
+        Map<ColumnPath, ColumnChunkMetaData> chunks,
+        DictionaryAllMatch guards,
+        SelectedStore store
+    ) {
+        if (predicate instanceof Operators.And and) {
+            return conjunctsMatch(and.getLeft(), block, chunks, guards, store)
+                && conjunctsMatch(and.getRight(), block, chunks, guards, store);
+        }
+        if (TriviallyPassesChecker.check(predicate, block, guards.temporalBoundsColumns(), guards.nonNegativeLongColumns())) {
+            return true;
+        }
+        Set<ColumnPath> paths = new HashSet<>();
+        if (predicate.accept(new LeafColumns(paths)) == false || paths.isEmpty()) {
+            return false;
+        }
+        for (ColumnPath path : paths) {
+            // An absent column is all null, and DictionaryFilter answers "cannot match" for it: never a proof here.
+            ColumnChunkMetaData meta = chunks.get(path);
+            if (meta == null
+                || store.columns.contains(path.toDotString()) == false
+                || guards.temporalBoundsColumns().contains(path)
+                || guards.nonNegativeLongColumns().contains(path)
+                || dictionaryProvable(meta) == false
+                || meta.getValueCount() != block.getRowCount()
+                || Walker.mayContainNull(meta)) {
+                return false;
+            }
+        }
+        try {
+            // A dictionary larger than the IN list (one value for an Eq) cannot be covered by it; the page is cached,
+            // expanding it is not.
+            if (predicate instanceof Operators.In<?> in && dictionarySize(in.getColumn(), chunks, store) > in.getValues().size()) {
+                return false;
+            }
+            if (predicate instanceof Operators.Eq<?> eq && dictionarySize(eq.getColumn(), chunks, store) > 1) {
+                return false;
+            }
+            FilterPredicate negated = LogicalInverseRewriter.rewrite(FilterApi.not(predicate));
+            return DictionaryFilter.canDrop(negated, block.getColumns(), store);
+        } catch (RuntimeException e) {
+            logger.debug("dictionary all-match proof failed; treating the row group as undecided", e);
+            return false;
+        }
+    }
+
+    private static int dictionarySize(
+        Operators.Column<?> column,
+        Map<ColumnPath, ColumnChunkMetaData> chunks,
+        DictionaryPageReadStore store
+    ) {
+        ColumnChunkMetaData meta = chunks.get(column.getColumnPath());
+        DictionaryPage page = store.readDictionaryPage(new ColumnDescriptor(meta.getPath().toArray(), meta.getPrimitiveType(), 0, 0));
+        return page == null ? Integer.MAX_VALUE : page.getDictionarySize();
+    }
+
+    /**
+     * Data pages that are all dictionary-encoded, so the dictionary holds every value, of a type whose dictionary
+     * comparison is the ES|QL one. Floating point is left out: the dictionary compares with {@code equals}, so
+     * {@code -0.0} differs from {@code 0.0} and NaN is ordered. {@code INT64} covers {@code UINT_64}, ordered by the
+     * column's unsigned comparator like the statistics, and identity or scale-down timestamps; the decode-guarded
+     * columns of {@link DictionaryAllMatch} (scale-up timestamps, signed {@code INT64} read as unsigned) are skipped.
+     */
+    private static boolean dictionaryProvable(ColumnChunkMetaData meta) {
+        boolean comparable = switch (meta.getPrimitiveType().getPrimitiveTypeName()) {
+            case INT32, INT64, BINARY -> true;
+            case FIXED_LEN_BYTE_ARRAY -> NonNullableMinMax.float16(meta) == false;
+            case BOOLEAN, INT96, FLOAT, DOUBLE -> false;
+        };
+        return comparable && ParquetFormatReader.dictionaryFilterReadsDictionary(meta);
+    }
+
+    /** Collects the columns of every leaf; {@code false} for a leaf {@link #allMatch} does not reason about. */
+    private record LeafColumns(Set<ColumnPath> paths) implements FilterPredicate.Visitor<Boolean> {
+        private Boolean leaf(Operators.Column<?> column) {
+            paths.add(column.getColumnPath());
+            return true;
+        }
+
+        @Override
+        public <T extends Comparable<T>> Boolean visit(Operators.Eq<T> eq) {
+            return leaf(eq.getColumn());
+        }
+
+        @Override
+        public <T extends Comparable<T>> Boolean visit(Operators.NotEq<T> notEq) {
+            return leaf(notEq.getColumn());
+        }
+
+        @Override
+        public <T extends Comparable<T>> Boolean visit(Operators.Lt<T> lt) {
+            return leaf(lt.getColumn());
+        }
+
+        @Override
+        public <T extends Comparable<T>> Boolean visit(Operators.LtEq<T> ltEq) {
+            return leaf(ltEq.getColumn());
+        }
+
+        @Override
+        public <T extends Comparable<T>> Boolean visit(Operators.Gt<T> gt) {
+            return leaf(gt.getColumn());
+        }
+
+        @Override
+        public <T extends Comparable<T>> Boolean visit(Operators.GtEq<T> gtEq) {
+            return leaf(gtEq.getColumn());
+        }
+
+        @Override
+        public <T extends Comparable<T>> Boolean visit(Operators.In<T> in) {
+            return leaf(in.getColumn());
+        }
+
+        @Override
+        public <T extends Comparable<T>> Boolean visit(Operators.NotIn<T> notIn) {
+            return leaf(notIn.getColumn());
+        }
+
+        @Override
+        public <T extends Comparable<T>> Boolean visit(Operators.Contains<T> contains) {
+            return false;
+        }
+
+        @Override
+        public Boolean visit(Operators.And and) {
+            return and.getLeft().accept(this) && and.getRight().accept(this);
+        }
+
+        @Override
+        public Boolean visit(Operators.Or or) {
+            return or.getLeft().accept(this) && or.getRight().accept(this);
+        }
+
+        @Override
+        public Boolean visit(Operators.Not not) {
+            return not.getPredicate().accept(this);
+        }
+
+        @Override
+        public <T extends Comparable<T>, U extends UserDefinedPredicate<T>> Boolean visit(Operators.UserDefined<T, U> ud) {
+            return false;
+        }
+
+        @Override
+        public <T extends Comparable<T>, U extends UserDefinedPredicate<T>> Boolean visit(Operators.LogicalNotUserDefined<T, U> ud) {
+            return false;
+        }
+    }
+
     private static void noteDirectScan(String path) {
         Map<String, Integer> scans = directScansForTests.get();
         if (scans != null) {
@@ -112,16 +298,6 @@ final class DictionaryPruning {
 
     private static Decision walk(FilterPredicate predicate, Walker walker) {
         return LogicalInverseRewriter.rewrite(predicate).accept(walker);
-    }
-
-    /** Float, double, and float16 statistics do not include NaN in min/max. */
-    static boolean mayOmitNaN(ColumnChunkMetaData meta) {
-        PrimitiveTypeName type = meta.getPrimitiveType().getPrimitiveTypeName();
-        return type == PrimitiveTypeName.FLOAT || type == PrimitiveTypeName.DOUBLE || float16(meta);
-    }
-
-    private static boolean float16(ColumnChunkMetaData meta) {
-        return meta.getPrimitiveType().getLogicalTypeAnnotation() instanceof LogicalTypeAnnotation.Float16LogicalTypeAnnotation;
     }
 
     private enum Kind {
@@ -203,7 +379,7 @@ final class DictionaryPruning {
                 if (valueIsPresent(meta, value) == false) {
                     return Decision.MIGHT;
                 }
-                if (mayOmitNaN(meta)) {
+                if (NonNullableMinMax.mayOmitNaN(meta)) {
                     return Decision.probe(meta.getPath().toDotString(), notEq);
                 }
                 return Decision.DROP;
@@ -457,7 +633,7 @@ final class DictionaryPruning {
         private static boolean exactMinMax(ColumnChunkMetaData meta) {
             return switch (meta.getPrimitiveType().getPrimitiveTypeName()) {
                 case BOOLEAN, INT32, INT64, FLOAT, DOUBLE -> true;
-                case FIXED_LEN_BYTE_ARRAY -> float16(meta);
+                case FIXED_LEN_BYTE_ARRAY -> NonNullableMinMax.float16(meta);
                 case BINARY, INT96 -> false;
             };
         }
@@ -494,7 +670,7 @@ final class DictionaryPruning {
             return switch (type) {
                 case FLOAT -> value instanceof Float f && Float.isNaN(f);
                 case DOUBLE -> value instanceof Double d && Double.isNaN(d);
-                case FIXED_LEN_BYTE_ARRAY -> float16(meta)
+                case FIXED_LEN_BYTE_ARRAY -> NonNullableMinMax.float16(meta)
                     && value instanceof Binary binary
                     && binary.length() == 2
                     && org.apache.parquet.schema.Float16.isNaN(binary.get2BytesLittleEndian());

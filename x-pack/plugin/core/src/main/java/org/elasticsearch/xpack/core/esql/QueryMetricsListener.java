@@ -129,6 +129,20 @@ public interface QueryMetricsListener {
     String QUOTA_TERMINATED = "quota_terminated";
 
     /**
+     * The quantity that is counted for a query, in nanoseconds: the sum of its four CPU components, {@link #PLANNING_CPU_NANOS},
+     * {@link #SPLIT_DISCOVERY_CPU_NANOS}, {@link #CPU_NANOS} and {@link #READ_CPU_NANOS}. It is the single definition of that sum:
+     * the metering code and the cost shown in the response profile both call it, so that they cannot diverge when a component is
+     * added or removed. A negative component is an anomaly of the metrics and counts as 0, so that it never reduces what another
+     * component counted.
+     */
+    static long billedCpuNanos(long planningCpuNanos, long splitDiscoveryCpuNanos, long executionCpuNanos, long readCpuNanos) {
+        return Math.max(0L, planningCpuNanos) + Math.max(0L, splitDiscoveryCpuNanos) + Math.max(0L, executionCpuNanos) + Math.max(
+            0L,
+            readCpuNanos
+        );
+    }
+
+    /**
      * A query succeeded. Called by the default implementation of {@link #onQueryCompleted(Outcome, Map)}, and only for queries that
      * succeeded.
      */

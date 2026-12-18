@@ -221,6 +221,9 @@ final class ParquetColumnExtractor implements ColumnExtractor {
             if (columnName.equals(ROW_POSITION_COLUMN)) {
                 throw new IllegalArgumentException("cannot extract reserved column [" + ROW_POSITION_COLUMN + "]");
             }
+            if (reader.isInExpandedList(columnName)) {
+                throw new IllegalStateException("cannot extract [" + columnName + "]: it is read when its list is expanded");
+            }
         }
         if (targetTypes != null && targetTypes.length != columnNames.length) {
             throw new IllegalArgumentException(
@@ -918,7 +921,7 @@ final class ParquetColumnExtractor implements ColumnExtractor {
      * the physical name.
      */
     private boolean coercionAdmissible(DataType fileType, DataType target, String columnName) {
-        return DeclaredTypeCoercions.supports(fileType, target)
+        return reader.supportsDeclaredCoercion(fileType, target)
             && (ParquetFormatReader.plannerTypeCompatibleWithFileDerivedType(target, fileType) || reader.isDeclaredTypeColumn(columnName));
     }
 

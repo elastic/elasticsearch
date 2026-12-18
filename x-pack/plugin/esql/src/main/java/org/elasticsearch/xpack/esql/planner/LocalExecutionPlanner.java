@@ -645,7 +645,7 @@ public class LocalExecutionPlanner {
     ) {
         Holder<ExternalSourceExec> matchSource = new Holder<>();
         localPhysicalPlan.forEachDown(ExternalSourceExec.class, e -> {
-            if (e.matchInitialPage() != null || (e.listingContinuation() != null && e.listingContinuation().pagedStatsFoldSpec() != null)) {
+            if (e.answersFromFileStatistics()) {
                 matchSource.set(e);
             }
         });
@@ -1507,11 +1507,11 @@ public class LocalExecutionPlanner {
     /**
      * True when the reader can compare a Top-N threshold on {@code columnName} with the file's own values. Two cases fail.
      * When {@code ColumnMapping} casts the column above the reader, such as DATETIME widened to DATE_NANOS, the threshold and
-     * the file's values are in different units. A field of a column to expand, such as {@code items.qty} under
-     * {@code items}, is not a column of the file at all.
+     * the file's values are in different units. A column to expand, or a field of one, such as {@code items.qty} under
+     * {@code items}, is not returned as the file holds it.
      */
     static boolean thresholdMatchesFileColumn(ExternalSourceExec externalSource, String columnName) {
-        return externalSource.isBelowExpandedColumns(columnName) == false
+        return externalSource.isExpandedColumnOrBelow(columnName) == false
             && externalSource.reconciliationCastColumnNames(Set.of(columnName)).isEmpty();
     }
 

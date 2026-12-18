@@ -8,6 +8,8 @@
 package org.elasticsearch.xpack.esql.optimizer.rules.physical.local;
 
 import org.elasticsearch.core.Nullable;
+import org.elasticsearch.xpack.esql.VerificationException;
+import org.elasticsearch.xpack.esql.common.Failure;
 import org.elasticsearch.xpack.esql.core.expression.Alias;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
@@ -47,12 +49,22 @@ import java.util.Set;
  * The scan reads only the element fields the reader can read, which are values. An element column that is a list or a map,
  * or a path two fields share, is not a scan column. An eval right above the scan makes it null on every element row.
  * <p>
- * This is a pushdown, like a filter or a limit. It runs after every other rule of the local physical optimizer, so each of
- * those rules sees an ordinary scan below the expansion. {@link DatasetExpansionChain} decides which commands may sit
- * between the two, and the coordinator uses it too, so both accept the same commands. A plan this rule leaves unchanged
- * fails when it is turned into operators.
+ * Below the expansion the rows are file rows, and above it they are elements. So this rule runs in the middle of the local
+ * physical optimizer:
+ * <ol>
+ *     <li>The pushdown rules run first. Each sees a scan that reads file rows, with the expansion above it, so a count is
+ *     never answered from file statistics, which count file rows.</li>
+ *     <li>This rule moves the expansion into the scan. From then on the scan reads elements, and
+ *     {@link ExternalSourceExec#rowsAreElements} says so.</li>
+ *     <li>The rules after it must be right on a scan that reads elements, or leave such a scan alone, as
+ *     {@code InsertExternalFieldExtraction} does.</li>
+ * </ol>
+ * {@link DatasetExpansionChain} decides which commands may sit between the expansion and the scan, and the coordinator uses
+ * it too, so both accept the same commands. When a command keeps the expansion from moving, this rule fails the query with
+ * the reason it gives. The node optimized the plan again, so for a few plans the reason differs from the coordinator's.
  * <p>
- * This rule can still decline a plan for a reason it only sees where the scan is built. It declines when:
+ * This rule can still decline a plan for a reason it only sees where the scan is built. A plan it declines fails when it is
+ * turned into operators. It declines when:
  * <ul>
  *     <li>a filter given to the reader reads the column to expand or a column below it. The coordinator refuses every query
  *     that leads to one, but the node that reads the dataset optimizes the plan again first;</li>
@@ -64,9 +76,8 @@ import java.util.Set;
  * <p>
  * Until this rule runs, the expansion is a separate step. A rule that matches a fixed shape over the scan, such as a filter,
  * a limit or an aggregate directly above it, cannot see the scan through the expansion, so it needs no guard. Code that
- * walks down through any unary node to the scan does see it. Two such walks needed a stop at the expansion, in
- * {@code InsertExternalFieldExtraction} and {@code ExternalStatsRequirementExtractor}. A new walk of that kind may need one
- * too.
+ * walks down through any unary node to the scan does see it, and may need a stop at the expansion, as
+ * {@code ExternalStatsRequirementExtractor} has.
  */
 public class PushNestedExpandToExternalSource extends PhysicalOptimizerRules.ParameterizedOptimizerRule<
     PhysicalPlan,
@@ -81,9 +92,14 @@ public class PushNestedExpandToExternalSource extends PhysicalOptimizerRules.Par
         return plan instanceof DatasetNestedExpandExec expand ? move(expand, DatasetExpansionChain.rowsNeededAbove(null)) : plan;
     }
 
-    /** Returns the plan with the expansion in the scan, or {@code expand} itself when it cannot move. */
+    /**
+     * Returns the plan with the expansion in the scan, or {@code expand} itself when {@link #expandScan} declines.
+     *
+     * @throws VerificationException when a command between the expansion and the scan keeps it from moving, with the reason
+     *                               {@link DatasetExpansionChain#check} gives
+     */
     private static PhysicalPlan move(DatasetNestedExpandExec expand, long needed) {
-        if (DatasetExpansionChain.check(
+        Failure failure = DatasetExpansionChain.check(
             expand,
             expand.column(),
             expand.expanded(),
@@ -91,8 +107,9 @@ public class PushNestedExpandToExternalSource extends PhysicalOptimizerRules.Par
             expand.child(),
             needed,
             DatasetExpansionChain::step
-        ) != null) {
-            return expand;
+        );
+        if (failure != null) {
+            throw new VerificationException(List.of(failure));
         }
         PhysicalPlan moved = expandBelow(expand, expand.child(), expand.column());
         if (moved == null) {
@@ -147,7 +164,11 @@ public class PushNestedExpandToExternalSource extends PhysicalOptimizerRules.Par
     @Nullable
     private static PhysicalPlan expandScan(DatasetNestedExpandExec expand, ExternalSourceExec scan, Attribute column) {
         // withExpandedColumns would replace the columns this scan already expands, so leave it alone
-        if (scan.expandedColumns().isEmpty() == false) {
+        if (scan.rowsAreElements()) {
+            return null;
+        }
+        // A scan that expands reads no column late
+        if (scan.deferredExtraction()) {
             return null;
         }
         Map<String, String> renames = scan.declaredReadSpec().renames();
@@ -159,7 +180,8 @@ public class PushNestedExpandToExternalSource extends PhysicalOptimizerRules.Par
         }
         // The reader applies pushed filters to file rows, so they cannot read the column to expand or its element fields
         for (Expression pushed : scan.pushedExpressions()) {
-            if (pushed.references().contains(column) || ExpandedColumns.referencesBelow(List.of(inFile), pushed, renames)) {
+            if (pushed.references().contains(column)
+                || pushed.references().stream().anyMatch(a -> ExpandedColumns.isExpandedOrBelow(List.of(inFile), a.name(), renames))) {
                 return null;
             }
         }

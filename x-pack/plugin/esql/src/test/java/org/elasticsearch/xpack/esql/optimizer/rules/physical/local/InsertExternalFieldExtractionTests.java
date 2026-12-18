@@ -46,6 +46,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
+import static org.elasticsearch.xpack.esql.datasources.ExpandedColumnsFixtures.itemsWithQty;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.instanceOf;
 
@@ -486,6 +487,24 @@ public class InsertExternalFieldExtractionTests extends ESTestCase {
         assertThat(applyRule(topN(id, 100, source), columnExtractorAwareRegistry()), instanceOf(ExternalFieldExtractExec.class));
 
         TopNExec topN = topN(id, 100, DatasetExpansionFixtures.expandItems(source));
+        assertSame(topN, applyRule(topN, columnExtractorAwareRegistry()));
+    }
+
+    /** A Top-N directly above a scan that already expands a column leaves the scan as it is: no column is read late. */
+    public void testNothingIsDeferredFromAScanThatExpands() {
+        Attribute id = field("id", DataType.LONG);
+        List<Attribute> columns = List.of(
+            id,
+            field("a", DataType.KEYWORD),
+            field("b", DataType.KEYWORD),
+            field("c", DataType.INTEGER),
+            field("items.qty", DataType.LONG)
+        );
+        ExternalSourceExec plain = parquetSource(columns, null);
+        assertThat(applyRule(topN(id, 100, plain), columnExtractorAwareRegistry()), instanceOf(ExternalFieldExtractExec.class));
+
+        ExternalSourceExec expanding = plain.withExpandedColumns(List.of(itemsWithQty(DataType.LONG)));
+        TopNExec topN = topN(id, 100, expanding);
         assertSame(topN, applyRule(topN, columnExtractorAwareRegistry()));
     }
 

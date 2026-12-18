@@ -24,8 +24,9 @@ import static org.hamcrest.Matchers.hasSize;
 
 @TimeoutSuite(millis = 40 * TimeUnits.MINUTE)
 public class HeapAttackEqlIT extends HeapAttackEqlTestCase {
-    private static final String CONVERTER = "EqlPageConverter";
     private static final String FETCH_CHARGE = "data for [fetch[";
+    private static final String CONVERTER = "EqlPageConverter";
+    private static final String TWENTY_STAGES = "sequence by key" + " [any where true]".repeat(20);
 
     public void testEventFetchCircuitBreaks() throws IOException {
         initEvents(10_000, 8192, 10);
@@ -50,26 +51,44 @@ public class HeapAttackEqlIT extends HeapAttackEqlTestCase {
     }
 
     public void testSequenceRowsCircuitBreakWhileConverted() throws IOException {
-        initEvents(4_000, 4096, 10);
+        initEvents(4_000, 3072, 10);
         setRequestBreakerLimit(LOWERED_REQUEST_BREAKER);
-        String esql = "EQL " + EVENTS_INDEX + " \"" + TEN_STAGES + "\" WITH {\"size\": 2000}" + STATS_MAX_PAYLOAD_LENGTH;
-        assertCircuitBrokeVia(expectThrows(ResponseException.class, () -> esql(esql, null)), CONVERTER);
+        String esql = "EQL " + EVENTS_INDEX + " \"" + TWENTY_STAGES + "\" WITH {\"size\": 2000} | KEEP payload | LIMIT 10000";
+        assertCircuitBrokeVia(expectThrows(ResponseException.class, () -> esql(esql, "columns")), CONVERTER);
     }
 
     public void testSequenceSourceCircuitBreaksWhileConverted() throws IOException {
         assumeTrue("METADATA on the EQL command is snapshot-only", EsqlCapabilities.Cap.EQL_COMMAND_METADATA.isEnabled());
         initEvents(4_000, 4096, 10);
         setRequestBreakerLimit(LOWERED_REQUEST_BREAKER);
-        String esql = "EQL " + EVENTS_INDEX + " \"" + TEN_STAGES + "\" METADATA _source WITH {\"size\": 2000} | KEEP _source";
+        String esql = "EQL " + EVENTS_INDEX + " \"" + TEN_STAGES + "\" METADATA _source WITH {\"size\": 2000} | KEEP _source | LIMIT 10000";
         assertCircuitBrokeVia(expectThrows(ResponseException.class, () -> esql(esql, "columns")), CONVERTER);
     }
 
-    public void testSparseWideIndexCircuitBreaksWhileConverted() throws IOException {
+    public void testSequenceRowsAreConvertedInBoundedPages() throws IOException {
+        initEvents(4_000, 2048, 10);
+        setRequestBreakerLimit(LOWERED_REQUEST_BREAKER);
+        String esql = "EQL " + EVENTS_INDEX + " \"" + TWENTY_STAGES + "\" WITH {\"size\": 2000}" + STATS_MAX_PAYLOAD_LENGTH;
+        assertThat(esql(esql, "values").get("values"), equalTo(List.of(List.of(2048))));
+    }
+
+    public void testLimitStopsTheConversionOfSequenceSource() throws IOException {
+        assumeTrue("METADATA on the EQL command is snapshot-only", EsqlCapabilities.Cap.EQL_COMMAND_METADATA.isEnabled());
+        initEvents(4_000, 2048, 10);
+        setRequestBreakerLimit(LOWERED_REQUEST_BREAKER);
+        String esql = "EQL " + EVENTS_INDEX + " \"" + TEN_STAGES + "\" METADATA _source WITH {\"size\": 2000} | KEEP _source | LIMIT 1000";
+        assertThat((List<?>) esql(esql, "values").get("values"), hasSize(1000));
+    }
+
+    public void testSparseWideIndexIsConvertedInBoundedPages() throws IOException {
         int docs = 6_000;
         initWide(1, 1_500, docs);
         setRequestBreakerLimit(LOWERED_REQUEST_BREAKER);
-        String esql = "EQL " + WIDE_PREFIX + "-0 \"any where true\" WITH {\"size\": " + docs + "}";
-        assertCircuitBrokeVia(expectThrows(ResponseException.class, () -> esql(esql, "columns")), CONVERTER);
+        String esql = "EQL " + WIDE_PREFIX + "-0 \"any where true\" WITH {\"size\": " + docs + "} | SORT @timestamp DESC | LIMIT 1";
+        List<?> values = (List<?>) esql(esql, "values").get("values");
+        assertThat(values, hasSize(1));
+        long populated = ((List<?>) values.getFirst()).stream().filter(Objects::nonNull).count();
+        assertThat(populated, equalTo((long) VALUES_PER_WIDE_DOC + 1));
     }
 
     public void testWideIndexReturnsEveryField() throws IOException {

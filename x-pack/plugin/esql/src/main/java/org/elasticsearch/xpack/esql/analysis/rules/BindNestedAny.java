@@ -30,6 +30,7 @@ import org.elasticsearch.xpack.esql.core.type.UnsupportedEsField;
 import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.expression.function.fulltext.FullTextFunction;
 import org.elasticsearch.xpack.esql.expression.function.fulltext.SingleFieldFullTextFunction;
+import org.elasticsearch.xpack.esql.expression.function.scalar.nested.DatasetNestedPredicate;
 import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedAny;
 import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedPredicate;
 import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
@@ -50,8 +51,9 @@ import java.util.Set;
 import java.util.SortedMap;
 
 /**
- * Binds {@code NESTED_ANY} to the private nested schema and lowers it to a {@link NestedPredicate}. Name resolution ignores
- * that schema, so {@link #scope} runs while attributes are still unresolved and this rule runs after implicit casting.
+ * Binds {@code NESTED_ANY} and lowers it to a {@link NestedPredicate} over an index's private nested schema, or to a
+ * {@link DatasetNestedPredicate} over a dataset's list column. Name resolution ignores that schema, so {@link #scope} runs
+ * while attributes are still unresolved and this rule runs after implicit casting.
  */
 public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalPlan, AnalyzerContext> {
     /**
@@ -533,8 +535,7 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
      * {@code ChildTypes} for the type of each name the predicate reads, so that the same binding also serves a column whose
      * children cannot be listed, as those of {@code flattened} and of a map are. The child fields are for
      * {@code NESTED_EXPAND}, which needs all of them. {@code ChildTypes} cannot yet tell a struct from a path that does not
-     * exist, nor say that a child is a list, a map, or a path two fields share, and this binding asks all three. The path of
-     * the predicate is then the column's field path, which for a list below an element is not the field's own name.
+     * exist, nor say that a child is a list, a map, or a path two fields share, and this binding asks all three.
      */
     private static Expression bindDataset(NestedAny nested, LogicalPlan input, Configuration configuration) {
         Expression body = nested.body();
@@ -561,9 +562,7 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
             String relative = attribute.name().substring(list.name().length() + 1);
             DatasetField read = datasetField(list, relative, nested);
             requireValue(nested, attribute.name(), read != null && read.kind() == DatasetField.Kind.VALUE);
-            Attribute channel = list.field().name().equals(list.name())
-                ? attribute
-                : attribute.withName(list.field().name() + "." + relative);
+            Attribute channel = list.fieldPath().equals(list.name()) ? attribute : attribute.withName(list.fieldPath() + "." + relative);
             channels.add(channel);
             channelsByName.put(attribute.name(), channel);
             relativePaths.add(relative);
@@ -576,7 +575,15 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
             );
         });
         Expression bound = body.transformUp(Attribute.class, attribute -> channelsByName.getOrDefault(attribute.name(), attribute));
-        return new NestedPredicate(nested.source(), column.field().name(), bound, channels, relativePaths, null, configuration);
+        return new DatasetNestedPredicate(
+            nested.source(),
+            column.fieldPath(),
+            bound,
+            channels,
+            relativePaths,
+            column.field().withChildFields(Set.copyOf(relativePaths)::contains),
+            configuration
+        );
     }
 
     /**

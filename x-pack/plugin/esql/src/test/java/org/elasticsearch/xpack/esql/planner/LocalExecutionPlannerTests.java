@@ -263,6 +263,7 @@ import java.util.stream.LongStream;
 
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.TEST_CFG;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.as;
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.fieldAttribute;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.greaterThanOf;
 import static org.elasticsearch.xpack.esql.analysis.AnalyzerNestedExpandTests.nestedAnalyzer;
 import static org.elasticsearch.xpack.esql.datasources.ExpandedColumnsFixtures.itemsWithQty;
@@ -3793,6 +3794,19 @@ public class LocalExecutionPlannerTests extends MapperServiceTestCase {
         assertThat(notNarrowed.searchedClusters(), empty());
     }
 
+    public void testEqlSourcePagesAreBoundedByRowsAndBytes() throws IOException {
+        List<Attribute> output = List.of(fieldAttribute("name", DataType.KEYWORD), fieldAttribute("pid", DataType.LONG));
+        EsqlExecutionInfo executionInfo = eqlExecutionInfo();
+        EqlSourceOperator.Factory factory = planEqlSource("logs", output, pragmas, executionInfo, Settings.EMPTY);
+        int rowSize = DataType.KEYWORD.estimatedSize() + DataType.LONG.estimatedSize();
+        assertThat(factory.maxPageRows(), equalTo(Operator.TARGET_PAGE_SIZE / rowSize));
+        assertThat(factory.maxPageBytes(), equalTo(PlannerSettings.DEFAULTS.valuesLoadingJumboSize().getBytes()));
+
+        int pageSize = between(1, 100);
+        QueryPragmas pagePragma = new QueryPragmas(Settings.builder().put(QueryPragmas.PAGE_SIZE.getKey(), pageSize).build());
+        assertThat(planEqlSource("logs", output, pagePragma, executionInfo, Settings.EMPTY).maxPageRows(), equalTo(pageSize));
+    }
+
     public void testExternalTopNDisablesThresholdWhenSortColumnHasReconciliationCast() throws IOException {
         SourceOperatorFactoryProvider provider = context -> AsyncExternalSourceOperatorFactory.builder(
             new NoopStorageProvider(),
@@ -4409,13 +4423,23 @@ public class LocalExecutionPlannerTests extends MapperServiceTestCase {
 
     private EqlSourceOperator.Factory planEqlSource(String indices, EsqlExecutionInfo executionInfo, Settings nodeSettings)
         throws IOException {
+        return planEqlSource(indices, List.of(), pragmas, executionInfo, nodeSettings);
+    }
+
+    private EqlSourceOperator.Factory planEqlSource(
+        String indices,
+        List<Attribute> output,
+        QueryPragmas queryPragmas,
+        EsqlExecutionInfo executionInfo,
+        Settings nodeSettings
+    ) throws IOException {
         EqlSourceExec eql = new EqlSourceExec(
             Source.EMPTY,
             "any where true",
             indices,
             Map.of(),
             EqlRelation.Mode.EVENT,
-            List.of(),
+            output,
             null,
             null,
             null
@@ -4428,7 +4452,7 @@ public class LocalExecutionPlannerTests extends MapperServiceTestCase {
             FetchOperatorProvider.UNSUPPORTED,
             LocalExecutionPlanner.ExternalComputeContext.NONE,
             nodeSettings,
-            config(),
+            config(queryPragmas),
             executionInfo
         ).plan("test", FoldContext.small(), PlannerSettings.DEFAULTS, eql, EmptyIndexedByShardId.instance(), randomBoolean());
         return (EqlSourceOperator.Factory) plan.driverFactories.get(0).driverSupplier().physicalOperation().sourceOperatorFactory;

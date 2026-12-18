@@ -2833,6 +2833,11 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                 : new SemiJoin(subqueryJoin.source(), subqueryJoin.left(), right, joinConfig);
         }
 
+        /** The columns the subquery returns: a nested collection column is not one, as it is not one of a result either. */
+        private static List<Attribute> subqueryColumns(AbstractInSubqueryJoin semiJoin) {
+            return semiJoin.right().output().stream().filter(a -> NestedColumnBoundary.isCollectionColumn(a) == false).toList();
+        }
+
         private static List<Attribute> resolveRightFields(AbstractInSubqueryJoin semiJoin) {
             List<Attribute> rightFields = semiJoin.config().rightFields();
             if (rightFields.isEmpty() == false) {
@@ -2845,7 +2850,7 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                 }
                 // Re-resolve rightFields if they became stale (e.g. after ImplicitCasting recreated the right subtree)
                 if (rightFields.stream().anyMatch(a -> a.resolved() == false)) {
-                    List<Attribute> rightOutput = semiJoin.right().output();
+                    List<Attribute> rightOutput = subqueryColumns(semiJoin);
                     int expectedCount2 = semiJoin.config().leftFields().size();
                     if (rightOutput.size() == expectedCount2) {
                         List<Attribute> reresolved = new ArrayList<>(expectedCount2);
@@ -2857,7 +2862,7 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                 }
                 return rightFields;
             }
-            List<Attribute> rightOutput = semiJoin.right().output();
+            List<Attribute> rightOutput = subqueryColumns(semiJoin);
             int expectedCount = semiJoin.config().leftFields().size();
             if (rightOutput.size() != expectedCount) {
                 String foundCols = rightOutput.stream().map(Attribute::name).collect(Collectors.joining(", "));

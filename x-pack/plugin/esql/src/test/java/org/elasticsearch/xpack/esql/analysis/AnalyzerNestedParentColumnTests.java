@@ -151,6 +151,17 @@ public class AnalyzerNestedParentColumnTests extends AnalyzerTestCase {
         }
     }
 
+    /** The collection column is not one of the columns an {@code IN} subquery returns, as it is not one of the result. */
+    public void testAnInSubqueryDoesNotCountACollectionColumn() {
+        assumeTrue("requires IN subqueries", EsqlCapabilities.Cap.WHERE_IN_SUBQUERY.isEnabled());
+        LogicalPlan plan = nestedAnalyzer().statement("FROM ne | WHERE id IN (FROM ne | WHERE NESTED_ANY(items, items.qty > 1) | KEEP i*)");
+        assertThat(names(plan), hasItem("id"));
+        nestedAnalyzer().error(
+            "FROM ne | WHERE id IN (FROM ne | WHERE NESTED_ANY(items, items.qty > 1) | KEEP items)",
+            containsString("IN subquery must return exactly one column, found []")
+        );
+    }
+
     public void testIntoWritesNoCollectionColumn() {
         assumeTrue("INTO command required", EsqlCapabilities.Cap.INTO_COMMAND.isEnabled());
         LogicalPlan plan = nestedAnalyzer().statement("FROM ne | NESTED_EXPAND items | INTO dst");

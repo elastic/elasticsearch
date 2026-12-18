@@ -17,7 +17,11 @@ import org.elasticsearch.action.support.PlainActionFuture;
 import org.elasticsearch.client.internal.Client;
 import org.elasticsearch.common.document.DocumentField;
 import org.elasticsearch.common.util.concurrent.EsExecutors;
+import org.elasticsearch.core.TimeValue;
+import org.elasticsearch.index.query.QueryBuilders;
+import org.elasticsearch.index.reindex.BulkByPaginatedSearchResponse;
 import org.elasticsearch.index.reindex.DeleteByQueryAction;
+import org.elasticsearch.index.reindex.DeleteByQueryRequest;
 import org.elasticsearch.index.shard.ShardId;
 import org.elasticsearch.search.SearchHit;
 import org.elasticsearch.search.SearchHits;
@@ -26,8 +30,10 @@ import org.elasticsearch.tasks.TaskId;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.xpack.core.ClientHelper;
+import org.elasticsearch.xpack.core.ml.job.config.Job;
 import org.elasticsearch.xpack.core.ml.job.config.JobTests;
 import org.elasticsearch.xpack.core.ml.job.persistence.AnomalyDetectorsIndex;
+import org.elasticsearch.xpack.core.ml.job.process.autodetect.state.ModelSizeStats;
 import org.elasticsearch.xpack.core.ml.job.results.Result;
 import org.elasticsearch.xpack.ml.MachineLearning;
 import org.elasticsearch.xpack.ml.test.MockOriginSettingClient;
@@ -48,7 +54,10 @@ import static org.mockito.Mockito.when;
 
 public class ExpiredModelSizeStatsRemoverTests extends ESTestCase {
     private final Client client = mock(Client.class);
+    private static final String LATEST_LOG_TIME = "5000000";
+
     private final List<String> searchedAliases = new ArrayList<>();
+    private final List<DeleteByQueryRequest> deleteRequests = new ArrayList<>();
 
     public void testUnavailableBucketAndStatsShardsShouldSkipAffectedJobs() {
         var unavailableShard = new ShardSearchFailure(new NoShardAvailableActionException(new ShardId("results", "_na_", 0)));
@@ -78,7 +87,7 @@ public class ExpiredModelSizeStatsRemoverTests extends ESTestCase {
         verify(client, never()).execute(same(DeleteByQueryAction.INSTANCE), any(), any());
     }
 
-    public void testMixedShardFailuresShouldBeReported() {
+    public void testMixedShardFailuresShouldSkipJobAndProcessNextJob() {
         var unavailableShard = new ShardSearchFailure(new NoShardAvailableActionException(new ShardId("results", "_na_", 0)));
         var queryFailure = new IllegalArgumentException("Invalid query");
         givenSearches(
@@ -89,17 +98,120 @@ public class ExpiredModelSizeStatsRemoverTests extends ESTestCase {
                         .shards(3, 1, 0)
                         .shardFailures(unavailableShard, new ShardSearchFailure(queryFailure))
                         .build()
-                )
+                ),
+                listener -> ActionListener.respondAndRelease(listener, bucketHistory(SearchResponseUtils.response().shards(1, 1, 0))),
+                listener -> ActionListener.respondAndRelease(listener, latestStats(LATEST_LOG_TIME))
             )
         );
+        givenDeleteByQuery(listener -> listener.onResponse(deleteResponse()));
         var listener = new PlainActionFuture<Boolean>();
 
-        remover("mixed-failure", "unvisited").remove(1.0f, listener, () -> false);
+        remover("mixed-failure", "next").remove(1.0f, listener, () -> false);
 
-        var failure = expectThrows(SearchPhaseExecutionException.class, () -> listener.actionGet(TEST_REQUEST_TIMEOUT));
-        assertSame(queryFailure, failure.shardFailures().getLast().getCause());
-        assertEquals(List.of(AnomalyDetectorsIndex.jobResultsAliasedName("mixed-failure")), searchedAliases);
+        assertTrue(listener.actionGet(TEST_REQUEST_TIMEOUT));
+        assertEquals(
+            List.of("mixed-failure", "next", "next").stream().map(AnomalyDetectorsIndex::jobResultsAliasedName).toList(),
+            searchedAliases
+        );
+        assertEquals(1, deleteRequests.size());
+        assertArrayEquals(new String[] { AnomalyDetectorsIndex.jobResultsAliasedName("next") }, deleteRequests.get(0).indices());
+    }
+
+    public void testFailedDeleteByQueryShouldNotStopNextJob() {
+        givenSuccessfulSearchesForJobs(2);
+        var deletes = new ArrayList<Consumer<ActionListener<BulkByPaginatedSearchResponse>>>();
+        deletes.add(listener -> listener.onFailure(new IllegalStateException("delete failed")));
+        deletes.add(listener -> listener.onResponse(deleteResponse()));
+        var remaining = deletes.iterator();
+        givenDeleteByQuery(listener -> remaining.next().accept(listener));
+        var listener = new PlainActionFuture<Boolean>();
+
+        remover("failing-delete", "next").remove(1.0f, listener, () -> false);
+
+        assertTrue(listener.actionGet(TEST_REQUEST_TIMEOUT));
+        assertEquals(2, deleteRequests.size());
+    }
+
+    public void testTimedOutDeleteByQueryShouldNotStopNextJob() {
+        givenSuccessfulSearchesForJobs(2);
+        var timedOut = mock(BulkByPaginatedSearchResponse.class);
+        when(timedOut.isTimedOut()).thenReturn(true);
+        var responses = List.of(timedOut, deleteResponse()).iterator();
+        givenDeleteByQuery(listener -> listener.onResponse(responses.next()));
+        var listener = new PlainActionFuture<Boolean>();
+
+        remover("timed-out-delete", "next").remove(1.0f, listener, () -> false);
+
+        assertTrue(listener.actionGet(TEST_REQUEST_TIMEOUT));
+        assertEquals(2, deleteRequests.size());
+    }
+
+    public void testJobWithoutSnapshotRetentionShouldBeSkipped() {
+        var job = JobTests.buildJobBuilder("no-retention").setModelSnapshotRetentionDays(null).build();
+        var listener = new PlainActionFuture<Boolean>();
+
+        remover(List.of(job)).remove(1.0f, listener, () -> false);
+
+        assertTrue(listener.actionGet(TEST_REQUEST_TIMEOUT));
+        assertEquals(List.of(), searchedAliases);
         verify(client, never()).execute(same(DeleteByQueryAction.INSTANCE), any(), any());
+    }
+
+    public void testStatsOlderThanCutoffAndLatestLogTimeShouldBeDeleted() {
+        givenSuccessfulSearchesForJobs(1);
+        givenDeleteByQuery(listener -> listener.onResponse(deleteResponse()));
+        var listener = new PlainActionFuture<Boolean>();
+
+        remover("job").remove(1.0f, listener, () -> false);
+
+        assertTrue(listener.actionGet(TEST_REQUEST_TIMEOUT));
+        assertEquals(1, deleteRequests.size());
+        var request = deleteRequests.get(0);
+        long latestBucket = 1_000_000L;
+        long retentionCutoff = latestBucket - TimeValue.timeValueDays(10).millis();
+        long cutoff = Math.min(retentionCutoff, latestBucket - (BUCKETS_FOR_ESTABLISHED_MEMORY_SIZE - 1));
+        var expectedQuery = QueryBuilders.boolQuery()
+            .filter(QueryBuilders.termQuery("job_id", "job"))
+            .filter(QueryBuilders.termQuery("result_type", "model_size_stats"))
+            .filter(QueryBuilders.rangeQuery("timestamp").lt(cutoff).format("epoch_millis"))
+            .filter(QueryBuilders.rangeQuery("log_time").lt(LATEST_LOG_TIME).format("epoch_millis"));
+        assertEquals(expectedQuery, request.getSearchRequest().source().query());
+        assertArrayEquals(new String[] { AnomalyDetectorsIndex.jobResultsAliasedName("job") }, request.indices());
+        assertEquals(1, request.getSlices());
+    }
+
+    private void givenSuccessfulSearchesForJobs(int jobCount) {
+        var searches = new ArrayList<Consumer<ActionListener<SearchResponse>>>();
+        for (int i = 0; i < jobCount; i++) {
+            searches.add(l -> ActionListener.respondAndRelease(l, bucketHistory(SearchResponseUtils.response().shards(1, 1, 0))));
+            searches.add(l -> ActionListener.respondAndRelease(l, latestStats(LATEST_LOG_TIME)));
+        }
+        givenSearches(searches);
+    }
+
+    private void givenDeleteByQuery(Consumer<ActionListener<BulkByPaginatedSearchResponse>> answer) {
+        doAnswer(invocation -> {
+            deleteRequests.add(invocation.getArgument(1));
+            answer.accept(invocation.getArgument(2));
+            return null;
+        }).when(client).execute(same(DeleteByQueryAction.INSTANCE), any(), any());
+    }
+
+    private static BulkByPaginatedSearchResponse deleteResponse() {
+        var response = mock(BulkByPaginatedSearchResponse.class);
+        when(response.getDeleted()).thenReturn(1L);
+        return response;
+    }
+
+    private static SearchResponse latestStats(String logTime) {
+        var hit = SearchHit.unpooled(0);
+        hit.setDocumentField(new DocumentField(ModelSizeStats.LOG_TIME_FIELD.getPreferredName(), List.of(logTime)));
+        var hits = new SearchHits(new SearchHit[] { hit }, null, Float.NaN);
+        try {
+            return SearchResponseUtils.response().shards(1, 1, 0).searchHits(hits).build();
+        } finally {
+            hits.decRef();
+        }
     }
 
     private void givenSearches(List<Consumer<ActionListener<SearchResponse>>> responses) {
@@ -113,7 +225,12 @@ public class ExpiredModelSizeStatsRemoverTests extends ESTestCase {
     }
 
     private ExpiredModelSizeStatsRemover remover(String... jobIds) {
-        var jobs = Arrays.stream(jobIds).map(jobId -> JobTests.buildJobBuilder(jobId).build()).iterator();
+        return remover(Arrays.stream(jobIds).map(jobId -> JobTests.buildJobBuilder(jobId).build()).toList());
+    }
+
+    private ExpiredModelSizeStatsRemover remover(List<Job> jobList) {
+        MockWritableIndexExpander.create(true);
+        var jobs = jobList.iterator();
         var threadPool = mock(ThreadPool.class);
         when(threadPool.executor(MachineLearning.UTILITY_THREAD_POOL_NAME)).thenReturn(EsExecutors.DIRECT_EXECUTOR_SERVICE);
         return new ExpiredModelSizeStatsRemover(

@@ -39,6 +39,7 @@ import org.elasticsearch.xpack.ml.job.retention.ExpiredModelSizeStatsRemover;
 import org.elasticsearch.xpack.ml.job.retention.ExpiredModelSnapshotsRemover;
 import org.elasticsearch.xpack.ml.job.retention.ExpiredResultsRemover;
 import org.elasticsearch.xpack.ml.job.retention.MlDataRemover;
+import org.elasticsearch.xpack.ml.job.retention.TimeBudgetedDataRemover;
 import org.elasticsearch.xpack.ml.job.retention.UnusedStateRemover;
 import org.elasticsearch.xpack.ml.job.retention.UnusedStatsRemover;
 import org.elasticsearch.xpack.ml.notifications.AnomalyDetectionAuditor;
@@ -60,6 +61,13 @@ public class TransportDeleteExpiredDataAction extends HandledTransportAction<
     DeleteExpiredDataAction.Response> {
 
     private static final Logger logger = LogManager.getLogger(TransportDeleteExpiredDataAction.class);
+
+    /**
+     * The model size stats remover runs first, because it needs the buckets before results retention removes them. Its first
+     * runs can have a large backlog, so it can use only this fraction of the maintenance time. The other removers run after it.
+     * The budget is checked between jobs, so one long delete is not interrupted.
+     */
+    private static final int MODEL_SIZE_STATS_BUDGET_DIVISOR = 4;
 
     private final ThreadPool threadPool;
     private final Executor executor;
@@ -135,9 +143,10 @@ public class TransportDeleteExpiredDataAction extends HandledTransportAction<
         TaskId taskId = new TaskId(clusterService.localNode().getId(), task.getId());
 
         BooleanSupplier isTimedOutSupplier = () -> Instant.now(clock).isAfter(timeoutTime);
+        Duration modelSizeStatsBudget = Duration.between(Instant.now(clock), timeoutTime).dividedBy(MODEL_SIZE_STATS_BUDGET_DIVISOR);
 
         if (Strings.isNullOrEmpty(request.getJobId()) || Strings.isAllOrWildcard(request.getJobId())) {
-            List<MlDataRemover> dataRemovers = createDataRemovers(client, taskId, auditor);
+            List<MlDataRemover> dataRemovers = createDataRemovers(client, taskId, auditor, modelSizeStatsBudget);
             threadPool.executor(MachineLearning.UTILITY_THREAD_POOL_NAME)
                 .execute(ActionRunnable.wrap(listener, l -> deleteExpiredData(request, dataRemovers, l, isTimedOutSupplier)));
         } else {
@@ -152,7 +161,7 @@ public class TransportDeleteExpiredDataAction extends HandledTransportAction<
                             List<Job> jobs = jobBuilders.stream().map(Job.Builder::build).collect(Collectors.toList());
                             String[] jobIds = jobs.stream().map(Job::getId).toArray(String[]::new);
                             request.setExpandedJobIds(jobIds);
-                            List<MlDataRemover> dataRemovers = createDataRemovers(jobs, taskId, auditor);
+                            List<MlDataRemover> dataRemovers = createDataRemovers(jobs, taskId, auditor, modelSizeStatsBudget);
                             deleteExpiredData(request, dataRemovers, l, isTimedOutSupplier);
                         }))
                 )
@@ -239,16 +248,21 @@ public class TransportDeleteExpiredDataAction extends HandledTransportAction<
     private List<MlDataRemover> createDataRemovers(
         OriginSettingClient originClient,
         TaskId parentTaskId,
-        AnomalyDetectionAuditor anomalyDetectionAuditor
+        AnomalyDetectionAuditor anomalyDetectionAuditor,
+        Duration modelSizeStatsBudget
     ) {
 
         return Arrays.asList(
             // Find the model stabilization window before results retention can remove any of its buckets.
-            new ExpiredModelSizeStatsRemover(
-                originClient,
-                new WrappedBatchedJobsIterator(new SearchAfterJobsIterator(originClient)),
-                parentTaskId,
-                threadPool
+            new TimeBudgetedDataRemover(
+                new ExpiredModelSizeStatsRemover(
+                    originClient,
+                    new WrappedBatchedJobsIterator(new SearchAfterJobsIterator(originClient)),
+                    parentTaskId,
+                    threadPool
+                ),
+                clock,
+                modelSizeStatsBudget
             ),
             new ExpiredResultsRemover(
                 originClient,
@@ -279,9 +293,18 @@ public class TransportDeleteExpiredDataAction extends HandledTransportAction<
         );
     }
 
-    private List<MlDataRemover> createDataRemovers(List<Job> jobs, TaskId parentTaskId, AnomalyDetectionAuditor anomalyDetectionAuditor) {
+    private List<MlDataRemover> createDataRemovers(
+        List<Job> jobs,
+        TaskId parentTaskId,
+        AnomalyDetectionAuditor anomalyDetectionAuditor,
+        Duration modelSizeStatsBudget
+    ) {
         return Arrays.asList(
-            new ExpiredModelSizeStatsRemover(client, new VolatileCursorIterator<>(jobs), parentTaskId, threadPool),
+            new TimeBudgetedDataRemover(
+                new ExpiredModelSizeStatsRemover(client, new VolatileCursorIterator<>(jobs), parentTaskId, threadPool),
+                clock,
+                modelSizeStatsBudget
+            ),
             new ExpiredResultsRemover(client, new VolatileCursorIterator<>(jobs), parentTaskId, anomalyDetectionAuditor, threadPool),
             new ExpiredForecastsRemover(client, threadPool, parentTaskId),
             new ExpiredModelSnapshotsRemover(

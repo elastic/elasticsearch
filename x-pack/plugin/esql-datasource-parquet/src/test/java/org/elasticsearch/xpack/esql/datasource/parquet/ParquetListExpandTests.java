@@ -691,11 +691,11 @@ public class ParquetListExpandTests extends ESTestCase {
     }
 
     /**
-     * The pages of the file do not end a page of rows: one has fewer rows than the batch size only to end where a file row
-     * does, or with the row group. The row before the end of a page of the file is not kept to be repeated either. Compressed,
-     * as only then do the pages of a column share one buffer, which reading a page ahead must not overwrite.
+     * A page of the list in the file ends a page of rows: no page of a child is read before the values of the one before are
+     * decoded. So pages of a few rows in the file give pages of a few rows, whatever the batch size, and the rows are the
+     * same. Compressed, as only then do the pages of a column share one buffer.
      */
-    public void testPagesOfTheFileDoNotEndAPageOfRows() throws IOException {
+    public void testPagesOfTheFileEndAPageOfRows() throws IOException {
         codec = randomFrom(CompressionCodecName.SNAPPY, CompressionCodecName.ZSTD);
         List<List<Elem>> rows = randomRows(between(400, 600), true);
         // One row group, and pages of a few rows in every leaf.
@@ -713,11 +713,8 @@ public class ParquetListExpandTests extends ESTestCase {
         }
         assertEquals(expected(rows, columns), values);
         for (int size : sizes) {
-            assertThat(size, lessThanOrEqualTo(batchSize));
-        }
-        for (int size : sizes.subList(0, sizes.size() - 1)) {
-            // A row has five elements at most, so a row starts that close to the end of a full page.
-            assertThat(size, greaterThan(batchSize - 5));
+            // A page of the file has six rows at most, of five elements at most.
+            assertThat(size, lessThanOrEqualTo(30));
         }
     }
 

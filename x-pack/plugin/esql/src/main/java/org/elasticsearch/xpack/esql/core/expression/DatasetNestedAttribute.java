@@ -69,12 +69,6 @@ public final class DatasetNestedAttribute extends ReferenceAttribute implements 
         };
     }
 
-    /** A list whose element is a struct. A list of values or of lists, and a map, cannot be expanded. */
-    @Override
-    public boolean isExpandable() {
-        return field.isListOfStructs();
-    }
-
     @Override
     public SortedMap<String, List<DatasetField>> childFields() {
         SortedMap<String, List<DatasetField>> childFields = lazyChildFields;

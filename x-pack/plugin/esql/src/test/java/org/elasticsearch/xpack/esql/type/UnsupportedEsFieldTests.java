@@ -40,4 +40,9 @@ public class UnsupportedEsFieldTests extends AbstractEsFieldTypeTests<Unsupporte
         }
         return new UnsupportedEsField(name, originalTypes, inherited, properties);
     }
+
+    public void testTheParentOfNestedObjectsOnAnOlderNodeIsACollection() {
+        assertTrue(new UnsupportedEsField("items", List.of("nested")).isCollection());
+        assertFalse(new UnsupportedEsField("shape", List.of("geo_shape")).isCollection());
+    }
 }

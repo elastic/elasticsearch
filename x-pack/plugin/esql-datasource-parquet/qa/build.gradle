@@ -101,6 +101,30 @@ csvToParquetFixtures.each { baseName ->
   generateParquetTasks.add(tasks.named(taskName))
 }
 
+// Generate the nested fixtures a CSV cannot describe, by formula, uncompressed into standalone/ and once per codec into
+// standalone-<codec>/ for the compressed spec runner.
+def nestedParquetFixtures = ['nested_shapes', 'nested_big', 'nested_types']
+def nestedParquetCodecs = ['': 'UNCOMPRESSED', '-snappy': 'SNAPPY', '-gzip': 'GZIP', '-zstd': 'ZSTD', '-lz4raw': 'LZ4_RAW']
+def nestedGeneratorSource = serverProject.file('src/parquetFixtureGenerator/java/org/elasticsearch/xpack/esql/datasources/NestedParquetFixtureGenerator.java')
+nestedParquetFixtures.each { fixtureName ->
+  nestedParquetCodecs.each { dirSuffix, codec ->
+    def taskName = "generateNestedParquet_${fixtureName}${dirSuffix.replace('-', '_')}"
+    def parquetFile = file("${parquetFixtureOutputDir}/standalone${dirSuffix}/${fixtureName}.parquet")
+    tasks.register(taskName, JavaExec) {
+      // syncIcebergFixtures replaces the contents of standalone/, so it runs first
+      dependsOn serverProject.tasks.named('compileParquetFixtureGeneratorJava'), syncIcebergFixtures
+      classpath = serverProject.configurations.parquetFixtureGenerator + serverProject.sourceSets.parquetFixtureGenerator.output
+      mainClass = 'org.elasticsearch.xpack.esql.datasources.NestedParquetFixtureGenerator'
+      args = [fixtureName, parquetFile.path, '--codec', codec]
+      inputs.file(nestedGeneratorSource)
+      outputs.file(parquetFile)
+      systemProperty 'slf4j.provider', 'org.slf4j.nop.NOPServiceProvider'
+      systemProperty 'slf4j.internal.verbosity', 'WARN'
+    }
+    generateParquetTasks.add(tasks.named(taskName))
+  }
+}
+
 // Generate multifile fixtures by splitting employees.csv into 3 parts.
 def multifileDir = file("${parquetFixtureOutputDir}/multifile")
 def multifileEmployeesCsv = new File(testFixturesDataDir, "employees.csv")

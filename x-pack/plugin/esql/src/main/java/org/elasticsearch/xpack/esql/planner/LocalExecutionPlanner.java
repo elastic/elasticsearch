@@ -171,6 +171,7 @@ import org.elasticsearch.xpack.esql.datasources.ListingContinuation;
 import org.elasticsearch.xpack.esql.datasources.OperatorFactoryRegistry;
 import org.elasticsearch.xpack.esql.datasources.PhysicalNames;
 import org.elasticsearch.xpack.esql.datasources.spi.ColumnExtractor;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.ErrorPolicy;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalSplit;
 import org.elasticsearch.xpack.esql.datasources.spi.FileList;
@@ -1478,10 +1479,7 @@ public class LocalExecutionPlanner {
         if (sourceKey == null) {
             return null;
         }
-        // Under UNION_BY_NAME widening (e.g. DATETIME widened to DATE_NANOS), ColumnMapping casts
-        // values above the reader, so the reader's raw/file-unit bounds do not match the published
-        // unified-unit threshold. Disable side-channel pruning when the key column needs a cast.
-        if (externalSource.reconciliationCastColumnNames(Set.of(sourceKey.name())).isEmpty() == false) {
+        if (thresholdMatchesFileColumn(externalSource, sourceKey.name()) == false) {
             return null;
         }
         SharedMinCompetitive.Supplier supplier = preexisting != null
@@ -1490,6 +1488,17 @@ public class LocalExecutionPlanner {
         externalSourceFactory.setMinCompetitiveSupplier(supplier, sourceKey.name(), leadingElementType, asc, nullsFirst);
         externalSourceFactory.reorderSplitsForThreshold();
         return supplier;
+    }
+
+    /**
+     * True when the reader can compare a Top-N threshold on {@code columnName} with the file's own values. Two cases fail.
+     * When {@code ColumnMapping} casts the column above the reader, such as DATETIME widened to DATE_NANOS, the threshold and
+     * the file's values are in different units. A field of a column to expand, such as {@code items.qty} under
+     * {@code items}, is not a column of the file at all.
+     */
+    static boolean thresholdMatchesFileColumn(ExternalSourceExec externalSource, String columnName) {
+        return externalSource.isBelowExpandedColumns(columnName) == false
+            && externalSource.reconciliationCastColumnNames(Set.of(columnName)).isEmpty();
     }
 
     /**
@@ -1606,7 +1615,7 @@ public class LocalExecutionPlanner {
         Attribute sourceSortAttribute = sourceOutput.get(0);
         if (source.sourceOperatorFactory instanceof AsyncExternalSourceOperatorFactory externalSourceFactory
             && sourceSortAttribute.id().equals(sortAttribute.id())
-            && externalSource.reconciliationCastColumnNames(Set.of(sourceSortAttribute.name())).isEmpty()) {
+            && thresholdMatchesFileColumn(externalSource, sourceSortAttribute.name())) {
             thresholdSupplier = new SharedNumericThreshold.Supplier(asc, nullsFirst);
             externalSourceFactory.setNumericThresholdSupplier(
                 thresholdSupplier,
@@ -2749,14 +2758,26 @@ public class LocalExecutionPlanner {
             throw new IllegalStateException("OperatorFactoryRegistry is required for external sources");
         }
         // The plan carries the source type, but registered dataset settings are only valid with the file source factory.
-        if (externalSource.datasetName() != null && operatorFactoryRegistry.isFileSourceFactory(externalSource.sourceType()) == false) {
-            throw new IllegalArgumentException(
-                "external dataset ["
-                    + externalSource.datasetName()
-                    + "] cannot be read through non-file source type ["
-                    + externalSource.sourceType()
-                    + "]"
-            );
+        // Only that factory hands the columns to expand to its reader. Any other would read one row per source row.
+        if (operatorFactoryRegistry.isFileSourceFactory(externalSource.sourceType()) == false) {
+            if (externalSource.datasetName() != null) {
+                throw new IllegalArgumentException(
+                    "external dataset ["
+                        + externalSource.datasetName()
+                        + "] cannot be read through non-file source type ["
+                        + externalSource.sourceType()
+                        + "]"
+                );
+            }
+            // The planner, not the query, gives a scan columns to expand, so a source that cannot read them is its mistake
+            if (externalSource.expandedColumns().isEmpty() == false) {
+                throw new IllegalStateException(
+                    "source type ["
+                        + externalSource.sourceType()
+                        + "] cannot expand "
+                        + externalSource.expandedColumns().stream().map(DatasetField::name).toList()
+                );
+            }
         }
 
         StoragePath path = StoragePath.of(externalSource.sourcePath());
@@ -2766,7 +2787,8 @@ public class LocalExecutionPlanner {
         }
 
         // ProjectAwayColumns inserts a single synthetic attribute when all real columns are pruned.
-        // Treat it the same as empty, so the decoder takes the row-count-only fast path.
+        // Treat it the same as empty, so the decoder takes the row-count-only fast path. Columns to expand still reach the
+        // reader through expandedColumns below, so the read still gives one row per element.
         if (projectedColumns.size() == 1 && ProjectAwayColumns.ALL_FIELDS_PROJECTED.equals(projectedColumns.getFirst())) {
             projectedColumns = List.of();
         }
@@ -2856,6 +2878,7 @@ public class LocalExecutionPlanner {
             .pushedFilter(externalSource.pushedFilter())
             .pushedExpressions(externalSource.pushedExpressions())
             .pruningConditions(externalSource.pruningConditions())
+            .expandedColumns(externalSource.expandedColumns())
             .fileList(fileList)
             .schemaMap(externalSource.schemaMap())
             .partitionColumnNames(partitionColumnNames)

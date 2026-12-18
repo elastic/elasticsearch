@@ -18,6 +18,9 @@ import org.elasticsearch.xpack.esql.datasources.FileSplit;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalSplit;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReader;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
+import org.elasticsearch.xpack.esql.plan.PrunableSource;
+import org.elasticsearch.xpack.esql.plan.PruningConditions;
+import org.elasticsearch.xpack.esql.plan.PruningConditionsTests;
 
 import java.io.IOException;
 import java.util.ArrayList;
@@ -138,8 +141,9 @@ public class ExternalSourceExecSerializationTests extends AbstractPhysicalPlanSe
         Map<String, Object> sourceMetadata = instance.sourceMetadata();
         Integer estimatedRowSize = instance.estimatedRowSize();
         List<ExternalSplit> splits = instance.splits();
+        PruningConditions pruning = instance.pruningConditionsHolder();
 
-        switch (between(0, 5)) {
+        switch (between(0, 6)) {
             case 0 -> sourcePath = randomValueOtherThan(sourcePath, () -> "s3://bucket/" + randomAlphaOfLength(8) + ".parquet");
             case 1 -> sourceType = randomValueOtherThan(sourceType, () -> randomFrom("parquet", "csv", "file", "iceberg"));
             case 2 -> attributes = randomValueOtherThan(attributes, () -> randomFieldAttributes(1, 5, false));
@@ -149,6 +153,13 @@ public class ExternalSourceExecSerializationTests extends AbstractPhysicalPlanSe
                 AbstractPhysicalPlanSerializationTests::randomEstimatedRowSize
             );
             case 5 -> splits = randomValueOtherThan(splits, ExternalSourceExecSerializationTests::randomSplits);
+            case 6 -> {
+                Attribute firstAttr = attributes.getFirst();
+                pruning = randomValueOtherThan(
+                    pruning,
+                    () -> PruningConditions.of(List.of(PruningConditionsTests.eqCond(firstAttr, randomAlphaOfLength(5))))
+                );
+            }
             default -> throw new IllegalStateException();
         }
         return new ExternalSourceExec(
@@ -165,7 +176,16 @@ public class ExternalSourceExecSerializationTests extends AbstractPhysicalPlanSe
             null,
             Map.of(),
             splits
-        );
+        ).withPruningConditions(pruning.conditions());
+    }
+
+    public void testPruningConditionsRoundTripAndDroppedOnOlderVersion() throws IOException {
+        TransportVersion before = TransportVersionUtils.getPreviousVersion(PrunableSource.ESQL_SOURCE_PRUNING_CONDITIONS);
+        List<Attribute> attrs = randomFieldAttributes(1, 3, false, before);
+        ExternalSourceExec base = new ExternalSourceExec(Source.EMPTY, "s3://b/f.parquet", "parquet", attrs, Map.of(), Map.of(), null);
+        ExternalSourceExec original = base.withPruningConditions(List.of(PruningConditionsTests.eqCond(attrs.getFirst(), "v1")));
+        assertThat(copyInstance(original, TransportVersion.current()), equalTo(original));
+        assertThat(copyInstance(original, before), equalTo(base));
     }
 
     @Override
@@ -265,6 +285,24 @@ public class ExternalSourceExecSerializationTests extends AbstractPhysicalPlanSe
      * An EMPTY spec toward a node predating {@code dataset_declared_schema} must still serialize cleanly — only a
      * NON-empty spec is rejected. Guards the {@code else if (isEmpty() == false)} branch against an always-throw regression.
      */
+    /**
+     * The paged-listing flag survives a round trip; the continuation object does not. The receiver
+     * sees flag-without-continuation and must fail closed.
+     */
+    public void testPagedListingFlagSurvivesRoundTripWithoutContinuation() throws IOException {
+        ExternalSourceExec original = randomExternalSourceExec().withPagedListing(true);
+        ExternalSourceExec roundTripped = copyInstance(original, TransportVersion.current());
+        assertThat(roundTripped.pagedListing(), equalTo(true));
+        assertThat(roundTripped.listingContinuation(), equalTo(null));
+    }
+
+    public void testPagedListingRejectedForOlderTransportVersion() throws IOException {
+        TransportVersion before = TransportVersionUtils.getPreviousVersion(TransportVersion.fromName("esql_external_paged_listing"));
+        ExternalSourceExec original = randomExternalSourceExec(before).withPagedListing(true);
+        IllegalArgumentException e = expectThrows(IllegalArgumentException.class, () -> copyInstance(original, before));
+        assertThat(e.getMessage(), containsString("paged listing is not supported"));
+    }
+
     public void testEmptyDeclaredReadSpecSerializesToOlderTransportVersion() throws IOException {
         TransportVersion before = TransportVersionUtils.getPreviousVersion(TransportVersion.fromName("dataset_declared_schema"));
         ExternalSourceExec original = externalSourceExecWithConfig(Map.of("format", "csv"), before); // default spec is NONE

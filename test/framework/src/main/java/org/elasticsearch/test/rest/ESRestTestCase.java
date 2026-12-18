@@ -31,9 +31,11 @@ import org.apache.logging.log4j.Logger;
 import org.elasticsearch.Build;
 import org.elasticsearch.TransportVersion;
 import org.elasticsearch.Version;
+import org.elasticsearch.action.admin.cluster.node.stats.TransportNodesStatsAction;
 import org.elasticsearch.action.admin.cluster.node.tasks.list.TransportListTasksAction;
 import org.elasticsearch.action.admin.cluster.repositories.put.PutRepositoryRequest;
 import org.elasticsearch.action.admin.indices.create.CreateIndexResponse;
+import org.elasticsearch.action.admin.indices.stats.IndicesStatsAction;
 import org.elasticsearch.action.fieldcaps.FieldCapabilitiesResponse;
 import org.elasticsearch.action.fieldcaps.FieldCapsUtils;
 import org.elasticsearch.action.support.broadcast.BaseBroadcastResponse;
@@ -98,6 +100,10 @@ import org.junit.After;
 import org.junit.AfterClass;
 import org.junit.Before;
 import org.junit.BeforeClass;
+import org.junit.Rule;
+import org.junit.internal.AssumptionViolatedException;
+import org.junit.rules.TestRule;
+import org.junit.runners.model.Statement;
 
 import java.io.BufferedReader;
 import java.io.IOException;
@@ -272,11 +278,54 @@ public abstract class ESRestTestCase extends ESTestCase {
      * A client for the running Elasticsearch cluster configured to take test administrative actions like remove all indexes after the test
      * completes
      */
-    private static RestClient adminClient;
+    static RestClient adminClient;
     /**
      * A client for the running Elasticsearch cluster configured to clean up the cluster after tests
      */
     private static RestClient cleanupClient;
+
+    /**
+     * Set once a test failure indicates the cluster is unreachable, so that remaining tests in the
+     * suite are skipped instead of producing redundant failures. Reset after each suite.
+     */
+    static boolean clusterUnavailable;
+
+    /**
+     * Whether {@code test-clusters} is on the classpath. It is missing when the cluster is started outside the test JVM, such as by
+     * the Gradle {@code yaml-rest-test} and {@code java-rest-test} plugins, which pass its address in {@code tests.rest.cluster}.
+     */
+    private static final boolean TEST_CLUSTERS_AVAILABLE = isTestClustersAvailable();
+
+    private static boolean isTestClustersAvailable() {
+        try {
+            Class.forName("org.elasticsearch.test.cluster.ElasticsearchCluster", false, ESRestTestCase.class.getClassLoader());
+            return true;
+        } catch (ClassNotFoundException e) {
+            return false;
+        }
+    }
+
+    /**
+     * Fails the suite if {@code test-clusters} is missing from the classpath without the cluster having been started elsewhere,
+     * rather than letting {@link #clusterDeadRule} silently skip its dead node check.
+     */
+    @BeforeClass
+    public static void checkTestClustersOrExternalCluster() {
+        checkTestClustersOrExternalCluster(TEST_CLUSTERS_AVAILABLE, System.getProperty("tests.rest.cluster"));
+    }
+
+    /**
+     * Without {@code test-clusters} on the classpath, a suite cannot declare a cluster, so the cluster must have been started
+     * elsewhere and named in {@code tests.rest.cluster}. There is then no node process to check, and {@link #clusterDeadRule} falls
+     * back to pinging the cluster. If {@code tests.rest.cluster} is not set either, {@code test-clusters} is missing by mistake.
+     */
+    static void checkTestClustersOrExternalCluster(boolean testClustersAvailable, @Nullable String restClusterProperty) {
+        if (testClustersAvailable == false && restClusterProperty == null) {
+            throw new IllegalStateException(
+                "test-clusters is not on the classpath and [tests.rest.cluster] is not set, so there is no cluster to run against"
+            );
+        }
+    }
 
     private static boolean multiProjectEnabled;
     private static String activeProject;
@@ -387,6 +436,56 @@ public abstract class ESRestTestCase extends ESTestCase {
         activeProject = "active00" + randomAlphaOfLength(8).toLowerCase(Locale.ROOT);
         extraProjects = randomSet(1, 3, () -> randomAlphaOfLength(12).toLowerCase(Locale.ROOT));
         multiProjectEnabled = Booleans.parseBoolean(System.getProperty("tests.multi_project.enabled", "false"));
+    }
+
+    /**
+     * Wraps each test with logic that skips the test if the cluster was previously found to be
+     * unavailable, and on any (non-assumption) test failure pings the cluster to check whether it
+     * is still usable. If the ping fails for any reason (unreachable or error response), the
+     * remaining tests in the suite are skipped and the original failure is replaced with a clearer
+     * error, avoiding a cascade of redundant, confusing failures.
+     */
+    @Rule
+    public final TestRule clusterDeadRule = (base, description) -> new Statement() {
+        @Override
+        public void evaluate() throws Throwable {
+            assumeFalse("cluster unavailable", clusterUnavailable);
+            try {
+                base.evaluate();
+            } catch (AssumptionViolatedException e) {
+                throw e;
+            } catch (Throwable originalFailure) {
+                // check the node processes first, since a dead node gives a far more precise diagnosis than a failed request
+                if (TEST_CLUSTERS_AVAILABLE) {
+                    try {
+                        ClusterHealthChecker.checkHealth(description.getTestClass());
+                    } catch (IOException e) {
+                        throw markClusterUnavailable(e, originalFailure);
+                    }
+                }
+                RestClient c = adminClient();
+                if (c == null) {
+                    throw markClusterUnavailable(new AssertionError("Test cluster client initialization failed"), originalFailure);
+                }
+                try {
+                    c.performRequest(new Request("HEAD", "/"));
+                } catch (Exception e) {
+                    throw markClusterUnavailable(e, originalFailure);
+                }
+                throw originalFailure;
+            }
+        }
+    };
+
+    /**
+     * Records that the cluster is unavailable so the remaining tests in the suite are skipped, and attaches the reason to the
+     * failure that exposed it. The original failure is returned unchanged so that it stays the reported failure, with the cluster
+     * diagnosis available alongside it rather than in place of it.
+     */
+    private static Throwable markClusterUnavailable(Throwable reason, Throwable originalFailure) {
+        clusterUnavailable = true;
+        originalFailure.addSuppressed(reason);
+        return originalFailure;
     }
 
     @Before
@@ -640,6 +739,11 @@ public abstract class ESRestTestCase extends ESTestCase {
         return new HttpHost(host, port, getProtocol());
     }
 
+    @Override
+    protected boolean previousFailureSkipsRemaining() {
+        return clusterUnavailable || super.previousFailureSkipsRemaining();
+    }
+
     /**
      * Clean up after the test case.
      */
@@ -655,6 +759,11 @@ public abstract class ESRestTestCase extends ESTestCase {
                 logIfThereAreRunningTasks();
             }
         }
+    }
+
+    @AfterClass
+    public static void resetClusterUnavailable() {
+        clusterUnavailable = false;
     }
 
     @AfterClass
@@ -709,7 +818,7 @@ public abstract class ESRestTestCase extends ESTestCase {
      * {@link ESTestCase#assertBusy(CheckedRunnable)} to give a chance to any outstanding tasks to complete. The specified filter is used
      * to filter out outstanding tasks that are expected to be there. In addition to the expected tasks that are defined by the filter we
      * expect the list task to be there since it is created by the call, the health node task, and the index balance metrics task which are
-     * always running in the background.
+     * always running in the background, as well as the periodic node and indices stats requests (e.g. from the cluster info service).
      *
      * @param restClient the admin client
      * @param taskFilter  predicate used to filter tasks that are expected to be there
@@ -741,6 +850,8 @@ public abstract class ESRestTestCase extends ESTestCase {
                                 || taskName.startsWith(IndexBalanceMetricsTaskExecutor.TASK_NAME)
                                 || taskName.startsWith(LEADER_CHECK_ACTION_NAME)
                                 || taskName.startsWith(FOLLOWER_CHECK_ACTION_NAME)
+                                || taskName.startsWith(TransportNodesStatsAction.TYPE.name())
+                                || taskName.startsWith(IndicesStatsAction.NAME)
                                 || taskFilter.test(taskName)) {
                                 continue;
                             }
@@ -1140,7 +1251,7 @@ public abstract class ESRestTestCase extends ESTestCase {
         return null;
     }
 
-    private String getHotThreads() {
+    protected String getHotThreads() {
         try {
             Response response = adminClient().performRequest(
                 new Request("GET", "/_nodes/hot_threads?ignore_idle_threads=false&threads=9999")
@@ -1368,8 +1479,12 @@ public abstract class ESRestTestCase extends ESTestCase {
             for (Object view : views) {
                 try {
                     @SuppressWarnings("unchecked")
-                    Map<String, String> viewMap = (Map<String, String>) view;
-                    String viewName = viewMap.get("name");
+                    Map<String, Object> viewMap = (Map<String, Object>) view;
+                    if (Boolean.TRUE.equals(viewMap.get("reserved"))) {
+                        // Reserved views are managed by the cluster itself and cannot be deleted through the REST API
+                        continue;
+                    }
+                    String viewName = (String) viewMap.get("name");
                     assertAcked(
                         "Failed to delete view [" + viewName + ']',
                         cleanupClient().performRequest(new Request("DELETE", "_query/view/" + viewName))
@@ -1543,7 +1658,7 @@ public abstract class ESRestTestCase extends ESTestCase {
                 response.getTotalShards(),
                 response.getSuccessfulShards(),
                 response.getFailedShards(),
-                Arrays.asList(response.getShardFailures())
+                response.getShardFailures()
             );
         }
     );
@@ -2971,6 +3086,9 @@ public abstract class ESRestTestCase extends ESTestCase {
             .entry("enrich_resolution", instanceOf(Map.class))
             .entry("inference_resolution", instanceOf(Map.class))
             .entry("analysis", instanceOf(Map.class))
+            .entry("planning_cpu_nanos", IntOrLongMatcher.isIntOrLong())
+            .entry("split_discovery_nanos", IntOrLongMatcher.isIntOrLong())
+            .entry("split_discovery_cpu_nanos", IntOrLongMatcher.isIntOrLong())
             .entry("field_caps_calls", instanceOf(Integer.class))
             .entry("unmapped_fields", instanceOf(String.class))
             .entry("drivers", instanceOf(List.class))
@@ -2983,7 +3101,50 @@ public abstract class ESRestTestCase extends ESTestCase {
         boolean includeDocumentsFound,
         boolean includeTimestamps,
         boolean includeRollupMetrics,
-        boolean includeReadCpuNanos
+        boolean includeReadCpuNanos,
+        boolean includeDriverNanos
+    ) {
+        return getResultMatcher(
+            includePartial,
+            includeDocumentsFound,
+            includeTimestamps,
+            includeRollupMetrics,
+            includeReadCpuNanos,
+            includeDriverNanos,
+            false
+        );
+    }
+
+    protected static MapMatcher getResultMatcher(
+        boolean includePartial,
+        boolean includeDocumentsFound,
+        boolean includeTimestamps,
+        boolean includeRollupMetrics,
+        boolean includeReadCpuNanos,
+        boolean includeDriverNanos,
+        boolean includeSearchLoad
+    ) {
+        return getResultMatcher(
+            includePartial,
+            includeDocumentsFound,
+            includeTimestamps,
+            includeRollupMetrics,
+            includeReadCpuNanos,
+            includeDriverNanos,
+            includeSearchLoad,
+            false
+        );
+    }
+
+    protected static MapMatcher getResultMatcher(
+        boolean includePartial,
+        boolean includeDocumentsFound,
+        boolean includeTimestamps,
+        boolean includeRollupMetrics,
+        boolean includeReadCpuNanos,
+        boolean includeDriverNanos,
+        boolean includeSearchLoad,
+        boolean includeSearchPeakMemory
     ) {
         MapMatcher mapMatcher = matchesMap();
         if (includeDocumentsFound) {
@@ -3002,6 +3163,20 @@ public abstract class ESRestTestCase extends ESTestCase {
                 mapMatcher = mapMatcher.entry("read_cpu_nanos", IntOrLongMatcher.isIntOrLong());
             }
             mapMatcher = mapMatcher.entry("cpu_nanos", IntOrLongMatcher.isIntOrLong());
+            if (includeDriverNanos) {
+                // Added with the esql_driver_nanos TV. Older nodes don't emit it.
+                mapMatcher = mapMatcher.entry("driver_nanos", IntOrLongMatcher.isIntOrLong());
+            }
+            if (includeSearchLoad) {
+                // Added with the search_load_report TV. Older nodes don't emit them.
+                mapMatcher = mapMatcher.entry("search_load_nanos", IntOrLongMatcher.isIntOrLong());
+                mapMatcher = mapMatcher.entry("search_cpu_nanos", IntOrLongMatcher.isIntOrLong());
+                mapMatcher = mapMatcher.entry("search_waiting_nanos", IntOrLongMatcher.isIntOrLong());
+            }
+            if (includeSearchPeakMemory) {
+                // Added with the search_peak_memory TV. Older nodes don't emit it.
+                mapMatcher = mapMatcher.entry("search_peak_memory_bytes", IntOrLongMatcher.isIntOrLong());
+            }
         }
         if (includeTimestamps) {
             // Older versions may not return start_time_in_millis, completion_time_in_millis and expiration_time_in_millis
@@ -3024,7 +3199,7 @@ public abstract class ESRestTestCase extends ESTestCase {
         boolean includeTimestamps,
         boolean includeRollupMetrics
     ) {
-        return getResultMatcher(includePartial, includeDocumentsFound, includeTimestamps, includeRollupMetrics, false);
+        return getResultMatcher(includePartial, includeDocumentsFound, includeTimestamps, includeRollupMetrics, false, false);
     }
 
     /** Deprecated three-arg form kept for callers that haven't been updated for the rollup metrics. */
@@ -3042,7 +3217,10 @@ public abstract class ESRestTestCase extends ESTestCase {
             result.containsKey("documents_found"),
             result.containsKey("start_time_in_millis"),
             result.containsKey("rows_emitted"),
-            result.containsKey("read_cpu_nanos")
+            result.containsKey("read_cpu_nanos"),
+            result.containsKey("driver_nanos"),
+            result.containsKey("search_load_nanos"),
+            result.containsKey("search_peak_memory_bytes")
         );
     }
 

@@ -1,0 +1,5 @@
+area: Task Management
+issues: []
+pr: 167535
+summary: "`GET _tasks` charges the replies of other nodes to the in-flight requests circuit breaker"
+type: enhancement

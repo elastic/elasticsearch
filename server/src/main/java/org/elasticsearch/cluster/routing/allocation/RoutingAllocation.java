@@ -13,6 +13,7 @@ import org.elasticsearch.cluster.ClusterInfo;
 import org.elasticsearch.cluster.ClusterState;
 import org.elasticsearch.cluster.DiskUsage;
 import org.elasticsearch.cluster.RestoreInProgress;
+import org.elasticsearch.cluster.SearchCopyDemand;
 import org.elasticsearch.cluster.metadata.DesiredNodes;
 import org.elasticsearch.cluster.metadata.Metadata;
 import org.elasticsearch.cluster.metadata.ProjectId;
@@ -29,6 +30,7 @@ import org.elasticsearch.cluster.routing.allocation.decider.Decision;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Releasable;
 import org.elasticsearch.index.shard.ShardId;
+import org.elasticsearch.snapshots.RestoreService;
 import org.elasticsearch.snapshots.SnapshotShardSizeInfo;
 
 import java.util.Collections;
@@ -37,6 +39,7 @@ import java.util.HashSet;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.UnaryOperator;
 
 import static java.util.Collections.emptySet;
 
@@ -62,6 +65,10 @@ public abstract sealed class RoutingAllocation permits ImmutableRoutingAllocatio
 
     // Lazily populated; MutableRoutingAllocation invalidates entries when shard state changes.
     final Map<String, Double> nodeMaxShardWriteLoadProportionCache = new ConcurrentHashMap<>();
+
+    // Lazily populated from the original per-shard demand and number_of_replicas.
+    // This cache is never invalidated since a replacement ClusterInfo does not change the number of replicas for a shard.
+    final Map<ShardId, SearchCopyDemand> perReplicaDemandCache = new ConcurrentHashMap<>();
 
     private Map<ShardId, Set<String>> ignoredShardToNodes = null;
 
@@ -246,6 +253,23 @@ public abstract sealed class RoutingAllocation permits ImmutableRoutingAllocatio
         nodeMaxShardWriteLoadProportionCache.remove(nodeId);
     }
 
+    /**
+     * Computes the per-replica share of one shard ({@code perShardDemands / number_of_replicas})
+     * <p>
+     * A shard with no demand entry, an index that is gone, or an index whose {@code number_of_replicas} is below one, returns
+     * {@link SearchCopyDemand#NO_DEMAND}.
+     */
+    public SearchCopyDemand perReplicaDemand(ShardId shardId) {
+        final SearchCopyDemand cached = perReplicaDemandCache.get(shardId);
+        if (cached != null) {
+            return cached;
+        }
+        return perReplicaDemandCache.computeIfAbsent(
+            shardId,
+            id -> SearchCopyDemand.perReplicaDemand(metadata(), clusterInfo.getPerShardDemands(), id)
+        );
+    }
+
     public SnapshotShardSizeInfo snapshotShardSizeInfo() {
         return shardSizeInfo;
     }
@@ -410,6 +434,21 @@ public abstract sealed class RoutingAllocation permits ImmutableRoutingAllocatio
 
     public abstract void setSimulatedClusterInfo(ClusterInfo clusterInfo);
 
+    /**
+     * Sets a function that starts the shard of each move the allocator makes as soon as the allocator initializes it, and returns the
+     * started shard, so that the allocator can carry on to its next decision with the move applied. Only while simulating.
+     */
+    public abstract void setInlineShardStarter(@Nullable UnaryOperator<ShardRouting> inlineShardStarter);
+
+    /**
+     * @return the function that starts the shard of each move as the allocator makes it, or {@code null} if the allocator leaves its moves
+     *         in flight, which is how it allocates for real.
+     */
+    @Nullable
+    public UnaryOperator<ShardRouting> inlineShardStarter() {
+        return null;
+    }
+
     public RoutingAllocation immutableClone() {
         GlobalRoutingTable routingTable = clusterState.globalRoutingTable();
         return new ImmutableRoutingAllocation(
@@ -425,6 +464,13 @@ public abstract sealed class RoutingAllocation permits ImmutableRoutingAllocatio
     }
 
     public RoutingAllocation mutableCloneForSimulation() {
+        return mutableCloneForSimulation(RoutingChangesObserver.NOOP);
+    }
+
+    /**
+     * @param changesObserver additionally notified of every change made to the simulated routing nodes
+     */
+    public RoutingAllocation mutableCloneForSimulation(RoutingChangesObserver changesObserver) {
         return new MutableRoutingAllocation(
             deciders,
             clusterState.mutableRoutingNodes(),
@@ -433,8 +479,9 @@ public abstract sealed class RoutingAllocation permits ImmutableRoutingAllocatio
             shardSizeInfo,
             currentNanoTime,
             true,
-            RoutingChangesObserver.NOOP,
-            preserveDecisionLabels
+            changesObserver,
+            preserveDecisionLabels,
+            RestoreService.RestoreInProgressUpdater.NOOP
         );
     }
 

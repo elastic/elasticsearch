@@ -9,6 +9,7 @@
 
 package org.elasticsearch.index.engine;
 
+import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.action.DocWriteRequest;
 import org.elasticsearch.action.bulk.BulkItemRequest;
 import org.elasticsearch.action.bulk.BulkItemResponse;
@@ -17,13 +18,19 @@ import org.elasticsearch.action.index.IndexResponse;
 import org.elasticsearch.common.bytes.BytesArray;
 import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.util.ByteUtils;
+import org.elasticsearch.common.xcontent.XContentHelper;
 import org.elasticsearch.core.Assertions;
 import org.elasticsearch.escf.EscfBatch;
 import org.elasticsearch.escf.EscfEncoder;
+import org.elasticsearch.index.IndexMode;
+import org.elasticsearch.index.mapper.TimeSeriesRoutingHashFieldMapper;
 import org.elasticsearch.index.mapper.Uid;
 import org.elasticsearch.index.seqno.SequenceNumbers;
 import org.elasticsearch.index.shard.ShardId;
+import org.elasticsearch.index.translog.Translog;
+import org.elasticsearch.plugins.internal.XContentMeteringParserDecorator;
 import org.elasticsearch.test.ESTestCase;
+import org.elasticsearch.xcontent.XContentBuilder;
 import org.elasticsearch.xcontent.XContentType;
 
 import java.io.IOException;
@@ -48,11 +55,11 @@ public class IndexOperationBatchTests extends ESTestCase {
     }
 
     private static IndexOperationBatch primaryBatch(int n) {
-        return IndexOperationBatch.initFromBulk(items(n), 0, n, null, Engine.Operation.Origin.PRIMARY, 1L, 0L);
+        return IndexOperationBatch.initFromBulk(items(n), 0, n, null, IndexMode.STANDARD, Engine.Operation.Origin.PRIMARY, 1L, 0L, null);
     }
 
     private static IndexOperationBatch primaryBatch(BulkItemRequest[] items, int from, int to) {
-        return IndexOperationBatch.initFromBulk(items, from, to, null, Engine.Operation.Origin.PRIMARY, 1L, 0L);
+        return IndexOperationBatch.initFromBulk(items, from, to, null, IndexMode.STANDARD, Engine.Operation.Origin.PRIMARY, 1L, 0L, null);
     }
 
     private static BytesArray src(int d) {
@@ -209,9 +216,11 @@ public class IndexOperationBatchTests extends ESTestCase {
             from,
             to,
             null,
+            IndexMode.STANDARD,
             Engine.Operation.Origin.PRIMARY,
             1L,
-            0L
+            0L,
+            null
         );
         assertThat(batch.docCount(), equalTo(to - from));
         // initFromBulk always produces offset == 0; offset != 0 arises only via slice()
@@ -229,23 +238,23 @@ public class IndexOperationBatchTests extends ESTestCase {
         // from < 0
         expectThrows(
             IndexOutOfBoundsException.class,
-            () -> IndexOperationBatch.initFromBulk(items, -1, 1, null, Engine.Operation.Origin.PRIMARY, 1L, 0L)
+            () -> IndexOperationBatch.initFromBulk(items, -1, 1, null, IndexMode.STANDARD, Engine.Operation.Origin.PRIMARY, 1L, 0L, null)
         );
         // to > items.length
         expectThrows(
             IndexOutOfBoundsException.class,
-            () -> IndexOperationBatch.initFromBulk(items, 0, n + 1, null, Engine.Operation.Origin.PRIMARY, 1L, 0L)
+            () -> IndexOperationBatch.initFromBulk(items, 0, n + 1, null, IndexMode.STANDARD, Engine.Operation.Origin.PRIMARY, 1L, 0L, null)
         );
         // to < from
         expectThrows(
             IndexOutOfBoundsException.class,
-            () -> IndexOperationBatch.initFromBulk(items, 2, 1, null, Engine.Operation.Origin.PRIMARY, 1L, 0L)
+            () -> IndexOperationBatch.initFromBulk(items, 2, 1, null, IndexMode.STANDARD, Engine.Operation.Origin.PRIMARY, 1L, 0L, null)
         );
         // from == to (empty range) — rejected with IllegalArgumentException (not OOB; in-bounds but empty)
         final int x = randomIntBetween(0, n);
         final IllegalArgumentException e = expectThrows(
             IllegalArgumentException.class,
-            () -> IndexOperationBatch.initFromBulk(items, x, x, null, Engine.Operation.Origin.PRIMARY, 1L, 0L)
+            () -> IndexOperationBatch.initFromBulk(items, x, x, null, IndexMode.STANDARD, Engine.Operation.Origin.PRIMARY, 1L, 0L, null)
         );
         assertTrue(e.getMessage().contains("empty batch"));
     }
@@ -263,7 +272,17 @@ public class IndexOperationBatchTests extends ESTestCase {
             final IndexRequest req = new IndexRequest("index").id("id-" + d).source(src(d), XContentType.JSON);
             items[d] = replicaItem(d, req, seqNos[d], primaryTerms[d], versions[d]);
         }
-        final IndexOperationBatch batch = IndexOperationBatch.initFromBulk(items, 0, n, null, Engine.Operation.Origin.REPLICA, 1L, 0L);
+        final IndexOperationBatch batch = IndexOperationBatch.initFromBulk(
+            items,
+            0,
+            n,
+            null,
+            IndexMode.STANDARD,
+            Engine.Operation.Origin.REPLICA,
+            1L,
+            0L,
+            null
+        );
         for (int d = 0; d < n; d++) {
             assertThat("seqNo at d=" + d, batch.seqNo(d), equalTo(seqNos[d]));
             assertThat("primaryTerm at d=" + d, ByteUtils.readLongLE(batch.primaryTermBytes().bytes, d * 8), equalTo(primaryTerms[d]));
@@ -283,9 +302,11 @@ public class IndexOperationBatchTests extends ESTestCase {
                 0,
                 n,
                 escf,
+                IndexMode.STANDARD,
                 Engine.Operation.Origin.PRIMARY,
                 1L,
-                0L
+                0L,
+                null
             );
             assertThat(batch.sourceBatch(), sameInstance(escf));
             assertThat(batch.sourceBatch().docCount(), equalTo(n));
@@ -446,9 +467,11 @@ public class IndexOperationBatchTests extends ESTestCase {
                 0,
                 n,
                 rootEscf,
+                IndexMode.STANDARD,
                 Engine.Operation.Origin.PRIMARY,
                 1L,
-                0L
+                0L,
+                null
             );
             final int from = randomIntBetween(0, n - 2);
             final int to = randomIntBetween(from + 1, n);
@@ -600,7 +623,17 @@ public class IndexOperationBatchTests extends ESTestCase {
         try (EscfBatch escf = escfBatch(n)) {
             final BulkItemRequest[] items = items(n);
             items[0] = new BulkItemRequest(0, new IndexRequest("index").id("doc-0").source(src(0), XContentType.JSON).routing("route-0"));
-            final IndexOperationBatch batch = IndexOperationBatch.initFromBulk(items, 0, n, escf, Engine.Operation.Origin.PRIMARY, 7L, 0L);
+            final IndexOperationBatch batch = IndexOperationBatch.initFromBulk(
+                items,
+                0,
+                n,
+                escf,
+                IndexMode.STANDARD,
+                Engine.Operation.Origin.PRIMARY,
+                7L,
+                0L,
+                null
+            );
             ByteUtils.writeLongLE(10L, batch.seqNoBytes().bytes, 0);
             ByteUtils.writeLongLE(3L, batch.versionBytes().bytes, 0);
             ByteUtils.writeLongLE(11L, batch.seqNoBytes().bytes, 8);
@@ -622,19 +655,58 @@ public class IndexOperationBatchTests extends ESTestCase {
             assertThat(record.uids()[0], equalTo(Uid.encodeId("doc-0")));
             assertThat(record.routings()[0], equalTo("route-0"));
             assertThat(record.contentTypes()[0], equalTo(XContentType.JSON));
+            assertThat(record.noOpReasons()[0], nullValue());
 
             assertThat(record.seqNo(1), equalTo(11L));
+            assertThat(record.noOpReasons()[1], equalTo("post-lucene failure"));
             assertThat(record.uids()[1], nullValue());
 
             assertThat(record.seqNo(2), equalTo(SequenceNumbers.UNASSIGNED_SEQ_NO));
             assertThat(record.uids()[2], nullValue());
-
-            // sparse status arrays: row 1 is the no-op (paired with its reason), row 2 the
-            // preflight failure; indexed row 0 is listed nowhere
-            assertArrayEquals(new int[] { 1 }, record.noOps().rows());
-            assertArrayEquals(new String[] { "post-lucene failure" }, record.noOps().reasons());
-            assertArrayEquals(new int[] { 2 }, record.preflightRows());
+            assertThat(record.noOpReasons()[2], nullValue());
         }
+    }
+
+    public void testExplodeKeepsDoubleSpellingInJsonSource() throws IOException {
+        final BytesArray json = new BytesArray("{\"d\":-1.90}");
+        try (EscfBatch escf = EscfEncoder.encode(List.of(json), XContentType.JSON)) {
+            final Translog.Index replayed = explodeSingleRow(json, XContentType.JSON, escf);
+            assertThat(replayed.source().utf8ToString(), equalTo("{\"d\":-1.90}"));
+        }
+
+        final BytesReference cbor;
+        try (XContentBuilder builder = XContentBuilder.builder(XContentType.CBOR.xContent())) {
+            cbor = BytesReference.bytes(builder.startObject().field("f", 123.42f).endObject());
+        }
+        try (EscfBatch escf = EscfEncoder.encode(List.of(cbor), XContentType.CBOR)) {
+            final Translog.Index replayed = explodeSingleRow(cbor, XContentType.CBOR, escf);
+            final Object f = XContentHelper.convertToMap(replayed.source(), false, XContentType.CBOR).v2().get("f");
+            assertThat(f, equalTo(123.41999816894531));
+        }
+    }
+
+    private static Translog.Index explodeSingleRow(BytesReference source, XContentType contentType, EscfBatch escf) throws IOException {
+        final BulkItemRequest[] items = { new BulkItemRequest(0, new IndexRequest("index").id("doc-0").source(source, contentType)) };
+        final IndexOperationBatch batch = IndexOperationBatch.initFromBulk(
+            items,
+            0,
+            1,
+            escf,
+            IndexMode.STANDARD,
+            Engine.Operation.Origin.PRIMARY,
+            7L,
+            0L,
+            null
+        );
+        ByteUtils.writeLongLE(10L, batch.seqNoBytes().bytes, 0);
+        ByteUtils.writeLongLE(1L, batch.versionBytes().bytes, 0);
+        final IndexOperationBatch.TranslogRecord record = batch.toTranslogRecord(
+            new byte[] { IndexOperationBatch.TranslogRecord.ROW_INDEXED },
+            null
+        );
+        final List<Translog.Operation> ops = record.explode();
+        assertThat(ops.size(), equalTo(1));
+        return (Translog.Index) ops.get(0);
     }
 
     public void testToTranslogRecordOnSliceUsesSliceCoordinates() throws IOException {
@@ -645,9 +717,11 @@ public class IndexOperationBatchTests extends ESTestCase {
                 0,
                 n,
                 escf,
+                IndexMode.STANDARD,
                 Engine.Operation.Origin.PRIMARY,
                 1L,
-                0L
+                0L,
+                null
             );
             final int from = randomIntBetween(1, n - 1);
             final IndexOperationBatch slice = parent.slice(from, n);
@@ -669,7 +743,7 @@ public class IndexOperationBatchTests extends ESTestCase {
 
     public void testToTranslogRecordNullArraysWhenUnused() throws IOException {
         // A batch where no row has a routing value and no row is a no-op stores its routings and
-        // no-op entries in canonical form: both stay null instead of holding all nulls.
+        // noOpReasons in canonical form: the whole arrays stay null instead of holding all nulls.
         final int n = randomIntBetween(1, 5);
         try (EscfBatch escf = escfBatch(n)) {
             final IndexOperationBatch batch = IndexOperationBatch.initFromBulk(
@@ -677,9 +751,11 @@ public class IndexOperationBatchTests extends ESTestCase {
                 0,
                 n,
                 escf,
+                IndexMode.STANDARD,
                 Engine.Operation.Origin.PRIMARY,
                 1L,
-                0L
+                0L,
+                null
             );
             for (int d = 0; d < n; d++) {
                 ByteUtils.writeLongLE(d, batch.seqNoBytes().bytes, d * 8);
@@ -690,7 +766,7 @@ public class IndexOperationBatchTests extends ESTestCase {
             final IndexOperationBatch.TranslogRecord record = batch.toTranslogRecord(statuses, null);
 
             assertThat(record.routings(), nullValue());
-            assertThat(record.noOps(), nullValue());
+            assertThat(record.noOpReasons(), nullValue());
             for (int i = 0; i < n; i++) {
                 assertThat("routing at i=" + i, record.routing(i), nullValue());
                 assertThat("seqNo at i=" + i, record.seqNo(i), equalTo((long) i));
@@ -698,24 +774,47 @@ public class IndexOperationBatchTests extends ESTestCase {
         }
     }
 
-    public void testToTranslogRecordAssertsContiguousSeqNos() throws IOException {
-        // The record stores only the first replayable row's seqNo, so the engine-stamped seqNos
-        // must form a contiguous range across replayable rows; a gap trips the assertion.
-        final int n = 2;
+    /**
+     * On a time_series index the request routing is the coordinator-computed routing hash. Mappers still see it via
+     * {@link IndexOperationBatch#routings()}, but like the document-mode path it must not end up on the operations or
+     * in the translog.
+     */
+    public void testTimeSeriesRoutingHashStaysOutOfOperationsAndTranslog() throws IOException {
+        final int n = randomIntBetween(1, 5);
+        final BulkItemRequest[] items = new BulkItemRequest[n];
+        final String[] routingHashes = new String[n];
+        for (int d = 0; d < n; d++) {
+            routingHashes[d] = TimeSeriesRoutingHashFieldMapper.encode(randomInt());
+            items[d] = new BulkItemRequest(
+                d,
+                new IndexRequest("index").id("doc-" + d).source(src(d), XContentType.JSON).routing(routingHashes[d])
+            );
+        }
         try (EscfBatch escf = escfBatch(n)) {
             final IndexOperationBatch batch = IndexOperationBatch.initFromBulk(
-                items(n),
+                items,
                 0,
                 n,
                 escf,
+                IndexMode.TIME_SERIES,
                 Engine.Operation.Origin.PRIMARY,
                 1L,
-                0L
+                0L,
+                null
             );
-            ByteUtils.writeLongLE(10L, batch.seqNoBytes().bytes, 0);
-            ByteUtils.writeLongLE(12L, batch.seqNoBytes().bytes, 8); // gap: 10 then 12
-            final byte[] statuses = new byte[n]; // all ROW_INDEXED
-            expectThrows(AssertionError.class, () -> batch.toTranslogRecord(statuses, null));
+            final int from = randomIntBetween(0, n - 1);
+            final IndexOperationBatch slice = batch.slice(from, n);
+            for (int i = 0; i < slice.docCount(); i++) {
+                assertThat(slice.routings()[slice.offset() + i], equalTo(new BytesRef(routingHashes[from + i])));
+                assertThat(slice.routingString(i), nullValue());
+                assertThat(slice.toIndexOp(i).routing(), nullValue());
+            }
+
+            final IndexOperationBatch.TranslogRecord record = batch.toTranslogRecord(new byte[n], null);
+            assertThat(record.routings(), nullValue());
+            for (Translog.Operation op : record.explode()) {
+                assertThat(((Translog.Index) op).routing(), nullValue());
+            }
         }
     }
 
@@ -727,13 +826,45 @@ public class IndexOperationBatchTests extends ESTestCase {
                 0,
                 n,
                 escf,
+                IndexMode.STANDARD,
                 Engine.Operation.Origin.PRIMARY,
                 1L,
-                0L
+                0L,
+                null
             );
             final byte[] statuses = new byte[n - 1]; // all ROW_INDEXED, but one row short
             final IllegalArgumentException ex = expectThrows(IllegalArgumentException.class, () -> batch.toTranslogRecord(statuses, null));
             assertTrue("unexpected exception message: " + ex.getMessage(), ex.getMessage().contains("does not match batch docCount"));
         }
+    }
+
+    public void testNormalizedSizesFollowSlicesIntoMaterializedOps() {
+        final int n = randomIntBetween(2, 8);
+        final BulkItemRequest[] items = items(n);
+        final long[] sizes = new long[n];
+        for (int i = 0; i < n; i++) {
+            sizes[i] = randomLongBetween(1, 10240);
+        }
+        final IndexOperationBatch batch = IndexOperationBatch.initFromBulk(
+            items,
+            0,
+            n,
+            null,
+            IndexMode.STANDARD,
+            Engine.Operation.Origin.PRIMARY,
+            1L,
+            0L,
+            sizes
+        );
+        final int from = randomIntBetween(0, n - 1);
+        final int to = randomIntBetween(from + 1, n);
+        final IndexOperationBatch slice = batch.slice(from, to);
+        for (int i = 0; i < to - from; i++) {
+            assertThat(slice.normalizedSize(i), equalTo(sizes[from + i]));
+            assertThat(slice.toIndexOp(i).parsedDoc().getNormalizedSize(), equalTo(sizes[from + i]));
+        }
+        // an unmetered batch (e.g. on a replica) reports UNKNOWN_SIZE rather than zero, so reporters ignore it
+        // primaryBatch calls initFromBulk with sizes array set to null
+        assertThat(primaryBatch(n).toIndexOp(0).parsedDoc().getNormalizedSize(), equalTo(XContentMeteringParserDecorator.UNKNOWN_SIZE));
     }
 }

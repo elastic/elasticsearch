@@ -218,6 +218,55 @@ public class CoalescedRangeReaderTests extends ESTestCase {
         return covered;
     }
 
+    /**
+     * The waste bound must not add requests where the plain gap rule wastes little: contiguous
+     * ranges (full projection) and ranges at least as long as the gap limit (large row groups)
+     * merge the same either way.
+     */
+    public void testBoundedMergeMatchesUnboundedForContiguousAndLargeRanges() {
+        long maxGap = CoalescedRangeReader.DEFAULT_MAX_COALESCE_GAP;
+        List<ByteRange> contiguous = new ArrayList<>();
+        List<ByteRange> large = new ArrayList<>();
+        long contiguousEnd = randomLongBetween(0, 1024);
+        long largeEnd = contiguousEnd;
+        for (int i = randomIntBetween(2, 40); i > 0; i--) {
+            contiguous.add(new ByteRange(contiguousEnd, randomLongBetween(1, 2 * maxGap)));
+            contiguousEnd = contiguous.getLast().end();
+            // Gaps on both sides of the limit, so groups both merge and split.
+            large.add(new ByteRange(largeEnd + randomLongBetween(0, 2 * maxGap), randomLongBetween(maxGap, 3 * maxGap)));
+            largeEnd = large.getLast().end();
+        }
+        assertEquals(CoalescedRangeReader.mergeRanges(contiguous, maxGap), CoalescedRangeReader.mergeRanges(contiguous, maxGap, true));
+        assertEquals(CoalescedRangeReader.mergeRanges(large, maxGap), CoalescedRangeReader.mergeRanges(large, maxGap, true));
+    }
+
+    public void testReadCoalescedSyncBoundsWasteToUseful() throws Exception {
+        byte[] data = sequentialBytes(2048);
+        // The 900-byte hole exceeds the 100 useful bytes before it.
+        List<ByteRange> ranges = List.of(new ByteRange(0, 100), new ByteRange(1000, 100));
+        for (boolean bound : new boolean[] { false, true }) {
+            CountingStorage storage = new CountingStorage(data);
+            CoalescedRangeResult result = CoalescedRangeReader.readCoalescedSync(
+                storage,
+                ranges,
+                CoalescedRangeReader.DEFAULT_MAX_COALESCE_GAP,
+                breaker,
+                null,
+                null,
+                ParquetIoWatermark.ByteGate.UNGATED,
+                null,
+                bound
+            );
+            try {
+                assertEquals(bound ? 2 : 1, storage.syncGets.get());
+                assertEquals(bound ? 2 * HeapFootprint.byteArrayBytes(100) : HeapFootprint.byteArrayBytes(1100), breaker.getUsed());
+                assertRangeEquals(data, result.ranges().get(ranges.get(1)), 1000, 100);
+            } finally {
+                result.release().close();
+            }
+        }
+    }
+
     public void testMergeSingleRange() {
         List<ByteRange> ranges = List.of(new ByteRange(500, 200));
         List<MergedRange> merged = CoalescedRangeReader.mergeRanges(ranges, 1024);
@@ -270,6 +319,20 @@ public class CoalescedRangeReaderTests extends ESTestCase {
         assertEquals(List.of(second), merged.get(1).constituents());
     }
 
+    public void testMergeRangesKeepsDuplicateOffsetsTogetherPastCap() {
+        long oversized = CoalescedRangeReader.MAX_MERGED_RANGE_BYTES + 1;
+        ByteRange shortRange = new ByteRange(100, 10);
+        ByteRange longRange = new ByteRange(100, oversized);
+
+        for (List<ByteRange> ranges : List.of(List.of(shortRange, longRange), List.of(longRange, shortRange))) {
+            List<MergedRange> merged = CoalescedRangeReader.mergeRanges(ranges, 0);
+            assertEquals(1, merged.size());
+            assertEquals(100L, merged.getFirst().offset());
+            assertEquals(oversized, merged.getFirst().length());
+            assertEquals(ranges, merged.getFirst().constituents());
+        }
+    }
+
     public void testMergeRangesStartsNewGroupAtOverlappingConstituentWhenCapped() {
         long cap = CoalescedRangeReader.MAX_MERGED_RANGE_BYTES;
         ByteRange first = new ByteRange(0, cap);
@@ -318,6 +381,11 @@ public class CoalescedRangeReaderTests extends ESTestCase {
         StorageObject storage = new StorageObject() {
             @Override
             public void attachMetrics(ExternalSourceMetrics metrics, String scheme) {}
+
+            @Override
+            public String version() {
+                return "v1";
+            }
 
             @Override
             public StorageIdentity storageIdentity() {
@@ -406,6 +474,11 @@ public class CoalescedRangeReaderTests extends ESTestCase {
         StorageObject storageObject = new StorageObject() {
             @Override
             public void attachMetrics(ExternalSourceMetrics metrics, String scheme) {}
+
+            @Override
+            public String version() {
+                return "v1";
+            }
 
             @Override
             public StorageIdentity storageIdentity() {
@@ -521,6 +594,11 @@ public class CoalescedRangeReaderTests extends ESTestCase {
             public void attachMetrics(ExternalSourceMetrics metrics, String scheme) {}
 
             @Override
+            public String version() {
+                return "v1";
+            }
+
+            @Override
             public StorageIdentity storageIdentity() {
                 return AbstractTestStorageObject.NOOP;
             }
@@ -628,6 +706,11 @@ public class CoalescedRangeReaderTests extends ESTestCase {
             public void attachMetrics(ExternalSourceMetrics metrics, String scheme) {}
 
             @Override
+            public String version() {
+                return "v1";
+            }
+
+            @Override
             public StorageIdentity storageIdentity() {
                 return AbstractTestStorageObject.NOOP;
             }
@@ -728,6 +811,11 @@ public class CoalescedRangeReaderTests extends ESTestCase {
         StorageObject shortReadObject = new StorageObject() {
             @Override
             public void attachMetrics(ExternalSourceMetrics metrics, String scheme) {}
+
+            @Override
+            public String version() {
+                return "v1";
+            }
 
             @Override
             public StorageIdentity storageIdentity() {
@@ -842,6 +930,11 @@ public class CoalescedRangeReaderTests extends ESTestCase {
                 StorageObject injecting = new StorageObject() {
                     @Override
                     public void attachMetrics(ExternalSourceMetrics metrics, String scheme) {}
+
+                    @Override
+                    public String version() {
+                        return "v1";
+                    }
 
                     @Override
                     public StorageIdentity storageIdentity() {
@@ -1015,7 +1108,7 @@ public class CoalescedRangeReaderTests extends ESTestCase {
         assertNotNull(cache.get(key));
         for (int i = 0; i < 16; i++) {
             cache.put(
-                new FooterByteCache.Key(AbstractTestStorageObject.NOOP, "memory://other-" + i + ".parquet", 256),
+                new FooterByteCache.Key(AbstractTestStorageObject.NOOP, "memory://other-" + i + ".parquet", 256, "v1"),
                 sequentialBytes(256)
             );
         }
@@ -1624,6 +1717,11 @@ public class CoalescedRangeReaderTests extends ESTestCase {
     private static class CountingStorage implements StorageObject {
         @Override
         public void attachMetrics(ExternalSourceMetrics metrics, String scheme) {}
+
+        @Override
+        public String version() {
+            return "v1";
+        }
 
         @Override
         public StorageIdentity storageIdentity() {

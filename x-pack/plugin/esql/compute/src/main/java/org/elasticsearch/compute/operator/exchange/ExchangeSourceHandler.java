@@ -21,7 +21,9 @@ import org.elasticsearch.tasks.TaskCancelledException;
 
 import java.util.Map;
 import java.util.concurrent.Executor;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Consumer;
 
 /**
  * An {@link ExchangeSourceHandler} asynchronously fetches pages and status from multiple {@link RemoteSink}s
@@ -58,6 +60,7 @@ public final class ExchangeSourceHandler {
 
     private final AtomicInteger nextSinkId = new AtomicInteger();
     private final Map<Integer, RemoteSink> remoteSinks = ConcurrentCollections.newConcurrentMap();
+    private final SubscribableListener<Void> inputsStopped = new SubscribableListener<>();
 
     /**
      * Creates a new ExchangeSourceHandler.
@@ -75,6 +78,18 @@ public final class ExchangeSourceHandler {
 
     public boolean isFinished() {
         return buffer.isFinished();
+    }
+
+    /** Whether the exchange takes no more pages, though some may still be queued. */
+    public boolean noMoreInputs() {
+        return buffer.noMoreInputs();
+    }
+
+    /**
+     * Adds a listener that completes, on any thread, when this source will take no more pages.
+     */
+    public void addCompletionListener(ActionListener<Void> listener) {
+        buffer.addCompletionListener(listener);
     }
 
     private void checkFailure() {
@@ -178,10 +193,10 @@ public final class ExchangeSourceHandler {
         private volatile boolean finished = false;
         private final RemoteSink remoteSink;
         private final boolean failFast;
-        private final Runnable onPageFetched;
+        private final Consumer<Page> onPageFetched;
         private final ActionListener<Void> completionListener;
 
-        RemoteSinkFetcher(RemoteSink remoteSink, boolean failFast, Runnable onPageFetched, ActionListener<Void> completionListener) {
+        RemoteSinkFetcher(RemoteSink remoteSink, boolean failFast, Consumer<Page> onPageFetched, ActionListener<Void> completionListener) {
             outstandingSinks.trackNewInstance();
             this.remoteSink = remoteSink;
             this.onPageFetched = onPageFetched;
@@ -195,10 +210,11 @@ public final class ExchangeSourceHandler {
                 loopControl.exiting();
                 // finish other sinks if one of them failed or source no longer need pages.
                 boolean toFinishSinks = buffer.noMoreInputs() || aborted;
+                // fetchPageAsync never throws and always completes its listener
                 remoteSink.fetchPageAsync(toFinishSinks, ActionListener.wrap(resp -> {
                     Page page = resp.takePage();
                     if (page != null) {
-                        onPageFetched.run();
+                        onPageFetched.accept(page); // does not throw
                         buffer.addPage(page);
                     }
                     if (resp.finished()) {
@@ -229,6 +245,7 @@ public final class ExchangeSourceHandler {
             buffer.waitForReading().listener().onResponse(null); // resume the Driver if it is being blocked on reading
             if (finished == false) {
                 finished = true;
+                // RemoteSink#close never throws and always completes its listener
                 remoteSink.close(ActionListener.running(() -> {
                     outstandingSinks.finishInstance();
                     completionListener.onFailure(e);
@@ -268,8 +285,27 @@ public final class ExchangeSourceHandler {
         int instances,
         ActionListener<Void> listener
     ) {
+        addRemoteSink(remoteSink, failFast, page -> onPageFetched.run(), instances, listener);
+    }
+
+    /**
+     * Like {@link #addRemoteSink(RemoteSink, boolean, Runnable, int, ActionListener)}, and {@code onPageFetched} gets each page
+     * that arrives, before the buffer takes it. It must not throw, and must not keep the page: the buffer can discard it, for
+     * example once the source finished.
+     */
+    public void addRemoteSink(
+        RemoteSink remoteSink,
+        boolean failFast,
+        Consumer<Page> onPageFetched,
+        int instances,
+        ActionListener<Void> listener
+    ) {
         final int sinkId = nextSinkId.incrementAndGet();
         remoteSinks.put(sinkId, remoteSink);
+        if (inputsStopped()) {
+            // Added while or after the others were asked
+            remoteSink.stopInputs(ActionListener.noop());
+        }
         final ActionListener<Void> sinkListener = ActionListener.assertAtLeastOnce(
             ActionListener.notifyOnce(ActionListener.runBefore(listener, () -> remoteSinks.remove(sinkId)))
         );
@@ -317,7 +353,39 @@ public final class ExchangeSourceHandler {
         buffer.finish(drainingPages);
         try (EsqlRefCountingListener refs = new EsqlRefCountingListener(listener)) {
             for (RemoteSink remoteSink : remoteSinks.values()) {
+                // RemoteSink#close never throws and always completes its listener
                 remoteSink.close(refs.acquire());
+            }
+        }
+    }
+
+    /** Whether {@link #stopInputs} was called: the sinks that are added from now on are asked to stop their inputs right away. */
+    public boolean inputsStopped() {
+        return inputsStopped.isDone();
+    }
+
+    /** Adds a listener that completes, on any thread, once {@link #stopInputs} is called. */
+    public void addInputsStoppedListener(ActionListener<Void> listener) {
+        inputsStopped.addListener(listener);
+    }
+
+    /**
+     * Asks every remote exchange sink to stop what feeds it, see {@link RemoteSink#stopInputs}. This source keeps fetching pages.
+     *
+     * @param listener told whether any sink stopped a driver. A sink that fails to answer counts as one that did not.
+     */
+    public void stopInputs(ActionListener<Boolean> listener) {
+        inputsStopped.onResponse(null);
+        AtomicBoolean stopped = new AtomicBoolean();
+        try (EsqlRefCountingListener refs = new EsqlRefCountingListener(listener.map(v -> stopped.get()))) {
+            for (RemoteSink remoteSink : remoteSinks.values()) {
+                ActionListener<Void> ref = refs.acquire();
+                remoteSink.stopInputs(ActionListener.wrap(cut -> {
+                    if (cut) {
+                        stopped.set(true);
+                    }
+                    ref.onResponse(null);
+                }, e -> ref.onResponse(null)));
             }
         }
     }

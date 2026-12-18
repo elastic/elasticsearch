@@ -25,6 +25,7 @@ import org.elasticsearch.cluster.metadata.IndexMetadata;
 import org.elasticsearch.cluster.metadata.IndexMetadataStats;
 import org.elasticsearch.cluster.metadata.IndexWriteLoad;
 import org.elasticsearch.cluster.metadata.Metadata;
+import org.elasticsearch.cluster.metadata.ProjectId;
 import org.elasticsearch.cluster.metadata.ProjectMetadata;
 import org.elasticsearch.cluster.metadata.Template;
 import org.elasticsearch.cluster.node.DiscoveryNodeUtils;
@@ -981,18 +982,21 @@ public class DataStreamAutoShardingServiceTests extends ESTestCase {
         WriteLoadMetric decreaseShardsMetric
     ) {
         return new Decision.Inputs(
+            now,
             TimeValue.timeValueSeconds(270),
             TimeValue.timeValueDays(3),
             2,
             32,
             increaseShardsMetric,
             decreaseShardsMetric,
+            randomProjectIdOrDefault(),
             dataStreamName,
             "the-write-index",
             writeIndexAllTimeLoad,
             writeIndexRecentLoad,
             writeIndexPeakLoad,
-            3
+            3,
+            1
         );
     }
 
@@ -1056,6 +1060,7 @@ public class DataStreamAutoShardingServiceTests extends ESTestCase {
         long totalIndexingTimeSinceShardStartedInNanos = (long) (indexingLoad * totalActiveTimeInNanos);
         return new IndexingStats(
             new IndexingStats.Stats(
+                0,
                 0,
                 0,
                 0,
@@ -1202,23 +1207,25 @@ public class DataStreamAutoShardingServiceTests extends ESTestCase {
             new DataStreamAutoShardingService.PeriodicDecisionLogger(clock::get, recorder::record);
 
         // Should not flush when logging at the start time:
-        periodicDecisionLogger.maybeLogDecision(createNoChangeDecision(1));
+        periodicDecisionLogger.maybeLogDecision(createNoChangeDecision(1, start));
         assertThat(recorder.highestLoadNonIncreaseDecisions, empty());
 
         // Should not flush when logging in the past:
-        clock.set(start - 1);
-        periodicDecisionLogger.maybeLogDecision(createNoChangeDecision(2));
+        long pastTime = start - 1;
+        clock.set(pastTime);
+        periodicDecisionLogger.maybeLogDecision(createNoChangeDecision(2, pastTime));
         assertThat(recorder.highestLoadNonIncreaseDecisions, empty());
 
         // Should not flush when logging just before the interval since the start has elapsed:
-        clock.set(start + DataStreamAutoShardingService.PeriodicDecisionLogger.FLUSH_INTERVAL_MILLIS - 1);
-        periodicDecisionLogger.maybeLogDecision(createNoChangeDecision(3));
+        long notFlushTimeYet = start + DataStreamAutoShardingService.PeriodicDecisionLogger.FLUSH_INTERVAL_MILLIS - 1;
+        clock.set(notFlushTimeYet);
+        periodicDecisionLogger.maybeLogDecision(createNoChangeDecision(3, notFlushTimeYet));
         assertThat(recorder.highestLoadNonIncreaseDecisions, empty());
 
         // Should flush when logging at exactly the interval since the start has elapsed:
         long firstFlushTime = start + DataStreamAutoShardingService.PeriodicDecisionLogger.FLUSH_INTERVAL_MILLIS;
         clock.set(firstFlushTime);
-        periodicDecisionLogger.maybeLogDecision(createNoChangeDecision(4));
+        periodicDecisionLogger.maybeLogDecision(createNoChangeDecision(4, firstFlushTime));
         assertThat(
             recorder.highestLoadNonIncreaseDecisions.stream().map(d -> d.inputs().dataStream()).toList(),
             containsInAnyOrder("data-stream-1", "data-stream-2", "data-stream-3", "data-stream-4")
@@ -1226,18 +1233,19 @@ public class DataStreamAutoShardingServiceTests extends ESTestCase {
         recorder.clear();
 
         // Should not flush a second time when logging again at the same time:
-        periodicDecisionLogger.maybeLogDecision(createNoChangeDecision(5));
+        periodicDecisionLogger.maybeLogDecision(createNoChangeDecision(5, firstFlushTime));
         assertThat(recorder.highestLoadNonIncreaseDecisions, empty());
 
         // Should not flush a second time when logging just before the interval since the first flush has elapsed:
-        clock.set(firstFlushTime + DataStreamAutoShardingService.PeriodicDecisionLogger.FLUSH_INTERVAL_MILLIS - 1);
-        periodicDecisionLogger.maybeLogDecision(createNoChangeDecision(6));
+        long notSecondFlushTimeYet = firstFlushTime + DataStreamAutoShardingService.PeriodicDecisionLogger.FLUSH_INTERVAL_MILLIS - 1;
+        clock.set(notSecondFlushTimeYet);
+        periodicDecisionLogger.maybeLogDecision(createNoChangeDecision(6, notSecondFlushTimeYet));
         assertThat(recorder.highestLoadNonIncreaseDecisions, empty());
 
         // Should flush a second time when logging some extra time after the interval since the first flush has elapsed:
         long secondFlushTime = firstFlushTime + DataStreamAutoShardingService.PeriodicDecisionLogger.FLUSH_INTERVAL_MILLIS + 123456L;
         clock.set(secondFlushTime);
-        periodicDecisionLogger.maybeLogDecision(createNoChangeDecision(7));
+        periodicDecisionLogger.maybeLogDecision(createNoChangeDecision(7, secondFlushTime));
         assertThat(
             recorder.highestLoadNonIncreaseDecisions.stream().map(d -> d.inputs().dataStream()).toList(),
             containsInAnyOrder("data-stream-5", "data-stream-6", "data-stream-7")
@@ -1246,13 +1254,15 @@ public class DataStreamAutoShardingServiceTests extends ESTestCase {
 
         // Should not flush a third time when logging just before the interval since the second flush has elapsed:
         // (N.B. This time is more than two intervals since the start, but we count time from the last flush.)
-        clock.set(secondFlushTime + DataStreamAutoShardingService.PeriodicDecisionLogger.FLUSH_INTERVAL_MILLIS - 1);
-        periodicDecisionLogger.maybeLogDecision(createNoChangeDecision(8));
+        long thirdFlushTime = secondFlushTime + DataStreamAutoShardingService.PeriodicDecisionLogger.FLUSH_INTERVAL_MILLIS;
+        long notThirdFlushTimeYet = thirdFlushTime - 1;
+        clock.set(notThirdFlushTimeYet);
+        periodicDecisionLogger.maybeLogDecision(createNoChangeDecision(8, notThirdFlushTimeYet));
         assertThat(recorder.highestLoadNonIncreaseDecisions, empty());
 
         // Should flush a third time when logging at exactly the interval since the second flush has elapsed:
-        clock.set(secondFlushTime + DataStreamAutoShardingService.PeriodicDecisionLogger.FLUSH_INTERVAL_MILLIS);
-        periodicDecisionLogger.maybeLogDecision(createNoChangeDecision(9));
+        clock.set(thirdFlushTime);
+        periodicDecisionLogger.maybeLogDecision(createNoChangeDecision(9, thirdFlushTime));
         assertThat(
             recorder.highestLoadNonIncreaseDecisions.stream().map(d -> d.inputs().dataStream()).toList(),
             containsInAnyOrder("data-stream-8", "data-stream-9")
@@ -1268,16 +1278,17 @@ public class DataStreamAutoShardingServiceTests extends ESTestCase {
 
         // Pass in 13 decisions, in the order 8, 7, 6, 5; 13, 12, 11, 10; 4, 3, 2, 1; 9. Updating the clock before the last decision.
         for (int i = 8; i >= 5; i--) {
-            periodicDecisionLogger.maybeLogDecision(createNoChangeDecision(i));
+            periodicDecisionLogger.maybeLogDecision(createNoChangeDecision(i, start));
         }
         for (int i = 13; i >= 10; i--) {
-            periodicDecisionLogger.maybeLogDecision(createNoChangeDecision(i));
+            periodicDecisionLogger.maybeLogDecision(createNoChangeDecision(i, start));
         }
         for (int i = 4; i >= 1; i--) {
-            periodicDecisionLogger.maybeLogDecision(createNoChangeDecision(i));
+            periodicDecisionLogger.maybeLogDecision(createNoChangeDecision(i, start));
         }
-        clock.set(start + DataStreamAutoShardingService.PeriodicDecisionLogger.FLUSH_INTERVAL_MILLIS);
-        periodicDecisionLogger.maybeLogDecision(createNoChangeDecision(9));
+        long flushTime = start + DataStreamAutoShardingService.PeriodicDecisionLogger.FLUSH_INTERVAL_MILLIS;
+        clock.set(flushTime);
+        periodicDecisionLogger.maybeLogDecision(createNoChangeDecision(9, flushTime));
 
         // Should have logged the 10 decisions with the highest load, in decreasing order, i.e. number 13 down to number 4:
         assertThat(
@@ -1294,10 +1305,11 @@ public class DataStreamAutoShardingServiceTests extends ESTestCase {
             new DataStreamAutoShardingService.PeriodicDecisionLogger(clock::get, recorder::record);
 
         // Pass in 3 decisions. Update the clock before the last decision. The highest load decision has an increment result.
-        periodicDecisionLogger.maybeLogDecision(createNoChangeDecision(1));
-        periodicDecisionLogger.maybeLogDecision(createIncreaseDecision(3));
-        clock.set(start + DataStreamAutoShardingService.PeriodicDecisionLogger.FLUSH_INTERVAL_MILLIS);
-        periodicDecisionLogger.maybeLogDecision(createNoChangeDecision(2));
+        periodicDecisionLogger.maybeLogDecision(createNoChangeDecision(1, start));
+        periodicDecisionLogger.maybeLogDecision(createIncreaseDecision(3, start));
+        long flushTime = start + DataStreamAutoShardingService.PeriodicDecisionLogger.FLUSH_INTERVAL_MILLIS;
+        clock.set(flushTime);
+        periodicDecisionLogger.maybeLogDecision(createNoChangeDecision(2, flushTime));
 
         // Assert that we correctly separated the increase and the non-increase decisions.
         assertThat(
@@ -1310,39 +1322,200 @@ public class DataStreamAutoShardingServiceTests extends ESTestCase {
         );
     }
 
-    private DataStreamAutoShardingService.Decision createNoChangeDecision(int writeIndexLoad) {
+    /**
+     * Decisions for two data streams, interleaved by load, should be grouped per data stream, with data streams ordered by their highest
+     * load and each data stream's decisions ordered chronologically.
+     */
+    public void testPeriodResultLogger_formatDecisionsGroupsByDataStream() {
+        long decisionTimestampMillis = 1795601730123L; // 2026-11-25T10:15:30.123Z
+        TimeValue increaseCooldown = TimeValue.timeValueSeconds(270);
+        List<Decision> sortedByLoad = List.of(
+            createDecisionForFormatTests(
+                decisionTimestampMillis + TimeValue.timeValueMinutes(1).millis(),
+                increaseCooldown,
+                "ds-a",
+                ".ds-ds-a-000003",
+                9.5,
+                null
+            ),
+            createDecisionForFormatTests(decisionTimestampMillis, increaseCooldown, "ds-b", ".ds-ds-b-000001", 8.25, ".ds-ds-b-000000"),
+            createDecisionForFormatTests(decisionTimestampMillis, increaseCooldown, "ds-a", ".ds-ds-a-000003", 7.25, ".ds-ds-a-000002")
+        );
+
+        assertThat(DataStreamAutoShardingService.PeriodicDecisionLogger.formatDecisions(sortedByLoad), equalTo("""
+
+            ds-a
+              - [2026-11-25T10:15:30.123Z] .ds-ds-a-000003: no change at 3 shards \
+            | load all-time/recent/peak=0.100000/0.200000/7.25000 | increase: 3 shards using peak load 7.25000 \
+            | decrease: 3 shards using peak load 9.10450 (.ds-ds-a-000002, min 1) | cooldown inc/dec=4.5m/3d, threads=2-32
+              - [2026-11-25T10:16:30.123Z] .ds-ds-a-000003: no change at 3 shards \
+            | load all-time/recent/peak=0.100000/0.200000/9.50000 | increase: 3 shards using peak load 9.50000 \
+            | decrease: 3 shards using peak load 9.50000 (write index, min 1) | cooldown inc/dec=4.5m/3d, threads=2-32
+            ds-b
+              - [2026-11-25T10:15:30.123Z] .ds-ds-b-000001: no change at 3 shards \
+            | load all-time/recent/peak=0.100000/0.200000/8.25000 | increase: 3 shards using peak load 8.25000 \
+            | decrease: 3 shards using peak load 9.10450 (.ds-ds-b-000000, min 1) | cooldown inc/dec=4.5m/3d, threads=2-32"""));
+    }
+
+    /**
+     * Data stream names are only unique within a project, so decisions for same-named data streams of different projects must not be
+     * merged into one history. The default project is not mentioned because it is the only project of a single-project cluster.
+     */
+    public void testPeriodResultLogger_formatDecisionsGroupsByProjectAndDataStream() {
+        long decisionTimestampMillis = 1795601730123L; // 2026-11-25T10:15:30.123Z
+        TimeValue increaseCooldown = TimeValue.timeValueSeconds(270);
+        ProjectId projectA = ProjectId.fromId("project-a");
+        ProjectId projectB = ProjectId.fromId("project-b");
+        List<Decision> sortedByLoad = List.of(
+            createDecisionForFormatTests(projectA, decisionTimestampMillis, increaseCooldown, "ds", ".ds-ds-000001", 9.5, null),
+            createDecisionForFormatTests(projectB, decisionTimestampMillis, increaseCooldown, "ds", ".ds-ds-000001", 8.5, null),
+            createDecisionForFormatTests(ProjectId.DEFAULT, decisionTimestampMillis, increaseCooldown, "ds", ".ds-ds-000001", 7.5, null)
+        );
+
+        Map<DataStreamAutoShardingService.PeriodicDecisionLogger.DataStreamKey, List<Decision>> grouped =
+            DataStreamAutoShardingService.PeriodicDecisionLogger.groupDecisions(sortedByLoad);
+
+        assertThat(grouped.keySet().stream().map(k -> k.projectId()).toList(), contains(projectA, projectB, ProjectId.DEFAULT));
+        assertThat(grouped.values().stream().map(List::size).toList(), contains(1, 1, 1));
+        assertThat(
+            DataStreamAutoShardingService.PeriodicDecisionLogger.formatDecisions(sortedByLoad)
+                .lines()
+                .filter(line -> line.startsWith("ds"))
+                .toList(),
+            contains("ds (project project-a)", "ds (project project-b)", "ds")
+        );
+    }
+
+    /**
+     * Each decision should report the settings captured when it was made, even if they changed (dynamically) within one flush interval.
+     * Also covers the increase result and the skipped decrease calculation.
+     */
+    public void testPeriodResultLogger_formatDecisionsReportsSettingsPerDecision() {
+        long decisionTimestampMillis = 1795601730123L; // 2026-11-25T10:15:30.123Z
+        List<Decision> sortedByLoad = List.of(
+            createDecisionForFormatTests(decisionTimestampMillis, TimeValue.timeValueSeconds(270), "ds-a", ".ds-ds-a-000001", 3.0, null),
+            createDecisionForFormatTests(
+                decisionTimestampMillis + TimeValue.timeValueMinutes(1).millis(),
+                TimeValue.timeValueMinutes(10),
+                "ds-a",
+                ".ds-ds-a-000001",
+                2.0,
+                null
+            ),
+            createIncreaseDecision(1, decisionTimestampMillis)
+        );
+
+        assertThat(DataStreamAutoShardingService.PeriodicDecisionLogger.formatDecisions(sortedByLoad), equalTo("""
+
+            ds-a
+              - [2026-11-25T10:15:30.123Z] .ds-ds-a-000001: no change at 3 shards \
+            | load all-time/recent/peak=0.100000/0.200000/3.00000 | increase: 3 shards using peak load 3.00000 \
+            | decrease: 3 shards using peak load 3.00000 (write index, min 1) | cooldown inc/dec=4.5m/3d, threads=2-32
+              - [2026-11-25T10:16:30.123Z] .ds-ds-a-000001: no change at 3 shards \
+            | load all-time/recent/peak=0.100000/0.200000/2.00000 | increase: 3 shards using peak load 2.00000 \
+            | decrease: 3 shards using peak load 2.00000 (write index, min 1) | cooldown inc/dec=10m/3d, threads=2-32
+            data-stream-1
+              - [2026-11-25T10:15:30.123Z] the-write-index: increase shards from 3 to 4 using peak load 1.00000 \
+            | load all-time/recent/peak=0.100000/0.200000/1.00000 | decrease: skipped | cooldown inc/dec=4.5m/3d, threads=2-32"""));
+    }
+
+    private static Decision createDecisionForFormatTests(
+        long timestampMillis,
+        TimeValue increaseCooldown,
+        String dataStream,
+        String writeIndex,
+        double peakLoad,
+        @Nullable String previousIndexWithMaxLoad
+    ) {
+        return createDecisionForFormatTests(
+            ProjectId.DEFAULT,
+            timestampMillis,
+            increaseCooldown,
+            dataStream,
+            writeIndex,
+            peakLoad,
+            previousIndexWithMaxLoad
+        );
+    }
+
+    private static Decision createDecisionForFormatTests(
+        ProjectId projectId,
+        long timestampMillis,
+        TimeValue increaseCooldown,
+        String dataStream,
+        String writeIndex,
+        double peakLoad,
+        @Nullable String previousIndexWithMaxLoad
+    ) {
+        Decision.Inputs inputs = new Decision.Inputs(
+            timestampMillis,
+            increaseCooldown,
+            TimeValue.timeValueDays(3),
+            2,
+            32,
+            WriteLoadMetric.PEAK,
+            WriteLoadMetric.PEAK,
+            projectId,
+            dataStream,
+            writeIndex,
+            0.1,
+            0.2,
+            peakLoad,
+            3,
+            1
+        );
+        double maxLoadForDecrease = previousIndexWithMaxLoad == null ? peakLoad : 9.1045;
         return new Decision(
-            createDecisionInputsForPeriodLoggerTests(writeIndexLoad),
+            inputs,
+            new Decision.IncreaseCalculation(peakLoad, 3, null),
+            new Decision.DecreaseCalculation(
+                new Decision.DecreaseCalculation.MaxLoadWithinCooldown(maxLoadForDecrease, previousIndexWithMaxLoad),
+                3,
+                null
+            ),
+            new AutoShardingResult(AutoShardingType.NO_CHANGE_REQUIRED, 3, 3, TimeValue.ZERO)
+        );
+    }
+
+    private DataStreamAutoShardingService.Decision createNoChangeDecision(int writeIndexLoad, long decisionTimestamp) {
+        return new Decision(
+            createDecisionInputsForPeriodLoggerTests(writeIndexLoad, decisionTimestamp),
             new Decision.IncreaseCalculation(1.0 * writeIndexLoad, 2, null),
             null,
             new AutoShardingResult(AutoShardingType.NO_CHANGE_REQUIRED, 3, 3, TimeValue.ZERO)
         );
     }
 
-    private DataStreamAutoShardingService.Decision createIncreaseDecision(int writeIndexLoad) {
+    private DataStreamAutoShardingService.Decision createIncreaseDecision(int writeIndexLoad, long decisionTimestamp) {
         AutoShardingResult result = new AutoShardingResult(INCREASE_SHARDS, 3, 4, TimeValue.ZERO);
         return new Decision(
-            createDecisionInputsForPeriodLoggerTests(writeIndexLoad),
+            createDecisionInputsForPeriodLoggerTests(writeIndexLoad, decisionTimestamp),
             new Decision.IncreaseCalculation(1.0 * writeIndexLoad, 4, result),
             null,
             result
         );
     }
 
-    private static Decision.Inputs createDecisionInputsForPeriodLoggerTests(int writeIndexLoadForIncreaseAndDataStreamName) {
+    private static Decision.Inputs createDecisionInputsForPeriodLoggerTests(
+        int writeIndexLoadForIncreaseAndDataStreamName,
+        long decisionTimestamp
+    ) {
         return new Decision.Inputs(
+            decisionTimestamp,
             TimeValue.timeValueSeconds(270),
             TimeValue.timeValueDays(3),
             2,
             32,
             WriteLoadMetric.PEAK,
             WriteLoadMetric.ALL_TIME,
+            ProjectId.DEFAULT,
             "data-stream-" + writeIndexLoadForIncreaseAndDataStreamName,
             "the-write-index",
             0.1,
             0.2,
             1.0 * writeIndexLoadForIncreaseAndDataStreamName,
-            3
+            3,
+            1
         );
     }
 
@@ -1451,6 +1624,132 @@ public class DataStreamAutoShardingServiceTests extends ESTestCase {
             createIndexStats(1, 9999.0, 9999.0, 9999.0)
         );
         assertThat(result.type(), is(INCREASE_SHARDS));
+    }
+
+    public void testCalculateDecreaseShardingRecommendations_respectsMinNumberOfShards() {
+        // a 3-shard data stream, old enough to be reduced, whose load calls for 1 shard
+        var projectId = randomProjectIdOrDefault();
+        ProjectMetadata.Builder builder = ProjectMetadata.builder(projectId);
+        DataStream dataStream = createOldLowLoadDataStream(builder, dataStreamName, 3);
+        builder.put(dataStream);
+        ClusterState state = createClusterStateWithDataStream(builder);
+        IndexStats writeIndexStats = createIndexStats(3, 9999.0, 9999.0, 1.0 / 3);
+
+        // with the default minimum of 1 the load alone dictates the target
+        AutoShardingResult result = service.calculate(state.projectState(projectId), dataStream, writeIndexStats);
+        assertThat(result.type(), is(DECREASE_SHARDS));
+        assertThat(result.targetNumberOfShards(), is(1));
+
+        // a minimum below the current shard count caps the decrease
+        clusterSettings.applySettings(
+            Settings.builder().put(DataStreamAutoShardingService.DATA_STREAMS_AUTO_SHARDING_MIN_NUMBER_OF_SHARDS.getKey(), 2).build()
+        );
+        result = service.calculate(state.projectState(projectId), dataStream, writeIndexStats);
+        assertThat(result.type(), is(DECREASE_SHARDS));
+        assertThat(result.targetNumberOfShards(), is(2));
+        assertThat(decisionsLogged.getLast().inputs().minNumberOfShards(), is(2));
+
+        // a minimum equal to the current shard count prevents the decrease
+        clusterSettings.applySettings(
+            Settings.builder().put(DataStreamAutoShardingService.DATA_STREAMS_AUTO_SHARDING_MIN_NUMBER_OF_SHARDS.getKey(), 3).build()
+        );
+        result = service.calculate(state.projectState(projectId), dataStream, writeIndexStats);
+        assertThat(result.type(), is(NO_CHANGE_REQUIRED));
+        assertThat(result.targetNumberOfShards(), is(3));
+
+        // a minimum above the current shard count does not force an increase
+        clusterSettings.applySettings(
+            Settings.builder().put(DataStreamAutoShardingService.DATA_STREAMS_AUTO_SHARDING_MIN_NUMBER_OF_SHARDS.getKey(), 5).build()
+        );
+        result = service.calculate(state.projectState(projectId), dataStream, writeIndexStats);
+        assertThat(result.type(), is(NO_CHANGE_REQUIRED));
+        assertThat(result.targetNumberOfShards(), is(3));
+    }
+
+    public void testCalculateDecreaseShardingRecommendations_timeSeriesMinNumberOfShards() {
+        // two 3-shard data streams with identical low load: one time series, one standard
+        var projectId = randomProjectIdOrDefault();
+        ProjectMetadata.Builder builder = ProjectMetadata.builder(projectId);
+        DataStream timeSeriesDataStream = createOldLowLoadDataStream(builder, dataStreamName, 3).copy()
+            .setIndexMode(IndexMode.TIME_SERIES)
+            .build();
+        builder.put(timeSeriesDataStream);
+        String standardDataStreamName = dataStreamName + "-standard";
+        DataStream standardDataStream = createOldLowLoadDataStream(builder, standardDataStreamName, 3);
+        builder.put(standardDataStream);
+        ClusterState state = createClusterStateWithDataStream(builder);
+        IndexStats writeIndexStats = createIndexStats(3, 9999.0, 9999.0, 1.0 / 3);
+
+        // the time series minimum only applies to time series data streams
+        clusterSettings.applySettings(
+            Settings.builder()
+                .put(DataStreamAutoShardingService.DATA_STREAMS_AUTO_SHARDING_TIME_SERIES_MIN_NUMBER_OF_SHARDS.getKey(), 3)
+                .build()
+        );
+        AutoShardingResult timeSeriesResult = service.calculate(state.projectState(projectId), timeSeriesDataStream, writeIndexStats);
+        assertThat(timeSeriesResult.type(), is(NO_CHANGE_REQUIRED));
+        assertThat(timeSeriesResult.targetNumberOfShards(), is(3));
+        AutoShardingResult standardResult = service.calculate(state.projectState(projectId), standardDataStream, writeIndexStats);
+        assertThat(standardResult.type(), is(DECREASE_SHARDS));
+        assertThat(standardResult.targetNumberOfShards(), is(1));
+    }
+
+    /**
+     * The index mode used to pick the minimum is the one the next backing index will get, i.e. the one from the matching template, so a
+     * data stream with a stale (null) index mode still gets the time series minimum when its template declares time series mode.
+     */
+    public void testCalculateDecreaseShardingRecommendations_timeSeriesMinNumberOfShardsResolvedFromTemplate() {
+        var projectId = randomProjectIdOrDefault();
+        ProjectMetadata.Builder builder = ProjectMetadata.builder(projectId);
+        DataStream dataStream = createOldLowLoadDataStream(builder, dataStreamName, 3);
+        assert dataStream.getIndexMode() == null : "test assumes null (stale) indexMode on the data stream";
+        builder.put(dataStream);
+        var timeSeriesTemplate = new Template(Settings.builder().put("index.mode", "time_series").build(), null, null);
+        builder.put(
+            dataStreamName + "_template",
+            ComposableIndexTemplate.builder()
+                .indexPatterns(List.of(dataStreamName + "*"))
+                .template(timeSeriesTemplate)
+                .dataStreamTemplate(new ComposableIndexTemplate.DataStreamTemplate())
+                .build()
+        );
+        ClusterState state = createClusterStateWithDataStream(builder);
+        clusterSettings.applySettings(
+            Settings.builder()
+                .put(DataStreamAutoShardingService.DATA_STREAMS_AUTO_SHARDING_TIME_SERIES_MIN_NUMBER_OF_SHARDS.getKey(), 3)
+                .build()
+        );
+
+        AutoShardingResult result = service.calculate(
+            state.projectState(projectId),
+            dataStream,
+            createIndexStats(3, 9999.0, 9999.0, 1.0 / 3)
+        );
+        assertThat(result.type(), is(NO_CHANGE_REQUIRED));
+        assertThat(result.targetNumberOfShards(), is(3));
+        assertThat(decisionsLogged.getLast().inputs().minNumberOfShards(), is(3));
+    }
+
+    /**
+     * Creates a data stream with 5 backing indices of {@code numberOfShards} shards, old enough for the decrease cooldown to have lapsed,
+     * whose previous backing indices each carried a peak load of about 1 across all their shards (i.e. enough for a single shard).
+     */
+    private DataStream createOldLowLoadDataStream(ProjectMetadata.Builder builder, String name, int numberOfShards) {
+        return createDataStream(
+            builder,
+            name,
+            numberOfShards,
+            now,
+            List.of(
+                now - TimeValue.timeValueDays(21).getMillis(),
+                now - TimeValue.timeValueDays(15).getMillis(),
+                now - TimeValue.timeValueDays(4).getMillis(),
+                now - TimeValue.timeValueDays(2).getMillis(),
+                now - 1000
+            ),
+            getWriteLoad(numberOfShards, 9999.0, 9999.0, 1.0 / numberOfShards),
+            null
+        );
     }
 
     private DataStream createLookupModeDataStream(ProjectMetadata.Builder builder) {

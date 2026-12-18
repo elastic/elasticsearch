@@ -13,9 +13,6 @@ import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.support.RefCountingRunnable;
 import org.elasticsearch.action.support.SubscribableListener;
 import org.elasticsearch.cluster.node.DiscoveryNode;
-import org.elasticsearch.common.io.stream.StreamInput;
-import org.elasticsearch.common.io.stream.StreamOutput;
-import org.elasticsearch.common.io.stream.Writeable;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.compute.data.BatchMetadata;
 import org.elasticsearch.compute.data.Page;
@@ -28,7 +25,6 @@ import org.elasticsearch.tasks.TaskCancelledException;
 import org.elasticsearch.transport.Transport;
 import org.elasticsearch.transport.TransportService;
 
-import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
@@ -98,19 +94,19 @@ public final class BidirectionalBatchExchangeClient extends BidirectionalBatchEx
     private final ActionListener<Void> batchExchangeStatusListener; // Listener for batch exchange status completion
     // Accumulated directory bytes read across all worker BatchExchangeStatusResponses (set on transport threads).
     private final AtomicLong totalBytesRead = new AtomicLong();
-    private final AtomicLong totalSetupNanos = new AtomicLong();
-    private final AtomicLong maxSetupNanos = new AtomicLong();
+    // Accumulated thread CPU time of the server drivers across all worker BatchExchangeStatusResponses (set on transport threads).
+    private final AtomicLong totalCpuNanos = new AtomicLong();
     /**
      * Warnings accumulated from lookup-side {@link DriverContext} across all worker
      * {@link BatchExchangeStatusResponse}s. Replayed into the {@link DriverContext}
      * so they get shipped backed to the outbound API.
      */
     private final Set<String> warnings = Collections.synchronizedSet(new LinkedHashSet<>());
-    private final boolean profiling;
     private volatile boolean closed = false; // Track if close() has been called (for idempotency)
     // Track batch counts to ensure all batches complete before closing
     private int startedBatchCount = 0;
     private int completedBatchCount = 0;
+    private int abandonedBatchCount = 0;
 
     // Track pending worker connections to prevent finishing client-to-server exchanges prematurely
     // This ensures workers can't finish before all connections are established
@@ -153,7 +149,6 @@ public final class BidirectionalBatchExchangeClient extends BidirectionalBatchEx
      * @param batchExchangeStatusListener listener that will be called when batch exchange status is received (success or failure)
      * @param settings         settings for exchange configuration
      * @param serverSetupCallback callback to send setup request when a new worker is connected
-     * @param profiling        whether to collect profiling data
      * @param lookupPlanConsumer optional callback to receive (workerKey, planString) from server setup response
      * @param maxWorkers maximum number of workers (parallel connections) to create
      * @param serverNodeSupplier supplier for getting server nodes for new workers
@@ -168,7 +163,6 @@ public final class BidirectionalBatchExchangeClient extends BidirectionalBatchEx
         ActionListener<Void> batchExchangeStatusListener,
         Settings settings,
         ServerSetupCallback serverSetupCallback,
-        boolean profiling,
         @Nullable BiConsumer<String, String> lookupPlanConsumer,
         int maxWorkers,
         Supplier<DiscoveryNode> serverNodeSupplier
@@ -177,7 +171,6 @@ public final class BidirectionalBatchExchangeClient extends BidirectionalBatchEx
         this.sharedExchangeId = buildServerToClientId(sessionId);
         this.batchExchangeStatusListener = batchExchangeStatusListener;
         this.serverSetupCallback = serverSetupCallback;
-        this.profiling = profiling;
         this.lookupPlanConsumer = lookupPlanConsumer;
         this.maxWorkers = maxWorkers;
         this.serverNodeSupplier = serverNodeSupplier;
@@ -315,13 +308,29 @@ public final class BidirectionalBatchExchangeClient extends BidirectionalBatchEx
         logger.debug("Created client-to-server sink handler: exchangeId={}", worker.clientToServerId);
 
         // Send setup request to server via callback
-        worker.setupStartNanos = profiling ? System.nanoTime() : 0L;
+        try {
+            sendSetupRequest(worker);
+        } catch (Exception e) {
+            // The callback threw instead of failing its listener, for example because the lookup index was deleted in
+            // between. Nothing else releases the refs of this worker, and callers wait for them to learn that all
+            // workers completed.
+            if (worker.setupReadyListener.isDone() == false) {
+                logExchangeFailure(logger, Level.ERROR, e, "Server setup threw for worker={}: {}", worker.workerId, e.getMessage());
+                onWorkerConnectionComplete(worker, "Setup threw");
+                worker.sinkRef.onFailure(e);
+                worker.statusRef.onFailure(e);
+                worker.setupReadyListener.onFailure(e);
+            }
+            throw e;
+        }
+    }
+
+    private void sendSetupRequest(Worker worker) {
         serverSetupCallback.sendSetupRequest(
             worker.serverNode,
             worker.clientToServerId,
             worker.serverToClientId,
             ActionListener.wrap(planString -> {
-                recordSetupNanos(worker);
                 try {
                     logger.debug("Server setup complete for worker={}", worker.workerId);
                     // Pass lookup plan to consumer if provided (with workerKey for tracking)
@@ -348,7 +357,6 @@ public final class BidirectionalBatchExchangeClient extends BidirectionalBatchEx
                     worker.setupReadyListener.onFailure(e);
                 }
             }, e -> {
-                recordSetupNanos(worker);
                 logExchangeFailure(logger, Level.ERROR, e, "Server setup failed for worker={}: {}", worker.workerId, e.getMessage());
                 onWorkerConnectionComplete(worker, "Setup failed");
                 worker.sinkRef.onFailure(e);
@@ -407,12 +415,13 @@ public final class BidirectionalBatchExchangeClient extends BidirectionalBatchEx
                         response.isSuccess()
                     );
                     if (response.isSuccess()) {
-                        worker.bytesRead = response.bytesRead();
                         totalBytesRead.addAndGet(response.bytesRead());
+                        totalCpuNanos.addAndGet(response.cpuNanos());
                         warnings.addAll(response.warnings());
-                        worker.serverProfile = response.profile();
                         worker.statusRef.onResponse(null);
                     } else {
+                        // A failed or cancelled server driver still used CPU time, and it is billed.
+                        totalCpuNanos.addAndGet(response.cpuNanos());
                         Exception failure = response.getFailure();
                         logExchangeFailure(
                             logger,
@@ -653,6 +662,14 @@ public final class BidirectionalBatchExchangeClient extends BidirectionalBatchEx
     }
 
     /**
+     * Runs {@code listener} once every worker has completed, with a success or a failure, so {@link #cpuNanos()} is final.
+     * Completes only after {@link #finish()}.
+     */
+    public void whenAllWorkersCompleted(ActionListener<Void> listener) {
+        allWorkersCompleted.addListener(listener);
+    }
+
+    /**
      * Returns the current number of buffered pages.
      */
     public int bufferedPageCount() {
@@ -685,26 +702,12 @@ public final class BidirectionalBatchExchangeClient extends BidirectionalBatchEx
     }
 
     /**
-     * Returns an immutable snapshot of exchange setup and server-driver profiling data.
+     * Returns the thread CPU time the server drivers used, accumulated from {@link BatchExchangeStatusResponse}s
+     * across all workers that answered successfully. Updated on transport callback threads, before the response of
+     * the worker completes the exchange.
      */
-    public Profile profile() {
-        DiscoveryNode localNode = transportService.getLocalNode();
-        List<WorkerProfile> workerProfiles = new ArrayList<>(workers.size());
-        for (Worker worker : workers) {
-            workerProfiles.add(
-                new WorkerProfile(
-                    worker.exchangeId,
-                    worker.serverNode.getId(),
-                    worker.serverNode.getName(),
-                    worker.workerId,
-                    localNode != null && worker.serverNode.getId().equals(localNode.getId()),
-                    worker.setupNanos,
-                    worker.bytesRead,
-                    worker.serverProfile
-                )
-            );
-        }
-        return new Profile(totalSetupNanos.get(), maxSetupNanos.get(), totalBytesRead.get(), workerProfiles);
+    public long cpuNanos() {
+        return totalCpuNanos.get();
     }
 
     /**
@@ -714,67 +717,6 @@ public final class BidirectionalBatchExchangeClient extends BidirectionalBatchEx
     public List<String> warnings() {
         synchronized (warnings) {
             return List.copyOf(warnings);
-        }
-    }
-
-    private void recordSetupNanos(Worker worker) {
-        if (worker.setupStartNanos == 0L) {
-            return;
-        }
-        long elapsed = System.nanoTime() - worker.setupStartNanos;
-        worker.setupNanos = elapsed;
-        totalSetupNanos.addAndGet(elapsed);
-        maxSetupNanos.accumulateAndGet(elapsed, Math::max);
-    }
-
-    /**
-     * Profiling data collected across this client's exchange workers.
-     */
-    public record Profile(long totalSetupNanos, long maxSetupNanos, long bytesRead, List<WorkerProfile> workers) {
-        public static final Profile EMPTY = new Profile(0L, 0L, 0L, List.of());
-
-        public Profile {
-            workers = List.copyOf(workers);
-        }
-    }
-
-    /**
-     * Profiling data for one client/server batch exchange worker.
-     */
-    public record WorkerProfile(
-        String exchangeId,
-        String nodeId,
-        String nodeName,
-        int workerId,
-        boolean local,
-        long setupNanos,
-        long bytesRead,
-        @Nullable BatchExchangeStatusResponse.Profile server
-    ) implements Writeable {
-
-        public WorkerProfile(StreamInput in) throws IOException {
-            this(
-                in.readString(),
-                in.readString(),
-                in.readString(),
-                in.readVInt(),
-                in.readBoolean(),
-                in.readVLong(),
-                in.readVLong(),
-                in.readOptionalWriteable(BatchExchangeStatusResponse.Profile::new)
-            );
-        }
-
-        @Override
-        public void writeTo(StreamOutput out) throws IOException {
-            out.writeString(exchangeId);
-            out.writeString(nodeId);
-            out.writeString(nodeName);
-            out.writeVInt(workerId);
-            out.writeBoolean(local);
-            out.writeVLong(setupNanos);
-            out.writeVLong(bytesRead);
-            out.writeOptionalWriteable(server);
         }
     }
 
@@ -850,6 +792,21 @@ public final class BidirectionalBatchExchangeClient extends BidirectionalBatchEx
             );
         } else {
             logger.trace("Batch {} completed (worker not found), total completed={}", batchId, completedBatchCount);
+        }
+    }
+
+    /**
+     * Mark a batch as abandoned: the consumer is closing before it consumed the batch's results, for example
+     * because a downstream {@code LIMIT} finished and the driver closed the consumer early. Abandoned batches
+     * are expected on close and are not reported as incomplete.
+     * Called only from the single-threaded Driver, so no synchronization needed.
+     * @param batchId the abandoned batch ID
+     */
+    public void markBatchAbandoned(long batchId) {
+        abandonedBatchCount++;
+        Worker worker = batchToWorker.remove(batchId);
+        if (worker != null) {
+            worker.pendingBatches--;
         }
     }
 
@@ -986,11 +943,13 @@ public final class BidirectionalBatchExchangeClient extends BidirectionalBatchEx
         // Only warn about incomplete batches when there is no recorded failure.
         // On the failure/cancellation path this is expected: cleanupBatchResources() discards
         // active batches without calling markBatchCompleted, and the real error has already
-        // propagated via batchExchangeStatusListener.onFailure().
+        // propagated via batchExchangeStatusListener.onFailure(). Batches the consumer abandoned via
+        // markBatchAbandoned() are expected as well.
         int started = startedBatchCount;
         int completed = completedBatchCount;
-        if (started > 0 && completed < started && primaryFailure.get() == null) {
-            logger.warn("Closing with incomplete batches: started={}, completed={}", started, completed);
+        int abandoned = abandonedBatchCount;
+        if (started > 0 && completed + abandoned < started && primaryFailure.get() == null) {
+            logger.warn("Closing with incomplete batches: started={}, completed={}, abandoned={}", started, completed, abandoned);
         }
 
         // Finish the shared server-to-client source handler to signal completion
@@ -1034,7 +993,6 @@ public final class BidirectionalBatchExchangeClient extends BidirectionalBatchEx
     private static class Worker {
         final int workerId;
         final DiscoveryNode serverNode;
-        final String exchangeId;
         final String clientToServerId;
         final String serverToClientId;
         ExchangeSinkHandler clientToServerSinkHandler;
@@ -1047,15 +1005,10 @@ public final class BidirectionalBatchExchangeClient extends BidirectionalBatchEx
         // connectToServerSink is reached, both are released with the setup error.
         ActionListener<Void> sinkRef;
         ActionListener<Void> statusRef;
-        long setupStartNanos;
-        volatile long setupNanos;
-        volatile long bytesRead;
-        volatile BatchExchangeStatusResponse.Profile serverProfile;
 
         Worker(int workerId, DiscoveryNode serverNode, String sessionId) {
             this.workerId = workerId;
             this.serverNode = serverNode;
-            this.exchangeId = sessionId;
             // Each worker gets unique exchange IDs based on session and worker ID
             this.clientToServerId = BidirectionalBatchExchangeBase.buildClientToServerId(sessionId) + "/worker" + workerId;
             this.serverToClientId = BidirectionalBatchExchangeBase.buildServerToClientId(sessionId) + "/worker" + workerId;

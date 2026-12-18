@@ -1,0 +1,143 @@
+---
+setup:
+  - requires:
+      test_runner_features: [ capabilities, allowed_warnings_regex ]
+      capabilities:
+        - method: PUT
+          path: /{index}
+          capabilities: [ columnar_index_modes ]
+      cluster_features: ["mapper.columnar.ip_payload_doc_values"]
+      reason: "testing ip fields stored in the ColumNAR codec"
+
+  - do:
+      indices.create:
+        index:  test
+        body:
+          settings:
+            index:
+              mode: columnar
+          mappings:
+            dynamic: strict
+            properties:
+              ip:
+                type: ip
+                index: false
+              ip_indexed:
+                type: ip
+                index: true
+
+  - do:
+      index:
+        index: test
+        id: "1"
+        body:
+          ip: "192.168.1.1"
+          ip_indexed: "192.168.1.1"
+
+  - do:
+      index:
+        index: test
+        id: "2"
+        body:
+          ip: [ "10.0.0.2", "2001:db8::1", "10.0.0.1" ]
+          ip_indexed: [ "10.0.0.2", "2001:db8::1", "10.0.0.1" ]
+
+  - do:
+      index:
+        index: test
+        id: "3"
+        body:
+          ip: "10.0.0.2"
+          ip_indexed: "10.0.0.2"
+
+  - do:
+      indices.refresh: {}
+
+---
+"Test term filter":
+  # A comparison on a multi-valued document is null, so document 2 does not match.
+  - do:
+      allowed_warnings_regex:
+        - "Line \\d+:\\d+: evaluation of \\[.*\\] failed, treating result as null. Only first 20 failures recorded."
+        - "Line \\d+:\\d+: java.lang.IllegalArgumentException: single-value function encountered multi-value"
+      esql.query:
+        body:
+          query: 'FROM test METADATA _id | WHERE ip == "10.0.0.2" | KEEP _id | SORT _id | LIMIT 10'
+
+  - length: {values: 1}
+  - match: {values.0.0: "3"}
+
+---
+"Test absent term filter":
+  - do:
+      esql.query:
+        body:
+          query: 'FROM test METADATA _id | WHERE ip == "8.8.8.8" | KEEP _id | LIMIT 10'
+
+  - length: {values: 0}
+
+---
+"Test cidr filter":
+  - do:
+      allowed_warnings_regex:
+        - "Line \\d+:\\d+: evaluation of \\[.*\\] failed, treating result as null. Only first 20 failures recorded."
+        - "Line \\d+:\\d+: java.lang.IllegalArgumentException: single-value function encountered multi-value"
+      esql.query:
+        body:
+          query: 'FROM test METADATA _id | WHERE CIDR_MATCH(ip, "10.0.0.0/24") | KEEP _id | SORT _id | LIMIT 10'
+
+  - length: {values: 1}
+  - match: {values.0.0: "3"}
+
+---
+"Test load values":
+  - do:
+      esql.query:
+        body:
+          query: 'FROM test METADATA _id | KEEP _id, ip | SORT _id | LIMIT 10'
+
+  - match: {columns.1.name: "ip"}
+  - match: {columns.1.type: "ip"}
+  - length: {values: 3}
+  - match: {values.0.1: "192.168.1.1"}
+  - match: {values.1.1: ["10.0.0.2", "2001:db8::1", "10.0.0.1"]}
+  - match: {values.2.1: "10.0.0.2"}
+
+---
+"Test mv_min and mv_max":
+  - do:
+      esql.query:
+        body:
+          query: 'FROM test METADATA _id | EVAL lo = mv_min(ip), hi = mv_max(ip) | KEEP _id, lo, hi | SORT _id | LIMIT 10'
+
+  - length: {values: 3}
+  - match: {values.0.1: "192.168.1.1"}
+  - match: {values.0.2: "192.168.1.1"}
+  - match: {values.1.1: "10.0.0.1"}
+  - match: {values.1.2: "2001:db8::1"}
+  - match: {values.2.1: "10.0.0.2"}
+  - match: {values.2.2: "10.0.0.2"}
+
+---
+"Test indexed ip field":
+  # The field has points as well as the column.
+  - do:
+      allowed_warnings_regex:
+        - "Line \\d+:\\d+: evaluation of \\[.*\\] failed, treating result as null. Only first 20 failures recorded."
+        - "Line \\d+:\\d+: java.lang.IllegalArgumentException: single-value function encountered multi-value"
+      esql.query:
+        body:
+          query: 'FROM test METADATA _id | WHERE ip_indexed == "10.0.0.2" OR CIDR_MATCH(ip_indexed, "192.168.0.0/16") | KEEP _id, ip_indexed | SORT _id | LIMIT 10'
+
+  - length: {values: 2}
+  - match: {values.0.0: "1"}
+  - match: {values.0.1: "192.168.1.1"}
+  - match: {values.1.0: "3"}
+  - match: {values.1.1: "10.0.0.2"}
+
+  - do:
+      esql.query:
+        body:
+          query: 'FROM test METADATA _id | KEEP _id, ip_indexed | SORT _id | LIMIT 10'
+
+  - match: {values.1.1: ["10.0.0.2", "2001:db8::1", "10.0.0.1"]}

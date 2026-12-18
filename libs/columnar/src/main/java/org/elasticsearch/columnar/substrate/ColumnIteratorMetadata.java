@@ -53,11 +53,23 @@ public record ColumnIteratorMetadata(
         return offset >= 0;
     }
 
+    /** Adds the presence to {@code spans}: nothing is written for an empty or dense column. */
+    public void addSpans(DiskSpans spans) {
+        if (isSparse()) {
+            spans.add(DiskSpans.File.ADDRESSING, offset, length);
+        }
+    }
+
     static ColumnIteratorMetadata empty(int maxDoc) {
         return new ColumnIteratorMetadata(OFFSET_EMPTY, 0L, (short) -1, (byte) -1, 0, maxDoc);
     }
 
-    static ColumnIteratorMetadata dense(int maxDoc) {
+    /**
+     * Presence of a column every one of whose {@code maxDoc} documents has a value: nothing is written for it,
+     * and a document's rank is its id. What {@link ColumnIteratorWriter} records for such a column, and what a
+     * writer that knows its column is dense without walking it records directly.
+     */
+    public static ColumnIteratorMetadata dense(int maxDoc) {
         return new ColumnIteratorMetadata(OFFSET_DENSE, 0L, (short) -1, (byte) -1, maxDoc, maxDoc);
     }
 

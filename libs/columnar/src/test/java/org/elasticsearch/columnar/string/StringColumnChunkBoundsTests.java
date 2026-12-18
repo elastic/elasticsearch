@@ -15,12 +15,21 @@ import org.elasticsearch.columnar.substrate.ChunkBounds;
 import org.elasticsearch.columnar.substrate.ColumnIterator;
 
 import java.io.IOException;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
 
 import static org.elasticsearch.columnar.ColumnarTestUtils.randomValidBlockSize;
 import static org.hamcrest.Matchers.greaterThan;
 
 /** Which bound closes a chunk of which stream, and that a column cut either way reads back the same. */
 public class StringColumnChunkBoundsTests extends ColumnarStringTestCase {
+
+    /** One window larger than any column here, since the chunks these tests expect are worked out without windows. */
+    @Override
+    protected int blockWindowSize() {
+        return 1 << 30;
+    }
 
     private static final int SMALL_CHUNK = 32;
     private static final int LARGE_CHUNK = 1024 * 1024;
@@ -126,23 +135,30 @@ public class StringColumnChunkBoundsTests extends ColumnarStringTestCase {
     }
 
     /**
-     * A chunk is cut wherever the byte bound falls, so a column takes exactly as many chunks as the bound
-     * divides its bytes into, whatever the block size is.
+     * A chunk closes at the byte bound, or before a value that does not fit in what is left of it, so a column takes as
+     * many chunks as the chunk writer's rules give, whatever the block size is.
      */
     public void testAColumnIsCutIntoChunksOfTheByteBound() throws IOException {
         final BytesRef[][] docSlots = mixedDocSlots(400);
+        final List<BytesRef> slots = new ArrayList<>();
+        for (BytesRef[] doc : docSlots) {
+            slots.addAll(Arrays.asList(doc));
+        }
         for (int blockSize : new int[] { 128, 256 }) {
             for (int target : new int[] { 64, 512, 4096 }) {
-                final int[] seen = new int[2];
+                final int[] seen = new int[1];
+                final ChunkBounds bounds = ChunkBounds.ofBytes(target);
                 withColumn(
                     docSlots,
-                    options(DictionaryPolicy.NONE, blockSize, ChunkBounds.ofBytes(target), ChunkBounds.ofBytes(LARGE_CHUNK)),
-                    (metadata, reader) -> {
-                        seen[0] = plainOf(metadata).values().chunks().numChunks();
-                        seen[1] = Math.toIntExact(plainOf(metadata).values().chunks().uncompressedLength());
-                    }
+                    options(DictionaryPolicy.NONE, blockSize, bounds, ChunkBounds.ofBytes(LARGE_CHUNK)),
+                    (metadata, reader) -> seen[0] = plainOf(metadata).values().chunks().numChunks()
                 );
-                assertEquals("blockSize=" + blockSize + " target=" + target, (seen[1] + target - 1) / target, seen[0]);
+                final int lengthBlockSize = Math.max(StringColumnOptions.DEFAULT_LENGTH_BLOCK_SIZE, blockSize);
+                assertEquals(
+                    "blockSize=" + blockSize + " target=" + target,
+                    PlainChunkModel.chunks(slots, bounds, blockSize, lengthBlockSize),
+                    seen[0]
+                );
             }
         }
     }
@@ -264,7 +280,10 @@ public class StringColumnChunkBoundsTests extends ColumnarStringTestCase {
                 StringColumnOptions.DEFAULT_ESCAPE_RANK_BLOCK_SIZE,
                 StringColumnOptions.DEFAULT_SLOT_COUNTS_BLOCK_SIZE,
                 Math.max(StringColumnOptions.DEFAULT_LENGTH_BLOCK_SIZE, valuesPerBlock)
-            )
+            ),
+            StringColumnOptions.DEFAULT_SINGLE_VALUED,
+            StringColumnOptions.DEFAULT_ENABLE_SKIP_INDEX,
+            StringColumnOptions.DEFAULT_ENABLE_PLAIN_SKIP_INDEX
         );
     }
 

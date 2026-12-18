@@ -23,6 +23,9 @@ import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.DataTypeConverter;
 import org.elasticsearch.xpack.esql.core.type.EsField;
 import org.elasticsearch.xpack.esql.core.type.InvalidMappedField;
+import org.elasticsearch.xpack.esql.core.type.InvalidMappedTsField;
+import org.elasticsearch.xpack.esql.core.type.KeywordEsField;
+import org.elasticsearch.xpack.esql.core.type.TextEsField;
 import org.elasticsearch.xpack.esql.core.type.UnsupportedEsField;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.DimensionValues;
 import org.elasticsearch.xpack.esql.expression.function.fulltext.Kql;
@@ -34,8 +37,11 @@ import org.elasticsearch.xpack.esql.expression.function.vector.VectorSimilarityM
 import org.elasticsearch.xpack.esql.index.EsIndexGenerator;
 import org.elasticsearch.xpack.esql.index.IndexResolution;
 import org.elasticsearch.xpack.esql.parser.ParsingException;
+import org.elasticsearch.xpack.esql.plan.logical.FillNull;
 import org.elasticsearch.xpack.esql.plan.logical.Highlight;
+import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.inference.DenseVector;
+import org.elasticsearch.xpack.esql.plugin.EsqlFlags;
 import org.hamcrest.Matcher;
 
 import java.util.LinkedHashMap;
@@ -44,6 +50,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.TreeMap;
 
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.assumeHighlightImplicitQueryAndFieldsEnabled;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.withDefaultLimitWarning;
@@ -74,8 +81,10 @@ import static org.elasticsearch.xpack.esql.core.type.DataType.LONG;
 import static org.elasticsearch.xpack.esql.core.type.DataType.UNSIGNED_LONG;
 import static org.elasticsearch.xpack.esql.core.type.DataType.VERSION;
 import static org.hamcrest.Matchers.allOf;
+import static org.hamcrest.Matchers.anyOf;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.matchesRegex;
 import static org.hamcrest.Matchers.not;
 import static org.hamcrest.Matchers.startsWith;
@@ -159,6 +168,67 @@ public class VerifierTests extends AnalyzerTestCase {
                     + " only [keyword, text, ip, long, integer, float, double, datetime] allowed for type [range]"
             )
         );
+    }
+
+    /**
+     * Resolving a union type replaces the conversion with per-type conversions, so its other arguments, like the options of
+     * {@code TO_IP}, are validated instead of being dropped.
+     */
+    public void testUnionTypeConversionValidatesOtherArguments() {
+        EsField ipOrKeyword = new InvalidMappedField("ip_or_keyword", Map.of("ip", Set.of("test1"), "keyword", Set.of("test2")));
+        TestAnalyzer analyzer = analyzer().addIndex(
+            "test*",
+            IndexResolution.valid(EsIndexGenerator.esIndex("test*", Map.of("ip_or_keyword", ipOrKeyword)))
+        ).stripErrorPrefix(true);
+
+        analyzer.error(
+            "from test* | eval x = to_ip(ip_or_keyword, {\"unknown\": \"x\"})",
+            containsString("Invalid option [unknown] in [to_ip(ip_or_keyword, {\"unknown\": \"x\"})], expected one of [leading_zeros]")
+        );
+        analyzer.error(
+            "from test* | eval x = to_ip(ip_or_keyword, {\"leading_zeros\": \"bad\"})",
+            containsString("Illegal leading_zeros [bad]")
+        );
+        analyzer.query("from test* | eval x = to_ip(ip_or_keyword, {\"leading_zeros\": \"octal\"})");
+    }
+
+    /**
+     * The options of a {@code TO_IP} over another conversion of a union type, like {@code ip_or_keyword::keyword}, are kept and
+     * validated, instead of being dropped when the inner conversion is resolved.
+     */
+    public void testUnionTypeConversionOfConversionValidatesOtherArguments() {
+        EsField ipOrKeyword = new InvalidMappedField("ip_or_keyword", Map.of("ip", Set.of("test1"), "keyword", Set.of("test2")));
+        TestAnalyzer analyzer = analyzer().addIndex(
+            "test*",
+            IndexResolution.valid(EsIndexGenerator.esIndex("test*", Map.of("ip_or_keyword", ipOrKeyword)))
+        ).stripErrorPrefix(true);
+
+        analyzer.error(
+            "from test* | eval x = to_ip(ip_or_keyword::keyword, {\"unknown\": \"x\"})",
+            containsString(
+                "Invalid option [unknown] in [to_ip(ip_or_keyword::keyword, {\"unknown\": \"x\"})], expected one of [leading_zeros]"
+            )
+        );
+        analyzer.error(
+            "from test* | eval x = to_ip(ip_or_keyword::keyword, {\"leading_zeros\": \"bad\"})",
+            containsString("Illegal leading_zeros [bad]")
+        );
+        analyzer.query("from test* | eval x = to_ip(ip_or_keyword::keyword, {\"leading_zeros\": \"octal\"})");
+    }
+
+    /**
+     * An argument of a conversion of a union type that doesn't resolve, like an unknown column as the base, is reported as such,
+     * instead of a generic error on the field.
+     */
+    public void testUnionTypeConversionWithUnknownColumnInOtherArguments() {
+        EsField keywordOrText = new InvalidMappedField("hex", Map.of("keyword", Set.of("test1"), "text", Set.of("test2")));
+        TestAnalyzer analyzer = analyzer().addIndex(
+            "test*",
+            IndexResolution.valid(EsIndexGenerator.esIndex("test*", Map.of("hex", keywordOrText)))
+        ).stripErrorPrefix(true);
+
+        analyzer.error("from test* | eval x = to_long(hex, typo)", containsString("Unknown column [typo]"));
+        analyzer.error("from test* | eval x = to_integer(hex, typo)", containsString("Unknown column [typo]"));
     }
 
     public void testUnsupportedAndMultiTypedFields() {
@@ -349,6 +419,31 @@ public class VerifierTests extends AnalyzerTestCase {
             )
         );
 
+        if (EsqlCapabilities.Cap.FILLNULL.isEnabled()) {
+            analyzer.error(
+                "from test* | fillnull DEFAULT ON unsupported",
+                equalTo("1:34: Cannot use field [unsupported] with unsupported type [flattened]")
+            );
+            analyzer.error(
+                "from test* | fillnull DEFAULT ON multi_typed",
+                equalTo(
+                    "1:34: Cannot use field [multi_typed] due to ambiguities being mapped as [2] incompatible types:"
+                        + " [ip] in [test1, test2, test3] and [2] other indices, [keyword] in [test6]"
+                )
+            );
+            analyzer.error(
+                "from test* | fillnull 0 ON unsupported",
+                equalTo("1:28: Cannot use field [unsupported] with unsupported type [flattened]")
+            );
+            analyzer.error(
+                "from test* | fillnull 0 ON multi_typed",
+                equalTo(
+                    "1:28: Cannot use field [multi_typed] due to ambiguities being mapped as [2] incompatible types:"
+                        + " [ip] in [test1, test2, test3] and [2] other indices, [keyword] in [test6]"
+                )
+            );
+        }
+
         // Verify that UnsupportedAttribute can pass through KEEP (Project) unchanged without error.
         // This is valid because the field is just being projected, not used in operations.
         analyzer.query("from test* | keep unsupported");
@@ -465,7 +560,7 @@ public class VerifierTests extends AnalyzerTestCase {
     public void testForkWithSourceInOneBranch() {
         // A FORK/UnionAll branch that lacks a _source column present in a sibling branch gets that column null-filled by
         // Analyzer.resolveMergePlan with a Literal(null, DataType.SOURCE). That null SOURCE literal lands in a synthesized Eval.
-        // SOURCE is excluded from DataType.isRepresentable, so Eval.postAnalysisVerification must carve out a null SOURCE
+        // SOURCE is excluded from DataType.isRepresentableInExpression, so Eval.postAnalysisVerification must carve out a null SOURCE
         // literal or it wrongly fails the query with "EVAL does not support type [_source]".
         defaultAnalyzer().query("FROM test METADATA _source | FORK (WHERE emp_no > 0) (WHERE emp_no > 0 | DROP _source)");
     }
@@ -658,6 +753,17 @@ public class VerifierTests extends AnalyzerTestCase {
         );
     }
 
+    public void testDescribeVerifiesItsInput() {
+        defaultAnalyzer().error(
+            "from test | where 1 | describe",
+            equalTo("1:19: Condition expression needs to be boolean, found [INTEGER]")
+        );
+        defaultAnalyzer().error(
+            "from test | stats c = count(*) by emp_no | where c + 1 | describe | keep name",
+            equalTo("1:50: Condition expression needs to be boolean, found [LONG]")
+        );
+    }
+
     public void testAggWithNonBooleanFilter() {
         for (String filter : List.of("\"true\"", "1", "1 + 0", "concat(\"a\", \"b\")")) {
             String type = (filter.equals("1") || filter.equals("1 + 0")) ? "INTEGER" : "KEYWORD";
@@ -822,6 +928,14 @@ public class VerifierTests extends AnalyzerTestCase {
 
     }
 
+    // A grouping that a later one of the same name shadows is still verified, before the aggregate drops it (#165753).
+    public void testShadowedGroupingIsStillVerified() {
+        String typeError = "first argument of [gender + 1] must be [date_nanos, datetime, numeric or dense_vector], "
+            + "found value [gender] type [keyword]";
+        defaultAnalyzer().error("from test | stats y = count(x) by x = gender + 1, x = emp_no", containsString(typeError));
+        defaultAnalyzer().error("from test | stats y = count(x) by x = emp_no, x = gender + 1", containsString(typeError));
+    }
+
     public void testAggsIgnoreCanonicalGrouping() {
         // the grouping column should appear verbatim - ignore canonical representation as they complicate things significantly
         // for no real benefit (1+languages != languages + 1)
@@ -892,20 +1006,29 @@ public class VerifierTests extends AnalyzerTestCase {
             .stripErrorPrefix(true)
             .error(
                 "FROM k8s | LIMIT 1 BY network.eth0.tx",
-                equalTo("1:23: cannot group by on [aggregate_metric_double] type for grouping [network.eth0.tx]")
+                equalTo(
+                    "1:23: cannot group by on [aggregate_metric_double] type for grouping [network.eth0.tx]; "
+                        + "use a groupable type or drop it"
+                )
             );
         analyzer().addIndex("exp_histo_sample", "exp_histo_sample-mappings.json")
             .stripErrorPrefix(true)
             .error(
                 "FROM exp_histo_sample | LIMIT 1 BY responseTime",
-                equalTo("1:36: cannot group by on [exponential_histogram] type for grouping [responseTime]")
+                equalTo(
+                    "1:36: cannot group by on [exponential_histogram] type for grouping [responseTime]; "
+                        + "use a groupable type or drop it"
+                )
             );
         analyzer().addIndex("decades", "mapping-decades.json")
             .stripErrorPrefix(true)
-            .error("FROM decades | LIMIT 1 BY date_range", equalTo("1:27: cannot group by on [date_range] type for grouping [date_range]"));
+            .error(
+                "FROM decades | LIMIT 1 BY date_range",
+                equalTo("1:27: cannot group by on [date_range] type for grouping [date_range]; use a groupable type or drop it")
+            );
         tsdb().error(
             "FROM test | LIMIT 1 BY network.bytes_in",
-            equalTo("1:24: cannot group by on [counter_long] type for grouping [network.bytes_in]")
+            equalTo("1:24: cannot group by on [counter_long] type for grouping [network.bytes_in]; " + "use a groupable type or drop it")
         );
     }
 
@@ -914,19 +1037,25 @@ public class VerifierTests extends AnalyzerTestCase {
             .stripErrorPrefix(true)
             .error(
                 "FROM k8s | STATS count(*) BY network.eth0.tx",
-                equalTo("1:30: cannot group by on [aggregate_metric_double] type for grouping [network.eth0.tx]")
+                equalTo(
+                    "1:30: cannot group by on [aggregate_metric_double] type for grouping [network.eth0.tx]; "
+                        + "use a groupable type or drop it"
+                )
             );
         analyzer().addIndex("exp_histo_sample", "exp_histo_sample-mappings.json")
             .stripErrorPrefix(true)
             .error(
                 "FROM exp_histo_sample | STATS count(*) BY responseTime",
-                equalTo("1:43: cannot group by on [exponential_histogram] type for grouping [responseTime]")
+                equalTo(
+                    "1:43: cannot group by on [exponential_histogram] type for grouping [responseTime]; "
+                        + "use a groupable type or drop it"
+                )
             );
         analyzer().addIndex("decades", "mapping-decades.json")
             .stripErrorPrefix(true)
             .error(
                 "FROM decades | STATS count(*) BY date_range",
-                equalTo("1:34: cannot group by on [date_range] type for grouping [date_range]")
+                equalTo("1:34: cannot group by on [date_range] type for grouping [date_range]; use a groupable type or drop it")
             );
         analyzer().addIndex("test", "mapping-all-types.json")
             .stripErrorPrefix(true)
@@ -1016,7 +1145,7 @@ public class VerifierTests extends AnalyzerTestCase {
     public void testUnsignedLongTypeMixInComparisons() {
         List<String> types = DataType.types()
             .stream()
-            .filter(dt -> dt.isNumeric() && DataType.isRepresentable(dt) && dt != UNSIGNED_LONG)
+            .filter(dt -> dt.isNumeric() && DataType.isRepresentableInExpression(dt) && dt != UNSIGNED_LONG)
             .map(DataType::typeName)
             .toList();
         for (var type : types) {
@@ -1054,7 +1183,7 @@ public class VerifierTests extends AnalyzerTestCase {
     public void testUnsignedLongTypeMixInArithmetics() {
         List<String> types = DataType.types()
             .stream()
-            .filter(dt -> dt.isNumeric() && DataType.isRepresentable(dt) && dt != UNSIGNED_LONG)
+            .filter(dt -> dt.isNumeric() && DataType.isRepresentableInExpression(dt) && dt != UNSIGNED_LONG)
             .map(DataType::typeName)
             .toList();
         for (var type : types) {
@@ -1426,13 +1555,13 @@ public class VerifierTests extends AnalyzerTestCase {
         for (var unit : TIME_DURATIONS) {
             defaultAnalyzer().error(
                 "ROW x = 1 | STATS COUNT(*) BY 1 " + unit,
-                equalTo("1:31: cannot group by on [time_duration] type for grouping [1 " + unit + "]")
+                equalTo("1:31: cannot group by on [time_duration] type for grouping [1 " + unit + "]; use a groupable type or drop it")
             );
         }
         for (var unit : DATE_PERIODS) {
             defaultAnalyzer().error(
                 "ROW x = 1 | STATS COUNT(*) BY 1 " + unit,
-                equalTo("1:31: cannot group by on [date_period] type for grouping [1 " + unit + "]")
+                equalTo("1:31: cannot group by on [date_period] type for grouping [1 " + unit + "]; use a groupable type or drop it")
             );
         }
     }
@@ -1450,13 +1579,13 @@ public class VerifierTests extends AnalyzerTestCase {
         for (var unit : TIME_DURATIONS) {
             defaultAnalyzer().error(
                 "ROW x = 1 | LIMIT 1 BY 1 " + unit,
-                equalTo("1:24: cannot group by on [time_duration] type for grouping [1 " + unit + "]")
+                equalTo("1:24: cannot group by on [time_duration] type for grouping [1 " + unit + "]; use a groupable type or drop it")
             );
         }
         for (var unit : DATE_PERIODS) {
             defaultAnalyzer().error(
                 "ROW x = 1 | LIMIT 1 BY 1 " + unit,
-                equalTo("1:24: cannot group by on [date_period] type for grouping [1 " + unit + "]")
+                equalTo("1:24: cannot group by on [date_period] type for grouping [1 " + unit + "]; use a groupable type or drop it")
             );
         }
     }
@@ -1466,13 +1595,13 @@ public class VerifierTests extends AnalyzerTestCase {
         for (var unit : TIME_DURATIONS) {
             defaultAnalyzer().error(
                 "ROW x = 1 | INLINE STATS COUNT(*) BY 1 " + unit,
-                equalTo("1:38: cannot group by on [time_duration] type for grouping [1 " + unit + "]")
+                equalTo("1:38: cannot group by on [time_duration] type for grouping [1 " + unit + "]; use a groupable type or drop it")
             );
         }
         for (var unit : DATE_PERIODS) {
             defaultAnalyzer().error(
                 "ROW x = 1 | INLINE STATS COUNT(*) BY 1 " + unit,
-                equalTo("1:38: cannot group by on [date_period] type for grouping [1 " + unit + "]")
+                equalTo("1:38: cannot group by on [date_period] type for grouping [1 " + unit + "]; use a groupable type or drop it")
             );
         }
     }
@@ -1708,26 +1837,27 @@ public class VerifierTests extends AnalyzerTestCase {
                     + " found value [network.bytes_in] type [counter_long]"
             )
         );
+    }
 
-        tsdb().error(
-            "FROM test | STATS count(network.bytes_out)",
-            equalTo(
-                "1:19: argument of [count(network.bytes_out)] must be"
-                    + " [any type except counter types or histogram],"
-                    + " found value [network.bytes_out] type [counter_long]"
-            )
+    /**
+     * Counting and presence functions only look at whether a value exists, so they accept counters like any other field.
+     */
+    public void testCountPresentAbsentOnCounter() {
+        tsdb().query("FROM test | STATS count(network.bytes_out), present(network.bytes_out), absent(network.bytes_out)");
+        tsdb().query(
+            "TS test | STATS sum(count_over_time(network.bytes_out)), max(present_over_time(network.bytes_out)),"
+                + " max(absent_over_time(network.bytes_out))"
         );
     }
 
     public void testGroupByCounter() {
         tsdb().error(
             "FROM test | STATS count(*) BY network.bytes_in",
-            equalTo("1:31: cannot group by on [counter_long] type for grouping [network.bytes_in]")
+            equalTo("1:31: cannot group by on [counter_long] type for grouping [network.bytes_in]; " + "use a groupable type or drop it")
         );
-
         tsdb().error(
             "FROM test | STATS present(name) BY network.bytes_in",
-            equalTo("1:36: cannot group by on [counter_long] type for grouping [network.bytes_in]")
+            equalTo("1:36: cannot group by on [counter_long] type for grouping [network.bytes_in]; " + "use a groupable type or drop it")
         );
     }
 
@@ -1971,17 +2101,17 @@ public class VerifierTests extends AnalyzerTestCase {
     public void testFieldBasedFullTextFunctions() throws Exception {
         // MATCH and : support runtime search; after mv_expand on the same field, the expanded attribute is no
         // longer a direct FieldAttribute so isRuntimeSearch()=true and command restrictions are bypassed.
-        checkFieldBasedFunctionNotAllowedAfterCommands("MATCH", "function", "match(title, \"Meditation\")", true);
+        checkFieldBasedFunctionNotAllowedAfterCommands("MATCH", "function", "match(title, \"Meditation\")");
 
-        checkFieldBasedFunctionNotAllowedAfterCommands(":", "operator", "title : \"Meditation\"", true);
+        checkFieldBasedFunctionNotAllowedAfterCommands(":", "operator", "title : \"Meditation\"");
 
         // MATCH_PHRASE supports runtime search on text and keyword expressions
         fullText().query("from test | eval text = substring(title, 1) | where match_phrase(text, \"cat\")");
         fullText().query("from test | eval text=concat(title, body) | where match_phrase(text, \"cat\")");
         fullText().query("row n = null | eval text = n + 5 | where match_phrase(text::keyword, \"cat\")");
-        checkFieldBasedFunctionNotAllowedAfterCommands("MATCH_PHRASE", "function", "match_phrase(title, \"Meditation\")", true);
+        checkFieldBasedFunctionNotAllowedAfterCommands("MATCH_PHRASE", "function", "match_phrase(title, \"Meditation\")");
 
-        checkFieldBasedFunctionNotAllowedAfterCommands("KNN", "function", "knn(vector, [1, 2, 3])", false);
+        checkFieldBasedFunctionNotAllowedAfterCommands("KNN", "function", "knn(vector, [1, 2, 3])");
     }
 
     public void testFullTextFunctionsRuntimeAnalyzerOption() throws Exception {
@@ -2122,15 +2252,22 @@ public class VerifierTests extends AnalyzerTestCase {
                    (where true)
             | where match(t, "cat")
             """);
-        // an explicit null column is the same shape, and equally empty
+        // a null of the merged type is equally empty
         fullText().query("""
+            from test
+            | fork (eval t = to_text(concat(title, body), {"analyzer": "whitespace"}))
+                   (eval t = to_text(null))
+            | where match(t, "cat")
+            """);
+        // an explicit null column is null-typed, and nothing widens it to the merged type, so it conflicts on data type
+        fullText().error("""
             from test
             | fork (eval t = to_text(concat(title, body), {"analyzer": "whitespace"}))
                    (eval t = null)
             | where match(t, "cat")
-            """);
-        // ... but only in this order. A null-typed branch coming first represents the column in the merged output
-        // and nothing widens it, so the populated branch conflicts on data type before the analyzers are compared.
+            """, containsString("Column [t] has conflicting data types in FORK branches: [NULL] and [TEXT]"));
+        // ... in either order. A null-typed branch coming first represents the column in the merged output, so it is
+        // the populated branch that is reported.
         fullText().error("""
             from test
             | fork (eval t = null)
@@ -2144,6 +2281,62 @@ public class VerifierTests extends AnalyzerTestCase {
                    (eval t = null | eval t = to_text(concat(title, body), {"analyzer": "english"}))
             | where match(t, "cat")
             """, containsString("conflicting values analyzers in FORK branches"));
+    }
+
+    /**
+     * A FORK branch that fills a null column with {@code FILLNULL} outputs a non-null value, so the column is no longer exempt
+     * from the branch agreement checks: it carries the standard analyzer and must disagree with a sibling's whitespace, in either
+     * branch order. Before #166532 the fill was missed - the column kept the id of the null assignment it came from, which the
+     * null-only walk had marked - so the conflict was reported in one branch order and silently accepted in the other.
+     */
+    public void testToTextAnalyzerThroughForkOutputWithFillNull() throws Exception {
+        assumeTrue("requires FILLNULL capability", EsqlCapabilities.Cap.FILLNULL.isEnabled());
+        // the filled column holds "CAT" under the standard analyzer, which conflicts with the sibling's whitespace
+        fullText().error("""
+            from test
+            | fork (eval t = to_text(concat(title, body), {"analyzer": "whitespace"}))
+                   (eval t = to_text(null) | fillnull "CAT" on t)
+            | where match(t, "cat")
+            """, containsString("conflicting values analyzers in FORK branches"));
+        // ... and the same the other way round, so the outcome no longer depends on which branch supplied the column first
+        fullText().error("""
+            from test
+            | fork (eval t = to_text(null) | fillnull "CAT" on t)
+                   (eval t = to_text(concat(title, body), {"analyzer": "whitespace"}))
+            | where match(t, "cat")
+            """, containsString("conflicting values analyzers in FORK branches"));
+        // a FILLNULL that targets a different column leaves t null-only, so the exemption still holds and there is no conflict
+        fullText().query("""
+            from test
+            | fork (eval t = to_text(concat(title, body), {"analyzer": "whitespace"}))
+                   (eval t = to_text(null) | fillnull "CAT" on title)
+            | where match(t, "cat")
+            """);
+    }
+
+    public void testToTextAnalyzerOptionOnFieldAcrossSubqueries() throws Exception {
+        Map<String, EsField> mapping = Map.of(
+            "message",
+            new TextEsField("message", Map.of(), false, false, EsField.TimeSeriesFieldType.NONE),
+            "level",
+            new KeywordEsField("level", Map.of(), true, Integer.MAX_VALUE, false, false, EsField.TimeSeriesFieldType.NONE)
+        );
+        TestAnalyzer analyzer = analyzer().addIndex(EsIndexGenerator.esIndex("logs", mapping))
+            .addIndex(EsIndexGenerator.esIndex("old_logs", mapping))
+            .stripErrorPrefix(true);
+        // the merged column is the index-mapped field, so the error names that field rather than the FROM clause
+        analyzer.error(
+            """
+                FROM logs, (FROM old_logs | WHERE level == "error")
+                | EVAL m = TO_TEXT(message, {"analyzer": "whitespace"})
+                """,
+            allOf(
+                containsString(
+                    "[analyzer] option is not supported for [TO_TEXT] on index-mapped field [message]" + TO_TEXT_ANALYZER_REJECTION_REASON
+                ),
+                not(containsString("field [FROM logs"))
+            )
+        );
     }
 
     public void testToTextAnalyzerOptionOnUnionTypedField() throws Exception {
@@ -2177,12 +2370,31 @@ public class VerifierTests extends AnalyzerTestCase {
         );
     }
 
-    private void checkFieldBasedFunctionNotAllowedAfterCommands(
-        String functionName,
-        String functionType,
-        String functionInvocation,
-        boolean supportsRuntimeSearch
-    ) {
+    public void testFullTextFunctionsRuntimeOptionValueThatCannotBuildQuery() throws Exception {
+        fullText().error(
+            "from test | eval t = to_text(concat(title, body)) | where match(t, \"cat\", {\"max_expansions\": 0})",
+            containsString("[MATCH] function failed to build query for non-index-mapped field [t]")
+        );
+        fullText().error(
+            "from test | eval t = to_text(concat(title, body)) | where match_phrase(t, \"cat\", {\"slop\": -1})",
+            containsString("[MATCH_PHRASE] function failed to build query for non-index-mapped field [t]")
+        );
+    }
+
+    public void testMatchRuntimeQueryValueTypeMismatch() throws Exception {
+        // lenient is the default, so a query value that cannot be converted to the field's type passes verification
+        // (but matches nothing)
+        fullText().query("from test | eval k = length(title) | where match(k, \"cat\")");
+        fullText().query("from test | eval k = length(title) | where match(k, \"cat\", {\"lenient\": true})");
+
+        // 'lenient: false' results in an error about the mismatched types
+        fullText().error(
+            "from test | eval k = length(title) | where match(k, \"cat\", {\"lenient\": false})",
+            containsString("does not match the type ([integer]) of non-index-mapped field [k]")
+        );
+    }
+
+    private void checkFieldBasedFunctionNotAllowedAfterCommands(String functionName, String functionType, String functionInvocation) {
         fullText().error(
             "from test | limit 10 | where " + functionInvocation,
             containsString("[" + functionName + "] " + functionType + " cannot be used after LIMIT")
@@ -2204,20 +2416,9 @@ public class VerifierTests extends AnalyzerTestCase {
             "from test | sort id | limit 1 by id | where " + functionInvocation,
             containsString("[" + functionName + "] " + functionType + " cannot be used after LIMIT")
         );
-        if (supportsRuntimeSearch) {
-            // After mv_expand on the searched field, the expanded attribute is no longer a direct FieldAttribute,
-            // so runtime search takes over and command restrictions are bypassed.
-            fullText().query("from test | mv_expand " + fieldName + " | where " + functionInvocation);
-        } else {
-            fullText().stripErrorPrefix(false)
-                .error(
-                    "from test | mv_expand " + fieldName + " | where " + functionInvocation,
-                    allOf(
-                        containsString("Found 1 problem"),
-                        containsString("[" + functionName + "] " + functionType + " cannot be used after MV_EXPAND")
-                    )
-                );
-        }
+        // After mv_expand on the searched field, the expanded attribute is no longer a direct FieldAttribute,
+        // so runtime search takes over and command restrictions are bypassed.
+        fullText().query("from test | mv_expand " + fieldName + " | where " + functionInvocation);
         if (EsqlCapabilities.Cap.DEDUP_COMMAND.isEnabled()) {
             fullText().error(
                 "from test | dedup | where " + functionInvocation,
@@ -2338,15 +2539,9 @@ public class VerifierTests extends AnalyzerTestCase {
             "from test metadata _id, _index, _score | fork (where true) (where true) | where qstr(\"field_name: Meditation\")",
             containsString("[QSTR] function cannot be used after FORK")
         );
-        fullText().error(
-            "from test metadata _id, _index, _score | fork (where true) (where true) | keep vector | where knn(vector, [1, 2, 3])",
-            containsString("[KNN] function cannot be used after FORK")
+        fullText().query(
+            "from test metadata _id, _index, _score | fork (where true) (where true) | keep vector | where knn(vector, [1, 2, 3])"
         );
-        fullText().stripErrorPrefix(false)
-            .error(
-                "from test metadata _id, _index, _score | fork (where true) (where true) | keep vector | where knn(vector, [1, 2, 3])",
-                allOf(containsString("Found 1 problem"), containsString("[KNN] function cannot be used after FORK"))
-            );
     }
 
     public void testFullTextFunctionsAfterForkWithEvalInBranch() {
@@ -2358,6 +2553,69 @@ public class VerifierTests extends AnalyzerTestCase {
                 + "| keep title "
                 + "| where title : \"data\""
         );
+    }
+
+    private static final String FUSED = "from test metadata _id, _index, _score "
+        + "| eval t = to_text(concat(title, body)) "
+        + "| fork (where title : \"a\" | limit 10) (where body : \"b\" | limit 10) "
+        + "| fuse ";
+
+    public void testRuntimeSearchRejectedAfterFuse() {
+        // a mapped text field
+        checkSearchRejectedAfterFuse("| where match(title, \"data\")", "[MATCH] function");
+        checkSearchRejectedAfterFuse("| where title : \"data\"", "[:] operator");
+        checkSearchRejectedAfterFuse("| where match_phrase(title, \"data\")", "[MATCH_PHRASE] function");
+        checkSearchRejectedAfterFuse("| where knn(vector, [1, 2, 3])", "[KNN] function");
+        // a keyword field
+        checkSearchRejectedAfterFuse("| where match(tags, \"data\")", "[MATCH] function");
+        // a column computed before FUSE
+        checkSearchRejectedAfterFuse("| where match(t, \"data\")", "[MATCH] function");
+        // a column computed after FUSE: the rule goes by position, not by the column searched
+        checkSearchRejectedAfterFuse("| eval t2 = to_text(concat(title, \"\")) | where match(t2, \"data\")", "[MATCH] function");
+        checkSearchRejectedAfterFuse("| eval v = to_dense_vector([1, 2, 3]) | where knn(v, [1, 2, 3]) | limit 5", "[KNN] function");
+        // other commands between FUSE and the search
+        checkSearchRejectedAfterFuse("| keep title | sort title | limit 5 | where match(title, \"data\")", "[MATCH] function");
+        // combined with other conditions
+        checkSearchRejectedAfterFuse("| where id > 1 and match(title, \"data\")", "[MATCH] function");
+        checkSearchRejectedAfterFuse("| where tags == \"x\" or not match_phrase(title, \"data\")", "[MATCH_PHRASE] function");
+        // in the filter of an aggregate function
+        checkSearchRejectedAfterFuse("| stats c = count(*) where match(title, \"data\")", "[MATCH] function");
+    }
+
+    public void testRuntimeSearchRejectedAfterFuseInSubquery() {
+        fullText().error(
+            "from (" + FUSED + ") | where match(title, \"data\")",
+            containsString("[MATCH] function cannot be used after FUSE")
+        );
+    }
+
+    public void testFunctionsWithoutRuntimeSearchRejectedAfterFuse() {
+        checkSearchRejectedAfterFuse("| where qstr(\"title: data\")", "[QSTR] function");
+        checkSearchRejectedAfterFuse("| where kql(\"title: data\")", "[KQL] function");
+        checkSearchRejectedAfterFuse("| eval s = score(match(title, \"data\"))", "[SCORE] function");
+    }
+
+    private void checkSearchRejectedAfterFuse(String commandsAfterFuse, String function) {
+        fullText().error(FUSED + commandsAfterFuse, containsString(function + " cannot be used after FUSE"));
+    }
+
+    public void testSearchAllowedBeforeFuse() {
+        fullText().query(FUSED);
+        fullText().query(FUSED + "| where title like \"*data*\"");
+        // the FUSE is in a subquery of its own, so the rows searched do not come from it
+        fullText().query(
+            "from test | eval t = to_text(concat(title, body)) "
+                + "| where id in ("
+                + FUSED
+                + "| keep id) "
+                + "| limit 10 "
+                + "| where match(t, \"data\")"
+        );
+    }
+
+    public void testHighlightAllowedAfterFuse() {
+        supportsHighlight(fullText()).query(FUSED + "| highlight \"data\" on title");
+        supportsHighlight(fullText()).query(FUSED + "| highlight match(title, \"data\") on title");
     }
 
     public void testNonFieldBasedFullTextFunctionsNotAllowedAfterCommands() throws Exception {
@@ -2651,23 +2909,6 @@ public class VerifierTests extends AnalyzerTestCase {
         fullText().query("from test | eval name = title | where name : \"Meditation\"");
         // match_phrase supports runtime search on text EVAL columns
         fullText().query("from test | eval name = title | where match_phrase(name, \"Meditation\")");
-    }
-
-    /**
-     * A computed field on a genuine (Lucene-backed) index isn't from a federated source - the "not a field from an
-     * index mapping" message must not gain the federated-source clause that {@code FullTextFunction.fieldVerifier}
-     * adds for fields sourced from an {@code ExternalRelation}. Regression guard for over-broadening that clause.
-     */
-    public void testFullTextFunctionsRejectEvalColumnsMessageOmitsFederatedClauseOnRealIndex() throws Exception {
-        // Uses KNN because it is the only field-based full-text function left without runtime search support; if
-        // that lands too, this guard needs another way to trigger the "not a field from an index mapping" failure.
-        fullText().error(
-            "from test | eval v = vector | where knn(v, [1, 2, 3])",
-            allOf(
-                containsString("[KNN] function cannot operate on [v], which is not a field from an index mapping"),
-                not(containsString("federated"))
-            )
-        );
     }
 
     public void testFullTextFunctionsRejectRenamedNonIndexFields() throws Exception {
@@ -3811,6 +4052,283 @@ public class VerifierTests extends AnalyzerTestCase {
         fullText().query("from test | where " + functionInvocation);
     }
 
+    /**
+     * FILLNULL never fails over a column it cannot fill, however the column was selected - it leaves the column alone
+     * and warns. These all used to be verification errors. The warning text itself is asserted in fillnull.csv-spec,
+     * which is the layer that can observe response-header warnings.
+     */
+    public void testFillNullUnfillableColumnIsNotAnError() {
+        assumeTrue("requires FILLNULL capability", EsqlCapabilities.Cap.FILLNULL.isEnabled());
+        // incompatible type, by name and by pattern
+        defaultAnalyzer().query("FROM test | FILLNULL 0 ON first_name");
+        defaultAnalyzer().query("FROM test | FILLNULL 0 ON first_nam*");
+        defaultAnalyzer().query("FROM test | FILLNULL 0 ON emp_no, first_name, gender");
+        // value out of range for the column
+        defaultAnalyzer().query("FROM test | FILLNULL 9999999999999 ON emp_no");
+        defaultAnalyzer().query("FROM test | FILLNULL 9999999999999 ON avg_worked_seconds, emp_no");
+        // a fractional value would have to be rounded to fit an integral column
+        defaultAnalyzer().query("FROM test | FILLNULL 2.7 ON emp_no");
+        // unsigned_long is only ever compatible with unsigned_long
+        defaultAnalyzer().query("ROW ul = null | EVAL ul = ul::unsigned_long | FILLNULL 7 ON ul");
+        // a string that cannot be parsed into the column type
+        defaultAnalyzer().query("ROW a = null | EVAL a = a::ip | FILLNULL \"not-an-ip\" ON a");
+        defaultAnalyzer().query("ROW d = null | EVAL d = d::datetime | FILLNULL \"not-a-date\" ON d");
+        // a string into a type strings are not implicitly cast to
+        defaultAnalyzer().query("ROW i = 1 | FILLNULL \"x\" ON i");
+        // a null-typed column can never be filled
+        defaultAnalyzer().query("ROW a = null, b = 1 | FILLNULL \"x\" ON a");
+    }
+
+    public void testFillNullAllFieldsModeSkipsIncompatible() {
+        assumeTrue("requires FILLNULL capability", EsqlCapabilities.Cap.FILLNULL.isEnabled());
+        defaultAnalyzer().query("FROM test | FILLNULL 0 ON *");
+    }
+
+    public void testFillNullAllFieldsModeSkipsOutOfRangeValue() {
+        assumeTrue("requires FILLNULL capability", EsqlCapabilities.Cap.FILLNULL.isEnabled());
+        defaultAnalyzer().query("FROM test | FILLNULL 9999999999999 ON *");
+    }
+
+    public void testFillNullDuplicateFieldIsDeduped() {
+        assumeTrue("requires FILLNULL capability", EsqlCapabilities.Cap.FILLNULL.isEnabled());
+        defaultAnalyzer().query("FROM test | FILLNULL DEFAULT ON emp_no, emp_no");
+    }
+
+    public void testFillNullOverlappingFieldsAreDeduped() {
+        assumeTrue("requires FILLNULL capability", EsqlCapabilities.Cap.FILLNULL.isEnabled());
+        defaultAnalyzer().query("FROM test | FILLNULL DEFAULT ON emp_no, salary, emp_no, salary");
+    }
+
+    public void testFillNullFieldLimit() {
+        assumeTrue("requires FILLNULL capability", EsqlCapabilities.Cap.FILLNULL.isEnabled());
+        String query = "FROM test | FILLNULL 0 ON *";
+        int filled = filledColumns(defaultAnalyzer().query(query));
+        assertThat(filled, greaterThan(1));
+        defaultAnalyzer().flags(EsqlFlags.withMaxFillNullFields(filled)).query(query);
+        defaultAnalyzer().flags(EsqlFlags.withMaxFillNullFields(filled - 1))
+            .error(
+                query,
+                equalTo(
+                    "1:13: "
+                        + fillNullLimitError(filled, filled - 1)
+                        + " Name only the columns that need filling instead of matching them with [*] or a pattern, or narrow the input"
+                        + " with KEEP or DROP before the FILLNULL."
+                )
+            );
+    }
+
+    public void testFillNullFieldLimitCountsOnlyFilledColumns() {
+        assumeTrue("requires FILLNULL capability", EsqlCapabilities.Cap.FILLNULL.isEnabled());
+        String query = "FROM test | FILLNULL 0 ON emp_no, first_name, salary";
+        defaultAnalyzer().flags(EsqlFlags.withMaxFillNullFields(2)).query(query);
+        defaultAnalyzer().flags(EsqlFlags.withMaxFillNullFields(1)).error(query, containsString("1:13: " + fillNullLimitError(2, 1)));
+    }
+
+    public void testFillNullFieldLimitIgnoresCommandsThatFillNothing() {
+        assumeTrue("requires FILLNULL capability", EsqlCapabilities.Cap.FILLNULL.isEnabled());
+        defaultAnalyzer().flags(EsqlFlags.withMaxFillNullFields(1)).query("FROM test | FILLNULL NULL ON *");
+        defaultAnalyzer().flags(EsqlFlags.withMaxFillNullFields(1)).query("FROM test | FILLNULL 0 ON first_name, last_name, gender");
+    }
+
+    public void testFillNullFieldLimitCountsEveryPatternMatch() {
+        assumeTrue("requires FILLNULL capability", EsqlCapabilities.Cap.FILLNULL.isEnabled());
+        String query = "FROM test | FILLNULL 0 ON languages*";
+        int filled = filledColumns(defaultAnalyzer().query(query));
+        assertThat(filled, greaterThan(1));
+        defaultAnalyzer().flags(EsqlFlags.withMaxFillNullFields(filled)).query(query);
+        defaultAnalyzer().flags(EsqlFlags.withMaxFillNullFields(filled - 1))
+            .error(query, containsString(fillNullLimitError(filled, filled - 1)));
+    }
+
+    public void testFillNullFieldLimitCountsColumnsBeforeTheyArePruned() {
+        assumeTrue("requires FILLNULL capability", EsqlCapabilities.Cap.FILLNULL.isEnabled());
+        defaultAnalyzer().flags(EsqlFlags.withMaxFillNullFields(2)).query("FROM test | KEEP emp_no, salary | FILLNULL 0 ON *");
+        String keepAfter = "FROM test | FILLNULL 0 ON * | KEEP emp_no";
+        int filled = filledColumns(defaultAnalyzer().query(keepAfter));
+        assertThat(filled, greaterThan(2));
+        defaultAnalyzer().flags(EsqlFlags.withMaxFillNullFields(2)).error(keepAfter, containsString(fillNullLimitError(filled, 2)));
+    }
+
+    public void testFillNullFieldLimitIsQueryWide() {
+        assumeTrue("requires FILLNULL capability", EsqlCapabilities.Cap.FILLNULL.isEnabled());
+        String query = "FROM test | FILLNULL 0 ON emp_no, salary | FILLNULL 1 ON languages";
+        defaultAnalyzer().flags(EsqlFlags.withMaxFillNullFields(3)).query(query);
+        defaultAnalyzer().flags(EsqlFlags.withMaxFillNullFields(2)).error(query, containsString("1:44: " + fillNullLimitError(3, 2)));
+    }
+
+    public void testFillNullFieldLimitCountsEachFillOfTheSameColumn() {
+        assumeTrue("requires FILLNULL capability", EsqlCapabilities.Cap.FILLNULL.isEnabled());
+        String query = "FROM test | FILLNULL 0 ON emp_no | FILLNULL 1 ON emp_no";
+        defaultAnalyzer().flags(EsqlFlags.withMaxFillNullFields(2)).query(query);
+        defaultAnalyzer().flags(EsqlFlags.withMaxFillNullFields(1)).error(query, containsString("1:36: " + fillNullLimitError(2, 1)));
+    }
+
+    public void testFillNullFieldLimitCountsCommandBeforeForkInEveryBranch() {
+        assumeTrue("requires FILLNULL capability", EsqlCapabilities.Cap.FILLNULL.isEnabled());
+        String query = "FROM test | FILLNULL 0 ON emp_no, salary | FORK (WHERE emp_no > 1) (WHERE emp_no < 1)";
+        defaultAnalyzer().flags(EsqlFlags.withMaxFillNullFields(4)).query(query);
+        defaultAnalyzer().flags(EsqlFlags.withMaxFillNullFields(3)).error(query, containsString(fillNullLimitError(4, 3)));
+    }
+
+    public void testFillNullFieldLimitCountsCommandAfterForkOnce() {
+        assumeTrue("requires FILLNULL capability", EsqlCapabilities.Cap.FILLNULL.isEnabled());
+        String query = "FROM test | FORK (WHERE emp_no > 1) (WHERE emp_no < 1) | FILLNULL 0 ON emp_no, salary";
+        defaultAnalyzer().flags(EsqlFlags.withMaxFillNullFields(2)).query(query);
+        defaultAnalyzer().flags(EsqlFlags.withMaxFillNullFields(1)).error(query, containsString("1:58: " + fillNullLimitError(2, 1)));
+    }
+
+    public void testFillNullFieldLimitAddsUpForkBranches() {
+        assumeTrue("requires FILLNULL capability", EsqlCapabilities.Cap.FILLNULL.isEnabled());
+        String query = "FROM test | FORK (FILLNULL 0 ON emp_no, salary) (FILLNULL 0 ON languages)";
+        defaultAnalyzer().flags(EsqlFlags.withMaxFillNullFields(3)).query(query);
+        defaultAnalyzer().flags(EsqlFlags.withMaxFillNullFields(2)).error(query, containsString(fillNullLimitError(3, 2)));
+    }
+
+    public void testFillNullFieldLimitCapsInSubqueryOnItsOwn() {
+        assumeTrue("requires FILLNULL capability", EsqlCapabilities.Cap.FILLNULL.isEnabled());
+        String query = "FROM test | WHERE emp_no IN (FROM test | FILLNULL 0 ON emp_no, salary | KEEP emp_no) | FILLNULL 0 ON languages";
+        defaultAnalyzer().flags(EsqlFlags.withMaxFillNullFields(2)).query(query);
+        defaultAnalyzer().flags(EsqlFlags.withMaxFillNullFields(1)).error(query, containsString("1:42: " + fillNullLimitError(2, 1)));
+    }
+
+    public void testFillNullFieldLimitCapsNestedInSubqueriesOnTheirOwn() {
+        assumeTrue("requires FILLNULL capability", EsqlCapabilities.Cap.FILLNULL.isEnabled());
+        String query = "FROM test | WHERE emp_no IN (FROM test | WHERE salary IN (FROM test | FILLNULL 0 ON emp_no, salary, languages"
+            + " | KEEP salary) | FILLNULL 0 ON emp_no, salary | KEEP emp_no) | FILLNULL 0 ON languages";
+        defaultAnalyzer().flags(EsqlFlags.withMaxFillNullFields(3)).query(query);
+        defaultAnalyzer().flags(EsqlFlags.withMaxFillNullFields(2)).error(query, containsString(fillNullLimitError(3, 2)));
+    }
+
+    public void testFillNullFieldLimitCountsView() {
+        assumeTrue("requires FILLNULL capability", EsqlCapabilities.Cap.FILLNULL.isEnabled());
+        String query = "FROM v | FILLNULL 0 ON languages";
+        TestAnalyzer analyzer = defaultAnalyzer().addView("v", "FROM test | FILLNULL 0 ON emp_no, salary");
+        analyzer.flags(EsqlFlags.withMaxFillNullFields(3)).query(query);
+        analyzer.flags(EsqlFlags.withMaxFillNullFields(2)).error(query, containsString(fillNullLimitError(3, 2)));
+    }
+
+    public void testFillNullFieldLimitCountsEveryViewReference() {
+        assumeTrue("requires FILLNULL capability", EsqlCapabilities.Cap.FILLNULL.isEnabled());
+        String query = "FROM (FROM v | WHERE emp_no > 1), (FROM v | WHERE emp_no < 1)";
+        TestAnalyzer analyzer = defaultAnalyzer().addView("v", "FROM test | FILLNULL 0 ON emp_no, salary");
+        analyzer.flags(EsqlFlags.withMaxFillNullFields(4)).query(query);
+        analyzer.flags(EsqlFlags.withMaxFillNullFields(3)).error(query, containsString(fillNullLimitError(4, 3)));
+    }
+
+    private static int filledColumns(LogicalPlan plan) {
+        return plan.collect(FillNull.class).stream().mapToInt(fillNull -> fillNull.fillAliases().size()).sum();
+    }
+
+    private static String fillNullLimitError(int filled, int limit) {
+        return "FILLNULL would fill "
+            + filled
+            + " columns in this query, counting each FORK branch and view reference that runs one, exceeding the limit of "
+            + limit
+            + " set by the [esql.query.max_fillnull_fields] cluster setting.";
+    }
+
+    public void testFillNullOnNullTypedColumnPassesVerification() {
+        assumeTrue("requires FILLNULL capability", EsqlCapabilities.Cap.FILLNULL.isEnabled());
+        defaultAnalyzer().query("ROW a = null, b = 1 | FILLNULL \"x\" ON a");
+    }
+
+    public void testFillNullWithStringImplicitlyCastToDatePasses() {
+        assumeTrue("requires FILLNULL capability", EsqlCapabilities.Cap.FILLNULL.isEnabled());
+        defaultAnalyzer().query("ROW d = null | EVAL d = d::datetime | FILLNULL \"2025-04-11T00:00:00.000Z\" ON d");
+    }
+
+    public void testFillNullWithStringImplicitlyCastToIpPasses() {
+        assumeTrue("requires FILLNULL capability", EsqlCapabilities.Cap.FILLNULL.isEnabled());
+        defaultAnalyzer().query("ROW a = null | EVAL a = a::ip | FILLNULL \"1.2.3.4\" ON a");
+    }
+
+    public void testFillNullWithStringImplicitlyCastToVersionPasses() {
+        assumeTrue("requires FILLNULL capability", EsqlCapabilities.Cap.FILLNULL.isEnabled());
+        defaultAnalyzer().query("ROW a = null | EVAL a = a::version | FILLNULL \"1.2.3\" ON a");
+    }
+
+    public void testFillNullWithStringImplicitlyCastToBooleanPasses() {
+        assumeTrue("requires FILLNULL capability", EsqlCapabilities.Cap.FILLNULL.isEnabled());
+        defaultAnalyzer().query("ROW a = null | EVAL a = a::boolean | FILLNULL \"true\" ON a");
+    }
+
+    public void testFillNullWithStringImplicitlyCastToDateNanosPasses() {
+        assumeTrue("requires FILLNULL capability", EsqlCapabilities.Cap.FILLNULL.isEnabled());
+        defaultAnalyzer().query("ROW d = null | EVAL d = d::date_nanos | FILLNULL \"2025-04-11T00:00:00.000Z\" ON d");
+    }
+
+    public void testFillNullStarMixedWithNameIsAllFieldsMode() {
+        assumeTrue("requires FILLNULL capability", EsqlCapabilities.Cap.FILLNULL.isEnabled());
+        // `first_name` is a keyword an integer value cannot fill. It is skipped and warned about either way; co-listing
+        // `*` only changes which columns are in scope, never whether the query succeeds.
+        defaultAnalyzer().query("FROM test | FILLNULL 0 ON *, first_name");
+    }
+
+    public void testFillNullStarMixedWithUnknownNameReportsUnknownColumn() {
+        assumeTrue("requires FILLNULL capability", EsqlCapabilities.Cap.FILLNULL.isEnabled());
+        // A co-listed name is still resolved, so a typo is reported like in any other command - but the lenient
+        // all-fields contract means no [FILLNULL] fillability error is added on top.
+        for (String query : List.of("FROM test | FILLNULL 0 ON *, does_not_exist", "FROM test | FILLNULL 0 ON does_not_exist, *")) {
+            defaultAnalyzer().error(query, allOf(containsString("Unknown column [does_not_exist]"), not(containsString("[FILLNULL]"))));
+        }
+    }
+
+    public void testFillNullStarMixedWithPatternMatchingNothingIsError() {
+        assumeTrue("requires FILLNULL capability", EsqlCapabilities.Cap.FILLNULL.isEnabled());
+        defaultAnalyzer().error(
+            "FROM test | FILLNULL 0 ON no_such_prefix_*, *",
+            allOf(containsString("No matches found for pattern [no_such_prefix_*]"), not(containsString("[FILLNULL]")))
+        );
+    }
+
+    public void testFillNullPatternMatchingNothingIsError() {
+        assumeTrue("requires FILLNULL capability", EsqlCapabilities.Cap.FILLNULL.isEnabled());
+        defaultAnalyzer().error("FROM test | FILLNULL 0 ON no_such_prefix_*", containsString("No matches found for pattern"));
+    }
+
+    public void testFillNullThenFullTextOnFilledFieldIsRuntimeSearch() throws Exception {
+        assumeTrue("requires FILLNULL capability", EsqlCapabilities.Cap.FILLNULL.isEnabled());
+        fullText().query("from test | FILLNULL \"\" ON title | where match(title, \"data\")");
+        fullText().query("from test | FILLNULL \"\" ON title | where title : \"data\"");
+    }
+
+    public void testFillNullThenToTextAnalyzerOnAFilledColumn() {
+        assumeTrue("requires FILLNULL capability", EsqlCapabilities.Cap.FILLNULL.isEnabled());
+        fullText().query("from test | FILLNULL \"x\" ON title | eval t = to_text(title, {\"analyzer\": \"whitespace\"})");
+        fullText().query("from test | rename title as m | FILLNULL \"x\" ON m | eval t = to_text(m, {\"analyzer\": \"whitespace\"})");
+    }
+
+    public void testFillNullThenFullTextAfterLimitIsRuntimeSearch() {
+        assumeTrue("requires FILLNULL capability", EsqlCapabilities.Cap.FILLNULL.isEnabled());
+        fullText().query("from test | limit 10 | FILLNULL \"\" ON title | where match(title, \"data\")");
+        fullText().query("from test | mv_expand title | FILLNULL \"\" ON title | where title : \"data\"");
+    }
+
+    public void testFillNullThenFullTextOnAFilledLookupFieldIsRuntimeSearch() {
+        assumeTrue("requires FILLNULL capability", EsqlCapabilities.Cap.FILLNULL.isEnabled());
+        fullText().addLanguagesLookup().query("""
+            from test
+            | eval language_code = 1
+            | lookup join languages_lookup on language_code
+            | FILLNULL "" ON language_name
+            | where match(language_name, "English")""");
+        fullText().addLanguagesLookup().query("""
+            from test
+            | eval language_code = 1
+            | lookup join languages_lookup on language_code
+            | rename language_name as ln
+            | FILLNULL "" ON ln
+            | where match(ln, "English")""");
+    }
+
+    public void testFillNullThenTimeSeriesGroupingByAFilledMetric() {
+        assumeTrue("requires FILLNULL capability", EsqlCapabilities.Cap.FILLNULL.isEnabled());
+        tsdb().query(
+            "TS test | FILLNULL 0 ON network.connections | STATS avg(rate(network.bytes_in)) BY bucket(@timestamp, 1 minute), "
+                + "network.connections"
+        );
+    }
+
     public void testFullTextFunctionsInStats() {
         checkFullTextFunctionsInStats("match(title, \"Meditation\")");
         checkFullTextFunctionsInStats("title : \"Meditation\"");
@@ -3818,6 +4336,56 @@ public class VerifierTests extends AnalyzerTestCase {
         checkFullTextFunctionsInStats("kql(\"title: Meditation\")");
         checkFullTextFunctionsInStats("match_phrase(title, \"Meditation\")");
         checkFullTextFunctionsInStats("knn(vector, [0, 1, 2])");
+    }
+
+    /**
+     * A full-text function in the filter of an aggregate function is evaluated by the aggregation, against the Lucene document
+     * of each row. With more aggregate functions that don't share the filter it can't be turned into a {@code WHERE}, so it must
+     * be rejected after the commands that make the aggregation run on rows no longer tied to a document.
+     */
+    public void testFullTextFunctionsInStatsFilterAfterCommands() {
+        checkFullTextFunctionsInStatsFilterAfterCommands("MATCH", "function", "match(title, \"Meditation\")");
+        checkFullTextFunctionsInStatsFilterAfterCommands(":", "operator", "title : \"Meditation\"");
+        checkFullTextFunctionsInStatsFilterAfterCommands("QSTR", "function", "qstr(\"title: Meditation\")");
+        checkFullTextFunctionsInStatsFilterAfterCommands("KQL", "function", "kql(\"title: Meditation\")");
+        checkFullTextFunctionsInStatsFilterAfterCommands("MATCH_PHRASE", "function", "match_phrase(title, \"Meditation\")");
+        checkFullTextFunctionsInStatsFilterAfterCommands("KNN", "function", "knn(vector, [0, 1, 2])");
+
+        // QSTR and KQL have no field to tell that the rows are not read from an index
+        for (String function : List.of("QSTR", "KQL")) {
+            String stats = " | stats c = max(id) where " + function + "(\"title: Meditation\"), d = count(*)";
+            String error = "[" + function + "] function cannot be used after ";
+            fullText().error("row title = \"Meditation\", id = 1" + stats, containsString(error + "ROW"));
+            // a filter shared by all the aggregate functions can be pushed into the branches, the optimized plan tells
+            fullText().query("from test | fork (where id > 0) (where id > 1)" + stats);
+        }
+    }
+
+    private void checkFullTextFunctionsInStatsFilterAfterCommands(String functionName, String functionType, String functionInvocation) {
+        String stats = " | stats c = max(id) where " + functionInvocation + ", d = count(*)";
+        String error = "[" + functionName + "] " + functionType + " cannot be used after ";
+        String fieldName = "KNN".equals(functionName) ? "vector" : "title";
+
+        fullText().error("from test | limit 10" + stats, containsString(error + "LIMIT"));
+        fullText().error("from test | sort id | limit 10" + stats, containsString(error + "LIMIT"));
+        fullText().error("from test | limit 1 by id" + stats, containsString(error + "LIMIT"));
+        fullText().error("from test | stats id = max(id) by " + fieldName + stats, containsString(error + "STATS"));
+        // a command that runs on the coordinator is left to the optimized plan: a filter can be pushed below some of them
+        fullText().query("from test | change_point id on id" + stats);
+        // the filter doesn't have to be the only one
+        fullText().error(
+            "from test | limit 10 | stats c = max(id) where " + functionInvocation + ", d = count(*) where id > 10",
+            containsString(error + "LIMIT")
+        );
+
+        // these commands only stop a WHERE from being pushed to Lucene, the rows are still tied to their documents
+        fullText().query("from test | mv_expand id" + stats);
+        fullText().query("from test | eval x = id + 1" + stats);
+        fullText().query("from test | keep id, title, vector" + stats);
+        fullText().query("from test | where id > 10 | sort id" + stats);
+        if (EsqlCapabilities.Cap.INLINE_STATS.isEnabled()) {
+            fullText().query("from test | inline stats m = max(id) by category" + stats);
+        }
     }
 
     public void testDecayArgs() {
@@ -3861,7 +4429,7 @@ public class VerifierTests extends AnalyzerTestCase {
         defaultAnalyzer().error(
             "row value =  TO_DATETIME(\"2023-01-01T00:00:00Z\"), origin =  TO_DATETIME(\"2023-01-01T00:00:00Z\")"
                 + "| eval decay_result = decay(value, origin, 24 hours, {\"offset\": \"aaa\", \"decay\": 0.5, \"type\": \"linear\"})",
-            equalTo("1:118: offset option has invalid type, expected [time_duration], found [keyword]")
+            equalTo("1:118: offset option has invalid type, expected [time_duration or date_period], found [keyword]")
         );
 
         defaultAnalyzer().error(
@@ -3884,6 +4452,29 @@ public class VerifierTests extends AnalyzerTestCase {
             "row value = 10, origin = 10, scale = 1\n"
                 + "| eval decay_result = decay(value, origin, scale, {\"offset\": 1, \"decay\": 0.5, \"type\": \"foobar\"})",
             equalTo("2:23: type option has invalid value, expected one of [gauss, linear, exp], found [\"foobar\"]")
+        );
+
+        defaultAnalyzer().error(
+            "row value = 10, origin = 10, scale = 1\n" + "| eval decay_result = decay(value, origin, scale, {\"type\": \"gaussian\"})",
+            equalTo("2:23: type option has invalid value, expected one of [gauss, linear, exp], found [\"gaussian\"]")
+        );
+
+        // Origin must have the same spatial type as the value
+        defaultAnalyzer().error(
+            "row value = TO_GEOPOINT(\"POINT(1 1)\")\n"
+                + "| eval decay_result = decay(value, TO_CARTESIANPOINT(\"POINT(1 1)\"), \"100km\")",
+            equalTo(
+                "2:23: second argument of [decay(value, TO_CARTESIANPOINT(\"POINT(1 1)\"), \"100km\")] must be [geo_point], "
+                    + "found value [TO_CARTESIANPOINT(\"POINT(1 1)\")] type [cartesian_point]"
+            )
+        );
+
+        defaultAnalyzer().error(
+            "row value = TO_CARTESIANPOINT(\"POINT(1 1)\")\n" + "| eval decay_result = decay(value, TO_GEOPOINT(\"POINT(1 1)\"), 100.0)",
+            equalTo(
+                "2:23: second argument of [decay(value, TO_GEOPOINT(\"POINT(1 1)\"), 100.0)] must be [cartesian_point], "
+                    + "found value [TO_GEOPOINT(\"POINT(1 1)\")] type [geo_point]"
+            )
         );
     }
 
@@ -4177,13 +4768,11 @@ public class VerifierTests extends AnalyzerTestCase {
             )
         );
 
-        if (EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled()) {
-            defaultAnalyzer().error("""
-                FROM (FROM test METADATA _index, _id, _score | EVAL label = "query1"),
-                     (FROM test METADATA _index, _id, _score | EVAL label = "query2" | LIMIT 10)
-                | FUSE GROUP BY label
-                """, containsString("FUSE can only be used on a limited number of rows. Consider adding a LIMIT before FUSE."));
-        }
+        defaultAnalyzer().error("""
+            FROM (FROM test METADATA _index, _id, _score | EVAL label = "query1"),
+                 (FROM test METADATA _index, _id, _score | EVAL label = "query2" | LIMIT 10)
+            | FUSE GROUP BY label
+            """, containsString("FUSE can only be used on a limited number of rows. Consider adding a LIMIT before FUSE."));
     }
 
     public void testNoMetricInStatsByClause() {
@@ -4259,15 +4848,21 @@ public class VerifierTests extends AnalyzerTestCase {
             .query("TS exp_histo_sample | STATS occurrences = COUNT(responseTime, b) BY b = BUCKET(responseTime, 20)");
     }
 
-    public void testNoDimensionsInAggsOnlyInByClause() {
-        tsdb().error(
-            "TS test | STATS count(bool_field) BY bucket(@timestamp, 1 minute)",
+    public void testImplicitTimeSeriesAggregationOfUnsupportedType() {
+        k8s().error(
+            "TS k8s | STATS count(network.eth0.firmware_version) BY bucket(@timestamp, 1 minute)",
             equalTo(
-                "1:23: argument of [implicit time-series aggregation function (LastOverTime) for bool_field] must be "
-                    + "[numeric except unsigned_long], found value [bool_field] type [boolean]; "
-                    + "to aggregate non-numeric fields, use the FROM command instead of the TS command"
+                "1:22: argument of [implicit time-series aggregation function (LastOverTime) for network.eth0.firmware_version] "
+                    + "must be [boolean, date, date_nanos, exponential_histogram, flattened, ip, string, tdigest "
+                    + "or numeric except unsigned_long], found value [network.eth0.firmware_version] type [version]; "
+                    + "to aggregate fields of other types, use the FROM command instead of the TS command"
             )
         );
+    }
+
+    public void testImplicitTimeSeriesAggregationOfBoolean() {
+        tsdb().query("TS test | STATS count(bool_field) BY bucket(@timestamp, 1 minute)");
+        tsdb().query("TS test | STATS last(bool_field, @timestamp) BY bucket(@timestamp, 1 minute)");
     }
 
     public void testSortInTimeSeries() {
@@ -4317,6 +4912,21 @@ public class VerifierTests extends AnalyzerTestCase {
         assertInvalidEmbeddingSecondArgument("TEXT_EMBEDDING");
     }
 
+    public void testTextEmbeddingFunctionNonFoldableArguments() {
+        defaultAnalyzer().addInferenceResolution(TEXT_EMBEDDING_INFERENCE_ID, TaskType.TEXT_EMBEDDING)
+            .error(
+                "from test | EVAL embedding = TEXT_EMBEDDING(first_name, ?)",
+                equalTo("1:30: first argument of [TEXT_EMBEDDING(first_name, ?)] must be a constant, received [first_name]"),
+                TEXT_EMBEDDING_INFERENCE_ID
+            );
+
+        defaultAnalyzer().error(
+            "from test | EVAL embedding = TEXT_EMBEDDING(?, first_name)",
+            equalTo("1:30: second argument of [TEXT_EMBEDDING(?, first_name)] must be a constant, received [first_name]"),
+            "query text"
+        );
+    }
+
     public void testEmbeddingFunctionInvalidQuery() {
         assumeTrue("Embedding function must be enabled", EsqlCapabilities.Cap.EMBEDDING_FUNCTION.isEnabled());
 
@@ -4327,6 +4937,35 @@ public class VerifierTests extends AnalyzerTestCase {
         assumeTrue("Embedding function must be enabled", EsqlCapabilities.Cap.EMBEDDING_FUNCTION.isEnabled());
 
         assertInvalidEmbeddingSecondArgument("EMBEDDING");
+    }
+
+    public void testEmbeddingFunctionNonFoldableArguments() {
+        assumeTrue("Embedding function must be enabled", EsqlCapabilities.Cap.EMBEDDING_FUNCTION.isEnabled());
+        defaultAnalyzer().addInferenceResolution(EMBEDDING_INFERENCE_ID, TaskType.EMBEDDING)
+            .error(
+                "from test | EVAL embedding = EMBEDDING(first_name, ?)",
+                equalTo("1:30: first argument of [EMBEDDING(first_name, ?)] must be a constant, received [first_name]"),
+                EMBEDDING_INFERENCE_ID
+            );
+
+        defaultAnalyzer().error(
+            "from test | EVAL embedding = EMBEDDING(?, first_name)",
+            equalTo("1:30: second argument of [EMBEDDING(?, first_name)] must be a constant, received [first_name]"),
+            "query text"
+        );
+
+        defaultAnalyzer().addInferenceResolution(EMBEDDING_INFERENCE_ID, TaskType.EMBEDDING)
+            .error(
+                "row text = \"My text value\" | EVAL embedding = EMBEDDING(text, ?)",
+                equalTo("1:47: first argument of [EMBEDDING(text, ?)] must be a constant, received [text]"),
+                EMBEDDING_INFERENCE_ID
+            );
+
+        defaultAnalyzer().error(
+            "row id = \"my-inference-id\" | EVAL embedding = EMBEDDING(?, id)",
+            equalTo("1:47: second argument of [EMBEDDING(?, id)] must be a constant, received [id]"),
+            "query text"
+        );
     }
 
     private void assertInvalidEmbeddingFirstArgument(String functionName, String inferenceId, TaskType taskType) {
@@ -4366,9 +5005,18 @@ public class VerifierTests extends AnalyzerTestCase {
         analyzer.error(
             "from test | EVAL embedding = EMBEDDING(?, ?, {\"type\": \"invalid_type\"})",
             equalTo(
-                "1:30: Invalid options for EMBEDDING: Unrecognized type [invalid_type], must be one of [text, image, audio, video, pdf]"
+                "1:30: Invalid options for EMBEDDING: Unrecognized type [invalid_type], "
+                    + "must be one of [text, image, audio, video, pdf, html]"
             ),
             "query text",
+            EMBEDDING_INFERENCE_ID
+        );
+
+        // html is a valid data type, but only for document extraction
+        analyzer.error(
+            "from test | EVAL embedding = EMBEDDING(?, ?, {\"type\": \"html\"})",
+            equalTo("1:30: Invalid options for EMBEDDING: Unsupported type [html], must be one of [text, image, audio, video, pdf]"),
+            "https://example.com/page.html",
             EMBEDDING_INFERENCE_ID
         );
 
@@ -4386,16 +5034,12 @@ public class VerifierTests extends AnalyzerTestCase {
 
         TestAnalyzer analyzer = defaultAnalyzer().addInferenceResolution(EMBEDDING_INFERENCE_ID, TaskType.EMBEDDING);
         analyzer.query("""
-            row text = "My text value"
-            | EVAL embedding = EMBEDDING(text, ?)
-            """, EMBEDDING_INFERENCE_ID);
-        analyzer.query("""
             from test
             | EVAL embedding = EMBEDDING(CONCAT("hello", "world"), ?)
             """, EMBEDDING_INFERENCE_ID);
         analyzer.query("""
-            row text = "My text value"
-            | EVAL embedding = EMBEDDING(text, CONCAT("embedding-", "inference-id"))
+            from test
+            | EVAL embedding = EMBEDDING("My text value", CONCAT("embedding-", "inference-id"))
             """);
     }
 
@@ -4419,8 +5063,8 @@ public class VerifierTests extends AnalyzerTestCase {
             1:11: INLINE STATS [INLINE STATS max(60 * rate(network.bytes_in)), max(network.connections)] \
             can only be used after STATS when used with TS command"""));
 
-        tsdb().error("TS test METADATA _tsid | INLINE STATS cnt = count_distinct(_tsid) BY metricset, host", equalTo("""
-            1:26: INLINE STATS [INLINE STATS cnt = count_distinct(_tsid) BY metricset, host] \
+        tsdb().error("TS test METADATA _tsid | INLINE STATS cnt = count_distinct(host) BY metricset", equalTo("""
+            1:26: INLINE STATS [INLINE STATS cnt = count_distinct(host) BY metricset] \
             can only be used after STATS when used with TS command"""));
 
         tsdb().error("""
@@ -4580,6 +5224,117 @@ public class VerifierTests extends AnalyzerTestCase {
         );
     }
 
+    /**
+     * A {@code FORK} between the time-series source and the first aggregation is not supported. It used to fail later in the planner
+     * with "optimized incorrectly due to missing references [_tsid]".
+     * See <a href="https://github.com/elastic/elasticsearch/issues/160269">#160269</a>.
+     */
+    public void testForkBeforeTSStatsNotAllowed() {
+        assumeTrue("requires FORK before TS STATS check", EsqlCapabilities.Cap.TS_FORK_BEFORE_STATS_NOT_SUPPORTED.isEnabled());
+        tsdb().addK8s()
+            .error(
+                "TS k8s | FORK (WHERE cluster == \"prod\") (WHERE cluster != \"prod\") | STATS m = MAX(network.total_bytes_in) BY cluster",
+                equalTo(
+                    "1:10: fork [FORK (WHERE cluster == \"prod\") (WHERE cluster != \"prod\")] in the time-series before the first "
+                        + "aggregation [STATS m = MAX(network.total_bytes_in) BY cluster] is not supported"
+                )
+            );
+
+        for (String stats : List.of(
+            "STATS r = SUM(RATE(network.total_bytes_in)) BY cluster",
+            "STATS m = MAX(network.cost) BY WITHOUT(pod)"
+        )) {
+            tsdb().addK8s()
+                .error(
+                    "TS k8s METADATA _tsid | FORK (WHERE cluster == \"prod\") (WHERE cluster != \"prod\") | KEEP * | " + stats,
+                    containsString("in the time-series before the first aggregation [" + stats + "] is not supported")
+                );
+        }
+
+        // a FORK deeper below the aggregation, under other commands
+        tsdb().addK8s().error("""
+            TS k8s
+            | WHERE network.cost > 0
+            | EVAL c = TO_STRING(cluster)
+            | FORK (WHERE c == "prod") (WHERE c != "prod")
+            | EVAL d = 1
+            | KEEP *
+            | STATS m = MAX(network.cost) BY c""", containsString("4:3: fork [FORK (WHERE c == \"prod\") (WHERE c != \"prod\")]"));
+
+        // a FORK on the main side of an IN subquery
+        tsdb().addK8s().error("""
+            TS k8s
+            | FORK (WHERE cluster == "prod") (WHERE cluster != "prod")
+            | WHERE cluster IN (TS k8s | STATS m = MAX(network.cost) BY cluster | KEEP cluster)
+            | STATS m = MAX(network.cost) BY cluster""", containsString("2:3: fork [FORK (WHERE cluster == \"prod\")"));
+
+        // a FORK before the first aggregation of the TS query inside an IN subquery
+        tsdb().addK8s().error("""
+            TS k8s
+            | WHERE cluster IN (TS k8s | FORK (WHERE pod == "one") (WHERE pod != "one") | STATS m = MAX(network.cost) BY cluster
+                                | KEEP cluster)
+            | STATS m = MAX(network.cost) BY cluster""", containsString("2:30: fork [FORK (WHERE pod == \"one\") (WHERE pod != \"one\")]"));
+
+        // a FORK after the first aggregation, or with the aggregations inside its branches, is fine
+        tsdb().addK8s().query("TS k8s | STATS m = MAX(network.total_bytes_in) BY cluster | FORK (WHERE m > 0) (WHERE m <= 0)");
+        tsdb().addK8s().query("""
+            TS k8s
+            | FORK (STATS m = MAX(network.total_bytes_in) BY cluster) (STATS m = MIN(network.total_bytes_in) BY cluster)
+            | STATS x = MAX(m) BY cluster""");
+
+        // a FORK inside an IN subquery that is not time-series does not affect the main TS aggregation
+        tsdb().addK8s().query("""
+            TS k8s
+            | WHERE cluster IN (FROM k8s | FORK (WHERE pod == "one") (WHERE pod != "one") | KEEP cluster)
+            | STATS m = MAX(network.cost) BY cluster""");
+    }
+
+    /**
+     * A {@code _tsid} can be loaded, kept, renamed and returned, but not passed to a function or operator or grouped on. This holds
+     * under an alias too, and for both {@code FROM} and {@code TS}.
+     */
+    public void testTsidCanOnlyBeReturned() {
+        String onlyReturned = ", values of type [_tsid] can only be returned";
+        tsdb().addK8s()
+            .error(
+                "FROM k8s METADATA _tsid | STATS v = VALUES(_tsid)",
+                equalTo("1:37: cannot use [_tsid] in [VALUES(_tsid)]" + onlyReturned)
+            );
+        tsdb().addK8s()
+            .error(
+                "TS k8s METADATA _tsid | STATS c = COUNT_DISTINCT(_tsid) BY cluster",
+                equalTo("1:35: cannot use [_tsid] in [COUNT_DISTINCT(_tsid)]" + onlyReturned)
+            );
+        tsdb().addK8s()
+            .error(
+                "TS k8s METADATA _tsid | WHERE TO_BASE64(_tsid) IS NOT NULL",
+                equalTo("1:31: cannot use [_tsid] in [TO_BASE64(_tsid)]" + onlyReturned)
+            );
+        tsdb().addK8s()
+            .error(
+                "TS k8s METADATA _tsid | STATS b = MAX(LAST_OVER_TIME(network.bytes_in)) BY _tsid",
+                equalTo("1:76: cannot group by [_tsid]" + onlyReturned)
+            );
+        tsdb().addK8s().error("TS k8s METADATA _tsid | STATS BY s = _tsid", equalTo("1:34: cannot group by [s = _tsid]" + onlyReturned));
+        tsdb().addK8s()
+            .error(
+                "TS k8s METADATA _tsid | EVAL s = _tsid | STATS b = MAX(LAST_OVER_TIME(network.bytes_in)) BY s",
+                equalTo("1:93: cannot group by [s]" + onlyReturned)
+            );
+        tsdb().addK8s()
+            .error("FROM k8s METADATA _tsid | RENAME _tsid AS s | STATS BY s", equalTo("1:56: cannot group by [s]" + onlyReturned));
+        tsdb().addK8s()
+            .error("FROM k8s METADATA _tsid | INLINE STATS c = COUNT(*) BY _tsid", equalTo("1:56: cannot group by [_tsid]" + onlyReturned));
+
+        // sorting keeps its own error
+        tsdb().addK8s().error("FROM k8s METADATA _tsid | SORT _tsid", equalTo("1:32: cannot sort on _tsid"));
+
+        // returning _tsid, under its own name or another one, is fine
+        tsdb().addK8s().query("FROM k8s METADATA _tsid | KEEP _tsid, cluster");
+        tsdb().addK8s().query("TS k8s METADATA _tsid | EVAL s = _tsid | RENAME s AS series | KEEP series");
+        tsdb().addK8s().query("TS k8s METADATA _tsid | STATS b = MAX(LAST_OVER_TIME(network.bytes_in)) BY cluster");
+    }
+
     public void testMvExpandBeforeTSStatsNotAllowed() {
         tsdb().error("TS test | MV_EXPAND name | STATS max(network.connections)", equalTo("""
             1:11: mv_expand [MV_EXPAND name] in the time-series before the first aggregation \
@@ -4616,7 +5371,6 @@ public class VerifierTests extends AnalyzerTestCase {
      * If there is explicit casting on fields with mix data types between subquery and main index {@code VerificationException} is thrown.
      */
     public void testMixedDataTypesInSubquery() {
-        assumeTrue("Requires subquery in FROM command support", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
         defaultAnalyzer().addDefaultIncompatible()
             .error(
                 """
@@ -4635,7 +5389,6 @@ public class VerifierTests extends AnalyzerTestCase {
     // LookupJoin on FTF after subquery is not supported, as join is not pushed down into subquery yet
     // FTF on the join(after subquery) on condition is not visible inside subquery yet. FTF after Fork fails with a similar error.
     public void testSubqueryInFromWithLookupJoinOnFullTextFunction() {
-        assumeTrue("Requires subquery in FROM command support", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
         assumeTrue(
             "requires LOOKUP JOIN ON boolean expression capability",
             EsqlCapabilities.Cap.LOOKUP_JOIN_WITH_FULL_TEXT_FUNCTION.isEnabled()
@@ -4861,6 +5614,18 @@ public class VerifierTests extends AnalyzerTestCase {
         }
     }
 
+    /** METRICS_INFO and TS_INFO return a row per metric or time series: there is no document to run a Lucene query against. */
+    public void testFullTextInStatsFilterAfterMetricsInfo() {
+        for (String command : List.of("METRICS_INFO", "TS_INFO")) {
+            for (String function : List.of("QSTR", "KQL")) {
+                k8s().error(
+                    "TS k8s | " + command + " | STATS c = COUNT(*) WHERE " + function + "(\"metric_name: network\"), d = COUNT(*)",
+                    containsString("[" + function + "] function cannot be used after " + command)
+                );
+            }
+        }
+    }
+
     public void testMetricsInfoRequiresTsSource() {
         defaultAnalyzer().error("FROM test | METRICS_INFO", containsString("METRICS_INFO can only be used with TS source command"));
     }
@@ -4901,17 +5666,491 @@ public class VerifierTests extends AnalyzerTestCase {
         k8s().error("TS k8s | SORT @timestamp | TS_INFO", containsString("TS_INFO cannot be used after SORT command"));
     }
 
-    public void testDedupRejectsAggregateMetricDouble() {
+    public void testDedupAcceptsGroupableColumnLikeLimitBy() {
         assumeTrue("requires DEDUP", EsqlCapabilities.Cap.DEDUP_COMMAND.isEnabled());
-        k8sDownsampled().error(
-            "FROM k8s | KEEP network.eth0.tx | DEDUP",
-            containsString("cannot group by on [aggregate_metric_double] type for grouping [network.eth0.tx]")
-        );
+        dedupUnionTypesAnalyzer().query("FROM test* | KEEP name | LIMIT 1 BY name");
+        dedupUnionTypesAnalyzer().query("FROM test* | KEEP name | DEDUP");
+    }
+
+    public void testDedupRejectsAggregateMetricDoubleLikeLimitBy() {
+        assumeTrue("requires DEDUP", EsqlCapabilities.Cap.DEDUP_COMMAND.isEnabled());
+        assertDedupRejectsLikeLimitBy(k8sDownsampled(), "FROM k8s | KEEP network.eth0.tx", "network.eth0.tx");
     }
 
     public void testDedupRejectsAggregateMetricDoubleWhenInSchema() {
         assumeTrue("requires DEDUP", EsqlCapabilities.Cap.DEDUP_COMMAND.isEnabled());
-        k8sDownsampled().error("FROM k8s | DEDUP", containsString("cannot group by on [aggregate_metric_double] type for grouping"));
+        k8sDownsampled().error(
+            "FROM k8s | DEDUP",
+            containsString(
+                "cannot group by on [aggregate_metric_double] type for grouping [network.eth0.rx]; use a groupable type or drop it"
+            )
+        );
+    }
+
+    public void testDedupRejectsUnionTypeColumnLikeLimitBy() {
+        assumeTrue("requires DEDUP", EsqlCapabilities.Cap.DEDUP_COMMAND.isEnabled());
+        assertDedupRejectsLikeLimitBy(dedupUnionTypesAnalyzer(), "FROM test* | KEEP multi_typed", "multi_typed");
+    }
+
+    public void testDedupReportsRejectedKeysAtDedup() {
+        assumeTrue("requires DEDUP", EsqlCapabilities.Cap.DEDUP_COMMAND.isEnabled());
+        dedupUnionTypesAnalyzer().error(
+            "FROM test* | KEEP multi_typed | DEDUP",
+            equalTo(
+                "1:33: Cannot use field [multi_typed] due to ambiguities being mapped as [2] incompatible types:"
+                    + " [integer] in [test1], [long] in [test2]"
+            )
+        );
+        k8sDownsampled().error(
+            "FROM k8s | KEEP network.eth0.tx | DEDUP",
+            equalTo(
+                "1:35: cannot group by on [aggregate_metric_double] type for grouping [network.eth0.tx];"
+                    + " use a groupable type or drop it"
+            )
+        );
+    }
+
+    public void testDedupRejectsEveryUnionTypeColumnInScope() {
+        assumeTrue("requires DEDUP", EsqlCapabilities.Cap.DEDUP_COMMAND.isEnabled());
+        dedupUnionTypesAnalyzer().error(
+            "FROM test* | DEDUP",
+            allOf(
+                containsString(
+                    "Cannot use field [multi_typed] due to ambiguities being mapped as [2] incompatible types:"
+                        + " [integer] in [test1], [long] in [test2]"
+                ),
+                containsString(
+                    "Cannot use field [other_multi_typed] due to ambiguities being mapped as [2] incompatible types:"
+                        + " [ip] in [test1], [keyword] in [test2]"
+                ),
+                not(containsString("[unsupported]"))
+            )
+        );
+    }
+
+    public void testDedupRejectsUnionTypeColumnConvertedAfterDedup() {
+        assumeTrue("requires DEDUP", EsqlCapabilities.Cap.DEDUP_COMMAND.isEnabled());
+        dedupUnionTypesAnalyzer().error(
+            "FROM test* | KEEP multi_typed | DEDUP | EVAL x = multi_typed::long",
+            containsString("Cannot use field [multi_typed] due to ambiguities")
+        );
+    }
+
+    public void testDedupRejectsUnionTypeColumnFromSubqueriesLikeLimitBy() {
+        assumeTrue("requires DEDUP", EsqlCapabilities.Cap.DEDUP_COMMAND.isEnabled());
+        assumeTrue("requires subqueries in FROM", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
+        assertDedupRejectsLikeLimitBy(
+            analyzer().addEmployees().addIndex("employees_incompatible", "mapping-default-incompatible.json").stripErrorPrefix(true),
+            "FROM (FROM employees | KEEP emp_no), (FROM employees_incompatible | KEEP emp_no)",
+            "emp_no"
+        );
+    }
+
+    public void testDedupIgnoresColumnOfUnsupportedTypesInEverySubquery() {
+        assumeTrue("requires DEDUP", EsqlCapabilities.Cap.DEDUP_COMMAND.isEnabled());
+        assumeTrue("requires subqueries in FROM", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
+        unsupportedInEverySubqueryAnalyzer().query("FROM (FROM ranges | KEEP x, name), (FROM other_ranges | KEEP x, name) | DEDUP");
+    }
+
+    public void testDedupAcceptsUnionTypeColumnConvertedOrDropped() {
+        assumeTrue("requires DEDUP", EsqlCapabilities.Cap.DEDUP_COMMAND.isEnabled());
+        dedupUnionTypesAnalyzer().query("FROM test* | EVAL multi_typed = multi_typed::long | DROP other_multi_typed | DEDUP");
+    }
+
+    public void testDedupIgnoresUnsupportedColumn() {
+        assumeTrue("requires DEDUP", EsqlCapabilities.Cap.DEDUP_COMMAND.isEnabled());
+        dedupUnionTypesAnalyzer().query("FROM test* | KEEP unsupported, name | DEDUP");
+    }
+
+    public void testDedupRejectsTimeSeriesRoleConflictLikeLimitBy() {
+        assumeTrue("requires DEDUP", EsqlCapabilities.Cap.DEDUP_COMMAND.isEnabled());
+        assertDedupRejectsLikeLimitBy(unsupportedInEverySubqueryAnalyzer(), "FROM role_conflict | KEEP x", "x");
+    }
+
+    public void testDedupRejectsColumnOfUnsupportedAndNullSubqueriesLikeLimitBy() {
+        assumeTrue("requires DEDUP", EsqlCapabilities.Cap.DEDUP_COMMAND.isEnabled());
+        assumeTrue("requires subqueries in FROM", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
+        TestAnalyzer analyzer = unsupportedInEverySubqueryAnalyzer();
+        assertDedupRejectsLikeLimitBy(
+            analyzer,
+            "FROM (FROM ranges | KEEP x, name), (FROM other_ranges | EVAL x = null | KEEP x, name)",
+            "x"
+        );
+        assertDedupRejectsLikeLimitBy(
+            analyzer,
+            "FROM (FROM other_ranges | EVAL x = null | KEEP x, name), (FROM ranges | KEEP x, name)",
+            "x"
+        );
+    }
+
+    public void testDedupRejectsColumnOfUnsupportedAndTypedNullSubqueriesLikeLimitBy() {
+        assumeTrue("requires DEDUP", EsqlCapabilities.Cap.DEDUP_COMMAND.isEnabled());
+        assumeTrue("requires subqueries in FROM", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
+        TestAnalyzer analyzer = unsupportedInEverySubqueryAnalyzer();
+        assertDedupRejectsLikeLimitBy(
+            analyzer,
+            "FROM (FROM ranges | KEEP x, name), (FROM other_ranges | EVAL x = null::long | KEEP x, name)",
+            "x"
+        );
+        assertDedupRejectsLikeLimitBy(
+            analyzer,
+            "FROM (FROM other_ranges | EVAL x = null::long | KEEP x, name), (FROM ranges | KEEP x, name)",
+            "x"
+        );
+    }
+
+    public void testColumnOfUnsupportedAndNullSubqueriesRejectedWhenUsed() {
+        assumeTrue("requires subqueries in FROM", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
+        String subqueries = "FROM (FROM ranges | KEEP x, name), (FROM other_ranges | EVAL x = null | KEEP x, name)";
+        for (String use : List.of(" | EVAL y = x", " | WHERE x IS NULL", " | STATS c = COUNT(*) BY x")) {
+            unsupportedInEverySubqueryAnalyzer().error(
+                subqueries + use,
+                containsString("Column [x] has conflicting data types in subqueries: [unsupported, null]")
+            );
+        }
+    }
+
+    public void testDedupIgnoresUnsupportedColumnMissingFromAnotherSubquery() {
+        assumeTrue("requires DEDUP", EsqlCapabilities.Cap.DEDUP_COMMAND.isEnabled());
+        assumeTrue("requires subqueries in FROM", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
+        unsupportedInEverySubqueryAnalyzer().query("FROM (FROM ranges | KEEP x, name), (FROM ints_longs | KEEP name) | DEDUP");
+    }
+
+    public void testDedupIgnoresUnsupportedColumnMissingFromAnotherSubqueryWithUnmappedFieldsLoadAll() {
+        assumeTrue("requires DEDUP", EsqlCapabilities.Cap.DEDUP_COMMAND.isEnabled());
+        assumeTrue("requires subqueries in FROM", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
+        assumeTrue("requires LOAD_ALL", EsqlCapabilities.Cap.OPTIONAL_FIELDS_LOAD_ALL_V2.isEnabled());
+        unsupportedInEverySubqueryAnalyzer().statement("SET unmapped_fields=\"load_all\"; FROM (FROM ranges), (ROW name = \"a\") | DEDUP");
+        unsupportedInEverySubqueryAnalyzer().statement(
+            "SET unmapped_fields=\"load_all\"; FROM (FROM ranges | KEEP x, name), (FROM ints_longs | KEEP name) | DEDUP"
+        );
+    }
+
+    public void testDedupRejectsTimeSeriesRoleConflictMergedWithNullSubqueryLikeLimitBy() {
+        assumeTrue("requires DEDUP", EsqlCapabilities.Cap.DEDUP_COMMAND.isEnabled());
+        assumeTrue("requires subqueries in FROM", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
+        assertDedupRejectsLikeLimitBy(
+            unsupportedInEverySubqueryAnalyzer(),
+            "FROM (FROM role_conflict | KEEP x, name), (FROM other_ranges | EVAL x = null | KEEP x, name)",
+            "x"
+        );
+    }
+
+    public void testDedupRejectsNullSubqueryMergedWithTimeSeriesRoleConflictLikeLimitBy() {
+        assumeTrue("requires DEDUP", EsqlCapabilities.Cap.DEDUP_COMMAND.isEnabled());
+        assumeTrue("requires subqueries in FROM", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
+        assertDedupRejectsLikeLimitBy(
+            unsupportedInEverySubqueryAnalyzer(),
+            "FROM (FROM other_ranges | EVAL x = null | KEEP x, name), (FROM role_conflict | KEEP x, name)",
+            "x"
+        );
+    }
+
+    public void testDedupRejectsUnionTypeColumnMergedWithNullSubqueryLikeLimitBy() {
+        assumeTrue("requires DEDUP", EsqlCapabilities.Cap.DEDUP_COMMAND.isEnabled());
+        assumeTrue("requires subqueries in FROM", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
+        assertDedupRejectsLikeLimitBy(
+            unsupportedInEverySubqueryAnalyzer(),
+            "FROM (FROM ints_longs | KEEP x, name), (FROM other_ranges | EVAL x = null | KEEP x, name)",
+            "x"
+        );
+    }
+
+    public void testDedupRejectsNullSubqueryMergedWithUnionTypeColumnLikeLimitBy() {
+        assumeTrue("requires DEDUP", EsqlCapabilities.Cap.DEDUP_COMMAND.isEnabled());
+        assumeTrue("requires subqueries in FROM", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
+        assertDedupRejectsLikeLimitBy(
+            unsupportedInEverySubqueryAnalyzer(),
+            "FROM (FROM other_ranges | EVAL x = null | KEEP x, name), (FROM ints_longs | KEEP x, name)",
+            "x"
+        );
+    }
+
+    public void testDedupRejectsUnsupportedColumnMergedWithNestedRoleConflictLikeLimitBy() {
+        assumeTrue("requires DEDUP", EsqlCapabilities.Cap.DEDUP_COMMAND.isEnabled());
+        assumeTrue("requires subqueries in FROM", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
+        assertDedupRejectsLikeLimitBy(
+            unsupportedInEverySubqueryAnalyzer(),
+            "FROM (FROM ranges | KEEP x), (FROM (ROW x = null), (FROM role_conflict | KEEP x) | LIMIT 10)",
+            "x"
+        );
+    }
+
+    public void testDedupRejectsUnsupportedColumnMergedWithNestedRoleConflictWithUnmappedFieldsLoad() {
+        assumeTrue("requires DEDUP", EsqlCapabilities.Cap.DEDUP_COMMAND.isEnabled());
+        assumeTrue("requires subqueries in FROM", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
+        assertDedupRejectsNestedRoleConflictWithUnmappedFields("load");
+    }
+
+    public void testDedupRejectsUnsupportedColumnMergedWithNestedRoleConflictWithUnmappedFieldsLoadAll() {
+        assumeTrue("requires DEDUP", EsqlCapabilities.Cap.DEDUP_COMMAND.isEnabled());
+        assumeTrue("requires subqueries in FROM", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
+        assumeTrue("requires LOAD_ALL", EsqlCapabilities.Cap.OPTIONAL_FIELDS_LOAD_ALL_V2.isEnabled());
+        assertDedupRejectsNestedRoleConflictWithUnmappedFields("load_all");
+    }
+
+    private void assertDedupRejectsNestedRoleConflictWithUnmappedFields(String unmappedFields) {
+        String error = "Column [x] has conflicting data types in subqueries: [unsupported, null]";
+        for (String projection : List.of("", " | KEEP x")) {
+            String query = "SET unmapped_fields=\""
+                + unmappedFields
+                + "\"; "
+                + "FROM (FROM ranges | KEEP x), (FROM (ROW x = null), (FROM role_conflict | KEEP x) | LIMIT 10"
+                + projection
+                + ")";
+            unsupportedInEverySubqueryAnalyzer().statementError(query + " | LIMIT 1 BY x", containsString(error));
+            unsupportedInEverySubqueryAnalyzer().statementError(query + " | DEDUP", containsString(error));
+        }
+    }
+
+    public void testDedupRejectsNestedRoleConflictMergedWithUnsupportedColumnLikeLimitBy() {
+        assumeTrue("requires DEDUP", EsqlCapabilities.Cap.DEDUP_COMMAND.isEnabled());
+        assumeTrue("requires subqueries in FROM", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
+        assertDedupRejectsLikeLimitBy(
+            unsupportedInEverySubqueryAnalyzer(),
+            "FROM (FROM (ROW x = null), (FROM role_conflict | KEEP x) | LIMIT 10), (FROM ranges | KEEP x)",
+            "x"
+        );
+    }
+
+    public void testDedupRejectsUnsupportedColumnMergedWithProjectedNestedRoleConflictLikeLimitBy() {
+        assumeTrue("requires DEDUP", EsqlCapabilities.Cap.DEDUP_COMMAND.isEnabled());
+        assumeTrue("requires subqueries in FROM", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
+        assertDedupRejectsLikeLimitBy(
+            unsupportedInEverySubqueryAnalyzer(),
+            "FROM (FROM ranges | KEEP x), (FROM (ROW x = null), (FROM role_conflict | KEEP x) | LIMIT 10 | KEEP x)",
+            "x"
+        );
+    }
+
+    public void testDedupRejectsProjectedNestedRoleConflictMergedWithUnsupportedColumnLikeLimitBy() {
+        assumeTrue("requires DEDUP", EsqlCapabilities.Cap.DEDUP_COMMAND.isEnabled());
+        assumeTrue("requires subqueries in FROM", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
+        assertDedupRejectsLikeLimitBy(
+            unsupportedInEverySubqueryAnalyzer(),
+            "FROM (FROM (ROW x = null), (FROM role_conflict | KEEP x) | LIMIT 10 | KEEP x), (FROM ranges | KEEP x)",
+            "x"
+        );
+    }
+
+    public void testDedupRejectsUnionTypeColumnBeforeUnsupportedSubqueryLikeLimitBy() {
+        assumeTrue("requires DEDUP", EsqlCapabilities.Cap.DEDUP_COMMAND.isEnabled());
+        assumeTrue("requires subqueries in FROM", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
+        assertDedupRejectsLikeLimitBy(unsupportedInEverySubqueryAnalyzer(), "FROM (FROM ints_longs | KEEP x), (FROM ranges | KEEP x)", "x");
+    }
+
+    public void testDedupRejectsUnionTypeColumnAfterUnsupportedSubqueryLikeLimitBy() {
+        assumeTrue("requires DEDUP", EsqlCapabilities.Cap.DEDUP_COMMAND.isEnabled());
+        assumeTrue("requires subqueries in FROM", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
+        assertDedupRejectsLikeLimitBy(unsupportedInEverySubqueryAnalyzer(), "FROM (FROM ranges | KEEP x), (FROM ints_longs | KEEP x)", "x");
+    }
+
+    public void testDedupRejectsSubqueryConflictForkedAfterLookupOfUnsupportedTypeLikeLimitBy() {
+        assumeTrue("requires DEDUP", EsqlCapabilities.Cap.DEDUP_COMMAND.isEnabled());
+        assumeTrue("requires subqueries in FROM", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
+        assertDedupRejectsLikeLimitBy(
+            unsupportedInEverySubqueryAnalyzer(),
+            "FROM (FROM ints | KEEP x, name), (FROM kws | KEEP x, name)"
+                + " | FORK (LOOKUP JOIN lookup_ranges ON name | KEEP x, name) (WHERE name == \"a\")",
+            "x"
+        );
+    }
+
+    public void testDedupRejectsSubqueryConflictForkedBeforeLookupOfUnsupportedTypeLikeLimitBy() {
+        assumeTrue("requires DEDUP", EsqlCapabilities.Cap.DEDUP_COMMAND.isEnabled());
+        assumeTrue("requires subqueries in FROM", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
+        assertDedupRejectsLikeLimitBy(
+            unsupportedInEverySubqueryAnalyzer(),
+            "FROM (FROM ints | KEEP x, name), (FROM kws | KEEP x, name)"
+                + " | FORK (WHERE name == \"a\") (LOOKUP JOIN lookup_ranges ON name | KEEP x, name)",
+            "x"
+        );
+    }
+
+    public void testDedupIgnoresColumnEqlCannotExtract() {
+        assumeTrue("requires DEDUP", EsqlCapabilities.Cap.DEDUP_COMMAND.isEnabled());
+        assumeTrue("requires EQL command support", EsqlCapabilities.Cap.EQL_COMMAND.isEnabled());
+        Map<String, EsField> mapping = Map.of(
+            "name",
+            new EsField("name", KEYWORD, Map.of(), true, EsField.TimeSeriesFieldType.NONE),
+            "ts_nanos",
+            new EsField("ts_nanos", DataType.DATE_NANOS, Map.of(), true, EsField.TimeSeriesFieldType.NONE)
+        );
+        analyzer().addIndex("eql_unconv", IndexResolution.valid(EsIndexGenerator.esIndex("eql_unconv", mapping)))
+            .query("EQL eql_unconv \"process where true\" | DEDUP");
+    }
+
+    public void testDedupRejectsUnionTypeColumnFromThreeSubqueriesLikeLimitBy() {
+        assumeTrue("requires DEDUP", EsqlCapabilities.Cap.DEDUP_COMMAND.isEnabled());
+        assumeTrue("requires subqueries in FROM", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
+        assertDedupRejectsLikeLimitBy(
+            analyzer().addEmployees().addIndex("employees_incompatible", "mapping-default-incompatible.json").stripErrorPrefix(true),
+            "FROM (FROM employees | KEEP emp_no), (FROM employees | KEEP emp_no), (FROM employees_incompatible | KEEP emp_no)",
+            "emp_no"
+        );
+    }
+
+    public void testDedupRejectsUnionTypeColumnKeptBeforeForkLikeLimitBy() {
+        assumeTrue("requires DEDUP", EsqlCapabilities.Cap.DEDUP_COMMAND.isEnabled());
+        assertDedupRejectsLikeLimitBy(
+            dedupUnionTypesAnalyzer(),
+            "FROM test* | KEEP multi_typed, name | FORK (WHERE true) (WHERE true)",
+            "multi_typed"
+        );
+    }
+
+    public void testDedupRejectsUnionTypeColumnKeptAfterForkLikeLimitBy() {
+        assumeTrue("requires DEDUP", EsqlCapabilities.Cap.DEDUP_COMMAND.isEnabled());
+        assertDedupRejectsLikeLimitBy(
+            dedupUnionTypesAnalyzer(),
+            "FROM test* | FORK (WHERE true) (WHERE true) | KEEP multi_typed",
+            "multi_typed"
+        );
+    }
+
+    public void testDedupRejectsUnionTypeColumnInForkBranch() {
+        assumeTrue("requires DEDUP", EsqlCapabilities.Cap.DEDUP_COMMAND.isEnabled());
+        dedupUnionTypesAnalyzer().error(
+            "FROM test* | KEEP multi_typed, name | FORK (DEDUP) (WHERE true)",
+            containsString("Cannot use field [multi_typed] due to ambiguities")
+        );
+    }
+
+    public void testDedupRejectsUnionTypeColumnWithUnmappedFieldsLoad() {
+        assumeTrue("requires DEDUP", EsqlCapabilities.Cap.DEDUP_COMMAND.isEnabled());
+        dedupUnionTypesAnalyzer().statementError(
+            "SET unmapped_fields=\"load\"; FROM test* | KEEP multi_typed | DEDUP",
+            containsString("Cannot use field [multi_typed] due to ambiguities")
+        );
+    }
+
+    public void testDedupRejectsUnionTypeColumnWithUnmappedFieldsNullify() {
+        assumeTrue("requires DEDUP", EsqlCapabilities.Cap.DEDUP_COMMAND.isEnabled());
+        dedupUnionTypesAnalyzer().statementError(
+            "SET unmapped_fields=\"nullify\"; FROM test* | KEEP multi_typed | DEDUP",
+            containsString("Cannot use field [multi_typed] due to ambiguities")
+        );
+    }
+
+    public void testDedupIgnoresUnsupportedColumnKeptBeforeFork() {
+        assumeTrue("requires DEDUP", EsqlCapabilities.Cap.DEDUP_COMMAND.isEnabled());
+        dedupUnionTypesAnalyzer().query("FROM test* | KEEP unsupported, name | FORK (WHERE true) (WHERE true) | DEDUP");
+    }
+
+    public void testDedupIgnoresUnsupportedColumnKeptAfterFork() {
+        assumeTrue("requires DEDUP", EsqlCapabilities.Cap.DEDUP_COMMAND.isEnabled());
+        dedupUnionTypesAnalyzer().query("FROM test* | FORK (WHERE true) (WHERE true) | KEEP unsupported, name | DEDUP");
+    }
+
+    public void testDedupIgnoresUnsupportedColumnInForkBranch() {
+        assumeTrue("requires DEDUP", EsqlCapabilities.Cap.DEDUP_COMMAND.isEnabled());
+        dedupUnionTypesAnalyzer().query("FROM test* | KEEP unsupported, name | FORK (DEDUP) (WHERE true)");
+    }
+
+    public void testDedupIgnoresUnsupportedColumnWithUnmappedFieldsLoad() {
+        assumeTrue("requires DEDUP", EsqlCapabilities.Cap.DEDUP_COMMAND.isEnabled());
+        dedupUnionTypesAnalyzer().statement("SET unmapped_fields=\"load\"; FROM test* | KEEP unsupported, name | DEDUP");
+    }
+
+    public void testDedupIgnoresUnsupportedColumnWithUnmappedFieldsNullify() {
+        assumeTrue("requires DEDUP", EsqlCapabilities.Cap.DEDUP_COMMAND.isEnabled());
+        dedupUnionTypesAnalyzer().statement("SET unmapped_fields=\"nullify\"; FROM test* | KEEP unsupported, name | DEDUP");
+    }
+
+    public void testRenamingUnsupportedColumnBeforeDedupFailsAtRename() {
+        assumeTrue("requires DEDUP", EsqlCapabilities.Cap.DEDUP_COMMAND.isEnabled());
+        dedupUnionTypesAnalyzer().error(
+            "FROM test* | RENAME unsupported AS u | KEEP u, name | DEDUP",
+            equalTo("1:21: Cannot use field [unsupported] with unsupported type [ip_range]")
+        );
+    }
+
+    public void testRenamingUnionTypeColumnBeforeDedupFailsAtRename() {
+        assumeTrue("requires DEDUP", EsqlCapabilities.Cap.DEDUP_COMMAND.isEnabled());
+        dedupUnionTypesAnalyzer().error(
+            "FROM test* | RENAME multi_typed AS m | KEEP m | DEDUP",
+            equalTo(
+                "1:21: Cannot use field [multi_typed] due to ambiguities being mapped as [2] incompatible types:"
+                    + " [integer] in [test1], [long] in [test2]"
+            )
+        );
+    }
+
+    /**
+     * DEDUP's keys go through the same checks as {@code LIMIT 1 BY} keys, so it rejects {@code column} with the error
+     * {@code LIMIT 1 BY column} gives. An error on the key is reported at the position of {@code DEDUP}; one raised inside a
+     * subquery is reported there for both commands.
+     */
+    private static void assertDedupRejectsLikeLimitBy(TestAnalyzer analyzer, String query, String column) {
+        String limitBy = analyzer.error(query + " | LIMIT 1 BY " + column, containsString("[" + column + "]"));
+        String onDedup = "1:" + ((query + " | ").length() + 1) + limitBy.substring(limitBy.indexOf(": "));
+        analyzer.error(query + " | DEDUP", anyOf(equalTo(onDedup), equalTo(limitBy)));
+    }
+
+    /**
+     * An index pattern with two union-type columns, a column of an unsupported type and a regular one.
+     */
+    private TestAnalyzer dedupUnionTypesAnalyzer() {
+        Map<String, EsField> mapping = Map.of(
+            "multi_typed",
+            new InvalidMappedField("multi_typed", new TreeMap<>(Map.of("integer", Set.of("test1"), "long", Set.of("test2")))),
+            "other_multi_typed",
+            new InvalidMappedField("other_multi_typed", new TreeMap<>(Map.of("ip", Set.of("test1"), "keyword", Set.of("test2")))),
+            "unsupported",
+            new UnsupportedEsField("unsupported", List.of("ip_range")),
+            "name",
+            new EsField("name", KEYWORD, Map.of(), true, EsField.TimeSeriesFieldType.NONE)
+        );
+        return analyzer().addIndex("test*", IndexResolution.valid(EsIndexGenerator.esIndex("test*", mapping))).stripErrorPrefix(true);
+    }
+
+    /**
+     * Indices where {@code x} is unsupported in every one: a plain unsupported type in {@code ranges} and {@code other_ranges},
+     * a union of {@code integer} and {@code long} in {@code ints_longs}, and a time-series role conflict in {@code role_conflict}.
+     */
+    private TestAnalyzer unsupportedInEverySubqueryAnalyzer() {
+        EsField name = new EsField("name", KEYWORD, Map.of(), true, EsField.TimeSeriesFieldType.NONE);
+        Map<String, EsField> ranges = Map.of("x", new UnsupportedEsField("x", List.of("ip_range")), "name", name);
+        Map<String, EsField> otherRanges = Map.of("x", new UnsupportedEsField("x", List.of("integer_range")), "name", name);
+        Map<String, EsField> intsLongs = Map.of(
+            "x",
+            new InvalidMappedField("x", new TreeMap<>(Map.of("integer", Set.of("ints"), "long", Set.of("longs")))),
+            "name",
+            name
+        );
+        Map<String, EsField> roleConflict = Map.of(
+            "x",
+            new InvalidMappedTsField("x", "Cannot use field [x], it is a dimension in [test1] and a metric in [test2]"),
+            "name",
+            name
+        );
+        return analyzer().addIndex("ranges", IndexResolution.valid(EsIndexGenerator.esIndex("ranges", ranges)))
+            .addIndex("other_ranges", IndexResolution.valid(EsIndexGenerator.esIndex("other_ranges", otherRanges)))
+            .addIndex("ints_longs", IndexResolution.valid(EsIndexGenerator.esIndex("ints_longs", intsLongs)))
+            .addIndex("role_conflict", IndexResolution.valid(EsIndexGenerator.esIndex("role_conflict", roleConflict)))
+            .addIndex(
+                "ints",
+                IndexResolution.valid(
+                    EsIndexGenerator.esIndex(
+                        "ints",
+                        Map.of("x", new EsField("x", INTEGER, Map.of(), true, EsField.TimeSeriesFieldType.NONE), "name", name)
+                    )
+                )
+            )
+            .addIndex(
+                "kws",
+                IndexResolution.valid(
+                    EsIndexGenerator.esIndex(
+                        "kws",
+                        Map.of("x", new EsField("x", KEYWORD, Map.of(), true, EsField.TimeSeriesFieldType.NONE), "name", name)
+                    )
+                )
+            )
+            .addLookupIndex(
+                "lookup_ranges",
+                IndexResolution.valid(EsIndexGenerator.esIndex("lookup_ranges", ranges, Map.of("lookup_ranges", IndexMode.LOOKUP)))
+            )
+            .stripErrorPrefix(true);
     }
 
     private void checkVectorFunctionsNullArgs(String functionInvocation) throws Exception {
@@ -5014,13 +6253,23 @@ public class VerifierTests extends AnalyzerTestCase {
             | MMR ON dense_embedding LIMIT 10
             """, containsString("MMR can only be used on a limited number of rows. Consider adding a LIMIT before MMR."));
 
-        if (EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled()) {
-            defaultAnalyzer().error("""
-                FROM (FROM test METADATA _index, _id, _score | EVAL dense_embedding=[0.5, 0.4, 0.3, 0.2]::dense_vector),
-                     (FROM test METADATA _index, _id, _score | LIMIT 10)
-                | MMR ON dense_embedding LIMIT 10
-                """, containsString("MMR can only be used on a limited number of rows. Consider adding a LIMIT before MMR."));
-        }
+        defaultAnalyzer().error("""
+            FROM (FROM test METADATA _index, _id, _score | EVAL dense_embedding=[0.5, 0.4, 0.3, 0.2]::dense_vector),
+                 (FROM test METADATA _index, _id, _score | LIMIT 10)
+            | MMR ON dense_embedding LIMIT 10
+            """, containsString("MMR can only be used on a limited number of rows. Consider adding a LIMIT before MMR."));
+    }
+
+    /**
+     * The rows come from the left side of an IN subquery: a {@code LIMIT} in the subquery limits only the subquery.
+     */
+    public void testMMRLimitedInputWithInSubquery() {
+        defaultAnalyzer().error("""
+            FROM test
+            | WHERE emp_no IN (FROM test | LIMIT 10 | KEEP emp_no)
+            | EVAL dense_embedding=[0.5, 0.4, 0.3, 0.2]::dense_vector
+            | MMR ON dense_embedding LIMIT 10
+            """, containsString("MMR can only be used on a limited number of rows. Consider adding a LIMIT before MMR."));
     }
 
     public void testTopSnippetsQueryFoldableAfterOptimization() {

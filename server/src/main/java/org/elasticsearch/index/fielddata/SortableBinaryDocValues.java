@@ -12,10 +12,12 @@ package org.elasticsearch.index.fielddata;
 import org.apache.lucene.index.LeafReader;
 import org.apache.lucene.search.DocIdSetIterator;
 import org.apache.lucene.util.BytesRef;
+import org.elasticsearch.core.BytesChargeable;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.index.IndexVersion;
 import org.elasticsearch.index.IndexVersions;
 import org.elasticsearch.index.mapper.BinaryDocValuesFormat;
+import org.elasticsearch.index.mapper.blockloader.docvalues.tracking.TrackingBinaryDocValues;
 
 import java.io.IOException;
 
@@ -28,7 +30,7 @@ import java.io.IOException;
  * be dups either way.
  */
 // TODO: Should it expose a count (current approach) or return null when there are no more values?
-public abstract class SortableBinaryDocValues {
+public abstract class SortableBinaryDocValues implements BytesChargeable {
 
     @Nullable
     private final DocIdSetIterator docIdIterator;
@@ -97,6 +99,21 @@ public abstract class SortableBinaryDocValues {
      * Note that the returned {@link BytesRef} might be reused across invocations.
      */
     public abstract BytesRef nextValue() throws IOException;
+
+    /**
+     * The most heap, in bytes, that one decode of the underlying doc values can allocate (for
+     * example a binary block decompression buffer). See {@link BytesChargeable}.
+     *
+     * <p>Each live instance owns its own decoder state, so a caller that holds many of these at
+     * once, such as one per field a script reads, per leaf, per clause, can use this to account
+     * for the retained buffers in a circuit breaker. The default is
+     * {@link TrackingBinaryDocValues#ESTIMATED_SIZE}; subclasses backed by a buffering binary
+     * doc-values reader override it.
+     */
+    @Override
+    public long bytesToCharge() {
+        return TrackingBinaryDocValues.ESTIMATED_SIZE;
+    }
 
     /**
      * Indicates the sparsity of the values for this field.

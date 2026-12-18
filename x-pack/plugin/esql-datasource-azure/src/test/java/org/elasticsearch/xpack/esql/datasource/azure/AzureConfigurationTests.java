@@ -9,6 +9,7 @@ package org.elasticsearch.xpack.esql.datasource.azure;
 
 import org.elasticsearch.common.ValidationException;
 import org.elasticsearch.test.ESTestCase;
+import org.elasticsearch.xpack.esql.datasources.datasource.PutDataSourceAction;
 import org.elasticsearch.xpack.esql.datasources.spi.Configured;
 
 import java.util.HashMap;
@@ -74,6 +75,21 @@ public class AzureConfigurationTests extends ESTestCase {
 
     public void testFromMapWithEmptyMapReturnsNull() {
         assertNull(AzureConfiguration.fromMap(new HashMap<>()));
+    }
+
+    public void testFromMapWithPreexistingSecretsAndNoSettingsRejectsUnresolvedAuth() {
+        ValidationException forNull = expectThrows(ValidationException.class, () -> AzureConfiguration.fromMap(null, Set.of()));
+        assertThat(forNull.getMessage(), containsString(AzureConfiguration.UNRESOLVED_AUTH_MESSAGE));
+        ValidationException forEmpty = expectThrows(ValidationException.class, () -> AzureConfiguration.fromMap(Map.of(), Set.of()));
+        assertThat(forEmpty.getMessage(), containsString(AzureConfiguration.UNRESOLVED_AUTH_MESSAGE));
+    }
+
+    public void testFromMapWithNoSettingsAndCarriedForwardConnectionStringBuildsConfig() {
+        assertNotNull(AzureConfiguration.fromMap(Map.of(), Set.of("connection_string")));
+    }
+
+    public void testFromMapWithNoSettingsAndCarriedForwardKeyIsRejectedWithoutAccount() {
+        expectThrows(ValidationException.class, () -> AzureConfiguration.fromMap(Map.of(), Set.of("key")));
     }
 
     public void testFromMapWithUnknownParamsThrows() {
@@ -357,5 +373,27 @@ public class AzureConfigurationTests extends ESTestCase {
         assertEquals("managed_identity", config.auth());
         assertTrue(config.isManagedIdentity());
         assertWarnings("auth value [workload_identity] is deprecated; the canonical value is [managed_identity]");
+    }
+
+    public void testDataSourceAuditSettings() {
+        var configuration = AzureConfiguration.fromMap(Map.of("auth", "anonymous"));
+        var secretFields = AzureConfiguration.secretFieldNames();
+
+        for (var field : configuration.fieldNames()) {
+            var request = new PutDataSourceAction.Request(
+                TEST_REQUEST_TIMEOUT,
+                TEST_REQUEST_TIMEOUT,
+                "datasource",
+                "azure",
+                null,
+                Map.of(field, "test-value")
+            );
+
+            assertEquals(
+                "Unexpected audit value for setting [" + field + "]",
+                secretFields.contains(field) ? "::es_redacted::" : "test-value",
+                request.auditFields().get("settings." + field)
+            );
+        }
     }
 }

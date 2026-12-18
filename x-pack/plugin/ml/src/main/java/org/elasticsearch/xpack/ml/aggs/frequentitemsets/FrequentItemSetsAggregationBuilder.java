@@ -20,6 +20,7 @@ import org.elasticsearch.search.aggregations.AggregatorFactories.Builder;
 import org.elasticsearch.search.aggregations.AggregatorFactory;
 import org.elasticsearch.search.aggregations.support.AggregationContext;
 import org.elasticsearch.search.aggregations.support.CoreValuesSourceType;
+import org.elasticsearch.search.aggregations.support.FieldCardinalityResolver;
 import org.elasticsearch.search.aggregations.support.MultiValuesSourceFieldConfig;
 import org.elasticsearch.search.aggregations.support.ValuesSourceRegistry;
 import org.elasticsearch.xcontent.ConstructingObjectParser;
@@ -32,7 +33,6 @@ import org.elasticsearch.xpack.ml.aggs.frequentitemsets.mr.ItemSetMapReduceValue
 import java.io.IOException;
 import java.util.List;
 import java.util.Map;
-import java.util.function.ToLongFunction;
 
 import static org.elasticsearch.common.Strings.format;
 
@@ -225,7 +225,7 @@ public final class FrequentItemSetsAggregationBuilder extends AbstractAggregatio
         builder.field(MINIMUM_SET_SIZE.getPreferredName(), minimumSetSize);
         builder.field(Aggregation.CommonFields.SIZE.getPreferredName(), size);
         if (filter != null) {
-            builder.field(MultiValuesSourceFieldConfig.FILTER.getPreferredName(), filter);
+            builder.field(MultiValuesSourceFieldConfig.FILTER.getPreferredName(), filter, params);
         }
         builder.endObject();
         return builder;
@@ -253,7 +253,7 @@ public final class FrequentItemSetsAggregationBuilder extends AbstractAggregatio
     }
 
     @Override
-    public boolean supportsParallelCollection(ToLongFunction<String> fieldCardinalityResolver) {
+    public boolean supportsParallelCollection(FieldCardinalityResolver fieldCardinalityResolver) {
         return false;
     }
 }

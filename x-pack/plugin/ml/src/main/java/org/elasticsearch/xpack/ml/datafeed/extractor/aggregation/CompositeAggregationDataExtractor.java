@@ -125,9 +125,9 @@ class CompositeAggregationDataExtractor implements DataExtractor {
             fullPagePending = false;
             hasNext = false;
             afterKey = null;
-            return new Result(searchInterval, Optional.empty(), lastLinkedClusterStates);
+            return new DataResult(searchInterval, Optional.empty(), lastLinkedClusterStates);
         }
-        return new Result(searchInterval, Optional.of(processAggs(aggs)), lastLinkedClusterStates);
+        return new DataResult(searchInterval, Optional.of(processAggs(aggs)), lastLinkedClusterStates);
     }
 
     private InternalAggregations search() {

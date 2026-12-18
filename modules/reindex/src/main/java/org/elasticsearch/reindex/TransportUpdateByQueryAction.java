@@ -16,7 +16,6 @@ import org.elasticsearch.action.support.ActionFilters;
 import org.elasticsearch.action.support.HandledTransportAction;
 import org.elasticsearch.client.internal.Client;
 import org.elasticsearch.client.internal.ParentTaskAssigningClient;
-import org.elasticsearch.cluster.metadata.ProjectMetadata;
 import org.elasticsearch.cluster.project.ProjectResolver;
 import org.elasticsearch.cluster.service.ClusterService;
 import org.elasticsearch.common.breaker.CircuitBreaker;
@@ -93,12 +92,6 @@ public class TransportUpdateByQueryAction extends HandledTransportAction<UpdateB
     protected void doExecute(Task task, UpdateByQueryRequest request, ActionListener<BulkByPaginatedSearchResponse> listener) {
         BulkByPaginatedSearchTask bulkByPaginatedSearchTask = (BulkByPaginatedSearchTask) task;
         long startTime = System.nanoTime();
-        ProjectMetadata projectMetadata = projectResolver.getProjectState(clusterService.state()).metadata();
-        BulkByPaginatedSearchParallelizationHelper.validateSliceRoutingForWriteBackedSearch(
-            request,
-            projectMetadata,
-            "update by query request"
-        );
         BulkByPaginatedSearchParallelizationHelper.startSlicedAction(
             request,
             bulkByPaginatedSearchTask,
@@ -173,7 +166,8 @@ public class TransportUpdateByQueryAction extends HandledTransportAction<UpdateB
                 maxTaskShutdownGracePeriod,
                 reindexSettings,
                 requestBreaker,
-                "update_by_query_bulk_batch"
+                "update_by_query_bulk_batch",
+                "update_by_query_search_hits"
             );
         }
 
@@ -212,7 +206,12 @@ public class TransportUpdateByQueryAction extends HandledTransportAction<UpdateB
             }
 
             @Override
-            protected CtxMap<UpdateByQueryMetadata> execute(PaginatedHitSource.Hit doc, Map<String, Object> source) {
+            protected CtxMap<UpdateByQueryMetadata> execute(
+                PaginatedHitSource.Hit doc,
+                Map<String, Object> source,
+                boolean routingFromSlice
+            ) {
+                // routingFromSlice is unused: update-by-query scripts cannot change routing, see updateRequest
                 if (update == null) {
                     update = scriptService.compile(script, UpdateByQueryScript.CONTEXT);
                 }

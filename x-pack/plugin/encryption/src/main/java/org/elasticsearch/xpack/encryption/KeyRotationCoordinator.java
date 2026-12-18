@@ -10,7 +10,9 @@ import org.apache.logging.log4j.Level;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.elasticsearch.action.ActionListener;
+import org.elasticsearch.action.ActionRunnable;
 import org.elasticsearch.action.support.RefCountingListener;
+import org.elasticsearch.client.internal.Client;
 import org.elasticsearch.cluster.ClusterChangedEvent;
 import org.elasticsearch.cluster.ClusterState;
 import org.elasticsearch.cluster.ClusterStateListener;
@@ -19,6 +21,7 @@ import org.elasticsearch.cluster.LocalNodeMasterListener;
 import org.elasticsearch.cluster.ProjectState;
 import org.elasticsearch.cluster.SimpleBatchedExecutor;
 import org.elasticsearch.cluster.metadata.Metadata;
+import org.elasticsearch.cluster.node.DiscoveryNode;
 import org.elasticsearch.cluster.project.ProjectResolver;
 import org.elasticsearch.cluster.service.ClusterService;
 import org.elasticsearch.cluster.service.MasterService;
@@ -31,14 +34,17 @@ import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.core.Tuple;
 import org.elasticsearch.features.FeatureService;
+import org.elasticsearch.features.NodeFeature;
 import org.elasticsearch.gateway.GatewayService;
 import org.elasticsearch.threadpool.Scheduler;
 import org.elasticsearch.threadpool.ThreadPool;
+import org.elasticsearch.xpack.encryption.spi.EncryptedData;
 import org.elasticsearch.xpack.encryption.spi.EncryptedDataHandler;
 import org.elasticsearch.xpack.encryption.spi.EncryptionService;
 
 import java.io.Closeable;
 import java.security.SecureRandom;
+import java.util.Arrays;
 import java.util.Collection;
 import java.util.HashMap;
 import java.util.Iterator;
@@ -48,13 +54,26 @@ import java.util.Set;
 import java.util.TreeSet;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Supplier;
+import java.util.function.UnaryOperator;
 import java.util.stream.Collectors;
+import java.util.stream.Stream;
 
 /**
- * Owns the PEK lifecycle on the elected master: installs the initial key, rotates the active key on a timer, updates
- * {@link ProjectEncryptionKeyMetadata#getPasswordId()} when the active password changes, drives registered
- * {@link EncryptedDataHandler}s to re-encrypt their data, and retires expired non-active keys.
+ * Owns the project encryption key (PEK) lifecycle on the elected master.
+ * <ul>
+ *   <li><b>Install</b>: with no key and an active password configured, the master asks every node that persists cluster state whether
+ *   it can wrap the key ({@link TransportNodesCanPersistKeyAction}) and installs one only once all can. {@link InstallKeyTask} is dropped
+ *   if such a node joined since the check.</li>
+ *   <li><b>Persist check retry</b>: while a node can't, the master asks again after {@link #PERSIST_CHECK_INTERVAL}, or right
+ *   away when it reloads its secure settings or a node that persists cluster state joins or leaves.</li>
+ *   <li><b>Join condition</b>: once the key is installed, a node that persists cluster state but can't wrap the key can't join
+ *   ({@link EncryptionPlugin#getJoinValidator()}).</li>
+ *   <li><b>Key rotation</b>: once the active key is older than {@link #ROTATION_INTERVAL_SETTING}, a new key becomes active, the
+ *   registered {@link EncryptedDataHandler}s re-encrypt their data under it, and keys no longer in use are retired.</li>
+ *   <li><b>Password rotation</b>: when the active password id changes, {@link ProjectEncryptionKeyMetadata#getPasswordId()} follows.</li>
+ * </ul>
  *
  * <p>Re-encryption uses a compute-then-CAS pattern: each handler re-encrypts against a cluster-state snapshot on the generic pool, then
  * a {@link ReEncryptApplyTask} atomically applies the result — aborting if the snapshot is stale. Conflicts retry on the next tick.
@@ -63,9 +82,12 @@ class KeyRotationCoordinator implements LocalNodeMasterListener, Closeable {
 
     private static final Logger logger = LogManager.getLogger(KeyRotationCoordinator.class);
 
-    // Number of check_intervals (= scrub passes) a non-active key persists after its deactivation time before retirement.
-    // 10 leaves headroom for cluster-state propagation, in-flight writes, and one full handler walk — all typically << one tick.
+    // Number of check_intervals a non-active key persists after its deactivation time before retirement.
     private static final int GRACE_TICKS = 10;
+
+    // how long the master waits for nodes to answer whether they can persist the key, and before asking again while some can't
+    static final TimeValue PERSIST_CHECK_INTERVAL = TimeValue.timeValueSeconds(10);
+    static final NodeFeature CAN_PERSIST_KEY_CHECK = new NodeFeature("encryption.can_persist_key_check");
 
     /**
      * How frequently the project encryption key is rotated. {@link TimeValue#ZERO} disables rotation.
@@ -130,13 +152,23 @@ class KeyRotationCoordinator implements LocalNodeMasterListener, Closeable {
     private final ProjectEncryptionKeyMetadata.PekEncryption pekEncryption;
     private final ClusterStateListener clusterStateListener = this::onClusterStateChanged;
     private final Supplier<Settings> settingsSupplier;
+    private final Client client;
+    private final boolean stateless;
 
     private volatile Scheduler.Cancellable scheduledTask;
     private volatile boolean closed = false;
     private final AtomicBoolean reEncrypting = new AtomicBoolean(false);
-    private final AtomicBoolean installInFlight = new AtomicBoolean(false);
-    private final AtomicBoolean beginRotationInFlight = new AtomicBoolean(false);
+    // held from the persist check until the install is submitted, or until the retry; RECHECK_REQUESTED by a call that found it held
+    private final AtomicReference<PersistCheck> persistCheck = new AtomicReference<>(PersistCheck.IDLE);
     private final AtomicBoolean passwordIdRotateInFlight = new AtomicBoolean(false);
+    // whichever of the scheduled retry and an early one takes it releases the check
+    private final AtomicReference<Object> pendingPersistCheckRetry = new AtomicReference<>();
+    // the nodes last warned about, so each warning is logged only when they change
+    private final AtomicReference<Set<String>> nodesThatCannotPersist = new AtomicReference<>();
+    // kept apart from nodesThatCannotPersist, which health reports: a node that doesn't answer may only be unreachable
+    private final AtomicReference<Set<String>> nodesNotAnswering = new AtomicReference<>();
+    // whether the warning that some nodes are on a version without the persist check was logged, so it's logged once per wait
+    private final AtomicBoolean waitingForUpgrade = new AtomicBoolean();
 
     static KeyRotationCoordinator create(
         ClusterService clusterService,
@@ -146,7 +178,8 @@ class KeyRotationCoordinator implements LocalNodeMasterListener, Closeable {
         EncryptionService encryptionService,
         Collection<EncryptedDataHandler<?>> handlers,
         Supplier<Settings> settingsSupplier,
-        ProjectEncryptionKeyMetadata.PekEncryption pekEncryption
+        ProjectEncryptionKeyMetadata.PekEncryption pekEncryption,
+        Client client
     ) {
         KeyRotationCoordinator coordinator = new KeyRotationCoordinator(
             clusterService,
@@ -156,7 +189,8 @@ class KeyRotationCoordinator implements LocalNodeMasterListener, Closeable {
             encryptionService,
             handlers,
             settingsSupplier,
-            pekEncryption
+            pekEncryption,
+            client
         );
         clusterService.addLocalNodeMasterListener(coordinator);
         clusterService.addListener(coordinator.clusterStateListener);
@@ -171,18 +205,21 @@ class KeyRotationCoordinator implements LocalNodeMasterListener, Closeable {
         EncryptionService encryptionService,
         Collection<EncryptedDataHandler<?>> handlers,
         Supplier<Settings> settingsSupplier,
-        ProjectEncryptionKeyMetadata.PekEncryption pekEncryption
+        ProjectEncryptionKeyMetadata.PekEncryption pekEncryption,
+        Client client
     ) {
+        this.client = client;
         this.clusterService = clusterService;
         this.threadPool = threadPool;
         this.projectResolver = projectResolver;
         this.featureService = featureService;
         this.encryptionService = encryptionService;
         this.handlers = new CopyOnWriteArrayList<>(handlers);
+        this.stateless = DiscoveryNode.isStateless(clusterService.getSettings());
         this.taskQueue = clusterService.createTaskQueue(
             "project-encryption-key",
             Priority.NORMAL,
-            new KeyRotationExecutor(projectResolver, pekEncryption)
+            new KeyRotationExecutor(projectResolver, pekEncryption, stateless)
         );
         Settings initialSettings = settingsSupplier.get();
         this.rotationInterval = ROTATION_INTERVAL_SETTING.get(initialSettings);
@@ -192,20 +229,25 @@ class KeyRotationCoordinator implements LocalNodeMasterListener, Closeable {
     }
 
     /**
-     * Triggers a password-id check on the generic thread pool after a secure-settings reload. This avoids a listener-ordering race where
+     * Reconciles the key with the reloaded secure settings on the generic thread pool. This avoids a listener-ordering race where
      * {@link #onClusterStateChanged} fires before {@link EncryptionPlugin#reload} updates the shared settings supplier, causing the
      * mismatch to go undetected until the next periodic tick.
      */
     void reload() {
-        threadPool.generic().execute(() -> {
-            if (closed) return;
-            ClusterState state = clusterService.state();
-            if (state.blocks().hasGlobalBlock(GatewayService.STATE_NOT_RECOVERED_BLOCK)
-                || state.nodes().isLocalNodeElectedMaster() == false) {
-                return;
+        fork("reconcile the project encryption key after a secure settings reload", () -> {
+            Object retry = pendingPersistCheckRetry.get();
+            if (retry != null) {
+                runPersistCheckRetry(retry);
+            } else {
+                reconcileKeyIfMaster();
             }
-            checkPasswordId(state);
         });
+    }
+
+    /** Runs {@code task} on the generic pool. Callers may be on the cluster applier thread, which a failure must not reach. */
+    private void fork(String description, Runnable task) {
+        ActionListener<Void> logFailure = ActionListener.wrap(r -> {}, e -> logger.warn(() -> "failed to " + description, e));
+        threadPool.generic().execute(ActionRunnable.run(logFailure, task::run));
     }
 
     @Override
@@ -221,8 +263,24 @@ class KeyRotationCoordinator implements LocalNodeMasterListener, Closeable {
         if (closed) {
             return;
         }
-        reEncrypting.set(false);
+        clearWaitingWarnings();
         stopSchedule();
+    }
+
+    private void clearWaitingWarnings() {
+        nodesThatCannotPersist.set(null);
+        nodesNotAnswering.set(null);
+        waitingForUpgrade.set(false);
+    }
+
+    /** Records {@code nodes} as the last ones warned about, and returns whether to warn: some are named and they changed. */
+    private static boolean warnAgain(AtomicReference<Set<String>> lastWarned, Set<String> nodes) {
+        Set<String> previous = lastWarned.getAndSet(nodes.isEmpty() ? null : nodes);
+        return nodes.isEmpty() == false && nodes.equals(previous) == false;
+    }
+
+    private static Stream<DiscoveryNode> persistingNodes(ClusterState state, boolean stateless) {
+        return state.nodes().getAllNodes().stream().filter(node -> PasswordPekEncryption.persistsClusterState(node.getRoles(), stateless));
     }
 
     // package-private for testing
@@ -237,19 +295,37 @@ class KeyRotationCoordinator implements LocalNodeMasterListener, Closeable {
         if (event.localNodeMaster() == false) {
             return;
         }
-        checkPasswordId(state);
+        Object retry = pendingPersistCheckRetry.get();
+        // a node that needs a password joined or left, which may unblock the waiting install
+        if (retry != null && nodesThatNeedPasswordChanged(event)) {
+            fork("retry the project encryption key persist check", () -> runPersistCheckRetry(retry));
+            return;
+        }
+        reconcileKey(state);
     }
 
-    private void checkPasswordId(ClusterState state) {
+    private boolean nodesThatNeedPasswordChanged(ClusterChangedEvent event) {
+        return event.nodesChanged()
+            && Stream.concat(event.nodesDelta().addedNodes().stream(), event.nodesDelta().removedNodes().stream())
+                .anyMatch(node -> PasswordPekEncryption.persistsClusterState(node.getRoles(), stateless));
+    }
+
+    /** Installs the first key, or follows a changed active password id, whichever applies. */
+    private void reconcileKey(ClusterState state) {
         var metadata = getCurrentMetadata(state);
         String activePasswordId = ProjectEncryptionKeyPasswordSettings.getActivePasswordId(settingsSupplier.get());
         if (metadata == null) {
-            if (activePasswordId != null && checkPekFeatureAvailable(state)) {
-                scheduleInstall(activePasswordId);
+            if (activePasswordId != null
+                && featureService.clusterHasFeature(state, ProjectEncryptionKeyService.PROJECT_ENCRYPTION_KEY_FEATURE)) {
+                installWhenEveryNodeCanPersist(activePasswordId, state);
+            } else {
+                clearWaitingWarnings();
             }
             return;
         }
-        if (activePasswordId != null && activePasswordId.equals(metadata.getPasswordId()) == false) {
+        clearWaitingWarnings();
+        // a degraded key has no keys to carry over, and the update would fail on every cluster state change
+        if (metadata.isUnwrapFailed() == false && activePasswordId != null && activePasswordId.equals(metadata.getPasswordId()) == false) {
             schedulePasswordIdChange(metadata, activePasswordId);
         }
     }
@@ -265,11 +341,11 @@ class KeyRotationCoordinator implements LocalNodeMasterListener, Closeable {
         long activeKeyAge = now - metadata.getGeneratedAt(metadata.getActiveKeyId());
         if (activeKeyAge >= rotationInterval.millis()) {
             logger.info("project encryption key due for rotation (active key generated {} ago)", TimeValue.timeValueMillis(activeKeyAge));
-            submitBeginRotation();
+            submitBeginRotation(metadata.getActiveKeyId());
         }
         long retireCutoff = now - GRACE_TICKS * checkInterval.millis();
         if (metadata.findRetireableKeyIds(retireCutoff).isEmpty() == false) {
-            submitTaskIfOpen("retire-project-encryption-keys", new RetireKeysTask(retireCutoff));
+            submitTaskIfOpen("retire-project-encryption-keys", new RetireKeysTask(retireCutoff, metadata.getActiveKeyId()));
         }
     }
 
@@ -301,7 +377,7 @@ class KeyRotationCoordinator implements LocalNodeMasterListener, Closeable {
         if (state.blocks().hasGlobalBlock(GatewayService.STATE_NOT_RECOVERED_BLOCK) || state.nodes().isLocalNodeElectedMaster() == false) {
             return;
         }
-        checkPasswordId(state);
+        reconcileKey(state);
 
         ProjectEncryptionKeyMetadata metadata = getCurrentMetadata(state);
         if (metadata == null) {
@@ -325,13 +401,20 @@ class KeyRotationCoordinator implements LocalNodeMasterListener, Closeable {
             return false;
         }
         if (reEncrypting.compareAndSet(false, true) == false) {
-            logger.warn("re-encryption already in progress, skipping this tick");
+            logger.debug("re-encryption already in progress, skipping this tick");
             return true;
         }
         try (
             var listeners = new RefCountingListener(
                 ActionListener.runAfter(
-                    ActionListener.wrap(unused -> {}, e -> logger.warn("re-encryption failed; will retry on next tick", e)),
+                    ActionListener.wrap(
+                        unused -> {},
+                        e -> logger.log(
+                            MasterService.isPublishFailureException(e) ? Level.DEBUG : Level.WARN,
+                            "re-encryption failed; will retry on next tick",
+                            e
+                        )
+                    ),
                     () -> reEncrypting.set(false)
                 )
             )
@@ -354,7 +437,18 @@ class KeyRotationCoordinator implements LocalNodeMasterListener, Closeable {
             ProjectState projectState = projectResolver.getProjectState(snapshot);
 
             T oldCustom = projectState.metadata().custom(handler.customName());
-            T newCustom = handler.reEncrypt(oldCustom, encryptionService, expectedActiveKeyId);
+            UnaryOperator<EncryptedData> rewrapper = existing -> {
+                if (existing.keyId().equals(expectedActiveKeyId)) {
+                    return existing;
+                }
+                byte[] plaintext = encryptionService.decrypt(existing);
+                try {
+                    return encryptionService.encrypt(plaintext);
+                } finally {
+                    Arrays.fill(plaintext, (byte) 0);
+                }
+            };
+            T newCustom = handler.reEncrypt(oldCustom, rewrapper);
             if (oldCustom != null && newCustom == null) {
                 listener.onFailure(new IllegalStateException("Re-encrypting non-null state returned null state"));
                 return;
@@ -393,6 +487,16 @@ class KeyRotationCoordinator implements LocalNodeMasterListener, Closeable {
         return true;
     }
 
+    /**
+     * Returns the names of the nodes that the elected master last found unable to persist the key while the install waits for them.
+     * Empty on other nodes, and once the key is installed.
+     */
+    Set<String> nodesThatCannotPersist() {
+        Set<String> nodes = nodesThatCannotPersist.get();
+        // a check that completes after this node stopped being master would leave its names behind
+        return nodes == null || clusterService.state().nodes().isLocalNodeElectedMaster() == false ? Set.of() : nodes;
+    }
+
     // Visible for testing
     void register(EncryptedDataHandler<?> handler) {
         handlers.add(handler);
@@ -404,72 +508,197 @@ class KeyRotationCoordinator implements LocalNodeMasterListener, Closeable {
         return projectResolver.getProjectState(state).metadata().custom(ProjectEncryptionKeyMetadata.TYPE);
     }
 
-    private boolean checkPekFeatureAvailable(ClusterState state) {
-        if (featureService.clusterHasFeature(state, ProjectEncryptionKeyService.PROJECT_ENCRYPTION_KEY_FEATURE) == false) {
-            logger.debug("not all nodes support project encryption key feature, waiting for rolling upgrade to complete");
-            return false;
-        }
-        return true;
-    }
-
-    private void scheduleInstall(String passwordId) {
-        if (installInFlight.compareAndSet(false, true) == false) {
+    /**
+     * Submits the install with the ids of the nodes that reported they can wrap the key, once every node that persists cluster state
+     * has, and asks again while some can't. One check runs at a time. When every node gets the password from cluster secrets, checks
+     * only this node and submits the install without ids. A call made while a check runs doesn't submit; the master reconciles again once
+     * that check completes.
+     */
+    private void installWhenEveryNodeCanPersist(String passwordId, ClusterState state) {
+        if (PasswordPekEncryption.passwordsFromClusterSecrets(state, stateless)) {
+            // every node has the master's password, which can still be unusable, such as one too short for FIPS
+            fork("install the project encryption key", () -> {
+                String failure = pekEncryption.wrapForGatewayFailure();
+                if (failure != null) {
+                    if (warnAgain(nodesThatCannotPersist, Set.of(state.nodes().getLocalNode().getName()))) {
+                        logger.warn("project encryption key not installed yet: the elected master cannot persist it ({})", failure);
+                    }
+                    return;
+                }
+                submitInstall(passwordId, null);
+            });
             return;
         }
-        threadPool.generic().execute(new AbstractRunnable() {
-            @Override
-            protected void doRun() {
-                generateAndSubmitInstall(passwordId);
+        if (takePersistCheck() == false) {
+            return;
+        }
+        // nodes on earlier versions don't know the action, and a node that receives an unknown action fails an assertion
+        if (featureService.clusterHasFeature(state, CAN_PERSIST_KEY_CHECK) == false) {
+            if (waitingForUpgrade.getAndSet(true) == false) {
+                logger.warn(
+                    "project encryption key not installed yet: some nodes are on a version that can't report whether they can persist"
+                        + " it. Finish upgrading the cluster"
+                );
             }
+            schedulePersistCheckRetry();
+            return;
+        }
+        waitingForUpgrade.set(false);
+        DiscoveryNode[] nodes = persistingNodes(state, stateless).toArray(DiscoveryNode[]::new);
 
-            @Override
-            public void onFailure(Exception e) {
-                logger.warn(() -> "failed to submit install-project-encryption-key task for passwordId=" + passwordId, e);
+        ActionListener<TransportNodesCanPersistKeyAction.Response> listener = ActionListener.wrap(
+            response -> onPersistCheckResponse(passwordId, state, response),
+            e -> {
+                logger.warn("failed to check whether every node can persist the project encryption key", e);
+                schedulePersistCheckRetry();
             }
-
-            @Override
-            public void onAfter() {
-                installInFlight.set(false);
+        );
+        // forked to avoid calling on the cluster applier thread
+        threadPool.generic().execute(ActionRunnable.wrap(listener, l -> {
+            var request = new TransportNodesCanPersistKeyAction.Request(nodes);
+            request.setTimeout(PERSIST_CHECK_INTERVAL);
+            try (var ignored = threadPool.getThreadContext().newEmptySystemContext()) {
+                client.execute(TransportNodesCanPersistKeyAction.TYPE, request, l);
             }
-        });
+        }));
     }
 
-    private void generateAndSubmitInstall(String passwordId) {
-        if (ProjectEncryptionKeyPasswordSettings.hasPassword(settingsSupplier.get(), passwordId) == false) {
+    private void onPersistCheckResponse(String passwordId, ClusterState state, TransportNodesCanPersistKeyAction.Response response) {
+        Set<String> ready = response.readyNodeIds();
+        if (everyPersistingNodeIsReady(state, ready, stateless) == false) {
+            warnAboutNodesThatCannotPersist(state, response);
+            schedulePersistCheckRetry();
+            return;
+        }
+        try {
+            boolean recheck;
+            try {
+                submitInstall(passwordId, ready);
+            } finally {
+                recheck = releasePersistCheck();
+            }
+            if (recheck) {
+                reconcileKeyIfMaster();
+            }
+        } catch (Exception e) {
+            // not rethrown: the failure handler would schedule a retry that releases a check another call may hold by then
+            logger.warn(() -> "failed to submit the project encryption key task, or to check again, once every node could persist it", e);
+        }
+    }
+
+    private void warnAboutNodesThatCannotPersist(ClusterState state, TransportNodesCanPersistKeyAction.Response response) {
+        Set<String> notReady = response.getNodes()
+            .stream()
+            .filter(r -> r.canPersist() == false)
+            .map(r -> r.getNode().getName())
+            .collect(Collectors.toCollection(TreeSet::new));
+        if (warnAgain(nodesThatCannotPersist, notReady)) {
             logger.warn(
-                "project encryption key install skipped: secure setting [{}{}] is not configured",
-                ProjectEncryptionKeyPasswordSettings.PASSWORD_PREFIX,
-                passwordId
+                "project encryption key not installed yet: nodes {} cannot persist it. Configure [{}] and the matching [{}<id>]"
+                    + " secure setting on these nodes and reload their secure settings",
+                notReady,
+                ProjectEncryptionKeyPasswordSettings.ACTIVE_PASSWORD_ID_KEY,
+                ProjectEncryptionKeyPasswordSettings.PASSWORD_PREFIX
             );
-            return;
         }
+        Set<String> notAnswering = response.failures().stream().map(f -> {
+            DiscoveryNode node = state.nodes().get(f.nodeId());
+            return node == null ? f.nodeId() : node.getName();
+        }).collect(Collectors.toCollection(TreeSet::new));
+        if (warnAgain(nodesNotAnswering, notAnswering)) {
+            logger.warn(
+                "project encryption key not installed yet: nodes {} did not report whether they can persist it. Check that they are"
+                    + " reachable from the elected master, and see their logs",
+                notAnswering
+            );
+        }
+        if (response.hasFailures()) {
+            logger.debug(
+                "project encryption key not installed yet: nodes did not report whether they can persist it {}",
+                response.failures()
+            );
+        }
+    }
+
+    /** Returns whether every node in {@code state} that persists cluster state is among {@code readyNodeIds}, by ephemeral id. */
+    static boolean everyPersistingNodeIsReady(ClusterState state, Set<String> readyNodeIds, boolean stateless) {
+        return persistingNodes(state, stateless).allMatch(node -> readyNodeIds.contains(node.getEphemeralId()));
+    }
+
+    /**
+     * Takes the persist check, and returns whether it did. A call that finds it held asks to reconcile again once it's released, since
+     * the install drops a node that joined during the check.
+     */
+    private boolean takePersistCheck() {
+        return persistCheck.getAndUpdate(
+            c -> c == PersistCheck.IDLE ? PersistCheck.HELD : PersistCheck.RECHECK_REQUESTED
+        ) == PersistCheck.IDLE;
+    }
+
+    /** Releases the persist check, and returns whether a call made while it was held asked to reconcile again. */
+    private boolean releasePersistCheck() {
+        return persistCheck.getAndSet(PersistCheck.IDLE) == PersistCheck.RECHECK_REQUESTED;
+    }
+
+    private enum PersistCheck {
+        IDLE,
+        HELD,
+        RECHECK_REQUESTED
+    }
+
+    private void submitInstall(String passwordId, @Nullable Set<String> readyNodeIds) {
+        clearWaitingWarnings();
         byte[] plaintextPek = randomKey();
         String keyId = ProjectEncryptionKeyMetadata.generateKeyId();
         logger.debug("submitting install-project-encryption-key task: keyId={}, passwordId={}", keyId, passwordId);
         submitTaskIfOpen(
             "install-project-encryption-key",
-            new InstallKeyTask(keyId, plaintextPek, passwordId, threadPool.absoluteTimeInMillis())
+            new InstallKeyTask(keyId, plaintextPek, passwordId, threadPool.absoluteTimeInMillis(), readyNodeIds)
         );
     }
 
-    private void submitBeginRotation() {
-        if (beginRotationInFlight.compareAndSet(false, true) == false) {
-            return;
+    // nodes don't tell the master when they reload secure settings, so it has to ask again
+    private void schedulePersistCheckRetry() {
+        Object retry = new Object();
+        pendingPersistCheckRetry.set(retry);
+        try {
+            threadPool.schedule(() -> runPersistCheckRetry(retry), PERSIST_CHECK_INTERVAL, threadPool.generic());
+        } catch (Exception e) {
+            pendingPersistCheckRetry.set(null);
+            releasePersistCheck();
+            logger.debug("could not schedule a retry of the project encryption key persist check", e);
         }
+    }
+
+    private void runPersistCheckRetry(Object retry) {
+        if (pendingPersistCheckRetry.compareAndSet(retry, null)) {
+            releasePersistCheck();
+            reconcileKeyIfMaster();
+        }
+    }
+
+    private void reconcileKeyIfMaster() {
+        if (closed == false) {
+            ClusterState state = clusterService.state();
+            if (state.nodes().isLocalNodeElectedMaster()
+                && state.blocks().hasGlobalBlock(GatewayService.STATE_NOT_RECOVERED_BLOCK) == false) {
+                reconcileKey(state);
+            }
+        }
+    }
+
+    private void submitBeginRotation(String expectedActiveKeyId) {
         // Guard: abort rotation when no active password is configured; nodes must be able to persist the new key to disk.
         try {
             pekEncryption.activePasswordId();
         } catch (Exception e) {
-            beginRotationInFlight.set(false);
             logger.warn("project encryption key rotation skipped: no active password configured", e);
             return;
         }
         byte[] plaintextPek = randomKey();
         String newKeyId = ProjectEncryptionKeyMetadata.generateKeyId();
-        var task = new BeginRotationTask(newKeyId, plaintextPek, threadPool.absoluteTimeInMillis(), beginRotationInFlight);
-        if (submitTaskIfOpen("begin-project-encryption-key-rotation", task) == false) {
-            beginRotationInFlight.set(false);
-        }
+        var task = new BeginRotationTask(newKeyId, plaintextPek, threadPool.absoluteTimeInMillis(), expectedActiveKeyId);
+        submitTaskIfOpen("begin-project-encryption-key-rotation", task);
     }
 
     private void schedulePasswordIdChange(ProjectEncryptionKeyMetadata metadata, String newPasswordId) {
@@ -497,14 +726,6 @@ class KeyRotationCoordinator implements LocalNodeMasterListener, Closeable {
     private void submitPasswordIdChange(ProjectEncryptionKeyMetadata metadata, String newPasswordId) {
         String oldPasswordId = metadata.getPasswordId();
         Settings settings = this.settingsSupplier.get();
-        if (ProjectEncryptionKeyPasswordSettings.hasPassword(settings, oldPasswordId) == false) {
-            logger.warn(
-                "password id update aborted: previous password [{}{}] is not configured",
-                ProjectEncryptionKeyPasswordSettings.PASSWORD_PREFIX,
-                oldPasswordId
-            );
-            return;
-        }
         if (ProjectEncryptionKeyPasswordSettings.hasPassword(settings, newPasswordId) == false) {
             logger.warn(
                 "password id update aborted: new password [{}{}] is not configured",
@@ -534,7 +755,14 @@ class KeyRotationCoordinator implements LocalNodeMasterListener, Closeable {
         }
     }
 
-    record InstallKeyTask(String keyId, byte[] pekBytes, String passwordId, long generatedAt) implements KeyRotationTask {
+    /**
+     * Installs the first key, but only if every node that persists cluster state is among {@code readyNodeIds}, the ephemeral ids of the
+     * nodes that reported they can persist the key. {@code null} when the passwords come from cluster secrets and only the master is
+     * checked.
+     */
+    record InstallKeyTask(String keyId, byte[] pekBytes, String passwordId, long generatedAt, @Nullable Set<String> readyNodeIds)
+        implements
+            KeyRotationTask {
         @Override
         public String description() {
             return "project encryption key initial install";
@@ -546,16 +774,10 @@ class KeyRotationCoordinator implements LocalNodeMasterListener, Closeable {
         }
     }
 
-    record BeginRotationTask(String newKeyId, byte[] pekBytes, long generatedAt, AtomicBoolean inFlight) implements KeyRotationTask {
+    record BeginRotationTask(String newKeyId, byte[] pekBytes, long generatedAt, String expectedActiveKeyId) implements KeyRotationTask {
         @Override
         public String description() {
             return "project encryption key rotation begin";
-        }
-
-        @Override
-        public void onFailure(@Nullable Exception e) {
-            inFlight.set(false);
-            KeyRotationTask.super.onFailure(e);
         }
 
         @Override
@@ -564,10 +786,14 @@ class KeyRotationCoordinator implements LocalNodeMasterListener, Closeable {
         }
     }
 
-    record RetireKeysTask(long cutoffDeactivationMillis) implements KeyRotationTask {
+    record RetireKeysTask(long cutoffDeactivationMillis, String expectedActiveKeyId) implements KeyRotationTask {
         @Override
         public String description() {
-            return "project encryption key retire (cutoff=" + cutoffDeactivationMillis + ")";
+            return "project encryption key retire (cutoff="
+                + cutoffDeactivationMillis
+                + ", expectedActiveKeyId="
+                + expectedActiveKeyId
+                + ")";
         }
     }
 
@@ -601,10 +827,12 @@ class KeyRotationCoordinator implements LocalNodeMasterListener, Closeable {
 
         private final ProjectResolver projectResolver;
         private final ProjectEncryptionKeyMetadata.PekEncryption pekEncryption;
+        private final boolean stateless;
 
-        KeyRotationExecutor(ProjectResolver projectResolver, ProjectEncryptionKeyMetadata.PekEncryption pekEncryption) {
+        KeyRotationExecutor(ProjectResolver projectResolver, ProjectEncryptionKeyMetadata.PekEncryption pekEncryption, boolean stateless) {
             this.projectResolver = projectResolver;
             this.pekEncryption = pekEncryption;
+            this.stateless = stateless;
         }
 
         @Override
@@ -615,12 +843,7 @@ class KeyRotationCoordinator implements LocalNodeMasterListener, Closeable {
             return switch (task) {
                 case InstallKeyTask install -> executeInstallInitial(clusterState, projectState, existing, install);
                 case BeginRotationTask begin -> executeBeginRotation(clusterState, projectState, existing, begin);
-                case RetireKeysTask retireKeysTask -> executeRetireKeys(
-                    clusterState,
-                    projectState,
-                    existing,
-                    retireKeysTask.cutoffDeactivationMillis()
-                );
+                case RetireKeysTask retireKeysTask -> executeRetireKeys(clusterState, projectState, existing, retireKeysTask);
                 case UpdatePasswordIdTask updatePasswordId -> executeUpdatePasswordId(
                     clusterState,
                     projectState,
@@ -640,6 +863,9 @@ class KeyRotationCoordinator implements LocalNodeMasterListener, Closeable {
             if (existing != null) {
                 return Tuple.tuple(clusterState, null);
             }
+            if (notEveryNodeIsReady(task, clusterState, task.readyNodeIds())) {
+                return Tuple.tuple(clusterState, null);
+            }
             ProjectEncryptionKeyMetadata metadata = new ProjectEncryptionKeyMetadata(
                 Map.of(task.keyId(), new ProjectEncryptionKeyMetadata.KeyEntry(task.pekBytes(), task.generatedAt())),
                 task.keyId(),
@@ -651,6 +877,27 @@ class KeyRotationCoordinator implements LocalNodeMasterListener, Closeable {
             return Tuple.tuple(putMetadata(clusterState, projectState, metadata), null);
         }
 
+        private boolean notEveryNodeIsReady(KeyRotationTask task, ClusterState clusterState, @Nullable Set<String> readyNodeIds) {
+            // the master's settings may have changed since the check, such as cluster secrets reloaded when it applied a state
+            // if so, a rare key derivation on this thread, accepted over dropping without a recheck
+            if (pekEncryption.wrapForGatewayFailure() != null) {
+                logger.debug("dropping [{}]: the elected master can no longer persist the key", task.description());
+                return true;
+            }
+            if (readyNodeIds == null) {
+                if (PasswordPekEncryption.passwordsFromClusterSecrets(clusterState, stateless) == false) {
+                    logger.debug("dropping [{}]: the passwords no longer come from cluster secrets", task.description());
+                    return true;
+                }
+                return false;
+            }
+            if (everyPersistingNodeIsReady(clusterState, readyNodeIds, stateless)) {
+                return false;
+            }
+            logger.debug("dropping [{}]: a node joined since the readiness check", task.description());
+            return true;
+        }
+
         private Tuple<ClusterState, Void> executeBeginRotation(
             ClusterState clusterState,
             ProjectState projectState,
@@ -659,6 +906,14 @@ class KeyRotationCoordinator implements LocalNodeMasterListener, Closeable {
         ) {
             if (existing == null) {
                 logger.warn("ignoring begin-rotation task because no project encryption key is installed");
+                return Tuple.tuple(clusterState, null);
+            }
+            if (existing.getActiveKeyId().equals(task.expectedActiveKeyId()) == false) {
+                logger.debug(
+                    "dropping begin-rotation task: activeKeyId drifted from [{}] to [{}]",
+                    task.expectedActiveKeyId(),
+                    existing.getActiveKeyId()
+                );
                 return Tuple.tuple(clusterState, null);
             }
             Map<String, ProjectEncryptionKeyMetadata.KeyEntry> newEntries = new HashMap<>(existing.getKeys());
@@ -678,12 +933,21 @@ class KeyRotationCoordinator implements LocalNodeMasterListener, Closeable {
             ClusterState clusterState,
             ProjectState projectState,
             ProjectEncryptionKeyMetadata existing,
-            long cutoffDeactivationMillis
+            RetireKeysTask task
         ) {
             if (existing == null) {
                 return Tuple.tuple(clusterState, null);
             }
-            Set<String> retiredIds = existing.findRetireableKeyIds(cutoffDeactivationMillis);
+            // a rotation since the tick makes handlers pending again; retiring now would skip their pass over the new active key
+            if (existing.getActiveKeyId().equals(task.expectedActiveKeyId()) == false) {
+                logger.debug(
+                    "dropping retire task: activeKeyId drifted from [{}] to [{}]",
+                    task.expectedActiveKeyId(),
+                    existing.getActiveKeyId()
+                );
+                return Tuple.tuple(clusterState, null);
+            }
+            Set<String> retiredIds = existing.findRetireableKeyIds(task.cutoffDeactivationMillis());
             if (retiredIds.isEmpty()) {
                 return Tuple.tuple(clusterState, null);
             }
@@ -782,9 +1046,6 @@ class KeyRotationCoordinator implements LocalNodeMasterListener, Closeable {
             logger.debug("[{}] succeeded", task.description());
             if (task instanceof ReEncryptApplyTask reEncrypt) {
                 reEncrypt.completionListener().onResponse(null);
-            }
-            if (task instanceof BeginRotationTask begin) {
-                begin.inFlight().set(false);
             }
         }
 

@@ -11,8 +11,8 @@ import org.elasticsearch.cluster.service.ClusterService;
 import org.elasticsearch.common.settings.ClusterSettings;
 import org.elasticsearch.common.settings.Setting;
 import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.test.ESTestCase;
-import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
 
 import java.util.HashSet;
 
@@ -60,48 +60,36 @@ public class PlannerSettingsTests extends ESTestCase {
         assertThat("the time-series chunk rows updates independently", updated.timeSeriesTargetChunkRows(), equalTo(999));
     }
 
-    public void testLoadAllMaxFieldsDefault() {
-        assertThat(PlannerSettings.DEFAULTS.loadAllMaxFields(), equalTo(1000));
+    public void testWideRowPageSizeUpdates() {
+        int initial = between(0, 10_000);
+        ClusterSettings clusterSettings = new ClusterSettings(
+            Settings.builder().put(PlannerSettings.WIDE_ROW_PAGE_SIZE.getKey(), initial).build(),
+            new HashSet<>(PlannerSettings.settings())
+        );
+        // ClusterService is mocked because the Holder only reads getClusterSettings().
+        ClusterService clusterService = mock(ClusterService.class);
+        when(clusterService.getClusterSettings()).thenReturn(clusterSettings);
+        PlannerSettings.Holder holder = new PlannerSettings.Holder(clusterService);
+        assertThat(holder.get().wideRowPageSize(), equalTo(initial));
+
+        clusterSettings.applySettings(Settings.builder().put(PlannerSettings.WIDE_ROW_PAGE_SIZE.getKey(), 0).build());
+        assertThat(holder.get().wideRowPageSize(), equalTo(0));
+
+        clusterSettings.applySettings(
+            Settings.builder()
+                .put(PlannerSettings.WIDE_ROW_PAGE_SIZE.getKey(), 0)
+                .put(PlannerSettings.PARTIAL_AGGREGATION_EMIT_KEYS_THRESHOLD.getKey(), 12_345)
+                .build()
+        );
+        assertThat(holder.get().partialEmitKeysThreshold(), equalTo(12_345));
+        assertThat("other settings keep the value", holder.get().wideRowPageSize(), equalTo(0));
     }
 
-    /** The setting is only exposed where its capability is, so that it is not exposed where it has no effect. */
-    public void testLoadAllMaxFieldsIsRegisteredExactlyWhereItsCapabilityIs() {
-        var registeredKeys = PlannerSettings.settings().stream().map(Setting::getKey).toList();
-        assertThat(
-            registeredKeys.contains(PlannerSettings.LOAD_ALL_MAX_FIELDS.getKey()),
-            equalTo(EsqlCapabilities.Cap.OPTIONAL_FIELDS_LOAD_ALL_MAX_FIELDS_SETTING.isEnabled())
-        );
-    }
-
-    /**
-     * Runs the update the way {@code PUT _cluster/settings} does, which is where an update of a setting that is not dynamic is
-     * rejected: {@code ClusterSettings#updateDynamicSettings}. No cluster service is needed for that.
-     */
-    public void testLoadAllMaxFieldsIsDynamic() {
-        assumeTrue("the setting is registered", EsqlCapabilities.Cap.OPTIONAL_FIELDS_LOAD_ALL_MAX_FIELDS_SETTING.isEnabled());
-        ClusterSettings clusterSettings = new ClusterSettings(Settings.EMPTY, new HashSet<>(PlannerSettings.settings()));
-        String key = PlannerSettings.LOAD_ALL_MAX_FIELDS.getKey();
-
-        Settings.Builder target = Settings.builder();
-        Settings.Builder updates = Settings.builder();
-        assertTrue(clusterSettings.updateDynamicSettings(Settings.builder().put(key, 2500).build(), target, updates, "persistent"));
-        assertThat(updates.build().get(key), equalTo("2500"));
-    }
-
-    public void testLoadAllMaxFieldsBounds() {
-        String key = PlannerSettings.LOAD_ALL_MAX_FIELDS.getKey();
-        assertThat(PlannerSettings.LOAD_ALL_MAX_FIELDS.get(Settings.builder().put(key, 0).build()), equalTo(0));
-        assertThat(PlannerSettings.LOAD_ALL_MAX_FIELDS.get(Settings.builder().put(key, 100_000).build()), equalTo(100_000));
-
-        IllegalArgumentException tooSmall = expectThrows(
-            IllegalArgumentException.class,
-            () -> PlannerSettings.LOAD_ALL_MAX_FIELDS.get(Settings.builder().put(key, -1).build())
-        );
-        assertThat(tooSmall.getMessage(), containsString("must be >= 0"));
-        IllegalArgumentException tooBig = expectThrows(
-            IllegalArgumentException.class,
-            () -> PlannerSettings.LOAD_ALL_MAX_FIELDS.get(Settings.builder().put(key, 100_001).build())
-        );
-        assertThat(tooBig.getMessage(), containsString("must be <= 100000"));
+    public void testValuesLoadingJumboSizeRejectsNonPositive() {
+        Setting<ByteSizeValue> setting = PlannerSettings.VALUES_LOADING_JUMBO_SIZE;
+        Settings settings = Settings.builder().put(setting.getKey(), randomFrom("0b", "0%", "-1")).build();
+        IllegalArgumentException e = expectThrows(IllegalArgumentException.class, () -> setting.get(settings));
+        assertThat(e.getMessage(), containsString("must be greater than zero"));
+        assertThat(setting.get(Settings.builder().put(setting.getKey(), "1b").build()), equalTo(ByteSizeValue.ofBytes(1)));
     }
 }

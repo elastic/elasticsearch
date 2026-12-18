@@ -7,18 +7,26 @@
 
 package org.elasticsearch.compute.aggregation;
 
+import org.apache.lucene.util.ArrayUtil;
+import org.apache.lucene.util.RamUsageEstimator;
+import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.util.BigArrays;
 import org.elasticsearch.common.util.DoubleArray;
+import org.elasticsearch.common.util.PartitionedHashTable;
 import org.elasticsearch.compute.ann.Aggregator;
 import org.elasticsearch.compute.ann.GroupingAggregator;
 import org.elasticsearch.compute.ann.IntermediateState;
 import org.elasticsearch.compute.data.Block;
 import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.DoubleBlock;
+import org.elasticsearch.compute.data.DoubleVector;
+import org.elasticsearch.compute.data.FloatVector;
 import org.elasticsearch.compute.data.IntVector;
 import org.elasticsearch.compute.operator.DriverContext;
 import org.elasticsearch.core.Releasables;
 import org.elasticsearch.search.aggregations.metrics.CompensatedSum;
+
+import java.util.Arrays;
 
 @Aggregator(
     {
@@ -26,7 +34,7 @@ import org.elasticsearch.search.aggregations.metrics.CompensatedSum;
         @IntermediateState(name = "delta", type = "DOUBLE"),
         @IntermediateState(name = "seen", type = "BOOLEAN") }
 )
-@GroupingAggregator
+@GroupingAggregator(supportsPartitioning = true)
 class SumDoubleAggregator {
 
     public static SumState initSingle() {
@@ -69,9 +77,78 @@ class SumDoubleAggregator {
         current.add(v, groupId);
     }
 
+    /**
+     * Wraps the generated input for a page of doubles without nulls or multivalues, so that group ids that arrive as
+     * {@link GroupRuns runs} touch the state of a group once per run. The values of a run are still added one by one, in
+     * order, with the compensated summation of {@link GroupingSumState#add}, only on locals instead of on the state, so the
+     * sum is bit for bit the one the row by row path computes.
+     */
+    public static GroupingAggregatorFunction.AddInput wrapAddInput(
+        GroupingAggregatorFunction.AddInput delegate,
+        GroupingSumState state,
+        DoubleVector values
+    ) {
+        return new RunsAddInput(delegate) {
+            @Override
+            public void addRuns(int positionOffset, GroupRuns runs) {
+                for (int run = 0; run < runs.runCount(); run++) {
+                    state.addRun(runs.groupId(run), values, positionOffset + runs.start(run), positionOffset + runs.end(run));
+                }
+            }
+        };
+    }
+
+    /**
+     * Like {@link #wrapAddInput(GroupingAggregatorFunction.AddInput, GroupingSumState, DoubleVector)} for floats, which the
+     * row by row path widens to doubles.
+     */
+    public static GroupingAggregatorFunction.AddInput wrapAddInput(
+        GroupingAggregatorFunction.AddInput delegate,
+        GroupingSumState state,
+        FloatVector values
+    ) {
+        return new RunsAddInput(delegate) {
+            @Override
+            public void addRuns(int positionOffset, GroupRuns runs) {
+                for (int run = 0; run < runs.runCount(); run++) {
+                    state.addRun(runs.groupId(run), values, positionOffset + runs.start(run), positionOffset + runs.end(run));
+                }
+            }
+        };
+    }
+
     public static void combineIntermediate(GroupingSumState current, int groupId, double inValue, double inDelta, boolean seen) {
         if (seen) {
             current.add(inValue, inDelta, groupId);
+        }
+    }
+
+    public static void combinePartition(
+        GroupingSumState current,
+        GroupingAggregatorFunction.PartitionedState source,
+        int partition,
+        boolean appendOnly,
+        int[] dstIds,
+        int length
+    ) {
+        if (length == 0) {
+            return;
+        }
+        GroupingSumState.PartitionedSumState partitioned = (GroupingSumState.PartitionedSumState) source;
+        if (partitioned.seen == null) {
+            if (appendOnly) {
+                current.appendPartition(partitioned.data[partition], dstIds[0], length);
+            } else {
+                for (int i = 0; i < length; i++) {
+                    current.add(partitioned.data[partition][2 * i], partitioned.data[partition][2 * i + 1], dstIds[i]);
+                }
+            }
+        } else {
+            for (int i = 0; i < length; i++) {
+                if (partitioned.seen[partition][i]) {
+                    current.add(partitioned.data[partition][2 * i], partitioned.data[partition][2 * i + 1], dstIds[i]);
+                }
+            }
         }
     }
 
@@ -205,9 +282,212 @@ class SumDoubleAggregator {
             values.set(groupId, updatedValue);
         }
 
-        private void ensureCapacity(int groupId) {
+        /**
+         * Add the values {@code [from, to)} of {@code input} to {@code groupId}, one by one and in order, exactly as
+         * {@link #add(double, int)} does for each of them, but reading the group's sum and delta once and writing them back
+         * once. The arithmetic is the same sequence of operations, so the result is bit for bit the same.
+         */
+        void addRun(int groupId, DoubleVector input, int from, int to) {
+            ensureCapacity(groupId);
+            trackGroupId(groupId);
+            double value = values.get(groupId);
+            double delta = deltas.get(groupId);
+            for (int p = from; p < to; p++) {
+                double valueToAdd = input.getDouble(p);
+                if (Double.isFinite(valueToAdd) == false) {
+                    value += valueToAdd;
+                    continue;
+                }
+                if (Double.isFinite(value) == false) {
+                    continue;
+                }
+                double correctedSum = valueToAdd + (delta + 0d);
+                double updatedValue = value + correctedSum;
+                delta = correctedSum - (updatedValue - value);
+                value = updatedValue;
+            }
+            values.set(groupId, value);
+            deltas.set(groupId, delta);
+        }
+
+        /**
+         * {@link #addRun(int, DoubleVector, int, int)} for floats, widened to doubles as {@link #add(double, int)} sees them.
+         */
+        void addRun(int groupId, FloatVector input, int from, int to) {
+            ensureCapacity(groupId);
+            trackGroupId(groupId);
+            double value = values.get(groupId);
+            double delta = deltas.get(groupId);
+            for (int p = from; p < to; p++) {
+                double valueToAdd = input.getFloat(p);
+                if (Double.isFinite(valueToAdd) == false) {
+                    value += valueToAdd;
+                    continue;
+                }
+                if (Double.isFinite(value) == false) {
+                    continue;
+                }
+                double correctedSum = valueToAdd + (delta + 0d);
+                double updatedValue = value + correctedSum;
+                delta = correctedSum - (updatedValue - value);
+                value = updatedValue;
+            }
+            values.set(groupId, value);
+            deltas.set(groupId, delta);
+        }
+
+        void ensureCapacity(int groupId) {
             values = bigArrays.grow(values, groupId + 1);
             deltas = bigArrays.grow(deltas, groupId + 1);
+        }
+
+        GroupingAggregatorFunction.PartitionSplitter createPartitioningSplitter(CircuitBreaker breaker) {
+            return new SumPartitionSplitter(breaker);
+        }
+
+        void appendPartition(double[] partitionData, int firstId, int length) {
+            ensureCapacity(firstId + length);
+            for (int i = 0; i < length; i++) {
+                int groupId = firstId + i;
+                values.set(groupId, partitionData[2 * i]);
+                deltas.set(groupId, partitionData[2 * i + 1]);
+                trackGroupId(groupId);
+            }
+        }
+
+        private static final class PartitionedSumState implements GroupingAggregatorFunction.PartitionedState {
+            private final double[][] data;
+            private final boolean[][] seen;
+            private final long baseBytes;
+
+            private PartitionedSumState(CircuitBreaker breaker, int partitionSize, boolean trackSeen) {
+                this.data = new double[PartitionedHashTable.NUM_PARTITIONS][];
+                this.seen = trackSeen ? new boolean[PartitionedHashTable.NUM_PARTITIONS][] : null;
+                this.baseBytes = RamUsageEstimator.shallowSizeOf(PartitionedSumState.class) + arrayBytes(
+                    PartitionedHashTable.NUM_PARTITIONS,
+                    RamUsageEstimator.NUM_BYTES_OBJECT_REF
+                ) + (trackSeen ? arrayBytes(PartitionedHashTable.NUM_PARTITIONS, RamUsageEstimator.NUM_BYTES_OBJECT_REF) : 0);
+                final long usedBytes = baseBytes + partitionBytes(partitionSize, trackSeen) * PartitionedHashTable.NUM_PARTITIONS;
+                breaker.addEstimateBytesAndMaybeBreak(usedBytes, "SumDoubleAggregator#partition");
+                for (int p = 0; p < PartitionedHashTable.NUM_PARTITIONS; p++) {
+                    data[p] = new double[Math.multiplyExact(partitionSize, 2)];
+                    if (seen != null) {
+                        seen[p] = new boolean[partitionSize];
+                    }
+                }
+            }
+
+            @Override
+            public boolean hasAllValues(int partition) {
+                return seen == null;
+            }
+
+            @Override
+            public void releasePartition(CircuitBreaker breaker, int partition) {
+                if (data[partition] == null) {
+                    return;
+                }
+                final long bytes = partitionBytes(data[partition].length / 2, seen != null);
+                data[partition] = null;
+                if (seen != null) {
+                    seen[partition] = null;
+                }
+                breaker.addWithoutBreaking(-bytes);
+            }
+
+            @Override
+            public void releaseAll(CircuitBreaker breaker) {
+                long bytes = baseBytes;
+                for (int p = 0; p < PartitionedHashTable.NUM_PARTITIONS; p++) {
+                    if (data[p] != null) {
+                        bytes += partitionBytes(data[p].length / 2, seen != null);
+                        data[p] = null;
+                        if (seen != null) {
+                            seen[p] = null;
+                        }
+                    }
+                }
+                breaker.addWithoutBreaking(-bytes);
+            }
+
+            private static long partitionBytes(int length, boolean trackSeen) {
+                return arrayBytes(Math.multiplyExact(length, 2), Double.BYTES) + (trackSeen ? arrayBytes(length, Byte.BYTES) : 0);
+            }
+
+            private static long arrayBytes(int length, int elementSize) {
+                return RamUsageEstimator.alignObjectSize((long) RamUsageEstimator.NUM_BYTES_ARRAY_HEADER + (long) length * elementSize);
+            }
+        }
+
+        private final class SumPartitionSplitter implements GroupingAggregatorFunction.PartitionSplitter {
+            private final CircuitBreaker breaker;
+            private PartitionedSumState partitionedState;
+
+            private SumPartitionSplitter(CircuitBreaker breaker) {
+                this.breaker = breaker;
+                int partitionSize = ArrayUtil.oversize(
+                    Math.max(1, Math.toIntExact(Math.ceilDiv(values.size(), (long) PartitionedHashTable.NUM_PARTITIONS))),
+                    Double.BYTES
+                );
+                this.partitionedState = new PartitionedSumState(breaker, partitionSize, trackingGroupIds());
+            }
+
+            @Override
+            public void split(int firstId, short[] shiftedIds, int batchSize, int[] batchPartitionCounts, int[] partitionOffsets) {
+                for (int p = 0; p < PartitionedHashTable.NUM_PARTITIONS; p++) {
+                    int count = batchPartitionCounts[p];
+                    if (count == 0) {
+                        continue;
+                    }
+                    int offset = partitionOffsets[p];
+                    ensurePartitionCapacity(p, offset + count);
+                    int base = p * PartitionedHashTable.PARTITION_WRITE_BATCH;
+                    for (int i = 0; i < count; i++) {
+                        int groupId = firstId + shiftedIds[base + i];
+                        if (groupId < values.size() && hasValue(groupId)) {
+                            int dataOffset = 2 * (offset + i);
+                            partitionedState.data[p][dataOffset] = values.get(groupId);
+                            partitionedState.data[p][dataOffset + 1] = deltas.get(groupId);
+                            if (partitionedState.seen != null) {
+                                partitionedState.seen[p][offset + i] = true;
+                            }
+                        }
+                    }
+                }
+            }
+
+            private void ensurePartitionCapacity(int partition, int minSize) {
+                double[] oldData = partitionedState.data[partition];
+                int oldSize = oldData.length / 2;
+                if (oldSize >= minSize) {
+                    return;
+                }
+                int newSize = ArrayUtil.oversize(minSize, Double.BYTES);
+                breaker.addEstimateBytesAndMaybeBreak(
+                    PartitionedSumState.partitionBytes(newSize, partitionedState.seen != null),
+                    "SumDoubleAggregator#partition"
+                );
+                partitionedState.data[partition] = Arrays.copyOf(oldData, Math.multiplyExact(newSize, 2));
+                if (partitionedState.seen != null) {
+                    partitionedState.seen[partition] = Arrays.copyOf(partitionedState.seen[partition], newSize);
+                }
+                breaker.addWithoutBreaking(-PartitionedSumState.partitionBytes(oldSize, partitionedState.seen != null));
+            }
+
+            @Override
+            public PartitionedSumState finish() {
+                PartitionedSumState result = partitionedState;
+                partitionedState = null;
+                return result;
+            }
+
+            @Override
+            public void release(CircuitBreaker ignored) {
+                if (partitionedState != null) {
+                    partitionedState.releaseAll(breaker);
+                    partitionedState = null;
+                }
+            }
         }
 
         public void toIntermediate(Block[] blocks, int offset, IntVector selected, DriverContext driverContext) {
@@ -216,7 +496,7 @@ class SumDoubleAggregator {
 
         @Override
         public void close() {
-            Releasables.close(values, deltas, () -> super.close());
+            Releasables.close(values, deltas, super::close);
         }
     }
 }

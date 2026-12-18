@@ -9,11 +9,16 @@
 
 package org.elasticsearch.action.bulk;
 
+import org.apache.lucene.index.DirectoryReader;
+import org.apache.lucene.index.LeafReader;
+import org.apache.lucene.index.LeafReaderContext;
+import org.apache.lucene.index.NumericDocValues;
 import org.apache.lucene.index.PostingsEnum;
 import org.apache.lucene.index.Terms;
 import org.apache.lucene.index.TermsEnum;
 import org.apache.lucene.search.PhraseQuery;
 import org.apache.lucene.search.TopDocs;
+import org.apache.lucene.util.Bits;
 import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.action.DocWriteRequest;
 import org.elasticsearch.action.DocWriteResponse;
@@ -23,6 +28,9 @@ import org.elasticsearch.action.support.PlainActionFuture;
 import org.elasticsearch.action.support.WriteRequest.RefreshPolicy;
 import org.elasticsearch.action.update.UpdateResponse;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
+import org.elasticsearch.cluster.routing.RecoverySource;
+import org.elasticsearch.cluster.routing.ShardRouting;
+import org.elasticsearch.cluster.routing.ShardRoutingState;
 import org.elasticsearch.cluster.routing.SplitShardCountSummary;
 import org.elasticsearch.common.bytes.BytesArray;
 import org.elasticsearch.common.bytes.BytesReference;
@@ -30,13 +38,19 @@ import org.elasticsearch.common.settings.ClusterSettings;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.MockPageCacheRecycler;
 import org.elasticsearch.common.xcontent.XContentHelper;
+import org.elasticsearch.core.CheckedFunction;
 import org.elasticsearch.escf.EscfBatch;
 import org.elasticsearch.escf.EscfEncoder;
 import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.IndexVersion;
 import org.elasticsearch.index.engine.Engine;
+import org.elasticsearch.index.engine.EngineException;
+import org.elasticsearch.index.engine.EngineFactory;
+import org.elasticsearch.index.engine.InternalEngine;
+import org.elasticsearch.index.engine.MaxDocsEngineFactory;
 import org.elasticsearch.index.mapper.Uid;
+import org.elasticsearch.index.seqno.SequenceNumbers;
 import org.elasticsearch.index.shard.IndexShard;
 import org.elasticsearch.index.shard.IndexShardTestCase;
 import org.elasticsearch.index.shard.ShardId;
@@ -53,10 +67,14 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicBoolean;
 
+import static org.elasticsearch.cluster.routing.TestShardRouting.shardRoutingBuilder;
+import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThanOrEqualTo;
 import static org.hamcrest.Matchers.notNullValue;
+import static org.hamcrest.Matchers.sameInstance;
 
 public class ShardBatchIndexerTests extends IndexShardTestCase {
 
@@ -100,7 +118,8 @@ public class ShardBatchIndexerTests extends IndexShardTestCase {
 
     private final ShardBatchIndexer shardBatchIndexer = new ShardBatchIndexer(
         new BatchIndexingEnabled(ClusterSettings.createBuiltInClusterSettings()),
-        new BytesRefRecycler(new MockPageCacheRecycler(Settings.EMPTY))
+        new BytesRefRecycler(new MockPageCacheRecycler(Settings.EMPTY)),
+        DocumentParsingProvider.EMPTY_INSTANCE
     );
 
     private final List<IndexShard> trackedShards = new ArrayList<>();
@@ -165,6 +184,21 @@ public class ShardBatchIndexerTests extends IndexShardTestCase {
         return shard;
     }
 
+    private IndexShard newColumnarPrimaryShard(EngineFactory engineFactory) throws IOException {
+        IndexMetadata metadata = IndexMetadata.builder("index")
+            .putMapping(COLUMNAR_KEYWORD_MAPPING)
+            .settings(COLUMNAR_SETTINGS)
+            .primaryTerm(0, 1)
+            .build();
+        ShardRouting routing = shardRoutingBuilder(new ShardId(metadata.getIndex(), 0), "n1", true, ShardRoutingState.INITIALIZING)
+            .withRecoverySource(RecoverySource.EmptyStoreRecoverySource.INSTANCE)
+            .build();
+        IndexShard shard = newShard(routing, null, metadata, null, engineFactory);
+        trackedShards.add(shard);
+        recoverShardFromStore(shard);
+        return shard;
+    }
+
     private IndexShard newColumnarReplicaShard() throws IOException {
         IndexMetadata metadata = IndexMetadata.builder("index")
             .putMapping(COLUMNAR_KEYWORD_MAPPING)
@@ -180,6 +214,15 @@ public class ShardBatchIndexerTests extends IndexShardTestCase {
     /** Index request whose source only contains fields present in {@link #COLUMNAR_KEYWORD_MAPPING}. */
     private static IndexRequest columnarIndexRequest(String id) {
         return new IndexRequest("index").id(id).source(XContentType.JSON, "title", "hello", "tag", "bulk");
+    }
+
+    /** Items {@code 0 .. numDocs-1}, each a {@link #columnarIndexRequest} with its index as id. */
+    private static BulkItemRequest[] columnarItems(int numDocs) {
+        BulkItemRequest[] items = new BulkItemRequest[numDocs];
+        for (int i = 0; i < numDocs; i++) {
+            items[i] = new BulkItemRequest(i, columnarIndexRequest(Integer.toString(i)));
+        }
+        return items;
     }
 
     private static SourceBatch buildColumnarBatch(int numDocs) throws IOException {
@@ -496,7 +539,7 @@ public class ShardBatchIndexerTests extends IndexShardTestCase {
         }
 
         shard.refresh("test");
-        try (Engine.Searcher searcher = shard.acquireSearcher("test")) {
+        try (Engine.Searcher searcher = shard.acquireExternalSearcher("test", SplitShardCountSummary.IRRELEVANT)) {
             assertThat(searcher.getIndexReader().numDocs(), equalTo(numDocs));
         }
 
@@ -533,7 +576,7 @@ public class ShardBatchIndexerTests extends IndexShardTestCase {
         }
 
         shard.refresh("test");
-        try (Engine.Searcher searcher = shard.acquireSearcher("test")) {
+        try (Engine.Searcher searcher = shard.acquireExternalSearcher("test", SplitShardCountSummary.IRRELEVANT)) {
             assertThat(searcher.getIndexReader().numDocs(), equalTo(numDocs));
         }
 
@@ -567,11 +610,122 @@ public class ShardBatchIndexerTests extends IndexShardTestCase {
         assertFalse(items[1].getPrimaryResponse().isFailed());
 
         shard.refresh("test");
-        try (Engine.Searcher searcher = shard.acquireSearcher("test")) {
+        try (Engine.Searcher searcher = shard.acquireExternalSearcher("test", SplitShardCountSummary.IRRELEVANT)) {
             assertThat(searcher.getIndexReader().numDocs(), equalTo(1));
         }
 
         closeShards(shard);
+    }
+
+    public void testBatchIndexOnPrimaryEngineStopsMidBatch() throws Exception {
+        final EngineException lookupFailure = new EngineException(new ShardId("index", "_na_", 0), "simulated version lookup failure");
+        final AtomicBoolean failNextLookup = new AtomicBoolean();
+        IndexShard shard = newColumnarPrimaryShard(config -> new InternalEngine(config) {
+            // Fails the Lucene version lookup the engine performs while planning a sub-batch, i.e. before any sequence
+            // number has been consumed for it
+            @Override
+            protected <T> T performActionWithDirectoryReader(
+                Engine.SearcherScope scope,
+                CheckedFunction<DirectoryReader, T, IOException> action
+            ) throws EngineException {
+                if (failNextLookup.compareAndSet(true, false)) {
+                    throw lookupFailure;
+                }
+                return super.performActionWithDirectoryReader(scope, action);
+            }
+        });
+
+        failNextLookup.set(true);
+        BulkItemRequest[] items = { new BulkItemRequest(0, columnarIndexRequest("1")), new BulkItemRequest(1, columnarIndexRequest("2")) };
+        BulkPrimaryExecutionContext context = batchIndexOnPrimary(shard, items);
+
+        assertFalse(context.hasMoreOperationsToExecute());
+        for (BulkItemRequest item : items) {
+            BulkItemResponse response = item.getPrimaryResponse();
+            assertTrue(response.isFailed());
+            assertThat(response.getFailure().getCause(), sameInstance(lookupFailure));
+            assertThat(response.getFailure().getSeqNo(), equalTo(SequenceNumbers.UNASSIGNED_SEQ_NO));
+        }
+
+        // the shard is still healthy and the failed items did not consume sequence numbers
+        BulkItemRequest[] retry = { new BulkItemRequest(0, columnarIndexRequest("1")), new BulkItemRequest(1, columnarIndexRequest("2")) };
+        context = batchIndexOnPrimary(shard, retry);
+        assertFalse(context.hasMoreOperationsToExecute());
+        for (int i = 0; i < retry.length; i++) {
+            BulkItemResponse response = retry[i].getPrimaryResponse();
+            assertFalse(response.isFailed());
+            assertThat(response.getResponse().getResult(), equalTo(DocWriteResponse.Result.CREATED));
+            assertThat(response.getResponse().getSeqNo(), equalTo((long) i));
+        }
+
+        closeShards(shard);
+    }
+
+    public void testBatchIndexOnPrimaryEngineStopFailsRemainingChunks() throws Exception {
+        final EngineException lookupFailure = new EngineException(new ShardId("index", "_na_", 0), "simulated version lookup failure");
+        final AtomicBoolean failNextLookup = new AtomicBoolean();
+        IndexShard shard = newColumnarPrimaryShard(config -> new InternalEngine(config) {
+            // Fails the Lucene version lookup the engine performs while planning a sub-batch, i.e. before any sequence
+            // number has been consumed for it
+            @Override
+            protected <T> T performActionWithDirectoryReader(
+                Engine.SearcherScope scope,
+                CheckedFunction<DirectoryReader, T, IOException> action
+            ) throws EngineException {
+                if (failNextLookup.compareAndSet(true, false)) {
+                    throw lookupFailure;
+                }
+                return super.performActionWithDirectoryReader(scope, action);
+            }
+        });
+
+        // more items than one engine chunk: the engine stops the first chunk while planning its first sub-batch, and the
+        // stop must cover the later chunks too, although the lookups they would need succeed
+        int numDocs = ShardBatchIndexer.BATCH_CHUNK_SIZE + randomIntBetween(1, 32);
+        failNextLookup.set(true);
+        BulkItemRequest[] items = columnarItems(numDocs);
+        BulkPrimaryExecutionContext context = batchIndexOnPrimary(shard, items);
+
+        assertFalse(context.hasMoreOperationsToExecute());
+        for (BulkItemRequest item : items) {
+            BulkItemResponse response = item.getPrimaryResponse();
+            assertTrue("item " + item.id() + " should have failed", response.isFailed());
+            assertThat(response.getFailure().getCause(), sameInstance(lookupFailure));
+            assertThat(response.getFailure().getSeqNo(), equalTo(SequenceNumbers.UNASSIGNED_SEQ_NO));
+        }
+        shard.refresh("test");
+        try (Engine.Searcher searcher = shard.acquireExternalSearcher("test", SplitShardCountSummary.IRRELEVANT)) {
+            assertThat(searcher.getIndexReader().numDocs(), equalTo(0));
+        }
+
+        // the shard is still healthy and no chunk consumed sequence numbers: the retry creates every item from seq# 0
+        BulkItemRequest[] retry = columnarItems(numDocs);
+        context = batchIndexOnPrimary(shard, retry);
+        assertFalse(context.hasMoreOperationsToExecute());
+        for (int i = 0; i < retry.length; i++) {
+            BulkItemResponse response = retry[i].getPrimaryResponse();
+            assertFalse("item " + i + " should not have failed", response.isFailed());
+            assertThat(response.getResponse().getResult(), equalTo(DocWriteResponse.Result.CREATED));
+            assertThat(response.getResponse().getSeqNo(), equalTo((long) i));
+        }
+
+        closeShards(shard);
+    }
+
+    private BulkPrimaryExecutionContext batchIndexOnPrimary(IndexShard shard, BulkItemRequest[] items) throws Exception {
+        BulkShardRequest bulkShardRequest = new BulkShardRequest(
+            shard.shardId(),
+            SplitShardCountSummary.IRRELEVANT,
+            RefreshPolicy.NONE,
+            items
+        );
+        BulkPrimaryExecutionContext context = new BulkPrimaryExecutionContext(bulkShardRequest, shard);
+        try (SourceBatch batch = buildColumnarBatch(items.length)) {
+            PlainActionFuture<Void> future = new PlainActionFuture<>();
+            shardBatchIndexer.performBatchIndexOnPrimary(items, batch, context, future);
+            future.actionGet();
+        }
+        return context;
     }
 
     public void testBatchIndexOnReplicaSingleDoc() throws Exception {
@@ -631,7 +785,7 @@ public class ShardBatchIndexerTests extends IndexShardTestCase {
             assertThat(result.location(), notNullValue());
 
             replica.refresh("test");
-            try (Engine.Searcher searcher = replica.acquireSearcher("test")) {
+            try (Engine.Searcher searcher = replica.acquireExternalSearcher("test", SplitShardCountSummary.IRRELEVANT)) {
                 assertThat(searcher.getIndexReader().numDocs(), equalTo(numDocs));
             }
 
@@ -717,7 +871,7 @@ public class ShardBatchIndexerTests extends IndexShardTestCase {
             }
 
             shard.refresh("test");
-            try (Engine.Searcher searcher = shard.acquireSearcher("test")) {
+            try (Engine.Searcher searcher = shard.acquireExternalSearcher("test", SplitShardCountSummary.IRRELEVANT)) {
                 assertThat(searcher.getIndexReader().numDocs(), equalTo(numDocs));
             }
         }
@@ -818,9 +972,9 @@ public class ShardBatchIndexerTests extends IndexShardTestCase {
 
             PhraseQuery boundaryPhrase = new PhraseQuery("f", "brown", "fox");
 
-            try (Engine.Searcher rowSearcher = rowShard.acquireSearcher("test")) {
+            try (Engine.Searcher rowSearcher = rowShard.acquireExternalSearcher("test", SplitShardCountSummary.IRRELEVANT)) {
                 TopDocs rowHits = rowSearcher.search(boundaryPhrase, 10);
-                try (Engine.Searcher batchSearcher = batchShard.acquireSearcher("test")) {
+                try (Engine.Searcher batchSearcher = batchShard.acquireExternalSearcher("test", SplitShardCountSummary.IRRELEVANT)) {
                     TopDocs batchHits = batchSearcher.search(boundaryPhrase, 10);
                     if (isZeroGap) {
                         assertThat("row path: gap=0 boundary phrase should match", rowHits.totalHits.value(), equalTo(1L));
@@ -832,8 +986,8 @@ public class ShardBatchIndexerTests extends IndexShardTestCase {
                 }
             }
 
-            try (Engine.Searcher rowSearcher = rowShard.acquireSearcher("test")) {
-                try (Engine.Searcher batchSearcher = batchShard.acquireSearcher("test")) {
+            try (Engine.Searcher rowSearcher = rowShard.acquireExternalSearcher("test", SplitShardCountSummary.IRRELEVANT)) {
+                try (Engine.Searcher batchSearcher = batchShard.acquireExternalSearcher("test", SplitShardCountSummary.IRRELEVANT)) {
                     for (String term : new String[] { "quick", "fox" }) {
                         int rowPos = firstPosition(rowSearcher, "f", term);
                         int batchPos = firstPosition(batchSearcher, "f", term);
@@ -894,5 +1048,320 @@ public class ShardBatchIndexerTests extends IndexShardTestCase {
 
             closeShards(shard, replica);
         }
+    }
+
+    // ---------------------------------------------------------------------------------------------------------------------------
+    // Nested documents: the children and the root of a document are indexed in one block
+    // ---------------------------------------------------------------------------------------------------------------------------
+
+    private static final String NESTED_COLUMNAR_MAPPING = """
+        {
+          "dynamic": "strict",
+          "properties": {
+            "@timestamp": { "type": "date" },
+            "host": { "type": "keyword" },
+            "comments": {
+              "type": "nested",
+              "properties": {
+                "author": { "type": "keyword" },
+                "votes": { "type": "long" }
+              }
+            }
+          }
+        }""";
+
+    private IndexShard newNestedShard(boolean primary, IndexMode mode) throws IOException {
+        Settings settings = Settings.builder().put(COLUMNAR_SETTINGS).put(IndexSettings.MODE.getKey(), mode.getName()).build();
+        IndexMetadata metadata = IndexMetadata.builder("index")
+            .putMapping(NESTED_COLUMNAR_MAPPING)
+            .settings(settings)
+            .primaryTerm(0, 1)
+            .build();
+        IndexShard shard = newShard(new ShardId(metadata.getIndex(), 0), primary, "n1", metadata, null);
+        trackedShards.add(shard);
+        if (primary) {
+            recoverShardFromStore(shard);
+        } else {
+            recoveryEmptyReplica(shard, true);
+        }
+        return shard;
+    }
+
+    private IndexShard newNestedPrimaryShard(IndexMode mode, EngineFactory engineFactory) throws IOException {
+        Settings settings = Settings.builder().put(COLUMNAR_SETTINGS).put(IndexSettings.MODE.getKey(), mode.getName()).build();
+        IndexMetadata metadata = IndexMetadata.builder("index")
+            .putMapping(NESTED_COLUMNAR_MAPPING)
+            .settings(settings)
+            .primaryTerm(0, 1)
+            .build();
+        ShardRouting routing = shardRoutingBuilder(new ShardId(metadata.getIndex(), 0), "n1", true, ShardRoutingState.INITIALIZING)
+            .withRecoverySource(RecoverySource.EmptyStoreRecoverySource.INSTANCE)
+            .build();
+        IndexShard shard = newShard(routing, null, metadata, null, engineFactory);
+        trackedShards.add(shard);
+        recoverShardFromStore(shard);
+        return shard;
+    }
+
+    /** A document with {@code children} comments. */
+    private static String nestedSource(String host, int children) {
+        StringBuilder comments = new StringBuilder();
+        for (int c = 0; c < children; c++) {
+            comments.append(c == 0 ? "" : ",").append("{\"author\":\"author-").append(c).append("\",\"votes\":").append(c).append("}");
+        }
+        return "{\"@timestamp\":\"2025-01-01T00:00:00Z\",\"host\":\""
+            + host
+            + "\""
+            + (children > 0 ? ",\"comments\":[" + comments + "]" : "")
+            + "}";
+    }
+
+    private static BulkItemRequest[] itemsFor(List<String> ids) {
+        BulkItemRequest[] items = new BulkItemRequest[ids.size()];
+        for (int i = 0; i < items.length; i++) {
+            items[i] = new BulkItemRequest(i, new IndexRequest("index").id(ids.get(i)));
+        }
+        return items;
+    }
+
+    private static EscfBatch encode(List<String> sources) throws IOException {
+        return EscfEncoder.encode(sources.stream().<BytesReference>map(BytesArray::new).toList(), XContentType.JSON);
+    }
+
+    /** Indexes the documents with the batch path on the primary, and asserts that the whole batch was taken by it. */
+    private void indexNestedOnPrimary(IndexShard shard, BulkItemRequest[] items, EscfBatch batch) throws Exception {
+        BulkShardRequest bulkShardRequest = new BulkShardRequest(
+            shard.shardId(),
+            SplitShardCountSummary.IRRELEVANT,
+            RefreshPolicy.NONE,
+            items
+        );
+        BulkPrimaryExecutionContext context = new BulkPrimaryExecutionContext(bulkShardRequest, shard);
+        PlainActionFuture<Void> future = new PlainActionFuture<>();
+        shardBatchIndexer.performBatchIndexOnPrimary(items, batch, context, future);
+        future.actionGet();
+        assertFalse("the batch path must take documents with nested values", context.hasMoreOperationsToExecute());
+        for (BulkItemRequest item : items) {
+            assertFalse(item.getPrimaryResponse().isFailed());
+        }
+    }
+
+    /**
+     * Reads the live Lucene documents of {@code shard} and asserts that they are blocks of the children, then their root, in which the
+     * children and the root have the sequence number of the root, and only the root has a primary term. The live blocks must be exactly
+     * {@code expectedChildren}, which maps the sequence number of each live document to its number of children.
+     */
+    private static void assertBlocks(IndexShard shard, Map<Long, Integer> expectedChildren) throws IOException {
+        shard.refresh("test");
+        final Map<Long, Integer> liveChildren = new HashMap<>();
+        int roots = 0;
+        int children = 0;
+        try (Engine.Searcher searcher = shard.acquireExternalSearcher("test", SplitShardCountSummary.IRRELEVANT)) {
+            for (LeafReaderContext leaf : searcher.getIndexReader().leaves()) {
+                LeafReader reader = leaf.reader();
+                Bits liveDocs = reader.getLiveDocs();
+                NumericDocValues seqNos = reader.getNumericDocValues("_seq_no");
+                NumericDocValues versions = reader.getNumericDocValues("_version");
+                NumericDocValues primaryTerms = reader.getNumericDocValues("_primary_term");
+                int pendingChildren = 0;
+                long pendingSeqNo = -1;
+                for (int doc = 0; doc < reader.maxDoc(); doc++) {
+                    if (liveDocs != null && liveDocs.get(doc) == false) {
+                        continue;
+                    }
+                    assertTrue("doc " + doc + " has a _seq_no", seqNos.advanceExact(doc));
+                    assertTrue("doc " + doc + " has a _version", versions.advanceExact(doc));
+                    final long seqNo = seqNos.longValue();
+                    final boolean root = primaryTerms.advanceExact(doc);
+                    if (root) {
+                        assertThat(
+                            "the children before a root have its sequence number",
+                            pendingChildren == 0 || pendingSeqNo == seqNo,
+                            equalTo(true)
+                        );
+                        assertNull("two live blocks with seqNo [" + seqNo + "]", liveChildren.put(seqNo, pendingChildren));
+                        roots++;
+                        pendingChildren = 0;
+                    } else {
+                        pendingSeqNo = pendingChildren == 0 ? seqNo : pendingSeqNo;
+                        assertThat("the children of one block share a sequence number", seqNo, equalTo(pendingSeqNo));
+                        pendingChildren++;
+                        children++;
+                    }
+                }
+                assertThat("a block does not end with children", pendingChildren, equalTo(0));
+            }
+            assertThat(searcher.getIndexReader().numDocs(), equalTo(roots + children));
+        }
+        assertThat("the live blocks, by seqNo of the root and number of children", liveChildren, equalTo(expectedChildren));
+    }
+
+    /** The expected blocks of documents that got the sequence numbers 0, 1, ... in order. */
+    private static Map<Long, Integer> blocksInOrder(int[] children) {
+        final Map<Long, Integer> blocks = new HashMap<>();
+        for (int seqNo = 0; seqNo < children.length; seqNo++) {
+            blocks.put((long) seqNo, children[seqNo]);
+        }
+        return blocks;
+    }
+
+    private static List<String> idsUpTo(int n) {
+        List<String> ids = new ArrayList<>();
+        for (int i = 0; i < n; i++) {
+            ids.add("doc-" + i);
+        }
+        return ids;
+    }
+
+    public void testBatchIndexNestedOnPrimaryWritesBlocks() throws Exception {
+        // logsdb_columnar has an index sort, which makes Lucene need the parent field of the blocks
+        IndexShard shard = newNestedShard(true, randomFrom(IndexMode.COLUMNAR, IndexMode.LOGSDB_COLUMNAR));
+        int numDocs = randomIntBetween(2, 12);
+        int[] children = new int[numDocs];
+        List<String> sources = new ArrayList<>();
+        for (int i = 0; i < numDocs; i++) {
+            children[i] = randomIntBetween(0, 3);
+            sources.add(nestedSource("host-" + i, children[i]));
+        }
+        children[0] = randomIntBetween(1, 3);
+        sources.set(0, nestedSource("host-0", children[0]));
+
+        try (EscfBatch batch = encode(sources)) {
+            indexNestedOnPrimary(shard, itemsFor(idsUpTo(numDocs)), batch);
+        }
+        assertBlocks(shard, blocksInOrder(children));
+        closeShards(shard);
+    }
+
+    public void testBatchIndexNestedUpdateReplacesTheWholeBlock() throws Exception {
+        IndexShard shard = newNestedShard(true, randomFrom(IndexMode.COLUMNAR, IndexMode.LOGSDB_COLUMNAR));
+        try (EscfBatch batch = encode(List.of(nestedSource("a", 3), nestedSource("b", 2)))) {
+            indexNestedOnPrimary(shard, itemsFor(List.of("a", "b")), batch);
+        }
+        assertBlocks(shard, Map.of(0L, 3, 1L, 2));
+
+        // an update with fewer children, then with none: the children of the old version must not stay behind
+        try (EscfBatch batch = encode(List.of(nestedSource("a", 1)))) {
+            indexNestedOnPrimary(shard, itemsFor(List.of("a")), batch);
+        }
+        // the update of a got seqNo 2, so the block of seqNo 0 is gone
+        assertBlocks(shard, Map.of(1L, 2, 2L, 1));
+        try (EscfBatch batch = encode(List.of(nestedSource("a", 0)))) {
+            indexNestedOnPrimary(shard, itemsFor(List.of("a")), batch);
+        }
+        assertBlocks(shard, Map.of(1L, 2, 3L, 0));
+        closeShards(shard);
+    }
+
+    public void testBatchIndexNestedThenDeleteLeavesNoChildren() throws Exception {
+        IndexShard shard = newNestedShard(true, randomFrom(IndexMode.COLUMNAR, IndexMode.LOGSDB_COLUMNAR));
+        try (EscfBatch batch = encode(List.of(nestedSource("a", 3), nestedSource("b", 2)))) {
+            indexNestedOnPrimary(shard, itemsFor(List.of("a", "b")), batch);
+        }
+        deleteDoc(shard, "a");
+        shard.refresh("test");
+        try (Engine.Searcher searcher = shard.acquireExternalSearcher("test", SplitShardCountSummary.IRRELEVANT)) {
+            assertThat("only b and its 2 children are left", searcher.getIndexReader().numDocs(), equalTo(3));
+        }
+        assertBlocks(shard, Map.of(1L, 2));
+        closeShards(shard);
+    }
+
+    public void testBatchIndexNestedOnReplica() throws Exception {
+        IndexMode mode = randomFrom(IndexMode.COLUMNAR, IndexMode.LOGSDB_COLUMNAR);
+        IndexShard primary = newNestedShard(true, mode);
+        IndexShard replica = newNestedShard(false, mode);
+        int[] children = new int[] { 2, 0, 3 };
+        try (EscfBatch batch = encode(List.of(nestedSource("a", 2), nestedSource("b", 0), nestedSource("c", 3)))) {
+            BulkItemRequest[] items = itemsFor(List.of("a", "b", "c"));
+            indexNestedOnPrimary(primary, items, batch);
+            ShardBatchIndexer.ReplicaBatchResult result = shardBatchIndexer.performBatchIndexOnReplica(items, batch, replica);
+            assertThat("the replica takes the whole batch", result.processedItems(), equalTo(3));
+        }
+        assertBlocks(primary, blocksInOrder(children));
+        assertBlocks(replica, blocksInOrder(children));
+        closeShards(primary, replica);
+    }
+
+    public void testBatchIndexedNestedDocumentsAreReplayedFromTheTranslog() throws Exception {
+        IndexMode mode = randomFrom(IndexMode.COLUMNAR, IndexMode.LOGSDB_COLUMNAR);
+        IndexShard shard = newNestedShard(true, mode);
+        int[] children = new int[] { 2, 0, 3 };
+        try (EscfBatch batch = encode(List.of(nestedSource("a", 2), nestedSource("b", 0), nestedSource("c", 3)))) {
+            indexNestedOnPrimary(shard, itemsFor(List.of("a", "b", "c")), batch);
+        }
+        assertBlocks(shard, blocksInOrder(children));
+        // closed without a flush, so that the new shard replays the translog, which holds the batch as one row for each document
+        IndexShard recovered = reinitShard(shard);
+        trackedShards.add(recovered);
+        recoverShardFromStore(recovered);
+        assertBlocks(recovered, blocksInOrder(children));
+        closeShards(recovered);
+    }
+
+    public void testBatchIndexNestedReservesTheChildrenAgainstTheDocumentLimit() throws Exception {
+        // The limit is 6 documents. a, b and c reserve 3, 1 and 4 documents, so c does not fit. If a document only reserved itself,
+        // the three would reserve 3 and c would be indexed.
+        IndexShard shard = newNestedPrimaryShard(randomFrom(IndexMode.COLUMNAR, IndexMode.LOGSDB_COLUMNAR), new MaxDocsEngineFactory(6));
+        BulkItemRequest[] items = itemsFor(List.of("a", "b", "c"));
+        try (EscfBatch batch = encode(List.of(nestedSource("a", 2), nestedSource("b", 0), nestedSource("c", 3)))) {
+            BulkShardRequest bulkShardRequest = new BulkShardRequest(
+                shard.shardId(),
+                SplitShardCountSummary.IRRELEVANT,
+                RefreshPolicy.NONE,
+                items
+            );
+            PlainActionFuture<Void> future = new PlainActionFuture<>();
+            shardBatchIndexer.performBatchIndexOnPrimary(items, batch, new BulkPrimaryExecutionContext(bulkShardRequest, shard), future);
+            future.actionGet();
+        }
+        assertFalse(items[0].getPrimaryResponse().isFailed());
+        assertFalse(items[1].getPrimaryResponse().isFailed());
+        assertTrue(items[2].getPrimaryResponse().isFailed());
+        assertThat(
+            items[2].getPrimaryResponse().getFailure().getMessage(),
+            containsString("Number of documents in the shard cannot exceed [6]")
+        );
+        assertBlocks(shard, Map.of(0L, 2, 1L, 0));
+        closeShards(shard);
+    }
+
+    public void testBatchIndexNestedUpdateOnReplicaInOrder() throws Exception {
+        assertNestedUpdateOnReplica(true);
+    }
+
+    public void testBatchIndexNestedUpdateOnReplicaOutOfOrder() throws Exception {
+        assertNestedUpdateOnReplica(false);
+    }
+
+    /**
+     * An update with fewer children reaches the replica after the document it replaces, which the replica indexes as an update of the
+     * whole block, or before it, which the replica indexes as a stale operation. Either way only the block of the update stays live.
+     */
+    private void assertNestedUpdateOnReplica(boolean inOrder) throws Exception {
+        IndexMode mode = randomFrom(IndexMode.COLUMNAR, IndexMode.LOGSDB_COLUMNAR);
+        IndexShard primary = newNestedShard(true, mode);
+        IndexShard replica = newNestedShard(false, mode);
+        BulkItemRequest[] original = itemsFor(List.of("a"));
+        BulkItemRequest[] update = itemsFor(List.of("a"));
+        try (
+            EscfBatch originalBatch = encode(List.of(nestedSource("a", 3)));
+            EscfBatch updateBatch = encode(List.of(nestedSource("a", 1)))
+        ) {
+            indexNestedOnPrimary(primary, original, originalBatch);
+            indexNestedOnPrimary(primary, update, updateBatch);
+            // the replication action hands the replica the highest seqNo of an update or a delete of the primary
+            replica.advanceMaxSeqNoOfUpdatesOrDeletes(primary.getMaxSeqNoOfUpdatesOrDeletes());
+            if (inOrder) {
+                assertThat(shardBatchIndexer.performBatchIndexOnReplica(original, originalBatch, replica).processedItems(), equalTo(1));
+                assertThat(shardBatchIndexer.performBatchIndexOnReplica(update, updateBatch, replica).processedItems(), equalTo(1));
+            } else {
+                assertThat(shardBatchIndexer.performBatchIndexOnReplica(update, updateBatch, replica).processedItems(), equalTo(1));
+                assertThat(shardBatchIndexer.performBatchIndexOnReplica(original, originalBatch, replica).processedItems(), equalTo(1));
+            }
+        }
+        assertBlocks(primary, Map.of(1L, 1));
+        assertBlocks(replica, Map.of(1L, 1));
+        closeShards(primary, replica);
     }
 }

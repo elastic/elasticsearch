@@ -8,6 +8,7 @@
 package org.elasticsearch.xpack.esql.qa.multi_node;
 
 import org.elasticsearch.test.cluster.ElasticsearchCluster;
+import org.elasticsearch.test.cluster.FeatureFlag;
 import org.elasticsearch.test.cluster.local.LocalClusterConfigProvider;
 import org.elasticsearch.test.cluster.local.LocalClusterSpecBuilder;
 import org.elasticsearch.test.cluster.local.distribution.DistributionType;
@@ -26,12 +27,14 @@ public class Clusters {
     public static ElasticsearchCluster testCluster(Path csvDataPath, LocalClusterConfigProvider configProvider, boolean shared) {
         LocalClusterSpecBuilder<ElasticsearchCluster> cluster = ElasticsearchCluster.local()
             .distribution(DistributionType.DEFAULT)
+            .feature(FeatureFlag.ESQL_NESTED)
             .nodes(2)
             .setting("xpack.security.enabled", "false")
             .setting("xpack.license.self_generated.type", "trial")
             .setting("path.repo", csvDataPath::toString)
             .setting("esql.external.local_allowed_paths", csvDataPath::toString)
-            // Federation is only on by default in snapshot builds; the EXTERNAL and dataset specs run here need it on.
+            // Pinned so the external data source and dataset specs run here do not depend on the default, which is off
+            // on a stateless release build.
             .setting(Federation.FEDERATION_ENABLED.getKey(), "true")
             .configFile("user-agent/custom-regexes.yml", Resource.fromClasspath("custom-regexes.yml"))
             .configFile("ingest-geoip/GeoLite2-City.mmdb", Resource.fromClasspath("GeoLite2-City.mmdb"))

@@ -1,11 +1,18 @@
-import type { FailureKind, FlakinessReport } from "./junit-reports-analyzer.ts";
+import type { FailureKind, FlakinessReport, TestSummary } from "./junit-reports-analyzer.ts";
 
 // Buildkite rejects annotation bodies larger than ~1 MiB.
 const MAX_FAILING_ROWS = 100;
 const MAX_EXAMPLE_MESSAGES = 25;
 const MAX_MESSAGE_CHARS = 400;
+const MAX_TEMP_DIR_EXHAUSTED_CLASSES = 10;
+const MAX_ITERATION_DEPENDENT_NAMES = 10;
 const MAX_ANNOTATION_BYTES = 900_000;
 const TRUNCATION_MARKER = "\n\n_Annotation truncated to stay under the Buildkite size limit._";
+
+// Shown on any report with a flakiness found.
+// Placed right under the heading so truncation of a large report can never cut it off.
+export const CONTACT_NOTE =
+  "> If you think this result is wrong - contact #es-core-infra.";
 
 function truncateMessage(msg: string): string {
   return msg.length <= MAX_MESSAGE_CHARS ? msg : `${msg.slice(0, MAX_MESSAGE_CHARS)}…`;
@@ -22,11 +29,32 @@ function summarizeKinds(kinds: FailureKind[]): string {
   return [...counts.entries()].map(([k, n]) => (n > 1 ? `${k} x${n}` : k)).join(", ");
 }
 
+// Names the rows of a table that look broken by state an earlier iteration left behind, or nothing.
+function iterationDependentNote(rows: TestSummary[]): string[] {
+  const flagged = rows.filter((t) => t.iterationDependent === true);
+  if (flagged.length === 0) return [];
+  const shown = flagged.slice(0, MAX_ITERATION_DEPENDENT_NAMES).map((t) => `> - \`${t.className}.${t.method}\``);
+  if (flagged.length > shown.length) {
+    shown.push(`> - and ${flagged.length - shown.length} more`);
+  }
+  return [
+    "",
+    "> In each run, these tests passed their first iteration and never passed again:",
+    ...shown,
+    ">",
+    "> That usually means a test leaves something behind, such as an index or a static field, and is broken rather than flaky. Running it with `-Dtests.iters=2` should reproduce the failure.",
+  ];
+}
+
 export function renderMarkdown(report: FlakinessReport, buildFailed = false, inputProblems: string[] = []): string {
   const { totals } = report;
   const lines: string[] = [];
   lines.push("## Flakiness summary");
   lines.push("");
+  if (totals.realFailures > 0) {
+    lines.push(CONTACT_NOTE);
+    lines.push("");
+  }
   // The compile phase failed, so every batch was skipped and the
   // totals below are all zero. Explain that up front so the run does not read
   // as a clean pass.
@@ -48,32 +76,70 @@ export function renderMarkdown(report: FlakinessReport, buildFailed = false, inp
   lines.push(`- Iterations attempted: ${totals.iterations}`);
   lines.push(`- Successful cases: ${totals.successfulCases}`);
   lines.push(`- Real failures: ${totals.realFailures}`);
+  if (totals.exemptedFailures > 0) {
+    lines.push(`- Exempted failures: ${totals.exemptedFailures} (tests on the non-blocking list; they do not fail the build)`);
+  }
   lines.push(`- Suite-timeout markers (informational): ${totals.suiteTimeoutMarkers}`);
+  if (totals.tempDirExhaustedMarkers > 0) {
+    const classes = report.tempDirExhaustedClasses;
+    const shown = classes.slice(0, MAX_TEMP_DIR_EXHAUSTED_CLASSES).map((c) => `\`${c}\``);
+    if (classes.length > shown.length) {
+      shown.push(`${classes.length - shown.length} more`);
+    }
+    lines.push(
+      `- Iterations not completed: ${totals.tempDirExhaustedMarkers} in ${shown.join(", ")} (Lucene temp dir limit hit, not counted as failures)`
+    );
+  }
   lines.push("");
 
   // Most-flaky first, so truncation drops the least-failing tests.
   const failing = report.perTest.filter((t) => t.failures > 0).sort((a, b) => b.failures - a.failures);
-  if (failing.length > 0) {
-    const shownRows = failing.slice(0, MAX_FAILING_ROWS);
+  const real = failing.filter((t) => t.exemptReason === undefined);
+  const exempted = failing.filter((t) => t.exemptReason !== undefined);
+  const realRows = real.slice(0, MAX_FAILING_ROWS);
+  const exemptedRows = exempted.slice(0, MAX_FAILING_ROWS);
 
+  if (realRows.length > 0) {
     lines.push("### Failures by test");
     lines.push("| Class | Method | Pass | Fail | Kinds |");
     lines.push("| --- | --- | ---: | ---: | --- |");
-    for (const t of shownRows) {
+    for (const t of realRows) {
       lines.push(`| ${t.className} | ${t.method} | ${t.passes} | ${t.failures} | ${summarizeKinds(t.failureKinds)} |`);
     }
-    if (failing.length > shownRows.length) {
+    if (real.length > realRows.length) {
       lines.push("");
       lines.push(
-        `_Showing ${shownRows.length} of ${failing.length} failing tests; full data in the flakiness-outcomes.json artifact and job logs._`
+        `_Showing ${realRows.length} of ${real.length} failing tests; full data in the flakiness-outcomes.json artifact and job logs._`
       );
     }
-    lines.push("");
+    lines.push(...iterationDependentNote(realRows));
+  } else {
+    lines.push("_No real failures recorded._");
+  }
 
+  if (exemptedRows.length > 0) {
+    lines.push("");
+    lines.push("### Non-blocking failures");
+    lines.push("| Class | Method | Pass | Fail | Reason |");
+    lines.push("| --- | --- | ---: | ---: | --- |");
+    for (const t of exemptedRows) {
+      lines.push(`| ${t.className} | ${t.method} | ${t.passes} | ${t.failures} | ${t.exemptReason} |`);
+    }
+    if (exempted.length > exemptedRows.length) {
+      lines.push("");
+      lines.push(`_Showing ${exemptedRows.length} of ${exempted.length} failing tests on the non-blocking list; see job logs._`);
+    }
+    lines.push(...iterationDependentNote(exemptedRows));
+  }
+
+  // Real failures first, so the message cap drops exempted examples before real ones.
+  const exampleRows = [...realRows, ...exemptedRows];
+  if (exampleRows.length > 0) {
+    lines.push("");
     lines.push("### Example failure messages");
     let shownMessages = 0;
     let omittedMessages = 0;
-    for (const t of shownRows) {
+    for (const t of exampleRows) {
       for (const ex of t.exampleFailures) {
         if (shownMessages >= MAX_EXAMPLE_MESSAGES) {
           omittedMessages += 1;
@@ -87,8 +153,6 @@ export function renderMarkdown(report: FlakinessReport, buildFailed = false, inp
       lines.push("");
       lines.push(`_${omittedMessages} further example message(s) omitted; see job logs._`);
     }
-  } else {
-    lines.push("_No real failures recorded._");
   }
 
   const body = lines.join("\n");
@@ -105,7 +169,10 @@ export function severity(
   // ran), so it is a warning (orange), not an error - and never a false-green.
   if (buildFailed) return "warning";
   if (report.totals.realFailures > 0) return "error";
+  // Not a success: a listed test did fail, and the list is meant to stay short.
+  if (report.totals.exemptedFailures > 0) return "warning";
   if (report.totals.suiteTimeoutMarkers > 0) return "warning";
+  if (report.totals.tempDirExhaustedMarkers > 0) return "warning";
   // An incomplete report must not read as a clean pass.
   if (inputProblems.length > 0) return "warning";
   return "success";

@@ -7,6 +7,7 @@
 
 package org.elasticsearch.xpack.stateless.engine.translog;
 
+import org.apache.logging.log4j.Level;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.apache.lucene.store.AlreadyClosedException;
@@ -202,6 +203,9 @@ public class TranslogReplicatorReader implements Translog.Snapshot {
             } catch (NoSuchFileException e) {
                 // It is possible for an indexing shard to delete a file since we listed files. This is valid as it is possible this file
                 // was not related to the shard we are recovering. Just proceed to read the next file.
+                // (Note that in case the translog file is modified while we are reading it, we intentionally
+                // throw `BlobVersionMismatchException` instead of `NoSuchFileException`, so the exception is not caught here and the
+                // recovery fails.)
                 logger.debug(
                     format("listed translog [%s] not found while searching for shard directory, moving to next file", translogGeneration),
                     e
@@ -326,30 +330,34 @@ public class TranslogReplicatorReader implements Translog.Snapshot {
         var blobCount = blobsToRead.size();
         var blobSizeInBytes = ByteSizeValue.of(blobsToRead.stream().mapToLong(BlobMetadata::length).sum(), ByteSizeUnit.BYTES);
 
-        if (translogReplayTime.compareTo(SIXTY_SECONDS_SLOW_RECOVERY_THRESHOLD) >= 0) {
-            logger.warn(
-                "[{}] slow stateless translog recovery [translogRecoveryStartFile={}, blobsToRead_count={}, blobsToRead_first={}, "
-                    + "blobsToRead_last={}, networkTime={}, blobsToRead_bytes={}, filesWithShardOperations={}, operationsRead={}, "
-                    + "operationBytesRead={}, indexOperationsProcessed={}, indexOperationsWithIdProcessed={}, "
-                    + "deleteOperationsProcessed={}, noOpOperationsProcessed={}, unreferencedBlobCount={}, unreferencedBlobSizeInBytes={}]",
-                translogReplayTime,
-                translogRecoveryStartFile,
-                blobCount,
-                blobCount > 0 ? blobsToRead.get(0).name() : "N/A",
-                blobCount > 0 ? blobsToRead.get(blobCount - 1).name() : "N/A",
-                networkTime,
-                blobSizeInBytes,
-                filesWithShardOperations,
-                operationsRead,
-                ByteSizeValue.of(operationBytesRead, ByteSizeUnit.BYTES),
-                indexOperationsProcessed,
-                indexOperationsWithIDProcessed,
-                deleteOperationsProcessed,
-                noOpOperationsProcessed,
-                unreferencedBlobCount,
-                unreferencedBlobSizeInBytes
-            );
-        }
+        var isSlow = translogReplayTime.compareTo(SIXTY_SECONDS_SLOW_RECOVERY_THRESHOLD) >= 0;
+        logger.log(
+            isSlow ? Level.WARN : Level.INFO,
+            "[{}] {}stateless translog recovery took [{}] [fromSeqNo={}, toSeqNo={}, translogRecoveryStartFile={}, blobsToRead_count={}, "
+                + "blobsToRead_first={}, blobsToRead_last={}, networkTime={}, blobsToRead_bytes={}, filesWithShardOperations={}, "
+                + "operationsRead={}, operationBytesRead={}, indexOperationsProcessed={}, indexOperationsWithIdProcessed={}, "
+                + "deleteOperationsProcessed={}, noOpOperationsProcessed={}, unreferencedBlobCount={}, unreferencedBlobSizeInBytes={}]",
+            shardId,
+            isSlow ? "slow " : "",
+            translogReplayTime,
+            fromSeqNo,
+            toSeqNo,
+            translogRecoveryStartFile,
+            blobCount,
+            blobCount > 0 ? blobsToRead.get(0).name() : "N/A",
+            blobCount > 0 ? blobsToRead.get(blobCount - 1).name() : "N/A",
+            networkTime,
+            blobSizeInBytes,
+            filesWithShardOperations,
+            operationsRead,
+            ByteSizeValue.of(operationBytesRead, ByteSizeUnit.BYTES),
+            indexOperationsProcessed,
+            indexOperationsWithIDProcessed,
+            deleteOperationsProcessed,
+            noOpOperationsProcessed,
+            unreferencedBlobCount,
+            unreferencedBlobSizeInBytes
+        );
 
         translogRecoveryMetrics.getTranslogReplayTimeHistogram().record(translogReplayTime.millis());
         translogRecoveryMetrics.getTranslogFilesNetworkTimeHistogram().record(networkTime.millis());

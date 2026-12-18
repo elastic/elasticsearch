@@ -14,7 +14,6 @@ import org.elasticsearch.action.search.MultiSearchResponse;
 import org.elasticsearch.action.search.SearchRequest;
 import org.elasticsearch.action.search.SearchResponse;
 import org.elasticsearch.action.search.ShardSearchFailure;
-import org.elasticsearch.common.util.CollectionUtils;
 import org.elasticsearch.index.query.BoolQueryBuilder;
 import org.elasticsearch.index.query.QueryBuilder;
 import org.elasticsearch.search.SearchHit;
@@ -45,6 +44,7 @@ import java.util.Collections;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Set;
+import java.util.function.Function;
 
 import static org.elasticsearch.index.query.QueryBuilders.boolQuery;
 import static org.elasticsearch.xpack.ql.execution.search.extractor.AbstractFieldHitExtractor.MultiValueSupport.FULL;
@@ -59,13 +59,16 @@ public final class RuntimeUtils {
     public static ActionListener<SearchResponse> searchLogListener(
         ActionListener<SearchResponse> listener,
         Logger log,
-        boolean allowPartialResults
+        boolean allowPartialResults,
+        Function<SearchResponse, List<ShardSearchFailure>> failureExtractor
     ) {
         return listener.delegateFailureAndWrap((delegate, response) -> {
-            ShardSearchFailure[] failures = response.getShardFailures();
-            if (CollectionUtils.isEmpty(failures) == false && allowPartialResults == false) {
-                delegate.onFailure(new EqlIllegalArgumentException(failures[0].reason(), failures[0].getCause()));
-                return;
+            if (allowPartialResults == false) {
+                List<ShardSearchFailure> failures = failureExtractor.apply(response);
+                if (failures.isEmpty() == false) {
+                    delegate.onFailure(new EqlIllegalArgumentException(failures.getFirst().reason(), failures.getFirst().getCause()));
+                    return;
+                }
             }
             if (log.isTraceEnabled()) {
                 logSearchResponse(response, log);
@@ -77,7 +80,8 @@ public final class RuntimeUtils {
     public static ActionListener<MultiSearchResponse> multiSearchLogListener(
         ActionListener<MultiSearchResponse> listener,
         boolean allowPartialSearchResults,
-        Logger log
+        Logger log,
+        Function<SearchResponse, List<ShardSearchFailure>> failureExtractor
     ) {
         return listener.delegateFailureAndWrap((delegate, items) -> {
             for (MultiSearchResponse.Item item : items) {
@@ -86,9 +90,9 @@ public final class RuntimeUtils {
 
                 if (failure == null) {
                     if (allowPartialSearchResults == false) {
-                        ShardSearchFailure[] failures = response.getShardFailures();
-                        if (CollectionUtils.isEmpty(failures) == false) {
-                            failure = new EqlIllegalArgumentException(failures[0].reason(), failures[0].getCause());
+                        List<ShardSearchFailure> failures = failureExtractor.apply(response);
+                        if (failures.isEmpty() == false) {
+                            failure = new EqlIllegalArgumentException(failures.getFirst().reason(), failures.getFirst().getCause());
                         }
                     }
                 }

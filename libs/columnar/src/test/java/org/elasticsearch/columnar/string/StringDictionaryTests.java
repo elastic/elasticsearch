@@ -10,12 +10,11 @@
 package org.elasticsearch.columnar.string;
 
 import org.apache.lucene.search.DocIdSetIterator;
-import org.apache.lucene.store.ByteArrayDataInput;
-import org.apache.lucene.store.ByteArrayDataOutput;
 import org.apache.lucene.store.Directory;
 import org.apache.lucene.store.IOContext;
 import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.columnar.ColumNARDocValuesFormat;
+import org.elasticsearch.columnar.ColumnarTestUtils;
 import org.elasticsearch.columnar.FormatVersion;
 import org.elasticsearch.columnar.substrate.ChunkCodec;
 import org.elasticsearch.columnar.substrate.ColumnIterator;
@@ -181,6 +180,43 @@ public class StringDictionaryTests extends ColumnarStringTestCase {
             assertThat("some slot was named", named, greaterThan(0));
             assertEquals("the escape count is what the column recorded", escapes, (int) reader.escapeCount());
             assertEquals("the null count is what the column recorded", nulls, (int) reader.numNullSlots());
+        });
+    }
+
+    /**
+     * The survey's term table cannot hold a value longer than 32766 bytes, so such a value is never given an ordinal. It has to
+     * escape and read back whole. That is the longest value the table takes and the shortest it cannot.
+     */
+    public void testValuesLongerThanTheTermTableCanHoldEscape() throws IOException {
+        final String[] terms = { "DEBUG", "ERROR", "INFO", "TRACE", "WARN" };
+        final int longestTerm = 32_766;
+        final BytesRef atLimit = new BytesRef("a".repeat(longestTerm));
+        final BytesRef justOver = new BytesRef("b".repeat(longestTerm + 1));
+        final BytesRef wellOver = new BytesRef("c".repeat(40_000));
+        final BytesRef[][] docSlots = new BytesRef[between(400, 1200)][];
+        for (int d = 0; d < docSlots.length; d++) {
+            docSlots[d] = new BytesRef[] { switch (d % 11) {
+                case 3 -> atLimit;
+                case 5 -> justOver;
+                case 7 -> wellOver;
+                default -> new BytesRef(terms[d % terms.length]);
+            } };
+        }
+        withColumn(docSlots, randomValidBlockSize(), randomChunkCodec(), randomTargetChunkBytes(), ROOMY, (metadata, reader) -> {
+            final StringColumnMetadata.Dictionary dictionary = dictionaryOf(metadata);
+            final DictionaryStringColumnReader column = (DictionaryStringColumnReader) reader;
+            assertTrue("expected the long values to have escaped", dictionary.hasEscapes());
+            for (int d = 0; d < docSlots.length; d++) {
+                final BytesRef value = reader.valueAt(reader.firstValueAddress(d));
+                assertEquals("doc [" + d + "]", docSlots[d][0], value);
+                if (docSlots[d][0].length > longestTerm) {
+                    assertEquals(
+                        "doc [" + d + "] is too long for the table, so it escapes",
+                        dictionary.escapeOrdinal(),
+                        column.ordinalAt(reader.firstValueAddress(d))
+                    );
+                }
+            }
         });
     }
 
@@ -354,11 +390,12 @@ public class StringDictionaryTests extends ColumnarStringTestCase {
     }
 
     private static StringColumnMetadata roundTrip(final StringColumnMetadata metadata, final int maxDoc) throws IOException {
+        final FormatVersion version = ColumnarTestUtils.writeVersionFor(metadata.hasNullSlots());
         final byte[] buffer = new byte[1 << 16];
         final org.apache.lucene.store.ByteArrayDataOutput out = new org.apache.lucene.store.ByteArrayDataOutput(buffer);
-        metadata.writeTo(out);
+        metadata.writeTo(out, version);
         final org.apache.lucene.store.ByteArrayDataInput in = new org.apache.lucene.store.ByteArrayDataInput(buffer, 0, out.getPosition());
-        return StringColumnMetadata.readFrom(in, Math.max(maxDoc, 1), org.elasticsearch.columnar.FormatVersion.CURRENT);
+        return StringColumnMetadata.readFrom(in, Math.max(maxDoc, 1), version);
     }
 
     /** A dictionary column's summary terms are its dictionary, so only the counts are stored beside it. */
@@ -379,7 +416,10 @@ public class StringDictionaryTests extends ColumnarStringTestCase {
             new DictionaryPolicy(4096, 0.5, 0.01),
             SummaryPolicy.sized(200),
             ChunkCodec.ZSTD,
-            StringColumnOptions.DEFAULT_SIZES
+            StringColumnOptions.DEFAULT_SIZES,
+            StringColumnOptions.DEFAULT_SINGLE_VALUED,
+            StringColumnOptions.DEFAULT_ENABLE_SKIP_INDEX,
+            StringColumnOptions.DEFAULT_ENABLE_PLAIN_SKIP_INDEX
         );
         withColumn(singleValued(docValues), options, (metadata, reader) -> {
             assertEquals("layout", StringColumnLayout.DICTIONARY, metadata.layout());
@@ -746,11 +786,7 @@ public class StringDictionaryTests extends ColumnarStringTestCase {
             assertEquals("no rank block is recorded when nothing escaped", 0, dictionary.escapeRankBlockSize());
             assertEverySlotReadsBack(docSlots, reader);
 
-            final byte[] buffer = new byte[1 << 16];
-            final ByteArrayDataOutput out = new ByteArrayDataOutput(buffer);
-            metadata.writeTo(out);
-            final ByteArrayDataInput in = new ByteArrayDataInput(buffer, 0, out.getPosition());
-            final StringColumnMetadata read = StringColumnMetadata.readFrom(in, docSlots.length, FormatVersion.CURRENT);
+            final StringColumnMetadata read = roundTrip(metadata, docSlots.length);
             assertEquals("everything after the rank block has to line up", metadata.numValues(), read.numValues());
             assertEquals("layout", metadata.layout(), read.layout());
             assertEquals("dictionary size", dictionary.dictionarySize(), dictionaryOf(read).dictionarySize());
@@ -806,7 +842,10 @@ public class StringDictionaryTests extends ColumnarStringTestCase {
                 escapeRankBlockSize,
                 StringColumnOptions.DEFAULT_SLOT_COUNTS_BLOCK_SIZE,
                 ColumNARDocValuesFormat.MAX_BLOCK_SIZE
-            )
+            ),
+            StringColumnOptions.DEFAULT_SINGLE_VALUED,
+            StringColumnOptions.DEFAULT_ENABLE_SKIP_INDEX,
+            StringColumnOptions.DEFAULT_ENABLE_PLAIN_SKIP_INDEX
         );
     }
 
@@ -860,12 +899,18 @@ public class StringDictionaryTests extends ColumnarStringTestCase {
                             StringColumnOptions.DEFAULT_ESCAPE_RANK_BLOCK_SIZE,
                             StringColumnOptions.DEFAULT_SLOT_COUNTS_BLOCK_SIZE,
                             ColumNARDocValuesFormat.MAX_BLOCK_SIZE
-                        )
+                        ),
+                        StringColumnOptions.DEFAULT_SINGLE_VALUED,
+                        StringColumnOptions.DEFAULT_ENABLE_SKIP_INDEX,
+                        StringColumnOptions.DEFAULT_ENABLE_PLAIN_SKIP_INDEX
                     ),
-                    known,
+                    new Vocabulary.Survey(known),
+                    null,
                     dir,
                     IOContext.DEFAULT,
-                    out.outputs()
+                    out.outputs(),
+                    out.skipIndex(),
+                    ColumNARDocValuesFormat.DEFAULT_BLOCK_WINDOW_SIZE
                 );
             }
             assertEquals("a vocabulary in hand does not make a dictionary", StringColumnLayout.PLAIN, metadata.layout());

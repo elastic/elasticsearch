@@ -27,6 +27,7 @@ import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.UUIDs;
 import org.elasticsearch.common.blobstore.BlobContainer;
 import org.elasticsearch.common.blobstore.BlobPath;
+import org.elasticsearch.common.blobstore.BlobVersionMismatchException;
 import org.elasticsearch.common.bytes.BytesArray;
 import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.hash.MessageDigests;
@@ -75,6 +76,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.OptionalInt;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
@@ -96,13 +98,16 @@ import static org.elasticsearch.repositories.azure.AzureStorageSettings.TIMEOUT_
 import static org.elasticsearch.repositories.blobstore.BlobStoreTestUtil.randomPurpose;
 import static org.elasticsearch.repositories.blobstore.BlobStoreTestUtil.randomRetryingPurpose;
 import static org.elasticsearch.repositories.blobstore.ESBlobStoreRepositoryIntegTestCase.randomBytes;
+import static org.hamcrest.Matchers.aMapWithSize;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.everyItem;
 import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.greaterThanOrEqualTo;
 import static org.hamcrest.Matchers.is;
 import static org.hamcrest.Matchers.lessThan;
 import static org.hamcrest.Matchers.lessThanOrEqualTo;
+import static org.hamcrest.Matchers.matchesRegex;
 
 /**
  * This class tests how a {@link AzureBlobContainer} and its underlying SDK client are retrying requests when reading or writing blobs.
@@ -380,7 +385,9 @@ public class AzureBlobContainerRetriesTests extends AbstractBlobContainerRetries
         logger.info("--> data size: {} ({} blocks, {} last size)", data.length, nbBlocks, data.length % ByteSizeUnit.MB.toIntBytes(1));
 
         final int nbErrors = 2; // we want all requests to fail at least once
-        final AtomicInteger countDownUploads = new AtomicInteger(nbErrors * nbBlocks);
+        // blocks may be staged concurrently, so each block counts its own attempts: the first one fails and any later one succeeds,
+        // also when the client retries a successful upload whose response it did not receive
+        final Map<String, AtomicInteger> uploadAttemptsPerBlock = new ConcurrentHashMap<>();
         final CountDown countDownComplete = new CountDown(nbErrors);
 
         final BlobContainer blobContainer = createBlobContainer(maxRetries);
@@ -394,8 +401,9 @@ public class AzureBlobContainerRetriesTests extends AbstractBlobContainerRetries
                     final String blockId = params.get("blockid");
                     assert Strings.hasText(blockId) == false || AzureFixtureHelper.assertValidBlockId(blockId);
 
-                    if (Strings.hasText(blockId) && (countDownUploads.decrementAndGet() % 2 == 0)) {
-                        logger.info("--> succeeding block {}, countDownUploads: {}", blockId, countDownUploads.get());
+                    if (Strings.hasText(blockId)
+                        && uploadAttemptsPerBlock.computeIfAbsent(blockId, k -> new AtomicInteger()).incrementAndGet() >= nbErrors) {
+                        logger.info("--> succeeding block {}, attempts: {}", blockId, uploadAttemptsPerBlock.get(blockId));
                         blocks.put(blockId, Streams.readFully(exchange.getRequestBody()));
                         exchange.sendResponseHeaders(RestStatus.CREATED.getStatus(), -1);
                         exchange.close();
@@ -478,7 +486,8 @@ public class AzureBlobContainerRetriesTests extends AbstractBlobContainerRetries
                 blobContainer.writeBlob(randomPurpose(), "write_large_blob", stream, data.length, false);
             }
         }
-        assertThat(countDownUploads.get(), equalTo(0));
+        assertThat(uploadAttemptsPerBlock, aMapWithSize(nbBlocks));
+        assertThat(uploadAttemptsPerBlock.values().stream().map(AtomicInteger::get).toList(), everyItem(greaterThanOrEqualTo(nbErrors)));
         assertThat(countDownComplete.isCountedDown(), is(true));
         assertThat(blocks.isEmpty(), is(true));
     }
@@ -716,6 +725,57 @@ public class AzureBlobContainerRetriesTests extends AbstractBlobContainerRetries
             AlreadyClosedException.class,
             () -> Streams.readFully(blobContainer.readBlob(randomRetryingPurpose(), "read_blob_while_store_closes"))
         );
+    }
+
+    public void testContentsChangeWhileStreaming() throws Exception {
+        final byte[] bytes = randomBlobContent(2);
+        final BlobContainer blobContainer = createBlobContainer(1);
+        final CountDownLatch firstByteConsumed = new CountDownLatch(1);
+        httpServer.createContext(
+            downloadStorageEndpoint(blobContainer, "contents_change_while_streaming"),
+            interceptGetBlobRequest(exchange -> {
+                try {
+                    Streams.readFully(exchange.getRequestBody());
+
+                    if (exchange.getRequestHeaders().getFirst("If-Match") != null) {
+                        // The resume after we've sent some bytes (see below); this resume has an "If-Match" due to it being set
+                        // in `RetryingInputStream.openStreamWithRetry` (also see `addSuccessfulDownloadHeaders` where the
+                        // ETag is taken from during the first read).
+                        // We fail this read to show that the content has changed.
+                        AzureHttpHandler.sendError(
+                            exchange,
+                            RestStatus.PRECONDITION_FAILED,
+                            "ConditionNotMet",
+                            "The condition specified using HTTP conditional header(s) is not met."
+                        );
+                        return;
+                    }
+                    // We only send 1 byte (of the at least 2 in `bytes`) so we have a resume.
+                    addSuccessfulDownloadHeaders(exchange, bytes, bytes.length);
+                    exchange.sendResponseHeaders(RestStatus.OK.getStatus(), bytes.length);
+                    exchange.getResponseBody().write(bytes, 0, 1);
+                    exchange.getResponseBody().flush();
+                    // we wait before `close`-ing because otherwise the byte and the FIN can arrive at the client on the same read and
+                    // hence the retry won't be sent with an "If-Match" leading to the 412 `sendError` above
+                    safeAwait(firstByteConsumed);
+                } finally {
+                    exchange.close();
+                }
+            }, bytes)
+        );
+
+        try (InputStream inputStream = blobContainer.readBlob(randomRetryingPurpose(), "contents_change_while_streaming")) {
+            firstByteConsumed.countDown();
+            String message = expectThrows(BlobVersionMismatchException.class, () -> Streams.readFully(inputStream)).getMessage();
+            assertThat(
+                message,
+                matchesRegex(
+                    "blob \\["
+                        + blobContainer.path().buildAsString()
+                        + "contents_change_while_streaming] version \\[\\S+] is no longer available: .*"
+                )
+            );
+        }
     }
 
     private BlobContainer createBlobContainer(int maxRetries, String secondaryHost, LocationMode locationMode) {

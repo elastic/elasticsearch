@@ -9,7 +9,6 @@
 
 package org.elasticsearch.gradle.internal.esql;
 
-import org.elasticsearch.gradle.internal.info.GlobalBuildInfoPlugin;
 import org.elasticsearch.gradle.internal.util.SourceDirectoryCommandLineArgumentProvider;
 import org.elasticsearch.gradle.plugin.PluginPropertiesExtension;
 import org.elasticsearch.gradle.util.PlatformUtils;
@@ -41,6 +40,7 @@ import java.util.Map;
 
 import javax.inject.Inject;
 
+import static org.elasticsearch.gradle.internal.util.ParamsUtils.applyGlobalBuildInfoIfRoot;
 import static org.elasticsearch.gradle.internal.util.ParamsUtils.loadBuildParams;
 
 /**
@@ -61,7 +61,7 @@ public class EsqlFunctionPlugin implements Plugin<Project> {
 
     @Override
     public void apply(Project project) {
-        project.getRootProject().getPlugins().apply(GlobalBuildInfoPlugin.class);
+        applyGlobalBuildInfoIfRoot(project);
         boolean isCi = loadBuildParams(project).get().getCi();
 
         var dependencies = project.getDependencies();
@@ -140,12 +140,25 @@ public class EsqlFunctionPlugin implements Plugin<Project> {
             File snippetsFolder = project.file("build/testrun/test/temp/" + folder + "/_snippets");
             File imagesFolder = project.file("build/testrun/test/temp/" + folder + "/images");
             File kibanaFolder = project.file("build/testrun/test/temp/" + folder + "/kibana");
+            // Function page shells are hand-written, but the tests generate the applies_to at the top of their front matter.
+            // The tests can only write to their temp dir, so the shells are copied there first, and changed ones come back.
+            boolean hasShells = folder.equals("esql");
+            File shellsDocFolder = docFolder.resolve("functions-operators").toFile();
+            File shellsFolder = project.file("build/testrun/test/temp/" + folder + "/functions-operators");
+            File changedShellsFolder = project.file("build/testrun/test/temp/" + folder + "/functions-operators-changed");
 
             test.doFirst(new Action<Task>() {
                 @Override
                 public void execute(Task t) {
                     injected.getFs().delete(spec -> spec.delete(tempDir));
                     tempDir.mkdirs();
+                    if (hasShells) {
+                        injected.getFs().copy(spec -> {
+                            spec.from(shellsDocFolder);
+                            spec.into(shellsFolder);
+                            spec.include("*/*.md");
+                        });
+                    }
                     writeCommandsExamplesFile(commandsExamplesFile, mdFiles);
                     t.getLogger()
                         .quiet(
@@ -203,6 +216,14 @@ public class EsqlFunctionPlugin implements Plugin<Project> {
                         );
                         syncImages(logger, injected, folder, imagesTree, imagesFolder, imagesDocFolder);
                         syncKibana(logger, injected, folder, kibanaTree, kibanaFolder, kibanaDocFolder);
+                        if (hasShells) {
+                            // the tests only write shells whose applies_to changed, so this is usually empty
+                            injected.getFs().copy(spec -> {
+                                spec.from(changedShellsFolder);
+                                spec.into(shellsDocFolder);
+                                spec.include("*/*.md");
+                            });
+                        }
                     }
                 });
             }

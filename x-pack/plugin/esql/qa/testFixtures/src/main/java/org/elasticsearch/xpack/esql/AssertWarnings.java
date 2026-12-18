@@ -7,11 +7,13 @@
 
 package org.elasticsearch.xpack.esql;
 
+import java.util.ArrayList;
 import java.util.List;
 import java.util.regex.Pattern;
 
 import static org.elasticsearch.test.ListMatcher.matchesList;
 import static org.elasticsearch.test.MapMatcher.assertMap;
+import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 
 /**
@@ -66,6 +68,33 @@ public interface AssertWarnings {
                 if (expected.stream().noneMatch(x -> x.matcher(warning).matches())) {
                     fail(contextMessage(context) + "Unexpected warning: " + warning);
                 }
+            }
+        }
+    }
+
+    /**
+     * Every required warning must be returned, and any other warning must match one of the allowed patterns. This is for a test that
+     * has to see some warning, declared with {@code warning:}, and may also see others that are not its subject, declared with
+     * {@code warningRegex:}.
+     *
+     * @param deduplicate whether to remove duplicates from the returned warnings before checking them, like
+     *                    {@link DeduplicatedStrings}
+     */
+    record RequiredAndAllowed(List<String> required, List<Pattern> allowed, boolean deduplicate) implements AssertWarnings {
+        @Override
+        public void assertWarnings(List<String> warnings, Object context) {
+            List<String> remaining = new ArrayList<>(deduplicate ? warnings.stream().distinct().toList() : warnings);
+            for (String expected : required) {
+                assertTrue(
+                    contextMessage(context) + "Missing warning: " + expected + "\nReturned: " + warnings,
+                    remaining.remove(expected)
+                );
+            }
+            for (String warning : remaining) {
+                assertTrue(
+                    contextMessage(context) + "Unexpected warning: " + warning,
+                    allowed.stream().anyMatch(x -> x.matcher(warning).matches())
+                );
             }
         }
     }

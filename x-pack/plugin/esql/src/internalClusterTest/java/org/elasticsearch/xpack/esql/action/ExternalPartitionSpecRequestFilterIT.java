@@ -45,6 +45,7 @@ import static org.elasticsearch.xpack.esql.EsqlTestUtils.getValuesList;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.paramAsConstant;
 import static org.elasticsearch.xpack.esql.action.EsqlQueryRequest.syncEsqlQueryRequest;
 import static org.hamcrest.Matchers.containsString;
+import static org.hamcrest.Matchers.either;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThanOrEqualTo;
 import static org.hamcrest.Matchers.hasItem;
@@ -124,6 +125,43 @@ public class ExternalPartitionSpecRequestFilterIT extends AbstractExternalDataSo
             1,
             List.of((long) parquetIdFor(2024, 6, 15))
         );
+    }
+
+    public void testGteOnlyRequestFilterMatchesTwinAndScansFewerFiles() throws Exception {
+        Pair pair = registerPair(Layout.HIVE_DAILY, specFor(Layout.HIVE_DAILY), "gte_only");
+        var filter = QueryBuilders.rangeQuery("@timestamp").gte(NY_DAY.toString());
+        Result spec = queryIds(pair.spec, filter, null);
+        Result twin = queryIds(pair.twin, filter, null);
+        assertThat(spec.ids, equalTo(twin.ids));
+        assertThat(spec.ids, equalTo(List.of((long) ID_NY_DAY)));
+        assertThat("spec scans fewer files than the twin", spec.filesScanned, lessThan(twin.filesScanned));
+    }
+
+    public void testWhereNowMinusOneDayMatchesTwinAndScansFewerFiles() throws Exception {
+        Instant now = Instant.now();
+        LocalDate today = LocalDate.ofInstant(now, ZoneOffset.UTC);
+        Path root = createTempDir().resolve("one_sided_now");
+        writeCsv(root.resolve("year=2020").resolve("month=01").resolve("day=01"), List.of(row(1, Instant.parse("2020-01-01T12:00:00Z"))));
+        writeCsv(
+            root.resolve("year=" + today.getYear())
+                .resolve("month=" + pad2(today.getMonthValue()))
+                .resolve("day=" + pad2(today.getDayOfMonth())),
+            List.of(row(2, today.atTime(12, 0).toInstant(ZoneOffset.UTC)))
+        );
+        String glob = StoragePath.fileUri(root) + "/year=*/month=*/day=*/*.csv";
+        LinkedHashMap<String, DatasetFieldMapping> properties = mapping();
+        String specName = registerStrictDataset(
+            "spec_now_minus_1d",
+            glob,
+            properties,
+            Map.of("partition_detection", "hive", "partition_spec", "year(@timestamp), month(@timestamp), day(@timestamp)")
+        );
+        String twinName = registerStrictDataset("twin_now_minus_1d", glob, properties, Map.of("partition_detection", "hive"));
+        Result spec = queryIdsWhere(specName, "WHERE @timestamp >= NOW() - 1 day");
+        Result twin = queryIdsWhere(twinName, "WHERE @timestamp >= NOW() - 1 day");
+        assertThat(spec.ids, equalTo(twin.ids));
+        assertThat(spec.ids, equalTo(List.of(2L)));
+        assertThat("spec scans fewer files than the twin", spec.filesScanned, lessThan(twin.filesScanned));
     }
 
     public void testMidnightRangeSkipsNextDayFolderHoldingLateEvent() throws Exception {
@@ -359,6 +397,21 @@ public class ExternalPartitionSpecRequestFilterIT extends AbstractExternalDataSo
         return properties;
     }
 
+    private Result queryIdsWhere(String dataset, String whereClause) {
+        String query = "FROM " + dataset + " | " + whereClause + " | KEEP id | SORT id";
+        var request = syncEsqlQueryRequest(query);
+        request.pragmas(new QueryPragmas(Settings.builder().put(QueryPragmas.EXTERNAL_DISTRIBUTION.getKey(), "round_robin").build()));
+        request.acceptedPragmaRisks(true);
+        request.profile(true);
+        try (var response = run(request)) {
+            List<Long> ids = new ArrayList<>();
+            for (List<Object> row : getValuesList(response)) {
+                ids.add(((Number) row.get(0)).longValue());
+            }
+            return new Result(ids, response.getExecutionInfo().queryProfile().filesScanned());
+        }
+    }
+
     private Result queryIds(String dataset, Object filter, QueryParams params) {
         return queryIds(dataset, filter, params, "@timestamp");
     }
@@ -587,18 +640,27 @@ public class ExternalPartitionSpecRequestFilterIT extends AbstractExternalDataSo
             request.params(params);
         }
         try (var response = run(request)) {
-            if (expectedFilesScanned > 0) {
+            int scanNodes = externalScanNodeNames(response).size();
+            int filesScanned = response.getExecutionInfo().queryProfile().filesScanned();
+            // COUNT(*) over a covering MATCH folds from footer stats: no data-node scan.
+            // files_scanned is 0 or the pruned listing count. Projection still scans.
+            boolean statsFold = tail.contains("STATS") && scanNodes == 0;
+            if (expectedFilesScanned > 0 && statsFold == false) {
+                assertThat("external scan must run on a data node via the distributed fragment path", scanNodes, greaterThanOrEqualTo(1));
+            }
+            if (statsFold) {
                 assertThat(
-                    "external scan must run on a data node via the distributed fragment path",
-                    externalScanNodeNames(response).size(),
-                    greaterThanOrEqualTo(1)
+                    "[" + tail + "] COUNT(*) must fold (0) or prune to " + expectedFilesScanned + " of " + PARQUET_TOTAL_FILES,
+                    filesScanned,
+                    either(equalTo(0)).or(equalTo(expectedFilesScanned))
+                );
+            } else {
+                assertThat(
+                    "[" + tail + "] must scan exactly " + expectedFilesScanned + " of " + PARQUET_TOTAL_FILES + " files",
+                    filesScanned,
+                    equalTo(expectedFilesScanned)
                 );
             }
-            assertThat(
-                "[" + tail + "] must scan exactly " + expectedFilesScanned + " of " + PARQUET_TOTAL_FILES + " files",
-                response.getExecutionInfo().queryProfile().filesScanned(),
-                equalTo(expectedFilesScanned)
-            );
             return getValuesList(response);
         }
     }

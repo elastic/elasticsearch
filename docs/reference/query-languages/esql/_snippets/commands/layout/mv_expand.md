@@ -1,8 +1,3 @@
-```yaml {applies_to}
-stack: preview 9.0-9.3, ga 9.4+
-serverless: ga
-```
-
 The `MV_EXPAND` processing command expands multivalued columns into one row per
 value, duplicating other columns.
 
@@ -32,6 +27,12 @@ To work around this, add a `LIMIT` before `MV_EXPAND`:
 FROM index | SORT field | LIMIT 1000 | MV_EXPAND mv_field | WHERE mv_field == "value"
 ```
 ::::
+
+{applies_to}`stack: ga 9.6+` {applies_to}`serverless: ga`
+A full-text search on the expanded column, such as `MATCH`, is a
+[runtime search](/reference/query-languages/esql/esql-runtime-search.md#esql-runtime-search-analyzers-mv-expand):
+it runs row by row, and analyzes an indexed `text` field with the `standard` analyzer instead of the analyzer in
+its mapping.
 
 ## Example
 

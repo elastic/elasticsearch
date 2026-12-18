@@ -73,13 +73,14 @@ public abstract class GenerativeRandomMappingRestTest extends GenerativeRestTest
     // fields, numeric fields receiving text input). https://github.com/elastic/elasticsearch/issues/147610
     private static final Pattern FAILED_TO_CREATE_QUERY = Pattern.compile(".*failed to create query.*", Pattern.DOTALL);
 
-    // LIKE/RLIKE/STARTS_WITH/ENDS_WITH/CONTAINS (and full-text with fuzziness) can be pushed to Lucene against a keyed subfield
-    // of a flattened field, e.g. "size.raw" when one unioned index maps "size" as flattened. The flattened field type rejects
-    // wildcard/regexp/fuzzy on keyed subfields by design; ES|QL does not yet gate this pushdown (unlike the field_extract path).
-    private static final Pattern KEYED_FLATTENED_QUERY_UNSUPPORTED = Pattern.compile(
-        ".*queries are not currently supported on keyed \\[flattened\\] fields.*",
+    // HIGHLIGHT ON * asks field caps for every field even after a narrowing KEEP. A subfield whose parent is unsupported in another
+    // index then resolves as unsupported instead of text/keyword, which leaves ON * with nothing to highlight.
+    // https://github.com/elastic/elasticsearch/issues/168681
+    private static final Pattern HIGHLIGHT_NO_FIELDS = Pattern.compile(
+        ".*HIGHLIGHT found no text or keyword fields to highlight; add an explicit ON clause.*",
         Pattern.DOTALL
     );
+    private static final Pattern HIGHLIGHT_ON_ALL_FIELDS = Pattern.compile("\\|\\s*HIGHLIGHT\\b[^|]*\\bON \\*", Pattern.CASE_INSENSITIVE);
 
     @Before
     public void setupRandomIndices() throws IOException {
@@ -131,7 +132,7 @@ public abstract class GenerativeRandomMappingRestTest extends GenerativeRestTest
                         currentSchema = List.of();
                     } else {
                         continueExecuting = true;
-                        currentSchema = result.outputSchema();
+                        currentSchema = updateIndexMapped(result.outputSchema(), currentSchema, current);
                     }
 
                     previousCommands.add(current);
@@ -238,9 +239,7 @@ public abstract class GenerativeRandomMappingRestTest extends GenerativeRestTest
         if (query != null && isAllowedError(errorMessage, FAILED_TO_CREATE_QUERY) && queryContainsFullTextFunction(query)) {
             return true;
         }
-        // This message is produced only by the flattened field type, so match on it directly without a query guard; a guard on
-        // the pattern functions would miss the fuzzy variant that full-text functions can push to a keyed flattened subfield.
-        if (isAllowedError(errorMessage, KEYED_FLATTENED_QUERY_UNSUPPORTED)) {
+        if (query != null && isAllowedError(errorMessage, HIGHLIGHT_NO_FIELDS) && HIGHLIGHT_ON_ALL_FIELDS.matcher(query).find()) {
             return true;
         }
         return false;

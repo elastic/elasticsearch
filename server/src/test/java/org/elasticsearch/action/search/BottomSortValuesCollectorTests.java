@@ -15,10 +15,16 @@ import org.apache.lucene.search.Pruning;
 import org.apache.lucene.search.SortField;
 import org.apache.lucene.search.TopFieldDocs;
 import org.apache.lucene.search.TotalHits;
+import org.apache.lucene.search.comparators.LongComparator;
 import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.common.time.DateUtils;
+import org.elasticsearch.common.util.BigArrays;
+import org.elasticsearch.index.fielddata.IndexFieldData;
 import org.elasticsearch.index.mapper.DateFieldMapper;
 import org.elasticsearch.search.DocValueFormat;
+import org.elasticsearch.search.MultiValueMode;
+import org.elasticsearch.search.sort.BucketedSort;
+import org.elasticsearch.search.sort.SortOrder;
 import org.elasticsearch.test.ESTestCase;
 
 import java.time.ZoneId;
@@ -54,6 +60,121 @@ public class BottomSortValuesCollectorTests extends ESTestCase {
                 assertThat(collector.getBottomSortValues().getFormattedSortValues()[0], equalTo("hoo"));
             }
         }
+    }
+
+    public void testPerShardComparatorSourcesAreCompatible() {
+        for (boolean reverse : new boolean[] { true, false }) {
+            SortField[] sortFields = new SortField[] { customLongSortField("foo", reverse) };
+            DocValueFormat[] sortFormats = new DocValueFormat[] { DocValueFormat.RAW };
+            BottomSortValuesCollector collector = new BottomSortValuesCollector(3, sortFields);
+            collector.consumeTopDocs(createTopDocs(sortFields[0], 100, newLongArray(5L, 10L)), sortFormats);
+            assertNull(collector.getBottomSortValues());
+            collector.consumeTopDocs(createTopDocs(customLongSortField("foo", reverse), 100, newLongArray(5L, 10L, 15L)), sortFormats);
+            collector.consumeTopDocs(createTopDocs(customLongSortField("foo", reverse), 100, newLongArray(25L, 350L, 3500L)), sortFormats);
+            assertThat(collector.getTotalHits(), equalTo(300L));
+            assertNotNull(collector.getBottomSortValues());
+            assertThat(collector.getBottomSortValues().getRawSortValues()[0], equalTo(reverse ? 25L : 15L));
+        }
+    }
+
+    public void testPerShardComparatorSourcesWithDifferentTypesAreIncompatible() {
+        SortField[] sortFields = new SortField[] { customLongSortField("foo", false) };
+        DocValueFormat[] sortFormats = new DocValueFormat[] { DocValueFormat.RAW };
+        BottomSortValuesCollector collector = new BottomSortValuesCollector(3, sortFields);
+        collector.consumeTopDocs(
+            createTopDocs(new SortField("foo", SortField.Type.DOUBLE, false), 100, newDoubleArray(1d, 2d, 3d)),
+            sortFormats
+        );
+        assertNull(collector.getBottomSortValues());
+    }
+
+    public void testMultipleFieldsWithPerShardComparatorSources() {
+        for (boolean reverseFirst : new boolean[] { true, false }) {
+            for (boolean reverseSecond : new boolean[] { true, false }) {
+                DocValueFormat[] sortFormats = new DocValueFormat[] { DocValueFormat.RAW, DocValueFormat.RAW };
+                SortField[] plainFields = new SortField[] {
+                    new SortField("a", SortField.Type.LONG, reverseFirst),
+                    new SortField("b", SortField.Type.LONG, reverseSecond) };
+                Object[][][] shards = new Object[][][] {
+                    { { 1L, 5L }, { 1L, 9L } },
+                    { { 1L, 5L }, { 1L, 9L }, { 2L, 0L } },
+                    { { 1L, 7L }, { 2L, 3L }, { 3L, 1L } },
+                    { { 0L, 4L }, { 1L, 1L }, { 1L, 2L } } };
+
+                BottomSortValuesCollector expected = new BottomSortValuesCollector(3, plainFields);
+                BottomSortValuesCollector actual = new BottomSortValuesCollector(
+                    3,
+                    new SortField[] { customLongSortField("a", reverseFirst), customLongSortField("b", reverseSecond) }
+                );
+                for (Object[][] shard : shards) {
+                    expected.consumeTopDocs(createTopDocs(plainFields, 100, shard), sortFormats);
+                    SortField[] shardFields = new SortField[] {
+                        customLongSortField("a", reverseFirst),
+                        customLongSortField("b", reverseSecond) };
+                    actual.consumeTopDocs(createTopDocs(shardFields, 100, shard), sortFormats);
+                }
+                assertThat(actual.getTotalHits(), equalTo(400L));
+                assertNotNull(actual.getBottomSortValues());
+                assertArrayEquals(expected.getBottomSortValues().getRawSortValues(), actual.getBottomSortValues().getRawSortValues());
+            }
+        }
+    }
+
+    public void testMultipleFieldsMixingCustomAndPlainSortFields() {
+        DocValueFormat[] sortFormats = new DocValueFormat[] { DocValueFormat.RAW, DocValueFormat.RAW };
+        SortField[] collectorFields = new SortField[] {
+            customLongSortField("a", false),
+            new SortField("b", SortField.Type.STRING_VAL, true) };
+        BottomSortValuesCollector collector = new BottomSortValuesCollector(2, collectorFields);
+        SortField[] shardFields = new SortField[] { customLongSortField("a", false), new SortField("b", SortField.Type.STRING_VAL, true) };
+        collector.consumeTopDocs(
+            createTopDocs(shardFields, 10, new Object[][] { { 1L, new BytesRef("x") }, { 1L, new BytesRef("y") } }),
+            sortFormats
+        );
+        assertNotNull(collector.getBottomSortValues());
+        assertArrayEquals(new Object[] { 1L, new BytesRef("x") }, collector.getBottomSortValues().getRawSortValues());
+    }
+
+    public void testMultipleFieldsIgnoreShardWithIncompatibleSecondField() {
+        DocValueFormat[] sortFormats = new DocValueFormat[] { DocValueFormat.RAW, DocValueFormat.RAW };
+        BottomSortValuesCollector collector = new BottomSortValuesCollector(
+            2,
+            new SortField[] { customLongSortField("a", false), customLongSortField("b", false) }
+        );
+        SortField[] incompatible = new SortField[] { customLongSortField("a", false), new SortField("b", SortField.Type.DOUBLE, false) };
+        collector.consumeTopDocs(createTopDocs(incompatible, 10, new Object[][] { { 1L, 1d }, { 2L, 2d } }), sortFormats);
+        assertThat(collector.getTotalHits(), equalTo(10L));
+        assertNull(collector.getBottomSortValues());
+
+        SortField[] reversedSecond = new SortField[] { customLongSortField("a", false), customLongSortField("b", true) };
+        collector.consumeTopDocs(createTopDocs(reversedSecond, 10, new Object[][] { { 1L, 1L }, { 2L, 2L } }), sortFormats);
+        assertNull(collector.getBottomSortValues());
+    }
+
+    private static SortField customLongSortField(String field, boolean reverse) {
+        IndexFieldData.XFieldComparatorSource source = new IndexFieldData.XFieldComparatorSource(null, MultiValueMode.MIN, null) {
+            @Override
+            public SortField.Type reducedType() {
+                return SortField.Type.LONG;
+            }
+
+            @Override
+            public FieldComparator<?> newComparator(String fieldname, int numHits, Pruning enableSkipping, boolean reversed) {
+                return new LongComparator(numHits, fieldname, null, reversed, enableSkipping);
+            }
+
+            @Override
+            public BucketedSort newBucketedSort(
+                BigArrays bigArrays,
+                SortOrder sortOrder,
+                DocValueFormat format,
+                int bucketSize,
+                BucketedSort.ExtraData extra
+            ) {
+                return null;
+            }
+        };
+        return new SortField(field, source, reverse);
     }
 
     public void testWithLongs() {
@@ -108,6 +229,26 @@ public class BottomSortValuesCollectorTests extends ESTestCase {
                 assertThat(collector.getBottomSortValues().getFormattedSortValues()[0], equalTo(3.5d));
             }
         }
+    }
+
+    public void testBottomThatCannotBeFormattedIsSkipped() {
+        // Descending, so Long.MAX_VALUE (the value the format rejects) is always the best bottom.
+        SortField[] sortFields = new SortField[] { new SortField("foo", SortField.Type.LONG, true) };
+        DocValueFormat[] sortFormats = new DocValueFormat[] { new SearchQueryThenFetchAsyncActionTests.BadRawDocValueFormat() };
+        BottomSortValuesCollector collector = new BottomSortValuesCollector(1, sortFields);
+
+        collector.consumeTopDocs(createTopDocs(sortFields[0], 10, newLongArray(Long.MAX_VALUE)), sortFormats);
+        assertThat(collector.getTotalHits(), equalTo(10L));
+        assertNull(collector.getBottomSortValues());
+
+        collector.consumeTopDocs(createTopDocs(sortFields[0], 10, newLongArray(5L)), sortFormats);
+        assertThat(collector.getBottomSortValues().getRawSortValues()[0], equalTo(5L));
+
+        // A better bottom that cannot be formatted still counts its hits but keeps the previous bottom.
+        collector.consumeTopDocs(createTopDocs(sortFields[0], 10, newLongArray(Long.MAX_VALUE)), sortFormats);
+        assertThat(collector.getTotalHits(), equalTo(30L));
+        assertThat(collector.getBottomSortValues().getRawSortValues()[0], equalTo(5L));
+        assertThat(collector.getBottomSortValues().getFormattedSortValues()[0], equalTo(5L));
     }
 
     public void testWithDates() {
@@ -231,6 +372,25 @@ public class BottomSortValuesCollectorTests extends ESTestCase {
             longs[i] = DateUtils.toNanoSeconds(DEFAULT_DATE_TIME_FORMATTER.parseMillis(values[i]));
         }
         return longs;
+    }
+
+    private TopFieldDocs createTopDocs(SortField[] sortFields, int totalHits, Object[][] rows) {
+        FieldDoc[] fieldDocs = new FieldDoc[rows.length];
+        for (int i = 0; i < rows.length; i++) {
+            fieldDocs[i] = new FieldDoc(i, Float.NaN, rows[i]);
+        }
+        Arrays.sort(fieldDocs, (o1, o2) -> {
+            for (int f = 0; f < sortFields.length; f++) {
+                @SuppressWarnings("unchecked")
+                FieldComparator<Object> cmp = (FieldComparator<Object>) sortFields[f].getComparator(1, Pruning.NONE);
+                int result = (sortFields[f].getReverse() ? -1 : 1) * cmp.compareValues(o1.fields[f], o2.fields[f]);
+                if (result != 0) {
+                    return result;
+                }
+            }
+            return 0;
+        });
+        return new TopFieldDocs(new TotalHits(totalHits, GREATER_THAN_OR_EQUAL_TO), fieldDocs, sortFields);
     }
 
     private TopFieldDocs createTopDocs(SortField sortField, int totalHits, Object[] values) {

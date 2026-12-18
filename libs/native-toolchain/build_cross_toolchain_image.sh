@@ -28,7 +28,7 @@ case "${1:-}" in
   *)       echo "Usage: $0 [--local]" >&2; exit 1 ;;
 esac
 
-VERSION=8
+VERSION=9
 HOST=docker.elastic.co
 REPOSITORY=elasticsearch-infra/es-native-cross-toolchain
 IMAGE=$HOST/$REPOSITORY:$VERSION
@@ -46,7 +46,6 @@ if [ "$LOCAL" = true ]; then
     .
   echo "Local build complete. Image tagged as $IMAGE."
   echo "To use it: NATIVE_TOOLCHAIN_IMAGE=$IMAGE <LIB>_NATIVE_BUILD=docker ./gradlew --no-daemon :libs:<lib>:test"
-  echo "       or: ./publish_<lib>_binaries.sh --local"
 else
   echo "Building and pushing $IMAGE (linux/amd64 + linux/arm64) ..."
   # Authenticate at https://docker-auth.elastic.co if not already logged in.
@@ -58,5 +57,5 @@ else
     -t "$IMAGE" \
     --push \
     .
-  echo "Done. Point every reference to the toolchain image to $REPOSITORY:$VERSION."
+  echo "Done. Point the toolchainImage of the libraries that need this image to $IMAGE."
 fi

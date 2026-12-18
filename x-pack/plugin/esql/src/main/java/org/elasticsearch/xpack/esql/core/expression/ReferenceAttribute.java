@@ -23,7 +23,8 @@ import java.util.Objects;
 /**
  * Attribute based on a reference to an expression.
  */
-public final class ReferenceAttribute extends TypedAttribute implements AnalyzedTextExpression {
+public sealed class ReferenceAttribute extends TypedAttribute implements AnalyzedTextExpression permits DatasetNestedAttribute,
+    IndexNestedAttribute {
     static final NamedWriteableRegistry.Entry ENTRY = new NamedWriteableRegistry.Entry(
         Attribute.class,
         "ReferenceAttribute",
@@ -96,7 +97,7 @@ public final class ReferenceAttribute extends TypedAttribute implements Analyzed
                 // We used to always serialize a null qualifier here, so do the same for bwc.
                 out.writeOptionalString(null);
             }
-            out.writeEnum(nullable());
+            nullable().writeTo(out);
             id().writeTo(out);
             out.writeBoolean(synthetic());
             if (out.getTransportVersion().supports(ESQL_TO_TEXT_VALUES_ANALYZER)) {
@@ -130,7 +131,7 @@ public final class ReferenceAttribute extends TypedAttribute implements Analyzed
         if (in.getTransportVersion().supports(ESQL_QUALIFIERS_IN_ATTRIBUTES) == false) {
             in.readOptionalString();
         }
-        Nullability nullability = in.readEnum(Nullability.class);
+        Nullability nullability = Nullability.readFrom(in);
         NameId id = NameId.readFrom((PlanStreamInput) in);
         boolean synthetic = in.readBoolean();
         String valuesAnalyzer = in.getTransportVersion().supports(ESQL_TO_TEXT_VALUES_ANALYZER) ? in.readOptionalString() : null;

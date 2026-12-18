@@ -12,6 +12,7 @@ import com.carrotsearch.randomizedtesting.annotations.ParametersFactory;
 import org.apache.logging.log4j.Level;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
+import org.apache.lucene.util.Constants;
 import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.TransportVersion;
 import org.elasticsearch.action.ActionListener;
@@ -37,6 +38,7 @@ import org.elasticsearch.compute.expression.ExpressionEvaluator;
 import org.elasticsearch.compute.operator.DriverContext;
 import org.elasticsearch.compute.operator.EvalOperator;
 import org.elasticsearch.compute.operator.IsBlockedResult;
+import org.elasticsearch.compute.operator.ThreadCpuTimer;
 import org.elasticsearch.index.IndexNotFoundException;
 import org.elasticsearch.tasks.Task;
 import org.elasticsearch.tasks.TaskCancellationService;
@@ -186,10 +188,6 @@ public class BidirectionalBatchExchangeTests extends ESTestCase {
         TestData testData = createSimpleTestBatches(blockFactory, numBatches, 1, 1, 1, 10);
         List<List<Page>> batches = testData.batches();
         List<List<Page>> expectedOutputBatches = testData.expectedOutputBatches();
-        long expectedRequestPages = batches.stream().mapToLong(List::size).sum();
-        long expectedRequestRows = batches.stream().flatMap(List::stream).mapToLong(Page::getPositionCount).sum();
-        long expectedResponsePages = expectedOutputBatches.stream().mapToLong(List::size).sum();
-        long expectedResponseRows = expectedOutputBatches.stream().flatMap(List::stream).mapToLong(Page::getPositionCount).sum();
 
         // Track results
         AtomicInteger processedBatches = new AtomicInteger(0);
@@ -265,28 +263,12 @@ public class BidirectionalBatchExchangeTests extends ESTestCase {
             );
             waitForClientCompletion(client, batchExchangeStatusFuture, TEST_TIMEOUT_SECONDS);
             logger.debug("[TEST] waitForClientCompletion() returned");
-            BidirectionalBatchExchangeClient.Profile profile = client.profile();
-            assertThat(profile.totalSetupNanos(), greaterThan(0L));
-            assertThat(profile.maxSetupNanos(), greaterThan(0L));
-            assertThat(profile.workers().size(), equalTo(createdWorkerNodeIds.size()));
-            assertTrue(profile.workers().stream().allMatch(worker -> worker.setupNanos() > 0L));
-            assertTrue(profile.workers().stream().allMatch(worker -> worker.server() != null));
-            assertTrue(profile.workers().stream().allMatch(worker -> worker.server().driverTookNanos() > 0L));
-            assertTrue(profile.workers().stream().allMatch(worker -> worker.server().requestPages() > 0L));
-            assertTrue(profile.workers().stream().allMatch(worker -> worker.server().requestRows() > 0L));
-            assertTrue(profile.workers().stream().allMatch(worker -> worker.server().responsePages() > 0L));
-            assertTrue(profile.workers().stream().allMatch(worker -> worker.server().responseRows() > 0L));
-            assertThat(profile.workers().stream().mapToLong(worker -> worker.server().requestPages()).sum(), equalTo(expectedRequestPages));
-            assertThat(profile.workers().stream().mapToLong(worker -> worker.server().requestRows()).sum(), equalTo(expectedRequestRows));
-            assertThat(
-                profile.workers().stream().mapToLong(worker -> worker.server().responsePages()).sum(),
-                equalTo(expectedResponsePages)
-            );
-            assertThat(profile.workers().stream().mapToLong(worker -> worker.server().responseRows()).sum(), equalTo(expectedResponseRows));
-            assertThat(
-                profile.workers().stream().map(BidirectionalBatchExchangeClient.WorkerProfile::nodeId).collect(Collectors.toSet()),
-                equalTo(new HashSet<>(createdWorkerNodeIds))
-            );
+
+            // The server drivers processed batches, so they used thread CPU time, and the client has it by now
+            // Windows has bad CPU counters, and some JVMs cannot measure thread CPU time: nothing is counted there
+            if (Constants.WINDOWS == false && ThreadCpuTimer.currentNanos() >= 0) {
+                assertThat("thread CPU time of the server drivers", client.cpuNanos(), greaterThan(0L));
+            }
 
             // Verify results and release pages
             verifyResultsAndReleasePages(
@@ -447,6 +429,56 @@ public class BidirectionalBatchExchangeTests extends ESTestCase {
     }
 
     /**
+     * A setup callback that throws instead of failing its listener, such as when the lookup index is deleted between choosing
+     * the server node and resolving its shard, must not leave the completion refs of the worker unreleased: the operator
+     * waits for all workers to complete before it lets its driver finish, so a leaked ref would hang the query.
+     */
+    public void testSynchronousSetupFailureReleasesTheWorkerRefs() throws Exception {
+        ThreadPool threadPool = threadPool();
+        BlockFactory blockFactory = blockFactory();
+        TestInfrastructure infra = setupTestInfrastructure(threadPool, blockFactory);
+        try {
+            String sessionId = "test-session-sync-throw-" + UUID.randomUUID().toString().substring(0, 8);
+            BidirectionalBatchExchangeClient.ServerSetupCallback throwingCallback = (
+                node,
+                clientToServerId,
+                serverToClientId,
+                listener) -> {
+                throw new IllegalStateException("index deleted");
+            };
+            BidirectionalBatchExchangeClient client = new BidirectionalBatchExchangeClient(
+                sessionId,
+                infra.clientExchangeService(),
+                threadPool.executor(ThreadPool.Names.SEARCH),
+                10,
+                infra.clientTransportService(),
+                mock(Task.class),
+                new PlainActionFuture<Void>(),
+                CLIENT_SETTINGS,
+                throwingCallback,
+                null,
+                1,
+                () -> infra.serverTransportServices().get(0).getLocalNode()
+            );
+            IntBlock.Builder builder = blockFactory.newIntBlockBuilder(1);
+            builder.appendInt(42);
+            Page page = new Page(builder.build());
+            try {
+                expectThrows(IllegalStateException.class, () -> client.sendPage(page.withBatchMetadata(new BatchMetadata(0, 0, true))));
+            } finally {
+                page.releaseBlocks();
+            }
+            client.finish();
+            PlainActionFuture<Void> allWorkersCompleted = new PlainActionFuture<>();
+            client.whenAllWorkersCompleted(allWorkersCompleted);
+            safeGet(allWorkersCompleted);
+            client.close();
+        } finally {
+            cleanupServices(infra, threadPool);
+        }
+    }
+
+    /**
      * Regression test for the spurious "Closing with incomplete batches" WARN that fired on every
      * cancellation or error. Root cause: {@code StreamingLookupFromIndexOperator.cleanupBatchResources}
      * discards in-flight batches without calling {@link BidirectionalBatchExchangeClient#markBatchCompleted},
@@ -488,7 +520,6 @@ public class BidirectionalBatchExchangeTests extends ESTestCase {
                 batchExchangeStatusFuture,
                 CLIENT_SETTINGS,
                 failingCallback,
-                false,
                 null,
                 1,
                 () -> infra.serverTransportServices().get(0).getLocalNode()
@@ -521,6 +552,59 @@ public class BidirectionalBatchExchangeTests extends ESTestCase {
         }
     }
 
+    /**
+     * The driver closes the consumer with batches still in flight when a downstream {@code LIMIT} finishes.
+     */
+    public void testAbandonedBatchesDoNotWarnOnClose() throws Exception {
+        assertIncompleteBatchesWarnOnClose(true);
+    }
+
+    public void testUnaccountedBatchesWarnOnClose() throws Exception {
+        assertIncompleteBatchesWarnOnClose(false);
+    }
+
+    private void assertIncompleteBatchesWarnOnClose(boolean abandonRemainingBatches) throws Exception {
+        ThreadPool threadPool = threadPool();
+        BlockFactory blockFactory = blockFactory();
+        TestInfrastructure infra = setupTestInfrastructure(threadPool, blockFactory);
+        PlainActionFuture<Void> batchExchangeStatusFuture = new PlainActionFuture<>();
+        String sessionId = "test-session-abandon-" + UUID.randomUUID().toString().substring(0, 8);
+        BidirectionalBatchExchangeClient client = setupClient(infra, threadPool, batchExchangeStatusFuture, sessionId, new ArrayList<>());
+        try {
+            // Few enough single-page batches that all results fit in the client's exchange buffer unconsumed.
+            int numBatches = between(1, 3);
+            int numCompleted = between(0, numBatches - 1);
+            AtomicInteger batchesSent = new AtomicInteger();
+            for (int batchId = 0; batchId < numBatches; batchId++) {
+                sendBatchFromPages(client, generateBatchPages(blockFactory, batchId, 1, 1, 1, 3), batchId, batchesSent);
+            }
+            client.finish();
+            batchExchangeStatusFuture.actionGet(TEST_TIMEOUT_SECONDS, TimeUnit.SECONDS);
+            for (int batchId = 0; batchId < numCompleted; batchId++) {
+                client.markBatchCompleted(batchId);
+            }
+            if (abandonRemainingBatches) {
+                for (int batchId = numCompleted; batchId < numBatches; batchId++) {
+                    client.markBatchAbandoned(batchId);
+                }
+            }
+
+            String loggerName = BidirectionalBatchExchangeClient.class.getCanonicalName();
+            MockLog.LoggingExpectation expectation = abandonRemainingBatches
+                ? new MockLog.UnseenEventExpectation("no WARN for abandoned batches", loggerName, Level.WARN, "*incomplete batches*")
+                : new MockLog.SeenEventExpectation(
+                    "WARN for unaccounted batches",
+                    loggerName,
+                    Level.WARN,
+                    "Closing with incomplete batches: started=" + numBatches + ", completed=" + numCompleted + ", abandoned=0"
+                );
+            MockLog.assertThatLogger(client::close, BidirectionalBatchExchangeClient.class, expectation);
+        } finally {
+            client.close();
+            cleanupServices(infra, threadPool);
+        }
+    }
+
     public void testServerResponseWaitReusesListener() throws Exception {
         ThreadPool threadPool = threadPool();
         BlockFactory blockFactory = blockFactory();
@@ -536,7 +620,6 @@ public class BidirectionalBatchExchangeTests extends ESTestCase {
                 ActionListener.noop(),
                 CLIENT_SETTINGS,
                 (node, clientToServerId, serverToClientId, listener) -> fail("no worker setup expected"),
-                false,
                 null,
                 1,
                 () -> infra.serverTransportServices().get(0).getLocalNode()
@@ -717,7 +800,6 @@ public class BidirectionalBatchExchangeTests extends ESTestCase {
                     List.of(addOneOperator),
                     "test-cluster",
                     () -> {},
-                    true,
                     ActionListener.noop()
                 );
                 logger.debug("[TEST] Server created and started for node={}", node.getId());
@@ -742,7 +824,6 @@ public class BidirectionalBatchExchangeTests extends ESTestCase {
             batchExchangeStatusListener,
             CLIENT_SETTINGS,
             testCallback,
-            true,
             null, // lookupPlanConsumer
             infra.numServers(), // maxWorkers
             () -> serverNodes.get(serverNodeIndex.getAndIncrement() % serverNodes.size()) // serverNodeSupplier

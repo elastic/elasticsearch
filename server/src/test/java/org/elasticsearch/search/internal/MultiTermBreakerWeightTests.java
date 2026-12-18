@@ -20,10 +20,14 @@ import org.apache.lucene.index.IndexWriterConfig;
 import org.apache.lucene.index.LeafReaderContext;
 import org.apache.lucene.index.NoMergePolicy;
 import org.apache.lucene.index.Term;
+import org.apache.lucene.search.BooleanQuery;
 import org.apache.lucene.search.BoostQuery;
 import org.apache.lucene.search.ConstantScoreQuery;
+import org.apache.lucene.search.IndexSearcher;
+import org.apache.lucene.search.LRUQueryCache;
 import org.apache.lucene.search.MultiTermQuery;
 import org.apache.lucene.search.Query;
+import org.apache.lucene.search.QueryCachingPolicy;
 import org.apache.lucene.search.ScoreMode;
 import org.apache.lucene.search.ScorerSupplier;
 import org.apache.lucene.search.TermInSetQuery;
@@ -31,13 +35,13 @@ import org.apache.lucene.search.TermQuery;
 import org.apache.lucene.search.TermRangeQuery;
 import org.apache.lucene.search.Weight;
 import org.apache.lucene.store.Directory;
+import org.apache.lucene.tests.search.DummyTotalHitCountCollector;
 import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.breaker.CircuitBreakingException;
 import org.elasticsearch.core.CheckedConsumer;
 import org.elasticsearch.core.IOUtils;
 import org.elasticsearch.lucene.search.cost.TermsQueryCostEstimator;
-import org.elasticsearch.search.internal.BreakerWeightTestUtils.CountingCollectorManager;
 import org.elasticsearch.search.internal.BreakerWeightTestUtils.TrackingCircuitBreaker;
 import org.elasticsearch.search.profile.query.QueryProfiler;
 import org.elasticsearch.test.ESTestCase;
@@ -53,6 +57,7 @@ import static org.elasticsearch.search.internal.BreakerWeightTestUtils.conjuncti
 import static org.elasticsearch.search.internal.BreakerWeightTestUtils.newContextIndexSearcher;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
+import static org.hamcrest.Matchers.hasSize;
 
 public class MultiTermBreakerWeightTests extends ESTestCase {
 
@@ -207,7 +212,7 @@ public class MultiTermBreakerWeightTests extends ESTestCase {
         ContextIndexSearcher searcher = newContextIndexSearcher(reader);
         searcher.setCircuitBreaker(breaker);
         searcher.setProfiler(new QueryProfiler());
-        int hits = searcher.search(fewPresentTermsQuery(), new CountingCollectorManager());
+        int hits = searcher.search(fewPresentTermsQuery(), DummyTotalHitCountCollector.createManager());
         assertThat("the query must match documents so its scorer actually runs", hits, greaterThan(0));
         assertThat("profiling must not hide the query Lucene runs as a plain disjunction", breaker.peak(), equalTo(0L));
         assertThat(breaker.getUsed(), equalTo(0L));
@@ -235,7 +240,7 @@ public class MultiTermBreakerWeightTests extends ESTestCase {
                 TrackingCircuitBreaker breaker = new TrackingCircuitBreaker(-1L);
                 ContextIndexSearcher searcher = newContextIndexSearcher(sharedReader);
                 searcher.setCircuitBreaker(breaker);
-                int hits = searcher.search(new TermInSetQuery(FIELD, terms), new CountingCollectorManager());
+                int hits = searcher.search(new TermInSetQuery(FIELD, terms), DummyTotalHitCountCollector.createManager());
                 assertThat(hits, equalTo(numDocs));
                 assertThat("a term matching every doc is run as a single term query, with no doc-id set", breaker.peak(), equalTo(0L));
                 assertThat(breaker.getUsed(), equalTo(0L));
@@ -278,7 +283,7 @@ public class MultiTermBreakerWeightTests extends ESTestCase {
         TrackingCircuitBreaker breaker = new TrackingCircuitBreaker(-1L);
         ContextIndexSearcher searcher = newContextIndexSearcher(reader);
         searcher.setCircuitBreaker(breaker);
-        int hits = searcher.search(new TermQuery(new Term(FIELD, term(0))), new CountingCollectorManager());
+        int hits = searcher.search(new TermQuery(new Term(FIELD, term(0))), DummyTotalHitCountCollector.createManager());
         assertThat("the term query must match documents so the search actually runs", hits, greaterThan(0));
         assertFalse(
             "a search whose query tree contains no costly multi-term query must not allocate accounting",
@@ -291,13 +296,13 @@ public class MultiTermBreakerWeightTests extends ESTestCase {
         ContextIndexSearcher searcher = newContextIndexSearcher(reader);
         searcher.setCircuitBreaker(breaker);
         assertFalse("accounting must not be allocated before any query has run", searcher.hasLeafExecutionAccounting());
-        searcher.search(termInSetQuery(), new CountingCollectorManager());
+        searcher.search(termInSetQuery(), DummyTotalHitCountCollector.createManager());
         assertTrue("wrapping a costly multi-term query must lazily allocate accounting", searcher.hasLeafExecutionAccounting());
     }
 
     public void testNoCircuitBreakerConfiguredIsNoop() throws IOException {
         ContextIndexSearcher searcher = newContextIndexSearcher(reader);
-        int hits = searcher.search(termInSetQuery(), new CountingCollectorManager());
+        int hits = searcher.search(termInSetQuery(), DummyTotalHitCountCollector.createManager());
         assertThat("the query must still match documents when no breaker is configured", hits, greaterThan(0));
         assertFalse("no breaker means no accounting is allocated", searcher.hasLeafExecutionAccounting());
     }
@@ -313,6 +318,42 @@ public class MultiTermBreakerWeightTests extends ESTestCase {
         assertThat("the out-of-band scorer must charge execution RAM", breaker.getUsed(), greaterThan(0L));
         searcher.close();
         assertThat("closing the searcher must release the residual out-of-band charge", breaker.getUsed(), equalTo(0L));
+    }
+
+    /** A clause served from the query cache builds nothing, so only the search that fills the cache is charged. */
+    public void testClauseServedFromQueryCacheIsNotCharged() throws IOException {
+        TrackingCircuitBreaker breaker = new TrackingCircuitBreaker(-1L);
+        LRUQueryCache queryCache = new LRUQueryCache(10, Long.MAX_VALUE, leaf -> true, Float.POSITIVE_INFINITY);
+        // Caches the multi-term clause only, not the term clause or the queries that enclose them.
+        QueryCachingPolicy policy = new QueryCachingPolicy() {
+            @Override
+            public void onUse(Query query) {}
+
+            @Override
+            public boolean shouldCache(Query query) {
+                return (query instanceof TermQuery || query instanceof BooleanQuery || query instanceof ConstantScoreQuery) == false;
+            }
+        };
+        Query query = conjunction(termInSetQuery(), new TermQuery(new Term(LEAD_FIELD, RARE_LEAD)));
+        try (
+            ContextIndexSearcher searcher = new ContextIndexSearcher(
+                reader,
+                IndexSearcher.getDefaultSimilarity(),
+                queryCache,
+                policy,
+                false
+            )
+        ) {
+            searcher.setCircuitBreaker(breaker);
+            assertThat(searcher.search(query, DummyTotalHitCountCollector.createManager()), equalTo(RARE_DOCS));
+            assertThat("filling the cache builds the result set", breaker.charges(), hasSize(1));
+            assertThat(queryCache.getCacheCount(), equalTo(1L));
+
+            assertThat(searcher.search(query, DummyTotalHitCountCollector.createManager()), equalTo(RARE_DOCS));
+            assertThat(queryCache.getHitCount(), equalTo(1L));
+            assertThat("a cached clause must not be charged", breaker.charges(), hasSize(1));
+            assertThat(breaker.getUsed(), equalTo(0L));
+        }
     }
 
     private void assertChargesThenReleases(Query query) throws IOException {

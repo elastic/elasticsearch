@@ -14,10 +14,13 @@ import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.expression.ExpressionEvaluator;
 import org.elasticsearch.compute.operator.DriverContext;
 import org.elasticsearch.core.Releasables;
+import org.elasticsearch.index.mapper.blockloader.BlockLoaderFunctionConfig;
 import org.elasticsearch.xpack.esql.capabilities.TranslationAware;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
+import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.FoldContext;
 import org.elasticsearch.xpack.esql.core.expression.Nullability;
+import org.elasticsearch.xpack.esql.core.expression.Reproducible;
 import org.elasticsearch.xpack.esql.core.expression.function.scalar.UnaryScalarFunction;
 import org.elasticsearch.xpack.esql.core.expression.predicate.Negatable;
 import org.elasticsearch.xpack.esql.core.querydsl.query.ExistsQuery;
@@ -25,16 +28,28 @@ import org.elasticsearch.xpack.esql.core.querydsl.query.Query;
 import org.elasticsearch.xpack.esql.core.tree.NodeInfo;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.core.type.UnionTypeEsField;
 import org.elasticsearch.xpack.esql.evaluator.mapper.EvaluatorMapper;
 import org.elasticsearch.xpack.esql.expression.function.Example;
 import org.elasticsearch.xpack.esql.expression.function.FunctionInfo;
 import org.elasticsearch.xpack.esql.expression.function.Param;
+import org.elasticsearch.xpack.esql.expression.function.blockloader.BlockLoaderExpression;
+import org.elasticsearch.xpack.esql.expression.function.scalar.convert.FromAggregateMetricDouble;
+import org.elasticsearch.xpack.esql.expression.function.scalar.convert.ToDouble;
+import org.elasticsearch.xpack.esql.expression.function.scalar.multivalue.MvCount;
 import org.elasticsearch.xpack.esql.optimizer.rules.physical.local.LucenePushdownPredicates;
 import org.elasticsearch.xpack.esql.planner.TranslatorHandler;
+import org.elasticsearch.xpack.esql.stats.SearchStats;
 
 import java.io.IOException;
 
-public class IsNotNull extends UnaryScalarFunction implements EvaluatorMapper, Negatable<UnaryScalarFunction>, TranslationAware {
+public class IsNotNull extends UnaryScalarFunction
+    implements
+        EvaluatorMapper,
+        Negatable<UnaryScalarFunction>,
+        TranslationAware,
+        Reproducible,
+        BlockLoaderExpression {
     public static final NamedWriteableRegistry.Entry ENTRY = new NamedWriteableRegistry.Entry(
         Expression.class,
         "IsNotNull",
@@ -132,12 +147,43 @@ public class IsNotNull extends UnaryScalarFunction implements EvaluatorMapper, N
 
     @Override
     public Translatable translatable(LucenePushdownPredicates pushdownPredicates) {
+        if (field() instanceof FieldAttribute fa && fa.field() instanceof UnionTypeEsField union) {
+            // The implicit aggregate_metric_double conversions preserve missing fields as null, so IS NOT NULL can use exists.
+            return union.getUnmappedConversionExpression() == null && aggregateMetricDoubleImplicitCast(union)
+                ? Translatable.YES
+                : Translatable.NO;
+        }
         return IsNull.isTranslatable(field(), pushdownPredicates);
+    }
+
+    private static boolean aggregateMetricDoubleImplicitCast(UnionTypeEsField union) {
+        for (Expression e : union.getConversionExpressions()) {
+            if (e instanceof FromAggregateMetricDouble == false && e instanceof ToDouble == false && e instanceof MvCount == false) {
+                return false;
+            }
+        }
+        return true;
     }
 
     @Override
     public Query asQuery(LucenePushdownPredicates pushdownPredicates, TranslatorHandler handler) {
+        Expression field = field();
+        if (field instanceof FieldAttribute fa && fa.field() instanceof UnionTypeEsField union) {
+            return new ExistsQuery(source(), fa.fieldName().string());
+        }
         return new ExistsQuery(source(), handler.nameOf(field()));
+    }
+
+    /**
+     * {@code field IS NOT NULL} can be answered by positioning the field's doc values on each document,
+     * without reading the value. The field's mapper decides whether it can load that presence.
+     */
+    @Override
+    public PushedBlockLoaderExpression tryPushToFieldLoading(SearchStats stats) {
+        if (field() instanceof FieldAttribute f) {
+            return new PushedBlockLoaderExpression(f, BlockLoaderFunctionConfig.Function.IS_NOT_NULL);
+        }
+        return null;
     }
 
     record IsNotNullEvaluatorFactory(ExpressionEvaluator.Factory field) implements ExpressionEvaluator.Factory {

@@ -637,7 +637,7 @@ public class FollowingEngineTests extends ESTestCase {
                     thread.join();
                 }
                 assertThat(follower.getMaxSeqNoOfUpdatesOrDeletes(), greaterThanOrEqualTo(leader.getMaxSeqNoOfUpdatesOrDeletes()));
-                assertThat(getDocIds(follower, true), equalTo(getDocIds(leader, true)));
+                assertSameLiveDocs(leader, follower);
                 EngineTestCase.assertConsistentHistoryBetweenTranslogAndLuceneIndex(follower);
                 EngineTestCase.assertAtMostOneLuceneDocumentPerSequenceNumber(follower);
             }
@@ -677,6 +677,50 @@ public class FollowingEngineTests extends ESTestCase {
                 }
             }
         }
+    }
+
+    /**
+     * Asserts that the follower and the leader hold the same live documents. On mismatch, the failure message lists only the
+     * differing documents (and the engine sequence number state) because the full lists are huge and get truncated in CI reports.
+     */
+    private void assertSameLiveDocs(InternalEngine leader, FollowingEngine follower) throws IOException {
+        final List<DocIdSeqNoAndSource> leaderDocs = getDocIds(leader, true);
+        final List<DocIdSeqNoAndSource> followerDocs = getDocIds(follower, true);
+        if (leaderDocs.equals(followerDocs)) {
+            return;
+        }
+        final Set<DocIdSeqNoAndSource> followerSet = Set.copyOf(followerDocs);
+        final Set<DocIdSeqNoAndSource> leaderSet = Set.copyOf(leaderDocs);
+        final String onlyOnLeader = leaderDocs.stream()
+            .filter(doc -> followerSet.contains(doc) == false)
+            .map(FollowingEngineTests::describeDoc)
+            .collect(Collectors.joining("\n  ", "\n  ", ""));
+        final String onlyOnFollower = followerDocs.stream()
+            .filter(doc -> leaderSet.contains(doc) == false)
+            .map(FollowingEngineTests::describeDoc)
+            .collect(Collectors.joining("\n  ", "\n  ", ""));
+        throw new AssertionError(
+            Strings.format(
+                "follower live docs differ from leader live docs: leader has [%d] docs, follower has [%d] docs, "
+                    + "leader [processedCheckpoint=%d, maxSeqNo=%d, maxSeqNoOfUpdatesOrDeletes=%d], "
+                    + "follower [processedCheckpoint=%d, maxSeqNo=%d, maxSeqNoOfUpdatesOrDeletes=%d]"
+                    + "%nonly on leader:%s%nonly on follower:%s",
+                leaderDocs.size(),
+                followerDocs.size(),
+                leader.getProcessedLocalCheckpoint(),
+                leader.getSeqNoStats(-1).getMaxSeqNo(),
+                leader.getMaxSeqNoOfUpdatesOrDeletes(),
+                follower.getProcessedLocalCheckpoint(),
+                follower.getSeqNoStats(-1).getMaxSeqNo(),
+                follower.getMaxSeqNoOfUpdatesOrDeletes(),
+                onlyOnLeader,
+                onlyOnFollower
+            )
+        );
+    }
+
+    private static String describeDoc(DocIdSeqNoAndSource doc) {
+        return Strings.format("id=[%s] seqNo=[%d] primaryTerm=[%d] version=[%d]", doc.id(), doc.seqNo(), doc.primaryTerm(), doc.version());
     }
 
     private void fetchOperations(AtomicBoolean stopped, AtomicLong lastFetchedSeqNo, InternalEngine leader, FollowingEngine follower)
@@ -820,7 +864,9 @@ public class FollowingEngineTests extends ESTestCase {
         for (int i = 0; i < numOps; i++) {
             String docId = useSyntheticId
                 ? TsidExtractingIdFieldMapper.createSyntheticId(
-                    new BytesRef(Integer.toString(i)),
+                    // Fixed width, like an actual _tsid: none can be the prefix of another one, which would order the synthetic
+                    // ids differently from the documents
+                    new BytesRef(Strings.format("%03d", i)),
                     Instant.now().toEpochMilli(),
                     randomNonNegativeInt()
                 )
@@ -840,7 +886,7 @@ public class FollowingEngineTests extends ESTestCase {
                         1L,
                         VersionType.EXTERNAL,
                         Engine.Operation.Origin.PRIMARY,
-                        threadPool.relativeTimeInMillis(),
+                        System.nanoTime(),
                         -1,
                         true,
                         SequenceNumbers.UNASSIGNED_SEQ_NO,
@@ -857,15 +903,13 @@ public class FollowingEngineTests extends ESTestCase {
                         1L,
                         VersionType.EXTERNAL,
                         Engine.Operation.Origin.PRIMARY,
-                        threadPool.relativeTimeInMillis(),
+                        System.nanoTime(),
                         SequenceNumbers.UNASSIGNED_SEQ_NO,
                         0
                     )
                 );
             } else {
-                operations.add(
-                    new Engine.NoOp(i, primaryTerm.get(), Engine.Operation.Origin.PRIMARY, threadPool.relativeTimeInMillis(), "test-" + i)
-                );
+                operations.add(new Engine.NoOp(i, primaryTerm.get(), Engine.Operation.Origin.PRIMARY, System.nanoTime(), "test-" + i));
             }
         }
         Randomness.shuffle(operations);

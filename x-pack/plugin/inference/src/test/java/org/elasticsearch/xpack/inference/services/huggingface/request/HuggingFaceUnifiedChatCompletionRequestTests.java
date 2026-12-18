@@ -7,7 +7,6 @@
 
 package org.elasticsearch.xpack.inference.services.huggingface.request;
 
-import org.apache.http.client.methods.HttpPost;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.inference.external.http.sender.UnifiedChatInput;
@@ -21,7 +20,6 @@ import java.util.Map;
 
 import static org.elasticsearch.xpack.inference.external.http.Utils.entityAsMap;
 import static org.hamcrest.Matchers.aMapWithSize;
-import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.is;
 
 public class HuggingFaceUnifiedChatCompletionRequestTests extends ESTestCase {
@@ -30,10 +28,9 @@ public class HuggingFaceUnifiedChatCompletionRequestTests extends ESTestCase {
         var request = createRequest("url", "secret", randomAlphaOfLength(15), "model", true);
         var httpRequest = RequestTests.getHttpRequestSync(request);
 
-        assertThat(httpRequest.httpRequestBase(), instanceOf(HttpPost.class));
-        var httpPost = (HttpPost) httpRequest.httpRequestBase();
+        var httpPost = httpRequest.httpRequest();
 
-        var requestMap = entityAsMap(httpPost.getEntity().getContent());
+        var requestMap = entityAsMap(httpPost.getBodyText());
         assertThat(requestMap.get("stream"), is(true));
     }
 
@@ -44,16 +41,14 @@ public class HuggingFaceUnifiedChatCompletionRequestTests extends ESTestCase {
         assertThat(request.getURI().toString(), is("url"));
 
         var httpRequest = RequestTests.getHttpRequestSync(truncatedRequest);
-        assertThat(httpRequest.httpRequestBase(), instanceOf(HttpPost.class));
 
-        var httpPost = (HttpPost) httpRequest.httpRequestBase();
-        var requestMap = entityAsMap(httpPost.getEntity().getContent());
-        assertThat(requestMap, aMapWithSize(5));
+        var httpPost = httpRequest.httpRequest();
+        var requestMap = entityAsMap(httpPost.getBodyText());
+        assertThat(requestMap, aMapWithSize(4));
 
         // We do not truncate for Hugging Face chat completions
         assertThat(requestMap.get("messages"), is(List.of(Map.of("role", "user", "content", input))));
         assertThat(requestMap.get("model"), is("model"));
-        assertThat(requestMap.get("n"), is(1));
         assertTrue((Boolean) requestMap.get("stream"));
         assertThat(requestMap.get("stream_options"), is(Map.of("include_usage", true)));
     }

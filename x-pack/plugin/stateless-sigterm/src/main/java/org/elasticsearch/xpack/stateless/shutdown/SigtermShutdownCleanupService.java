@@ -67,7 +67,8 @@ public class SigtermShutdownCleanupService implements ClusterStateListener {
     /**
      * Schedule a {@link SubmitCleanupSigtermShutdown} action when there is a sigterm {@link SingleNodeShutdownMetadata} in the cluster
      * state.  Actions are scheduled based on the started time of the shutdown and the grace period.
-     * Rescheduling on grace-period changes avoids cleaning up records using stale deadlines.
+     * See {@link #computeDelay(long, long, long)} for details in the calculation.  The action is rescheduled when the
+     * grace period changes, so records are never cleaned up using a stale deadline.
      */
     @Override
     public void clusterChanged(ClusterChangedEvent event) {
@@ -111,21 +112,17 @@ public class SigtermShutdownCleanupService implements ClusterStateListener {
                 // the grace period has expired.
 
                 final long gracePeriodMillis = shutdown.getGracePeriod().millis();
-                Scheduler.Cancellable cleanup = cleanups.get(node);
-                if (cleanup instanceof ScheduledCleanup scheduledCleanup
-                    && cleanup.isCancelled() == false
-                    && scheduledCleanup.gracePeriodMillis != gracePeriodMillis) {
+                final Scheduler.Cancellable cleanup = cleanups.get(node);
+                if (cleanup instanceof ScheduledCleanup scheduledCleanup && scheduledCleanup.gracePeriodMillis != gracePeriodMillis) {
                     logger.debug(
                         "rescheduling SIGTERM cleanup for node [{}], grace period changed from [{}ms] to [{}ms]",
                         shutdown.getNodeId(),
                         scheduledCleanup.gracePeriodMillis,
                         gracePeriodMillis
                     );
+                    // The cancelled entry is rescheduled below. If the timer already fired, cancel() fails and the
+                    // queued cleanup still runs against the old deadline.
                     cleanup.cancel();
-                    if (cleanups.remove(node, cleanup) == false) {
-                        continue;
-                    }
-                    cleanup = null;
                 }
                 // Skip nodes that already have an active delayed cleanup or an in-flight master task.
                 if (cleanup == PENDING_DELAYED_CLEANUP

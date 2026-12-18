@@ -616,13 +616,14 @@ public class SigtermShutdownCleanupServiceTests extends ESTestCase {
         assertThat(schedule.nodeDelay.get(node(node3)), equalTo(computeDelay(now, node3Started, node3Grace)));
     }
 
-    public void testGracePeriodReductionReschedulesEarlier() {
+    public void testGracePeriodChangeReschedulesCleanup() {
         var mocks = newMocks();
         newMockTaskQueue(mocks.clusterService);
         long now = 20_000L;
         long startedAt = 2_000L;
-        long longGrace = 60_000L;
-        long shortGrace = 10_000L;
+        // Grace periods above the elapsed time keep both delays positive and distinct.
+        long initialGrace = randomLongBetween(20_000L, 600_000L);
+        long updatedGrace = randomValueOtherThan(initialGrace, () -> randomLongBetween(20_000L, 600_000L));
         when(mocks.threadPool.absoluteTimeInMillis()).thenReturn(now);
 
         var firstSchedule = new TrackingScheduledCancellable(null);
@@ -635,51 +636,18 @@ public class SigtermShutdownCleanupServiceTests extends ESTestCase {
         var other = createDiscoveryNode("other");
         var sigtermShutdownService = new SigtermShutdownCleanupService(mocks.clusterService, mocks.rerouteService);
 
-        sigtermShutdownService.clusterChanged(
-            clusterChangedEvent(master, other, sigtermShutdown(other, longGrace, startedAt), sigtermShutdown(other, longGrace, startedAt))
-        );
-        sigtermShutdownService.clusterChanged(
-            clusterChangedEvent(master, other, sigtermShutdown(other, shortGrace, startedAt), sigtermShutdown(other, longGrace, startedAt))
-        );
+        sigtermShutdownService.clusterChanged(clusterChangedEvent(master, other, sigtermShutdown(other, initialGrace, startedAt)));
+        sigtermShutdownService.clusterChanged(clusterChangedEvent(master, other, sigtermShutdown(other, updatedGrace, startedAt)));
 
         var schedule = verifySchedule(mocks.threadPool, 2);
-        assertThat(schedule.delay.get(0), equalTo(computeDelay(now, startedAt, longGrace)));
-        assertThat(schedule.delay.get(1), equalTo(computeDelay(now, startedAt, shortGrace)));
-        assertThat(schedule.delay.get(0).millis(), greaterThan(schedule.delay.get(1).millis()));
+        assertThat(schedule.delay.get(0), equalTo(computeDelay(now, startedAt, initialGrace)));
+        assertThat(schedule.delay.get(1), equalTo(computeDelay(now, startedAt, updatedGrace)));
         assertTrue(firstSchedule.isCancelled());
-    }
 
-    public void testGracePeriodIncreaseReschedulesLater() {
-        var mocks = newMocks();
-        newMockTaskQueue(mocks.clusterService);
-        long now = 20_000L;
-        long startedAt = 2_000L;
-        long shortGrace = 10_000L;
-        long longGrace = 60_000L;
-        when(mocks.threadPool.absoluteTimeInMillis()).thenReturn(now);
-
-        var firstSchedule = new TrackingScheduledCancellable(null);
-        var secondSchedule = new TrackingScheduledCancellable(null);
-        Mockito.doReturn(firstSchedule, secondSchedule)
-            .when(mocks.threadPool)
-            .schedule(any(SubmitCleanupSigtermShutdown.class), any(TimeValue.class), any(Executor.class));
-
-        var master = createDiscoveryNode("master");
-        var other = createDiscoveryNode("other");
-        var sigtermShutdownService = new SigtermShutdownCleanupService(mocks.clusterService, mocks.rerouteService);
-
-        sigtermShutdownService.clusterChanged(
-            clusterChangedEvent(master, other, sigtermShutdown(other, shortGrace, startedAt), sigtermShutdown(other, shortGrace, startedAt))
-        );
-        sigtermShutdownService.clusterChanged(
-            clusterChangedEvent(master, other, sigtermShutdown(other, longGrace, startedAt), sigtermShutdown(other, shortGrace, startedAt))
-        );
-
-        var schedule = verifySchedule(mocks.threadPool, 2);
-        assertThat(schedule.delay.get(0), equalTo(computeDelay(now, startedAt, shortGrace)));
-        assertThat(schedule.delay.get(1), equalTo(computeDelay(now, startedAt, longGrace)));
-        assertThat(schedule.delay.get(1).millis(), greaterThan(schedule.delay.get(0).millis()));
-        assertTrue(firstSchedule.isCancelled());
+        // The new timer remembers the updated grace period, so another update with the same value keeps it.
+        sigtermShutdownService.clusterChanged(clusterChangedEvent(master, other, sigtermShutdown(other, updatedGrace, startedAt)));
+        verifySchedule(mocks.threadPool, 2);
+        assertFalse(secondSchedule.isCancelled());
     }
 
     public void testUnchangedGracePeriodDoesNotRescheduleCleanup() {
@@ -699,12 +667,8 @@ public class SigtermShutdownCleanupServiceTests extends ESTestCase {
         var other = createDiscoveryNode("other");
         var sigtermShutdownService = new SigtermShutdownCleanupService(mocks.clusterService, mocks.rerouteService);
 
-        sigtermShutdownService.clusterChanged(
-            clusterChangedEvent(master, other, sigtermShutdown(other, grace, startedAt), sigtermShutdown(other, grace, startedAt))
-        );
-        sigtermShutdownService.clusterChanged(
-            clusterChangedEvent(master, other, sigtermShutdown(other, grace, startedAt), sigtermShutdown(other, grace, startedAt))
-        );
+        sigtermShutdownService.clusterChanged(clusterChangedEvent(master, other, sigtermShutdown(other, grace, startedAt)));
+        sigtermShutdownService.clusterChanged(clusterChangedEvent(master, other, sigtermShutdown(other, grace, startedAt)));
 
         verifySchedule(mocks.threadPool, 1);
         assertFalse(scheduled.isCancelled());
@@ -723,33 +687,59 @@ public class SigtermShutdownCleanupServiceTests extends ESTestCase {
         var other = createDiscoveryNode("other");
         var otherNode = node(other);
         var sigtermShutdownService = new SigtermShutdownCleanupService(mocks.clusterService, mocks.rerouteService);
-        var replacement = new MockScheduleCancellable(false);
-        var firstSchedule = new TrackingScheduledCancellable(() -> sigtermShutdownService.cleanups.put(otherNode, replacement));
+        var firstSchedule = new TrackingScheduledCancellable(
+            () -> sigtermShutdownService.cleanups.put(otherNode, SigtermShutdownCleanupService.IN_FLIGHT_CLEANUP)
+        );
         var secondSchedule = new TrackingScheduledCancellable(null);
         Mockito.doReturn(firstSchedule, secondSchedule)
             .when(mocks.threadPool)
             .schedule(any(SubmitCleanupSigtermShutdown.class), any(TimeValue.class), any(Executor.class));
 
-        sigtermShutdownService.clusterChanged(
-            clusterChangedEvent(
-                master,
-                other,
-                sigtermShutdown(other, initialGrace, startedAt),
-                sigtermShutdown(other, initialGrace, startedAt)
-            )
-        );
-        sigtermShutdownService.clusterChanged(
-            clusterChangedEvent(
-                master,
-                other,
-                sigtermShutdown(other, updatedGrace, startedAt),
-                sigtermShutdown(other, initialGrace, startedAt)
-            )
-        );
+        sigtermShutdownService.clusterChanged(clusterChangedEvent(master, other, sigtermShutdown(other, initialGrace, startedAt)));
+        sigtermShutdownService.clusterChanged(clusterChangedEvent(master, other, sigtermShutdown(other, updatedGrace, startedAt)));
 
         verifySchedule(mocks.threadPool, 1);
         assertTrue(firstSchedule.isCancelled());
-        assertThat(sigtermShutdownService.cleanups.get(otherNode), sameInstance(replacement));
+        assertThat(sigtermShutdownService.cleanups.get(otherNode), sameInstance(SigtermShutdownCleanupService.IN_FLIGHT_CLEANUP));
+    }
+
+    public void testGracePeriodChangeAfterTimerFiredKeepsQueuedCleanup() {
+        var mocks = newMocks();
+        var taskQueue = newMockTaskQueue(mocks.clusterService);
+        long now = 20_000L;
+        long startedAt = 2_000L;
+        long initialGrace = 10_000L;
+        long updatedGrace = 60_000L;
+        when(mocks.threadPool.absoluteTimeInMillis()).thenReturn(now);
+
+        // A timer that already fired can no longer be cancelled.
+        var firedSchedule = new MockScheduleCancellable(false);
+        var secondSchedule = new TrackingScheduledCancellable(null);
+        Mockito.doReturn(firedSchedule, secondSchedule)
+            .when(mocks.threadPool)
+            .schedule(any(SubmitCleanupSigtermShutdown.class), any(TimeValue.class), any(Executor.class));
+
+        var master = createDiscoveryNode("master");
+        var other = createDiscoveryNode("other");
+        var otherNode = node(other);
+        var sigtermShutdownService = new SigtermShutdownCleanupService(mocks.clusterService, mocks.rerouteService);
+
+        sigtermShutdownService.clusterChanged(clusterChangedEvent(master, other, sigtermShutdown(other, initialGrace, startedAt)));
+        var queuedCleanup = verifySchedule(mocks.threadPool, 1).shutdown.get(0);
+
+        sigtermShutdownService.clusterChanged(clusterChangedEvent(master, other, sigtermShutdown(other, updatedGrace, startedAt)));
+        verifySchedule(mocks.threadPool, 1);
+
+        queuedCleanup.run();
+        assertThat(sigtermShutdownService.cleanups.get(otherNode), sameInstance(SigtermShutdownCleanupService.IN_FLIGHT_CLEANUP));
+        ArgumentCaptor<CleanupSigtermShutdownTask> taskCaptor = ArgumentCaptor.forClass(CleanupSigtermShutdownTask.class);
+        Mockito.verify(taskQueue, times(1)).submitTask(eq("sigterm-grace-period-expired"), taskCaptor.capture(), isNull());
+
+        // The node is still in the cluster, so the cleanup removes nothing and the next update uses the new grace period.
+        taskCaptor.getValue().markProcessed();
+        sigtermShutdownService.clusterChanged(clusterChangedEvent(master, other, sigtermShutdown(other, updatedGrace, startedAt)));
+        var schedule = verifySchedule(mocks.threadPool, 2);
+        assertThat(schedule.delay.get(1), equalTo(computeDelay(now, startedAt, updatedGrace)));
     }
 
     public void testComputeDelay() {
@@ -889,14 +879,10 @@ public class SigtermShutdownCleanupServiceTests extends ESTestCase {
     private ClusterChangedEvent clusterChangedEvent(
         DiscoveryNode masterNode,
         DiscoveryNode shutdownNode,
-        SingleNodeShutdownMetadata stateShutdown,
-        SingleNodeShutdownMetadata previousShutdown
+        SingleNodeShutdownMetadata shutdown
     ) {
-        return new ClusterChangedEvent(
-            getTestName(),
-            createClusterState(new NodesShutdownMetadata(Map.of(shutdownNode.getId(), stateShutdown)), masterNode, shutdownNode),
-            createClusterState(new NodesShutdownMetadata(Map.of(shutdownNode.getId(), previousShutdown)), masterNode, shutdownNode)
-        );
+        var state = createClusterState(new NodesShutdownMetadata(Map.of(shutdownNode.getId(), shutdown)), masterNode, shutdownNode);
+        return new ClusterChangedEvent(getTestName(), state, state);
     }
 
     private static String randomNodeId() {

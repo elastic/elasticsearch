@@ -23,7 +23,6 @@ import org.elasticsearch.core.Releasables;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
-import java.util.ArrayDeque;
 
 /**
  * The pages of one leaf below a list, as pages of a flat column with one position per list entry, so that
@@ -38,7 +37,7 @@ final class ChildPageReader implements PageReader, Releasable {
     /** Levels decoded at a time; keeps the masks small however large a page is. */
     private static final int CHUNK = 4096;
 
-    private final ReadAheadPages pages;
+    private final PageReader pages;
     private final ColumnDescriptor descriptor;
     private final long totalLevels;
     private long levelsRead;
@@ -48,13 +47,11 @@ final class ChildPageReader implements PageReader, Releasable {
 
     private final Levels rows;
     private final Entries entries;
-    /** The pages {@link #readAhead} took the levels out of, for {@link #readPage} to give. */
-    private final ArrayDeque<DataPage> ahead = new ArrayDeque<>();
 
     /** @param missing what the definition levels of each page say of the list and its element; closed with this */
     ChildPageReader(PageReader pages, ColumnDescriptor descriptor, String name, CircuitBreaker breaker, MissingElements missing) {
         assert descriptor.getMaxRepetitionLevel() >= 1 : name + " is not below a list";
-        this.pages = ReadAheadPages.of(pages);
+        this.pages = pages;
         this.descriptor = descriptor;
         this.totalLevels = pages.getTotalValueCount();
         this.rowStarts = new EntryBits(breaker);
@@ -94,34 +91,11 @@ final class ChildPageReader implements PageReader, Releasable {
     }
 
     /**
-     * Takes the levels out of the next page while the values of the pages before it are still to be decoded, so that a
-     * batch can go on over the end of a page. Such a page keeps bytes of its own: reading it must not overwrite theirs.
-     *
-     * @return {@code false} after the last page
+     * The next page, after taking its levels out of it. One page at a time, like any column: whoever decodes the values asks
+     * for a page when it is done with the one before, so the bytes of that one can be given up.
      */
-    boolean readAhead() {
-        DataPage page = flattened(pages.readPageKeepingEarlier());
-        if (page == null) {
-            return false;
-        }
-        ahead.add(page);
-        return true;
-    }
-
-    /** How many pages {@link #readAhead} read that {@link #readPage} has not given yet. */
-    int pagesAhead() {
-        return ahead.size();
-    }
-
     @Override
     public DataPage readPage() {
-        // Whoever decodes the values asks for a page when it is done with the one before.
-        DataPage next = ahead.poll();
-        if (next != null) {
-            pages.releaseEarliest();
-            return next;
-        }
-        pages.releaseEarlier();
         return flattened(pages.readPage());
     }
 

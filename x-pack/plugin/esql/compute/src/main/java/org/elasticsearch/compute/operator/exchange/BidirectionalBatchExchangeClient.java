@@ -308,6 +308,24 @@ public final class BidirectionalBatchExchangeClient extends BidirectionalBatchEx
         logger.debug("Created client-to-server sink handler: exchangeId={}", worker.clientToServerId);
 
         // Send setup request to server via callback
+        try {
+            sendSetupRequest(worker);
+        } catch (Exception e) {
+            // The callback threw instead of failing its listener, for example because the lookup index was deleted in
+            // between. Nothing else releases the refs of this worker, and callers wait for them to learn that all
+            // workers completed.
+            if (worker.setupReadyListener.isDone() == false) {
+                logExchangeFailure(logger, Level.ERROR, e, "Server setup threw for worker={}: {}", worker.workerId, e.getMessage());
+                onWorkerConnectionComplete(worker, "Setup threw");
+                worker.sinkRef.onFailure(e);
+                worker.statusRef.onFailure(e);
+                worker.setupReadyListener.onFailure(e);
+            }
+            throw e;
+        }
+    }
+
+    private void sendSetupRequest(Worker worker) {
         serverSetupCallback.sendSetupRequest(
             worker.serverNode,
             worker.clientToServerId,

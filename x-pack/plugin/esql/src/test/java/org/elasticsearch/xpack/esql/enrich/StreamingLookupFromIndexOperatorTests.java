@@ -11,6 +11,7 @@ import com.carrotsearch.randomizedtesting.annotations.ParametersFactory;
 
 import org.apache.logging.log4j.Level;
 import org.apache.lucene.store.Directory;
+import org.apache.lucene.util.Constants;
 import org.elasticsearch.TransportVersion;
 import org.elasticsearch.action.support.PlainActionFuture;
 import org.elasticsearch.cluster.ClusterModule;
@@ -49,6 +50,7 @@ import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.operator.DriverContext;
 import org.elasticsearch.compute.operator.Operator;
 import org.elasticsearch.compute.operator.SourceOperator;
+import org.elasticsearch.compute.operator.ThreadCpuTimer;
 import org.elasticsearch.compute.operator.exchange.BidirectionalBatchExchangeClient;
 import org.elasticsearch.compute.operator.exchange.ExchangeService;
 import org.elasticsearch.compute.test.CannedSourceOperator;
@@ -772,6 +774,8 @@ public class StreamingLookupFromIndexOperatorTests extends OperatorTestCase {
      * time they really used, so it is positive.
      */
     public void testBillsTheCpuOfTheLookupDriversOnce() {
+        assumeFalse("Windows has bad CPU counters, skip", Constants.WINDOWS);
+        assumeTrue("needs thread CPU time", ThreadCpuTimer.currentNanos() >= 0);
         BlockFactory blockFactory = blockFactory();
         List<Long> added = Collections.synchronizedList(new ArrayList<>());
         DriverContext context = new DriverContext(blockFactory.bigArrays(), blockFactory, null) {
@@ -953,6 +957,8 @@ public class StreamingLookupFromIndexOperatorTests extends OperatorTestCase {
      * drivers have answered. The context starts with no CPU of its own, so any CPU in it is remote CPU.
      */
     public void testBillsTheCpuOfTheLookupDriversWhenClosedEarly() throws Exception {
+        assumeFalse("Windows has bad CPU counters, skip", Constants.WINDOWS);
+        assumeTrue("needs thread CPU time", ThreadCpuTimer.currentNanos() >= 0);
         // Only test with null operation (field-based join) or EQ to avoid timeout
         if (operation != null && operation.equals(EsqlBinaryComparison.BinaryComparisonOperation.EQ) == false) {
             return;

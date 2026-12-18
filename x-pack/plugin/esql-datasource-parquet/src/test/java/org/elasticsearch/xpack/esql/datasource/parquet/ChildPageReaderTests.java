@@ -177,7 +177,7 @@ public class ChildPageReaderTests extends ListReadTestCase {
                 FILE,
                 2,
                 breaker,
-                // Read as the list whose entries are the positions, the leaf is in no list inside its element.
+                // The outer list's levels, without its inner list: this reads only the row starts, at the inner list's depth.
                 MissingElements.of(plan(file).innermost(), plan(file).elementDefLevel(), breaker)
             );
             try (pages) {

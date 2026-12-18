@@ -206,6 +206,10 @@ final class ChildPageReader implements PageReader, Releasable {
             for (int w = 0, at = 0; at < chunk; w++, at += 64) {
                 int bits = Math.min(64, chunk - at);
                 long entry = entries.word(rows, w, bits);
+                // The first level of a row group starts a row, so it is an entry whatever list the column is in.
+                if (levelsRead == 0 && left == count && w == 0 && (entry & 1L) == 0) {
+                    throw new IllegalArgumentException("the row group starts inside a list of an element");
+                }
                 rowStarts.appendSelected(rows.word(0, w), entry);
                 missing.append(w, entry);
             }

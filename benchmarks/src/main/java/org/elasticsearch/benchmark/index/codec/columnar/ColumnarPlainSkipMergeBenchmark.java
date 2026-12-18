@@ -15,7 +15,6 @@ import org.apache.lucene.store.IOContext;
 import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.benchmark.internal.BenchmarkLogging;
 import org.elasticsearch.columnar.string.AdaptivePlainSkip;
-import org.openjdk.jmh.annotations.AuxCounters;
 import org.openjdk.jmh.annotations.Benchmark;
 import org.openjdk.jmh.annotations.BenchmarkMode;
 import org.openjdk.jmh.annotations.Fork;
@@ -70,38 +69,35 @@ public class ColumnarPlainSkipMergeBenchmark {
     private Directory inputs;
     private Directory merging;
 
-    /** Bytes of the skip index file after the merge; reported by JMH as a secondary metric. */
-    @AuxCounters(AuxCounters.Type.EVENTS)
-    @State(Scope.Thread)
-    public static class Bytes {
-        public double skipBytes;
-
-        @Setup(Level.Iteration)
-        public void reset() {
-            skipBytes = 0;
-        }
-    }
-
     @Setup(Level.Trial)
     public void writeInputs() throws IOException {
         final BytesRef[] column = values.generate(numDocs, 42);
         inputs = new ByteBuffersDirectory();
         chunks.writeSegments(inputs, column, segments, AdaptivePlainSkip.of(false));
+        // The size is the same for every invocation, so it is printed once. A JMH counter would be summed over iterations.
+        try (Directory merged = copyOfInputs()) {
+            chunks.merge(merged, AdaptivePlainSkip.of(bounds));
+            System.out.println("skip index bytes after a merge: " + PlainSkipChunks.skipBytes(merged));
+        }
     }
 
     /** Fresh segments for every merge, since merging consumes them. */
     @Setup(Level.Invocation)
     public void copyInputs() throws IOException {
-        merging = new ByteBuffersDirectory();
+        merging = copyOfInputs();
+    }
+
+    private Directory copyOfInputs() throws IOException {
+        final Directory copy = new ByteBuffersDirectory();
         for (String file : inputs.listAll()) {
-            merging.copyFrom(inputs, file, file, IOContext.DEFAULT);
+            copy.copyFrom(inputs, file, file, IOContext.DEFAULT);
         }
+        return copy;
     }
 
     @Benchmark
-    public long merge(Bytes bytes) throws IOException {
+    public long merge() throws IOException {
         chunks.merge(merging, AdaptivePlainSkip.of(bounds));
-        bytes.skipBytes = PlainSkipChunks.skipBytes(merging);
         return merging.listAll().length;
     }
 

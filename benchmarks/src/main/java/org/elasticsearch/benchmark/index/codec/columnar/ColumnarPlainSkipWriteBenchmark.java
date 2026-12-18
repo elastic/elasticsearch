@@ -14,7 +14,6 @@ import org.apache.lucene.store.Directory;
 import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.benchmark.internal.BenchmarkLogging;
 import org.elasticsearch.columnar.string.AdaptivePlainSkip;
-import org.openjdk.jmh.annotations.AuxCounters;
 import org.openjdk.jmh.annotations.Benchmark;
 import org.openjdk.jmh.annotations.BenchmarkMode;
 import org.openjdk.jmh.annotations.Fork;
@@ -63,28 +62,20 @@ public class ColumnarPlainSkipWriteBenchmark {
 
     private BytesRef[] column;
 
-    /** Bytes of the skip index file; reported by JMH as a secondary metric. */
-    @AuxCounters(AuxCounters.Type.EVENTS)
-    @State(Scope.Thread)
-    public static class Bytes {
-        public double skipBytes;
-
-        @Setup(Level.Iteration)
-        public void reset() {
-            skipBytes = 0;
+    @Setup(Level.Trial)
+    public void setup() throws IOException {
+        column = values.generate(numDocs, 42);
+        // The size is the same for every invocation, so it is printed once. A JMH counter would be summed over iterations.
+        try (Directory directory = new ByteBuffersDirectory()) {
+            chunks.write(directory, column, AdaptivePlainSkip.of(bounds));
+            System.out.println("skip index bytes after a write: " + PlainSkipChunks.skipBytes(directory));
         }
     }
 
-    @Setup(Level.Trial)
-    public void setup() {
-        column = values.generate(numDocs, 42);
-    }
-
     @Benchmark
-    public long write(Bytes bytes) throws IOException {
+    public long write() throws IOException {
         try (Directory directory = new ByteBuffersDirectory()) {
             chunks.write(directory, column, AdaptivePlainSkip.of(bounds));
-            bytes.skipBytes = PlainSkipChunks.skipBytes(directory);
             return directory.listAll().length;
         }
     }

@@ -199,6 +199,7 @@ public class Constants {
         "cluster:admin/xpack/license/start_basic",
         "cluster:admin/xpack/license/start_trial",
         "cluster:admin/xpack/license/trial_status",
+        new FeatureFlag("metering_usage_store").isEnabled() ? "cluster:admin/xpack/metering/usage/totals" : null,
         new FeatureFlag("metering_usage_store").isEnabled() ? "cluster:admin/xpack/metering/usage/write" : null,
         "cluster:admin/xpack/ml/calendars/delete",
         "cluster:admin/xpack/ml/calendars/events/delete",

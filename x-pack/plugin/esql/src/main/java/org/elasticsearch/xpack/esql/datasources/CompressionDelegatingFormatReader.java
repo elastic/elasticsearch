@@ -12,6 +12,7 @@ import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.operator.CloseableIterator;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
+import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.util.Check;
 import org.elasticsearch.xpack.esql.datasources.spi.Configured;
 import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
@@ -117,6 +118,12 @@ final class CompressionDelegatingFormatReader implements FormatReader {
     }
 
     @Override
+    public FormatReader withExpansion(List<DatasetField> columns) {
+        FormatReader configured = inner.withExpansion(columns);
+        return configured == inner ? this : new CompressionDelegatingFormatReader(configured, codec, maxDecompressionRatio);
+    }
+
+    @Override
     public FormatReader withSchema(List<DatasetField> schema) {
         FormatReader configured = inner.withSchema(schema);
         return configured == inner ? this : new CompressionDelegatingFormatReader(configured, codec, maxDecompressionRatio);
@@ -205,6 +212,11 @@ final class CompressionDelegatingFormatReader implements FormatReader {
         // transparent: wrapping a reader that had opted into the pushdown would otherwise silently answer the
         // interface default and cost it every pushed filter.
         return inner.dropsRowsUnderPushedFilter();
+    }
+
+    @Override
+    public boolean supportsDeclaredCoercion(DataType from, DataType to) {
+        return inner.supportsDeclaredCoercion(from, to);
     }
 
     @Override

@@ -776,7 +776,12 @@ public class StatelessPlugin extends Plugin
         );
         var consistencyService = new StatelessClusterConsistencyService(clusterService, statelessElectionStrategy, threadPool, settings);
         components.add(consistencyService);
-        var commitCleaner = new StatelessCommitCleaner(consistencyService, threadPool, objectStoreService);
+        var commitCleaner = new StatelessCommitCleaner(
+            consistencyService,
+            threadPool,
+            objectStoreService,
+            clusterService.getClusterSettings()
+        );
         components.add(commitCleaner);
 
         components.add(new PluginComponentBinding<>(WarmingRatioProviderFactory.class, warmingRatioProviderFactoryRef.get()));
@@ -796,6 +801,8 @@ public class StatelessPlugin extends Plugin
             clusterService.getClusterSettings(),
             searchRecoveryTimeoutCalculationService
         );
+        // createSharedBlobCacheWarmingService may return a subclass, so we bind the component explicitly
+        components.add(new PluginComponentBinding<>(SharedBlobCacheWarmingService.class, cacheWarmingService));
         setAndGet(this.sharedBlobCacheWarmingService, cacheWarmingService);
 
         var clusterStateCleanupService = new StatelessClusterStateCleanupService(threadPool, objectStoreService, clusterService);
@@ -1379,6 +1386,7 @@ public class StatelessPlugin extends Plugin
             ObjectStoreGCTask.STALE_TRANSLOGS_GC_ENABLED_SETTING,
             ObjectStoreGCTask.STALE_TRANSLOGS_GC_FILES_LIMIT_SETTING,
             ObjectStoreGCTask.GC_INTERVAL_SETTING,
+            StatelessCommitCleaner.DELETED_INDEX_BLOB_DELETION_DELAY_SETTING,
             TransportStatelessPrimaryRelocationAction.SLOW_RELOCATION_THRESHOLD_SETTING,
             TransportStatelessPrimaryRelocationAction.SLOW_HANDOFF_THRESHOLD_SETTING,
             TransportStatelessPrimaryRelocationAction.ID_LOOKUP_RECENCY_THRESHOLD_SETTING,

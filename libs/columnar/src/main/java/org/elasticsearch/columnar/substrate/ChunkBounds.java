@@ -13,8 +13,8 @@ package org.elasticsearch.columnar.substrate;
  * What closes a chunk: whichever bound it reaches first. A chunk is what a read of one value decompresses,
  * and the same byte count is a few long values or tens of thousands of short ones, so it is bounded both ways.
  *
- * @param targetBytes the most bytes a chunk holds. A chunk is cut wherever this falls, inside a value if
- *                    that is where it lands, so no chunk is larger than it.
+ * @param targetBytes the most bytes a chunk holds. A value that does not fit in what is left either starts
+ *                    the next chunk or is cut where the bound falls, so no chunk is larger than it.
  * @param maxValues   the most values a chunk holds. Only the caller knows where a value ends, so this is
  *                    reached at a boundary they offer rather than exactly on the count.
  */

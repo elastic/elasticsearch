@@ -321,6 +321,10 @@ public class IndexVersions {
     public static final IndexVersion COLUMNAR_ID_FIELD = def(9_146_0_00, Version.LUCENE_10_5_2);
     public static final IndexVersion COLUMNAR_NO_NULL_SLOTS = def(9_147_0_00, Version.LUCENE_10_5_2);
     public static final IndexVersion COLUMNAR_VERSION_AND_POINT_ARRAY_ORDER = def(9_148_0_00, Version.LUCENE_10_5_2);
+    public static final IndexVersion COLUMNAR_IGNORES_ENABLED_FALSE = def(9_149_0_00, Version.LUCENE_10_5_2);
+    public static final IndexVersion COLUMNAR_MEMBERSHIP_FILTER = def(9_150_0_00, Version.LUCENE_10_5_2);
+    public static final IndexVersion TIME_BASED_MERGE_POLICY_REQUIRES_DATA_STREAM = def(9_151_0_00, Version.LUCENE_10_5_2);
+    public static final IndexVersion COLUMNAR_RANGE_ARRAY_ORDER = def(9_152_0_00, Version.LUCENE_10_5_2);
 
     /*
      * STOP! READ THIS FIRST! No, really,

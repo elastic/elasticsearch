@@ -7,162 +7,227 @@
 
 package org.elasticsearch.xpack.esql.streaming;
 
-import org.elasticsearch.ElasticsearchException;
 import org.elasticsearch.ElasticsearchStatusException;
 import org.elasticsearch.ExceptionsHelper;
+import org.elasticsearch.ResourceNotFoundException;
 import org.elasticsearch.action.ActionListener;
-import org.elasticsearch.action.DocWriteResponse;
 import org.elasticsearch.action.bulk.BulkItemResponse;
 import org.elasticsearch.action.bulk.BulkRequest;
-import org.elasticsearch.action.bulk.BulkResponse;
 import org.elasticsearch.action.delete.DeleteRequest;
-import org.elasticsearch.action.delete.DeleteResponse;
+import org.elasticsearch.action.index.IndexRequest;
+import org.elasticsearch.action.support.SubscribableListener;
 import org.elasticsearch.client.internal.Client;
-import org.elasticsearch.core.Nullable;
 import org.elasticsearch.index.IndexNotFoundException;
+import org.elasticsearch.index.engine.VersionConflictEngineException;
 import org.elasticsearch.rest.RestStatus;
 
+import java.io.IOException;
+import java.time.Instant;
 import java.util.Objects;
+import java.util.function.LongSupplier;
 
 import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.INDEX;
 import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.pageId;
 
 /**
- * Deletes the documents of a stored ES|QL stream from the system index of {@link EsqlStreamResultsIndexDescriptor}: one metadata
- * document and one document per page, all deleted by id and routed by the stream id.
+ * Deletes a stored ES|QL stream from the system index of {@link EsqlStreamResultsIndexDescriptor}: its metadata document and one
+ * document per page, all routed by the stream id.
+ * <p>
+ * Only the metadata knows the expiration and the number of pages of a stream, so it is deleted last:
+ * <ol>
+ *     <li>Tombstone: the expiration is set to the epoch, so that readers no longer find the stream while its pages go.</li>
+ *     <li>Pages, in bulks. The delete stops at the first bulk that fails: the pages are on one shard, so the next bulk would most likely
+ *     fail too.</li>
+ *     <li>Metadata, once every page is gone.</li>
+ * </ol>
+ * A stream that has expired, by its time or by an earlier tombstone, is not found by readers and is not deleted here. A reaper of
+ * expired streams removes what is left of it, such as the pages that remain after a delete that failed after the tombstone.
  */
 public class SystemIndexStreamDeleter {
 
     /** The most pages one bulk deletes. */
     static final int DELETE_BATCH_SIZE = 1000;
+    /** The most times a delete reads the stream, see {@link #deleteStream}. */
+    static final int MAX_DELETE_ATTEMPTS = 5;
     private final Client storeClient;
+    private final SystemIndexStreamReader reader;
     private final int deleteBatchSize;
+    private final LongSupplier currentTimeMillis;
 
     /**
      * @param storeClient scoped to the project that owns the stream and the ESQL origin, see
      *                    {@link EsqlStreamResultsIndexDescriptor#createSystemIndexClient}.
      */
     public SystemIndexStreamDeleter(Client storeClient) {
-        this(storeClient, DELETE_BATCH_SIZE);
+        this(storeClient, DELETE_BATCH_SIZE, System::currentTimeMillis);
     }
 
     SystemIndexStreamDeleter(Client storeClient, int deleteBatchSize) {
+        this(storeClient, deleteBatchSize, System::currentTimeMillis);
+    }
+
+    SystemIndexStreamDeleter(Client storeClient, int deleteBatchSize, LongSupplier currentTimeMillis) {
         this.storeClient = Objects.requireNonNull(storeClient);
+        this.reader = new SystemIndexStreamReader(storeClient);
         this.deleteBatchSize = deleteBatchSize;
+        this.currentTimeMillis = Objects.requireNonNull(currentTimeMillis);
     }
 
     /**
-     * Deletes the metadata document first, in a request of its own, and the pages only once it is gone, so a stream is never readable
-     * with pages missing. The listener gets {@code true} if this call deleted the metadata and {@code false} if it was already gone. It
-     * fails if the metadata could not be deleted, or if some pages could not be deleted, in which case the metadata is already gone.
+     * The listener gets {@code true} if the stream was found and is now gone for readers, and {@code false} if it was not stored or had
+     * expired, in which case nothing is deleted. It fails if the stream could not be read or tombstoned, in which case nothing was deleted,
+     * or if a page or the metadata could not be deleted, in which case the stream stays tombstoned.
      * <p>
-     * A {@link StreamMetadata.Status#RUNNING} stream is rejected with {@link RestStatus#CONFLICT} unless {@code force} is set: its
-     * writer may still add pages, and its final status would bring the metadata back. {@code force} is for streams stuck in
-     * {@code RUNNING}; the caller makes sure nothing writes them anymore.
+     * A {@link StreamMetadata.Status#RUNNING} stream that has not expired is rejected with {@link RestStatus#CONFLICT} unless
+     * {@code force} is set. Its writer may still add pages, and its final status would bring the metadata back, so {@code force} is for a
+     * stream stuck in {@code RUNNING} whose writer is gone: the caller makes sure of that.
      * <p>
-     * TODO: pages left behind are never found again: they have no expiration time and their metadata is gone.
-     * <ul>
-     *     <li>When the number of pages is unknown, as for a forced delete of a running stream, find the pages with a refresh and a
-     *     search.</li>
-     *     <li>Make pages left behind by a failed delete findable, for a retry or for the cleanup of expired streams.</li>
-     * </ul>
+     * Such a stream has no number of pages, and its pages are not refreshed, so they cannot be found. It is only tombstoned, and its pages
+     * and metadata stay for a reaper of expired streams.
      *
-     * @param metadata    the stream as last read: its id, status and number of pages.
+     * @param metadata    the stream as last read: its id and status.
      * @param forceDelete whether to delete the stream even if it is {@link StreamMetadata.Status#RUNNING}.
      */
     public void delete(StreamMetadata metadata, boolean forceDelete, ActionListener<Boolean> listener) {
-        String streamId = metadata.streamId();
-        if (forceDelete == false && metadata.status() == StreamMetadata.Status.RUNNING) {
-            listener.onFailure(new ElasticsearchStatusException("stream [{}] is still running", RestStatus.CONFLICT, streamId));
-            return;
-        }
-        StreamMetadata.StreamCompletionInfo completion = metadata.completionInfo();
-        long pages = completion != null ? completion.pages() : 0;
+        boolean rejectedAsRunning = forceDelete == false && metadata.status() == StreamMetadata.Status.RUNNING;
+        deleteStream(metadata.streamId(), rejectedAsRunning, MAX_DELETE_ATTEMPTS, listener);
+    }
 
-        ActionListener<DeleteResponse> afterMetadata = listener.delegateFailureAndWrap((l, response) -> {
-            boolean deleted = response.getResult() == DocWriteResponse.Result.DELETED;
-            deletePages(streamId, 0, pages, 0, null, l.map(ignored -> deleted));
-        });
-        storeClient.delete(new DeleteRequest(INDEX).id(streamId).routing(streamId), afterMetadata.delegateResponse((l, e) -> {
-            // nothing is stored where the index does not exist
-            if (ExceptionsHelper.unwrapCause(e) instanceof IndexNotFoundException) {
-                listener.onResponse(false);
+    /**
+     * The tombstone is conditional on the version that was read. A conflict means that another write came in between, so the delete
+     * reads again and finds the stream expired or gone. After {@code attemptsLeft} reads the conflict is passed on, so that the delete
+     * always ends.
+     */
+    private void deleteStream(String streamId, boolean rejectedAsRunning, int attemptsLeft, ActionListener<Boolean> listener) {
+        SubscribableListener.<SystemIndexStreamReader.StoredStream>newForked(stored -> readStored(streamId, stored))
+            .<Boolean>andThen((deleted, stored) -> {
+                // a reader treats a stream as expired when its expiration is before the time of the read
+                if (stored == null || stored.metadata().expiration().toEpochMilli() < currentTimeMillis.getAsLong()) {
+                    deleted.onResponse(false);
+                } else if (rejectedAsRunning) {
+                    deleted.onFailure(new ElasticsearchStatusException("stream [{}] is still running", RestStatus.CONFLICT, streamId));
+                } else {
+                    deleteStored(stored, deleted);
+                }
+            })
+            .addListener(listener.delegateResponse((l, e) -> {
+                if (attemptsLeft > 1 && ExceptionsHelper.unwrapCause(e) instanceof VersionConflictEngineException) {
+                    deleteStream(streamId, rejectedAsRunning, attemptsLeft - 1, l);
+                } else {
+                    l.onFailure(e);
+                }
+            }));
+    }
+
+    private void readStored(String streamId, ActionListener<SystemIndexStreamReader.StoredStream> listener) {
+        reader.getStoredStream(streamId, listener.delegateResponse((l, e) -> {
+            // the reader says "not found" for a missing index, a missing document and an id that names a page
+            if (ExceptionsHelper.unwrapCause(e) instanceof ResourceNotFoundException) {
+                l.onResponse(null);
             } else {
                 l.onFailure(e);
             }
         }));
     }
 
+    private void deleteStored(SystemIndexStreamReader.StoredStream stored, ActionListener<Boolean> listener) {
+        StreamMetadata metadata = stored.metadata();
+        SubscribableListener<Void> tombstoned = SubscribableListener.newForked(l -> tombstone(stored, l));
+        StreamMetadata.StreamCompletionInfo completion = metadata.completionInfo();
+        if (completion == null) {
+            tombstoned.<Boolean>andThen(l -> l.onResponse(true)).addListener(listener);
+        } else {
+            tombstoned.<Void>andThen(pagesDeleted -> deletePages(metadata.streamId(), 0, completion.pages(), pagesDeleted))
+                .<Boolean>andThen(metadataDeleted -> deleteMetadata(metadata.streamId(), metadataDeleted))
+                .addListener(listener);
+        }
+    }
+
     /**
-     * Deletes the pages from {@code from} on, one bulk after the other.
-     * <p>
-     * Failed pages do not stop the next bulks and are reported at the end. That includes a bulk where every page failed, which is how a
-     * bulk comes back when the shard holding the stream fails: a later bulk may still go through, for example once a relocating shard is
-     * back, and a page left behind cannot be found again. A bulk that fails as a whole was not processed at all, so the delete stops
-     * there: whatever stopped it would most likely stop the next one too.
+     * Sets the expiration of the stream to the epoch, which is before the time of any read: a reader finds the stream expired whatever its
+     * clock says, also one that took the time of its read before the tombstone. The write is conditional on the version that was read, so
+     * that it cannot overwrite what another write stored in between, such as the final status of the stream.
      */
-    private void deletePages(
-        String streamId,
-        long from,
-        long pages,
-        int failed,
-        @Nullable BulkItemResponse.Failure firstFailure,
-        ActionListener<Void> listener
-    ) {
+    private void tombstone(SystemIndexStreamReader.StoredStream stored, ActionListener<Void> listener) throws IOException {
+        IndexRequest request = StreamMetadataDocument.indexRequest(stored.metadata().withExpiration(Instant.EPOCH))
+            .setIfSeqNo(stored.seqNo())
+            .setIfPrimaryTerm(stored.primaryTerm());
+        storeClient.index(request, listener.delegateFailureAndWrap((l, response) -> l.onResponse(null)));
+    }
+
+    private void deleteMetadata(String streamId, ActionListener<Boolean> listener) {
+        storeClient.delete(
+            new DeleteRequest(INDEX).id(streamId).routing(streamId),
+            ActionListener.wrap(response -> listener.onResponse(true), e -> {
+                // nothing is stored where the index does not exist
+                if (ExceptionsHelper.unwrapCause(e) instanceof IndexNotFoundException) {
+                    listener.onResponse(false);
+                } else {
+                    listener.onFailure(e);
+                }
+            })
+        );
+    }
+
+    /** Deletes the pages from {@code from} on, one bulk after the other. */
+    private void deletePages(String streamId, long from, long pages, ActionListener<Void> listener) {
         if (from >= pages) {
-            if (firstFailure == null) {
-                listener.onResponse(null);
-            } else {
-                listener.onFailure(pageFailures(streamId, failed, firstFailure));
-            }
+            listener.onResponse(null);
             return;
         }
         long to = Math.min(pages, from + deleteBatchSize);
+        long[] seqs = new long[(int) (to - from)];
+        for (int i = 0; i < seqs.length; i++) {
+            seqs[i] = from + i;
+        }
+        deleteBatch(streamId, seqs, listener.delegateFailureAndWrap((l, ignored) -> deletePages(streamId, to, pages, l)));
+    }
+
+    /**
+     * Deletes these pages in one bulk. A page that is not there is {@code NOT_FOUND}, which is no failure. If the bulk or any page failed,
+     * it fails with the status of the first failure, so that for example a rejection is a 429 and not a 500.
+     */
+    private void deleteBatch(String streamId, long[] seqs, ActionListener<Void> listener) {
         BulkRequest bulk = new BulkRequest();
-        for (long seq = from; seq < to; seq++) {
+        for (long seq : seqs) {
             bulk.add(new DeleteRequest(INDEX).id(pageId(streamId, seq)).routing(streamId));
         }
-        ActionListener<BulkResponse> nextBulk = listener.delegateFailureAndWrap((l, response) -> {
-            int failedSoFar = failed;
-            BulkItemResponse.Failure first = firstFailure;
+        storeClient.bulk(bulk, ActionListener.wrap(response -> {
+            int failed = 0;
+            BulkItemResponse.Failure first = null;
             for (BulkItemResponse item : response.getItems()) {
                 if (item.isFailed()) {
                     if (first == null) {
                         first = item.getFailure();
                     }
-                    failedSoFar++;
+                    failed++;
                 }
             }
-            deletePages(streamId, to, pages, failedSoFar, first, l);
-        });
-        storeClient.bulk(bulk, nextBulk.delegateResponse((l, e) -> {
-            ElasticsearchException bulkFailure = new ElasticsearchStatusException(
-                "failed to delete the pages [{}] to [{}] of stream [{}]",
-                ExceptionsHelper.status(e),
-                e,
-                from,
-                to - 1,
-                streamId
-            );
-            if (firstFailure != null) {
-                bulkFailure.addSuppressed(pageFailures(streamId, failed, firstFailure));
+            if (first == null) {
+                listener.onResponse(null);
+            } else {
+                listener.onFailure(
+                    new ElasticsearchStatusException(
+                        "failed to delete [{}] pages of stream [{}], the first is [{}]",
+                        first.getStatus(),
+                        first.getCause(),
+                        failed,
+                        streamId,
+                        first.getId()
+                    )
+                );
             }
-            l.onFailure(bulkFailure);
-        }));
-    }
-
-    /**
-     * One exception for all failed pages, caused by the first: pages on one shard usually fail together, for the same reason. It has the
-     * status of the first failure, so that for example a rejection is a 429 and not a 500.
-     */
-    private static ElasticsearchException pageFailures(String streamId, int failed, BulkItemResponse.Failure first) {
-        return new ElasticsearchStatusException(
-            "failed to delete [{}] pages of stream [{}], the first is [{}]",
-            first.getStatus(),
-            first.getCause(),
-            failed,
-            streamId,
-            first.getId()
-        );
+        },
+            e -> listener.onFailure(
+                new ElasticsearchStatusException(
+                    "failed to delete the pages [{}] to [{}] of stream [{}]",
+                    ExceptionsHelper.status(e),
+                    e,
+                    seqs[0],
+                    seqs[seqs.length - 1],
+                    streamId
+                )
+            )
+        ));
     }
 }

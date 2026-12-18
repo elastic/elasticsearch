@@ -20,6 +20,7 @@ import org.elasticsearch.xpack.esql.core.expression.Literal;
 import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
 import org.elasticsearch.xpack.esql.core.expression.UnresolvedAttribute;
 import org.elasticsearch.xpack.esql.core.tree.Source;
+import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.expression.function.UnresolvedFunction;
 import org.elasticsearch.xpack.esql.parser.EsqlConfig;
 import org.elasticsearch.xpack.esql.plan.IndexPattern;
@@ -206,12 +207,12 @@ public class FieldNameUtilsTests extends ESTestCase {
         assertThat(names, not(hasItem("items.color")));
     }
 
-    public void testAliasWithoutANestedCommandDoesNotAskForTheNestedScope() {
-        assertThat(nestedScope("from test | eval o = items | keep id"), is(false));
+    public void testAliasWithoutANestedCommandAsksForTheNestedScopeOfTheValueOfTheParent() {
+        assertThat(nestedScope("from test | eval o = items | keep id"), is(DataType.NESTED.supportedVersion().supportedLocally()));
     }
 
-    public void testAQueryWithoutNestedPredicatesIsNotNestedScoped() {
-        assertThat(nestedScope("from test | where id > 1 | keep id"), is(false));
+    public void testAQueryWithoutNestedPredicatesAsksForTheNestedScopeOfTheValueOfTheParent() {
+        assertThat(nestedScope("from test | where id > 1 | keep id"), is(DataType.NESTED.supportedVersion().supportedLocally()));
     }
 
     public void testNestedWithoutNarrowingAsksForAllFields() {

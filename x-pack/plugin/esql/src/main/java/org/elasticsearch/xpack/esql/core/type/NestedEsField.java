@@ -7,8 +7,12 @@
 
 package org.elasticsearch.xpack.esql.core.type;
 
+import org.elasticsearch.TransportVersion;
+import org.elasticsearch.common.io.stream.StreamInput;
+import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.core.Nullable;
 
+import java.io.IOException;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.Map;
@@ -20,9 +24,12 @@ import java.util.TreeMap;
  * The field of the parent of an index's nested objects, of the {@link DataType#NESTED} type, which holds the fields of one nested
  * object. They are kept apart from the properties, which are the fields of the parent documents that are named under the parent.
  * <p>
- * It is written as the {@link EsField} it extends: a plan read back from the wire has that field, without the nested fields.
+ * It is written with its nested fields to a node that reads the value of the nested type at {@link #ESQL_NESTED_CONTAINER}, as that
+ * node reads them from the child documents. To an older node it is written as the {@link EsField} it extends, without them.
  */
 public final class NestedEsField extends EsField implements ChildTypes {
+    public static final TransportVersion ESQL_NESTED_CONTAINER = TransportVersion.fromName("esql_nested_container");
+
     private final Map<String, EsField> nestedFields;
     private volatile ChildFields lazyChildFields;
 
@@ -43,6 +50,24 @@ public final class NestedEsField extends EsField implements ChildTypes {
         assert field.getDataType() == DataType.NESTED
             : "the parent of nested objects has the nested type, not [" + field.getDataType() + "]";
         this.nestedFields = nestedFields;
+    }
+
+    NestedEsField(StreamInput in) throws IOException {
+        super(in);
+        this.nestedFields = in.readImmutableMap(EsField::readFrom);
+    }
+
+    @Override
+    public void writeContent(StreamOutput out) throws IOException {
+        super.writeContent(out);
+        if (out.getTransportVersion().supports(ESQL_NESTED_CONTAINER)) {
+            out.writeMap(nestedFields, (o, x) -> x.writeTo(out));
+        }
+    }
+
+    @Override
+    public String getWriteableName(TransportVersion transportVersion) {
+        return transportVersion.supports(ESQL_NESTED_CONTAINER) ? "NestedEsField" : super.getWriteableName(transportVersion);
     }
 
     /** The fields under this one are those of one nested object, by their name in it, and not the properties. */

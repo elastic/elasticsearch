@@ -2335,11 +2335,13 @@ public class EsqlActionIT extends AbstractEsqlIntegTestCase {
 
     private void assertNoNestedDocuments(String query, int docsCount, long minValue, long maxValue) {
         try (EsqlQueryResponse results = run(query)) {
-            assertThat(results.columns(), contains(new ColumnInfoImpl("data", "long", null)));
-            assertThat(results.columns().size(), is(1));
+            List<ColumnInfoImpl> columns = EsqlCapabilities.Cap.NESTED_COLLECTION_VALUE.isEnabled()
+                ? List.of(new ColumnInfoImpl("data", "long", null), new ColumnInfoImpl("nested", "nested", null))
+                : List.of(new ColumnInfoImpl("data", "long", null));
+            assertThat(results.columns(), equalTo(columns));
             assertThat(getValuesList(results).size(), is(docsCount));
             for (List<Object> row : getValuesList(results)) {
-                assertThat(row.size(), is(1));
+                assertThat(row.size(), is(columns.size()));
                 // check that all the values returned are the regular ones
                 assertThat((Long) row.get(0), allOf(greaterThanOrEqualTo(minValue), lessThanOrEqualTo(maxValue)));
             }

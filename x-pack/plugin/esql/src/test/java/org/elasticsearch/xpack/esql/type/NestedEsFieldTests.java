@@ -7,13 +7,17 @@
 
 package org.elasticsearch.xpack.esql.type;
 
+import org.elasticsearch.TransportVersion;
 import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.io.stream.BytesStreamOutput;
 import org.elasticsearch.test.ESTestCase;
+import org.elasticsearch.test.TransportVersionUtils;
+import org.elasticsearch.xpack.esql.SerializationTestUtils;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.EsField;
 import org.elasticsearch.xpack.esql.core.type.NestedEsField;
 import org.elasticsearch.xpack.esql.core.type.UnsupportedEsField;
+import org.elasticsearch.xpack.esql.io.stream.PlanStreamInput;
 import org.elasticsearch.xpack.esql.io.stream.PlanStreamOutput;
 
 import java.io.IOException;
@@ -124,15 +128,48 @@ public class NestedEsFieldTests extends ESTestCase {
         assertNull(field.childParent("nope"));
     }
 
-    /** It is written as a plain {@link EsField}, so the bytes are those of the field without the nested fields. */
-    public void testIsWrittenAsEsField() throws IOException {
+    /**
+     * To a node that cannot read the value of a nested parent, it is written as a plain {@link EsField}, so the bytes are those of
+     * the field without the nested fields.
+     */
+    public void testIsWrittenAsEsFieldToANodeThatCannotReadTheValue() throws IOException {
+        TransportVersion version = TransportVersionUtils.getPreviousVersion(NestedEsField.ESQL_NESTED_CONTAINER);
         EsField plain = parent(Map.of());
-        assertEquals(wireBytes(plain), wireBytes(new NestedEsField(plain, Map.of("qty", value("qty", DataType.LONG)))));
+        assertThat(
+            wireBytes(new NestedEsField(plain, Map.of("qty", value("qty", DataType.LONG))), version),
+            equalTo(wireBytes(plain, version))
+        );
     }
 
-    private static BytesReference wireBytes(EsField field) throws IOException {
+    /** A node that reads the value of a nested parent reads the nested fields with it, those of an inner nested object included. */
+    public void testIsReadBackWithItsNestedFields() throws IOException {
+        NestedEsField field = new NestedEsField(
+            parent(Map.of("stray", value("stray", DataType.LONG))),
+            Map.of("qty", value("qty", DataType.LONG), "parts", nested(Map.of("id", value("id", DataType.KEYWORD))))
+        );
+        EsField read = roundTrip(field, NestedEsField.ESQL_NESTED_CONTAINER);
+        assertThat(read, equalTo(field));
+        assertThat(((NestedEsField) read).children().get("parts"), instanceOf(NestedEsField.class));
+    }
+
+    private static BytesReference wireBytes(EsField field, TransportVersion version) throws IOException {
         BytesStreamOutput out = new BytesStreamOutput();
-        field.writeTo(new PlanStreamOutput(out, TEST_CFG));
+        PlanStreamOutput planOut = new PlanStreamOutput(out, TEST_CFG);
+        planOut.setTransportVersion(version);
+        field.writeTo(planOut);
         return out.bytes();
+    }
+
+    private static EsField roundTrip(EsField field, TransportVersion version) throws IOException {
+        try (BytesStreamOutput output = new BytesStreamOutput(); var out = new PlanStreamOutput(output, TEST_CFG)) {
+            out.setTransportVersion(version);
+            field.writeTo(out);
+            try (
+                var in = new PlanStreamInput(output.bytes().streamInput(), null, TEST_CFG, new SerializationTestUtils.TestNameIdMapper())
+            ) {
+                in.setTransportVersion(version);
+                return EsField.readFrom(in);
+            }
+        }
     }
 }

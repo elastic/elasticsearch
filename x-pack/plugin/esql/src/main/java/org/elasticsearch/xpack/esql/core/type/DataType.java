@@ -889,8 +889,7 @@ public enum DataType implements Writeable {
         HALF_FLOAT,
         PARTIAL_AGG,
         DOC_DATA_TYPE,
-        TIME_SERIES_METADATA_DATA_TYPE,
-        NESTED
+        TIME_SERIES_METADATA_DATA_TYPE
     );
 
     /**
@@ -909,7 +908,7 @@ public enum DataType implements Writeable {
      * value inside the plan.
      */
     public static boolean isRepresentableInExpression(DataType t) {
-        return (isRepresentableInOutput(t) || t == TIME_SERIES_METADATA_DATA_TYPE || t == NESTED)
+        return (isRepresentableInOutput(t) || t == TIME_SERIES_METADATA_DATA_TYPE)
             && t.isCounter() == false
             && t != SOURCE
             && t != UNSUPPORTED;

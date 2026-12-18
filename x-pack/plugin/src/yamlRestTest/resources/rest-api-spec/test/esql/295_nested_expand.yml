@@ -288,6 +288,16 @@ setup:
 
 ---
 "A query without NESTED_EXPAND does not expose nested fields":
+  - requires:
+      test_runner_features: [capabilities]
+      reason: "skips on the capability below"
+  - skip:
+      capabilities:
+        - method: POST
+          path: /_query
+          parameters: []
+          capabilities: [nested_collection_value]
+      reason: "the nested parent is a column that holds its nested objects"
   - do:
       catch: /Unknown column \[items.sku\]/
       esql.query:
@@ -298,6 +308,30 @@ setup:
       esql.query:
         body:
           query: 'FROM nested_expand | KEEP id, items'
+
+---
+"A query without NESTED_EXPAND returns the nested parent but not its nested fields":
+  - requires:
+      test_runner_features: [capabilities, allowed_warnings_regex]
+      capabilities:
+        - method: POST
+          path: /_query
+          parameters: []
+          capabilities: [nested_collection_value]
+      reason: "the nested parent is a column that holds its nested objects"
+  - do:
+      catch: /Unknown column \[items.sku\]/
+      esql.query:
+        body:
+          query: 'FROM nested_expand | KEEP id, items.sku'
+  - do:
+      allowed_warnings_regex:
+        - "No limit defined, adding default limit of \\[.*\\]"
+      esql.query:
+        body:
+          query: 'FROM nested_expand | KEEP id, items | SORT id'
+  - match: { columns: [{name: id, type: keyword}, {name: items, type: nested}] }
+  - match: { values: [["1", [{"qty": 1, "sku": "a"}, {"qty": 2, "sku": "b"}]], ["2", null]] }
 
 ---
 "NESTED_EXPAND of an unknown field reports the unknown column":
@@ -2229,6 +2263,13 @@ setup:
           parameters: []
           capabilities: [nested_collection_column]
       reason: "a nested collection column is not known to older nodes"
+  - skip:
+      capabilities:
+        - method: POST
+          path: /_query
+          parameters: []
+          capabilities: [nested_collection_value]
+      reason: "the nested parent is a column that holds its nested objects"
   - do:
       allowed_warnings_regex:
         - "No limit defined, adding default limit of \\[.*\\]"
@@ -2245,6 +2286,44 @@ setup:
         body:
           query: 'FROM nested_expand | WHERE NESTED_ANY(items.qty > 1) | KEEP items'
   - length: { columns: 0 }
+  - do:
+      allowed_warnings_regex:
+        - "No limit defined, adding default limit of \\[.*\\]"
+      esql.query:
+        body:
+          query: 'FROM nested_expand | NESTED_EXPAND items | KEEP i* | SORT id, items.sku'
+  - match: { columns.0.name: "id" }
+  - match: { columns.1.name: "items.qty" }
+  - match: { columns.2.name: "items.sku" }
+
+
+---
+"KEEP of an expanded nested parent leaves it out of the output, KEEP of the parent after NESTED_ANY returns it":
+  - requires:
+      test_runner_features: [capabilities, allowed_warnings_regex]
+      capabilities:
+        - method: POST
+          path: /_query
+          parameters: []
+          capabilities: [nested_collection_value]
+      reason: "the nested parent is a column that holds its nested objects"
+  - do:
+      allowed_warnings_regex:
+        - "No limit defined, adding default limit of \\[.*\\]"
+      esql.query:
+        body:
+          query: 'FROM nested_expand | NESTED_EXPAND items | KEEP id, items | SORT id'
+  - length: { columns: 1 }
+  - match: { columns.0.name: "id" }
+  - length: { values: 3 }
+  - do:
+      allowed_warnings_regex:
+        - "No limit defined, adding default limit of \\[.*\\]"
+      esql.query:
+        body:
+          query: 'FROM nested_expand | WHERE NESTED_ANY(items.qty > 1) | KEEP items'
+  - match: { columns: [{name: items, type: nested}] }
+  - match: { values: [[[{"qty": 1, "sku": "a"}, {"qty": 2, "sku": "b"}]]] }
   - do:
       allowed_warnings_regex:
         - "No limit defined, adding default limit of \\[.*\\]"

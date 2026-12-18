@@ -1286,31 +1286,29 @@ public abstract class FieldExtractorTestCase extends ESRestTestCase {
             }
             """);
 
+        boolean nestedValues = clusterHasCapability("POST", "/_query", List.of(), List.of("nested_collection_value")).orElse(false);
+        List<Map<String, Object>> columns = new ArrayList<>();
+        if (nestedValues) {
+            columns.add(columnInfo("Responses.process", "nested"));
+        }
+        columns.add(columnInfo("process.parent.command_line", "keyword"));
+        columns.add(columnInfo("process.parent.command_line.text", "text"));
+
         Map<String, Object> result = runEsql("FROM test");
-        assertResultMap(
-            result,
-            List.of(columnInfo("process.parent.command_line", "keyword"), columnInfo("process.parent.command_line.text", "text")),
-            Collections.EMPTY_LIST
-        );
+        assertResultMap(result, columns, Collections.EMPTY_LIST);
 
         index("test", """
             {"Responses.process.pid": 123,"process.parent.command_line":"run.bat"}""");
 
+        ListMatcher row = nestedValues ? matchesList().item(List.of(Map.of("pid", 123))) : matchesList();
+        row = row.item("run.bat").item("run.bat");
         result = runEsql("FROM test");
-        assertResultMap(
-            result,
-            List.of(columnInfo("process.parent.command_line", "keyword"), columnInfo("process.parent.command_line.text", "text")),
-            List.of(matchesList().item("run.bat").item("run.bat"))
-        );
+        assertResultMap(result, columns, List.of(row));
 
         result = runEsql("""
             FROM test | where process.parent.command_line == "run.bat"
             """);
-        assertResultMap(
-            result,
-            List.of(columnInfo("process.parent.command_line", "keyword"), columnInfo("process.parent.command_line.text", "text")),
-            List.of(matchesList().item("run.bat").item("run.bat"))
-        );
+        assertResultMap(result, columns, List.of(row));
 
         ResponseException e = expectThrows(ResponseException.class, () -> runEsql("FROM test | SORT Responses.process.pid"));
         String err = EntityUtils.toString(e.getResponse().getEntity());
@@ -1368,21 +1366,23 @@ public abstract class FieldExtractorTestCase extends ESRestTestCase {
         index("test2", """
             {"process.parent.command_line":"run.bat"}""");
 
+        boolean nestedValues = clusterHasCapability("POST", "/_query", List.of(), List.of("nested_collection_value")).orElse(false);
+        List<Map<String, Object>> columns = new ArrayList<>();
+        if (nestedValues) {
+            columns.add(columnInfo("Responses.process", "nested"));
+        }
+        columns.add(columnInfo("process.parent.command_line", "keyword"));
+        columns.add(columnInfo("process.parent.command_line.text", "text"));
+        ListMatcher first = nestedValues ? matchesList().item(List.of(Map.of("pid", 123))) : matchesList();
+        ListMatcher second = nestedValues ? matchesList().item(null) : matchesList();
+
         Map<String, Object> result = runEsql("FROM test* | SORT process.parent.command_line ASC NULLS FIRST");
-        assertResultMap(
-            result,
-            List.of(columnInfo("process.parent.command_line", "keyword"), columnInfo("process.parent.command_line.text", "text")),
-            List.of(matchesList().item(null).item(null), matchesList().item("run.bat").item("run.bat"))
-        );
+        assertResultMap(result, columns, List.of(first.item(null).item(null), second.item("run.bat").item("run.bat")));
 
         result = runEsql("""
             FROM test* | where process.parent.command_line == "run.bat"
             """);
-        assertResultMap(
-            result,
-            List.of(columnInfo("process.parent.command_line", "keyword"), columnInfo("process.parent.command_line.text", "text")),
-            List.of(matchesList().item("run.bat").item("run.bat"))
-        );
+        assertResultMap(result, columns, List.of(second.item("run.bat").item("run.bat")));
 
         ResponseException e = expectThrows(ResponseException.class, () -> runEsql("FROM test* | SORT Responses.process.pid"));
         String err = EntityUtils.toString(e.getResponse().getEntity());

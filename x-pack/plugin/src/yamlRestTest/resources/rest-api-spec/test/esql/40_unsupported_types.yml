@@ -453,6 +453,16 @@ unsupported with sort:
 
 ---
 nested declared inline:
+  - requires:
+      test_runner_features: [ capabilities ]
+      reason: "skips on the capability below"
+  - skip:
+      capabilities:
+        - method: POST
+          path: /_query
+          parameters: [ ]
+          capabilities: [ nested_collection_value ]
+      reason: "the nested parent is a column that holds its nested objects"
   - do:
       allowed_warnings_regex:
         - "Field \\[.*\\] cannot be retrieved, it is unsupported or not indexed; returning null"
@@ -466,7 +476,41 @@ nested declared inline:
   - match: { values: [[null]] }
 
 ---
+nested declared inline is a column of its nested objects:
+  - requires:
+      test_runner_features: [ capabilities ]
+      capabilities:
+        - method: POST
+          path: /_query
+          parameters: [ ]
+          capabilities: [ nested_collection_value ]
+      reason: "the nested parent is a column that holds its nested objects"
+  - do:
+      allowed_warnings_regex:
+        - "Field \\[.*\\] cannot be retrieved, it is unsupported or not indexed; returning null"
+        - "No limit defined, adding default limit of \\[.*\\]"
+      esql.query:
+        body:
+          query: 'FROM test2 | WHERE find_me == 1 | KEEP n*'
+
+  - match: { columns: [{name: name, type: keyword}, {name: nested, type: nested}] }
+  - match: { values.0.0: null }
+  - length: { values.0.1: 1 }
+  - match: { values.0.1.0.foo: 1 }
+  - match: { values.0.1.0.bar: bar }
+
+---
 nested declared in mapping:
+  - requires:
+      test_runner_features: [ capabilities ]
+      reason: "skips on the capability below"
+  - skip:
+      capabilities:
+        - method: POST
+          path: /_query
+          parameters: [ ]
+          capabilities: [ nested_collection_value ]
+      reason: "the nested parent is a column that holds its nested objects"
   - do:
       indices.create:
         index: test_nested
@@ -497,7 +541,55 @@ nested declared in mapping:
   - match: { columns: [{name: name, type: keyword}] }
 
 ---
+nested declared in mapping is a column of its nested objects:
+  - requires:
+      test_runner_features: [ capabilities ]
+      capabilities:
+        - method: POST
+          path: /_query
+          parameters: [ ]
+          capabilities: [ nested_collection_value ]
+      reason: "the nested parent is a column that holds its nested objects"
+  - do:
+      indices.create:
+        index: test_nested
+        body:
+          settings:
+            number_of_shards: 5
+          mappings:
+            properties:
+              name:
+                type: keyword
+              nested:
+                type: nested
+                properties:
+                  foo:
+                    type: keyword
+                  bar:
+                    type: keyword
+
+  - do:
+      allowed_warnings_regex:
+        - "Field \\[.*\\] cannot be retrieved, it is unsupported or not indexed; returning null"
+        - "No limit defined, adding default limit of \\[.*\\]"
+      esql.query:
+        body:
+          query: 'FROM test_nested'
+
+  - match: { columns: [{name: name, type: keyword}, {name: nested, type: nested}] }
+
+---
 double nested declared in mapping:
+  - requires:
+      test_runner_features: [ capabilities ]
+      reason: "skips on the capability below"
+  - skip:
+      capabilities:
+        - method: POST
+          path: /_query
+          parameters: [ ]
+          capabilities: [ nested_collection_value ]
+      reason: "the nested parent is a column that holds its nested objects"
   - do:
       indices.create:
         index: test_nested
@@ -531,3 +623,46 @@ double nested declared in mapping:
 
   # The `nested` field is not visible, nor are any of it's subfields.
   - match: { columns: [{name: name, type: keyword}] }
+
+---
+double nested declared in mapping is a column of its nested objects:
+  - requires:
+      test_runner_features: [ capabilities ]
+      capabilities:
+        - method: POST
+          path: /_query
+          parameters: [ ]
+          capabilities: [ nested_collection_value ]
+      reason: "the nested parent is a column that holds its nested objects"
+  - do:
+      indices.create:
+        index: test_nested
+        body:
+          settings:
+            number_of_shards: 5
+          mappings:
+            properties:
+              name:
+                type: keyword
+              nested:
+                type: nested
+                properties:
+                  bort:
+                    type: keyword
+                  nested:
+                    type: nested
+                    properties:
+                      foo:
+                        type: keyword
+                      bar:
+                        type: keyword
+
+  - do:
+      allowed_warnings_regex:
+        - "Field \\[.*\\] cannot be retrieved, it is unsupported or not indexed; returning null"
+        - "No limit defined, adding default limit of \\[.*\\]"
+      esql.query:
+        body:
+          query: 'FROM test_nested'
+
+  - match: { columns: [{name: name, type: keyword}, {name: nested, type: nested}] }

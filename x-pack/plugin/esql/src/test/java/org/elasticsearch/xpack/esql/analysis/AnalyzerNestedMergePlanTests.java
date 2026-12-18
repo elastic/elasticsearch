@@ -502,7 +502,7 @@ public class AnalyzerNestedMergePlanTests extends AnalyzerTestCase {
             "EVAL marker = 1 | EVAL hit = NESTED_ANY(items.qty > 4), after = 2",
             "EVAL o = items, marker = 1, hit = NESTED_ANY(o, o.qty > 4)"
         )) {
-            List<String> withoutMerge = names(nestedAnalyzer().statement("FROM ne | " + tail).output());
+            List<String> withoutMerge = names(withoutCollectionColumns(nestedAnalyzer().statement("FROM ne | " + tail).output()));
             List<String> afterFork = names(
                 nestedAnalyzer().statement("FROM ne | FORK (WHERE id == \"1\") (WHERE id == \"2\") | " + tail).output()
             ).stream().filter(name -> name.equals("_fork") == false).toList();
@@ -530,7 +530,7 @@ public class AnalyzerNestedMergePlanTests extends AnalyzerTestCase {
             "WHERE id != \"x\" | EVAL z = 1, w = 2 | NESTED_EXPAND items",
             "EVAL o = items, z = 1 | NESTED_EXPAND o"
         )) {
-            List<String> withoutMerge = names(nestedAnalyzer().statement("FROM ne | " + tail).output());
+            List<String> withoutMerge = names(withoutCollectionColumns(nestedAnalyzer().statement("FROM ne | " + tail).output()));
             List<String> afterFork = names(
                 nestedAnalyzer().statement("FROM ne | FORK (WHERE id == \"1\") (WHERE id == \"2\") | " + tail).output()
             ).stream().filter(name -> name.equals("_fork") == false).toList();
@@ -615,6 +615,11 @@ public class AnalyzerNestedMergePlanTests extends AnalyzerTestCase {
                 )
             )
         );
+    }
+
+    /** The columns of a query without a merge that a merge keeps: a merge leaves its collection columns out of the result. */
+    private static List<Attribute> withoutCollectionColumns(List<Attribute> output) {
+        return output.stream().filter(column -> column.dataType() != DataType.NESTED).toList();
     }
 
     private TestAnalyzer nestedAnalyzer() {

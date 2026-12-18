@@ -39,12 +39,14 @@ import org.apache.lucene.document.InetAddressPoint;
 import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.common.TriFunction;
+import org.elasticsearch.common.breaker.NoopCircuitBreaker;
 import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.bytes.CompositeBytesReference;
 import org.elasticsearch.common.bytes.ReleasableBytesReference;
 import org.elasticsearch.common.io.stream.RecyclerBytesStreamOutput;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.unit.ByteSizeValue;
+import org.elasticsearch.common.util.BigArrays;
 import org.elasticsearch.common.util.MockBigArrays;
 import org.elasticsearch.common.util.MockPageCacheRecycler;
 import org.elasticsearch.common.util.PageCacheRecycler;
@@ -90,6 +92,7 @@ import org.elasticsearch.xpack.esql.action.ResponseValueUtils;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.util.NumericUtils;
 import org.elasticsearch.xpack.esql.core.util.StringUtils;
+import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedContainerCodec;
 import org.elasticsearch.xpack.versionfield.Version;
 import org.junit.After;
 import org.junit.AfterClass;
@@ -97,6 +100,7 @@ import org.junit.AfterClass;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.math.BigInteger;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
@@ -245,6 +249,40 @@ public class ArrowResponseTests extends ESTestCase {
         factory -> factory.newBytesRefBlockBuilder(0),
         block -> block.appendBytesRef(new BytesRef("{\"foo\": " + randomIntBetween(-42, 42) + "}")),
         (b, i, s) -> b.getBytesRef(i, s).utf8ToString(),
+        (v, i) -> new String(v.get(i), StandardCharsets.UTF_8),
+        metadata -> {
+            assertEquals("arrow.json", metadata.get("ARROW:extension:name"));
+            assertEquals("", metadata.get("ARROW:extension:metadata"));
+        }
+    );
+
+    private static final BlockFactory NESTED_BLOCK_FACTORY = BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE)
+        .breaker(new NoopCircuitBreaker("nested"))
+        .build();
+
+    /** One nested object with a {@code long} field {@code n}, which Arrow gives as the json array of the object. */
+    static final ValueType NESTED_VALUES = new ValueTypeImpl<BytesRefBlock.Builder, BytesRefBlock, VarCharVector>(
+        "nested",
+        factory -> factory.newBytesRefBlockBuilder(0),
+        block -> {
+            try (Page children = new Page(NESTED_BLOCK_FACTORY.newConstantLongBlockWith(randomIntBetween(-42, 42), 1))) {
+                NestedContainerCodec.append(
+                    block,
+                    List.of("n"),
+                    List.of(DataType.LONG),
+                    children,
+                    NESTED_BLOCK_FACTORY,
+                    NestedContainerCodec.MAX_ENCODED_BYTES
+                );
+            }
+        },
+        (b, i, s) -> {
+            try (NestedContainerCodec.Children children = NestedContainerCodec.decode(NESTED_BLOCK_FACTORY, b.getBytesRef(i, s))) {
+                return "[{\"n\":" + children.page().<LongBlock>getBlock(0).getLong(0) + "}]";
+            } catch (IOException e) {
+                throw new UncheckedIOException(e);
+            }
+        },
         (v, i) -> new String(v.get(i), StandardCharsets.UTF_8),
         metadata -> {
             assertEquals("arrow.json", metadata.get("ARROW:extension:name"));
@@ -680,6 +718,7 @@ public class ArrowResponseTests extends ESTestCase {
         Map.entry(DataType.TSID_DATA_TYPE, BINARY_VALUES),
         Map.entry(DataType.SOURCE, SOURCE_VALUES),
         Map.entry(DataType.FLATTENED, FLATTENED_VALUES),
+        Map.entry(DataType.NESTED, NESTED_VALUES),
 
         Map.entry(DataType.NULL, NULL_VALUES),
         Map.entry(DataType.UNSUPPORTED, NULL_VALUES),

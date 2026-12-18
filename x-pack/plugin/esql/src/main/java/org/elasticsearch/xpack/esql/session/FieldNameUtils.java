@@ -21,6 +21,7 @@ import org.elasticsearch.xpack.esql.core.expression.UnresolvedAttribute;
 import org.elasticsearch.xpack.esql.core.expression.UnresolvedPattern;
 import org.elasticsearch.xpack.esql.core.expression.UnresolvedStar;
 import org.elasticsearch.xpack.esql.core.expression.UnresolvedTimestamp;
+import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.util.Holder;
 import org.elasticsearch.xpack.esql.expression.UnresolvedNamePattern;
 import org.elasticsearch.xpack.esql.expression.function.UnresolvedFunction;
@@ -168,8 +169,8 @@ public class FieldNameUtils {
     }
 
     /**
-     * A {@code NESTED_EXPAND} needs the nested field's mapping, which field caps otherwise drops. The result's
-     * {@link PreAnalysisResult#nestedScope()} tells the resolution of the main source to keep those fields in a private schema
+     * The value of a nested parent and a {@code NESTED_EXPAND} need the nested field's mapping, which field caps otherwise drops.
+     * The result's {@link PreAnalysisResult#nestedScope()} tells the resolution of the main source to keep those fields in a private schema
      * instead of turning them into ordinary columns.
      * <p>
      * An expansion reads every field of its collection, so the collection and all the names under it are asked for. A
@@ -191,7 +192,11 @@ public class FieldNameUtils {
             }
         });
         if (collections.isEmpty() && children.isEmpty()) {
-            return result;
+            if (DataType.NESTED.supportedVersion().supportedLocally() == false) {
+                return result;
+            }
+            // The value of a nested parent is read from its nested objects, so a query that reads none still discovers them
+            return new PreAnalysisResult(result.fieldNames(), result.parentPaths(), true, result.wildcardJoinIndices());
         }
         addAliasSources(parsed, collections);
         if (result.fieldNames().contains(WILDCARD)) {

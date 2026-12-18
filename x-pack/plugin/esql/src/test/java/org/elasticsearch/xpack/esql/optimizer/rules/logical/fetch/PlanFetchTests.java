@@ -34,14 +34,17 @@ import org.elasticsearch.xpack.esql.core.type.KeywordEsField;
 import org.elasticsearch.xpack.esql.core.type.PotentiallyUnmappedKeywordEsField;
 import org.elasticsearch.xpack.esql.core.type.TextEsField;
 import org.elasticsearch.xpack.esql.expression.Order;
+import org.elasticsearch.xpack.esql.expression.predicate.nulls.IsNotNull;
 import org.elasticsearch.xpack.esql.index.EsIndex;
 import org.elasticsearch.xpack.esql.index.EsIndexGenerator;
 import org.elasticsearch.xpack.esql.index.IndexProperties;
 import org.elasticsearch.xpack.esql.optimizer.LogicalOptimizerContext;
+import org.elasticsearch.xpack.esql.optimizer.SemanticChunksRelation;
 import org.elasticsearch.xpack.esql.optimizer.TestPlannerOptimizer;
 import org.elasticsearch.xpack.esql.plan.logical.Enrich;
 import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
 import org.elasticsearch.xpack.esql.plan.logical.Fetch;
+import org.elasticsearch.xpack.esql.plan.logical.Filter;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.Project;
 import org.elasticsearch.xpack.esql.plan.logical.TopN;
@@ -315,6 +318,33 @@ public class PlanFetchTests extends ESTestCase {
     public void testAutoKeepsATopNWithoutTheSourceEager() {
         assertEager(plan(BASIC, AUTO));
         assertThat("the plan can use the fetch phase", plan(BASIC, ALWAYS).collect(FetchExec.class), hasSize(1));
+    }
+
+    /**
+     * With {@code AUTO}, a {@code TopN} that defers the chunks of a {@code semantic_text} field gets the fetch phase
+     * without {@code _source}: the data nodes would score the chunks of every candidate row.
+     */
+    public void testAutoFetchesATopNThatDefersSemanticChunks() {
+        SemanticChunksRelation relation = SemanticChunksRelation.create();
+        TopN cut = topN(relation.relation(), relation.message());
+        LogicalPlan plan = new Project(Source.EMPTY, cut, List.of(relation.message(), relation.chunks()));
+        assertThat(single(applyTo(plan, AUTO), Fetch.class).fetchedAttributes(), equalTo(List.of(relation.chunks())));
+
+        LogicalPlan withoutChunks = new Project(Source.EMPTY, cut, List.of(relation.message(), relation.body()));
+        assertThat(applyTo(withoutChunks, AUTO), sameInstance(withoutChunks));
+    }
+
+    /**
+     * Lucene can't filter on the chunks of a {@code semantic_text} field, so a filter before the cut scores them for every
+     * candidate row. They stay eager rather than being scored again for the winners, and {@code AUTO} doesn't count them.
+     */
+    public void testChunksFilteredBeforeTheCutStayEager() {
+        SemanticChunksRelation relation = SemanticChunksRelation.create();
+        Filter filter = new Filter(Source.EMPTY, relation.relation(), new IsNotNull(Source.EMPTY, relation.chunks()));
+        TopN cut = topN(filter, relation.message());
+        LogicalPlan plan = new Project(Source.EMPTY, cut, List.of(relation.message(), relation.chunks(), relation.body()));
+        assertThat(single(applyTo(plan, ALWAYS), Fetch.class).fetchedAttributes(), equalTo(List.of(relation.body())));
+        assertThat(applyTo(plan, AUTO), sameInstance(plan));
     }
 
     /**
@@ -671,11 +701,15 @@ public class PlanFetchTests extends ESTestCase {
     }
 
     private static LogicalPlan applyTo(LogicalPlan plan) {
+        return applyTo(plan, ALWAYS);
+    }
+
+    private static LogicalPlan applyTo(LogicalPlan plan, EsqlFlags flags) {
         LogicalOptimizerContext context = new LogicalOptimizerContext(
             configuration(Settings.EMPTY),
             FoldContext.small(),
             TransportVersion.current(),
-            ALWAYS
+            flags
         );
         return new PlanFetch().apply(plan, context);
     }

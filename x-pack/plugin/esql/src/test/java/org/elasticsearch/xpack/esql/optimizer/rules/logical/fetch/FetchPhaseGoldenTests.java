@@ -11,7 +11,9 @@ import com.carrotsearch.randomizedtesting.annotations.Name;
 import com.carrotsearch.randomizedtesting.annotations.ParametersFactory;
 
 import org.elasticsearch.xpack.esql.EsqlTestUtils;
+import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
+import org.elasticsearch.xpack.esql.core.type.SemanticChunksEsField;
 import org.elasticsearch.xpack.esql.optimizer.GoldenTestCase;
 import org.elasticsearch.xpack.esql.plan.logical.Highlight;
 import org.elasticsearch.xpack.esql.plugin.EsqlFlags;
@@ -19,6 +21,8 @@ import org.elasticsearch.xpack.esql.plugin.EsqlFlags.FetchPhaseMode;
 import org.elasticsearch.xpack.esql.stats.SearchStats;
 
 import java.util.EnumSet;
+
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.TEST_FUNCTION_REGISTRY;
 
 /**
  * The plans of the fetch phase, next to the plans the same queries get without it. Each test writes two sets of files:
@@ -166,6 +170,49 @@ public class FetchPhaseGoldenTests extends GoldenTestCase {
             | LIMIT 10
             | KEEP first_name, last_name, _score
             """, EsqlTestUtils.TEST_SEARCH_STATS);
+    }
+
+    /** The chunks {@code TOP_SNIPPETS} returns after the cut are fetched, so only the winners score their chunks. */
+    public void testTopSnippetsChunksAfterTheCut() {
+        runTopSnippetsChunks("""
+            FROM semantic_chunks
+            | SORT title
+            | LIMIT 10
+            | EVAL chunks = TOP_SNIPPETS(body, "dragons", {"num_snippets": 2})
+            | KEEP title, chunks
+            """);
+    }
+
+    /** An expression before the cut reads the chunks of every candidate row, so they are scored on the data node. */
+    public void testTopSnippetsChunksInAnExpressionBeforeTheCut() {
+        runTopSnippetsChunks("""
+            FROM semantic_chunks
+            | EVAL n = MV_COUNT(TOP_SNIPPETS(body, "dragons"))
+            | SORT title
+            | LIMIT 10
+            | KEEP title, n
+            """);
+    }
+
+    /** A filter before the cut scores the chunks of every candidate row, so the winners don't score them a second time. */
+    public void testTopSnippetsChunksInAFilterBeforeTheCut() {
+        runTopSnippetsChunks("""
+            FROM semantic_chunks
+            | EVAL chunks = TOP_SNIPPETS(body, "dragons")
+            | WHERE MV_COUNT(chunks) > 0
+            | SORT title
+            | LIMIT 10
+            | KEEP title, chunks
+            """);
+    }
+
+    private void runTopSnippetsChunks(String query) {
+        assumeTrue(
+            "requires capability fn_top_snippets_semantic_chunks",
+            EsqlCapabilities.capabilities(TEST_FUNCTION_REGISTRY, false).capabilities().contains("fn_top_snippets_semantic_chunks")
+        );
+        withFetchPhase(query, unindexedStats()).since(SemanticChunksEsField.ESQL_SEMANTIC_CHUNKS_COLUMN).run();
+        withoutFetchPhase(query, unindexedStats()).since(SemanticChunksEsField.ESQL_SEMANTIC_CHUNKS_COLUMN).run();
     }
 
     private void runBoth(String query, SearchStats searchStats) {

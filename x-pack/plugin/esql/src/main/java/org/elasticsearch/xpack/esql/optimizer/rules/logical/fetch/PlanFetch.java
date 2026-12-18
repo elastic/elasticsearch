@@ -19,6 +19,7 @@ import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.core.type.SemanticChunksEsField;
 import org.elasticsearch.xpack.esql.core.util.CollectionUtils;
 import org.elasticsearch.xpack.esql.expression.function.blockloader.BlockLoaderExpression;
 import org.elasticsearch.xpack.esql.index.IndexProperties;
@@ -239,19 +240,29 @@ public final class PlanFetch extends ParameterizedRule<LogicalPlan, LogicalPlan,
      * <ul>
      *     <li>The relation must have more than one shard. The data node that holds a single shard cuts its rows down to
      *     the global winners, and node-level late materialization already loads the deferred columns of those only.</li>
-     *     <li>The fetch must defer {@code _source}. It is usually the largest column per row and the most expensive to
-     *     load, stored or synthetic, so skipping it for the dropped rows is what pays for the round trip.</li>
+     *     <li>The fetch must defer {@code _source} or the chunks of a {@code semantic_text} field. {@code _source} is usually
+     *     the largest column per row and the most expensive to load, stored or synthetic. The chunks are scored against
+     *     the query for every row that loads them. Skipping either for the dropped rows is what pays for the round trip.
+     *     </li>
      * </ul>
-     * Once the round trip is paid, the fetch defers every column {@link #demand} allows, not only {@code _source}.
+     * Once the round trip is paid, the fetch defers every column {@link #demand} allows, not only those.
      */
     private static Shape paysOff(Candidate candidate) {
         if (hasOneShard(candidate.relation())) {
             return new Declined("the relation has one shard, whose node loads the deferred columns of the winners only");
         }
-        if (candidate.demand().deferred().stream().noneMatch(attribute -> attribute.dataType() == DataType.SOURCE)) {
-            return new Declined("the fetch defers no [_source], so it saves too little to pay for its round trip");
+        if (candidate.demand().deferred().stream().noneMatch(PlanFetch::isCostlyPerRow)) {
+            return new Declined("the fetch defers no [_source] or semantic chunks, so it saves too little to pay for its round trip");
         }
         return candidate;
+    }
+
+    private static boolean isCostlyPerRow(Attribute attribute) {
+        return attribute.dataType() == DataType.SOURCE || isSemanticChunks(attribute);
+    }
+
+    private static boolean isSemanticChunks(Attribute attribute) {
+        return attribute instanceof FieldAttribute field && field.field() instanceof SemanticChunksEsField;
     }
 
     /** Whether the shards of the relation add up to one. An index that doesn't report its shards counts as 0, unknown. */
@@ -317,15 +328,25 @@ public final class PlanFetch extends ParameterizedRule<LogicalPlan, LogicalPlan,
     /**
      * The attributes whose values a command before the cut reads, so the data node loads them before the cut.
      * <p>
-     * Filters don't count: Lucene usually answers them without loading values. Projections don't count either: they only
-     * pass columns on. A field passed straight to a function the loader may compute itself, like {@code LENGTH(message)},
-     * doesn't count. The data node may load the length and never the message, and only the data node can tell. Where
-     * these guesses are wrong, the column is read twice, once before the cut and once by the fetch.
+     * Filters don't count: Lucene usually answers them without loading values. The chunks of a {@code semantic_text}
+     * field are the exception, Lucene can't filter on them, so the data node scores them for every row the filter sees.
+     * Projections don't count either: they only pass columns on. A field passed straight to a function the loader may
+     * compute itself, like {@code LENGTH(message)}, doesn't count. The data node may load the length and never the
+     * message, and only the data node can tell. Where these guesses are wrong, the column is read twice, once before the
+     * cut and once by the fetch.
      */
     private static AttributeSet loadedBeforeTheCut(LogicalPlan beforeTheCut) {
         AttributeSet.Builder loaded = AttributeSet.builder();
         beforeTheCut.forEachDown(UnaryPlan.class, command -> {
-            if (command instanceof Filter || command instanceof Project) {
+            if (command instanceof Filter filter) {
+                filter.condition().forEachDown(FieldAttribute.class, field -> {
+                    if (isSemanticChunks(field)) {
+                        loaded.add(field);
+                    }
+                });
+                return;
+            }
+            if (command instanceof Project) {
                 return;
             }
             for (Expression expression : command.expressions()) {

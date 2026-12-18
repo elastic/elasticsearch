@@ -1,0 +1,6 @@
+FROM semantic_chunks
+| EVAL chunks = TOP_SNIPPETS(body, "dragons")
+| WHERE MV_COUNT(chunks) > 0
+| SORT title
+| LIMIT 10
+| KEEP title, chunks

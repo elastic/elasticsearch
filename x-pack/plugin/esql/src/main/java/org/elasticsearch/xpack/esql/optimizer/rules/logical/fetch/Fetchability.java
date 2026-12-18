@@ -21,6 +21,7 @@ import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.DateEsField;
 import org.elasticsearch.xpack.esql.core.type.EsField;
 import org.elasticsearch.xpack.esql.core.type.KeywordEsField;
+import org.elasticsearch.xpack.esql.core.type.SemanticChunksEsField;
 import org.elasticsearch.xpack.esql.core.type.TextEsField;
 import org.elasticsearch.xpack.esql.plan.physical.EsQueryExec;
 
@@ -56,12 +57,16 @@ public final class Fetchability {
      * qualify: a per-node rule chooses between doc values and {@code _source} for them, and the fetch side does not run
      * it. Union types, {@code MultiTypeEsField} and {@code CompactMultiTypeEsField}, convert per index from the shard's
      * mapping, so they should load the same way. They stay eager until tests cover that conversion on the fetch side.
+     * <p>
+     * The chunks of a {@code semantic_text} field also need the query to score them against, which the field carries
+     * with its embedding. Only snapshot builds create that field.
      */
     private static final Set<Class<? extends EsField>> FETCHABLE_FIELDS = Set.of(
         EsField.class,
         KeywordEsField.class,
         TextEsField.class,
-        DateEsField.class
+        DateEsField.class,
+        SemanticChunksEsField.class
     );
 
     private Fetchability() {}

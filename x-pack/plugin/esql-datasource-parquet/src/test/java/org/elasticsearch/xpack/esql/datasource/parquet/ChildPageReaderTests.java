@@ -345,6 +345,17 @@ public class ChildPageReaderTests extends ListReadTestCase {
         }
     }
 
+    /** A column inside a list of the element starts the row group with a row too: a first level that continues that list is refused. */
+    public void testInnerListThatStartsInsideAnElementIsRefused() {
+        ExpansionPlan plan = ExpansionPlan.resolve(MessageTypeParser.parseMessageType(items(TAGS)), request(), FILE).plan();
+        int value = plan.reference().descriptor().getMaxDefinitionLevel();
+        DataPage page = v1(reps(2, 0), 2, defs(value, value), 1);
+        try (ChildPageReader tags = childPages(pages(page), plan.reference().descriptor(), "items", MissingElements.of(plan, breaker))) {
+            IllegalArgumentException e = expectThrows(IllegalArgumentException.class, tags::readPage);
+            assertThat(e.getMessage(), containsString("the row group starts inside a list of an element"));
+        }
+    }
+
     /** The same for the levels that say which elements are missing. */
     public void testDefinitionLevelAboveTheMaximumIsRefused() {
         int[] reps = new int[16];

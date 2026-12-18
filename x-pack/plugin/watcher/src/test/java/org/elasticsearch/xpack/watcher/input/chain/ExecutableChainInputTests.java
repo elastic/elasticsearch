@@ -24,7 +24,11 @@ import java.util.Arrays;
 
 import static org.elasticsearch.xpack.core.watcher.input.Input.Result.Status;
 import static org.elasticsearch.xpack.watcher.test.WatcherTestUtils.mockExecutionContextBuilder;
+import static org.hamcrest.Matchers.containsString;
+import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.is;
+import static org.hamcrest.Matchers.not;
+import static org.hamcrest.Matchers.notNullValue;
 
 public class ExecutableChainInputTests extends ESTestCase {
 
@@ -36,6 +40,49 @@ public class ExecutableChainInputTests extends ESTestCase {
         ExecutableChainInput executableChainInput = new ExecutableChainInput(chainInput, Arrays.asList(tuple));
         ChainInput.Result result = executableChainInput.execute(ctx, Payload.EMPTY);
         assertThat(result.status(), is(Status.SUCCESS));
+    }
+
+    /**
+     * An input that returns a result without a payload, like the transform input does when its transform failed. The chain input
+     * must not fail with a {@link NullPointerException}, hiding the actual problem, but report the failure of the input.
+     */
+    public void testInputWithoutPayload() throws Exception {
+        WatchExecutionContext ctx = createWatchExecutionContext();
+        ChainInput chainInput = new ChainInput(Arrays.asList(new Tuple<>("no_payload", new SimpleInput(Payload.EMPTY))));
+
+        Tuple<String, ExecutableInput<?, ?>> tuple = new Tuple<>("no_payload", new NoPayloadExecutableInput());
+        ExecutableChainInput executableChainInput = new ExecutableChainInput(chainInput, Arrays.asList(tuple));
+        ChainInput.Result result = executableChainInput.execute(ctx, Payload.EMPTY);
+
+        assertThat(result.status(), is(Status.FAILURE));
+        Exception exception = result.getException();
+        assertThat(exception, notNullValue());
+        assertThat(exception, is(not(instanceOf(NullPointerException.class))));
+        assertThat(exception.getMessage(), containsString("no_payload"));
+    }
+
+    private class NoPayloadExecutableInput extends ExecutableInput<SimpleInput, Input.Result> {
+
+        protected NoPayloadExecutableInput() {
+            super(new SimpleInput(Payload.EMPTY));
+        }
+
+        @Override
+        public Input.Result execute(WatchExecutionContext ctx, @Nullable Payload payload) {
+            return new NoPayloadInputResult();
+        }
+    }
+
+    private static class NoPayloadInputResult extends Input.Result {
+
+        protected NoPayloadInputResult() {
+            super("no_payload_type", (Payload) null);
+        }
+
+        @Override
+        protected XContentBuilder typeXContent(XContentBuilder builder, Params params) throws IOException {
+            return builder;
+        }
     }
 
     private class FailingExecutableInput extends ExecutableInput<SimpleInput, Input.Result> {

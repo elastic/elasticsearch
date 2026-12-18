@@ -1,0 +1,6 @@
+area: Watcher
+issues:
+ - 103680
+pr: 169808
+summary: Fail a chain input with a meaningful error when an input returns no payload
+type: bug

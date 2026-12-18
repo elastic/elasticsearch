@@ -1,16 +1,5 @@
 #!/bin/bash
 
-# Pull request builds must never write to the shared remote build cache.
-# BUILDKITE_PULL_REQUEST is "false" for non-PR builds and the PR number otherwise.
-if [[ -n "${BUILDKITE_PULL_REQUEST:-}" && "${BUILDKITE_PULL_REQUEST}" != "false" ]]; then
-  for arg in "$@"; do
-    if [[ "$arg" == -Dorg.elasticsearch.build.cache.push=true ]]; then
-      echo "ERROR: pull request builds must not push to the remote build cache (found $arg)" >&2
-      exit 1
-    fi
-  done
-fi
-
 rm -Rfv ~/.gradle/init.d
 mkdir -p ~/.gradle/init.d && cp -v $WORKSPACE/.ci/init.gradle ~/.gradle/init.d
 

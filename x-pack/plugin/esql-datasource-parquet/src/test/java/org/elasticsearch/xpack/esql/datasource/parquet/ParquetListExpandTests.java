@@ -71,7 +71,9 @@ import org.elasticsearch.xpack.esql.datasources.spi.FormatReader;
 import org.elasticsearch.xpack.esql.datasources.spi.RangeReadContext;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageObject;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
+import org.elasticsearch.xpack.esql.expression.function.scalar.ip.CIDRMatch;
 import org.elasticsearch.xpack.esql.expression.predicate.logical.And;
+import org.elasticsearch.xpack.esql.expression.predicate.logical.Not;
 import org.elasticsearch.xpack.esql.expression.predicate.logical.Or;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.Equals;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.GreaterThanOrEqual;
@@ -1511,6 +1513,22 @@ public class ParquetListExpandTests extends ESTestCase {
             );
             assertEquals("a filter on [items.meta.flag] cannot be pushed to a read that expands [items]", e.getMessage());
         }
+        // A column that no level of the filter evaluates is still one the filter is on.
+        Expression notInRange = new Not(
+            Source.EMPTY,
+            new CIDRMatch(
+                Source.EMPTY,
+                new ReferenceAttribute(Source.EMPTY, "items.ip", DataType.IP),
+                List.of(new Literal(Source.EMPTY, new BytesRef("10.0.0.0/8"), DataType.KEYWORD))
+            )
+        );
+        FormatReader nested = reader(X).withPushedFilter(
+            new ParquetPushedExpressions(List.of(new And(Source.EMPTY, notInRange, notInRange)))
+        );
+        assertEquals(
+            "a filter on [items.ip] cannot be pushed to a read that expands [items]",
+            expectThrows(IllegalStateException.class, () -> nested.read(storage(file), context(List.of("items.x"), 4))).getMessage()
+        );
         IllegalStateException e = expectThrows(
             IllegalStateException.class,
             () -> reader(X).read(storage(file), context(List.of("items.x", "items.meta.flag"), 4))

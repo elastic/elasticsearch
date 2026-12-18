@@ -179,6 +179,14 @@ public class MlAssignmentNotifierTests extends ESTestCase {
     }
 
     public void testClusterChanged_multipleProjects() {
+        assertLongUnassignedJobWarning(JobState.OPENED);
+    }
+
+    public void testNeverAssignedJobShouldWarnAfterThreshold() {
+        assertLongUnassignedJobWarning(null);
+    }
+
+    private void assertLongUnassignedJobWarning(JobState jobState) {
         final Clock clock = mock(Clock.class);
 
         final Instant startInstant = Instant.now();
@@ -192,7 +200,7 @@ public class MlAssignmentNotifierTests extends ESTestCase {
         );
 
         PersistentTasksCustomMetadata.Builder tasksBuilder = PersistentTasksCustomMetadata.builder();
-        addJobTask("job_id", null, JobState.OPENED, tasksBuilder);
+        addJobTask("job_id", null, jobState, tasksBuilder);
 
         final ProjectId projectId = randomProjectIdOrDefault();
         final Metadata.Builder metadataBuilder = Metadata.builder()
@@ -217,8 +225,12 @@ public class MlAssignmentNotifierTests extends ESTestCase {
         when(clock.instant()).thenReturn(firstEventInstant);
         notifier.clusterChanged(new ClusterChangedEvent("_test", newState, previous));
 
-        final MockLog log = MockLog.capture(MlAssignmentNotifier.class);
-        log.addExpectation(
+        // Force an event in the future that will trigger a warning message
+        final Instant secondEventInstant = firstEventInstant.plus(MlAssignmentNotifier.LONG_TIME_UNASSIGNED_INTERVAL).plusSeconds(1);
+        when(clock.instant()).thenReturn(secondEventInstant);
+        MockLog.assertThatLogger(
+            () -> notifier.clusterChanged(new ClusterChangedEvent("_test", newState, previous)),
+            MlAssignmentNotifier.class,
             new MockLog.PatternSeenEventExpectation(
                 "expect-warning-log",
                 MlAssignmentNotifier.class.getName(),
@@ -226,13 +238,6 @@ public class MlAssignmentNotifierTests extends ESTestCase {
                 Pattern.quote("In project [" + projectId + "] ML persistent tasks unassigned for a long time [") + ".*"
             )
         );
-
-        // Force an event in the future that will trigger a warning message
-        final Instant secondEventInstant = firstEventInstant.plus(MlAssignmentNotifier.LONG_TIME_UNASSIGNED_INTERVAL).plusSeconds(1);
-        when(clock.instant()).thenReturn(secondEventInstant);
-        notifier.clusterChanged(new ClusterChangedEvent("_test", newState, previous));
-
-        log.assertAllExpectationsMatched();
     }
 
     public void testClusterChanged_noPersistentTaskChanges() {
@@ -385,31 +390,24 @@ public class MlAssignmentNotifierTests extends ESTestCase {
         assertThat(itemsToReport, empty());
     }
 
-    public void testFindLongTimeUnassignedTasks_WithNullState() {
+    public void testUnassignedJobLosingStateShouldKeepOriginalUnassignedTime() {
         MlAssignmentNotifier notifier = new MlAssignmentNotifier(
             anomalyDetectionAuditor,
             dataFrameAnalyticsAuditor,
             threadPool,
             clusterService
         );
-        var now = Instant.now();
-        var sevenHoursAgo = now.minus(Duration.ofHours(7));
-        var eightHoursAgo = now.minus(Duration.ofHours(8));
+        Instant firstCheck = Instant.EPOCH;
 
-        {
-            // run once with valid state to add unassigned job to the history
-            PersistentTasksCustomMetadata.Builder tasksBuilder = PersistentTasksCustomMetadata.builder();
-            addJobTask("job1", null, JobState.OPENED, tasksBuilder);
-            List<String> itemsToReport = notifier.findLongTimeUnassignedTasks(eightHoursAgo, tasksBuilder.build());
-            // Nothing reported because unassigned jobs only just detected
-            assertThat(itemsToReport, empty());
-        }
-        {
-            PersistentTasksCustomMetadata.Builder tasksBuilder = PersistentTasksCustomMetadata.builder();
-            addJobTask("job1", null, null, tasksBuilder); // this time the job has no state
-            // one hour later the job would be detected as unassigned if not for the missing state
-            List<String> itemsToReport = notifier.findLongTimeUnassignedTasks(sevenHoursAgo, tasksBuilder.build());
-            assertThat(itemsToReport, empty());
-        }
+        PersistentTasksCustomMetadata.Builder tasksBuilder = PersistentTasksCustomMetadata.builder();
+        addJobTask("job1", null, JobState.OPENED, tasksBuilder);
+        assertThat(notifier.findLongTimeUnassignedTasks(firstCheck, tasksBuilder.build()), empty());
+
+        tasksBuilder = PersistentTasksCustomMetadata.builder();
+        addJobTask("job1", null, null, tasksBuilder);
+        assertThat(
+            notifier.findLongTimeUnassignedTasks(firstCheck.plus(Duration.ofHours(1)), tasksBuilder.build()),
+            contains("[xpack/ml/job]/[job1] unassigned for [3600] seconds")
+        );
     }
 }

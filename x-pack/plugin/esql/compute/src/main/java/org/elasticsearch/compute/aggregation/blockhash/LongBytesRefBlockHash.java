@@ -18,8 +18,10 @@ import org.elasticsearch.compute.aggregation.GroupingAggregatorFunction;
 import org.elasticsearch.compute.aggregation.SeenGroupIds;
 import org.elasticsearch.compute.data.Block;
 import org.elasticsearch.compute.data.BlockFactory;
+import org.elasticsearch.compute.data.BytesRefArrayVector;
 import org.elasticsearch.compute.data.BytesRefBlock;
 import org.elasticsearch.compute.data.BytesRefVector;
+import org.elasticsearch.compute.data.IntArrayVector;
 import org.elasticsearch.compute.data.IntBlock;
 import org.elasticsearch.compute.data.IntVector;
 import org.elasticsearch.compute.data.LongBlock;
@@ -42,6 +44,12 @@ import java.util.List;
  * A specialized {@link BlockHash} for the two-key {@code (LONG, BYTES_REF)} (or {@code (BYTES_REF, LONG)})
  */
 public final class LongBytesRefBlockHash extends PartitionedBlockHash {
+    /**
+     * Marks a dictionary entry the page does not reference. {@code bytesHash} ordinals start at 0 and a lookup miss is
+     * {@code -1}, so neither can serve.
+     */
+    private static final int UNREFERENCED = Integer.MIN_VALUE;
+
     private final int longChannel;
     private final int bytesChannel;
     private boolean seenNulls;
@@ -97,20 +105,41 @@ public final class LongBytesRefBlockHash extends PartitionedBlockHash {
 
     private IntVector addBytesVector(BytesRefVector bytesVector) {
         OrdinalBytesRefVector ordinals = bytesVector.asOrdinals();
-        if (ordinals != null && ordinals.isDense()) {
-            ordinalAdds++;
-            try (var dictHashOrds = addBytesVector(ordinals.getDictionaryVector())) {
-                return mapOrdinalsVector(dictHashOrds, ordinals.getOrdinalsVector());
+        if (ordinals != null) {
+            if (ordinals.isDense()) {
+                ordinalAdds++;
+                try (var dictHashOrds = addDictionary(ordinals.getDictionaryVector(), ordinals.getOrdinalsVector())) {
+                    return mapOrdinalsVector(dictHashOrds, ordinals.getOrdinalsVector());
+                }
+            }
+            IntVector bytesOrds = addRepeatedOrdinalsVector(ordinals);
+            if (bytesOrds != null) {
+                ordinalAdds++;
+                return bytesOrds;
             }
         }
+        return addBytesValues(bytesVector);
+    }
+
+    /**
+     * Adds the vector values one by one, without looking for ordinals.
+     */
+    private IntVector addBytesValues(BytesRefVector bytesVector) {
         if (bytesHash instanceof BytesRefSwissHash swiss && swiss.shouldPrefetch()) {
             if (addBytesBatchWork == null) {
                 addBytesBatchWork = new AddBytesBatchWork(blockFactory);
             }
             return addBytesBatchWork.addBytesVectorWithPrefetch(bytesVector, swiss);
         }
-        BytesRef scratch = new BytesRef();
         int positions = bytesVector.getPositionCount();
+        // Intentionally duplicated loops below so each receiver call site stays monomorphic.
+        if (bytesVector instanceof BytesRefArrayVector av) {
+            return addArrayBytesVector(av, positions);
+        }
+        if (bytesVector instanceof OrdinalBytesRefVector ov) {
+            return addOrdinalBytesVector(ov, positions);
+        }
+        BytesRef scratch = new BytesRef();
         try (var builder = blockFactory.newIntVectorFixedBuilder(positions, true)) {
             for (int i = 0; i < positions; i++) {
                 BytesRef v = bytesVector.getBytesRef(i, scratch);
@@ -120,12 +149,90 @@ public final class LongBytesRefBlockHash extends PartitionedBlockHash {
         }
     }
 
+    private IntVector addArrayBytesVector(BytesRefArrayVector bytesVector, int positions) {
+        BytesRef scratch = new BytesRef();
+        try (var builder = blockFactory.newIntVectorFixedBuilder(positions, true)) {
+            for (int i = 0; i < positions; i++) {
+                BytesRef v = bytesVector.getBytesRef(i, scratch);
+                builder.appendInt(Math.toIntExact(hashOrdToGroup(bytesHash.add(v))));
+            }
+            return builder.build();
+        }
+    }
+
+    private IntVector addOrdinalBytesVector(OrdinalBytesRefVector bytesVector, int positions) {
+        IntVector ords = bytesVector.getOrdinalsVector();
+        BytesRefVector dict = bytesVector.getDictionaryVector();
+        // Intentionally duplicated loops below so each receiver call site stays monomorphic.
+        if (ords instanceof IntArrayVector ia && dict instanceof BytesRefArrayVector da) {
+            return addOrdinalIntArrayBytesArray(ia, da, positions);
+        }
+        if (dict instanceof BytesRefArrayVector da) {
+            return addOrdinalGenericIntBytesArray(ords, da, positions);
+        }
+        if (ords instanceof IntArrayVector ia) {
+            return addOrdinalIntArrayGenericBytes(ia, dict, positions);
+        }
+        return addOrdinalGeneric(ords, dict, positions);
+    }
+
+    private IntVector addOrdinalIntArrayBytesArray(IntArrayVector ords, BytesRefArrayVector dict, int positions) {
+        BytesRef scratch = new BytesRef();
+        try (var builder = blockFactory.newIntVectorFixedBuilder(positions, true)) {
+            for (int i = 0; i < positions; i++) {
+                BytesRef v = dict.getBytesRef(ords.getInt(i), scratch);
+                builder.appendInt(Math.toIntExact(hashOrdToGroup(bytesHash.add(v))));
+            }
+            return builder.build();
+        }
+    }
+
+    private IntVector addOrdinalGenericIntBytesArray(IntVector ords, BytesRefArrayVector dict, int positions) {
+        BytesRef scratch = new BytesRef();
+        try (var builder = blockFactory.newIntVectorFixedBuilder(positions, true)) {
+            for (int i = 0; i < positions; i++) {
+                BytesRef v = dict.getBytesRef(ords.getInt(i), scratch);
+                builder.appendInt(Math.toIntExact(hashOrdToGroup(bytesHash.add(v))));
+            }
+            return builder.build();
+        }
+    }
+
+    private IntVector addOrdinalIntArrayGenericBytes(IntArrayVector ords, BytesRefVector dict, int positions) {
+        BytesRef scratch = new BytesRef();
+        try (var builder = blockFactory.newIntVectorFixedBuilder(positions, true)) {
+            for (int i = 0; i < positions; i++) {
+                BytesRef v = dict.getBytesRef(ords.getInt(i), scratch);
+                builder.appendInt(Math.toIntExact(hashOrdToGroup(bytesHash.add(v))));
+            }
+            return builder.build();
+        }
+    }
+
+    private IntVector addOrdinalGeneric(IntVector ords, BytesRefVector dict, int positions) {
+        BytesRef scratch = new BytesRef();
+        try (var builder = blockFactory.newIntVectorFixedBuilder(positions, true)) {
+            for (int i = 0; i < positions; i++) {
+                BytesRef v = dict.getBytesRef(ords.getInt(i), scratch);
+                builder.appendInt(Math.toIntExact(hashOrdToGroup(bytesHash.add(v))));
+            }
+            return builder.build();
+        }
+    }
+
     private IntBlock addBytesBlock(BytesRefBlock bytesBlock) {
         OrdinalBytesRefBlock ordinals = bytesBlock.asOrdinals();
-        if (ordinals != null && ordinals.isDense()) {
-            ordinalAdds++;
-            try (var dictHashOrds = addBytesVector(ordinals.getDictionaryVector())) {
-                return mapOrdinalsBlock(dictHashOrds, ordinals.getOrdinalsBlock());
+        if (ordinals != null) {
+            if (ordinals.isDense()) {
+                ordinalAdds++;
+                try (var dictHashOrds = addDictionary(ordinals.getDictionaryVector(), ordinals.getOrdinalsBlock())) {
+                    return mapOrdinalsBlock(dictHashOrds, ordinals.getOrdinalsBlock());
+                }
+            }
+            IntBlock bytesOrds = addRepeatedOrdinalsBlock(ordinals);
+            if (bytesOrds != null) {
+                ordinalAdds++;
+                return bytesOrds;
             }
         }
         final int positionCount = bytesBlock.getPositionCount();
@@ -156,13 +263,110 @@ public final class LongBytesRefBlockHash extends PartitionedBlockHash {
         }
     }
 
+    /**
+     * Hashes the dictionary entries {@code ords} references and returns their {@code bytesHash} ordinals, indexed by
+     * dictionary ordinal. Entries no position references stay out of the hash: the dictionary can be shared with other
+     * pages (a slice, a Parquet row-group dictionary), and its other entries would be hashed and kept for nothing.
+     */
+    private IntVector addDictionary(BytesRefVector dictionary, IntVector ords) {
+        boolean[] referenced = new boolean[dictionary.getPositionCount()];
+        return addDictionary(dictionary, referenced, DictionaryOrdinals.markReferenced(ords, referenced));
+    }
+
+    private IntVector addDictionary(BytesRefVector dictionary, IntBlock ords) {
+        boolean[] referenced = new boolean[dictionary.getPositionCount()];
+        return addDictionary(dictionary, referenced, DictionaryOrdinals.markReferenced(ords, referenced));
+    }
+
+    private IntVector addDictionary(BytesRefVector dictionary, boolean[] referenced, int referencedCount) {
+        if (referencedCount == referenced.length) {
+            // Nothing to leave out, so hash the dictionary as a plain vector and keep its prefetching.
+            return addBytesValues(dictionary);
+        }
+        try (
+            BytesRefVector values = DictionaryOrdinals.referencedValues(blockFactory, dictionary, referenced, referencedCount);
+            IntVector valueOrds = addBytesValues(values)
+        ) {
+            int[] bytesOrds = new int[referenced.length];
+            int v = 0;
+            for (int ord = 0; ord < referenced.length; ord++) {
+                bytesOrds[ord] = referenced[ord] ? valueOrds.getInt(v++) : UNREFERENCED;
+            }
+            return blockFactory.newIntArrayVector(bytesOrds, bytesOrds.length);
+        }
+    }
+
+    /**
+     * Adds an ordinals vector that is not dense but repeats its values, hashing each distinct value once.
+     *
+     * @return the {@code bytesHash} ordinals, or {@code null} if the vector should be hashed value by value
+     */
+    private IntVector addRepeatedOrdinalsVector(OrdinalBytesRefVector ordinals) {
+        DictionaryOrdinals.Distinct distinct = DictionaryOrdinals.distinct(ordinals.getOrdinalsVector());
+        if (distinct == null) {
+            return null;
+        }
+        try (
+            BytesRefVector values = distinct.values(blockFactory, ordinals.getDictionaryVector());
+            IntVector bytesOrds = addBytesValues(values)
+        ) {
+            return distinct.mapLocalIds(blockFactory, bytesOrds);
+        }
+    }
+
+    /**
+     * Adds an ordinals block that is not dense but repeats its values, like {@link #addRepeatedOrdinalsVector}.
+     *
+     * @return the {@code bytesHash} ordinals, or {@code null} if the block should be hashed value by value
+     */
+    private IntBlock addRepeatedOrdinalsBlock(OrdinalBytesRefBlock ordinals) {
+        IntBlock ords = ordinals.getOrdinalsBlock();
+        DictionaryOrdinals.Distinct distinct = DictionaryOrdinals.distinct(ords);
+        if (distinct == null) {
+            return null;
+        }
+        final int positionCount = ords.getPositionCount();
+        try (
+            BytesRefVector values = distinct.values(blockFactory, ordinals.getDictionaryVector());
+            IntVector bytesOrds = addBytesValues(values);
+            var builder = blockFactory.newIntBlockBuilder(positionCount)
+        ) {
+            for (int p = 0; p < positionCount; p++) {
+                int start = ords.getFirstValueIndex(p);
+                int valueCount = ords.getValueCount(p);
+                switch (valueCount) {
+                    case 0 -> builder.appendNull();
+                    case 1 -> builder.appendInt(bytesOrds.getInt(distinct.localId(p, ords.getInt(start))));
+                    default -> {
+                        int end = start + valueCount;
+                        builder.beginPositionEntry();
+                        for (int v = start; v < end; v++) {
+                            builder.appendInt(bytesOrds.getInt(distinct.localId(p, ords.getInt(v))));
+                        }
+                        builder.endPositionEntry();
+                    }
+                }
+            }
+            return builder.build();
+        }
+    }
+
+    /**
+     * The {@code bytesHash} ordinal {@link #addDictionary} or {@link #lookupDictionary} found for a dictionary ordinal.
+     */
+    private static int bytesOrd(IntVector dictHashOrds, int dictOrd) {
+        int bytesOrd = dictHashOrds.getInt(dictOrd);
+        assert bytesOrd != UNREFERENCED : "dictionary ordinal [" + dictOrd + "] was not hashed";
+        return bytesOrd;
+    }
+
     private IntVector mapOrdinalsVector(IntVector dictHashOrds, IntVector ordinals) {
         if (ordinals.getPositionCount() > 0 && (dictHashOrds.isConstant() || ordinals.isConstant())) {
-            return blockFactory.newConstantIntVector(dictHashOrds.getInt(ordinals.getInt(0)), ordinals.getPositionCount());
+            return blockFactory.newConstantIntVector(bytesOrd(dictHashOrds, ordinals.getInt(0)), ordinals.getPositionCount());
         }
         try (var builder = blockFactory.newIntVectorFixedBuilder(ordinals.getPositionCount(), true)) {
             for (int p = 0; p < ordinals.getPositionCount(); p++) {
-                int ord = dictHashOrds.getInt(ordinals.getInt(p));
+                int ord = bytesOrd(dictHashOrds, ordinals.getInt(p));
                 builder.appendInt(p, ord);
             }
             return builder.build();
@@ -178,11 +382,11 @@ public final class LongBytesRefBlockHash extends PartitionedBlockHash {
                 int end = start + valueCount;
                 switch (valueCount) {
                     case 0 -> builder.appendNull();
-                    case 1 -> builder.appendInt(dictHashOrds.getInt(ordinals.getInt(start)));
+                    case 1 -> builder.appendInt(bytesOrd(dictHashOrds, ordinals.getInt(start)));
                     default -> {
                         builder.beginPositionEntry();
                         for (int v = start; v < end; v++) {
-                            builder.appendInt(dictHashOrds.getInt(ordinals.getInt(v)));
+                            builder.appendInt(bytesOrd(dictHashOrds, ordinals.getInt(v)));
                         }
                         builder.endPositionEntry();
                     }
@@ -207,11 +411,17 @@ public final class LongBytesRefBlockHash extends PartitionedBlockHash {
         }
     }
 
+    /**
+     * Like {@link #lookupBytesVector}, for a block.
+     */
     IntBlock lookupBytesBlock(BytesRefBlock bytes) {
         final OrdinalBytesRefBlock ordinals = bytes.asOrdinals();
         if (ordinals != null && ordinals.isDense()) {
             ordinalLookups++;
-            try (var dictHashOrds = lookupBytesVector(ordinals.getDictionaryVector())) {
+            BytesRefVector dictionary = ordinals.getDictionaryVector();
+            boolean[] referenced = new boolean[dictionary.getPositionCount()];
+            DictionaryOrdinals.markReferenced(ordinals.getOrdinalsBlock(), referenced);
+            try (var dictHashOrds = lookupDictionary(dictionary, referenced)) {
                 return mapOrdinalsBlock(dictHashOrds, ordinals.getOrdinalsBlock());
             }
         }
@@ -243,11 +453,24 @@ public final class LongBytesRefBlockHash extends PartitionedBlockHash {
         }
     }
 
+    /**
+     * Finds the {@code bytesHash} ordinal of each value, {@code -1} if absent.
+     * <p>
+     *     Unlike {@code add}, only {@link OrdinalBytesRefVector#isDense dense} pages take an ordinal path; others are
+     *     probed per row, on purpose: going through their dictionary would cost the dictionary's size, not the page's
+     *     (see {@link DictionaryOrdinals#markReferenced(IntVector, boolean[])}). Nor is the
+     *     {@link DictionaryOrdinals#distinct(IntVector) repeated-ordinals} path mirrored: no production operator looks up
+     *     through this hash ({@code RowInTableLookup} uses {@code PackedValuesBlockHash}).
+     * </p>
+     */
     IntVector lookupBytesVector(BytesRefVector bytes) {
         OrdinalBytesRefVector ordinals = bytes.asOrdinals();
         if (ordinals != null && ordinals.isDense()) {
             ordinalLookups++;
-            try (var dictHashOrds = lookupBytesVector(ordinals.getDictionaryVector())) {
+            BytesRefVector dictionary = ordinals.getDictionaryVector();
+            boolean[] referenced = new boolean[dictionary.getPositionCount()];
+            DictionaryOrdinals.markReferenced(ordinals.getOrdinalsVector(), referenced);
+            try (var dictHashOrds = lookupDictionary(dictionary, referenced)) {
                 return mapOrdinalsVector(dictHashOrds, ordinals.getOrdinalsVector());
             }
         }
@@ -260,6 +483,19 @@ public final class LongBytesRefBlockHash extends PartitionedBlockHash {
             }
             return builder.build();
         }
+    }
+
+    /**
+     * Probes the {@code referenced} dictionary entries and returns what {@code bytesHash} found for each, {@code -1} if
+     * absent, indexed by dictionary ordinal. Entries no position references are not probed.
+     */
+    private IntVector lookupDictionary(BytesRefVector dictionary, boolean[] referenced) {
+        int[] bytesOrds = new int[referenced.length];
+        BytesRef scratch = new BytesRef();
+        for (int ord = 0; ord < referenced.length; ord++) {
+            bytesOrds[ord] = referenced[ord] ? Math.toIntExact(bytesHash.find(dictionary.getBytesRef(ord, scratch))) : UNREFERENCED;
+        }
+        return blockFactory.newIntArrayVector(bytesOrds, bytesOrds.length);
     }
 
     @Override
@@ -423,6 +659,10 @@ public final class LongBytesRefBlockHash extends PartitionedBlockHash {
         return ordinalLookups;
     }
 
+    long bytesHashSize() {
+        return bytesHash == null ? 0 : bytesHash.size();
+    }
+
     @Override
     public void ensureCapacity(int size) {
         if (packedKeysHash != null) {
@@ -473,6 +713,17 @@ public final class LongBytesRefBlockHash extends PartitionedBlockHash {
 
         private IntVector addBytesVectorWithPrefetch(BytesRefVector vector, BytesRefSwissHash swiss) {
             int positions = vector.getPositionCount();
+            // Intentionally duplicated loops below so each receiver call site stays monomorphic.
+            if (vector instanceof BytesRefArrayVector av) {
+                return addArrayBytesVectorWithPrefetch(av, positions, swiss);
+            }
+            if (vector instanceof OrdinalBytesRefVector ov) {
+                return addOrdinalBytesVectorWithPrefetch(ov, positions, swiss);
+            }
+            return addGenericBytesVectorWithPrefetch(vector, positions, swiss);
+        }
+
+        private IntVector addArrayBytesVectorWithPrefetch(BytesRefArrayVector vector, int positions, BytesRefSwissHash swiss) {
             int dummy = 0;
             try (var builder = blockFactory.newIntVectorFixedBuilder(positions, true)) {
                 for (int offset = 0; offset < positions; offset += PREFETCH_BATCH) {
@@ -487,13 +738,153 @@ public final class LongBytesRefBlockHash extends PartitionedBlockHash {
                         builder.appendInt(Math.toIntExact(hashOrdToGroup(id)));
                     }
                 }
-                for (int i = 0; i < PREFETCH_BATCH; i++) {
-                    batchKeys[i].bytes = BytesRef.EMPTY_BYTES;
-                    batchKeys[i].offset = 0;
-                    batchKeys[i].length = 0;
-                }
+                clearBatchKeys();
                 prefetchBarrier.consume(dummy);
                 return builder.build();
+            }
+        }
+
+        private IntVector addOrdinalBytesVectorWithPrefetch(OrdinalBytesRefVector vector, int positions, BytesRefSwissHash swiss) {
+            IntVector ords = vector.getOrdinalsVector();
+            BytesRefVector dict = vector.getDictionaryVector();
+            // Intentionally duplicated loops below so each receiver call site stays monomorphic.
+            if (ords instanceof IntArrayVector ia && dict instanceof BytesRefArrayVector da) {
+                return addOrdinalIntArrayBytesArrayWithPrefetch(ia, da, positions, swiss);
+            }
+            if (dict instanceof BytesRefArrayVector da) {
+                return addOrdinalGenericIntBytesArrayWithPrefetch(ords, da, positions, swiss);
+            }
+            if (ords instanceof IntArrayVector ia) {
+                return addOrdinalIntArrayGenericBytesWithPrefetch(ia, dict, positions, swiss);
+            }
+            return addOrdinalGenericWithPrefetch(ords, dict, positions, swiss);
+        }
+
+        private IntVector addOrdinalIntArrayBytesArrayWithPrefetch(
+            IntArrayVector ords,
+            BytesRefArrayVector dict,
+            int positions,
+            BytesRefSwissHash swiss
+        ) {
+            int dummy = 0;
+            try (var builder = blockFactory.newIntVectorFixedBuilder(positions, true)) {
+                for (int offset = 0; offset < positions; offset += PREFETCH_BATCH) {
+                    int batchSize = Math.min(PREFETCH_BATCH, positions - offset);
+                    for (int i = 0; i < batchSize; i++) {
+                        dict.getBytesRef(ords.getInt(offset + i), batchKeys[i]);
+                        batchHashes[i] = BytesRefSwissHash.hash64(batchKeys[i]);
+                        dummy ^= swiss.prefetch(batchHashes[i]);
+                    }
+                    for (int i = 0; i < batchSize; i++) {
+                        final long id = swiss.addWithHash(batchKeys[i], batchHashes[i]);
+                        builder.appendInt(Math.toIntExact(hashOrdToGroup(id)));
+                    }
+                }
+                clearBatchKeys();
+                prefetchBarrier.consume(dummy);
+                return builder.build();
+            }
+        }
+
+        private IntVector addOrdinalGenericIntBytesArrayWithPrefetch(
+            IntVector ords,
+            BytesRefArrayVector dict,
+            int positions,
+            BytesRefSwissHash swiss
+        ) {
+            int dummy = 0;
+            try (var builder = blockFactory.newIntVectorFixedBuilder(positions, true)) {
+                for (int offset = 0; offset < positions; offset += PREFETCH_BATCH) {
+                    int batchSize = Math.min(PREFETCH_BATCH, positions - offset);
+                    for (int i = 0; i < batchSize; i++) {
+                        dict.getBytesRef(ords.getInt(offset + i), batchKeys[i]);
+                        batchHashes[i] = BytesRefSwissHash.hash64(batchKeys[i]);
+                        dummy ^= swiss.prefetch(batchHashes[i]);
+                    }
+                    for (int i = 0; i < batchSize; i++) {
+                        final long id = swiss.addWithHash(batchKeys[i], batchHashes[i]);
+                        builder.appendInt(Math.toIntExact(hashOrdToGroup(id)));
+                    }
+                }
+                clearBatchKeys();
+                prefetchBarrier.consume(dummy);
+                return builder.build();
+            }
+        }
+
+        private IntVector addOrdinalIntArrayGenericBytesWithPrefetch(
+            IntArrayVector ords,
+            BytesRefVector dict,
+            int positions,
+            BytesRefSwissHash swiss
+        ) {
+            int dummy = 0;
+            try (var builder = blockFactory.newIntVectorFixedBuilder(positions, true)) {
+                for (int offset = 0; offset < positions; offset += PREFETCH_BATCH) {
+                    int batchSize = Math.min(PREFETCH_BATCH, positions - offset);
+                    for (int i = 0; i < batchSize; i++) {
+                        dict.getBytesRef(ords.getInt(offset + i), batchKeys[i]);
+                        batchHashes[i] = BytesRefSwissHash.hash64(batchKeys[i]);
+                        dummy ^= swiss.prefetch(batchHashes[i]);
+                    }
+                    for (int i = 0; i < batchSize; i++) {
+                        final long id = swiss.addWithHash(batchKeys[i], batchHashes[i]);
+                        builder.appendInt(Math.toIntExact(hashOrdToGroup(id)));
+                    }
+                }
+                clearBatchKeys();
+                prefetchBarrier.consume(dummy);
+                return builder.build();
+            }
+        }
+
+        private IntVector addOrdinalGenericWithPrefetch(IntVector ords, BytesRefVector dict, int positions, BytesRefSwissHash swiss) {
+            int dummy = 0;
+            try (var builder = blockFactory.newIntVectorFixedBuilder(positions, true)) {
+                for (int offset = 0; offset < positions; offset += PREFETCH_BATCH) {
+                    int batchSize = Math.min(PREFETCH_BATCH, positions - offset);
+                    for (int i = 0; i < batchSize; i++) {
+                        dict.getBytesRef(ords.getInt(offset + i), batchKeys[i]);
+                        batchHashes[i] = BytesRefSwissHash.hash64(batchKeys[i]);
+                        dummy ^= swiss.prefetch(batchHashes[i]);
+                    }
+                    for (int i = 0; i < batchSize; i++) {
+                        final long id = swiss.addWithHash(batchKeys[i], batchHashes[i]);
+                        builder.appendInt(Math.toIntExact(hashOrdToGroup(id)));
+                    }
+                }
+                clearBatchKeys();
+                prefetchBarrier.consume(dummy);
+                return builder.build();
+            }
+        }
+
+        private IntVector addGenericBytesVectorWithPrefetch(BytesRefVector vector, int positions, BytesRefSwissHash swiss) {
+            int dummy = 0;
+            try (var builder = blockFactory.newIntVectorFixedBuilder(positions, true)) {
+                for (int offset = 0; offset < positions; offset += PREFETCH_BATCH) {
+                    int batchSize = Math.min(PREFETCH_BATCH, positions - offset);
+                    for (int i = 0; i < batchSize; i++) {
+                        vector.getBytesRef(offset + i, batchKeys[i]);
+                        batchHashes[i] = BytesRefSwissHash.hash64(batchKeys[i]);
+                        dummy ^= swiss.prefetch(batchHashes[i]);
+                    }
+                    for (int i = 0; i < batchSize; i++) {
+                        final long id = swiss.addWithHash(batchKeys[i], batchHashes[i]);
+                        builder.appendInt(Math.toIntExact(hashOrdToGroup(id)));
+                    }
+                }
+                clearBatchKeys();
+                prefetchBarrier.consume(dummy);
+                return builder.build();
+            }
+        }
+
+        private void clearBatchKeys() {
+            for (int i = 0; i < PREFETCH_BATCH; i++) {
+                batchKeys[i].bytes = BytesRef.EMPTY_BYTES;
+                batchKeys[i].offset = 0;
+                batchKeys[i].length = 0;
             }
         }
     }

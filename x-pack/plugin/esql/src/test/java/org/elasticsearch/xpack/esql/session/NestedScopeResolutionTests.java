@@ -7,7 +7,6 @@
 
 package org.elasticsearch.xpack.esql.session;
 
-import org.elasticsearch.Build;
 import org.elasticsearch.TransportVersion;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.ActionRequest;
@@ -21,6 +20,7 @@ import org.elasticsearch.test.client.NoOpClient;
 import org.elasticsearch.threadpool.TestThreadPool;
 import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.xpack.esql.EsqlTestUtils;
+import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
 import org.elasticsearch.xpack.esql.action.EsqlResolveFieldsAction;
 import org.elasticsearch.xpack.esql.action.EsqlResolveFieldsRequest;
 import org.elasticsearch.xpack.esql.analysis.InSubqueryResolver;
@@ -129,7 +129,7 @@ public class NestedScopeResolutionTests extends ESTestCase {
     }
 
     public void testNestedExpandSetsNestedScopeWithoutAddingAFieldName() {
-        assumeTrue("NESTED_EXPAND is snapshot-only", Build.current().isSnapshot());
+        assumeTrue("NESTED_EXPAND needs the nested feature flag", EsqlCapabilities.Cap.NESTED_EXPAND.isEnabled());
         PreAnalysisResult result = resolveFieldNames("FROM ne | NESTED_EXPAND items | KEEP items.sku");
         assertThat(result.nestedScope(), is(true));
         assertThat(result.fieldNames(), hasItems("items", "items.*", "items.sku"));
@@ -137,14 +137,14 @@ public class NestedScopeResolutionTests extends ESTestCase {
     }
 
     public void testNestedExpandOverAllFieldsKeepsAllFields() {
-        assumeTrue("NESTED_EXPAND is snapshot-only", Build.current().isSnapshot());
+        assumeTrue("NESTED_EXPAND needs the nested feature flag", EsqlCapabilities.Cap.NESTED_EXPAND.isEnabled());
         PreAnalysisResult result = resolveFieldNames("FROM ne | NESTED_EXPAND items");
         assertThat(result.nestedScope(), is(true));
         assertThat(result.fieldNames(), equalTo(IndexResolver.ALL_FIELDS));
     }
 
     public void testNestedExpandCombinedWithLookupJoinSetsNestedScope() {
-        assumeTrue("NESTED_EXPAND is snapshot-only", Build.current().isSnapshot());
+        assumeTrue("NESTED_EXPAND needs the nested feature flag", EsqlCapabilities.Cap.NESTED_EXPAND.isEnabled());
         PreAnalysisResult result = resolveFieldNames("FROM ne | NESTED_EXPAND items | LOOKUP JOIN lk ON items.sku | KEEP items.sku, tag");
         assertThat(result.nestedScope(), is(true));
         assertThat(result.fieldNames(), not(equalTo(IndexResolver.ALL_FIELDS)));

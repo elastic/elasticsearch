@@ -22,6 +22,7 @@ import org.elasticsearch.cluster.project.TestProjectResolvers;
 import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.concurrent.ThreadContext;
+import org.elasticsearch.core.CheckedFunction;
 import org.elasticsearch.index.query.QueryBuilder;
 import org.elasticsearch.index.query.QueryBuilders;
 import org.elasticsearch.index.query.RangeQueryBuilder;
@@ -204,6 +205,19 @@ public class EsqlDataExtractorTests extends ESTestCase {
         assertThat(extractor.capturedParams, equalTo(List.of(new EsqlQueryParam("timeField", "timestamp", IDENTIFIER))));
         assertThat(result.rowCount(), equalTo(1L));
         verify(timingStatsReporter).reportSearchDuration(any());
+    }
+
+    public void testWithResponseShouldReportSearchDurationBeforeReadingRows() throws IOException {
+        RecordingSyncQuery extractor = createExtractor(1000L, 2000L, DEFAULT_QUERY, TIME_FIELD);
+        extractor.enqueueRow(List.of(column(TIME_FIELD, DATE)), isoAtEpochMillis(1500L));
+
+        String result = extractor.withResponse(response -> {
+            // Serializing and sorting rows happens in the reader, so it must not be part of the search time.
+            verify(timingStatsReporter).reportSearchDuration(any());
+            return "read";
+        });
+
+        assertThat(result, equalTo("read"));
     }
 
     public void testNextPathShouldBuildEsqlRequestWithoutIndicesOptions() throws IOException {
@@ -963,6 +977,10 @@ public class EsqlDataExtractorTests extends ESTestCase {
 
         DataExtractor.DataSummary getSummary() {
             return extractor.getSummary();
+        }
+
+        <T> T withResponse(CheckedFunction<EsqlResponse, T, IOException> reader) throws IOException {
+            return extractor.withResponse(DEFAULT_QUERY, null, List.of(), reader);
         }
 
         List<LinkedClusterState> getLinkedClusterStates() {

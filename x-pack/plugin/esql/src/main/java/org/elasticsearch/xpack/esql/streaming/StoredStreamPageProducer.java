@@ -15,43 +15,46 @@ import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.operator.IsBlockedResult;
 import org.elasticsearch.compute.operator.PageStreamPublisher;
+import org.elasticsearch.compute.operator.StreamFooter;
+import org.elasticsearch.core.AbstractRefCounted;
 import org.elasticsearch.core.Nullable;
+import org.elasticsearch.core.RefCounted;
+import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.rest.RestStatus;
 import org.elasticsearch.tasks.CancellableTask;
 import org.elasticsearch.tasks.TaskCancelledException;
 import org.elasticsearch.xpack.esql.action.ColumnInfoImpl;
-import org.elasticsearch.xpack.esql.action.EsqlStreamQueryAction.ResultStream;
+import org.elasticsearch.xpack.esql.action.StreamHeader;
+import org.elasticsearch.xpack.esql.action.StreamedQueryStats;
 import org.elasticsearch.xpack.esql.plugin.TransportReadStreamPagesAction;
 
 import java.io.IOException;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.LongSupplier;
 
 /**
  * Publishes the stored result of a stream to a {@link PageStreamPublisher}, which the REST layer writes the response from, for
  * {@code GET /_query/stream/{id}}. It does what the compute engine does for {@code POST /_query/stream}: it hands the
- * {@link ResultStream} to the {@link org.elasticsearch.xpack.esql.action.EsqlStreamResponseListener}, adds pages and ends the stream
+ * {@link StreamHeader} to the {@link org.elasticsearch.xpack.esql.action.EsqlStreamListener}, adds pages and ends the stream
  * with a footer. Nothing drives it, so it runs its own loop:
  * <ol>
  *   <li>wait until the client asks for more ({@link PageStreamPublisher#waitForWriting()}), so a slow client slows the reads;</li>
  *   <li>read a batch of pages from the stream index with a {@link SystemIndexStreamReader};</li>
  *   <li>decode the pages, add them, and wait again.</li>
  * </ol>
- * The stream ends when no more pages are stored, at {@code max_rows}, when the client cancels, or on a failure.
+ * The stream ends at the end of the result, at {@code max_rows} or {@code max_bytes}, at the first read that finds no pages after
+ * {@code wait_timeout}, when the client cancels, or on a failure.
  * <p>
  * The caller reads the metadata and checks the owner before the producer starts. The producer reads the metadata again only for a
  * stream that was running and has ended since, so that the last line has its final status. The transport action completes once, when
- * everything is handed to the publisher, or earlier if the subscriber cancels.
+ * everything is handed to the publisher, or earlier if the subscriber cancels, and never before the reads under way end.
  * <p>
- * TODO (follow-up): {@code wait_timeout} is not honored yet. A read that finds no more pages of a running stream ends the response,
- * and the client comes back with {@code next_offset}.
- * <p>
- * TODO (follow-up): the metadata is read with a realtime get and the pages with a search, which sees them only after a refresh, and the
- * writer refreshes the index only when it writes the final status. A read in between finds the stream complete but no pages: no rows
- * and {@code complete: false}, and the client has to retry. Refresh and read again, as {@code StoredPagesService} does in #167844,
- * when a stream that has ended returns no pages before its stored row count. The same fix makes a running stream readable.
+ * The reads wait for pages of a running stream until {@code wait_timeout} has passed since the start. After that, they return only the
+ * pages that are already visible, and the first read that finds none ends the response. The client comes back with {@code next_offset}.
+ * Only the first read, and the reads before the deadline, refresh the shard when they find nothing.
  */
 public class StoredStreamPageProducer {
 
@@ -60,10 +63,16 @@ public class StoredStreamPageProducer {
     private final SystemIndexStreamReader reader;
     private final BlockFactory blockFactory;
     private final ActionListener<ActionResponse.Empty> actionListener;
+    private final int maxBatchRows;
+    private final long maxBatchBytes;
+    private final LongSupplier relativeTimeInMillis;
+    private final long waitDeadlineMillis;
 
     private final PageStreamPublisher publisher = new PageStreamPublisher();
     private final PageStreamPublisher.Producer producer = publisher.registerProducer();
     private final AtomicBoolean actionListenerCompleted = new AtomicBoolean();
+    private final RefCounted pendingWork = AbstractRefCounted.of(this::notifyActionListener);
+    private volatile Exception actionFailure;
     /**
      * Set by the first of {@link #finish} and {@link #failRequest} to end the stream. The other one then does nothing, so the last
      * line always belongs to what ended the stream: the end of the read or a failure of the read, such as a cancelled task.
@@ -72,11 +81,6 @@ public class StoredStreamPageProducer {
 
     /** The metadata the footer is built from: the one the stream was found with, or a newer one. */
     private volatile StreamMetadata latest;
-    /**
-     * Whether the response has the whole stored result, which the listener cannot tell from a stream that is running or was read only
-     * up to {@code max_rows}. For a status only request: whether the stream is complete. See {@link #completeAt}.
-     */
-    private volatile boolean readComplete;
     /** The position in the result of the next row to read. */
     private long nextRow;
     /** The page to read next, or {@code -1} before the first read, which finds the page that holds {@code nextRow}. */
@@ -85,9 +89,12 @@ public class StoredStreamPageProducer {
     private long rowsLeft;
     /** Whether {@code max_rows} was reached before the last row of the pages of the last read, so rows of that read were not returned. */
     private boolean limitLeftRows;
+    private boolean firstRead = true;
 
     /**
      * @param metadata the metadata of the stream, already checked: the stream exists, has not expired and belongs to the caller
+     * @param maxBatchRows the most rows one read of pages returns, the value of {@code esql.stream.max_batch_rows}
+     * @param maxBatchBytes the most bytes one read of pages returns, the value of {@code esql.stream.max_batch_bytes}
      */
     public StoredStreamPageProducer(
         CancellableTask task,
@@ -95,8 +102,15 @@ public class StoredStreamPageProducer {
         StreamMetadata metadata,
         SystemIndexStreamReader reader,
         BlockFactory blockFactory,
-        ActionListener<ActionResponse.Empty> actionListener
+        ActionListener<ActionResponse.Empty> actionListener,
+        int maxBatchRows,
+        long maxBatchBytes,
+        LongSupplier relativeTimeInMillis
     ) {
+        this.maxBatchRows = maxBatchRows;
+        this.maxBatchBytes = maxBatchBytes;
+        this.relativeTimeInMillis = relativeTimeInMillis;
+        this.waitDeadlineMillis = relativeTimeInMillis.getAsLong() + request.waitTimeout().millis();
         this.task = task;
         this.request = request;
         this.latest = metadata;
@@ -113,10 +127,12 @@ public class StoredStreamPageProducer {
     public void start() {
         StreamMetadata metadata = latest;
         if (metadata.status() == StreamMetadata.Status.COMPLETE && metadata.completionInfo() != null) {
-            long totalRows = metadata.completionInfo().rows() == null ? Long.MAX_VALUE : metadata.completionInfo().rows();
+            long totalRows = metadata.completionInfo().rows();
             if (request.offset() > totalRows) {
                 failRequestBeforeStart(
-                    new IllegalArgumentException("offset [" + request.offset() + "] is beyond the end of the result [" + totalRows + "]")
+                    new StreamOffsetOutOfRangeException(
+                        "offset [" + request.offset() + "] is beyond the end of the result [" + totalRows + "]"
+                    )
                 );
                 return;
             }
@@ -125,22 +141,18 @@ public class StoredStreamPageProducer {
             failRequestBeforeStart(task.getTaskCancelledException());
             return;
         }
-        request.resultStreamListener()
-            .onResponse(
-                new ResultStream(
+        request.streamSubscriber()
+            .start(
+                new StreamHeader(
                     columns(metadata),
-                    publisher,
                     null,
                     metadata.zoneId(),
                     StreamId.decode(request.streamId()),
-                    () -> isPartial(latest),
-                    () -> Set.copyOf(latest.warnings()),
-                    Map.of(),
-                    request.offset(),
-                    () -> readComplete,
-                    // the last line when the listener ends the response at max_bytes: the same as when max_rows ends the reads
-                    () -> footer(latest, false)
-                )
+                    stats(metadata),
+                    Map.of()
+                ),
+                () -> stats(latest),
+                publisher
             );
         // The listener of the result stream may have failed the stream without subscribing, and then nothing will ever close the
         // publisher: the action ends here, with the failure.
@@ -187,14 +199,24 @@ public class StoredStreamPageProducer {
 
     /**
      * Reads the next batch: from the page that holds {@code nextRow} the first time, and from the page after the last one read after
-     * that. A read does not wait for pages that are not stored yet, see the TODO of the class.
+     * that.
      */
     private void readPages() {
         String id = request.streamId();
+        long remainingWait = remainingWaitMillis();
+        TimeValue waitTimeout = TimeValue.timeValueMillis(remainingWait);
+        boolean refreshIfEmpty = firstRead || remainingWait > 0;
         TransportReadStreamPagesAction.Request read = nextSeq < 0
-            ? TransportReadStreamPagesAction.Request.fromRow(id, nextRow)
-            : TransportReadStreamPagesAction.Request.fromSeq(id, nextSeq);
-        reader.getStreamPages(read, ActionListener.wrap(this::onPages, this::failRequest));
+            ? TransportReadStreamPagesAction.Request.fromRow(id, nextRow, maxBatchRows, maxBatchBytes, waitTimeout, refreshIfEmpty)
+            : TransportReadStreamPagesAction.Request.fromSeq(id, nextSeq, maxBatchRows, maxBatchBytes, waitTimeout, refreshIfEmpty);
+        if (pendingWork.tryIncRef() == false) {
+            return;
+        }
+        firstRead = false;
+        reader.getStreamPages(
+            read,
+            ActionListener.releaseAfter(ActionListener.wrap(this::onPages, this::failRequest), pendingWork::decRef)
+        );
     }
 
     /**
@@ -220,11 +242,15 @@ public class StoredStreamPageProducer {
             finish(false, false);
         } else if (resultEnded) {
             finishEndedResult();
-        } else if (hasPages) {
+        } else if (hasPages || remainingWaitMillis() > 0) {
             readWhenRequested();
         } else {
             finish(false, false);
         }
+    }
+
+    private long remainingWaitMillis() {
+        return Math.max(0, waitDeadlineMillis - relativeTimeInMillis.getAsLong());
     }
 
     /**
@@ -241,7 +267,7 @@ public class StoredStreamPageProducer {
                 break;
             }
             if (document.offset() > nextRow) {
-                throw new IllegalArgumentException(
+                throw new StreamOffsetOutOfRangeException(
                     "the rows from [" + nextRow + "] to [" + document.offset() + "] of the stream are not stored"
                 );
             }
@@ -284,10 +310,13 @@ public class StoredStreamPageProducer {
             finish(true, true);
             return;
         }
-        reader.getStreamMetadata(request.streamId(), ActionListener.wrap(fresh -> {
+        if (pendingWork.tryIncRef() == false) {
+            return;
+        }
+        reader.getStreamMetadata(request.streamId(), ActionListener.releaseAfter(ActionListener.wrap(fresh -> {
             latest = fresh;
             finish(true, true);
-        }, this::failRequest));
+        }, this::failRequest), pendingWork::decRef));
     }
 
     /**
@@ -304,12 +333,11 @@ public class StoredStreamPageProducer {
         // A request for the status reads no rows, so it asks whether the stream is complete, not whether this response has every row:
         // otherwise a client that waits for a stream to end by asking for its status would never see it end.
         boolean complete = request.statusOnly() ? metadata.status() == StreamMetadata.Status.COMPLETE : completeAt(metadata, readToEnd);
-        PageStreamPublisher.StreamFooter footer = footer(metadata, reportStoredFailure);
+        StreamFooter footer = footer(metadata, reportStoredFailure, complete);
         if (ended.compareAndSet(false, true) == false) {
             // the read failed first, for example its task was cancelled: the stream has its last line
             return;
         }
-        readComplete = complete;
         producer.finish();
         // The rows that were published are delivered first, and then the last line, which carries the failure of the stream, if it failed.
         // The response is a success even when there is no row: the read worked, and the failure is the one of the query that stored the
@@ -357,23 +385,16 @@ public class StoredStreamPageProducer {
             return;
         }
         StreamMetadata metadata = latest;
-        StreamMetadata.StreamCompletionInfo completion = metadata.completionInfo();
         publisher.failStream(
             e,
-            footer(
-                ExceptionsHelper.status(e).getStatus(),
-                completion == null ? 0L : completion.tookMillis(),
-                isPartial(metadata),
-                metadata,
-                e
-            )
+            footer(ExceptionsHelper.status(e).getStatus(), tookMillis(metadata), isPartial(metadata), metadata, e, false)
         );
         completeActionListener(e);
     }
 
     /**
-     * Completes the listener of the action, once: the first call wins, because the stream can end in several racing ways (a failed read,
-     * a cancelled task, a subscriber that went away, the end of the result).
+     * Completes the listener of the action, once the reads under way end: the first call wins, because the stream can end in several
+     * racing ways (a failed read, a cancelled task, a subscriber that went away, the end of the result).
      *
      * @param failure {@code null} for a success, as {@code POST /_query/stream} ends even when its last line carries an error, or the
      *                exception to fail the action with
@@ -382,6 +403,12 @@ public class StoredStreamPageProducer {
         if (actionListenerCompleted.compareAndSet(false, true) == false) {
             return;
         }
+        actionFailure = failure;
+        pendingWork.decRef();
+    }
+
+    private void notifyActionListener() {
+        Exception failure = actionFailure;
         if (failure != null) {
             actionListener.onFailure(failure);
         } else {
@@ -397,24 +424,32 @@ public class StoredStreamPageProducer {
         return metadata.completionInfo() != null && metadata.completionInfo().partial();
     }
 
+    private static long tookMillis(StreamMetadata metadata) {
+        return metadata.completionInfo() == null ? 0L : metadata.completionInfo().tookMillis();
+    }
+
+    private static StreamedQueryStats stats(StreamMetadata metadata) {
+        return new StreamedQueryStats(isPartial(metadata), tookMillis(metadata), List.copyOf(new LinkedHashSet<>(metadata.warnings())));
+    }
+
     /**
      * The last line of a stream that is read back: status, {@code took} (0 while the stream runs), the stored warnings and, if
      * {@code reportStoredFailure}, the stored failure of a stream that failed or was canceled.
      */
-    static PageStreamPublisher.StreamFooter footer(StreamMetadata metadata, boolean reportStoredFailure) {
+    static StreamFooter footer(StreamMetadata metadata, boolean reportStoredFailure, boolean complete) {
         StreamMetadata.StreamCompletionInfo completion = metadata.completionInfo();
-        long tookMillis = completion == null ? 0L : completion.tookMillis();
+        long tookMillis = tookMillis(metadata);
         boolean partial = isPartial(metadata);
         if (reportStoredFailure == false) {
-            return footer(RestStatus.OK.getStatus(), tookMillis, partial, metadata, null);
+            return footer(RestStatus.OK.getStatus(), tookMillis, partial, metadata, null, complete);
         }
         return switch (metadata.status()) {
-            case RUNNING, COMPLETE -> footer(RestStatus.OK.getStatus(), tookMillis, partial, metadata, null);
+            case RUNNING, COMPLETE -> footer(RestStatus.OK.getStatus(), tookMillis, partial, metadata, null, complete);
             case FAILED -> {
                 StreamMetadata.StreamFailure failure = completion == null ? null : completion.failure();
                 if (failure == null) {
                     Exception error = new ElasticsearchStatusException("{}", RestStatus.INTERNAL_SERVER_ERROR, "the stream failed");
-                    yield footer(RestStatus.INTERNAL_SERVER_ERROR.getStatus(), tookMillis, partial, metadata, error);
+                    yield footer(RestStatus.INTERNAL_SERVER_ERROR.getStatus(), tookMillis, partial, metadata, error, complete);
                 }
                 // The stored status is null when its code is one this node does not know, which a newer node may have written. The
                 // failure is still reported, with its reason, as an internal error.
@@ -428,22 +463,23 @@ public class StoredStreamPageProducer {
                         return type;
                     }
                 };
-                yield footer(status.getStatus(), tookMillis, partial, metadata, error);
+                yield footer(status.getStatus(), tookMillis, partial, metadata, error, complete);
             }
             case CANCELED -> {
                 Exception error = new TaskCancelledException("the stream was canceled");
-                yield footer(ExceptionsHelper.status(error).getStatus(), tookMillis, partial, metadata, error);
+                yield footer(ExceptionsHelper.status(error).getStatus(), tookMillis, partial, metadata, error, complete);
             }
         };
     }
 
-    private static PageStreamPublisher.StreamFooter footer(
+    private static StreamFooter footer(
         int status,
         long tookMillis,
         boolean partial,
         StreamMetadata metadata,
-        Exception error
+        Exception error,
+        boolean complete
     ) {
-        return new PageStreamPublisher.StreamFooter(status, tookMillis, partial, metadata.warnings(), null, null, error, null);
+        return new StreamFooter(status, tookMillis, partial, metadata.warnings(), null, null, error, null, complete, 0L);
     }
 }

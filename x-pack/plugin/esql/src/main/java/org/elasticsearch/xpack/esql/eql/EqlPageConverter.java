@@ -75,6 +75,16 @@ public final class EqlPageConverter {
 
     private EqlPageConverter() {}
 
+    static boolean readsSource(List<Attribute> schema) {
+        // Must match valueFor: only a METADATA _source column reads Event#source().
+        for (Attribute attr : schema) {
+            if (attr instanceof MetadataAttribute && SourceFieldMapper.NAME.equals(attr.name())) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     /** One output row: an event plus, for sequence/sample matches, the match ordinal, stage index and join keys. */
     private record Row(long sequenceOrdinal, int stage, List<Object> joinKeys, Event event) {}
 
@@ -83,6 +93,7 @@ public final class EqlPageConverter {
         int positions = rows.size();
         int width = schema.size();
 
+        boolean[] alwaysNull = new boolean[width];
         BuilderWrapper[] wrappers = new BuilderWrapper[width];
         Block[] blocks = new Block[width];
         boolean success = false;
@@ -91,15 +102,26 @@ public final class EqlPageConverter {
                 Attribute attr = schema.get(c);
                 // NULL-typed columns have no fields-API value — the NO_FIELDS placeholder and NULLIFY-mode unmapped
                 // columns — as do unsupported columns; render them all as constant-null columns, like FROM.
-                wrappers[c] = attr instanceof UnsupportedAttribute || attr.dataType() == DataType.NULL
-                    ? null
-                    : BlockUtils.wrapperFor(blockFactory, PlannerUtils.toElementType(attr.dataType()), positions);
+                alwaysNull[c] = attr instanceof UnsupportedAttribute || attr.dataType() == DataType.NULL;
             }
-            for (Row row : rows) {
+            for (int r = 0; r < positions; r++) {
+                Row row = rows.get(r);
                 for (int c = 0; c < width; c++) {
-                    if (wrappers[c] != null) {
-                        wrappers[c].accept(valueFor(schema.get(c), row));
+                    if (alwaysNull[c]) {
+                        continue;
                     }
+                    Attribute attr = schema.get(c);
+                    Object value = valueFor(attr, row);
+                    if (wrappers[c] == null) {
+                        if (value == null) {
+                            continue;
+                        }
+                        wrappers[c] = BlockUtils.wrapperFor(blockFactory, PlannerUtils.toElementType(attr.dataType()), positions);
+                        for (int n = 0; n < r; n++) {
+                            wrappers[c].accept(null);
+                        }
+                    }
+                    wrappers[c].accept(value);
                 }
             }
             for (int c = 0; c < width; c++) {

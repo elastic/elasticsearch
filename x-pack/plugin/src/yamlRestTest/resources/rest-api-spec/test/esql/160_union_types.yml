@@ -1329,3 +1329,158 @@ suggested_type:
   - match: { columns.3.suggested_cast: "keyword" }
   - length: { values: 2 }
 
+---
+DEDUP rejects a union type column like LIMIT BY:
+  - requires:
+      test_runner_features: [capabilities]
+      capabilities:
+        - method: POST
+          path: /_query
+          parameters: []
+          capabilities: [dedup_rejects_union_type_columns]
+      reason: "DEDUP rejects union type columns"
+
+  - do:
+      catch: '/Cannot use field \[event_duration\] due to ambiguities being mapped as \[2\] incompatible types/'
+      esql.query:
+        body:
+          query: 'FROM events_ip_* | KEEP event_duration | LIMIT 1 BY event_duration'
+
+  - do:
+      catch: '/Cannot use field \[event_duration\] due to ambiguities being mapped as \[2\] incompatible types/'
+      esql.query:
+        body:
+          query: 'FROM events_ip_* | KEEP event_duration | DEDUP'
+
+---
+DEDUP over a union type column converted in place:
+  - requires:
+      test_runner_features: [capabilities, allowed_warnings_regex]
+      capabilities:
+        - method: POST
+          path: /_query
+          parameters: []
+          capabilities: [dedup_command]
+      reason: "DEDUP command"
+
+  - do:
+      allowed_warnings_regex:
+        - "No limit defined, adding default limit of \\[.*\\]"
+      esql.query:
+        body:
+          query: 'FROM events_ip_* | KEEP event_duration | EVAL event_duration = TO_LONG(event_duration) | DEDUP | STATS c = COUNT(*)'
+
+  - match: { columns.0.name: "c" }
+  - length: { values: 1 }
+  - match: { values.0.0: 7 }
+
+---
+DEDUP ignores a field mapped to a supported and an unsupported type:
+  - requires:
+      test_runner_features: [capabilities, allowed_warnings_regex]
+      capabilities:
+        - method: POST
+          path: /_query
+          parameters: []
+          capabilities: [dedup_rejects_union_type_columns]
+      reason: "DEDUP checks keys like LIMIT BY"
+
+  - do:
+      indices.create:
+        index: mixed_keyword
+        body:
+          mappings:
+            properties:
+              x:
+                type: keyword
+  - do:
+      indices.create:
+        index: mixed_ip_range
+        body:
+          mappings:
+            properties:
+              x:
+                type: ip_range
+  - do:
+      bulk:
+        refresh: true
+        body:
+          - '{"index": {"_index": "mixed_keyword"}}'
+          - '{"x": "a"}'
+          - '{"index": {"_index": "mixed_keyword"}}'
+          - '{"x": "b"}'
+          - '{"index": {"_index": "mixed_ip_range"}}'
+          - '{"x": "10.0.0.0/8"}'
+
+  - do:
+      allowed_warnings_regex:
+        - "No limit defined, adding default limit of \\[.*\\]"
+      esql.query:
+        body:
+          query: 'FROM mixed_* METADATA _index | KEEP _index, x | SORT _index'
+  - match: { columns.1.type: "unsupported" }
+  - match: { values: [["mixed_ip_range", null], ["mixed_keyword", null], ["mixed_keyword", null]] }
+
+  - do:
+      allowed_warnings_regex:
+        - "No limit defined, adding default limit of \\[.*\\]"
+      esql.query:
+        body:
+          query: 'FROM mixed_* | KEEP x | DEDUP | STATS c = COUNT(*)'
+  - match: { values.0.0: 1 }
+
+  - do:
+      catch: '/Cannot use field \[x\] with unsupported type \[ip_range\]/'
+      esql.query:
+        body:
+          query: 'FROM mixed_* | KEEP x | LIMIT 1 BY x'
+
+---
+DEDUP over a column of an unsupported and a null subquery:
+  - requires:
+      test_runner_features: [capabilities, allowed_warnings_regex]
+      capabilities:
+        - method: POST
+          path: /_query
+          parameters: []
+          capabilities: [dedup_rejects_union_type_columns, subquery_in_from_command]
+      reason: "DEDUP checks keys like LIMIT BY"
+
+  - do:
+      indices.create:
+        index: dedup_ranges
+        body:
+          mappings:
+            properties:
+              x:
+                type: ip_range
+              env:
+                type: keyword
+  - do:
+      bulk:
+        refresh: true
+        body:
+          - '{"index": {"_index": "dedup_ranges"}}'
+          - '{"x": "10.0.0.0/8", "env": "a"}'
+          - '{"index": {"_index": "dedup_ranges"}}'
+          - '{"x": "192.168.0.0/16", "env": "b"}'
+
+  - do:
+      catch: '/Column \[x\] has conflicting data types in subqueries: \[unsupported, null\]/'
+      esql.query:
+        body:
+          query: 'FROM (FROM dedup_ranges | KEEP x, env), (FROM dedup_ranges | EVAL x = null | KEEP x, env) | DEDUP'
+
+  - do:
+      catch: '/Column \[x\] has conflicting data types in subqueries: \[unsupported, long\]/'
+      esql.query:
+        body:
+          query: 'FROM (FROM dedup_ranges | KEEP x, env), (FROM dedup_ranges | EVAL x = null::long | KEEP x, env) | DEDUP'
+
+  - do:
+      allowed_warnings_regex:
+        - "No limit defined, adding default limit of \\[.*\\]"
+      esql.query:
+        body:
+          query: 'FROM (FROM dedup_ranges | KEEP x, env), (FROM dedup_ranges | EVAL x = null | KEEP x, env) | DROP x | DEDUP | SORT env'
+  - match: { values: [["a"], ["b"]] }

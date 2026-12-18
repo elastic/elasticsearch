@@ -121,6 +121,13 @@ public class PushTopNToSourceTests extends ESTestCase {
         assertNoPushdownSort(query.asTimeSeries(), "for time series index mode");
     }
 
+    public void testSortSearchableMetadataAndEvalIsNotPushedAsScore() {
+        // FROM index METADATA _index | EVAL x = 1 | SORT _index | LIMIT 10
+        // A searchable metadata attribute that is not _score must not be turned into a score sort.
+        var query = from("index").metadata("_index", KEYWORD, true).eval("x", e -> e.i(1)).metadataSort("_index").limit(10);
+        assertNoPushdownSort(query, "on a metadata attribute that is not _score");
+    }
+
     public void testSimpleSortFieldWithAlias() {
         // FROM index | EVAL x = field | SORT field | LIMIT 10
         var query = from("index").eval("x", b -> b.field("field")).sort("field").limit(10);
@@ -261,6 +268,21 @@ public class PushTopNToSourceTests extends ESTestCase {
         // The pushed-down sort will use the underlying field 'location', not the sorted reference field 'distance'
         assertPushdownSort(query, Map.of("distance", "location"), List.of(EvalExec.class, EsQueryExec.class));
         assertNoPushdownSort(query.asTimeSeries(), "for time series index mode");
+    }
+
+    /**
+     * A sort on a metadata attribute that is not {@code _score} must keep the whole sort in the compute engine. If it were
+     * pushed as a score sort, Lucene would truncate each shard to the limit by relevance, and a document that belongs in the
+     * result could be dropped when the attribute varies per document, as {@code _ignored} does.
+     */
+    public void testSortGeoDistanceFunctionAndSearchableMetadataIsNotPushed() {
+        // FROM index METADATA _ignored | EVAL distance = ST_DISTANCE(location, POINT(1 2)) | SORT distance, _ignored | LIMIT 10
+        var query = from("index").metadata("_ignored", KEYWORD, true)
+            .eval("distance", b -> b.distance("location", "POINT(1 2)"))
+            .sort("distance", Order.OrderDirection.ASC)
+            .metadataSort("_ignored")
+            .limit(10);
+        assertNoPushdownSort(query, "when a sort key is a metadata attribute that is not _score");
     }
 
     public void testSortGeoDistanceFunctionInverted() {
@@ -722,6 +744,15 @@ public class PushTopNToSourceTests extends ESTestCase {
 
         public TestPhysicalPlanBuilder scoreSort() {
             return scoreSort(Order.OrderDirection.DESC);
+        }
+
+        public TestPhysicalPlanBuilder metadataSort(String name) {
+            MetadataAttribute attr = metadata.get(name);
+            if (attr == null) {
+                throw new IllegalArgumentException("Metadata attribute not found: " + name);
+            }
+            orders.add(new Order(Source.EMPTY, attr, Order.OrderDirection.ASC, Order.NullsPosition.LAST));
+            return this;
         }
 
         public TestPhysicalPlanBuilder sort(String field, Order.OrderDirection direction) {

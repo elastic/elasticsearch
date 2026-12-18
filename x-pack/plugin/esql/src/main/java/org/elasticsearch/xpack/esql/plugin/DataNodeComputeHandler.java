@@ -14,21 +14,26 @@ import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.ActionListenerResponseHandler;
 import org.elasticsearch.action.ActionRunnable;
 import org.elasticsearch.action.OriginalIndices;
+import org.elasticsearch.action.search.SearchType;
 import org.elasticsearch.action.support.ChannelActionListener;
 import org.elasticsearch.action.support.IndicesOptions;
 import org.elasticsearch.action.support.RefCountingRunnable;
+import org.elasticsearch.action.support.SubscribableListener;
 import org.elasticsearch.cluster.ClusterState;
 import org.elasticsearch.cluster.ClusterStateObserver;
 import org.elasticsearch.cluster.node.DiscoveryNode;
 import org.elasticsearch.cluster.node.DiscoveryNodeRole;
 import org.elasticsearch.cluster.project.ProjectResolver;
-import org.elasticsearch.cluster.routing.SplitShardCountSummary;
 import org.elasticsearch.cluster.service.ClusterService;
 import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.breaker.CircuitBreakingException;
+import org.elasticsearch.common.component.Lifecycle;
 import org.elasticsearch.common.logging.HeaderWarning;
 import org.elasticsearch.common.settings.ClusterSettings;
 import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.common.util.concurrent.AbstractRunnable;
+import org.elasticsearch.common.util.concurrent.ConcurrentCollections;
+import org.elasticsearch.common.util.concurrent.EsExecutors;
 import org.elasticsearch.common.util.concurrent.TaskLoadAttribution;
 import org.elasticsearch.common.util.concurrent.ThreadContext;
 import org.elasticsearch.compute.lucene.EmptyIndexedByShardId;
@@ -53,16 +58,21 @@ import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.core.Tuple;
 import org.elasticsearch.index.Index;
 import org.elasticsearch.index.SliceSelection;
+import org.elasticsearch.index.seqno.SequenceNumbers;
 import org.elasticsearch.index.shard.IndexShard;
 import org.elasticsearch.index.shard.ShardId;
 import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
 import org.elasticsearch.node.NodeClosedException;
+import org.elasticsearch.search.SearchContextMissingException;
 import org.elasticsearch.search.SearchService;
 import org.elasticsearch.search.internal.AliasFilter;
+import org.elasticsearch.search.internal.ReaderContext;
 import org.elasticsearch.search.internal.SearchContext;
+import org.elasticsearch.search.internal.ShardSearchContextId;
 import org.elasticsearch.search.internal.ShardSearchRequest;
 import org.elasticsearch.search.scheduling.QueryLoad;
+import org.elasticsearch.search.scheduling.QueryScheduler;
 import org.elasticsearch.tasks.CancellableTask;
 import org.elasticsearch.tasks.Task;
 import org.elasticsearch.tasks.TaskCancelledException;
@@ -94,6 +104,7 @@ import org.elasticsearch.xpack.esql.plan.physical.EsQueryExec;
 import org.elasticsearch.xpack.esql.plan.physical.ExchangeSinkExec;
 import org.elasticsearch.xpack.esql.plan.physical.FragmentExec;
 import org.elasticsearch.xpack.esql.plan.physical.PhysicalPlan;
+import org.elasticsearch.xpack.esql.planner.ExternalReadEstimate;
 import org.elasticsearch.xpack.esql.planner.FetchOperatorProvider;
 import org.elasticsearch.xpack.esql.planner.PlanConcurrencyCalculator;
 import org.elasticsearch.xpack.esql.planner.PlannerSettings;
@@ -102,9 +113,13 @@ import org.elasticsearch.xpack.esql.session.Configuration;
 import org.elasticsearch.xpack.esql.stats.SearchStats;
 
 import java.util.ArrayList;
+import java.util.Collection;
+import java.util.Comparator;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.Executor;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -142,6 +157,8 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
     /** {@link ExternalSourceSettings#WORKER_READY_TIMEOUT}, tracked live; see {@link #awaitFirstClusterState}. */
     private final AtomicReference<TimeValue> workerReadyTimeout = new AtomicReference<>();
     private final AtomicReference<TimeValue> shardRoutingWaitTimeout = new AtomicReference<>();
+    private final AtomicBoolean dataNodeAdmissionEnabled = new AtomicBoolean();
+    private final AtomicReference<TimeValue> dataNodeAdmissionTimeout = new AtomicReference<>();
     private final ShardResolutionMetrics shardResolutionMetrics;
 
     DataNodeComputeHandler(
@@ -170,7 +187,57 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
         clusterService.getClusterSettings()
             .initializeAndWatchIfRegistered(ExternalSourceSettings.WORKER_READY_TIMEOUT, workerReadyTimeout::set);
         clusterService.getClusterSettings().initializeAndWatch(EsqlPlugin.SHARD_ROUTING_WAIT_TIMEOUT, shardRoutingWaitTimeout::set);
+        clusterService.getClusterSettings()
+            .initializeAndWatchIfRegistered(ExternalSourceSettings.ADMISSION_DATA_NODE_ENABLED, dataNodeAdmissionEnabled::set);
+        clusterService.getClusterSettings()
+            .initializeAndWatchIfRegistered(ExternalSourceSettings.ADMISSION_DATA_NODE_TIMEOUT, dataNodeAdmissionTimeout::set);
         transportService.registerRequestHandler(ComputeService.DATA_ACTION_NAME, searchExecutor, DataNodeRequest::new, this);
+    }
+
+    /**
+     * The reader {@code readerId} if this node holds it, or {@code null} if it has to reopen it.
+     */
+    @Nullable
+    private ReaderContext heldReader(ShardSearchContextId readerId, ShardSearchRequest request) {
+        try {
+            return searchService.findReaderContext(readerId, request, request.shardId());
+        } catch (SearchContextMissingException e) {
+            return null;
+        }
+    }
+
+    /**
+     * The request for a shard's reader in the query's snapshot.
+     */
+    private static ShardSearchRequest snapshotShardRequest(
+        DataNodeRequest.Shard shard,
+        AliasFilter aliasFilter,
+        String clusterAlias,
+        Configuration configuration
+    ) {
+        return new ShardSearchRequest(
+            OriginalIndices.NONE,
+            shard.shardId(),
+            -1,
+            -1,
+            SearchType.QUERY_THEN_FETCH,
+            null,
+            null,
+            aliasFilter,
+            1.0f,
+            true,
+            null,
+            configuration.absoluteStartedTimeInMillis(),
+            clusterAlias,
+            shard.readerId(),
+            null,
+            SequenceNumbers.UNASSIGNED_SEQ_NO,
+            SearchService.NO_TIMEOUT,
+            false,
+            shard.splitShardCountSummary(),
+            null,
+            true
+        );
     }
 
     void startComputeOnDataNodes(
@@ -185,10 +252,13 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
         ExchangeSourceHandler exchangeSource,
         // Non-null when documents leave the data nodes: each data node keeps the fetch contexts of the rows that left it
         @Nullable FetchContextTracker fetchContexts,
+        // Non-null when the query reads a snapshot: the readers it holds on this cluster
+        @Nullable SnapshotReaders snapshot,
         Runnable runOnTaskFailure,
         Consumer<DriverCompletionInfo> onFailureUsage,
         ActionListener<ComputeResponse> outListener
     ) {
+        assert snapshot == null || fetchContexts == null : "the fetch phase doesn't read snapshots";
         // the keep-alive of _search, like a scroll
         final TimeValue readerContextKeepAlive = fetchContexts == null
             ? null
@@ -205,6 +275,7 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
             originalIndices,
             PlannerUtils.canMatchFilter(flags, configuration, clusterService.state().getMinTransportVersion(), dataNodePlan),
             PlannerUtils.sliceSelection(dataNodePlan),
+            snapshot,
             clusterAlias,
             configuration.allowPartialResults(),
             maxConcurrentNodesPerCluster == null ? -1 : maxConcurrentNodesPerCluster,
@@ -215,12 +286,15 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
         ) {
             @Override
             boolean isQueryFinished() {
-                return exchangeSource.isFinished();
+                // A query whose inputs were stopped is winding down: it takes what the nodes that run it finish with, and no more
+                return exchangeSource.isFinished() || exchangeSource.inputsStopped();
             }
 
             @Override
             void addQueryFinishedListener(ActionListener<Void> listener) {
-                exchangeSource.addCompletionListener(listener);
+                ActionListener<Void> once = ActionListener.notifyOnce(listener);
+                exchangeSource.addCompletionListener(once);
+                exchangeSource.addInputsStoppedListener(once);
             }
 
             @Override
@@ -230,7 +304,7 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
                 Map<Index, AliasFilter> aliasFilters,
                 NodeListener nodeListener
             ) {
-                if (exchangeSource.isFinished()) {
+                if (exchangeSource.isFinished() || exchangeSource.inputsStopped()) {
                     nodeListener.onSkip();
                     return;
                 }
@@ -262,11 +336,13 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
                 var childSessionId = computeService.newChildSession(sessionId);
                 // For each target node, first open a remote exchange on the remote node, then link the exchange source to
                 // the new remote exchange sink, and initialize the computation on the target node via data-node-request.
+                // A node that is shutting down may refuse the open, and this sender then retries the shards elsewhere.
                 ExchangeService.openExchange(
                     transportService,
                     connection,
                     childSessionId,
                     queryPragmas.exchangeBufferSize(),
+                    ExchangeService.OpenKind.SHARD_BOUND,
                     searchExecutor,
                     listener.delegateFailureAndWrap((l, unused) -> {
                         computeNodeFailure.set(DataNodeRequestSender.NodeFailure.OTHER);
@@ -315,7 +391,8 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
                                 sameNodeAsCoordinator && queryPragmas.singleNodeOptimizations() && Strings.isEmpty(clusterAlias),
                                 List.of(),
                                 0L,
-                                readerContextKeepAlive
+                                readerContextKeepAlive,
+                                null
                             );
                             ThreadContext threadContext = transportService.getThreadPool().getThreadContext();
                             final var sinkPart = computeService.remoteSinkPart(computeService.queryId(parentTask), groupTask);
@@ -336,7 +413,7 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
                                 requestSent,
                                 new ActionListenerResponseHandler<>(
                                     classifyingDataRequestFailure(
-                                        dataNodeListener,
+                                        reportingFailedPeakMemory(threadContext, nodeListener, dataNodeListener),
                                         computeNodeFailure,
                                         configuration.allowPartialResults()
                                     ),
@@ -376,13 +453,11 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
         Configuration configuration,
         ExchangeSinkExec dataNodePlan,
         ExternalDistributionPlan distributionPlan,
+        TransportVersion plannedFor,
         ExchangeSourceHandler exchangeSource,
         Runnable runOnTaskFailure,
         ComputeListener parentComputeListener
     ) {
-        var queryPragmas = configuration.pragmas();
-        boolean allowPartial = configuration.allowPartialResults();
-
         final var keepAlive = new ExchangeSourceLinkKeepAlive(exchangeSource);
         try {
             ExternalDispatchResolution beforeReassign = resolveExternalAssignments(
@@ -395,20 +470,19 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
                 reassignUnreachableSplits(beforeReassign),
                 ComputeService.hasListingContinuation(dataNodePlan)
             );
-            if (resolution.resolved().isEmpty()) {
-                if (resolution.unresolved().isEmpty() == false) {
-                    LOGGER.warn(
-                        "external splits on [{}] unreachable nodes (0 reachable): [{}]",
-                        resolution.unresolved().size(),
-                        unresolvedNodeSummary(resolution.unresolved())
-                    );
-                    parentComputeListener.acquireCompute().onFailure(allExternalWorkersFailed(resolution.unresolved()));
-                } else {
-                    parentComputeListener.acquireCompute().onResponse(DriverCompletionInfo.EMPTY);
-                }
+            if (resolution.resolved().isEmpty() && resolution.unresolved().isEmpty()) {
+                parentComputeListener.acquireCompute().onResponse(DriverCompletionInfo.EMPTY);
                 return;
             }
-            if (beforeReassign.unresolved().isEmpty() == false) {
+            if (resolution.resolved().isEmpty()) {
+                LOGGER.debug(
+                    () -> Strings.format(
+                        "no worker reachable at dispatch: the splits of [%s] unreachable nodes wait for one: [%s]",
+                        resolution.unresolved().size(),
+                        unresolvedNodeSummary(resolution.unresolved())
+                    )
+                );
+            } else if (beforeReassign.unresolved().isEmpty() == false) {
                 LOGGER.debug(
                     () -> Strings.format(
                         "reassigned external splits from [%s] unreachable nodes onto [%s] reachable nodes: [%s]",
@@ -419,144 +493,97 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
                 );
             }
 
-            // The version the splits were planned under. A current worker executes the carried read without it; an older
-            // worker still rebinds the dataset from its own state and uses it to tell lag from a missing dataset.
-            final long requiredClusterStateVersion = clusterService.state().version();
-            final List<ExternalDispatchResolution.ResolvedExternalNode> workers = resolution.resolved();
-            for (int i = 0; i < workers.size(); i++) {
-                ExternalDispatchResolution.ResolvedExternalNode target = workers.get(i);
-                final int targetIndex = i;
-                DiscoveryNode node = target.node();
-                Transport.Connection connection = target.connection();
-                List<ExternalSplit> nodeSplits = target.splits();
-
-                var childSessionId = computeService.newChildSession(sessionId);
+            final ExternalDispatch dispatch = new ExternalDispatch(
+                sessionId,
+                parentTask,
+                configuration,
+                dataNodePlan,
+                writesInto(dataNodePlan),
+                // The version the splits were planned under. A current worker executes the carried read without it; an older
+                // worker still rebinds the dataset from its own state and uses it to tell lag from a missing dataset.
+                clusterService.state().version(),
+                // Carried from planning, not read again: an older node that joined since lowers the cluster's minimum
+                plannedFor,
+                exchangeSource,
+                ConcurrentCollections.newConcurrentSet(),
+                assignedToLocalNodeAlone(distributionPlan.nodeAssignments(), transportService.getLocalNode().getId())
+            );
+            final List<ExternalWalkSeed> seeds = externalWalkSeeds(resolution);
+            for (int i = 0; i < seeds.size(); i++) {
                 keepAlive.track();
-                final AtomicBoolean nodeDone = new AtomicBoolean(false);
-                final Runnable finishNode = () -> {
-                    if (nodeDone.compareAndSet(false, true)) {
-                        keepAlive.done();
-                    }
-                };
-                ActionListener<Void> openExchangeListener = parentComputeListener.acquireAvoid().delegateFailureAndWrap((l, unused) -> {
-                    l = ActionListener.runAfter(l, finishNode);
-                    // The node the splits currently run on: the target, or the worker of the latest hop of their walk.
-                    final AtomicReference<DiscoveryNode> currentNode = new AtomicReference<>(node);
-                    final Runnable onGroupFailure;
-                    final CancellableTask groupTask;
-                    if (allowPartial) {
-                        try {
-                            groupTask = computeService.createGroupTask(
-                                parentTask,
-                                () -> "compute group: external data-node ["
-                                    + currentNode.get().getName()
-                                    + "], splits ["
-                                    + nodeSplits.size()
-                                    + "]",
-                                connection,
-                                childSessionId
-                            );
-                        } catch (TaskCancelledException e) {
-                            l.onFailure(e);
-                            return;
-                        }
-                        onGroupFailure = computeService.cancelQueryOnFailure(groupTask);
-                        l = ActionListener.runAfter(l, () -> transportService.getTaskManager().unregister(groupTask));
-                    } else {
-                        groupTask = parentTask;
-                        onGroupFailure = runOnTaskFailure;
-                    }
-                    // Mirror the indexed path (startComputeOnDataNodes): forward the inner
-                    // ComputeListener's accumulated DriverCompletionInfo (driver + plan profiles)
-                    // into a dedicated parentComputeListener.acquireCompute() slot.
-                    final ComputeCompletionListener profileSlot = parentComputeListener.acquireCompute();
-                    final ActionListener<Void> outerL = l;
-                    // What the group did before it failed, which the failure cannot carry: set just before the failure is delivered.
-                    final AtomicReference<DriverCompletionInfo> failedUsage = new AtomicReference<>(DriverCompletionInfo.EMPTY);
-                    try (var computeListener = new ComputeListener(onGroupFailure, ActionListener.wrap(info -> {
-                        try {
-                            profileSlot.onResponse(info);
-                        } finally {
-                            outerL.onResponse(null);
-                        }
-                    }, e -> {
-                        try {
-                            profileSlot.onFailure(e, failedUsage.get());
-                        } finally {
-                            outerL.onFailure(e);
-                        }
-                    }), failedUsage::set)) {
-                        final ExternalSplitWalk walk = new ExternalSplitWalk(
-                            sessionId,
-                            computeService.queryId(parentTask),
-                            workers,
-                            targetIndex,
-                            configuration,
-                            dataNodePlan,
-                            requiredClusterStateVersion,
-                            groupTask,
-                            exchangeSource,
-                            computeListener,
-                            currentNode
-                        );
-                        ThreadContext threadContext = transportService.getThreadPool().getThreadContext();
-                        var sinkPart = computeService.remoteSinkPart(computeService.queryId(parentTask), groupTask);
-                        var remoteSink = computeService.newRemoteSink(groupTask, childSessionId, connection, sinkPart);
-                        transportService.sendChildRequest(
-                            connection,
-                            ComputeService.DATA_ACTION_NAME,
-                            walk.request(childSessionId),
-                            groupTask,
-                            computeService.planRequestOptions(),
-                            new ActionListenerResponseHandler<>(
-                                ComputeService.finishRemoteSinkIfNotSent(remoteSink, walk.attemptListener(0)),
-                                in -> new DataNodeComputeResponse(in, threadContext),
-                                searchExecutor
-                            )
-                        );
-                        // failFast would abort the shared exchange before a hop can attach a replacement sink
-                        exchangeSource.addRemoteSink(
-                            remoteSink,
-                            false,
-                            walk::pageFetched,
-                            queryPragmas.concurrentExchangeClients(),
-                            ActionListener.releaseAfter(walk.sinkListener(0, computeListener.acquireAvoid()), sinkPart)
-                        );
-                    }
-                });
-                ActionListener<Void> openExchangeListenerWithNodeCompletion = ActionListener.wrap(r -> {
-                    try {
-                        openExchangeListener.onResponse(r);
-                    } catch (Exception e) {
-                        try {
-                            openExchangeListener.onFailure(e);
-                        } finally {
-                            finishNode.run();
-                        }
-                    }
-                }, e -> {
-                    try {
-                        openExchangeListener.onFailure(e);
-                    } finally {
-                        finishNode.run();
-                    }
-                });
+                final ActionListener<Void> walkDone = ActionListener.notifyOnce(
+                    ActionListener.runAfter(parentComputeListener.acquireAvoid(), keepAlive::done)
+                );
                 try {
-                    ExchangeService.openExchange(
-                        transportService,
-                        connection,
-                        childSessionId,
-                        queryPragmas.exchangeBufferSize(),
-                        searchExecutor,
-                        openExchangeListenerWithNodeCompletion
-                    );
+                    startExternalWalk(dispatch, i, seeds.get(i), runOnTaskFailure, parentComputeListener, walkDone);
                 } catch (Exception e) {
-                    openExchangeListenerWithNodeCompletion.onFailure(e);
-                    return;
+                    walkDone.onFailure(e);
                 }
             }
         } finally {
             keepAlive.done();
+        }
+    }
+
+    /**
+     * Registers the group task of one walk, before its first open, and starts the walk. The inner listener, the profile slot and
+     * the unregistration of the group task are acquired here, while {@code parentComputeListener} is open, and released by the
+     * walk's one completion.
+     */
+    private void startExternalWalk(
+        ExternalDispatch dispatch,
+        int index,
+        ExternalWalkSeed seed,
+        Runnable runOnTaskFailure,
+        ComputeListener parentComputeListener,
+        ActionListener<Void> walkDone
+    ) {
+        // The node the splits currently run on, for the group task's description: empty until a worker is chosen.
+        final AtomicReference<DiscoveryNode> currentNode = new AtomicReference<>();
+        ActionListener<Void> l = walkDone;
+        final Runnable onGroupFailure;
+        final CancellableTask groupTask;
+        if (dispatch.configuration().allowPartialResults()) {
+            try {
+                groupTask = computeService.createGroupTask(
+                    dispatch.parentTask(),
+                    () -> "compute group: external data-node ["
+                        + Optional.ofNullable(currentNode.get()).map(DiscoveryNode::getName).orElse("unassigned")
+                        + "], splits ["
+                        + seed.splits().size()
+                        + "]"
+                );
+            } catch (TaskCancelledException e) {
+                l.onFailure(e);
+                return;
+            }
+            onGroupFailure = computeService.cancelQueryOnFailure(groupTask);
+            l = ActionListener.runAfter(l, () -> transportService.getTaskManager().unregister(groupTask));
+        } else {
+            groupTask = dispatch.parentTask();
+            onGroupFailure = runOnTaskFailure;
+        }
+        // Mirror the indexed path (startComputeOnDataNodes): forward the inner
+        // ComputeListener's accumulated DriverCompletionInfo (driver + plan profiles)
+        // into a dedicated parentComputeListener.acquireCompute() slot.
+        final ComputeCompletionListener profileSlot = parentComputeListener.acquireCompute();
+        final ActionListener<Void> outerL = l;
+        // What the group did before it failed, which the failure cannot carry: set just before the failure is delivered.
+        final AtomicReference<DriverCompletionInfo> failedUsage = new AtomicReference<>(DriverCompletionInfo.EMPTY);
+        try (var computeListener = new ComputeListener(onGroupFailure, ActionListener.wrap(info -> {
+            try {
+                profileSlot.onResponse(info);
+            } finally {
+                outerL.onResponse(null);
+            }
+        }, e -> {
+            try {
+                profileSlot.onFailure(e, failedUsage.get());
+            } finally {
+                outerL.onFailure(e);
+            }
+        }), failedUsage::set)) {
+            new ExternalSplitWalk(dispatch, index, seed, groupTask, computeListener, currentNode).start();
         }
     }
 
@@ -625,7 +652,7 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
      * Moves splits from unresolved workers onto resolved workers, appending round-robin
      * in resolved-node order. Resolved workers that still have no splits after that are
      * dropped so the dispatcher only sends work. When no worker resolved, the input is
-     * returned unchanged so the dispatcher can fail the query.
+     * returned unchanged: the dispatcher starts one walk per unresolved node, which waits for a worker.
      */
     static ExternalDispatchResolution reassignUnreachableSplits(ExternalDispatchResolution resolution) {
         if (resolution.resolved().isEmpty()) {
@@ -684,23 +711,6 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
         return new ExternalDispatchResolution(List.copyOf(kept), resolution.unresolved());
     }
 
-    /**
-     * Failure when every assigned worker with splits was unreachable. The first
-     * per-node error is the cause; the rest are suppressed. The message does not
-     * mention partial results: none of the work can run.
-     */
-    static IllegalStateException allExternalWorkersFailed(List<ExternalDispatchResolution.UnresolvedExternalNode> unresolved) {
-        ExternalDispatchResolution.UnresolvedExternalNode first = unresolved.getFirst();
-        IllegalStateException failure = new IllegalStateException(
-            "all [" + unresolved.size() + "] nodes assigned external splits failed",
-            first.error()
-        );
-        for (int i = 1; i < unresolved.size(); i++) {
-            failure.addSuppressed(unresolved.get(i).error());
-        }
-        return failure;
-    }
-
     private static String unresolvedNodeSummary(List<ExternalDispatchResolution.UnresolvedExternalNode> unresolved) {
         StringBuilder summary = new StringBuilder();
         for (ExternalDispatchResolution.UnresolvedExternalNode node : unresolved) {
@@ -713,24 +723,149 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
     }
 
     /**
-     * The worker attempt {@code hop} of a walk runs on: {@code hop} places after the walk's original
-     * target ({@code resolved.get(index)}) in resolved order, wrapping around, so a walk visits every
-     * other worker once. "Next after", not "first other": the distribution strategies offset concurrent
-     * leaves (UNION, FORK) so they do not all start on the first node, and one leaving node must not
-     * undo that by sending every leaf's splits to the same worker. {@code null} once the walk is
-     * exhausted, and for a lone worker, which has nowhere to hand the splits. The strategies keep no
-     * locality or per-node statistics, so any resolved worker can run any split.
+     * The splits of one walk and where it starts. With workers resolved at dispatch there is one walk per worker, whose route
+     * starts on it and goes on through the others in resolved order. With none, there is one walk per unresolved assignment, with an
+     * empty route and that assignment's failure, so that each takes the workers the cluster gains and keeps the grouping the strategy
+     * chose.
+     *
+     * @param workers the workers resolved at dispatch, one list shared by the seeds of the dispatch
+     * @param first   the position in {@code workers} of the worker this walk starts on
      */
-    @Nullable
-    static ExternalDispatchResolution.ResolvedExternalNode nextWorker(
-        List<ExternalDispatchResolution.ResolvedExternalNode> resolved,
-        int index,
-        int hop
-    ) {
-        if (hop <= 0 || hop >= resolved.size()) {
+    record ExternalWalkSeed(
+        List<ExternalSplit> splits,
+        List<ExternalDispatchResolution.ResolvedExternalNode> workers,
+        int first,
+        @Nullable Exception cause
+    ) {}
+
+    static List<ExternalWalkSeed> externalWalkSeeds(ExternalDispatchResolution resolution) {
+        final List<ExternalDispatchResolution.ResolvedExternalNode> resolved = resolution.resolved();
+        final List<ExternalWalkSeed> seeds = new ArrayList<>();
+        if (resolved.isEmpty()) {
+            for (ExternalDispatchResolution.UnresolvedExternalNode unresolved : resolution.unresolved()) {
+                seeds.add(new ExternalWalkSeed(unresolved.splits(), List.of(), 0, unresolved.error()));
+            }
+            return seeds;
+        }
+        for (int i = 0; i < resolved.size(); i++) {
+            // "Next after", not "first other": the distribution strategies offset concurrent leaves (UNION, FORK) so they do not all
+            // start on the first node, and one leaving node must not undo that by sending every leaf's splits to the same worker.
+            seeds.add(new ExternalWalkSeed(resolved.get(i).splits(), resolved, i, null));
+        }
+        return seeds;
+    }
+
+    /**
+     * Whether the non-empty assignments of a dispatch are all on {@code localNodeId}: a scan placed on the coordinator, which a walk
+     * never moves elsewhere. A strategy can list a node with no splits, so the empty assignments do not count.
+     */
+    static boolean assignedToLocalNodeAlone(Map<String, List<ExternalSplit>> nodeAssignments, String localNodeId) {
+        for (Map.Entry<String, List<ExternalSplit>> assignment : nodeAssignments.entrySet()) {
+            if (assignment.getValue().isEmpty() == false && assignment.getKey().equals(localNodeId) == false) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /**
+     * The workers one walk tries, in order, and how far it got. It starts as the workers of its {@link ExternalWalkSeed} and is
+     * extended from the cluster state when it runs out. A node is in a route once: nodes are told apart by ephemeral id, so a node
+     * restarted under its id is a new node, and a walk that extends its route only with nodes it has not had ends.
+     *
+     * <p>The workers of the seed are read in place, from the walk's own start on and wrapping around: the walks of a dispatch share
+     * that list, and a walk that never runs out of it allocates nothing per worker.
+     */
+    static final class ExternalWorkerRoute {
+        private final List<ExternalDispatchResolution.ResolvedExternalNode> initial;
+        private final int first;
+        /** The workers that extensions added, after those of {@link #initial}. */
+        private final List<ExternalDispatchResolution.ResolvedExternalNode> added = new ArrayList<>(0);
+        /** The ephemeral ids of every worker of the route, made by the first extension. */
+        @Nullable
+        private Set<String> had;
+        private int cursor;
+
+        /**
+         * @param initial distinct workers, not copied
+         * @param first   the position in {@code initial} the route starts at
+         */
+        ExternalWorkerRoute(List<ExternalDispatchResolution.ResolvedExternalNode> initial, int first) {
+            this.initial = initial;
+            this.first = first;
+        }
+
+        private ExternalDispatchResolution.ResolvedExternalNode get(int i) {
+            return i < initial.size() ? initial.get((first + i) % initial.size()) : added.get(i - initial.size());
+        }
+
+        /** Takes the next worker that has not refused an open, or returns {@code null} at the end of the route. */
+        @Nullable
+        ExternalDispatchResolution.ResolvedExternalNode next(Set<String> refusers) {
+            while (cursor < size()) {
+                final ExternalDispatchResolution.ResolvedExternalNode worker = get(cursor++);
+                if (refusers.contains(worker.node().getEphemeralId()) == false) {
+                    return worker;
+                }
+            }
             return null;
         }
-        return resolved.get((index + hop) % resolved.size());
+
+        boolean hasNext(Set<String> refusers) {
+            for (int i = cursor; i < size(); i++) {
+                if (refusers.contains(get(i).node().getEphemeralId()) == false) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        /**
+         * Appends the {@code candidates} the route has not had, in node-id order rotated by {@code rotation}, so that concurrent walks
+         * do not all go to the same node. Left out are the refusers, a node whose connection cannot be looked up, which a later
+         * extension tries again, and one whose connection is below {@code minTransportVersion}, the version the splits were shaped
+         * for. Returns how many were added.
+         */
+        int extend(
+            Collection<DiscoveryNode> candidates,
+            ExternalNodeConnectionLookup connections,
+            TransportVersion minTransportVersion,
+            Set<String> refusers,
+            int rotation
+        ) {
+            if (had == null) {
+                had = new HashSet<>();
+                for (ExternalDispatchResolution.ResolvedExternalNode worker : initial) {
+                    had.add(worker.node().getEphemeralId());
+                }
+            }
+            final List<DiscoveryNode> sorted = new ArrayList<>(candidates);
+            sorted.sort(Comparator.comparing(DiscoveryNode::getId));
+            final int before = added.size();
+            for (int i = 0; i < sorted.size(); i++) {
+                final DiscoveryNode node = sorted.get((rotation + i) % sorted.size());
+                if (had.contains(node.getEphemeralId()) || refusers.contains(node.getEphemeralId())) {
+                    continue;
+                }
+                final Transport.Connection connection;
+                try {
+                    connection = connections.get(node);
+                } catch (Exception e) {
+                    LOGGER.debug(() -> Strings.format("not routing external splits to [%s]: no connection", node.getName()), e);
+                    continue;
+                }
+                if (connection.getTransportVersion().compareTo(minTransportVersion) < 0) {
+                    continue;
+                }
+                had.add(node.getEphemeralId());
+                added.add(new ExternalDispatchResolution.ResolvedExternalNode(node, connection, List.of()));
+            }
+            return added.size() - before;
+        }
+
+        int size() {
+            return initial.size() + added.size();
+        }
     }
 
     /**
@@ -794,6 +929,34 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
     }
 
     /**
+     * Takes the usage of a failed data node request off the thread context, where its response header put it, so that it never
+     * reaches the client, and reports its peak memory to {@code nodeListener} before {@code listener} fails.
+     */
+    static <T> ActionListener<T> reportingFailedPeakMemory(
+        ThreadContext threadContext,
+        DataNodeRequestSender.NodeListener nodeListener,
+        ActionListener<T> listener
+    ) {
+        return listener.delegateResponse((l, e) -> {
+            try {
+                nodeListener.onFailedPeakMemory(FailedComputeUsageHeader.take(threadContext).peakMemoryBytes());
+            } finally {
+                l.onFailure(e);
+            }
+        });
+    }
+
+    /** What the id of the session that a data node runs its drivers in adds to the id of the exchange that they fill. */
+    private static final String INTERNAL_SESSION_SUFFIX = "[n]";
+
+    /** The id of the exchange that the drivers of {@code sessionId} fill on a data node, which is what its coordinator knows it by. */
+    static String exchangeIdOf(String sessionId) {
+        return sessionId.endsWith(INTERNAL_SESSION_SUFFIX)
+            ? sessionId.substring(0, sessionId.length() - INTERNAL_SESSION_SUFFIX.length())
+            : sessionId;
+    }
+
+    /**
      * Wraps the remote sink of a data node so that the first failure of a page fetch that is one of the node's own is recorded, as
      * the transport delivered it, before it goes on into the exchange source; {@link #nodeRequestListener} reads the result. The
      * exchange source hands on one failure of all its fetches, and a {@link ComputeListener} then picks between that one and the
@@ -809,6 +972,11 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
                     }
                     l.onFailure(e);
                 }));
+            }
+
+            @Override
+            public void stopInputs(ActionListener<Boolean> listener) {
+                remoteSink.stopInputs(listener);
             }
 
             @Override
@@ -871,20 +1039,52 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
     }
 
     /**
-     * Whether the walk should send this worker's splits to the next resolved worker. Pages already
-     * fetched from this walk cannot be replayed, so a failure after the first page is terminal.
+     * Whether the walk should send this worker's splits to another worker. Pages already fetched from this walk cannot be replayed,
+     * and a worker that was sent an INTO may have written rows, so either is terminal. Before the data node request was sent the only
+     * failure is the open's, read as the transport delivered it: the walk moves on when the worker could not be reached or refused
+     * the open because it shuts down, see {@link DataNodeRequestSender#classifyNodeFailure}. Afterwards the walk moves on when the
+     * worker left or disconnected.
      */
-    static boolean shouldRerouteExternalWorker(Exception failure, long pagesFetched, boolean hasNextWorker, boolean writesInto) {
-        return hasNextWorker && pagesFetched == 0 && writesInto == false && isRetryableExternalWorkerFailure(failure);
+    static boolean shouldRerouteExternalWorker(Exception failure, long pagesFetched, boolean writesInto, boolean requestSent) {
+        if (mayHaveReceivedData(pagesFetched, writesInto, requestSent)) {
+            return false;
+        }
+        return requestSent
+            ? isRetryableExternalWorkerFailure(failure)
+            : DataNodeRequestSender.classifyNodeFailure(failure) != DataNodeRequestSender.NodeFailure.OTHER;
     }
 
     /**
-     * Terminal failure when a worker left or disconnected after dispatch and every other resolved worker
-     * also failed to take those splits. Distinct from {@link #allExternalWorkersFailed}, which is the
-     * pre-send case where no worker could be contacted at all.
+     * What a walk fails with when its wait for a worker failed with {@code e}, given {@code cause}, the failure that made it move
+     * on. The bound running out names the splits; this node stopping gives the failure the walk had; a cancellation stays a
+     * cancellation.
      */
-    static IllegalStateException remainingExternalWorkersFailed(Exception last) {
-        return new IllegalStateException("external worker failed after dispatch and no remaining worker could take its splits", last);
+    static Exception externalWaitFailure(Exception e, @Nullable Exception cause, int splits, TimeValue bound) {
+        if (e instanceof ExternalUnavailableException unavailable
+            && unavailable.condition() == ExternalException.Condition.WORKER_NOT_READY) {
+            return externalSplitsNotTaken(splits, bound, cause);
+        }
+        if (e instanceof NodeClosedException && cause != null) {
+            return cause;
+        }
+        if (cause != null && e != cause) {
+            e.addSuppressed(cause);
+        }
+        return e;
+    }
+
+    /**
+     * The retryable failure of a walk whose splits no worker took, each of its waits bounded by {@code bound}: a cluster without a
+     * worker for a moment is what a client should retry. The failure of the last worker tried, if any, is suppressed on it.
+     */
+    static ExternalUnavailableException externalSplitsNotTaken(int splits, TimeValue bound, @Nullable Exception last) {
+        final ExternalUnavailableException failure = workerNotReady(
+            "no worker took [" + splits + "] external splits; waited up to [" + bound + "] for one"
+        );
+        if (last != null) {
+            failure.addSuppressed(last);
+        }
+        return failure;
     }
 
     private static DataNodeRequest externalRequest(
@@ -910,44 +1110,71 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
             false,
             splits,
             requiredClusterStateVersion,
+            null,
             null
         );
     }
 
     /**
-     * The walk one worker's external splits take across the resolved workers when that worker
-     * leaves or disconnects after its request was sent and before it streamed a page. Attempt 0
-     * is the original target; each worker that fails before streaming hands the splits to the next
-     * in resolved order ({@link #nextWorker}), under the same group task and into the same exchange
-     * source. Pages already fetched from this walk cannot be replayed, so a failure after the first
-     * page is terminal. A hop's exchange is opened with a plain request, not a child of the task, so
-     * a hop that races a cancellation can still open an exchange that is only reaped later, as any
-     * attempt's can.
+     * What the walks of one dispatch share.
      *
-     * <p>Two slots of the inner {@link ComputeListener} are acquired up front, while it is still open:
-     * the response slot, completed by whichever attempt answers last, and the walk ref, a spare slot
-     * held until then. The listener's refs can be acquired after its try block closes as long as one
-     * is outstanding, which is what the walk ref is for: every hop acquires its own sink slot. The two
-     * also hold the {@code ExchangeSourceLinkKeepAlive} ({@code finishNode} runs when the inner
-     * listener completes), so the exchange source stays open across the hops; without that, a failed
-     * worker's empty-finished sink could be the source's last and finish it before the next hop's sink
-     * is added. A disconnected worker fails on both the data-action response and its remote sink; both
-     * channels decide the hop here, before any {@link ComputeListener} slot sees the failure, so the
-     * group-failure hook does not cancel the query the hop saves. An attempt succeeds only when both
-     * channels succeed: a data-action response with pages still unfetched must not end the walk, or a
-     * later disconnect could not hop. A hop is decided only after the sink has drained, so a page still
-     * queued on {@code searchExecutor} cannot be added after the same splits were sent to the next worker.
+     * @param minTransportVersion the minimum transport version of the cluster when the splits were planned, which they were shaped
+     *                            for: a worker below it is not added to a route
+     * @param refusers            the ephemeral ids of the workers that refused an open of this dispatch because they shut down, see
+     *                            {@link ExchangeService#closeAdmission}: every walk of the dispatch skips them from then on
+     * @param localOnly           whether the scan was placed on the coordinator, see {@link #assignedToLocalNodeAlone}: its route
+     *                            is never extended
+     */
+    private record ExternalDispatch(
+        String sessionId,
+        CancellableTask parentTask,
+        Configuration configuration,
+        ExchangeSinkExec dataNodePlan,
+        boolean writesInto,
+        long requiredClusterStateVersion,
+        TransportVersion minTransportVersion,
+        ExchangeSourceHandler exchangeSource,
+        Set<String> refusers,
+        boolean localOnly
+    ) {}
+
+    /**
+     * The walk one group of external splits takes across workers, from the first open to the one that runs them. Each attempt opens
+     * an exchange on the next worker of the {@link ExternalWorkerRoute route}, sends the data node request and adds the remote sink,
+     * under the same group task and into the same exchange source. A worker that cannot be reached for the open, or that fails before
+     * it streamed a page, hands the splits on. Pages already fetched from this walk cannot be replayed, so a failure after the first
+     * page is terminal.
+     *
+     * <p>When the route runs out the walk ends quietly if the query needs no more results, and fails on a node that is stopping or for
+     * a scan placed on the coordinator. Otherwise it extends the route with the ready workers of the current cluster state it has not
+     * had, and when there is none waits for one, bounded by {@link ExternalSourceSettings#WORKER_READY_TIMEOUT}, on the query's task:
+     * the group task is not cancelled whenever the query is. A wait that runs out fails the walk with
+     * {@link #externalSplitsNotTaken}. Each wait either adds a node or fails, and a node is tried once, so the walk ends.
+     *
+     * <p>Two slots of the inner {@link ComputeListener} are acquired up front, while it is still open: the response slot, completed
+     * by whichever attempt answers last, and the walk ref, a spare slot held until then. The listener's refs can be acquired after its
+     * try block closes as long as one is outstanding, which is what the walk ref is for: every attempt acquires its own sink slot. The
+     * two also hold the {@code ExchangeSourceLinkKeepAlive} (released when the inner listener completes), so the exchange source stays
+     * open across the attempts and the waits; without that, a failed worker's empty-finished sink could be the source's last and
+     * finish it before the next attempt's sink is added. A disconnected worker fails on both the data-action response and its remote
+     * sink; both channels decide the hop here, before any {@link ComputeListener} slot sees the failure, so the group-failure hook
+     * does not cancel the query the hop saves. An attempt succeeds only when both channels succeed: a data-action response with pages
+     * still unfetched must not end the walk, or a later disconnect could not hop. A hop is decided only after the sink has drained, so
+     * a page still queued on {@code searchExecutor} cannot be added after the same splits were sent to the next worker.
+     *
+     * <p>An exchange is opened with a plain request, not a child of the task. When the query is cancelled between an open's reply and
+     * the data node request, the request fails to send if its parent task is banned, and {@link ComputeService#finishRemoteSinkIfNotSent}
+     * closes the sink; otherwise the request is sent, and the sink ends through the exchange.
      */
     private final class ExternalSplitWalk {
-        private final String sessionId;
-        private final TaskId queryId;
-        private final List<ExternalDispatchResolution.ResolvedExternalNode> workers;
-        private final int targetIndex;
-        private final Configuration configuration;
-        private final ExchangeSinkExec dataNodePlan;
-        private final long requiredClusterStateVersion;
+        private final ExternalDispatch dispatch;
+        /** The position of the walk in its dispatch, which rotates the workers an extension adds. */
+        private final int index;
+        private final List<ExternalSplit> splits;
+        @Nullable
+        private final Exception initialCause;
+        private final ExternalWorkerRoute route; // guarded by this
         private final CancellableTask groupTask;
-        private final ExchangeSourceHandler exchangeSource;
         private final ComputeListener computeListener;
         /** The node the splits currently run on, for the group task's description. */
         private final AtomicReference<DiscoveryNode> currentNode;
@@ -955,7 +1182,6 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
         private final ComputeCompletionListener response;
         /** What the attempts that failed did before they failed, as their workers reported it: see {@link FailedComputeUsageHeader}. */
         private final DriverCompletionInfo.AtomicAccumulator failedUsage = new DriverCompletionInfo.AtomicAccumulator();
-        @Nullable
         private final ActionListener<Void> walkRef;
         /** Set once the walk's outcome is decided; a failure that arrives after that must not hop on a closed listener. */
         private final AtomicBoolean ended = new AtomicBoolean();
@@ -973,47 +1199,38 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
          * concurrent fetches; a never-sent request that closed the sink empty must still hop, not succeed empty.
          */
         private Exception dataActionFailure;
+        /** Whether the data node request of the current attempt was sent, see {@link #mayHaveReceivedData}. */
+        private AtomicBoolean requestSent = new AtomicBoolean();
 
         ExternalSplitWalk(
-            String sessionId,
-            TaskId queryId,
-            List<ExternalDispatchResolution.ResolvedExternalNode> workers,
-            int targetIndex,
-            Configuration configuration,
-            ExchangeSinkExec dataNodePlan,
-            long requiredClusterStateVersion,
+            ExternalDispatch dispatch,
+            int index,
+            ExternalWalkSeed seed,
             CancellableTask groupTask,
-            ExchangeSourceHandler exchangeSource,
             ComputeListener computeListener,
             AtomicReference<DiscoveryNode> currentNode
         ) {
-            this.sessionId = sessionId;
-            this.queryId = queryId;
-            this.workers = workers;
-            this.targetIndex = targetIndex;
-            this.configuration = configuration;
-            this.dataNodePlan = dataNodePlan;
-            this.requiredClusterStateVersion = requiredClusterStateVersion;
+            this.dispatch = dispatch;
+            this.index = index;
+            this.splits = seed.splits();
+            this.initialCause = seed.cause();
+            this.route = new ExternalWorkerRoute(seed.workers(), seed.first());
             this.groupTask = groupTask;
-            this.exchangeSource = exchangeSource;
             this.computeListener = computeListener;
             this.currentNode = currentNode;
             // Each completed exactly once, whichever step of whichever attempt ends the walk, and a step that throws after
             // the attempt's response handler was registered must not complete them a second time.
             this.response = ComputeCompletionListener.notifyOnce(computeListener.acquireCompute());
-            this.walkRef = workers.size() < 2 ? null : ActionListener.notifyOnce(computeListener.acquireAvoid());
+            this.walkRef = ActionListener.notifyOnce(computeListener.acquireAvoid());
         }
 
-        private ExternalDispatchResolution.ResolvedExternalNode worker(int hop) {
-            return workers.get((targetIndex + hop) % workers.size());
-        }
-
-        private List<ExternalSplit> splits() {
-            return worker(0).splits();
-        }
-
-        DataNodeRequest request(String childSessionId) {
-            return externalRequest(childSessionId, queryId, configuration, dataNodePlan, splits(), requiredClusterStateVersion);
+        /** Runs attempt 0. A throw fails the walk, as a throw out of a hop does, rather than escape with the slots held. */
+        void start() {
+            try {
+                advance(0, initialCause);
+            } catch (Exception e) {
+                fail(e);
+            }
         }
 
         void pageFetched() {
@@ -1067,7 +1284,7 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
                     rerouteOrFail(attempt, e);
                     return;
                 }
-                fail(wrapTerminal(attempt, e));
+                fail(e);
             });
         }
 
@@ -1086,7 +1303,7 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
                     slot.onResponse(null);
                 } else {
                     try {
-                        fail(wrapTerminal(attempt, e));
+                        fail(e);
                     } finally {
                         slot.onFailure(e);
                     }
@@ -1110,7 +1327,7 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
                 return false;
             }
             try {
-                hop(attempt + 1, e);
+                advance(attempt + 1, e);
             } catch (Exception hopFailure) {
                 hopFailure.addSuppressed(e);
                 fail(hopFailure);
@@ -1119,18 +1336,10 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
         }
 
         private synchronized boolean claimHop(int attempt, Exception e) {
-            if (ended.get()) {
+            if (ended.get() || claimedAttempt.get() != attempt) {
                 return false;
             }
-            if (shouldRerouteExternalWorker(
-                e,
-                pagesFetched.get(),
-                nextWorker(workers, targetIndex, attempt + 1) != null,
-                writesInto(dataNodePlan)
-            ) == false) {
-                return false;
-            }
-            if (claimedAttempt.get() != attempt) {
+            if (shouldRerouteExternalWorker(e, pagesFetched.get(), dispatch.writesInto(), requestSent.get()) == false) {
                 return false;
             }
             claimedAttempt.set(attempt + 1);
@@ -1145,14 +1354,7 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
             if (tryHop(attempt, e)) {
                 return;
             }
-            fail(wrapTerminal(attempt, e));
-        }
-
-        private Exception wrapTerminal(int attempt, Exception e) {
-            if (isRetryableExternalWorkerFailure(e) && nextWorker(workers, targetIndex, attempt + 1) == null) {
-                return remainingExternalWorkersFailed(e);
-            }
-            return e;
+            fail(e);
         }
 
         private void onDataActionSuccess(int attempt, DriverCompletionInfo info) {
@@ -1213,6 +1415,16 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
             }
         }
 
+        /** Ends the walk without results and without a failure: the query needs no more results. */
+        private void endQuietly() {
+            synchronized (this) {
+                if (ended.compareAndSet(false, true) == false) {
+                    return;
+                }
+            }
+            finishSuccess(DriverCompletionInfo.EMPTY);
+        }
+
         private void fail(Exception e) {
             synchronized (this) {
                 if (ended.compareAndSet(false, true) == false) {
@@ -1228,63 +1440,133 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
 
         private void endWalk() {
             ended.set(true);
-            if (walkRef != null) {
-                walkRef.onResponse(null);
-            }
+            walkRef.onResponse(null);
         }
 
-        /** Sends the splits the worker of attempt {@code attempt - 1} could not run to the worker of attempt {@code attempt}. */
-        private void hop(int attempt, Exception cause) {
-            final DiscoveryNode previous = worker(attempt - 1).node();
-            final ExternalDispatchResolution.ResolvedExternalNode next = worker(attempt);
-            currentNode.set(next.node());
-            // This hop's sink slot, acquired while the walk ref keeps the inner ComputeListener open, and completed exactly
+        /**
+         * Runs attempt {@code attempt} on the next worker of the route, or looks for one when the route has run out. {@code cause} is
+         * the failure that made the walk move on, {@code null} for attempt 0 on a worker resolved at dispatch.
+         */
+        private void advance(int attempt, @Nullable Exception cause) {
+            if (dispatch.exchangeSource().isFinished() || dispatch.exchangeSource().inputsStopped()) {
+                // the query needs no more results, as the shard path skips a node then
+                endQuietly();
+                return;
+            }
+            final ExternalDispatchResolution.ResolvedExternalNode next;
+            synchronized (this) {
+                next = route.next(dispatch.refusers());
+            }
+            if (next != null) {
+                runAttempt(attempt, next, cause);
+                return;
+            }
+            if (dispatch.localOnly() || isStopping()) {
+                // A scan placed on the coordinator stays there, and a node that is stopping takes on no new worker
+                fail(cause != null ? cause : new NodeClosedException(transportService.getLocalNode()));
+                return;
+            }
+            final int added;
+            synchronized (this) {
+                added = extendRoute();
+            }
+            if (added > 0) {
+                LOGGER.debug(
+                    "extended the route of [{}] external splits by [{}] workers, session [{}]",
+                    splits.size(),
+                    added,
+                    dispatch.sessionId()
+                );
+                advance(attempt, cause);
+                return;
+            }
+            awaitWorker(attempt, cause);
+        }
+
+        private boolean isStopping() {
+            return transportService.lifecycleState() != Lifecycle.State.STARTED
+                || clusterService.lifecycleState() != Lifecycle.State.STARTED;
+        }
+
+        /** Guarded by {@code this}. */
+        private int extendRoute() {
+            return route.extend(
+                computeService.readyExternalWorkers(),
+                transportService::getConnection,
+                dispatch.minTransportVersion(),
+                dispatch.refusers(),
+                index
+            );
+        }
+
+        /**
+         * Waits for a worker that can take the splits, and then goes on with attempt {@code attempt}. The condition is made under the
+         * walk's lock, but it is evaluated from several threads and can run once more after the outcome: it then at most appends a
+         * worker the walk has not had, which stays in the route as a valid candidate. The source's completion evaluates it again, so
+         * a query that needs no more results ends the wait at once.
+         */
+        private void awaitWorker(int attempt, @Nullable Exception cause) {
+            final Runnable recheck = computeService.awaitExternalWorker(() -> {
+                synchronized (this) {
+                    return route.hasNext(dispatch.refusers()) || extendRoute() > 0 || dispatch.exchangeSource().isFinished();
+                }
+            },
+                dispatch.parentTask(),
+                "running [" + splits.size() + "] external splits that no known worker took, session [" + dispatch.sessionId() + "]",
+                ActionListener.wrap(ignored -> {
+                    try {
+                        advance(attempt, cause);
+                    } catch (Exception e) {
+                        fail(e);
+                    }
+                }, e -> fail(externalWaitFailure(e, cause, splits.size(), workerReadyTimeout.get())))
+            );
+            dispatch.exchangeSource().addCompletionListener(ActionListener.running(recheck));
+        }
+
+        /**
+         * Opens the exchange of attempt {@code attempt} on {@code worker}, then sends the data node request and adds the remote sink.
+         * A failed open is decided as any failure of the attempt.
+         */
+        private void runAttempt(int attempt, ExternalDispatchResolution.ResolvedExternalNode worker, @Nullable Exception cause) {
+            final DiscoveryNode previous = currentNode.getAndSet(worker.node());
+            final boolean previousSent;
+            synchronized (this) {
+                previousSent = requestSent.get();
+                requestSent = new AtomicBoolean();
+            }
+            // This attempt's sink slot, acquired while the walk ref keeps the inner ComputeListener open, and completed exactly
             // once: by the remote sink, or here when nothing was sent and no sink was added.
             final ActionListener<Void> sink = ActionListener.notifyOnce(computeListener.acquireAvoid());
-            final var queryPragmas = configuration.pragmas();
-            final String childSessionId = computeService.newChildSession(sessionId);
-            final ActionListener<Void> opened = ActionListener.wrap(unused -> {
-                ThreadContext threadContext = transportService.getThreadPool().getThreadContext();
-                var sinkPart = computeService.remoteSinkPart(queryId, groupTask);
-                var remoteSink = computeService.newRemoteSink(groupTask, childSessionId, next.connection(), sinkPart);
-                transportService.sendChildRequest(
-                    next.connection(),
-                    ComputeService.DATA_ACTION_NAME,
-                    request(childSessionId),
-                    groupTask,
-                    computeService.planRequestOptions(),
-                    new ActionListenerResponseHandler<>(
-                        ComputeService.finishRemoteSinkIfNotSent(remoteSink, attemptListener(attempt)),
-                        in -> new DataNodeComputeResponse(in, threadContext),
-                        searchExecutor
-                    )
-                );
-                // failFast would abort the shared exchange before a further hop can attach a replacement sink
-                exchangeSource.addRemoteSink(
-                    remoteSink,
-                    false,
-                    this::pageFetched,
-                    queryPragmas.concurrentExchangeClients(),
-                    ActionListener.releaseAfter(sinkListener(attempt, sink), sinkPart)
-                );
-            }, e -> {
+            final String childSessionId = computeService.newChildSession(dispatch.sessionId());
+            final ActionListener<Void> opened = ActionListener.wrap(unused -> onOpened(attempt, worker, childSessionId, sink), e -> {
+                if (DataNodeRequestSender.classifyNodeFailure(e) == DataNodeRequestSender.NodeFailure.REFUSED) {
+                    // before the hop, so that the route skips it
+                    dispatch.refusers().add(worker.node().getEphemeralId());
+                }
                 if (abandonAttempt(attempt, e)) {
                     sink.onResponse(null);
                     return;
                 }
                 try {
-                    fail(wrapTerminal(attempt, e));
+                    fail(e);
                 } finally {
                     sink.onResponse(null);
                 }
             });
             try {
-                logReroutedWorker(previous, next.node(), splits().size(), attempt, workers.size() - 1, childSessionId);
+                if (cause != null) {
+                    logReroutedWorker(previous, previousSent, cause, worker.node(), splits.size(), attempt, dispatch.sessionId());
+                }
+                // An open to this node carries no kind, so that it is admitted and not recorded on a node that shuts down: the scan
+                // belongs to a query this node coordinates, and it was placed here.
+                final boolean local = worker.node().getId().equals(transportService.getLocalNode().getId());
                 ExchangeService.openExchange(
                     transportService,
-                    next.connection(),
+                    worker.connection(),
                     childSessionId,
-                    queryPragmas.exchangeBufferSize(),
+                    dispatch.configuration().pragmas().exchangeBufferSize(),
+                    local ? null : ExchangeService.OpenKind.DATA_FEDERATION,
                     searchExecutor,
                     opened
                 );
@@ -1292,19 +1574,106 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
                 opened.onFailure(e);
             }
         }
+
+        private void onOpened(
+            int attempt,
+            ExternalDispatchResolution.ResolvedExternalNode worker,
+            String childSessionId,
+            ActionListener<Void> sink
+        ) {
+            final var queryPragmas = dispatch.configuration().pragmas();
+            final TaskId queryId = computeService.queryId(dispatch.parentTask());
+            final QueryScheduler.QueryPart sinkPart;
+            final RemoteSink remoteSink;
+            final AtomicBoolean sent;
+            final DataNodeRequest request;
+            try {
+                request = externalRequest(
+                    childSessionId,
+                    queryId,
+                    dispatch.configuration(),
+                    dispatch.dataNodePlan(),
+                    splits,
+                    dispatch.requiredClusterStateVersion()
+                );
+                sinkPart = computeService.remoteSinkPart(queryId, groupTask);
+                try {
+                    remoteSink = computeService.newRemoteSink(groupTask, childSessionId, worker.connection(), sinkPart);
+                } catch (Exception e) {
+                    sinkPart.close();
+                    throw e;
+                }
+                synchronized (this) {
+                    sent = requestSent;
+                }
+            } catch (Exception e) {
+                // Nothing else finishes the sink just opened, so the cleanup goes before the walk is failed.
+                exchangeService.finishUnusedRemoteSink(transportService, worker.connection(), childSessionId);
+                try {
+                    fail(e);
+                } finally {
+                    sink.onResponse(null);
+                }
+                return;
+            }
+            ThreadContext threadContext = transportService.getThreadPool().getThreadContext();
+            sendDataNodeRequest(
+                transportService,
+                worker.connection(),
+                request,
+                groupTask,
+                computeService.planRequestOptions(),
+                sent,
+                new ActionListenerResponseHandler<>(
+                    ComputeService.finishRemoteSinkIfNotSent(remoteSink, attemptListener(attempt)),
+                    in -> new DataNodeComputeResponse(in, threadContext),
+                    searchExecutor
+                )
+            );
+            // failFast would abort the shared exchange before a further hop can attach a replacement sink
+            dispatch.exchangeSource()
+                .addRemoteSink(
+                    remoteSink,
+                    false,
+                    this::pageFetched,
+                    queryPragmas.concurrentExchangeClients(),
+                    ActionListener.releaseAfter(sinkListener(attempt, sink), sinkPart)
+                );
+        }
     }
 
     /**
-     * One DEBUG line per hop. A disconnect hop is the leave-after-dispatch case.
+     * One DEBUG line per hop. A worker that failed after its data node request was sent is the leave-after-dispatch case.
+     *
+     * @param previous the worker of the attempt before, {@code null} when no worker resolved at dispatch
      */
-    private void logReroutedWorker(DiscoveryNode previous, DiscoveryNode next, int splits, int hop, int hops, String sessionId) {
+    private static void logReroutedWorker(
+        @Nullable DiscoveryNode previous,
+        boolean previousSent,
+        Exception cause,
+        DiscoveryNode next,
+        int splits,
+        int attempt,
+        String sessionId
+    ) {
+        if (previous == null) {
+            LOGGER.debug(
+                "sending [{}] external splits that no worker took at dispatch to [{}], session [{}]",
+                splits,
+                next.getName(),
+                sessionId
+            );
+            return;
+        }
         LOGGER.debug(
-            "external worker [{}] failed before streaming; rerouting [{}] splits to [{}] on hop [{}/{}], session [{}]",
+            "external worker [{}] {}; rerouting [{}] splits to [{}] on attempt [{}], session [{}]",
             previous.getName(),
+            previousSent ? "failed before streaming"
+                : DataNodeRequestSender.classifyNodeFailure(cause) == DataNodeRequestSender.NodeFailure.REFUSED ? "refused the open"
+                : "could not be reached",
             splits,
             next.getName(),
-            hop,
-            hops,
+            attempt,
             sessionId
         );
     }
@@ -1434,11 +1803,15 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
             List<DataNodeRequest.Shard> batch = shards.subList(startBatchIndex, endBatchIndex);
             // acquiring the search contexts of the batch is work of its compute
             QueryLoad batchLoad = new QueryLoad();
+            // keeps the query tracked while the batch opens its search contexts, so a batch that fails before any driver ran
+            // still reports what they charged
+            QueryScheduler.QueryPart batchPart = searchService.queryPart(request.queryId(), parentTask);
             ComputeCompletionListener batchListener = new ComputeCompletionListener() {
                 final ComputeCompletionListener ref = computeListener.acquireCompute();
 
                 @Override
                 public void onResponse(DriverCompletionInfo info) {
+                    batchPart.close();
                     try {
                         onBatchCompleted(endBatchIndex);
                     } finally {
@@ -1448,8 +1821,8 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
 
                 @Override
                 public void onFailure(Exception e) {
-                    // no driver ran, so the batch only did what it charged to its load
-                    onFailure(e, batchUsage(batchLoad));
+                    // no driver ran, so the batch only did what it charged to its load and to the query
+                    onFailure(e, batchUsage(batchLoad, batchPart));
                 }
 
                 @Override
@@ -1465,6 +1838,7 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
                         // none of its pages are returned, so it did not approximate them
                         onResponse(usage.withoutApproximationApplied());
                     } else {
+                        batchPart.close();
                         // TODO: add these to fatal failures so we can continue processing other shards.
                         try {
                             if (internalExchange != null) {
@@ -1488,7 +1862,7 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
                 ActionListener.wrap(acquiredSearchContexts -> {
                     assert ThreadPool.assertCurrentThreadPool(ThreadPool.Names.SEARCH);
                     if (acquiredSearchContexts.isEmpty()) {
-                        batchListener.onResponse(batchUsage(batchLoad));
+                        batchListener.onResponse(batchUsage(batchLoad, batchPart));
                         return;
                     }
                     var computeContext = new ComputeContext(
@@ -1523,14 +1897,12 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
         }
 
         /**
-         * What a batch that ran no driver did: the load it charged, including the task running it so far.
+         * What a batch that ran no driver did: the load it charged, including the task running it so far, and the peak memory of
+         * the query, which covers its search contexts.
          */
-        private static DriverCompletionInfo batchUsage(QueryLoad batchLoad) {
-            QueryLoad.Charging running = QueryLoad.Charging.running();
-            if (running != null && running.load() == batchLoad) {
-                TaskLoadAttribution.chargeSoFar(running, System.nanoTime());
-            }
-            return DriverCompletionInfo.excludingProfiles(List.of(), 0L, batchLoad, false);
+        private static DriverCompletionInfo batchUsage(QueryLoad batchLoad, QueryScheduler.QueryPart batchPart) {
+            ComputeService.chargeRunningSoFar(batchLoad);
+            return DriverCompletionInfo.excludingProfiles(List.of(), 0L, batchLoad, batchPart.peakMemoryBytes(), false);
         }
 
         private void acquireSearchContexts(
@@ -1542,13 +1914,13 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
             QueryLoad load,
             ActionListener<IndexedByShardId<ComputeSearchContext>> listener
         ) {
-            final List<Tuple<IndexShard, SplitShardCountSummary>> targetShards = new ArrayList<>();
+            final List<Tuple<IndexShard, DataNodeRequest.Shard>> targetShards = new ArrayList<>();
             for (DataNodeRequest.Shard shard : shards) {
                 try {
                     var indexShard = searchService.getIndicesService()
                         .indexServiceSafe(shard.shardId().getIndex())
                         .getShard(shard.shardId().id());
-                    targetShards.add(new Tuple<>(indexShard, shard.splitShardCountSummary()));
+                    targetShards.add(new Tuple<>(indexShard, shard));
                 } catch (Exception e) {
                     if (addShardLevelFailure(shard.shardId(), e) == false) {
                         listener.onFailure(e);
@@ -1561,19 +1933,45 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
                 // that completed the previous batch runs it
                 TaskLoadAttribution.retarget(load.charging(shardsLoad(shards)), System.nanoTime());
                 var newContexts = new ArrayList<SearchContext>();
-                for (Tuple<IndexShard, SplitShardCountSummary> targetShard : targetShards) {
+                for (Tuple<IndexShard, DataNodeRequest.Shard> targetShard : targetShards) {
                     SearchContext context = null;
                     IndexShard indexShard = targetShard.v1();
+                    ShardSearchContextId readerId = targetShard.v2().readerId();
                     try {
                         var aliasFilter = aliasFilters.getOrDefault(indexShard.shardId().getIndex(), AliasFilter.EMPTY);
-                        var shardRequest = new ShardSearchRequest(
-                            indexShard.shardId(),
-                            configuration.absoluteStartedTimeInMillis(),
-                            aliasFilter,
-                            clusterAlias,
-                            targetShard.v2()
-                        );
-                        if (fetchContexts != null) {
+                        var shardRequest = readerId == null
+                            ? new ShardSearchRequest(
+                                indexShard.shardId(),
+                                configuration.absoluteStartedTimeInMillis(),
+                                aliasFilter,
+                                clusterAlias,
+                                targetShard.v2().splitShardCountSummary()
+                            )
+                            : snapshotShardRequest(targetShard.v2(), aliasFilter, clusterAlias, configuration);
+                        if (readerId != null) {
+                            // the reader of the query's snapshot, which its owner keeps alive
+                            // a reader this copy reopens is freed after this read: the snapshot only closes the ones it holds
+                            ReaderContext held = heldReader(readerId, shardRequest);
+                            boolean reopened = held == null;
+                            ReaderContext readerContext = reopened
+                                ? searchService.createOrGetReaderContext(shardRequest, parentTask)
+                                : held;
+                            Releasable free = reopened || readerContext.singleSession()
+                                ? () -> searchService.freeReaderContext(readerContext.id())
+                                : () -> {};
+                            try {
+                                context = searchService.createSearchContext(
+                                    readerContext,
+                                    shardRequest,
+                                    SearchService.NO_TIMEOUT,
+                                    searchService.queryPart(request.queryId(), parentTask)
+                                );
+                            } catch (Exception e) {
+                                free.close();
+                                throw e;
+                            }
+                            context.addReleasable(free);
+                        } else if (fetchContexts != null) {
                             // a registered context that the fetch phase can find again after the response
                             context = fetchContexts.open(shardRequest, searchService.queryPart(request.queryId(), parentTask));
                         } else {
@@ -1608,7 +2006,7 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
                     doAcquire.run();
                 }
             })) {
-                for (Tuple<IndexShard, SplitShardCountSummary> targetShard : targetShards) {
+                for (Tuple<IndexShard, DataNodeRequest.Shard> targetShard : targetShards) {
                     final Releasable ref = refs.acquire();
                     targetShard.v1().ensureShardSearchActive(await -> {
                         try (ref) {
@@ -1679,7 +2077,9 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
                 ActionListener.runAfter(
                     listener.map(profiles -> new DataNodeComputeResponse(profiles, shardLevelFailures)),
                     () -> Releasables.close(sortBound)
-                )
+                ),
+                // Called just before the failure is delivered, on the thread that delivers it: the header is sent with that response.
+                usage -> FailedComputeUsageHeader.write(transportService.getThreadPool().getThreadContext(), usage)
             )
         ) {
             var parentListener = computeListener.acquireAvoid();
@@ -1747,17 +2147,11 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
                     // plan and pass it in reducePlan. We don't need any additional optimizations.
                     LocalPhysicalOptimization.DISABLED,
                     planTimeProfile,
-                    ActionListener.wrap(resp -> {
-                        // don't return until all pages are fetched
-                        externalSink.addCompletionListener(ActionListener.running(() -> {
-                            exchangeService.finishSinkHandler(externalId, null);
-                            reductionListener.onResponse(resp);
-                        }));
-                    }, e -> {
-                        LOGGER.debug("Error in node-level reduction", e);
-                        exchangeService.finishSinkHandler(externalId, e);
-                        reductionListener.onFailure(e);
-                    })
+                    nodeReduceListener(
+                        reductionListener,
+                        externalSink::addCompletionListener,
+                        e -> exchangeService.finishSinkHandler(externalId, e)
+                    )
                 );
                 parentListener.onResponse(null);
             } catch (Exception e) {
@@ -1768,6 +2162,40 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
                 parentListener.onFailure(e);
             }
         }
+    }
+
+    /**
+     * Completes {@code reduction} with the outcome of the node-level reduction, with what it did also when it fails.
+     *
+     * @param onPagesFetched adds a listener that completes once all the pages of the node are fetched
+     * @param finishSink     finishes the sink of the node, with the failure if there is one
+     */
+    static ComputeCompletionListener nodeReduceListener(
+        ComputeCompletionListener reduction,
+        Consumer<ActionListener<Void>> onPagesFetched,
+        Consumer<Exception> finishSink
+    ) {
+        return new ComputeCompletionListener() {
+            @Override
+            public void onResponse(DriverCompletionInfo info) {
+                try {
+                    // don't return until all pages are fetched
+                    onPagesFetched.accept(ActionListener.running(() -> {
+                        finishSink.accept(null);
+                        reduction.onResponse(info);
+                    }));
+                } catch (Exception e) {
+                    onFailure(e, info);
+                }
+            }
+
+            @Override
+            public void onFailure(Exception e, DriverCompletionInfo usage) {
+                LOGGER.debug("Error in node-level reduction", e);
+                finishSink.accept(e);
+                reduction.onFailure(e, usage);
+            }
+        };
     }
 
     /**
@@ -1929,7 +2357,7 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
         }
         final String sessionId = request.sessionId();
         request = new DataNodeRequest(
-            sessionId + "[n]", // internal session
+            sessionId + INTERNAL_SESSION_SUFFIX, // internal session
             queryId(request, task),
             request.configuration(),
             request.clusterAlias(),
@@ -1943,7 +2371,8 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
             request.singleNodeOptimizations(),
             request.externalSplits(),
             request.requiredClusterStateVersion(),
-            request.readerContextKeepAlive()
+            request.readerContextKeepAlive(),
+            request.dynamicSplitSourceRef()
         );
         // the sender doesn't support retry on shard failures, so we need to fail fast here. Also when writing, since the other
         // shards would otherwise keep writing for a query that is bound to fail.
@@ -2258,6 +2687,182 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
             return;
         }
 
+        final long estimatedBytes = dataNodeAdmissionEnabled.get()
+            && configuration.explainOnly() == false
+            && searchService.queryScheduler().hasMemoryLimit()
+                ? ExternalReadEstimate.of(planWithSplits, configuration.pragmas(), clusterService.getSettings())
+                : 0L;
+        if (estimatedBytes <= 0L) {
+            startExternalCompute(
+                request,
+                task,
+                listener,
+                planTimeProfile,
+                sessionId,
+                externalSink,
+                sinkExec,
+                configuration,
+                flags,
+                plannerSettings,
+                planWithSplits,
+                null
+            );
+            return;
+        }
+
+        final var admitResult = new SubscribableListener<QueryScheduler.QueryPart>();
+        final Scheduler.Cancellable admitHandle = searchService.queryScheduler()
+            .admitAsync(queryId(request, task), task, estimatedBytes, dataNodeAdmissionTimeout.get(), admitResult);
+        subscribeAdmitWithSinkFinish(
+            externalSink,
+            admitHandle,
+            admitResult,
+            searchExecutor,
+            threadPool.getThreadContext(),
+            task,
+            ActionListener.wrap(
+                admittedPart -> startExternalCompute(
+                    request,
+                    task,
+                    listener,
+                    planTimeProfile,
+                    sessionId,
+                    externalSink,
+                    sinkExec,
+                    configuration,
+                    flags,
+                    plannerSettings,
+                    planWithSplits,
+                    admittedPart
+                ),
+                e -> failWithoutStarting(request, listener, e)
+            ),
+            () -> {
+                exchangeService.finishSinkHandler(sessionId, null);
+                listener.onResponse(new DataNodeComputeResponse(DriverCompletionInfo.EMPTY, Map.of()));
+            },
+            e -> failWithoutStarting(request, listener, e)
+        );
+    }
+
+    /**
+     * Subscribes to both {@code admitResult} and {@code externalSink} completion while waiting for memory admission.
+     * A graceful exchange finish (such as async STOP or an already-satisfied downstream LIMIT) aborts the wait and
+     * runs {@code onGracefulFinish} with no rows instead of waiting for the admission timeout and failing with 429.
+     */
+    static void subscribeAdmitWithSinkFinish(
+        ExchangeSinkHandler externalSink,
+        Scheduler.Cancellable admitHandle,
+        SubscribableListener<QueryScheduler.QueryPart> admitResult,
+        Executor searchExecutor,
+        ThreadContext threadContext,
+        CancellableTask task,
+        ActionListener<QueryScheduler.QueryPart> onAdmitted,
+        Runnable onGracefulFinish,
+        Consumer<Exception> onFailed
+    ) {
+        final AtomicBoolean computeStarted = new AtomicBoolean();
+        externalSink.addCompletionListener(ActionListener.wrap(ignored -> {
+            if (computeStarted.get() == false) {
+                admitHandle.cancel();
+            }
+        }, e -> {
+            if (computeStarted.get() == false) {
+                admitHandle.cancel();
+            }
+        }));
+        subscribeAdmitListener(admitResult, searchExecutor, threadContext, task, ActionListener.wrap(admittedPart -> {
+            computeStarted.set(true);
+            if (externalSink.isFinishedGracefully()) {
+                admittedPart.close();
+                onGracefulFinish.run();
+                return;
+            }
+            Exception failure = externalSink.failure();
+            if (failure != null) {
+                admittedPart.close();
+                onFailed.accept(failure);
+                return;
+            }
+            onAdmitted.onResponse(admittedPart);
+        }, onFailed::accept), e -> {
+            if (task.isCancelled()) {
+                onFailed.accept(new TaskCancelledException(task.getReasonCancelled()));
+                return;
+            }
+            if (externalSink.isFinishedGracefully()) {
+                onGracefulFinish.run();
+                return;
+            }
+            Exception failure = externalSink.failure();
+            onFailed.accept(failure != null ? failure : e);
+        });
+    }
+
+    /**
+     * Subscribes to {@code admitResult} so inline grants run on the caller's search thread while
+     * queued grants restore {@code threadContext} and fork onto {@code searchExecutor}.
+     */
+    static void subscribeAdmitListener(
+        SubscribableListener<QueryScheduler.QueryPart> admitResult,
+        Executor searchExecutor,
+        ThreadContext threadContext,
+        CancellableTask task,
+        ActionListener<QueryScheduler.QueryPart> onAdmitted,
+        Consumer<Exception> onFailed
+    ) {
+        // Inline grants run on the caller's search thread; queued grants run on a releasing thread and must fork.
+        if (admitResult.isDone()) {
+            admitResult.addListener(ActionListener.wrap(admittedPart -> {
+                if (task.isCancelled()) {
+                    admittedPart.close();
+                    onFailed.accept(new TaskCancelledException(task.getReasonCancelled()));
+                    return;
+                }
+                onAdmitted.onResponse(admittedPart);
+            }, onFailed::accept));
+            return;
+        }
+        admitResult.addListener(ActionListener.wrap(admittedPart -> {
+            try {
+                searchExecutor.execute(threadContext.preserveContext(new AbstractRunnable() {
+                    @Override
+                    protected void doRun() {
+                        if (task.isCancelled()) {
+                            admittedPart.close();
+                            onFailed.accept(new TaskCancelledException(task.getReasonCancelled()));
+                            return;
+                        }
+                        onAdmitted.onResponse(admittedPart);
+                    }
+
+                    @Override
+                    public void onFailure(Exception e) {
+                        admittedPart.close();
+                        onFailed.accept(e);
+                    }
+                }));
+            } catch (Exception e) {
+                admittedPart.close();
+                onFailed.accept(e);
+            }
+        }, onFailed::accept), EsExecutors.DIRECT_EXECUTOR_SERVICE, threadContext);
+    }
+
+    private void startExternalCompute(
+        DataNodeRequest request,
+        CancellableTask task,
+        ActionListener<DataNodeComputeResponse> listener,
+        PlanTimeProfile planTimeProfile,
+        String sessionId,
+        ExchangeSinkHandler externalSink,
+        ExchangeSinkExec sinkExec,
+        Configuration configuration,
+        EsqlFlags flags,
+        PlannerSettings plannerSettings,
+        PhysicalPlan planWithSplits,
+        @Nullable QueryScheduler.QueryPart admittedPart
+    ) {
         final ThreadContext threadContext = transportService.getThreadPool().getThreadContext();
         try (
             ComputeListener computeListener = new ComputeListener(
@@ -2272,7 +2877,7 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
                 computeListener.acquireCompute()
             );
             try {
-                String internalSessionId = sessionId + "[n]";
+                String internalSessionId = sessionId + INTERNAL_SESSION_SUFFIX;
                 var computeContext = new ComputeContext(
                     internalSessionId,
                     queryId(request, task),
@@ -2293,7 +2898,9 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
                     planWithSplits,
                     plannerSettings,
                     LocalPhysicalOptimization.DISABLED,
+                    List.of(),
                     planTimeProfile,
+                    admittedPart,
                     new ComputeCompletionListener() {
                         @Override
                         public void onResponse(DriverCompletionInfo resp) {
@@ -2324,6 +2931,9 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
                 );
                 parentListener.onResponse(null);
             } catch (Exception e) {
+                if (admittedPart != null) {
+                    admittedPart.close();
+                }
                 LOGGER.warn(
                     "failed to start external source compute on data node [{}], session [{}]",
                     transportService.getLocalNode().getName(),
@@ -2334,6 +2944,12 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
                 driverCompletionListener.onFailure(e);
                 parentListener.onFailure(e);
             }
+        } catch (Throwable t) {
+            // Close admittedPart if ComputeListener setup or an Error exits before runCompute takes ownership; close() is idempotent.
+            if (admittedPart != null) {
+                admittedPart.close();
+            }
+            throw t;
         }
     }
 

@@ -31,6 +31,7 @@ fi
 LICENSE_KEY_ARG=""
 BUILD_SNAPSHOT_ARG=""
 VERSION_QUALIFIER_ARG=""
+BUILD_CACHE_PUSH_ARG="-Dorg.elasticsearch.build.cache.push=true"
 
 if [[ "$WORKFLOW" == "staging" ]]; then
   LICENSE_KEY=$(mktemp -d)/license.key
@@ -39,6 +40,13 @@ if [[ "$WORKFLOW" == "staging" ]]; then
   LICENSE_KEY_ARG="-Dlicense.key=$LICENSE_KEY"
 
   BUILD_SNAPSHOT_ARG="-Dbuild.snapshot=false"
+
+  # Staging builds produce the artifacts that get released, so they must be built from source and never
+  # load outputs from the shared remote build cache. This keeps cached outputs out of released code and
+  # keeps release artifacts traceable to the commit. run-gradle.sh appends EXTRA_GRADLE_ARGS after the
+  # default --build-cache, so --no-build-cache wins. Nothing is pushed either, as the cache is not used.
+  export EXTRA_GRADLE_ARGS="${EXTRA_GRADLE_ARGS:-} --no-build-cache"
+  BUILD_CACHE_PUSH_ARG=""
 fi
 
 if [[ -n "${VERSION_QUALIFIER:-}" ]]; then
@@ -55,10 +63,11 @@ docker buildx create --driver docker-container --use --bootstrap
 
 echo --- Building release artifacts
 
-# Push to the remote build cache so expensive cacheable outputs (notably the QEMU-emulated
+# Snapshot builds push to the remote build cache so expensive cacheable outputs (notably the QEMU-emulated
 # :distribution:tools:server-launcher:nativeImageLinuxAarch64, ~28 min) are reused by later DRA builds.
+# Staging builds do not use the build cache at all (see above).
 .ci/scripts/run-gradle.sh -Ddra.artifacts=true \
-  -Dorg.elasticsearch.build.cache.push=true \
+  $BUILD_CACHE_PUSH_ARG \
   -Ddra.artifacts.dependency.beats="${BEATS_BUILD_ID}" \
   -Ddra.artifacts.dependency.ml-cpp="${ML_CPP_BUILD_ID}" \
   -Ddra.workflow="$WORKFLOW" \
@@ -136,6 +145,9 @@ cp x-pack/extras/plugins/microsoft-graph-authz/build/distributions/*.zip      ar
 
 # Docker images and build contexts
 cp distribution/docker/build/distributions/*.tar.gz                            artifacts/
+# The contexts verify the downloaded distribution against the checksums of the tarballs built above, so they must be
+# published together with these tarballs
+.buildkite/scripts/verify-docker-context-checksums.sh artifacts "${ES_VERSION}${VERSION_SUFFIX}"
 
 # CSV dependency report
 cp "build/distributions/dependencies-${ES_VERSION}${VERSION_SUFFIX}.csv"      artifacts/

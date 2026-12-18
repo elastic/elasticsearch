@@ -38,7 +38,7 @@ public record StreamMetadata(
         CANCELED
     }
 
-    record StreamCompletionInfo(boolean partial, long tookMillis, Long pages, Long rows, @Nullable StreamFailure failure) {}
+    record StreamCompletionInfo(boolean partial, long tookMillis, long pages, long rows, @Nullable StreamFailure failure) {}
 
     record StreamFailure(String type, @Nullable String reason, RestStatus status) {
 
@@ -78,7 +78,7 @@ public record StreamMetadata(
         );
     }
 
-    public StreamMetadata failed(boolean partial, long tookMillis, Exception exception) {
+    public StreamMetadata failed(long tookMillis, long pages, long rows, Exception exception) {
         return new StreamMetadata(
             streamId,
             taskId,
@@ -88,11 +88,21 @@ public record StreamMetadata(
             headers,
             warnings,
             Status.FAILED,
-            new StreamCompletionInfo(partial, tookMillis, null, null, StreamFailure.of(exception))
+            new StreamCompletionInfo(true, tookMillis, pages, rows, StreamFailure.of(exception))
         );
     }
 
-    public StreamMetadata canceled() {
-        return new StreamMetadata(streamId, taskId, expiration, zoneId, columns, headers, warnings, Status.CANCELED, null);
+    public StreamMetadata canceled(long tookMillis, long pages, long rows) {
+        return new StreamMetadata(
+            streamId,
+            taskId,
+            expiration,
+            zoneId,
+            columns,
+            headers,
+            warnings,
+            Status.CANCELED,
+            new StreamCompletionInfo(true, tookMillis, pages, rows, null)
+        );
     }
 }

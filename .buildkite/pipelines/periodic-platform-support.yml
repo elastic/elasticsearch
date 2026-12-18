@@ -1,3 +1,4 @@
+# Buildkite uploads this through periodic-platform-support.yml.sh, which fills in its version and part lists. See .buildkite/scripts/pipelines/render.ts
 steps:
   - group: platform-support-unix
     steps:
@@ -53,14 +54,7 @@ steps:
               - windows-2022
               - windows-2025
             GRADLE_TASK:
-              - checkPart1
-              - checkPart2
-              - checkPart3
-              - checkPart4
-              - checkPart5
-              - checkPart6
-              - checkPart7
-              - checkPart8
+              - $CHECK_PART_TASKS
               - checkRestCompat
         agents:
           provider: gcp
@@ -91,14 +85,7 @@ steps:
               - ubuntu-2404-aarch64
               - ubuntu-2604-aarch64
             GRADLE_TASK:
-              - checkPart1
-              - checkPart2
-              - checkPart3
-              - checkPart4
-              - checkPart5
-              - checkPart6
-              - checkPart7
-              - checkPart8
+              - $CHECK_PART_TASKS
               - checkRestCompat
         agents:
           provider: aws

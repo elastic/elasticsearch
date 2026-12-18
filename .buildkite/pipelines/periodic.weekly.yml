@@ -1,3 +1,4 @@
+# Buildkite uploads this through periodic.weekly.yml.sh, which fills in its version and part lists. See .buildkite/scripts/pipelines/render.ts
 steps:
   - group: ipv6-tests
     steps:
@@ -21,11 +22,4 @@ steps:
         matrix:
           setup:
             GRADLE_TASK:
-              - checkPart1
-              - checkPart2
-              - checkPart3
-              - checkPart4
-              - checkPart5
-              - checkPart6
-              - checkPart7
-              - checkPart8
+              - $CHECK_PART_TASKS

@@ -1,4 +1,4 @@
-# This file is auto-generated. See .buildkite/pipelines/lucene-snapshot/run-tests.template.yml
+# Buildkite uploads this through run-tests.yml.sh, which fills in its version and part lists. See .buildkite/scripts/pipelines/render.ts
 steps:
   - label: sanity-check
     command: .ci/scripts/run-gradle.sh -Dbwc.checkout.align=true -Dorg.elasticsearch.build.cache.push=true -Dignore.tests.seed -Dscan.capture-file-fingerprints precommit
@@ -9,65 +9,12 @@ steps:
       machineType: custom-32-98304
       buildDirectory: /dev/shm/bk
   - wait: null
-  - label: part1
-    command: .ci/scripts/run-gradle.sh -Dbwc.checkout.align=true -Dorg.elasticsearch.build.cache.push=true -Dignore.tests.seed -Dscan.capture-file-fingerprints checkPart1
+  - label: "part{{matrix.PART}}"
+    command: .ci/scripts/run-gradle.sh -Dbwc.checkout.align=true -Dorg.elasticsearch.build.cache.push=true -Dignore.tests.seed -Dscan.capture-file-fingerprints checkPart{{matrix.PART}}
     timeout_in_minutes: 300
-    agents:
-      provider: gcp
-      image: family/elasticsearch-ubuntu-2404
-      machineType: custom-32-98304
-      buildDirectory: /dev/shm/bk
-  - label: part2
-    command: .ci/scripts/run-gradle.sh -Dbwc.checkout.align=true -Dorg.elasticsearch.build.cache.push=true -Dignore.tests.seed -Dscan.capture-file-fingerprints checkPart2
-    timeout_in_minutes: 300
-    agents:
-      provider: gcp
-      image: family/elasticsearch-ubuntu-2404
-      machineType: custom-32-98304
-      buildDirectory: /dev/shm/bk
-  - label: part3
-    command: .ci/scripts/run-gradle.sh -Dbwc.checkout.align=true -Dorg.elasticsearch.build.cache.push=true -Dignore.tests.seed -Dscan.capture-file-fingerprints checkPart3
-    timeout_in_minutes: 300
-    agents:
-      provider: gcp
-      image: family/elasticsearch-ubuntu-2404
-      machineType: custom-32-98304
-      buildDirectory: /dev/shm/bk
-  - label: part4
-    command: .ci/scripts/run-gradle.sh -Dbwc.checkout.align=true -Dorg.elasticsearch.build.cache.push=true -Dignore.tests.seed -Dscan.capture-file-fingerprints checkPart4
-    timeout_in_minutes: 300
-    agents:
-      provider: gcp
-      image: family/elasticsearch-ubuntu-2404
-      machineType: custom-32-98304
-      buildDirectory: /dev/shm/bk
-  - label: part5
-    command: .ci/scripts/run-gradle.sh -Dbwc.checkout.align=true -Dorg.elasticsearch.build.cache.push=true -Dignore.tests.seed -Dscan.capture-file-fingerprints checkPart5
-    timeout_in_minutes: 300
-    agents:
-      provider: gcp
-      image: family/elasticsearch-ubuntu-2404
-      machineType: custom-32-98304
-      buildDirectory: /dev/shm/bk
-  - label: part6
-    command: .ci/scripts/run-gradle.sh -Dbwc.checkout.align=true -Dorg.elasticsearch.build.cache.push=true -Dignore.tests.seed -Dscan.capture-file-fingerprints checkPart6
-    timeout_in_minutes: 300
-    agents:
-      provider: gcp
-      image: family/elasticsearch-ubuntu-2404
-      machineType: custom-32-98304
-      buildDirectory: /dev/shm/bk
-  - label: part7
-    command: .ci/scripts/run-gradle.sh -Dbwc.checkout.align=true -Dorg.elasticsearch.build.cache.push=true -Dignore.tests.seed -Dscan.capture-file-fingerprints checkPart7
-    timeout_in_minutes: 300
-    agents:
-      provider: gcp
-      image: family/elasticsearch-ubuntu-2404
-      machineType: custom-32-98304
-      buildDirectory: /dev/shm/bk
-  - label: part8
-    command: .ci/scripts/run-gradle.sh -Dbwc.checkout.align=true -Dorg.elasticsearch.build.cache.push=true -Dignore.tests.seed -Dscan.capture-file-fingerprints checkPart8
-    timeout_in_minutes: 300
+    matrix:
+      setup:
+        PART: $CHECK_PARTS
     agents:
       provider: gcp
       image: family/elasticsearch-ubuntu-2404
@@ -80,7 +27,7 @@ steps:
         timeout_in_minutes: 300
         matrix:
           setup:
-            BWC_VERSION: ["8.19.27", "9.5.9", "9.6.1", "9.7.0"]
+            BWC_VERSION: $BWC_LIST
         agents:
           provider: gcp
           image: family/elasticsearch-ubuntu-2404

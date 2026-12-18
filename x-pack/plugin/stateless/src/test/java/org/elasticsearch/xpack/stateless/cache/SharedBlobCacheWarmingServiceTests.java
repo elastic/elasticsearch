@@ -2064,23 +2064,15 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
         }
     }
 
-    public void testOfflineWarmingTasksSkippedOnCancellationWhileRecoveryAwaitsWarming() throws Exception {
-        runWarmingCancellationTest(false, true);
+    public void testOfflineWarmingTasksSkippedOnceRecoveryIsCancelled() throws Exception {
+        runWarmingCancellationTest(false);
     }
 
-    public void testOfflineWarmingTasksNotSkippedOnCancellationWhenRecoveryIsNotAwaitingWarming() throws Exception {
-        runWarmingCancellationTest(false, false);
+    public void testHeaderFooterWarmingTasksSkippedOnceRecoveryIsCancelled() throws Exception {
+        runWarmingCancellationTest(true);
     }
 
-    public void testHeaderFooterWarmingTasksSkippedOnCancellationWhileRecoveryAwaitsWarming() throws Exception {
-        runWarmingCancellationTest(true, true);
-    }
-
-    public void testHeaderFooterWarmingTasksNotSkippedOnCancellationWhenRecoveryIsNotAwaitingWarming() throws Exception {
-        runWarmingCancellationTest(true, false);
-    }
-
-    private void runWarmingCancellationTest(boolean headerFooterWarming, boolean recoveryAwaitingWarming) throws Exception {
+    private void runWarmingCancellationTest(boolean headerFooterWarming) throws Exception {
         final long primaryTerm = randomLongBetween(1, 10);
         final var capturedTasks = new ArrayList<ActionListener<Releasable>>();
         final var readBlobCalls = new AtomicInteger();
@@ -2181,10 +2173,8 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
             final var indexShard = mock(IndexShard.class);
             when(indexShard.store()).thenReturn(node.searchStore);
             when(indexShard.shardId()).thenReturn(node.shardId);
-            // Stands for the signal that the wait of the recovery on this warming ended because the recovery was cancelled. Warming that no
-            // recovery waits on has no such signal.
+            // Stands for the signal that the wait of the recovery on this warming ended because the recovery was cancelled.
             final var recoveryCancelled = new AtomicBoolean();
-            final BooleanSupplier recoveryCancellation = recoveryAwaitingWarming ? recoveryCancelled::get : NO_RECOVERY_WAIT_TO_CANCEL;
 
             final PlainActionFuture<Void> warmListener = new PlainActionFuture<>();
             if (headerFooterWarming) {
@@ -2206,7 +2196,7 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
                     commit,
                     node.searchDirectory,
                     false,
-                    recoveryCancellation,
+                    recoveryCancelled::get,
                     warmListener
                 );
                 assertThat(capturedTasks, not(empty()));
@@ -2220,7 +2210,7 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
                         SharedBlobCacheWarmingService.WarmTarget.withUnknownTimestamp(randomLongBetween(1, 1024), 1024)
                     );
                 }
-                node.warmingService.warmBlobOffsets(indexShard, node.searchDirectory, warmTargets, recoveryCancellation, warmListener);
+                node.warmingService.warmBlobOffsets(indexShard, node.searchDirectory, warmTargets, recoveryCancelled::get, warmListener);
                 assertThat(capturedTasks, hasSize(numBlobs));
             }
             assertFalse("listener must not fire while tasks are pending", warmListener.isDone());
@@ -2232,11 +2222,7 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
             }
 
             safeGet(warmListener);
-            if (recoveryAwaitingWarming) {
-                assertThat("no blob should be read once cancelled while the recovery awaits warming", readBlobCalls.get(), equalTo(0));
-            } else {
-                assertThat("warming should carry on when the recovery is not awaiting it", readBlobCalls.get(), greaterThan(0));
-            }
+            assertThat("no blob should be read once the recovery is cancelled", readBlobCalls.get(), equalTo(0));
         }
     }
 

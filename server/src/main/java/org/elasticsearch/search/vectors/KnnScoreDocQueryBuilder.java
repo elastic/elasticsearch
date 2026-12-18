@@ -20,6 +20,7 @@ import org.elasticsearch.index.query.LeafQueryBuilder;
 import org.elasticsearch.index.query.MatchNoneQueryBuilder;
 import org.elasticsearch.index.query.QueryBuilder;
 import org.elasticsearch.index.query.QueryRewriteContext;
+import org.elasticsearch.index.query.Rewriteable;
 import org.elasticsearch.index.query.SearchExecutionContext;
 import org.elasticsearch.xcontent.XContentBuilder;
 
@@ -196,6 +197,16 @@ public class KnnScoreDocQueryBuilder extends LeafQueryBuilder<KnnScoreDocQueryBu
             }
         }
         return super.doRewrite(queryRewriteContext);
+    }
+
+    @Override
+    protected QueryBuilder doSearchRewrite(SearchExecutionContext context) throws IOException {
+        // Inner hits reuse these filters in a rewrite context without access to the shard mappings.
+        List<QueryBuilder> rewritten = Rewriteable.rewrite(filterQueries, context);
+        if (rewritten == filterQueries) {
+            return this;
+        }
+        return new KnnScoreDocQueryBuilder(scoreDocs, fieldName, queryVector, vectorSimilarity, rewritten, oversample);
     }
 
     @Override

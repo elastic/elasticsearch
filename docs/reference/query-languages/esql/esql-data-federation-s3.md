@@ -44,7 +44,7 @@ For `anonymous` data sources, the bucket policy must allow public access to the 
 To confirm the data source can read a dataset, run a query against the dataset. Creating a dataset doesn't contact S3.
 
 <!--
-{applies_to}`stack: preview 9.7+` {applies_to}`serverless: preview` The [test connection](esql-data-federation-manage-data-sources.md#test-a-connection) endpoint confirms that the data source's credentials are valid, but not that they can read a particular bucket or path. For `s3` data sources it calls `ListBuckets`, so credentials scoped to specific buckets, return `untestable` rather than `success`. A `failure` result means the request couldn't reach S3 or S3 rejected the credentials, for example because a key was deleted or rotated.
+{applies_to}`stack: preview 9.7+` {applies_to}`serverless: preview` The [test connection](esql-data-federation-manage-data-sources.md#test-a-connection) endpoint confirms that the data source's credentials are valid, but not that they can read a particular bucket or path. For `s3` data sources it calls the Security Token Service `GetCallerIdentity` operation, which needs no permission, so credentials scoped to specific buckets are verified like any others. The region is `sts_region`, then `region`, then `us-east-1`, and `sts_endpoint` is honored. An error means the request couldn't reach the Security Token Service or it rejected the credentials, for example because a key was deleted or rotated. Anonymous data sources, and data sources with a custom `endpoint` but no `sts_endpoint` (S3-compatible stores such as MinIO don't implement the Security Token Service), succeed without a call.
 -->
 
 ### Troubleshoot access errors [s3-access-errors]

@@ -6,18 +6,22 @@
  */
 package org.elasticsearch.xpack.esql.datasources.datasource;
 
+import org.elasticsearch.ElasticsearchStatusException;
+import org.elasticsearch.action.support.PlainActionFuture;
 import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.io.stream.BytesStreamOutput;
 import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.util.concurrent.AtomicArray;
+import org.elasticsearch.rest.RestStatus;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xcontent.XContentBuilder;
 import org.elasticsearch.xcontent.json.JsonXContent;
-import org.elasticsearch.xpack.esql.datasources.TestConnectionResult;
 
 import java.io.IOException;
 import java.util.HashMap;
 import java.util.Map;
+
+import static org.hamcrest.Matchers.containsString;
 
 /**
  * Unit tests for {@link TestDataSourceConnectionAction.Response} XContent,
@@ -28,48 +32,29 @@ public class TestDataSourceConnectionActionTests extends ESTestCase {
 
     // ---- Response.toXContent ----
 
-    public void testResponseXContentSuccess() throws IOException {
-        String json = toJson(TestDataSourceConnectionAction.Response.success());
-        assertEquals("{\"status\":\"success\"}", json);
-    }
-
-    public void testResponseXContentFailure() throws IOException {
-        String json = toJson(TestDataSourceConnectionAction.Response.failure("bad credentials"));
-        assertEquals("{\"status\":\"failure\",\"error\":\"bad credentials\"}", json);
-    }
-
-    public void testResponseXContentUntestableNoMessage() throws IOException {
-        String json = toJson(TestDataSourceConnectionAction.Response.untestable());
-        assertEquals("{\"status\":\"untestable\"}", json);
-    }
-
-    public void testResponseXContentUntestableWithMessage() throws IOException {
-        String json = toJson(TestDataSourceConnectionAction.Response.untestable("create a dataset to validate access"));
-        assertEquals("{\"status\":\"untestable\",\"message\":\"create a dataset to validate access\"}", json);
-    }
-
-    private static String toJson(TestDataSourceConnectionAction.Response response) throws IOException {
+    public void testResponseXContentIsEmptyObject() throws IOException {
         XContentBuilder builder = JsonXContent.contentBuilder();
-        response.toXContent(builder, null);
-        return Strings.toString(builder);
+        TestDataSourceConnectionAction.Response.INSTANCE.toXContent(builder, null);
+        assertEquals("{}", Strings.toString(builder));
     }
 
     // ---- NodeResponse wire round-trip ----
 
     public void testNodeResponseRoundTripSuccess() throws IOException {
-        assertRoundTrip(new TestDataSourceNodeAction.NodeResponse(TestConnectionResult.SUCCESS));
+        assertRoundTrip(new TestDataSourceNodeAction.NodeResponse((String) null));
     }
 
     public void testNodeResponseRoundTripFailure() throws IOException {
-        assertRoundTrip(new TestDataSourceNodeAction.NodeResponse(TestConnectionResult.failure("connection refused")));
+        assertRoundTrip(new TestDataSourceNodeAction.NodeResponse("connection refused"));
     }
 
-    public void testNodeResponseRoundTripUntestableNoReason() throws IOException {
-        assertRoundTrip(new TestDataSourceNodeAction.NodeResponse(new TestConnectionResult.Untestable(null)));
-    }
-
-    public void testNodeResponseRoundTripUntestableWithReason() throws IOException {
-        assertRoundTrip(new TestDataSourceNodeAction.NodeResponse(new TestConnectionResult.Untestable("bucket-scoped credentials")));
+    /** A pre-simplification node sends byte 2 for "untestable"; the coordinator must fail hard rather than guess. */
+    public void testNodeResponseRejectsFormerUntestableStatus() throws IOException {
+        BytesStreamOutput out = new BytesStreamOutput();
+        out.writeByte((byte) 2);
+        out.writeOptionalString("bucket-scoped credentials");
+        IOException e = expectThrows(IOException.class, () -> new TestDataSourceNodeAction.NodeResponse(out.bytes().streamInput()));
+        assertThat(e.getMessage(), containsString("Unknown test connection status byte: 2"));
     }
 
     private static void assertRoundTrip(TestDataSourceNodeAction.NodeResponse original) throws IOException {
@@ -78,7 +63,7 @@ public class TestDataSourceConnectionActionTests extends ESTestCase {
         StreamInput in = out.bytes().streamInput();
         TestDataSourceNodeAction.NodeResponse copy = new TestDataSourceNodeAction.NodeResponse(in);
         assertEquals(0, in.available());
-        assertEquals(original.result, copy.result);
+        assertEquals(original.failure, copy.failure);
     }
 
     // ---- NodeRequest wire round-trip ----
@@ -100,80 +85,39 @@ public class TestDataSourceConnectionActionTests extends ESTestCase {
     // ---- aggregate() ----
 
     public void testAggregateAllSuccess() {
-        AtomicArray<TestConnectionResult> results = resultsOf(
-            TestConnectionResult.SUCCESS,
-            TestConnectionResult.SUCCESS,
-            TestConnectionResult.SUCCESS
-        );
-        TestDataSourceConnectionAction.Response r = TransportTestDataSourceConnectionAction.aggregate(results);
-        assertEquals("success", r.status());
+        PlainActionFuture<TestDataSourceConnectionAction.Response> future = new PlainActionFuture<>();
+        TransportTestDataSourceConnectionAction.aggregate(resultsOf(null, null, null), future);
+        assertSame(TestDataSourceConnectionAction.Response.INSTANCE, safeGet(future));
     }
 
-    public void testAggregateOneFailureWins() {
-        AtomicArray<TestConnectionResult> results = resultsOf(
-            TestConnectionResult.SUCCESS,
-            TestConnectionResult.failure("auth error"),
-            new TestConnectionResult.Untestable("bucket-scoped")
-        );
-        TestDataSourceConnectionAction.Response r = TransportTestDataSourceConnectionAction.aggregate(results);
-        assertEquals("failure", r.status());
-        assertEquals("auth error", r.error());
+    public void testAggregateAnyFailureFailsWithBadRequest() {
+        PlainActionFuture<TestDataSourceConnectionAction.Response> future = new PlainActionFuture<>();
+        TransportTestDataSourceConnectionAction.aggregate(resultsOf(null, "auth error", null), future);
+        ElasticsearchStatusException e = expectThrows(ElasticsearchStatusException.class, future::actionGet);
+        assertEquals(RestStatus.BAD_REQUEST, e.status());
+        assertEquals("auth error", e.getMessage());
     }
 
     public void testAggregateFirstFailureMessagePreserved() {
-        AtomicArray<TestConnectionResult> results = resultsOf(
-            TestConnectionResult.failure("first error"),
-            TestConnectionResult.failure("second error")
+        PlainActionFuture<TestDataSourceConnectionAction.Response> future = new PlainActionFuture<>();
+        TransportTestDataSourceConnectionAction.aggregate(resultsOf("first error", "second error"), future);
+        ElasticsearchStatusException e = expectThrows(ElasticsearchStatusException.class, future::actionGet);
+        assertEquals("first error", e.getMessage());
+    }
+
+    /** A node that did not answer (timeout, old node, registry mismatch) fails the call with the fixed generic message. */
+    public void testAggregateNodeThatDidNotRespondFails() {
+        PlainActionFuture<TestDataSourceConnectionAction.Response> future = new PlainActionFuture<>();
+        TransportTestDataSourceConnectionAction.aggregate(
+            resultsOf(null, TransportTestDataSourceConnectionAction.NODE_DID_NOT_RESPOND),
+            future
         );
-        TestDataSourceConnectionAction.Response r = TransportTestDataSourceConnectionAction.aggregate(results);
-        assertEquals("failure", r.status());
-        assertEquals("first error", r.error());
+        ElasticsearchStatusException e = expectThrows(ElasticsearchStatusException.class, future::actionGet);
+        assertEquals(RestStatus.BAD_REQUEST, e.status());
+        assertEquals(TransportTestDataSourceConnectionAction.NODE_DID_NOT_RESPOND, e.getMessage());
     }
 
-    public void testAggregateUntestableWhenNoFailure() {
-        AtomicArray<TestConnectionResult> results = resultsOf(
-            TestConnectionResult.SUCCESS,
-            new TestConnectionResult.Untestable("cannot verify at this level"),
-            TestConnectionResult.SUCCESS
-        );
-        TestDataSourceConnectionAction.Response r = TransportTestDataSourceConnectionAction.aggregate(results);
-        assertEquals("untestable", r.status());
-        assertEquals("cannot verify at this level", r.message());
-    }
-
-    public void testAggregateUntestableNoReason() {
-        AtomicArray<TestConnectionResult> results = resultsOf(new TestConnectionResult.Untestable(null));
-        TestDataSourceConnectionAction.Response r = TransportTestDataSourceConnectionAction.aggregate(results);
-        assertEquals("untestable", r.status());
-        assertNull(r.message());
-    }
-
-    public void testAggregateFailureBeatsUntestable() {
-        AtomicArray<TestConnectionResult> results = resultsOf(
-            new TestConnectionResult.Untestable("reason"),
-            TestConnectionResult.failure("real failure"),
-            TestConnectionResult.SUCCESS
-        );
-        TestDataSourceConnectionAction.Response r = TransportTestDataSourceConnectionAction.aggregate(results);
-        assertEquals("failure", r.status());
-        assertEquals("real failure", r.error());
-    }
-
-    /**
-     * The {@code handleException} path in the coordinator maps a {@link org.elasticsearch.transport.TransportException}
-     * to the fixed untestable reason below. This test pins that text so refactoring the coordinator doesn't
-     * silently change the user-visible message.
-     */
-    public void testHandleExceptionUntestableMessageText() {
-        // The coordinator sets this exact string when a node probe does not complete (timeout, old node, etc.)
-        String handleExceptionReason = "One or more nodes returned no probe result; the backend may still be reachable";
-        AtomicArray<TestConnectionResult> results = resultsOf(new TestConnectionResult.Untestable(handleExceptionReason));
-        TestDataSourceConnectionAction.Response r = TransportTestDataSourceConnectionAction.aggregate(results);
-        assertEquals("untestable", r.status());
-        assertEquals(handleExceptionReason, r.message());
-    }
-
-    /** The coordinator strips {@code region} from probe settings before fanning out.
+    /** The coordinator strips {@code region} from probe settings (except for s3) before fanning out.
      *  The NodeRequest wire format must accept a map without it; this round-trip verifies that path. */
     public void testNodeRequestRoundTripWithRegionStripped() throws IOException {
         // Simulate what the coordinator does: copy rawSettings and remove "region" before constructing the NodeRequest.
@@ -193,10 +137,17 @@ public class TestDataSourceConnectionActionTests extends ESTestCase {
         assertEquals("s3", copy.type);
     }
 
-    private static AtomicArray<TestConnectionResult> resultsOf(TestConnectionResult... values) {
-        AtomicArray<TestConnectionResult> arr = new AtomicArray<>(values.length);
-        for (int i = 0; i < values.length; i++) {
-            arr.set(i, values[i]);
+    public void testProbeSettingsKeepRegionForS3Only() {
+        Map<String, Object> raw = Map.of("auth", "static_credentials", "region", "us-gov-west-1");
+        assertEquals(raw, TransportTestDataSourceConnectionAction.probeSettings("s3", raw));
+        assertEquals(Map.of("auth", "static_credentials"), TransportTestDataSourceConnectionAction.probeSettings("gcs", raw));
+    }
+
+    /** Builds per-node outcomes: a {@code null} value is a successful node, a string is that node's failure message. */
+    private static AtomicArray<TransportTestDataSourceConnectionAction.NodeResult> resultsOf(String... failures) {
+        AtomicArray<TransportTestDataSourceConnectionAction.NodeResult> arr = new AtomicArray<>(failures.length);
+        for (int i = 0; i < failures.length; i++) {
+            arr.set(i, new TransportTestDataSourceConnectionAction.NodeResult(failures[i]));
         }
         return arr;
     }

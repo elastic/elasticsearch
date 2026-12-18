@@ -39,6 +39,8 @@ import software.amazon.awssdk.services.s3.model.S3Exception;
 import software.amazon.awssdk.services.s3.model.S3Object;
 import software.amazon.awssdk.services.sts.StsAsyncClient;
 import software.amazon.awssdk.services.sts.StsAsyncClientBuilder;
+import software.amazon.awssdk.services.sts.StsClient;
+import software.amazon.awssdk.services.sts.StsClientBuilder;
 import software.amazon.awssdk.utils.SdkAutoCloseable;
 
 import org.elasticsearch.common.Strings;
@@ -67,7 +69,6 @@ import org.elasticsearch.xpack.esql.datasources.spi.StorageIdentity;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageObject;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageProvider;
-import org.elasticsearch.xpack.esql.datasources.spi.TestConnectionNotSupportedException;
 
 import java.io.Closeable;
 import java.io.IOException;
@@ -1171,53 +1172,60 @@ public class S3StorageProvider implements StorageProvider {
     }
 
     /**
-     * Tests connectivity by attempting {@code ListBuckets}.
-     * <p>
-     * A {@code 403 AccessDenied} response means the credentials are valid but bucket-scoped — they
-     * signed and delivered the request, so authentication works; the IAM policy just does not grant
-     * {@code s3:ListAllMyBuckets}. Under the false-negative avoidance principle, this returns
-     * {@link TestConnectionNotSupportedException} (untestable) rather than success or failure:
-     * the same as GCS and Azure when facing bucket/container-scoped credentials. The user is
-     * directed to create a dataset to verify access at the bucket level.
+     * Tests that the credentials are accepted by AWS by calling the Security Token Service
+     * {@code GetCallerIdentity} operation. Unlike {@code ListBuckets} it needs no IAM permission, so bucket-scoped
+     * credentials are verified like any others, and it needs neither a bucket nor its region. The region is
+     * {@code sts_region}, then {@code region}, then {@code us-east-1}; {@code sts_endpoint} is honored.
      *
-     * <p>An {@code AuthorizationHeaderMalformed} error (HTTP 400) means the request was signed for
-     * the wrong region. Queries recover via {@link BucketRegionResolver}, but {@code ListBuckets}
-     * has no bucket to discover the region from, so this probe cannot perform the same recovery.
-     * Because the data source works fine for queries, this is also reported as {@code untestable}
-     * rather than {@code failure}.
+     * <p>Two configurations have nothing to verify and return normally: anonymous access (no credentials), and a custom
+     * {@code endpoint} without an {@code sts_endpoint} (an S3-compatible store such as MinIO, which does not implement
+     * the Security Token Service). A failed call propagates the AWS SDK's exception, whose message is shown to the caller.
      *
-     * <p>Invalid credentials ({@code InvalidClientTokenId}, {@code SignatureDoesNotMatch}) are re-thrown as failures.
-     * Called from the factory's {@code testConnection} on a GENERIC thread — blocking I/O is expected.
+     * <p>Called from the factory's {@code testConnection} on a GENERIC thread — blocking I/O is expected.
      */
     public void testConnection() {
-        if (config != null && config.isAnonymous()) {
-            throw new TestConnectionNotSupportedException(
-                "S3 anonymous access cannot be verified at the data source level",
-                "Anonymous access targets public buckets; create a dataset to validate read access."
-            );
+        if (shouldSkipConnectionTest()) {
+            return;
         }
-        try {
-            s3Client.listBuckets();
-        } catch (S3Exception e) {
-            if (e.statusCode() == 403 && e.awsErrorDetails() != null && "AccessDenied".equals(e.awsErrorDetails().errorCode())) {
-                // Credentials are valid but bucket-scoped; cannot verify at the data-source level.
-                throw new TestConnectionNotSupportedException(
-                    "S3 returned 403 AccessDenied on ListBuckets; credentials may be bucket-scoped",
-                    "Bucket-scoped credentials cannot be verified at the data source level; create a dataset to validate access."
-                );
-            }
-            if (isAuthorizationHeaderMalformed(e)) {
-                // Custom endpoint with no region: ListBuckets fails with AuthorizationHeaderMalformed
-                // because the request was signed for the wrong region. Region is a dataset-level setting,
-                // not a data-source-level one, so the probe cannot discover it here. Queries recover via
-                // HeadBucket region-discovery, but that retry needs a bucket name from the dataset URI.
-                throw new TestConnectionNotSupportedException(
-                    "S3 returned AuthorizationHeaderMalformed on ListBuckets; region cannot be determined at the data source level",
-                    "Create a dataset with the region configured to validate access."
-                );
-            }
-            throw e;
+        try (StsClient sts = buildStsClient(config, credentials, maxConnections)) {
+            testConnection(sts);
         }
+    }
+
+    /** Runs the probe against the given client; split from {@link #testConnection()} so tests can supply a stub client. */
+    void testConnection(StsClient sts) {
+        sts.getCallerIdentity();
+    }
+
+    private boolean shouldSkipConnectionTest() {
+        if (config == null) {
+            return false;
+        }
+        return config.isAnonymous() || (Strings.hasText(config.endpoint()) && Strings.hasText(config.stsEndpoint()) == false);
+    }
+
+    static StsClient buildStsClient(
+        S3Configuration config,
+        IdentityProvider<? extends AwsCredentialsIdentity> credentials,
+        int maxConnections
+    ) {
+        // Disable profile file loading to prevent the AWS SDK from reading ~/.aws/config, which the
+        // entitlement system would block (matching buildStsAsyncClient and configureCommon).
+        ProfileFile emptyProfileFile = ProfileFile.aggregator().build();
+        StsClientBuilder builder = StsClient.builder()
+            .credentialsProvider(credentials)
+            .httpClientBuilder(apacheHttpClientBuilder(maxConnections))
+            .overrideConfiguration(c -> {
+                c.defaultProfileFile(emptyProfileFile);
+                c.defaultProfileFileSupplier(() -> emptyProfileFile);
+                c.retryStrategy(AwsRetryStrategy.standardRetryStrategy());
+            });
+        String region = Strings.hasText(config.stsRegion()) ? config.stsRegion() : config.region();
+        builder.region(Strings.hasText(region) ? Region.of(region) : Region.US_EAST_1);
+        if (Strings.hasText(config.stsEndpoint())) {
+            builder.endpointOverride(URI.create(config.stsEndpoint()));
+        }
+        return builder.build();
     }
 
     public S3Client s3Client() {

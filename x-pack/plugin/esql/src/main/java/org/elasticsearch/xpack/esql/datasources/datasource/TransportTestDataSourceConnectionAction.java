@@ -14,6 +14,7 @@ import org.elasticsearch.cluster.node.DiscoveryNode;
 import org.elasticsearch.cluster.node.DiscoveryNodes;
 import org.elasticsearch.cluster.service.ClusterService;
 import org.elasticsearch.common.util.concurrent.AtomicArray;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.injection.guice.Inject;
 import org.elasticsearch.logging.LogManager;
@@ -26,7 +27,6 @@ import org.elasticsearch.transport.TransportRequestOptions;
 import org.elasticsearch.transport.TransportResponseHandler;
 import org.elasticsearch.transport.TransportService;
 import org.elasticsearch.xpack.esql.datasources.FederationLicense;
-import org.elasticsearch.xpack.esql.datasources.TestConnectionResult;
 import org.elasticsearch.xpack.esql.datasources.spi.DataSourceValidator;
 import org.elasticsearch.xpack.esql.plugin.ExternalWorkerReadiness;
 import org.elasticsearch.xpack.esql.plugin.NodeEligibilityStrategy;
@@ -47,12 +47,11 @@ import java.util.concurrent.atomic.AtomicInteger;
  *   <li>Validates the data source type against the PUT registry — unknown types are rejected with
  *       HTTP 400.</li>
  *   <li>Validates the settings structure via {@link DataSourceValidator#validateDatasource} —
- *       malformed settings are rejected with HTTP 400 rather than returning a soft {@code failure}.</li>
+ *       malformed settings are rejected with HTTP 400.</li>
  *   <li>Fans out a {@link TestDataSourceNodeAction} request to every eligible node (data-capable,
  *       non-index-role nodes) with a per-node timeout of {@link #PROBE_TIMEOUT}.</li>
- *   <li>Aggregates per-node {@link TestConnectionResult} values according to the aggregate rule:
- *       {@code failure} beats {@code untestable} beats {@code success}. A mix of {@code success}
- *       and {@code untestable} resolves to {@code untestable} — the result is inconclusive.</li>
+ *   <li>Aggregates the per-node outcomes: any failing node fails the call with an HTTP 400 whose reason is
+ *       that node's message; a node that does not answer (timeout, old node, registry mismatch) is a failure too.</li>
  * </ol>
  *
  * <p><b>Two-registry note.</b> The coordinator gates on the PUT validator registry
@@ -60,8 +59,7 @@ import java.util.concurrent.atomic.AtomicInteger;
  * {@code DataSourceModule.testConnection}, which uses its own lookup chain
  * ({@code sourceFactories}, then {@code storageProviderRegistry}, then {@code testConnectionSchemes}).
  * If a per-node system property (e.g. a GCS plugin flag) causes the two to diverge, the node
- * throws an {@link IllegalArgumentException} which surfaces as a {@code TransportException} at the
- * coordinator and is mapped to {@code untestable} — inconclusive rather than a false failure.
+ * reports an {@link IllegalArgumentException} message as a failure.
  * Aligning both registries behind a single source of truth is a follow-up.
  *
  * <p><b>Concurrency note.</b> Each node probe opens a storage client and blocks a GENERIC-pool
@@ -73,6 +71,9 @@ import java.util.concurrent.atomic.AtomicInteger;
 public class TransportTestDataSourceConnectionAction extends HandledTransportAction<
     TestDataSourceConnectionAction.Request,
     TestDataSourceConnectionAction.Response> {
+
+    static final String NODE_DID_NOT_RESPOND =
+        "The connection test could not be completed on one or more nodes (timeout, or a node that does not support it)";
 
     private static final Logger logger = LogManager.getLogger(TransportTestDataSourceConnectionAction.class);
 
@@ -150,14 +151,10 @@ public class TransportTestDataSourceConnectionAction extends HandledTransportAct
         }
 
         final int total = eligibleNodes.size();
-        final AtomicArray<TestConnectionResult> results = new AtomicArray<>(total);
+        final AtomicArray<NodeResult> results = new AtomicArray<>(total);
         final AtomicInteger remaining = new AtomicInteger(total);
 
-        // Strip datasource-level region before probing. Queries drop it via DatasetRewriter (region
-        // is a dataset-level setting); the probe must behave consistently to avoid signing with a
-        // region that queries never use.
-        Map<String, Object> probeSettings = new HashMap<>(request.rawSettings());
-        probeSettings.remove("region");
+        Map<String, Object> probeSettings = probeSettings(request.type(), request.rawSettings());
 
         TestDataSourceNodeAction.NodeRequest nodeRequest = new TestDataSourceNodeAction.NodeRequest(request.type(), probeSettings);
         TransportRequestOptions options = TransportRequestOptions.timeout(PROBE_TIMEOUT);
@@ -184,29 +181,22 @@ public class TransportTestDataSourceConnectionAction extends HandledTransportAct
 
                     @Override
                     public void handleResponse(TestDataSourceNodeAction.NodeResponse response) {
-                        results.set(idx, response.result);
+                        results.set(idx, new NodeResult(response.failure));
                         if (remaining.decrementAndGet() == 0) {
-                            listener.onResponse(aggregate(results));
+                            aggregate(results, listener);
                         }
                     }
 
                     @Override
                     public void handleException(TransportException exp) {
                         // Transport exceptions (no-handler on old nodes during rolling upgrade, timeout,
-                        // or registry inconsistency) are inconclusive — the probe did not run.
-                        // Map to untestable with no user-visible message: cause messages contain
-                        // internal strings (action names, node addresses, registry IAE text) that
-                        // must not be surfaced in a public response. The untestable message field
-                        // is for user-visible guidance (e.g. "create a dataset"), not debug info.
+                        // or registry inconsistency) mean the probe did not run, which fails the call.
+                        // The message is generic: cause messages contain internal strings (action names,
+                        // node addresses, registry IAE text) that must not be surfaced in a public response.
                         logger.debug("test-connection probe on node [{}] did not complete: {}", node, exp.getMessage());
-                        results.set(
-                            idx,
-                            new TestConnectionResult.Untestable(
-                                "One or more nodes returned no probe result; the backend may still be reachable"
-                            )
-                        );
+                        results.set(idx, new NodeResult(NODE_DID_NOT_RESPOND));
                         if (remaining.decrementAndGet() == 0) {
-                            listener.onResponse(aggregate(results));
+                            aggregate(results, listener);
                         }
                     }
                 }
@@ -215,42 +205,33 @@ public class TransportTestDataSourceConnectionAction extends HandledTransportAct
     }
 
     /**
-     * Aggregate rule:
-     * <ul>
-     *   <li>any {@code failure} → {@code failure} (takes first failure message)</li>
-     *   <li>any {@code untestable} (and no failure) → {@code untestable} (takes first reason)</li>
-     *   <li>all {@code success} → {@code success}</li>
-     * </ul>
-     * This means {@code success + untestable → untestable}: the result is inconclusive when any
-     * node could not run the probe. Only unanimous success guarantees reachability from every node.
+     * Settings the nodes probe with. Queries ignore a data-source-level {@code region} (it is a dataset-level setting, see
+     * {@code DatasetRewriter}), so it is stripped to keep the probe consistent with them, except for {@code s3}: the S3
+     * probe has no dataset to take a region from, and without it the Security Token Service call is signed for
+     * {@code us-east-1}, which rejects valid credentials from other AWS partitions (GovCloud, China).
      */
-    static TestDataSourceConnectionAction.Response aggregate(AtomicArray<TestConnectionResult> results) {
-        String firstFailure = null;
-        String firstUntestableReason = null;
-        boolean anyFailure = false;
-        boolean anyUntestable = false;
+    static Map<String, Object> probeSettings(String type, Map<String, Object> rawSettings) {
+        Map<String, Object> probeSettings = new HashMap<>(rawSettings);
+        if ("s3".equals(type) == false) {
+            probeSettings.remove("region");
+        }
+        return probeSettings;
+    }
 
-        for (TestConnectionResult r : results.asList()) {
-            switch (r) {
-                case TestConnectionResult.Success ignored -> {
-                }
-                case TestConnectionResult.Failure f -> {
-                    anyFailure = true;
-                    if (firstFailure == null) firstFailure = f.error();
-                }
-                case TestConnectionResult.Untestable u -> {
-                    anyUntestable = true;
-                    if (firstUntestableReason == null) firstUntestableReason = u.reason();
-                }
+    /**
+     * Aggregate rule: any failing node fails the call, with the first failure's message as an HTTP 400.
+     * Only unanimous success returns the (empty) success response.
+     */
+    static void aggregate(AtomicArray<NodeResult> results, ActionListener<TestDataSourceConnectionAction.Response> listener) {
+        for (NodeResult r : results.asList()) {
+            if (r.failure() != null) {
+                listener.onFailure(new ElasticsearchStatusException(r.failure(), RestStatus.BAD_REQUEST));
+                return;
             }
         }
-
-        if (anyFailure) {
-            return TestDataSourceConnectionAction.Response.failure(firstFailure);
-        }
-        if (anyUntestable) {
-            return TestDataSourceConnectionAction.Response.untestable(firstUntestableReason);
-        }
-        return TestDataSourceConnectionAction.Response.success();
+        listener.onResponse(TestDataSourceConnectionAction.Response.INSTANCE);
     }
+
+    /** Outcome of the probe on one node; {@code failure} is {@code null} on success. */
+    record NodeResult(@Nullable String failure) {}
 }

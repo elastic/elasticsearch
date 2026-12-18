@@ -83,22 +83,25 @@ final class ListExpander implements Releasable {
         }
 
         /**
-         * How many entries are known and not read yet, after reading on over the pages until there are {@code enough} of them
-         * or the column has no more by its own count. With none known it reads on whatever the count says, so that a page
-         * with entries after the last one by the count is refused.
+         * How many entries are known and not read yet, after reading the next page when none is. Never a page beyond that:
+         * the values of a page are decoded before the next one is read, so a batch ends where a page does. With none known
+         * it reads on whatever the column's count says, so that a page with entries after the last one by the count is
+         * refused.
          */
-        int entriesKnown(int enough) {
+        int entriesKnown() {
             EntryBits starts = pages.rowStarts();
             try {
-                while (starts.size() < enough && (starts.size() == 0 || pages.allPagesRead() == false)) {
+                while (starts.size() == 0) {
                     if (readOn() == false) {
                         break;
                     }
                 }
             } catch (RuntimeException e) {
+                readFailed = true;
                 throw readFailure(e);
             }
-            if (allPages && starts.size() < enough && pages.allPagesRead() == false) {
+            if (allPages && starts.size() == 0 && pages.allPagesRead() == false) {
+                readFailed = true;
                 throw endsEarly(this);
             }
             return starts.size();
@@ -139,10 +142,11 @@ final class ListExpander implements Releasable {
             this.values = PageColumnReader.ofListChild(this.pages, info.descriptor(), info, name, coercion, sink);
         }
 
-        /** The decoder asks for the next page when it holds none. A page past the one it holds is read ahead of it. */
+        /** The decoder asks for the next page, which it does when it holds none: every entry of the one before was read. */
         @Override
         boolean readOn() {
-            return values.holdsPage() || pages.pagesAhead() > 0 ? pages.readAhead() : values.positionsLeftInPage() > 0;
+            assert values.holdsPage() == false : name + " has values of a page that are not decoded";
+            return values.positionsLeftInPage() > 0;
         }
 
         /** The values of the kept entries of the batch, as the file has them; {@code null} when none is kept. */
@@ -413,8 +417,8 @@ final class ListExpander implements Releasable {
     boolean nextBatch(int maxEntries) {
         assert maxEntries > 0;
         checkNoReadFailed();
-        // One entry more than the batch can take, to know whether its last row goes on.
-        int left = reference.entriesKnown(maxEntries == Integer.MAX_VALUE ? maxEntries : maxEntries + 1);
+        // What is left of one page: where it ends before the batch is full, the batch is the smaller.
+        int left = reference.entriesKnown();
         EntryBits starts = reference.pages.rowStarts();
         boolean startsRow = left == 0 || starts.get(0);
         if (rowsRead == 0 && startsRow == false) {
@@ -428,7 +432,18 @@ final class ListExpander implements Releasable {
         if (continuesRow && lastEntryHasNoList) {
             throw goesOnWithoutList(rowsBeforeGroup + rowsRead);
         }
-        int count = Math.min(maxEntries, left);
+        // The levels of every child are compared before a value is decoded, so the batch ends where a page of any child does.
+        int inPages = left;
+        for (Child child : children) {
+            if (child != reference) {
+                int known = child.entriesKnown();
+                if (known == 0) {
+                    throw fewerEntries(child, 0);
+                }
+                inPages = Math.min(inPages, known);
+            }
+        }
+        int count = Math.min(maxEntries, inPages);
         if (continuesRow) {
             count = starts.nextSet(0, count);
         } else if (count < left && starts.get(count) == false) {
@@ -447,6 +462,7 @@ final class ListExpander implements Releasable {
                 rowsBeforeGroup
             );
         }
+        // At the end of a page that is not the last, the next page says whether the row goes on.
         rowMayContinue = count < left ? starts.get(count) == false : reference.pages.allPagesRead() == false;
         return true;
     }
@@ -456,7 +472,8 @@ final class ListExpander implements Releasable {
      * after the last when the row group did not have the rows its metadata says.
      */
     boolean hasMore() {
-        if (reference.entriesKnown(1) > 0) {
+        checkNoReadFailed();
+        if (reference.entriesKnown() > 0) {
             return true;
         }
         checkEnd();
@@ -613,18 +630,22 @@ final class ListExpander implements Releasable {
         if (child == reference) {
             return;
         }
-        int known = child.entriesKnown(entries);
+        int known = child.pages.rowStarts().size();
         if (known < entries) {
-            throw malformed(
-                "[%s] has [%d] entries where [%s] has more, after row [%d]",
-                child.name,
-                known,
-                reference.name,
-                rowsBeforeGroup + rowsRead
-            );
+            throw fewerEntries(child, known);
         }
         checkRowStarts(child);
         checkMissingElements(child);
+    }
+
+    private IllegalArgumentException fewerEntries(Child child, int known) {
+        return malformed(
+            "[%s] has [%d] entries where [%s] has more, after row [%d]",
+            child.name,
+            known,
+            reference.name,
+            rowsBeforeGroup + rowsRead
+        );
     }
 
     private void checkRowStarts(Child child) {

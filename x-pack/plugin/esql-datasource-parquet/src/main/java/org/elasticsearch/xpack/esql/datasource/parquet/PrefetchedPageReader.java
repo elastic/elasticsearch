@@ -67,7 +67,7 @@ import java.util.zip.Inflater;
  * {@code inflate()} is unsafe — the inflate path must not use the inflater after close,
  * the same race class as the dest-buffer close.
  */
-final class PrefetchedPageReader implements ReadAheadPages, Releasable {
+final class PrefetchedPageReader implements PageReader, Releasable {
 
     private static final String DECOMP_BREAKER_LABEL = "parquet page decompression";
     private static final String DICTIONARY_COPY_BREAKER_LABEL = "parquet dictionary page copy";
@@ -108,10 +108,6 @@ final class PrefetchedPageReader implements ReadAheadPages, Releasable {
     /** Live capacity of {@link #reusableDecompBuf}, or the current allocating-decompress page. */
     private final AtomicLong dataPageCharge = new AtomicLong();
     private final AtomicLong dictCharge = new AtomicLong();
-    /** The buffers of the pages {@link #readPageKeepingEarlier} left as they were, until {@link #releaseEarlier}. */
-    private final AtomicLong keptCharge = new AtomicLong();
-    /** What each of those pages is charged, earliest first. {@link #close} does not touch it: it releases {@link #keptCharge}. */
-    private final ArrayDeque<Long> keptPages = new ArrayDeque<>();
     private final AtomicLong dictionaryCopyCharge = new AtomicLong();
     // AtomicBoolean (rather than a plain volatile flag) so concurrent close() callers race
     // on a single compareAndSet and only one thread actually releases the breaker charge.
@@ -270,50 +266,6 @@ final class PrefetchedPageReader implements ReadAheadPages, Releasable {
         compressedPages.poll();
     }
 
-    /**
-     * As {@link #readPage}, for a caller that is not done with the pages read before: this page is not decompressed over
-     * them. The buffer of each stays charged until {@link #releaseEarliest} or {@link #releaseEarlier}.
-     */
-    @Override
-    public DataPage readPageKeepingEarlier() {
-        if (closed.get()) {
-            throw new ParquetDecodingException("PrefetchedPageReader closed");
-        }
-        if (compressedPages.isEmpty()) {
-            return null;
-        }
-        reusableDecompBuf = null;
-        long kept = dataPageCharge.getAndSet(0);
-        // Counted as kept before the queue can fail to grow, so that close still releases it.
-        keptCharge.addAndGet(kept);
-        keptPages.add(kept);
-        if (closed.get()) {
-            releaseCharge(keptCharge);
-        }
-        return readPage();
-    }
-
-    @Override
-    public void releaseEarliest() {
-        Long kept = keptPages.poll();
-        if (kept == null || kept == 0) {
-            return;
-        }
-        // close() may have released everything kept already, from another thread.
-        for (long all = keptCharge.get(); all >= kept; all = keptCharge.get()) {
-            if (keptCharge.compareAndSet(all, all - kept)) {
-                breaker.addWithoutBreaking(-kept);
-                return;
-            }
-        }
-    }
-
-    @Override
-    public void releaseEarlier() {
-        keptPages.clear();
-        releaseCharge(keptCharge);
-    }
-
     @Override
     public DataPage readPage() {
         if (closed.get()) {
@@ -326,7 +278,7 @@ final class PrefetchedPageReader implements ReadAheadPages, Releasable {
             return null;
         }
         // Previous page dest is overwritten on the reuse path. Consumers must be done with the
-        // current page's bytes before they ask for the next one, or ask with readPageKeepingEarlier:
+        // current page's bytes before they ask for the next one:
         // - PageColumnReader primitives/skip finish the current page before readPage(); BINARY
         // consumers copy into the ESQL block (appendBytesRef / constant deepCopy) before the
         // next ensurePage()/readPage(). The BytesInput returned here aliases reusableDecompBuf.
@@ -645,7 +597,6 @@ final class PrefetchedPageReader implements ReadAheadPages, Releasable {
             compressedDictionaryPage = null;
             releaseCharge(dictionaryCopyCharge);
             dropReusableDest();
-            releaseCharge(keptCharge);
             releaseCharge(dictCharge);
         }
     }

@@ -692,6 +692,8 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
                 projectionOnlyColumnPaths,
                 fileLocation
             );
+        // That path does not give its rows to the emitter, so an expansion on it would emit rows as they were read.
+        assert expansionPlan == null || useTwoPhase == false : "an expanding read must not take the two-phase path";
         this.prefetchDepthFloor = computePrefetchDepth(reader.getRowGroups(), this.projectedColumnPaths);
         this.prefetchDepth = this.prefetchDepthFloor;
 

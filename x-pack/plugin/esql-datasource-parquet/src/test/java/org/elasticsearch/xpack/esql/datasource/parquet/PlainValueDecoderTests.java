@@ -59,6 +59,22 @@ public class PlainValueDecoderTests extends ESTestCase {
      * Tests skip/read where each call consumes exactly 1 boolean at a time,
      * alternating skip(1) and read(1) to exercise every bit position within a byte.
      */
+    /** A page that ends before its bits fails as a read off the end does, also when the bits start inside a byte. */
+    public void testBooleansPastTheEndOfTheBuffer() {
+        PlainValueDecoder decoder = new PlainValueDecoder();
+        decoder.init(ByteBuffer.wrap(new byte[1]));
+        expectThrows(BufferUnderflowException.class, () -> decoder.readBooleans(new boolean[9], 0, 9));
+
+        // Three bits in, the six left are five in this byte and one in a byte that is not there.
+        decoder.init(ByteBuffer.wrap(new byte[1]));
+        decoder.readBooleans(new boolean[3], 0, 3);
+        expectThrows(BufferUnderflowException.class, () -> decoder.readBooleans(new boolean[6], 0, 6));
+        decoder.readBooleans(new boolean[5], 0, 5);
+
+        decoder.init(ByteBuffer.wrap(new byte[0]));
+        expectThrows(BufferUnderflowException.class, () -> decoder.readBooleans(new boolean[1], 0, 1));
+    }
+
     public void testBooleanSingleBitSteps() {
         byte[] packed = new byte[] { (byte) 0b10101010, (byte) 0b01010101 };
         boolean[] expectedAll = new boolean[16];

@@ -243,7 +243,7 @@ public class Mapper {
             );
         }
 
-        // A nested predicate reads child documents from the parent row, so its WHERE or EVAL has to stay inside the data-node fragment.
+        // A nested predicate reads the elements of each row, so its WHERE or EVAL has to stay inside the data-node fragment.
         if ((unary instanceof Filter || unary instanceof Eval) && AbstractNestedPredicate.usedBy(unary)) {
             throw new VerificationException("NESTED_ANY must run on the data nodes, so it cannot follow [{}]", unary.child().sourceText());
         }

@@ -9,13 +9,10 @@ package org.elasticsearch.xpack.esql.datasource.iceberg;
 import org.apache.iceberg.Schema;
 import org.apache.iceberg.types.Type;
 import org.apache.iceberg.types.Types;
-import org.elasticsearch.xpack.esql.core.expression.Attribute;
-import org.elasticsearch.xpack.esql.core.expression.Nullability;
-import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
-import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.util.Check;
 import org.elasticsearch.xpack.esql.datasources.ExternalSourceMetadata;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -29,7 +26,7 @@ public class IcebergTableMetadata implements ExternalSourceMetadata {
 
     private final String tablePath;
     private final Schema schema;
-    private final List<Attribute> attributes;
+    private final List<DatasetField> attributes;
     private final S3Configuration s3Config;
     private final String sourceType;
     private final String metadataLocation; // For Iceberg tables, stores the metadata file location
@@ -52,21 +49,20 @@ public class IcebergTableMetadata implements ExternalSourceMetadata {
 
     /**
      * Build ES|QL attributes from the Iceberg schema, honoring Iceberg's field-level optional/required marker
-     * ({@link Types.NestedField#isOptional()}). Defaulting to non-nullable (as the 3-arg {@link ReferenceAttribute}
-     * constructor does) would mislead planner rules (e.g. {@code COALESCE} simplification, {@code IS NULL}/
-     * {@code IS NOT NULL} rewriting) into dropping legitimate null rows for optional Iceberg columns.
+     * ({@link Types.NestedField#isOptional()}). Defaulting to non-nullable would mislead planner rules (e.g. {@code COALESCE}
+     * simplification, {@code IS NULL}/{@code IS NOT NULL} rewriting) into dropping legitimate null rows for optional
+     * Iceberg columns.
      * <p>
      * Nullability is taken from the top-level column; element-level nullability inside a {@code LIST} (i.e.
      * {@code ListType.elementIsOptional()}) is independent and not modelled at the attribute level.
      */
-    private List<Attribute> buildAttributes() {
-        List<Attribute> attrs = new ArrayList<>();
+    private List<DatasetField> buildAttributes() {
+        List<DatasetField> attrs = new ArrayList<>();
         for (Types.NestedField field : schema.columns()) {
             DataType esqlType = mapIcebergTypeToEsql(field.type());
             // Skip unsupported types (MAP, STRUCT, etc.)
             if (esqlType != null && esqlType != DataType.UNSUPPORTED) {
-                Nullability nullability = field.isOptional() ? Nullability.TRUE : Nullability.FALSE;
-                attrs.add(new ReferenceAttribute(Source.EMPTY, null, field.name(), esqlType, nullability, null, false));
+                attrs.add(DatasetField.value(field.name(), esqlType, field.isOptional()));
             }
         }
         return attrs;
@@ -134,7 +130,7 @@ public class IcebergTableMetadata implements ExternalSourceMetadata {
     }
 
     @Override
-    public List<Attribute> attributes() {
+    public List<DatasetField> attributes() {
         return attributes;
     }
 
@@ -152,7 +148,7 @@ public class IcebergTableMetadata implements ExternalSourceMetadata {
     }
 
     @Override
-    public List<Attribute> schema() {
+    public List<DatasetField> schema() {
         return attributes;
     }
 

@@ -225,6 +225,82 @@ public class QuerySettingsTests extends ESTestCase {
         );
     }
 
+    public void testValidate_ParamAnyValue() {
+        var setting = QuerySettings.PARAM_ANY_VALUE;
+
+        assertDefault(setting, equalTo("__ANY__"));
+
+        assertValid(setting, of("*"), equalTo("*"));
+        assertValid(setting, of("__ALL__"), equalTo("__ALL__"));
+
+        assertInvalid(setting.name(), of(""), "Error validating setting [param_any_value]: must not be empty");
+        assertInvalid(setting.name(), Literal.integer(Source.EMPTY, 1), "Setting [param_any_value] must be of type KEYWORD");
+        assertInvalid(setting.name(), Literal.fromBoolean(Source.EMPTY, true), "Setting [param_any_value] must be of type KEYWORD");
+    }
+
+    public void testParamAnyValueIsAvailableOnReleaseBuilds() {
+        var setting = QuerySettings.PARAM_ANY_VALUE;
+
+        assertThat(setting.snapshotOnly(), is(false));
+        assertThat(QuerySettings.applicableIn(true, false), hasItem(setting));
+        assertThat(QuerySettings.applicableIn(false, false), hasItem(setting));
+        assertThat(QuerySettings.applicableIn(false, true), hasItem(setting));
+
+        // SET is accepted while parsing
+        assertValid(setting, of("*"), equalTo("*"), NON_SNAPSHOT_CTX_WITH_CPS_ENABLED);
+        // the request body is accepted while resolving
+        assertThat(setting.get(QuerySettings.resolve(Map.of(setting, "*"), null, NON_SNAPSHOT_CTX_WITH_CPS_ENABLED)), equalTo("*"));
+    }
+
+    public void testParamAnyValueIsRequestBodyExposedWithoutAliasOrClusterDefault() {
+        var setting = QuerySettings.PARAM_ANY_VALUE;
+
+        assertThat(setting.requestBody(), is(true));
+        assertThat(setting.aliases().isEmpty(), is(true));
+        assertThat(setting.clusterSetting(), is(nullValue()));
+    }
+
+    public void testResolveParamAnyValuePrecedence() {
+        // Nothing supplied it: the default applies, on release builds too.
+        ResolvedSettings onRelease = QuerySettings.resolve(Map.of(), null, NON_SNAPSHOT_CTX_WITH_CPS_ENABLED);
+        assertThat(onRelease, not(equalTo(onRelease.withOverride(QuerySettings.PARAM_ANY_VALUE, null))));
+        assertThat(QuerySettings.PARAM_ANY_VALUE.get(onRelease), equalTo("__ANY__"));
+        ResolvedSettings onSnapshot = QuerySettings.resolve(Map.of(), null, SNAPSHOT_CTX_WITH_CPS_ENABLED);
+        assertThat(onSnapshot, not(equalTo(onSnapshot.withOverride(QuerySettings.PARAM_ANY_VALUE, null))));
+        assertThat(
+            QuerySettings.PARAM_ANY_VALUE.get(QuerySettings.resolve(Map.of(), null, SNAPSHOT_CTX_WITH_CPS_ENABLED)),
+            equalTo("__ANY__")
+        );
+
+        // The request overrides the default.
+        Map<QuerySettingDef<?>, Object> requestParams = Map.of(QuerySettings.PARAM_ANY_VALUE, "*");
+        assertThat(
+            QuerySettings.PARAM_ANY_VALUE.get(QuerySettings.resolve(requestParams, null, SNAPSHOT_CTX_WITH_CPS_ENABLED)),
+            equalTo("*")
+        );
+
+        // A SET overrides the request, and the last SET wins.
+        EsqlStatement statement = new EsqlStatement(
+            null,
+            List.of(
+                new QuerySetting(Source.EMPTY, new Alias(Source.EMPTY, "param_any_value", of("first"))),
+                new QuerySetting(Source.EMPTY, new Alias(Source.EMPTY, "param_any_value", of("last")))
+            )
+        );
+        assertThat(
+            QuerySettings.PARAM_ANY_VALUE.get(QuerySettings.resolve(requestParams, statement, SNAPSHOT_CTX_WITH_CPS_ENABLED)),
+            equalTo("last")
+        );
+    }
+
+    public void testResolveRequestParamAnyValueRejectsEmpty() {
+        var ex = expectThrows(
+            VerificationException.class,
+            () -> QuerySettings.resolve(Map.of(QuerySettings.PARAM_ANY_VALUE, ""), null, SNAPSHOT_CTX_WITH_CPS_ENABLED)
+        );
+        assertThat(ex.getMessage(), containsString("Error validating setting [param_any_value]: must not be empty"));
+    }
+
     public void testValidate_Approximation() {
         var def = QuerySettings.APPROXIMATION;
         assertDefault(def, is(nullValue()));
@@ -756,7 +832,8 @@ public class QuerySettingsTests extends ESTestCase {
                     "wildcards_match_datasets",
                     "wildcards_match_views",
                     "approximation",
-                    "exemplars"
+                    "exemplars",
+                    "param_any_value"
                 )
             )
         );

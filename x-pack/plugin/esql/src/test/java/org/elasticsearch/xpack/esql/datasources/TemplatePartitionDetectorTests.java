@@ -127,6 +127,17 @@ public class TemplatePartitionDetectorTests extends ESTestCase {
         assertEquals("sao_paulo", file1.get("city"));
     }
 
+    /** Declared types apply to template columns as to hive ones; an undeclared column is still inferred. */
+    public void testDeclaredTypeReplacesInference() {
+        TemplatePartitionDetector detector = new TemplatePartitionDetector("{account}/{month}", Map.of("account", DataType.KEYWORD));
+        List<StorageEntry> files = List.of(entry("s3://bucket/logs/012345678901/06/a.parquet"));
+
+        PartitionMetadata result = detector.detect(files, WarningSinks.FAILING);
+
+        assertEquals(Map.of("account", DataType.KEYWORD, "month", DataType.INTEGER), result.partitionColumns());
+        assertEquals(Map.of("account", "012345678901", "month", 6), result.valuesAsMap(0));
+    }
+
     /**
      * The rename is only true once the template binds: over mixed-depth files detection bails to
      * {@link PartitionMetadata#EMPTY}, no {@code _partition._index} column surfaces, and a notice raised before the
@@ -526,6 +537,23 @@ public class TemplatePartitionDetectorTests extends ESTestCase {
         assertFalse(TemplatePartitionDetector.walkableGlob("**/*.parquet"));
         assertFalse(TemplatePartitionDetector.walkableGlob("logs/*/" + "**/*.parquet"));
         assertTrue(TemplatePartitionDetector.walkableGlob("*/*.parquet"));
+    }
+
+    /**
+     * Two glob dirs, template {@code {year}}: mixed {@code year=2024/2025/a.parquet} binds 2025
+     * via {@code fileBindings} / {@code columnValue} (filename dropped). Hive first-wins binds 2024.
+     */
+    public void testWalkLayoutFileBindingsDropsFilenameOnMixedHivePrefix() {
+        TemplatePartitionDetector.WalkLayout layout = TemplatePartitionDetector.walkLayout(
+            StoragePath.of("s3://bucket/data/"),
+            "*/*/*.parquet",
+            "{year}"
+        );
+        assertNotNull(layout);
+        String mixed = StoragePath.of("s3://bucket/data/year=2024/2025/a.parquet").path();
+        assertEquals("2025", layout.fileBindings(mixed).get("year"));
+        assertEquals("2025", TemplatePartitionDetector.columnValue(mixed, "year", "{year}"));
+        assertEquals("2024", PartitionValueMatcher.pathBindings(mixed).get("year"));
     }
 
     /**

@@ -41,6 +41,11 @@ import static org.hamcrest.Matchers.equalTo;
 
 public class FrozenEngineTests extends EngineTestCase {
 
+    public void testReleasesResourcesWhenFailingToReadSegments() throws Exception {
+        IOUtils.close(engine, store);
+        assertReleasesResourcesWhenFailingToReadSegments(config -> new FrozenEngine(config, true, randomBoolean()));
+    }
+
     public void testAcquireReleaseReset() throws IOException {
         IOUtils.close(engine, store);
         final AtomicLong globalCheckpoint = new AtomicLong(SequenceNumbers.NO_OPS_PERFORMED);

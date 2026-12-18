@@ -19,16 +19,19 @@ import org.elasticsearch.core.CheckedConsumer;
 import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.IndexVersion;
+import org.elasticsearch.index.IndexVersions;
 import org.elasticsearch.index.mapper.MapperService.MergeReason;
 import org.elasticsearch.index.mapper.ObjectMapper.Dynamic;
 import org.elasticsearch.index.mapper.flattened.FlattenedFieldMapper;
 import org.elasticsearch.search.lookup.SourceFilter;
+import org.elasticsearch.test.index.IndexVersionUtils;
 import org.elasticsearch.xcontent.XContentBuilder;
 import org.elasticsearch.xcontent.XContentFactory;
 import org.elasticsearch.xcontent.XContentType;
 
 import java.io.IOException;
 import java.util.List;
+import java.util.Locale;
 
 import static org.hamcrest.Matchers.contains;
 import static org.hamcrest.Matchers.containsInAnyOrder;
@@ -1020,14 +1023,10 @@ public class ObjectMapperTests extends MapperServiceTestCase {
         }
     }
 
-    public void testStrictColumnarModesRejectEnabledFalseInsideNested() {
+    public void testStrictColumnarModesDropEnabledFalseInsideNested() throws Exception {
         for (IndexMode indexMode : List.of(IndexMode.COLUMNAR, IndexMode.LOGSDB_COLUMNAR)) {
             Settings settings = Settings.builder().put(IndexSettings.MODE.getKey(), indexMode.getName()).build();
-            // Columnar's per-prefix flattening facets (enabled:false, heterogeneous dynamic) are captured on the root
-            // object only. Inside a nested scope that capture would be lost, so they are rejected rather than silently
-            // mishandled - the single nested level stays plain (flat leaves, no per-prefix facets), which is simpler to
-            // reason about. enabled:false is accepted at the root (see testStrictColumnarModesAllowEnabledFalse).
-            MapperParsingException e = expectThrows(MapperParsingException.class, () -> createMapperService(settings, mapping(b -> {
+            MapperService mapperService = createMapperService(settings, mapping(b -> {
                 b.startObject("comments");
                 {
                     b.field("type", "nested");
@@ -1045,8 +1044,19 @@ public class ObjectMapperTests extends MapperServiceTestCase {
                     b.endObject();
                 }
                 b.endObject();
-            })));
-            assertThat(e.getMessage(), containsString("the value of [enabled] is [false]"));
+            }));
+            assertWarnings(
+                String.format(
+                    Locale.ROOT,
+                    "[enabled: false] is not supported on object [%s] in [%s] index mode and "
+                        + "is ignored; the setting is removed from the mapping",
+                    "meta",
+                    indexMode
+                )
+            );
+            assertNotNull(mapperService.fieldType("comments.meta.host"));
+            String src = mapperService.documentMapper().mappingSource().string();
+            assertFalse(src, src.contains("\"enabled\":false"));
         }
     }
 
@@ -1064,7 +1074,7 @@ public class ObjectMapperTests extends MapperServiceTestCase {
                     {
                         b.startObject("meta");
                         {
-                            b.field("dynamic", "false");
+                            b.field("dynamic", "strict");
                             b.startObject("properties");
                             b.startObject("x").field("type", "keyword").endObject();
                             b.endObject();
@@ -1320,8 +1330,17 @@ public class ObjectMapperTests extends MapperServiceTestCase {
 
     private void assertNestedLeafArrayRoundTrip(String leafType, CheckedConsumer<XContentBuilder, IOException> doc, String expected)
         throws IOException {
+        assertNestedLeafArrayRoundTrip(IndexVersion.current(), leafType, doc, expected);
+    }
+
+    private void assertNestedLeafArrayRoundTrip(
+        IndexVersion version,
+        String leafType,
+        CheckedConsumer<XContentBuilder, IOException> doc,
+        String expected
+    ) throws IOException {
         Settings settings = Settings.builder().put(IndexSettings.MODE.getKey(), IndexMode.COLUMNAR.getName()).build();
-        MapperService mapperService = createMapperService(settings, mapping(b -> {
+        MapperService mapperService = createMapperService(version, settings, mapping(b -> {
             b.startObject("comments");
             {
                 b.field("type", "nested");
@@ -1345,6 +1364,15 @@ public class ObjectMapperTests extends MapperServiceTestCase {
 
     public void testStrictColumnarModesNestedLeafArrayWithNulls() throws Exception {
         assertNestedLeafArrayRoundTrip("long", b -> {
+            b.startArray("comments");
+            b.startObject().startArray("v").value(50).nullValue().value(30).endArray().endObject();
+            b.endArray();
+        }, """
+            {"comments":{"v":[50,30]}}""");
+    }
+
+    public void testLegacyStrictColumnarModesNestedLeafArrayWithNulls() throws Exception {
+        assertNestedLeafArrayRoundTrip(IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_DROPS_NULL_ELEMENTS), "long", b -> {
             b.startArray("comments");
             b.startObject().startArray("v").value(50).nullValue().value(30).endArray().endObject();
             b.endArray();
@@ -1403,11 +1431,11 @@ public class ObjectMapperTests extends MapperServiceTestCase {
     public void testStrictColumnarModesAllowHeterogeneousDynamic() throws Exception {
         for (IndexMode indexMode : List.of(IndexMode.COLUMNAR, IndexMode.LOGSDB_COLUMNAR)) {
             Settings settings = Settings.builder().put(IndexSettings.MODE.getKey(), indexMode.getName()).build();
-            // Root dynamic=true, attributes dynamic=false, resource dynamic=strict
+            // Root dynamic=true, attributes dynamic=true, resource dynamic=strict
             MapperService mapperService = createMapperService(settings, mapping(b -> {
                 b.startObject("attributes");
                 {
-                    b.field("dynamic", "false");
+                    b.field("dynamic", "true");
                     b.startObject("properties");
                     b.startObject("host").field("type", "keyword").endObject();
                     b.endObject();
@@ -1430,7 +1458,7 @@ public class ObjectMapperTests extends MapperServiceTestCase {
             assertNotNull(mapperService.fieldType("resource.service"));
             // Prefix→dynamic map is populated
             RootObjectMapper root = mapperService.mappingLookup().getMapping().getRoot();
-            assertEquals(ObjectMapper.Dynamic.FALSE, root.getPrefixProperties().get("attributes").dynamic());
+            assertEquals(ObjectMapper.Dynamic.TRUE, root.getPrefixProperties().get("attributes").dynamic());
             assertEquals(ObjectMapper.Dynamic.STRICT, root.getPrefixProperties().get("resource").dynamic());
         }
     }
@@ -1438,11 +1466,11 @@ public class ObjectMapperTests extends MapperServiceTestCase {
     public void testStrictColumnarModesHeterogeneousDynamicNestedPrefixes() throws Exception {
         for (IndexMode indexMode : List.of(IndexMode.COLUMNAR, IndexMode.LOGSDB_COLUMNAR)) {
             Settings settings = Settings.builder().put(IndexSettings.MODE.getKey(), indexMode.getName()).build();
-            // foo dynamic=false, foo.bar dynamic=true (overrides parent)
+            // foo dynamic=strict, foo.bar dynamic=true (overrides parent)
             MapperService mapperService = createMapperService(settings, mapping(b -> {
                 b.startObject("foo");
                 {
-                    b.field("dynamic", "false");
+                    b.field("dynamic", "strict");
                     b.startObject("properties");
                     b.startObject("bar");
                     {
@@ -1457,7 +1485,7 @@ public class ObjectMapperTests extends MapperServiceTestCase {
                 b.endObject();
             }));
             RootObjectMapper root = mapperService.mappingLookup().getMapping().getRoot();
-            assertEquals(ObjectMapper.Dynamic.FALSE, root.getPrefixProperties().get("foo").dynamic());
+            assertEquals(ObjectMapper.Dynamic.STRICT, root.getPrefixProperties().get("foo").dynamic());
             assertEquals(ObjectMapper.Dynamic.TRUE, root.getPrefixProperties().get("foo.bar").dynamic());
         }
     }
@@ -1475,7 +1503,7 @@ public class ObjectMapperTests extends MapperServiceTestCase {
         );
     }
 
-    public void testStrictColumnarModesAllowEnabledFalse() throws Exception {
+    public void testStrictColumnarModesDropEnabledFalse() throws Exception {
         for (IndexMode indexMode : List.of(IndexMode.COLUMNAR, IndexMode.LOGSDB_COLUMNAR)) {
             Settings settings = Settings.builder().put(IndexSettings.MODE.getKey(), indexMode.getName()).build();
             MapperService mapperService = createMapperService(settings, mapping(b -> {
@@ -1488,15 +1516,42 @@ public class ObjectMapperTests extends MapperServiceTestCase {
                 }
                 b.endObject();
             }));
-            // The disabled object is flattened away — no ObjectMapper in the tree
-            assertNull(mapperService.mappingLookup().objectMappers().get("attributes"));
-            // No children are flattened — the entire subtree is disabled.
-            assertNull("children of an enabled:false object must not appear as indexed fields", mapperService.fieldType("attributes.host"));
-            // The enabled:false prefix is captured in prefixProperties
+            assertWarnings(
+                String.format(
+                    Locale.ROOT,
+                    "[enabled: false] is not supported on object [%s] in [%s] index mode and "
+                        + "is ignored; the setting is removed from the mapping",
+                    "attributes",
+                    indexMode
+                )
+            );
+            // The setting is ignored, so the children are indexed and the mapping no longer mentions it.
+            assertNotNull(mapperService.fieldType("attributes.host"));
+            String src = mapperService.documentMapper().mappingSource().string();
+            assertFalse(src, src.contains("\"enabled\":false"));
+            RootObjectMapper root = mapperService.mappingLookup().getMapping().getRoot();
+            assertNull(root.getPrefixProperties().get("attributes"));
+        }
+    }
+
+    /** Indices created before {@code enabled: false} was ignored keep treating the object as a disabled prefix. */
+    public void testStrictColumnarOlderIndexKeepsEnabledFalse() throws Exception {
+        IndexVersion olderVersion = IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_IGNORES_ENABLED_FALSE);
+        for (IndexMode indexMode : List.of(IndexMode.COLUMNAR, IndexMode.LOGSDB_COLUMNAR)) {
+            Settings settings = Settings.builder().put(IndexSettings.MODE.getKey(), indexMode.getName()).build();
+            MapperService mapperService = createMapperService(olderVersion, settings, mapping(b -> {
+                b.startObject("attributes");
+                {
+                    b.field("enabled", false);
+                    b.startObject("properties");
+                    b.startObject("host").field("type", "keyword").endObject();
+                    b.endObject();
+                }
+                b.endObject();
+            }));
+            assertNull(mapperService.fieldType("attributes.host"));
             RootObjectMapper root = mapperService.mappingLookup().getMapping().getRoot();
             assertEquals(Boolean.FALSE, root.getPrefixProperties().get("attributes").enabled());
-            // No dynamic facet for the disabled prefix
-            assertNull(root.getPrefixProperties().get("attributes").dynamic());
         }
     }
 

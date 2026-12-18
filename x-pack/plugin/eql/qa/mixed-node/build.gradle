@@ -6,7 +6,6 @@
  */
 
 import org.elasticsearch.gradle.VersionProperties
-import org.elasticsearch.gradle.testclusters.StandaloneRestIntegTestTask
 
 apply plugin: 'elasticsearch.internal-java-rest-test'
 apply plugin: 'elasticsearch.bwc-test'
@@ -20,7 +19,7 @@ dependencies {
 
 buildParams.bwcVersions.withWireCompatible(v -> v.onOrAfter("7.10.0") &&
         v != VersionProperties.getElasticsearchVersion()) { bwcVersion, baseName ->
-    tasks.register("v${bwcVersion}#javaRestTest", StandaloneRestIntegTestTask) {
+    restTests.register("v${bwcVersion}#javaRestTest") {
         usesBwcDistribution(bwcVersion)
         systemProperty("tests.old_cluster_version", bwcVersion)
         maxParallelForks = 1

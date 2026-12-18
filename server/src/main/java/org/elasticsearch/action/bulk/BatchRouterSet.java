@@ -90,28 +90,54 @@ final class BatchRouterSet implements Releasable {
      * Returns the router set for this bulk, or {@code null} when batch indexing does not apply. When the bulk
      * carries pre-built batches, the set owns them, taken from the request; if this throws, they are released.
      *
-     * @throws IllegalStateException    if pre-built batches are present but batch indexing is not supported on this node
+     * @param batchIndexingSupported for a bulk without pre-built batches, whether items may be converted into a batch. For a bulk
+     *                               with them, whether the cluster can receive batches at all: the caller leaves the
+     *                               {@code indices.batch_indexing} setting out of it, as the batches have been built already
+     * @throws IllegalStateException    if pre-built batches are present but the cluster cannot receive them
      * @throws IllegalArgumentException if any item is not an {@link IndexRequest} carrying a source-row reference, if
      *                                  any batch is not an {@link EscfBatch}, if one batch is supplied under several
-     *                                  keys, if an item holds a row of a batch that was not supplied, or if two items
-     *                                  hold the same row of a batch
+     *                                  keys, if an item holds a row of a batch that was not supplied, if two items
+     *                                  hold the same row of a batch, or if a row of a batch is held by no item, beyond
+     *                                  one row for each item that had already failed and is {@code null} in the bulk
      */
     @Nullable
     static BatchRouterSet create(BulkRequest bulkRequest, boolean batchIndexingSupported, Recycler<BytesRef> recycler) {
+        return create(bulkRequest, batchIndexingSupported, false, recycler);
+    }
+
+    /**
+     * As {@link #create(BulkRequest, boolean, Recycler)}, where {@code floatArrayColumns} says whether the encoders of x-content
+     * items may keep float vector elements in 4-byte children (see {@link BulkBatchEncoders#ESCF_FLOAT_ARRAY_COLUMN}).
+     */
+    @Nullable
+    static BatchRouterSet create(
+        BulkRequest bulkRequest,
+        boolean batchIndexingSupported,
+        boolean floatArrayColumns,
+        Recycler<BytesRef> recycler
+    ) {
         if (bulkRequest.hasPreBuiltBatches() == false) {
-            BatchModeRouter xContentRouter = BatchModeRouter.createForXContent(bulkRequest, batchIndexingSupported, recycler);
+            BatchModeRouter xContentRouter = BatchModeRouter.createForXContent(
+                bulkRequest,
+                batchIndexingSupported,
+                floatArrayColumns,
+                recycler
+            );
             return xContentRouter == null ? null : new BatchRouterSet(xContentRouter, true, null);
         }
         if (batchIndexingSupported == false) {
             throw new IllegalStateException(
-                "pre-built source batch submitted but batch indexing is not supported"
-                    + " (setting disabled, feature flag off, or mixed-version cluster)"
+                "pre-built source batches cannot be indexed because at least one node in the cluster is too old to receive them"
             );
         }
         Map<String, SourceBatch> provided = bulkRequest.takePreBuiltBatches();
         boolean success = false;
         try {
             for (DocWriteRequest<?> request : bulkRequest.requests()) {
+                if (request == null) {
+                    // an item that already failed, when the index it needed could not be created or rolled over
+                    continue;
+                }
                 if (request instanceof IndexRequest indexRequest) {
                     if (indexRequest.indexSource().hasSourceRow() == false) {
                         throw new IllegalArgumentException(
@@ -187,19 +213,33 @@ final class BatchRouterSet implements Releasable {
     }
 
     /**
-     * Checks the rows that the items hold: each is in one of the batches supplied, and no row is held by two items. A row
-     * is the document of one item, so either would be a mistake of the producer, which would otherwise show up later as
-     * one item losing its timestamp to another, or being rejected when it is routed.
+     * Checks the rows that the items hold: each is in one of the batches supplied, no row is held by two items, and every
+     * row of every batch is held by an item. A row is the document of one item, so each of these would be a mistake of the
+     * producer, which would otherwise show up later as one item losing its timestamp to another, being rejected when it is
+     * routed, or, for a row without an item, as the row being discarded without any item failing.
      *
-     * <p>A row that is out of range is left to be rejected when it is routed.
+     * <p>The last of these can only be checked here, before any item is dropped: once the bulk is being routed, the rows
+     * that no item holds are indistinguishable from the rows of the items that were dropped, which are discarded on purpose.
+     * The bitsets that record the rows held are needed for the check of duplicates anyway, so it costs a comparison of their
+     * cardinality with the row count of each batch.
+     *
+     * <p>A row that is out of range is left to be rejected when it is routed. The batch it is in is not checked for rows without
+     * an item, as the rows that the item was meant to hold are likely among them, which is reported when it is routed; the
+     * other batches are.
      *
      * @param requests the items of the bulk, each an {@link IndexRequest} with a source row
-     * @throws IllegalArgumentException if an item holds a row of a batch that was not supplied, or if two items hold the
-     *                                  same row of a batch
+     * @throws IllegalArgumentException if an item holds a row of a batch that was not supplied, if two items hold the
+     *                                  same row of a batch, or if a row of a batch is held by no item
      */
     private static void validateItemRows(List<DocWriteRequest<?>> requests, BatchRouterSet set) {
         Map<BatchModeRouter, BitSet> rowsTaken = new HashMap<>();
+        Set<BatchModeRouter> routersWithRowOutOfRange = null;
+        int itemsThatAlreadyFailed = 0;
         for (DocWriteRequest<?> request : requests) {
+            if (request == null) {
+                itemsThatAlreadyFailed++;
+                continue;
+            }
             final var indexSource = ((IndexRequest) request).indexSource();
             final var router = set.routersByBatch.get(indexSource.sourceBatch());
             if (router == null) {
@@ -216,7 +256,66 @@ final class BatchRouterSet implements Releasable {
                     );
                 }
                 taken.set(row);
+            } else {
+                if (routersWithRowOutOfRange == null) {
+                    routersWithRowOutOfRange = Collections.newSetFromMap(new IdentityHashMap<>());
+                }
+                routersWithRowOutOfRange.add(router);
             }
+        }
+        checkEveryRowIsHeld(rowsTaken, routersWithRowOutOfRange, itemsThatAlreadyFailed, set);
+    }
+
+    /**
+     * Checks that every row of every batch of {@code set} is held by an item, given the rows {@code rowsTaken} by the items.
+     * A batch in {@code routersWithRowOutOfRange}, which an item holds an out of range row of, is left out: a row of that item
+     * is not a row without an item, but a mistake that is reported when the item is routed.
+     *
+     * <p>An item that failed before the bulk got here, because the index it needed could not be created or rolled over, has
+     * been taken out of the bulk, and the row it held is one without an item on purpose. Which row that was is no longer
+     * known, nor which batch it was a row of, so {@code itemsThatAlreadyFailed} of the rows of all the batches together may be
+     * without an item. That is weaker than the check of a bulk that lost no item: a row that the producer left without an item
+     * goes unnoticed when an item of the bulk has failed and its own row is not counted, as that of a batch that is left out.
+     *
+     * @throws IllegalArgumentException if a row of a batch is held by no item, beyond one for each item that already failed
+     */
+    private static void checkEveryRowIsHeld(
+        Map<BatchModeRouter, BitSet> rowsTaken,
+        @Nullable Set<BatchModeRouter> routersWithRowOutOfRange,
+        int itemsThatAlreadyFailed,
+        BatchRouterSet set
+    ) {
+        int rowsWithoutAnItem = 0;
+        for (BatchModeRouter router : set.routersByBatch.values()) {
+            if (routersWithRowOutOfRange != null && routersWithRowOutOfRange.contains(router)) {
+                continue;
+            }
+            BitSet taken = rowsTaken.get(router);
+            int held = taken == null ? 0 : taken.cardinality();
+            int rows = router.source().docCount();
+            rowsWithoutAnItem += rows - held;
+            if (itemsThatAlreadyFailed == 0 && held != rows) {
+                throw new IllegalArgumentException(
+                    "the pre-built batch for ["
+                        + router.indexAbstractionName
+                        + "] has "
+                        + rows
+                        + " rows but items hold only "
+                        + held
+                        + " of them; every row of a pre-built batch needs an item, and the first without one is row "
+                        + (taken == null ? 0 : taken.nextClearBit(0))
+                );
+            }
+        }
+        if (rowsWithoutAnItem > itemsThatAlreadyFailed) {
+            // which of the rows are those of the items that failed is not known, so no batch or row can be named
+            throw new IllegalArgumentException(
+                "the pre-built batches of the bulk have "
+                    + rowsWithoutAnItem
+                    + " rows that no item holds, but only "
+                    + itemsThatAlreadyFailed
+                    + " of its items failed before it was routed; every other row of a pre-built batch needs an item"
+            );
         }
     }
 

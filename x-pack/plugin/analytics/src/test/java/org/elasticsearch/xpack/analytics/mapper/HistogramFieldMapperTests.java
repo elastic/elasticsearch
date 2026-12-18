@@ -109,6 +109,18 @@ public class HistogramFieldMapperTests extends MapperTestCase {
         assertThat(doc.rootDoc().getField("field"), notNullValue());
     }
 
+    /** What {@link HistogramEscfSchema#write} writes is a histogram for this mapper, wherever it was written to. */
+    public void testParseWhatTheEscfSchemaWrites() throws Exception {
+        DocumentMapper mapper = createDocumentMapper(fieldMapping(this::minimalMapping));
+        // The arrays are longer than the histogram
+        long[] valueBits = { Double.doubleToRawLongBits(2), Double.doubleToRawLongBits(3.5), 99 };
+        long[] counts = { 1, 4, 99 };
+        for (SourceToParse source : sourcesOfWrittenObject("field", sink -> HistogramEscfSchema.write(sink, valueBits, counts, 2))) {
+            ParsedDocument doc = mapper.parse(source);
+            assertThat(doc.rootDoc().getField("field"), notNullValue());
+        }
+    }
+
     public void testParseArrayValue() throws Exception {
         DocumentMapper mapper = createDocumentMapper(fieldMapping(this::minimalMapping));
         Exception e = expectThrows(DocumentParsingException.class, () -> mapper.parse(source(b -> {

@@ -68,7 +68,6 @@ import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.IndexVersion;
 import org.elasticsearch.index.IndexVersions;
 import org.elasticsearch.index.IndexingPressure;
-import org.elasticsearch.index.SliceIndexing;
 import org.elasticsearch.index.VersionType;
 import org.elasticsearch.index.mapper.SeqNoFieldMapper;
 import org.elasticsearch.indices.SystemIndexDescriptorUtils;
@@ -181,6 +180,7 @@ public class TransportBulkActionTests extends ESTestCase {
                 },
                 TransportBulkActionTests.this.threadPool::relativeTimeInNanos,
                 FailureStoreMetrics.NOOP,
+                TimeSeriesRoutingMetrics.NOOP,
                 DataStreamFailureStoreSettings.create(clusterSettings),
                 new FeatureService(List.of()) {
                     @Override
@@ -394,7 +394,6 @@ public class TransportBulkActionTests extends ESTestCase {
     }
 
     public void testRequireSliceRoutingWhenSliceEnabled() {
-        assumeTrue("slice indexing feature flag must be enabled", SliceIndexing.SLICE_FEATURE_FLAG.isEnabled());
         var request = new IndexRequest("idx").id("1");
         var indexAbstraction = mock(IndexAbstraction.class);
         var writeIndex = new Index("idx-000001", "uuid");
@@ -412,7 +411,6 @@ public class TransportBulkActionTests extends ESTestCase {
     }
 
     public void testRequireSliceRoutingWhenSliceEnabledAndRoutingProvided() {
-        assumeTrue("slice indexing feature flag must be enabled", SliceIndexing.SLICE_FEATURE_FLAG.isEnabled());
         var request = new IndexRequest("idx").id("1").routing("s1");
         var indexAbstraction = mock(IndexAbstraction.class);
         var writeIndex = new Index("idx-000001", "uuid");
@@ -431,7 +429,6 @@ public class TransportBulkActionTests extends ESTestCase {
     }
 
     public void testRequireSliceRoutingWhenSliceEnabledAndSliceProvided() {
-        assumeTrue("slice indexing feature flag must be enabled", SliceIndexing.SLICE_FEATURE_FLAG.isEnabled());
         var request = new IndexRequest("idx").id("1").routing("s1").setRoutingFromSlice(true);
         var indexAbstraction = mock(IndexAbstraction.class);
         var writeIndex = new Index("idx-000001", "uuid");
@@ -445,7 +442,6 @@ public class TransportBulkActionTests extends ESTestCase {
     }
 
     public void testSliceProvenanceRejectedWhenSliceSettingDisabled() {
-        assumeTrue("slice indexing feature flag must be enabled", SliceIndexing.SLICE_FEATURE_FLAG.isEnabled());
         var request = new IndexRequest("idx").id("1").routing("s1").setRoutingFromSlice(true);
         var indexAbstraction = mock(IndexAbstraction.class);
         var writeIndex = new Index("idx-000001", "uuid");
@@ -463,7 +459,6 @@ public class TransportBulkActionTests extends ESTestCase {
     }
 
     public void testRoutingAllowedWhenSliceSettingDisabledAndNoSliceProvenance() {
-        assumeTrue("slice indexing feature flag must be enabled", SliceIndexing.SLICE_FEATURE_FLAG.isEnabled());
         var request = new IndexRequest("idx").id("1").routing("s1").setRoutingFromSlice(false);
         var indexAbstraction = mock(IndexAbstraction.class);
         var writeIndex = new Index("idx-000001", "uuid");
@@ -477,7 +472,6 @@ public class TransportBulkActionTests extends ESTestCase {
     }
 
     public void testDeleteSliceProvenanceRejectedWhenSliceSettingDisabled() {
-        assumeTrue("slice indexing feature flag must be enabled", SliceIndexing.SLICE_FEATURE_FLAG.isEnabled());
         var request = new DeleteRequest("idx").id("1").routing("s1").setRoutingFromSlice(true);
         var indexAbstraction = mock(IndexAbstraction.class);
         var writeIndex = new Index("idx-000001", "uuid");
@@ -495,7 +489,6 @@ public class TransportBulkActionTests extends ESTestCase {
     }
 
     public void testDeleteRoutingAllowedWhenSliceSettingDisabledAndNoSliceProvenance() {
-        assumeTrue("slice indexing feature flag must be enabled", SliceIndexing.SLICE_FEATURE_FLAG.isEnabled());
         var request = new DeleteRequest("idx").id("1").routing("s1").setRoutingFromSlice(false);
         var indexAbstraction = mock(IndexAbstraction.class);
         var writeIndex = new Index("idx-000001", "uuid");
@@ -781,18 +774,16 @@ public class TransportBulkActionTests extends ESTestCase {
     }
 
     public void testPreBuiltBatchReleasedWhenRouterRejects() {
-        // the kill switch defaults to the feature flag state, so turn it off to make batch indexing unsupported
-        clusterService.getClusterSettings()
-            .applySettings(Settings.builder().put(BatchIndexingEnabled.BATCH_INDEXING.getKey(), false).build());
+        // CloseCountingBatch is not an EscfBatch, which the router set rejects
         BulkRequestTests.CloseCountingBatch batch = new BulkRequestTests.CloseCountingBatch();
         BulkRequest bulkRequest = preBuiltBatchBulkRequest(batch, null);
 
         var e = safeAwaitFailure(
-            IllegalStateException.class,
+            IllegalArgumentException.class,
             BulkResponse.class,
             l -> ActionTestUtils.execute(bulkAction, null, bulkRequest, l)
         );
-        assertThat(e.getMessage(), containsString("batch indexing is not supported"));
+        assertThat(e.getMessage(), containsString("must be an EscfBatch"));
         assertThat(batch.closeCount.get(), equalTo(1));
     }
 

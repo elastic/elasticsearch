@@ -28,6 +28,7 @@ import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 public class EscfBatchScattererTests extends ESTestCase {
 
@@ -192,18 +193,71 @@ public class EscfBatchScattererTests extends ESTestCase {
         }
     }
 
+    /**
+     * Float vector arrays kept in a 4-byte FLOAT child scatter into partitions that keep that child, with the same values,
+     * including a partition that only gets absent and empty rows.
+     */
+    public void testFloatArrays() throws IOException {
+        List<BytesReference> docs = List.of(
+            json("{\"vec\":[0.1,-2.5]}"),
+            json("{\"vec\":[3.25,0]}"),
+            json("{\"i\":1}"),
+            json("{\"vec\":[]}"),
+            json("{\"vec\":[1e-3,7]}")
+        );
+        try (EscfBatch source = encode(docs, Set.of("vec"))) {
+            int[] selectors = { 0, 1, 2, 2, 0 };
+            EscfBatch[] parts = scatter(source, selectors, 3);
+            try {
+                assertRoundTripRows(source, selectors, parts);
+                for (EscfBatch part : parts) {
+                    assertEquals(EscfColumnKind.FLOAT, column(part, "vec").leafValueKind());
+                }
+                assertArrayEquals(new float[] { 0.1f, -2.5f }, column(parts[0], "vec").numericArrayAsFloats(0, 2), 0f);
+                assertArrayEquals(new float[] { 1e-3f, 7f }, column(parts[0], "vec").numericArrayAsFloats(1, 2), 0f);
+                assertArrayEquals(new float[] { 3.25f, 0f }, column(parts[1], "vec").numericArrayAsFloats(0, 2), 0f);
+            } finally {
+                closeAll(parts);
+            }
+        }
+    }
+
     public void testLexicalForms() throws IOException {
-        List<BytesReference> docs = List.of(json("{\"d\":-1.90}"), json("{\"d\":3.14}"), json("{\"d\":7.50}"), json("{\"u\":null}"));
+        List<BytesReference> docs = List.of(
+            json("{\"d\":-1.90,\"a\":[12.40,1.90]}"),
+            json("{\"d\":3.14,\"a\":[2.5,0.10]}"),
+            json("{\"d\":7.50,\"a\":[3.25]}"),
+            json("{\"u\":null}")
+        );
         try (EscfBatch source = encode(docs)) {
             assertEquals(EscfColumnKind.DOUBLE, columnKind(source, "d"));
+            assertEquals(EscfColumnKind.ARRAY, columnKind(source, "a"));
             int[] selectors = { 0, 1, 0, 1 };
             EscfBatch[] parts = scatter(source, selectors, 2);
             try {
                 assertRoundTripRows(source, selectors, parts);
                 assertEquals(List.of("-1.90", "7.50"), spellings(parts[0], "d"));
                 assertEquals(List.of("3.14"), spellings(parts[1], "d"));
+                // 3.25 has no stored spelling and follows two elements that have one
+                assertEquals(List.of("12.40", "1.90", "3.25"), spellings(parts[0], "a"));
+                // 2.5 has no stored spelling and comes before the first element that has one
+                assertEquals(List.of("2.5", "0.10"), spellings(parts[1], "a"));
             } finally {
                 closeAll(parts);
+            }
+
+            // A slice that starts at the second document: its first array element is the third element of the child.
+            EscfBatch slice = (EscfBatch) source.slice(1, 4);
+            int[] sliceSelectors = { 1, 0, 1 };
+            EscfBatch[] sliceParts = scatter(slice, sliceSelectors, 2);
+            try {
+                assertRoundTripRows(slice, sliceSelectors, sliceParts);
+                assertEquals(List.of("7.50"), spellings(sliceParts[0], "d"));
+                assertEquals(List.of("3.14"), spellings(sliceParts[1], "d"));
+                assertEquals(List.of("3.25"), spellings(sliceParts[0], "a"));
+                assertEquals(List.of("2.5", "0.10"), spellings(sliceParts[1], "a"));
+            } finally {
+                closeAll(sliceParts);
             }
         }
     }
@@ -650,8 +704,13 @@ public class EscfBatchScattererTests extends ESTestCase {
      * Encode {@code sources} via a MockPageCacheRecycler-backed encoder so pages are leak-tracked.
      */
     private static EscfBatch encode(List<BytesReference> sources) throws IOException {
+        return encode(sources, Set.of());
+    }
+
+    /** As {@link #encode(List)}, keeping the elements of the arrays at {@code floatElementPaths} in 4-byte FLOAT children. */
+    private static EscfBatch encode(List<BytesReference> sources, Set<String> floatElementPaths) throws IOException {
         Recycler<BytesRef> recycler = new BytesRefRecycler(new MockPageCacheRecycler(Settings.EMPTY));
-        try (EscfEncoder encoder = new EscfEncoder(recycler)) {
+        try (EscfEncoder encoder = new EscfEncoder(recycler, true, floatElementPaths, true)) {
             for (BytesReference source : sources) {
                 encoder.addDocument(source, XContentType.JSON, 0);
             }
@@ -675,9 +734,13 @@ public class EscfBatchScattererTests extends ESTestCase {
      * Paths use dot notation matching the schema's full path representation.
      */
     private static byte columnKind(EscfBatch batch, String path) {
+        return column(batch, path).kind();
+    }
+
+    private static EscfColumn column(EscfBatch batch, String path) {
         for (int c = 0; c < batch.columnCount(); c++) {
             if (path.equals(batch.schema().getFullPath(c))) {
-                return batch.column(c).kind();
+                return batch.column(c);
             }
         }
         throw new AssertionError("Column '" + path + "' not found in batch with " + batch.columnCount() + " columns");

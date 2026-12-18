@@ -47,6 +47,9 @@ import org.elasticsearch.core.CheckedConsumer;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.env.Environment;
 import org.elasticsearch.env.TestEnvironment;
+import org.elasticsearch.escf.EscfBatch;
+import org.elasticsearch.escf.EscfColumnBatchBuilder;
+import org.elasticsearch.escf.EscfObjectColumns;
 import org.elasticsearch.features.NodeFeature;
 import org.elasticsearch.index.Index;
 import org.elasticsearch.index.IndexMode;
@@ -90,6 +93,9 @@ import org.elasticsearch.search.sort.BucketedSort;
 import org.elasticsearch.search.sort.BucketedSort.ExtraData;
 import org.elasticsearch.search.sort.SortAndFormats;
 import org.elasticsearch.search.sort.SortBuilder;
+import org.elasticsearch.sourcebatch.KeyValueWriter;
+import org.elasticsearch.sourcebatch.ObjectFieldSink;
+import org.elasticsearch.sourcebatch.SourceRowToXContent;
 import org.elasticsearch.telemetry.TelemetryLogResourceProvider;
 import org.elasticsearch.telemetry.TelemetryProvider;
 import org.elasticsearch.test.FieldMaskingReader;
@@ -115,6 +121,7 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.function.BooleanSupplier;
+import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.LongSupplier;
 import java.util.function.Predicate;
@@ -608,6 +615,34 @@ public abstract class MapperServiceTestCase extends FieldTypeTestCase {
      */
     protected static SourceToParse source(String source) {
         return new SourceToParse("1", new BytesArray(source), XContentType.JSON);
+    }
+
+    /**
+     * Builds the documents whose {@code field} is the object that {@code writer} writes: one where the object went to a column
+     * for each of its fields, and one where it went into the payload of an object. Both are read back from the batch they were
+     * written to, so they are what a mapper gets on the row path.
+     */
+    protected static List<SourceToParse> sourcesOfWrittenObject(String field, Consumer<ObjectFieldSink> writer) throws IOException {
+        List<SourceToParse> sources = new ArrayList<>();
+        try (EscfColumnBatchBuilder builder = new EscfColumnBatchBuilder()) {
+            EscfObjectColumns columns = builder.objectColumns(field);
+            columns.row(0);
+            writer.accept(columns);
+            columns.row(1);
+            KeyValueWriter payload = KeyValueWriter.forObjectPayload();
+            writer.accept(payload);
+            columns.whole().addKeyValue(payload.toBytes());
+            builder.commitRows(2);
+            try (EscfBatch batch = builder.build()) {
+                for (int row = 0; row < batch.docCount(); row++) {
+                    try (XContentBuilder json = JsonXContent.contentBuilder()) {
+                        SourceRowToXContent.writeRow(batch.row(row), batch.schema(), json);
+                        sources.add(new SourceToParse("1", BytesReference.bytes(json), XContentType.JSON));
+                    }
+                }
+            }
+        }
+        return sources;
     }
 
     /**

@@ -1,0 +1,5 @@
+area: Distributed
+issues: []
+pr: 168485
+summary: Reset buffer on failed refill in `BlobCacheBufferedIndexInput`
+type: bug

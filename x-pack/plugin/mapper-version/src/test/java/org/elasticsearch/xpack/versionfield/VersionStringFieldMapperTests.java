@@ -9,18 +9,26 @@ package org.elasticsearch.xpack.versionfield;
 
 import org.apache.lucene.index.DocValuesType;
 import org.apache.lucene.index.IndexOptions;
+import org.apache.lucene.index.IndexWriter;
 import org.apache.lucene.index.IndexableField;
 import org.apache.lucene.index.IndexableFieldType;
 import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.bytes.BytesReference;
+import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.core.Tuple;
+import org.elasticsearch.index.IndexMode;
+import org.elasticsearch.index.IndexSettings;
+import org.elasticsearch.index.IndexVersion;
+import org.elasticsearch.index.IndexVersions;
 import org.elasticsearch.index.mapper.DocumentMapper;
 import org.elasticsearch.index.mapper.DocumentParsingException;
 import org.elasticsearch.index.mapper.MappedFieldType;
+import org.elasticsearch.index.mapper.MapperService;
 import org.elasticsearch.index.mapper.MapperTestCase;
 import org.elasticsearch.index.mapper.ParsedDocument;
 import org.elasticsearch.index.mapper.SourceToParse;
 import org.elasticsearch.plugins.Plugin;
+import org.elasticsearch.test.index.IndexVersionUtils;
 import org.elasticsearch.xcontent.XContentBuilder;
 import org.elasticsearch.xcontent.XContentFactory;
 import org.elasticsearch.xcontent.XContentType;
@@ -33,6 +41,8 @@ import java.util.Comparator;
 import java.util.List;
 import java.util.stream.Collectors;
 
+import static org.hamcrest.Matchers.containsString;
+import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
 
 public class VersionStringFieldMapperTests extends MapperTestCase {
@@ -144,6 +154,37 @@ public class VersionStringFieldMapperTests extends MapperTestCase {
         );
     }
 
+    public void testColumnarKeepsArrayOrder() throws IOException {
+        MapperService mapperService = columnarMapperService(IndexVersions.COLUMNAR_VERSION_AND_POINT_ARRAY_ORDER);
+        assertThat(mapperService.documentMapper().mappers().getMapper("field").getOffsetFieldName(), equalTo("field.offsets"));
+        assertThat(
+            syntheticSource(mapperService, b -> b.array("field", "9.6.2", "4.8.7", "4.8.7", "1.2.7")),
+            equalTo("{\"field\":[\"9.6.2\",\"4.8.7\",\"4.8.7\",\"1.2.7\"]}")
+        );
+    }
+
+    /**
+     * An index created before {@link IndexVersions#COLUMNAR_VERSION_AND_POINT_ARRAY_ORDER} keeps returning the values sorted and
+     * deduplicated.
+     */
+    public void testColumnarBeforeArrayOrderSortsValues() throws IOException {
+        MapperService mapperService = columnarMapperService(
+            IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_VERSION_AND_POINT_ARRAY_ORDER)
+        );
+        assertNull(mapperService.documentMapper().mappers().getMapper("field").getOffsetFieldName());
+        ParsedDocument doc = mapperService.documentMapper().parse(source(b -> b.array("field", "9.6.2", "4.8.7", "4.8.7", "1.2.7")));
+        assertThat(doc.rootDoc().getFields("field.offsets"), empty());
+        assertThat(
+            syntheticSource(mapperService, b -> b.array("field", "9.6.2", "4.8.7", "4.8.7", "1.2.7")),
+            equalTo("{\"field\":[\"1.2.7\",\"4.8.7\",\"9.6.2\"]}")
+        );
+    }
+
+    private MapperService columnarMapperService(IndexVersion version) throws IOException {
+        Settings settings = Settings.builder().put(IndexSettings.MODE.getKey(), IndexMode.COLUMNAR.getName()).build();
+        return createMapperService(version, settings, fieldMapping(this::minimalMapping));
+    }
+
     @Override
     protected String generateRandomInputValue(MappedFieldType ft) {
         return VersionStringTestUtils.randomVersionString();
@@ -212,5 +253,12 @@ public class VersionStringFieldMapperTests extends MapperTestCase {
     @Override
     protected Object[] getThreeSampleValues() {
         return new Object[] { "1.0.0", "2.0.0", "3.0.0" };
+    }
+
+    public void testImmenseInvalidVersionIsRejected() throws IOException {
+        DocumentMapper mapper = createDocumentMapper(fieldMapping(this::minimalMapping));
+        String value = "not-a-version-" + randomAlphanumericOfLength(IndexWriter.MAX_TERM_LENGTH);
+        DocumentParsingException e = expectThrows(DocumentParsingException.class, () -> mapper.parse(source(b -> b.field("field", value))));
+        assertThat(e.getCause().getMessage(), containsString("immense term in field=\"field\""));
     }
 }

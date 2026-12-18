@@ -51,6 +51,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -84,7 +85,9 @@ public class StreamingLookupFromIndexOperator implements Operator {
     // State
     private final AtomicLong batchIdGenerator = new AtomicLong(0);
     private final Map<Long, PendingJoin> activeBatches = new HashMap<>();
-    private BidirectionalBatchExchangeClient client;
+    // volatile: the exchange handlers read it on transport threads
+    private volatile BidirectionalBatchExchangeClient client;
+    private final AtomicBoolean serverCpuNanosAdded = new AtomicBoolean();
     private final AtomicReference<Exception> failure = new AtomicReference<>();
 
     private volatile boolean finished = false;
@@ -286,13 +289,35 @@ public class StreamingLookupFromIndexOperator implements Operator {
 
     private void handleBatchExchangeSuccess() {
         logger.debug("Batch exchange completed successfully");
+        addServerCpuNanos();
         driverContext.removeAsyncAction();
+    }
+
+    /**
+     * Bills the thread CPU time of the lookup drivers to this driver. Runs once, before the async action that lets this
+     * driver finish is removed. On success the exchange is over. On failure, such as an operator closed early, it waits
+     * for every worker to answer: a failed or cancelled lookup driver reports the CPU time it used before that.
+     */
+    private void addServerCpuNanos() {
+        // A success and a failure of the exchange can both be reported when they race: count the CPU once.
+        if (client != null && serverCpuNanosAdded.compareAndSet(false, true)) {
+            driverContext.addRemoteCpuNanos(client.cpuNanos());
+        }
     }
 
     private void handleBatchExchangeFailure(Exception e) {
         BidirectionalBatchExchangeBase.logExchangeFailure(logger, Level.ERROR, true, e, "Batch exchange failed", e);
         failure.set(e);
-        driverContext.removeAsyncAction();
+        if (client == null) {
+            driverContext.removeAsyncAction();
+            return;
+        }
+        // The first failure can come from closing the operator early, such as when a LIMIT is done, before the lookup
+        // drivers have answered. Keep the driver from finishing until they have, so their CPU time is billed.
+        client.whenAllWorkersCompleted(ActionListener.running(() -> {
+            addServerCpuNanos();
+            driverContext.removeAsyncAction();
+        }));
     }
 
     @Override
@@ -704,6 +729,13 @@ public class StreamingLookupFromIndexOperator implements Operator {
         processEndNanos = System.nanoTime();
         closed = true;
 
+        if (client != null) {
+            // Batches still active here are not needed any more: the driver closes this operator early once a
+            // downstream operator such as LIMIT has finished, or when it is cancelled or another operator failed.
+            for (long batchId : activeBatches.keySet()) {
+                client.markBatchAbandoned(batchId);
+            }
+        }
         cleanupBatchResources();
 
         if (client != null) {

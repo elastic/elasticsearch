@@ -57,6 +57,7 @@ $$$built-in-roles-editor$$$ `editor`
     * This role provides read access to any index that is not prefixed with a dot.
     * This role automatically grants full access to new {{kib}} features as soon as they are released.
     * Some {{kib}} features may also require creation or write access to data indices. {{ml-cap}} {{dfanalytics-jobs}} is an example. For such features those privileges must be defined in a separate role.
+    * This role doesn't grant access to remote indices when the connection to the remote cluster uses API key based authentication. To read remote data, assign an additional role with `remote_indices` privileges on the local cluster. Refer to [Migrate from certificate to API key authentication](docs-content://deploy-manage/remote-clusters/remote-clusters-migrate.md#remote-clusters-migration-reconnect).
 
     ::::
 
@@ -169,6 +170,7 @@ $$$built-in-roles-viewer$$$ `viewer`
     ::::{note}
     * This role provides read access to any index that is not prefixed with a dot.
     * This role automatically grants read-only access to new {{kib}} features as soon as they are available.
+    * This role doesn't grant access to remote indices when the connection to the remote cluster uses API key based authentication. To read remote data, assign an additional role with `remote_indices` privileges on the local cluster. Refer to [Migrate from certificate to API key authentication](docs-content://deploy-manage/remote-clusters/remote-clusters-migrate.md#remote-clusters-migration-reconnect).
 
     ::::
 

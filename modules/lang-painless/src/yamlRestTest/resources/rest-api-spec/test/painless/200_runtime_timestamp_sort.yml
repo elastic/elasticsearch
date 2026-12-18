@@ -1,0 +1,58 @@
+---
+"Ascending sort on a runtime @timestamp on an index sorted by descending @timestamp":
+  - do:
+      indices.create:
+        index: test
+        body:
+          settings:
+            number_of_shards: 1
+            number_of_replicas: 0
+            index.sort.field: "@timestamp"
+            index.sort.order: desc
+          mappings:
+            _data_stream_timestamp:
+              enabled: true
+            properties:
+              "@timestamp":
+                type: date
+                format: epoch_millis
+              rank:
+                type: long
+
+  - do:
+      bulk:
+        index: test
+        refresh: true
+        body:
+          - '{"index": {"_id": "1"}}'
+          - '{"@timestamp": 1, "rank": 2}'
+          - '{"index": {"_id": "2"}}'
+          - '{"@timestamp": 2, "rank": 1}'
+          - '{"index": {"_id": "3"}}'
+          - '{"@timestamp": 3, "rank": 0}'
+          - '{"index": {"_id": "4"}}'
+          - '{"@timestamp": 4, "rank": 3}'
+
+  - do:
+      indices.forcemerge:
+        index: test
+        max_num_segments: 1
+
+  - do:
+      search:
+        index: test
+        body:
+          query:
+            match_all: {}
+          runtime_mappings:
+            "@timestamp":
+              type: long
+              script:
+                source: "emit(doc['rank'].value)"
+          sort:
+            - "@timestamp": asc
+          size: 1
+
+  - length: { hits.hits: 1 }
+  - match: { hits.hits.0._id: "3" }
+  - match: { hits.hits.0.sort.0: 0 }

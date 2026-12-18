@@ -8,7 +8,10 @@
 package org.elasticsearch.xpack.esql.optimizer.promql;
 
 import org.apache.lucene.util.BytesRef;
+import org.elasticsearch.TransportVersion;
 import org.elasticsearch.index.IndexMode;
+import org.elasticsearch.test.TransportVersionUtils;
+import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
 import org.elasticsearch.xpack.esql.analysis.UnmappedResolution;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
@@ -16,34 +19,43 @@ import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.FoldContext;
 import org.elasticsearch.xpack.esql.core.expression.Literal;
 import org.elasticsearch.xpack.esql.core.expression.MetadataAttribute;
+import org.elasticsearch.xpack.esql.core.expression.TimeSeriesMetadataAttribute;
 import org.elasticsearch.xpack.esql.core.expression.UnresolvedAttribute;
 import org.elasticsearch.xpack.esql.core.expression.predicate.regex.RegexMatch;
 import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.core.type.DateEsField;
 import org.elasticsearch.xpack.esql.core.type.EsField;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.LastOverTime;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.PromqlHistogramQuantile;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.Sum;
 import org.elasticsearch.xpack.esql.expression.function.scalar.string.StartsWith;
 import org.elasticsearch.xpack.esql.expression.function.scalar.string.regex.RLike;
+import org.elasticsearch.xpack.esql.expression.function.scalar.string.regex.Re2Like;
+import org.elasticsearch.xpack.esql.expression.function.scalar.timeseries.AbstractTimeSeriesMetadataFunction;
 import org.elasticsearch.xpack.esql.expression.predicate.logical.Not;
 import org.elasticsearch.xpack.esql.expression.predicate.nulls.IsNull;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.Equals;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.In;
-import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.NotEquals;
 import org.elasticsearch.xpack.esql.index.EsIndex;
 import org.elasticsearch.xpack.esql.index.IndexProperties;
+import org.elasticsearch.xpack.esql.optimizer.LogicalPlanOptimizer;
 import org.elasticsearch.xpack.esql.plan.logical.Aggregate;
 import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
 import org.elasticsearch.xpack.esql.plan.logical.Filter;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.TimeSeriesAggregate;
+import org.elasticsearch.xpack.esql.plan.logical.TopNBy;
 
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.TEST_CFG;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.as;
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.logicalOptimizerContext;
+import static org.hamcrest.Matchers.allOf;
 import static org.hamcrest.Matchers.containsInAnyOrder;
 import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
@@ -82,6 +94,84 @@ public class PromqlPlanSelectorTests extends AbstractPromqlPlanOptimizerTests {
         var plan = planPromqlMetricNamedLabel("PROMQL index=metrics step=30s result=(sum by (name) (container_cpu_usage_seconds_total))");
         assertThat(outputColumns(plan), equalTo(List.of("result", "step")));
         assertThat(groupingKeyNames(plan), not(hasItem("name")));
+    }
+
+    /**
+     * A {@code by} of a reduction naming a label that collides with a metric field ranks within one partition: the
+     * partition is no grouping key of the aggregate below, which would rank each series by its own value.
+     */
+    public void testReductionByMetricNamedLabelIsOnePartition() {
+        assumeTrue("Requires PROMQL_TOPK capability", EsqlCapabilities.Cap.PROMQL_TOPK.isEnabled());
+        var plan = planPromqlMetricNamedLabel(
+            "PROMQL index=metrics step=30s result=(topk by (name) (1, container_cpu_usage_seconds_total))"
+        );
+        assertThat(plan.collect(TopNBy.class), hasSize(1));
+        assertThat(groupingKeyNames(plan), not(hasItem("name")));
+        assertThat(fieldsRead(plan), not(hasItem("name")));
+    }
+
+    /**
+     * Remote write maps metrics as a passthrough above labels, so the metric {@code status} takes the bare name of the label
+     * {@code status}. A grouping and a matcher still read the label, the dimension {@code labels.status}, and a grouping
+     * outputs it under the name the query gives it, with and without the label container functions.
+     */
+    public void testLabelNamedLikeAMetricReadsTheLabel() {
+        TransportVersion old = TransportVersionUtils.getPreviousVersion(AbstractTimeSeriesMetadataFunction.ENABLE_TSMETADATA_FN);
+        for (TransportVersion version : List.of(old, TransportVersion.current())) {
+            var grouped = planLabelNamedLikeAMetric("PROMQL index=prometheus step=1m result=(sum by (status) (http_requests))", version);
+            assertThat(outputColumns(grouped), equalTo(List.of("result", "step", "status")));
+            assertThat(fieldsRead(grouped), allOf(hasItem("labels.status"), not(hasItem("status"))));
+
+            var matched = planLabelNamedLikeAMetric("PROMQL index=prometheus step=1m result=(http_requests{status=\"ok\"})", version);
+            var matcher = collectInnermostSelectorFilter(matched, Equals.class);
+            assertThat(as(matcher.left(), FieldAttribute.class).name(), equalTo("labels.status"));
+            assertThat(fieldsRead(matched), not(hasItem("status")));
+
+            var dropped = planLabelNamedLikeAMetric(
+                "PROMQL index=prometheus step=1m result=(sum without (status) (http_requests))",
+                version
+            );
+            List<String> excluded = new ArrayList<>();
+            dropped.forEachExpressionDown(TimeSeriesMetadataAttribute.class, series -> excluded.addAll(series.excludedFields()));
+            assertThat(excluded, allOf(hasItem("labels.status"), not(hasItem("status"))));
+
+            // the metric itself, selected next to the label of its name
+            var metric = planLabelNamedLikeAMetric(
+                "PROMQL index=prometheus step=1m result=(sum by (status) (status{status=\"\"}))",
+                version
+            );
+            assertThat(outputColumns(metric), equalTo(List.of("result", "step", "status")));
+            assertThat(fieldsRead(metric), allOf(hasItem("labels.status"), hasItem("status")));
+            var absent = collectInnermostSelectorFilter(metric, IsNull.class);
+            assertThat(as(absent.field(), FieldAttribute.class).name(), equalTo("labels.status"));
+        }
+    }
+
+    /**
+     * The nodes of one command naming a label that a metric shadows name one attribute, so they agree on its column: an
+     * operator between two aggregates outputs the label once, an outer aggregate regroups by the column of the inner one,
+     * and the commands after {@code PROMQL} read the label by the name the query gives it.
+     */
+    public void testLabelNamedLikeAMetricIsOneColumn() {
+        assumeTrue("PromQL vector matching is required", EsqlCapabilities.Cap.PROMQL_VECTOR_MATCHING_V0.isEnabled());
+        TransportVersion old = TransportVersionUtils.getPreviousVersion(AbstractTimeSeriesMetadataFunction.ENABLE_TSMETADATA_FN);
+        for (TransportVersion version : List.of(old, TransportVersion.current())) {
+            for (String promql : List.of(
+                "sum by (status) (http_requests) + sum by (status) (http_requests)",
+                "sum by (status) (http_requests) / on (status) sum by (status) (http_requests)",
+                "max by (status) (sum by (status, job) (http_requests))"
+            )) {
+                var plan = planLabelNamedLikeAMetric("PROMQL index=prometheus step=1m result=(" + promql + ")", version);
+                assertThat(promql, outputColumns(plan), equalTo(List.of("result", "step", "status")));
+                assertThat(promql, fieldsRead(plan), allOf(hasItem("labels.status"), not(hasItem("status"))));
+            }
+            var filtered = planLabelNamedLikeAMetric(
+                "PROMQL index=prometheus step=1m result=(sum by (status) (http_requests)) | WHERE status == \"ok\" | KEEP status, result",
+                version
+            );
+            assertThat(outputColumns(filtered), equalTo(List.of("status", "result")));
+            assertThat(fieldsRead(filtered), allOf(hasItem("labels.status"), not(hasItem("status"))));
+        }
     }
 
     public void testHistogramQuantileExplicitLeUsesOuterAggregate() {
@@ -130,25 +220,36 @@ public class PromqlPlanSelectorTests extends AbstractPromqlPlanOptimizerTests {
         assertThat(in.list().stream().map(Expression::toString).toList(), containsInAnyOrder("host-0", "host-1", "host-2"));
     }
 
+    /** A regex with a metacharacter in any alternative, a prefix included, is matched as a whole, as Prometheus parses it. */
     public void testLabelSelectorPrefix() {
-        var plan = planPromql("""
-            PROMQL index=k8s step=1m avg by (pod) (avg_over_time(network.bytes_in{pod=~"host-.*"}[5m]))
-            """);
-        assertTrue(anyFilterContains(plan, StartsWith.class));
-        assertFalse(anyFilterContains(plan, NotEquals.class));
-    }
-
-    public void testLabelSelectorProperPrefix() {
-        var plan = planPromql("""
-            PROMQL index=k8s step=1m avg(avg_over_time(network.bytes_in{pod=~"host-.+"}[1h]))
-            """);
-        assertTrue(anyFilterContains(plan, StartsWith.class));
-        assertTrue(anyFilterContains(plan, NotEquals.class));
+        for (String regex : List.of("host-.*", "host-.+", "host-.*|web")) {
+            var plan = planPromql("PROMQL index=k8s step=1m avg(avg_over_time(network.bytes_in{pod=~\"" + regex + "\"}[1h]))");
+            var re2Like = collectInnermostSelectorFilter(plan, Re2Like.class);
+            assertThat(as(re2Like.field(), FieldAttribute.class).name(), equalTo("pod"));
+            assertThat(re2Like.pattern().pattern(), equalTo(regex));
+            assertFalse(regex, anyFilterContains(plan, StartsWith.class));
+        }
     }
 
     public void testLabelSelectorRegex() {
         var plan = planPromql("PROMQL index=k8s step=1m avg(avg_over_time(network.bytes_in{pod=~\"[a-z]+\"}[1h]))");
         assertTrue(anyFilterContains(plan, RegexMatch.class));
+    }
+
+    /**
+     * A node that predates {@link Re2Like} can't read it, so a plan optimized for a cluster that has one carries the
+     * matcher as an {@link RLike} instead: a matcher both syntaxes read alike, that no selector rewrite lowers.
+     */
+    public void testLabelSelectorRegexFallsBackToRLikeForOlderNodes() {
+        var analyzed = planPromql("PROMQL index=k8s step=1m avg(avg_over_time(network.bytes_in{pod=~\"[a-z]+_total\"}[1h]))", false);
+        TransportVersion beforeRe2Like = TransportVersionUtils.getPreviousVersion(TransportVersion.fromName("esql_re2_like"));
+        var optimized = new LogicalPlanOptimizer(logicalOptimizerContext(TEST_CFG, FoldContext.small(), beforeRe2Like)).optimize(analyzed);
+        List<Expression> matches = new ArrayList<>();
+        optimized.forEachExpressionDown(RegexMatch.class, matches::add);
+        assertThat(matches, hasSize(1));
+        var rLike = as(matches.getFirst(), RLike.class);
+        assertThat(as(rLike.field(), FieldAttribute.class).name(), equalTo("pod"));
+        assertThat(rLike.pattern().pattern(), equalTo("[a-z]+_total"));
     }
 
     public void testLabelSelectorNotEquals() {
@@ -178,16 +279,25 @@ public class PromqlPlanSelectorTests extends AbstractPromqlPlanOptimizerTests {
     public void testLabelSelectorRegexNegation() {
         var plan = planPromql("PROMQL index=k8s step=1m avg(network.bytes_in{pod!~\"f.o\"})");
         var not = collectInnermostSelectorFilter(plan, Not.class);
-        var rLike = as(not.field(), RLike.class);
-        assertThat(as(rLike.field(), FieldAttribute.class).name(), equalTo("pod"));
-        assertThat(rLike.pattern().pattern(), equalTo("f.o"));
+        var re2Like = as(not.field(), Re2Like.class);
+        assertThat(as(re2Like.field(), FieldAttribute.class).name(), equalTo("pod"));
+        assertThat(re2Like.pattern().pattern(), equalTo("f.o"));
+    }
+
+    /** The regex fallback keeps the regex in RE2 syntax, where Lucene's own operators are literals. */
+    public void testLabelSelectorRegexLuceneOnlyOperatorsAreLiterals() {
+        var plan = planPromql("PROMQL index=k8s step=1m avg(network.bytes_in{pod!~\"(a<1-3>|~b&c)\"})");
+        var not = collectInnermostSelectorFilter(plan, Not.class);
+        var re2Like = as(not.field(), Re2Like.class);
+        assertThat(as(re2Like.field(), FieldAttribute.class).name(), equalTo("pod"));
+        assertThat(re2Like.pattern().pattern(), equalTo("(a<1-3>|~b&c)"));
     }
 
     public void testLabelSelectors() {
         var plan = planPromql("PROMQL index=k8s step=1m avg(network.bytes_in{pod!=\"foo\",cluster=~\"bar|baz\",region!~\"us-.*\"})");
         assertTrue(anyFilterContains(plan, Not.class));
         assertTrue(anyFilterContains(plan, In.class));
-        assertTrue(anyFilterContains(plan, StartsWith.class));
+        assertTrue(anyFilterContains(plan, Re2Like.class));
     }
 
     /**
@@ -326,6 +436,46 @@ public class PromqlPlanSelectorTests extends AbstractPromqlPlanOptimizerTests {
         );
         var analyzed = analyzerWithEnrichPolicies().addIndex(index).unmappedResolution(UnmappedResolution.NULLIFY).query(query);
         return logicalOptimizer.optimize(analyzed);
+    }
+
+    /**
+     * Plans against the layout of {@code metrics-prometheus@template} with a metric named like a label: {@code labels} and
+     * {@code metrics} are passthrough objects, the metrics one on top, so the bare name {@code status} is the metric
+     * {@code metrics.status} and the label {@code status} is the dimension {@code labels.status}.
+     */
+    private LogicalPlan planLabelNamedLikeAMetric(String query, TransportVersion minimumVersion) {
+        EsField name = dimension("__name__");
+        EsField job = dimension("job");
+        EsField statusLabel = dimension("status");
+        EsField requests = metric("http_requests", DataType.DOUBLE);
+        EsField statusMetric = metric("status", DataType.DOUBLE);
+        Map<String, EsField> labels = Map.of(name.getName(), name, job.getName(), job, statusLabel.getName(), statusLabel);
+        Map<String, EsField> metrics = Map.of(requests.getName(), requests, statusMetric.getName(), statusMetric);
+        Map<String, EsField> mapping = new HashMap<>(labels);
+        mapping.putAll(metrics);
+        mapping.put("@timestamp", DateEsField.dateEsField("@timestamp", Map.of(), true, EsField.TimeSeriesFieldType.NONE));
+        mapping.put("labels", new EsField("labels", DataType.OBJECT, labels, false, EsField.TimeSeriesFieldType.NONE));
+        mapping.put("metrics", new EsField("metrics", DataType.OBJECT, metrics, false, EsField.TimeSeriesFieldType.NONE));
+        var index = new EsIndex(
+            "prometheus",
+            mapping,
+            Map.of("prometheus", new IndexProperties(IndexMode.TIME_SERIES, 0)),
+            Map.of(),
+            Map.of()
+        );
+        var analyzed = tsAnalyzer().minimumTransportVersion(minimumVersion).addIndex(index).query(query);
+        return logicalOptimizerWithLatestVersion.optimize(analyzed);
+    }
+
+    /** The names of the fields {@code plan} reads from its source relation. */
+    private static List<String> fieldsRead(LogicalPlan plan) {
+        List<String> names = new ArrayList<>();
+        plan.forEachDown(node -> {
+            if (node instanceof EsRelation == false) {
+                node.forEachExpression(FieldAttribute.class, field -> names.add(field.name()));
+            }
+        });
+        return names;
     }
 
     private LogicalPlan planPromqlClassicHistogram(String query) {

@@ -7,7 +7,9 @@
 
 package org.elasticsearch.xpack.esql.optimizer.promql;
 
+import org.elasticsearch.TransportVersion;
 import org.elasticsearch.common.Rounding;
+import org.elasticsearch.test.TransportVersionUtils;
 import org.elasticsearch.xpack.esql.VerificationException;
 import org.elasticsearch.xpack.esql.core.expression.Alias;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
@@ -18,6 +20,7 @@ import org.elasticsearch.xpack.esql.core.expression.Literal;
 import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.Rate;
+import org.elasticsearch.xpack.esql.expression.function.scalar.timeseries.AbstractTimeSeriesMetadataFunction;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.arithmetic.Add;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.GreaterThanOrEqual;
 import org.elasticsearch.xpack.esql.parser.ParsingException;
@@ -35,6 +38,7 @@ import org.elasticsearch.xpack.esql.plan.logical.TopN;
 import org.elasticsearch.xpack.esql.plan.logical.UnpackDims;
 import org.elasticsearch.xpack.esql.plan.logical.local.EmptyLocalSupplier;
 import org.elasticsearch.xpack.esql.plan.logical.local.LocalRelation;
+import org.elasticsearch.xpack.esql.plan.logical.promql.PromqlCommand;
 
 import java.time.Duration;
 import java.time.Instant;
@@ -71,6 +75,24 @@ public class PromqlEsqlCommandTests extends AbstractPromqlPlanOptimizerTests {
     public void testPromqlExplicitOutputName() {
         var plan = planPromql("PROMQL index=k8s step=1h max_bytes=(max(network.bytes_in))");
         assertThat(plan.output().getFirst().name(), equalTo("max_bytes"));
+    }
+
+    /**
+     * The translation names the columns it derives with the label container functions under a prefix of its own. An output
+     * column of such a name would take the place of one while a node works, so it is rejected; a node without the functions
+     * derives none and keeps the name.
+     */
+    public void testOutputNameReservedForTheTranslation() {
+        String query = "PROMQL index=k8s step=1h `$prom_sig`=(max(network.bytes_in))";
+        TransportVersion old = TransportVersionUtils.getPreviousVersion(AbstractTimeSeriesMetadataFunction.ENABLE_TSMETADATA_FN);
+        assertThat(tsAnalyzer().minimumTransportVersion(old).query(query).output().getFirst().name(), equalTo("$prom_sig"));
+        TransportVersion current = TransportVersion.current();
+        if (PromqlCommand.enableTsMetaFunctions(current)) {
+            var e = expectThrows(VerificationException.class, () -> tsAnalyzer().minimumTransportVersion(current).query(query));
+            assertThat(e.getMessage(), containsString("column name [$prom_sig] is reserved"));
+        } else {
+            assertThat(tsAnalyzer().minimumTransportVersion(current).query(query).output().getFirst().name(), equalTo("$prom_sig"));
+        }
     }
 
     public void testSort() {

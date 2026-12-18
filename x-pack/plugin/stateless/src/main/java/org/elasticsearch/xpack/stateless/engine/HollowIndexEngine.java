@@ -59,6 +59,7 @@ import java.util.Collection;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.locks.Lock;
 import java.util.function.Consumer;
 import java.util.function.Function;
 
@@ -102,8 +103,8 @@ public class HollowIndexEngine extends Engine {
 
         this.statelessCommitService = statelessCommitService;
         this.hollowShardsService = hollowShardsService;
-        this.externalRefreshListeners = config.getExternalRefreshListener();
-        this.internalRefreshListeners = config.getInternalRefreshListener();
+        this.externalRefreshListeners = wrapForAssertions(config.getExternalRefreshListener(), config);
+        this.internalRefreshListeners = wrapForAssertions(config.getInternalRefreshListener(), config);
 
         try {
             store.incRef();
@@ -356,6 +357,11 @@ public class HollowIndexEngine extends Engine {
     public void prepareForEngineReset() {
         hollowShardsService.ensureHollowShard(shardId, true, "hollow index engine requires the shard to be hollow");
         logger.debug(() -> "preparing to reset hollow index engine for shard " + shardId);
+    }
+
+    @Override
+    public Lock postRecoveryRefreshLock() {
+        return engineConfig.getEngineResetLock().writeLock();
     }
 
     @Override

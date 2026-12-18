@@ -13,12 +13,16 @@ import org.apache.lucene.index.DirectoryReader;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.index.IndexSettings;
+import org.elasticsearch.index.IndexVersion;
+import org.elasticsearch.index.IndexVersions;
 import org.elasticsearch.index.mapper.MapperService;
 import org.elasticsearch.index.mapper.MapperServiceTestCase;
 import org.elasticsearch.index.mapper.SourceFieldMapper;
 import org.elasticsearch.test.WildcardFieldMaskingReader;
+import org.elasticsearch.test.index.IndexVersionUtils;
 
 import java.io.IOException;
+import java.util.List;
 import java.util.Set;
 
 /**
@@ -32,9 +36,19 @@ import java.util.Set;
  */
 public class FlattenedColumnarArrayOrderSyntheticSourceTests extends MapperServiceTestCase {
 
-    private MapperService columnarMapperService() throws IOException {
+    private MapperService columnarMapper() throws IOException {
+        return columnarMapper(IndexVersion.current());
+    }
+
+    /** The newest index version that still keeps the null slots of a flattened field. */
+    private static IndexVersion legacyVersion() {
+        return IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_DROPS_NULL_ELEMENTS);
+    }
+
+    private MapperService columnarMapper(IndexVersion version) throws IOException {
         Settings settings = Settings.builder().put(IndexSettings.MODE.getKey(), IndexMode.COLUMNAR.getName()).build();
         return createMapperService(
+            version,
             settings,
             mapping(b -> b.startObject("field").field("type", "flattened").field("preserve_leaf_arrays", "exact").endObject())
         );
@@ -61,7 +75,7 @@ public class FlattenedColumnarArrayOrderSyntheticSourceTests extends MapperServi
     // --- metadata ---
 
     public void testStoresArrayValuesInOrder() throws IOException {
-        var mapper = columnarMapperService().documentMapper();
+        var mapper = columnarMapper().documentMapper();
         var fieldMapper = mapper.mappers().getMapper("field");
         assertTrue("flattened columnar path must store array values in order", fieldMapper.storesArrayValuesInOrder());
         assertNull("flattened columnar path must not use an offsets sidecar field", fieldMapper.getOffsetFieldName());
@@ -70,54 +84,106 @@ public class FlattenedColumnarArrayOrderSyntheticSourceTests extends MapperServi
     // --- single key, single value ---
 
     public void testSingleValueCollapsesToScalar() throws IOException {
-        MapperService mapperService = columnarMapperService();
+        var mapper = columnarMapper();
         assertEquals("""
-            {"field":{"key":"a"}}""", syntheticSource(mapperService, b -> b.startObject("field").field("key", "a").endObject()));
+            {"field":{"key":"a"}}""", syntheticSource(mapper, b -> b.startObject("field").field("key", "a").endObject()));
     }
 
     // --- single key, array ---
 
     public void testOrderAndDuplicatesPreservedWithinKey() throws IOException {
-        MapperService mapperService = columnarMapperService();
+        var mapper = columnarMapper();
         assertEquals(
             """
                 {"field":{"key":["b","a","a","c"]}}""",
             syntheticSource(
-                mapperService,
+                mapper,
                 b -> b.startObject("field").startArray("key").value("b").value("a").value("a").value("c").endArray().endObject()
             )
         );
     }
 
-    public void testInterleavedNullsPreservedWithinKey() throws IOException {
-        MapperService mapperService = columnarMapperService();
+    public void testInterleavedNullsDroppedWithinKey() throws IOException {
+        var mapper = columnarMapper();
+        assertEquals(
+            """
+                {"field":{"key":["a","b"]}}""",
+            syntheticSource(mapper, b -> b.startObject("field").startArray("key").value("a").nullValue().value("b").endArray().endObject())
+        );
+    }
+
+    /**
+     * A {@code null_value} takes the place of every null, in its position, so the source is the same whichever version created the
+     * index.
+     */
+    public void testNullValueReplacesNulls() throws IOException {
+        Settings settings = Settings.builder().put(IndexSettings.MODE.getKey(), IndexMode.COLUMNAR.getName()).build();
+        for (IndexVersion version : List.of(IndexVersion.current(), legacyVersion())) {
+            MapperService mapper = createMapperService(
+                version,
+                settings,
+                mapping(
+                    b -> b.startObject("field")
+                        .field("type", "flattened")
+                        .field("preserve_leaf_arrays", "exact")
+                        .field("null_value", "NA")
+                        .endObject()
+                )
+            );
+            assertEquals(
+                version.toString(),
+                """
+                    {"field":{"k":["a","NA","b"]}}""",
+                syntheticSource(
+                    mapper,
+                    b -> b.startObject("field").startArray("k").value("a").nullValue().value("b").endArray().endObject()
+                )
+            );
+            assertEquals(version.toString(), """
+                {"field":{"k":"NA"}}""", syntheticSource(mapper, b -> b.startObject("field").nullField("k").endObject()));
+        }
+    }
+
+    public void testLegacyInterleavedNullsPreservedWithinKey() throws IOException {
+        var mapper = columnarMapper(legacyVersion());
         assertEquals(
             """
                 {"field":{"key":["a",null,"b"]}}""",
-            syntheticSource(
-                mapperService,
-                b -> b.startObject("field").startArray("key").value("a").nullValue().value("b").endArray().endObject()
-            )
+            syntheticSource(mapper, b -> b.startObject("field").startArray("key").value("a").nullValue().value("b").endArray().endObject())
         );
     }
 
-    public void testAllNullArray() throws IOException {
-        MapperService mapperService = columnarMapperService();
+    public void testAllNullArrayIsAbsent() throws IOException {
+        var mapper = columnarMapper();
+        assertEquals(
+            "{}",
+            syntheticSource(mapper, b -> b.startObject("field").startArray("key").nullValue().nullValue().endArray().endObject())
+        );
+    }
+
+    public void testLegacyAllNullArray() throws IOException {
+        var mapper = columnarMapper(legacyVersion());
         assertEquals(
             """
                 {"field":{"key":[null,null]}}""",
-            syntheticSource(mapperService, b -> b.startObject("field").startArray("key").nullValue().nullValue().endArray().endObject())
+            syntheticSource(mapper, b -> b.startObject("field").startArray("key").nullValue().nullValue().endArray().endObject())
         );
     }
 
-    public void testLoneNull() throws IOException {
+    public void testLoneNullIsAbsent() throws IOException {
+        var mapper = columnarMapper();
+        assertEquals("{}", syntheticSource(mapper, b -> b.startObject("field").startArray("key").nullValue().endArray().endObject()));
+        assertEquals("{}", syntheticSource(mapper, b -> b.startObject("field").nullField("key").endObject()));
+    }
+
+    public void testLegacyLoneNull() throws IOException {
         // A single-element null array is indistinguishable from a scalar null in flattened fields
         // (no type mapping exists to distinguish them), so it round-trips as a scalar null.
-        MapperService mapperService = columnarMapperService();
+        var mapper = columnarMapper(legacyVersion());
         assertEquals(
             """
                 {"field":{"key":null}}""",
-            syntheticSource(mapperService, b -> b.startObject("field").startArray("key").nullValue().endArray().endObject())
+            syntheticSource(mapper, b -> b.startObject("field").startArray("key").nullValue().endArray().endObject())
         );
     }
 
@@ -125,22 +191,22 @@ public class FlattenedColumnarArrayOrderSyntheticSourceTests extends MapperServi
 
     public void testMultipleKeysSortedInOutput() throws IOException {
         // Keys appear in sorted order in synthetic _source regardless of indexing order.
-        MapperService mapperService = columnarMapperService();
+        var mapper = columnarMapper();
         assertEquals(
             """
                 {"field":{"a":"x","z":"y"}}""",
-            syntheticSource(mapperService, b -> b.startObject("field").field("z", "y").field("a", "x").endObject())
+            syntheticSource(mapper, b -> b.startObject("field").field("z", "y").field("a", "x").endObject())
         );
     }
 
     public void testMultipleKeysEachWithArrayOrder() throws IOException {
         // Each key independently preserves its array ordering.
-        MapperService mapperService = columnarMapperService();
+        var mapper = columnarMapper();
         assertEquals(
             """
                 {"field":{"a":["c","b"],"z":["x","y"]}}""",
             syntheticSource(
-                mapperService,
+                mapper,
                 b -> b.startObject("field")
                     .startArray("a")
                     .value("c")
@@ -156,12 +222,24 @@ public class FlattenedColumnarArrayOrderSyntheticSourceTests extends MapperServi
     }
 
     public void testMultipleKeysWithArraysAndNulls() throws IOException {
-        MapperService mapperService = columnarMapperService();
+        var mapper = columnarMapper();
+        assertEquals(
+            """
+                {"field":{"a":["v2","v1"],"b":"w"}}""",
+            syntheticSource(
+                mapper,
+                b -> b.startObject("field").startArray("a").value("v2").nullValue().value("v1").endArray().field("b", "w").endObject()
+            )
+        );
+    }
+
+    public void testLegacyMultipleKeysWithArraysAndNulls() throws IOException {
+        var mapper = columnarMapper(legacyVersion());
         assertEquals(
             """
                 {"field":{"a":["v2",null,"v1"],"b":"w"}}""",
             syntheticSource(
-                mapperService,
+                mapper,
                 b -> b.startObject("field").startArray("a").value("v2").nullValue().value("v1").endArray().field("b", "w").endObject()
             )
         );
@@ -171,7 +249,7 @@ public class FlattenedColumnarArrayOrderSyntheticSourceTests extends MapperServi
 
     public void testIgnoreAboveIsNoOpValuesStayInDocumentOrder() throws IOException {
         Settings settings = Settings.builder().put(IndexSettings.MODE.getKey(), IndexMode.COLUMNAR.getName()).build();
-        MapperService mapperService = createMapperService(
+        MapperService mapper = createMapperService(
             settings,
             mapping(
                 b -> b.startObject("field")
@@ -185,7 +263,7 @@ public class FlattenedColumnarArrayOrderSyntheticSourceTests extends MapperServi
             """
                 {"field":{"k":["cc","aaaa","bb"]}}""",
             syntheticSource(
-                mapperService,
+                mapper,
                 b -> b.startObject("field").startArray("k").value("cc").value("aaaa").value("bb").endArray().endObject()
             )
         );
@@ -195,7 +273,7 @@ public class FlattenedColumnarArrayOrderSyntheticSourceTests extends MapperServi
         // When every value for a key exceeds ignore_above, the key does not appear in slotsByKey at all.
         // The ArrayOrderKeyedValueProducer union of slotsByKey and ignoredByKey must still emit the key.
         Settings settings = Settings.builder().put(IndexSettings.MODE.getKey(), IndexMode.COLUMNAR.getName()).build();
-        MapperService mapperService = createMapperService(
+        MapperService mapper = createMapperService(
             settings,
             mapping(
                 b -> b.startObject("field")
@@ -206,6 +284,6 @@ public class FlattenedColumnarArrayOrderSyntheticSourceTests extends MapperServi
             )
         );
         assertEquals("""
-            {"field":{"k":"toolong"}}""", syntheticSource(mapperService, b -> b.startObject("field").field("k", "toolong").endObject()));
+            {"field":{"k":"toolong"}}""", syntheticSource(mapper, b -> b.startObject("field").field("k", "toolong").endObject()));
     }
 }

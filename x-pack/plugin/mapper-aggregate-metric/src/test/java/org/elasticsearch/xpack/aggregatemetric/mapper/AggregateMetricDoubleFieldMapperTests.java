@@ -30,6 +30,7 @@ import org.elasticsearch.index.mapper.MapperParsingException;
 import org.elasticsearch.index.mapper.MapperService;
 import org.elasticsearch.index.mapper.MapperTestCase;
 import org.elasticsearch.index.mapper.ParsedDocument;
+import org.elasticsearch.index.mapper.SourceToParse;
 import org.elasticsearch.plugins.Plugin;
 import org.elasticsearch.test.index.IndexVersionUtils;
 import org.elasticsearch.xcontent.XContentBuilder;
@@ -147,6 +148,25 @@ public class AggregateMetricDoubleFieldMapperTests extends MapperTestCase {
             ),
             equalTo(EnumSet.allOf(Metric.class).stream().map(Metric::name).collect(Collectors.toSet()))
         );
+    }
+
+    /** What {@link AggregateMetricDoubleEscfSchema} writes are the metrics of this mapper, wherever they were written to. */
+    public void testParseWhatTheEscfSchemaWrites() throws Exception {
+        DocumentMapper mapper = createDocumentMapper(
+            fieldMapping(b -> b.field("type", CONTENT_TYPE).field(METRICS_FIELD, new String[] { "min", "max", "sum", "value_count" }))
+        );
+        for (SourceToParse source : sourcesOfWrittenObject("field", sink -> {
+            AggregateMetricDoubleEscfSchema.writeMin(sink, 1.5);
+            AggregateMetricDoubleEscfSchema.writeMax(sink, 4.5);
+            AggregateMetricDoubleEscfSchema.writeSum(sink, 12.0);
+            AggregateMetricDoubleEscfSchema.writeValueCount(sink, 4);
+        })) {
+            ParsedDocument doc = mapper.parse(source);
+            assertThat(doc.rootDoc().getField("field.min").numericValue(), equalTo(NumericUtils.doubleToSortableLong(1.5)));
+            assertThat(doc.rootDoc().getField("field.max").numericValue(), equalTo(NumericUtils.doubleToSortableLong(4.5)));
+            assertThat(doc.rootDoc().getField("field.sum").numericValue(), equalTo(NumericUtils.doubleToSortableLong(12.0)));
+            assertThat(doc.rootDoc().getField("field.value_count").numericValue(), equalTo(4L));
+        }
     }
 
     /**

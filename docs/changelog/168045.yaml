@@ -1,0 +1,5 @@
+area: ES|QL
+issues: []
+pr: 168045
+summary: "ESQL:DS: Bound over-read when coalescing Parquet data-column ranges"
+type: enhancement

@@ -16,6 +16,7 @@ import org.apache.lucene.codecs.DocValuesFormat;
 import org.apache.lucene.codecs.perfield.PerFieldDocValuesFormat;
 import org.apache.lucene.index.IndexWriterConfig;
 import org.apache.lucene.index.LogDocMergePolicy;
+import org.apache.lucene.index.MergePolicy;
 import org.apache.lucene.index.NoMergePolicy;
 import org.apache.lucene.search.Sort;
 import org.apache.lucene.store.Directory;
@@ -29,6 +30,7 @@ import org.elasticsearch.index.codec.CodecService;
 import org.elasticsearch.index.codec.ElasticsearchCodec;
 import org.elasticsearch.index.engine.Engine;
 import org.elasticsearch.index.engine.EngineConfig;
+import org.elasticsearch.index.engine.SyntheticIdTestHelper;
 import org.elasticsearch.index.fielddata.FieldDataContext;
 
 import java.io.IOException;
@@ -48,27 +50,24 @@ public final class TestIndexWriterBuilder {
     private final IndexVersion indexVersion;
     private Analyzer analyzer = new StandardAnalyzer();
     private Sort indexSort;
+    private final boolean syntheticId;
     private boolean mergesDisabled;
 
-    private TestIndexWriterBuilder(Codec codec, IndexVersion indexVersion, Sort indexSort) {
+    private TestIndexWriterBuilder(Codec codec, IndexVersion indexVersion, Sort indexSort, boolean syntheticId) {
         this.codec = codec;
         this.indexVersion = indexVersion;
         this.indexSort = indexSort;
+        this.syntheticId = syntheticId;
     }
 
     public static TestIndexWriterBuilder mapped(MapperService mapperService) {
         Objects.requireNonNull(mapperService);
-        final TestIndexWriterBuilder builder = new TestIndexWriterBuilder(
+        return new TestIndexWriterBuilder(
             productionCodec(mapperService),
             mapperService.getIndexSettings().getIndexVersionCreated(),
-            productionIndexSort(mapperService)
+            productionIndexSort(mapperService),
+            mapperService.getIndexSettings().useTimeSeriesSyntheticId()
         );
-        if (mapperService.getIndexSettings().useTimeSeriesSyntheticId()) {
-            // NOTE: the engine merges synthetic id segments through PruningMergePolicy, which unwraps the synthetic id stored fields
-            // reader. This builder does not reproduce that policy, and a plain merge trips the reader's merge thread assertion.
-            builder.disableMerges();
-        }
-        return builder;
     }
 
     /**
@@ -135,7 +134,8 @@ public final class TestIndexWriterBuilder {
                 config.setParentField(Engine.ROOT_DOC_FIELD_NAME);
             }
         }
-        config.setMergePolicy(mergesDisabled ? NoMergePolicy.INSTANCE : new LogDocMergePolicy());
+        final MergePolicy mergePolicy = mergesDisabled ? NoMergePolicy.INSTANCE : new LogDocMergePolicy();
+        config.setMergePolicy(syntheticId ? SyntheticIdTestHelper.skipSyntheticIdOnMerge(mergePolicy) : mergePolicy);
         return new RandomIndexWriter(LuceneTestCase.random(), directory, config);
     }
 }

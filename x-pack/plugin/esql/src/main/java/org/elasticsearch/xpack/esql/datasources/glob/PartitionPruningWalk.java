@@ -40,6 +40,7 @@ import java.util.Map;
 import java.util.NoSuchElementException;
 import java.util.Set;
 import java.util.concurrent.Executor;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.atomic.AtomicReferenceArray;
@@ -59,11 +60,13 @@ import java.util.function.Supplier;
  *
  * <p><b>Fail-closed.</b> Returning {@code null} means "use the flat listing", a superset, used when the walk cannot
  * prove a narrowing: the provider cannot enumerate directories (or a directory exceeds {@link #MAX_LISTED_CHILDREN}),
- * after one probe listing when no level matched a hint (typically a data-column filter), and at the first level no
- * pending hint matches — whether a pending hint is a deeper partition key or a data column is unknowable without
- * listing every level in between, and {@code WHERE <partition> AND <data column>} is the everyday shape, so the walk
- * never descends speculatively on a {@code **} glob. A keyed glob ({@code key=*} / {@code key=literal} segments) may
- * descend an unhinted leading identity key when a hinted key of that glob is still pending. A TEMPLATE layout has
+ * or no hinted level is found (typically a data-column filter). A bare {@code **} may
+ * cross up to {@link #MAX_UNHINTED_GLOBSTAR_LEVELS} leading unhinted {@code key=value} levels — the AWS
+ * account, service, and region prefix in front of {@code year} — while a hint is pending, then prunes at the
+ * first hinted key. A hint that never appears as a folder flat-lists past that cap. On a tree no deeper than the
+ * cap (e.g. {@code year/month/day}) a data-column filter therefore lists every folder, up to the listing budget,
+ * before flat-listing. A keyed glob ({@code key=*} / {@code key=literal} segments) may descend an unhinted
+ * leading identity key when a hinted key of that glob is still pending, with no such cap. A TEMPLATE layout has
  * known depth, so leftover pending after the last glob-directory level finishes survivors instead of listing past
  * the layout and withdrawing. A mid-walk store {@link IOException} is not a withdraw: it fails the listing rather
  * than flattening the prefix. Transient retries sit on the storage provider; this class does not add a second retry.
@@ -75,7 +78,9 @@ import java.util.function.Supplier;
  * 154-prefix 1-day listing look cheaper than finishing. A uniformly sparse bucket uses measured {@code k} and
  * can still flatten. A 14-day or 30-day prefix of that same 1-day {@code S} still flattens. Finish applies
  * the folder-range predicate per file so grain-IN extras do not count toward {@code max_discovered_files}.
- * Otherwise the walk returns {@code null} and the caller flat-lists.
+ * Otherwise the walk returns {@code null} and the caller flat-lists. Exception: a {@code **} walk that crossed
+ * an unhinted identity level still finishes when {@link #finishPageGap} is positive but no larger than the
+ * {@code listChildren} calls already spent. A larger gap keeps the probe, and the walk flat-lists.
  *
  * <p><b>Trust boundary.</b> Pruning on {@code year} is sound only if {@code year} really is a partition column, and
  * the walk cannot see inside pruned folders. The caller must therefore verify that every {@link
@@ -111,6 +116,14 @@ final class PartitionPruningWalk {
      * over ~27 years of days); anything wider is the many-children shape where lazy flat listing is the right tool.
      */
     static final int MAX_LISTED_CHILDREN = 10_000;
+
+    /**
+     * Leading unhinted {@code key=value} levels a bare {@code **} may cross before a hint has to match.
+     * Three is the AWS flow-log identity prefix ({@code aws-account-id}, {@code aws-service},
+     * {@code aws-region}) in front of {@code year}. A hint that is not a folder key stops here, after
+     * listing every folder of those levels (up to the listing budget).
+     */
+    static final int MAX_UNHINTED_GLOBSTAR_LEVELS = 3;
 
     /** Occupies a completed peek slot after folder values are consumed so the payload can be dropped. */
     private static final StorageChildren SLOT_DONE = new StorageChildren(List.of(), List.of());
@@ -198,8 +211,17 @@ final class PartitionPruningWalk {
      *                    true, {@code k' = max(k, MIN_FINISH_SAMPLE)}.
      */
     static boolean cheaperToFinish(int survivors, long objectsUnderFirst, double estimatedPrefixWidth, int pageSize, boolean floorPrefix) {
+        return finishPageGap(survivors, objectsUnderFirst, estimatedPrefixWidth, pageSize, floorPrefix) <= 0;
+    }
+
+    /**
+     * How many more LIST pages finishing costs than one flat listing of the prefix.
+     * Positive when finishing costs more, zero when the two are tied, negative when finishing is cheaper.
+     * Zero survivors return {@code -1}.
+     */
+    static double finishPageGap(int survivors, long objectsUnderFirst, double estimatedPrefixWidth, int pageSize, boolean floorPrefix) {
         if (survivors <= 0) {
-            return true;
+            return -1;
         }
         if (pageSize <= 0) {
             throw new IllegalArgumentException("pageSize must be positive: " + pageSize);
@@ -212,7 +234,7 @@ final class PartitionPruningWalk {
         long pagesPerDir = ceilDiv(k, pageSize);
         double remainingFinishPages = (double) (survivors - 1) * pagesPerDir;
         double flatPages = Math.ceil(estimatedPrefixWidth * kForPrefix / pageSize);
-        return remainingFinishPages <= flatPages;
+        return remainingFinishPages - flatPages;
     }
 
     /** Ceiling of {@code n / d} for non-negative {@code n}; 0 when {@code n} is 0. */
@@ -241,7 +263,9 @@ final class PartitionPruningWalk {
         Map<String, DataType> columnFullTypes,
         List<StoragePath> prunedDirs,
         @Nullable StorageEntry fileKeepStash,
-        int globKeptCount
+        int globKeptCount,
+        int listed,
+        boolean truncated
     ) {}
 
     /**
@@ -377,6 +401,8 @@ final class PartitionPruningWalk {
             maxDirectoryListings,
             cancelled,
             pathTemplate,
+            Map.of(),
+            Integer.MAX_VALUE,
             null
         );
     }
@@ -395,6 +421,8 @@ final class PartitionPruningWalk {
         int maxDirectoryListings,
         BooleanSupplier cancelled,
         @Nullable String pathTemplate,
+        Map<String, DataType> declaredTypes,
+        int maxFiles,
         @Nullable AtomicReference<WalkDiagnostics> diagnosticsOut
     ) throws IOException {
         return walk(
@@ -411,18 +439,23 @@ final class PartitionPruningWalk {
             maxDirectoryListings,
             cancelled,
             pathTemplate,
+            declaredTypes,
+            maxFiles,
             diagnosticsOut
         );
     }
 
     /**
-     * Async counterpart of {@link #tryWalk}: each directory level and each retroactive peek batch is
-     * listed concurrently on {@code executor} via {@link ThrottledIterator}, results merged in
-     * directory-slot order. The calling thread is not blocked; {@code listener} fires on an executor
-     * thread. A cancelled child fails with {@link TaskCancelledException}. A store {@link IOException}
-     * fails the listener rather than completing with {@code null}. {@code null} remains a walk withdraw
-     * (unsupported {@code listChildren}, ceiling, stray). Output and LIST count match the sequential
-     * walk: peeks consume the remaining listing budget greedily, then fail closed if any peek was skipped.
+     * Async counterpart of {@link #tryWalk}: each directory level, each retroactive peek batch, and the
+     * finish {@code listObjects} of surviving folders are listed concurrently on {@code executor} via
+     * {@link ThrottledIterator}, results merged in directory-slot order. Finish pages do not count
+     * against {@code maxDirectoryListings}. The calling thread is not blocked; {@code listener} fires
+     * on an executor thread. A cancelled child fails with {@link TaskCancelledException}. A store
+     * {@link IOException} fails the listener rather than completing with {@code null}. {@code null}
+     * remains a walk withdraw (unsupported {@code listChildren}, ceiling, stray). Output and
+     * directory-listing count match the sequential walk: peeks consume the remaining
+     * {@code maxDirectoryListings} budget greedily, then fail closed if any peek was skipped. Finish
+     * {@code listObjects} pages are a separate counter and do not count against that ceiling.
      */
     static void tryWalkAsync(
         StorageProvider provider,
@@ -496,6 +529,8 @@ final class PartitionPruningWalk {
             executor,
             listener,
             pathTemplate,
+            Map.of(),
+            Integer.MAX_VALUE,
             null
         );
     }
@@ -517,6 +552,8 @@ final class PartitionPruningWalk {
         Executor executor,
         ActionListener<WalkResult> listener,
         @Nullable String pathTemplate,
+        Map<String, DataType> declaredTypes,
+        int maxFiles,
         @Nullable AtomicReference<WalkDiagnostics> diagnosticsOut
     ) {
         WalkSession session;
@@ -535,6 +572,8 @@ final class PartitionPruningWalk {
                 maxDirectoryListings,
                 cancelled,
                 pathTemplate,
+                declaredTypes,
+                maxFiles,
                 diagnosticsOut
             );
         } catch (RuntimeException e) {
@@ -545,8 +584,8 @@ final class PartitionPruningWalk {
     }
 
     /**
-     * Hive {@code key=} segments of {@code globPart} (star or pinned value). A {@code **} glob has none, so
-     * the walk still withdraws at an unhinted first level.
+     * Hive {@code key=} segments of {@code globPart} (star or pinned value). A {@code **} glob has none;
+     * leading unhinted levels then use {@link #descendUnhintedGlobstarLevel}.
      */
     static Set<String> keyedGlobKeys(String glob) {
         if (glob == null || glob.isEmpty()) {
@@ -577,6 +616,8 @@ final class PartitionPruningWalk {
         int maxDirectoryListings,
         BooleanSupplier cancelled,
         @Nullable String pathTemplate,
+        Map<String, DataType> declaredTypes,
+        int maxFiles,
         @Nullable AtomicReference<WalkDiagnostics> diagnosticsOut
     ) throws IOException {
         return new WalkSession(
@@ -593,13 +634,16 @@ final class PartitionPruningWalk {
             maxDirectoryListings,
             cancelled,
             pathTemplate,
+            declaredTypes,
+            maxFiles,
             diagnosticsOut
         ).runSequential();
     }
 
     /**
      * A keyed glob may walk through an unhinted hive level (keep every child) when a hinted key of that
-     * glob is still pending. Never prune the unhinted level. Empty keyed set ({@code **}) stays fail-closed.
+     * glob is still pending. Never prune the unhinted level. A bare {@code **} is
+     * {@link #descendUnhintedGlobstarLevel}, not this method.
      */
     private static boolean descendUnhintedKeyedLevel(Set<String> levelKeys, Set<String> pending, Set<String> keyedGlobKeys) {
         if (keyedGlobKeys.isEmpty() || levelKeys.isEmpty()) {
@@ -624,12 +668,33 @@ final class PartitionPruningWalk {
     }
 
     /**
+     * A bare {@code **} may walk through a leading unhinted hive level while a hint is still pending and no
+     * hinted level has matched yet, up to {@link #MAX_UNHINTED_GLOBSTAR_LEVELS}. Unshaped siblings stay in the
+     * frontier, the same as a keyed glob. Past the cap, or once a hinted level has matched, the caller withdraws
+     * or finishes rather than walking a data-column hint down every day.
+     */
+    private static boolean descendUnhintedGlobstarLevel(
+        Set<String> levelKeys,
+        Set<String> pending,
+        Set<String> keyedGlobKeys,
+        boolean anyLevelHinted,
+        int walkLevel
+    ) {
+        if (keyedGlobKeys.isEmpty() == false || anyLevelHinted || levelKeys.isEmpty() || pending.isEmpty()) {
+            return false;
+        }
+        return walkLevel < MAX_UNHINTED_GLOBSTAR_LEVELS;
+    }
+
+    /**
      * Lists the direct children of each pruned dir in {@code peeks}, adding any {@code key=value} directory
      * entries to {@code seenValues} as shadow values for type-divergence detection. Each LIST is consumed as
      * it returns so the walk retains folder values, not the full {@link StorageChildren} payload. Returns
-     * a stop reason when a peek could not complete (budget exhausted or directory too wide to buffer) — the
-     * caller should return {@code null} (fall back to flat listing) in that case. Issues at most the remaining
-     * listing budget, matching the sequential walk's greedy ceiling.
+     * a stop reason when a peek could not complete (budget exhausted or directory too wide to buffer).
+     * Mid-walk callers fall back to a flat listing. The terminal one-directory peek does not: that folder
+     * is already outside the listing. Issues at most the remaining
+     * listing budget, matching the sequential walk's greedy ceiling. Callers may skip leftover peeks when
+     * survivors already typed the new key.
      */
     @Nullable
     private static WalkDiagnostics.StopReason processPendingPeeks(
@@ -640,7 +705,8 @@ final class PartitionPruningWalk {
         int maxDirectoryListings,
         BooleanSupplier cancelled,
         @Nullable WalkLayout templateLayout,
-        int walkLevel
+        int walkLevel,
+        int childLimit
     ) throws IOException {
         if (cancelled.getAsBoolean()) {
             throw new TaskCancelledException("listing cancelled");
@@ -654,7 +720,7 @@ final class PartitionPruningWalk {
                 throw new TaskCancelledException("listing cancelled");
             }
             listings.incrementAndGet();
-            StorageChildren children = provider.listChildren(dir, MAX_LISTED_CHILDREN);
+            StorageChildren children = provider.listChildren(dir, childLimit);
             if (cancelled.getAsBoolean()) {
                 throw new TaskCancelledException("listing cancelled");
             }
@@ -667,8 +733,8 @@ final class PartitionPruningWalk {
     }
 
     /**
-     * First {@code min(peeks, remaining budget)} dirs, or {@code null} when none fit. A truncated
-     * slice must still be listed then fail closed so issued counts match the sequential greedy ceiling.
+     * First {@code min(peeks, remaining budget)} dirs, or {@code null} when none fit. Callers skip leftover
+     * peeks when survivors already typed the new key; otherwise list the slice then fail closed.
      */
     @Nullable
     private static List<StoragePath> peeksToIssue(List<StoragePath> peeks, int issued, int maxDirectoryListings) {
@@ -710,15 +776,16 @@ final class PartitionPruningWalk {
     /**
      * Infers the {@link DataType} for each partition key from all values collected during the walk.
      * Insertion order of values in each list does not matter: {@link HivePartitionDetector#inferType}
-     * scans the whole list.
+     * scans the whole list. A key in {@code declaredTypes} has that type whatever its values, as in detection.
      */
-    private static Map<String, DataType> inferColumnTypes(Map<String, List<String>> seenValues) {
+    private static Map<String, DataType> inferColumnTypes(Map<String, List<String>> seenValues, Map<String, DataType> declaredTypes) {
         if (seenValues.isEmpty()) {
             return Map.of();
         }
         Map<String, DataType> types = new LinkedHashMap<>();
         for (Map.Entry<String, List<String>> e : seenValues.entrySet()) {
-            types.put(e.getKey(), HivePartitionDetector.inferType(e.getValue()));
+            DataType declared = declaredTypes.get(e.getKey());
+            types.put(e.getKey(), declared != null ? declared : HivePartitionDetector.inferType(e.getValue()));
         }
         return types;
     }
@@ -734,7 +801,9 @@ final class PartitionPruningWalk {
     /**
      * Ends a walk whose remaining subtrees no hint can narrow: one recursive listing per survivor, but only when
      * something was pruned and {@link #cheaperToFinish} says the remaining listings cost no more LIST pages than
-     * one flat listing of the prefix — otherwise {@code null} to signal a flat fallback.
+     * one flat listing of the prefix — otherwise {@code null} to signal a flat fallback. A bare {@code **} that
+     * crossed an unhinted identity level still finishes when the page gap is within the {@code listChildren}
+     * calls already spent.
      *
      * <p>The first partition-shaped survivor is listed before the decision so {@code k} is measured rather than
      * guessed. Junk dirs ({@code _temporary}) sort first in {@code dirs} and would understate {@code k}. A first
@@ -752,23 +821,14 @@ final class PartitionPruningWalk {
         Map<String, DataType> columnFullTypes,
         double estimatedPrefixWidth,
         List<StoragePath> prunedDirs,
-        FinishMode mode
-    ) throws IOException {
-        return finishSurvivors(collector, provider, dirs, prunedColumns, columnFullTypes, estimatedPrefixWidth, prunedDirs, mode, false);
-    }
-
-    @Nullable
-    private static WalkResult finishSurvivors(
-        Collector collector,
-        StorageProvider provider,
-        List<StoragePath> dirs,
-        Set<String> prunedColumns,
-        Map<String, DataType> columnFullTypes,
-        double estimatedPrefixWidth,
-        List<StoragePath> prunedDirs,
         FinishMode mode,
-        boolean templateFrontier
+        boolean templateFrontier,
+        boolean forceFinish,
+        int listingsSpent
     ) throws IOException {
+        if (collector.truncated()) {
+            return collector.result(prunedColumns, columnFullTypes, prunedDirs);
+        }
         if (prunedColumns.isEmpty()) {
             return null;
         }
@@ -778,41 +838,227 @@ final class PartitionPruningWalk {
         if (dirs.isEmpty()) {
             return collector.result(prunedColumns, columnFullTypes, prunedDirs);
         }
-        int measure = templateFrontier ? 0 : indexOfFirstShapedDir(dirs);
-        List<StorageEntry> firstBatch = listDir(provider, dirs.get(measure));
-        int second = -1;
-        List<StorageEntry> secondBatch = null;
-        boolean floorPrefix = true;
-        if (mode == FinishMode.RULE && firstBatch.size() < MIN_FINISH_SAMPLE) {
-            boolean unfloored = cheaperToFinish(dirs.size(), firstBatch.size(), estimatedPrefixWidth, LIST_PAGE_SIZE, false);
-            boolean floored = cheaperToFinish(dirs.size(), firstBatch.size(), estimatedPrefixWidth, LIST_PAGE_SIZE, true);
-            if (unfloored == false && floored) {
-                floorPrefix = false;
-                second = templateFrontier ? (dirs.size() > 1 ? 1 : -1) : indexOfNextShapedDir(dirs, measure);
-                if (second >= 0) {
-                    secondBatch = listDir(provider, dirs.get(second));
-                    floorPrefix = secondBatch.size() >= MIN_FINISH_SAMPLE;
+        try (FinishProbe probe = probeFinish(provider, dirs, estimatedPrefixWidth, mode, templateFrontier)) {
+            if (shouldFlatten(probe, forceFinish, listingsSpent)) {
+                return null;
+            }
+            applyFinishProbe(collector, probe);
+            addRemainingDirs(collector, provider, dirs, probe.measure, probe.second);
+            return collector.result(prunedColumns, columnFullTypes, prunedDirs);
+        }
+    }
+
+    /**
+     * Async counterpart of {@link #finishSurvivors}: probes {@code k} on this thread (same cheaperToFinish
+     * arithmetic), then lists remaining survivor folders concurrently. Finish {@code listObjects} do not
+     * increment the directory-listing counter. Ordered merge into {@code collector}; a store failure
+     * fails the listener rather than flattening.
+     */
+    private static void finishSurvivorsAsync(
+        Collector collector,
+        StorageProvider provider,
+        List<StoragePath> dirs,
+        Set<String> prunedColumns,
+        Map<String, DataType> columnFullTypes,
+        double estimatedPrefixWidth,
+        List<StoragePath> prunedDirs,
+        FinishMode mode,
+        boolean templateFrontier,
+        boolean forceFinish,
+        int listingsSpent,
+        int concurrency,
+        Executor executor,
+        BooleanSupplier cancelled,
+        ActionListener<WalkResult> listener
+    ) {
+        ActionListener<WalkResult> once = ActionListener.notifyOnce(listener);
+        if (concurrency <= 1 || executor == EsExecutors.DIRECT_EXECUTOR_SERVICE) {
+            ActionListener.completeWith(
+                once,
+                () -> finishSurvivors(
+                    collector,
+                    provider,
+                    dirs,
+                    prunedColumns,
+                    columnFullTypes,
+                    estimatedPrefixWidth,
+                    prunedDirs,
+                    mode,
+                    templateFrontier,
+                    forceFinish,
+                    listingsSpent
+                )
+            );
+            return;
+        }
+        if (collector.truncated()) {
+            once.onResponse(collector.result(prunedColumns, columnFullTypes, prunedDirs));
+            return;
+        }
+        if (prunedColumns.isEmpty() || mode == FinishMode.ALWAYS_FLAT) {
+            once.onResponse(null);
+            return;
+        }
+        if (dirs.isEmpty()) {
+            once.onResponse(collector.result(prunedColumns, columnFullTypes, prunedDirs));
+            return;
+        }
+        FinishProbe probe = null;
+        try {
+            Exception cancelledNow = cancellationFailure(cancelled);
+            if (cancelledNow != null) {
+                once.onFailure(cancelledNow);
+                return;
+            }
+            probe = probeFinish(provider, dirs, estimatedPrefixWidth, mode, templateFrontier);
+            if (shouldFlatten(probe, forceFinish, listingsSpent)) {
+                once.onResponse(null);
+                return;
+            }
+            applyFinishProbe(collector, probe);
+            closeDirSample(probe.secondSample);
+            probe.secondSample = null;
+            if (collector.truncated()) {
+                once.onResponse(collector.result(prunedColumns, columnFullTypes, prunedDirs));
+                return;
+            }
+            List<StoragePath> remaining = remainingFinishDirs(dirs, probe.measure, probe.second);
+            if (remaining.isEmpty()) {
+                once.onResponse(collector.result(prunedColumns, columnFullTypes, prunedDirs));
+                return;
+            }
+            listObjectsParallel(provider, remaining, collector, concurrency, executor, cancelled, new ActionListener<>() {
+                @Override
+                public void onResponse(Void unused) {
+                    once.onResponse(collector.result(prunedColumns, columnFullTypes, prunedDirs));
+                }
+
+                @Override
+                public void onFailure(Exception e) {
+                    once.onFailure(e);
+                }
+            });
+        } catch (Exception e) {
+            once.onFailure(e);
+        } finally {
+            if (probe != null) {
+                try {
+                    probe.close();
+                } catch (IOException close) {
+                    logger.debug("Closing finish sample after async probe", close);
                 }
             }
         }
-        if (mode == FinishMode.RULE
-            && cheaperToFinish(dirs.size(), firstBatch.size(), estimatedPrefixWidth, LIST_PAGE_SIZE, floorPrefix) == false) {
-            return null;
+    }
+
+    /**
+     * First-shaped-dir listing, optional second sample, and cheaperToFinish. Remaining drain is sequential
+     * {@link #addRemainingDirs} or {@link #listObjectsParallel}; this probe must stay shared so
+     * cheaperToFinish arithmetic cannot drift.
+     */
+    private static FinishProbe probeFinish(
+        StorageProvider provider,
+        List<StoragePath> dirs,
+        double estimatedPrefixWidth,
+        FinishMode mode,
+        boolean templateFrontier
+    ) throws IOException {
+        int measure = templateFrontier ? 0 : indexOfFirstShapedDir(dirs);
+        List<StorageEntry> firstBatch = listDir(provider, dirs.get(measure));
+        int second = -1;
+        DirSample secondSample = null;
+        boolean floorPrefix = true;
+        try {
+            if (mode == FinishMode.RULE && firstBatch.size() < MIN_FINISH_SAMPLE) {
+                boolean unfloored = cheaperToFinish(dirs.size(), firstBatch.size(), estimatedPrefixWidth, LIST_PAGE_SIZE, false);
+                boolean floored = cheaperToFinish(dirs.size(), firstBatch.size(), estimatedPrefixWidth, LIST_PAGE_SIZE, true);
+                if (unfloored == false && floored) {
+                    floorPrefix = false;
+                    second = templateFrontier ? (dirs.size() > 1 ? 1 : -1) : indexOfNextShapedDir(dirs, measure);
+                    if (second >= 0) {
+                        secondSample = listDirSample(provider, dirs.get(second), MIN_FINISH_SAMPLE);
+                        floorPrefix = secondSample.size() >= MIN_FINISH_SAMPLE;
+                    }
+                }
+            }
+            double pageGap = mode == FinishMode.RULE
+                ? finishPageGap(dirs.size(), firstBatch.size(), estimatedPrefixWidth, LIST_PAGE_SIZE, floorPrefix)
+                : 0;
+            return new FinishProbe(measure, second, firstBatch, secondSample, pageGap);
+        } catch (Exception e) {
+            closeDirSample(secondSample);
+            throw e;
         }
-        for (StorageEntry entry : firstBatch) {
+    }
+
+    private static void applyFinishProbe(Collector collector, FinishProbe probe) throws IOException {
+        for (StorageEntry entry : probe.firstBatch) {
             collector.add(entry);
-        }
-        if (secondBatch != null) {
-            for (StorageEntry entry : secondBatch) {
-                collector.add(entry);
+            if (collector.truncated()) {
+                return;
             }
         }
+        if (probe.secondSample != null && collector.truncated() == false) {
+            probe.secondSample.drainInto(collector);
+        }
+    }
+
+    private static final class FinishProbe implements AutoCloseable {
+        final int measure;
+        final int second;
+        final List<StorageEntry> firstBatch;
+        @Nullable
+        DirSample secondSample;
+        /** Positive when finishing costs more LIST pages than flattening. */
+        final double pageGap;
+
+        FinishProbe(int measure, int second, List<StorageEntry> firstBatch, @Nullable DirSample secondSample, double pageGap) {
+            this.measure = measure;
+            this.second = second;
+            this.firstBatch = firstBatch;
+            this.secondSample = secondSample;
+            this.pageGap = pageGap;
+        }
+
+        @Override
+        public void close() throws IOException {
+            closeDirSample(secondSample);
+            secondSample = null;
+        }
+    }
+
+    /**
+     * Pages prefer a flat listing. A bare {@code **} that already crossed an unhinted identity level
+     * still finishes when that page gap is within the {@code listChildren} calls already issued, so a
+     * single day is not put back by flattening. A weak prune, whose gap exceeds that spend, still flattens.
+     */
+    private static boolean shouldFlatten(FinishProbe probe, boolean forceFinish, int listingsSpent) {
+        return probe.pageGap > 0 && (forceFinish == false || probe.pageGap > listingsSpent);
+    }
+
+    private static void closeDirSample(@Nullable DirSample sample) throws IOException {
+        if (sample != null) {
+            sample.close();
+        }
+    }
+
+    private static void addRemainingDirs(Collector collector, StorageProvider provider, List<StoragePath> dirs, int measure, int second)
+        throws IOException {
         for (int i = 0; i < dirs.size(); i++) {
-            if (i != measure && i != second) {
+            if (i != measure && i != second && collector.truncated() == false) {
                 collector.addRecursively(provider, dirs.get(i));
             }
         }
-        return collector.result(prunedColumns, columnFullTypes, prunedDirs);
+    }
+
+    private static List<StoragePath> remainingFinishDirs(List<StoragePath> dirs, int measure, int second) {
+        List<StoragePath> remaining = new ArrayList<>(Math.max(dirs.size() - 1, 0));
+        for (int i = 0; i < dirs.size(); i++) {
+            if (i != measure && i != second) {
+                remaining.add(dirs.get(i));
+            }
+        }
+        return remaining;
     }
 
     /**
@@ -839,13 +1085,360 @@ final class PartitionPruningWalk {
     }
 
     private static List<StorageEntry> listDir(StorageProvider provider, StoragePath dir) throws IOException {
+        return listDirUntilSkip(provider, dir, () -> false, Integer.MAX_VALUE, null);
+    }
+
+    /**
+     * Recursive listing of {@code dir} that stops between pages when {@code skip} is true or
+     * {@code cap} listed-eligible objects have been taken. Empty when skipped mid-folder; the caller
+     * must not merge an empty skip into the collector. A finite {@code cap} is
+     * {@link Collector#remainingListedTripCap()} of the next merge slot: remaining listed budget plus
+     * the trip object sequential {@link Collector#addRecursively} observes. Directory placeholders do
+     * not count toward {@code cap}.
+     */
+    private static List<StorageEntry> listDirUntilSkip(
+        StorageProvider provider,
+        StoragePath dir,
+        BooleanSupplier skip,
+        int cap,
+        @Nullable Collector collector
+    ) throws IOException {
+        if (cap <= 0 || skip.getAsBoolean()) {
+            return List.of();
+        }
         List<StorageEntry> entries = new ArrayList<>();
+        int listedTaken = 0;
         try (StorageIterator iterator = provider.listObjects(dir, true)) {
-            while (iterator.hasNext()) {
-                entries.add(iterator.next());
+            while (true) {
+                if (skip.getAsBoolean()) {
+                    return List.of();
+                }
+                if (listedTaken >= cap) {
+                    break;
+                }
+                if (iterator.hasNext() == false) {
+                    break;
+                }
+                StorageEntry entry = iterator.next();
+                entries.add(entry);
+                if (cap != Integer.MAX_VALUE && collector != null && collector.countsTowardListed(entry)) {
+                    listedTaken++;
+                }
             }
         }
         return entries;
+    }
+
+    /**
+     * First {@code limit} objects under {@code dir}, keeping the iterator open when more remain so finish
+     * can stream the rest through {@link Collector} without buffering the whole folder.
+     */
+    private static DirSample listDirSample(StorageProvider provider, StoragePath dir, int limit) throws IOException {
+        StorageIterator iterator = provider.listObjects(dir, true);
+        List<StorageEntry> prefix = new ArrayList<>(Math.max(limit, 1));
+        try {
+            while (prefix.size() < limit && iterator.hasNext()) {
+                prefix.add(iterator.next());
+            }
+            if (iterator.hasNext() == false) {
+                iterator.close();
+                return new DirSample(prefix, null);
+            }
+            return new DirSample(prefix, iterator);
+        } catch (IOException | RuntimeException e) {
+            try {
+                iterator.close();
+            } catch (Exception close) {
+                e.addSuppressed(close);
+            }
+            throw e;
+        }
+    }
+
+    /**
+     * Bounded second-probe listing. {@link #close()} is a no-op when the iterator was already exhausted.
+     */
+    private static final class DirSample implements AutoCloseable {
+        private final List<StorageEntry> prefix;
+        @Nullable
+        private StorageIterator rest;
+
+        DirSample(List<StorageEntry> prefix, @Nullable StorageIterator rest) {
+            this.prefix = prefix;
+            this.rest = rest;
+        }
+
+        int size() {
+            return prefix.size();
+        }
+
+        void drainInto(Collector collector) throws IOException {
+            try {
+                for (StorageEntry entry : prefix) {
+                    collector.add(entry);
+                    if (collector.truncated()) {
+                        return;
+                    }
+                }
+                if (rest == null) {
+                    return;
+                }
+                while (collector.truncated() == false && rest.hasNext()) {
+                    collector.add(rest.next());
+                }
+            } finally {
+                close();
+            }
+        }
+
+        @Override
+        public void close() throws IOException {
+            if (rest != null) {
+                rest.close();
+                rest = null;
+            }
+        }
+    }
+
+    /**
+     * Parallel recursive {@code listObjects} of remaining finish dirs. Same {@link ThrottledIterator}
+     * batching as {@link #listChildrenParallel}: cancellable, fail-closed, in-flight bounded by
+     * {@code concurrency}, results merged in directory-slot order into {@code collector}. Unstarted
+     * slots skip once the collector is truncated or the batch fails. A failed slot that is still
+     * waiting to merge also stops later slots: those results cannot be used. Does not increment the
+     * directory-listing ceiling. Does not block the caller.
+     */
+    private static void listObjectsParallel(
+        StorageProvider provider,
+        List<StoragePath> dirs,
+        Collector collector,
+        int concurrency,
+        Executor executor,
+        BooleanSupplier cancelled,
+        ActionListener<Void> listener
+    ) {
+        int size = dirs.size();
+        if (size == 0) {
+            listener.onResponse(null);
+            return;
+        }
+        AtomicReference<AtomicReferenceArray<FinishSlot>> liveSlots = new AtomicReference<>(new AtomicReferenceArray<>(size));
+        AtomicReference<Exception> failure = new AtomicReference<>();
+        AtomicBoolean skipRest = new AtomicBoolean();
+        AtomicInteger nextMerge = new AtomicInteger();
+        AtomicInteger earliestFailedSlot = new AtomicInteger(Integer.MAX_VALUE);
+        Object mergeLock = new Object();
+        ThrottledIterator.run(indexIterator(size), (Releasable releasable, Integer i) -> {
+            boolean submitted = false;
+            try {
+                Exception cancelledNow = cancellationFailure(cancelled);
+                if (failure.get() != null || skipRest.get() || cancelledNow != null || i > earliestFailedSlot.get()) {
+                    if (cancelledNow != null) {
+                        recordBatchFailure(failure, cancelledNow);
+                        discardFinishSlots(mergeLock, liveSlots);
+                    }
+                    return;
+                }
+                Runnable list = () -> {
+                    try {
+                        Exception cancelledInSlot = cancellationFailure(cancelled);
+                        if (failure.get() != null || skipRest.get() || cancelledInSlot != null || i > earliestFailedSlot.get()) {
+                            if (cancelledInSlot != null) {
+                                recordBatchFailure(failure, cancelledInSlot);
+                                discardFinishSlots(mergeLock, liveSlots);
+                            }
+                            return;
+                        }
+                        int cap;
+                        synchronized (mergeLock) {
+                            if (skipRest.get() || failure.get() != null || i > earliestFailedSlot.get()) {
+                                return;
+                            }
+                            cap = collector.remainingListedTripCap();
+                        }
+                        if (skipRest.get() || failure.get() != null || i > earliestFailedSlot.get()) {
+                            return;
+                        }
+                        List<StorageEntry> entries = listDirUntilSkip(provider, dirs.get(i), () -> {
+                            if (skipRest.get() || failure.get() != null || i > earliestFailedSlot.get()) {
+                                return true;
+                            }
+                            Exception cancelledMid = cancellationFailure(cancelled);
+                            if (cancelledMid != null) {
+                                recordBatchFailure(failure, cancelledMid);
+                                skipRest.set(true);
+                                return true;
+                            }
+                            return false;
+                        }, cap, collector);
+                        Exception cancelledAfter = cancellationFailure(cancelled);
+                        if (cancelledAfter != null || failure.get() != null) {
+                            if (cancelledAfter != null) {
+                                recordBatchFailure(failure, cancelledAfter);
+                            }
+                            discardFinishSlots(mergeLock, liveSlots);
+                            return;
+                        }
+                        if (skipRest.get() || i > earliestFailedSlot.get()) {
+                            return;
+                        }
+                        synchronized (mergeLock) {
+                            storeSlot(liveSlots, i, FinishSlot.ok(entries));
+                            mergeReadyFinishSlots(collector, liveSlots, nextMerge, size, skipRest, failure);
+                        }
+                        cancelledAfter = cancellationFailure(cancelled);
+                        if (cancelledAfter != null || failure.get() != null) {
+                            if (cancelledAfter != null) {
+                                recordBatchFailure(failure, cancelledAfter);
+                            }
+                            discardFinishSlots(mergeLock, liveSlots);
+                        }
+                    } catch (Exception e) {
+                        synchronized (mergeLock) {
+                            if (collector.truncated() || skipRest.get() || i > earliestFailedSlot.get()) {
+                                return;
+                            }
+                            earliestFailedSlot.accumulateAndGet(i, Math::min);
+                            storeSlot(liveSlots, i, FinishSlot.fail(e));
+                            mergeReadyFinishSlots(collector, liveSlots, nextMerge, size, skipRest, failure);
+                        }
+                    } finally {
+                        releasable.close();
+                    }
+                };
+                executor.execute(list);
+                submitted = true;
+            } catch (Exception submitEx) {
+                recordBatchFailure(failure, submitEx);
+                skipRest.set(true);
+                discardFinishSlots(mergeLock, liveSlots);
+            } finally {
+                if (submitted == false) {
+                    releasable.close();
+                }
+            }
+        }, Math.max(1, concurrency), () -> {
+            Exception cancelledNow = cancellationFailure(cancelled);
+            if (cancelledNow != null) {
+                discardFinishSlots(mergeLock, liveSlots);
+                listener.onFailure(cancelledNow);
+                return;
+            }
+            synchronized (mergeLock) {
+                mergeReadyFinishSlots(collector, liveSlots, nextMerge, size, skipRest, failure);
+            }
+            Exception e = failure.get();
+            if (e != null) {
+                discardFinishSlots(mergeLock, liveSlots);
+                listener.onFailure(e);
+                return;
+            }
+            if (collector.truncated() || nextMerge.get() == size) {
+                discardFinishSlots(mergeLock, liveSlots);
+                cancelledNow = cancellationFailure(cancelled);
+                if (cancelledNow != null) {
+                    listener.onFailure(cancelledNow);
+                    return;
+                }
+                listener.onResponse(null);
+                return;
+            }
+            discardFinishSlots(mergeLock, liveSlots);
+            listener.onFailure(new IllegalStateException("walk finish ended without a result for every remaining directory"));
+        }, executor, e -> {
+            if (recordBatchFailure(failure, e) == false) {
+                logger.debug("Additional failure during partition-walk finish listObjects (suppressed by first failure)", e);
+            }
+            skipRest.set(true);
+            discardFinishSlots(mergeLock, liveSlots);
+        });
+    }
+
+    /**
+     * One remaining-dir listObjects outcome. Failures stay in slot order: a later-folder error is
+     * dropped if an earlier slot truncates first, matching sequential {@link Collector#addRecursively}.
+     */
+    private static final class FinishSlot {
+        final List<StorageEntry> entries;
+        final Exception error;
+
+        private FinishSlot(List<StorageEntry> entries, Exception error) {
+            this.entries = entries;
+            this.error = error;
+        }
+
+        static FinishSlot ok(List<StorageEntry> entries) {
+            return new FinishSlot(entries == null ? List.of() : entries, null);
+        }
+
+        static FinishSlot fail(Exception error) {
+            return new FinishSlot(List.of(), error);
+        }
+    }
+
+    /**
+     * Adds consecutive ready finish slots to {@code collector} in directory order. Sets {@code skipRest}
+     * when the collector truncates so unstarted siblings do not list. A failed slot fails the walk only
+     * if earlier slots have not already truncated. Must not throw: a throw after {@code skipRest} is set
+     * leaves {@link ThrottledIterator} waiting for this item's releasable.
+     */
+    private static void mergeReadyFinishSlots(
+        Collector collector,
+        AtomicReference<AtomicReferenceArray<FinishSlot>> liveSlots,
+        AtomicInteger nextMerge,
+        int size,
+        AtomicBoolean skipRest,
+        AtomicReference<Exception> failure
+    ) {
+        AtomicReferenceArray<FinishSlot> results = liveSlots.get();
+        if (results == null) {
+            skipRest.set(true);
+            return;
+        }
+        while (nextMerge.get() < size) {
+            int n = nextMerge.get();
+            FinishSlot ready = results.get(n);
+            if (ready == null) {
+                return;
+            }
+            if (ready.error != null) {
+                results.set(n, null);
+                nextMerge.incrementAndGet();
+                if (collector.truncated() == false) {
+                    recordBatchFailure(failure, ready.error);
+                    skipRest.set(true);
+                    return;
+                }
+                continue;
+            }
+            if (collector.truncated() == false) {
+                try {
+                    for (StorageEntry entry : ready.entries) {
+                        collector.add(entry);
+                        if (collector.truncated()) {
+                            break;
+                        }
+                    }
+                } catch (RuntimeException e) {
+                    skipRest.set(true);
+                    recordBatchFailure(failure, e);
+                    results.set(n, null);
+                    nextMerge.incrementAndGet();
+                    return;
+                }
+            }
+            results.set(n, null);
+            nextMerge.incrementAndGet();
+            if (collector.truncated()) {
+                skipRest.set(true);
+            }
+        }
+    }
+
+    private static <T> void discardFinishSlots(Object mergeLock, AtomicReference<AtomicReferenceArray<T>> liveSlots) {
+        synchronized (mergeLock) {
+            discardSlotResults(liveSlots);
+        }
     }
 
     /**
@@ -1104,16 +1697,16 @@ final class PartitionPruningWalk {
         }
     }
 
-    private static void storeSlot(AtomicReference<AtomicReferenceArray<StorageChildren>> liveSlots, int i, StorageChildren children) {
-        AtomicReferenceArray<StorageChildren> results = liveSlots.get();
+    private static <T> void storeSlot(AtomicReference<AtomicReferenceArray<T>> liveSlots, int i, T value) {
+        AtomicReferenceArray<T> results = liveSlots.get();
         if (results != null) {
-            results.set(i, children);
+            results.set(i, value);
         }
     }
 
     /** Detach and null the slot array once. Later stores see a null live buffer and drop the payload. */
-    private static void discardSlotResults(AtomicReference<AtomicReferenceArray<StorageChildren>> liveSlots) {
-        AtomicReferenceArray<StorageChildren> results = liveSlots.getAndSet(null);
+    private static <T> void discardSlotResults(AtomicReference<AtomicReferenceArray<T>> liveSlots) {
+        AtomicReferenceArray<T> results = liveSlots.getAndSet(null);
         if (results == null) {
             return;
         }
@@ -1148,7 +1741,9 @@ final class PartitionPruningWalk {
     private static final class WalkSession {
         private final StorageProvider provider;
         private final List<PartitionFilterHint> hints;
+        private final Map<String, DataType> declaredTypes;
         private final Set<String> keyedGlobKeys;
+        private final String[] pinnedGlobLevelKeys;
         private final FolderRangePredicate folderRange;
         private final int maxDirectoryListings;
         private final BooleanSupplier cancelled;
@@ -1166,6 +1761,23 @@ final class PartitionPruningWalk {
         private final @Nullable AtomicReference<WalkDiagnostics> diagnosticsOut;
         private @Nullable WalkDiagnostics.StopReason stopReason;
         private boolean anyLevelHinted;
+        /**
+         * Set when a bare {@code **} crossed an unhinted identity level. A later prune may finish even when
+         * {@link #cheaperToFinish} would flatten, but only while the extra pages are within the listings
+         * already issued. A weak prune still flattens.
+         */
+        private boolean forceFinishPrunedFrontier;
+        /**
+         * The level that produced {@link #pendingPeeks} already listed files beside those folders.
+         * A terminal peek of the pruned sibling would be listing objects, not a deeper partition key.
+         */
+        private boolean levelHadFiles;
+        /**
+         * Async walk defers {@link #finishSurvivors()} onto {@link #finishSurvivorsAsync} so remaining
+         * folders list through {@link #listObjectsParallel} instead of blocking the callback thread.
+         */
+        private boolean deferFinish;
+        private boolean finishPending;
         private int walkLevel;
         private List<StoragePath> dirs;
         /** True after {@code dirs} has been listed; false when {@code dirs} is the next unlisted frontier. */
@@ -1202,15 +1814,19 @@ final class PartitionPruningWalk {
             int maxDirectoryListings,
             BooleanSupplier cancelled,
             @Nullable String pathTemplate,
+            Map<String, DataType> declaredTypes,
+            int maxFiles,
             @Nullable AtomicReference<WalkDiagnostics> diagnosticsOut
         ) {
             this.provider = provider;
             this.hints = hints;
+            this.declaredTypes = declaredTypes;
             this.folderRange = folderRange;
             this.maxDirectoryListings = maxDirectoryListings;
             this.cancelled = cancelled;
             this.finishMode = FINISH_MODE.get();
             this.diagnosticsOut = diagnosticsOut;
+            WalkLayout layout = pathTemplate == null ? null : TemplatePartitionDetector.walkLayout(prefix, glob, pathTemplate);
             this.collector = new Collector(
                 prefix.toString(),
                 matcher,
@@ -1219,12 +1835,14 @@ final class PartitionPruningWalk {
                 fileKeep,
                 maxListedObjects,
                 folderRange,
+                layout,
+                maxFiles,
                 this::publishSnapshot
             );
-            WalkLayout layout = pathTemplate == null ? null : TemplatePartitionDetector.walkLayout(prefix, glob, pathTemplate);
             this.declineWalk = pathTemplate != null && layout == null;
             this.templateLayout = layout;
             this.keyedGlobKeys = layout != null ? layout.placeholderKeys() : keyedGlobKeys(glob);
+            this.pinnedGlobLevelKeys = layout != null ? new String[0] : pinnedGlobLevelKeys(glob);
             for (PartitionFilterHint hint : hints) {
                 pending.add(hint.columnName());
             }
@@ -1290,6 +1908,7 @@ final class PartitionPruningWalk {
                 withdrawAsync(listener, WalkDiagnostics.StopReason.DECLINED_LAYOUT);
                 return;
             }
+            deferFinish = true;
             advanceAsync(concurrency, executor, listener);
         }
 
@@ -1310,7 +1929,7 @@ final class PartitionPruningWalk {
 
         private WalkResult finished() {
             publish(WalkDiagnostics.StopReason.FINISHED);
-            return collector.result(prunedColumns, inferColumnTypes(seenValues), prunedDirs);
+            return collector.result(prunedColumns, inferColumnTypes(seenValues, declaredTypes), prunedDirs);
         }
 
         private void publish(@Nullable WalkDiagnostics.StopReason reason) {
@@ -1434,6 +2053,10 @@ final class PartitionPruningWalk {
                                     advanceAsync(concurrency, executor, listener);
                                     return;
                                 }
+                                if (finishPending) {
+                                    finishSurvivorsAsync(concurrency, executor, listener);
+                                    return;
+                                }
                                 listener.onResponse(done);
                             }
 
@@ -1451,7 +2074,7 @@ final class PartitionPruningWalk {
                 });
                 return;
             }
-            ActionListener.completeWith(listener, this::afterListingsStop);
+            afterListingsStopAsync(concurrency, executor, listener);
         }
 
         /**
@@ -1465,6 +2088,16 @@ final class PartitionPruningWalk {
         @Nullable
         private WalkDiagnostics.StopReason applyPeeksIfNeeded(ClassifiedLevel level) throws IOException {
             if (level.newKeyLevel && pendingPeeks.isEmpty() == false) {
+                if (canSkipDeclaredPeeks(level)) {
+                    pendingPeeks = List.of();
+                    return null;
+                }
+                List<StoragePath> toPeek = peeksToIssue(pendingPeeks, listings.get(), maxDirectoryListings);
+                boolean truncated = toPeek == null || toPeek.size() < pendingPeeks.size();
+                if (truncated && peekKeysTyped(level)) {
+                    pendingPeeks = List.of();
+                    return null;
+                }
                 WalkDiagnostics.StopReason fail = processPendingPeeks(
                     provider,
                     pendingPeeks,
@@ -1473,7 +2106,8 @@ final class PartitionPruningWalk {
                     maxDirectoryListings,
                     cancelled,
                     templateLayout,
-                    walkLevel
+                    walkLevel,
+                    MAX_LISTED_CHILDREN
                 );
                 if (fail != null) {
                     return fail;
@@ -1481,6 +2115,94 @@ final class PartitionPruningWalk {
                 pendingPeeks = List.of();
             }
             return null;
+        }
+
+        /**
+         * Survivors at this new-key level bound the key. Pruned siblings at this listing are not a
+         * proof: skipping peeks then would drop type-widening spellings that live only under a pruned
+         * parent. Empty {@link ClassifiedLevel#survivorKeys} is untyped — fail closed.
+         */
+        private boolean peekKeysTyped(ClassifiedLevel level) {
+            if (level.levelKeys.isEmpty()) {
+                return false;
+            }
+            for (String key : level.levelKeys) {
+                if (level.survivorKeys.contains(key) == false) {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        /**
+         * Whether the current new-key level's partition keys are statically proven by the glob or template
+         * and every key observed at this level is declared in {@code declaredTypes}. In Hive mode, the
+         * entire glob must be free of {@code **}, {@code {}}, and {@code &#125;}, every directory segment
+         * must pin a key (no unpinned wildcard directory segments), and every directory segment from
+         * {@code walkLevel} through the final directory segment must be present in {@code declaredTypes}
+         * so neither earlier unpinned segments nor deeper subtrees can hide undeclared keys or
+         * type-widening spellings.
+         */
+        private boolean canSkipDeclaredPeeks(ClassifiedLevel level) {
+            if (declaredTypes.isEmpty()) {
+                return false;
+            }
+            if (templateLayout != null) {
+                if (walkLevel >= templateLayout.depth()) {
+                    return false;
+                }
+                WalkLayout.Level role = templateLayout.level(walkLevel);
+                return role.isPlaceholder() && declaredTypes.containsKey(role.name());
+            }
+            if (walkLevel >= pinnedGlobLevelKeys.length || level.levelKeys.isEmpty()) {
+                return false;
+            }
+            for (int d = walkLevel; d < pinnedGlobLevelKeys.length; d++) {
+                if (declaredTypes.containsKey(pinnedGlobLevelKeys[d]) == false) {
+                    return false;
+                }
+            }
+            for (String key : level.levelKeys) {
+                if (declaredTypes.containsKey(key) == false) {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        private static String[] pinnedGlobLevelKeys(String glob) {
+            if (glob == null || glob.isEmpty() || glob.contains("**") || glob.indexOf('{') >= 0 || glob.indexOf('}') >= 0) {
+                return new String[0];
+            }
+            String[] segments = glob.split("/", -1);
+            int dirSegmentCount = segments.length - 1;
+            if (dirSegmentCount <= 0) {
+                return new String[0];
+            }
+            String[] keys = new String[dirSegmentCount];
+            for (int i = 0; i < dirSegmentCount; i++) {
+                String seg = segments[i];
+                int eq = seg.indexOf('=');
+                if (eq <= 0 || hasNoGlobMetaBefore(seg, eq) == false) {
+                    return new String[0];
+                }
+                String key = PartitionValueMatcher.folderKey(seg);
+                if (key == null) {
+                    return new String[0];
+                }
+                keys[i] = key;
+            }
+            return keys;
+        }
+
+        private static boolean hasNoGlobMetaBefore(String segment, int end) {
+            for (int i = 0; i < end; i++) {
+                char c = segment.charAt(i);
+                if (c == '*' || c == '?' || c == '[' || c == ']' || c == '{' || c == '}' || c == '\\') {
+                    return false;
+                }
+            }
+            return true;
         }
 
         /**
@@ -1498,17 +2220,27 @@ final class PartitionPruningWalk {
                 listener.onResponse(null);
                 return;
             }
+            if (canSkipDeclaredPeeks(level)) {
+                pendingPeeks = List.of();
+                listener.onResponse(null);
+                return;
+            }
             Exception cancelledNow = cancellationFailure(cancelled);
             if (cancelledNow != null) {
                 listener.onFailure(cancelledNow);
                 return;
             }
             List<StoragePath> toPeek = peeksToIssue(pendingPeeks, listings.get(), maxDirectoryListings);
+            boolean truncated = toPeek == null || toPeek.size() < pendingPeeks.size();
+            if (truncated && peekKeysTyped(level)) {
+                pendingPeeks = List.of();
+                listener.onResponse(null);
+                return;
+            }
             if (toPeek == null) {
                 listener.onResponse(WalkDiagnostics.StopReason.PEEK_BUDGET);
                 return;
             }
-            boolean truncated = toPeek.size() < pendingPeeks.size();
             listChildrenParallel(provider, toPeek, concurrency, executor, listings, cancelled, children -> {
                 synchronized (seenValues) {
                     applyPeekChildren(children, seenValues, templateLayout, walkLevel);
@@ -1587,17 +2319,67 @@ final class PartitionPruningWalk {
         }
 
         private WalkResult finishSurvivors() throws IOException {
-            WalkResult result = PartitionPruningWalk.finishSurvivors(
+            return finishSurvivors(listings.get());
+        }
+
+        private WalkResult finishSurvivors(int listingsSpent) throws IOException {
+            if (deferFinish) {
+                finishPending = true;
+                return null;
+            }
+            return afterFinishDecision(
+                PartitionPruningWalk.finishSurvivors(
+                    collector,
+                    provider,
+                    dirs,
+                    prunedColumns,
+                    inferColumnTypes(seenValues, declaredTypes),
+                    estimatedPrefixWidth,
+                    prunedDirs,
+                    finishMode,
+                    templateLayout != null,
+                    forceFinishPrunedFrontier,
+                    listingsSpent
+                )
+            );
+        }
+
+        private void finishSurvivorsAsync(int concurrency, Executor executor, ActionListener<WalkResult> listener) {
+            finishSurvivorsAsync(concurrency, executor, listener, listings.get());
+        }
+
+        private void finishSurvivorsAsync(int concurrency, Executor executor, ActionListener<WalkResult> listener, int listingsSpent) {
+            finishPending = false;
+            PartitionPruningWalk.finishSurvivorsAsync(
                 collector,
                 provider,
                 dirs,
                 prunedColumns,
-                inferColumnTypes(seenValues),
+                inferColumnTypes(seenValues, declaredTypes),
                 estimatedPrefixWidth,
                 prunedDirs,
                 finishMode,
-                templateLayout != null
+                templateLayout != null,
+                forceFinishPrunedFrontier,
+                listingsSpent,
+                concurrency,
+                executor,
+                cancelled,
+                new ActionListener<>() {
+                    @Override
+                    public void onResponse(WalkResult result) {
+                        listener.onResponse(afterFinishDecision(result));
+                    }
+
+                    @Override
+                    public void onFailure(Exception e) {
+                        listener.onFailure(e);
+                    }
+                }
             );
+        }
+
+        private WalkResult afterFinishDecision(WalkResult result) {
             if (result != null) {
                 publish(WalkDiagnostics.StopReason.FINISHED);
                 return result;
@@ -1618,6 +2400,42 @@ final class PartitionPruningWalk {
             return withdraw(WalkDiagnostics.StopReason.CHEAPER_TO_FINISH);
         }
 
+        private void afterListingsStopAsync(int concurrency, Executor executor, ActionListener<WalkResult> listener) {
+            listener = ActionListener.notifyOnce(listener);
+            if (concurrency <= 1 || executor == EsExecutors.DIRECT_EXECUTOR_SERVICE) {
+                // Sequential finish on this thread so a throwing onResponse surfaces, matching
+                // ActionListener.completeWith used before remaining dirs were fanned out.
+                boolean previous = deferFinish;
+                deferFinish = false;
+                try {
+                    ActionListener.completeWith(listener, this::afterListingsStop);
+                } finally {
+                    deferFinish = previous;
+                }
+                return;
+            }
+            try {
+                WalkResult truncated = resultIfTruncated();
+                if (truncated != null) {
+                    listener.onResponse(truncated);
+                    return;
+                }
+                if (dirs.isEmpty()) {
+                    listener.onResponse(finished());
+                    return;
+                }
+                int listingsSpent = listings.get();
+                peekLonePrunedDir();
+                if (pending.isEmpty() || listingsSpent + dirs.size() > maxDirectoryListings || anyLevelHinted) {
+                    finishSurvivorsAsync(concurrency, executor, listener, listingsSpent);
+                    return;
+                }
+                withdrawAsync(listener, WalkDiagnostics.StopReason.UNHINTED_LEVEL);
+            } catch (Exception e) {
+                listener.onFailure(e);
+            }
+        }
+
         /**
          * Remaining pending can be a data-column hint ({@code WHERE partition AND srcaddr=…}). Hive
          * keeps listing because a deeper {@code key=value} might still appear; a TEMPLATE layout has
@@ -1633,13 +2451,71 @@ final class PartitionPruningWalk {
 
         @Nullable
         private WalkResult afterListingsStop() throws IOException {
+            WalkResult truncated = resultIfTruncated();
+            if (truncated != null) {
+                return truncated;
+            }
             if (dirs.isEmpty()) {
                 return finished();
             }
-            if (pending.isEmpty() || listings.get() + dirs.size() > maxDirectoryListings) {
-                return finishSurvivors();
+            // Snapshot before the type peek so that one LIST does not flip a weak prune into a finish.
+            int listingsSpent = listings.get();
+            peekLonePrunedDir();
+            if (pending.isEmpty() || listingsSpent + dirs.size() > maxDirectoryListings) {
+                return finishSurvivors(listingsSpent);
             }
-            return anyLevelHinted ? finishSurvivors() : withdraw(WalkDiagnostics.StopReason.UNHINTED_LEVEL);
+            return anyLevelHinted ? finishSurvivors(listingsSpent) : withdraw(WalkDiagnostics.StopReason.UNHINTED_LEVEL);
+        }
+
+        /**
+         * No hint remains, so the next key level never runs. One pruned directory is peeked for a
+         * type-widening child ({@code month=abc} under the dropped year). A wider prune is not peeked: its
+         * types stay unverified, as under a keyed glob. The peek reads one LIST page (a limit below
+         * {@link #LIST_PAGE_SIZE}, which providers check per page). Past that, or past the listing budget, its types
+         * stay unverified (survivors alone may type a column narrower than a flat listing) and the walk does not
+         * withdraw: that folder is already outside the listing, and a leaf day of flow logs must not flat-list the
+         * prefix. A level that
+         * already held files is not peeked — its pruned sibling is objects, not a deeper key, and a layout
+         * bug only inside a pruned folder stays unverifiable.
+         */
+        private void peekLonePrunedDir() throws IOException {
+            if (forceFinishPrunedFrontier == false || pendingPeeks.size() != 1 || levelHadFiles) {
+                return;
+            }
+            processPendingPeeks(
+                provider,
+                pendingPeeks,
+                seenValues,
+                listings,
+                maxDirectoryListings,
+                cancelled,
+                templateLayout,
+                walkLevel,
+                LIST_PAGE_SIZE - 1
+            );
+            pendingPeeks = List.of();
+        }
+
+        @Nullable
+        private WalkResult resultIfTruncated() {
+            if (collector.truncated() == false) {
+                return null;
+            }
+            publishSnapshot();
+            return collector.result(prunedColumns, inferColumnTypes(seenValues, declaredTypes), prunedDirs);
+        }
+
+        @Nullable
+        private WalkResult addLevelFiles(List<StorageEntry> files) {
+            // Stop at the cap. Do not drain the rest of this already-fetched page past max_listed_objects.
+            for (StorageEntry file : files) {
+                collector.add(file);
+                WalkResult truncated = resultIfTruncated();
+                if (truncated != null) {
+                    return truncated;
+                }
+            }
+            return null;
         }
 
         /**
@@ -1745,7 +2621,7 @@ final class PartitionPruningWalk {
                     continue;
                 }
                 hintedLevel = true;
-                boolean[] matches = PartitionValueMatcher.matchesFolders(values, keyHints);
+                boolean[] matches = PartitionValueMatcher.matchesFolders(values, keyHints, declaredTypes.get(key));
                 boolean anyMiss = false;
                 for (int j = 0; j < matches.length; j++) {
                     if (matches[j] == false) {
@@ -1774,6 +2650,12 @@ final class PartitionPruningWalk {
                     }
                 }
             }
+            Set<String> survivorKeys = new HashSet<>();
+            for (int i = 0; i < keep.length; i++) {
+                if (keep[i]) {
+                    survivorKeys.add(shapedKeys.get(i));
+                }
+            }
             return new ClassifiedLevel(
                 listedDirs,
                 shapedDirs,
@@ -1781,6 +2663,7 @@ final class PartitionPruningWalk {
                 next,
                 levelFiles,
                 byKey.keySet(),
+                Set.copyOf(survivorKeys),
                 hintedLevel,
                 newKeyLevel,
                 false,
@@ -1822,8 +2705,9 @@ final class PartitionPruningWalk {
                         return withdraw(peekFail);
                     }
                 }
-                for (StorageEntry file : level.levelFiles) {
-                    collector.add(file);
+                WalkResult truncated = addLevelFiles(level.levelFiles);
+                if (truncated != null) {
+                    return truncated;
                 }
                 estimatedPrefixWidth = bumpPrefixWidth(estimatedPrefixWidth, level.listedDirs, Math.max(level.next.size(), 1));
                 setDirs(level.next);
@@ -1832,10 +2716,14 @@ final class PartitionPruningWalk {
                 return null;
             }
             pendingPeeks = newPeeks != null ? newPeeks : List.of();
+            levelHadFiles = level.levelFiles.isEmpty() == false;
             if (level.hintedLevel == false) {
-                if (descendUnhintedKeyedLevel(level.levelKeys, pending, keyedGlobKeys)) {
-                    for (StorageEntry file : level.levelFiles) {
-                        collector.add(file);
+                boolean globstarIdentity = descendUnhintedGlobstarLevel(level.levelKeys, pending, keyedGlobKeys, anyLevelHinted, walkLevel);
+                forceFinishPrunedFrontier |= globstarIdentity;
+                if (descendUnhintedKeyedLevel(level.levelKeys, pending, keyedGlobKeys) || globstarIdentity) {
+                    WalkResult truncated = addLevelFiles(level.levelFiles);
+                    if (truncated != null) {
+                        return truncated;
                     }
                     estimatedPrefixWidth = bumpPrefixWidth(estimatedPrefixWidth, level.listedDirs, level.shapedDirs.size());
                     setDirs(level.next);
@@ -1847,10 +2735,15 @@ final class PartitionPruningWalk {
                     setDirs(List.of());
                     return withdraw(WalkDiagnostics.StopReason.UNHINTED_LEVEL);
                 }
+                WalkResult truncated = resultIfTruncated();
+                if (truncated != null) {
+                    return truncated;
+                }
                 return finishSurvivors();
             }
-            for (StorageEntry file : level.levelFiles) {
-                collector.add(file);
+            WalkResult truncated = addLevelFiles(level.levelFiles);
+            if (truncated != null) {
+                return truncated;
             }
             anyLevelHinted = true;
             estimatedPrefixWidth = bumpPrefixWidth(estimatedPrefixWidth, level.listedDirs, level.shapedDirs.size());
@@ -1868,6 +2761,7 @@ final class PartitionPruningWalk {
         final List<StoragePath> next;
         final List<StorageEntry> levelFiles;
         final Set<String> levelKeys;
+        final Set<String> survivorKeys;
         final boolean hintedLevel;
         final boolean newKeyLevel;
         final boolean withdraw;
@@ -1881,6 +2775,7 @@ final class PartitionPruningWalk {
                 new boolean[0],
                 new ArrayList<>(),
                 levelFiles,
+                Set.of(),
                 Set.of(),
                 false,
                 false,
@@ -1896,6 +2791,7 @@ final class PartitionPruningWalk {
             List<StoragePath> next,
             List<StorageEntry> levelFiles,
             Set<String> levelKeys,
+            Set<String> survivorKeys,
             boolean hintedLevel,
             boolean newKeyLevel,
             boolean withdraw,
@@ -1907,6 +2803,7 @@ final class PartitionPruningWalk {
             this.next = next;
             this.levelFiles = levelFiles;
             this.levelKeys = levelKeys;
+            this.survivorKeys = survivorKeys;
             this.hintedLevel = hintedLevel;
             this.newKeyLevel = newKeyLevel;
             this.withdraw = withdraw;
@@ -1931,6 +2828,9 @@ final class PartitionPruningWalk {
         private final int maxListedObjects;
         @Nullable
         private final FolderRangePredicate folderRange;
+        @Nullable
+        private final WalkLayout templateLayout;
+        private final int maxFiles;
         private final Supplier<WalkDiagnostics> diagnostics;
         private final List<StorageEntry> matched = new ArrayList<>();
         @Nullable
@@ -1940,6 +2840,7 @@ final class PartitionPruningWalk {
         private int listed = 0;
         private String excludedExample = null;
         private String excludedExampleEntry = null;
+        private boolean truncated = false;
 
         Collector(
             String prefixStr,
@@ -1949,6 +2850,8 @@ final class PartitionPruningWalk {
             @Nullable Predicate<StorageEntry> fileKeep,
             int maxListedObjects,
             @Nullable FolderRangePredicate folderRange,
+            @Nullable WalkLayout templateLayout,
+            int maxFiles,
             Supplier<WalkDiagnostics> diagnostics
         ) {
             this.prefixStr = prefixStr;
@@ -1958,17 +2861,50 @@ final class PartitionPruningWalk {
             this.fileKeep = fileKeep;
             this.maxListedObjects = maxListedObjects;
             this.folderRange = folderRange;
+            this.templateLayout = templateLayout;
+            this.maxFiles = maxFiles;
             this.diagnostics = diagnostics;
         }
 
+        boolean truncated() {
+            return truncated;
+        }
+
+        /**
+         * Listed-eligible objects the next merge slot may take, including the {@code listed > max}
+         * trip object sequential {@link #addRecursively} observes. Zero once truncated. A later slot
+         * is an upper bound: earlier unmerged folders can only consume more.
+         */
+        int remainingListedTripCap() {
+            if (truncated) {
+                return 0;
+            }
+            if (maxListedObjects == Integer.MAX_VALUE) {
+                return Integer.MAX_VALUE;
+            }
+            return Math.max(0, maxListedObjects - listed) + 1;
+        }
+
+        boolean countsTowardListed(StorageEntry entry) {
+            String relativePath = relativePath(prefixStr, entry);
+            return relativePath.isEmpty() == false && relativePath.endsWith("/") == false;
+        }
+
         void add(StorageEntry entry) {
-            String entryPath = entry.path().toString();
-            String relativePath = entryPath.startsWith(prefixStr) ? entryPath.substring(prefixStr.length()) : entry.path().objectName();
+            if (truncated) {
+                return;
+            }
+            String relativePath = relativePath(prefixStr, entry);
             if (relativePath.isEmpty() || relativePath.endsWith("/")) {
                 return; // directory placeholder key, skipped as in the flat listing
             }
             listed++;
-            if (listed > maxListedObjects) {
+            if (maxFiles != Integer.MAX_VALUE) {
+                if (listed > maxListedObjects) {
+                    truncated = true;
+                    return;
+                }
+            } else if (listed > maxListedObjects) {
                 GlobExpander.checkListedObjectsLimit(listed, maxListedObjects, diagnostics.get());
             }
             if (matcher.matches(relativePath) == false) {
@@ -1990,21 +2926,44 @@ final class PartitionPruningWalk {
                 }
                 return;
             }
-            if (folderRange != null && folderRange.mayContain(PartitionValueMatcher.pathBindings(entry.path().path())) == false) {
+            if (folderRange != null && folderRange.mayContain(folderRangeBindings(entry.path().path())) == false) {
                 return;
             }
-            matched.add(entry);
-            if (matched.size() > maxDiscoveredFiles) {
-                GlobExpander.checkDiscoveredFilesLimit(matched.size(), maxDiscoveredFiles, diagnostics.get());
+            // Do not stop at maxFiles: GlobExpander proves types on the full matched set, then
+            // fileOrder.apply and subList. Capping here hides a later-ordered stray from detection.
+            // Bounded walks still stop at max_discovered_files; unbounded still throws there.
+            if (maxFiles != Integer.MAX_VALUE) {
+                if (matched.size() >= maxDiscoveredFiles) {
+                    truncated = true;
+                    return;
+                }
+                matched.add(entry);
+            } else {
+                matched.add(entry);
+                if (matched.size() > maxDiscoveredFiles) {
+                    GlobExpander.checkDiscoveredFilesLimit(matched.size(), maxDiscoveredFiles, diagnostics.get());
+                }
             }
+        }
+
+        private Map<String, String> folderRangeBindings(String path) {
+            if (templateLayout != null) {
+                return templateLayout.fileBindings(path);
+            }
+            return PartitionValueMatcher.pathBindings(path);
         }
 
         void addRecursively(StorageProvider provider, StoragePath dir) throws IOException {
             try (StorageIterator iterator = provider.listObjects(dir, true)) {
-                while (iterator.hasNext()) {
+                while (truncated == false && iterator.hasNext()) {
                     add(iterator.next());
                 }
             }
+        }
+
+        private static String relativePath(String prefixStr, StorageEntry entry) {
+            String entryPath = entry.path().toString();
+            return entryPath.startsWith(prefixStr) ? entryPath.substring(prefixStr.length()) : entry.path().objectName();
         }
 
         WalkResult result(Set<String> prunedColumns, Map<String, DataType> columnFullTypes, List<StoragePath> prunedDirs) {
@@ -2017,7 +2976,9 @@ final class PartitionPruningWalk {
                 columnFullTypes,
                 List.copyOf(prunedDirs),
                 fileKeepStash,
-                globKeptCount
+                globKeptCount,
+                listed,
+                truncated
             );
         }
     }

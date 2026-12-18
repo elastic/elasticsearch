@@ -1,0 +1,19 @@
+area: Mapping
+breaking:
+  area: Mapping
+  details: >-
+    Values of `exponential_histogram` fields no longer accept dotted sub-field names, such as `zero.count` or
+    `positive.indices`. Previously these were expanded into sub-objects (for example `{"zero.count": 42}` was
+    treated as `{"zero": {"count": 42}}`), unless the field was inside an object with `subobjects: false`, in which
+    case they were already rejected. They are now rejected consistently as unknown parameters. This only applies to
+    indices created on or after this version; existing indices keep the previous behavior.
+  impact: >-
+    Documents that use dotted sub-field names inside an `exponential_histogram` value are rejected when indexed into
+    newly created indices, or ignored if `ignore_malformed` is enabled. Use nested objects instead, for example
+    `{"zero": {"count": 42}}` rather than `{"zero.count": 42}`.
+  notable: false
+  title: Don't expand dots in `exponential_histogram` values
+issues: []
+pr: 167495
+summary: Don't expand dots in `exponential_histogram` values
+type: breaking

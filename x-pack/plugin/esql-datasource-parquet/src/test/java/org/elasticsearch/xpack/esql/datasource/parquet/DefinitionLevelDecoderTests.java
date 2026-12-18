@@ -474,6 +474,56 @@ public class DefinitionLevelDecoderTests extends ESTestCase {
         }
     }
 
+    /** Below the threshold is null, at or above it is not, in repeated and in bit-packed runs. */
+    public void testThresholdBelowTheMaximum() throws IOException {
+        int[] levels = new int[500];
+        for (int i = 0; i < levels.length; i++) {
+            levels[i] = i < 200 ? i / 50 : between(0, 3);
+        }
+        for (int threshold = 1; threshold <= 3; threshold++) {
+            DefinitionLevelDecoder decoder = newDecoder(levels, 3, threshold, false);
+            WordMask mask = new WordMask();
+            mask.reset(levels.length);
+            int notNull = decoder.readBatch(levels.length, mask, 0);
+            assertThat(notNull, equalTo(levels.length - mask.popCount()));
+            for (int i = 0; i < levels.length; i++) {
+                assertThat("threshold " + threshold + " at " + i, mask.get(i), equalTo(levels[i] < threshold));
+            }
+        }
+    }
+
+    /** In one run of equal levels and in a run of packed ones. */
+    public void testLevelAboveTheMaximumIsRefused() throws IOException {
+        for (int[] levels : List.of(new int[] { 3, 3, 3, 3, 3, 3, 3, 3 }, new int[] { 0, 1, 2, 0, 1, 2, 3, 0 })) {
+            DefinitionLevelDecoder decoder = newDecoder(levels, 2, 1, false);
+            WordMask below = new WordMask();
+            below.reset(levels.length);
+            Exception e = expectThrows(IllegalArgumentException.class, () -> decoder.readBatch(levels.length, below, 0));
+            assertEquals("level [3] is outside [0, 2]", e.getMessage());
+        }
+    }
+
+    /** A header of packed levels that says more groups than the page can hold, also where the byte count wraps around. */
+    public void testPackedRunLongerThanThePageIsRefused() {
+        byte[] wrapsNegative = { (byte) 0x81, (byte) 0x80, (byte) 0x80, (byte) 0x80, 0x08, 0, 0, 0 };
+        // 0x55555556 groups of 3 bits: the byte count wraps to 2.
+        byte[] wrapsSmall = { (byte) 0xAD, (byte) 0xD5, (byte) 0xAA, (byte) 0xD5, 0x0A, 0, 0, 0 };
+        // Two groups of 3 bits need 6 bytes and 3 follow.
+        byte[] tooShort = { 0x05, 0, 0, 0 };
+        for (byte[] levels : List.of(wrapsNegative, wrapsSmall, tooShort)) {
+            DefinitionLevelDecoder flat = new DefinitionLevelDecoder();
+            flat.init(ByteBuffer.wrap(levels), 4, false);
+            DefinitionLevelDecoder strict = new DefinitionLevelDecoder();
+            strict.init(ByteBuffer.wrap(levels), 4, 2, false);
+            for (DefinitionLevelDecoder decoder : List.of(flat, strict)) {
+                WordMask below = new WordMask();
+                below.reset(8);
+                Exception e = expectThrows(IllegalArgumentException.class, () -> decoder.readBatch(8, below, 0));
+                assertEquals("Truncated bit-packed level data", e.getMessage());
+            }
+        }
+    }
+
     // --- helpers ---
 
     /**
@@ -481,6 +531,19 @@ public class DefinitionLevelDecoderTests extends ESTestCase {
      * mimicking what a parquet-mr writer would emit for a page with this set of def levels.
      */
     private static DefinitionLevelDecoder newDecoder(int[] defs, int maxDefLevel, boolean withLengthPrefix) throws IOException {
+        DefinitionLevelDecoder decoder = new DefinitionLevelDecoder();
+        decoder.init(encode(defs, maxDefLevel, withLengthPrefix), maxDefLevel, withLengthPrefix);
+        return decoder;
+    }
+
+    private static DefinitionLevelDecoder newDecoder(int[] defs, int maxDefLevel, int threshold, boolean withLengthPrefix)
+        throws IOException {
+        DefinitionLevelDecoder decoder = new DefinitionLevelDecoder();
+        decoder.init(encode(defs, maxDefLevel, withLengthPrefix), maxDefLevel, threshold, withLengthPrefix);
+        return decoder;
+    }
+
+    private static ByteBuffer encode(int[] defs, int maxDefLevel, boolean withLengthPrefix) throws IOException {
         int bitWidth = 32 - Integer.numberOfLeadingZeros(maxDefLevel);
         ByteArrayOutputStream out = new ByteArrayOutputStream();
         try (
@@ -506,10 +569,7 @@ public class DefinitionLevelDecoderTests extends ESTestCase {
             } else {
                 buf = ByteBuffer.wrap(payload).order(ByteOrder.LITTLE_ENDIAN);
             }
-
-            DefinitionLevelDecoder decoder = new DefinitionLevelDecoder();
-            decoder.init(buf, maxDefLevel, withLengthPrefix);
-            return decoder;
+            return buf;
         }
     }
 

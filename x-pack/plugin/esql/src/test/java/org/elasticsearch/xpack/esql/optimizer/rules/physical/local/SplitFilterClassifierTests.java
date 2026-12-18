@@ -141,6 +141,29 @@ public class SplitFilterClassifierTests extends ESTestCase {
         assertEquals(MATCH, classify(notEqualsOf(AGE, of(99L)), STATS_CONST_42));
     }
 
+    public void testNotEqualsMatchWhenLiteralOutsideRange() {
+        assertEquals(MATCH, classify(notEqualsOf(AGE, of(99L)), STATS_10_20));
+        assertEquals(MATCH, classify(notEqualsOf(AGE, of(5L)), STATS_10_20));
+    }
+
+    public void testNotEqualsOutsideRangeStaysAmbiguousWhenColumnHasNulls() {
+        assertEquals(AMBIGUOUS, classify(notEqualsOf(AGE, of(99L)), colStats(COL, 10L, 20L, 100L, 5L)));
+    }
+
+    public void testNotEqualsOutsideRangeStaysAmbiguousWhenMultivalued() {
+        assertEquals(AMBIGUOUS, classify(notEqualsOf(AGE, of(99L)), colStats(COL, 10L, 20L, 100L, 0L, 150L)));
+    }
+
+    public void testNotEqualsAtRangeBoundaryIsAmbiguous() {
+        assertEquals(AMBIGUOUS, classify(notEqualsOf(AGE, of(10L)), STATS_10_20));
+        assertEquals(AMBIGUOUS, classify(notEqualsOf(AGE, of(20L)), STATS_10_20));
+    }
+
+    public void testNotEqualsOutsideRangeMatchesDoubleColumn() {
+        ReferenceAttribute score = referenceAttribute("score", DataType.DOUBLE);
+        assertEquals(MATCH, classify(notEqualsOf(score, of(99.0)), colStats("score", 5.0, 9.0, 100L, 0L)));
+    }
+
     public void testNotEqualsMiss() {
         assertEquals(MISS, classify(notEqualsOf(AGE, of(42L)), STATS_CONST_42));
     }
@@ -290,6 +313,47 @@ public class SplitFilterClassifierTests extends ESTestCase {
         assertEquals(MATCH, classify(greaterThanOf(name, of("aaron")), stats));
     }
 
+    /**
+     * A withheld text extremum leaves the column with one end, which
+     * {@code esql.external.cache.stats.max_extremum_size} makes routine. The classifier stays AMBIGUOUS on
+     * every predicate that reads the extrema, for two different reasons. In the first group the end present
+     * would decide each literal soundly, so AMBIGUOUS is a deliberate conservatism rather than a safety
+     * requirement, and what those cases pin is the behaviour the docs promise -- a withheld end costs the
+     * short-circuit -- so an optimisation that started deciding from a single end would have to change them
+     * and say why. In the last two the end present settles nothing, so AMBIGUOUS is the only sound answer
+     * and any such optimisation still has to return it.
+     */
+    public void testAOneSidedTextExtremumStaysAmbiguous() {
+        ReferenceAttribute note = referenceAttribute("note", DataType.KEYWORD);
+        SplitStats withMin = oneSidedNote("alice", null);
+        SplitStats withMax = oneSidedNote(null, "charlie");
+
+        assertEquals(AMBIGUOUS, classify(greaterThanOf(note, of("aaron")), withMin));
+        assertEquals(AMBIGUOUS, classify(greaterThanOrEqualOf(note, of("aaron")), withMin));
+        assertEquals(AMBIGUOUS, classify(lessThanOf(note, of("aaron")), withMin));
+        assertEquals(AMBIGUOUS, classify(equalsOf(note, of("aaron")), withMin));
+        assertEquals(AMBIGUOUS, classify(notEqualsOf(note, of("aaron")), withMin));
+        assertEquals(AMBIGUOUS, classify(in(note, of("aaron")), withMin));
+
+        assertEquals(AMBIGUOUS, classify(greaterThanOf(note, of("delta")), withMax));
+        assertEquals(AMBIGUOUS, classify(lessThanOf(note, of("delta")), withMax));
+        assertEquals(AMBIGUOUS, classify(lessThanOrEqualOf(note, of("delta")), withMax));
+        assertEquals(AMBIGUOUS, classify(equalsOf(note, of("delta")), withMax));
+        assertEquals(AMBIGUOUS, classify(in(note, of("delta")), withMax));
+
+        assertEquals(AMBIGUOUS, classify(greaterThanOf(note, of("zulu")), withMin));
+        assertEquals(AMBIGUOUS, classify(greaterThanOf(note, of("aaron")), withMax));
+    }
+
+    /** A 100-row {@code note} column with no nulls, publishing only the end that is not {@code null}. */
+    private static SplitStats oneSidedNote(Object min, Object max) {
+        SplitStats.Builder builder = new SplitStats.Builder();
+        builder.rowCount(100);
+        int col = builder.addColumn("note", 0L, min, max, -1);
+        builder.valueCount(col, 100);
+        return builder.build();
+    }
+
     // --- Or ---
 
     public void testOrBothMatch() {
@@ -396,6 +460,17 @@ public class SplitFilterClassifierTests extends ESTestCase {
     }
 
     // --- IS NOT NULL ---
+
+    /** An unsupported column reads as null in every row, also from a file whose statistics count values for it. */
+    public void testNullChecksOnAnUnsupportedColumnIgnoreTheStatistics() {
+        ReferenceAttribute unsupported = referenceAttribute(COL, DataType.UNSUPPORTED);
+        for (long nulls : new long[] { 0L, 50L, 100L }) {
+            SplitStats stats = colStats(COL, 30L, 50L, 100L, nulls);
+            boolean implicitNulls = randomBoolean();
+            assertEquals(MATCH, classifyExpression(isNull(unsupported), stats, implicitNulls));
+            assertEquals(MISS, classifyExpression(isNotNull(unsupported), stats, implicitNulls));
+        }
+    }
 
     public void testIsNotNullMatchWhenNoNulls() {
         assertEquals(MATCH, classify(isNotNull(AGE), STATS_30_50));

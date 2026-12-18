@@ -74,6 +74,34 @@ public class ExternalHivePartitionValueSpellingIT extends AbstractExternalDataSo
         }
     }
 
+    /**
+     * {@code partition_types} declares what inference cannot know: an all-digit account id is text, so its leading
+     * zero is data and a filter matches the spelling, in a hive and in a template layout alike.
+     */
+    public void testDeclaredKeywordKeepsLeadingZeros() throws IOException {
+        for (boolean hive : List.of(true, false)) {
+            String name = hive ? "hive_declared" : "tmpl_declared";
+            Path root = createTempDir().resolve(name);
+            int id = 0;
+            for (String code : List.of("012345678901", "12345678901")) {
+                Path dir = root.resolve(hive ? "code=" + code : code);
+                Files.createDirectories(dir);
+                Files.writeString(dir.resolve("f.csv"), "id\n" + (++id) + "\n", StandardCharsets.UTF_8);
+            }
+            @SuppressWarnings("checkstyle:EmptyJavadoc") // the glob's '/**/' is misread as Javadoc
+            String glob = StoragePath.fileUri(root) + "/**/*.csv";
+            Map<String, Object> settings = hive
+                ? Map.of("partition_detection", "hive", "partition_types", "code:keyword")
+                : Map.of("partition_detection", "template", "partition_path", "{code}", "partition_types", "code:keyword");
+            String dataset = registerLocalFileDataset(name, glob, settings);
+
+            assertThat(codes(dataset), equalTo(List.of(List.of("012345678901"), List.of("12345678901"))));
+            try (var response = run(syncEsqlQueryRequest("FROM " + dataset + " | WHERE code == \"012345678901\" | KEEP code"))) {
+                assertThat(getValuesList(response), equalTo(List.of(List.of("012345678901"))));
+            }
+        }
+    }
+
     /** Template detection types its values through the same two methods, so it must answer the same. */
     public void testTypeSuffixedTemplateFolderValuesStayText() throws IOException {
         Path root = createTempDir().resolve("tmpl_suffix");

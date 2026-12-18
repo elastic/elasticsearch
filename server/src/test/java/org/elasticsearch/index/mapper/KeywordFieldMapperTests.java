@@ -14,6 +14,7 @@ import org.apache.lucene.analysis.TokenStream;
 import org.apache.lucene.analysis.core.LowerCaseFilter;
 import org.apache.lucene.analysis.core.WhitespaceTokenizer;
 import org.apache.lucene.analysis.standard.StandardAnalyzer;
+import org.apache.lucene.document.FieldType;
 import org.apache.lucene.index.DocValuesType;
 import org.apache.lucene.index.IndexOptions;
 import org.apache.lucene.index.IndexWriter;
@@ -622,6 +623,31 @@ public class KeywordFieldMapperTests extends MapperTestCase {
         assertThat(doc.docs().get(0).getFields("field"), hasSize(greaterThan(1)));
     }
 
+    public void testKeywordFieldRejectsImmenseTermOnlyWhereLuceneLimitsIt() {
+        BytesRef immense = new BytesRef(randomAlphanumericOfLength(IndexWriter.MAX_TERM_LENGTH + 1));
+
+        FieldType indexed = new FieldType();
+        indexed.setIndexOptions(IndexOptions.DOCS);
+        indexed.setTokenized(false);
+        indexed.freeze();
+        IllegalArgumentException e = expectThrows(
+            IllegalArgumentException.class,
+            () -> new KeywordFieldMapper.KeywordField("field", immense, indexed)
+        );
+        assertThat(e.getMessage(), containsString("immense term in field=\"field\""));
+
+        FieldType sortedSet = new FieldType();
+        sortedSet.setDocValuesType(DocValuesType.SORTED_SET);
+        sortedSet.freeze();
+        expectThrows(IllegalArgumentException.class, () -> new KeywordFieldMapper.KeywordField("field", immense, sortedSet));
+
+        // Lucene has no length limit for stored fields, so these are accepted
+        FieldType stored = new FieldType();
+        stored.setStored(true);
+        stored.freeze();
+        new KeywordFieldMapper.KeywordField("field", immense, stored);
+    }
+
     public void testDimensionExtraLongKeyword() throws IOException {
         DocumentMapper mapper = createTimeSeriesModeDocumentMapper(fieldMapping(b -> {
             minimalMapping(b);
@@ -1054,22 +1080,28 @@ public class KeywordFieldMapperTests extends MapperTestCase {
 
     /**
      * In strictly columnar mode, an array with values within {@link IndexWriter#MAX_TERM_LENGTH}
-     * must round-trip with array positions (including nulls) preserved.
+     * must round-trip with array positions preserved. A null is dropped, unless the index was created before
+     * {@link IndexVersions#COLUMNAR_DROPS_NULL_ELEMENTS}, which keeps its position.
      */
     public void testColumnarArrayOrderWithPositionsPreserved_keyword() throws IOException {
-        Settings settings = Settings.builder().put(IndexSettings.MODE.getKey(), IndexMode.COLUMNAR.getName()).build();
-        MapperService mapperService = createMapperService(
-            settings,
-            mapping(b -> b.startObject("field").field("type", "keyword").endObject())
-        );
-
         String shortValue = randomAlphanumericOfLength(4);
         // Use a value well within the limit to verify array-order preservation without hitting the ceiling.
         String longValue = randomAlphanumericOfLength(500);
-        assertThat(
-            syntheticSource(mapperService, b -> b.array("field", longValue, null, shortValue)),
-            containsString("\"field\":[\"" + longValue + "\",null,\"" + shortValue + "\"]")
+        // Whether the null keeps its place: the newest version before the change keeps it, the current one drops it.
+        Map<IndexVersion, Boolean> nullKeptByVersion = Map.of(
+            IndexVersion.current(),
+            false,
+            IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_DROPS_NULL_ELEMENTS),
+            true
         );
+        for (Map.Entry<IndexVersion, Boolean> nullKept : nullKeptByVersion.entrySet()) {
+            MapperService mapper = columnarKeywordMapper(nullKept.getKey(), "field");
+            String nullElement = nullKept.getValue() ? "null," : "";
+            assertThat(
+                syntheticSource(mapper, b -> b.array("field", longValue, null, shortValue)),
+                containsString("\"field\":[\"" + longValue + "\"," + nullElement + "\"" + shortValue + "\"]")
+            );
+        }
     }
 
     /**
@@ -2024,7 +2056,7 @@ public class KeywordFieldMapperTests extends MapperTestCase {
      * value regardless of whether they're in an immediate array or not.
      */
     public void testColumnarKeywordArrayOfObjectsWithMixedScalarAndInnerArrayValues() throws IOException {
-        MapperService mapperService = columnarKeywordMapperService("obj.field");
+        MapperService mapperService = columnarKeywordMapper("obj.field");
 
         String result = syntheticSource(mapperService, b -> {
             b.startArray("obj");
@@ -2039,7 +2071,7 @@ public class KeywordFieldMapperTests extends MapperTestCase {
      * A scalar value at the root must round-trip as a scalar; it should not be reshaped into a single-element array.
      */
     public void testColumnarKeywordSingleScalarStaysScalar() throws IOException {
-        MapperService mapperService = columnarKeywordMapperService("field");
+        MapperService mapperService = columnarKeywordMapper("field");
 
         String value = randomAlphanumericOfLength(4);
         String result = syntheticSource(mapperService, b -> b.field("field", value));
@@ -2051,7 +2083,7 @@ public class KeywordFieldMapperTests extends MapperTestCase {
      * This tests the single-valued optimization path.
      */
     public void testColumnarKeywordSingleElementArrayIsReshapedToScalar() throws IOException {
-        MapperService mapperService = columnarKeywordMapperService("field");
+        MapperService mapperService = columnarKeywordMapper("field");
 
         String value = randomAlphanumericOfLength(4);
         String result = syntheticSource(mapperService, b -> b.array("field", value));
@@ -2064,21 +2096,39 @@ public class KeywordFieldMapperTests extends MapperTestCase {
      * to {@code [a, b, c]}; the offsets entry survives the new write gate because it carries more than one slot.
      */
     public void testColumnarKeywordReverseSortedArrayPreservesOrder() throws IOException {
-        MapperService mapperService = columnarKeywordMapperService("field");
+        MapperService mapperService = columnarKeywordMapper("field");
 
         String result = syntheticSource(mapperService, b -> b.array("field", "c", "b", "a"));
         assertThat(result, containsString("\"field\":[\"c\",\"b\",\"a\"]"));
     }
 
     /**
-     * A single-element null array must round-trip as {@code [null]}. This test is a complement to
-     * {@link #testColumnarKeywordSingleElementArrayIsReshapedToScalar}. The doc values are empty for nulls, meaning we have nothing to
-     * reconstruct the source from. This is why offsets are important - they tell us that a null element was present.
+     * A single-element null array is dropped, so the field is absent.
      */
-    public void testColumnarSingleElementArrayNullRoundTrip() throws IOException {
-        MapperService mapperService = columnarKeywordMapperService("field");
+    public void testColumnarSingleElementArrayNullIsAbsent() throws IOException {
+        MapperService mapperService = columnarKeywordMapper("field");
 
         String result = syntheticSource(mapperService, b -> {
+            b.startArray("field");
+            b.nullValue();
+            b.endArray();
+        });
+        assertEquals("{}", result);
+    }
+
+    /**
+     * An index created before {@link IndexVersions#COLUMNAR_DROPS_NULL_ELEMENTS} must round-trip a single-element null
+     * array as {@code [null]}. This test is a complement to {@link #testColumnarKeywordSingleElementArrayIsReshapedToScalar}. The doc
+     * values are empty for nulls, meaning we have nothing to reconstruct the source from. This is why offsets are important - they tell
+     * us that a null element was present.
+     */
+    public void testLegacyColumnarSingleElementArrayNullRoundTrip() throws IOException {
+        MapperService mapper = columnarKeywordMapper(
+            IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_DROPS_NULL_ELEMENTS),
+            "field"
+        );
+
+        String result = syntheticSource(mapper, b -> {
             b.startArray("field");
             b.nullValue();
             b.endArray();
@@ -2086,9 +2136,13 @@ public class KeywordFieldMapperTests extends MapperTestCase {
         assertThat(result, containsString("\"field\":[null]"));
     }
 
-    private MapperService columnarKeywordMapperService(String fieldName) throws IOException {
+    private MapperService columnarKeywordMapper(String fieldName) throws IOException {
+        return columnarKeywordMapper(IndexVersion.current(), fieldName);
+    }
+
+    private MapperService columnarKeywordMapper(IndexVersion version, String fieldName) throws IOException {
         Settings settings = Settings.builder().put(IndexSettings.MODE.getKey(), IndexMode.COLUMNAR.getName()).build();
-        return createMapperService(settings, mapping(b -> b.startObject(fieldName).field("type", "keyword").endObject()));
+        return createMapperService(version, settings, mapping(b -> b.startObject(fieldName).field("type", "keyword").endObject()));
     }
 
     /**

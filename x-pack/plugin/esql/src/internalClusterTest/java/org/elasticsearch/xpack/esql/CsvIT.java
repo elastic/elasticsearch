@@ -511,7 +511,7 @@ public class CsvIT extends ESTestCase {
             pragmaSettings.put("max_concurrent_shards_per_node", randomBoolean() ? 1 : between(2, 10));
         }
         // by default the fetch phase runs only where it pays off, the pragma runs it for every plan that can use it
-        if (EsqlCapabilities.Cap.FETCH_PHASE.isEnabled() && randomBoolean()) {
+        if (randomBoolean()) {
             pragmaSettings.put(QueryPragmas.FETCH_PHASE.getKey(), true);
         }
         pragmaSettings.put(transformed.extraPragmas());
@@ -804,7 +804,7 @@ public class CsvIT extends ESTestCase {
                     cluster.client().admin().indices().prepareCreate(dataset.indexName()).setMapping(mapping).setSettings(settings)
                 );
             }
-            if (dataset.dataFileName() != null) {
+            if (dataset.hasData()) {
                 var bulk = cluster.client().prepareBulk().setRefreshPolicy(WriteRequest.RefreshPolicy.IMMEDIATE);
 
                 for (var document : CsvTestsDataLoader.readCsvDocuments(dataset.streamData(), dataset.allowSubFields())) {

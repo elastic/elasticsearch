@@ -243,7 +243,7 @@ public class SearchShardCacheWarmingIT extends AbstractStatelessPluginIntegTestC
         // the STARTED shard, which would trigger it to assert.
         assertBusy(
             () -> assertThat(
-                telemetryOnB.getDoubleHistogramMeasurement(SharedBlobCacheWarmingService.SEARCH_RECOVERY_WARM_DURATION_METRIC),
+                telemetryOnB.getDoubleHistogramMeasurement(SearchRecoveryWarmingWaitService.SEARCH_RECOVERY_WARM_DURATION_METRIC),
                 not(empty())
             )
         );

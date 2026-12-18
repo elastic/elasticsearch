@@ -46,7 +46,6 @@ import org.elasticsearch.threadpool.TestThreadPool;
 import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.xpack.stateless.StatelessPlugin;
 import org.elasticsearch.xpack.stateless.cache.SearchRecoveryTimeout.TimeoutContext;
-import org.elasticsearch.xpack.stateless.cache.SharedBlobCacheWarmingService.SearchRecoveryWaitOutcome;
 import org.elasticsearch.xpack.stateless.cache.SharedBlobCacheWarmingService.WarmTarget;
 import org.elasticsearch.xpack.stateless.commits.BccBlob;
 import org.elasticsearch.xpack.stateless.commits.StatelessCompoundCommit;
@@ -67,6 +66,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiFunction;
+import java.util.function.BooleanSupplier;
 import java.util.function.LongFunction;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
@@ -83,7 +83,8 @@ import static org.elasticsearch.xpack.stateless.cache.SearchRecoveryWarmingTestU
 import static org.elasticsearch.xpack.stateless.cache.SearchRecoveryWarmingTestUtils.clusterStateOneSearchReplica;
 import static org.elasticsearch.xpack.stateless.cache.SearchRecoveryWarmingTestUtils.initializingSearchReplica;
 import static org.elasticsearch.xpack.stateless.cache.SearchRecoveryWarmingTestUtils.mockIndexShard;
-import static org.elasticsearch.xpack.stateless.cache.SharedBlobCacheWarmingService.SEARCH_RECOVERY_LOG_FIELD_PREFIX;
+import static org.elasticsearch.xpack.stateless.cache.SearchRecoveryWarmingWaitService.SEARCH_RECOVERY_LOG_FIELD_PREFIX;
+import static org.hamcrest.Matchers.anEmptyMap;
 import static org.hamcrest.Matchers.contains;
 import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
@@ -216,6 +217,7 @@ public class SearchShardRecoveryWarmingTests extends ESTestCase {
                 StatelessCompoundCommit commit,
                 BlobStoreCacheDirectory directory,
                 boolean preWarmForIdLookup,
+                BooleanSupplier recoveryCancelled,
                 ActionListener<Void> listener
             ) {
                 listener.onResponse(null);
@@ -228,6 +230,7 @@ public class SearchShardRecoveryWarmingTests extends ESTestCase {
                 BlobStoreCacheDirectory directory,
                 WarmingRatioProvider warmingRatioProvider,
                 @Nullable Map<BccBlob, WarmTarget> endTargetsToWarm,
+                BooleanSupplier recoveryCancelled,
                 ActionListener<Void> listener
             ) {
                 threadPool.generic().submit(() -> {
@@ -316,7 +319,7 @@ public class SearchShardRecoveryWarmingTests extends ESTestCase {
         }
         Measurement warm = assertSingleDurationMeasurementAtLeast(
             meterRegistry,
-            SharedBlobCacheWarmingService.SEARCH_RECOVERY_WARM_DURATION_METRIC,
+            SearchRecoveryWarmingWaitService.SEARCH_RECOVERY_WARM_DURATION_METRIC,
             warmDurationMillis
         );
         assertSearchRecoveryAttributes(warm, SearchRecoveryWaitOutcome.NO_WAIT, TimeoutContext.SKIP, "<=10GiB");
@@ -390,7 +393,7 @@ public class SearchShardRecoveryWarmingTests extends ESTestCase {
         );
         Measurement warm = assertSingleDurationMeasurementAtLeast(
             meterRegistry,
-            SharedBlobCacheWarmingService.SEARCH_RECOVERY_WARM_DURATION_METRIC,
+            SearchRecoveryWarmingWaitService.SEARCH_RECOVERY_WARM_DURATION_METRIC,
             warmDurationMillis
         );
         assertSearchRecoveryAttributes(
@@ -459,7 +462,7 @@ public class SearchShardRecoveryWarmingTests extends ESTestCase {
         }
         Measurement warm = assertSingleDurationMeasurementAtLeast(
             meterRegistry,
-            SharedBlobCacheWarmingService.SEARCH_RECOVERY_WARM_DURATION_METRIC,
+            SearchRecoveryWarmingWaitService.SEARCH_RECOVERY_WARM_DURATION_METRIC,
             warmDurationMillis
         );
         assertSearchRecoveryAttributes(warm, SearchRecoveryWaitOutcome.NO_WAIT, TimeoutContext.SKIP, "<=100MiB");
@@ -516,7 +519,7 @@ public class SearchShardRecoveryWarmingTests extends ESTestCase {
         }
         Measurement warm = assertSingleDurationMeasurementAtLeast(
             meterRegistry,
-            SharedBlobCacheWarmingService.SEARCH_RECOVERY_WARM_DURATION_METRIC,
+            SearchRecoveryWarmingWaitService.SEARCH_RECOVERY_WARM_DURATION_METRIC,
             waitMillis
         );
         assertSearchRecoveryAttributes(
@@ -578,6 +581,7 @@ public class SearchShardRecoveryWarmingTests extends ESTestCase {
                     @Nullable Map<BccBlob, WarmTarget> endTargetsToWarm,
                     Runnable onShardOpenReady,
                     SubscribableListener<Map<String, Object>> warmDurationAttributes,
+                    BooleanSupplier recoveryCancelled,
                     ActionListener<Void> fullWarmingListener
                 ) {
                     super.warmSearchCacheAndTimeIt(
@@ -588,6 +592,7 @@ public class SearchShardRecoveryWarmingTests extends ESTestCase {
                         endTargetsToWarm,
                         onShardOpenReady,
                         warmDurationAttributes,
+                        recoveryCancelled,
                         ActionListener.runBefore(fullWarmingListener, () -> scheduledTimeout.get().run())
                     );
                 }
@@ -599,6 +604,7 @@ public class SearchShardRecoveryWarmingTests extends ESTestCase {
                     StatelessCompoundCommit commit,
                     BlobStoreCacheDirectory directory,
                     boolean preWarmForIdLookup,
+                    BooleanSupplier recoveryCancelled,
                     ActionListener<Void> listener
                 ) {
                     listener.onResponse(null);
@@ -611,6 +617,7 @@ public class SearchShardRecoveryWarmingTests extends ESTestCase {
                     BlobStoreCacheDirectory directory,
                     WarmingRatioProvider warmingRatioProvider,
                     @Nullable Map<BccBlob, WarmTarget> endTargetsToWarm,
+                    BooleanSupplier recoveryCancelled,
                     ActionListener<Void> listener
                 ) {
                     listener.onResponse(null);
@@ -633,7 +640,7 @@ public class SearchShardRecoveryWarmingTests extends ESTestCase {
             safeGet(resume);
         }
         final List<Measurement> warm = meterRegistry.getRecorder()
-            .getMeasurements(InstrumentType.DOUBLE_HISTOGRAM, SharedBlobCacheWarmingService.SEARCH_RECOVERY_WARM_DURATION_METRIC);
+            .getMeasurements(InstrumentType.DOUBLE_HISTOGRAM, SearchRecoveryWarmingWaitService.SEARCH_RECOVERY_WARM_DURATION_METRIC);
         assertThat(warm, hasSize(1));
         // measured when warming finished, before the timeout advanced the simulated time
         assertThat(warm.getFirst().getDouble(), equalTo(0.0D));
@@ -806,12 +813,14 @@ public class SearchShardRecoveryWarmingTests extends ESTestCase {
         final var shard = randomMockIndexShard();
         // the mock shard is stubbed because the lifecycle state is what the expiring task must react to
         when(shard.state()).thenReturn(IndexShardState.RECOVERING);
-        when(shard.isRecoveryCancellationRequested()).thenReturn(true);
+        // not cancelled when the wait is registered (that would end it at once), cancelled by the time the scheduled command fires
+        when(shard.isRecoveryCancellationRequested()).thenReturn(false, true);
         assertShardLifecycleOutcome(shard, SearchRecoveryWaitOutcome.RECOVERY_CANCELLED);
     }
 
     private void assertShardLifecycleOutcome(IndexShard shard, SearchRecoveryWaitOutcome expectedOutcome) {
         final var meterRegistry = new RecordingMeterRegistry();
+        final var recoveryCancelled = new AtomicBoolean();
         try (var threadPool = new ReevaluationThreadPool(getTestName())) {
             var service = newWarmingService(threadPool, telemetryProvider(meterRegistry));
             var resume = new PlainActionFuture<Void>();
@@ -824,6 +833,7 @@ public class SearchShardRecoveryWarmingTests extends ESTestCase {
                 shard,
                 mockDirectory(),
                 randomNonNegativeLong(),
+                recoveryCancelled,
                 resume
             );
             final var expiry = threadPool.drainTask();
@@ -851,6 +861,8 @@ public class SearchShardRecoveryWarmingTests extends ESTestCase {
             TimeoutContext.NON_RELOCATION_ANOTHER_ACTIVE_COPY,
             "<=100MiB"
         );
+        // only a cancelled recovery makes the warming stop: a closed shard does not, as closing its store stops the warming anyway
+        assertThat(recoveryCancelled.get(), is(expectedOutcome == SearchRecoveryWaitOutcome.RECOVERY_CANCELLED));
     }
 
     /// Deterministic regression test for https://github.com/elastic/elasticsearch/issues/154033: the timeout command fires first
@@ -868,6 +880,7 @@ public class SearchShardRecoveryWarmingTests extends ESTestCase {
                 randomMockIndexShard(),
                 mockDirectory(),
                 randomNonNegativeLong(),
+                new AtomicBoolean(),
                 resume
             );
             // deterministic here: the timeout cannot fire on its own, the test holds the captured command
@@ -904,6 +917,7 @@ public class SearchShardRecoveryWarmingTests extends ESTestCase {
                 randomMockIndexShard(),
                 mockDirectory(),
                 randomNonNegativeLong(),
+                new AtomicBoolean(),
                 resume
             );
             warmingListener.onResponse(null);
@@ -933,9 +947,10 @@ public class SearchShardRecoveryWarmingTests extends ESTestCase {
                 indexShard,
                 mockDirectory(),
                 randomNonNegativeLong(),
+                new AtomicBoolean(),
                 resume
             );
-            assertTrue(service.shardsAwaitingRecoveryWarming.containsKey(indexShard));
+            assertTrue(service.recoveryWaitService.shardsAwaitingRecoveryWarming.containsKey(indexShard));
 
             switch (between(0, 2)) {
                 case 0 -> warmingListener.onResponse(null);
@@ -943,7 +958,7 @@ public class SearchShardRecoveryWarmingTests extends ESTestCase {
                 case 2 -> threadPool.scheduledCommand.get().run();
                 default -> throw new AssertionError("unexpected case");
             }
-            assertTrue(service.shardsAwaitingRecoveryWarming.isEmpty());
+            assertTrue(service.recoveryWaitService.shardsAwaitingRecoveryWarming.isEmpty());
         }
     }
 
@@ -962,20 +977,21 @@ public class SearchShardRecoveryWarmingTests extends ESTestCase {
                 indexShard,
                 mockDirectory(),
                 randomNonNegativeLong(),
+                new AtomicBoolean(),
                 resume
             );
             assertFalse(resume.isDone());
-            assertTrue(service.shardsAwaitingRecoveryWarming.containsKey(indexShard));
+            assertTrue(service.recoveryWaitService.shardsAwaitingRecoveryWarming.containsKey(indexShard));
 
             // another shard closing does not end this shard's wait
             service.onShardClosing(randomMockIndexShard());
             assertFalse(resume.isDone());
-            assertTrue(service.shardsAwaitingRecoveryWarming.containsKey(indexShard));
+            assertTrue(service.recoveryWaitService.shardsAwaitingRecoveryWarming.containsKey(indexShard));
 
             service.onShardClosing(indexShard);
 
             safeGet(resume);
-            assertFalse(service.shardsAwaitingRecoveryWarming.containsKey(indexShard));
+            assertFalse(service.recoveryWaitService.shardsAwaitingRecoveryWarming.containsKey(indexShard));
             // warming and the timeout fire after losing the race: discarded no-ops
             warmingListener.onResponse(null);
             threadPool.scheduledCommand.get().run();
@@ -991,6 +1007,45 @@ public class SearchShardRecoveryWarmingTests extends ESTestCase {
         );
     }
 
+    /// A request to cancel the recovery ends the wait at once with `RECOVERY_CANCELLED`. Another shard's request, a repeated request,
+    /// and the warming and the timeout that lose the race afterwards are no-ops.
+    public void testOnRecoveryCancellationRequestedEndsRecoveryWaitAndRecordsOutcome() {
+        final var meterRegistry = new RecordingMeterRegistry();
+        try (var threadPool = new CapturingScheduleThreadPool(getTestName())) {
+            final var service = newWarmingService(threadPool, telemetryProvider(meterRegistry));
+            final var indexShard = randomMockIndexShard();
+            final PlainActionFuture<Void> resume = new PlainActionFuture<>();
+            final var recoveryCancelled = new AtomicBoolean();
+            final var warmingListener = service.searchRecoveryWarmingListener(
+                new SearchRecoveryTimeout(TimeValue.timeValueMillis(randomLongBetween(1, 100_000)), TimeoutContext.RESHARD_SPLIT_TARGET),
+                UNUSED_CLUSTER_STATE_SUPPLIER,
+                indexShard,
+                mockDirectory(),
+                randomNonNegativeLong(),
+                recoveryCancelled,
+                resume
+            );
+            assertThat(resume.isDone(), is(false));
+            assertThat(service.recoveryWaitService.shardsAwaitingRecoveryWarming.containsKey(indexShard), is(true));
+
+            // another shard's cancellation does not end this shard's wait
+            service.onRecoveryCancellationRequested(randomMockIndexShard());
+            assertThat(resume.isDone(), is(false));
+            assertThat(recoveryCancelled.get(), is(false));
+
+            service.onRecoveryCancellationRequested(indexShard);
+
+            safeGet(resume);
+            assertThat(recoveryCancelled.get(), is(true));
+            assertThat(service.recoveryWaitService.shardsAwaitingRecoveryWarming, anEmptyMap());
+            // a repeated request, warming and the timeout fire after losing the race: discarded no-ops
+            service.onRecoveryCancellationRequested(indexShard);
+            warmingListener.onResponse(null);
+            threadPool.scheduledCommand.get().run();
+        }
+        assertSingleWaitOutcome(meterRegistry, SearchRecoveryWaitOutcome.RECOVERY_CANCELLED, TimeoutContext.RESHARD_SPLIT_TARGET);
+    }
+
     /// If the shard closed before the wait was registered, [SharedBlobCacheWarmingService#onShardClosing] found nothing to end. The wait
     /// must then end as soon as it is registered, instead of holding the recovery until warming completes or times out.
     public void testWaitEndsImmediatelyWhenShardClosedBeforeItWasRegistered() {
@@ -1003,7 +1058,7 @@ public class SearchShardRecoveryWarmingTests extends ESTestCase {
 
             // onShardClosing ran before the registration, so it is a no-op
             service.onShardClosing(indexShard);
-            assertTrue(service.shardsAwaitingRecoveryWarming.isEmpty());
+            assertTrue(service.recoveryWaitService.shardsAwaitingRecoveryWarming.isEmpty());
 
             final PlainActionFuture<Void> resume = new PlainActionFuture<>();
             final var warmingListener = service.searchRecoveryWarmingListener(
@@ -1012,11 +1067,12 @@ public class SearchShardRecoveryWarmingTests extends ESTestCase {
                 indexShard,
                 mockDirectory(),
                 randomNonNegativeLong(),
+                new AtomicBoolean(),
                 resume
             );
 
             safeGet(resume);
-            assertTrue(service.shardsAwaitingRecoveryWarming.isEmpty());
+            assertTrue(service.recoveryWaitService.shardsAwaitingRecoveryWarming.isEmpty());
             // warming and the timeout fire after losing the race: discarded no-ops
             warmingListener.onResponse(null);
             threadPool.scheduledCommand.get().run();
@@ -1030,6 +1086,106 @@ public class SearchShardRecoveryWarmingTests extends ESTestCase {
             TimeoutContext.RESHARD_SPLIT_TARGET,
             "<=100MiB"
         );
+    }
+
+    /// If cancellation of the recovery was requested before the wait was registered,
+    /// [SharedBlobCacheWarmingService#onRecoveryCancellationRequested]
+    /// found nothing to end. The wait must then end as soon as it is registered, instead of holding the recovery until warming completes
+    /// or times out.
+    public void testWaitEndsImmediatelyWhenRecoveryCancellationWasRequestedBeforeItWasRegistered() {
+        final var meterRegistry = new RecordingMeterRegistry();
+        try (var threadPool = new CapturingScheduleThreadPool(getTestName())) {
+            final var service = newWarmingService(threadPool, telemetryProvider(meterRegistry));
+            final var indexShard = randomMockIndexShard();
+            // The cancellation is requested by the time the recovery reaches the warming wait; the mocked shard has no state otherwise.
+            when(indexShard.isRecoveryCancellationRequested()).thenReturn(true);
+
+            // the hook ran before the registration, so it is a no-op
+            service.onRecoveryCancellationRequested(indexShard);
+            assertThat(service.recoveryWaitService.shardsAwaitingRecoveryWarming, anEmptyMap());
+
+            final PlainActionFuture<Void> resume = new PlainActionFuture<>();
+            final var recoveryCancelled = new AtomicBoolean();
+            final var warmingListener = service.searchRecoveryWarmingListener(
+                new SearchRecoveryTimeout(TimeValue.timeValueMillis(randomLongBetween(1, 100_000)), TimeoutContext.RESHARD_SPLIT_TARGET),
+                UNUSED_CLUSTER_STATE_SUPPLIER,
+                indexShard,
+                mockDirectory(),
+                randomNonNegativeLong(),
+                recoveryCancelled,
+                resume
+            );
+
+            safeGet(resume);
+            assertThat(recoveryCancelled.get(), is(true));
+            assertThat(service.recoveryWaitService.shardsAwaitingRecoveryWarming, anEmptyMap());
+            // warming and the timeout fire after losing the race: discarded no-ops
+            warmingListener.onResponse(null);
+            threadPool.scheduledCommand.get().run();
+        }
+        assertSingleWaitOutcome(meterRegistry, SearchRecoveryWaitOutcome.RECOVERY_CANCELLED, TimeoutContext.RESHARD_SPLIT_TARGET);
+    }
+
+    /// A cancellation that arrives once the wait has ended by any other outcome than a cancellation finds nothing to end, and does not
+    /// signal the warming to stop: the recovery has resumed and may not notice it, so the warming must continue for a shard that goes on
+    /// to start.
+    public void testLateRecoveryCancellationRequestDoesNotStopWarming() {
+        try (var threadPool = new CapturingScheduleThreadPool(getTestName())) {
+            final var service = newWarmingService(threadPool);
+            final var indexShard = randomMockIndexShard();
+            final PlainActionFuture<Void> resume = new PlainActionFuture<>();
+            final var recoveryCancelled = new AtomicBoolean();
+            final var warmingListener = service.searchRecoveryWarmingListener(
+                new SearchRecoveryTimeout(TimeValue.timeValueMillis(randomLongBetween(1, 100_000)), TimeoutContext.RESHARD_SPLIT_TARGET),
+                () -> null, // the firing timeout reads the cluster state, but re-evaluation is disabled, so its content is never used
+                indexShard,
+                mockDirectory(),
+                randomNonNegativeLong(),
+                recoveryCancelled,
+                resume
+            );
+
+            switch (randomIntBetween(0, 2)) {
+                // warming completes
+                case 0 -> warmingListener.onResponse(null);
+                // timeout fires
+                case 1 -> threadPool.scheduledCommand.get().run();
+                // shard closes
+                case 2 -> service.onShardClosing(indexShard);
+                default -> throw new AssertionError("unexpected");
+            }
+            safeGet(resume);
+            service.onRecoveryCancellationRequested(indexShard);
+
+            assertThat(recoveryCancelled.get(), is(false));
+        }
+    }
+
+    /// When the recovery is cancelled while it waits for warming, the warming should stop too, instead of reading from the object store
+    /// for a recovery that is going to fail. The wait ending does not stop it: the wait sets a "recovery cancelled" signal, and the warming
+    /// checks that signal. This test checks that [SharedBlobCacheWarmingService#warmCacheForSearchShardRecovery] gives both warmings the
+    /// signal that the wait sets, and not some other one.
+    public void testRecoveryCancellationRequestSignalsAllWarmingTheRecoveryWaitsOn() {
+        try (var fixture = new TwoPhaseWarmingFixture(getTestName())) {
+            fixture.start();
+            final var warmForShardOpenSignal = fixture.warmForShardOpenRecoveryCancelled.get();
+            final var warmOfflineSignal = fixture.warmOfflineRecoveryCancelled.get();
+            assertThat(warmForShardOpenSignal.getAsBoolean(), is(false));
+            assertThat(warmOfflineSignal.getAsBoolean(), is(false));
+
+            fixture.service.onRecoveryCancellationRequested(fixture.indexShard);
+
+            safeGet(fixture.fullWarming);
+            assertThat(warmForShardOpenSignal.getAsBoolean(), is(true));
+            assertThat(warmOfflineSignal.getAsBoolean(), is(true));
+
+            // the warmings that lost the race complete afterwards: they must not change the outcome of the wait that the cancellation
+            // ended, and the warm duration, recorded only once they are both done, takes that outcome too
+            fixture.warmForShardOpenListener().onResponse(null);
+            fixture.warmOfflineListener().onResponse(null);
+            fixture.assertSingleWaitOutcome(SearchRecoveryWaitOutcome.RECOVERY_CANCELLED);
+            fixture.assertSingleWarmDurationOutcome(SearchRecoveryWaitOutcome.RECOVERY_CANCELLED);
+        }
     }
 
     /// A warming failure that beats the timeout must propagate to the resume listener and still record the wait metric (attributed
@@ -1050,6 +1206,7 @@ public class SearchShardRecoveryWarmingTests extends ESTestCase {
                     randomMockIndexShard(),
                     mockDirectory(),
                     randomNonNegativeLong(),
+                    new AtomicBoolean(),
                     resumeListener
                 ).onFailure(failure)
             );
@@ -1140,6 +1297,7 @@ public class SearchShardRecoveryWarmingTests extends ESTestCase {
                 @Nullable Map<BccBlob, WarmTarget> endTargetsToWarm,
                 Runnable onShardOpenReady,
                 SubscribableListener<Map<String, Object>> warmDurationAttributes,
+                BooleanSupplier recoveryCancelled,
                 ActionListener<Void> fullWarmingListener
             ) {}
         };
@@ -1173,6 +1331,7 @@ public class SearchShardRecoveryWarmingTests extends ESTestCase {
                 randomMockIndexShard(),
                 mockDirectory(),
                 0L,
+                new AtomicBoolean(),
                 resume
             );
 
@@ -1223,6 +1382,7 @@ public class SearchShardRecoveryWarmingTests extends ESTestCase {
                     randomMockIndexShard(),
                     mockDirectory(),
                     0L,
+                    new AtomicBoolean(),
                     resume
                 )
             );
@@ -1269,6 +1429,7 @@ public class SearchShardRecoveryWarmingTests extends ESTestCase {
                 randomMockIndexShard(),
                 mockDirectory(),
                 0L,
+                new AtomicBoolean(),
                 resume
             );
 
@@ -1334,6 +1495,7 @@ public class SearchShardRecoveryWarmingTests extends ESTestCase {
                 randomMockIndexShard(),
                 directory,
                 bytesToWarm,
+                new AtomicBoolean(),
                 timedOut
             );
             threadPool.drainTask().run();
@@ -1351,6 +1513,7 @@ public class SearchShardRecoveryWarmingTests extends ESTestCase {
                 randomMockIndexShard(),
                 directory,
                 bytesToWarm,
+                new AtomicBoolean(),
                 resume
             );
             final var task1 = threadPool.drainTask();
@@ -1412,6 +1575,7 @@ public class SearchShardRecoveryWarmingTests extends ESTestCase {
                 randomMockIndexShard(),
                 mockDirectory(),
                 0L,
+                new AtomicBoolean(),
                 resume
             );
 
@@ -1454,6 +1618,7 @@ public class SearchShardRecoveryWarmingTests extends ESTestCase {
                 randomMockIndexShard(),
                 mockDirectory(),
                 0L,
+                new AtomicBoolean(),
                 resume
             );
 
@@ -1494,6 +1659,7 @@ public class SearchShardRecoveryWarmingTests extends ESTestCase {
                 randomMockIndexShard(),
                 mockDirectory(),
                 0L,
+                new AtomicBoolean(),
                 resume
             );
             final var expiry = threadPool.drainTask();
@@ -1535,6 +1701,7 @@ public class SearchShardRecoveryWarmingTests extends ESTestCase {
                 randomMockIndexShard(),
                 mockDirectory(),
                 0L,
+                new AtomicBoolean(),
                 resume
             );
             final var expiry = threadPool.drainTask();
@@ -1644,6 +1811,7 @@ public class SearchShardRecoveryWarmingTests extends ESTestCase {
             randomMockIndexShard(),
             mockDirectory(),
             0L,
+            new AtomicBoolean(),
             resume
         );
         return resume;
@@ -1704,6 +1872,7 @@ public class SearchShardRecoveryWarmingTests extends ESTestCase {
                 ),
                 mockDirectory(),
                 0L,
+                new AtomicBoolean(),
                 resume
             );
 
@@ -1803,6 +1972,7 @@ public class SearchShardRecoveryWarmingTests extends ESTestCase {
                     randomMockIndexShard(),
                     mockDirectory(),
                     0L,
+                    new AtomicBoolean(),
                     resume
                 )
             );
@@ -1847,7 +2017,7 @@ public class SearchShardRecoveryWarmingTests extends ESTestCase {
         }) {
             final var service = newWarmingService(threadPool);
             for (int i = 0; i < otherShardsAwaitingWarming; i++) {
-                service.shardsAwaitingRecoveryWarming.put(randomMockIndexShard(), outcome -> {});
+                service.recoveryWaitService.shardsAwaitingRecoveryWarming.put(randomMockIndexShard(), outcome -> {});
             }
             threadPool.advanceTime(uptimeBeforeRecovery);
             final var resume = new PlainActionFuture<Void>();
@@ -1860,6 +2030,7 @@ public class SearchShardRecoveryWarmingTests extends ESTestCase {
                 // the baseline is read when the listener is built, so only the 64mb warmed afterwards must be reported
                 mockDirectory(dataSetSize.getBytes(), bytesWarmedBefore.getBytes(), bytesWarmedBefore.getBytes() + bytesWarmed.getBytes()),
                 bytesToWarm.getBytes(),
+                new AtomicBoolean(),
                 resume
             );
             assertThatLogger(() -> {
@@ -1927,17 +2098,17 @@ public class SearchShardRecoveryWarmingTests extends ESTestCase {
     }
 
     public void testShardSizeBucket() {
-        assertThat(SharedBlobCacheWarmingService.shardSizeBucket(0L), equalTo("<=100MiB"));
-        assertThat(SharedBlobCacheWarmingService.shardSizeBucket(ByteSizeValue.ofMb(100).getBytes()), equalTo("<=100MiB"));
-        assertThat(SharedBlobCacheWarmingService.shardSizeBucket(ByteSizeValue.ofMb(100).getBytes() + 1), equalTo("<=1GiB"));
-        assertThat(SharedBlobCacheWarmingService.shardSizeBucket(ByteSizeValue.ofGb(1).getBytes()), equalTo("<=1GiB"));
-        assertThat(SharedBlobCacheWarmingService.shardSizeBucket(ByteSizeValue.ofGb(1).getBytes() + 1), equalTo("<=10GiB"));
-        assertThat(SharedBlobCacheWarmingService.shardSizeBucket(ByteSizeValue.ofGb(10).getBytes()), equalTo("<=10GiB"));
-        assertThat(SharedBlobCacheWarmingService.shardSizeBucket(ByteSizeValue.ofGb(10).getBytes() + 1), equalTo("<=50GiB"));
-        assertThat(SharedBlobCacheWarmingService.shardSizeBucket(ByteSizeValue.ofGb(50).getBytes()), equalTo("<=50GiB"));
-        assertThat(SharedBlobCacheWarmingService.shardSizeBucket(ByteSizeValue.ofGb(50).getBytes() + 1), equalTo(">50GiB"));
+        assertThat(SearchRecoveryWarmingWaitService.shardSizeBucket(0L), equalTo("<=100MiB"));
+        assertThat(SearchRecoveryWarmingWaitService.shardSizeBucket(ByteSizeValue.ofMb(100).getBytes()), equalTo("<=100MiB"));
+        assertThat(SearchRecoveryWarmingWaitService.shardSizeBucket(ByteSizeValue.ofMb(100).getBytes() + 1), equalTo("<=1GiB"));
+        assertThat(SearchRecoveryWarmingWaitService.shardSizeBucket(ByteSizeValue.ofGb(1).getBytes()), equalTo("<=1GiB"));
+        assertThat(SearchRecoveryWarmingWaitService.shardSizeBucket(ByteSizeValue.ofGb(1).getBytes() + 1), equalTo("<=10GiB"));
+        assertThat(SearchRecoveryWarmingWaitService.shardSizeBucket(ByteSizeValue.ofGb(10).getBytes()), equalTo("<=10GiB"));
+        assertThat(SearchRecoveryWarmingWaitService.shardSizeBucket(ByteSizeValue.ofGb(10).getBytes() + 1), equalTo("<=50GiB"));
+        assertThat(SearchRecoveryWarmingWaitService.shardSizeBucket(ByteSizeValue.ofGb(50).getBytes()), equalTo("<=50GiB"));
+        assertThat(SearchRecoveryWarmingWaitService.shardSizeBucket(ByteSizeValue.ofGb(50).getBytes() + 1), equalTo(">50GiB"));
         assertThat(
-            SharedBlobCacheWarmingService.shardSizeBucket(ByteSizeValue.ofTb(randomIntBetween(1, 100)).getBytes()),
+            SearchRecoveryWarmingWaitService.shardSizeBucket(ByteSizeValue.ofTb(randomIntBetween(1, 100)).getBytes()),
             equalTo(">50GiB")
         );
     }
@@ -2267,6 +2438,9 @@ public class SearchShardRecoveryWarmingTests extends ESTestCase {
         final IndexShard indexShard;
         final AtomicReference<ActionListener<Void>> warmForShardOpenListener = new AtomicReference<>();
         final AtomicReference<ActionListener<Void>> warmOfflineListener = new AtomicReference<>();
+        // the signal that each of the two warmings is given to stop early when the recovery that waits on it is cancelled
+        final AtomicReference<BooleanSupplier> warmForShardOpenRecoveryCancelled = new AtomicReference<>();
+        final AtomicReference<BooleanSupplier> warmOfflineRecoveryCancelled = new AtomicReference<>();
         final AtomicReference<String> shardOpenReadyExecutor = new AtomicReference<>();
         final AtomicReference<String> fullWarmingExecutor = new AtomicReference<>();
         final AtomicInteger shardOpenReadyCalls = new AtomicInteger();
@@ -2341,8 +2515,10 @@ public class SearchShardRecoveryWarmingTests extends ESTestCase {
                     StatelessCompoundCommit commit,
                     BlobStoreCacheDirectory directory,
                     boolean preWarmForIdLookup,
+                    BooleanSupplier recoveryCancelled,
                     ActionListener<Void> listener
                 ) {
+                    warmForShardOpenRecoveryCancelled.set(recoveryCancelled);
                     assertTrue(
                         "expected a single warmCacheForShardOpen call, but it was called more than once",
                         warmForShardOpenListener.compareAndSet(null, listener)
@@ -2356,12 +2532,14 @@ public class SearchShardRecoveryWarmingTests extends ESTestCase {
                     BlobStoreCacheDirectory directory,
                     WarmingRatioProvider warmingRatioProvider,
                     @Nullable Map<BccBlob, WarmTarget> endTargetsToWarm,
+                    BooleanSupplier recoveryCancelled,
                     ActionListener<Void> listener
                 ) {
                     assertNotNull(
                         "expected warmCacheForShardOpen to be called before warmSearchCacheOffline, but it had not been called",
                         warmForShardOpenListener.get()
                     );
+                    warmOfflineRecoveryCancelled.set(recoveryCancelled);
                     assertTrue(
                         "expected a single warmSearchCacheOffline call, but it was called more than once",
                         warmOfflineListener.compareAndSet(null, listener)
@@ -2431,11 +2609,11 @@ public class SearchShardRecoveryWarmingTests extends ESTestCase {
         }
 
         boolean isAwaitingWarming() {
-            return service.shardsAwaitingRecoveryWarming.containsKey(indexShard);
+            return service.recoveryWaitService.shardsAwaitingRecoveryWarming.containsKey(indexShard);
         }
 
         boolean awaitingWarmingEmpty() {
-            return service.shardsAwaitingRecoveryWarming.isEmpty();
+            return service.recoveryWaitService.shardsAwaitingRecoveryWarming.isEmpty();
         }
 
         void assertBothRanOnGenericInOrder() {
@@ -2465,7 +2643,7 @@ public class SearchShardRecoveryWarmingTests extends ESTestCase {
 
         List<Measurement> warmDurations() {
             return meterRegistry.getRecorder()
-                .getMeasurements(InstrumentType.DOUBLE_HISTOGRAM, SharedBlobCacheWarmingService.SEARCH_RECOVERY_WARM_DURATION_METRIC);
+                .getMeasurements(InstrumentType.DOUBLE_HISTOGRAM, SearchRecoveryWarmingWaitService.SEARCH_RECOVERY_WARM_DURATION_METRIC);
         }
 
         void assertSingleWarmDurationOutcome(SearchRecoveryWaitOutcome expected) {
@@ -2521,9 +2699,9 @@ public class SearchShardRecoveryWarmingTests extends ESTestCase {
                 Map.of(
                     SharedBlobCacheWarmingService.SEARCH_RECOVERY_WAIT_OUTCOME_ATTRIBUTE_KEY,
                     outcome.name(),
-                    SharedBlobCacheWarmingService.SEARCH_RECOVERY_TIMEOUT_CONTEXT_ATTRIBUTE_KEY,
+                    SearchRecoveryWarmingWaitService.SEARCH_RECOVERY_TIMEOUT_CONTEXT_ATTRIBUTE_KEY,
                     timeoutContext.name(),
-                    SharedBlobCacheWarmingService.SEARCH_RECOVERY_SHARD_SIZE_ATTRIBUTE_KEY,
+                    SearchRecoveryWarmingWaitService.SEARCH_RECOVERY_SHARD_SIZE_ATTRIBUTE_KEY,
                     shardSizeBucket
                 )
             )

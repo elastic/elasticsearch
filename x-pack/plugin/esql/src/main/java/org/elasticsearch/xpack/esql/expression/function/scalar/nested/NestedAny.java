@@ -115,7 +115,7 @@ public final class NestedAny extends Function implements OptionalArgument {
         if (predicate.unresolved()) {
             return predicate;
         }
-        if (body().anyMatch(e -> e instanceof NestedAny || e instanceof NestedPredicate)) {
+        if (body().anyMatch(e -> e instanceof NestedAny || e instanceof AbstractNestedPredicate)) {
             return new TypeResolution("NESTED_ANY does not allow inner scopes");
         }
         if (body().anyMatch(e -> e instanceof FullTextFunction && e instanceof Match == false && e instanceof MatchPhrase == false)) {

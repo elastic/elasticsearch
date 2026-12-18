@@ -733,6 +733,9 @@ public class StringColumnMergeTests extends ESTestCase {
         final FieldType type = columnarBinaryFieldType();
         try (Directory dir = newDirectory()) {
             final IndexWriterConfig iwc = new IndexWriterConfig().setCodec(codec).setMergePolicy(new LogDocMergePolicy());
+            // TODO: LUCENE11 (https://github.com/elastic/elasticsearch/issues/163164):
+            // forceMerge may pack .cfs under Lucene's 64MB default; need a 0-byte CompoundFormat cutoff
+            iwc.getCodec().compoundFormat().setShouldUseCompoundFile(false);
             final int batch = Math.max(1, numDocs / between(2, 6));
             try (IndexWriter writer = new IndexWriter(dir, iwc)) {
                 for (int d = 0; d < numDocs; d++) {

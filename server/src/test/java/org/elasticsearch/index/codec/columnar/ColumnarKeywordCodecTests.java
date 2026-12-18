@@ -532,6 +532,9 @@ public class ColumnarKeywordCodecTests extends ESSingleNodeTestCase {
             : IndexVersions.COLUMNAR_NO_NULL_SLOTS;
     }
 
+    // TODO: LUCENE11 (https://github.com/elastic/elasticsearch/issues/163164):
+    // unmute when index.compound_format is wired to CompoundFormat; until then
+    // force-merge packs .cfs and skipIndexBytes sees no top-level .cns.
     public void testAKeywordFieldWithoutAnIndexWritesFiltersAndKeepsTermQueriesExact() throws IOException {
         assumeTrue("behind a feature flag", PerFieldFormatSupplier.COLUMNAR_MEMBERSHIP_FILTER_FEATURE_FLAG.isEnabled());
         // Several chunks of the default size, none of them in order.
@@ -573,6 +576,9 @@ public class ColumnarKeywordCodecTests extends ESSingleNodeTestCase {
     }
 
     /** An ip field without points is a ColumNAR string column, so it gets the same filters and its term queries skip chunks. */
+    // TODO: LUCENE11 (https://github.com/elastic/elasticsearch/issues/163164):
+    // unmute when index.compound_format is wired to CompoundFormat; until then
+    // force-merge packs .cfs and skipIndexBytes sees no top-level .cns.
     public void testAnIpFieldWithoutPointsWritesFiltersAndKeepsTermQueriesExact() throws IOException {
         assumeTrue("behind a feature flag", PerFieldFormatSupplier.COLUMNAR_MEMBERSHIP_FILTER_FEATURE_FLAG.isEnabled());
         final List<String> values = new ArrayList<>();

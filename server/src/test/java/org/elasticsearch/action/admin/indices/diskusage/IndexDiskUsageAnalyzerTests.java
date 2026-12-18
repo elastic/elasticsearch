@@ -698,6 +698,9 @@ public class IndexDiskUsageAnalyzerTests extends ESTestCase {
         type.freeze();
         try (Directory dir = createNewDirectory()) {
             final IndexWriterConfig config = new IndexWriterConfig().setCommitOnClose(true).setUseCompoundFile(false).setCodec(codec);
+            // TODO: LUCENE11 (https://github.com/elastic/elasticsearch/issues/163164):
+            // flush may pack .cfs under Lucene's 64MB default; need a 0-byte CompoundFormat cutoff
+            codec.compoundFormat().setShouldUseCompoundFile(false);
             try (IndexWriter writer = new IndexWriter(dir, config)) {
                 for (int i = between(3000, 6000); i > 0; i--) {
                     final Document doc = new Document();

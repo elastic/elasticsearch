@@ -301,6 +301,8 @@ tests:
     - testThePlainSkipperIsPersistedOnlyForAPrimarySort
     - testAnIndexCreatedBeforeThePlainSkipperKeepsTheBaselineLayout
     - testAnIndexThatDropsNullsWritesNoNullSlots
+    - testAKeywordFieldWithoutAnIndexWritesFiltersAndKeepsTermQueriesExact
+    - testAnIpFieldWithoutPointsWritesFiltersAndKeepsTermQueriesExact
   issue: https://github.com/elastic/elasticsearch/issues/163164
 # Lucene 11 Dutch default is Kraaij-Pohlmann. Existing dutch names must keep
 # Porter stems (#163610). Yaml still asserts Lucene 10 tokens.

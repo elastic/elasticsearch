@@ -31,6 +31,7 @@ import org.elasticsearch.index.query.SearchExecutionContext;
 import org.elasticsearch.plugins.internal.rewriter.QueryRewriteInterceptor;
 import org.elasticsearch.search.internal.MaxClauseCountQueryVisitor;
 import org.elasticsearch.test.ESTestCase;
+import org.elasticsearch.test.TransportVersionUtils;
 import org.elasticsearch.xcontent.XContentBuilder;
 import org.elasticsearch.xcontent.XContentParserConfiguration;
 import org.elasticsearch.xpack.esql.EsqlTestUtils;
@@ -39,6 +40,7 @@ import org.elasticsearch.xpack.esql.analysis.AnalyzerTestUtils;
 import org.elasticsearch.xpack.esql.core.expression.Alias;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
+import org.elasticsearch.xpack.esql.core.expression.FoldContext;
 import org.elasticsearch.xpack.esql.core.expression.Literal;
 import org.elasticsearch.xpack.esql.core.expression.Nullability;
 import org.elasticsearch.xpack.esql.core.tree.Source;
@@ -47,14 +49,18 @@ import org.elasticsearch.xpack.esql.core.type.EsField;
 import org.elasticsearch.xpack.esql.core.type.SemanticChunksEsField;
 import org.elasticsearch.xpack.esql.expression.function.fulltext.QueryBuilderResolver.FunctionsRewriteable;
 import org.elasticsearch.xpack.esql.expression.function.scalar.string.TopSnippets;
+import org.elasticsearch.xpack.esql.optimizer.LogicalOptimizerContext;
 import org.elasticsearch.xpack.esql.optimizer.LogicalPlanOptimizer;
 import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
 import org.elasticsearch.xpack.esql.plan.logical.Eval;
+import org.elasticsearch.xpack.esql.plan.logical.Fetch;
 import org.elasticsearch.xpack.esql.plan.logical.Highlight;
 import org.elasticsearch.xpack.esql.plan.logical.Into;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.Project;
 import org.elasticsearch.xpack.esql.plan.logical.UnionAll;
+import org.elasticsearch.xpack.esql.plugin.EsqlFlags;
+import org.elasticsearch.xpack.esql.plugin.EsqlFlags.FetchPhaseMode;
 
 import java.io.IOException;
 import java.util.ArrayList;
@@ -67,7 +73,6 @@ import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.TEST_FUNCTION_REGISTRY;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.as;
-import static org.elasticsearch.xpack.esql.EsqlTestUtils.unboundLogicalOptimizerContext;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.withDefaultLimitWarning;
 import static org.hamcrest.Matchers.allOf;
 import static org.hamcrest.Matchers.contains;
@@ -448,6 +453,26 @@ public class QueryBuilderResolverTests extends ESTestCase {
         );
     }
 
+    /** The fetch phase plans before the resolver runs, so the chunk column the {@link Fetch} loads gets the rewritten builder too. */
+    public void testFetchLoadsTheRewrittenBuilder() {
+        assumeChunkColumns();
+        LogicalPlan plan = resolve("""
+            FROM semantic_chunks
+            | SORT title
+            | LIMIT 3
+            | EVAL chunks = TOP_SNIPPETS(body, "dragons")
+            | KEEP title, chunks
+            """, EsqlFlags.withFetchPhase(FetchPhaseMode.ALWAYS));
+
+        List<Fetch> fetches = plan.collect(Fetch.class);
+        assertThat(fetches, hasSize(1));
+        List<Attribute> fetched = fetches.getFirst().fetchedAttributes();
+        assertThat(fetched, hasSize(1));
+        QueryBuilder builder = builderOf(fetched.getFirst());
+        assertThat(builder, instanceOf(InterceptedQueryBuilderWrapper.class));
+        assertThat(chunkBuilders(plan), contains(sameInstance(builder)));
+    }
+
     /** Release builds never create chunk columns, and the resolver takes the same path as without them. */
     public void testReleaseLeavesChunkColumnsAlone() throws IOException {
         assumeFalse("release builds only", TopSnippets.TYPE_OPTION_ENABLED);
@@ -471,12 +496,21 @@ public class QueryBuilderResolverTests extends ESTestCase {
 
     /** {@code query} analyzed, optimized and with its query builders resolved, as the coordinator plans it. */
     private LogicalPlan resolve(String query) {
+        return resolve(query, EsqlFlags.DEFAULTS);
+    }
+
+    private LogicalPlan resolve(String query, EsqlFlags flags) {
         LogicalPlan analyzed = EsqlTestUtils.analyzer()
             .minimumTransportVersion(SemanticChunksEsField.ESQL_SEMANTIC_CHUNKS_COLUMN)
             .addIndex(AnalyzerTestUtils.loadMappingWithSemanticText("mapping-semantic_chunks.json", "semantic_chunks"))
             .query(query);
-        LogicalPlan optimized = new LogicalPlanOptimizer(unboundLogicalOptimizerContext(SemanticChunksEsField.ESQL_SEMANTIC_CHUNKS_COLUMN))
-            .optimize(analyzed);
+        LogicalOptimizerContext context = new LogicalOptimizerContext(
+            EsqlTestUtils.TEST_CFG,
+            FoldContext.small(),
+            TransportVersionUtils.randomVersionSupporting(SemanticChunksEsField.ESQL_SEMANTIC_CHUNKS_COLUMN),
+            flags
+        );
+        LogicalPlan optimized = new LogicalPlanOptimizer(context).optimize(analyzed);
         matchedFields.clear();
         PlainActionFuture<LogicalPlan> result = new PlainActionFuture<>();
         QueryBuilderResolver.resolveQueryBuilders(optimized, rewriteContext(), EsExecutors.DIRECT_EXECUTOR_SERVICE, result);

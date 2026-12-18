@@ -8505,15 +8505,12 @@ public class ParquetFormatReaderTests extends ESTestCase {
         assertEquals(ErrorPolicy.STRICT, new ParquetFormatReader(blockFactory).defaultErrorPolicy());
     }
 
-    public void testDoesNotDropRowsUnderPushedFilter() {
-        // Pin the capability PushFiltersToSource keys the skip_row row-drop guard on. A pushed
-        // ParquetPushedExpressions turns on late materialization, and neither nextWithLateMaterialization nor
-        // nextTwoPhaseBatch routes its page through ColumnarRowDropHelper#filterBlocks — a coercion failure there
-        // would null the cell and keep the row, i.e. null_field semantics for a skip_row read. Until both paths
-        // translate their post-predicate positions back into batch coordinates, this must stay false: it is what
-        // makes the planner hold the predicate in a FilterExec for skip_row reads that declare column types.
-        // ORC answers true (OrcFormatReaderTests.testDropsRowsUnderPushedFilter) because it filters on every path.
-        assertFalse(new ParquetFormatReader(blockFactory).dropsRowsUnderPushedFilter());
+    public void testDropsRowsUnderPushedFilter() {
+        // The capability PushFiltersToSource keys the skip_row row-drop guard on. A pushed ParquetPushedExpressions
+        // turns on late materialization; under skip_row the columns that can report a failed row are decoded in
+        // phase 1 and the failed rows leave the survivor mask, so the pushdown is safe
+        // (testSkipRowDropsUnderPushedFilter and TwoPhaseReaderTests#testSkipRowPushedFilterDropsFailedRows).
+        assertTrue(new ParquetFormatReader(blockFactory).dropsRowsUnderPushedFilter());
     }
 
     public void testStringToLongDoubleBooleanIpCoerces() throws Exception {
@@ -9281,21 +9278,15 @@ public class ParquetFormatReaderTests extends ESTestCase {
     }
 
     /**
-     * Characterizes the gap that {@link ParquetFormatReader#dropsRowsUnderPushedFilter()} exists to declare: with a
-     * {@link ParquetPushedExpressions} filter in hand the iterator switches to late materialization, and that path
-     * emits its page without {@code ColumnarRowDropHelper#filterBlocks} — so a {@code skip_row} coercion failure
-     * nulls the cell and the row survives, which is {@code null_field} behaviour. Three rows in, three rows out.
+     * With a {@link ParquetPushedExpressions} filter in hand the iterator switches to late materialization. Under
+     * {@code skip_row} a coercion failure in the projection-only {@code x} must still drop its row, rather than null
+     * the cell and keep it ({@code null_field} behaviour): three rows in, two out.
      * <p>
      * A {@code LIKE} is used because it pushes as {@code Pushability.YES} with no Parquet {@code FilterPredicate}
-     * translation, so the row group cannot be proved to trivially pass and the standard (row-dropping) path is not
-     * taken. It matches every row here, so the count is entirely about the row-drop.
-     * <p>
-     * This is why {@code PushFiltersToSource} refuses to hand this reader a filter for a {@code skip_row} read that
-     * declares column types (see {@code PushFiltersToSourceTests}) — in production the two never meet. If the
-     * late-mat and two-phase paths are ever taught to translate their post-predicate positions back into batch
-     * coordinates, this test flips to expecting 2 and the capability flag flips to {@code true} with it.
+     * translation, so the row group cannot be proved to trivially pass and the standard path is not taken. It matches
+     * every row here, so the count is entirely about the row-drop.
      */
-    public void testSkipRowDoesNotDropUnderPushedFilterHencePushdownIsWithheld() throws Exception {
+    public void testSkipRowDropsUnderPushedFilter() throws Exception {
         MessageType schema = Types.buildMessage()
             .required(PrimitiveType.PrimitiveTypeName.BINARY)
             .as(LogicalTypeAnnotation.stringType())
@@ -9336,11 +9327,7 @@ public class ParquetFormatReaderTests extends ESTestCase {
                 p.releaseBlocks();
             }
         }
-        assertEquals("the filtered path cannot drop rows -- the bad row survives with a null cell", 3, total);
-        assertFalse(
-            "so the reader must not advertise row-dropping under a pushed filter",
-            new ParquetFormatReader(blockFactory).dropsRowsUnderPushedFilter()
-        );
+        assertEquals("the bad row is dropped, not kept with a null cell", 2, total);
         drainWarnings();
     }
 
@@ -14446,6 +14433,7 @@ public class ParquetFormatReaderTests extends ESTestCase {
     public void testComputeIndexColumnPathsFullScanEmitsNothing() {
         ParquetFormatReader.IndexColumnPaths paths = ParquetFormatReader.computeIndexColumnPaths(
             false,
+            Set.of(),
             false,
             null,
             null,
@@ -14465,6 +14453,7 @@ public class ParquetFormatReaderTests extends ESTestCase {
     public void testComputeIndexColumnPathsFilteredQuery() {
         ParquetFormatReader.IndexColumnPaths paths = ParquetFormatReader.computeIndexColumnPaths(
             true,
+            Set.of("a"),
             true,
             Set.of("a"),
             null,
@@ -14487,6 +14476,7 @@ public class ParquetFormatReaderTests extends ESTestCase {
         MessageType projected = Types.buildMessage().required(PrimitiveType.PrimitiveTypeName.INT64).named("b").named("schema");
         ParquetFormatReader.IndexColumnPaths paths = ParquetFormatReader.computeIndexColumnPaths(
             true,
+            Set.of("a"),
             true,
             Set.of("a"),
             null,
@@ -14508,6 +14498,7 @@ public class ParquetFormatReaderTests extends ESTestCase {
     public void testComputeIndexColumnPathsThresholdOnly() {
         ParquetFormatReader.IndexColumnPaths paths = ParquetFormatReader.computeIndexColumnPaths(
             false,
+            Set.of(),
             false,
             null,
             "a",
@@ -14525,6 +14516,7 @@ public class ParquetFormatReaderTests extends ESTestCase {
     public void testComputeIndexColumnPathsLegacyFilterIsUnrestricted() {
         ParquetFormatReader.IndexColumnPaths paths = ParquetFormatReader.computeIndexColumnPaths(
             true,
+            null,
             true,
             null,
             null,
@@ -14544,6 +14536,7 @@ public class ParquetFormatReaderTests extends ESTestCase {
     public void testComputeIndexColumnPathsPushdownWithoutFilterPredicate() {
         ParquetFormatReader.IndexColumnPaths paths = ParquetFormatReader.computeIndexColumnPaths(
             false,
+            Set.of(),
             false,
             Set.of("a"),
             null,
@@ -14554,6 +14547,49 @@ public class ParquetFormatReaderTests extends ESTestCase {
         assertNotNull(paths.offsetIndexPaths());
         assertTrue("no FilterPredicate -> predicate column index must not be fetched", paths.columnIndexPaths().isEmpty());
         assertTrue("no FilterPredicate -> no offset index must be fetched", paths.offsetIndexPaths().isEmpty());
+    }
+
+    /**
+     * Unnarrowable filter (e.g. standalone IP UDP): ColumnIndex is skipped, predicate OffsetIndex is
+     * skipped, projection-only OffsetIndex is preserved for late-materialization clipping, and any
+     * dynamic TopN threshold column keeps both indexes.
+     */
+    public void testComputeIndexColumnPathsUnnarrowableUdpAndLateMat() {
+        ParquetFormatReader.IndexColumnPaths standalone = ParquetFormatReader.computeIndexColumnPaths(
+            true,
+            Set.of(),
+            true,
+            Set.of("a"),
+            null,
+            threeColumnSchema(),
+            FormatReader.NO_LIMIT
+        );
+        assertTrue(standalone.columnIndexPaths().isEmpty());
+        assertEquals(Set.of("b", "c"), standalone.offsetIndexPaths());
+
+        ParquetFormatReader.IndexColumnPaths withThreshold = ParquetFormatReader.computeIndexColumnPaths(
+            true,
+            Set.of(),
+            true,
+            Set.of("a"),
+            "b",
+            threeColumnSchema(),
+            FormatReader.NO_LIMIT
+        );
+        assertEquals(Set.of("b"), withThreshold.columnIndexPaths());
+        assertEquals(Set.of("b", "c"), withThreshold.offsetIndexPaths());
+
+        ParquetFormatReader.IndexColumnPaths withSibling = ParquetFormatReader.computeIndexColumnPaths(
+            true,
+            Set.of("b"),
+            true,
+            Set.of("a", "b"),
+            null,
+            threeColumnSchema(),
+            FormatReader.NO_LIMIT
+        );
+        assertEquals(Set.of("b"), withSibling.columnIndexPaths());
+        assertEquals(Set.of("a", "b", "c"), withSibling.offsetIndexPaths());
     }
 
     // --- Temporal stats decode regression ---
@@ -17655,9 +17691,13 @@ public class ParquetFormatReaderTests extends ESTestCase {
         ColumnInfo flba4Info = ColumnInfo.of(new ColumnDescriptor(new String[] { "ip" }, flba4, 1, 0), DataType.IP, null);
         assertFalse(ParquetColumnDecoding.decodeCanFailOrWarn(flba16Info));
         assertFalse(ParquetColumnDecoding.decodeCanFailOrWarn(flba4Info));
-        // decodeCanNull remains conservative until raw-IP filter pushdown lands.
-        assertTrue(ParquetColumnDecoding.decodeCanNull(flba16, DataType.IP, null));
-        assertTrue(ParquetColumnDecoding.decodeCanNull(flba4, DataType.IP, null));
+        // RAW_FLBA_16 (FLBA(16), UUID) and RAW_FLBA_4 (FLBA(4)) are total decodes, so decodeCanNull is false.
+        assertFalse(ParquetColumnDecoding.decodeCanNull(flba16, DataType.IP, null));
+        assertFalse(ParquetColumnDecoding.decodeCanNull(uuid, DataType.IP, null));
+        assertFalse(ParquetColumnDecoding.decodeCanNull(flba4, DataType.IP, null));
+        assertTrue(ParquetColumnDecoding.decodeCanNull(flba8, DataType.IP, null));
+        assertTrue(ParquetColumnDecoding.decodeCanNull(binary, DataType.IP, null));
+        assertTrue(ParquetColumnDecoding.decodeCanNull(flbaDecimal, DataType.IP, null));
     }
 
     private static GroupCreator createIpTagGroups(List<byte[]> rawRows, int repeats) {

@@ -18,10 +18,12 @@ import org.apache.lucene.search.Query;
 import org.apache.lucene.search.RegexpQuery;
 import org.apache.lucene.search.TermRangeQuery;
 import org.apache.lucene.search.WildcardQuery;
+import org.apache.lucene.util.Accountable;
 import org.apache.lucene.util.BytesRef;
 import org.apache.lucene.util.BytesRefBuilder;
 import org.apache.lucene.util.automaton.Automaton;
 import org.elasticsearch.ElasticsearchException;
+import org.elasticsearch.common.breaker.ChildMemoryCircuitBreaker;
 import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.lucene.BytesRefs;
 import org.elasticsearch.common.lucene.search.AutomatonQueries;
@@ -269,6 +271,18 @@ public abstract class StringFieldType extends TermBasedFieldType {
         );
         context.addCircuitBreakerMemory(query.unsharedRamBytesUsed(), key.category());
         context.markQueryMemoryPreCharged(query);
+        return query;
+    }
+
+    /**
+     * Charges a query built from caller-supplied terms before it is first run, so a large term set is counted when it
+     * is created. The query visitor then skips it.
+     */
+    protected static Query chargeTermsQuery(Query query, @Nullable SearchExecutionContext context) {
+        if (context != null && query instanceof Accountable accountable) {
+            context.addCircuitBreakerMemory(accountable.ramBytesUsed(), ChildMemoryCircuitBreaker.CATEGORY_TERMS);
+            context.markQueryMemoryPreCharged(query);
+        }
         return query;
     }
 

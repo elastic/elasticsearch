@@ -266,14 +266,20 @@ final class IndexDiskUsageAnalyzer {
             }
             cancellationChecker.checkForCancellation();
             if (reader.getDocValuesReader() instanceof DocValuesDiskUsage diskUsage) {
+                // Counted apart from the values: a scan of them never reads the filters.
+                final long bloomFilterBytes = diskUsage.bloomFilterBytes(field);
+                if (bloomFilterBytes > 0) {
+                    stats.addBloomFilter(field.name, bloomFilterBytes);
+                }
                 final DocValuesSizes sizes = new DocValuesSizes();
                 if (diskUsage.visitDiskUsage(field, sizes)) {
+                    // What the producer reports holds the filters, which are reported on their own, so they are not counted twice.
                     if (field.docValuesSkipIndexType() == DocValuesSkipIndexType.NONE) {
                         // A skip index that Lucene does not know of is still doc values data of the field.
-                        stats.addDocValues(field.name, sizes.dataAndMetadataBytes + sizes.skipperBytes);
+                        stats.addDocValues(field.name, sizes.dataAndMetadataBytes + sizes.skipperBytes - bloomFilterBytes);
                     } else {
                         stats.addDocValues(field.name, sizes.dataAndMetadataBytes);
-                        stats.addDocValuesSkipper(field.name, sizes.skipperBytes);
+                        stats.addDocValuesSkipper(field.name, sizes.skipperBytes - bloomFilterBytes);
                     }
                     continue;
                 }

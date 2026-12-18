@@ -58,6 +58,49 @@ interface ZstdLibrary {
     long compressHeap(MemorySegment dst, long dstCap, MemorySegment src, long srcSize, int level);
 
     /**
+     * Allocate a compression context, or {@code NULL} on failure. Release it with {@link #freeCCtx}.
+     *
+     * @see <a href="https://facebook.github.io/zstd/zstd_manual.html">ZSTD_createCCtx</a>
+     */
+    @Function("ZSTD_createCCtx")
+    MemorySegment createCCtx();
+
+    /**
+     * Release a compression context. {@code NULL} is a no-op.
+     *
+     * @see <a href="https://facebook.github.io/zstd/zstd_manual.html">ZSTD_freeCCtx</a>
+     */
+    @Function("ZSTD_freeCCtx")
+    long freeCCtx(MemorySegment cctx);
+
+    /**
+     * Set a compression parameter, kept for every later {@link #compress2} call on the context.
+     *
+     * @return {@code 0} on success, or an error code testable with {@link #isError(long)}.
+     * @see <a href="https://facebook.github.io/zstd/zstd_manual.html">ZSTD_CCtx_setParameter</a>
+     */
+    @Function("ZSTD_CCtx_setParameter")
+    long cctxSetParameter(MemorySegment cctx, int param, int value);
+
+    /**
+     * Compress {@code src} as one frame into {@code dst} with the parameters set on {@code cctx}.
+     *
+     * @return the compressed size written into {@code dst} (≤ {@code dstCap}), or an error code testable
+     *         with {@link #isError(long)}.
+     * @see <a href="https://facebook.github.io/zstd/zstd_manual.html">ZSTD_compress2</a>
+     */
+    @Function("ZSTD_compress2")
+    long compress2(MemorySegment cctx, MemorySegment dst, long dstCap, MemorySegment src, long srcSize);
+
+    /**
+     * Heap-friendly variant of {@link #compress2}, like {@link #compressHeap}. On JDK 21 it goes through
+     * {@link ZstdHeapFallback#compress2Heap}.
+     */
+    @Function("ZSTD_compress2")
+    @Critical(fallbackAdapter = ZstdHeapFallback.class)
+    long compress2Heap(MemorySegment cctx, MemorySegment dst, long dstCap, MemorySegment src, long srcSize);
+
+    /**
      * Decompress one or more complete zstd frames in {@code src} into {@code dst}. {@code srcSize}
      * must be the exact size of the compressed input.
      *

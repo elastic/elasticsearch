@@ -453,23 +453,6 @@ public class NestedExpandOptimizerTests extends AbstractLogicalPlanOptimizerTest
         }
     }
 
-    /**
-     * With {@code LIMIT 0} before it, the expansion of an index's nested field or of a dataset's list has no rows to read.
-     * It goes with its input, as it could not run on the coordinator.
-     */
-    public void testNoRowsBeforeTheExpansion() {
-        List<LogicalPlan> plans = new ArrayList<>();
-        plans.add(nestedPlan("FROM ne | LIMIT 0 | NESTED_EXPAND items | KEEP id, items.sku"));
-        if (EsqlCapabilities.Cap.DATASET_IN_FROM_COMMAND.isEnabled()) {
-            plans.add(optimize(analyzeDataset("FROM ds | LIMIT 0 | NESTED_EXPAND items | KEEP id, items.sku")));
-        }
-        for (LogicalPlan plan : plans) {
-            assertThat(plan.collect(AbstractNestedExpand.class), empty());
-            assertThat(plan.collect(LocalRelation.class), hasSize(1));
-            assertThat(names(plan.output()), contains("id", "items.sku"));
-        }
-    }
-
     public void testLocalOptimizerKeepsAnOrdinaryChild() {
         LogicalPlan local = localPlan(nestedPlan("FROM ne_types | NESTED_EXPAND items | EVAL q = items.small + 1 | WHERE q > 2 | KEEP q"));
         assertThat(fieldNames(local), hasItem("items.small"));

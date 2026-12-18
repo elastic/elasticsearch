@@ -1,0 +1,6 @@
+area: ES|QL
+issues:
+ - 170921
+pr: 171108
+summary: Fix "Potential cycle detected" error in STATS after MV_EXPAND
+type: bug

@@ -190,6 +190,20 @@ public class PlainStringColumnChunkRangeTests extends ColumnarStringTestCase {
         });
     }
 
+    public void testAnAscendingColumnThatCannotBeBisectedStillAnswersEveryQuery() throws IOException {
+        final BytesRef[] pool = pool();
+        final boolean nulls = randomBoolean();
+        final BytesRef[][] docSlots = new BytesRef[GROUPS * PER_GROUP][];
+        for (int doc = 0; doc < docSlots.length; doc++) {
+            final BytesRef value = pool[(int) ((long) doc * pool.length / docSlots.length)];
+            docSlots[doc] = doc % 5 == 0 ? new BytesRef[] { value, nulls ? null : value } : new BytesRef[] { value };
+        }
+        withColumn(docSlots, withBounds(PlainStringColumnSkipperTests.sizes(128, 4096)), (metadata, reader) -> {
+            assertNull(chunkRangesOf(metadata));
+            StringMatchOracle.checkRandomQueries(reader, docSlots, pool, 20);
+        });
+    }
+
     public void testAFieldInTheIndexSortKeepsItsSeparators() throws IOException {
         final BytesRef[] pool = pool();
         final BytesRef[][] docSlots = new BytesRef[GROUPS * PER_GROUP][];

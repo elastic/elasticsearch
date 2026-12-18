@@ -32,10 +32,19 @@ final class MissingElements implements Releasable {
     private final int listLevel;
     /** For the definition level {@code below.length + i + 1}, of a struct in the element, the entries below it. */
     private final EntryBits[] belowStructs;
+    /** Which of the levels' thresholds is that of a list inside the element, or -1 when the leaf is in none. */
+    private final int innerList;
 
-    private MissingElements(int elementDefLevel, int listLevel, int structDefLevel, CircuitBreaker breaker) {
+    private MissingElements(int elementDefLevel, int listLevel, int structDefLevel, int innerListDefLevel, CircuitBreaker breaker) {
         assert structDefLevel >= elementDefLevel : structDefLevel + " is above the element at " + elementDefLevel;
-        this.levels = new ChildPageReader.Levels("definition", IntStream.rangeClosed(1, structDefLevel).toArray(), breaker);
+        assert innerListDefLevel == 0 || innerListDefLevel > structDefLevel : innerListDefLevel + " is not inside " + structDefLevel;
+        IntStream thresholds = IntStream.rangeClosed(1, structDefLevel);
+        this.innerList = innerListDefLevel == 0 ? -1 : structDefLevel;
+        this.levels = new ChildPageReader.Levels(
+            "definition",
+            (innerListDefLevel == 0 ? thresholds : IntStream.concat(thresholds, IntStream.of(innerListDefLevel))).toArray(),
+            breaker
+        );
         this.below = new EntryBits[elementDefLevel];
         for (int i = 0; i < below.length; i++) {
             below[i] = new EntryBits(breaker);
@@ -47,8 +56,9 @@ final class MissingElements implements Releasable {
         }
     }
 
+    /** For the leaf that is read for its levels only, which may be inside a list of the element. */
     static MissingElements of(ExpansionPlan plan, CircuitBreaker breaker) {
-        return of(plan, plan.elementDefLevel(), breaker);
+        return of(plan, plan.elementDefLevel(), plan.innerListDefLevel(), breaker);
     }
 
     /**
@@ -56,9 +66,13 @@ final class MissingElements implements Releasable {
      *                       leaf read, or the element's when it shares none
      */
     static MissingElements of(ExpansionPlan plan, int structDefLevel, CircuitBreaker breaker) {
+        return of(plan, structDefLevel, 0, breaker);
+    }
+
+    private static MissingElements of(ExpansionPlan plan, int structDefLevel, int innerListDefLevel, CircuitBreaker breaker) {
         // A null element is one level below an element; without null elements an entry without one has no list.
         int listLevel = plan.elementOptional() ? plan.elementDefLevel() - 1 : plan.elementDefLevel();
-        return new MissingElements(plan.elementDefLevel(), listLevel, structDefLevel, breaker);
+        return new MissingElements(plan.elementDefLevel(), listLevel, structDefLevel, innerListDefLevel, breaker);
     }
 
     void startPage(ByteBuffer definitionLevels, int maxDefLevel, boolean lengthPrefixed) {
@@ -77,6 +91,14 @@ final class MissingElements implements Releasable {
         for (int i = 0; i < belowStructs.length; i++) {
             belowStructs[i].appendSelected(levels.word(below.length + i, word), entries);
         }
+    }
+
+    /**
+     * Of the {@code word}th 64 levels of the chunk, those where the list inside the element has no entry: where it or
+     * something above it is null, or it is empty. None when the leaf is in no such list.
+     */
+    long withoutInnerEntry(int word) {
+        return innerList < 0 ? 0 : levels.word(innerList, word);
     }
 
     /** Which entries are of a null or empty list. */

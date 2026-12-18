@@ -14,7 +14,6 @@ import org.elasticsearch.xpack.esql.SupportsObservabilityTier;
 import org.elasticsearch.xpack.esql.capabilities.PostAnalysisVerificationAware;
 import org.elasticsearch.xpack.esql.common.Failures;
 import org.elasticsearch.xpack.esql.core.capabilities.Resolvables;
-import org.elasticsearch.xpack.esql.core.expression.Alias;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.AttributeSet;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
@@ -45,7 +44,7 @@ import static org.elasticsearch.xpack.esql.common.Failure.fail;
  * ChangePoint should always run on the coordinating node after the data is collected
  * in sorted order by key. This is enforced by adding OrderBy in the surrogate plan.
  * Furthermore, ChangePoint should be called with at most 1000 data points. That's
- * enforced by the Limit in the surrogate plan.
+ * enforced by the Limit in the surrogate plan and by ChangePointOperator, which emits at most 1000 rows per group.
  */
 @SupportsObservabilityTier(tier = COMPLETE)
 public class ChangePoint extends UnaryPlan
@@ -155,7 +154,7 @@ public class ChangePoint extends UnaryPlan
             && Objects.equals(groupings, ((ChangePoint) other).groupings);
     }
 
-    private List<Order> orders(List<Expression> groupings) {
+    private List<Order> orders() {
         var keyOrder = new Order(source(), key, Order.OrderDirection.ASC, Order.NullsPosition.LAST);
         if (groupings.isEmpty()) {
             return List.of(keyOrder);
@@ -170,32 +169,14 @@ public class ChangePoint extends UnaryPlan
 
     @Override
     public LogicalPlan surrogate() {
-        var inputGroupings = new ArrayList<>(groupings);
-        var savedGroupings = new ArrayList<Alias>();
-        for (int i = 0; i < groupings.size(); i++) {
-            Expression grouping = groupings.get(i);
-            if (grouping.references().stream().anyMatch(a -> a.name().equals(targetType.name()) || a.name().equals(targetPvalue.name()))) {
-                // The output limit still groups by the input value when CHANGE_POINT shadows a grouping column.
-                String name = Attribute.rawTemporaryName("change_point_group", targetType.id().toString(), Integer.toString(i));
-                var savedGrouping = new Alias(grouping.source(), name, grouping, null, true);
-                savedGroupings.add(savedGrouping);
-                inputGroupings.set(i, savedGrouping.toAttribute());
-            }
-        }
-        LogicalPlan input = savedGroupings.isEmpty() ? child() : new Eval(source(), child(), savedGroupings);
-        OrderBy orderBy = new OrderBy(source(), input, orders(inputGroupings));
+        OrderBy orderBy = new OrderBy(source(), child(), orders());
+        // N+1 data points per group are needed to generate a possible warning. ChangePointOperator drops the extra row,
+        // so no limit is needed above ChangePoint (which would have to reference groupings that its output may shadow).
         Literal limitPlusOne = new Literal(Source.EMPTY, ChangePointOperator.INPUT_VALUE_COUNT_LIMIT + 1, DataType.INTEGER);
-        Literal limitExact = new Literal(Source.EMPTY, ChangePointOperator.INPUT_VALUE_COUNT_LIMIT, DataType.INTEGER);
-        // The first Limit of N+1 data points is necessary to generate a possible warning.
         LogicalPlan limited = groupings.isEmpty()
             ? new Limit(source(), limitPlusOne, orderBy)
-            : new LimitBy(source(), limitPlusOne, orderBy, inputGroupings);
-        ChangePoint changePoint = new ChangePoint(source(), limited, value, key, targetType, targetPvalue, inputGroupings);
-        // The second Limit of N data points is to truncate the output.
-        LogicalPlan result = groupings.isEmpty()
-            ? new Limit(source(), limitExact, changePoint)
-            : new LimitBy(source(), limitExact, changePoint, inputGroupings);
-        return savedGroupings.isEmpty() ? result : new Project(source(), result, output());
+            : new LimitBy(source(), limitPlusOne, orderBy, groupings);
+        return new ChangePoint(source(), limited, value, key, targetType, targetPvalue, groupings);
     }
 
     @Override

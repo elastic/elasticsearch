@@ -9711,10 +9711,9 @@ public class LogicalPlanOptimizerTests extends AbstractLogicalPlanOptimizerTests
      * {@snippet lang="text":
      *    Limit[1000[INTEGER],false]
      *    \_Sample[0.5[DOUBLE],null]
-     *      \_Limit[1000[INTEGER],false]
-     *        \_ChangePoint[emp_no{f}#6,hire_date{f}#13,type{r}#4,pvalue{r}#5]
-     *          \_TopN[[Order[hire_date{f}#13,ASC,ANY]],1001[INTEGER]]
-     *            \_EsRelation[test][_meta_field{f}#12, emp_no{f}#6, first_name{f}#7, ge..]
+     *      \_ChangePoint[emp_no{f}#6,hire_date{f}#13,type{r}#4,pvalue{r}#5]
+     *        \_TopN[[Order[hire_date{f}#13,ASC,ANY]],1001[INTEGER]]
+     *          \_EsRelation[test][_meta_field{f}#12, emp_no{f}#6, first_name{f}#7, ge..]
      * }
      */
     public void testSampleNoPushDownChangePoint() {
@@ -9729,26 +9728,22 @@ public class LogicalPlanOptimizerTests extends AbstractLogicalPlanOptimizerTests
 
         var limit = as(optimized, Limit.class);
         var sample = as(limit.child(), Sample.class);
-        limit = as(sample.child(), Limit.class);
-        var changePoint = as(limit.child(), ChangePoint.class);
+        var changePoint = as(sample.child(), ChangePoint.class);
         var topN = as(changePoint.child(), TopN.class);
         var source = as(topN.child(), EsRelation.class);
     }
 
     /**
-     * When {@code AS} reuses the name of a {@code BY} column, the input value is saved under a synthetic name before the
-     * {@code ChangePoint}, both limits group by the saved copy, and a final {@code Project} hides the copy.
+     * When {@code AS} reuses the name of a {@code BY} column, nothing above {@code ChangePoint} refers to the input grouping:
+     * the only limit by group sits below it, and {@code ChangePointOperator} truncates the output.
      * {@snippet lang="text":
-     *    Project[[..., first_name{r}#23, salary{r}#24]]
-     *    \_Limit[1000[INTEGER],false,false]
-     *      \_LimitBy[1000[INTEGER],[$$change_point_group$23$0{r$}#37],false]
-     *        \_ChangePoint[salary{f}#31,hire_date{f}#33,first_name{r}#23,salary{r}#24,[$$change_point_group$23$0{r$}#37]]
-     *          \_TopNBy[[Order[$$change_point_group$23$0{r$}#37,ASC,LAST], Order[hire_date{f}#33,ASC,LAST]],1001[INTEGER],[...]]
-     *            \_Project[[..., first_name{f}#27 AS $$change_point_group$23$0#37]]
-     *              \_EsRelation[test][..]
+     *    Limit[1000[INTEGER],false,false]
+     *    \_ChangePoint[salary{f}#31,hire_date{f}#33,first_name{r}#23,salary{r}#24,[first_name{f}#27]]
+     *      \_TopNBy[[Order[first_name{f}#27,ASC,LAST], Order[hire_date{f}#33,ASC,LAST]],1001[INTEGER],[first_name{f}#27]]
+     *        \_EsRelation[test][..]
      * }
      */
-    public void testChangePointSavesShadowedGroupingBeforeLimitBy() {
+    public void testChangePointKeepsInputGroupingWhenOutputShadowsIt() {
         assumeTrue("requires the fix", EsqlCapabilities.Cap.FIX_CHANGE_POINT_GROUPING_SHADOW.isEnabled());
 
         var optimized = optimizedPlan("""
@@ -9756,30 +9751,19 @@ public class LogicalPlanOptimizerTests extends AbstractLogicalPlanOptimizerTests
             | CHANGE_POINT salary ON hire_date AS first_name, salary BY first_name
             """);
 
-        var project = as(optimized, Project.class);
-        assertThat(project.output().stream().map(Attribute::name).toList(), not(hasItem(startsWith("$$change_point_group"))));
-        var outputTail = project.output().subList(project.output().size() - 2, project.output().size());
+        var limit = as(optimized, Limit.class);
+        var changePoint = as(limit.child(), ChangePoint.class);
+        var outputTail = changePoint.output().subList(0, 2);
         assertThat(outputTail.stream().map(Attribute::name).toList(), equalTo(List.of("first_name", "salary")));
-
-        var limit = as(project.child(), Limit.class);
-        var outerLimitBy = as(limit.child(), LimitBy.class);
-        var changePoint = as(outerLimitBy.child(), ChangePoint.class);
+        var grouping = as(changePoint.groupings().get(0), FieldAttribute.class);
+        assertThat(grouping.name(), equalTo("first_name"));
         var topNBy = as(changePoint.child(), TopNBy.class);
-        var saved = as(outerLimitBy.groupings().get(0), Attribute.class);
-        assertThat(saved.name(), startsWith("$$change_point_group"));
-        assertThat(as(changePoint.groupings().get(0), Attribute.class).id(), equalTo(saved.id()));
-        assertThat(as(topNBy.groupings().get(0), Attribute.class).id(), equalTo(saved.id()));
-
-        // The synthetic column is defined below the sort, as a copy of the input column.
-        var inner = as(topNBy.child(), Project.class);
-        var copy = as(inner.projections().get(inner.projections().size() - 1), Alias.class);
-        assertThat(copy.id(), equalTo(saved.id()));
-        assertThat(as(copy.child(), FieldAttribute.class).name(), equalTo("first_name"));
-        as(inner.child(), EsRelation.class);
+        assertThat(as(topNBy.groupings().get(0), FieldAttribute.class).id(), equalTo(grouping.id()));
+        as(topNBy.child(), EsRelation.class);
     }
 
     /**
-     * Without a name clash the plan keeps grouping by the input column and has no restoring {@code Project}.
+     * Grouped and ungrouped plans have no limit between {@code ChangePoint} and the query's own limit beyond the default one.
      */
     public void testChangePointWithoutShadowingKeepsOriginalGrouping() {
         var optimized = optimizedPlan("""
@@ -9788,9 +9772,8 @@ public class LogicalPlanOptimizerTests extends AbstractLogicalPlanOptimizerTests
             """);
 
         var limit = as(optimized, Limit.class);
-        var outerLimitBy = as(limit.child(), LimitBy.class);
-        assertThat(as(outerLimitBy.groupings().get(0), FieldAttribute.class).name(), equalTo("first_name"));
-        var changePoint = as(outerLimitBy.child(), ChangePoint.class);
+        var changePoint = as(limit.child(), ChangePoint.class);
+        assertThat(as(changePoint.groupings().get(0), FieldAttribute.class).name(), equalTo("first_name"));
         var topNBy = as(changePoint.child(), TopNBy.class);
         as(topNBy.child(), EsRelation.class);
     }

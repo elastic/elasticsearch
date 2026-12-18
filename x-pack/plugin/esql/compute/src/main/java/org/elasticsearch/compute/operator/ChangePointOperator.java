@@ -43,6 +43,9 @@ import java.util.Map;
  * In non-grouped mode all input is buffered until {@code finish()} because
  * the single implicit group cannot complete earlier.
  * <p>
+ * Per group, only the first {@link #INPUT_VALUE_COUNT_LIMIT} rows are analysed and emitted; further rows are dropped
+ * and a warning is registered. The planner supplies at most one extra row per group to trigger that warning.
+ * <p>
  * Warning: even in grouped mode the operator cannot handle large groups! It
  * buffers all data for the current group, runs the change point detector
  * (which is a compute-heavy process), and then outputs the annotated data.
@@ -299,9 +302,23 @@ public class ChangePointOperator implements Operator {
         int nextChangeType = 0;
         int cumulativeRows = 0;
         while (currentGroupPages.isEmpty() == false) {
-            Page page = currentGroupPages.peekFirst();
+            Page page = currentGroupPages.removeFirst();
             int pageStart = cumulativeRows;
-            int pageEnd = cumulativeRows + page.getPositionCount();
+            cumulativeRows += page.getPositionCount();
+
+            // The plan feeds the operator one row more than INPUT_VALUE_COUNT_LIMIT per group so that the warning can be
+            // generated. Rows past the limit were not analysed, so they are not emitted.
+            int keep = Math.min(page.getPositionCount(), INPUT_VALUE_COUNT_LIMIT - pageStart);
+            if (keep <= 0) {
+                page.releaseBlocks();
+                continue;
+            }
+            if (keep < page.getPositionCount()) {
+                Page truncated = page.slice(0, keep);
+                page.releaseBlocks();
+                page = truncated;
+            }
+            int pageEnd = pageStart + keep;
 
             List<ChangeType> pageChangePoints = new ArrayList<>();
             while (nextChangeType < located.size() && located.get(nextChangeType).changePoint() < pageEnd) {
@@ -309,10 +326,7 @@ public class ChangePointOperator implements Operator {
                 nextChangeType++;
             }
 
-            Page annotated = annotatePageWithChangePoints(page, pageChangePoints, pageStart);
-            currentGroupPages.removeFirst();
-            outputPages.add(annotated);
-            cumulativeRows = pageEnd;
+            outputPages.add(annotatePageWithChangePoints(page, pageChangePoints, pageStart));
         }
     }
 

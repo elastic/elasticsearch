@@ -43,7 +43,7 @@ final class PlainSkipWriters implements Closeable {
         String dataName,
         long numValues
     ) throws IOException {
-        if (plan.capturesBounds() == false) {
+        if (plan.capturesValues() == false) {
             return null;
         }
         PlainSkipKind.Writer region = null;

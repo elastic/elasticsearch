@@ -231,7 +231,7 @@ public final class StringColumnWriter {
             totals.constantLength(),
             outputs,
             windows,
-            plan.capturesBounds()
+            plan.capturesValues()
         );
         final AddressingWriter slots = AddressingWriter.open(
             numDocsWithField,
@@ -242,7 +242,7 @@ public final class StringColumnWriter {
         );
         long nulls = 0;
         long valueAddress = 0;
-        final PlainSkipWriters bounds = PlainSkipWriters.open(plan, options, directory, context, outputs.data().getName(), numValues);
+        final PlainSkipWriters skipWriters = PlainSkipWriters.open(plan, options, directory, context, outputs.data().getName(), numValues);
         final PlainSkipWriters.Regions regions;
         boolean finished = false;
         try {
@@ -275,7 +275,7 @@ public final class StringColumnWriter {
                         values.nextValue();
                         if (values.repeatsPrevious()) {
                             stream.addRepeat();
-                            bounds.addRepeat(valueAddress, doc, stream.ownerChunk(), stream.previousValue());
+                            skipWriters.addRepeat(valueAddress, doc, stream.ownerChunk(), stream.previousValue());
                             valueAddress++;
                             continue;
                         }
@@ -284,10 +284,10 @@ public final class StringColumnWriter {
                             sorted = false;
                             nulls++;
                             stream.addNull();
-                            bounds.add(valueAddress, doc, stream.ownerChunk(), null, false);
+                            skipWriters.add(valueAddress, doc, stream.ownerChunk(), null, false);
                         } else {
                             final boolean repeat = stream.add(value);
-                            bounds.add(valueAddress, doc, stream.ownerChunk(), value, repeat);
+                            skipWriters.add(valueAddress, doc, stream.ownerChunk(), value, repeat);
                         }
                         valueAddress++;
                     }
@@ -312,8 +312,8 @@ public final class StringColumnWriter {
                             sorted = false;
                             nulls++;
                             stream.addNull();
-                            if (bounds != null) {
-                                bounds.add(valueAddress, doc, stream.ownerChunk(), null, false);
+                            if (skipWriters != null) {
+                                skipWriters.add(valueAddress, doc, stream.ownerChunk(), null, false);
                             }
                         } else {
                             if (plan.checksOrder() && sorted) {
@@ -325,25 +325,25 @@ public final class StringColumnWriter {
                                 }
                             }
                             final boolean repeat = stream.add(value);
-                            if (bounds != null) {
-                                bounds.add(valueAddress, doc, stream.ownerChunk(), value, repeat);
+                            if (skipWriters != null) {
+                                skipWriters.add(valueAddress, doc, stream.ownerChunk(), value, repeat);
                             }
                         }
                         valueAddress++;
                     }
                 }
             }
-            if (bounds != null) {
-                sorted &= bounds.ascending();
+            if (skipWriters != null) {
+                sorted &= skipWriters.ascending();
             }
             written = stream.finish();
             valuesWorthNaming = dictionaryPolicy.enabled() == false || stream.runs() * StringColumnReader.MIN_PAGE_REPEAT <= numValues;
             addressing = slots.finish(valueAddress);
-            regions = bounds == null ? new PlainSkipWriters.Regions(null, null) : bounds.finish(skipIndex);
+            regions = skipWriters == null ? new PlainSkipWriters.Regions(null, null) : skipWriters.finish(skipIndex);
             finished = true;
         } finally {
             if (finished == false) {
-                IOUtils.closeWhileHandlingException(bounds);
+                IOUtils.closeWhileHandlingException(skipWriters);
             }
         }
         // Checked rather than asserted: these are on the wire, and a reader, or the next merge, would trust them.

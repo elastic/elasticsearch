@@ -60,7 +60,7 @@ record PlainWritePlan(
     }
 
     /** Whether the values of each chunk are captured for a skip region. */
-    boolean capturesBounds() {
+    boolean capturesValues() {
         return skipKind != null || chunkRanges;
     }
 }

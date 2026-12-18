@@ -1015,9 +1015,9 @@ public class StatelessCommitService extends AbstractLifecycleComponent implement
                     // Use the largest translog release file from all CCs to release translog files for cleaning.
                     commitState.markBccUploadedDeferringNextUpload(uploadedBcc, translogReleaseEndFile);
                 } catch (Exception e) {
-                    //Should never happen: consumer exceptions are swallowed, so this only catches an unexpected failure
+                    // Should never happen: consumer exceptions are swallowed, so this only catches an unexpected failure
                     // in handleUploadedBcc, either before or after it publishes the commit.
-                    assert false: e;
+                    assert false : e;
                     logger.warn(
                         () -> format(
                             "%s failed to mark BCC [%s] as uploaded",

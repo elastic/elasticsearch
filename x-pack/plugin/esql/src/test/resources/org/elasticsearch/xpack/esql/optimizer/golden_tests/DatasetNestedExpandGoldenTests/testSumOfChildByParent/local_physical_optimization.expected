@@ -1,0 +1,5 @@
+LimitExec[1000[INTEGER],null]
+\_AggregateExec[[id{r}#0],[SUM(items.qty{r}#1,true[BOOLEAN],PT0S[TIME_DURATION],compensated[KEYWORD],long_overflow_warn[KEYWORD]) AS s#2, id{r}#0],FINAL,[id{r}#0, $$s$sum{r}#3, $$s$seen{r}#4, $$s$failed{r}#5],null]
+  \_ExchangeExec[[id{r}#0, $$s$sum{r}#3, $$s$seen{r}#4, $$s$failed{r}#5],true]
+    \_AggregateExec[[id{r}#0],[SUM(items.qty{r}#1,true[BOOLEAN],PT0S[TIME_DURATION],compensated[KEYWORD],long_overflow_warn[KEYWORD]) AS s#2, id{r}#0],INITIAL,[id{r}#0, $$s$sum{r}#6, $$s$seen{r}#7, $$s$failed{r}#8],58]
+      \_ExternalSourceExec[orders.parquet][parquet][dataset=ds][expand=items][id{r}#0, items.qty{r}#1]

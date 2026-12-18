@@ -1,0 +1,5 @@
+LimitExec[5[INTEGER],null]
+\_ExchangeExec[[id{r}#0, name{r}#1, items{r}#2, events{r}#3],false]
+  \_ProjectExec[[id{r}#0, name{r}#1, items{r}#2, events{r}#3]]
+    \_LimitExec[5[INTEGER],2148]
+      \_ExternalSourceExec[orders.parquet][parquet][limit=5][dataset=ds][id{r}#0, name{r}#1, items{r}#2, events{r}#3]

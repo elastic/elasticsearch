@@ -1,0 +1,7 @@
+ProjectExec[[items.sku{r}#0]]
+\_LimitExec[1000[INTEGER],null]
+  \_ExchangeExec[[items.sku{r}#0],false]
+    \_ProjectExec[[items.sku{r}#0]]
+      \_LimitExec[1000[INTEGER],50]
+        \_LimitExec[1000[INTEGER],50]
+          \_ExternalSourceExec[orders.parquet][parquet][limit=1000][dataset=ds][expand=items][items.sku{r}#0]

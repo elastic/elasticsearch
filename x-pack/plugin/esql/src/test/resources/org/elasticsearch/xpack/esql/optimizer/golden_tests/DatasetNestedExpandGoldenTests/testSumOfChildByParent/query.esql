@@ -1,0 +1,1 @@
+FROM ds | NESTED_EXPAND items | STATS s = SUM(items.qty) BY id

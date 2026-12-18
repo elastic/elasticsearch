@@ -1,0 +1,1 @@
+FROM ds | NESTED_EXPAND items | SORT items.qty DESC | LIMIT 3

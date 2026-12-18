@@ -1,0 +1,1 @@
+FROM ds | RENAME items AS i | NESTED_EXPAND i | KEEP id, i.sku

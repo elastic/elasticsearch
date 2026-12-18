@@ -19,8 +19,8 @@ import org.mockito.Mockito;
 
 import java.util.concurrent.atomic.AtomicBoolean;
 
-import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.is;
+import static org.hamcrest.Matchers.lessThanOrEqualTo;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyString;
@@ -43,7 +43,12 @@ public class DeprecationLoggerTests extends ESTestCase {
         context = (LoggerContext) LogManager.getContext(false);
         int numberOfLoggersAfter = context.getLoggers().size();
 
-        assertThat(numberOfLoggersAfter, equalTo(numberOfLoggersBefore + 1));
+        assertThat(
+            numberOfLoggersAfter,
+            // number of loggers here might be smaller: log4j logger registry holds loggers weakly and expunges stale entries on every
+            // getLoggers() call, so a GC between the two reads can drop loggers (including the one just created)
+            lessThanOrEqualTo(numberOfLoggersBefore + 1)
+        );
     }
 
     public void testLogPermissions() {

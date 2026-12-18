@@ -23,6 +23,8 @@ Learn more about [how search works in ES|QL](docs-content://solutions/search/esq
 
 A `LIMIT` is required before `FUSE`, because `FUSE` can only work with a finite set of rows.
 
+With [`SET unmapped_fields`](/reference/query-languages/esql/esql-unmapped-fields.md), `FUSE` drops `_unmapped_fields` (`LOAD_ALL`). Reference a specific unmapped field before `FUSE` (for example, with `EVAL` or `KEEP`) to pass it through as a `keyword` column.
+
 ::::{applies-switch}
 
 :::{applies-item} { serverless: ga , stack: ga 9.4+ }

@@ -312,7 +312,7 @@ public class HeapAttackLimitByIT extends HeapAttackTestCase {
 
     /**
      * The GroupedTopNOperator creates a {@code TopNQueue}
-     * for every group, and each queue pre-allocates a heap array of {@code topCount} slots.
+     * for every group, and each queue pre-allocates a heap array of up to 10,000 slots.
      * With 100K unique groups (all combinations of a,b,c,d,e ∈ [0,9]) and a large per-group
      * limit, the combined queue allocations trip the circuit breaker even when the queues are
      * never filled.
@@ -327,7 +327,7 @@ public class HeapAttackLimitByIT extends HeapAttackTestCase {
         logger.info("topn by {} rows per group across 100K unique groups", topCount);
         // No EVAL needed: (a,b,c,d,e) ∈ [0,9]^5 gives 10^5 = 100K unique groups.
         // Sort by `a` to keep rows narrow; each group gets a TopNQueue pre-allocating
-        // a heap array of topCount slots charged to the circuit breaker.
+        // a heap array of up to 10,000 slots charged to the circuit breaker.
         StringBuilder query = startQuery();
         query.append("FROM manylongs\\n");
         query.append("| SORT a\\n");
@@ -338,8 +338,8 @@ public class HeapAttackLimitByIT extends HeapAttackTestCase {
 
     /**
      * Like {@code testStupidTopN} in {@link HeapAttackIT}, but for {@code SORT | LIMIT BY}.
-     * A near-{@code Integer.MAX_VALUE} per-group limit forces the first {@code TopNQueue}
-     * to try to pre-allocate a ~16 GB heap array, which must trip the circuit breaker immediately.
+     * A near-{@code Integer.MAX_VALUE} per-group limit would need a ~16 GB heap array for the
+     * first {@code TopNQueue}, which must trip the circuit breaker immediately.
      */
     public void testTopNByLargePerGroupCountTooMuchMemory() throws IOException {
         initManyLongs(1);

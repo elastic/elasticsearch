@@ -456,21 +456,23 @@ public class TopNOperator implements Operator, Accountable {
                 }
                 rowFiller.writeKey(i, spare);
 
-                // This is `inputQueue.insertWithOverflow` followed by filling in the value only if we inserted.
+                // This is `inputQueue.addRow` followed by filling in the value only if we inserted.
                 // We must write values BEFORE modifying the queue so that if writeValues throws (e.g. circuit
                 // breaker), spare is not left in both the queue and the spare field (which would double-close).
                 if (inputQueue.size() < inputQueue.topCount) {
                     // Heap not yet full, just add elements
                     rowFiller.writeValues(i, spare);
+                    TopNRow added = spare;
+                    inputQueue.add(added);
+                    spare = null;
+                    modified = true;
                     if (pendingGlobalKeys != null) {
-                        pendingGlobalKeys.add(BytesRef.deepCopyOf(spare.keys.bytesRefView()));
+                        // After the add: the queue can fail to grow, and the global heap must not get a key we don't hold.
+                        pendingGlobalKeys.add(BytesRef.deepCopyOf(added.keys.bytesRefView()));
                         if (pendingGlobalKeys.size() >= globalTopKMaxPendingKeys) {
                             flushPendingGlobalKeys();
                         }
                     }
-                    inputQueue.add(spare);
-                    spare = null;
-                    modified = true;
                 } else if (inputQueue.lessThan(inputQueue.top(), spare)) {
                     // Heap full AND this node fits in it.
                     TopNRow nextSpare = inputQueue.top();

@@ -5,7 +5,7 @@
  * 2.0.
  */
 
-package org.elasticsearch.xpack.metering.usagestore;
+package org.elasticsearch.xpack.metering.usagestore.transport;
 
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.ActionResponse;
@@ -17,6 +17,8 @@ import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
 import org.elasticsearch.tasks.Task;
 import org.elasticsearch.transport.TransportService;
+import org.elasticsearch.xpack.metering.usagestore.StoreUsageAction;
+import org.elasticsearch.xpack.metering.usagestore.storage.UsageRecordStore;
 
 import java.util.ArrayList;
 import java.util.EnumMap;
@@ -25,15 +27,14 @@ import java.util.Map;
 import java.util.TreeMap;
 
 /**
- * Writes usage records to the {@link UsageRecordStore}. Records with a {@link UsageRecord#violation()} are a caller bug:
+ * Writes usage records to the {@link UsageRecordStore}. Records with a {@link StoreUsageAction.UsageRecord#violation()} are a caller bug:
  * they trip an assertion, or are dropped and logged.
  */
 public class TransportStoreUsageAction extends TransportAction<StoreUsageAction.Request, ActionResponse.Empty> {
 
     private static final Logger logger = LogManager.getLogger(TransportStoreUsageAction.class);
 
-    /** A type that is too long is logged by its start only. */
-    private static final int MAX_LOGGED_TYPE_LENGTH = 100;
+    private static final int MAX_LOGGED_TYPE_LENGTH = 50;
 
     private final UsageRecordStore store;
 
@@ -45,19 +46,39 @@ public class TransportStoreUsageAction extends TransportAction<StoreUsageAction.
 
     @Override
     protected void doExecute(Task task, StoreUsageAction.Request request, ActionListener<ActionResponse.Empty> listener) {
+        assert hasNoViolation(request.records());
         store.write(indexableRecords(request.records()), listener.map(ignored -> ActionResponse.Empty.INSTANCE));
     }
 
-    private static List<UsageRecord> indexableRecords(List<UsageRecord> records) {
-        List<UsageRecord> indexable = new ArrayList<>(records.size());
-        Map<String, Map<UsageRecord.Violation, Integer>> dropped = new TreeMap<>();
-        for (UsageRecord record : records) {
-            UsageRecord.Violation violation = record.violation();
-            assert violation == null : "usage record of type [" + loggedType(record.type()) + "]: " + violation.description();
+    private static boolean hasNoViolation(List<StoreUsageAction.UsageRecord> records) {
+        for (StoreUsageAction.UsageRecord record : records) {
+            StoreUsageAction.UsageRecord.Violation violation = record.violation();
+            if (violation != null) {
+                throw new AssertionError("usage record of type [" + loggedType(record.type()) + "]: " + violation.description());
+            }
+        }
+        return true;
+    }
+
+    /**
+     * Drops records with a violation, logged in one WARN per batch. Such violations are a caller bugs.
+     */
+    static List<StoreUsageAction.UsageRecord> indexableRecords(List<StoreUsageAction.UsageRecord> records) {
+        int idx = 0;
+        while (idx < records.size() && records.get(idx).violation() == null) {
+            idx++;
+        }
+        if (idx == records.size()) {
+            return records;
+        }
+        List<StoreUsageAction.UsageRecord> indexable = new ArrayList<>(records.subList(0, idx));
+        Map<String, Map<StoreUsageAction.UsageRecord.Violation, Integer>> dropped = new TreeMap<>();
+        for (StoreUsageAction.UsageRecord record : records.subList(idx, records.size())) {
+            StoreUsageAction.UsageRecord.Violation violation = record.violation();
             if (violation == null) {
                 indexable.add(record);
             } else {
-                dropped.computeIfAbsent(loggedType(record.type()), t -> new EnumMap<>(UsageRecord.Violation.class))
+                dropped.computeIfAbsent(loggedType(record.type()), t -> new EnumMap<>(StoreUsageAction.UsageRecord.Violation.class))
                     .merge(violation, 1, Integer::sum);
             }
         }

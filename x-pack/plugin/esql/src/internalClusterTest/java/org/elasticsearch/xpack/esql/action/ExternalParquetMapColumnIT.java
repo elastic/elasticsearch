@@ -17,6 +17,7 @@ import org.apache.parquet.io.OutputFile;
 import org.apache.parquet.schema.MessageType;
 import org.apache.parquet.schema.MessageTypeParser;
 import org.elasticsearch.cluster.metadata.View;
+import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.index.query.QueryBuilders;
 import org.elasticsearch.plugins.Plugin;
 import org.elasticsearch.rest.RestStatus;
@@ -32,6 +33,7 @@ import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
@@ -43,6 +45,8 @@ import static org.elasticsearch.xpack.esql.EsqlTestUtils.getValuesList;
 import static org.elasticsearch.xpack.esql.action.EsqlQueryRequest.syncEsqlQueryRequest;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.hasItem;
+import static org.hamcrest.Matchers.hasSize;
 
 /**
  * End-to-end regression for the Parquet MAP footer-stats crash. A Parquet {@code MAP<K,V>} has two
@@ -51,6 +55,8 @@ import static org.hamcrest.Matchers.equalTo;
  * {@link ClassCastException} in metadata extraction, surfacing as an HTTP 500 before type resolution —
  * so even {@code STATS COUNT(*)} over a file containing a MAP column failed. This test writes a file
  * with a MAP column alongside a scalar and a LIST control and asserts the queries succeed.
+ * <p>
+ * It also reads lists of structs, which read as null as a column, and with {@code NESTED_EXPAND} give one row per element.
  */
 public class ExternalParquetMapColumnIT extends AbstractExternalDataSourceIT {
 
@@ -123,31 +129,220 @@ public class ExternalParquetMapColumnIT extends AbstractExternalDataSourceIT {
         );
     }
 
-    /** The command finds the list in a real file's schema, and is refused as nothing can read the elements yet. */
-    public void testNestedExpandIsRefused() throws Exception {
+    /** The command finds the list in a real file's schema and gives one row for each element. */
+    public void testNestedExpandReturnsOneRowPerElement() throws Exception {
         assumeTrue("NESTED_EXPAND needs the nested feature flag", EsqlCapabilities.Cap.NESTED_EXPAND.isEnabled());
         registerDataset("lists", StoragePath.fileUri(writeListOfStructsParquetFile()), Map.of());
 
-        for (String tail : List.of("", " | KEEP answers.type", " | STATS c = COUNT(*) BY answers.type", " | SORT answers.ttl | LIMIT 1")) {
-            assertRefused(
-                "FROM lists | NESTED_EXPAND answers" + tail,
-                "NESTED_EXPAND is not supported on a dataset yet: [NESTED_EXPAND answers]"
-            );
-        }
-        // Nothing is read for these, so they have an answer
-        for (String tail : List.of(" | LIMIT 0", " | WHERE false")) {
-            assertColumnsAndRows(
-                "FROM lists | NESTED_EXPAND answers | KEEP id, answers.type, answers.ttl" + tail,
-                List.of("id:LONG", "answers.type:KEYWORD", "answers.ttl:INTEGER"),
-                List.of()
-            );
+        assertColumnsAndRows(
+            "FROM lists | NESTED_EXPAND answers | SORT id, answers.type | KEEP id, answers.type, answers.ttl",
+            List.of("id:LONG", "answers.type:KEYWORD", "answers.ttl:INTEGER"),
+            List.of(List.of(0L, "A", 0), List.of(0L, "CNAME", 0), List.of(1L, "A", 1), List.of(1L, "CNAME", 1))
+        );
+        // Nothing is read for these, so they have an answer at once
+        for (String query : List.of(
+            "FROM lists | NESTED_EXPAND answers | KEEP id, answers.type, answers.ttl | LIMIT 0",
+            "FROM lists | NESTED_EXPAND answers | KEEP id, answers.type, answers.ttl | WHERE false",
+            "FROM lists | LIMIT 0 | NESTED_EXPAND answers | KEEP id, answers.type, answers.ttl"
+        )) {
+            assertColumnsAndRows(query, List.of("id:LONG", "answers.type:KEYWORD", "answers.ttl:INTEGER"), List.of());
         }
         assertRefused("FROM lists | NESTED_EXPAND m", "NESTED_EXPAND cannot read [m]: it is not a list of structs");
     }
 
+    /** Only element columns, with a null for a null list, an empty list and a null element. */
+    public void testNestedExpandKeepsElementColumns() throws Exception {
+        registerItems();
+        assertColumnsAndRows(
+            "FROM items | NESTED_EXPAND items | KEEP items.sku | SORT items.sku",
+            List.of("items.sku:KEYWORD"),
+            List.of(List.of("x"), List.of("y"), List.of("z"), row((Object) null), row((Object) null), row((Object) null))
+        );
+        assertColumnsAndRows(
+            "FROM items | NESTED_EXPAND items | SORT id, items.qty | KEEP id, name, items.sku, items.qty",
+            List.of("id:LONG", "name:KEYWORD", "items.sku:KEYWORD", "items.qty:LONG"),
+            ALL_ROWS
+        );
+    }
+
+    public void testNestedExpandThenWhereOnAnElementColumn() throws Exception {
+        registerItems();
+        assertColumnsAndRows(
+            "FROM items | NESTED_EXPAND items | WHERE items.qty > 1 | SORT id | KEEP id, items.sku",
+            List.of("id:LONG", "items.sku:KEYWORD"),
+            List.of(List.of(1L, "y"), List.of(4L, "z"))
+        );
+    }
+
+    /** A condition on a parent column gives the same rows before the expansion and after it. */
+    public void testNestedExpandWithWhereOnAParentColumn() throws Exception {
+        registerItems();
+        List<List<Object>> expected = List.of(row(3L, null), row(4L, 3L), row(4L, null));
+        for (String query : List.of(
+            "FROM items | WHERE id >= 3 | NESTED_EXPAND items | SORT id, items.qty | KEEP id, items.qty",
+            "FROM items | NESTED_EXPAND items | WHERE id >= 3 | SORT id, items.qty | KEEP id, items.qty"
+        )) {
+            assertColumnsAndRows(query, List.of("id:LONG", "items.qty:LONG"), expected);
+        }
+    }
+
+    /** A limit counts element rows. Without a sort any of them will do. */
+    public void testNestedExpandThenLimit() throws Exception {
+        registerItems();
+        List<List<Object>> all = ALL_ROWS.stream().map(r -> row(r.get(0), r.get(3))).toList();
+        for (int limit : new int[] { 1, 2, 5, 6, 100 }) {
+            try (var response = run(syncEsqlQueryRequest("FROM items | NESTED_EXPAND items | LIMIT " + limit + " | KEEP id, items.qty"))) {
+                List<List<Object>> rows = getValuesList(response);
+                assertThat("limit " + limit, rows, hasSize(Math.min(limit, all.size())));
+                for (List<Object> row : rows) {
+                    assertThat("limit " + limit, all, hasItem(row));
+                }
+            }
+        }
+    }
+
+    /** {@code COUNT(*)} counts element rows, and a count of an element column its values. */
+    public void testNestedExpandThenStats() throws Exception {
+        registerItems();
+        assertColumnsAndRows("FROM items | NESTED_EXPAND items | STATS c = COUNT(*)", List.of("c:LONG"), List.of(List.of(6L)));
+        assertColumnsAndRows(
+            "FROM items | NESTED_EXPAND items | STATS c = COUNT(*), q = COUNT(items.qty)",
+            List.of("c:LONG", "q:LONG"),
+            List.of(List.of(6L, 3L))
+        );
+        assertColumnsAndRows(
+            "FROM items | NESTED_EXPAND items | STATS c = COUNT(*) BY id | SORT id",
+            List.of("c:LONG", "id:LONG"),
+            List.of(List.of(2L, 1L), List.of(1L, 2L), List.of(1L, 3L), List.of(2L, 4L))
+        );
+    }
+
+    public void testNestedExpandThenSortOnAnElementColumnWithLimit() throws Exception {
+        registerItems();
+        assertColumnsAndRows(
+            "FROM items | NESTED_EXPAND items | SORT items.qty DESC NULLS LAST | LIMIT 2 | KEEP id, items.qty",
+            List.of("id:LONG", "items.qty:LONG"),
+            List.of(List.of(4L, 3L), List.of(1L, 2L))
+        );
+    }
+
+    public void testSecondNestedExpandIsRefused() throws Exception {
+        registerItems();
+        assertRefused(
+            "FROM items | NESTED_EXPAND items | NESTED_EXPAND events",
+            "a query can expand one column of a dataset, not both [items] and [events]"
+        );
+    }
+
+    /** An element field that is itself a list cannot be read, so it is null on every row. */
+    public void testAnElementFieldThatIsAListReadsNull() throws Exception {
+        registerItems();
+        assertColumnsAndRows(
+            "FROM items | NESTED_EXPAND items | SORT id, items.qty | KEEP id, items.tags",
+            List.of("id:LONG", "items.tags:UNSUPPORTED"),
+            ALL_ROWS.stream().map(r -> row(r.get(0), null)).toList()
+        );
+    }
+
     /**
-     * The list is found through a view. Without a request filter the view is inlined, so the query is refused like one on the
-     * dataset. A request filter keeps the view as a merge of one branch, and the expansion cannot move through that merge.
+     * The expansion in a branch of {@code FORK}, under {@code INLINE STATS}, {@code LOOKUP JOIN} and {@code IN}, inside a
+     * subquery, and inside a view. Each moves into the dataset's scan where it is read.
+     */
+    public void testNestedExpandInOtherCommands() throws Exception {
+        registerItems();
+        assertAcked(
+            indicesAdmin().prepareCreate("lk")
+                .setSettings(Settings.builder().put("index.mode", "lookup").put("index.number_of_shards", 1))
+                .setMapping("id", "type=long", "note", "type=keyword")
+        );
+        prepareIndex("lk").setSource("id", 1L, "note", "one").get();
+        prepareIndex("lk").setSource("id", 4L, "note", "four").get();
+        refresh("lk");
+        List<String> idAndQty = List.of("id:LONG", "items.qty:LONG");
+        List<List<Object>> rows = ALL_ROWS.stream().map(r -> row(r.get(0), r.get(3))).toList();
+
+        List<List<Object>> forkRows = new ArrayList<>(rows.stream().map(r -> row(r.get(0), r.get(1), "fork1")).toList());
+        forkRows.add(row(1L, null, "fork2"));
+        assertColumnsAndRows(
+            "FROM items | FORK (NESTED_EXPAND items | KEEP id, items.qty) (WHERE id == 1 | KEEP id) | SORT _fork, id, items.qty",
+            List.of("id:LONG", "items.qty:LONG", "_fork:KEYWORD"),
+            forkRows
+        );
+        List<List<Object>> twoColumns = new ArrayList<>(rows.stream().map(r -> row(r.get(0), r.get(1), "fork1", null)).toList());
+        twoColumns.addAll(List.of(row(1L, null, "fork2", 100L), row(2L, null, "fork2", null), row(3L, null, "fork2", null)));
+        twoColumns.add(row(4L, null, "fork2", null));
+        assertColumnsAndRows(
+            "FROM items | FORK (NESTED_EXPAND items | KEEP id, items.qty) (NESTED_EXPAND events | KEEP id, events.start)"
+                + " | SORT _fork, id, items.qty",
+            List.of("id:LONG", "items.qty:LONG", "_fork:KEYWORD", "events.start:LONG"),
+            twoColumns
+        );
+        assertColumnsAndRows(
+            "FROM items | NESTED_EXPAND items | INLINE STATS c = COUNT(*) BY id | SORT id, items.qty | KEEP id, items.qty, c",
+            List.of("id:LONG", "items.qty:LONG", "c:LONG"),
+            List.of(row(1L, 1L, 2L), row(1L, 2L, 2L), row(2L, null, 1L), row(3L, null, 1L), row(4L, 3L, 2L), row(4L, null, 2L))
+        );
+        assertColumnsAndRows(
+            "FROM items | NESTED_EXPAND items | LOOKUP JOIN lk ON id | SORT id, items.qty | KEEP id, items.qty, note",
+            List.of("id:LONG", "items.qty:LONG", "note:KEYWORD"),
+            List.of(
+                row(1L, 1L, "one"),
+                row(1L, 2L, "one"),
+                row(2L, null, null),
+                row(3L, null, null),
+                row(4L, 3L, "four"),
+                row(4L, null, "four")
+            )
+        );
+        assertColumnsAndRows(
+            "FROM items | NESTED_EXPAND items | WHERE id IN (FROM lk | KEEP id) | SORT id, items.qty | KEEP id, items.qty",
+            idAndQty,
+            List.of(row(1L, 1L), row(1L, 2L), row(4L, 3L), row(4L, null))
+        );
+        assertColumnsAndRows(
+            "FROM lk | WHERE id IN (FROM items | NESTED_EXPAND items | WHERE items.qty > 2 | KEEP id) | KEEP id, note",
+            List.of("id:LONG", "note:KEYWORD"),
+            List.of(row(4L, "four"))
+        );
+        assertColumnsAndRows("FROM (FROM items | NESTED_EXPAND items | KEEP id, items.qty) | SORT id, items.qty", idAndQty, rows);
+        if (EsqlCapabilities.Cap.JOIN_ON_SUBQUERY.isEnabled()) {
+            assertColumnsAndRows(
+                "FROM lk | LEFT OUTER JOIN (FROM items | NESTED_EXPAND items | KEEP id, items.sku) ON id | SORT id, items.sku",
+                List.of("id:LONG", "note:KEYWORD", "items.sku:KEYWORD"),
+                List.of(row(1L, "one", "x"), row(1L, "one", "y"), row(4L, "four", "z"), row(4L, "four", null))
+            );
+        }
+        assertAcked(
+            client().execute(
+                PutViewAction.INSTANCE,
+                new PutViewAction.Request(
+                    TEST_REQUEST_TIMEOUT,
+                    TEST_REQUEST_TIMEOUT,
+                    new View("expanded_view", "FROM items | NESTED_EXPAND items | KEEP id, items.qty")
+                )
+            )
+        );
+        try {
+            assertColumnsAndRows("FROM expanded_view | SORT id, items.qty", idAndQty, rows);
+            // A request filter keeps the view as a merge of one branch, above the expansion
+            EsqlQueryRequest filtered = syncEsqlQueryRequest("FROM expanded_view | SORT id, items.qty");
+            filtered.filter(QueryBuilders.rangeQuery("id").gte(3));
+            try (var response = run(filtered)) {
+                assertThat(getValuesList(response), equalTo(List.of(row(3L, null), row(4L, 3L), row(4L, null))));
+            }
+        } finally {
+            assertAcked(
+                client().execute(
+                    DeleteViewAction.INSTANCE,
+                    new DeleteViewAction.Request(TEST_REQUEST_TIMEOUT, TEST_REQUEST_TIMEOUT, new String[] { "expanded_view" })
+                )
+            );
+        }
+    }
+
+    /**
+     * The list is found through a view. Without a request filter the view is inlined, so the query reads the dataset. A request
+     * filter keeps the view as a merge of one branch, and the expansion cannot move through that merge.
      */
     public void testNestedExpandOfAFilteredViewIsRefused() throws Exception {
         assumeTrue("NESTED_EXPAND needs the nested feature flag", EsqlCapabilities.Cap.NESTED_EXPAND.isEnabled());
@@ -159,8 +354,12 @@ public class ExternalParquetMapColumnIT extends AbstractExternalDataSourceIT {
             )
         );
         try {
+            assertColumnsAndRows(
+                "FROM lists_view | NESTED_EXPAND answers | SORT id, answers.type | KEEP id, answers.type",
+                List.of("id:LONG", "answers.type:KEYWORD"),
+                List.of(List.of(0L, "A"), List.of(0L, "CNAME"), List.of(1L, "A"), List.of(1L, "CNAME"))
+            );
             EsqlQueryRequest request = syncEsqlQueryRequest("FROM lists_view | NESTED_EXPAND answers");
-            assertRefused(request, "NESTED_EXPAND is not supported on a dataset yet: [NESTED_EXPAND answers]");
             assertRefused(
                 request.filter(QueryBuilders.rangeQuery("id").gte(0)),
                 "[NESTED_EXPAND answers] cannot expand a column read through the view [lists_view] yet"
@@ -174,6 +373,85 @@ public class ExternalParquetMapColumnIT extends AbstractExternalDataSourceIT {
             );
         }
     }
+
+    /** Every row of {@code items}, sorted by {@code id} and {@code items.qty}: {@code id}, {@code name}, {@code items.sku}, {@code items.qty}. */
+    private static final List<List<Object>> ALL_ROWS = List.of(
+        row(1L, "a", "x", 1L),
+        row(1L, "a", "y", 2L),
+        row(2L, "b", null, null),
+        row(3L, "c", null, null),
+        row(4L, "d", "z", 3L),
+        row(4L, "d", null, null)
+    );
+
+    private static List<Object> row(Object... values) {
+        return Arrays.asList(values);
+    }
+
+    /**
+     * Registers {@code items}: {@code id}, {@code name}, a list of structs {@code items} with {@code sku}, {@code qty} and a
+     * list of keywords {@code tags}, and a list of structs {@code events} with {@code start}. Row 1 has two elements, row 2 a
+     * null list, row 3 an empty list, and row 4 a null element and then one more.
+     */
+    private void registerItems() throws IOException {
+        MessageType schema = MessageTypeParser.parseMessageType(ITEMS_SCHEMA);
+        ByteArrayOutputStream baos = new ByteArrayOutputStream();
+        SimpleGroupFactory factory = new SimpleGroupFactory(schema);
+        try (
+            ParquetWriter<Group> writer = ExampleParquetWriter.builder(createOutputFile(baos))
+                .withConf(new PlainParquetConfiguration())
+                .withType(schema)
+                .withCompressionCodec(CompressionCodecName.UNCOMPRESSED)
+                .build()
+        ) {
+            Group one = factory.newGroup().append("id", 1L).append("name", "a");
+            Group oneItems = one.addGroup("items");
+            Group x = oneItems.addGroup("list").addGroup("element").append("sku", "x").append("qty", 1L);
+            x.addGroup("tags").addGroup("list").append("element", "t1");
+            oneItems.addGroup("list").addGroup("element").append("sku", "y").append("qty", 2L);
+            one.addGroup("events").addGroup("list").addGroup("element").append("start", 100L);
+            writer.write(one);
+            writer.write(factory.newGroup().append("id", 2L).append("name", "b"));
+            Group three = factory.newGroup().append("id", 3L).append("name", "c");
+            three.addGroup("items");
+            writer.write(three);
+            Group four = factory.newGroup().append("id", 4L).append("name", "d");
+            Group fourItems = four.addGroup("items");
+            fourItems.addGroup("list");
+            fourItems.addGroup("list").addGroup("element").append("sku", "z").append("qty", 3L);
+            writer.write(four);
+        }
+        Path file = createTempDir().resolve("items.parquet");
+        Files.write(file, baos.toByteArray());
+        registerDataset("items", StoragePath.fileUri(file), Map.of());
+    }
+
+    static final String ITEMS_SCHEMA = """
+        message test {
+          required int64 id;
+          optional binary name (UTF8);
+          optional group items (LIST) {
+            repeated group list {
+              optional group element {
+                optional binary sku (UTF8);
+                optional int64 qty;
+                optional group tags (LIST) {
+                  repeated group list {
+                    optional binary element (UTF8);
+                  }
+                }
+              }
+            }
+          }
+          optional group events (LIST) {
+            repeated group list {
+              optional group element {
+                optional int64 start;
+              }
+            }
+          }
+        }
+        """;
 
     private void assertRefused(String query, String message) {
         assertRefused(syncEsqlQueryRequest(query), message);

@@ -355,18 +355,23 @@ public class PushNestedExpandToExternalSourceTests extends AbstractLogicalPlanOp
     }
 
     /**
-     * With {@code LIMIT 0} before the expansion, the optimizer leaves the expansion above an empty input. The coordinator
-     * then refuses it like every other dataset expansion for now, without a reason of its own.
+     * With {@code LIMIT 0} before the expansion, nothing is read. The expansion is removed with its input, so the plan maps
+     * to no rows on the coordinator, with the expansion's columns.
      */
     public void testNoRowsBefore() {
         for (String query : List.of(
             "FROM ds | LIMIT 0 | NESTED_EXPAND items",
-            "FROM ds | LIMIT 0 | EVAL x = CONCAT(id, \"a\") | NESTED_EXPAND items"
+            "FROM ds | LIMIT 0 | EVAL x = CONCAT(id, \"a\") | NESTED_EXPAND items",
+            "FROM ds | LIMIT 0 | NESTED_EXPAND items | WHERE items.qty > 1 | KEEP id, items.sku"
         )) {
             LogicalPlan analyzed = analyze(query);
-            VerificationException e = expectThrows(VerificationException.class, () -> coordinatorOptimize(analyzed));
-            assertThat(query, e.getMessage(), containsString("NESTED_EXPAND is not supported on a dataset yet: [NESTED_EXPAND items]"));
-            assertThat(query, e.getMessage(), not(containsString("cannot")));
+            LogicalPlan optimized = coordinatorOptimize(analyzed);
+            assertThat(query, optimized.collect(DatasetNestedExpand.class), empty());
+            assertThat(query, optimized.collect(ExternalRelation.class), empty());
+            PhysicalPlan plan = new Mapper().map(new Versioned<>(optimized, version()));
+            assertThat(query, plan.collect(LocalSourceExec.class), not(empty()));
+            assertThat(query, plan.collect(FragmentExec.class), empty());
+            assertThat(query, plan.output(), equalTo(analyzed.output()));
         }
     }
 
@@ -548,7 +553,7 @@ public class PushNestedExpandToExternalSourceTests extends AbstractLogicalPlanOp
             "FROM v | WHERE id == \"1\" | NESTED_EXPAND items | LIMIT 5",
             version()
         );
-        assertCoordinatorRefuses(analyzed, "line 1:28: NESTED_EXPAND is not supported on a dataset yet: [NESTED_EXPAND items]");
+        coordinatorOptimize(analyzed);
         PhysicalPlan plan = localPlan(analyzed);
         assertMoved(plan);
         assertThat(scan(plan).pushedLimit(), equalTo(5));
@@ -589,10 +594,8 @@ public class PushNestedExpandToExternalSourceTests extends AbstractLogicalPlanOp
             queries.add("FROM ne_orders | LEFT OUTER JOIN (FROM ds | NESTED_EXPAND items | KEEP id, items.sku) ON id");
         }
         for (String query : queries) {
-            VerificationException e = expectThrows(VerificationException.class, () -> coordinatorOptimize(analyze(query)));
-            assertThat(query, e.getMessage(), containsString("NESTED_EXPAND is not supported on a dataset yet"));
-            assertThat(query, e.getMessage(), not(containsString("cannot")));
-            assertThat(query, e.getMessage(), not(containsString("not both")));
+            LogicalPlan optimized = coordinatorOptimize(analyze(query));
+            assertThat(query, optimized.collect(DatasetNestedExpand.class), not(empty()));
         }
     }
 
@@ -664,12 +667,10 @@ public class PushNestedExpandToExternalSourceTests extends AbstractLogicalPlanOp
         );
     }
 
-    /** The coordinator refuses every other dataset expansion for now, because no format reader expands a column yet. */
-    public void testEveryOtherExpansionIsRefusedForNow() {
-        assertCoordinatorRefuses(
-            analyze("FROM ds | NESTED_EXPAND items | KEEP id, items.sku"),
-            "line 1:11: NESTED_EXPAND is not supported on a dataset yet: [NESTED_EXPAND items]"
-        );
+    /** The coordinator accepts an expansion that can move into the scan, and keeps it for the node that reads the dataset. */
+    public void testAnExpansionThatCanMoveIsAccepted() {
+        LogicalPlan optimized = coordinatorOptimize(analyze("FROM ds | NESTED_EXPAND items | KEEP id, items.sku"));
+        assertThat(optimized.collect(DatasetNestedExpand.class), hasSize(1));
     }
 
     /** The coordinator refuses the plan with {@code message}. On a node that gets the plan anyway, the expansion stays. */
@@ -735,8 +736,8 @@ public class PushNestedExpandToExternalSourceTests extends AbstractLogicalPlanOp
     }
 
     /**
-     * Optimizes and maps a plan over {@code ds} as the coordinator does, without the check that refuses every expansion for
-     * now. The relation gets file statistics that hold its row count.
+     * Optimizes and maps a plan over {@code ds} as the coordinator does, without its check, so a plan it would refuse is mapped
+     * too. The relation gets file statistics that hold its row count.
      */
     private PhysicalPlan coordinatorPlan(LogicalPlan analyzed) {
         LogicalPlan withStatistics = optimizeUnverified(analyzed).transformUp(

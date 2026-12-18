@@ -103,11 +103,11 @@ public class DatasetExpansionChainTests extends AbstractLogicalPlanOptimizerTest
     /**
      * A request filter keeps a view as a merge of one branch, such as {@code FROM items_view} over {@code FROM ds}. The
      * expansion cannot move through that merge, and the refusal names the view. Without the merge the same plan reaches the
-     * dataset and is refused as any dataset expansion is.
+     * dataset and is not refused.
      */
     public void testAViewKeptAsAMergeIsNamed() {
         LogicalPlan plan = analyze("FROM ds | NESTED_EXPAND items");
-        assertEquals(List.of("NESTED_EXPAND is not supported on a dataset yet: [NESTED_EXPAND items]"), refusals(plan));
+        assertEquals(List.of(), refusals(plan));
 
         LogicalPlan throughView = plan.transformUp(DatasetNestedExpand.class, expand -> {
             LinkedHashMap<String, LogicalPlan> branches = new LinkedHashMap<>();

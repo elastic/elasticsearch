@@ -30,14 +30,11 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
 
-import static org.elasticsearch.xpack.esql.common.Failure.fail;
-
 /**
  * {@code NESTED_EXPAND} of a dataset's list of structs, whose objects are the elements of a list in the parent row. It reads
  * that list's column and replaces it. It stays a separate step until the last rule of the local physical optimizer moves it
- * into the dataset's scan. For now the coordinator refuses every dataset expansion: {@link #checkCanMoveIntoScan} adds a
- * failure for each one, saying why that rule could not move it when there is a reason, and that it is not supported yet
- * otherwise.
+ * into the dataset's scan. The coordinator refuses an expansion that rule could not move, with
+ * {@link #checkCanMoveIntoScan}.
  */
 public final class DatasetNestedExpand extends AbstractNestedExpand {
     public static final TransportVersion VERSION = TransportVersion.fromName("esql_dataset_nested_expand");
@@ -102,8 +99,7 @@ public final class DatasetNestedExpand extends AbstractNestedExpand {
     }
 
     /**
-     * Refuses every expansion of a dataset's column in {@code plan}. When an expansion could not move into the dataset's scan,
-     * the failure says why. Otherwise it says that dataset expansion is not supported yet.
+     * Refuses each expansion of a dataset's column in {@code plan} that could not move into the dataset's scan, saying why.
      * <p>
      * The rows the query needs come from a limit just above each expansion, so this checks the whole plan, not one node. It
      * runs only on the coordinator: a data node's plan is the coordinator's plan, optimized again.
@@ -127,9 +123,9 @@ public final class DatasetNestedExpand extends AbstractNestedExpand {
 
     private static void check(DatasetNestedExpand expand, long needed, Failures failures) {
         Failure failure = whyNot(expand, needed);
-        failures.add(
-            failure != null ? failure : fail(expand, "NESTED_EXPAND is not supported on a dataset yet: [{}]", expand.sourceText())
-        );
+        if (failure != null) {
+            failures.add(failure);
+        }
     }
 
     @Nullable

@@ -8,7 +8,6 @@
 package org.elasticsearch.xpack.esql.optimizer.rules.logical;
 
 import org.elasticsearch.TransportVersion;
-import org.elasticsearch.rest.RestStatus;
 import org.elasticsearch.xpack.esql.EsqlTestUtils;
 import org.elasticsearch.xpack.esql.VerificationException;
 import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
@@ -38,6 +37,7 @@ import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.NestedExpand;
 import org.elasticsearch.xpack.esql.plan.logical.OrderBy;
 import org.elasticsearch.xpack.esql.plan.logical.Project;
+import org.elasticsearch.xpack.esql.plan.logical.local.LocalRelation;
 import org.junit.Before;
 
 import java.util.ArrayList;
@@ -400,8 +400,8 @@ public class NestedExpandOptimizerTests extends AbstractLogicalPlanOptimizerTest
         );
     }
 
-    /** Refused before a subquery of the query runs. */
-    public void testDatasetIsRefused() {
+    /** The coordinator accepts a dataset expansion with any command after it, and keeps it for the node that reads the dataset. */
+    public void testDatasetIsAccepted() {
         List<String> tails = new ArrayList<>(
             List.of(
                 "",
@@ -415,19 +415,13 @@ public class NestedExpandOptimizerTests extends AbstractLogicalPlanOptimizerTest
             tails.add(" | LEFT OUTER JOIN (FROM ne_orders) ON id");
         }
         for (String tail : tails) {
-            LogicalPlan plan = analyzeDataset("FROM ds | NESTED_EXPAND items" + tail);
-            VerificationException e = expectThrows(VerificationException.class, () -> optimize(plan));
-            assertThat(
-                tail,
-                e.getMessage(),
-                containsString("line 1:11: NESTED_EXPAND is not supported on a dataset yet: [NESTED_EXPAND items]")
-            );
-            assertThat(tail, e.status(), equalTo(RestStatus.BAD_REQUEST));
+            LogicalPlan plan = optimize(analyzeDataset("FROM ds | NESTED_EXPAND items" + tail));
+            assertThat(tail, plan.collect(DatasetNestedExpand.class), hasSize(1));
         }
     }
 
     /** Wherever the command is in the query. */
-    public void testDatasetIsRefusedInABranchAndASubquery() {
+    public void testDatasetIsAcceptedInABranchAndASubquery() {
         List<String> queries = new ArrayList<>(
             List.of(
                 "FROM ds | FORK (NESTED_EXPAND items | KEEP id) (WHERE id == \"1\" | KEEP id)",
@@ -438,9 +432,25 @@ public class NestedExpandOptimizerTests extends AbstractLogicalPlanOptimizerTest
             queries.add("FROM ne_orders | LEFT OUTER JOIN (FROM ds | NESTED_EXPAND items | KEEP id) ON id");
         }
         for (String query : queries) {
-            LogicalPlan plan = analyzeDataset(query);
-            VerificationException e = expectThrows(VerificationException.class, () -> optimize(plan));
-            assertThat(query, e.getMessage(), containsString("NESTED_EXPAND is not supported on a dataset yet: [NESTED_EXPAND items]"));
+            LogicalPlan plan = optimize(analyzeDataset(query));
+            assertThat(query, plan.collect(DatasetNestedExpand.class), hasSize(1));
+        }
+    }
+
+    /**
+     * With {@code LIMIT 0} before it, the expansion of an index's nested field or of a dataset's list has no rows to read.
+     * It goes with its input, as it could not run on the coordinator.
+     */
+    public void testNoRowsBeforeTheExpansion() {
+        List<LogicalPlan> plans = new ArrayList<>();
+        plans.add(nestedPlan("FROM ne | LIMIT 0 | NESTED_EXPAND items | KEEP id, items.sku"));
+        if (EsqlCapabilities.Cap.DATASET_IN_FROM_COMMAND.isEnabled()) {
+            plans.add(optimize(analyzeDataset("FROM ds | LIMIT 0 | NESTED_EXPAND items | KEEP id, items.sku")));
+        }
+        for (LogicalPlan plan : plans) {
+            assertThat(plan.collect(AbstractNestedExpand.class), empty());
+            assertThat(plan.collect(LocalRelation.class), hasSize(1));
+            assertThat(names(plan.output()), contains("id", "items.sku"));
         }
     }
 

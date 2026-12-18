@@ -74,7 +74,7 @@ public class DatasetNestedExpandMapperTests extends AbstractLogicalPlanOptimizer
         return minimumVersion.supports(DatasetNestedExpand.VERSION) ? minimumVersion : DatasetNestedExpand.VERSION;
     }
 
-    /** The coordinator's optimization, without the verification that refuses every dataset expansion for now. */
+    /** The coordinator's optimization, without its verification, so a plan it would refuse is mapped too. */
     private LogicalPlan optimize(String query) {
         LogicalPlan analyzed = AnalyzerNestedExpandDatasetTests.analyze(query, version());
         return new LogicalPlanOptimizer(logicalOptimizerCtx) {

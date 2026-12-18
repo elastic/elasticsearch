@@ -5258,6 +5258,12 @@ public class EsqlCapabilities {
         NESTED_RUNTIME_FIELDS(NESTED_EXPAND.isEnabled()),
 
         /**
+         * {@code NESTED_EXPAND} turns one row of a dataset into one row per element of a list of structs. Nodes without this
+         * refuse it.
+         */
+        NESTED_EXPAND_DATASET(NESTED_EXPAND.isEnabled()),
+
+        /**
          * A runtime field named under a nested path is a column of the parent documents, rather than hidden with the nested object's
          * children.
          */

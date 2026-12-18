@@ -259,7 +259,7 @@ public class DatasetExpansionReadTests extends ESTestCase {
         TransportVersion version = TransportVersion.current();
         assertTrue(version.supports(DatasetNestedExpand.VERSION));
         LogicalPlan analyzed = AnalyzerNestedExpandDatasetTests.analyze(query, version);
-        // The coordinator optimizes and then refuses every expansion for now. This runs the optimization without that check
+        // The coordinator optimizes and then checks each expansion. This runs the optimization without that check
         LogicalPlan optimized = new LogicalPlanOptimizer(logicalOptimizerContext(TEST_CFG, FoldContext.small(), version)) {
             LogicalPlan withoutVerification() {
                 return execute(analyzed);

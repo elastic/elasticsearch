@@ -93,6 +93,7 @@ import org.elasticsearch.xpack.esql.optimizer.rules.logical.RewriteSumOfExpressi
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.SelectSlicesFromFilter;
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.SetAsOptimized;
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.SimplifyComparisonsArithmetics;
+import org.elasticsearch.xpack.esql.optimizer.rules.logical.SkipNestedExpandOfNoRows;
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.SkipQueryOnEmptyMappings;
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.SkipQueryOnLimitZero;
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.SplitInWithFoldableValue;
@@ -157,7 +158,7 @@ public class LogicalPlanOptimizer extends ParameterizedRuleExecutor<LogicalPlan,
             // projection the query already had. operators() has converged by now, so combine them here.
             new CombineProjections()
         ),
-        new Batch<>("Skip Compute", new SkipQueryOnLimitZero(), new AddTopNPreFilterToAggregate()),
+        new Batch<>("Skip Compute", new SkipQueryOnLimitZero(), new SkipNestedExpandOfNoRows(), new AddTopNPreFilterToAggregate()),
         new Batch<>("Single Pass Time Series", Limiter.ONCE, new UseSinglePassTimeSeriesAggregate()),
         cleanup(),
         warnings(),

@@ -378,16 +378,6 @@ tests:
   - :x-pack:plugin:security:qa:security-trial:javaRestTest
   method: testBulkUpdateExpirationTimeApiKey
   issue: https://github.com/elastic/elasticsearch/issues/170055
-- class: org.elasticsearch.xpack.esql.qa.multi_node.GenerativeIT
-  tasks:
-  - :x-pack:plugin:esql:qa:server:multi-node:javaRestTest
-  method: test {feature:METRICS}
-  issue: https://github.com/elastic/elasticsearch/issues/159827
-- class: org.elasticsearch.xpack.esql.qa.single_node.GenerativeIT
-  tasks:
-  - :x-pack:plugin:esql:qa:server:single-node:javaRestTest
-  method: test {feature:METRICS}
-  issue: https://github.com/elastic/elasticsearch/issues/159827
 - class: org.elasticsearch.upgrades.MlMappingsUpgradeIT
   tasks:
   - :x-pack:qa:rolling-upgrade:v8.19.27#bwcTest

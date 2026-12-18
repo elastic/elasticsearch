@@ -1,0 +1,6 @@
+area: Machine Learning
+issues:
+ - 170139
+pr: 170532
+summary: Guard ML node removal against stranding jobs behind the `ml_autoscaling_removal_guard` feature flag
+type: enhancement

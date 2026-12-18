@@ -441,6 +441,7 @@ public class MlAutoscalingResourceTrackerParameterizedTests extends ESTestCase {
             testCase.clusterSettings,
             testCase.mlMemoryTracker,
             testCase.settings,
+            RemovalGuardGate.NOOP,
             executionVerificationListener
         );
 

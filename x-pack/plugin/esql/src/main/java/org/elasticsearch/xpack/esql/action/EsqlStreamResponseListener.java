@@ -469,7 +469,7 @@ public class EsqlStreamResponseListener implements ActionListener<ActionResponse
             // so its failure completes this too.
             SubscribableListener<Void> writerCompletion = new SubscribableListener<>();
             writer.onFinished(ActionListener.running(() -> writerCompletion.onResponse(null)));
-            header.writerStarted().accept(writerCompletion);
+            header.onWriterCreated().accept(writerCompletion);
         }
         subscribed = true;
         requestNextPage();

@@ -308,7 +308,7 @@ public class TransportEsqlStreamQueryAction extends TransportAction<EsqlStreamQu
             isPartialSoFar,
             completedWork::warnings,
             originHeaders,
-            streamTask(task)::writerStarted
+            streamTask(task)::onWriterCreated
         );
         // The metrics of the query are reported once, with the first outcome that is decided for it.
         AtomicBoolean metricsCollected = new AtomicBoolean();
@@ -638,11 +638,21 @@ public class TransportEsqlStreamQueryAction extends TransportAction<EsqlStreamQu
         BooleanSupplier isPartial,
         Supplier<Set<String>> completedWarnings,
         Map<String, String> originHeaders,
-        Consumer<SubscribableListener<Void>> writerStarted
+        Consumer<SubscribableListener<Void>> onWriterCreated
     ) {
         request.streamSubscriber()
             .start(
-                new StreamHeader(columns, nullColumns, zoneId, streamId, null, isPartial, completedWarnings, originHeaders, writerStarted),
+                new StreamHeader(
+                    columns,
+                    nullColumns,
+                    zoneId,
+                    streamId,
+                    null,
+                    isPartial,
+                    completedWarnings,
+                    originHeaders,
+                    onWriterCreated
+                ),
                 publisher
             );
         Exception startFailure = publisher.failure();

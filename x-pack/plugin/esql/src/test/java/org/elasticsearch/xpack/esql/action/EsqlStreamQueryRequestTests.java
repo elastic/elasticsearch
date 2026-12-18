@@ -125,7 +125,7 @@ public class EsqlStreamQueryRequestTests extends ESTestCase {
         assertThat("nothing is stored before a writer starts", task.writerCompletion(), nullValue());
 
         SubscribableListener<Void> writerCompletion = new SubscribableListener<>();
-        task.writerStarted(writerCompletion);
+        task.onWriterCreated(writerCompletion);
         assertThat(task.writerCompletion(), sameInstance(writerCompletion));
     }
 

@@ -36,8 +36,8 @@ import java.util.function.Supplier;
  * The stream is stored with these headers. Thus a later request for the stream can be checked against the user who started it.
  * They are empty when security is off, and for a read of a stored stream.
  * <p>
- * {@code writerStarted}: the listener calls it with the completion of the writer when it creates one, see
- * {@link EsqlStreamQueryRequestTask#writerStarted}. The read of a stored stream stores nothing and passes a no-op.
+ * {@code onWriterCreated}: the listener calls it with the completion of the writer when it creates one, see
+ * {@link EsqlStreamQueryRequestTask#onWriterCreated}. The read of a stored stream stores nothing and passes a no-op.
  */
 public record StreamHeader(
     List<ColumnInfoImpl> columns,
@@ -48,10 +48,10 @@ public record StreamHeader(
     BooleanSupplier isPartial,
     Supplier<Set<String>> completedWarnings,
     Map<String, String> originHeaders,
-    Consumer<SubscribableListener<Void>> writerStarted
+    Consumer<SubscribableListener<Void>> onWriterCreated
 ) {
     public StreamHeader {
         originHeaders = originHeaders == null ? Map.of() : Map.copyOf(originHeaders);
-        Objects.requireNonNull(writerStarted, "[writerStarted] must not be null: a delete of the stream waits for its writer");
+        Objects.requireNonNull(onWriterCreated, "[onWriterCreated] must not be null: a delete of the stream waits for its writer");
     }
 }

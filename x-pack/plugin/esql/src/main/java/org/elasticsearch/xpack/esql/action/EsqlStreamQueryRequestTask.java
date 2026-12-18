@@ -111,7 +111,7 @@ public class EsqlStreamQueryRequestTask extends CancellableTask {
      *
      * @param writerCompletion completes once the writer writes nothing more, see {@link #writerCompletion()}
      */
-    public void writerStarted(SubscribableListener<Void> writerCompletion) {
+    public void onWriterCreated(SubscribableListener<Void> writerCompletion) {
         assert this.writerCompletion == null : "a stream has one writer";
         this.writerCompletion = Objects.requireNonNull(writerCompletion);
     }

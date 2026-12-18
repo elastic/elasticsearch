@@ -1053,6 +1053,7 @@ public class TransportSearchAction extends HandledTransportAction<SearchRequest,
             Map.Entry<String, OriginalIndices> entry = resolvedIndices.getRemoteClusterIndices().entrySet().iterator().next();
             String clusterAlias = entry.getKey();
             boolean shouldSkipOnFailure = remoteClusterService.shouldSkipOnFailure(clusterAlias, searchRequest.allowPartialSearchResults());
+            boolean skipSliceRejection = skipsSliceRejection(remoteClusterService, clusterAlias);
             OriginalIndices indices = entry.getValue();
             SearchRequest ccsSearchRequest = SearchRequest.subSearchRequest(
                 parentTaskId,
@@ -1109,7 +1110,9 @@ public class TransportSearchAction extends HandledTransportAction<SearchRequest,
                 @Override
                 public void onFailure(Exception e) {
                     ShardSearchFailure failure = new ShardSearchFailure(e);
-                    boolean skip = shouldSkipOnFailure && isTripOnThisNode(e) == false;
+                    boolean skip = shouldSkipOnFailure
+                        && isTripOnThisNode(e) == false
+                        && (skipSliceRejection || isSliceRejection(e) == false);
                     logCCSError(failure, clusterAlias, skip);
                     ccsClusterInfoUpdate(failure, clusters, clusterAlias, skip);
                     if (skip) {
@@ -1174,6 +1177,7 @@ public class TransportSearchAction extends HandledTransportAction<SearchRequest,
                     clusterAlias,
                     searchRequest.allowPartialSearchResults()
                 );
+                boolean skipSliceRejection = skipsSliceRejection(remoteClusterService, clusterAlias);
                 OriginalIndices indices = entry.getValue();
                 SearchRequest ccsSearchRequest = SearchRequest.subSearchRequest(
                     parentTaskId,
@@ -1187,6 +1191,7 @@ public class TransportSearchAction extends HandledTransportAction<SearchRequest,
                 ActionListener<SearchResponse> ccsListener = createCCSListener(
                     clusterAlias,
                     shouldSkipOnFailure,
+                    skipSliceRejection,
                     countDown,
                     exceptions,
                     searchResponseMerger,
@@ -1222,6 +1227,7 @@ public class TransportSearchAction extends HandledTransportAction<SearchRequest,
             if (resolvedIndices.getLocalIndices() != null) {
                 ActionListener<SearchResponse> ccsListener = createCCSListener(
                     RemoteClusterAware.LOCAL_CLUSTER_GROUP_KEY,
+                    false,
                     false,
                     countDown,
                     exceptions,
@@ -1280,6 +1286,19 @@ public class TransportSearchAction extends HandledTransportAction<SearchRequest,
      */
     static boolean isTripOnThisNode(Exception e) {
         return e instanceof CircuitBreakingException;
+    }
+
+    static boolean isSliceRejection(Exception e) {
+        return ExceptionsHelper.unwrap(e, SearchSliceMissingException.class) != null;
+    }
+
+    /**
+     * Whether a slice rejection from this remote may be skipped. A missing slice is a mistake in the request, not an availability
+     * problem, so {@code allow_partial_search_results} must not hide it by dropping the remote, including its indices without slices.
+     * Only an explicit {@code skip_unavailable}, which asks to drop the remote on any failure, skips it.
+     */
+    static boolean skipsSliceRejection(RemoteClusterService remoteClusterService, String clusterAlias) {
+        return remoteClusterService.isSkipUnavailable(clusterAlias).isPresent();
     }
 
     static SearchProfileResults getSearchProfileResults(SearchResponse searchResponse, SearchCoordinatorContext searchCoordinatorContext) {
@@ -1623,6 +1642,7 @@ public class TransportSearchAction extends HandledTransportAction<SearchRequest,
             CCSActionListener<SearchShardsResponse, Map<String, SearchShardsResponse>> singleListener = new CCSActionListener<>(
                 clusterAlias,
                 shouldSkipOnFailure,
+                skipsSliceRejection(remoteClusterService, clusterAlias),
                 responsesCountDown,
                 exceptions,
                 remoteExceptions,
@@ -1745,6 +1765,7 @@ public class TransportSearchAction extends HandledTransportAction<SearchRequest,
     static ActionListener<SearchResponse> createCCSListener(
         String clusterAlias,
         boolean shouldSkipOnFailure,
+        boolean skipSliceRejection,
         CountDown countDown,
         AtomicReference<Exception> exceptions,
         SearchResponseMerger searchResponseMerger,
@@ -1755,6 +1776,7 @@ public class TransportSearchAction extends HandledTransportAction<SearchRequest,
         return new CCSActionListener<>(
             clusterAlias,
             shouldSkipOnFailure,
+            skipSliceRejection,
             countDown,
             exceptions,
             new HashMap<>(),
@@ -2583,6 +2605,7 @@ public class TransportSearchAction extends HandledTransportAction<SearchRequest,
     abstract static class CCSActionListener<Response, FinalResponse> implements ActionListener<Response> {
         protected final String clusterAlias;
         protected final boolean skipOnFailure;
+        private final boolean skipSliceRejection;
         private final CountDown countDown;
         private final AtomicReference<Exception> exceptions;
         private final Map<String, Exception> remoteExceptions;
@@ -2595,6 +2618,7 @@ public class TransportSearchAction extends HandledTransportAction<SearchRequest,
         CCSActionListener(
             String clusterAlias,
             boolean skipOnFailure,
+            boolean skipSliceRejection,
             CountDown countDown,
             AtomicReference<Exception> exceptions,
             Map<String, Exception> remoteExceptions,
@@ -2603,6 +2627,7 @@ public class TransportSearchAction extends HandledTransportAction<SearchRequest,
         ) {
             this.clusterAlias = clusterAlias;
             this.skipOnFailure = skipOnFailure;
+            this.skipSliceRejection = skipSliceRejection;
             this.countDown = countDown;
             this.exceptions = exceptions;
             this.remoteExceptions = remoteExceptions;
@@ -2625,7 +2650,10 @@ public class TransportSearchAction extends HandledTransportAction<SearchRequest,
         public final void onFailure(Exception e) {
             ShardSearchFailure f = new ShardSearchFailure(e);
             var isTaskCancelled = ExceptionsHelper.isTaskCancelledException(e);
-            var skip = skipOnFailure && isTaskCancelled == false && isTripOnThisNode(e) == false;
+            var skip = skipOnFailure
+                && isTaskCancelled == false
+                && isTripOnThisNode(e) == false
+                && (skipSliceRejection || isSliceRejection(e) == false);
             logCCSError(f, clusterAlias, skip);
             remoteExceptions.put(clusterAlias, e);
             SearchResponse.Cluster cluster = clusters.getCluster(clusterAlias);

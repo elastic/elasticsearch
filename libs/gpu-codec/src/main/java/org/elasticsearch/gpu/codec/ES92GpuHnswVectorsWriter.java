@@ -89,12 +89,10 @@ final class ES92GpuHnswVectorsWriter extends IndexingKnnVectorsWriter {
      */
     private static final int MIN_TINY_SEGMENTS_THRESHOLD = 1;
 
-    // TODO: lower the numVectors threshold when to switch to IVF_PQ based on more benchmarks
-    private static final long MAX_NUM_VECTORS_FOR_NN_DESCENT = 5_000_000L;
-
     private final CuVSResourceManager cuVSResourceManager;
     private final long totalDeviceMemory;
     private final IndexOutput meta, vectorIndex;
+    // HNSW parameters of the field: CAGRA's parameters are derived from them, and they're used as is when building on CPU
     private final int M;
     private final int beamWidth;
     private final int tinySegmentsThreshold;
@@ -227,13 +225,13 @@ final class ES92GpuHnswVectorsWriter extends IndexingKnnVectorsWriter {
                 ? originalVectors
                 : getVectorsInSortedOrder(field, sortMap, originalVectors);
             int numVectors = vectorsInSortedOrder.size();
-            CagraIndexParams cagraIndexParams = createCagraIndexParams(fieldInfo.getVectorSimilarityFunction(), numVectors, dims);
 
             if (shouldBuildGraph(numVectors) == false) {
                 writeMetaWithoutGraph(fieldInfo, numVectors);
             } else {
                 boolean builtOnGpu = false;
                 try {
+                    CagraIndexParams cagraIndexParams = createCagraIndexParams(fieldInfo.getVectorSimilarityFunction(), numVectors, dims);
                     var resource = cuVSResourceManager.tryAcquire(numVectors, dims, CuVSMatrix.DataType.FLOAT, cagraIndexParams, "flush");
                     if (resource != null) {
                         try (var resourcesHolder = new ResourcesHolder(cuVSResourceManager, resource)) {
@@ -390,8 +388,8 @@ final class ES92GpuHnswVectorsWriter extends IndexingKnnVectorsWriter {
                     dataset.columns(),
                     algorithm,
                     fieldInfo.getVectorSimilarityFunction(),
-                    M,
-                    beamWidth,
+                    cagraIndexParams.getGraphDegree(),
+                    cagraIndexParams.getIntermediateGraphDegree(),
                     cagraIndexParams.getNNDescentNumIterations(),
                     dataType
                 );
@@ -425,33 +423,37 @@ final class ES92GpuHnswVectorsWriter extends IndexingKnnVectorsWriter {
         return index;
     }
 
-    private CagraIndexParams createCagraIndexParams(VectorSimilarityFunction similarityFunction, int numVectors, int dims) {
-        int nnDescentNumIterations = ES92GpuHnswVectorsFormat.cagraNNDescentNumIterations(beamWidth);
-        return createCagraIndexParams(
-            similarityFunction,
-            numVectors,
-            dims,
-            M,
-            beamWidth,
-            nnDescentNumIterations,
-            dataType,
-            totalDeviceMemory
+    /**
+     * Creates the CAGRA parameters for a graph of {@code numVectors} vectors. They come from cuVS, so a cuVS failure here
+     * throws a {@link GPUGraphBuildException}, and the graph is built on CPU.
+     */
+    private CagraIndexParams createCagraIndexParams(VectorSimilarityFunction similarityFunction, int numVectors, int dims)
+        throws IOException {
+        return wrapCuVSFailure(
+            "cuVS failed to create the CAGRA index parameters",
+            () -> createCagraIndexParams(similarityFunction, numVectors, dims, M, beamWidth, dataType, totalDeviceMemory)
         );
     }
 
+    /**
+     * Translates the field's HNSW parameters to CAGRA parameters the way cuVS does, with
+     * {@link CagraIndexParams#fromHnswParams}: cuVS chooses the graph degrees, the graph build algorithm (NN-descent for
+     * smaller datasets, IVF-PQ for larger ones) and its parameters, such as the number of NN-descent iterations. The only
+     * exception: if NN-descent would need more than the GPU's total memory, the graph is built with IVF-PQ, which needs much
+     * less, rather than on CPU.
+     *
+     * @param m the HNSW {@code m} of the field
+     * @param efConstruction the HNSW {@code ef_construction} of the field
+     */
     static CagraIndexParams createCagraIndexParams(
         VectorSimilarityFunction similarityFunction,
         int numVectors,
         int dims,
-        int graphDegree,
-        int intermediateGraphDegree,
-        int nnDescentNumIterations,
+        int m,
+        int efConstruction,
         CuVSMatrix.DataType dataType,
         long totalDeviceMemory
     ) {
-        // CAGRA requires the intermediate graph degree to be strictly larger than the graph degree
-        intermediateGraphDegree = Math.max(graphDegree + 1, intermediateGraphDegree);
-
         CagraIndexParams.CuvsDistanceType distanceType = switch (similarityFunction) {
             case COSINE -> CagraIndexParams.CuvsDistanceType.CosineExpanded;
             case EUCLIDEAN -> CagraIndexParams.CuvsDistanceType.L2Expanded;
@@ -467,47 +469,40 @@ final class ES92GpuHnswVectorsWriter extends IndexingKnnVectorsWriter {
             }
         };
 
-        int numCPUThreads = 1; // TODO: how many CPU threads we can use?
-        CagraIndexParams params;
+        CagraIndexParams cuvsParams = CagraIndexParams.fromHnswParams(
+            numVectors,
+            dims,
+            m,
+            efConstruction,
+            CagraIndexParams.HnswHeuristicType.SIMILAR_SEARCH_PERFORMANCE,
+            distanceType
+        );
+        // CAGRA requires the intermediate graph degree to be larger than the graph degree, which cuVS's translation doesn't
+        // guarantee for a small ef_construction
+        long intermediateGraphDegree = Math.max(cuvsParams.getGraphDegree() + 1, cuvsParams.getIntermediateGraphDegree());
+        var builder = new CagraIndexParams.Builder().withNumWriterThreads(1) // TODO: how many CPU threads we can use?
+            .withMetric(distanceType)
+            .withGraphDegree(cuvsParams.getGraphDegree())
+            .withIntermediateGraphDegree(intermediateGraphDegree)
+            .withVariableGraphDegreeFraction(cuvsParams.getVariableGraphDegreeFraction())
+            .withGuaranteeConnectivity(cuvsParams.isGuaranteeConnectivity())
+            .withCagraGraphBuildAlgo(cuvsParams.getCagraGraphBuildAlgo())
+            .withNNDescentNumIterations(cuvsParams.getNNDescentNumIterations())
+            .withCuVSIvfPqParams(cuvsParams.getCuVSIvfPqParams());
 
-        boolean useIvfPQ = false;
-        if (numVectors >= MAX_NUM_VECTORS_FOR_NN_DESCENT) {
-            useIvfPQ = true;
-        } else {
-            // Check if we should use IVF_PQ due to insufficient GPU memory for NN_DESCENT
-            if (totalDeviceMemory > 0) {
-                long requiredMemoryForNnDescent = CuVSResourceManager.estimateNNDescentMemory(numVectors, dims, dataType);
-                if (requiredMemoryForNnDescent > totalDeviceMemory) {
-                    useIvfPQ = true;
-                    logger.debug(
-                        "Using IVF_PQ algorithm due to insufficient GPU memory for NN_DESCENT; required [{}B] > total [{}B]",
-                        requiredMemoryForNnDescent,
-                        totalDeviceMemory
-                    );
-                }
+        if (cuvsParams.getCagraGraphBuildAlgo() == CagraIndexParams.CagraGraphBuildAlgo.NN_DESCENT && totalDeviceMemory > 0) {
+            long requiredMemoryForNnDescent = CuVSResourceManager.estimateNNDescentMemory(numVectors, dims, dataType);
+            if (requiredMemoryForNnDescent > totalDeviceMemory) {
+                logger.debug(
+                    "Using IVF_PQ algorithm due to insufficient GPU memory for NN_DESCENT; required [{}B] > total [{}B]",
+                    requiredMemoryForNnDescent,
+                    totalDeviceMemory
+                );
+                builder.withCagraGraphBuildAlgo(CagraIndexParams.CagraGraphBuildAlgo.IVF_PQ)
+                    .withCuVSIvfPqParams(CuVSIvfPqParamsFactory.create(numVectors, dims, distanceType, efConstruction));
             }
         }
-
-        if (useIvfPQ) {
-            var ivfPqParams = CuVSIvfPqParamsFactory.create(numVectors, dims, distanceType, intermediateGraphDegree);
-            params = new CagraIndexParams.Builder().withNumWriterThreads(numCPUThreads)
-                .withCagraGraphBuildAlgo(CagraIndexParams.CagraGraphBuildAlgo.IVF_PQ)
-                .withCuVSIvfPqParams(ivfPqParams)
-                .withGraphDegree(graphDegree)
-                .withIntermediateGraphDegree(intermediateGraphDegree)
-                .withNNDescentNumIterations(nnDescentNumIterations)
-                .withMetric(distanceType)
-                .build();
-        } else {
-            params = new CagraIndexParams.Builder().withNumWriterThreads(numCPUThreads)
-                .withCagraGraphBuildAlgo(CagraIndexParams.CagraGraphBuildAlgo.NN_DESCENT)
-                .withGraphDegree(graphDegree)
-                .withIntermediateGraphDegree(intermediateGraphDegree)
-                .withNNDescentNumIterations(nnDescentNumIterations)
-                .withMetric(distanceType)
-                .build();
-        }
-        return params;
+        return builder.build();
     }
 
     private HnswGraph writeGraph(CuVSMatrix cagraGraph, int[][] levelNodeOffsets) throws IOException {

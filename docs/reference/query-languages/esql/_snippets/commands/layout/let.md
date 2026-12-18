@@ -1,8 +1,3 @@
-```yaml {applies_to}
-serverless: ga
-stack: ga 9.7+
-```
-
 The `LET` directive binds a [subquery](/reference/query-languages/esql/esql-subquery.md) to a name.
 The rest of the query can then reference that name instead of repeating the subquery.
 

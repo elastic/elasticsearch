@@ -941,6 +941,27 @@ public class ExternalLimitReadCountIT extends AbstractExternalDataSourceIT {
         );
     }
 
+    public void testMultiNodeAdaptiveParquetReducerStaysEager() throws Exception {
+        assumeTrue("external_paged_reducers is snapshot-only", Build.current().isSnapshot());
+        internalCluster().ensureAtLeastNumDataNodes(2);
+        String dataset = registerParquetValDataset("adaptive_multinode_pq", 4, 2, 1, f -> f % 2 == 0);
+        String coordinator = internalCluster().getNodeNames()[0];
+        query(coordinator, "FROM " + dataset + " | LIMIT 0", null).close();
+
+        QueryPragmas adaptive = new QueryPragmas(Settings.builder().put(QueryPragmas.EXTERNAL_PAGED_REDUCERS.getKey(), true).build());
+        for (String q : List.of(
+            "FROM " + dataset + " | STATS c = COUNT(*) BY val | SORT val",
+            "FROM " + dataset + " | SORT id | LIMIT 2"
+        )) {
+            CountingStorageProvider.reset();
+            CountingStorageProvider.listPageSize(2);
+            try (EsqlQueryResponse r = query(coordinator, q, adaptive)) {
+                assertThat(getValuesList(r).isEmpty(), equalTo(false));
+            }
+            assertThat("multi-node adaptive Parquet reducer must stay eager", CountingStorageProvider.listingPages(), equalTo(0L));
+        }
+    }
+
     /**
      * After schema is warm, a coordinator LIMIT the first page covers issues one LIST page.
      * NOAA LIMIT 10 is the same gate against a large glob; this fixture is the in-tree pin.

@@ -4,3 +4,8 @@
 
 Concatenates two or more strings.
 
+::::{note}
+If the result is longer than 1MB, `CONCAT` returns `null` and emits a warning.
+::::
+
+

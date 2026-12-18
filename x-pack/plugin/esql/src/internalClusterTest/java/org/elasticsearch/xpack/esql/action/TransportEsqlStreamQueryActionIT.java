@@ -21,7 +21,6 @@ import org.elasticsearch.action.bulk.BatchIndexingEnabled;
 import org.elasticsearch.action.bulk.EscfBulkService;
 import org.elasticsearch.action.get.GetResponse;
 import org.elasticsearch.action.index.IndexRequestBuilder;
-import org.elasticsearch.client.Request;
 import org.elasticsearch.client.internal.Client;
 import org.elasticsearch.client.internal.FilterClient;
 import org.elasticsearch.cluster.service.ClusterService;
@@ -367,7 +366,7 @@ public class TransportEsqlStreamQueryActionIT extends AbstractEsqlIntegTestCase 
             }
 
             @Override
-            public void onNext(Page page) {
+            public void onNext(StreamedQueryStats stats, Page page) {
                 page.releaseBlocks();
                 firstPage.countDown();
             }
@@ -404,7 +403,7 @@ public class TransportEsqlStreamQueryActionIT extends AbstractEsqlIntegTestCase 
             }
 
             @Override
-            public void onNext(Page page) {
+            public void onNext(StreamedQueryStats stats, Page page) {
                 page.releaseBlocks();
                 firstPage.countDown();
             }
@@ -447,7 +446,7 @@ public class TransportEsqlStreamQueryActionIT extends AbstractEsqlIntegTestCase 
             }
 
             @Override
-            public void onNext(Page page) {
+            public void onNext(StreamedQueryStats stats, Page page) {
                 page.releaseBlocks();
                 firstPage.countDown();
             }
@@ -494,7 +493,7 @@ public class TransportEsqlStreamQueryActionIT extends AbstractEsqlIntegTestCase 
             }
 
             @Override
-            public void onNext(Page page) {
+            public void onNext(StreamedQueryStats stats, Page page) {
                 pages.incrementAndGet();
                 rows.addAndGet(page.getPositionCount());
                 page.releaseBlocks();

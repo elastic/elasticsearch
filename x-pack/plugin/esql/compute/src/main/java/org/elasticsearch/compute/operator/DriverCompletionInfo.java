@@ -469,6 +469,8 @@ public record DriverCompletionInfo(
     private static final TransportVersion ESQL_EXTERNAL_SOURCE_PROFILE = TransportVersion.fromName("esql_external_source_profile");
     private static final TransportVersion ESQL_EXTERNAL_PARTIAL_RESULTS = TransportVersion.fromName("esql_external_partial_results");
     public static final TransportVersion ESQL_DRIVER_WARNINGS = TransportVersion.fromName("esql_driver_warnings");
+    /** Gates the thread CPU time of the lookup driver in the responses of LOOKUP JOIN and ENRICH lookups. */
+    public static final TransportVersion ESQL_LOOKUP_CPU_NANOS = TransportVersion.fromName("esql_lookup_cpu_nanos");
     private static final TransportVersion ESQL_READ_CPU_NANOS = TransportVersion.fromName("esql_read_cpu_nanos");
     private static final TransportVersion ESQL_APPROXIMATION_APPLIED = TransportVersion.fromName("esql_approximation_applied");
     private static final TransportVersion SEARCH_LOAD_REPORT = TransportVersion.fromName("search_load_report");

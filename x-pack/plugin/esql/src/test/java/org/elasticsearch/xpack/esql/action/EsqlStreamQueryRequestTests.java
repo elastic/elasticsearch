@@ -38,7 +38,7 @@ public class EsqlStreamQueryRequestTests extends ESTestCase {
         public void onStart(StreamHeader header, EsqlStreamSubscription subscription) {}
 
         @Override
-        public void onNext(Page page) {}
+        public void onNext(StreamedQueryStats stats, Page page) {}
 
         @Override
         public void onComplete(StreamFooter footer) {}

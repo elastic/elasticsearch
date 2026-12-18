@@ -53,11 +53,9 @@ import java.time.ZoneId;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
-import java.util.function.BooleanSupplier;
 import java.util.function.LongSupplier;
 import java.util.function.Supplier;
 
@@ -86,8 +84,8 @@ import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescr
  *   <li>Last line (a limit was reached): {@code {"status":200,"took":N,"is_partial":<bool>,"warnings":[...],
  *       "complete":false,"next_offset":N}}. {@code next_offset} is there only when the result is stored. The query did not
  *       finish, so there are no statistics, {@code _clusters} or profile. {@code is_partial} reflects the failures recorded
- *       up to the point the response ended (for example a skipped remote cluster), and {@code warnings} are the ones
- *       reported up to that point, including those of the phases that had already completed; {@code complete: false} is
+ *       up to the last page the query sent (for example a skipped remote cluster), and {@code warnings} are the ones
+ *       reported up to that page, including those of the phases that had already completed; {@code complete: false} is
  *       what signals the truncation. The query is cancelled when the response is released.</li>
  * </ul>
  *
@@ -186,11 +184,7 @@ public class EsqlStreamResponseListener implements ActionListener<ActionResponse
     private volatile List<ColumnInfoImpl> columns;
     private volatile boolean[] nullColumns;
     private volatile ZoneId zoneId;
-    /** Whether the query has recorded failures so far; read when this listener builds its own last line. */
-    private volatile BooleanSupplier isPartial = () -> false;
-    /** The warnings of the phases that have completed so far; read when this listener builds its own last line. */
-    private volatile Supplier<Set<String>> completedWarnings = Set::of;
-    private volatile LongSupplier tookMillis;
+    private volatile StreamedQueryStats stats;
     private final AtomicReference<Page> inFlightPage = new AtomicReference<>();
     private final AtomicLong rowsWritten = new AtomicLong();
     private final AtomicLong bytesWritten = new AtomicLong();
@@ -325,19 +319,19 @@ public class EsqlStreamResponseListener implements ActionListener<ActionResponse
      * captured context, so the line is the same whichever thread ends the response. If the store failed ({@code failure} is not
      * null), the line is an error footer instead.
      * <p>
-     * A stream that is read back from the storage supplies its stored {@code took} and warnings, see {@link StreamHeader}. The
+     * A stream that is read back from the storage supplies its stored {@code took} and warnings, see {@link StreamedQueryStats}. The
      * warnings of the read itself are not the warnings of the stored query.
      */
     private ChunkedRestResponseBodyPart limitFooterPart(Exception failure) {
         if (failure != null) {
             return new NdjsonFooterBodyPart(fallbackFailureFooter(failure), false);
         }
-        LongSupplier took = tookMillis;
+        StreamedQueryStats stats = this.stats;
         StreamFooter footer = new StreamFooter(
             RestStatus.OK.getStatus(),
-            took != null ? took.getAsLong() : (nanoTime.getAsLong() - startNanos) / 1_000_000L,
-            isPartial.getAsBoolean(),
-            storedRead ? List.copyOf(completedWarnings.get()) : queryWarnings(),
+            stats.tookMillis(),
+            stats.isPartial(),
+            storedRead ? stats.completedWarnings() : queryWarnings(stats),
             null,
             null,
             null,
@@ -395,12 +389,12 @@ public class EsqlStreamResponseListener implements ActionListener<ActionResponse
     }
 
     private StreamFooter fallbackFailureFooter(Exception e) {
-        long elapsedMillis = (nanoTime.getAsLong() - startNanos) / 1_000_000L;
+        StreamedQueryStats stats = this.stats;
         return new StreamFooter(
             ExceptionsHelper.status(e).getStatus(),
-            elapsedMillis,
-            isPartial.getAsBoolean(),
-            queryWarnings(),
+            stats != null ? stats.tookMillis() : (nanoTime.getAsLong() - startNanos) / 1_000_000L,
+            stats != null && stats.isPartial(),
+            queryWarnings(stats),
             null,
             null,
             e,
@@ -413,17 +407,18 @@ public class EsqlStreamResponseListener implements ActionListener<ActionResponse
     /**
      * The query's warnings, read from the context captured when the stream started rather than from the calling thread,
      * which may be a Netty thread whose context holds none of the query's response headers. The warnings of the phases that
-     * have already completed are not in those headers, so they are added from {@link #completedWarnings}, which keeps the
-     * line consistent with {@code is_partial} when an earlier phase is what made the query partial.
+     * have already completed are not in those headers, so they are added from {@link StreamedQueryStats#completedWarnings()}, which
+     * keeps the line consistent with {@code is_partial} when an earlier phase is what made the query partial.
      */
-    private List<String> queryWarnings() {
+    private List<String> queryWarnings(@Nullable StreamedQueryStats stats) {
+        List<String> completedWarnings = stats != null ? stats.completedWarnings() : List.of();
         Supplier<ThreadContext.StoredContext> restorer = contextRestorer;
         if (restorer == null) {
             // Before the stream started: the caller is still on the query's own thread.
-            return TransportEsqlStreamQueryAction.footerWarnings(threadContext, completedWarnings.get());
+            return TransportEsqlStreamQueryAction.footerWarnings(threadContext, completedWarnings);
         }
         try (ThreadContext.StoredContext ignored = restorer.get()) {
-            return TransportEsqlStreamQueryAction.footerWarnings(threadContext, completedWarnings.get());
+            return TransportEsqlStreamQueryAction.footerWarnings(threadContext, completedWarnings);
         }
     }
 
@@ -439,9 +434,7 @@ public class EsqlStreamResponseListener implements ActionListener<ActionResponse
         this.columns = header.columns();
         this.nullColumns = header.nullColumns();
         this.zoneId = header.zoneId();
-        this.isPartial = header.isPartial();
-        this.completedWarnings = header.completedWarnings();
-        this.tookMillis = header.tookMillis();
+        this.stats = header.stats();
         if (storedRead) {
             assert header.streamId() != null : "the read of a stored stream needs the id of the stream";
             // a running query writes its id only when it stores its result, and gets it from the writer below
@@ -638,7 +631,8 @@ public class EsqlStreamResponseListener implements ActionListener<ActionResponse
     }
 
     @Override
-    public void onNext(Page page) {
+    public void onNext(StreamedQueryStats stats, Page page) {
+        this.stats = stats;
         int positions = page.getPositionCount();
         if (positions > 0) {
             currentOffset = rowsSeen.getAndAdd(positions);
@@ -690,17 +684,6 @@ public class EsqlStreamResponseListener implements ActionListener<ActionResponse
         next.onResponse(new NdjsonPageBodyPart(page, columns, nullColumns, zoneId));
     }
 
-    private void markStoreFailed(Exception e) {
-        if (writer != null) {
-            long tookMillis = (nanoTime.getAsLong() - startNanos) / 1_000_000L;
-            if (ExceptionsHelper.unwrap(e, TaskCancelledException.class) != null) {
-                writer.markCanceled(tookMillis);
-            } else {
-                writer.markFailed(tookMillis, e);
-            }
-        }
-    }
-
     @Override
     public void onError(@Nullable StreamFooter footer, Throwable throwable) {
         Exception e = throwable instanceof Exception ex ? ex : new RuntimeException(throwable);
@@ -708,12 +691,19 @@ public class EsqlStreamResponseListener implements ActionListener<ActionResponse
             preStartFooter = footer;
             return;
         }
-        markStoreFailed(e);
+        if (footer == null) {
+            footer = fallbackFailureFooter(e);
+        }
+        long tookMillis = footer.tookMillis();
+        if (writer != null) {
+            if (ExceptionsHelper.unwrap(e, TaskCancelledException.class) != null) {
+                writer.markCanceled(tookMillis);
+            } else {
+                writer.markFailed(tookMillis, e);
+            }
+        }
         if (terminalEmitted.compareAndSet(false, true)) {
             decideTermination(terminationOf(e));
-            if (footer == null) {
-                footer = fallbackFailureFooter(e);
-            }
             ChunkedRestResponseBodyPart footerPart = new NdjsonFooterBodyPart(footer, false);
             if (responseSent == false) {
                 responseSent = true;

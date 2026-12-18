@@ -1771,9 +1771,9 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
         // Filter adaptation uses the query-width mapping. An empty queryDataSchema (COUNT(*),
         // metadata-only) skips adaptSchema and must not hand mapFilters a unified-width mapping.
         // The split's mapping was cut against the dataset's columns, which differ from this scan's when it expands a list,
-        // so it is aligned to the scan by name first, as adaptSchema does.
-        ColumnMapping mapping = queryDataSchema.isEmpty() || fileSplit.columnMapping() == null
-            ? null
+        // so then it is aligned to the scan by name first, as adaptSchema does.
+        ColumnMapping mapping = queryDataSchema.isEmpty() || fileSplit.columnMapping() == null ? null
+            : expandedColumns.isEmpty() ? fileSplit.columnMapping()
             : ColumnMapping.alignToQuery(queryDataSchema, fileSplit.readSchema(), perFileCols, expandedColumns, renames);
         FormatReader reader = readerForMapping(mapping).withReadConfig(readConfigFingerprinter.apply(fileSplit.readSchema()));
         return wrapForObject(reader, fileSplit.path().objectName());

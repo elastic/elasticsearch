@@ -213,6 +213,7 @@ public class CsvTestsDataLoader {
         new TestDataset("flattened_paths_lookup", "mapping-flattened_paths_lookup.json", "flattened_paths_lookup.csv").withSetting(
             "lookup-settings.json"
         ),
+        new TestDataset("flattened_odd_keys", "mapping-flattened_odd_keys.json", "flattened_odd_keys.csv"),
         new TestDataset("unmapped_compound_outputs", "mapping-unmapped_compound_outputs.json", "unmapped_compound_outputs.csv"),
         new TestDataset("unmapped_compound_inputs", "mapping-unmapped_compound_inputs.json", "unmapped_compound_inputs.csv"),
         // Four indices that give the same conceptual "unmapped" field a different shape each, for LOAD_ALL multi-index expansion:
@@ -571,7 +572,8 @@ public class CsvTestsDataLoader {
         new EnrichConfig("city_boundaries", "enrich-policy-city_boundaries.json", "airport_city_boundaries"),
         new EnrichConfig("city_airports", "enrich-policy-city_airports.json", "airport_city_boundaries"),
         new EnrichConfig("city_locations", "enrich-policy-city_locations.json", "airport_city_boundaries"),
-        new EnrichConfig("colors_policy", "enrich-policy-colors_cmyk.json", "colors_cmyk")
+        new EnrichConfig("colors_policy", "enrich-policy-colors_cmyk.json", "colors_cmyk"),
+        new EnrichConfig("flattened_attributes_policy", "enrich-policy-flattened_attributes.json", "flattened_paths_lookup")
     ).collect(toMap(EnrichConfig::policyName, Function.identity()));
 
     public static final Map<String, InferenceConfig> INFERENCE_CONFIGS = Stream.of(
@@ -633,6 +635,7 @@ public class CsvTestsDataLoader {
         new ViewConfig("view_partial_mapping_loads_event_duration", List.of(EsqlCapabilities.Cap.SET_IN_VIEW_DEFINITIONS)),
         new ViewConfig("nested_partial_mapping_view"),
         new ViewConfig("view_flattened_paths_mapped"),
+        new ViewConfig("view_flattened_paths_map_only"),
         new ViewConfig("view_partially_unmapped_sample_data"),
         new ViewConfig("view_partially_unmapped_conflicting_sample_data"),
         new ViewConfig("view_languages"),

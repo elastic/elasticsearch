@@ -616,6 +616,18 @@ public class EsqlCapabilities {
         FLATTENED_KEYS(EsqlPlugin.FLATTENED_KEYS_FEATURE_FLAG),
 
         /**
+         * A name under a {@code flattened} column that is not a column is read from the value of the most specific such column in
+         * scope, also after a {@code RENAME}, a {@code LOOKUP JOIN}, an {@code ENRICH} or a {@code STATS}.
+         */
+        FLATTENED_KEY_READS(EsqlPlugin.FLATTENED_KEYS_FEATURE_FLAG),
+
+        /**
+         * A branch of a union, of a view or of a {@code FORK} that lacks a column of a sibling reads it from the most specific
+         * {@code flattened} column of the branch that has such a key, where it contributed nulls or loaded an unmapped field.
+         */
+        FLATTENED_KEY_READS_IN_BRANCHES(EsqlPlugin.FLATTENED_KEYS_FEATURE_FLAG),
+
+        /**
          * The root of a {@code flattened} field has no value that {@code ignore_above} left out, as a {@code keyword} field.
          */
         FLATTENED_ROOT_DROPS_IGNORED_VALUES,

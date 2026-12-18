@@ -453,6 +453,116 @@ public class AnalyzerUnmappedTests extends AnalyzerUnmappedTestBase {
         );
     }
 
+    /**
+     * An INLINE STATS has its groupings among its aggregates as well. The name in the definition of a grouping is a name of the
+     * input there too, and no reference to the grouping, so it is an unmapped field like in a STATS.
+     */
+    public void testInlineStatsGroupingAliasReadsUnmappedFieldOfTheSameName() {
+        String query = "FROM test | INLINE STATS c = COUNT(*) BY does_not_exist = TO_UPPER(does_not_exist)";
+        for (String statement : List.of(setUnmappedNullify(query), setUnmappedLoad(query))) {
+            LogicalPlan plan = test().statement(statement);
+            assertThat(statement, columnType(plan, "does_not_exist"), equalTo(DataType.KEYWORD));
+            assertThat(statement, relationFields(plan), hasItem("does_not_exist"));
+        }
+        // An aggregate reads the grouping under that name
+        String aggregateOfTheGrouping = "FROM test | INLINE STATS c = MAX(does_not_exist) BY does_not_exist = TO_UPPER(does_not_exist)";
+        assertThat(columnType(test().statement(setUnmappedNullify(aggregateOfTheGrouping)), "c"), equalTo(DataType.KEYWORD));
+        assertThat(columnType(test().statement(setUnmappedLoad(aggregateOfTheGrouping)), "c"), equalTo(DataType.KEYWORD));
+        // The branch with the INLINE STATS has the grouping under that name, and the other one the nullified field
+        test().statementError(
+            setUnmappedNullify("FROM test | FORK (" + query.substring("FROM test | ".length()) + ") (WHERE true)"),
+            containsString("Column [does_not_exist] has conflicting data types in FORK branches: [NULL] and [KEYWORD]")
+        );
+    }
+
+    /**
+     * A name that an earlier field of the same EVAL defines is that field, also before the field is resolved, be it for an unmapped
+     * field in it or for a cast of its arguments: nothing is nullified or loaded under the name of the field.
+     */
+    public void testNameOfAnEarlierEvalFieldIsNoUnmappedField() {
+        for (String fields : List.of(
+            "a = does_not_exist, b = a",
+            "a = TO_UPPER(does_not_exist), b = CONCAT(a, \"x\"), c = CONCAT(a, b)",
+            "a = hire_date > \"2020-01-01\", b = a AND does_not_exist IS NULL",
+            "emp_no = does_not_exist, b = emp_no"
+        )) {
+            for (String statement : List.of(
+                setUnmappedNullify("FROM test | EVAL " + fields),
+                setUnmappedLoad("FROM test | EVAL " + fields)
+            )) {
+                List<String> relationFields = relationFields(test().statement(statement));
+                assertThat(statement, relationFields, hasItem("does_not_exist"));
+                assertThat(statement, relationFields, allOf(not(hasItem("a")), not(hasItem("b"))));
+            }
+        }
+        LogicalPlan loaded = test().statement(setUnmappedLoad("FROM test | EVAL a = does_not_exist, b = a"));
+        assertThat(columnType(loaded, "b"), equalTo(DataType.KEYWORD));
+    }
+
+    /**
+     * A reference to an earlier field of the same EVAL that cannot be resolved is an unknown column, as it is without the setting.
+     * The name is the name of that field, so nothing is nullified or loaded for it.
+     */
+    public void testNameOfAnEvalFieldThatCannotBeResolvedIsUnknown() {
+        assertUnmappedFailure(
+            test(),
+            "FROM test | EVAL x = first_name + 1, y = x * 2",
+            "first argument of [first_name + 1] must be [date_nanos, datetime, numeric or dense_vector], found value [first_name]",
+            "Unknown column [x]"
+        );
+        assertUnmappedFailure(test(), "FROM test | EVAL x = _id, y = x", "Unknown column [_id]", "Unknown column [x]");
+        assertUnmappedFailure(
+            test(),
+            "FROM test | DROP does_not* | EVAL a = does_not_exist, b = a",
+            "Unknown column [does_not_exist]",
+            "Unknown column [a]"
+        );
+        // The field that is loaded is a keyword, which [+] does not take
+        test().statementError(
+            setUnmappedLoad("FROM test | EVAL x = does_not_exist + 1, y = x * 2"),
+            allOf(containsString("found value [does_not_exist] type [keyword]"), containsString("Unknown column [x]"))
+        );
+    }
+
+    /**
+     * What the renamings of a RENAME leave unresolved is resolved against the input of the command. So a name that an earlier
+     * renaming has renamed away is an unmapped field, where it is an error without the setting.
+     */
+    public void testRenameOfANameThatIsRenamedAwayReadsTheUnmappedField() {
+        for (String renamings : List.of("emp_no AS a, a AS b, a AS c | KEEP b, c", "emp_no AS a, a AS emp_no, a AS c | KEEP emp_no, c")) {
+            test().error("FROM test | RENAME " + renamings, containsString("and is no longer available [a AS c]"));
+
+            LogicalPlan nullified = test().statement(setUnmappedNullify("FROM test | RENAME " + renamings));
+            assertThat(renamings, columnType(nullified, "c"), equalTo(DataType.NULL));
+            assertThat(renamings, relationFields(nullified), hasItem("a"));
+
+            LogicalPlan loaded = test().statement(setUnmappedLoad("FROM test | RENAME " + renamings));
+            assertThat(renamings, columnType(loaded, "c"), equalTo(DataType.KEYWORD));
+            assertThat(renamings, relationFields(loaded), hasItem("a"));
+        }
+    }
+
+    /**
+     * A name that an earlier renaming of the same RENAME is yet to define, as it renames an unmapped field, is no unmapped field.
+     */
+    public void testRenameOfANameThatAnEarlierRenamingDefinesIsNoUnmappedField() {
+        for (String renamings : List.of("does_not_exist AS b, b AS c", "does_not_exist AS b, b AS c, c AS d")) {
+            for (String statement : List.of(
+                setUnmappedNullify("FROM test | RENAME " + renamings),
+                setUnmappedLoad("FROM test | RENAME " + renamings)
+            )) {
+                LogicalPlan plan = test().statement(statement);
+                assertThat(statement, relationFields(plan), hasItem("does_not_exist"));
+                assertThat(statement, relationFields(plan), allOf(not(hasItem("b")), not(hasItem("c"))));
+                assertThat(statement, outputNames(plan), allOf(not(hasItem("does_not_exist")), not(hasItem("b"))));
+            }
+        }
+    }
+
+    private static List<String> relationFields(LogicalPlan plan) {
+        return Expressions.names(EsqlTestUtils.singleValue(plan.collect(EsRelation.class)).output());
+    }
+
     // A bare grouping that is named like an aliased grouping reads an input field, whichever of the two comes last. ES|QL keeps
     // the last one of the groupings with a name, and with a mapped field both orders are valid.
     public void testLoadModeBareGroupingNamedLikeAnAliasedGrouping() {

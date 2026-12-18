@@ -48,6 +48,7 @@ import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
 import java.util.function.Predicate;
+import java.util.regex.Pattern;
 
 import static fixture.azure.MockAzureBlobStore.failTestWithAssertionError;
 import static org.elasticsearch.repositories.azure.AzureFixtureHelper.assertValidBlockId;
@@ -58,6 +59,7 @@ import static org.elasticsearch.repositories.azure.AzureFixtureHelper.assertVali
 @SuppressForbidden(reason = "Uses a HttpServer to emulate an Azure endpoint")
 public class AzureHttpHandler implements HttpHandler {
     private static final Logger logger = LogManager.getLogger(AzureHttpHandler.class);
+    private static final Pattern ZERO_LENGTH_RANGE = Pattern.compile("bytes=[0-9]+--1");
     static final String X_MS_LEASE_ID = "x-ms-lease-id";
     static final String X_MS_PROPOSED_LEASE_ID = "x-ms-proposed-lease-id";
     static final String X_MS_LEASE_DURATION = "x-ms-lease-duration";
@@ -164,7 +166,13 @@ public class AzureHttpHandler implements HttpHandler {
                     .map(line -> line.substring(0, line.indexOf("</Latest>")))
                     .toList();
 
-                mockAzureBlobStore.putBlockList(blobPath(exchange), blockIds, leaseId(exchange), accessTier(exchange));
+                mockAzureBlobStore.putBlockList(
+                    blobPath(exchange),
+                    blockIds,
+                    exchange.getRequestHeaders().getFirst("If-None-Match"),
+                    leaseId(exchange),
+                    accessTier(exchange)
+                );
                 exchange.getResponseHeaders().add("x-ms-request-server-encrypted", "false");
                 exchange.sendResponseHeaders(RestStatus.CREATED.getStatus(), -1);
 
@@ -303,6 +311,11 @@ public class AzureHttpHandler implements HttpHandler {
                 String rangeHeader = exchange.getRequestHeaders().getFirst("x-ms-range");
                 if (rangeHeader == null) {
                     rangeHeader = exchange.getRequestHeaders().getFirst("Range");
+                }
+                // The SDK sends a zero-length range, as when reading an empty blob, as "bytes=0--1". Azure answers it without error
+                // (seen reading an empty blob), so treat it as no range at all.
+                if (rangeHeader != null && ZERO_LENGTH_RANGE.matcher(rangeHeader).matches()) {
+                    rangeHeader = null;
                 }
                 if (rangeHeader != null) {
                     final HttpHeaderParser.Range range = HttpHeaderParser.parseRangeHeader(rangeHeader);

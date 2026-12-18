@@ -267,23 +267,16 @@ public class AzureStorageCleanupThirdPartyTests extends AbstractThirdPartyReposi
         repo.threadPool().generic().execute(ActionRunnable.run(future, () -> {
             final BlobContainer blobContainer = repo.blobStore().blobContainer(repo.basePath().add("small_writes"));
             try {
-                // only Azure rejects an empty block, and the fixture cannot serve the range read of an empty blob
-                final int[] lengths = USE_FIXTURE
-                    ? new int[] { 1, between(2, ByteSizeUnit.KB.toIntBytes(512)) }
-                    : new int[] { 0, 1, between(2, ByteSizeUnit.KB.toIntBytes(512)) };
-                for (int length : lengths) {
+                for (int length : new int[] { 0, 1, between(2, ByteSizeUnit.KB.toIntBytes(512)) }) {
                     for (int method = 0; method < 5; method++) {
                         final byte[] data = randomByteArrayOfLength(length);
                         final String blobName = UUIDs.base64UUID();
                         writeSmallBlob(blobContainer, method, blobName, data, false);
-                        // the fixture does not answer conditional writes as Azure does (412 for a Put Blob, nothing for a Put Block List)
-                        if (USE_FIXTURE == false) {
-                            try {
-                                writeSmallBlob(blobContainer, method, blobName, randomByteArrayOfLength(length + 1), true);
-                                overwriteFailures.add(null);
-                            } catch (Exception e) {
-                                overwriteFailures.add(e);
-                            }
+                        try {
+                            writeSmallBlob(blobContainer, method, blobName, randomByteArrayOfLength(length + 1), true);
+                            overwriteFailures.add(null);
+                        } catch (Exception e) {
+                            overwriteFailures.add(e);
                         }
                         written.add(data);
                         try (InputStream input = blobContainer.readBlob(randomPurpose(), blobName)) {
@@ -299,9 +292,6 @@ public class AzureStorageCleanupThirdPartyTests extends AbstractThirdPartyReposi
 
         for (int i = 0; i < written.size(); i++) {
             assertArrayEquals(written.get(i), readBack.get(i));
-            if (USE_FIXTURE) {
-                continue;
-            }
             final Exception overwriteFailure = overwriteFailures.get(i);
             final int method = i % 5; // the inner loop above
             if (method == 0 || method == 4) {

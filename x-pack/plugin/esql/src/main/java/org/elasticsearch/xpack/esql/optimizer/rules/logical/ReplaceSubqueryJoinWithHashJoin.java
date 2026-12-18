@@ -7,6 +7,7 @@
 
 package org.elasticsearch.xpack.esql.optimizer.rules.logical;
 
+import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.xpack.esql.core.expression.Alias;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.AttributeSet;
@@ -18,6 +19,7 @@ import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.expression.function.scalar.convert.ToDouble;
 import org.elasticsearch.xpack.esql.expression.function.scalar.convert.ToLong;
 import org.elasticsearch.xpack.esql.optimizer.LogicalOptimizerContext;
+import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
 import org.elasticsearch.xpack.esql.plan.logical.Eval;
 import org.elasticsearch.xpack.esql.plan.logical.ExecutesOn.ExecuteLocation;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
@@ -44,8 +46,11 @@ import static org.elasticsearch.xpack.esql.type.EsqlDataTypeConverter.commonType
  * <p>
  * The join runs next to the left side's rows, on the data nodes, when every node can read it (see
  * {@link HashJoin#ESQL_HASH_JOIN_ON_DATA_NODES}), and otherwise on the coordinator. The physical planner still runs it on the
- * coordinator when its left side doesn't run on the data nodes, such as after a {@code LIMIT} or {@code STATS}. The verifier
- * rejects a join that reads remote indices (see {@link SubqueryJoin}), so no join runs on a remote cluster.
+ * coordinator when its left side doesn't run on the data nodes, such as after a {@code LIMIT} or {@code STATS}. A join whose left
+ * side reads a remote cluster or a linked project also runs on the coordinator, so the subquery's result never leaves the
+ * coordinating cluster. The left side's rows come to the coordinator instead, as for {@code LOOKUP JOIN _coordinator:}, and no
+ * command that runs on a remote cluster can follow the join (see {@code Join#checkForRemoteJoinBlockers} and
+ * {@code Enrich#checkForRemoteEnrichBlockers}).
  * <p>
  * The other rules treat the subquery as a query of its own (see {@link IndependentSubqueryJoin}), which a {@link HashJoin} is not,
  * so this runs after all of them. The verifier then sees the {@link HashJoin}, which checks what the join can't run (see
@@ -55,11 +60,12 @@ public final class ReplaceSubqueryJoinWithHashJoin extends ParameterizedRule<Log
 
     @Override
     public LogicalPlan apply(LogicalPlan plan, LogicalOptimizerContext context) {
-        ExecuteLocation location = context.minimumVersion().supports(HashJoin.ESQL_HASH_JOIN_ON_DATA_NODES)
-            ? ExecuteLocation.ANY
-            : ExecuteLocation.COORDINATOR;
+        boolean dataNodesCanJoin = context.minimumVersion().supports(HashJoin.ESQL_HASH_JOIN_ON_DATA_NODES);
         List<Lowered> lowered = new ArrayList<>();
         LogicalPlan result = plan.transformUp(SubqueryJoin.class, join -> {
+            ExecuteLocation location = dataNodesCanJoin && readsRemoteIndices(join.left()) == false
+                ? ExecuteLocation.ANY
+                : ExecuteLocation.COORDINATOR;
             Project project = toHashJoin(join, location);
             lowered.add(new Lowered(project, join.config().leftFields()));
             return project;
@@ -71,6 +77,23 @@ public final class ReplaceSubqueryJoinWithHashJoin extends ParameterizedRule<Log
             result = pruneUnusedColumns(result, lowered.get(i));
         }
         return result;
+    }
+
+    /**
+     * Whether {@code plan}'s own query reads an index of a remote cluster or a linked project. The subquery of a join on the left
+     * runs on its own, so its indices don't count: once lowered, that join is a {@link HashJoin}, whose build side is its subquery.
+     * Lookup relations are skipped too, as they do not determine where the left fragment runs.
+     */
+    private static boolean readsRemoteIndices(LogicalPlan plan) {
+        if (plan instanceof EsRelation relation && relation.indexMode() != IndexMode.LOOKUP && relation.hasRemoteIndices()) {
+            return true;
+        }
+        for (LogicalPlan child : IndependentSubqueryJoin.mainScopeChildren(plan)) {
+            if (readsRemoteIndices(child)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /**

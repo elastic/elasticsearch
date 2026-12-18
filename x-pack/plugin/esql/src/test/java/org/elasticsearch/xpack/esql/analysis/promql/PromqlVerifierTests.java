@@ -389,6 +389,18 @@ public class PromqlVerifierTests extends ESTestCase {
         assertThat(localRelations.get(0).supplier(), equalTo(EmptyLocalSupplier.EMPTY));
     }
 
+    public void testVectorScalarArithmeticOnEmptyIndexReturnsEmptyLocalRelation() {
+        TestAnalyzer analyzer = analyzer().addEmptyIndex();
+        for (String timing : List.of("time=\"2025-01-01T00:00:00Z\"", "step=5m")) {
+            for (String expression : List.of("test_metric * 2", "2 * test_metric", "rate(test_metric[5m]) * 2")) {
+                var plan = analyzer.query("PROMQL index=empty_index " + timing + " (" + expression + ")");
+                var localRelations = plan.collect(LocalRelation.class);
+                assertThat(expression, localRelations, hasSize(1));
+                assertTrue(expression, localRelations.getFirst().hasEmptySupplier());
+            }
+        }
+    }
+
     public void testSourcelessQueryOnEmptyIndexDoesNotShortCircuitToEmptyLocalRelation() {
         var plan = analyzer().addEmptyIndex().query("PROMQL index=empty_index time=\"2025-01-01T00:00:00Z\" result=(time())");
         int emptyLocalRelations = 0;

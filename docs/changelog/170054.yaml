@@ -1,0 +1,6 @@
+area: Search
+issues:
+ - 164733
+pr: 170054
+summary: Fix wildcard field matching for patterns made only of ? and *
+type: bug

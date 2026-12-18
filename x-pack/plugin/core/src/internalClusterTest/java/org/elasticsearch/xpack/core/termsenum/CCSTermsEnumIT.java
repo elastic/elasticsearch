@@ -6,8 +6,12 @@
  */
 package org.elasticsearch.xpack.core.termsenum;
 
+import org.elasticsearch.action.index.IndexRequest;
+import org.elasticsearch.action.search.SearchSliceMissingException;
+import org.elasticsearch.action.support.WriteRequest;
 import org.elasticsearch.client.internal.Client;
 import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.plugins.Plugin;
 import org.elasticsearch.test.AbstractMultiClustersTestCase;
 import org.elasticsearch.xpack.core.LocalStateCompositeXPackPlugin;
@@ -105,5 +109,46 @@ public class CCSTermsEnumIT extends AbstractMultiClustersTestCase {
         assertThat(response.getTerms().get(0), equalTo("foo"));
         assertThat(response.getTerms().get(1), equalTo("foobar"));
         assertThat(response.getTerms().get(2), equalTo("zar"));
+    }
+
+    /** The remote cluster rejects a slice-enabled index, and the rejection must reach the caller rather than be dropped. */
+    public void testRemoteSliceEnabledIndexIsRejected() {
+        createSliceIndices();
+        expectThrows(SearchSliceMissingException.class, () -> sliceTermsEnum("remote_cluster:sliced"));
+    }
+
+    public void testRemoteSliceEnabledIndexNextToLocalIndexIsRejected() {
+        createSliceIndices();
+        expectThrows(SearchSliceMissingException.class, () -> sliceTermsEnum("plain", "remote_cluster:sliced"));
+    }
+
+    public void testRemoteIndexWithoutSlicesIsUnaffected() {
+        createSliceIndices();
+        assertThat(sliceTermsEnum("plain", "remote_cluster:plain").getTerms(), equalTo(List.of("a", "b")));
+    }
+
+    private TermsEnumResponse sliceTermsEnum(String... indices) {
+        return client(LOCAL_CLUSTER).execute(TermsEnumAction.INSTANCE, new TermsEnumRequest(indices).field("tag").size(10)).actionGet();
+    }
+
+    private void createSliceIndices() {
+        for (String cluster : List.of(LOCAL_CLUSTER, "remote_cluster")) {
+            assertAcked(
+                client(cluster).admin()
+                    .indices()
+                    .prepareCreate("sliced")
+                    .setSettings(Settings.builder().put(IndexSettings.SLICE_ENABLED.getKey(), true))
+                    .setMapping("tag", "type=keyword")
+            );
+            assertAcked(client(cluster).admin().indices().prepareCreate("plain").setMapping("tag", "type=keyword"));
+            // documents of a slice-enabled index are routed by slice name
+            client(cluster).index(new IndexRequest("sliced").id("1").routing("acme").setRoutingFromSlice(true).source("tag", "a"))
+                .actionGet();
+            client(cluster).index(new IndexRequest("plain").id("1").source("tag", "a")).actionGet();
+            client(cluster).index(
+                new IndexRequest("plain").id("2").source("tag", "b").setRefreshPolicy(WriteRequest.RefreshPolicy.IMMEDIATE)
+            ).actionGet();
+            client(cluster).admin().indices().prepareRefresh("sliced", "plain").get();
+        }
     }
 }

@@ -15,6 +15,9 @@ import org.elasticsearch.action.bulk.BulkShardRequest;
 import org.elasticsearch.action.bulk.TransportShardBulkAction;
 import org.elasticsearch.action.support.PlainActionFuture;
 import org.elasticsearch.action.support.replication.TransportReplicationAction;
+import org.elasticsearch.client.Request;
+import org.elasticsearch.client.Response;
+import org.elasticsearch.client.ResponseException;
 import org.elasticsearch.cluster.metadata.ProjectId;
 import org.elasticsearch.cluster.project.ProjectResolver;
 import org.elasticsearch.common.Strings;
@@ -159,6 +162,15 @@ public class EsqlStreamCancelIT extends AbstractPausableIntegTestCase {
         releaseHeldBulks();
         awaitStatus(stream.streamId(), StreamMetadata.Status.CANCELED);
         assertEndedByTheCancellation(stream.outcome(), stream.streamId());
+    }
+
+    public void testTaskManagerCancelStoresTheTookOfTheResponse() throws Exception {
+        RunningStream stream = startRunningStream(null);
+        cancelAndAwaitEnd(stream.task());
+        awaitStatus(stream.streamId(), StreamMetadata.Status.CANCELED);
+        StreamOutcome outcome = stream.outcome();
+        assertEndedByTheCancellation(outcome, stream.streamId());
+        assertThat(storedTook(stream.streamId()), equalTo(outcome.terminalLine().get("took")));
     }
 
     public void testTaskManagerCancelStopsTheWriterAfterTheResponseEndedAtTheLimit() throws Exception {
@@ -340,6 +352,20 @@ public class EsqlStreamCancelIT extends AbstractPausableIntegTestCase {
             // the index is created by the first write, and its shard may not be started yet: callers retry
             throw new AssertionError("the results index is not ready yet", e);
         }
+    }
+
+    private Object storedTook(StreamId streamId) throws IOException {
+        Request request = new Request("GET", "/_query/stream/" + streamId.encoded());
+        request.addParameter("max_rows", "0");
+        Response response;
+        try {
+            response = getRestClient().performRequest(request);
+        } catch (ResponseException e) {
+            response = e.getResponse();
+        }
+        Object footer = EsqlStreamTestUtils.parseNdjson(response).getLast();
+        assertThat(footer, instanceOf(Map.class));
+        return ((Map<?, ?>) footer).get("took");
     }
 
     private List<Integer> storedPageSeqs(StreamId streamId) {

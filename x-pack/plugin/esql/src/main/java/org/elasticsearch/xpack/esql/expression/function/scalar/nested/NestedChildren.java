@@ -13,6 +13,7 @@ import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.lucene.search.Queries;
 import org.elasticsearch.compute.data.Block;
 import org.elasticsearch.compute.data.BlockFactory;
+import org.elasticsearch.compute.data.DocBlock;
 import org.elasticsearch.compute.data.DocVector;
 import org.elasticsearch.compute.data.ElementType;
 import org.elasticsearch.compute.data.IntVector;
@@ -135,13 +136,16 @@ public final class NestedChildren implements Releasable {
                 if (fieldType instanceof FlattenedFieldMapper.KeyedFlattenedFieldType) {
                     return keyChild(context, driverContext, name, type, union, settings, configuration);
                 }
+                if (fieldType instanceof AbstractScriptFieldType) {
+                    // A script field type, such as a runtime field, runs on the parent documents, so this shard has no such child
+                    return ValuesSourceReaderOperator.LOAD_CONSTANT_NULLS;
+                }
                 BlockLoader loader = context.nestedChildBlockLoader(
                     name,
                     new BlockLoaderWarnings(driverContext, Source.EMPTY),
                     settings.blockLoaderSizeOrdinals(),
                     settings.blockLoaderSizeScript()
                 );
-                BitSetProducer parents = shards.get(shard).parents();
                 if (loader instanceof FallbackSyntheticSourceBlockLoader fallback) {
                     // The child's own _ignored_source misses the values the nested object or an object above it keeps whole, so
                     // they are read from the _source. It holds them under the paths of the field, not of an alias to it, and
@@ -149,15 +153,7 @@ public final class NestedChildren implements Releasable {
                     Set<String> sourcePaths = context.executionContext().sourcePath(fieldType.name());
                     loader = new NestedChildSourceBlockLoader(fallback, sourcePaths.isEmpty() ? Set.of(fieldType.name()) : sourcePaths);
                 }
-                if (fieldType instanceof AbstractScriptFieldType && parents != null) {
-                    // This shard maps the name as a runtime field, which runs on the parent rather than on the child
-                    loader = new NestedParentBlockLoader(
-                        loader,
-                        parents,
-                        context::newSourceLoader,
-                        NestedParentBlockLoader.valueBlockFactory(driverContext.blockFactory())
-                    );
-                } else if (loader.rowStrideStoredFieldSpec().requiresSource() && context.storesFilteredSource()) {
+                if (loader.rowStrideStoredFieldSpec().requiresSource() && context.storesFilteredSource()) {
                     driverContext.addWarning(
                         Strings.format(
                             "Field [%s] cannot be retrieved from the filtered _source of index [%s]; returning null",
@@ -233,7 +229,7 @@ public final class NestedChildren implements Releasable {
     private final ElementType[] types;
     /** Block 0 of each page the reader gives is the child documents and the child fields follow it. */
     private final int[] fieldsProjection;
-    /** Block 0 of each page {@link #read} loads is the parent positions and the child fields follow it. */
+    /** Block 0 of each page {@link #read} loads is the parent positions, the child fields follow it, and the child documents end it. */
     private final int[] readProjection;
     @Nullable
     private Buffers buffers;
@@ -250,13 +246,14 @@ public final class NestedChildren implements Releasable {
         this.reader = reader;
         this.types = types;
         this.fieldsProjection = IntStream.range(1, 1 + types.length).toArray();
-        this.readProjection = IntStream.range(1, 2 + types.length).toArray();
+        this.readProjection = IntStream.concat(IntStream.range(1, 2 + types.length), IntStream.of(0)).toArray();
     }
 
     /**
      * Reads the children of the parents at the positions of {@code parents} that are {@code included} and hands them, in
      * parent order, to {@code consumer} in pages of at most {@link #PAGE_SIZE} children. Block 0 of each page is an
-     * {@link IntVector} of each child's parent position, and the child fields follow it. Each page is released once
+     * {@link IntVector} of each child's parent position, the child fields follow it, and the last block is the {@link DocBlock} of
+     * the child documents, which a search of the children runs on. Each page is released once
      * {@code consumer} returns.
      */
     void read(DocVector parents, IntPredicate included, Consumer<Page> consumer) {
@@ -400,9 +397,11 @@ public final class NestedChildren implements Releasable {
     /**
      * A page of rows {@link Expansion#next} gives: row {@code i} of the page belongs to the parent at position
      * {@code positions[offset + i]}. {@code fields} holds a block of {@code count} rows for each child field and is owned
-     * by the caller. {@code positions} is only valid until the next call to {@link Expansion#next}.
+     * by the caller, as is {@code childDocs}, a block of the document each row reads (its child, or its parent when it has no
+     * children) that is only there when the expansion was asked for it. {@code positions} is only valid until the next call to
+     * {@link Expansion#next}.
      */
-    record Rows(int[] positions, int offset, int count, Block[] fields) {}
+    record Rows(int[] positions, int offset, int count, Block[] fields, @Nullable Block childDocs) {}
 
     /**
      * Expands the parents of {@code parents} into at most {@code maxRows} rows per call, one row per child in parent order,
@@ -411,6 +410,11 @@ public final class NestedChildren implements Releasable {
      * reused by the next one.
      */
     Expansion expand(DocVector parents, int maxRows) {
+        return expand(parents, maxRows, false);
+    }
+
+    /** As above, and each {@link Rows} also gives the document each row reads when {@code appendChildDocs} is set. */
+    Expansion expand(DocVector parents, int maxRows, boolean appendChildDocs) {
         parents.ensureAttached("NESTED");
         if (maxRows < 1) {
             throw new IllegalArgumentException("maxRows must be positive but was [" + maxRows + "]");
@@ -425,7 +429,7 @@ public final class NestedChildren implements Releasable {
             buffers = new Buffers();
         }
         expanding = true;
-        return new Expansion(parents, maxRows, buffers);
+        return new Expansion(parents, maxRows, appendChildDocs, buffers);
     }
 
     /** The arrays an {@link Expansion} fills, which grow with the rows it takes and stay reserved on the breaker until this is closed. */
@@ -482,6 +486,7 @@ public final class NestedChildren implements Releasable {
     final class Expansion implements Releasable {
         private DocVector parents;
         private final int maxRows;
+        private final boolean appendChildDocs;
         private final Buffers buffers;
         private int[] rowParents;
         private int[] rowChildren;
@@ -503,9 +508,10 @@ public final class NestedChildren implements Releasable {
         private int shardId;
         private int segment;
 
-        private Expansion(DocVector parents, int maxRows, Buffers buffers) {
+        private Expansion(DocVector parents, int maxRows, boolean appendChildDocs, Buffers buffers) {
             this.parents = parents;
             this.maxRows = maxRows;
+            this.appendChildDocs = appendChildDocs;
             this.buffers = buffers;
             useBuffers();
         }
@@ -533,11 +539,11 @@ public final class NestedChildren implements Releasable {
             int start = nextRow;
             if (reader == null) {
                 nextRow = rows;
-                return new Rows(rowParents, start, rows - start, new Block[0]);
+                return rows(start, rows, new Block[0]);
             }
             if (pendingChildren == 0) {
                 nextRow = rows;
-                return new Rows(rowParents, start, rows - start, nulls(rows - start));
+                return rows(start, rows, nulls(rows - start));
             }
             Page loaded = loadNext();
             try {
@@ -552,11 +558,63 @@ public final class NestedChildren implements Releasable {
                 nextRow = end;
                 Block[] fields = fields(loaded, start, end);
                 loaded = null;
-                return new Rows(rowParents, start, end - start, fields);
+                return rows(start, end, fields);
             } finally {
                 if (loaded != null) {
                     loaded.releaseBlocks();
                 }
+            }
+        }
+
+        private Rows rows(int start, int end, Block[] fields) {
+            Block docs = null;
+            boolean built = false;
+            try {
+                if (appendChildDocs) {
+                    docs = childDocBlock(start, end);
+                }
+                built = true;
+            } finally {
+                if (built == false) {
+                    Releasables.closeExpectNoException(fields);
+                }
+            }
+            return new Rows(rowParents, start, end - start, fields, docs);
+        }
+
+        /** The document each row of {@code start} to {@code end} reads: its child, or the parent when it has none. */
+        private Block childDocBlock(int start, int end) {
+            int count = end - start;
+            int[] shardIds = new int[count];
+            int[] segmentIds = new int[count];
+            int[] docIds = new int[count];
+            for (int i = 0; i < count; i++) {
+                int row = start + i;
+                int child = rowChildren[row];
+                if (child >= 0) {
+                    shardIds[i] = childShards[child];
+                    segmentIds[i] = childSegments[child];
+                    docIds[i] = docs[child];
+                } else {
+                    int parentPosition = rowParents[row];
+                    shardIds[i] = parents.shards().getInt(parentPosition);
+                    segmentIds[i] = parents.segments().getInt(parentPosition);
+                    docIds[i] = parents.docs().getInt(parentPosition);
+                }
+            }
+            BlockFactory blockFactory = context.blockFactory();
+            IntVector shardVector = null;
+            IntVector segmentVector = null;
+            IntVector docVector = null;
+            try {
+                shardVector = blockFactory.newIntArrayVector(shardIds, count);
+                segmentVector = blockFactory.newIntArrayVector(segmentIds, count);
+                docVector = blockFactory.newIntArrayVector(docIds, count);
+                Block block = childDocs(shardVector, segmentVector, docVector, true).asBlock();
+                shardVector = segmentVector = docVector = null;
+                return block;
+            } finally {
+                Releasables.closeExpectNoException(shardVector, segmentVector, docVector);
             }
         }
 
@@ -642,8 +700,7 @@ public final class NestedChildren implements Releasable {
         /**
          * Takes the rows of the next {@code maxRows} children and parents without children, and hands the children to the reader.
          * A parent is split across batches only when it has more than {@code maxRows} children. It then starts a batch of its own, and
-         * the batch holding its last children ends with it, so it never shares a batch with another parent. A runtime field under the
-         * nested path is read from the parent, and the reader keeps that value only while consecutive children share their parent.
+         * the batch holding its last children ends with it, so it never shares a batch with another parent.
          */
         private void fill() {
             boolean resumed = entered;

@@ -10,7 +10,6 @@
 package org.elasticsearch.common.lucene.index;
 
 import org.apache.lucene.index.ImpactsEnum;
-import org.apache.lucene.index.IndexReader;
 import org.apache.lucene.index.LeafReaderContext;
 import org.apache.lucene.index.PostingsEnum;
 import org.apache.lucene.index.TermState;
@@ -27,12 +26,18 @@ import org.apache.lucene.util.AttributeSource;
 import org.apache.lucene.util.BitSet;
 import org.apache.lucene.util.Bits;
 import org.apache.lucene.util.BytesRef;
+import org.apache.lucene.util.FixedBitSet;
 import org.apache.lucene.util.IOBooleanSupplier;
+import org.apache.lucene.util.SparseFixedBitSet;
 import org.elasticsearch.core.Nullable;
+import org.elasticsearch.lucene.search.cost.FixedBitSetCost;
+import org.elasticsearch.lucene.search.cost.SparseFixedBitSetCost;
+import org.elasticsearch.search.internal.LeafExecutionScope;
 
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.function.LongConsumer;
 
 /**
  * A frequency TermsEnum that returns frequencies derived from a collection of
@@ -63,21 +68,32 @@ public class FilterableTermsEnum extends TermsEnum {
     protected BytesRef current;
     protected final int docsEnumFlag;
 
-    public FilterableTermsEnum(IndexReader reader, String field, int docsEnumFlag, @Nullable Query filter) throws IOException {
+    /**
+     * A filter is run once per leaf and its matches are kept in a bit set for as long as this enum lives.
+     *
+     * @param searcher  searches the reader whose terms are enumerated, and rewrites and weighs {@code filter}. If it charges the memory
+     *                  its scorers allocate to a circuit breaker, as a searcher derived from a {@code ContextIndexSearcher} does, each
+     *                  leaf's charge is released as soon as that leaf's matches are in their bit set. It should not cache, since every
+     *                  leaf is visited only once.
+     * @param keptBytes called with each change, in bytes, to the heap of the bit sets this enum keeps, which the caller owns from then
+     *                  on.
+     */
+    public FilterableTermsEnum(IndexSearcher searcher, String field, int docsEnumFlag, @Nullable Query filter, LongConsumer keptBytes)
+        throws IOException {
         if ((docsEnumFlag != PostingsEnum.FREQS) && (docsEnumFlag != PostingsEnum.NONE)) {
             throw new IllegalArgumentException("invalid docsEnumFlag of " + docsEnumFlag);
         }
         this.docsEnumFlag = docsEnumFlag;
-        List<LeafReaderContext> leaves = reader.leaves();
+        List<LeafReaderContext> leaves = searcher.getIndexReader().leaves();
         List<Holder> enums = new ArrayList<>(leaves.size());
         final Weight weight;
         if (filter == null) {
             weight = null;
         } else {
-            final IndexSearcher searcher = new IndexSearcher(reader);
-            searcher.setQueryCache(null);
             weight = searcher.createWeight(searcher.rewrite(filter), ScoreMode.COMPLETE_NO_SCORES, 1f);
         }
+        // Owns what the filter's scorer charges on a leaf, until that leaf's matches are copied out of it.
+        final LeafExecutionScope filterScope = new LeafExecutionScope();
         for (LeafReaderContext context : leaves) {
             Terms terms = context.reader().terms(field);
             if (terms == null) {
@@ -89,29 +105,58 @@ public class FilterableTermsEnum extends TermsEnum {
             }
             BitSet bits = null;
             if (weight != null) {
-                Scorer scorer = weight.scorer(context);
-                if (scorer == null) {
+                try {
+                    bits = filterScope.capture(() -> filteredLiveDocs(weight, context, keptBytes));
+                } finally {
+                    filterScope.release();
+                }
+                if (bits == null) {
                     // fully filtered, none matching, no need to iterate on this
                     continue;
                 }
-                DocIdSetIterator docs = scorer.iterator();
-
-                // we want to force apply deleted docs
-                final Bits liveDocs = context.reader().getLiveDocs();
-                if (liveDocs != null) {
-                    docs = new FilteredDocIdSetIterator(docs) {
-                        @Override
-                        protected boolean match(int doc) {
-                            return liveDocs.get(doc);
-                        }
-                    };
-                }
-
-                bits = BitSet.of(docs, context.reader().maxDoc());
             }
             enums.add(new Holder(termsEnum, bits));
         }
         this.enums = enums.toArray(new Holder[enums.size()]);
+    }
+
+    /** The live docs of {@code context} that {@code weight} matches, or {@code null} if it has no scorer for the leaf. */
+    @Nullable
+    private static BitSet filteredLiveDocs(Weight weight, LeafReaderContext context, LongConsumer keptBytes) throws IOException {
+        Scorer scorer = weight.scorer(context);
+        if (scorer == null) {
+            return null;
+        }
+        DocIdSetIterator docs = scorer.iterator();
+
+        // we want to force apply deleted docs
+        final Bits liveDocs = context.reader().getLiveDocs();
+        if (liveDocs != null) {
+            docs = new FilteredDocIdSetIterator(docs) {
+                @Override
+                protected boolean match(int doc) {
+                    return liveDocs.get(doc);
+                }
+            };
+        }
+
+        // The same choice as BitSet#of, made here so that the set can be accounted for before it is allocated.
+        final int maxDoc = context.reader().maxDoc();
+        final long cost = docs.cost();
+        if (cost >= maxDoc >>> 7) {
+            keptBytes.accept(FixedBitSetCost.bytes(maxDoc));
+            BitSet bits = new FixedBitSet(maxDoc);
+            bits.or(docs);
+            return bits;
+        }
+        // A sparse set grows with the documents it is given. Reserve the most it can take for as many documents as the filter expects,
+        // then settle on what it took: less when documents share words, more when the filter matched more than its cost said.
+        final long reserved = SparseFixedBitSetCost.maxBytes(maxDoc, cost);
+        keptBytes.accept(reserved);
+        BitSet bits = new SparseFixedBitSet(maxDoc);
+        bits.or(docs);
+        keptBytes.accept(bits.ramBytesUsed() - reserved);
+        return bits;
     }
 
     @Override

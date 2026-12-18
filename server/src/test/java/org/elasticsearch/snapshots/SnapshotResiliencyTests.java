@@ -1505,8 +1505,7 @@ public class SnapshotResiliencyTests extends ESTestCase {
             private final ThrottledTaskRunner runner = new ThrottledTaskRunner(
                 TransportUpdateSnapshotStatusAction.NAME + "-throttle",
                 1,
-                // Deferred: interceptor is built before setupTestCluster initializes testClusterNodes
-                runnable -> scheduleNow(runnable)
+                SnapshotResiliencyTests.this::scheduleNow
             );
 
             @Override

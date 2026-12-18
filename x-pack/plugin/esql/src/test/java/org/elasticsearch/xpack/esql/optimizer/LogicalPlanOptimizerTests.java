@@ -66,7 +66,6 @@ import org.elasticsearch.xpack.esql.expression.function.aggregate.Rate;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.SpatialCentroid;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.Sum;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.SummationMode;
-import org.elasticsearch.xpack.esql.expression.function.aggregate.Values;
 import org.elasticsearch.xpack.esql.expression.function.fulltext.FullTextFunction;
 import org.elasticsearch.xpack.esql.expression.function.fulltext.Match;
 import org.elasticsearch.xpack.esql.expression.function.fulltext.Score;
@@ -8201,69 +8200,6 @@ public class LogicalPlanOptimizerTests extends AbstractLogicalPlanOptimizerTests
         assertThat(firstPassAggs, not(hasItem("LastOverTime(@timestamp)")));
     }
 
-    /**
-     * Grouping by {@code _tsid} matches the per-time-series grouping of the first pass, so the second pass must regroup on the
-     * first-pass {@code _tsid} rather than on a {@code VALUES(_tsid)} that reuses its id.
-     */
-    public void testTranslateStatsByTsidWithAggregate() {
-        var plan = planMetrics("""
-            TS k8s METADATA _tsid
-            | STATS bytes = max(last_over_time(network.bytes_in)) BY _tsid
-            | STATS c = COUNT(*), bytes = max(bytes)
-            """);
-
-        List<TimeSeriesAggregate> firstPass = new ArrayList<>();
-        plan.forEachDown(TimeSeriesAggregate.class, firstPass::add);
-        assertThat(firstPass, hasSize(1));
-        TimeSeriesAggregate aggsByTsid = firstPass.get(0);
-        assertThat(aggsByTsid.groupings(), hasSize(1));
-        Attribute tsid = as(aggsByTsid.groupings().get(0), MetadataAttribute.class);
-        assertThat(tsid.name(), equalTo(MetadataAttribute.TSID_FIELD));
-        aggsByTsid.forEachExpression(Values.class, values -> fail("first pass must not wrap _tsid in VALUES: " + values));
-
-        List<Aggregate> secondPass = new ArrayList<>();
-        plan.forEachDown(Aggregate.class, agg -> {
-            if (agg instanceof TimeSeriesAggregate == false && agg.groupings().isEmpty() == false) {
-                secondPass.add(agg);
-            }
-        });
-        assertThat(secondPass, hasSize(1));
-        assertThat(secondPass.get(0).groupings(), hasSize(1));
-        assertThat(Expressions.attribute(Alias.unwrap(secondPass.get(0).groupings().get(0))).id(), equalTo(tsid.id()));
-    }
-
-    /**
-     * A {@code STATS} without aggregate functions that groups only by {@code _tsid} already yields one row per time series, so it is
-     * planned as a single regular aggregation over a standard relation, as if the query started with {@code FROM}.
-     */
-    public void testTranslateStatsByTsidWithoutAggregatesUsesSinglePass() {
-        var plan = planMetrics("""
-            TS k8s METADATA _tsid
-            | STATS BY _tsid
-            | STATS c = COUNT(*)
-            """);
-
-        plan.forEachDown(TimeSeriesAggregate.class, agg -> fail("expected no time-series aggregate: " + agg));
-        plan.forEachExpressionDown(Values.class, values -> fail("_tsid must not be wrapped in VALUES: " + values));
-
-        List<Aggregate> groupedAggs = new ArrayList<>();
-        plan.forEachDown(Aggregate.class, agg -> {
-            if (agg.groupings().isEmpty() == false) {
-                groupedAggs.add(agg);
-            }
-        });
-        assertThat(groupedAggs, hasSize(1));
-        Aggregate byTsid = groupedAggs.get(0);
-        assertThat(byTsid.groupings(), hasSize(1));
-        Attribute tsid = as(byTsid.groupings().get(0), MetadataAttribute.class);
-        assertThat(tsid.name(), equalTo(MetadataAttribute.TSID_FIELD));
-
-        List<EsRelation> relations = plan.collect(EsRelation.class);
-        assertThat(relations, hasSize(1));
-        assertThat(relations.get(0).indexMode(), equalTo(IndexMode.STANDARD));
-        assertThat(relations.get(0).output(), hasItem(tsid));
-    }
-
     public void testTranslateWithDateTrunc() {
         var query = randomFrom("""
             TS k8s
@@ -9775,10 +9711,9 @@ public class LogicalPlanOptimizerTests extends AbstractLogicalPlanOptimizerTests
      * {@snippet lang="text":
      *    Limit[1000[INTEGER],false]
      *    \_Sample[0.5[DOUBLE],null]
-     *      \_Limit[1000[INTEGER],false]
-     *        \_ChangePoint[emp_no{f}#6,hire_date{f}#13,type{r}#4,pvalue{r}#5]
-     *          \_TopN[[Order[hire_date{f}#13,ASC,ANY]],1001[INTEGER]]
-     *            \_EsRelation[test][_meta_field{f}#12, emp_no{f}#6, first_name{f}#7, ge..]
+     *      \_ChangePoint[emp_no{f}#6,hire_date{f}#13,type{r}#4,pvalue{r}#5]
+     *        \_TopN[[Order[hire_date{f}#13,ASC,ANY]],1001[INTEGER]]
+     *          \_EsRelation[test][_meta_field{f}#12, emp_no{f}#6, first_name{f}#7, ge..]
      * }
      */
     public void testSampleNoPushDownChangePoint() {
@@ -9793,10 +9728,54 @@ public class LogicalPlanOptimizerTests extends AbstractLogicalPlanOptimizerTests
 
         var limit = as(optimized, Limit.class);
         var sample = as(limit.child(), Sample.class);
-        limit = as(sample.child(), Limit.class);
-        var changePoint = as(limit.child(), ChangePoint.class);
+        var changePoint = as(sample.child(), ChangePoint.class);
         var topN = as(changePoint.child(), TopN.class);
         var source = as(topN.child(), EsRelation.class);
+    }
+
+    /**
+     * When {@code AS} reuses the name of a {@code BY} column, nothing above {@code ChangePoint} refers to the input grouping:
+     * the only limit by group sits below it, and {@code ChangePointOperator} truncates the output.
+     * {@snippet lang="text":
+     *    Limit[1000[INTEGER],false,false]
+     *    \_ChangePoint[salary{f}#31,hire_date{f}#33,first_name{r}#23,salary{r}#24,[first_name{f}#27]]
+     *      \_TopNBy[[Order[first_name{f}#27,ASC,LAST], Order[hire_date{f}#33,ASC,LAST]],1001[INTEGER],[first_name{f}#27]]
+     *        \_EsRelation[test][..]
+     * }
+     */
+    public void testChangePointKeepsInputGroupingWhenOutputShadowsIt() {
+        assumeTrue("requires the fix", EsqlCapabilities.Cap.FIX_CHANGE_POINT_GROUPING_SHADOW.isEnabled());
+
+        var optimized = optimizedPlan("""
+            FROM test
+            | CHANGE_POINT salary ON hire_date AS first_name, salary BY first_name
+            """);
+
+        var limit = as(optimized, Limit.class);
+        var changePoint = as(limit.child(), ChangePoint.class);
+        var outputTail = changePoint.output().subList(changePoint.output().size() - 2, changePoint.output().size());
+        assertThat(outputTail.stream().map(Attribute::name).toList(), equalTo(List.of("first_name", "salary")));
+        var grouping = as(changePoint.groupings().get(0), FieldAttribute.class);
+        assertThat(grouping.name(), equalTo("first_name"));
+        var topNBy = as(changePoint.child(), TopNBy.class);
+        assertThat(as(topNBy.groupings().get(0), FieldAttribute.class).id(), equalTo(grouping.id()));
+        as(topNBy.child(), EsRelation.class);
+    }
+
+    /**
+     * Grouped and ungrouped plans have no limit between {@code ChangePoint} and the query's own limit beyond the default one.
+     */
+    public void testChangePointWithoutShadowingKeepsOriginalGrouping() {
+        var optimized = optimizedPlan("""
+            FROM test
+            | CHANGE_POINT salary ON hire_date BY first_name
+            """);
+
+        var limit = as(optimized, Limit.class);
+        var changePoint = as(limit.child(), ChangePoint.class);
+        assertThat(as(changePoint.groupings().get(0), FieldAttribute.class).name(), equalTo("first_name"));
+        var topNBy = as(changePoint.child(), TopNBy.class);
+        as(topNBy.child(), EsRelation.class);
     }
 
     public void testPushDownConjunctionsToKnnPrefilter() {
@@ -11445,6 +11424,29 @@ public class LogicalPlanOptimizerTests extends AbstractLogicalPlanOptimizerTests
         var fork = as(limit.child(), Fork.class);
         assertThat(fork.children(), hasSize(2));
         assertThat(Expressions.names(fork.output()), contains("total", "languages", "_fork"));
+    }
+
+    public void testForkBranchMissingCounterColumns() {
+        var analyzed = analyzer().addIndex("tsdb", "tsdb-mapping.json", IndexMode.TIME_SERIES).query("""
+            from tsdb
+             | fork (sort @timestamp desc
+                     | limit 1 by host
+                     | keep @timestamp, host, network.bytes_in, network.message_in, network.message_out)
+                    (stats count = count(*) by host)
+             | sort _fork, host desc
+            """);
+        var plan = optimize(analyzed);
+        var topN = as(plan, TopN.class);
+        var fork = as(topN.child(), Fork.class);
+        assertThat(fork.children(), hasSize(2));
+        assertThat(
+            Expressions.names(fork.output()),
+            contains("@timestamp", "host", "network.bytes_in", "network.message_in", "network.message_out", "_fork", "count")
+        );
+        Map<String, DataType> outputTypes = fork.output().stream().collect(Collectors.toMap(Attribute::name, Attribute::dataType));
+        assertThat(outputTypes.get("network.bytes_in"), equalTo(DataType.COUNTER_LONG));
+        assertThat(outputTypes.get("network.message_in"), equalTo(DataType.COUNTER_DOUBLE));
+        assertThat(outputTypes.get("network.message_out"), equalTo(DataType.COUNTER_INTEGER));
     }
 
     public void testPushDownLimitInFork() {

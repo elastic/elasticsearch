@@ -68,7 +68,7 @@ public abstract sealed class RoutingAllocation permits ImmutableRoutingAllocatio
 
     // Lazily populated from the original per-shard demand and number_of_replicas.
     // This cache is never invalidated since a replacement ClusterInfo does not change the number of replicas for a shard.
-    final Map<ShardId, SearchCopyDemand> perReplicaDemandCache = new ConcurrentHashMap<>();
+    private final SearchCopyDemandResolver searchCopyDemandResolver;
 
     private Map<ShardId, Set<String>> ignoredShardToNodes = null;
 
@@ -107,6 +107,7 @@ public abstract sealed class RoutingAllocation permits ImmutableRoutingAllocatio
         this.preserveDecisionLabels = preserveDecisionLabels;
         this.clusterState = clusterState;
         this.clusterInfo = clusterInfo;
+        this.searchCopyDemandResolver = new SearchCopyDemandResolver(clusterState.metadata(), clusterInfo);
         this.shardSizeInfo = shardSizeInfo;
         this.currentNanoTime = currentNanoTime;
         this.nodeReplacementTargets = nodeReplacementTargets(clusterState);
@@ -253,21 +254,14 @@ public abstract sealed class RoutingAllocation permits ImmutableRoutingAllocatio
         nodeMaxShardWriteLoadProportionCache.remove(nodeId);
     }
 
-    /**
-     * Computes the per-replica share of one shard ({@code perShardDemands / number_of_replicas})
-     * <p>
-     * A shard with no demand entry, an index that is gone, or an index whose {@code number_of_replicas} is below one, returns
-     * {@link SearchCopyDemand#NO_DEMAND}.
-     */
+    /** Resolves search copy demands, bound to this allocation's metadata and original {@link ClusterInfo} */
+    public SearchCopyDemandResolver searchCopyDemandResolver() {
+        return searchCopyDemandResolver;
+    }
+
+    /** See {@link SearchCopyDemandResolver#perReplicaDemand} */
     public SearchCopyDemand perReplicaDemand(ShardId shardId) {
-        final SearchCopyDemand cached = perReplicaDemandCache.get(shardId);
-        if (cached != null) {
-            return cached;
-        }
-        return perReplicaDemandCache.computeIfAbsent(
-            shardId,
-            id -> SearchCopyDemand.perReplicaDemand(metadata(), clusterInfo.getPerShardDemands(), id)
-        );
+        return searchCopyDemandResolver.perReplicaDemand(shardId);
     }
 
     public SnapshotShardSizeInfo snapshotShardSizeInfo() {

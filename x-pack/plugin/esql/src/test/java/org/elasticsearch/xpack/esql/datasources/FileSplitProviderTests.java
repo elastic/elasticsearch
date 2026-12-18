@@ -9496,6 +9496,93 @@ public class FileSplitProviderTests extends ESTestCase {
     }
 
     /**
+     * Unfiltered LIMIT stops async planning once the first file's footer covers {@code rowLimit}
+     * without planning or emitting splits for trailing files.
+     */
+    public void testEagerPlanSplitsAsyncUnfilteredLimitStopsAtDemand() throws Exception {
+        AtomicInteger opened = new AtomicInteger();
+        SplitDiscoveryContext base = rangeAwareContext(12);
+        SplitDiscoveryResult result = discoverAsync(
+            rangeAwareProvider(countingRowCountReader(opened, 100), EsExecutors.DIRECT_EXECUTOR_SERVICE),
+            contextWithLimits(base, 2, 1, false)
+        );
+        assertEquals("dense file 0 covers LIMIT 1; trailing files must emit no splits", 1, result.splits().size());
+        assertEquals(1, opened.get());
+    }
+
+    /**
+     * All-cache-hit filtered LIMIT plans only wave 1 from cached footer ranges and emits whole-file
+     * splits for files at or past {@code planWave}.
+     */
+    public void testEagerPlanSplitsAsyncFilteredLimitWithAllCachedFootersEmitsWholeFileTail() throws Exception {
+        int files = 12;
+        int taskConcurrency = 2;
+        AtomicInteger opened = new AtomicInteger();
+        List<SplitRange> ranges = List.of(new SplitRange(0, 2000, Map.of(SourceStatisticsSerializer.STATS_ROW_COUNT, 100L)));
+        SplitDiscoveryResult result = discoverAsync(
+            rangeAwareProvider(
+                createMockRangeReader(ranges, opened::incrementAndGet, new AtomicInteger(), true),
+                EsExecutors.DIRECT_EXECUTOR_SERVICE
+            ),
+            contextWithFilteredLimit(files, taskConcurrency)
+        );
+        assertEquals("all-cache-hit wave 1 plus whole-file tail must emit one split per file", files, result.splits().size());
+        assertEquals("all files in wave 1 must be satisfied from cachedSplitRanges", 0, opened.get());
+    }
+
+    /**
+     * Guard against pre-filter row counts dropping tail files: even if {@code rowLimit} and
+     * {@code filteredLimit} are both supplied, async discovery matches sync and emits the whole-file tail.
+     */
+    public void testEagerPlanSplitsAsyncFilteredLimitWithRowLimitStillEmitsWholeFileTail() throws Exception {
+        int files = 12;
+        int taskConcurrency = 2;
+        AtomicInteger opened = new AtomicInteger();
+        FileSplitProvider provider = rangeAwareProvider(countingRowCountReader(opened, 100), EsExecutors.DIRECT_EXECUTOR_SERVICE);
+        SplitDiscoveryContext ctx = contextWithLimits(rangeAwareContext(files), taskConcurrency, 1, true);
+        SplitDiscoveryResult sync = provider.discoverSplits(ctx);
+        assertEquals(files, sync.splits().size());
+        assertEquals(taskConcurrency, opened.getAndSet(0));
+        SplitDiscoveryResult async = discoverAsync(provider, ctx);
+        assertEquals(files, async.splits().size());
+        assertEquals(taskConcurrency, opened.get());
+    }
+
+    private static SplitDiscoveryResult discoverAsync(FileSplitProvider provider, SplitDiscoveryContext ctx) throws Exception {
+        PlainActionFuture<SplitDiscoveryResult> future = new PlainActionFuture<>();
+        provider.discoverSplitsAsync(ctx, EsExecutors.DIRECT_EXECUTOR_SERVICE, future);
+        return future.actionGet(30, TimeUnit.SECONDS);
+    }
+
+    private static SplitDiscoveryContext contextWithLimits(
+        SplitDiscoveryContext base,
+        int taskConcurrency,
+        int rowLimit,
+        boolean filteredLimit
+    ) {
+        return new SplitDiscoveryContext(
+            base.metadata(),
+            base.fileList(),
+            base.schemaMap(),
+            base.config(),
+            base.partitionInfo(),
+            base.filterHints(),
+            base.querySchema(),
+            base.unifiedSchema(),
+            base.maxRecordBytes(),
+            base.isCancelled(),
+            base.declaredReadSpec(),
+            base.metadataColumnNames(),
+            base.retainedPartitionKeys(),
+            rowLimit,
+            null,
+            taskConcurrency,
+            TransportVersion.current(),
+            filteredLimit
+        );
+    }
+
+    /**
      * Text has no footer, so the filtered-LIMIT plan wave must not collapse files past
      * {@code taskConcurrency} into whole-file splits. Each CSV file large enough to range-split
      * still produces record-aligned macro splits: sequential {@code executor == null},

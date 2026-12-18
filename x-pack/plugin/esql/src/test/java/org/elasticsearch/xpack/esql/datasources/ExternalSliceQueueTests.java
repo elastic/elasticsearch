@@ -615,6 +615,29 @@ public class ExternalSliceQueueTests extends ESTestCase {
         assertNotNull(queue.nextSplit());
     }
 
+    public void testPrefetchCircuitBreakerTripSkipsSpeculativelyAndRefillsOnDemand() {
+        ExternalSliceQueue queue = new ExternalSliceQueue(List.of(fileSplit("s3://bucket/page-0.csv")), continuation("tok-1"), 1, 0);
+        AtomicInteger refillLists = new AtomicInteger();
+        queue.setRefill((cont, cancelled, listener) -> {
+            refillLists.incrementAndGet();
+            listener.onResponse(pageOf("s3://bucket/page-1.csv", null));
+        });
+        setPrefetch(
+            queue,
+            (cont, cancelled, listener) -> listener.onFailure(
+                new CircuitBreakingException("test", 2, 1, CircuitBreaker.Durability.TRANSIENT)
+            )
+        );
+        queue.setPlanPage((page, cont, cancelled, listener) -> fail("aborted prefetch must not plan"));
+        queue.kickPrefetch();
+        assertFalse(queue.isPrefetchInFlight());
+        assertNotNull(queue.nextSplit());
+        assertTrue(queue.refill(() -> false).isDone());
+        assertEquals(1, refillLists.get());
+        assertNotNull(queue.nextSplit());
+        assertNull(queue.nextSplit());
+    }
+
     public void testLastPageDoesNotPrefetch() {
         ExternalSliceQueue queue = new ExternalSliceQueue(List.of(), continuation("tok-1"));
         queue.setRefill((cont, cancelled, listener) -> listener.onResponse(pageOf("s3://bucket/b.csv", null)));

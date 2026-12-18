@@ -16,6 +16,23 @@ A shard in Elasticsearch is a Lucene index, and a Lucene index is broken down in
 The merge process uses auto-throttling to balance the use of hardware resources between merging and other activities like search.
 
 
+## Merge policy [merge-policy]
+
+$$$index-merge-policy-type$$$
+
+`index.merge.policy.type` {applies_to}`serverless: all`
+:   ([Dynamic](/reference/elasticsearch/index-settings/index-modules.md#dynamic-index-settings), string) How segments are selected for merging. Changes take effect the next time the shard starts.
+
+    `unset` (default)
+    :   * {applies_to}`stack: ga 9.7+` {applies_to}`serverless: ga` `time_based` for data streams and the `time_series`, `logsdb`, and `logsdb_columnar` index modes, otherwise `tiered`. Only applies to new indices.
+        * {applies_to}`stack: ga 9.0-9.6` `time_based` for indices with a `@timestamp` field, otherwise `tiered`.
+
+    `tiered`
+    :   Best for indices with frequent updates or deletes.
+
+    `time_based`
+    :   Best for append-mostly data indexed in time order.
+
 ## Merge scheduling [merge-scheduling]
 
 The merge scheduler controls the execution of merge operations when they are needed.

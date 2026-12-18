@@ -24,6 +24,8 @@ import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.core.TimeValue;
+import org.elasticsearch.index.IndexMode;
+import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.search.SearchHit;
 import org.elasticsearch.search.builder.PointInTimeBuilder;
 import org.elasticsearch.search.sort.ShardDocSortField;
@@ -36,6 +38,7 @@ import java.io.IOException;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 import java.util.concurrent.ExecutionException;
 
 import static org.elasticsearch.index.query.QueryBuilders.matchAllQuery;
@@ -63,6 +66,10 @@ public class SearchSliceIT extends ESIntegTestCase {
                 .startObject("invalid_random_int")
                 .field("type", "integer")
                 .field("doc_values", "false")
+                .endObject()
+                .startObject("random_int_alias")
+                .field("type", "alias")
+                .field("path", "random_int")
                 .endObject()
                 .endObject()
                 .endObject()
@@ -263,6 +270,85 @@ public class SearchSliceIT extends ESIntegTestCase {
         assertThat(totalResults, equalTo(numDocs));
         assertThat(keys.size(), equalTo(numDocs));
         assertThat(new HashSet<>(keys).size(), equalTo(numDocs));
+    }
+
+    /** A slice on a field alias reads the concrete field's doc values, so each slice holds the same documents as on the concrete field. */
+    public void testFieldAlias() throws Exception {
+        int numShards = randomIntBetween(1, 7);
+        int numDocs = randomIntBetween(100, 1000);
+        setupIndex(numDocs, numShards);
+        // With max <= numShards, no shard gets more than one slice and the doc values are never read.
+        int max = randomIntBetween(numShards + 1, numShards * 3);
+        OpenPointInTimeRequest request = new OpenPointInTimeRequest("test").keepAlive(TimeValue.timeValueSeconds(10));
+        BytesReference pointInTimeId = client().execute(TransportOpenPointInTimeAction.TYPE, request).actionGet().getPointInTimeId();
+        try {
+            for (int id = 0; id < max; id++) {
+                assertThat(
+                    sliceIds("random_int_alias", id, max, pointInTimeId, numDocs),
+                    equalTo(sliceIds("random_int", id, max, pointInTimeId, numDocs))
+                );
+            }
+        } finally {
+            client().execute(TransportClosePointInTimeAction.TYPE, new ClosePointInTimeRequest(pointInTimeId)).actionGet();
+        }
+    }
+
+    private Set<String> sliceIds(String field, int id, int max, BytesReference pointInTimeId, int numDocs) {
+        Set<String> ids = new HashSet<>();
+        assertResponse(
+            prepareSearch().slice(new SliceBuilder(field, id, max))
+                .setPointInTime(new PointInTimeBuilder(pointInTimeId))
+                .addSort(SortBuilders.fieldSort(ShardDocSortField.NAME))
+                .setSize(numDocs),
+            response -> {
+                for (SearchHit hit : response.getHits().getHits()) {
+                    ids.add(hit.getId());
+                }
+            }
+        );
+        return ids;
+    }
+
+    /** A {@code long} the ColumNAR codec stores as binary doc values slices over scroll and a PIT as it does as {@code SORTED_NUMERIC}. */
+    public void testBinaryNumericDocValues() throws Exception {
+        assumeTrue("binary numeric doc values are behind a feature flag", IndexSettings.BINARY_NUMERIC_DOC_VALUES_FEATURE_FLAG.isEnabled());
+        int numShards = randomIntBetween(1, 7);
+        int numDocs = randomIntBetween(100, 1000);
+        assertAcked(
+            indicesAdmin().prepareCreate("columnar")
+                .setSettings(
+                    Settings.builder()
+                        .put("number_of_shards", numShards)
+                        .put("index.mode", IndexMode.COLUMNAR.getName())
+                        .put(IndexSettings.BINARY_NUMERIC_DOC_VALUES_ENABLED_SETTING.getKey(), true)
+                        .put("index.max_slices_per_scroll", 10000)
+                )
+                .setMapping("long_field", "type=long")
+        );
+        ensureGreen();
+        List<IndexRequestBuilder> requests = new ArrayList<>();
+        for (int i = 0; i < numDocs; i++) {
+            long value = randomLong();
+            // [v, v] makes the column multi-valued, yet still puts the document in a single slice.
+            requests.add(prepareIndex("columnar").setSource("long_field", randomBoolean() ? value : List.of(value, value)));
+        }
+        indexRandom(true, requests);
+        // With max <= numShards, no shard gets more than one slice and the doc values are never read.
+        int max = randomIntBetween(numShards + 1, numShards * 3);
+
+        SearchRequestBuilder scroll = prepareSearch("columnar").setQuery(matchAllQuery())
+            .setScroll(TimeValue.timeValueSeconds(10))
+            .setSize(randomIntBetween(10, 100))
+            .addSort(SortBuilders.fieldSort("_doc"));
+        assertSearchSlicesWithScroll(scroll, "long_field", max, numDocs);
+
+        OpenPointInTimeRequest request = new OpenPointInTimeRequest("columnar").keepAlive(TimeValue.timeValueSeconds(10));
+        BytesReference pointInTimeId = client().execute(TransportOpenPointInTimeAction.TYPE, request).actionGet().getPointInTimeId();
+        try {
+            assertSearchSlicesWithPointInTime("long_field", ShardDocSortField.NAME, pointInTimeId, max, numDocs);
+        } finally {
+            client().execute(TransportClosePointInTimeAction.TYPE, new ClosePointInTimeRequest(pointInTimeId)).actionGet();
+        }
     }
 
     public void testInvalidFields() throws Exception {

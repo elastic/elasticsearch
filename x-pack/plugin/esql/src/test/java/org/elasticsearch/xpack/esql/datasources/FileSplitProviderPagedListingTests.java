@@ -282,14 +282,14 @@ public class FileSplitProviderPagedListingTests extends ESTestCase {
                 "complete Phase-1 listing on " + ext + " must stay eager",
                 provider.listingShapeAllowsPaging(rangeAwareContext(pattern, complete, FFW, true).withPagedListing(true))
             );
-            assertFalse(
-                "reducing scan on " + ext + " must stay eager",
+            assertTrue(
+                "reducing scan on " + ext + " must page",
                 provider.listingShapeAllowsPaging(
                     rangeAwareContext(pattern, truncated, FFW, false).withPagedListing(true).withReducingScan(true)
                 )
             );
-            assertFalse(
-                "reducing scan with filteredLimit=true on " + ext + " must stay eager",
+            assertTrue(
+                "reducing scan with filteredLimit=true on " + ext + " must page",
                 provider.listingShapeAllowsPaging(
                     rangeAwareContext(pattern, truncated, FFW, true).withPagedListing(true).withReducingScan(true)
                 )
@@ -5328,17 +5328,7 @@ public class FileSplitProviderPagedListingTests extends ESTestCase {
         ListingWalkHarness harness = new ListingWalkHarness(files, 4);
         CountDownLatch bothEntered = new CountDownLatch(2);
         AtomicBoolean timedOut = new AtomicBoolean(false);
-        RangeAwareFormatReader barrierReader = barrierRangeReader(() -> {
-            bothEntered.countDown();
-            try {
-                if (bothEntered.await(3, TimeUnit.SECONDS) == false) {
-                    timedOut.set(true);
-                }
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-                timedOut.set(true);
-            }
-        });
+        RangeAwareFormatReader barrierReader = parallelBarrierReader(bothEntered, timedOut);
         ExecutorService io = Executors.newFixedThreadPool(2);
         try (StorageProviderRegistry reg = registry(harness)) {
             FileSplitProvider fsp = warmProvider(reg, null, parquetFormats(barrierReader), FileSplitProvider.DEFAULT_TARGET_SPLIT_SIZE);
@@ -6569,8 +6559,11 @@ public class FileSplitProviderPagedListingTests extends ESTestCase {
                         }
                     }
                     assertTrue("close throw must attach as suppressed", foundCloseSuppressed);
-                    assertEquals(0L, run.held());
-                    assertEquals(0L, breaker.getUsed());
+                    // The part=1 slot lists in parallel and close does not wait for it, so its page refunds after the failure.
+                    assertBusy(() -> {
+                        assertEquals(0L, run.held());
+                        assertEquals(0L, breaker.getUsed());
+                    });
                 } finally {
                     Releasables.close(run, res);
                 }
@@ -7133,8 +7126,8 @@ public class FileSplitProviderPagedListingTests extends ESTestCase {
             List.of(regionEq)
         ).withPagedListing(true);
         assertTrue("non-reducing range-aware parquet with single-prefix rewrite hint must page", fsp.listingShapeAllowsPaging(pqCtx));
-        assertFalse(
-            "reducing range-aware parquet with rewrite hints stays eager",
+        assertTrue(
+            "reducing range-aware parquet with single-prefix rewrite hint must page",
             fsp.listingShapeAllowsPaging(pqCtx.withReducingScan(true))
         );
     }
@@ -7878,7 +7871,23 @@ public class FileSplitProviderPagedListingTests extends ESTestCase {
         PlanningMemory memory,
         int taskConcurrency
     ) {
-        SplitDiscoveryContext base = rangeAwareContext(pattern, GlobExpander.truncatedFileListOf(List.of(sampleEntry), pattern), FFW, true);
+        return parquetPagedContext(pattern, sampleEntry, isCancelled, memory, taskConcurrency, true);
+    }
+
+    private static SplitDiscoveryContext parquetPagedContext(
+        String pattern,
+        StorageEntry sampleEntry,
+        java.util.function.BooleanSupplier isCancelled,
+        PlanningMemory memory,
+        int taskConcurrency,
+        boolean filteredLimit
+    ) {
+        SplitDiscoveryContext base = rangeAwareContext(
+            pattern,
+            GlobExpander.truncatedFileListOf(List.of(sampleEntry), pattern),
+            FFW,
+            filteredLimit
+        );
         return new SplitDiscoveryContext(
             new SimpleSourceMetadata(List.of(), "parquet", pattern),
             base.fileList(),
@@ -7897,7 +7906,7 @@ public class FileSplitProviderPagedListingTests extends ESTestCase {
             null,
             taskConcurrency,
             TransportVersion.current(),
-            true
+            filteredLimit
         ).withPagedListing(true).withLive(isCancelled, memory);
     }
 
@@ -7928,6 +7937,20 @@ public class FileSplitProviderPagedListingTests extends ESTestCase {
                 }
             }
         };
+    }
+
+    private static RangeAwareFormatReader parallelBarrierReader(CountDownLatch entered, AtomicBoolean timedOut) {
+        return barrierRangeReader(() -> {
+            entered.countDown();
+            try {
+                if (entered.await(3, TimeUnit.SECONDS) == false) {
+                    timedOut.set(true);
+                }
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                timedOut.set(true);
+            }
+        });
     }
 
     private static RangeAwareFormatReader barrierRangeReader(Runnable onDiscover) {
@@ -7996,6 +8019,45 @@ public class FileSplitProviderPagedListingTests extends ESTestCase {
         };
     }
 
+    public void testParquetReducingScanPagesViaPlanSplitsAsyncWithBoundedMemory() throws Exception {
+        String parquetPattern = "s3://bucket/logs/*.parquet";
+        List<StorageEntry> files = List.of(
+            entry("s3://bucket/logs/part-0.parquet"),
+            entry("s3://bucket/logs/part-1.parquet"),
+            entry("s3://bucket/logs/part-2.parquet"),
+            entry("s3://bucket/logs/part-3.parquet")
+        );
+        ListingWalkHarness harness = new ListingWalkHarness(files, 2);
+        LimitedBreaker breaker = new LimitedBreaker("test", ByteSizeValue.ofBytes(1024L * 1024L));
+        ExternalPlanningReservation reservation = new ExternalPlanningReservation(breaker);
+        ExternalPlanningReservation.Run run = reservation.openRun();
+        List<AtomicInteger> releaseCounts = Collections.synchronizedList(new ArrayList<>());
+        PlanningMemory countingMemory = trackingPageMemory(run, releaseCounts, new AtomicInteger());
+        CountDownLatch bothEntered = new CountDownLatch(2);
+        AtomicBoolean timedOut = new AtomicBoolean(false);
+        RangeAwareFormatReader barrierReader = parallelBarrierReader(bothEntered, timedOut);
+        ExecutorService io = Executors.newFixedThreadPool(2);
+        try (StorageProviderRegistry reg = registry(harness)) {
+            FileSplitProvider fsp = warmProvider(reg, null, parquetFormats(barrierReader), FileSplitProvider.DEFAULT_TARGET_SPLIT_SIZE);
+            SplitDiscoveryContext ctx = parquetPagedContext(parquetPattern, files.get(0), () -> false, countingMemory, 2, false)
+                .withReducingScan(true);
+
+            SplitDiscoveryResult page1 = discoverAsync(fsp, ctx, io);
+            assertFalse("reducer must plan page files in parallel without serial deadlock", timedOut.get());
+            assertEquals(0, bothEntered.getCount());
+            assertNotNull("Parquet coordinator reducer must page", page1.resume());
+            assertEquals(1, harness.listObjectPages());
+            assertEquals(2, page1.splits().size());
+            assertTrue("page 1 reservation must be held before release", run.held() > 0);
+            Releasables.close(page1.planningReservation());
+            assertEquals("closing page 1 reservation must drop held to 0", 0L, run.held());
+            assertEquals(0L, breaker.getUsed());
+        } finally {
+            Releasables.close(run, reservation);
+            terminate(io);
+        }
+    }
+
     public void testParquetAndOrcSafeLimitShapesPageAndDropResumeOnCoveredPageOne() throws Exception {
         ExecutorService io = Executors.newFixedThreadPool(2);
         try {
@@ -8030,10 +8092,14 @@ public class FileSplitProviderPagedListingTests extends ESTestCase {
                     assertEquals(0L, run.held());
                     assertEquals(0L, breaker.getUsed());
 
+                    // The second footer is opened only if its gather slot starts before the first covers the LIMIT, and the
+                    // reader has no footer cache, so each run may plan one or two files independently.
+                    int openedBeforeWarm = opened.get();
                     SplitDiscoveryResult warm = discoverAsync(fsp, limitCtx, io);
                     assertNull(format + " warm covered Page 1 must drop ListingResume", warm.resume());
                     assertEquals(1, harness.listObjectPages());
-                    assertEquals(cold.splits().size(), warm.splits().size());
+                    assertTrue(warm.splits().size() >= 1 && warm.splits().size() <= 2);
+                    assertEquals(warm.splits().size(), opened.get() - openedBeforeWarm);
                     Releasables.close(warm.planningReservation());
                     assertEquals("warm CachedListingPager fanOut must close with zero leaked reservations", 0L, run.held());
                     assertEquals(0L, breaker.getUsed());
@@ -8191,6 +8257,94 @@ public class FileSplitProviderPagedListingTests extends ESTestCase {
             }
         } finally {
             Releasables.close(run, reservation);
+            terminate(io);
+        }
+    }
+
+    public void testWarmCachedListingPagerConcurrentCloseDuringDemandRefill() throws Exception {
+        List<StorageEntry> files = csvFiles(1505);
+        ListingWalkHarness harness = new ListingWalkHarness(files, 10);
+        Settings largeCacheSettings = Settings.builder()
+            .put("esql.external.cache.enabled", true)
+            .put("esql.external.cache.size", "32mb")
+            .put("esql.external.cache.listing.ttl", "5m")
+            .build();
+        ExecutorService io = Executors.newFixedThreadPool(2);
+        try {
+            withCachedEnv(largeCacheSettings, harness, (cache, reg, fsp) -> {
+                ListingCacheKey key = defaultPrefixKey();
+                long gen = cache.captureListingGeneration(key);
+                assertTrue(cache.publishPrefixListingIfLonger(key, files.subList(0, 1500), "1500", 1500, gen) > 0);
+                SplitDiscoveryContext page1Ctx = reducingPagedContext(PATTERN);
+
+                // 1. Pager closed right after initial throwIfCancelled returns false (TOCTOU before snapshot check).
+                SplitDiscoveryResult page1 = discoverAsync(fsp, page1Ctx, io);
+                assertNotNull(page1.resume());
+                assertNotNull(page1.resume().fanOut());
+                AtomicBoolean firstCancelRead = new AtomicBoolean(true);
+                PlainActionFuture<FileSplitProvider.ListedPage> beforeFuture = new PlainActionFuture<>();
+                fsp.listListingPageAsync(page1Ctx.withResume(page1.resume()).withLive(() -> {
+                    if (firstCancelRead.compareAndSet(true, false)) {
+                        Releasables.close(page1.resume().fanOut());
+                        return false;
+                    }
+                    return true;
+                }, PlanningMemory.NONE), -1, io, null, null, beforeFuture);
+                Exception beforeErr = expectThrows(Exception.class, () -> beforeFuture.actionGet(10, TimeUnit.SECONDS));
+                assertNotNull(
+                    "cancelled concurrent pager close before reserve must surface TaskCancelledException",
+                    ExceptionsHelper.unwrap(beforeErr, TaskCancelledException.class)
+                );
+                Releasables.close(page1.planningReservation());
+
+                // 2. Pager closed concurrently during reservePage with cancellation throws TaskCancelledException.
+                SplitDiscoveryResult page1Mid = discoverAsync(fsp, page1Ctx, io);
+                assertNotNull(page1Mid.resume());
+                AtomicBoolean cancelledMid = new AtomicBoolean(false);
+                PlanningMemory closeDuringReserve = new PlanningMemory() {
+                    @Override
+                    public void reserve(long bytes) {}
+
+                    @Override
+                    public Releasable reservePage(long bytes) {
+                        cancelledMid.set(true);
+                        Releasables.close(page1Mid.resume().fanOut());
+                        return () -> {};
+                    }
+                };
+                PlainActionFuture<FileSplitProvider.ListedPage> midFuture = new PlainActionFuture<>();
+                fsp.listListingPageAsync(
+                    page1Ctx.withResume(page1Mid.resume()).withLive(cancelledMid::get, closeDuringReserve),
+                    -1,
+                    io,
+                    null,
+                    null,
+                    midFuture
+                );
+                Exception midErr = expectThrows(Exception.class, () -> midFuture.actionGet(10, TimeUnit.SECONDS));
+                assertNotNull(
+                    "cancelled concurrent pager close mid-reserve must surface TaskCancelledException",
+                    ExceptionsHelper.unwrap(midErr, TaskCancelledException.class)
+                );
+                Releasables.close(page1Mid.planningReservation());
+
+                // 3. Genuine uncancelled misuse of a closed pager still surfaces IllegalStateException.
+                PlainActionFuture<FileSplitProvider.ListedPage> misuseFuture = new PlainActionFuture<>();
+                fsp.listListingPageAsync(
+                    page1Ctx.withResume(page1Mid.resume()).withLive(() -> false, PlanningMemory.NONE),
+                    -1,
+                    io,
+                    null,
+                    null,
+                    misuseFuture
+                );
+                IllegalStateException misuse = expectThrows(
+                    IllegalStateException.class,
+                    () -> misuseFuture.actionGet(10, TimeUnit.SECONDS)
+                );
+                assertTrue(misuse.getMessage().contains("cached listing pager closed"));
+            });
+        } finally {
             terminate(io);
         }
     }

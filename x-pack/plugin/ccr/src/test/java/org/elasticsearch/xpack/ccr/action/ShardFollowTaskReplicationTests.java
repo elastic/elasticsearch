@@ -47,6 +47,7 @@ import org.elasticsearch.index.shard.ShardId;
 import org.elasticsearch.index.store.Store;
 import org.elasticsearch.index.store.StoreFileMetadata;
 import org.elasticsearch.index.translog.Translog;
+import org.elasticsearch.indices.recovery.RecoverySettings;
 import org.elasticsearch.indices.recovery.RecoveryState;
 import org.elasticsearch.indices.recovery.RecoveryTarget;
 import org.elasticsearch.repositories.IndexId;
@@ -386,7 +387,8 @@ public class ShardFollowTaskReplicationTests extends ESIndexLevelReplicationTest
                         fromSeqNo,
                         numOps,
                         leadingPrimary.getHistoryUUID(),
-                        ByteSizeValue.of(Long.MAX_VALUE, ByteSizeUnit.BYTES)
+                        ByteSizeValue.of(Long.MAX_VALUE, ByteSizeUnit.BYTES),
+                        RecoverySettings.DEFAULT_MAX_PRELOADED_SOURCE_SIZE.getBytes()
                     );
 
                     IndexShard followingPrimary = followerGroup.getPrimary();
@@ -632,7 +634,8 @@ public class ShardFollowTaskReplicationTests extends ESIndexLevelReplicationTest
                     false,
                     randomBoolean(),
                     randomBoolean(),
-                    randomLongBetween(1, ByteSizeValue.ofMb(32).getBytes())
+                    randomLongBetween(1, ByteSizeValue.ofMb(32).getBytes()),
+                    RecoverySettings.DEFAULT_MAX_PRELOADED_SOURCE_SIZE.getBytes()
                 )
         ) {
             Translog.Operation op;
@@ -659,7 +662,8 @@ public class ShardFollowTaskReplicationTests extends ESIndexLevelReplicationTest
                     false,
                     randomBoolean(),
                     randomBoolean(),
-                    randomLongBetween(1, ByteSizeValue.ofMb(32).getBytes())
+                    randomLongBetween(1, ByteSizeValue.ofMb(32).getBytes()),
+                    RecoverySettings.DEFAULT_MAX_PRELOADED_SOURCE_SIZE.getBytes()
                 )
             ) {
                 Translog.Operation op;
@@ -883,7 +887,8 @@ public class ShardFollowTaskReplicationTests extends ESIndexLevelReplicationTest
                             from,
                             maxOperationCount,
                             recordedLeaderIndexHistoryUUID,
-                            params.getMaxReadRequestSize()
+                            params.getMaxReadRequestSize(),
+                            RecoverySettings.DEFAULT_MAX_PRELOADED_SOURCE_SIZE.getBytes()
                         );
                         // hard code mapping version; this is ok, as mapping updates are not tested here
                         final ShardChangesAction.Response response = new ShardChangesAction.Response(

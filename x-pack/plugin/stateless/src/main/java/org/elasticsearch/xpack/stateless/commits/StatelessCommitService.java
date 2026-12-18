@@ -1688,13 +1688,15 @@ public class StatelessCommitService extends AbstractLifecycleComponent implement
          */
         private long latestReleasedForNextUploadCcGeneration = -1L;
         /**
-         * Listeners notified when the BCC is fully uploaded, including copies to any split targets.
+         *  Listeners notified when the BCC is fully uploaded: durable in this shard's object store and, if it had split
+         *  targets when it was uploaded, copied to them. During a split, commits up to the bulk-copy cutoff reach the target
+         *  through {@code SplitSourceService}'s bulk copy, which these listeners do not track.
          * This is the externally-visible "uploaded" event. See {@link #addListenerForUploadedGeneration}.
          */
         private List<Tuple<Long, ActionListener<Void>>> generationListeners = null;
         /**
          * The highest CC generation for which the upload is fully complete (local upload + copies to
-         * split targets). Updated by {@link #fireUploadedGenerationListeners}.
+         * split targets where relevant). Updated by {@link #fireUploadedGenerationListeners}.
          */
         private long latestFullyUploadedCcGeneration = -1L;
         private List<Consumer<UploadedBccInfo>> uploadedBccConsumers = null;

@@ -177,7 +177,7 @@ public class DatasetExpansionChainTests extends AbstractLogicalPlanOptimizerTest
             id,
             new ReferenceAttribute(Source.EMPTY, "c", DataType.KEYWORD)
         );
-        assertEquals(List.of("[COMPLETION c = id] cannot run after [NESTED_EXPAND items] on a dataset"), refusals(completion));
+        assertEquals(List.of("[COMPLETION c = id] after [NESTED_EXPAND items] over a dataset is not supported yet"), refusals(completion));
         LogicalPlan rerank = new Rerank(
             new Source(1, 52, "RERANK \"q\" ON id"),
             expanded,
@@ -187,7 +187,7 @@ public class DatasetExpansionChainTests extends AbstractLogicalPlanOptimizerTest
             List.of(new Alias(Source.EMPTY, "id", id)),
             new ReferenceAttribute(Source.EMPTY, "_score", DataType.DOUBLE)
         );
-        assertEquals(List.of("[RERANK \"q\" ON id] cannot run after [NESTED_EXPAND items] on a dataset"), refusals(rerank));
+        assertEquals(List.of("[RERANK \"q\" ON id] after [NESTED_EXPAND items] over a dataset is not supported yet"), refusals(rerank));
         // Without the expansion below, neither is refused here
         LogicalPlan plain = analyze("FROM ds | KEEP id | LIMIT 5");
         assertEquals(List.of(), refusals(completion.replaceChildrenSameSize(List.of(plain))));

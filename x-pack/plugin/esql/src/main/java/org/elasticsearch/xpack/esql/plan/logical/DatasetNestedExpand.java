@@ -116,7 +116,12 @@ public final class DatasetNestedExpand extends AbstractNestedExpand {
                 List<DatasetNestedExpand> below = inference.child().collect(DatasetNestedExpand.class);
                 if (below.isEmpty() == false) {
                     failures.add(
-                        fail(inference, "[{}] cannot run after [{}] on a dataset", inference.sourceText(), below.getFirst().sourceText())
+                        fail(
+                            inference,
+                            "[{}] after [{}] over a dataset is not supported yet",
+                            inference.sourceText(),
+                            below.getFirst().sourceText()
+                        )
                     );
                 }
             }

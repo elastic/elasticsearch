@@ -21,6 +21,7 @@ import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.EsField;
 import org.elasticsearch.xpack.esql.datasources.DeclaredReadSpec;
+import org.elasticsearch.xpack.esql.datasources.ExpandedColumns;
 import org.elasticsearch.xpack.esql.datasources.ListingContinuation;
 import org.elasticsearch.xpack.esql.datasources.PagedStatsFoldSpec;
 import org.elasticsearch.xpack.esql.datasources.PartitionMetadata;
@@ -569,6 +570,14 @@ public class ExternalSourceExecTests extends ESTestCase {
         ExternalSourceExec expanding = plainScan().withExpandedColumns(List.of(ITEMS));
         IllegalStateException e = expectThrows(IllegalStateException.class, () -> expanding.writeTo(new BytesStreamOutput()));
         assertEquals("a scan that expands [items] cannot be sent to another node", e.getMessage());
+    }
+
+    /** Only a name below a column to expand is below it; the column itself is not. */
+    public void testIsBelowLeavesOutTheColumnItself() {
+        assertTrue(ExpandedColumns.isBelow(List.of(ITEMS), "items.qty", Map.of()));
+        assertFalse(ExpandedColumns.isBelow(List.of(ITEMS), "items", Map.of()));
+        assertFalse(ExpandedColumns.isBelow(List.of(ITEMS), "items_total", Map.of()));
+        assertTrue("by its name in the file", ExpandedColumns.isBelow(List.of(ITEMS), "basket.qty", Map.of("basket.qty", "items.qty")));
     }
 
     public void testIsExpandedColumnOrBelow() {

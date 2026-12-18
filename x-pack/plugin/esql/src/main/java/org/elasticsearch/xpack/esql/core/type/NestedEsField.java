@@ -17,8 +17,8 @@ import java.util.SortedMap;
 import java.util.TreeMap;
 
 /**
- * The field of the parent of an index's nested objects, which holds the fields of one nested object. They are kept apart from
- * the properties, which are the fields of the parent documents that are named under the parent.
+ * The field of the parent of an index's nested objects, of the {@link DataType#NESTED} type, which holds the fields of one nested
+ * object. They are kept apart from the properties, which are the fields of the parent documents that are named under the parent.
  * <p>
  * It is written as the {@link EsField} it extends: a plan read back from the wire has that field, without the nested fields.
  */
@@ -40,6 +40,8 @@ public final class NestedEsField extends EsField implements ChildTypes {
             field.isPassthrough(),
             field.isStaticallySingleValued()
         );
+        assert field.getDataType() == DataType.NESTED
+            : "the parent of nested objects has the nested type, not [" + field.getDataType() + "]";
         this.nestedFields = nestedFields;
     }
 

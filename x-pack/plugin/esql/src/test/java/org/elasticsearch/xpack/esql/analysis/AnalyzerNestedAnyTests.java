@@ -70,7 +70,7 @@ public class AnalyzerNestedAnyTests extends AnalyzerTestCase {
     }
 
     public void testWhereBindsToANestedPredicate() {
-        LogicalPlan plan = nestedAnalyzer().query("FROM ne | WHERE NESTED_ANY(items.sku == \"a\")");
+        LogicalPlan plan = nestedAnalyzer().statement("FROM ne | WHERE NESTED_ANY(items.sku == \"a\")");
         NestedPredicate predicate = predicate(plan);
         assertThat(predicate.path(), equalTo("items"));
         assertThat(predicate.dataType(), equalTo(DataType.BOOLEAN));
@@ -78,14 +78,14 @@ public class AnalyzerNestedAnyTests extends AnalyzerTestCase {
     }
 
     public void testEvalBindsToABooleanColumn() {
-        LogicalPlan plan = nestedAnalyzer().query("FROM ne | EVAL hit = NESTED_ANY(items.qty > 1) | KEEP id, hit");
+        LogicalPlan plan = nestedAnalyzer().statement("FROM ne | EVAL hit = NESTED_ANY(items.qty > 1) | KEEP id, hit");
         assertThat(names(plan.output()), contains("id", "hit"));
         assertThat(types(plan.output()), contains(DataType.KEYWORD, DataType.BOOLEAN));
         assertThat(predicate(plan).path(), equalTo("items"));
     }
 
     public void testOutputHasNoNestedScope() {
-        LogicalPlan plan = nestedAnalyzer().query("FROM ne | WHERE NESTED_ANY(items.sku == \"a\")");
+        LogicalPlan plan = nestedAnalyzer().statement("FROM ne | WHERE NESTED_ANY(items.sku == \"a\")");
         assertThat(names(plan.output()), hasItems("id"));
         assertThat(names(plan.output()), everyItem(not(startsWith(NestedScopeField.PREFIX))));
         plan.forEachDown(
@@ -148,17 +148,17 @@ public class AnalyzerNestedAnyTests extends AnalyzerTestCase {
     }
 
     public void testCollectionFormBindsToANestedPredicate() {
-        LogicalPlan plan = nestedAnalyzer().query("FROM ne | EVAL hit = NESTED_ANY(items, true) | KEEP id, hit");
+        LogicalPlan plan = nestedAnalyzer().statement("FROM ne | EVAL hit = NESTED_ANY(items, true) | KEEP id, hit");
         assertThat(predicate(plan).path(), equalTo("items"));
     }
 
     public void testCollectionFormWithAPredicateOverTheCollection() {
-        LogicalPlan plan = nestedAnalyzer().query("FROM ne | WHERE NESTED_ANY(items, items.sku == \"a\")");
+        LogicalPlan plan = nestedAnalyzer().statement("FROM ne | WHERE NESTED_ANY(items, items.sku == \"a\")");
         assertThat(predicate(plan).path(), equalTo("items"));
     }
 
     public void testSeveralCallsOverDifferentCollections() {
-        LogicalPlan plan = nestedAnalyzer().query("FROM ne | WHERE NESTED_ANY(items.sku == \"a\") AND NESTED_ANY(events.start > 1)");
+        LogicalPlan plan = nestedAnalyzer().statement("FROM ne | WHERE NESTED_ANY(items.sku == \"a\") AND NESTED_ANY(events.start > 1)");
         List<String> paths = new ArrayList<>();
         plan.forEachExpressionDown(NestedPredicate.class, p -> paths.add(p.path()));
         assertThat(paths, contains("items", "events"));
@@ -424,41 +424,41 @@ public class AnalyzerNestedAnyTests extends AnalyzerTestCase {
 
     public void testParentColumnBesideTheCallIsNotInTheBody() {
         NestedPredicate predicate = predicate(
-            nestedAnalyzer().query("FROM ne | WHERE id == \"1\" AND NESTED_ANY(items.sku == \"a\") | LIMIT 10")
+            nestedAnalyzer().statement("FROM ne | WHERE id == \"1\" AND NESTED_ANY(items.sku == \"a\") | LIMIT 10")
         );
         assertThat(predicate.inputs(), hasSize(1));
     }
 
-    public void testEvalColumnNamedLikeAChildReplacesIt() {
-        nestedAnalyzer().error(
-            "FROM ne | EVAL items.sku = \"z\" | WHERE NESTED_ANY(items.sku == \"z\")",
-            containsString("NESTED_ANY cannot use [items.sku]: a column of that name replaces it here")
+    public void testEvalColumnNamedLikeAChildDoesNotReplaceIt() {
+        assertThat(
+            predicate(nestedAnalyzer().statement("FROM ne | EVAL items.sku = \"z\" | WHERE NESTED_ANY(items.sku == \"z\")")).path(),
+            equalTo("items")
         );
     }
 
-    public void testRenamedColumnNamedLikeAChildReplacesIt() {
-        nestedAnalyzer().error(
-            "FROM ne | RENAME id AS items.sku | WHERE NESTED_ANY(items.sku == \"a\")",
-            containsString("NESTED_ANY cannot use [items.sku]: a column of that name replaces it here")
+    public void testRenamedColumnNamedLikeAChildDoesNotReplaceIt() {
+        assertThat(
+            predicate(nestedAnalyzer().statement("FROM ne | RENAME id AS items.sku | WHERE NESTED_ANY(items.sku == \"a\")")).path(),
+            equalTo("items")
         );
     }
 
-    public void testEvalColumnNamedLikeAChildInTheEvalForm() {
-        nestedAnalyzer().error(
-            "FROM ne | EVAL items.qty = 1 | EVAL h = NESTED_ANY(items.qty > 0)",
-            containsString("NESTED_ANY cannot use [items.qty]: a column of that name replaces it here")
+    public void testEvalColumnNamedLikeAChildDoesNotReplaceItInTheEvalForm() {
+        assertThat(
+            predicate(nestedAnalyzer().statement("FROM ne | EVAL items.qty = 1 | EVAL h = NESTED_ANY(items.qty > 0) | KEEP id, h")).path(),
+            equalTo("items")
         );
     }
 
     public void testColumnWithAnotherNameDoesNotReplaceTheChild() {
         NestedPredicate predicate = predicate(
-            nestedAnalyzer().query("FROM ne | EVAL sku = \"z\" | WHERE NESTED_ANY(items.sku == \"a\") | LIMIT 10")
+            nestedAnalyzer().statement("FROM ne | EVAL sku = \"z\" | WHERE NESTED_ANY(items.sku == \"a\") | LIMIT 10")
         );
         assertThat(predicate.inputs(), hasSize(1));
     }
 
     public void testSpatialChildIsReadLikeAnyOtherColumn() {
-        LogicalPlan plan = nestedAnalyzer().query("FROM ne | WHERE NESTED_ANY(items.loc IS NOT NULL)");
+        LogicalPlan plan = nestedAnalyzer().statement("FROM ne | WHERE NESTED_ANY(items.loc IS NOT NULL)");
         assertThat(predicate(plan).inputs().stream().map(Attribute::dataType).toList(), equalTo(List.of(DataType.GEO_POINT)));
     }
 
@@ -508,10 +508,11 @@ public class AnalyzerNestedAnyTests extends AnalyzerTestCase {
         );
     }
 
-    public void testAssignmentEarlierInTheSameEvalReplacesTheChild() {
-        nestedAnalyzer().error(
-            "FROM ne | EVAL items.sku = \"z\", h = NESTED_ANY(items.sku == \"z\") | KEEP id, h",
-            containsString("NESTED_ANY cannot use [items.sku]: a column of that name replaces it here")
+    public void testAssignmentEarlierInTheSameEvalDoesNotReplaceTheChild() {
+        assertThat(
+            predicate(nestedAnalyzer().statement("FROM ne | EVAL items.sku = \"z\", h = NESTED_ANY(items.sku == \"z\") | KEEP id, h"))
+                .path(),
+            equalTo("items")
         );
     }
 
@@ -523,12 +524,12 @@ public class AnalyzerNestedAnyTests extends AnalyzerTestCase {
     }
 
     public void testAssignmentLaterInTheSameEvalDoesNotReplaceTheChild() {
-        LogicalPlan plan = nestedAnalyzer().query("FROM ne | EVAL h = NESTED_ANY(items.sku == \"a\"), items.sku = \"z\" | KEEP id, h");
+        LogicalPlan plan = nestedAnalyzer().statement("FROM ne | EVAL h = NESTED_ANY(items.sku == \"a\"), items.sku = \"z\" | KEEP id, h");
         assertThat(predicate(plan).path(), equalTo("items"));
     }
 
     public void testUnrelatedAssignmentEarlierInTheSameEvalDoesNotReplaceTheChild() {
-        LogicalPlan plan = nestedAnalyzer().query("FROM ne | EVAL k = 1, h = NESTED_ANY(items.sku == \"a\") | KEEP id, h");
+        LogicalPlan plan = nestedAnalyzer().statement("FROM ne | EVAL k = 1, h = NESTED_ANY(items.sku == \"a\") | KEEP id, h");
         assertThat(predicate(plan).path(), equalTo("items"));
     }
 
@@ -540,7 +541,7 @@ public class AnalyzerNestedAnyTests extends AnalyzerTestCase {
     }
 
     public void testCollectionOfTheDrivingIndexAfterALookupJoin() {
-        LogicalPlan plan = nestedAnalyzer().query("FROM ne | LOOKUP JOIN ne_lookup_note ON id | WHERE NESTED_ANY(items.sku == \"a\")");
+        LogicalPlan plan = nestedAnalyzer().statement("FROM ne | LOOKUP JOIN ne_lookup_note ON id | WHERE NESTED_ANY(items.sku == \"a\")");
         assertThat(predicate(plan).path(), equalTo("items"));
     }
 
@@ -569,7 +570,7 @@ public class AnalyzerNestedAnyTests extends AnalyzerTestCase {
     }
 
     public void testCastOfConflictingChildReadsEachIndexsType() {
-        LogicalPlan plan = nestedAnalyzer().query("FROM ne_types | WHERE NESTED_ANY(TO_LONG(items.v) == 1) | KEEP id");
+        LogicalPlan plan = nestedAnalyzer().statement("FROM ne_types | WHERE NESTED_ANY(TO_LONG(items.v) == 1) | KEEP id");
         NestedPredicate predicate = predicate(plan);
         assertThat(predicate.path(), equalTo("items"));
         assertThat(predicate.relativePaths(), equalTo(List.of("v")));
@@ -584,12 +585,12 @@ public class AnalyzerNestedAnyTests extends AnalyzerTestCase {
     }
 
     public void testSameCastOfConflictingChildIsReadOnce() {
-        LogicalPlan plan = nestedAnalyzer().query("FROM ne_types | WHERE NESTED_ANY(TO_LONG(items.v) > 1 AND TO_LONG(items.v) < 5)");
+        LogicalPlan plan = nestedAnalyzer().statement("FROM ne_types | WHERE NESTED_ANY(TO_LONG(items.v) > 1 AND TO_LONG(items.v) < 5)");
         assertThat(predicate(plan).inputs(), hasSize(1));
     }
 
     public void testCastOfConflictingChildInTheNestedCollectionForm() {
-        LogicalPlan plan = nestedAnalyzer().query("FROM ne_types | WHERE NESTED_ANY(items, TO_LONG(items.v) == 1)");
+        LogicalPlan plan = nestedAnalyzer().statement("FROM ne_types | WHERE NESTED_ANY(items, TO_LONG(items.v) == 1)");
         assertThat(predicate(plan).relativePaths(), equalTo(List.of("v")));
     }
 
@@ -601,7 +602,7 @@ public class AnalyzerNestedAnyTests extends AnalyzerTestCase {
     }
 
     public void testSmallNumericChildIsWidenedLikeAnOrdinaryColumn() {
-        LogicalPlan plan = nestedAnalyzer().query("FROM ne_types | WHERE NESTED_ANY(items.small > 1)");
+        LogicalPlan plan = nestedAnalyzer().statement("FROM ne_types | WHERE NESTED_ANY(items.small > 1)");
         assertThat(predicate(plan).inputs().stream().map(Attribute::dataType).toList(), equalTo(List.of(DataType.INTEGER)));
     }
 
@@ -682,12 +683,13 @@ public class AnalyzerNestedAnyTests extends AnalyzerTestCase {
         assertThat(disjunctions, is(empty()));
     }
 
-    public void testChildNameLoadedFromTheParentStillReplacesTheChild() {
+    public void testChildNameLoadedFromTheParentDoesNotReplaceTheChildInsideNestedAny() {
         for (String mode : List.of("load", "load_all")) {
-            nestedAnalyzer().statementError(
-                "SET unmapped_fields=\"" + mode + "\"; FROM ne | EVAL e = items.sku | WHERE NESTED_ANY(items.sku == \"a\") | KEEP id",
-                containsString("NESTED_ANY cannot use [items.sku]: a column of that name replaces it here")
+            LogicalPlan plan = nestedAnalyzer().statement(
+                "SET unmapped_fields=\"" + mode + "\"; FROM ne | EVAL e = items.sku | WHERE NESTED_ANY(items.sku == \"a\") | KEEP id"
             );
+            assertThat(mode, predicate(plan).path(), equalTo("items"));
+            assertThat(mode, predicate(plan).relativePaths(), equalTo(List.of("sku")));
         }
     }
 
@@ -698,10 +700,10 @@ public class AnalyzerNestedAnyTests extends AnalyzerTestCase {
         assertThat(predicate(plan).relativePaths(), equalTo(List.of("sku")));
     }
 
-    public void testEvalStillReplacesANameThatIsAlsoARuntimeField() {
+    public void testAMemberThatIsARuntimeFieldInSomeIndicesIsRejectedWhateverTheColumnsAreCalled() {
         nestedAnalyzer().error(
             "FROM ne_rt_mix | EVAL items.calc = 1 | WHERE NESTED_ANY(items.calc == 1)",
-            containsString("NESTED_ANY cannot use [items.calc]: a column of that name replaces it here")
+            containsString("NESTED_ANY cannot read [items.calc]: it is a runtime field in some indices")
         );
     }
 

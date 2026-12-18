@@ -93,13 +93,13 @@ public class FieldNameUtilsTests extends ESTestCase {
 
     public void testNestedPredicateAsksForItsFieldsAndTheParentFields() {
         String query = "from test | where nested_any(items.price > 1) | keep id";
-        assertFieldNames(query, Set.of("id", "id.*", "items.price", "items.price.*", "items", "items.*", "_index"));
+        assertFieldNames(query, Set.of("id", "id.*", "items.price", "items.price.*", "items", "_index"));
         assertThat(nestedScope(query), is(true));
     }
 
     public void testNestedPredicateIsRecognizedInAnyCase() {
         String query = "from test | where NESTED_ANY(items.price > 1) | keep id";
-        assertFieldNames(query, Set.of("id", "id.*", "items.price", "items.price.*", "items", "items.*", "_index"));
+        assertFieldNames(query, Set.of("id", "id.*", "items.price", "items.price.*", "items", "_index"));
         assertThat(nestedScope(query), is(true));
     }
 
@@ -107,6 +107,114 @@ public class FieldNameUtilsTests extends ESTestCase {
         String query = "from test | where nested_any(items, true) | keep id";
         assertFieldNames(query, Set.of("id", "id.*", "items", "items.*", "_index"));
         assertThat(nestedScope(query), is(true));
+    }
+
+    public void testNestedExpandOfAnAliasAsksForTheAliasedCollection() {
+        assumeTrue("NESTED_EXPAND required", EsqlCapabilities.Cap.NESTED_EXPAND.isEnabled());
+        String query = "from test | eval o = items | nested_expand o | keep id";
+        assertFieldNames(query, Set.of("id", "id.*", "items", "items.*", "o", "o.*", "_index"));
+        assertThat(nestedScope(query), is(true));
+    }
+
+    public void testNestedPredicateOverAnAliasAsksForTheAliasedCollection() {
+        String query = "from test | eval o = items | where nested_any(o, o.price > 1) | keep id";
+        assertFieldNames(
+            query,
+            Set.of("id", "id.*", "items", "items.*", "items.price", "items.price.*", "o", "o.*", "o.price", "o.price.*", "_index")
+        );
+        assertThat(nestedScope(query), is(true));
+    }
+
+    public void testNestedPredicateBesideAnExpansionAsksOnlyForTheFieldsItNames() {
+        assumeTrue("NESTED_EXPAND required", EsqlCapabilities.Cap.NESTED_EXPAND.isEnabled());
+        String query = "from test | nested_expand items | where nested_any(events.start > 1) | keep id";
+        assertFieldNames(query, Set.of("id", "id.*", "items", "items.*", "events", "events.start", "events.start.*", "_index"));
+    }
+
+    public void testNestedPredicateAsksForAFieldThatAnEvalAlsoAssigns() {
+        String query = "from test | eval items.qty = 100 | where nested_any(items.sku == \"a\" and items.qty > 1) | keep id";
+        assertThat(
+            FieldNameUtils.resolveFieldNames(InSubqueryResolver.resolve(TEST_PARSER.parseQuery(query)), false, false).fieldNames(),
+            hasItem("items.qty")
+        );
+    }
+
+    public void testNestedPredicateThroughARenameAsksForTheFieldItNamesUnderTheCollection() {
+        String query = "from test | rename items as i | where nested_any(i.price > 1) | keep id";
+        assertFieldNames(
+            query,
+            Set.of("id", "id.*", "items", "items.*", "items.price", "items.price.*", "i", "i.price", "i.price.*", "_index")
+        );
+    }
+
+    public void testNestedExpandOfAnAliasOfACollectionUnderAnObjectAsksForTheCollectionAndTheObject() {
+        assumeTrue("NESTED_EXPAND required", EsqlCapabilities.Cap.NESTED_EXPAND.isEnabled());
+        String query = "from test | eval o = obj.items | nested_expand o | keep id";
+        assertFieldNames(query, Set.of("id", "id.*", "obj", "obj.items", "obj.items.*", "o", "o.*", "_index"));
+        assertThat(nestedScope(query), is(true));
+    }
+
+    public void testNestedExpandOfARenamedCollectionAsksForTheCollection() {
+        assumeTrue("NESTED_EXPAND required", EsqlCapabilities.Cap.NESTED_EXPAND.isEnabled());
+        String query = "from test | rename items as i | nested_expand i | keep id";
+        assertFieldNames(query, Set.of("id", "id.*", "items", "items.*", "i", "i.*", "_index"));
+        assertThat(nestedScope(query), is(true));
+    }
+
+    public void testNamedFieldsIncludeTheNamesBehindARenamedCollection() {
+        assumeTrue("NESTED_EXPAND required", EsqlCapabilities.Cap.NESTED_EXPAND.isEnabled());
+        assertThat(namedFields("from test | rename items as i | nested_expand i | keep i.attrs.color"), hasItem("items.attrs.color"));
+    }
+
+    public void testNamedFieldsIncludeTheNamesBehindACopiedCollection() {
+        assumeTrue("NESTED_EXPAND required", EsqlCapabilities.Cap.NESTED_EXPAND.isEnabled());
+        assertThat(namedFields("from test | eval o = items | nested_expand o | keep o.attrs.color"), hasItem("items.attrs.color"));
+    }
+
+    public void testNamedFieldsIncludeTheNamesBehindAChainOfAliases() {
+        assumeTrue("NESTED_EXPAND required", EsqlCapabilities.Cap.NESTED_EXPAND.isEnabled());
+        assertThat(
+            namedFields("from test | rename items as i | eval j = i | nested_expand j | keep j.attrs.color"),
+            hasItem("items.attrs.color")
+        );
+    }
+
+    public void testNamedFieldsIncludeTheNamesBehindACollectionOfNestedAny() {
+        assertThat(
+            namedFields("from test | rename items as i | where nested_any(i.attrs.color == \"red\") | keep id"),
+            hasItem("items.attrs.color")
+        );
+    }
+
+    public void testNamedFieldsOfAQueryWithoutANestedCommandAreTheNamesItUses() {
+        assertThat(namedFields("from test | eval o = attrs | keep o.color"), not(hasItem("attrs.color")));
+    }
+
+    public void testNamedFieldsOfAnAliasCycleTerminate() {
+        assumeTrue("NESTED_EXPAND required", EsqlCapabilities.Cap.NESTED_EXPAND.isEnabled());
+        assertThat(namedFields("from test | eval a = b, b = a | nested_expand a | keep a.attrs.color"), hasItem("b.attrs.color"));
+    }
+
+    public void testNamedFieldsDoNotFollowAnAliasDefinedAfterTheRead() {
+        assertThat(namedFields("from orders | where nested_any(items.qty > 1) | eval items = attrs"), not(hasItem("attrs.qty")));
+    }
+
+    public void testNamedFieldsFollowOnlyTheAssignmentInForceAtTheRead() {
+        assumeTrue("NESTED_EXPAND required", EsqlCapabilities.Cap.NESTED_EXPAND.isEnabled());
+        Set<String> names = namedFields("from test | eval o = items | eval o = attrs | nested_expand o | keep o.color");
+        assertThat(names, hasItem("attrs.color"));
+        assertThat(names, not(hasItem("items.color")));
+    }
+
+    public void testNamedFieldsOfAnAssignmentReplacedInTheSameEvalAreNotFollowed() {
+        assumeTrue("NESTED_EXPAND required", EsqlCapabilities.Cap.NESTED_EXPAND.isEnabled());
+        Set<String> names = namedFields("from test | eval o = items, o = attrs | nested_expand o | keep o.color");
+        assertThat(names, hasItem("attrs.color"));
+        assertThat(names, not(hasItem("items.color")));
+    }
+
+    public void testAliasWithoutANestedCommandDoesNotAskForTheNestedScope() {
+        assertThat(nestedScope("from test | eval o = items | keep id"), is(false));
     }
 
     public void testAQueryWithoutNestedPredicatesIsNotNestedScoped() {
@@ -4997,6 +5105,10 @@ public class FieldNameUtilsTests extends ESTestCase {
         var preAnalysisResult = FieldNameUtils.resolveFieldNames(parsed, false, includePrefixFields);
         assertThat("Parent paths", preAnalysisResult.parentPaths(), equalTo(expected));
         assertThat("Parent paths are requested", preAnalysisResult.fieldNames().containsAll(expected), equalTo(true));
+    }
+
+    private static Set<String> namedFields(String query) {
+        return FieldNameUtils.namedFields(InSubqueryResolver.resolve(TEST_PARSER.parseQuery(query)));
     }
 
     private boolean nestedScope(String query) {

@@ -7,9 +7,11 @@
 
 package org.elasticsearch.xpack.esql.datasource.parquet;
 
+import org.apache.lucene.document.InetAddressPoint;
 import org.apache.lucene.util.BytesRef;
 import org.apache.parquet.column.ColumnDescriptor;
 import org.apache.parquet.column.ColumnReader;
+import org.apache.parquet.io.ParquetDecodingException;
 import org.apache.parquet.io.api.Binary;
 import org.apache.parquet.io.api.Converter;
 import org.apache.parquet.io.api.GroupConverter;
@@ -44,6 +46,7 @@ import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.time.DateTimeException;
 import java.time.Duration;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.Objects;
@@ -172,6 +175,11 @@ final class ParquetColumnDecoding {
     static boolean decodeCanNull(PrimitiveType primitiveType, DataType declaredType, @Nullable String declaredFormat) {
         if (declaredFormat != null) {
             return true; // a format parse can fail per value
+        }
+        if (declaredType == DataType.IP && ipDecodeFor(primitiveType) != IpDecode.STRING_CAST) {
+            // RAW_FLBA_16 (unannotated FLBA(16), UUID) and RAW_FLBA_4 (unannotated FLBA(4)) are
+            // total encodings and never null a non-null physical value.
+            return false;
         }
         if (primitiveType.getPrimitiveTypeName() == PrimitiveType.PrimitiveTypeName.INT32) {
             // Every route an INT32 takes to a temporal block is total. DatetimeDecode gives it two arms over three
@@ -372,7 +380,11 @@ final class ParquetColumnDecoding {
      */
     static void warnTimestampOutOfRange(ColumnInfo info, @Nullable Consumer<String> warningSink) {
         ColumnDescriptor descriptor = info.descriptor();
-        String column = descriptor == null ? "<unknown>" : String.join(".", descriptor.getPath());
+        warnTimestampOutOfRange(descriptor == null ? "<unknown>" : String.join(".", descriptor.getPath()), warningSink);
+    }
+
+    /** As above, for a column whose name is not its path in the file. */
+    static void warnTimestampOutOfRange(String column, @Nullable Consumer<String> warningSink) {
         // The outcome is the same in every error_mode: no caller charges the budget or drops the row. A scalar is
         // nulled; a LIST element is dropped, and the list is null only when every element is out of range.
         String warning = "column [" + column + "]: timestamps outside the [date_nanos] range (1677-09-21 to 2262-04-11); returning null";
@@ -633,6 +645,17 @@ final class ParquetColumnDecoding {
     }
 
     /**
+     * Whether reading {@code info} can report a failed row position under {@code skip_row}: a declared-type block
+     * cast, or a string parse to {@code datetime}. Narrower than {@link #decodeCanFailOrWarn}, whose {@code MICROS}
+     * arm only warns and never drops the row.
+     */
+    static boolean decodeCanDropRow(ColumnInfo info) {
+        boolean blockCast = needsBlockCast(info.fileEsqlType(), info.esqlType(), info.dateFormatter() != null);
+        DataType decoded = blockCast ? info.fileEsqlType() : info.esqlType();
+        return blockCast || (decoded == DataType.DATETIME && datetimeDecodeFor(info) == DatetimeDecode.STRING_PARSE);
+    }
+
+    /**
      * Format-aware {@link DeclaredTypeCoercions#needsBlockCast} for Parquet: delegates coercion admissibility
      * to {@link ParquetFormatReader#supportsParquetDeclaredCoercion} so Parquet-only pairs (such as
      * {@code LONG -> IP}) trigger block casting without widening shared {@link DeclaredTypeCoercions#supports}.
@@ -644,6 +667,115 @@ final class ParquetColumnDecoding {
             hasDeclaredFormat,
             ParquetFormatReader.supportsParquetDeclaredCoercion(fileType, declared)
         );
+    }
+
+    // ---- Binary IP decode classification ----
+
+    /** Byte width of a raw IPv4 {@code FIXED_LEN_BYTE_ARRAY(4)} value. */
+    static final int IPV4_BYTES = 4;
+
+    private static final byte[] IPV4_PREFIX = new byte[] { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, -1, -1 };
+
+    /**
+     * How a Parquet binary column is decoded into an ES|QL {@code ip} block:
+     * <ul>
+     *   <li>{@link #STRING_CAST}: variable-length {@code BINARY} or other fixed widths — decoded as
+     *       {@code KEYWORD} and text-parsed via {@code castBlock}.</li>
+     *   <li>{@link #RAW_FLBA_16}: unannotated {@code FIXED_LEN_BYTE_ARRAY(16)} or {@code UUID} — copied
+     *       verbatim in big-endian byte order ({@code ::a.b.c.d} stays IPv6).</li>
+     *   <li>{@link #RAW_FLBA_4}: unannotated {@code FIXED_LEN_BYTE_ARRAY(4)} — mapped to
+     *       {@code ::ffff:a.b.c.d} ({@code 00..00 FF FF a b c d}).</li>
+     * </ul>
+     */
+    enum IpDecode {
+        STRING_CAST,
+        RAW_FLBA_16,
+        RAW_FLBA_4
+    }
+
+    /** Classifies {@code primitiveType}'s {@code ip} decode; see {@link IpDecode}. */
+    static IpDecode ipDecodeFor(PrimitiveType primitiveType) {
+        if (primitiveType.getPrimitiveTypeName() != PrimitiveType.PrimitiveTypeName.FIXED_LEN_BYTE_ARRAY) {
+            return IpDecode.STRING_CAST;
+        }
+        LogicalTypeAnnotation logical = primitiveType.getLogicalTypeAnnotation();
+        int length = primitiveType.getTypeLength();
+        if (length == InetAddressPoint.BYTES && (logical == null || logical instanceof LogicalTypeAnnotation.UUIDLogicalTypeAnnotation)) {
+            return IpDecode.RAW_FLBA_16;
+        }
+        if (length == IPV4_BYTES && logical == null) {
+            return IpDecode.RAW_FLBA_4;
+        }
+        return IpDecode.STRING_CAST;
+    }
+
+    /** Returns {@code info}'s raw fixed-width {@link IpDecode}; {@code STRING_CAST} must go through {@code castBlock}. */
+    static IpDecode requireRawIpDecode(ColumnInfo info) {
+        ColumnDescriptor descriptor = Objects.requireNonNull(info.descriptor(), "raw IP decode requires a descriptor");
+        IpDecode decode = ipDecodeFor(descriptor.getPrimitiveType());
+        if (decode == IpDecode.STRING_CAST) {
+            throw new AssertionError("STRING_CAST IP column must route through needsBlockCast: " + descriptor);
+        }
+        return decode;
+    }
+
+    /**
+     * Returns {@link DataType#IP} for raw fixed-width binary IP shapes when {@code declaredType} is
+     * {@link DataType#IP}; delegates all other shapes to {@link ParquetFormatReader#convertParquetTypeToEsql(Type)}.
+     */
+    static DataType effectiveFileEsqlType(PrimitiveType primitiveType, DataType declaredType) {
+        if (declaredType == DataType.IP && ipDecodeFor(primitiveType) != IpDecode.STRING_CAST) {
+            return DataType.IP;
+        }
+        return ParquetFormatReader.convertParquetTypeToEsql(primitiveType);
+    }
+
+    /** Extracts the 4-byte IPv4 suffix when {@code ip16} is an IPv4-mapped 16-byte address, or {@code null} otherwise. */
+    @Nullable
+    static byte[] extractIpv4Bytes(byte[] ip16) {
+        if (ip16.length != InetAddressPoint.BYTES) {
+            return null;
+        }
+        if (Arrays.equals(ip16, 0, IPV4_PREFIX.length, IPV4_PREFIX, 0, IPV4_PREFIX.length) == false) {
+            return null;
+        }
+        return Arrays.copyOfRange(ip16, IPV4_PREFIX.length, InetAddressPoint.BYTES);
+    }
+
+    /**
+     * Encodes one raw {@code FIXED_LEN_BYTE_ARRAY(16)}/{@code UUID} or
+     * {@code FIXED_LEN_BYTE_ARRAY(4)} value into {@code dst16}; rejects length mismatches as corrupt data.
+     */
+    static void encodeRawFlbaIp(IpDecode decode, byte[] src, int off, int len, byte[] dst16) {
+        int expectedLen = switch (decode) {
+            case RAW_FLBA_16 -> InetAddressPoint.BYTES;
+            case RAW_FLBA_4 -> IPV4_BYTES;
+            case STRING_CAST -> throw new IllegalArgumentException("Unexpected IpDecode for raw FLBA IP conversion: " + decode);
+        };
+        if (len != expectedLen) {
+            throw new ParquetDecodingException(
+                "Corrupt binary IP value: expected " + expectedLen + " bytes for " + decode + ", got " + len
+            );
+        }
+        if (decode == IpDecode.RAW_FLBA_16) {
+            System.arraycopy(src, off, dst16, 0, InetAddressPoint.BYTES);
+        } else {
+            System.arraycopy(IPV4_PREFIX, 0, dst16, 0, IPV4_PREFIX.length);
+            System.arraycopy(src, off, dst16, IPV4_PREFIX.length, IPV4_BYTES);
+        }
+    }
+
+    /**
+     * Returns {@code raw} directly when it is already a 16-byte {@link IpDecode#RAW_FLBA_16} payload,
+     * else encodes into a 16-byte buffer.
+     */
+    static BytesRef encodeRawFlbaIpEntry(IpDecode decode, BytesRef raw) {
+        if (decode == IpDecode.RAW_FLBA_16 && raw.length == InetAddressPoint.BYTES) {
+            return raw;
+        }
+        byte[] dst16 = new byte[InetAddressPoint.BYTES];
+        encodeRawFlbaIp(decode, raw.bytes, raw.offset, raw.length, dst16);
+        return new BytesRef(dst16);
     }
 
     /**
@@ -1509,7 +1641,7 @@ final class ParquetColumnDecoding {
             case UNSIGNED_LONG -> readListUnsignedLongColumn(input, maxDef, rows, blockFactory, tally, survivorPositions, survivorCount);
             case DOUBLE -> readListDoubleColumn(input, maxDef, rows, blockFactory, tally, survivorPositions, survivorCount);
             case BOOLEAN -> readListBooleanColumn(input, maxDef, rows, blockFactory, tally, survivorPositions, survivorCount);
-            case KEYWORD, TEXT -> readListBytesRefColumn(input, info, rows, blockFactory, tally, survivorPositions, survivorCount);
+            case KEYWORD, TEXT, IP -> readListBytesRefColumn(input, info, rows, blockFactory, tally, survivorPositions, survivorCount);
             case DATETIME -> readListDatetimeColumn(
                 input,
                 info,
@@ -1758,15 +1890,28 @@ final class ParquetColumnDecoding {
         int survivorCount
     ) {
         int maxDef = info.maxDefLevel();
-        // UUID-annotated bytes are raw 16-byte payloads: format them as hex (matching the scalar path)
-        // rather than sanitizing, which would mangle valid UUID bytes into replacement characters.
-        boolean isUuid = info.logicalType() instanceof LogicalTypeAnnotation.UUIDLogicalTypeAnnotation;
         int outRows = survivorPositions != null ? survivorCount : rows;
         try (var builder = blockFactory.newBytesRefBlockBuilder(outRows)) {
-            Runnable appender = isUuid ? () -> {
-                byte[] bytes = input.reader().getBinary().getBytes();
-                builder.appendBytesRef(new BytesRef(uuidText(bytes, 0, bytes.length)));
-            } : () -> builder.appendBytesRef(Utf8Sanitizer.sanitize(new BytesRef(input.reader().getBinary().getBytes())));
+            Runnable appender;
+            if (info.esqlType() == DataType.IP) {
+                IpDecode decode = requireRawIpDecode(info);
+                byte[] dst16 = new byte[InetAddressPoint.BYTES];
+                BytesRef scratch = new BytesRef(dst16);
+                appender = () -> {
+                    byte[] bytes = input.reader().getBinary().getBytes();
+                    encodeRawFlbaIp(decode, bytes, 0, bytes.length, dst16);
+                    builder.appendBytesRef(scratch);
+                };
+            } else if (info.logicalType() instanceof LogicalTypeAnnotation.UUIDLogicalTypeAnnotation) {
+                // UUID-annotated bytes are raw 16-byte payloads: format them as hex (matching the scalar path)
+                // rather than sanitizing, which would mangle valid UUID bytes into replacement characters.
+                appender = () -> {
+                    byte[] bytes = input.reader().getBinary().getBytes();
+                    builder.appendBytesRef(new BytesRef(uuidText(bytes, 0, bytes.length)));
+                };
+            } else {
+                appender = () -> builder.appendBytesRef(Utf8Sanitizer.sanitize(new BytesRef(input.reader().getBinary().getBytes())));
+            }
             readListRows(input, maxDef, rows, builder, appender, tally, survivorPositions, survivorCount);
             return builder.build();
         }

@@ -23,14 +23,18 @@ public final class ExpansionRequest {
     }
 
     /**
-     * @param list the list, with only the children to read
-     * @throws IllegalArgumentException when {@code list} is not a list of structs, a child is itself a list or a map, or two
+     * @param column the list, with only the children to read
+     * @throws IllegalArgumentException when {@code column} is not a list of structs, a child is itself a list or a map, or two
      *                                  children have the same path
      */
-    public static ExpansionRequest of(NestedDatasetField list) {
-        if (list.isListOfStructs() == false) {
-            throw new IllegalArgumentException("cannot expand [" + list.name() + "]: only a list of structs can be expanded");
+    public static ExpansionRequest of(DatasetField column) {
+        if (column instanceof ListDatasetField list && list.isListOfStructs()) {
+            return ofListOfStructs(list);
         }
+        throw new IllegalArgumentException("cannot expand [" + column.name() + "]: only a list of structs can be expanded");
+    }
+
+    private static ExpansionRequest ofListOfStructs(ListDatasetField list) {
         SortedMap<String, DatasetField> children = new TreeMap<>();
         list.childFields().forEach((path, fields) -> {
             String name = list.name() + "." + path;

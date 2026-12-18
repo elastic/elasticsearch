@@ -106,15 +106,19 @@ final class ChunkRangeReader implements PlainSkipKind.Reader {
         if (flags != 0 && flags != ChunkRangeSkip.UNBOUNDED_ABOVE) {
             throw corrupt("the entry [" + entry + "] has unknown flags [" + flags + "]");
         }
-        final boolean upperFinite = flags == 0;
         readBounds(entry, at);
-        if (query.prefix() != null) {
-            final BytesRef prefix = query.prefix();
-            if (upperFinite && compare(upper, upperLength, prefix) < 0) {
-                return true;
-            }
-            return compare(lower, lowerLength, prefix) > 0 && startsWith(lower, lowerLength, prefix) == false;
+        final boolean upperFinite = flags == 0;
+        return query.prefix() != null ? excludesPrefix(query.prefix(), upperFinite) : excludesRange(query, upperFinite);
+    }
+
+    private boolean excludesPrefix(BytesRef prefix, boolean upperFinite) {
+        if (upperFinite && compare(upper, upperLength, prefix) < 0) {
+            return true;
         }
+        return compare(lower, lowerLength, prefix) > 0 && startsWith(lower, lowerLength, prefix) == false;
+    }
+
+    private boolean excludesRange(PlainSkipQuery query, boolean upperFinite) {
         if (query.lower() != null && upperFinite) {
             final int comparison = compare(upper, upperLength, query.lower());
             if (comparison < 0 || (comparison == 0 && query.includeLower() == false)) {

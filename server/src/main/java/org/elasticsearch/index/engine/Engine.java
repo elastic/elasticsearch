@@ -2345,20 +2345,37 @@ public abstract class Engine implements Closeable {
         private final long version;
         private final DocIdAndVersion docIdAndVersion;
         private final Engine.Searcher searcher;
+        private final Releasable onClose;
         private final boolean fromTranslog;
 
-        public static final GetResult NOT_EXISTS = new GetResult(false, Versions.NOT_FOUND, null, null, false);
+        public static final GetResult NOT_EXISTS = new GetResult(false, Versions.NOT_FOUND, null, null, null, false);
 
-        private GetResult(boolean exists, long version, DocIdAndVersion docIdAndVersion, Engine.Searcher searcher, boolean fromTranslog) {
+        private GetResult(
+            boolean exists,
+            long version,
+            DocIdAndVersion docIdAndVersion,
+            Engine.Searcher searcher,
+            Releasable onClose,
+            boolean fromTranslog
+        ) {
             this.exists = exists;
             this.version = version;
             this.docIdAndVersion = docIdAndVersion;
             this.searcher = searcher;
+            this.onClose = onClose;
             this.fromTranslog = fromTranslog;
         }
 
         public GetResult(Engine.Searcher searcher, DocIdAndVersion docIdAndVersion, boolean fromTranslog) {
-            this(true, docIdAndVersion.version, docIdAndVersion, searcher, fromTranslog);
+            this(true, docIdAndVersion.version, docIdAndVersion, searcher, searcher, fromTranslog);
+        }
+
+        /**
+         * A result that owns no searcher of its own: the caller keeps the leaf behind {@code docIdAndVersion} alive until
+         * {@code onClose} is released, and {@link #searcher()} returns {@code null}.
+         */
+        public GetResult(Releasable onClose, DocIdAndVersion docIdAndVersion, boolean fromTranslog) {
+            this(true, docIdAndVersion.version, docIdAndVersion, null, onClose, fromTranslog);
         }
 
         /**
@@ -2389,7 +2406,7 @@ public abstract class Engine implements Closeable {
 
         @Override
         public void close() {
-            Releasables.close(searcher);
+            Releasables.close(onClose);
         }
     }
 

@@ -191,7 +191,7 @@ public class EsqlQueryLoggingIT extends AbstractEsqlIntegTestCase {
         var message = getMessageData(appender.getLastEventAndReset());
         assertMessageFailure(message, EsqlCaptureContext.TYPE, query, ParsingException.class, null);
         assertThat(message.keySet().stream().filter(k -> k.startsWith(EsqlLogProducer.SETTINGS_PREFIX)).toList(), empty());
-        assertThat(message, not(hasKey(EsqlLogProducer.TIME_RANGE_FILTER_FROM_FIELD)));
+        assertThat(message, not(hasKey(EsqlLogProducer.TIME_RANGE_FILTER_FIELD)));
     }
 
     public void testLoggingFilter() throws Exception {
@@ -207,9 +207,10 @@ public class EsqlQueryLoggingIT extends AbstractEsqlIntegTestCase {
         // Match Kibana's nested filter shape, and exercise date math using the query's fixed now.
         QueryBuilder filter = new BoolQueryBuilder().filter(new RangeQueryBuilder("@timestamp").gte("now-1h").lte("now"));
         try (var ignored = run(syncEsqlQueryRequest("FROM timestamp-index | LIMIT 1").filter(filter))) {
-            var event = appender.getLastEventAndReset();
-            Instant from = Instant.parse((String) getMessageField(event, EsqlLogProducer.TIME_RANGE_FILTER_FROM_FIELD));
-            Instant to = Instant.parse((String) getMessageField(event, EsqlLogProducer.TIME_RANGE_FILTER_TO_FIELD));
+            var range = getRequestedTimeRange(appender.getLastEventAndReset());
+            assertNotNull(range);
+            Instant from = Instant.parse(range.get(EsqlLogProducer.TIME_RANGE_FILTER_GTE));
+            Instant to = Instant.parse(range.get(EsqlLogProducer.TIME_RANGE_FILTER_LTE));
             assertThat(Duration.between(from, to), equalTo(Duration.ofHours(1)));
         }
     }
@@ -358,8 +359,19 @@ public class EsqlQueryLoggingIT extends AbstractEsqlIntegTestCase {
     }
 
     private static void assertRequestedTimeRange(LogEvent event, @Nullable String from, @Nullable String to) {
-        assertThat(getMessageField(event, EsqlLogProducer.TIME_RANGE_FILTER_FROM_FIELD), equalTo(from));
-        assertThat(getMessageField(event, EsqlLogProducer.TIME_RANGE_FILTER_TO_FIELD), equalTo(to));
+        var range = getRequestedTimeRange(event);
+        if (from == null && to == null) {
+            assertNull(range);
+            return;
+        }
+        assertNotNull(range);
+        assertThat(range.get(EsqlLogProducer.TIME_RANGE_FILTER_GTE), equalTo(from));
+        assertThat(range.get(EsqlLogProducer.TIME_RANGE_FILTER_LTE), equalTo(to));
+    }
+
+    @SuppressWarnings("unchecked")
+    private static Map<String, String> getRequestedTimeRange(LogEvent event) {
+        return (Map<String, String>) getMessageField(event, EsqlLogProducer.TIME_RANGE_FILTER_FIELD);
     }
 
     private void createTimestampIndex() {

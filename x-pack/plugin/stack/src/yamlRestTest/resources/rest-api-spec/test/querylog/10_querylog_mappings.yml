@@ -74,8 +74,7 @@ teardown:
         refresh: true
         body:
           "@timestamp": "2026-12-03T00:00:00Z"
-          elasticsearch.querylog.esql.time_range_filter.from: "2026-12-02T00:00:00.000Z"
-          elasticsearch.querylog.esql.time_range_filter.to: "2026-12-03T00:00:00.000Z"
+          elasticsearch.querylog.esql.time_range_filter: { "gte": "2026-12-02T00:00:00.000Z", "lte": "2026-12-03T00:00:00.000Z" }
           elasticsearch.querylog.esql.view_settings: { "my_view": { "unmapped_fields": "NULLIFY" } }
 
   - do:
@@ -86,6 +85,5 @@ teardown:
   - do:
       indices.get_mapping:
         index: logs-elasticsearch.querylog-default
-  - match: { $body.$idx.mappings.properties.elasticsearch.properties.querylog.properties.esql.properties.time_range_filter.properties.from: { type: date } }
-  - match: { $body.$idx.mappings.properties.elasticsearch.properties.querylog.properties.esql.properties.time_range_filter.properties.to: { type: date } }
+  - match: { $body.$idx.mappings.properties.elasticsearch.properties.querylog.properties.esql.properties.time_range_filter: { type: date_range } }
   - match: { $body.$idx.mappings.properties.elasticsearch.properties.querylog.properties.esql.properties.view_settings: { type: flattened, ignore_above: 256, index: false } }

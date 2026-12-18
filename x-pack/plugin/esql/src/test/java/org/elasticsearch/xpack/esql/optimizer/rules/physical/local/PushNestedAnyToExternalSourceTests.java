@@ -94,6 +94,15 @@ public class PushNestedAnyToExternalSourceTests extends ESTestCase {
         assertThat(moved.list(), sameInstance(predicate.list()));
     }
 
+    public void testTheEntryLocatesAnInnerListByItsFullPath() {
+        DatasetNestedPredicate shipments = shipmentsPredicate();
+
+        NestedFilter filter = NestedFilter.of(shipments, false);
+
+        assertThat(filter.list().name(), equalTo("shipments"));
+        assertThat(filter.path(), equalTo("items.shipments"));
+    }
+
     public void testNegatedExactPredicateMovesWithTheNegation() {
         DatasetNestedPredicate predicate = predicate();
 

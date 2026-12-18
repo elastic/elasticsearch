@@ -176,6 +176,7 @@ import org.elasticsearch.xpack.esql.datasources.spi.ErrorPolicy;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalSplit;
 import org.elasticsearch.xpack.esql.datasources.spi.FileList;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReader;
+import org.elasticsearch.xpack.esql.datasources.spi.NestedFilter;
 import org.elasticsearch.xpack.esql.datasources.spi.SourceMetadata;
 import org.elasticsearch.xpack.esql.datasources.spi.SourceOperatorContext;
 import org.elasticsearch.xpack.esql.datasources.spi.SplitStats;
@@ -2789,7 +2790,7 @@ public class LocalExecutionPlanner {
                     "source type ["
                         + externalSource.sourceType()
                         + "] cannot filter by NESTED_ANY over "
-                        + externalSource.nestedFilters().stream().map(filter -> filter.predicate().path()).toList()
+                        + externalSource.nestedFilters().stream().map(NestedFilter::path).toList()
                 );
             }
         }

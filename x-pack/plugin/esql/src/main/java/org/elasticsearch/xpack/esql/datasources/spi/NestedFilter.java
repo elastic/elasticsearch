@@ -17,7 +17,8 @@ import java.util.Objects;
  * nested predicate reads the elements of a list that no column names.
  *
  * @param level the rows the filter drops: empty for file rows. A filter below an expansion would name the expanded list
- * @param list the dataset's own list of structs, keeping only the element fields the predicate's body uses
+ * @param list the dataset's own list of structs, keeping only the element fields the predicate's body uses. Its name is the
+ *             leaf name, such as {@code parts} for {@code items.parts}. Locate the list by {@link #path()}
  * @param predicate the predicate, as the query wrote it
  * @param negated whether the filter keeps the rows for which the predicate is {@code false} instead of {@code true}
  */
@@ -33,6 +34,11 @@ public record NestedFilter(String level, DatasetField list, DatasetNestedPredica
         if (list.kind() != DatasetField.Kind.LIST || list.element() == null) {
             throw new IllegalArgumentException("[" + list.name() + "] is not a list");
         }
+    }
+
+    /** The path of the list from the root of the dataset, such as {@code items.parts}. */
+    public String path() {
+        return predicate.path();
     }
 
     /** The filter of file rows for {@code predicate}, over the list it carries. */

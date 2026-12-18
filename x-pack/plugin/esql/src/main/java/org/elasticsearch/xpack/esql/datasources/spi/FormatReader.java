@@ -329,7 +329,7 @@ public interface FormatReader extends Closeable {
         if (filters.isEmpty()) {
             return this;
         }
-        List<String> lists = filters.stream().map(filter -> filter.predicate().path()).toList();
+        List<String> lists = filters.stream().map(NestedFilter::path).toList();
         throw new UnsupportedOperationException(
             "format [" + formatName() + "] cannot filter by NESTED_ANY over [" + String.join(", ", lists) + "]"
         );

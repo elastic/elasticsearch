@@ -1812,6 +1812,15 @@ public abstract class GenerativeRestTest extends ESRestTestCase implements Query
         return isAllowedFailure(new FailureContext(result.exception().getMessage(), result.query(), previousCommands, currentSchema));
     }
 
+    /** Lets {@link IntoRoundTrip}, which is not a test, create the index an {@code INTO} writes to. */
+    void createIntoTarget(String name, Settings settings, String mapping) throws IOException {
+        createIndex(name, settings, mapping);
+    }
+
+    void deleteIntoTarget(String name) throws IOException {
+        deleteIndex(name);
+    }
+
     @Override
     @SuppressWarnings("unchecked")
     public QueryExecuted execute(String query, int depth) {

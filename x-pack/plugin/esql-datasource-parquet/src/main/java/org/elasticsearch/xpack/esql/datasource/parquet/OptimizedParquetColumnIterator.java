@@ -2637,6 +2637,14 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
         return twoPhaseRowGroupsWithPageSkipping;
     }
 
+    boolean usesTwoPhaseForTesting() {
+        return useTwoPhase;
+    }
+
+    boolean usesStagedPredicateEvalForTesting() {
+        return stagedPredicateEval;
+    }
+
     private void logIteratorDiagnostics() {
         if (rowsEliminatedByLateMaterialization > 0) {
             logger.debug("Late materialization eliminated [{}] rows in [{}]", rowsEliminatedByLateMaterialization, fileLocation);

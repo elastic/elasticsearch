@@ -4672,6 +4672,17 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
         }
     }
 
+    @Nullable
+    static OptimizedParquetColumnIterator unwrapOpciForTesting(CloseableIterator<Page> iter) {
+        if (iter instanceof OptimizedParquetColumnIterator opci) {
+            return opci;
+        }
+        if (iter instanceof DeferredWarnProducer deferred) {
+            return deferred.delegate;
+        }
+        return null;
+    }
+
     /** Formatter-free overload for callers with no declared date formats (tests, extractor paths). */
     static ColumnInfo[] buildColumnInfos(MessageType projectedSchema, List<DatasetField> attributes) {
         return buildColumnInfos(projectedSchema, attributes, Map.of());

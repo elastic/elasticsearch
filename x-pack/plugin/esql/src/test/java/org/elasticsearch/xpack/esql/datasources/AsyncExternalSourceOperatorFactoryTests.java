@@ -82,6 +82,7 @@ import org.elasticsearch.xpack.esql.datasources.spi.StorageObject;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageProvider;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.Equals;
+import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.GreaterThan;
 import org.hamcrest.Matchers;
 
 import java.io.ByteArrayInputStream;
@@ -10225,5 +10226,87 @@ public class AsyncExternalSourceOperatorFactoryTests extends ESTestCase {
 
         @Override
         public void close() {}
+    }
+
+    public void testReaderForMapping_adaptedEmptyExcludesCastYesKeepsMissingYes() {
+        Attribute castCol = new FieldAttribute(
+            Source.EMPTY,
+            "cast_col",
+            new EsField("cast_col", DataType.KEYWORD, Map.of(), false, EsField.TimeSeriesFieldType.NONE)
+        );
+        Attribute missingCol = new FieldAttribute(
+            Source.EMPTY,
+            "missing_col",
+            new EsField("missing_col", DataType.INTEGER, Map.of(), false, EsField.TimeSeriesFieldType.NONE)
+        );
+        Expression castYes = new Equals(Source.EMPTY, castCol, new Literal(Source.EMPTY, new BytesRef("1"), DataType.KEYWORD), null);
+        Expression missingYes = new GreaterThan(Source.EMPTY, missingCol, new Literal(Source.EMPTY, 10, DataType.INTEGER), null);
+
+        AtomicReference<Object> lastPushed = new AtomicReference<>();
+        FormatReader baseReader = new NoConfigFormatReader() {
+            @Override
+            public RowPositionStrategy rowPositionStrategy() {
+                return PassThroughRowPositionStrategy.INSTANCE;
+            }
+
+            @Override
+            public SourceMetadata metadata(StorageObject object) {
+                return null;
+            }
+
+            @Override
+            public CloseableIterator<Page> read(StorageObject object, FormatReadContext context) {
+                return emptyIterator();
+            }
+
+            @Override
+            public String formatName() {
+                return "test-push";
+            }
+
+            @Override
+            public List<String> fileExtensions() {
+                return List.of(".test");
+            }
+
+            @Override
+            public FormatReader withPushedFilter(Object filter) {
+                lastPushed.set(filter);
+                return this;
+            }
+
+            @Override
+            public void close() {}
+        };
+
+        FilterPushdownSupport support = new FilterPushdownSupport() {
+            @Override
+            public Pushability canPush(Expression filter) {
+                return Pushability.YES;
+            }
+
+            @Override
+            public PushdownResult pushFilters(List<Expression> filters) {
+                return new PushdownResult(List.copyOf(filters), List.of());
+            }
+        };
+
+        AsyncExternalSourceOperatorFactory factory = AsyncExternalSourceOperatorFactory.builder(
+            mock(StorageProvider.class),
+            baseReader,
+            StoragePath.of("file:///data/test.test"),
+            List.of(castCol, missingCol),
+            1000,
+            10,
+            Runnable::run
+        ).pushedExpressions(List.of(castYes, missingYes)).pushdownSupport(support).build();
+
+        // Slot 0 (cast_col) maps with a widening cast; slot 1 (missing_col) is absent (-1).
+        // mapFilters drops both -> adapted.isEmpty(), so readerForMapping must exclude castYes
+        // (handled by castConjuncts in FilterExec) while still pushing missingYes (dropped from FilterExec).
+        ColumnMapping mapping = new ColumnMapping(new int[] { 0, -1 }, new DataType[] { DataType.KEYWORD, null });
+
+        factory.readerForMapping(mapping);
+        assertEquals(List.of(missingYes), lastPushed.get());
     }
 }

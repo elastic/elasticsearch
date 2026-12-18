@@ -61,6 +61,7 @@ import org.elasticsearch.xpack.esql.core.util.ByteMatchers;
 import org.elasticsearch.xpack.esql.datasources.pushdown.PushdownPredicates;
 import org.elasticsearch.xpack.esql.datasources.pushdown.StringPrefixUtils;
 import org.elasticsearch.xpack.esql.datasources.spi.DeclaredTypeCoercions;
+import org.elasticsearch.xpack.esql.datasources.spi.FilterPushdownSupport;
 import org.elasticsearch.xpack.esql.expression.function.scalar.ip.CIDRMatch;
 import org.elasticsearch.xpack.esql.expression.function.scalar.multivalue.MvCompare;
 import org.elasticsearch.xpack.esql.expression.function.scalar.multivalue.MvContains;
@@ -1753,9 +1754,10 @@ final class ParquetPushedExpressions {
      * DeclaredTypeCoercions.supports}), so {@code keyword} over a physical {@code INT64}, or {@code
      * integer} over a physical {@code INT64}, reaches those arms — without the guard they would push a
      * BINARY/INT32/BOOLEAN predicate against a column the file stores as something else, which
-     * parquet-mr rejects as a declared-type mismatch or (worse) mis-prunes. Declining is safe: these
-     * predicates are RECHECK, so {@code FilterExec} re-applies the real ESQL semantics — the same
-     * reasoning as {@link #buildLongPredicate} and {@link #isPhysicalDouble}.
+     * parquet-mr rejects as a declared-type mismatch or (worse) mis-prunes. Declining is safe: the
+     * row-group stats predicate is an optional pruning hint, while the late-mat evaluator answers
+     * on the decoded/cast ESQL block and {@code FilterExec} remains when {@code RECHECK} applies —
+     * the same reasoning as {@link #buildLongPredicate} and {@link #isPhysicalDouble}.
      */
     private static boolean physicalPrimitiveIs(MessageType schema, String columnName, PrimitiveType.PrimitiveTypeName expected) {
         PrimitiveType primitive = resolveNestedPrimitive(schema, columnName);
@@ -1810,9 +1812,10 @@ final class ParquetPushedExpressions {
      * <p>When the physical primitive is {@code INT32}, the literal is narrowed via
      * {@link #narrowLongToPhysicalInt32}; when narrowing fails (the literal cannot possibly match any
      * value the column can hold) this returns {@code null} rather than push an incorrect predicate.
-     * That is safe: LONG comparisons are always RECHECK, never YES (see
-     * {@link ParquetFilterPushdownSupport#isFullyEvaluable}), so {@code FilterExec} re-applies the
-     * real ESQL semantics regardless of whether this predicate was pushed for pruning.
+     * That is safe: declining only skips row-group stats pruning, while the late-mat evaluator (for
+     * {@link org.elasticsearch.xpack.esql.datasources.spi.FilterPushdownSupport.Pushability#YES})
+     * or {@code FilterExec} (for {@code RECHECK}) still applies the real ESQL semantics on the
+     * decoded block.
      */
     private static FilterPredicate buildLongPredicate(String columnName, Object value, PredicateOp op, MessageType schema) {
         PrimitiveType ptype = resolveNestedPrimitive(schema, columnName);
@@ -1895,7 +1898,9 @@ final class ParquetPushedExpressions {
      * {@link #buildLongPredicate}: it consults {@link #pushDeclinedForUnitMismatch}, so a declared {@code integer}
      * over a {@code DATE} (INT32, x86_400_000) or {@code DECIMAL(INT32, scale>0)} (÷10^scale) column — whose scan
      * decode carries a transform the raw {@code INT32} footer stats do not — declines rather than mis-prunes.
-     * Declining is safe — INTEGER comparisons are RECHECK, so {@code FilterExec} re-applies the exact semantics.
+     * Declining is safe — skipping stats pruning merely reads the row group and lets the late-mat
+     * evaluator (for {@code YES}) or {@code FilterExec} (for {@code RECHECK}) apply the exact
+     * semantics on the decoded block.
      */
     private static FilterPredicate buildIntPredicate(String columnName, Object value, PredicateOp op, MessageType schema) {
         PrimitiveType ptype = resolveNestedPrimitive(schema, columnName);
@@ -2314,8 +2319,9 @@ final class ParquetPushedExpressions {
      * signed INT64 (epoch-millis, scaled x1e6) push; everything else (unsigned, DECIMAL, unknown) resolves to a null
      * relation and declines rather than pushing a raw-unit predicate that silently prunes matching row groups. The
      * bound is rounded outward so the pushed predicate is never stricter than the true nanosecond predicate. Safe
-     * because temporal pushdown is always RECHECK (see {@link ParquetFilterPushdownSupport#isFullyEvaluable}), so
-     * {@code FilterExec} re-applies the exact semantics — while a decline merely loses pruning, never rows.
+     * because declining only loses row-group stats pruning while the late-mat evaluator (for
+     * {@code YES}) or {@code FilterExec} (for {@code RECHECK}) still applies exact nanosecond
+     * semantics on the decoded block.
      */
     private FilterPredicate buildDateNanosPredicate(
         String columnName,
@@ -2967,6 +2973,8 @@ final class ParquetPushedExpressions {
             WordMask exprResult = ParquetFilterPushdownSupport.isRootCidrStructure(expr)
                 ? evaluateRootCidr(expr, predicateBlocks, rowCount)
                 : evaluateExpression(expr, predicateBlocks, rowCount, reusable, dictCache);
+            assert exprResult != null || ParquetFilterPushdownSupport.pushabilityOfRewritten(expr) != FilterPushdownSupport.Pushability.YES
+                : "YES-pushed expression must evaluate to a non-null survivor mask: " + expr;
             evaluated++;
             if (exprResult != null) {
                 reusable.and(exprResult);
@@ -3028,7 +3036,7 @@ final class ParquetPushedExpressions {
         if (expr instanceof EsqlBinaryComparison bc && bc.left() instanceof NamedExpression ne && bc.right().foldable()) {
             Block block = blocks.get(ne.name());
             if (block == null) {
-                return null;
+                return missingColumnMask(ne, blocks, rowCount);
             }
             Object literal = literalValueOf(bc.right());
             if (literal == null) {
@@ -3039,7 +3047,7 @@ final class ParquetPushedExpressions {
         if (expr instanceof In inExpr && inExpr.value() instanceof NamedExpression ne) {
             Block block = blocks.get(ne.name());
             if (block == null) {
-                return null;
+                return missingColumnMask(ne, blocks, rowCount);
             }
             return evaluateIn(inExpr, block, rowCount, dictCache);
         }
@@ -3145,6 +3153,8 @@ final class ParquetPushedExpressions {
         }
         if (expr instanceof And and) {
             WordMask left = evaluateExpression(and.left(), blocks, rowCount, intermediateMask, dictCache);
+            assert left != null || ParquetFilterPushdownSupport.pushabilityOfRewritten(and) != FilterPushdownSupport.Pushability.YES
+                : "YES-pushed AND arm must evaluate to a non-null survivor mask: " + and.left();
             // Nested-AND empty-mask short-circuit. Mirrors the top-level early exit in
             // evaluateFilter: once the left arm has eliminated every row in this batch, no
             // result from the right arm can rescue a row (AND is monotone over the survivor
@@ -3160,6 +3170,8 @@ final class ParquetPushedExpressions {
                 return left;
             }
             WordMask right = evaluateExpression(and.right(), blocks, rowCount, intermediateMask, dictCache);
+            assert right != null || ParquetFilterPushdownSupport.pushabilityOfRewritten(and) != FilterPushdownSupport.Pushability.YES
+                : "YES-pushed AND arm must evaluate to a non-null survivor mask: " + and.right();
             if (left != null && right != null) {
                 left.and(right);
                 return left;
@@ -3285,12 +3297,18 @@ final class ParquetPushedExpressions {
             // with an unevaluable arm returns a superset; negating that under-admits).
             return evaluateExpression(n.field(), blocks, rowCount, intermediateMask, dictCache);
         }
+        if (inner instanceof EsqlBinaryComparison bc && bc.left() instanceof NamedExpression ne && blocks.get(ne.name()) == null) {
+            return missingColumnMask(ne, blocks, rowCount);
+        }
+        if (inner instanceof In inExpr && inExpr.value() instanceof NamedExpression ne && blocks.get(ne.name()) == null) {
+            return missingColumnMask(ne, blocks, rowCount);
+        }
         WordMask mask = evaluateExpression(inner, blocks, rowCount, intermediateMask, dictCache);
         if (mask != null) {
             // For value predicates on a single column, MV positions were correctly set to bit 0
             // by the inner evaluator. A plain negate() would flip them to bit 1 (survivors),
-            // causing unnecessary Parquet decoding for every MV row. The RECHECK safety net
-            // still corrects results, but tvlNegate avoids the decoding cost.
+            // which would violate SQL TVL under Pushability.YES (missing filter exec) and cause
+            // unnecessary Parquet decoding for every MV row under RECHECK; tvlNegate preserves TVL.
             Block valueBlock = valueColumnBlockForNot(inner, blocks);
             if (valueBlock != null) {
                 return tvlNegate(mask, valueBlock, rowCount);
@@ -3550,6 +3568,9 @@ final class ParquetPushedExpressions {
             return mask;
         }
         if (block instanceof IntBlock ib) {
+            if (literal instanceof Number == false) {
+                return null;
+            }
             int val = ((Number) literal).intValue();
             if (evaluateOnDictionary(dictCache, cacheKey, block, v -> compareResult(Long.compare(v, val), bc), true, mask, rowCount)) {
                 return mask;
@@ -3594,6 +3615,9 @@ final class ParquetPushedExpressions {
                 }
             }
         } else if (block instanceof DoubleBlock db) {
+            if (literal instanceof Number == false) {
+                return null;
+            }
             double val = ((Number) literal).doubleValue();
             if (db instanceof DoubleVectorBlock dvb) {
                 evaluateDoubleVectorComparison(dvb.asVector(), val, bc, rowCount, mask);
@@ -3611,6 +3635,9 @@ final class ParquetPushedExpressions {
                 }
             }
         } else if (block instanceof OrdinalBytesRefBlock obb && shouldShortCircuitOnDictionary(obb)) {
+            if (isBytesRefOrString(literal) == false) {
+                return null;
+            }
             // Dictionary short-circuit: evaluate the comparison once per dictionary entry,
             // then map each row's ordinal to a precomputed boolean. Avoids one string compareTo
             // per row in favor of one int lookup per row. The dictionary content is fixed
@@ -3622,6 +3649,9 @@ final class ParquetPushedExpressions {
             boolean[] dictMatches = memoizedDictionaryMatches(dictCache, cacheKey, obb.getDictionaryVector(), matcher);
             applyDictionaryMatches(obb, dictMatches, mask, rowCount);
         } else if (block instanceof BytesRefBlock bb) {
+            if (isBytesRefOrString(literal) == false) {
+                return null;
+            }
             BytesRef val = toByteRef(literal);
             Predicate<BytesRef> matcher = bytesRefComparisonMatcher(bc, val);
             BytesRef scratch = new BytesRef();
@@ -3639,6 +3669,9 @@ final class ParquetPushedExpressions {
                 }
             }
         } else if (block instanceof BooleanBlock boolBlock) {
+            if (literal instanceof Boolean == false) {
+                return null;
+            }
             boolean val = (Boolean) literal;
             if (block.mayHaveMultivaluedFields()) {
                 for (int i = 0; i < rowCount; i++) {
@@ -3947,7 +3980,22 @@ final class ParquetPushedExpressions {
         Set<Integer> ints() {
             Set<Integer> set = ints;
             if (set == null) {
-                ints = set = convert(v -> ((Number) v).intValue());
+                builds++;
+                Set<Integer> built = new HashSet<>();
+                for (Object v : values) {
+                    if (v instanceof Double || v instanceof Float) {
+                        double dv = ((Number) v).doubleValue();
+                        if (dv >= Integer.MIN_VALUE && dv <= Integer.MAX_VALUE && dv == Math.rint(dv)) {
+                            built.add((int) dv);
+                        }
+                    } else {
+                        long lv = ((Number) v).longValue();
+                        if (lv >= Integer.MIN_VALUE && lv <= Integer.MAX_VALUE) {
+                            built.add((int) lv);
+                        }
+                    }
+                }
+                ints = set = built;
             }
             return set;
         }
@@ -4059,6 +4107,9 @@ final class ParquetPushedExpressions {
             return mask;
         }
         if (block instanceof IntBlock ib) {
+            if (allInstancesOf(literals.values, Number.class) == false) {
+                return null;
+            }
             Set<Integer> intSet = literals.ints();
             if (evaluateOnDictionary(dictCache, expr, block, v -> intSet.contains((int) v), false, mask, rowCount)) {
                 return mask;
@@ -4077,6 +4128,9 @@ final class ParquetPushedExpressions {
                 }
             }
         } else if (block instanceof LongBlock lb) {
+            if (allInstancesOf(literals.values, Number.class) == false) {
+                return null;
+            }
             Set<Long> longSet = literals.longs();
             if (evaluateOnDictionary(dictCache, expr, block, longSet::contains, false, mask, rowCount)) {
                 return mask;
@@ -4095,6 +4149,9 @@ final class ParquetPushedExpressions {
                 }
             }
         } else if (block instanceof DoubleBlock db) {
+            if (allInstancesOf(literals.values, Number.class) == false) {
+                return null;
+            }
             Set<Double> doubleSet = literals.doubles();
             if (block.mayHaveMultivaluedFields()) {
                 for (int i = 0; i < rowCount; i++) {
@@ -4110,10 +4167,16 @@ final class ParquetPushedExpressions {
                 }
             }
         } else if (block instanceof OrdinalBytesRefBlock obb && shouldShortCircuitOnDictionary(obb)) {
+            if (allBytesRefOrString(literals.values) == false) {
+                return null;
+            }
             Set<BytesRef> refSet = literals.refs();
             boolean[] dictMatches = memoizedDictionaryMatches(dictCache, expr, obb.getDictionaryVector(), refSet::contains);
             applyDictionaryMatches(obb, dictMatches, mask, rowCount);
         } else if (block instanceof BytesRefBlock bb) {
+            if (allBytesRefOrString(literals.values) == false) {
+                return null;
+            }
             Set<BytesRef> refSet = literals.refs();
             BytesRef scratch = new BytesRef();
             if (block.mayHaveMultivaluedFields()) {
@@ -4130,6 +4193,9 @@ final class ParquetPushedExpressions {
                 }
             }
         } else if (block instanceof BooleanBlock boolBlock) {
+            if (allInstancesOf(literals.values, Boolean.class) == false) {
+                return null;
+            }
             Set<Boolean> boolSet = literals.bools();
             if (block.mayHaveMultivaluedFields()) {
                 for (int i = 0; i < rowCount; i++) {
@@ -4148,6 +4214,28 @@ final class ParquetPushedExpressions {
             return null;
         }
         return mask;
+    }
+
+    private static boolean allInstancesOf(List<Object> values, Class<?> expected) {
+        for (Object value : values) {
+            if (expected.isInstance(value) == false) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static boolean isBytesRefOrString(@Nullable Object value) {
+        return value instanceof BytesRef || value instanceof String;
+    }
+
+    private static boolean allBytesRefOrString(List<Object> values) {
+        for (Object value : values) {
+            if (isBytesRefOrString(value) == false) {
+                return false;
+            }
+        }
+        return true;
     }
 
     /** {@code cacheKey} keys the dictionary matches, as in {@link #evaluateComparison}. */

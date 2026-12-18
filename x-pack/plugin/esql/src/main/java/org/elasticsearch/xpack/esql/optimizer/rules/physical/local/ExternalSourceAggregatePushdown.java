@@ -439,20 +439,36 @@ public final class ExternalSourceAggregatePushdown {
      * Returns null if the subtree doesn't match any recognized pattern.
      */
     static ExternalSourceInfo extractExternalSource(PhysicalPlan child) {
+        return extractExternalSource(child, false);
+    }
+
+    /**
+     * Variant of {@link #extractExternalSource(PhysicalPlan)} for {@link PushStatsToExternalSource}
+     * that retains {@link ExternalSourceExec} nodes carrying a {@code pushedFilter}: when
+     * {@code PushFiltersToSource} pushes only {@code YES} predicates and drops {@code FilterExec},
+     * {@link PushStatsToExternalSource#resolveExtraYesPushedPredicates} inspects
+     * {@code pushedExpressions()} and folds when all pushed conjuncts are {@code YES} (or bails
+     * when opaque/unverified).
+     */
+    static ExternalSourceInfo extractExternalSourceForStats(PhysicalPlan child) {
+        return extractExternalSource(child, true);
+    }
+
+    private static ExternalSourceInfo extractExternalSource(PhysicalPlan child, boolean allowPushedFilter) {
         if (child instanceof ExternalSourceExec ext) {
-            if (ext.pushedFilter() != null) {
+            if (allowPushedFilter == false && ext.pushedFilter() != null) {
                 return null;
             }
             return new ExternalSourceInfo(ext, AttributeMap.emptyAttributeMap(), null);
         }
         if (child instanceof EvalExec evalExec && evalExec.child() instanceof ExternalSourceExec ext) {
-            if (ext.pushedFilter() != null) {
+            if (allowPushedFilter == false && ext.pushedFilter() != null) {
                 return null;
             }
             return new ExternalSourceInfo(ext, PushFiltersToSource.getAliasReplacedBy(evalExec), null);
         }
         if (child instanceof ProjectExec projectExec && projectExec.child() instanceof ExternalSourceExec ext) {
-            if (ext.pushedFilter() != null) {
+            if (allowPushedFilter == false && ext.pushedFilter() != null) {
                 return null;
             }
             return new ExternalSourceInfo(ext, PushFiltersToSource.getAliasReplacedBy(projectExec), null);

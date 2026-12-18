@@ -381,6 +381,27 @@ public class FilterAdaptationTests extends ESTestCase {
         }
     }
 
+    public void testAdaptFilter_notMissingColumnAlongsidePresentConjunctFailsWholeAnd() {
+        // NOT(missing == 1) is SQL UNKNOWN (not TRUE), so alongside a present YES conjunct it must
+        // fail the whole AND rather than leaving [present == 2] (which would leak rows on File A
+        // once FilterExec is dropped for YES conjuncts).
+        Expression notMissing = new Not(SRC, eqLong("missing", 1L));
+        Expression present = eqLong("present", 2L);
+        assertEquals(List.of(), FilterAdaptation.adaptFilterForFile(List.of(notMissing, present), Set.of("present")));
+
+        // Contrast with NOT(IS NOT NULL(missing)): IS NOT NULL(missing) IS boolean FALSE, so
+        // NOT(FALSE) is TRUE and simplifies away cleanly.
+        Expression notIsNotNullMissing = new Not(SRC, new IsNotNull(SRC, longFieldAttr("missing")));
+        assertEquals(List.of(present), FilterAdaptation.adaptFilterForFile(List.of(notIsNotNullMissing, present), Set.of("present")));
+    }
+
+    public void testAdaptFilter_inOnWidenedInt32ToLongColumnIsWithheld() {
+        Expression in = new In(SRC, longFieldAttr("v"), List.of(longLiteral(1L), longLiteral(3_000_000_000L)));
+        Expression other = eqLong("w", 3L);
+        List<Expression> result = FilterAdaptation.adaptFilterForFile(List.of(in, other), Set.of("v", "w"), Map.of("v", DataType.INTEGER));
+        assertEquals(List.of(other), result);
+    }
+
     private static FieldAttribute fieldAttr(String name) {
         return new FieldAttribute(SRC, name, new EsField(name, DataType.INTEGER, Map.of(), false, EsField.TimeSeriesFieldType.NONE));
     }

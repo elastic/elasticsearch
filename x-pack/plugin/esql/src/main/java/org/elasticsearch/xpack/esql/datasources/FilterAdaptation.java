@@ -126,7 +126,7 @@ public final class FilterAdaptation {
             if (result == UNKNOWN_SENTINEL) {
                 continue; // nothing can be assumed about this conjunct for this file, so push none of it
             }
-            if (result == null) {
+            if (result == null || result == FALSE_SENTINEL) {
                 return List.of();
             }
             if (result != TRUE_SENTINEL) {
@@ -138,9 +138,17 @@ public final class FilterAdaptation {
 
     /**
      * Sentinel value indicating an expression that evaluates to TRUE for all rows.
-     * Used internally to distinguish TRUE (remove from AND) from null (FALSE, remove entire AND).
+     * Used internally to distinguish TRUE (remove from AND) from FALSE / UNKNOWN (remove entire AND).
      */
     private static final Expression TRUE_SENTINEL = new Literal(Source.EMPTY, Boolean.TRUE, DataType.BOOLEAN);
+
+    /**
+     * Sentinel value indicating an expression that evaluates to boolean FALSE for all rows
+     * (e.g. {@code IsNotNull} on a missing column, or an overflowing integer comparison). Distinct
+     * from {@code null} (SQL THREE-VALUED {@code UNKNOWN}), because {@code NOT(FALSE)} is
+     * {@code TRUE} whereas {@code NOT(UNKNOWN)} remains {@code UNKNOWN}.
+     */
+    private static final Expression FALSE_SENTINEL = new Literal(Source.EMPTY, Boolean.FALSE, DataType.BOOLEAN);
 
     /**
      * An expression whose value for this file is neither known true nor known false, so no answer may be assumed for it
@@ -173,7 +181,10 @@ public final class FilterAdaptation {
         if (expr instanceof In in) {
             String colName = extractColumnName(in.value());
             if (colName != null && fileColumnNames.contains(colName) == false) {
-                return null; // UNKNOWN → FALSE
+                return null; // UNKNOWN → FALSE at WHERE
+            }
+            if (colName != null && fileColumnTypes.containsKey(colName)) {
+                return UNKNOWN_SENTINEL;
             }
             return expr;
         }
@@ -187,7 +198,7 @@ public final class FilterAdaptation {
         if (expr instanceof IsNotNull isNotNull) {
             String colName = extractColumnName(isNotNull.field());
             if (colName != null && fileColumnNames.contains(colName) == false) {
-                return null; // missing column is always null → IS NOT NULL is FALSE
+                return FALSE_SENTINEL; // missing column is always null → IS NOT NULL is FALSE
             }
             return expr;
         }
@@ -204,6 +215,9 @@ public final class FilterAdaptation {
             Expression right = adaptExpression(and.right(), fileColumnNames, fileColumnTypes);
             if (left == UNKNOWN_SENTINEL || right == UNKNOWN_SENTINEL) {
                 return UNKNOWN_SENTINEL;
+            }
+            if (left == FALSE_SENTINEL || right == FALSE_SENTINEL) {
+                return FALSE_SENTINEL;
             }
             if (left == null || right == null) {
                 return null;
@@ -228,13 +242,15 @@ public final class FilterAdaptation {
             if (left == TRUE_SENTINEL || right == TRUE_SENTINEL) {
                 return TRUE_SENTINEL;
             }
-            if (left == null && right == null) {
-                return null;
+            boolean leftFalseOrUnknown = left == null || left == FALSE_SENTINEL;
+            boolean rightFalseOrUnknown = right == null || right == FALSE_SENTINEL;
+            if (leftFalseOrUnknown && rightFalseOrUnknown) {
+                return (left == FALSE_SENTINEL && right == FALSE_SENTINEL) ? FALSE_SENTINEL : null;
             }
-            if (left == null) {
+            if (leftFalseOrUnknown) {
                 return right;
             }
-            if (right == null) {
+            if (rightFalseOrUnknown) {
                 return left;
             }
             if (left == or.left() && right == or.right()) {
@@ -247,11 +263,14 @@ public final class FilterAdaptation {
             if (child == UNKNOWN_SENTINEL) {
                 return UNKNOWN_SENTINEL;
             }
-            if (child == null) {
-                return TRUE_SENTINEL; // NOT(unsatisfiable) → no constraint on this file
+            if (child == FALSE_SENTINEL) {
+                return TRUE_SENTINEL; // NOT(FALSE) → always true
             }
             if (child == TRUE_SENTINEL) {
-                return null; // NOT(always-true) → unsatisfiable
+                return FALSE_SENTINEL; // NOT(always-true) → FALSE
+            }
+            if (child == null) {
+                return null; // NOT(UNKNOWN) → UNKNOWN (unsatisfiable at WHERE)
             }
             if (child == not.field()) {
                 return expr;
@@ -378,12 +397,12 @@ public final class FilterAdaptation {
         // col = -3B → always FALSE
         // col != -3B → always TRUE
         return switch (bc) {
-            case Equals ignored -> null;
+            case Equals ignored -> FALSE_SENTINEL;
             case NotEquals ignored -> TRUE_SENTINEL;
-            case GreaterThan ignored -> overflowHigh ? null : TRUE_SENTINEL;
-            case GreaterThanOrEqual ignored -> overflowHigh ? null : TRUE_SENTINEL;
-            case LessThan ignored -> overflowHigh ? TRUE_SENTINEL : null;
-            case LessThanOrEqual ignored -> overflowHigh ? TRUE_SENTINEL : null;
+            case GreaterThan ignored -> overflowHigh ? FALSE_SENTINEL : TRUE_SENTINEL;
+            case GreaterThanOrEqual ignored -> overflowHigh ? FALSE_SENTINEL : TRUE_SENTINEL;
+            case LessThan ignored -> overflowHigh ? TRUE_SENTINEL : FALSE_SENTINEL;
+            case LessThanOrEqual ignored -> overflowHigh ? TRUE_SENTINEL : FALSE_SENTINEL;
             default -> bc;
         };
     }

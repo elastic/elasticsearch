@@ -883,7 +883,16 @@ public class ListExpanderTests extends ListReadTestCase {
     /** A row group with no rows has no batch, and that is not a damaged file. */
     public void testRowGroupWithoutRows() {
         Map<String, PageReader> pages = Map.of("x", pages(), "y", pages());
-        try (ListExpander expander = expander(plan(), leaf -> pages.get(leaf.getPath()[3]), true, 0, 100, blockFactory)) {
+        try (
+            ListExpander expander = expander(
+                plan(),
+                leaf -> pages.get(leaf.getPath()[leaf.getPath().length - 1]),
+                true,
+                0,
+                100,
+                blockFactory
+            )
+        ) {
             if (randomBoolean()) {
                 assertFalse(expander.hasMore());
             }
@@ -913,7 +922,9 @@ public class ListExpanderTests extends ListReadTestCase {
             pages(v1(reps, defs, 1), v1(reps(0), defs(VALUE), 9))
         );
         List<String> batches = new ArrayList<>();
-        try (ListExpander expander = expander(plan(), leaf -> pages.get(leaf.getPath()[3]), true, 4, 0, blockFactory)) {
+        try (
+            ListExpander expander = expander(plan(), leaf -> pages.get(leaf.getPath()[leaf.getPath().length - 1]), true, 4, 0, blockFactory)
+        ) {
             int firstRow = 0;
             while (expander.nextBatch(2)) {
                 // Only the third row, which is a null element, and the last are kept.
@@ -1381,7 +1392,16 @@ public class ListExpanderTests extends ListReadTestCase {
             "y",
             pages(page(reps(0, 0, 0, 0, 0), defs(VALUE, VALUE, VALUE, VALUE, VALUE), 1))
         );
-        try (ListExpander expander = expander(plan(), leaf -> pages.get(leaf.getPath()[3]), false, 10, 0, blockFactory)) {
+        try (
+            ListExpander expander = expander(
+                plan(),
+                leaf -> pages.get(leaf.getPath()[leaf.getPath().length - 1]),
+                false,
+                10,
+                0,
+                blockFactory
+            )
+        ) {
             assertTrue(expander.nextBatch(3));
             try (Expanded expanded = expander.read(null, 3, blockFactory)) {
                 for (Block child : expanded.children()) {
@@ -1399,7 +1419,16 @@ public class ListExpanderTests extends ListReadTestCase {
             "y",
             pages(page(reps(0, 0), defs(VALUE, VALUE), 1))
         );
-        try (ListExpander expander = expander(plan(), leaf -> pages.get(leaf.getPath()[3]), false, 10, 0, blockFactory)) {
+        try (
+            ListExpander expander = expander(
+                plan(),
+                leaf -> pages.get(leaf.getPath()[leaf.getPath().length - 1]),
+                false,
+                10,
+                0,
+                blockFactory
+            )
+        ) {
             assertTrue(expander.nextBatch(3));
             expander.read(null, 2, blockFactory).close();
             assertFalse(expander.nextBatch(3));
@@ -1453,31 +1482,35 @@ public class ListExpanderTests extends ListReadTestCase {
             List.of(bad),
             Arrays.asList(null, bad, null),
             List.of(),
-            List.of(bad, good)
+            List.of(bad, good),
+            // In batches of two the first holds no element that is kept, and the row still goes on in the next.
+            List.of(bad, bad, good)
         );
         DatasetField[] read = { value("qty", DataType.UNSIGNED_LONG), value("s", DataType.KEYWORD) };
         String row = ": [" + qty + ", good]";
         for (int maxEntries : new int[] { 1, 2, 64 }) {
             for (int without : new int[] { -1, 0, 2 }) {
                 List<String> expected = new ArrayList<>(
-                    List.of("0" + row, "0" + row, "2: [null, null]", "2: [null, null]", "3: [null, null]", "4" + row)
+                    List.of("0" + row, "0" + row, "2: [null, null]", "2: [null, null]", "3: [null, null]", "4" + row, "5" + row)
                 );
                 expected.removeIf(r -> r.startsWith(without + ":"));
                 int[] failed = new int[1];
+                boolean[] lastRowCounted = new boolean[1];
+                // A row that loses elements in more than one batch is one row, as the caller of the expander counts it.
                 List<String> actual = onRowGroup(
                     file,
                     blockFactory,
                     List.of(read),
-                    expander -> drain(
-                        expander,
-                        maxEntries,
-                        r -> r != without,
-                        blockFactory,
-                        batch -> failed[0] += batch.rowsLosingElements()
-                    )
+                    expander -> drain(expander, maxEntries, r -> r != without, blockFactory, batch -> {
+                        boolean goesOn = expander.continuesRow();
+                        if (goesOn == false || lastRowCounted[0] == false) {
+                            failed[0] += batch.rowsLosingElements();
+                        }
+                        lastRowCounted[0] = (goesOn && lastRowCounted[0]) || batch.lastRowLosesElements();
+                    })
                 );
                 assertEquals("batches of " + maxEntries + " without " + without, expected, actual);
-                assertEquals(without == -1 ? 4 : 3, failed[0]);
+                assertEquals(without == -1 ? 5 : 4, failed[0]);
             }
         }
         assertThat(warnings, hasItem(containsString("column [items.qty]: cannot read [long] as [unsigned_long]")));

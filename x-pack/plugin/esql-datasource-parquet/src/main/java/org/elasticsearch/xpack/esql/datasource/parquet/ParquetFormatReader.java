@@ -4695,6 +4695,9 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
                     );
                 }
             }
+        } else if (FilterCompat.isFilteringRequired(pushedFilter)) {
+            // Its columns cannot be listed, so it cannot be shown to leave the list alone.
+            throw new IllegalStateException("a filter that is not a predicate cannot be pushed to a read that expands [" + list + "]");
         }
         if (dynamicThreshold != null) {
             String name = dynamicThreshold.columnName();

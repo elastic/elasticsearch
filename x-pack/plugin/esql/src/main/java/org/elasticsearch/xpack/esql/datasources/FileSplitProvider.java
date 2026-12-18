@@ -292,9 +292,10 @@ public class FileSplitProvider implements SplitProvider {
 
     /**
      * How many survivors get a footer/probe plan before leaving the rest as whole-file splits with
-     * no object-store I/O. Applies to filtered LIMITs and to paged non-reducing LIMITs without a
-     * usable {@link RowBudget} (e.g. {@code MV_EXPAND | LIMIT} or {@code on_error: skip}), where no
-     * row budget can stop the scan early. Wave size is {@code taskConcurrency}: that is how many
+     * no object-store I/O; a cached footer can still prune those (see {@link #pastWavePlanResult}).
+     * Applies to filtered LIMITs and to paged non-reducing LIMITs without a usable {@link RowBudget}
+     * (e.g. {@code MV_EXPAND | LIMIT} or {@code on_error: skip}), where no row budget can stop the
+     * scan early. Wave size is {@code taskConcurrency}: that is how many
      * drivers the planner will start, so extra footers would not add parallelism. Text has no
      * footer to skip, so a wave would only collapse range splits and cut drivers; text keeps the
      * full survivor count. Splittable compressed text (bzip2) still waves: planning scans each
@@ -319,8 +320,33 @@ public class FileSplitProvider implements SplitProvider {
         return Math.min(survivorCount, Math.max(1, context.taskConcurrency()));
     }
 
-    private PlanResult wholeFilePlanResult(SurvivorBatch batch, int slot) {
+    /**
+     * A survivor past the {@link #filteredLimitPlanWave} is not opened. A footer already in the parsed-footer cache
+     * still prunes it: the file is dropped when no range can match, or narrowed to its one range that can. Anything
+     * else stays one whole-file split, so the tail never has more splits than files; the reader still prunes row
+     * groups with the pushed filter.
+     */
+    private PlanResult pastWavePlanResult(
+        SurvivorBatch batch,
+        int slot,
+        @Nullable StorageProvider hoistedProvider,
+        @Nullable FormatReader reader
+    ) {
         ResolvedFile file = resolveSurvivor(batch, slot);
+        if (reader instanceof RangeAwareFormatReader && batch.statsFilter().isEmpty() == false) {
+            throwIfCancelled(batch.context());
+            List<SplitRange> cached = cachedSplitRanges(batch, slot, hoistedProvider);
+            if (cached != null && planResultFromCachedRanges(file, cached) instanceof PlanResult.Splits all) {
+                List<ExternalSplit> kept = dropStatsMisses(all.splits(), batch.statsFilter());
+                if (kept.size() < all.splits().size() && kept.size() <= 1) {
+                    return new PlanResult.Splits(kept);
+                }
+            }
+        }
+        return wholeFilePlanResult(file);
+    }
+
+    private PlanResult wholeFilePlanResult(ResolvedFile file) {
         return new PlanResult.Splits(
             List.of(
                 wholeFileSplit(
@@ -3559,7 +3585,7 @@ public class FileSplitProvider implements SplitProvider {
                         long cpuStart = ThreadCpuTimer.currentNanos();
                         try {
                             if (slot >= planWave) {
-                                return wholeFilePlanResult(batch, slot);
+                                return pastWavePlanResult(batch, slot, hoistedProvider, reader);
                             }
                             if (budget.satisfied()) {
                                 return new PlanResult.Splits(List.of());
@@ -3572,20 +3598,22 @@ public class FileSplitProvider implements SplitProvider {
                         }
                     }, splitDiscoveryConcurrency(), executor);
                 } else {
-                    planResults = new ArrayList<>(survivorCount);
-                    for (int slot = 0; slot < survivorCount; slot++) {
-                        if (slot >= planWave) {
-                            planResults.add(wholeFilePlanResult(batch, slot));
-                            continue;
-                        }
+                    List<PlanResult> sequential = new ArrayList<>(survivorCount);
+                    for (int slot = 0; slot < planWave; slot++) {
                         if (budget.satisfied()) {
-                            planResults.add(new PlanResult.Splits(List.of()));
+                            sequential.add(new PlanResult.Splits(List.of()));
                             continue;
                         }
                         PlanResult planned = planSurvivor(batch, slot, hoistedProvider, strideBytes, isCancelled);
                         budget.account(planned);
-                        planResults.add(planned);
+                        sequential.add(planned);
                     }
+                    runRecordingDiscoveryCpu(() -> {
+                        for (int slot = planWave; slot < survivorCount; slot++) {
+                            sequential.add(pastWavePlanResult(batch, slot, hoistedProvider, reader));
+                        }
+                    });
+                    planResults = sequential;
                 }
             } catch (Exception e) {
                 throw ExternalFailures.surface(e, "Failed to discover splits");
@@ -4963,8 +4991,7 @@ public class FileSplitProvider implements SplitProvider {
             int[] missSlots = new int[n];
             int[] missCount = new int[1];
             FileList fileList = batch.context().fileList();
-            Map<String, Object> config = batch.context().config();
-            FormatReader reader = fileList.fileCount() > 0 ? resolveConfiguredReader(fileList.path(0), config) : null;
+            FormatReader reader = fileList.fileCount() > 0 ? resolveConfiguredReader(fileList.path(0), batch.context().config()) : null;
             int planWave = filteredLimitPlanWave(batch.context(), n, reader);
             int waveLimit = Math.min(n, planWave);
             runRecordingDiscoveryCpu(() -> {
@@ -4972,15 +4999,15 @@ public class FileSplitProvider implements SplitProvider {
                     if (isCancelled.getAsBoolean()) {
                         throw new TaskCancelledException(RecordBoundaryProbe.CANCELLED_MESSAGE);
                     }
-                    int fileIndex = batch.fileIndices()[i];
-                    StoragePath path = fileList.path(fileIndex);
-                    long length = fileList.size(fileIndex);
-                    List<SplitRange> cached = peekCachedSplitRanges(path, length, fileList.version(fileIndex), config, hoistedProvider);
+                    List<SplitRange> cached = cachedSplitRanges(batch, i, hoistedProvider);
                     if (cached != null) {
                         slots[i] = dropStatsMisses(planResultFromCachedRanges(resolveSurvivor(batch, i), cached), batch.statsFilter());
                     } else {
                         missSlots[missCount[0]++] = i;
                     }
+                }
+                for (int i = waveLimit; i < n; i++) {
+                    slots[i] = pastWavePlanResult(batch, i, hoistedProvider, reader);
                 }
             });
             // Cached ranges cost nothing to plan, so they count towards the demand before any file is opened.
@@ -4992,7 +5019,6 @@ public class FileSplitProvider implements SplitProvider {
             }
             int misses = missCount[0];
             if (misses == 0) {
-                fillWholeFileTail(batch, slots, waveLimit, n);
                 listener.onResponse(List.of(slots));
                 return;
             }
@@ -5059,17 +5085,10 @@ public class FileSplitProvider implements SplitProvider {
                 for (int j = 0; j < missResults.size(); j++) {
                     slots[missed[j]] = missResults.get(j);
                 }
-                fillWholeFileTail(batch, slots, waveLimit, n);
                 listener.onResponse(List.of(slots));
             }, listener::onFailure));
         } catch (Exception e) {
             listener.onFailure(e);
-        }
-    }
-
-    private void fillWholeFileTail(SurvivorBatch batch, PlanResult[] slots, int waveLimit, int total) {
-        for (int i = waveLimit; i < total; i++) {
-            slots[i] = wholeFilePlanResult(batch, i);
         }
     }
 
@@ -5100,6 +5119,20 @@ public class FileSplitProvider implements SplitProvider {
             );
             return null;
         }
+    }
+
+    /** {@link #peekCachedSplitRanges} for a survivor slot: no object-store I/O, null on a miss. */
+    @Nullable
+    private List<SplitRange> cachedSplitRanges(SurvivorBatch batch, int slot, @Nullable StorageProvider hoistedProvider) {
+        FileList fileList = batch.context().fileList();
+        int fileIndex = batch.fileIndices()[slot];
+        return peekCachedSplitRanges(
+            fileList.path(fileIndex),
+            fileList.size(fileIndex),
+            fileList.version(fileIndex),
+            batch.context().config(),
+            hoistedProvider
+        );
     }
 
     private PlanResult planResultFromCachedRanges(ResolvedFile file, List<SplitRange> ranges) {

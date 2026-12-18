@@ -89,7 +89,7 @@ final class ListExpander implements Releasable {
 
         RuntimeException readFailure(RuntimeException e) {
             // A decoder that runs off its buffer was given a page shorter than the page says: the file's fault, like bad levels.
-            RuntimeException cause = e instanceof BufferUnderflowException
+            RuntimeException cause = e instanceof BufferUnderflowException || e instanceof IndexOutOfBoundsException
                 ? new IllegalArgumentException("the page ends before its values", e)
                 : e;
             return ParquetReadFailures.wrap(cause, "Failed to read Parquet column [" + name + "] in file [" + fileLocation + "]");

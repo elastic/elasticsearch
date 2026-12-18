@@ -136,6 +136,8 @@ final class MutableRoutingAllocation extends RoutingAllocation {
     @Override
     public void setSimulatedClusterInfo(ClusterInfo clusterInfo) {
         assert isSimulating : "Should be called only while simulating";
+        assert searchCopyDemandResolver().searchCopyDemandsAreUnchanged(clusterInfo.getSearchCopyDemands())
+            : "simulated cluster info must not change the search copy demands";
         this.clusterInfo = clusterInfo;
         // The proportions are derived from the RoutingNodes and the ClusterInfo,
         // so they must be recomputed for the new ClusterInfo.

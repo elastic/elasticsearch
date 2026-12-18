@@ -113,7 +113,7 @@ public class RoutingAllocationTests extends ESTestCase {
         final SearchCopyDemand share0 = allocation.perReplicaDemand(shard0);
         assertThat(share0, equalTo(new SearchCopyDemand(5d, 2d)));
         assertThat(allocation.perReplicaDemand(shard0), sameInstance(share0));
-        assertThat(allocation.perReplicaDemandCache, not(hasKey(shard1)));
+        assertThat(allocation.searchCopyDemandResolver().perReplicaDemands, not(hasKey(shard1)));
 
         final SearchCopyDemand share1 = allocation.perReplicaDemand(shard1);
         assertThat(share1.cpuDemand(), equalTo(shard1Total.cpuDemand() / 2d));
@@ -134,7 +134,7 @@ public class RoutingAllocationTests extends ESTestCase {
         final SearchCopyDemand share = allocation.perReplicaDemand(shardId);
         assertThat(share, equalTo(new SearchCopyDemand(0d, 0d)));
         assertThat(allocation.perReplicaDemand(shardId), sameInstance(share));
-        assertThat(allocation.perReplicaDemandCache.get(shardId), sameInstance(share));
+        assertThat(allocation.searchCopyDemandResolver().perReplicaDemands.get(shardId), sameInstance(share));
     }
 
     public void testPerReplicaDemandWithMissingIndex() {
@@ -150,7 +150,7 @@ public class RoutingAllocationTests extends ESTestCase {
         final SearchCopyDemand share = allocation.perReplicaDemand(missing);
         assertThat(share, equalTo(new SearchCopyDemand(0d, 0d)));
         assertThat(allocation.perReplicaDemand(missing), sameInstance(share));
-        assertThat(allocation.perReplicaDemandCache.get(missing), sameInstance(share));
+        assertThat(allocation.searchCopyDemandResolver().perReplicaDemands.get(missing), sameInstance(share));
     }
 
     /** Replacing ClusterInfo does not replace a per-replica share that was already stored. */

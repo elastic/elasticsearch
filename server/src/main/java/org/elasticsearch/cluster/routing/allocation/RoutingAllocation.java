@@ -15,7 +15,6 @@ import org.elasticsearch.cluster.DiskUsage;
 import org.elasticsearch.cluster.RestoreInProgress;
 import org.elasticsearch.cluster.SearchCopyDemand;
 import org.elasticsearch.cluster.metadata.DesiredNodes;
-import org.elasticsearch.cluster.metadata.IndexMetadata;
 import org.elasticsearch.cluster.metadata.Metadata;
 import org.elasticsearch.cluster.metadata.ProjectId;
 import org.elasticsearch.cluster.metadata.SingleNodeShutdownMetadata;
@@ -53,9 +52,6 @@ public abstract sealed class RoutingAllocation permits ImmutableRoutingAllocatio
 
     private static final LabelledDecisionCache LABELLED_DECISION_CACHE = new LabelledDecisionCache();
 
-    /** A zero demand search load returned when the index in question is gone, or has no replicas */
-    private static final SearchCopyDemand NO_DEMAND = new SearchCopyDemand(0d, 0d);
-
     protected final AllocationDeciders deciders;
 
     /// Fixed for the lifetime of this instance so that all decisions within a single allocation run are consistent.
@@ -72,7 +68,7 @@ public abstract sealed class RoutingAllocation permits ImmutableRoutingAllocatio
 
     // Lazily populated from the original per-shard demand and number_of_replicas.
     // This cache is never invalidated since a replacement ClusterInfo does not change the number of replicas for a shard.
-    final Map<ShardId, SearchCopyDemand> perReplicaDemandCache = new ConcurrentHashMap<>();
+    private final SearchCopyDemandResolver searchCopyDemandResolver;
 
     private Map<ShardId, Set<String>> ignoredShardToNodes = null;
 
@@ -111,6 +107,7 @@ public abstract sealed class RoutingAllocation permits ImmutableRoutingAllocatio
         this.preserveDecisionLabels = preserveDecisionLabels;
         this.clusterState = clusterState;
         this.clusterInfo = clusterInfo;
+        this.searchCopyDemandResolver = new SearchCopyDemandResolver(clusterState.metadata(), clusterInfo);
         this.shardSizeInfo = shardSizeInfo;
         this.currentNanoTime = currentNanoTime;
         this.nodeReplacementTargets = nodeReplacementTargets(clusterState);
@@ -257,29 +254,14 @@ public abstract sealed class RoutingAllocation permits ImmutableRoutingAllocatio
         nodeMaxShardWriteLoadProportionCache.remove(nodeId);
     }
 
-    /**
-     * Computes the per-replica share of one shard ({@code perShardDemands / number_of_replicas})
-     * <p>
-     * A shard with no demand entry returns a zero demand.
-     * An index that is gone, or whose {@code number_of_replicas} is below one, returns {@link #NO_DEMAND}.
-     */
+    /** Resolves search copy demands, bound to this allocation's metadata and original {@link ClusterInfo} */
+    public SearchCopyDemandResolver searchCopyDemandResolver() {
+        return searchCopyDemandResolver;
+    }
+
+    /** See {@link SearchCopyDemandResolver#perReplicaDemand} */
     public SearchCopyDemand perReplicaDemand(ShardId shardId) {
-        final SearchCopyDemand cached = perReplicaDemandCache.get(shardId);
-        if (cached != null) {
-            return cached;
-        }
-        final int replicas = metadata().findIndex(shardId.getIndex()).map(IndexMetadata::getNumberOfReplicas).orElse(0);
-        final SearchCopyDemand searchCopyDemand;
-        if (replicas < 1) {
-            searchCopyDemand = NO_DEMAND;
-        } else {
-            final SearchCopyDemand total = clusterInfo.getPerShardDemands().get(shardId);
-            final double cpu = total == null ? 0d : total.cpuDemand();
-            final double threads = total == null ? 0d : total.threadDemand();
-            searchCopyDemand = new SearchCopyDemand(cpu / (double) replicas, threads / (double) replicas);
-        }
-        final SearchCopyDemand raced = perReplicaDemandCache.putIfAbsent(shardId, searchCopyDemand);
-        return raced == null ? searchCopyDemand : raced;
+        return searchCopyDemandResolver.perReplicaDemand(shardId);
     }
 
     public SnapshotShardSizeInfo snapshotShardSizeInfo() {

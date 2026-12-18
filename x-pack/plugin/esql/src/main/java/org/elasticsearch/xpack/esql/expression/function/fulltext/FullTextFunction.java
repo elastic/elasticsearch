@@ -1081,7 +1081,7 @@ public abstract class FullTextFunction extends Function
     }
 
     private IndexedByShardId<ShardConfig> toShardConfigs(IndexedByShardId<? extends EsPhysicalOperationProviders.ShardContext> contexts) {
-        return contexts.map(sc -> new ShardConfig(sc.toQuery(evaluatorQueryBuilder()), sc.searcher()));
+        return contexts.map(sc -> new ShardConfig(sc.toEvaluatorQuery(evaluatorQueryBuilder()), sc.searcher()));
     }
 
     // TODO: this should likely be replaced by calls to FieldAttribute#fieldName; the UnionTypeEsField case looks

@@ -14,18 +14,21 @@ import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.support.ActionFilter;
 import org.elasticsearch.action.support.ActionFilters;
 import org.elasticsearch.action.support.ActionTestUtils;
+import org.elasticsearch.action.support.IndicesOptions;
 import org.elasticsearch.action.support.PlainActionFuture;
 import org.elasticsearch.cluster.ClusterState;
 import org.elasticsearch.cluster.block.ClusterBlock;
 import org.elasticsearch.cluster.block.ClusterBlockException;
 import org.elasticsearch.cluster.block.ClusterBlockLevel;
 import org.elasticsearch.cluster.block.ClusterBlocks;
+import org.elasticsearch.cluster.node.DiscoveryNode;
 import org.elasticsearch.cluster.node.VersionInformation;
 import org.elasticsearch.cluster.project.TestProjectResolvers;
 import org.elasticsearch.cluster.service.ClusterService;
 import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.common.settings.ClusterSettings;
 import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.rest.RestStatus;
 import org.elasticsearch.search.SearchService;
 import org.elasticsearch.search.crossproject.CrossProjectModeDecider;
@@ -34,17 +37,21 @@ import org.elasticsearch.test.TransportVersionUtils;
 import org.elasticsearch.test.transport.MockTransportService;
 import org.elasticsearch.threadpool.TestThreadPool;
 import org.elasticsearch.threadpool.ThreadPool;
+import org.elasticsearch.transport.RemoteClusterConnectionTests;
 import org.elasticsearch.transport.TransportService;
 import org.junit.After;
 
 import java.io.IOException;
 import java.util.EnumSet;
+import java.util.List;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 
 import static org.elasticsearch.test.ClusterServiceUtils.createClusterService;
 import static org.elasticsearch.test.ClusterServiceUtils.setState;
 import static org.hamcrest.Matchers.containsString;
+import static org.hamcrest.Matchers.empty;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
@@ -149,6 +156,65 @@ public class TransportResolveIndexActionTests extends ESTestCase {
             assertEquals("This request isn't serializable before transport version " + transportVersion, ex.getCause().getMessage());
         } finally {
             assertTrue(ESTestCase.terminate(threadPool));
+        }
+    }
+
+    public void testModeFilterSkipsRemoteWithoutModeFilterSupport() throws Exception {
+        TransportVersion modeFilterVersion = TransportVersion.fromName("resolve_index_mode_filter");
+        TransportVersion oldRemoteVersion = randomValueOtherThanMany(
+            version -> version.supports(modeFilterVersion),
+            TransportVersionUtils::randomCompatibleVersion
+        );
+        List<DiscoveryNode> knownNodes = new CopyOnWriteArrayList<>();
+        ClusterService clusterService = createClusterService(threadPool);
+        try (
+            MockTransportService remote = RemoteClusterConnectionTests.startTransport(
+                "old_remote_node",
+                knownNodes,
+                VersionInformation.CURRENT,
+                oldRemoteVersion,
+                threadPool
+            )
+        ) {
+            knownNodes.add(remote.getLocalNode());
+            Settings settings = Settings.builder()
+                .put("cluster.remote.old_remote.seeds", remote.getLocalNode().getAddress().toString())
+                .build();
+            try (
+                MockTransportService local = MockTransportService.createNewService(
+                    settings,
+                    VersionInformation.CURRENT,
+                    TransportVersion.current(),
+                    threadPool,
+                    null
+                )
+            ) {
+                local.start();
+                local.acceptIncomingRequests();
+                ActionFilters actionFilters = mock(ActionFilters.class);
+                when(actionFilters.filters()).thenReturn(new ActionFilter[0]);
+                ResolveIndexAction.TransportAction action = new ResolveIndexAction.TransportAction(
+                    local,
+                    clusterService,
+                    actionFilters,
+                    TestProjectResolvers.DEFAULT_PROJECT_ONLY,
+                    null,
+                    CrossProjectModeDecider.NOOP
+                );
+                var request = new ResolveIndexAction.Request(
+                    new String[] { "old_remote:metrics-*" },
+                    IndicesOptions.lenientExpandOpen(),
+                    EnumSet.of(IndexMode.TIME_SERIES)
+                );
+                PlainActionFuture<ResolveIndexAction.Response> future = new PlainActionFuture<>();
+                ActionTestUtils.execute(action, null, request, future);
+                var response = future.get(10, TimeUnit.SECONDS);
+                assertEquals(List.of("old_remote"), response.getSkippedClusters());
+                assertThat(response.getDataStreams(), empty());
+                assertThat(response.getIndices(), empty());
+            }
+        } finally {
+            clusterService.close();
         }
     }
 }

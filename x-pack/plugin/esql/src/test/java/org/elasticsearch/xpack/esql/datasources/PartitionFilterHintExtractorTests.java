@@ -92,14 +92,80 @@ public class PartitionFilterHintExtractorTests extends ESTestCase {
         assertEquals(List.of(2024), pathHints.get(0).values());
     }
 
-    /** A filter above NESTED_EXPAND works on element rows, so it does not narrow which folders are listed. */
-    public void testNoHintPastNestedExpand() {
-        String path = "s3://bucket/data/*.parquet";
-        UnresolvedExternalRelation rel = new UnresolvedExternalRelation(SRC, Literal.keyword(SRC, path), Map.of());
+    /**
+     * A partition value is the same for every row of a file, so a filter on it keeps the same files whether it runs
+     * before or after NESTED_EXPAND: the listing is narrowed the same way.
+     */
+    public void testHintPastNestedExpand() {
+        UnresolvedExternalRelation rel = externalRelation(PATH);
         Expression year = new Equals(SRC, unresolved("year"), intLiteral(2024));
-        assertEquals(1, PartitionFilterHintExtractor.extract(new Filter(SRC, rel, year)).size());
-        LogicalPlan plan = new Filter(SRC, new NestedExpand(SRC, rel, unresolved("items")), year);
-        assertTrue(PartitionFilterHintExtractor.extract(plan).isEmpty());
+        Map<String, List<PartitionFilterHint>> without = PartitionFilterHintExtractor.extract(new Filter(SRC, rel, year));
+        Map<String, List<PartitionFilterHint>> with = PartitionFilterHintExtractor.extract(
+            new Filter(SRC, new NestedExpand(SRC, rel, unresolved("items")), year)
+        );
+        assertEquals(1, without.size());
+        assertEquals(without, with);
+    }
+
+    /**
+     * {@code items.qty} above NESTED_EXPAND is an element's value, not the {@code items.qty=3/} folder the row came from.
+     * Only the conjunct on the partition column is kept.
+     */
+    public void testNestedExpandDropsConjunctsOnItsColumns() {
+        LogicalPlan expand = new NestedExpand(SRC, externalRelation(PATH), unresolved("items"));
+        for (String column : List.of("items.qty", "items")) {
+            Expression condition = new And(SRC, unresolvedEquals(column, 3), unresolvedEquals("year", 2024));
+            List<PartitionFilterHint> hints = PartitionFilterHintExtractor.extract(new Filter(SRC, expand, condition)).get(PATH);
+            assertEquals(column, List.of(new PartitionFilterHint("year", Operator.EQUALS, List.of(2024))), hints);
+        }
+    }
+
+    /** After {@code RENAME items AS i}, {@code NESTED_EXPAND i} adds {@code i.x}, so a conjunct on it is dropped. */
+    public void testNestedExpandOfRenamedColumnDropsConjunctsOnItsColumns() {
+        LogicalPlan rename = new Rename(SRC, externalRelation(PATH), List.of(new Alias(SRC, "i", unresolved("items"))));
+        LogicalPlan expand = new NestedExpand(SRC, rename, unresolved("i"));
+        Expression condition = new And(SRC, unresolvedEquals("i.x", 1), unresolvedEquals("year", 2024));
+        List<PartitionFilterHint> hints = PartitionFilterHintExtractor.extract(new Filter(SRC, expand, condition)).get(PATH);
+        assertEquals(List.of(new PartitionFilterHint("year", Operator.EQUALS, List.of(2024))), hints);
+    }
+
+    /** Only names below the target are dropped: {@code items_total} is another column, and so is {@code order.id}. */
+    public void testNestedExpandKeepsConjunctsOnOtherColumns() {
+        assertKeptPastNestedExpand("items", "items_total");
+        assertKeptPastNestedExpand("order.items", "order.id");
+    }
+
+    private static void assertKeptPastNestedExpand(String target, String column) {
+        LogicalPlan expand = new NestedExpand(SRC, externalRelation(PATH), unresolved(target));
+        LogicalPlan plan = new Filter(SRC, expand, unresolvedEquals(column, 3));
+        assertEquals(
+            List.of(new PartitionFilterHint(column, Operator.EQUALS, List.of(3))),
+            PartitionFilterHintExtractor.extract(plan).get(PATH)
+        );
+    }
+
+    /** A bound expansion has its columns, and is past the layer that lists files: it stops the hint. */
+    public void testBoundNestedExpandDropsHints() {
+        LogicalPlan bound = new NestedExpand(SRC, externalRelation(PATH), null, "items", List.of(), List.of());
+        assertTrue(PartitionFilterHintExtractor.extract(new Filter(SRC, bound, unresolvedEquals("year", 2024))).isEmpty());
+    }
+
+    /** A LIMIT below NESTED_EXPAND still stops the hint. */
+    public void testLimitBelowNestedExpandDropsHints() {
+        Expression year = unresolvedEquals("year", 2024);
+        LogicalPlan expand = new NestedExpand(SRC, externalRelation(PATH), unresolved("items"));
+        assertEquals(1, PartitionFilterHintExtractor.extract(new Filter(SRC, expand, year)).size());
+        LogicalPlan limited = new NestedExpand(SRC, new Limit(SRC, intLiteral(4), externalRelation(PATH)), unresolved("items"));
+        assertTrue(PartitionFilterHintExtractor.extract(new Filter(SRC, limited, year)).isEmpty());
+    }
+
+    /** An EVAL below NESTED_EXPAND that redefines a partition column still drops the conjunct on it. */
+    public void testEvalBelowNestedExpandStillShadows() {
+        LogicalPlan eval = new Eval(SRC, externalRelation(PATH), List.of(new Alias(SRC, "year", unresolved("id"))));
+        LogicalPlan expand = new NestedExpand(SRC, eval, unresolved("items"));
+        Expression condition = new And(SRC, unresolvedEquals("year", 615), unresolvedEquals("month", 6));
+        List<PartitionFilterHint> hints = PartitionFilterHintExtractor.extract(new Filter(SRC, expand, condition)).get(PATH);
+        assertEquals(List.of(new PartitionFilterHint("month", Operator.EQUALS, List.of(6))), hints);
     }
 
     public void testNotEqualsHint() {

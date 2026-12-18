@@ -206,6 +206,66 @@ public class ExternalParquetMapColumnIT extends AbstractExternalDataSourceIT imp
     }
 
     /**
+     * A condition on a partition column narrows the listing after the expansion as it does before it. With
+     * {@code max_discovered_files} at one, listing both folders fails the query.
+     */
+    public void testPartitionFilterAfterNestedExpandNarrowsTheListing() throws Exception {
+        assumeTrue("NESTED_EXPAND needs the nested feature flag", EsqlCapabilities.Cap.NESTED_EXPAND_DATASET.isEnabled());
+        Path root = createTempDir().resolve("hive_items");
+        writeHiveItems(root.resolve("year=2024"), 1L);
+        writeHiveItems(root.resolve("year=2025"), 2L);
+        @SuppressWarnings("checkstyle:EmptyJavadoc") // the glob's '/**/' is misread as Javadoc
+        String glob = StoragePath.fileUri(root) + "/**/*.parquet";
+        registerDataset("hive_items", glob, Map.of("partition_detection", "hive"));
+        updateClusterSettings(Settings.builder().put("esql.external.max_discovered_files", 1));
+        try {
+            Exception e = expectThrows(Exception.class, () -> run(syncEsqlQueryRequest("FROM hive_items | NESTED_EXPAND items")).close());
+            assertThat(e.getMessage(), containsString("discovered too many files"));
+            List<List<Object>> expected = List.of(row(1L, 1L), row(1L, 2L));
+            for (String query : List.of(
+                "FROM hive_items | WHERE year == 2024 | NESTED_EXPAND items | SORT items.qty | KEEP id, items.qty",
+                "FROM hive_items | NESTED_EXPAND items | WHERE year == 2024 | SORT items.qty | KEEP id, items.qty"
+            )) {
+                assertColumnsAndRows(query, List.of("id:LONG", "items.qty:LONG"), expected);
+            }
+        } finally {
+            updateClusterSettings(Settings.builder().putNull("esql.external.max_discovered_files"));
+        }
+    }
+
+    /** Writes one row {@code id} with two elements in {@code items}, {@code qty} 1 and 2, to a file in {@code dir}. */
+    private static void writeHiveItems(Path dir, long id) throws IOException {
+        MessageType schema = MessageTypeParser.parseMessageType("""
+            message test {
+              required int64 id;
+              optional group items (LIST) {
+                repeated group list {
+                  optional group element {
+                    optional int64 qty;
+                  }
+                }
+              }
+            }
+            """);
+        ByteArrayOutputStream baos = new ByteArrayOutputStream();
+        try (
+            ParquetWriter<Group> writer = ExampleParquetWriter.builder(createOutputFile(baos))
+                .withConf(new PlainParquetConfiguration())
+                .withType(schema)
+                .withCompressionCodec(CompressionCodecName.UNCOMPRESSED)
+                .build()
+        ) {
+            Group row = new SimpleGroupFactory(schema).newGroup().append("id", id);
+            Group items = row.addGroup("items");
+            items.addGroup("list").addGroup("element").append("qty", 1L);
+            items.addGroup("list").addGroup("element").append("qty", 2L);
+            writer.write(row);
+        }
+        Files.createDirectories(dir);
+        Files.write(dir.resolve("data.parquet"), baos.toByteArray());
+    }
+
+    /**
      * A limit counts element rows. Without a sort any of them will do, but each at most once, so a limit of all the rows or
      * more returns each of them.
      */

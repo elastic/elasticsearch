@@ -13,6 +13,7 @@ import org.apache.lucene.index.DocValuesSkipIndexType;
 import org.apache.lucene.index.DocValuesType;
 import org.apache.lucene.index.IndexableField;
 import org.apache.lucene.util.BytesRef;
+import org.elasticsearch.action.search.SearchSliceMissingException;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.SliceIndexing;
@@ -92,6 +93,39 @@ public class SliceKeyFieldMapperTests extends MapperServiceTestCase {
         ParsedDocument doc = mapperService.documentMapper().parse(source("1", b -> b.field("f", "v"), "routing_value"));
         assertThat(doc.rootDoc().getFields(SliceKeyFieldMapper.NAME), empty());
         assertThat(doc.rootDoc().getFields(SliceIndexing.SLICE_HASH_FIELD_NAME), empty());
+    }
+
+    /** Enumerating a term dictionary cannot apply a slice filter, even for a single segment. */
+    public void testGetTermsRejectsSliceEnabledReader() throws Exception {
+        MapperService mapperService = createMapperService(sliceEnabledSettings(), mapping(b -> {
+            b.startObject("name").field("type", "keyword").endObject();
+            b.startObject("address").field("type", "ip").endObject();
+            b.startObject("labels").field("type", "flattened").endObject();
+        }));
+        ParsedDocument doc = mapperService.documentMapper().parse(source("1", b -> {
+            b.field("name", "test");
+            b.field("address", "192.0.2.1");
+            b.startObject("labels").field("key", "value").endObject();
+        }, "a"));
+        withLuceneIndex(mapperService, writer -> writer.addDocument(doc.rootDoc()), reader -> {
+            assertNotNull(reader.leaves().getFirst().reader().getFieldInfos().fieldInfo(SliceKeyFieldMapper.NAME));
+            for (String name : List.of("name", "address", "labels.key")) {
+                MappedFieldType field = mapperService.fieldType(name);
+                expectThrows(SearchSliceMissingException.class, () -> field.getTerms(reader, "", false, null));
+            }
+        });
+    }
+
+    /** The internal name is reserved only when slicing is enabled. */
+    public void testGetTermsWithUserDefinedSliceKey() throws Exception {
+        MapperService mapperService = createMapperService(
+            mapping(b -> b.startObject(SliceKeyFieldMapper.NAME).field("type", "keyword").endObject())
+        );
+        ParsedDocument doc = mapperService.documentMapper().parse(source(b -> b.field(SliceKeyFieldMapper.NAME, "test")));
+        withLuceneIndex(mapperService, writer -> writer.addDocument(doc.rootDoc()), reader -> {
+            MappedFieldType field = mapperService.fieldType(SliceKeyFieldMapper.NAME);
+            assertEquals(new BytesRef("test"), field.getTerms(reader, "", false, null).next());
+        });
     }
 
     public void testFieldTypeIsNotSearchable() throws Exception {

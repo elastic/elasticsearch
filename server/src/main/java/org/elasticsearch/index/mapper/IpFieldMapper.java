@@ -797,7 +797,7 @@ public class IpFieldMapper extends FieldMapper {
 
         @Override
         public TermsEnum getTerms(IndexReader reader, String prefix, boolean caseInsensitive, String searchAfter) throws IOException {
-
+            checkTermsEnumerationAllowed(reader);
             Terms terms = null;
             // terms_enum for ip only works if doc values are enabled
             if (hasDocValues()) {

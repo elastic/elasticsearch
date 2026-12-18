@@ -10,6 +10,7 @@
 package org.elasticsearch.index.mapper;
 
 import org.apache.lucene.analysis.TokenStream;
+import org.apache.lucene.index.DocValuesType;
 import org.apache.lucene.index.FieldInfos;
 import org.apache.lucene.index.IndexReader;
 import org.apache.lucene.index.Term;
@@ -27,6 +28,7 @@ import org.apache.lucene.util.automaton.Automaton;
 import org.apache.lucene.util.automaton.CharacterRunAutomaton;
 import org.elasticsearch.ElasticsearchException;
 import org.elasticsearch.ElasticsearchParseException;
+import org.elasticsearch.action.search.SearchSliceMissingException;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
 import org.elasticsearch.common.geo.ShapeRelation;
 import org.elasticsearch.common.time.DateMathParser;
@@ -657,6 +659,21 @@ public abstract class MappedFieldType {
     }
 
     /**
+     * Term dictionaries span all slices. Call this before enumerating terms, including terms supplied by the mapping.
+     * A slice key is a single-valued sorted column. On a regular index a user keyword with the same name has
+     * sorted-set doc values, even when every document happens to have a single value.
+     */
+    protected final void checkTermsEnumerationAllowed(IndexReader reader) {
+        for (var leaf : reader.leaves()) {
+            var key = leaf.reader().getFieldInfos().fieldInfo(SliceKeyFieldMapper.NAME);
+            if (key != null && key.getDocValuesType() == DocValuesType.SORTED) {
+                throw new SearchSliceMissingException("terms enumeration on field [" + name() + "]");
+            }
+        }
+    }
+
+    /**
+     * Implementations must call {@link #checkTermsEnumerationAllowed} before reading terms.
      * This method is used to support auto-complete services and implementations
      * are expected to find terms beginning with the provided string very quickly.
      * If fields cannot look up matching terms quickly they should return null.

@@ -229,6 +229,33 @@ public class ChildReadsTests extends ESTestCase {
     }
 
     /**
+     * A name that a renaming before it is yet to define, as it renames an unmapped field, is neither an unmapped field nor a child:
+     * it is renamed once the unmapped field is there.
+     */
+    public void testRenamingsSeeWhatARenamingBeforeThemIsYetToDefine() {
+        for (String mode : List.of("nullify", "load")) {
+            LogicalPlan plan = flat().statement(
+                "SET unmapped_fields=\"" + mode + "\"; FROM flat | RENAME nope AS b, b AS c, c AS d | KEEP d"
+            );
+            assertThat(mode, Expressions.names(plan.output()), contains("d"));
+            assertThat(mode, relationFields(plan, "flat"), containsInAnyOrder("id", "attrs", "nope"));
+        }
+    }
+
+    /**
+     * The same name is a child or not by where it is in the command: the first [a.host] is renamed before [a] is the map, so it is
+     * an unmapped field, and the second one after, so it is a child, which a RENAME does not take.
+     */
+    public void testTheSameNameBeforeAndAfterTheRenamingOfAMap() {
+        for (String mode : List.of("nullify", "load")) {
+            flat().statementError(
+                "SET unmapped_fields=\"" + mode + "\"; FROM keyed | RENAME attrs.host AS x, attrs AS a, a.host AS y",
+                containsString("Unknown column [a.host]")
+            );
+        }
+    }
+
+    /**
      * A grouping with a name of its own is what that name means in the aggregates, also where the name could be a child.
      */
     public void testStatsGroupingAliasComesBeforeAChild() {

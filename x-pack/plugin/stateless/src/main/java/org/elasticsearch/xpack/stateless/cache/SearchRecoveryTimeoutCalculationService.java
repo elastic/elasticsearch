@@ -75,10 +75,13 @@ public class SearchRecoveryTimeoutCalculationService {
 
     /// Upper bound on the total time a recovering search shard may wait for warming, summed over the initial timeout and all
     /// re-evaluation extensions. When the relocation source is shutting down, the grace deadline bounds each slice as well, and the lower
-    /// of the two applies. The initial timeout is never capped, so `0` disables extensions.
+    /// of the two applies. The initial timeout is never capped, so `0` disables extensions. Defaults to
+    /// [SharedBlobCacheWarmingService#EXTENDED_SHUTDOWN_PERIOD_CAP] when
+    /// [SharedBlobCacheWarmingService#OFFLINE_WARMING_EXTEND_SHUTDOWN_PERIOD_ENABLED_SETTING] is enabled, otherwise
+    /// [SharedBlobCacheWarmingService#REGULAR_SHUTDOWN_PERIOD_CAP].
     public static final Setting<TimeValue> OFFLINE_WARMING_TOTAL_TIMEOUT_CAP_SETTING = Setting.timeSetting(
         SharedBlobCacheWarmingService.SEARCH_OFFLINE_WARMING_SETTING_PREFIX_NAME + ".recovery_warming_total_timeout_cap",
-        TimeValue.timeValueMinutes(14),
+        SharedBlobCacheWarmingService::defaultShutdownPeriodCap,
         TimeValue.ZERO,
         Setting.Property.NodeScope,
         Setting.Property.Dynamic

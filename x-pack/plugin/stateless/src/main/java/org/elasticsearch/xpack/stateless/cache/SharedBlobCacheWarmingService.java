@@ -31,6 +31,7 @@ import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.logging.ESLogMessage;
 import org.elasticsearch.common.settings.ClusterSettings;
 import org.elasticsearch.common.settings.Setting;
+import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.settings.SettingsException;
 import org.elasticsearch.common.unit.ByteSizeUnit;
 import org.elasticsearch.common.unit.ByteSizeValue;
@@ -311,6 +312,23 @@ public class SharedBlobCacheWarmingService {
     );
 
     public static final String SEARCH_OFFLINE_WARMING_SETTING_PREFIX_NAME = "stateless.search.offline_warming";
+    static final TimeValue EXTENDED_SHUTDOWN_PERIOD_CAP = TimeValue.timeValueMinutes(59);
+    static final TimeValue REGULAR_SHUTDOWN_PERIOD_CAP = TimeValue.timeValueMinutes(14);
+
+    /// When true, offline warming uses the longer shutdown-period defaults ([#EXTENDED_SHUTDOWN_PERIOD_CAP] caps) and enables
+    /// disruption-aware SIGTERM handling.
+    public static final Setting<Boolean> OFFLINE_WARMING_EXTEND_SHUTDOWN_PERIOD_ENABLED_SETTING = Setting.boolSetting(
+        SEARCH_OFFLINE_WARMING_SETTING_PREFIX_NAME + ".extend_shutdown_period.enabled",
+        false,
+        Setting.Property.NodeScope,
+        Setting.Property.Dynamic
+    );
+
+    static TimeValue defaultShutdownPeriodCap(Settings settings) {
+        return OFFLINE_WARMING_EXTEND_SHUTDOWN_PERIOD_ENABLED_SETTING.get(settings)
+            ? EXTENDED_SHUTDOWN_PERIOD_CAP
+            : REGULAR_SHUTDOWN_PERIOD_CAP;
+    }
 
     /**
      * When enabled we will open engine earlier during search shard recovery such that new commits could be processed while offline
@@ -379,11 +397,12 @@ public class SharedBlobCacheWarmingService {
     /**
      * Upper bound on the SIGTERM grace period from shutdown metadata used when computing the shutdown deadline for relocation-source
      * warming timeouts. The effective grace is {@code min(metadata grace, this cap)} so long cluster grace periods do not dominate the
-     * calculation (defaults to 14 minutes, i.e. just-in-time for CSP timeout).
+     * calculation. Defaults to {@link #EXTENDED_SHUTDOWN_PERIOD_CAP} when {@link #OFFLINE_WARMING_EXTEND_SHUTDOWN_PERIOD_ENABLED_SETTING}
+     * is enabled, otherwise {@link #REGULAR_SHUTDOWN_PERIOD_CAP}.
      */
     public static final Setting<TimeValue> SEARCH_RECOVERY_WARMING_GRACE_PERIOD_CAP_SETTING = Setting.timeSetting(
         SEARCH_OFFLINE_WARMING_SETTING_PREFIX_NAME + ".recovery_warming_grace_period_cap",
-        TimeValue.timeValueMinutes(14),
+        SharedBlobCacheWarmingService::defaultShutdownPeriodCap,
         TimeValue.ZERO,
         Setting.Property.NodeScope,
         Setting.Property.Dynamic

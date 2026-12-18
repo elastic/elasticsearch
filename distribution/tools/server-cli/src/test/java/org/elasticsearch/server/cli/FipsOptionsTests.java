@@ -67,13 +67,22 @@ public class FipsOptionsTests extends ESTestCase {
         shipFipsPayload();
         Path fips = FipsOptions.fipsLib(esHome);
         List<String> properties = FipsOptions.systemProperties(AUTO, esHome);
-        assertThat(properties, hasSize(6));
+        assertThat(properties, hasSize(8));
         assertThat(properties, hasItem("-Djava.security.properties==" + fips.resolve(FipsOptions.JAVA_SECURITY_FILE)));
         assertThat(properties, hasItem("-Dorg.bouncycastle.fips.approved_only=true"));
         assertThat(properties, hasItem("-Djavax.net.ssl.keyStoreType=BCFKS"));
         assertThat(properties, hasItem("-Djavax.net.ssl.trustStoreType=BCFKS"));
         assertThat(properties, hasItem("-Djavax.net.ssl.trustStore=" + fips.resolve(FipsOptions.CACERTS_FILE)));
         assertThat(properties, hasItem("-Djavax.net.ssl.trustStorePassword=" + FipsOptions.CACERTS_PASSWORD));
+        // hybrid post-quantum groups first, then the classical groups BCJSSE allows in FIPS mode, so that any TLS 1.3 peer connects
+        assertThat(
+            properties,
+            hasItem(
+                "-Djdk.tls.namedGroups=SecP256r1MLKEM768,SecP384r1MLKEM1024,secp256r1,secp384r1,secp521r1,ffdhe2048,ffdhe3072,ffdhe4096"
+            )
+        );
+        // a hybrid and a classical key share up front, so neither kind of server needs a HelloRetryRequest
+        assertThat(properties, hasItem("-Dorg.bouncycastle.jsse.client.earlyKeyShares=SecP256r1MLKEM768,secp256r1"));
     }
 
     /** The manual setup copies the provider into lib; asking for the shipped copy as well is a conflict to report, not to resolve. */
@@ -93,7 +102,7 @@ public class FipsOptionsTests extends ESTestCase {
         Files.write(esHome.resolve("lib").resolve("bcpkix-jdk18on-1.78.jar"), new byte[0]);
         Files.write(esHome.resolve("lib").resolve("bc-fips-notes.txt"), new byte[0]);
         assertThat(FipsOptions.operatorProvider(esHome), equalTo(Optional.empty()));
-        assertThat(FipsOptions.systemProperties(AUTO, esHome), hasSize(6));
+        assertThat(FipsOptions.systemProperties(AUTO, esHome), hasSize(8));
     }
 
     /** Distributions without the payload, and a lib/fips that lost its configuration, fail closed rather than start without FIPS. */
@@ -111,7 +120,7 @@ public class FipsOptionsTests extends ESTestCase {
     public void testUnrelatedOperatorOptionsAreIgnored() throws Exception {
         shipFipsPayload();
         List<String> operator = List.of("-Xmx1g", "-Djava.security.debug=provider", "-Dsome.trustStore=x");
-        assertThat(FipsOptions.systemProperties(AUTO, esHome, FipsOptions.fipsLib(esHome), operator, "jvm.options"), hasSize(6));
+        assertThat(FipsOptions.systemProperties(AUTO, esHome, FipsOptions.fipsLib(esHome), operator, "jvm.options"), hasSize(8));
     }
 
     /** The JVM keeps the last -D, so a leftover from a manual setup would win silently; auto refuses it instead. */

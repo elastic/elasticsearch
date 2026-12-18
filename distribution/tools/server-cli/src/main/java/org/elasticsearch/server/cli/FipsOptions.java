@@ -36,7 +36,7 @@ import java.util.stream.Stream;
  * class path wildcard of the command line tools, so a node that does not say {@code auto} never loads it.
  *
  * <p> {@code auto} owns the provider configuration. An operator value in {@code jvm.options}, {@code ES_JAVA_OPTS} or
- * {@code CLI_JAVA_OPTS} for any of the six keys contradicts it and is refused, since the JVM keeps the last value of a repeated
+ * {@code CLI_JAVA_OPTS} for any of the eight keys contradicts it and is refused, since the JVM keeps the last value of a repeated
  * {@code -D} and a leftover from a manual setup would otherwise silently take the node out of approved-only mode. An operator who
  * needs any of them customised sets {@code true} and manages the provider themselves.
  */
@@ -57,6 +57,22 @@ final class FipsOptions {
     /** Protects nothing secret, the store holds public certificates, but the provider wants at least 14 characters. */
     static final String CACERTS_PASSWORD = "passwordcacert";
 
+    /**
+     * The TLS 1.3 key exchange groups, most preferred first: the two NIST-curve hybrid ML-KEM groups, served by the BCPQC add-on
+     * that {@code fips_java.security} registers, then the groups BCJSSE itself allows in FIPS mode, so that a peer without
+     * post-quantum support still connects. BCJSSE reads this as a system property and the list replaces its default, which in
+     * FIPS mode contains no hybrid group; X25519MLKEM768 is not allowed there.
+     */
+    static final String NAMED_GROUPS = "SecP256r1MLKEM768,SecP384r1MLKEM1024,secp256r1,secp384r1,secp521r1,ffdhe2048,ffdhe3072,ffdhe4096";
+
+    /**
+     * The key shares a BCJSSE client sends in its ClientHello. Separate from the group list: without this BCJSSE shares secp256r1
+     * only (its rule is x25519, else secp256r1, else the first group) and every handshake with a hybrid-capable server takes a
+     * HelloRetryRequest to reach the hybrid group. With both shares a hybrid server and a classical server each finish in one
+     * round trip, for about 1.2 KB more per ClientHello.
+     */
+    static final String EARLY_KEY_SHARES = "SecP256r1MLKEM768,secp256r1";
+
     /** The option prefixes {@code auto} owns, one per emitted property; the {@code java.security.properties} one matches both spellings. */
     static final List<String> OWNED_OPTIONS = List.of(
         "-Djava.security.properties=",
@@ -64,7 +80,9 @@ final class FipsOptions {
         "-Djavax.net.ssl.keyStoreType=",
         "-Djavax.net.ssl.trustStoreType=",
         "-Djavax.net.ssl.trustStore=",
-        "-Djavax.net.ssl.trustStorePassword="
+        "-Djavax.net.ssl.trustStorePassword=",
+        "-Djdk.tls.namedGroups=",
+        "-Dorg.bouncycastle.jsse.client.earlyKeyShares="
     );
 
     private FipsOptions() {}
@@ -99,8 +117,8 @@ final class FipsOptions {
     }
 
     /**
-     * The system properties that put a JVM on the shipped provider, in approved-only mode, with the JDK's own providers replaced
-     * and the BCFKS CA bundle as the default trust store.
+     * The system properties that put a JVM on the shipped provider, in approved-only mode, with the JDK's own providers replaced,
+     * the BCFKS CA bundle as the default trust store and the hybrid post-quantum key exchange groups offered for TLS 1.3.
      *
      * @return the properties, or an empty list when the setting is not {@code auto}
      * @throws UserException when the setting is {@code auto} but the operator also installed their own provider in {@code lib}, or
@@ -162,7 +180,9 @@ final class FipsOptions {
             "-Djavax.net.ssl.keyStoreType=BCFKS",
             "-Djavax.net.ssl.trustStoreType=BCFKS",
             "-Djavax.net.ssl.trustStore=" + printedLib.resolve(CACERTS_FILE),
-            "-Djavax.net.ssl.trustStorePassword=" + CACERTS_PASSWORD
+            "-Djavax.net.ssl.trustStorePassword=" + CACERTS_PASSWORD,
+            "-Djdk.tls.namedGroups=" + NAMED_GROUPS,
+            "-Dorg.bouncycastle.jsse.client.earlyKeyShares=" + EARLY_KEY_SHARES
         );
     }
 
@@ -172,7 +192,7 @@ final class FipsOptions {
      * {@code -D}, and take the node out of FIPS mode without any message; and an operator {@code java.security.properties} in
      * either spelling replaces the shipped file, because the JVM honours one value and the master file is then the JDK's own.
      *
-     * @throws UserException for any of the six keys, naming the option and the remedy
+     * @throws UserException for any of the eight keys, naming the option and the remedy
      */
     static void checkOperatorOptions(List<String> operatorOptions, String operatorSource) throws UserException {
         for (String option : operatorOptions) {

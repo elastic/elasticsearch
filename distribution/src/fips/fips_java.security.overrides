@@ -10,11 +10,14 @@
 # Those suites run on older JDKs than the one bundled in these distributions.
 
 # Bouncy Castle FIPS replaces the JDK's providers; SUN stays for the file-backed
-# SecureRandom sources and certificate factories, SunJGSS for Kerberos.
+# SecureRandom sources and certificate factories, SunJGSS for Kerberos. BCPQC is
+# the non-certified post-quantum add-on (bcpqc-fips); BCJSSE looks it up by that
+# name for the ML-KEM half of the hybrid key exchange groups.
 security.provider.1=org.bouncycastle.jcajce.provider.BouncyCastleFipsProvider C:HYBRID;ENABLE{All};
 security.provider.2=org.bouncycastle.jsse.provider.BouncyCastleJsseProvider fips:BCFIPS
-security.provider.3=SUN
-security.provider.4=SunJGSS
+security.provider.3=org.bouncycastle.pqc.jcajce.provider.BouncyCastlePQCProvider
+security.provider.4=SUN
+security.provider.5=SunJGSS
 
 # BCFKS is the only keystore type the provider opens in approved-only mode
 keystore.type=BCFKS

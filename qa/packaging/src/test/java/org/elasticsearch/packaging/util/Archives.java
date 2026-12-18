@@ -222,7 +222,7 @@ public class Archives {
             Path fips = es.lib.resolve("fips");
             assertThat(fips, file(Directory, owner, owner, p755));
             Stream.of("fips_java.security", "cacerts.bcfks").forEach(f -> assertThat(fips.resolve(f), file(File, owner, owner, p644)));
-            Stream.of("bc-fips-*.jar", "bctls-fips-*.jar", "bcutil-fips-*.jar")
+            Stream.of("bc-fips-*.jar", "bctls-fips-*.jar", "bcutil-fips-*.jar", "bcpqc-fips-*.jar")
                 .forEach(glob -> assertThat(glob, lsGlob(fips, glob), hasSize(1)));
         }
         if (distribution.isFipsActivated()) {

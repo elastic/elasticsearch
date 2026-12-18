@@ -85,7 +85,8 @@
 #
 # The Linux distributions ship the Bouncy Castle FIPS provider in lib/fips. The
 # value "auto" runs this node, and the command line tools, on that provider in
-# FIPS 140 approved-only mode; "true" means a FIPS 140 JVM you configured yourself.
+# FIPS 140 approved-only mode, with hybrid post-quantum key exchange offered for
+# TLS 1.3; "true" means a FIPS 140 JVM you configured yourself.
 # FIPS mode requires a Platinum, Enterprise or Trial license; a self-generated
 # Basic license fails the FIPS license check when the node restarts.
 #

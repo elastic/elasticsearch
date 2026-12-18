@@ -365,6 +365,10 @@ configure(subprojects.findAll { ['archives', 'packages'].contains(it.name) }) {
     libsFips 'org.bouncycastle:bc-fips:2.0.2'
     libsFips 'org.bouncycastle:bctls-fips:2.0.24'
     libsFips 'org.bouncycastle:bcutil-fips:2.0.8'
+    // The non-certified post-quantum add-on for the same provider line (ML-KEM, ML-DSA, SLH-DSA). Registered as the BCPQC
+    // provider by lib/fips/fips_java.security so that BCJSSE can offer the NIST-curve hybrid ML-KEM key exchange groups for
+    // TLS 1.3, which FipsOptions enables with jdk.tls.namedGroups. Its pom pins bc-fips to [2.0.0,2.1.0).
+    libsFips 'org.bouncycastle:bcpqc-fips:2.0.1'
   }
 
   /*****************************************************************************

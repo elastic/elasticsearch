@@ -75,7 +75,7 @@ public class FipsOptionsCommandTests extends CommandTestCase {
         Path fips = shipFipsPayload();
         enableInYml();
         String output = execute();
-        assertThat(output.lines().count(), equalTo(6L));
+        assertThat(output.lines().count(), equalTo(8L));
         assertThat(output.lines().allMatch(line -> line.startsWith("-D")), is(true));
         // paths are relative to ES_HOME (the working directory), never absolute, so that they survive a whitespace split
         assertThat(output, containsString("-Djava.security.properties==" + Path.of("lib", "fips", FipsOptions.JAVA_SECURITY_FILE) + "\n"));
@@ -87,7 +87,7 @@ public class FipsOptionsCommandTests extends CommandTestCase {
     public void testPrintsOptionsFromSettingArgument() throws Exception {
         shipFipsPayload();
         String output = execute("-E", FipsOptions.FIPS_MODE_SETTING + "=" + FipsOptions.FIPS_MODE_AUTO);
-        assertThat(output.lines().count(), equalTo(6L));
+        assertThat(output.lines().count(), equalTo(8L));
     }
 
     public void testPrintsOptionsFromDockerEnvironment() throws Exception {
@@ -95,7 +95,7 @@ public class FipsOptionsCommandTests extends CommandTestCase {
         envVars.put("ES_SETTING_XPACK_SECURITY_FIPS__MODE_ENABLED", FipsOptions.FIPS_MODE_AUTO);
         assertOkWithOutput(emptyString(), emptyString());
         buildType = Build.Type.DOCKER;
-        assertThat(execute().lines().count(), equalTo(6L));
+        assertThat(execute().lines().count(), equalTo(8L));
     }
 
     /** The caller's CLI_JAVA_OPTS follow the printed options on the command line, so one that contradicts auto is refused here. */

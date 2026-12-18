@@ -247,12 +247,12 @@ public class FileSplitProviderPagedListingTests extends ESTestCase {
         assertFalse(provider.listingShapeAllowsPaging(ctx));
     }
 
-    public void testParquetGlobStaysEager() {
+    public void testParquetGlobPages() {
         FileSplitProvider provider = new FileSplitProvider();
         SourceMetadata parquet = new SimpleSourceMetadata(List.of(), "file", "s3://bucket/logs/*.parquet");
-        SplitDiscoveryContext ctx = new SplitDiscoveryContext(parquet, FileList.EMPTY, FFW, PartitionMetadata.EMPTY, List.of())
+        SplitDiscoveryContext ctx = new SplitDiscoveryContext(parquet, FileList.UNRESOLVED, FFW, PartitionMetadata.EMPTY, List.of())
             .withPagedListing(true);
-        assertFalse(provider.listingShapeAllowsPaging(ctx));
+        assertTrue(provider.listingShapeAllowsPaging(ctx));
     }
 
     public void testParquetAndOrcFilteredLimitGlobPages() {
@@ -272,8 +272,8 @@ public class FileSplitProviderPagedListingTests extends ESTestCase {
             StorageEntry file = entry("s3://bucket/logs/part-0." + ext);
             FileList truncated = GlobExpander.truncatedFileListOf(List.of(file), pattern);
             FileList complete = GlobExpander.fileListOf(List.of(file), pattern);
-            assertFalse(
-                "unfiltered LIMIT on " + ext + " must stay eager",
+            assertTrue(
+                "unfiltered LIMIT on truncated " + ext + " must page",
                 provider.listingShapeAllowsPaging(rangeAwareContext(pattern, truncated, FFW, false).withPagedListing(true))
             );
             assertFalse(
@@ -300,6 +300,24 @@ public class FileSplitProviderPagedListingTests extends ESTestCase {
                     )
                 );
             }
+            for (Map<String, Object> orderCfg : List.of(
+                Map.<String, Object>of("schema_resolution", "first_file_wins", "file_sort_by", "name"),
+                Map.<String, Object>of("schema_resolution", "first_file_wins", "file_order", "desc")
+            )) {
+                assertFalse(
+                    "non-default file order " + orderCfg + " on " + ext + " must stay eager",
+                    provider.listingShapeAllowsPaging(rangeAwareContext(pattern, truncated, orderCfg, false).withPagedListing(true))
+                );
+            }
+            String recursive = "s3://bucket/logs/" + "**/*." + ext;
+            FileList recSample = GlobExpander.truncatedFileListOf(List.of(entry("s3://bucket/logs/a/part-0." + ext)), recursive);
+            assertFalse(
+                "hinted recursive glob on " + ext + " must stay eager",
+                provider.listingShapeAllowsPaging(
+                    fileMetaContext(recursive, recSample, FFW, List.of(fileNameLike("part-*")), Set.of(FileMetadataColumns.NAME), false)
+                        .withPagedListing(true)
+                )
+            );
         }
     }
 
@@ -1966,7 +1984,7 @@ public class FileSplitProviderPagedListingTests extends ESTestCase {
         }
     }
 
-    public void testFileMetadataHintWithParquetStaysEager() {
+    public void testFileMetadataHintWithParquetPages() {
         String pattern = "s3://bucket/logs/*.parquet";
         SplitDiscoveryContext ctx = fileMetaContext(
             pattern,
@@ -1976,7 +1994,7 @@ public class FileSplitProviderPagedListingTests extends ESTestCase {
             Set.of(FileMetadataColumns.NAME),
             true
         ).withPagedListing(true);
-        assertFalse(new FileSplitProvider().listingShapeAllowsPaging(ctx));
+        assertTrue(new FileSplitProvider().listingShapeAllowsPaging(ctx));
     }
 
     private static List<String> drainAll(SplitDiscoveryResult result) {
@@ -7090,17 +7108,22 @@ public class FileSplitProviderPagedListingTests extends ESTestCase {
         );
 
         String pqPattern = "s3://bucket/logs/region=*/*.parquet";
-        assertFalse(
-            "range-aware parquet with rewrite hints stays eager",
-            fsp.listingShapeAllowsPaging(
-                new SplitDiscoveryContext(
-                    new SimpleSourceMetadata(List.of(), "parquet", pqPattern),
-                    GlobExpander.truncatedFileListOf(List.of(entry("s3://bucket/logs/region=us-east/a.parquet")), pqPattern, schema),
-                    FFW,
-                    schema,
-                    List.of(regionEq)
-                ).withPagedListing(true)
-            )
+        FileList pqSample = GlobExpander.truncatedFileListOf(
+            List.of(entry("s3://bucket/logs/region=us-east/a.parquet")),
+            pqPattern,
+            schema
+        );
+        SplitDiscoveryContext pqCtx = new SplitDiscoveryContext(
+            new SimpleSourceMetadata(List.of(), "parquet", pqPattern),
+            pqSample,
+            FFW,
+            schema,
+            List.of(regionEq)
+        ).withPagedListing(true);
+        assertTrue("non-reducing range-aware parquet with single-prefix rewrite hint must page", fsp.listingShapeAllowsPaging(pqCtx));
+        assertTrue(
+            "reducing range-aware parquet with single-prefix rewrite hint must page",
+            fsp.listingShapeAllowsPaging(pqCtx.withReducingScan(true))
         );
     }
 
@@ -7597,7 +7620,19 @@ public class FileSplitProviderPagedListingTests extends ESTestCase {
     }
 
     private static RangeAwareFormatReader barrierRangeReader(Runnable onDiscover) {
-        List<SplitRange> ranges = List.of(new SplitRange(0, 2000, Map.of(SourceStatisticsSerializer.STATS_ROW_COUNT, 10L)));
+        return countingRowCountRangeReader("parquet", ".parquet", onDiscover, 10L);
+    }
+
+    private static FormatReaderRegistry rangeFormats(String formatName, String ext, RangeAwareFormatReader reader) {
+        FormatReaderRegistry formats = new FormatReaderRegistry(new DecompressionCodecRegistry());
+        formats.registerLazy(formatName, (s, bf) -> reader, Settings.EMPTY, null);
+        formats.registerExtension(ext, formatName);
+        formats.byName(formatName);
+        return formats;
+    }
+
+    private static RangeAwareFormatReader countingRowCountRangeReader(String formatName, String ext, Runnable onDiscover, long rows) {
+        List<SplitRange> ranges = List.of(new SplitRange(0, 2000, Map.of(SourceStatisticsSerializer.STATS_ROW_COUNT, rows)));
         return new RangeAwareFormatReader() {
             @Override
             public Configured<FormatReader> withConfigTrackingConsumedKeys(Map<String, Object> config) {
@@ -7632,12 +7667,12 @@ public class FileSplitProviderPagedListingTests extends ESTestCase {
 
             @Override
             public String formatName() {
-                return "parquet";
+                return formatName;
             }
 
             @Override
             public List<String> fileExtensions() {
-                return List.of(".parquet");
+                return List.of(ext);
             }
 
             @Override
@@ -7683,6 +7718,205 @@ public class FileSplitProviderPagedListingTests extends ESTestCase {
             Releasables.close(page1.planningReservation());
             assertEquals("closing page 1 reservation must drop held to 0", 0L, run.held());
             assertEquals(0L, breaker.getUsed());
+        } finally {
+            Releasables.close(run, reservation);
+            terminate(io);
+        }
+    }
+
+    public void testParquetAndOrcSafeLimitShapesPageAndDropResumeOnCoveredPageOne() throws Exception {
+        ExecutorService io = Executors.newFixedThreadPool(2);
+        try {
+            for (String format : List.of("parquet", "orc")) {
+                String ext = "." + format;
+                String pattern = "s3://bucket/logs/*" + ext;
+                List<StorageEntry> files = numberedEntries("s3://bucket/logs/part-", ext, 4);
+                FileList sample = GlobExpander.truncatedFileListOf(List.of(files.get(0)), pattern);
+                ListingWalkHarness harness = new ListingWalkHarness(files, 2);
+                AtomicInteger opened = new AtomicInteger();
+                LimitedBreaker breaker = new LimitedBreaker("test", ByteSizeValue.ofBytes(1024L * 1024L));
+                ExternalPlanningReservation reservation = new ExternalPlanningReservation(breaker);
+                ExternalPlanningReservation.Run run = reservation.openRun();
+                PlanningMemory memory = trackingPageMemory(run, Collections.synchronizedList(new ArrayList<>()), new AtomicInteger());
+                try (
+                    ExternalSourceCacheService cache = new ExternalSourceCacheService(CACHE_SETTINGS);
+                    StorageProviderRegistry reg = registry(harness)
+                ) {
+                    FileSplitProvider fsp = rangeLimitProvider(reg, cache, Settings.EMPTY, format, ext, opened, 50L);
+                    SplitDiscoveryContext limitCtx = limitDiscoveryContext(format, pattern, sample, FFW, Set.of(), 10, 2).withLive(
+                        () -> false,
+                        memory
+                    );
+                    assertTrue(format + " unfiltered LIMIT must page", fsp.listingShapeAllowsPaging(limitCtx));
+
+                    SplitDiscoveryResult cold = discoverAsync(fsp, limitCtx, io);
+                    assertNull(format + " covered Page 1 must drop ListingResume", cold.resume());
+                    assertEquals(1, harness.listObjectPages());
+                    assertTrue(cold.splits().size() >= 1 && cold.splits().size() <= 2);
+                    assertEquals(cold.splits().size(), opened.get());
+                    Releasables.close(cold.planningReservation());
+                    assertEquals(0L, run.held());
+                    assertEquals(0L, breaker.getUsed());
+
+                    SplitDiscoveryResult warm = discoverAsync(fsp, limitCtx, io);
+                    assertNull(format + " warm covered Page 1 must drop ListingResume", warm.resume());
+                    assertEquals(1, harness.listObjectPages());
+                    assertEquals(cold.splits().size(), warm.splits().size());
+                    Releasables.close(warm.planningReservation());
+                    assertEquals("warm CachedListingPager fanOut must close with zero leaked reservations", 0L, run.held());
+                    assertEquals(0L, breaker.getUsed());
+
+                    // MV_EXPAND | LIMIT & skip_row | LIMIT wave Page 1.
+                    List<StorageEntry> waveFiles = numberedEntries("s3://bucket/wave/part-", ext, 6);
+                    String wavePattern = "s3://bucket/wave/*" + ext;
+                    FileList waveSample = GlobExpander.truncatedFileListOf(List.of(waveFiles.get(0)), wavePattern);
+                    for (boolean skipRow : new boolean[] { false, true }) {
+                        ListingWalkHarness waveHarness = new ListingWalkHarness(waveFiles, 4);
+                        AtomicInteger waveOpened = new AtomicInteger();
+                        Map<String, Object> cfg = skipRow ? Map.of("schema_resolution", "first_file_wins", "error_mode", "skip_row") : FFW;
+                        try (
+                            ExternalSourceCacheService wCache = new ExternalSourceCacheService(CACHE_SETTINGS);
+                            StorageProviderRegistry wReg = registry(waveHarness)
+                        ) {
+                            FileSplitProvider wFsp = rangeLimitProvider(wReg, wCache, Settings.EMPTY, format, ext, waveOpened, 50L);
+                            SplitDiscoveryContext waveCtx = limitDiscoveryContext(
+                                format,
+                                wavePattern,
+                                waveSample,
+                                cfg,
+                                Set.of(),
+                                skipRow ? 10 : FormatReader.NO_LIMIT,
+                                2
+                            );
+                            assertTrue(wFsp.listingShapeAllowsPaging(waveCtx));
+                            SplitDiscoveryResult waveP1 = discoverAsync(wFsp, waveCtx, io);
+                            assertNotNull(waveP1.resume());
+                            assertEquals(1, waveHarness.listObjectPages());
+                            assertEquals("non-budget LIMIT wave must open only taskConcurrency footers", 2, waveOpened.get());
+                            assertEquals(4, waveP1.splits().size());
+                            Releasables.close(waveP1.planningReservation(), waveP1.resume().fanOut());
+
+                            SplitDiscoveryResult waveWarm = discoverAsync(wFsp, waveCtx, io);
+                            assertNotNull(waveWarm.resume());
+                            assertEquals("warm repeat must pay 0 LISTs", 1, waveHarness.listObjectPages());
+                            Releasables.close(waveWarm.planningReservation(), waveWarm.resume().fanOut());
+                        }
+                    }
+
+                    // Pure _file.name hint on flat Parquet/ORC glob pages with 1 LIST cold + 0 LIST warm repeat.
+                    String metaPattern = "s3://bucket/meta/*" + ext;
+                    List<StorageEntry> metaFiles = List.of(
+                        entry("s3://bucket/meta/a0" + ext),
+                        entry("s3://bucket/meta/a1" + ext),
+                        entry("s3://bucket/meta/b0" + ext),
+                        entry("s3://bucket/meta/b1" + ext)
+                    );
+                    FileList metaSample = GlobExpander.truncatedFileListOf(List.of(metaFiles.get(0)), metaPattern);
+                    ListingWalkHarness metaHarness = new ListingWalkHarness(metaFiles, 2);
+                    try (
+                        ExternalSourceCacheService mCache = new ExternalSourceCacheService(CACHE_SETTINGS);
+                        StorageProviderRegistry mReg = registry(metaHarness)
+                    ) {
+                        FileSplitProvider mFsp = rangeLimitProvider(mReg, mCache, Settings.EMPTY, format, ext, new AtomicInteger(), 50L);
+                        SplitDiscoveryContext metaCtx = limitDiscoveryContext(
+                            format,
+                            metaPattern,
+                            metaSample,
+                            FFW,
+                            List.of(fileNameLike("a*")),
+                            Set.of(FileMetadataColumns.NAME),
+                            10,
+                            2
+                        );
+                        assertTrue(mFsp.listingShapeAllowsPaging(metaCtx));
+                        SplitDiscoveryResult mCold = discoverAsync(mFsp, metaCtx, io);
+                        assertNull(mCold.resume());
+                        assertEquals(1, metaHarness.listObjectPages());
+                        assertTrue(mCold.splits().size() >= 1 && mCold.splits().size() <= 2);
+                        Releasables.close(mCold.planningReservation());
+
+                        SplitDiscoveryResult mWarm = discoverAsync(mFsp, metaCtx, io);
+                        assertNull(mWarm.resume());
+                        assertEquals(1, metaHarness.listObjectPages());
+                        Releasables.close(mWarm.planningReservation());
+                    }
+                } finally {
+                    Releasables.close(run, reservation);
+                }
+            }
+        } finally {
+            terminate(io);
+        }
+    }
+
+    public void testParquetCoveredPageOneClosesWarmCachedListingPager() throws Exception {
+        String pattern = "s3://bucket/warm/*.parquet";
+        int totalEntries = FileSplitProvider.SYNTHETIC_PAGE_SIZE + 50;
+        List<StorageEntry> entries = numberedEntries("s3://bucket/warm/part-", ".parquet", totalEntries);
+        FileList sample = GlobExpander.truncatedFileListOf(List.of(entries.get(0)), pattern);
+        ListingCacheKey key = DatasetListingService.listingCacheKey(
+            pattern,
+            StoragePath.of(pattern),
+            "",
+            "",
+            null,
+            FFW,
+            ListingExtents.UNBOUNDED,
+            null
+        );
+        LimitedBreaker breaker = new LimitedBreaker("test", ByteSizeValue.ofBytes(4L * 1024L * 1024L));
+        ExternalPlanningReservation reservation = new ExternalPlanningReservation(breaker);
+        ExternalPlanningReservation.Run run = reservation.openRun();
+        List<AtomicInteger> releaseCounts = Collections.synchronizedList(new ArrayList<>());
+        PlanningMemory memory = trackingPageMemory(run, releaseCounts, new AtomicInteger());
+        ListingWalkHarness harness = new ListingWalkHarness(entries, 64);
+        ExecutorService io = Executors.newFixedThreadPool(2);
+        Settings warmCacheSettings = Settings.builder()
+            .put("esql.external.cache.enabled", true)
+            .put("esql.external.cache.size", "64mb")
+            .put("esql.external.cache.listing.ttl", "5m")
+            .build();
+        try (
+            ExternalSourceCacheService cache = new ExternalSourceCacheService(warmCacheSettings);
+            StorageProviderRegistry reg = registry(harness)
+        ) {
+            long gen = cache.captureListingGeneration(key);
+            assertTrue(cache.publishPrefixListingIfLonger(key, entries, "tail", totalEntries, gen) > 0);
+            AtomicInteger opened = new AtomicInteger();
+            FileSplitProvider fsp = rangeLimitProvider(reg, cache, Settings.EMPTY, "parquet", ".parquet", opened, 50L);
+
+            // Uncovered control (> SYNTHETIC_PAGE_SIZE entries): slice 1 returns a pager-backed resume.
+            SplitDiscoveryContext uncoveredCtx = limitDiscoveryContext("parquet", pattern, sample, FFW, Set.of(), 100_000, 2).withLive(
+                () -> false,
+                memory
+            );
+            SplitDiscoveryResult uncovered = discoverAsync(fsp, uncoveredCtx, io);
+            assertNotNull("uncovered slice 1 must return a pager-backed resume", uncovered.resume());
+            assertNotNull("uncovered resume must carry CachedListingPager fanOut", uncovered.resume().fanOut());
+            assertEquals(FileSplitProvider.SYNTHETIC_PAGE_SIZE, uncovered.resume().slotIndex());
+            assertEquals(FileSplitProvider.SYNTHETIC_PAGE_SIZE, uncovered.splits().size());
+            Releasables.close(uncovered.planningReservation(), uncovered.resume().fanOut());
+            assertEquals(0L, run.held());
+            assertEquals(0L, breaker.getUsed());
+
+            // Covered case: slice 1 covers LIMIT 10 -> resume == null and snapshotLease closed once.
+            opened.set(0);
+            SplitDiscoveryContext coveredCtx = limitDiscoveryContext("parquet", pattern, sample, FFW, Set.of(), 10, 2).withLive(
+                () -> false,
+                memory
+            );
+            SplitDiscoveryResult warm = discoverAsync(fsp, coveredCtx, io);
+            assertNull("covered Page 1 on multi-slice CachedListingPager must drop resume", warm.resume());
+            assertEquals(0, harness.listObjectPages());
+            assertTrue(warm.splits().size() >= 1 && warm.splits().size() < FileSplitProvider.SYNTHETIC_PAGE_SIZE);
+            assertEquals(warm.splits().size(), opened.get());
+            Releasables.close(warm.planningReservation());
+            assertEquals("multi-slice CachedListingPager fanOut must close with zero leaked reservations", 0L, run.held());
+            assertEquals(0L, breaker.getUsed());
+            assertFalse(releaseCounts.isEmpty());
+            for (AtomicInteger count : releaseCounts) {
+                assertEquals("each reservation lease must close exactly once", 1, count.get());
+            }
         } finally {
             Releasables.close(run, reservation);
             terminate(io);
@@ -7775,5 +8009,137 @@ public class FileSplitProviderPagedListingTests extends ESTestCase {
         } finally {
             terminate(io);
         }
+    }
+
+    public void testDenseLimitFirstPageCapTripFallsBackToBoundedEagerWhileRefillEnforcesCap() throws Exception {
+        String pattern = "s3://bucket/dense/*.parquet";
+        List<StorageEntry> files = numberedEntries("s3://bucket/dense/part-", ".parquet", 8);
+        FileList sample = GlobExpander.truncatedFileListOf(List.of(files.get(0)), pattern);
+        Settings settings = Settings.builder()
+            .put(ExternalSourceSettings.FIRST_ATTEMPT_LISTING_FILES.getKey(), 2)
+            .put(ExternalSourceSettings.MAX_DISCOVERED_FILES.getKey(), 4)
+            .build();
+        ExecutorService io = Executors.newFixedThreadPool(2);
+        try {
+            // Cold dense LIMIT 10 with provider page=5 > max_discovered_files=4 falls back to bounded 2-file prefix.
+            for (boolean async : new boolean[] { false, true }) {
+                ListingWalkHarness harness = new ListingWalkHarness(files, 5);
+                AtomicInteger opened = new AtomicInteger();
+                try (
+                    ExternalSourceCacheService cache = new ExternalSourceCacheService(Settings.EMPTY);
+                    StorageProviderRegistry reg = registry(harness, settings)
+                ) {
+                    FileSplitProvider fsp = rangeLimitProvider(reg, cache, settings, "parquet", ".parquet", opened, 5L);
+                    SplitDiscoveryContext ctx = limitDiscoveryContext("parquet", pattern, sample, FFW, Set.of(), 10, 2);
+                    SplitDiscoveryResult res = async ? discoverAsync(fsp, ctx, io) : fsp.discoverSplits(ctx);
+                    assertNull("bounded fallback covering LIMIT 10 must drop resume", res.resume());
+                    assertEquals(2, res.splits().size());
+                    assertEquals(2, opened.get());
+                    Releasables.close(res.planningReservation());
+                }
+            }
+
+            // Refill control: Page 1 sparse (3 files * 1 row < 10) pages; Page 2 refill trips cumulative cap 4.
+            for (boolean async : new boolean[] { false, true }) {
+                ListingWalkHarness harness = new ListingWalkHarness(files, 3);
+                AtomicInteger opened = new AtomicInteger();
+                try (
+                    ExternalSourceCacheService cache = new ExternalSourceCacheService(Settings.EMPTY);
+                    StorageProviderRegistry reg = registry(harness, settings)
+                ) {
+                    FileSplitProvider fsp = rangeLimitProvider(reg, cache, settings, "parquet", ".parquet", opened, 1L);
+                    SplitDiscoveryContext ctx = limitDiscoveryContext("parquet", pattern, sample, FFW, Set.of(), 10, 2);
+                    SplitDiscoveryResult p1 = async ? discoverAsync(fsp, ctx, io) : fsp.discoverSplits(ctx);
+                    assertNotNull(p1.resume());
+                    assertEquals(3, p1.splits().size());
+                    SplitDiscoveryContext refillCtx = ctx.withResume(p1.resume());
+                    Exception capTrip = expectThrows(Exception.class, () -> {
+                        if (async) {
+                            discoverAsync(fsp, refillCtx, io);
+                        } else {
+                            fsp.discoverSplits(refillCtx);
+                        }
+                    });
+                    assertTrue(capTrip.getMessage().contains("esql.external.max_discovered_files"));
+                    Releasables.close(p1.planningReservation(), p1.resume().fanOut());
+                }
+            }
+        } finally {
+            terminate(io);
+        }
+    }
+
+    private static List<StorageEntry> numberedEntries(String prefix, String ext, int count) {
+        List<StorageEntry> entries = new ArrayList<>(count);
+        for (int i = 0; i < count; i++) {
+            entries.add(entry(String.format(Locale.ROOT, "%s%04d%s", prefix, i, ext)));
+        }
+        return entries;
+    }
+
+    private static FileSplitProvider rangeLimitProvider(
+        StorageProviderRegistry reg,
+        ExternalSourceCacheService cache,
+        Settings settings,
+        String format,
+        String ext,
+        AtomicInteger opened,
+        long rowsPerFile
+    ) {
+        DatasetListingService ls = new DatasetListingService(settings, cache, null, null, null);
+        return new FileSplitProvider(
+            FileSplitProvider.DEFAULT_TARGET_SPLIT_SIZE,
+            new DecompressionCodecRegistry(),
+            reg,
+            rangeFormats(format, ext, countingRowCountRangeReader(format, ext, opened::incrementAndGet, rowsPerFile)),
+            settings,
+            null,
+            ls,
+            null
+        );
+    }
+
+    private static SplitDiscoveryContext limitDiscoveryContext(
+        String format,
+        String pattern,
+        FileList fileList,
+        Map<String, Object> config,
+        Set<String> metadataCols,
+        int rowLimit,
+        int concurrency
+    ) {
+        return limitDiscoveryContext(format, pattern, fileList, config, List.of(), metadataCols, rowLimit, concurrency);
+    }
+
+    private static SplitDiscoveryContext limitDiscoveryContext(
+        String format,
+        String pattern,
+        FileList fileList,
+        Map<String, Object> config,
+        List<Expression> filterHints,
+        Set<String> metadataCols,
+        int rowLimit,
+        int concurrency
+    ) {
+        return new SplitDiscoveryContext(
+            new SimpleSourceMetadata(List.of(), format, pattern),
+            fileList,
+            Map.of(),
+            config,
+            PartitionMetadata.EMPTY,
+            filterHints,
+            ExternalSchema.EMPTY,
+            null,
+            SegmentableFormatReader.DEFAULT_MAX_RECORD_BYTES,
+            () -> false,
+            DeclaredReadSpec.NONE,
+            metadataCols,
+            null,
+            rowLimit,
+            null,
+            concurrency,
+            TransportVersion.current(),
+            false
+        ).withPagedListing(true);
     }
 }

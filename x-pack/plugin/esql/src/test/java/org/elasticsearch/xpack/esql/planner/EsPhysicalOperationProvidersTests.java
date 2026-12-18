@@ -7,6 +7,7 @@
 
 package org.elasticsearch.xpack.esql.planner;
 
+import org.apache.lucene.search.join.ScoreMode;
 import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
 import org.elasticsearch.common.bytes.BytesArray;
@@ -50,6 +51,8 @@ import org.elasticsearch.index.mapper.flattened.KeyedFlattenedDocValuesBlockLoad
 import org.elasticsearch.index.query.BoolQueryBuilder;
 import org.elasticsearch.index.query.ExistsQueryBuilder;
 import org.elasticsearch.index.query.MatchAllQueryBuilder;
+import org.elasticsearch.index.query.MatchQueryBuilder;
+import org.elasticsearch.index.query.NestedQueryBuilder;
 import org.elasticsearch.index.query.QueryBuilder;
 import org.elasticsearch.index.query.RangeQueryBuilder;
 import org.elasticsearch.index.query.SearchExecutionContext;
@@ -58,6 +61,9 @@ import org.elasticsearch.index.query.TermQueryBuilder;
 import org.elasticsearch.search.fetch.StoredFieldsSpec;
 import org.elasticsearch.search.internal.AliasFilter;
 import org.elasticsearch.search.lookup.SourceFilter;
+import org.elasticsearch.search.vectors.ExactKnnQueryBuilder;
+import org.elasticsearch.search.vectors.KnnVectorQueryBuilder;
+import org.elasticsearch.search.vectors.VectorData;
 import org.elasticsearch.test.IndexSettingsModule;
 import org.elasticsearch.xcontent.XContentBuilder;
 import org.elasticsearch.xcontent.XContentType;
@@ -87,6 +93,7 @@ import static java.util.Collections.emptyMap;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.hasToString;
 import static org.hamcrest.Matchers.instanceOf;
+import static org.hamcrest.Matchers.not;
 
 public class EsPhysicalOperationProvidersTests extends MapperServiceTestCase {
 
@@ -441,6 +448,50 @@ public class EsPhysicalOperationProvidersTests extends MapperServiceTestCase {
             provider.querySupplierForField(new ExistsQueryBuilder("item.value"), "item.value").apply(luceneShard),
             equalTo(List.of())
         );
+    }
+
+    public void testEvaluatorQueryMakesOnlyKnnExact() throws IOException {
+        SearchExecutionContext searchExecutionContext = createSearchExecutionContext(
+            createMapperService(
+                mapping(
+                    b -> b.startObject("chunks")
+                        .field("type", "nested")
+                        .startObject("properties")
+                        .startObject("embeddings")
+                        .field("type", "dense_vector")
+                        .field("dims", 3)
+                        .endObject()
+                        .startObject("text")
+                        .field("type", "text")
+                        .endObject()
+                        .endObject()
+                        .endObject()
+                )
+            ),
+            null
+        );
+        var shardContext = new EsPhysicalOperationProviders.DefaultShardContext(
+            0,
+            new NoOpReleasable(),
+            searchExecutionContext,
+            AliasFilter.EMPTY
+        );
+        float[] vector = { 1f, 2f, 3f };
+        QueryBuilder knn = new NestedQueryBuilder(
+            "chunks",
+            new KnnVectorQueryBuilder("chunks.embeddings", vector, null, null, null, null, null),
+            ScoreMode.Max
+        );
+        QueryBuilder exactKnn = new NestedQueryBuilder(
+            "chunks",
+            new ExactKnnQueryBuilder(VectorData.fromFloats(vector), "chunks.embeddings", null),
+            ScoreMode.Max
+        );
+        assertThat(shardContext.toEvaluatorQuery(knn), equalTo(shardContext.toQuery(exactKnn)));
+        assertThat(shardContext.toEvaluatorQuery(knn), not(equalTo(shardContext.toQuery(knn))));
+
+        QueryBuilder match = new NestedQueryBuilder("chunks", new MatchQueryBuilder("chunks.text", "violins"), ScoreMode.Max);
+        assertThat(shardContext.toEvaluatorQuery(match), equalTo(shardContext.toQuery(match)));
     }
 
     /** A mapped nested subfield stays null under {@code unmapped_fields=load}. */

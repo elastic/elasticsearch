@@ -40,11 +40,9 @@ public final class EscfObjectColumns implements ObjectFieldSink {
     private EscfColumnBuilder[] columns = new EscfColumnBuilder[4];
     /** The field of each column, to tell the fields of two field types apart. Only kept when assertions are enabled. */
     private ObjectField[] fields = new ObjectField[4];
-    /** The index in the batch of each object within the object, by the id of its field, or 0 while it has none. */
-    private int[] objects = new int[4];
     /** The object that is started and not ended, to check that a field is written within its parent. Only kept by assertions. */
     @Nullable
-    private ObjectField started;
+    private ObjectField currentParent;
     @Nullable
     private EscfColumnBuilder whole;
 
@@ -56,7 +54,7 @@ public final class EscfObjectColumns implements ObjectFieldSink {
     /** Sets the row of the batch that the next fields are written for. Rows are written in order. */
     public void row(int row) {
         assert row >= this.row : "row [" + row + "] is before row [" + this.row + "]";
-        assert started == null : "row set within the object [" + started.name() + "], which is not ended";
+        assert currentParent == null : "row set within the object [" + currentParent.name() + "], which is not ended";
         this.row = row;
     }
 
@@ -87,7 +85,7 @@ public final class EscfObjectColumns implements ObjectFieldSink {
             fields[id] = field;
         }
         assert fields[id].equals(field) : "fields [" + fields[id].name() + "] and [" + field.name() + "] share the id [" + id + "]";
-        assert Objects.equals(field.parent(), started) : "field [" + field.name() + "] written outside the object that holds it";
+        assert Objects.equals(field.parent(), currentParent) : "field [" + field.name() + "] written outside the object that holds it";
         return at(column);
     }
 
@@ -118,21 +116,11 @@ public final class EscfObjectColumns implements ObjectFieldSink {
 
     /**
      * The index in the batch of the object that is the field {@code parent}, or of the object itself for {@code null}. An object
-     * within the object is added to the batch here, with the first column below it, and looked up by its name only then.
+     * within the object is added to the batch here, with the first column below it. It is looked up by its name, which is once
+     * for each column of a batch, and not for each value.
      */
     private int objectOf(@Nullable ObjectField parent) {
-        if (parent == null) {
-            return object();
-        }
-        int id = parent.id();
-        if (id >= objects.length) {
-            objects = ArrayUtil.grow(objects, id + 1);
-        }
-        // The root of the batch is 0, which is no object within this one
-        if (objects[id] == 0) {
-            objects[id] = batch.object(objectOf(parent.parent()), parent.name());
-        }
-        return objects[id];
+        return parent == null ? object() : batch.object(objectOf(parent.parent()), parent.name());
     }
 
     /**
@@ -150,14 +138,14 @@ public final class EscfObjectColumns implements ObjectFieldSink {
     }
 
     private boolean started(ObjectField field) {
-        assert Objects.equals(field.parent(), started) : "object [" + field.name() + "] started outside the object that holds it";
-        started = field;
+        assert Objects.equals(field.parent(), currentParent) : "object [" + field.name() + "] started outside the object that holds it";
+        currentParent = field;
         return true;
     }
 
     private boolean ended() {
-        assert started != null : "no object to end";
-        started = started.parent();
+        assert currentParent != null : "no object to end";
+        currentParent = currentParent.parent();
         return true;
     }
 

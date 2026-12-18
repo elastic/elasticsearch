@@ -11,15 +11,12 @@ import org.elasticsearch.common.io.stream.BytesStreamOutput;
 import org.elasticsearch.test.TransportVersionUtils;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
-import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.expression.AbstractExpressionSerializationTests;
 
 import java.io.IOException;
 import java.util.ArrayList;
-import java.util.HashMap;
 import java.util.List;
-import java.util.Map;
 
 import static org.elasticsearch.xpack.esql.expression.function.ReferenceAttributeTestUtils.randomReferenceAttribute;
 import static org.hamcrest.Matchers.containsString;
@@ -67,22 +64,8 @@ public class DatasetNestedPredicateSerializationTests extends AbstractExpression
         assertThat(copy.path(), equalTo("items"));
     }
 
-    public void testRequiresAList() {
-        DatasetField struct = DatasetField.struct("items", true, Map.of("sku", DatasetField.value("sku", DataType.KEYWORD, true)));
-        IllegalArgumentException e = expectThrows(IllegalArgumentException.class, () -> predicate("items", List.of(), struct));
-        assertThat(e.getMessage(), equalTo("NESTED_ANY over a dataset requires a list of elements, not [struct]"));
-    }
-
-    public void testRequiresTheListAtThePath() {
-        DatasetField parts = list("parts", List.of("pn"));
-        assertThat(predicate("items.parts", List.of("pn"), parts).list(), equalTo(parts));
-        assertThat(predicate("parts", List.of("pn"), parts).list(), equalTo(parts));
-        IllegalArgumentException e = expectThrows(IllegalArgumentException.class, () -> predicate("items.other", List.of("pn"), parts));
-        assertThat(e.getMessage(), equalTo("list [parts] is not the field at [items.other]"));
-    }
-
     private DatasetNestedPredicate predicate(String path, List<String> relativePaths) {
-        return predicate(path, relativePaths, list(path.substring(path.lastIndexOf('.') + 1), relativePaths));
+        return predicate(path, relativePaths, DatasetNestedPredicateTests.list(path, relativePaths));
     }
 
     private DatasetNestedPredicate predicate(String path, List<String> relativePaths, DatasetField list) {
@@ -91,18 +74,6 @@ public class DatasetNestedPredicateSerializationTests extends AbstractExpression
             inputs.add(randomReferenceAttribute(false));
         }
         return new DatasetNestedPredicate(randomSource(), path, randomChild(), inputs, relativePaths, list, configuration());
-    }
-
-    /** A list of structs holding exactly the element fields of {@code relativePaths}, as a bound predicate's list does. */
-    private static DatasetField list(String name, List<String> relativePaths) {
-        Map<String, DatasetField> fields = new HashMap<>();
-        for (String relative : relativePaths) {
-            DatasetField leaf = DatasetField.value(relative.substring(relative.lastIndexOf('.') + 1), DataType.LONG, true);
-            int dot = relative.lastIndexOf('.');
-            DatasetField field = dot < 0 ? leaf : DatasetField.struct(relative.substring(0, dot), true, Map.of(leaf.name(), leaf));
-            fields.put(field.name(), field);
-        }
-        return DatasetField.list(name, true, DatasetField.struct("e", true, fields));
     }
 
     private static String randomPath() {

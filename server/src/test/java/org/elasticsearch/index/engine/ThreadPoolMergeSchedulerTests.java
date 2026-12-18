@@ -26,6 +26,7 @@ import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.MergeSchedulerConfig;
 import org.elasticsearch.index.engine.ThreadPoolMergeScheduler.MergeTask;
 import org.elasticsearch.index.engine.ThreadPoolMergeScheduler.Schedule;
+import org.elasticsearch.index.merge.OnGoingMerge;
 import org.elasticsearch.index.shard.ShardId;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.test.IndexSettingsModule;
@@ -36,10 +37,13 @@ import org.mockito.ArgumentCaptor;
 
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.Comparator;
 import java.util.List;
+import java.util.Map;
 import java.util.OptionalLong;
 import java.util.PriorityQueue;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.ThreadPoolExecutor;
@@ -49,6 +53,7 @@ import java.util.concurrent.atomic.AtomicReference;
 
 import static org.hamcrest.Matchers.contains;
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.greaterThanOrEqualTo;
 import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.is;
 import static org.hamcrest.Matchers.lessThanOrEqualTo;
@@ -58,6 +63,7 @@ import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.ArgumentMatchers.same;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
@@ -1008,6 +1014,295 @@ public class ThreadPoolMergeSchedulerTests extends ESTestCase {
         }
     }
 
+    public void testAbortPendingMerges_abortsBackloggedMergesButNotRunningOnes() throws Exception {
+        final int maxThreadCount = randomIntBetween(1, 3);
+        final var taskQueue = new DeterministicTaskQueue();
+        final var executor = newExecutor(taskQueue);
+        final var scheduler = newScheduler(
+            executor,
+            Settings.builder()
+                .put(MergeSchedulerConfig.MAX_THREAD_COUNT_SETTING.getKey(), maxThreadCount)
+                .put(MergeSchedulerConfig.MAX_MERGE_COUNT_SETTING.getKey(), maxThreadCount + 10)
+                .build(),
+            MergeMetrics.NOOP
+        );
+
+        final List<TestMerge> running = new ArrayList<>();
+        final List<TestMerge> backlogged = new ArrayList<>();
+        final int backloggedCount = randomIntBetween(1, 5);
+        for (int i = 0; i < maxThreadCount + backloggedCount; i++) {
+            final var merge = new TestMerge();
+            final var schedule = scheduler.schedule(scheduler.newMergeTask(merge.source, merge.oneMerge, MergeTrigger.SEGMENT_FLUSH));
+            if (i < maxThreadCount) {
+                assertThat(schedule, is(Schedule.RUN));
+                running.add(merge);
+            } else {
+                assertThat(schedule, is(Schedule.BACKLOG));
+                backlogged.add(merge);
+            }
+        }
+        assertThat(scheduler.getBackloggedMergeTasks().size(), equalTo(backloggedCount));
+
+        scheduler.abortPendingMerges();
+
+        assertThat(scheduler.getBackloggedMergeTasks().size(), equalTo(0));
+        for (var merge : backlogged) {
+            // aborting a merge task runs the merge, which returns right away as it is aborted, so that the IndexWriter can finish with it
+            verify(merge.oneMerge).setAborted();
+            verify(merge.source, times(1)).merge(merge.oneMerge);
+        }
+        for (var merge : running) {
+            verify(merge.oneMerge, never()).setAborted();
+            verify(merge.source, never()).merge(any());
+        }
+        assertThat(scheduler.getRunningMergeTasks().size(), equalTo(maxThreadCount));
+    }
+
+    public void testAbortPendingMerges_abortsQueuedMergesAndReportsEachToListenersOnce() throws Exception {
+        final var taskQueue = new DeterministicTaskQueue();
+        final var executor = newExecutor(taskQueue);
+        final var events = new ConcurrentHashMap<String, List<String>>();
+        executor.registerMergeEventListener(new RecordingListener(events));
+        final var scheduler = newScheduler(executor, Settings.EMPTY, MergeMetrics.NOOP);
+
+        // the task queue does not run anything, as if all merge threads were busy
+        final List<TestMerge> merges = new ArrayList<>();
+        for (int i = 0; i < randomIntBetween(1, 10); i++) {
+            final var merge = new TestMerge();
+            merges.add(merge);
+            scheduler.merge(merge.source, randomFrom(MergeTrigger.values()));
+        }
+        assertThat(executor.getMergeTasksQueueLength(), equalTo(merges.size()));
+        assertThat(events.size(), equalTo(merges.size()));
+        events.values().forEach(e -> assertThat(e, equalTo(List.of("queued"))));
+
+        scheduler.abortPendingMerges();
+
+        assertThat(executor.getMergeTasksQueueLength(), equalTo(0));
+        for (var merge : merges) {
+            verify(merge.oneMerge).setAborted();
+            verify(merge.source, times(1)).merge(merge.oneMerge);
+        }
+        assertThat(events.size(), equalTo(merges.size()));
+        events.values().forEach(e -> assertThat(e, equalTo(List.of("queued", "aborted"))));
+    }
+
+    public void testAbortPendingMerges_causesSubsequentMergeToPullNothing() throws Exception {
+        final var taskQueue = new DeterministicTaskQueue();
+        final var executor = newExecutor(taskQueue);
+        final var scheduler = newScheduler(executor, Settings.EMPTY, MergeMetrics.NOOP);
+
+        scheduler.abortPendingMerges();
+
+        final var merge = new TestMerge();
+        scheduler.merge(merge.source, MergeTrigger.SEGMENT_FLUSH);
+
+        verify(merge.source, never()).getNextMerge();
+        assertThat(executor.getMergeTasksQueueLength(), equalTo(0));
+    }
+
+    public void testAbortPendingMerges_causesSubsequentScheduleToAbort() throws Exception {
+        final var taskQueue = new DeterministicTaskQueue();
+        final var executor = newExecutor(taskQueue);
+        final var scheduler = newScheduler(executor, Settings.EMPTY, MergeMetrics.NOOP);
+
+        scheduler.abortPendingMerges();
+
+        final var merge = new TestMerge();
+        assertThat(
+            scheduler.schedule(scheduler.newMergeTask(merge.source, merge.oneMerge, MergeTrigger.SEGMENT_FLUSH)),
+            is(Schedule.ABORT)
+        );
+
+        assertThat(scheduler.getRunningMergeTasks().size(), equalTo(0));
+        assertThat(scheduler.getBackloggedMergeTasks().size(), equalTo(0));
+    }
+
+    public void testAbortPendingMerges_abortsMergeBeingQueuedConcurrently() throws Exception {
+        final var taskQueue = new DeterministicTaskQueue();
+        final var executor = newExecutor(taskQueue);
+        final var scheduler = newScheduler(executor, Settings.EMPTY, MergeMetrics.NOOP);
+        final var abortWhenQueued = new AtomicBoolean(true);
+        // the merge event listener is notified while the merge is being queued, before it is in the queue
+        executor.registerMergeEventListener(new MergeEventListener() {
+            @Override
+            public void onMergeQueued(OnGoingMerge merge, long estimateMergeMemoryBytes) {
+                if (abortWhenQueued.getAndSet(false)) {
+                    scheduler.abortPendingMerges();
+                }
+            }
+
+            @Override
+            public void onMergeStarted(OnGoingMerge merge) {}
+
+            @Override
+            public void onMergeCompleted(OnGoingMerge merge) {}
+
+            @Override
+            public void onMergeAborted(OnGoingMerge merge) {}
+        });
+
+        final var merge = new TestMerge();
+        scheduler.merge(merge.source, MergeTrigger.SEGMENT_FLUSH);
+
+        assertFalse(abortWhenQueued.get());
+        assertThat(executor.getMergeTasksQueueLength(), equalTo(0));
+        verify(merge.oneMerge).setAborted();
+        verify(merge.source, times(1)).merge(merge.oneMerge);
+    }
+
+    public void testAbortPendingMerges_leavesMetricsAndMergeCountBalanced() throws Exception {
+        final var queuedMerges = new AtomicInteger();
+        final var runningMerges = new AtomicInteger();
+        final var mergeMetrics = mock(MergeMetrics.class);
+        doAnswer(invocation -> {
+            queuedMerges.incrementAndGet();
+            return null;
+        }).when(mergeMetrics).incrementQueuedMergeBytes(any(), anyLong());
+        doAnswer(invocation -> {
+            assertThat("queued merges", queuedMerges.decrementAndGet(), greaterThanOrEqualTo(0));
+            runningMerges.incrementAndGet();
+            return null;
+        }).when(mergeMetrics).moveQueuedMergeBytesToRunning(any(), anyLong());
+        doAnswer(invocation -> {
+            assertThat("running merges", runningMerges.decrementAndGet(), greaterThanOrEqualTo(0));
+            return null;
+        }).when(mergeMetrics).decrementRunningMergeBytes(any());
+
+        final var taskQueue = new DeterministicTaskQueue();
+        final var executor = newExecutor(taskQueue);
+        final var queuedOrRunning = new AtomicInteger();
+        final var scheduler = new CountingScheduler(
+            executor,
+            IndexSettingsModule.newIndexSettings("index", Settings.EMPTY),
+            mergeMetrics,
+            queuedOrRunning
+        );
+
+        // merges that are aborted while they are queued
+        for (int i = 0; i < randomIntBetween(1, 5); i++) {
+            scheduler.merge(new TestMerge().source, randomFrom(MergeTrigger.values()));
+        }
+        assertThat(queuedMerges.get(), greaterThanOrEqualTo(1));
+        scheduler.abortPendingMerges();
+
+        // merges that are aborted as they are submitted
+        for (int i = 0; i < randomIntBetween(1, 5); i++) {
+            // a merge that was pulled from Lucene before the scheduler was told to abort, and is only submitted now
+            final var merge = new TestMerge();
+            scheduler.submitNewMergeTask(
+                new ThreadPoolMergeScheduler.PendingMerge(merge.source, merge.oneMerge, MergeTrigger.SEGMENT_FLUSH)
+            );
+        }
+
+        assertThat(executor.getMergeTasksQueueLength(), equalTo(0));
+        assertThat(queuedMerges.get(), equalTo(0));
+        assertThat(runningMerges.get(), equalTo(0));
+        assertThat(queuedOrRunning.get(), equalTo(0));
+    }
+
+    /// Aborting a merge updates the indexing throttling, which for the engine's merge scheduler takes the scheduler's monitor after the
+    /// throttling lock. So the scheduler must not hold its monitor while aborting, or the lock order would be inverted.
+    public void testAbortPendingMerges_doesNotHoldSchedulerMonitorWhileAborting() throws Exception {
+        final List<Boolean> abortedHoldingMonitor = Collections.synchronizedList(new ArrayList<>());
+        final var taskQueue = new DeterministicTaskQueue();
+        final var executor = newExecutor(taskQueue);
+        final var scheduler = new ThreadPoolMergeScheduler(
+            new ShardId("index", "_na_", 1),
+            IndexSettingsModule.newIndexSettings(
+                "index",
+                Settings.builder()
+                    .put(MergeSchedulerConfig.MAX_THREAD_COUNT_SETTING.getKey(), 1)
+                    .put(MergeSchedulerConfig.MAX_MERGE_COUNT_SETTING.getKey(), 11)
+                    .build()
+            ),
+            executor,
+            merge -> 0,
+            MergeMetrics.NOOP
+        ) {
+            @Override
+            protected void mergeExecutedOrAborted(OnGoingMerge merge) {
+                abortedHoldingMonitor.add(Thread.holdsLock(this));
+            }
+
+            @Override
+            protected void enableIndexingThrottling(int numRunningMerges, int numQueuedMerges, int configuredMaxMergeCount) {
+                abortedHoldingMonitor.add(Thread.holdsLock(this));
+            }
+
+            @Override
+            protected void disableIndexingThrottling(int numRunningMerges, int numQueuedMerges, int configuredMaxMergeCount) {
+                abortedHoldingMonitor.add(Thread.holdsLock(this));
+            }
+        };
+        executor.registerMergeEventListener(new MergeEventListener() {
+            @Override
+            public void onMergeQueued(OnGoingMerge merge, long estimateMergeMemoryBytes) {}
+
+            @Override
+            public void onMergeStarted(OnGoingMerge merge) {}
+
+            @Override
+            public void onMergeCompleted(OnGoingMerge merge) {}
+
+            @Override
+            public void onMergeAborted(OnGoingMerge merge) {
+                abortedHoldingMonitor.add(Thread.holdsLock(scheduler));
+            }
+        });
+
+        // one running merge, and backlogged merges
+        final var running = new TestMerge();
+        assertThat(
+            scheduler.schedule(scheduler.newMergeTask(running.source, running.oneMerge, MergeTrigger.SEGMENT_FLUSH)),
+            is(Schedule.RUN)
+        );
+        for (int i = 0; i < randomIntBetween(1, 3); i++) {
+            final var merge = new TestMerge();
+            assertThat(
+                scheduler.schedule(scheduler.newMergeTask(merge.source, merge.oneMerge, MergeTrigger.SEGMENT_FLUSH)),
+                is(Schedule.BACKLOG)
+            );
+        }
+        // and merges queued in the executor
+        for (int i = 0; i < randomIntBetween(1, 3); i++) {
+            scheduler.merge(new TestMerge().source, MergeTrigger.SEGMENT_FLUSH);
+        }
+        abortedHoldingMonitor.clear();
+
+        scheduler.abortPendingMerges();
+
+        assertThat(abortedHoldingMonitor.isEmpty(), is(false));
+        assertThat("the monitor of the scheduler was held while merges were aborted", abortedHoldingMonitor.contains(true), is(false));
+    }
+
+    private ThreadPoolMergeExecutorService newExecutor(DeterministicTaskQueue taskQueue) {
+        final Settings settings = Settings.builder()
+            // disable fs available disk space feature for this test
+            .put(ThreadPoolMergeExecutorService.INDICES_MERGE_DISK_CHECK_INTERVAL_SETTING.getKey(), "0s")
+            .build();
+        try {
+            nodeEnvironment = newNodeEnvironment(settings);
+        } catch (IOException e) {
+            throw new AssertionError(e);
+        }
+        return ThreadPoolMergeExecutorServiceTests.getThreadPoolMergeExecutorService(taskQueue.getThreadPool(), settings, nodeEnvironment);
+    }
+
+    private static ThreadPoolMergeScheduler newScheduler(
+        ThreadPoolMergeExecutorService executor,
+        Settings settings,
+        MergeMetrics mergeMetrics
+    ) {
+        return new ThreadPoolMergeScheduler(
+            new ShardId("index", "_na_", 1),
+            IndexSettingsModule.newIndexSettings("index", settings),
+            executor,
+            merge -> 0,
+            mergeMetrics
+        );
+    }
+
     /**
      * The tests never commit a merge, so {@link SizeTrackingOneMerge#mergeFinished} is never invoked to record the merged segment size.
      * Stub it directly, as the scheduler asserts that a size is present.
@@ -1098,5 +1393,83 @@ public class ThreadPoolMergeSchedulerTests extends ESTestCase {
         }).when(threadPoolMergeExecutorService).reEnqueueBackloggedMergeTask(any(MergeTask.class));
         doAnswer(invocation -> isUsingMaxTargetIORate.get()).when(threadPoolMergeExecutorService).usingMaxTargetIORateBytesPerSec();
         return threadPoolMergeExecutorService;
+    }
+
+    /// A merge, and the merge source that it comes from.
+    private static final class TestMerge {
+        final MergeSource source = mock(MergeSource.class);
+        final OneMerge oneMerge;
+
+        TestMerge() {
+            // the scheduler asserts that a merged segment size is recorded, which the tests, that never commit a merge, do not do
+            final var merge = mock(SizeTrackingOneMerge.class);
+            when(merge.mergedSegmentSizeInBytes()).thenReturn(OptionalLong.of(randomNonNegativeLong()));
+            when(merge.getStoreMergeInfo()).thenReturn(new MergeInfo(randomNonNegativeInt(), randomLongBetween(1L, 10L), false, -1));
+            when(merge.getMergeProgress()).thenReturn(new MergePolicy.OneMergeProgress());
+            this.oneMerge = merge;
+            try {
+                when(source.getNextMerge()).thenReturn(oneMerge, (OneMerge) null);
+            } catch (Exception e) {
+                throw new AssertionError(e);
+            }
+        }
+    }
+
+    /// Records the events that it receives for each merge.
+    private static final class RecordingListener implements MergeEventListener {
+        private final Map<String, List<String>> events;
+
+        RecordingListener(Map<String, List<String>> events) {
+            this.events = events;
+        }
+
+        private void record(OnGoingMerge merge, String event) {
+            events.computeIfAbsent(merge.getId(), id -> Collections.synchronizedList(new ArrayList<>())).add(event);
+        }
+
+        @Override
+        public void onMergeQueued(OnGoingMerge merge, long estimateMergeMemoryBytes) {
+            record(merge, "queued");
+        }
+
+        @Override
+        public void onMergeStarted(OnGoingMerge merge) {
+            record(merge, "started");
+        }
+
+        @Override
+        public void onMergeCompleted(OnGoingMerge merge) {
+            record(merge, "completed");
+        }
+
+        @Override
+        public void onMergeAborted(OnGoingMerge merge) {
+            record(merge, "aborted");
+        }
+    }
+
+    /// A scheduler that, like the stateless engine's, counts the merges that are queued or running.
+    private static final class CountingScheduler extends ThreadPoolMergeScheduler {
+        private final AtomicInteger queuedOrRunning;
+
+        CountingScheduler(
+            ThreadPoolMergeExecutorService executor,
+            IndexSettings indexSettings,
+            MergeMetrics mergeMetrics,
+            AtomicInteger queuedOrRunning
+        ) {
+            super(new ShardId("index", "_na_", 1), indexSettings, executor, merge -> 0, mergeMetrics);
+            this.queuedOrRunning = queuedOrRunning;
+        }
+
+        @Override
+        protected void mergeQueued(OnGoingMerge merge) {
+            queuedOrRunning.incrementAndGet();
+        }
+
+        @Override
+        protected void mergeExecutedOrAborted(OnGoingMerge merge) {
+            assertThat("queued or running merges", queuedOrRunning.decrementAndGet(), greaterThanOrEqualTo(0));
+        }
     }
 }

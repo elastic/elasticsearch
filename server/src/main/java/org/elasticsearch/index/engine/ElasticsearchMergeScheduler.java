@@ -24,4 +24,9 @@ public interface ElasticsearchMergeScheduler {
     void refreshConfig();
 
     MergeScheduler getMergeScheduler();
+
+    /// Aborts the merges that were handed to this scheduler but have not started running yet. An implementation that queues merges must
+    /// also abort any merge that is submitted to it after this call. The default implementation does nothing, for schedulers that do not
+    /// queue merges.
+    default void abortPendingMerges() {}
 }

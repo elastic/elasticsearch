@@ -64,7 +64,11 @@ public final class DatasetNestedAttribute extends ReferenceAttribute implements 
     }
 
     private static ReferenceAttribute column(Source source, DatasetField field, String name, String fieldPath) {
-        Nullability nullability = nullability(field);
+        return column(source, field, name, fieldPath, nullability(field));
+    }
+
+    /** As above, for a column whose nullability is not the field's, so that the field stays as the dataset gives it. */
+    private static ReferenceAttribute column(Source source, DatasetField field, String name, String fieldPath, Nullability nullability) {
         return switch (field) {
             case ValueDatasetField value -> new ReferenceAttribute(source, null, name, value.dataType(), nullability, null, false);
             case StructDatasetField struct -> new ReferenceAttribute(source, null, name, struct.dataType(), nullability, null, false);
@@ -89,11 +93,12 @@ public final class DatasetNestedAttribute extends ReferenceAttribute implements 
 
     /**
      * The column {@link #column} builds for the field: a plain reference for a value, and a {@link DatasetNestedAttribute} for a
-     * list or a map. It is nullable whatever the field says: a row whose list has no elements has no value for it.
+     * list or a map. The column is nullable whatever the field says, because a row whose list has no elements has no value for
+     * it, and the field it carries keeps the nullability the dataset gives it.
      */
     @Override
     public Attribute attributeOf(Source source, String name, String path, DatasetField child) {
-        return column(source, child.withNullability(true), name, fieldPath + "." + path);
+        return column(source, child, name, fieldPath + "." + path, Nullability.TRUE);
     }
 
     /** The field keeps its own name when the attribute is renamed. */

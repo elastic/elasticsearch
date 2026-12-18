@@ -56,10 +56,14 @@ public abstract class AbstractStatelessTransformRestoringShardIT extends Abstrac
     /**
      * Security is off because the transform's privilege check needs a security context, which only exists with the security plugin, and
      * these tests are not about privileges.
+     *
+     * <p>Incoming recoveries are not throttled, whatever the base class drew at random. Putting a transform creates the transform's
+     * internal index, and these tests do that while the restore is held up. A node that is limited to one incoming recovery has that one
+     * taken by the restore, so the internal index would not get its primary until the restore is over, and the put would not finish.
      */
     @Override
     protected Settings.Builder nodeSettings() {
-        return super.nodeSettings().put(XPackSettings.SECURITY_ENABLED.getKey(), false);
+        return super.nodeSettings().put(XPackSettings.SECURITY_ENABLED.getKey(), false).put(unthrottledIncomingRecoveryNodeSettings());
     }
 
     /**

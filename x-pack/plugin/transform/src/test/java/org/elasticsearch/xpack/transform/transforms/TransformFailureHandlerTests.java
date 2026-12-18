@@ -213,7 +213,7 @@ public class TransformFailureHandlerTests extends ESTestCase {
             new SearchPhaseExecutionException(
                 randomAlphaOfLength(10),
                 randomAlphaOfLength(10),
-                new ShardSearchFailure[] { new ShardSearchFailure(new ShardRestoringException(randomAlphaOfLength(10), randomUUID())) }
+                List.of(new ShardSearchFailure(new ShardRestoringException(randomAlphaOfLength(10), randomUUID())))
             )
         );
     }
@@ -226,14 +226,15 @@ public class TransformFailureHandlerTests extends ESTestCase {
     public void testHandleIndexerFailure_ShardRestoringExceptionAsCauseOfSearchPhaseExecutionException() {
         assertWaitsForRestore(
             new SearchPhaseExecutionException(
-                "query",
-                "",
+                randomAlphaOfLength(10),
+                randomAlphaOfLength(10),
                 new SearchPhaseExecutionException(
                     randomAlphaOfLength(10),
                     randomAlphaOfLength(10),
-                    List.of(new ShardSearchFailure(new ShardRestoringException(randomAlphaOfLength(10), randomUUID())))
+                    new ShardRestoringException(randomAlphaOfLength(10), randomUUID()),
+                    List.of()
                 ),
-                ShardSearchFailure.EMPTY_ARRAY
+                List.of()
             )
         );
     }

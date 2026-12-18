@@ -448,3 +448,8 @@ tests:
   - :x-pack:plugin:deprecation:test
   method: testCloseDoesNotWaitForBatchPendingAtStop
   issue: https://github.com/elastic/elasticsearch/issues/170733
+- class: org.elasticsearch.index.codec.vectors.es818.ES818HnswBinaryQuantizedVectorsFormatTests
+  tasks:
+  - :server:test
+  method: testRandomWithUpdatesAndGraph
+  issue: https://github.com/elastic/elasticsearch/issues/160380

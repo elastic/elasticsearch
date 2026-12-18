@@ -31,8 +31,8 @@ import static org.elasticsearch.xpack.esql.core.expression.TypeResolutions.Param
 import static org.elasticsearch.xpack.esql.core.expression.TypeResolutions.isBoolean;
 
 /**
- * True when a predicate holds for at least one of a parent's nested objects. Analysis lowers it to
- * {@link NestedPredicate} before the plan is serialized.
+ * True when a predicate holds for at least one of a parent's nested objects, or of the elements of a dataset's list.
+ * Analysis lowers it to a {@link NestedPredicate} or a {@link DatasetNestedPredicate} before the plan is serialized.
  * <p>
  * The result is the three-valued OR of the predicate over the nested objects: {@code true} when one is, else {@code null} when
  * one evaluates the predicate to {@code null}, else {@code false}. A parent with no nested objects, whether the collection is

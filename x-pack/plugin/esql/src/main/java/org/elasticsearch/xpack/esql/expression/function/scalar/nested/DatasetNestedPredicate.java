@@ -30,14 +30,6 @@ import java.util.Objects;
  * of a {@link DatasetField} is added once its shape is settled, for this and {@link DatasetNestedExpand} together.
  */
 public final class DatasetNestedPredicate extends AbstractNestedPredicate {
-    /**
-     * The field of the dataset's schema for the list at {@link #path()}, holding only the element fields of
-     * {@link #relativePaths()}.
-     * <p>
-     * It describes the list; it does not say which list it is. {@link #path()} does that. The field keeps the name it has
-     * in its own parent, so for {@code items.shipments} the path is {@code items.shipments} and {@link DatasetField#name()}
-     * is {@code shipments}. The two are equal only for a top-level list.
-     */
     private final DatasetField list;
 
     public DatasetNestedPredicate(
@@ -70,6 +62,14 @@ public final class DatasetNestedPredicate extends AbstractNestedPredicate {
         throw new UnsupportedOperationException("not serialized");
     }
 
+    /**
+     * The field of the dataset's schema for the list at {@link #path()}, holding only the element fields of
+     * {@link #relativePaths()}.
+     * <p>
+     * It describes the list; it does not say which list it is. {@link #path()} does that. The field keeps the name it has
+     * in its own parent, so for {@code items.shipments} the path is {@code items.shipments} and {@link DatasetField#name()}
+     * is {@code shipments}. The two are equal only for a top-level list.
+     */
     public DatasetField list() {
         return list;
     }

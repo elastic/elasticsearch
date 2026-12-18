@@ -15,6 +15,7 @@ import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.esql.action.EsqlStreamListener;
 import org.elasticsearch.xpack.esql.action.EsqlStreamSubscription;
 import org.elasticsearch.xpack.esql.action.StreamHeader;
+import org.elasticsearch.xpack.esql.action.StreamedQueryStats;
 
 import static org.elasticsearch.xpack.esql.streaming.GetStreamResultRequest.DEFAULT_WAIT_TIMEOUT;
 import static org.elasticsearch.xpack.esql.streaming.GetStreamResultRequest.MAX_WAIT_TIMEOUT;
@@ -35,7 +36,7 @@ public class GetStreamResultRequestTests extends ESTestCase {
         public void onStart(StreamHeader header, EsqlStreamSubscription subscription) {}
 
         @Override
-        public void onNext(Page page) {}
+        public void onNext(StreamedQueryStats stats, Page page) {}
 
         @Override
         public void onComplete(StreamFooter footer) {}

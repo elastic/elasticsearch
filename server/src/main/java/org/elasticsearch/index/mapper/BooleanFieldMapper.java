@@ -864,14 +864,15 @@ public class BooleanFieldMapper extends FieldMapper {
             } else {
                 // retainValues=false: each value is consumed (or copied by malformed.record) before the cursor advances.
                 final EscfColumnTransforms.TypedUtf8Cursor cursor = EscfColumnTransforms.typedUtf8Cursor(source, false);
+                final boolean dropsNulls = ColumnarNullPolicy.dropsNulls(indexSettings);
                 for (int doc = cursor.nextDoc(); doc != DocIdSetIterator.NO_MORE_DOCS; doc = cursor.nextDoc()) {
                     final BytesRef value = cursor.value();
                     if (value == null) {
                         if (nullValue != null) {
                             builder.setLong(doc, nullValue ? 1L : 0L);
-                        } else if (offsetsFieldName != null && source.isNull(doc) == false) {
-                            // A null inside the field's own array takes a null offsets slot on the row path, which the columnar offsets
-                            // sidecar does not emit. A bare null is the field being absent and records nothing.
+                        } else if (offsetsFieldName != null && source.isNull(doc) == false && dropsNulls == false) {
+                            // Before ColumnarNullPolicy drops nulls, a null in the field's own array takes a null offsets slot that the
+                            // columnar offsets sidecar does not emit. A bare null is the field being absent and records nothing.
                             throw new UnsupportedOperationException(
                                 "mapColumnBatch: null array element in boolean field [" + fullPath() + "] records a null offsets slot"
                             );

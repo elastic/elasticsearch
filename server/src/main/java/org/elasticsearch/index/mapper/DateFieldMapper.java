@@ -50,6 +50,7 @@ import org.elasticsearch.escf.EscfColumnData;
 import org.elasticsearch.escf.EscfColumnKind;
 import org.elasticsearch.escf.EscfLongColumn;
 import org.elasticsearch.escf.LuceneLongColumn;
+import org.elasticsearch.escf.PresentDocIterator;
 import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.IndexVersion;
@@ -77,6 +78,7 @@ import org.elasticsearch.search.DocValueFormat;
 import org.elasticsearch.search.lookup.FieldValues;
 import org.elasticsearch.search.lookup.SearchLookup;
 import org.elasticsearch.search.runtime.LongScriptFieldDistanceFeatureQuery;
+import org.elasticsearch.sourcebatch.SourceValueType;
 import org.elasticsearch.xcontent.XContentBuilder;
 import org.elasticsearch.xcontent.XContentParser;
 
@@ -1289,6 +1291,7 @@ public final class DateFieldMapper extends FieldMapper {
         final EscfColumnData outData = switch (source.kind()) {
             case EscfColumnKind.STRING -> datesFromStrings(source, ctx.recycler());
             case EscfColumnKind.LONG -> datesFromLongs(source, ctx.recycler());
+            case EscfColumnKind.UNION -> datesFromUnion(source, ctx.recycler());
             default -> throw new UnsupportedOperationException(
                 Strings.format(
                     "mapColumnBatch: ESCF column kind [%s] is not yet supported for date field [%s]",
@@ -1341,21 +1344,58 @@ public final class DateFieldMapper extends FieldMapper {
 
     // TODO: This can be zero-copy.
     private EscfColumnData datesFromLongs(EscfColumn source, Recycler<BytesRef> recycler) {
-        final boolean epochCompatible;
-        {
-            final var dateFormatter = fieldType().dateTimeFormatter();
-            epochCompatible = dateFormatter.equals(DEFAULT_DATE_TIME_FORMATTER)
-                || dateFormatter.equals(DEFAULT_DATE_TIME_NANOS_FORMATTER)
-                || dateFormatter.equals(EPOCH_MILLIS_FORMATTER);
-        }
+        final boolean epochCompatible = isEpochCompatible();
         try (EscfColumnBuilder builder = newLongColumn(recycler)) {
             final LongTupleCursor cursor = source.longCursor();
             for (int doc = cursor.nextDoc(); doc != DocIdSetIterator.NO_MORE_DOCS; doc = cursor.nextDoc()) {
-                final long raw = cursor.longValue();
-                builder.setLong(doc, epochCompatible ? resolution.convert(raw) : fieldType().parse(Long.toString(raw)));
+                builder.setLong(doc, dateFromLong(cursor.longValue(), epochCompatible));
             }
             return builder.finish(source.docCount());
         }
+    }
+
+    // A UNION column, which any null makes: a null is the null_value or absent. Arrays and fractional numbers throw, as the batch path
+    // has no handling for them.
+    private EscfColumnData datesFromUnion(EscfColumn source, Recycler<BytesRef> recycler) {
+        final boolean epochCompatible = isEpochCompatible();
+        try (EscfColumnBuilder builder = newLongColumn(recycler)) {
+            final PresentDocIterator present = source.presentDocs();
+            for (int doc = present.nextDoc(); doc != DocIdSetIterator.NO_MORE_DOCS; doc = present.nextDoc()) {
+                final byte rowType = source.getTypeByte(doc);
+                switch (rowType) {
+                    case SourceValueType.NULL -> {
+                        if (nullValue != null) {
+                            builder.setLong(doc, nullValue);
+                        }
+                    }
+                    case SourceValueType.STRING -> builder.setLong(doc, fieldType().parse(source.getBinaryValue(doc)));
+                    case SourceValueType.LONG -> builder.setLong(doc, dateFromLong(source.getLongValue(doc), epochCompatible));
+                    case SourceValueType.INT -> builder.setLong(doc, dateFromLong(source.getIntValue(doc), epochCompatible));
+                    case SourceValueType.DOUBLE, SourceValueType.FLOAT, SourceValueType.TRUE, SourceValueType.FALSE, SourceValueType.BINARY,
+                        SourceValueType.KEY_VALUE, SourceValueType.FIXED_ARRAY, SourceValueType.UNION_ARRAY, SourceValueType.ABSENT ->
+                        throw new UnsupportedOperationException(
+                            Strings.format(
+                                "mapColumnBatch: UNION row type [%s] is not yet supported for date field [%s]",
+                                SourceValueType.name(rowType),
+                                fullPath()
+                            )
+                        );
+                    default -> throw new IllegalStateException("unexpected union value type [" + SourceValueType.name(rowType) + "]");
+                }
+            }
+            return builder.finish(source.docCount());
+        }
+    }
+
+    private boolean isEpochCompatible() {
+        final var dateFormatter = fieldType().dateTimeFormatter();
+        return dateFormatter.equals(DEFAULT_DATE_TIME_FORMATTER)
+            || dateFormatter.equals(DEFAULT_DATE_TIME_NANOS_FORMATTER)
+            || dateFormatter.equals(EPOCH_MILLIS_FORMATTER);
+    }
+
+    private long dateFromLong(long raw, boolean epochCompatible) {
+        return epochCompatible ? resolution.convert(raw) : fieldType().parse(Long.toString(raw));
     }
 
     private static EscfColumnBuilder newLongColumn(Recycler<BytesRef> recycler) {

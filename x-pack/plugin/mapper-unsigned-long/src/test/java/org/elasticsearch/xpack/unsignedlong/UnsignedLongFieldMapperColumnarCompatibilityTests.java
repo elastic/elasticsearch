@@ -18,6 +18,7 @@ import org.elasticsearch.escf.EscfColumnKind;
 import org.elasticsearch.escf.EscfRowBuffer;
 import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.index.IndexSettings;
+import org.elasticsearch.index.IndexVersions;
 import org.elasticsearch.index.mapper.AbstractColumnarMapperCompatibilityTestCase;
 import org.elasticsearch.index.mapper.FieldMapper;
 import org.elasticsearch.index.mapper.MapperService;
@@ -25,6 +26,7 @@ import org.elasticsearch.index.mapper.ShardBatchMapper;
 import org.elasticsearch.index.mapper.TimeSeriesRoutingHashFieldMapper;
 import org.elasticsearch.index.mapper.TsidExtractingIdFieldMapper;
 import org.elasticsearch.plugins.Plugin;
+import org.elasticsearch.test.index.IndexVersionUtils;
 import org.elasticsearch.transport.BytesRefRecycler;
 import org.elasticsearch.xcontent.XContentBuilder;
 
@@ -428,8 +430,28 @@ public class UnsignedLongFieldMapperColumnarCompatibilityTests extends AbstractC
         );
     }
 
-    public void testEmptyStringArrayElementWithOffsetsFallsBack() throws IOException {
-        final MapperService mapperService = createMapperService(columnarSettings(), unsignedLong());
+    /** From {@link IndexVersions#COLUMNAR_DROPS_NULL_ELEMENTS} an empty string takes no offsets slot, as on the row path. */
+    public void testEmptyStringArrayElementWithOffsets() throws IOException {
+        assertColumnarMatchesXContent(
+            unsignedLong(),
+            columnarSettings(),
+            batch(
+                "empty strings in arrays",
+                1L,
+                doc("d1", 1L, "{\"f\":[\"\",\"15\"]}"),
+                doc("d2", 2L, "{\"f\":[\"\"]}"),
+                doc("d3", 3L, "{\"f\":[\"7\",\"\",\"8\"]}"),
+                doc("d4", 4L, "{\"f\":[\"1\",\"2\"]}")
+            )
+        );
+    }
+
+    public void testEmptyStringArrayElementWithOffsetsFallsBackOnLegacyIndex() throws IOException {
+        final MapperService mapperService = createMapperService(
+            IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_DROPS_NULL_ELEMENTS),
+            columnarSettings(),
+            unsignedLong()
+        );
         final UnsupportedOperationException e = expectThrows(
             UnsupportedOperationException.class,
             () -> mapColumnarLeaf(mapperService, FIELD, "{\"f\":[\"\",\"15\"]}")

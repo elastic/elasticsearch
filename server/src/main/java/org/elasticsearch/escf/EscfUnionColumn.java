@@ -184,7 +184,9 @@ final class EscfUnionColumn extends EscfColumn {
 
         @Override
         public double doubleValue() {
-            assert typeByteForPresent() == SourceValueType.DOUBLE : notOfType(SourceValueType.DOUBLE);
+            // A DOUBLE_TEXT row starts with the eight bytes of the double, so it is read as a DOUBLE row is.
+            assert typeByteForPresent() == SourceValueType.DOUBLE || typeByteForPresent() == SourceValueType.DOUBLE_TEXT
+                : notOfType(SourceValueType.DOUBLE);
             return Double.longBitsToDouble(column().data.getLongLE(payloadOffset()));
         }
 
@@ -194,8 +196,13 @@ final class EscfUnionColumn extends EscfColumn {
 
         @Override
         public Text stringValue() {
-            // A numeric row's payload is the raw value, not text: render it canonically for numerics
             final byte type = typeByteForPresent();
+            if (type == SourceValueType.DOUBLE_TEXT) {
+                // The stored spelling follows the eight bytes of the double.
+                final BytesRef ref = column().value(current());
+                return new Text(new XContentString.UTF8Bytes(ref.bytes, ref.offset + Long.BYTES, ref.length - Long.BYTES));
+            }
+            // A numeric row's payload is the raw value, not text: render it canonically for numerics
             if (type == SourceValueType.LONG) {
                 return new Text(Long.toString(longValue()));
             }

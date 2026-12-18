@@ -24,6 +24,7 @@ import org.elasticsearch.common.util.concurrent.ThreadContext;
 import org.elasticsearch.common.util.concurrent.ThrottledIterator;
 import org.elasticsearch.common.util.set.Sets;
 import org.elasticsearch.compute.operator.ThreadCpuTimer;
+import org.elasticsearch.core.CheckedConsumer;
 import org.elasticsearch.core.CheckedFunction;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Releasable;
@@ -57,6 +58,7 @@ import org.elasticsearch.xpack.esql.datasources.pushdown.PushdownLiteralConversi
 import org.elasticsearch.xpack.esql.datasources.pushdown.PushdownPredicates;
 import org.elasticsearch.xpack.esql.datasources.spi.Configured;
 import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
+import org.elasticsearch.xpack.esql.datasources.spi.DeclaredTypeCoercions;
 import org.elasticsearch.xpack.esql.datasources.spi.DecompressionCodec;
 import org.elasticsearch.xpack.esql.datasources.spi.ErrorPolicy;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalException;
@@ -109,8 +111,10 @@ import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.Les
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.NotEquals;
 import org.elasticsearch.xpack.esql.optimizer.rules.physical.local.SplitFilterClassifier;
 
+import java.io.FileNotFoundException;
 import java.io.IOException;
 import java.io.UncheckedIOException;
+import java.nio.file.NoSuchFileException;
 import java.time.Instant;
 import java.util.AbstractList;
 import java.util.ArrayList;
@@ -138,6 +142,7 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.atomic.AtomicReferenceArray;
 import java.util.function.BiConsumer;
 import java.util.function.BiFunction;
+import java.util.function.BiPredicate;
 import java.util.function.BooleanSupplier;
 import java.util.function.Function;
 import java.util.function.IntPredicate;
@@ -286,8 +291,10 @@ public class FileSplitProvider implements SplitProvider {
     }
 
     /**
-     * How many survivors get a footer/probe plan under a filtered LIMIT. The rest become whole-file
-     * splits with no object-store I/O. Wave size is {@code taskConcurrency}: that is how many
+     * How many survivors get a footer/probe plan before leaving the rest as whole-file splits with
+     * no object-store I/O. Applies to filtered LIMITs and to paged non-reducing LIMITs without a
+     * usable {@link RowBudget} (e.g. {@code MV_EXPAND | LIMIT} or {@code on_error: skip}), where no
+     * row budget can stop the scan early. Wave size is {@code taskConcurrency}: that is how many
      * drivers the planner will start, so extra footers would not add parallelism. Text has no
      * footer to skip, so a wave would only collapse range splits and cut drivers; text keeps the
      * full survivor count. Splittable compressed text (bzip2) still waves: planning scans each
@@ -295,12 +302,18 @@ public class FileSplitProvider implements SplitProvider {
      * wave, which is the conservative direction: everything gets planned, as before #165532.
      */
     static int filteredLimitPlanWave(SplitDiscoveryContext context, int survivorCount, FormatReader reader) {
-        if (context.filteredLimit() == false || survivorCount <= 0) {
+        if (survivorCount <= 0) {
             return survivorCount;
         }
         boolean wave = reader instanceof RangeAwareFormatReader
             || reader instanceof CompressionDelegatingFormatReader wrapping && wrapping.codec() instanceof SplittableDecompressionCodec;
         if (wave == false) {
+            return survivorCount;
+        }
+        boolean unboundedPagedLimit = context.pagedListing()
+            && context.reducingScan() == false
+            && RowBudget.isUsable(context, reader) == false;
+        if (context.filteredLimit() == false && unboundedPagedLimit == false) {
             return survivorCount;
         }
         return Math.min(survivorCount, Math.max(1, context.taskConcurrency()));
@@ -1174,7 +1187,7 @@ public class FileSplitProvider implements SplitProvider {
         if (handedContext.fileList() == null || handedContext.fileList().isResolved() == false) {
             return SplitDiscoveryResult.EMPTY;
         }
-        if ((handedContext.pagedListing() || handedContext.resume() != null) && shouldReuseCompleteListing(handedContext) == false) {
+        if (shouldUsePagedListing(handedContext)) {
             return discoverPagedSplits(handedContext);
         }
         SplitDiscoveryContext effective = handedContext.pagedListing() ? handedContext.withPagedListing(false) : handedContext;
@@ -1184,13 +1197,7 @@ public class FileSplitProvider implements SplitProvider {
             if (shouldRelistStaleObject(effective, e) == false) {
                 throw e;
             }
-            LOGGER.debug(
-                () -> Strings.format(
-                    "an external object was missing or rewritten during split discovery of [%s]; listing again",
-                    effective.metadata() == null ? "?" : effective.metadata().location()
-                )
-            );
-            invalidateListingsFor(effective);
+            logAndInvalidateStaleListing(effective, "split discovery");
             return discoverSplitsOnce(effective, true);
         }
     }
@@ -1201,36 +1208,71 @@ public class FileSplitProvider implements SplitProvider {
      * and never takes the complete-listing short-circuit.
      */
     private SplitDiscoveryResult discoverPagedSplits(SplitDiscoveryContext handedContext) {
-        boolean refill = handedContext.resume() != null;
-        if (refill == false && (listingShapeAllowsPaging(handedContext) == false || shouldFallbackToCachedEager(handedContext))) {
+        if (handedContext.resume() == null && shouldFallbackToCachedEager(handedContext)) {
             return discoverSplitsOnce(handedContext.withPagedListing(false), false);
         }
         try {
             return listAndPlanOnePage(handedContext);
-        } catch (PagedListingUnsupported e) {
-            LOGGER.debug("paged listing declined: {}, using eager listing", e.getMessage());
-            return discoverSplitsOnce(handedContext.withPagedListing(false), false);
-        } catch (RuntimeException e) {
-            if (refill || shouldRelistStaleObject(handedContext, e) == false) {
-                throw e;
-            }
-            LOGGER.debug(
-                () -> Strings.format(
-                    "an external object was missing or rewritten during paged split discovery of [%s]; listing again",
-                    handedContext.metadata() == null ? "?" : handedContext.metadata().location()
-                )
-            );
-            invalidateListingsFor(handedContext);
-            return discoverSplitsOnce(handedContext.withPagedListing(false), true);
         } catch (Exception e) {
-            throw ExceptionsHelper.convertToRuntime(e);
+            switch (pagedFallbackFor(handedContext, e)) {
+                case EAGER -> {
+                    LOGGER.debug("paged listing declined: {}, using eager listing", e.getMessage());
+                    return discoverSplitsOnce(handedContext.withPagedListing(false), false);
+                }
+                case RELIST_EAGER -> {
+                    logAndInvalidateStaleListing(handedContext, "paged split discovery");
+                    return discoverSplitsOnce(handedContext.withPagedListing(false), true);
+                }
+                case NONE -> throw e instanceof RuntimeException re ? re : ExceptionsHelper.convertToRuntime(e);
+            }
+            throw new AssertionError("unreachable");
         }
+    }
+
+    private enum PagedFallback {
+        NONE,
+        EAGER,
+        RELIST_EAGER
+    }
+
+    private boolean shouldUsePagedListing(SplitDiscoveryContext handedContext) {
+        return (handedContext.pagedListing() || handedContext.resume() != null)
+            && shouldReuseCompleteListing(handedContext) == false
+            && (handedContext.resume() != null || listingShapeAllowsPaging(handedContext));
+    }
+
+    private PagedFallback pagedFallbackFor(SplitDiscoveryContext context, Exception e) {
+        if (e instanceof PagedListingUnsupported) {
+            return PagedFallback.EAGER;
+        }
+        if (context.resume() == null && shouldRelistStaleObject(context, e)) {
+            return PagedFallback.RELIST_EAGER;
+        }
+        if (context.resume() == null && e instanceof DiscoveredFilesLimitException) {
+            ListingExtents extents = listingExtentsForTheDemand(context);
+            if (extents.boundsFileSet() && extents.maxFiles() <= listingService.maxDiscoveredFiles()) {
+                return PagedFallback.EAGER;
+            }
+        }
+        return PagedFallback.NONE;
+    }
+
+    private void logAndInvalidateStaleListing(SplitDiscoveryContext context, String mode) {
+        LOGGER.debug(
+            () -> Strings.format(
+                "an external object was missing or rewritten during %s of [%s]; listing again",
+                mode,
+                context.metadata() == null ? "?" : context.metadata().location()
+            )
+        );
+        invalidateListingsFor(context);
     }
 
     /**
      * Listing-shape gates for paged discovery. Distribution (LOCAL / LIMIT-only) is decided outside this
-     * class. Hive, template, globstar-with-literal-prefix, and pure {@code _file.*} hints on text globs
-     * page (unless Phase-1 is complete or cached); rewrites, pruning/range/walks/fan-out stay eager.
+     * class. Safe globs, globstar-with-literal-prefix, pure {@code _file.*} hints, and non-reducing
+     * range-aware formats page (unless Phase-1 is complete or cached); rewrites, pruning/range/walks,
+     * fan-out, and range-aware reducing scans stay eager.
      */
     boolean listingShapeAllowsPaging(SplitDiscoveryContext context) {
         Map<String, Object> config = context.config();
@@ -1266,21 +1308,28 @@ public class FileSplitProvider implements SplitProvider {
             context.partitionInfo() == null ? Set.of() : context.partitionInfo().partitionColumns().keySet(),
             PartitionSpec.fromConfig(config)
         );
-        if (GlobExpander.partitionPruningHints(hints).isEmpty() == false
-            || GlobExpander.effectivePattern(pattern, hints, partitionConfig).equals(pattern) == false) {
-            LOGGER.debug("paged listing declined: partition pruning or effective-pattern rewrite");
-            return false;
-        }
         FolderRangePredicate folderRange = folderRangePredicateForQuery(context.filterHints(), PartitionSpec.fromConfig(config));
         if (folderRange != null) {
             LOGGER.debug("paged listing declined: folder range");
             return false;
         }
-        if (GlobExpander.wouldWalkOrFanOut(storagePath.patternPrefix(), glob, hints, partitionConfig, folderRange)) {
+        List<PartitionFilterHintExtractor.PartitionFilterHint> pruningHints = GlobExpander.partitionPruningHints(hints);
+        String listPattern = pattern;
+        if (pruningHints.isEmpty() == false || GlobExpander.effectivePattern(pattern, hints, partitionConfig).equals(pattern) == false) {
+            String rewritten = singlePrefixRewrittenPattern(pattern, hints, partitionConfig, folderRange);
+            if (rewritten == null || allPruningHintsRewritten(pattern, pruningHints, partitionConfig) == false) {
+                LOGGER.debug("paged listing declined: partition pruning or effective-pattern rewrite");
+                return false;
+            }
+            listPattern = rewritten;
+        }
+        StoragePath listPath = listPattern.equals(pattern) ? storagePath : StoragePath.of(listPattern);
+        String listGlob = listPath.globPart();
+        if (GlobExpander.wouldWalkOrFanOut(listPath.patternPrefix(), listGlob, hints, partitionConfig, folderRange)) {
             LOGGER.debug("paged listing declined: would walk or fan out");
             return false;
         }
-        if (hints.isEmpty() == false && GlobExpander.needsRecursiveListing(glob)) {
+        if (hints.isEmpty() == false && GlobExpander.needsRecursiveListing(listGlob)) {
             LOGGER.debug("paged listing declined: hinted recursive glob");
             return false;
         }
@@ -1288,11 +1337,55 @@ public class FileSplitProvider implements SplitProvider {
             return false;
         }
         if (isRangeAwareShape(context)) {
-            if (hints.isEmpty() == false || context.reducingScan() || context.filteredLimit() == false) {
-                LOGGER.debug("paged listing declined: range-aware format with hints, reducing scan, or without filtered LIMIT");
+            if (context.reducingScan()) {
+                LOGGER.debug("paged listing declined: range-aware format with reducing scan");
                 return false;
             }
             if (hasCompleteListing(context, "range-aware")) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    @Nullable
+    private static String singlePrefixRewrittenPattern(
+        String pattern,
+        List<PartitionFilterHintExtractor.PartitionFilterHint> hints,
+        PartitionConfig partitionConfig,
+        @Nullable FolderRangePredicate folderRange
+    ) {
+        String effective = GlobExpander.effectivePattern(pattern, hints, partitionConfig);
+        if (effective.equals(pattern)) {
+            return null;
+        }
+        StoragePath effectivePath = StoragePath.of(effective);
+        if (effectivePath.isPattern() == false) {
+            return null;
+        }
+        String effectiveGlob = effectivePath.globPart();
+        if (GlobExpander.needsRecursiveListing(effectiveGlob)
+            || GlobExpander.wouldWalkOrFanOut(effectivePath.patternPrefix(), effectiveGlob, hints, partitionConfig, folderRange)) {
+            return null;
+        }
+        return effective;
+    }
+
+    private static boolean allPruningHintsRewritten(
+        String pattern,
+        List<PartitionFilterHintExtractor.PartitionFilterHint> pruningHints,
+        PartitionConfig partitionConfig
+    ) {
+        Map<String, Object> rewrittenValues = new HashMap<>();
+        for (PartitionFilterHintExtractor.PartitionFilterHint hint : pruningHints) {
+            if (hint.operator().canRewriteGlob() == false || hint.isSingleValue() == false) {
+                return false;
+            }
+            if (GlobExpander.effectivePattern(pattern, List.of(hint), partitionConfig).equals(pattern)) {
+                return false;
+            }
+            Object prev = rewrittenValues.putIfAbsent(hint.columnName(), hint.values().get(0));
+            if (prev != null && prev.equals(hint.values().get(0)) == false) {
                 return false;
             }
         }
@@ -1409,8 +1502,33 @@ public class FileSplitProvider implements SplitProvider {
         return planListedPage(handedContext, listListingPage(handedContext));
     }
 
+    private void listAndPlanOnePageAsync(
+        SplitDiscoveryContext handedContext,
+        Executor requestedExecutor,
+        ActionListener<SplitDiscoveryResult> listener
+    ) {
+        ActionListener.run(listener, l -> {
+            if (handedContext.resume() == null) {
+                tryCachedFirstPageAsync(handedContext, requestedExecutor, ActionListener.wrap(warm -> {
+                    if (warm != null) {
+                        l.onResponse(warm);
+                        return;
+                    }
+                    ActionListener.run(
+                        l,
+                        out -> planListedPageAsync(handedContext, listListingPage(handedContext), requestedExecutor, out)
+                    );
+                }, l::onFailure));
+                return;
+            }
+            planListedPageAsync(handedContext, listListingPage(handedContext), requestedExecutor, l);
+        });
+    }
+
+    private record WarmPageOne(CachedListingPager pager, ListedPage firstPage, String pattern) {}
+
     @Nullable
-    private SplitDiscoveryResult tryCachedFirstPage(SplitDiscoveryContext handedContext) {
+    private WarmPageOne openWarmPageOne(SplitDiscoveryContext handedContext) {
         ExternalSourceCacheService cache = listingService.cacheService();
         String pattern = handedContext.metadata() == null ? null : handedContext.metadata().location();
         if (cache == null || cache.isEnabled() == false || storageRegistry == null || pattern == null) {
@@ -1465,7 +1583,7 @@ public class FileSplitProvider implements SplitProvider {
             return null;
         }
         CachedListingPager pager = new CachedListingPager(snapshot, tailResume, pattern, snapshotLease);
-        SplitDiscoveryResult result = null;
+        boolean handedOff = false;
         try {
             String sourceType = handedContext.metadata() == null ? null : handedContext.metadata().sourceType();
             if (sourceType != null
@@ -1476,17 +1594,58 @@ public class FileSplitProvider implements SplitProvider {
             try {
                 firstPage = pager.nextListedPage(handedContext, isReducingPagedScan(handedContext) ? 0 : CUMULATIVE_DISCOVERED_CAP);
             } catch (CircuitBreakingException ignored) {}
-            result = firstPage == null ? null : planListedPage(handedContext, firstPage, pager);
-            if (result == null) {
+            if (firstPage == null) {
                 LOGGER.debug("warm cached page 1 hit circuit breaker for [{}]; falling back to live paging", pattern);
                 discoveryWarnings.set(List.of());
+                return null;
             }
-            return result;
+            WarmPageOne warm = new WarmPageOne(pager, firstPage, pattern);
+            handedOff = true;
+            return warm;
         } finally {
-            if (result == null || result.resume() == null || result.resume().fanOut() != pager) {
+            if (handedOff == false) {
                 pager.close();
             }
         }
+    }
+
+    @Nullable
+    private SplitDiscoveryResult tryCachedFirstPage(SplitDiscoveryContext handedContext) {
+        WarmPageOne warm = openWarmPageOne(handedContext);
+        if (warm == null) {
+            return null;
+        }
+        SplitDiscoveryResult result = planListedPage(handedContext, warm.firstPage(), warm.pager());
+        if (result == null) {
+            LOGGER.debug("warm cached page 1 hit circuit breaker for [{}]; falling back to live paging", warm.pattern());
+            discoveryWarnings.set(List.of());
+        }
+        return result;
+    }
+
+    private void tryCachedFirstPageAsync(
+        SplitDiscoveryContext handedContext,
+        Executor requestedExecutor,
+        ActionListener<SplitDiscoveryResult> listener
+    ) {
+        WarmPageOne warm;
+        try {
+            warm = openWarmPageOne(handedContext);
+        } catch (Exception e) {
+            listener.onFailure(e);
+            return;
+        }
+        if (warm == null) {
+            listener.onResponse(null);
+            return;
+        }
+        planListedPageAsync(handedContext, warm.firstPage(), warm.pager(), requestedExecutor, ActionListener.wrap(result -> {
+            if (result == null) {
+                LOGGER.debug("warm cached page 1 hit circuit breaker for [{}]; falling back to live paging", warm.pattern());
+                discoveryWarnings.set(List.of());
+            }
+            listener.onResponse(result);
+        }, listener::onFailure));
     }
 
     /**
@@ -1583,10 +1742,14 @@ public class FileSplitProvider implements SplitProvider {
         }
 
         @Override
-        public synchronized void close() {
-            snapshot = null;
-            Releasables.close(snapshotLease);
-            snapshotLease = null;
+        public void close() {
+            final Releasable lease;
+            synchronized (this) {
+                snapshot = null;
+                lease = snapshotLease;
+                snapshotLease = null;
+            }
+            Releasables.close(lease);
         }
     }
 
@@ -1699,11 +1862,6 @@ public class FileSplitProvider implements SplitProvider {
         String pattern = listing.pattern();
         Map<String, Object> config = listing.config();
         StorageProvider provider = listing.provider();
-        StoragePath storagePath = StoragePath.of(pattern);
-        StoragePath prefix = storagePath.patternPrefix();
-        String glob = storagePath.globPart();
-        String namePrefix = storagePath.literalNamePrefix();
-        boolean recursive = GlobExpander.needsRecursiveListing(glob);
         ListingResume resume = handedContext.resume();
         String token = resume == null ? null : resume.token();
         long listedSoFar = resume == null ? 0L : resume.listedSoFar();
@@ -1712,6 +1870,13 @@ public class FileSplitProvider implements SplitProvider {
         boolean handedOff = false;
         try {
             PartitionConfig partitionConfig = PartitionConfig.fromConfig(config);
+            String listPattern = GlobExpander.effectivePattern(pattern, listing.narrowing(), partitionConfig);
+            boolean rewritten = listPattern.equals(pattern) == false;
+            StoragePath storagePath = StoragePath.of(listPattern);
+            StoragePath prefix = storagePath.patternPrefix();
+            String glob = storagePath.globPart();
+            String namePrefix = storagePath.literalNamePrefix();
+            boolean recursive = GlobExpander.needsRecursiveListing(glob);
             ExternalSourceCacheService cache = listingService.cacheService();
             ListingCacheKey prefixKey = cache != null
                 && cache.isEnabled()
@@ -1729,6 +1894,11 @@ public class FileSplitProvider implements SplitProvider {
             } catch (InvalidListingContinuationException e) {
                 if (resume != null) {
                     maybeInvalidateRejectedToken(cache, prefixKey, token, chainId, listCancelled);
+                }
+                throw e;
+            } catch (IOException e) {
+                if (resume == null && rewritten && (e instanceof NoSuchFileException || e instanceof FileNotFoundException)) {
+                    throw new PagedListingUnsupported("empty rewrite fallback");
                 }
                 throw e;
             }
@@ -1761,6 +1931,9 @@ public class FileSplitProvider implements SplitProvider {
                 keptSoFar,
                 discoveredCapPrior
             );
+            if (resume == null && rewritten && filtered.kept().isEmpty()) {
+                throw new PagedListingUnsupported("empty rewrite fallback");
+            }
             FileList pageFiles = GlobExpander.pageFileListOf(
                 filtered.kept(),
                 pattern,
@@ -1786,8 +1959,8 @@ public class FileSplitProvider implements SplitProvider {
             boolean eligibleRoute = (resume == null && startGen >= 0) || (resume != null && token != null && chainId > 0);
             boolean eofNarrowingAllowed = listing.narrowing() == null
                 || (recursive == false
-                    && GlobExpander.partitionPruningHints(listing.narrowing()).isEmpty()
-                    && GlobExpander.effectivePattern(pattern, listing.narrowing(), partitionConfig).equals(pattern));
+                    && ((rewritten == false && GlobExpander.partitionPruningHints(listing.narrowing()).isEmpty())
+                        || (rewritten && filtered.keptCount() > 0)));
             ExternalSliceQueue.EofPromotion eof = filtered.nextToken() == null
                 && prefixKey != null
                 && eligibleRoute
@@ -1873,11 +2046,12 @@ public class FileSplitProvider implements SplitProvider {
      * {@link ListedPage}s strictly in slot-index order. Implements {@link Releasable} so queue
      * close, drop, or failure aborts unstarted slots and releases buffered page reservations.
      */
-    private static final class SlotListingCoordinator implements Releasable {
+    static final class SlotListingCoordinator implements Releasable {
         private static final int FILE_SLOT_BATCH_SIZE = 1000;
 
         private static final class SlotState {
             boolean inFlight;
+            boolean inFlightSpeculative;
             @Nullable
             String readyToken;
             @Nullable
@@ -1887,6 +2061,13 @@ public class FileSplitProvider implements SplitProvider {
             boolean exhausted;
             @Nullable
             Exception failure;
+            boolean breakerPaused;
+        }
+
+        enum ShedResult {
+            NONE,
+            SHED_NOW,
+            AWAITING_DRAIN
         }
 
         private record Waiter(
@@ -1899,7 +2080,7 @@ public class FileSplitProvider implements SplitProvider {
             @Nullable BooleanSupplier fileBatchCancelled
         ) {}
 
-        private record DispatchTask(int slotIndex, @Nullable String token) {}
+        private record DispatchTask(int slotIndex, @Nullable String token, boolean speculative) {}
 
         private final FileSplitProvider owner;
         private final String pattern;
@@ -1924,6 +2105,11 @@ public class FileSplitProvider implements SplitProvider {
         private int nextEmitSlot;
         private int nextDispatchSlot;
         private int inFlightCount;
+        private int speculativeInFlightCount;
+        private int pendingSpeculativeRefunds;
+        private boolean sheddingForDemand;
+        @Nullable
+        private Runnable demandDrainWaiter;
         @Nullable
         private Waiter activeWaiter;
         private volatile boolean pageOneEmitted;
@@ -2031,7 +2217,7 @@ public class FileSplitProvider implements SplitProvider {
                                 if (probe.inFlight == false && inFlightCount < concurrency) {
                                     probe.inFlight = true;
                                     inFlightCount++;
-                                    dispatches.add(new DispatchTask(firstFolderSlot, null));
+                                    dispatches.add(new DispatchTask(firstFolderSlot, null, false));
                                     nextDispatchSlot = Math.max(nextDispatchSlot, firstFolderSlot + 1);
                                 }
                                 collectDispatchesLocked(dispatches);
@@ -2078,11 +2264,12 @@ public class FileSplitProvider implements SplitProvider {
                         if (activeWaiter != null) {
                             failImmediate = new IllegalStateException("concurrent nextPage waiter on slot [" + slotIndex + "]");
                         } else {
+                            state.breakerPaused = false;
                             activeWaiter = new Waiter(slotIndex, expectedToken, listener, -1, -1, null, null);
                             if (state.inFlight == false) {
                                 state.inFlight = true;
                                 inFlightCount++;
-                                dispatches.add(new DispatchTask(slotIndex, expectedToken));
+                                dispatches.add(new DispatchTask(slotIndex, expectedToken, false));
                                 nextDispatchSlot = Math.max(nextDispatchSlot, slotIndex + 1);
                             }
                             collectDispatchesLocked(dispatches);
@@ -2094,18 +2281,29 @@ public class FileSplitProvider implements SplitProvider {
                 listener.onFailure(failImmediate);
                 return;
             }
-            submitDispatches(dispatches);
-            if (fileEnd >= 0) {
-                try {
-                    immediate = buildFileSlotBatch(fileBatchEntries, fileEnd, memory, cancelled);
-                } catch (Exception e) {
-                    recordFatalFailure(e);
-                    listener.onFailure(e);
-                    return;
+            boolean submitLookAhead = false;
+            try {
+                if (fileEnd >= 0) {
+                    try {
+                        immediate = buildFileSlotBatch(fileBatchEntries, fileEnd, memory, cancelled);
+                    } catch (Exception e) {
+                        recordFatalFailure(e);
+                        unreserveDispatches(dispatches);
+                        dispatches = List.of();
+                        listener.onFailure(e);
+                        return;
+                    }
                 }
-            }
-            if (immediate != null) {
-                listener.onResponse(immediate);
+                if (immediate != null) {
+                    listener.onResponse(immediate);
+                }
+                submitLookAhead = true;
+            } finally {
+                if (submitLookAhead) {
+                    submitDispatches(dispatches);
+                } else {
+                    unreserveDispatches(dispatches);
+                }
             }
         }
 
@@ -2157,16 +2355,22 @@ public class FileSplitProvider implements SplitProvider {
         }
 
         private void collectDispatchesLocked(List<DispatchTask> dispatches) {
-            if (closed || fatalFailure != null) {
+            if (closed || fatalFailure != null || sheddingForDemand) {
                 return;
             }
             if (nextEmitSlot < slots.length && slots[nextEmitSlot] instanceof GlobExpander.Slot.Folder) {
                 SlotState active = slotStates[nextEmitSlot];
-                if (active.inFlight == false && active.readyPage == null && active.exhausted == false && active.failure == null) {
+                if (active.inFlight == false
+                    && active.readyPage == null
+                    && active.exhausted == false
+                    && active.failure == null
+                    && active.breakerPaused == false) {
                     if (inFlightCount < concurrency) {
                         active.inFlight = true;
+                        active.inFlightSpeculative = true;
                         inFlightCount++;
-                        dispatches.add(new DispatchTask(nextEmitSlot, active.nextToken));
+                        speculativeInFlightCount++;
+                        dispatches.add(new DispatchTask(nextEmitSlot, active.nextToken, true));
                         nextDispatchSlot = Math.max(nextDispatchSlot, nextEmitSlot + 1);
                     }
                 }
@@ -2178,12 +2382,177 @@ public class FileSplitProvider implements SplitProvider {
                     continue;
                 }
                 SlotState s = slotStates[idx];
-                if (s.inFlight == false && s.readyPage == null && s.exhausted == false && s.failure == null) {
+                if (s.inFlight == false && s.readyPage == null && s.exhausted == false && s.failure == null && s.breakerPaused == false) {
                     s.inFlight = true;
+                    s.inFlightSpeculative = true;
                     inFlightCount++;
-                    dispatches.add(new DispatchTask(idx, null));
+                    speculativeInFlightCount++;
+                    dispatches.add(new DispatchTask(idx, null, true));
                 }
             }
+        }
+
+        private void unreserveDispatchesLocked(List<DispatchTask> dispatches) {
+            for (DispatchTask task : dispatches) {
+                SlotState s = slotStates[task.slotIndex()];
+                s.inFlight = false;
+                if (s.inFlightSpeculative) {
+                    s.inFlightSpeculative = false;
+                    speculativeInFlightCount--;
+                }
+                inFlightCount--;
+            }
+        }
+
+        @Nullable
+        private Runnable takeDrainWaiterIfReadyLocked() {
+            if (demandDrainWaiter == null) {
+                return null;
+            }
+            if (closed || fatalFailure != null || (speculativeInFlightCount == 0 && pendingSpeculativeRefunds == 0)) {
+                Runnable waiter = demandDrainWaiter;
+                demandDrainWaiter = null;
+                sheddingForDemand = false;
+                return waiter;
+            }
+            return null;
+        }
+
+        boolean isAwaitingDemandDrain() {
+            synchronized (lock) {
+                return demandDrainWaiter != null;
+            }
+        }
+
+        private void unreserveDispatches(List<DispatchTask> dispatches) {
+            if (dispatches.isEmpty()) {
+                return;
+            }
+            Runnable drainToRun;
+            synchronized (lock) {
+                unreserveDispatchesLocked(dispatches);
+                drainToRun = takeDrainWaiterIfReadyLocked();
+            }
+            if (drainToRun != null) {
+                drainToRun.run();
+            }
+        }
+
+        boolean isClosedOrFailed() {
+            synchronized (lock) {
+                return closed || fatalFailure != null;
+            }
+        }
+
+        Exception failureOrCancelled() {
+            synchronized (lock) {
+                return fatalFailure != null ? fatalFailure : new TaskCancelledException("listing cancelled");
+            }
+        }
+
+        boolean hasBufferedSpeculativePages() {
+            return bufferedSpeculativePageCount() > 0;
+        }
+
+        int bufferedSpeculativePageCount() {
+            synchronized (lock) {
+                int count = 0;
+                for (int i = nextEmitSlot; i < slotStates.length; i++) {
+                    if (slotStates[i].readyPage != null) {
+                        count++;
+                    }
+                }
+                return count;
+            }
+        }
+
+        private static void closeAll(List<Releasable> toClose) {
+            Throwable first = null;
+            for (Releasable releasable : toClose) {
+                if (releasable == null) {
+                    continue;
+                }
+                try {
+                    releasable.close();
+                } catch (Throwable t) {
+                    if (first == null) {
+                        first = t;
+                    } else if (t instanceof Error && (first instanceof Error) == false) {
+                        t.addSuppressed(first);
+                        first = t;
+                    } else if (first != t) {
+                        first.addSuppressed(t);
+                    }
+                }
+            }
+            if (first != null) {
+                if (first instanceof Error err) {
+                    throw err;
+                }
+                if (first instanceof RuntimeException re) {
+                    throw re;
+                }
+                throw new RuntimeException(first);
+            }
+        }
+
+        ShedResult tryShedSpeculativeForDemand(@Nullable Runnable onDrained) {
+            List<Releasable> toClose = new ArrayList<>();
+            boolean shedAnyBuffered = false;
+            synchronized (lock) {
+                if (closed || fatalFailure != null || demandDrainWaiter != null || sheddingForDemand) {
+                    return ShedResult.NONE;
+                }
+                for (int i = nextEmitSlot; i < slotStates.length; i++) {
+                    SlotState s = slotStates[i];
+                    if (s.readyPage != null) {
+                        shedAnyBuffered = true;
+                        Releasable reservation = s.readyPage.listingReservation();
+                        if (reservation != null) {
+                            toClose.add(reservation);
+                        }
+                        s.readyPage.releaseFiles();
+                        s.readyPage = null;
+                        s.readyToken = null;
+                        s.breakerPaused = true;
+                    }
+                }
+                if (shedAnyBuffered == false && (onDrained == null || (speculativeInFlightCount == 0 && pendingSpeculativeRefunds == 0))) {
+                    return ShedResult.NONE;
+                }
+                sheddingForDemand = true;
+            }
+            boolean threw = true;
+            try {
+                closeAll(toClose);
+                threw = false;
+            } finally {
+                if (threw) {
+                    synchronized (lock) {
+                        sheddingForDemand = false;
+                    }
+                }
+            }
+            synchronized (lock) {
+                if (closed || fatalFailure != null) {
+                    sheddingForDemand = false;
+                    return onDrained != null ? ShedResult.SHED_NOW : ShedResult.NONE;
+                }
+                if (speculativeInFlightCount == 0 && pendingSpeculativeRefunds == 0) {
+                    sheddingForDemand = false;
+                    return (shedAnyBuffered || onDrained != null) ? ShedResult.SHED_NOW : ShedResult.NONE;
+                }
+                if (onDrained == null) {
+                    sheddingForDemand = false;
+                    return shedAnyBuffered ? ShedResult.SHED_NOW : ShedResult.NONE;
+                }
+                demandDrainWaiter = onDrained;
+                return ShedResult.AWAITING_DRAIN;
+            }
+        }
+
+        boolean shedBufferedSpeculativePages() {
+            return tryShedSpeculativeForDemand(null) == ShedResult.SHED_NOW;
         }
 
         private void submitDispatches(List<DispatchTask> dispatches) {
@@ -2195,19 +2564,29 @@ public class FileSplitProvider implements SplitProvider {
             final BooleanSupplier cancelled;
             final PlanningMemory memory;
             final ExternalPlanningIo planningIo;
+            Runnable drainToRun = null;
             synchronized (lock) {
                 if (closed || fatalFailure != null) {
-                    for (DispatchTask task : dispatches) {
-                        inFlightCount--;
-                        slotStates[task.slotIndex()].inFlight = false;
-                    }
-                    return;
+                    unreserveDispatchesLocked(dispatches);
+                    drainToRun = takeDrainWaiterIfReadyLocked();
+                    executor = null;
+                    restorable = null;
+                    cancelled = null;
+                    memory = null;
+                    planningIo = null;
+                } else {
+                    executor = liveExecutor;
+                    restorable = liveRestorable;
+                    cancelled = liveCancelled;
+                    memory = liveMemory;
+                    planningIo = livePlanningIo;
                 }
-                executor = liveExecutor;
-                restorable = liveRestorable;
-                cancelled = liveCancelled;
-                memory = liveMemory;
-                planningIo = livePlanningIo;
+            }
+            if (executor == null) {
+                if (drainToRun != null) {
+                    drainToRun.run();
+                }
+                return;
             }
             BooleanSupplier taskCancelled = () -> closed || fatalFailure != null || cancelled.getAsBoolean();
             Executor restoring = ExternalIoExecutors.restoring(executor, restorable, taskCancelled);
@@ -2230,12 +2609,12 @@ public class FileSplitProvider implements SplitProvider {
                             if (slotAccounted) {
                                 recordFatalFailure(e);
                             } else {
-                                onSlotFailure(task.slotIndex(), e);
+                                onSlotFailure(task.slotIndex(), task.token(), task.speculative(), e);
                             }
                         }
                     });
                 } catch (Exception e) {
-                    onSlotFailure(task.slotIndex(), e);
+                    onSlotFailure(task.slotIndex(), task.token(), task.speculative(), e);
                 }
             }
         }
@@ -2320,20 +2699,26 @@ public class FileSplitProvider implements SplitProvider {
             List<StorageEntry> fileBatchEntries = null;
             Exception tokenMismatch = null;
             ListedPage dropped = null;
+            Runnable drainToRun = null;
             List<Releasable> toClose = new ArrayList<>();
             List<DispatchTask> dispatches = new ArrayList<>();
+            boolean hasSpeculativeRefund;
             synchronized (lock) {
                 inFlightCount--;
                 SlotState s = slotStates[slotIndex];
                 s.inFlight = false;
+                if (s.inFlightSpeculative) {
+                    s.inFlightSpeculative = false;
+                    speculativeInFlightCount--;
+                }
                 if (closed || fatalFailure != null) {
                     dropped = page;
                 } else {
                     String nextToken = page.nextResume() != null && page.nextResume().slotIndex() == slotIndex
                         ? page.nextResume().token()
                         : null;
-                    s.nextToken = nextToken;
                     if (activeWaiter != null && activeWaiter.slotIndex() == slotIndex) {
+                        s.nextToken = nextToken;
                         if (activeWaiter.fileBatchEnd() >= 0) {
                             s.readyPage = page;
                             s.readyToken = requestToken;
@@ -2361,51 +2746,150 @@ public class FileSplitProvider implements SplitProvider {
                             }
                             collectDispatchesLocked(dispatches);
                         }
+                    } else if (sheddingForDemand) {
+                        dropped = page;
+                        s.breakerPaused = true;
                     } else {
+                        s.nextToken = nextToken;
                         s.readyPage = page;
                         s.readyToken = requestToken;
                         collectDispatchesLocked(dispatches);
                     }
                 }
-            }
-            Releasables.close(toClose);
-            if (dropped != null) {
-                Releasables.close(dropped.listingReservation());
-            }
-            if (waiterToFail != null) {
-                waiterToFail.listener().onFailure(tokenMismatch);
-                return;
-            }
-            submitDispatches(dispatches);
-            if (waiterToComplete != null) {
-                if (waiterToComplete.fileBatchEnd() >= 0) {
-                    ListedPage fileBatch;
-                    try {
-                        fileBatch = buildFileSlotBatch(
-                            fileBatchEntries,
-                            waiterToComplete.fileBatchEnd(),
-                            waiterToComplete.fileBatchMemory(),
-                            waiterToComplete.fileBatchCancelled()
-                        );
-                    } catch (Exception e) {
-                        recordFatalFailure(e);
-                        waiterToComplete.listener().onFailure(e);
-                        return;
-                    }
-                    waiterToComplete.listener().onResponse(fileBatch);
+                hasSpeculativeRefund = dropped != null || toClose.isEmpty() == false;
+                if (hasSpeculativeRefund) {
+                    pendingSpeculativeRefunds++;
                 } else {
-                    waiterToComplete.listener().onResponse(page);
+                    drainToRun = takeDrainWaiterIfReadyLocked();
+                }
+            }
+            try {
+                if (hasSpeculativeRefund) {
+                    try {
+                        Releasables.close(toClose);
+                    } finally {
+                        try {
+                            if (dropped != null) {
+                                try {
+                                    Releasables.close(dropped.listingReservation());
+                                } finally {
+                                    dropped.releaseFiles();
+                                }
+                            }
+                        } finally {
+                            synchronized (lock) {
+                                pendingSpeculativeRefunds--;
+                                drainToRun = takeDrainWaiterIfReadyLocked();
+                            }
+                        }
+                    }
+                }
+                if (waiterToFail != null) {
+                    waiterToFail.listener().onFailure(tokenMismatch);
+                    return;
+                }
+                boolean submitLookAhead = false;
+                try {
+                    if (waiterToComplete != null) {
+                        if (waiterToComplete.fileBatchEnd() >= 0) {
+                            ListedPage fileBatch;
+                            try {
+                                fileBatch = buildFileSlotBatch(
+                                    fileBatchEntries,
+                                    waiterToComplete.fileBatchEnd(),
+                                    waiterToComplete.fileBatchMemory(),
+                                    waiterToComplete.fileBatchCancelled()
+                                );
+                            } catch (Exception e) {
+                                recordFatalFailure(e);
+                                unreserveDispatches(dispatches);
+                                dispatches = List.of();
+                                waiterToComplete.listener().onFailure(e);
+                                return;
+                            }
+                            waiterToComplete.listener().onResponse(fileBatch);
+                        } else {
+                            waiterToComplete.listener().onResponse(page);
+                        }
+                    }
+                    submitLookAhead = true;
+                } finally {
+                    if (submitLookAhead) {
+                        submitDispatches(dispatches);
+                    } else {
+                        unreserveDispatches(dispatches);
+                    }
+                }
+            } finally {
+                if (drainToRun != null) {
+                    drainToRun.run();
                 }
             }
         }
 
-        private void onSlotFailure(int slotIndex, Exception e) {
+        private void onSlotFailure(int slotIndex, @Nullable String token, boolean speculative, Exception e) {
+            if (ExceptionsHelper.unwrap(e, CircuitBreakingException.class) != null) {
+                DispatchTask retryTask = null;
+                Waiter waiterToFail = null;
+                Runnable drainToRun;
+                List<DispatchTask> dispatches = List.of();
+                synchronized (lock) {
+                    inFlightCount--;
+                    SlotState s = slotStates[slotIndex];
+                    s.inFlight = false;
+                    if (s.inFlightSpeculative) {
+                        s.inFlightSpeculative = false;
+                        speculativeInFlightCount--;
+                    }
+                    if (closed == false && fatalFailure == null) {
+                        if (activeWaiter != null && activeWaiter.slotIndex() == slotIndex) {
+                            if (speculative) {
+                                s.inFlight = true;
+                                inFlightCount++;
+                                retryTask = new DispatchTask(slotIndex, token, false);
+                            } else {
+                                s.breakerPaused = true;
+                                waiterToFail = activeWaiter;
+                                activeWaiter = null;
+                            }
+                        } else {
+                            s.breakerPaused = true;
+                            dispatches = new ArrayList<>();
+                            collectDispatchesLocked(dispatches);
+                        }
+                    }
+                    drainToRun = takeDrainWaiterIfReadyLocked();
+                }
+                try {
+                    if (retryTask != null) {
+                        submitDispatches(List.of(retryTask));
+                    } else {
+                        if (dispatches.isEmpty() == false) {
+                            submitDispatches(dispatches);
+                        }
+                        if (waiterToFail != null) {
+                            waiterToFail.listener().onFailure(e);
+                        }
+                    }
+                } finally {
+                    if (drainToRun != null) {
+                        drainToRun.run();
+                    }
+                }
+                return;
+            }
             Waiter waiterToFail = null;
+            Runnable drainToRun = null;
             List<Releasable> toClose = new ArrayList<>();
+            boolean hasSpeculativeRefund;
             synchronized (lock) {
                 inFlightCount--;
                 SlotState s = slotStates[slotIndex];
                 s.inFlight = false;
+                if (s.inFlightSpeculative) {
+                    s.inFlightSpeculative = false;
+                    speculativeInFlightCount--;
+                }
                 s.failure = e;
                 if (fatalFailure == null) {
                     fatalFailure = e;
@@ -2415,15 +2899,37 @@ public class FileSplitProvider implements SplitProvider {
                     activeWaiter = null;
                 }
                 drainBufferedReservationsLocked(toClose);
+                hasSpeculativeRefund = toClose.isEmpty() == false;
+                if (hasSpeculativeRefund) {
+                    pendingSpeculativeRefunds++;
+                } else {
+                    drainToRun = takeDrainWaiterIfReadyLocked();
+                }
             }
-            Releasables.close(toClose);
-            if (waiterToFail != null) {
-                waiterToFail.listener().onFailure(e);
+            try {
+                if (hasSpeculativeRefund) {
+                    try {
+                        Releasables.close(toClose);
+                    } finally {
+                        synchronized (lock) {
+                            pendingSpeculativeRefunds--;
+                            drainToRun = takeDrainWaiterIfReadyLocked();
+                        }
+                    }
+                }
+                if (waiterToFail != null) {
+                    waiterToFail.listener().onFailure(e);
+                }
+            } finally {
+                if (drainToRun != null) {
+                    drainToRun.run();
+                }
             }
         }
 
         private void recordFatalFailure(Exception e) {
             Waiter waiterToFail;
+            Runnable drainToRun;
             List<Releasable> toClose = new ArrayList<>();
             synchronized (lock) {
                 if (fatalFailure == null) {
@@ -2431,11 +2937,18 @@ public class FileSplitProvider implements SplitProvider {
                 }
                 waiterToFail = activeWaiter;
                 activeWaiter = null;
+                drainToRun = takeDrainWaiterIfReadyLocked();
                 drainBufferedReservationsLocked(toClose);
             }
-            Releasables.close(toClose);
-            if (waiterToFail != null) {
-                waiterToFail.listener().onFailure(e);
+            try {
+                Releasables.close(toClose);
+                if (waiterToFail != null) {
+                    waiterToFail.listener().onFailure(e);
+                }
+            } finally {
+                if (drainToRun != null) {
+                    drainToRun.run();
+                }
             }
         }
 
@@ -2443,7 +2956,9 @@ public class FileSplitProvider implements SplitProvider {
             for (SlotState s : slotStates) {
                 if (s.readyPage != null) {
                     toClose.add(s.readyPage.listingReservation());
+                    s.readyPage.releaseFiles();
                     s.readyPage = null;
+                    s.readyToken = null;
                 }
             }
         }
@@ -2451,6 +2966,7 @@ public class FileSplitProvider implements SplitProvider {
         @Override
         public void close() {
             Waiter waiterToFail;
+            Runnable drainToRun;
             List<Releasable> toClose = new ArrayList<>();
             synchronized (lock) {
                 if (closed) {
@@ -2459,6 +2975,7 @@ public class FileSplitProvider implements SplitProvider {
                 closed = true;
                 waiterToFail = activeWaiter;
                 activeWaiter = null;
+                drainToRun = takeDrainWaiterIfReadyLocked();
                 drainBufferedReservationsLocked(toClose);
                 toClose.add(slotTableReservation);
             }
@@ -2469,12 +2986,22 @@ public class FileSplitProvider implements SplitProvider {
                 try {
                     Releasables.close(toClose);
                 } finally {
-                    if (waiterToFail != null) {
-                        waiterToFail.listener().onFailure(new TaskCancelledException("listing cancelled"));
+                    try {
+                        if (waiterToFail != null) {
+                            waiterToFail.listener().onFailure(new TaskCancelledException("listing cancelled"));
+                        }
+                    } finally {
+                        if (drainToRun != null) {
+                            drainToRun.run();
+                        }
                     }
                 }
             }
         }
+    }
+
+    int maxDiscoveredFiles() {
+        return listingService.maxDiscoveredFiles();
     }
 
     /**
@@ -2502,11 +3029,237 @@ public class FileSplitProvider implements SplitProvider {
 
     @Nullable
     private SplitDiscoveryResult planListedPage(SplitDiscoveryContext ctx, ListedPage listed, @Nullable CachedListingPager warmPager) {
+        PreparedPage prepared;
+        try {
+            prepared = prepareListedPage(ctx, listed, warmPager);
+        } catch (Throwable t) {
+            closeSuppressing(t, warmPager);
+            throw t;
+        }
+        if (prepared == null) {
+            Releasables.close(warmPager);
+            return null;
+        }
+        final Attempt attempt;
+        try {
+            attempt = discoverSplitsOver(prepared.pageContext(), ListingExtents.UNBOUNDED, false);
+        } catch (Throwable t) {
+            closeSuppressing(t, prepared.pageReservation(), prepared.listingReservation(), warmPager);
+            throw t;
+        }
+        return finishPreparedPage(ctx, prepared, warmPager, attempt);
+    }
+
+    void planListedPageAsync(
+        SplitDiscoveryContext ctx,
+        ListedPage listed,
+        Executor requestedExecutor,
+        ActionListener<SplitDiscoveryResult> listener
+    ) {
+        CachedListingPager pager = ctx.resume() != null && ctx.resume().fanOut() instanceof CachedListingPager p ? p : null;
+        planListedPageAsync(ctx, listed, pager, requestedExecutor, listener);
+    }
+
+    void planListedPageAsync(
+        SplitDiscoveryContext ctx,
+        ExternalSliceQueue.PrefetchedPage page,
+        Executor requestedExecutor,
+        ActionListener<SplitDiscoveryResult> listener
+    ) {
+        ListedPage listed = new ListedPage(
+            page.files(),
+            page.resume(),
+            page.warnings(),
+            page.listingReservation(),
+            page.prefixKey(),
+            -1L,
+            page.eof()
+        );
+        page.releaseFiles();
+        planListedPageAsync(ctx, listed, requestedExecutor, listener);
+    }
+
+    private void planListedPageAsync(
+        SplitDiscoveryContext ctx,
+        ListedPage listed,
+        @Nullable CachedListingPager warmPager,
+        Executor requestedExecutor,
+        ActionListener<SplitDiscoveryResult> listener
+    ) {
+        planListedPageAsync(ctx, listed, warmPager, requestedExecutor, listener, false);
+    }
+
+    private void planListedPageAsync(
+        SplitDiscoveryContext ctx,
+        ListedPage listed,
+        @Nullable CachedListingPager warmPager,
+        Executor requestedExecutor,
+        ActionListener<SplitDiscoveryResult> listener,
+        boolean retriedAfterShed
+    ) {
+        if (retriedAfterShed
+            && listed.nextResume() != null
+            && listed.nextResume().fanOut() instanceof SlotListingCoordinator coord
+            && coord.isClosedOrFailed()) {
+            closeAndFail(listener, coord.failureOrCancelled(), listed.listingReservation(), warmPager);
+            return;
+        }
+        boolean keepListingOnBreaker = retriedAfterShed == false
+            && listed.nextResume() != null
+            && listed.nextResume().fanOut() instanceof SlotListingCoordinator;
+        final PreparedPage prepared;
+        try {
+            prepared = prepareListedPage(ctx, listed, warmPager, keepListingOnBreaker);
+        } catch (CircuitBreakingException e) {
+            if (keepListingOnBreaker) {
+                SlotListingCoordinator coord = (SlotListingCoordinator) listed.nextResume().fanOut();
+                final SlotListingCoordinator.ShedResult shed;
+                try {
+                    shed = coord.tryShedSpeculativeForDemand(
+                        () -> planListedPageAsync(ctx, listed, warmPager, requestedExecutor, listener, true)
+                    );
+                } catch (Throwable shedErr) {
+                    if (shedErr != e) {
+                        shedErr.addSuppressed(e);
+                    }
+                    closeAndFail(listener, shedErr, listed.listingReservation(), warmPager);
+                    return;
+                }
+                if (shed == SlotListingCoordinator.ShedResult.AWAITING_DRAIN) {
+                    return;
+                }
+                if (shed == SlotListingCoordinator.ShedResult.SHED_NOW) {
+                    planListedPageAsync(ctx, listed, warmPager, requestedExecutor, listener, true);
+                    return;
+                }
+                closeAndFail(listener, e, listed.listingReservation(), warmPager);
+                return;
+            }
+            closeAndFail(listener, e, warmPager);
+            return;
+        } catch (Throwable t) {
+            closeAndFail(listener, t, warmPager);
+            return;
+        }
+        if (prepared == null) {
+            try {
+                Releasables.close(warmPager);
+            } catch (Throwable t) {
+                closeAndFail(listener, t);
+                return;
+            }
+            listener.onResponse(null);
+            return;
+        }
+        AtomicBoolean settled = new AtomicBoolean();
+        ActionListener<Attempt> planListener = new ActionListener<>() {
+            @Override
+            public void onResponse(Attempt attempt) {
+                if (settled.compareAndSet(false, true) == false) {
+                    return;
+                }
+                final SplitDiscoveryResult finalized;
+                try {
+                    finalized = finishPreparedPage(ctx, prepared, warmPager, attempt);
+                } catch (Throwable t) {
+                    closeAndFail(listener, t);
+                    return;
+                }
+                listener.onResponse(finalized);
+            }
+
+            @Override
+            public void onFailure(Exception e) {
+                if (settled.compareAndSet(false, true)) {
+                    closeAndFail(listener, e, prepared.pageReservation(), prepared.listingReservation(), warmPager);
+                }
+            }
+        };
+        try {
+            planSplitsAsync(prepared.pageContext(), requestedExecutor, planListener);
+        } catch (Throwable t) {
+            if (settled.compareAndSet(false, true)) {
+                closeAndFail(listener, t, prepared.pageReservation(), prepared.listingReservation(), warmPager);
+            } else if (t instanceof Error err) {
+                throw err;
+            }
+        }
+    }
+
+    private SplitDiscoveryResult finishPreparedPage(
+        SplitDiscoveryContext ctx,
+        PreparedPage prepared,
+        @Nullable CachedListingPager warmPager,
+        Attempt attempt
+    ) {
+        Releasable listing = prepared.listingReservation();
+        Releasable page = prepared.pageReservation();
+        Releasable warm = warmPager;
+        try {
+            SplitDiscoveryResult planned = finalizePlannedPage(ctx, prepared.listed(), prepared.files(), warmPager, attempt);
+            if (warm != null && (planned.resume() == null || planned.resume().fanOut() != warm)) {
+                Releasable toCloseWarm = warm;
+                warm = null;
+                Releasables.close(toCloseWarm);
+            }
+            Releasable toCloseListing = listing;
+            listing = null;
+            Releasables.close(toCloseListing);
+            SplitDiscoveryResult finalized = planned.withPlanningReservation(page);
+            page = null;
+            warm = null;
+            return finalized;
+        } catch (Throwable t) {
+            closeSuppressing(t, page, listing, warm);
+            throw t;
+        }
+    }
+
+    private static void closeSuppressing(Throwable primary, @Nullable Releasable... releasables) {
+        try {
+            Releasables.close(releasables);
+        } catch (Throwable closeErr) {
+            if (primary != closeErr) {
+                primary.addSuppressed(closeErr);
+            }
+        }
+    }
+
+    private static <T> void closeAndFail(ActionListener<T> listener, Throwable t, @Nullable Releasable... releasables) {
+        closeSuppressing(t, releasables);
+        listener.onFailure(t instanceof Exception e ? e : new RuntimeException(t));
+        if (t instanceof Error err) {
+            throw err;
+        }
+    }
+
+    private record PreparedPage(
+        ListedPage listed,
+        FileList files,
+        Releasable listingReservation,
+        Releasable pageReservation,
+        SplitDiscoveryContext pageContext
+    ) {}
+
+    @Nullable
+    private PreparedPage prepareListedPage(SplitDiscoveryContext ctx, ListedPage listed, @Nullable CachedListingPager warmPager) {
+        return prepareListedPage(ctx, listed, warmPager, false);
+    }
+
+    @Nullable
+    private PreparedPage prepareListedPage(
+        SplitDiscoveryContext ctx,
+        ListedPage listed,
+        @Nullable CachedListingPager warmPager,
+        boolean keepListingOnBreaker
+    ) {
         Releasable listingReservation = listed.listingReservation();
         Releasable pageReservation = null;
+        boolean handedOff = false;
         try {
             FileList pf;
             while (true) {
+                throwIfCancelled(ctx);
                 pf = listed.files();
                 long bytes = Phase2Reservation.bytesForDiscovered(ctx.querySchema(), ctx.metadataColumnNames(), pf, pf.fileCount());
                 try {
@@ -2517,9 +3270,10 @@ public class FileSplitProvider implements SplitProvider {
                         int shrinkTo = pf.fileCount() / 2;
                         pf = null;
                         listed.releaseFiles();
-                        Releasables.close(listingReservation);
+                        Releasable toClose = listingReservation;
                         listingReservation = null;
                         listed = null;
+                        Releasables.close(toClose);
                         warmPager.shrink(shrinkTo);
                         try {
                             listed = warmPager.nextListedPage(ctx, isReducingPagedScan(ctx) ? 0 : CUMULATIVE_DISCOVERED_CAP);
@@ -2527,6 +3281,21 @@ public class FileSplitProvider implements SplitProvider {
                             continue;
                         } catch (CircuitBreakingException reSlice) {
                             e = reSlice;
+                        }
+                    }
+                    if (keepListingOnBreaker) {
+                        listingReservation = null;
+                        throw e;
+                    }
+                    if (listed != null
+                        && listed.nextResume() != null
+                        && listed.nextResume().fanOut() instanceof SlotListingCoordinator coord
+                        && coord.shedBufferedSpeculativePages()) {
+                        try {
+                            pageReservation = scanMemory(ctx).reservePage(bytes);
+                            break;
+                        } catch (CircuitBreakingException retryErr) {
+                            e = retryErr;
                         }
                     }
                     if (warmPager != null && ctx.resume() == null) {
@@ -2548,52 +3317,57 @@ public class FileSplitProvider implements SplitProvider {
                 all.addAll(partitionWarnings);
                 discoveryWarnings.set(all);
             }
-            SplitDiscoveryResult result = discoverSplitsOver(pageContext, ListingExtents.UNBOUNDED, false).result();
-            if (listed.nextResume() != null) {
-                String listedFromToken = ctx.resume() == null ? null : ctx.resume().token();
-                ListingResume publishedResume = publishPrefixProgress(
-                    listed.prefixKey(),
-                    listedFromToken,
-                    listed.startGen(),
-                    pf,
-                    listed.nextResume()
-                );
-                result = result.withResume(publishedResume);
-            } else {
-                try {
-                    promoteCompletedListingOnEof(ctx, listed.eof(), pf, warmPager);
-                } catch (Exception e) {
-                    LOGGER.debug(
-                        "Failed to promote completed listing for cache key [{}]; ignoring",
-                        listed.eof() == null ? null : listed.eof().key(),
-                        e
-                    );
-                }
-            }
-            if (warmPager != null && (result.resume() == null || result.resume().fanOut() != warmPager)) {
-                warmPager.close();
-            }
-            return result.withPlanningReservation(pageReservation);
-        } catch (Exception e) {
-            Releasables.close(pageReservation);
-            throw e;
+            PreparedPage prepared = new PreparedPage(listed, pf, listingReservation, pageReservation, pageContext);
+            handedOff = true;
+            return prepared;
         } finally {
-            Releasables.close(listingReservation);
+            if (handedOff == false) {
+                Releasable pr = pageReservation;
+                Releasable lr = listingReservation;
+                pageReservation = null;
+                listingReservation = null;
+                Releasables.close(pr, lr);
+            }
         }
     }
 
-    SplitDiscoveryResult planListedPage(SplitDiscoveryContext handedContext, ExternalSliceQueue.PrefetchedPage page) {
-        ListedPage listed = new ListedPage(
-            page.files(),
-            page.resume(),
-            page.warnings(),
-            page.listingReservation(),
-            page.prefixKey(),
-            -1L,
-            page.eof()
-        );
-        page.releaseFiles();
-        return planListedPage(handedContext, listed);
+    private SplitDiscoveryResult finalizePlannedPage(
+        SplitDiscoveryContext ctx,
+        ListedPage listed,
+        FileList pf,
+        @Nullable CachedListingPager warmPager,
+        Attempt attempt
+    ) {
+        SplitDiscoveryResult result = attempt.result();
+        if (listed.nextResume() != null) {
+            String listedFromToken = ctx.resume() == null ? null : ctx.resume().token();
+            ListingResume publishedResume = publishPrefixProgress(
+                listed.prefixKey(),
+                listedFromToken,
+                listed.startGen(),
+                pf,
+                listed.nextResume()
+            );
+            if (attempt.coveredTheDemand()) {
+                if (publishedResume != null && publishedResume.fanOut() != null && publishedResume.fanOut() != warmPager) {
+                    Releasables.close(publishedResume.fanOut());
+                }
+                result = result.withResume(null);
+            } else {
+                result = result.withResume(publishedResume);
+            }
+        } else {
+            try {
+                promoteCompletedListingOnEof(ctx, listed.eof(), pf, warmPager);
+            } catch (Exception e) {
+                LOGGER.debug(
+                    "Failed to promote completed listing for cache key [{}]; ignoring",
+                    listed.eof() == null ? null : listed.eof().key(),
+                    e
+                );
+            }
+        }
+        return result;
     }
 
     void publishPrefetchedPage(ExternalSliceQueue.PrefetchedPage page) {
@@ -2886,34 +3660,22 @@ public class FileSplitProvider implements SplitProvider {
             ExternalPlanningIo planningIo = ExternalPlanningIo.current();
             int capPrior = isReducingPagedScan(handedContext) ? 0 : CUMULATIVE_DISCOVERED_CAP;
             listListingPageAsync(handedContext, capPrior, requestedExecutor, restorable, planningIo, ActionListener.wrap(listed -> {
-                Releasable listingReservation = listed.listingReservation();
-                try {
-                    Executor restoring = ExternalIoExecutors.restoring(requestedExecutor, restorable, handedContext.isCancelled());
-                    restoring.execute(new AbstractRunnable() {
-                        @Override
-                        protected void doRun() throws Exception {
-                            try (Releasable ignored = ExternalPlanningIo.activate(planningIo)) {
-                                listener.onResponse(planListedPage(handedContext, listed));
-                            }
-                        }
-
-                        @Override
-                        public void onFailure(Exception e) {
-                            Releasables.close(listingReservation);
-                            listener.onFailure(e);
-                        }
-                    });
-                } catch (Exception e) {
-                    Releasables.close(listingReservation);
-                    listener.onFailure(e);
-                }
+                runWithListingLease(
+                    requestedExecutor,
+                    restorable,
+                    handedContext.isCancelled(),
+                    planningIo,
+                    listed.listingReservation(),
+                    listener,
+                    claimLease -> {
+                        claimLease.run();
+                        planListedPageAsync(handedContext, listed, requestedExecutor, listener);
+                    }
+                );
             }, listener::onFailure));
             return;
         }
-        if (handedResume != null
-            || (handedContext.pagedListing()
-                && shouldReuseCompleteListing(handedContext) == false
-                && listingShapeAllowsPaging(handedContext))) {
+        if (shouldUsePagedListing(handedContext)) {
             if (handedResume == null && isReducingPagedScan(handedContext) && splitDiscoveryConcurrency() > 1) {
                 Supplier<ThreadContext.StoredContext> restorable = restorableThreadContext();
                 ExternalPlanningIo planningIo = ExternalPlanningIo.current();
@@ -2924,17 +3686,13 @@ public class FileSplitProvider implements SplitProvider {
                 );
                 fanOut.execute(ActionRunnable.wrap(listener, l -> {
                     try (Releasable ignored = ExternalPlanningIo.activate(planningIo)) {
-                        try {
-                            SplitDiscoveryResult warm = tryCachedFirstPage(handedContext);
+                        tryCachedFirstPageAsync(handedContext, requestedExecutor, ActionListener.wrap(warm -> {
                             if (warm != null) {
                                 l.onResponse(warm);
                                 return;
                             }
-                        } catch (Exception e) {
-                            handlePageOneFailure(handedContext, requestedExecutor, e, l);
-                            return;
-                        }
-                        startPagedOrFanOut(handedContext, requestedExecutor, restorable, planningIo, l);
+                            startPagedOrFanOut(handedContext, requestedExecutor, restorable, planningIo, l);
+                        }, e -> handlePagedFailureAsync(handedContext, requestedExecutor, e, l)));
                     }
                 }));
                 return;
@@ -2945,27 +3703,11 @@ public class FileSplitProvider implements SplitProvider {
                     discoverSplitsAsyncOnce(eager, requestedExecutor, false, relistAwareListener(eager, requestedExecutor, l));
                     return;
                 }
-                SplitDiscoveryResult result;
-                try {
-                    result = listAndPlanOnePage(handedContext);
-                } catch (PagedListingUnsupported e) {
-                    discoverSplitsAsyncOnce(handedContext.withPagedListing(false), requestedExecutor, false, l);
-                    return;
-                } catch (RuntimeException e) {
-                    if (handedContext.resume() != null || shouldRelistStaleObject(handedContext, e) == false) {
-                        throw e;
-                    }
-                    LOGGER.debug(
-                        () -> Strings.format(
-                            "an external object was missing or rewritten during paged split discovery of [%s]; listing again",
-                            handedContext.metadata() == null ? "?" : handedContext.metadata().location()
-                        )
-                    );
-                    invalidateListingsFor(handedContext);
-                    discoverSplitsAsyncOnce(handedContext.withPagedListing(false), requestedExecutor, true, l);
-                    return;
-                }
-                l.onResponse(result);
+                ActionListener<SplitDiscoveryResult> pageListener = ActionListener.wrap(
+                    l::onResponse,
+                    e -> handlePagedFailureAsync(handedContext, requestedExecutor, e, l)
+                );
+                listAndPlanOnePageAsync(handedContext, requestedExecutor, pageListener);
             }));
             return;
         }
@@ -2978,20 +3720,14 @@ public class FileSplitProvider implements SplitProvider {
         Executor requestedExecutor,
         ActionListener<SplitDiscoveryResult> listener
     ) {
-        return ActionListener.wrap(listener::onResponse, e -> {
+        return ActionListener.wrap(listener::onResponse, e -> ActionListener.run(listener, l -> {
             if (shouldRelistStaleObject(eager, e) == false) {
-                listener.onFailure(e);
+                l.onFailure(e);
                 return;
             }
-            LOGGER.debug(
-                () -> Strings.format(
-                    "an external object was missing or rewritten during split discovery of [%s]; listing again",
-                    eager.metadata() == null ? "?" : eager.metadata().location()
-                )
-            );
-            invalidateListingsFor(eager);
-            discoverSplitsAsyncOnce(eager, requestedExecutor, true, listener);
-        });
+            logAndInvalidateStaleListing(eager, "split discovery");
+            discoverSplitsAsyncOnce(eager, requestedExecutor, true, l);
+        }));
     }
 
     static boolean isReducingPagedScan(SplitDiscoveryContext context) {
@@ -3032,13 +3768,21 @@ public class FileSplitProvider implements SplitProvider {
         ActionListener<SplitDiscoveryResult> listener
     ) {
         String pattern = handedContext.metadata().location();
-        StoragePath storagePath = StoragePath.of(pattern);
+        Map<String, Object> config = handedContext.config();
+        PartitionConfig partitionConfig = PartitionConfig.fromConfig(config);
+        List<PartitionFilterHintExtractor.PartitionFilterHint> hints = listingHintsForQuery(
+            handedContext.filterHints(),
+            handedContext.metadataColumnNames(),
+            handedContext.partitionInfo() == null ? Set.of() : handedContext.partitionInfo().partitionColumns().keySet(),
+            PartitionSpec.fromConfig(config)
+        );
+        String listPattern = GlobExpander.effectivePattern(pattern, hints, partitionConfig);
+        StoragePath storagePath = StoragePath.of(listPattern);
         String glob = storagePath.globPart();
         if (GlobExpander.needsRecursiveListing(glob) == false) {
             runSinglePrefixPageOne(handedContext, requestedExecutor, listener);
             return;
         }
-        Map<String, Object> config = handedContext.config();
         StorageProvider provider = openProviderForPaging(pattern, config);
         if (provider == null) {
             discoverSplitsAsyncOnce(handedContext.withPagedListing(false), requestedExecutor, false, listener);
@@ -3059,12 +3803,7 @@ public class FileSplitProvider implements SplitProvider {
                 );
             }
         } catch (Exception e) {
-            if (shouldRelistStaleObject(handedContext, e)) {
-                invalidateListingsFor(handedContext);
-                discoverSplitsAsyncOnce(handedContext.withPagedListing(false), requestedExecutor, true, listener);
-            } else {
-                listener.onFailure(e);
-            }
+            handlePagedFailureAsync(handedContext, requestedExecutor, e, listener);
             return;
         } finally {
             StorageProviderCache.closeLease(provider);
@@ -3073,13 +3812,6 @@ public class FileSplitProvider implements SplitProvider {
             runSinglePrefixPageOne(handedContext, requestedExecutor, listener);
             return;
         }
-        PartitionConfig partitionConfig = PartitionConfig.fromConfig(config);
-        List<PartitionFilterHintExtractor.PartitionFilterHint> hints = listingHintsForQuery(
-            handedContext.filterHints(),
-            handedContext.metadataColumnNames(),
-            handedContext.partitionInfo() == null ? Set.of() : handedContext.partitionInfo().partitionColumns().keySet(),
-            PartitionSpec.fromConfig(config)
-        );
         ExclusionConfig.NameFilter nameFilter = ExclusionConfig.fromConfig(config).compile();
         Releasable slotTableReservation = scanMemory(handedContext).reservePage((long) slots.size() * FileList.LISTING_BYTES_PER_ENTRY);
         SlotListingCoordinator coordinator;
@@ -3104,20 +3836,158 @@ public class FileSplitProvider implements SplitProvider {
             listener.onFailure(e);
             return;
         }
-        coordinator.nextPage(0, null, handedContext, requestedExecutor, restorable, planningIo, ActionListener.wrap(listed -> {
-            try {
-                if (listed.nextResume() == null) {
-                    Releasables.close(coordinator);
+        ActionListener<ListedPage> listedListener = new ActionListener<>() {
+            private final AtomicBoolean settled = new AtomicBoolean();
+
+            @Override
+            public void onResponse(ListedPage listed) {
+                boolean eof = listed.nextResume() == null;
+                try {
+                    planListedPageAsync(handedContext, listed, requestedExecutor, new ActionListener<>() {
+                        @Override
+                        public void onResponse(SplitDiscoveryResult result) {
+                            if (eof == false) {
+                                if (settled.compareAndSet(false, true)) {
+                                    listener.onResponse(result);
+                                }
+                                return;
+                            }
+                            try {
+                                Releasables.close(coordinator);
+                            } catch (Throwable closeErr) {
+                                if (result != null) {
+                                    closeSuppressing(
+                                        closeErr,
+                                        result.planningReservation(),
+                                        result.resume() != null ? result.resume().fanOut() : null
+                                    );
+                                }
+                                if (settled.compareAndSet(false, true)) {
+                                    closeAndFail(listener, closeErr);
+                                } else if (closeErr instanceof Error err) {
+                                    throw err;
+                                }
+                                return;
+                            }
+                            if (settled.compareAndSet(false, true)) {
+                                listener.onResponse(result);
+                            }
+                        }
+
+                        @Override
+                        public void onFailure(Exception e) {
+                            onFailureCleanup(e);
+                        }
+                    });
+                } catch (Throwable t) {
+                    if (settled.get() == false) {
+                        onFailureCleanup(t);
+                    } else if (t instanceof Error err) {
+                        throw err;
+                    }
                 }
-                listener.onResponse(planListedPage(handedContext, listed));
-            } catch (Exception e) {
-                Releasables.close(coordinator);
-                handlePageOneFailure(handedContext, requestedExecutor, e, listener);
             }
-        }, e -> {
-            Releasables.close(coordinator);
-            handlePageOneFailure(handedContext, requestedExecutor, e, listener);
-        }));
+
+            @Override
+            public void onFailure(Exception e) {
+                onFailureCleanup(e);
+            }
+
+            private void onFailureCleanup(Throwable t) {
+                Error fatalClose = null;
+                try {
+                    Releasables.close(coordinator);
+                } catch (Error closeErr) {
+                    fatalClose = closeErr;
+                } catch (Throwable closeErr) {
+                    if (t != closeErr) {
+                        t.addSuppressed(closeErr);
+                    }
+                }
+                Exception err = t instanceof Exception e ? e : new RuntimeException(t);
+                if (fatalClose != null) {
+                    if (settled.compareAndSet(false, true)) {
+                        try {
+                            listener.onFailure(err);
+                        } catch (Throwable listenerErr) {
+                            fatalClose.addSuppressed(listenerErr);
+                        }
+                    }
+                    if (t instanceof Error primaryErr && primaryErr != fatalClose) {
+                        primaryErr.addSuppressed(fatalClose);
+                        throw primaryErr;
+                    }
+                    throw fatalClose;
+                }
+                if (settled.compareAndSet(false, true)) {
+                    handlePagedFailureAsync(handedContext, requestedExecutor, err, listener);
+                }
+                if (t instanceof Error e) {
+                    throw e;
+                }
+            }
+        };
+        coordinator.nextPage(0, null, handedContext, requestedExecutor, restorable, planningIo, listedListener);
+    }
+
+    /**
+     * Runs {@code body} on {@code executor} while holding {@code listingReservation}. Before {@code claimLease}
+     * runs, this helper owns {@code listingReservation} and releases it before failing {@code listener}; once
+     * {@code body} invokes {@code claimLease.run()}, ownership transfers to the downstream planner.
+     */
+    static <T> void runWithListingLease(
+        Executor executor,
+        Supplier<ThreadContext.StoredContext> restorable,
+        BooleanSupplier cancelled,
+        @Nullable ExternalPlanningIo planningIo,
+        @Nullable Releasable listingReservation,
+        ActionListener<T> listener,
+        CheckedConsumer<Runnable, Exception> body
+    ) {
+        AtomicReference<Releasable> leaseRef = new AtomicReference<>(listingReservation);
+        try {
+            Executor restoring = ExternalIoExecutors.restoring(executor, restorable, cancelled);
+            restoring.execute(new AbstractRunnable() {
+                @Override
+                protected void doRun() throws Exception {
+                    if (cancelled.getAsBoolean()) {
+                        throw new TaskCancelledException("cancelled");
+                    }
+                    try (Releasable ignored = ExternalPlanningIo.activate(planningIo)) {
+                        body.accept(() -> leaseRef.set(null));
+                    }
+                }
+
+                @Override
+                public void onFailure(Exception e) {
+                    releaseAndFail(leaseRef, listener, e);
+                }
+            });
+        } catch (Exception e) {
+            releaseAndFail(leaseRef, listener, e);
+        }
+    }
+
+    private static <T> void releaseAndFail(AtomicReference<Releasable> leaseRef, ActionListener<T> listener, Exception e) {
+        Releasable lease = leaseRef.getAndSet(null);
+        Error fatal = null;
+        try {
+            if (lease != null) {
+                lease.close();
+            }
+        } catch (Throwable closeErr) {
+            if (closeErr instanceof Error err) {
+                fatal = err;
+            }
+            if (e != closeErr) {
+                e.addSuppressed(closeErr);
+            }
+        } finally {
+            listener.onFailure(e);
+        }
+        if (fatal != null) {
+            throw fatal;
+        }
     }
 
     private void runSinglePrefixPageOne(
@@ -3126,34 +3996,36 @@ public class FileSplitProvider implements SplitProvider {
         ActionListener<SplitDiscoveryResult> listener
     ) {
         try {
-            listener.onResponse(planListedPage(handedContext, listListingPage(handedContext)));
+            planListedPageAsync(
+                handedContext,
+                listListingPage(handedContext),
+                requestedExecutor,
+                ActionListener.wrap(listener::onResponse, e -> handlePagedFailureAsync(handedContext, requestedExecutor, e, listener))
+            );
         } catch (Exception e) {
-            handlePageOneFailure(handedContext, requestedExecutor, e, listener);
+            handlePagedFailureAsync(handedContext, requestedExecutor, e, listener);
         }
     }
 
-    private void handlePageOneFailure(
+    private void handlePagedFailureAsync(
         SplitDiscoveryContext handedContext,
         Executor requestedExecutor,
         Exception e,
         ActionListener<SplitDiscoveryResult> listener
     ) {
-        if (e instanceof PagedListingUnsupported) {
-            discoverSplitsAsyncOnce(handedContext.withPagedListing(false), requestedExecutor, false, listener);
-            return;
-        }
-        if (e instanceof RuntimeException runtime && shouldRelistStaleObject(handedContext, runtime)) {
-            LOGGER.debug(
-                () -> Strings.format(
-                    "an external object was missing or rewritten during paged split discovery of [%s]; listing again",
-                    handedContext.metadata() == null ? "?" : handedContext.metadata().location()
-                )
-            );
-            invalidateListingsFor(handedContext);
-            discoverSplitsAsyncOnce(handedContext.withPagedListing(false), requestedExecutor, true, listener);
-            return;
-        }
-        listener.onFailure(e);
+        ActionListener.run(listener, l -> {
+            switch (pagedFallbackFor(handedContext, e)) {
+                case EAGER -> {
+                    LOGGER.debug("paged listing declined: {}, using eager listing", e.getMessage());
+                    discoverSplitsAsyncOnce(handedContext.withPagedListing(false), requestedExecutor, false, l);
+                }
+                case RELIST_EAGER -> {
+                    logAndInvalidateStaleListing(handedContext, "paged split discovery");
+                    discoverSplitsAsyncOnce(handedContext.withPagedListing(false), requestedExecutor, true, l);
+                }
+                case NONE -> l.onFailure(e);
+            }
+        });
     }
 
     @Nullable
@@ -4098,14 +4970,11 @@ public class FileSplitProvider implements SplitProvider {
             Map<String, Object> config = batch.context().config();
             FormatReader reader = fileList.fileCount() > 0 ? resolveConfiguredReader(fileList.path(0), config) : null;
             int planWave = filteredLimitPlanWave(batch.context(), n, reader);
+            int waveLimit = Math.min(n, planWave);
             runRecordingDiscoveryCpu(() -> {
-                for (int i = 0; i < n; i++) {
+                for (int i = 0; i < waveLimit; i++) {
                     if (isCancelled.getAsBoolean()) {
                         throw new TaskCancelledException(RecordBoundaryProbe.CANCELLED_MESSAGE);
-                    }
-                    if (i >= planWave) {
-                        slots[i] = wholeFilePlanResult(batch, i);
-                        continue;
                     }
                     int fileIndex = batch.fileIndices()[i];
                     StoragePath path = fileList.path(fileIndex);
@@ -4120,13 +4989,14 @@ public class FileSplitProvider implements SplitProvider {
             });
             // Cached ranges cost nothing to plan, so they count towards the demand before any file is opened.
             RowBudget budget = RowBudget.of(batch.context(), reader);
-            for (int i = 0; i < n; i++) {
+            for (int i = 0; i < waveLimit; i++) {
                 if (slots[i] != null) {
                     budget.account(slots[i]);
                 }
             }
             int misses = missCount[0];
             if (misses == 0) {
+                fillWholeFileTail(batch, slots, waveLimit, n);
                 listener.onResponse(List.of(slots));
                 return;
             }
@@ -4193,10 +5063,17 @@ public class FileSplitProvider implements SplitProvider {
                 for (int j = 0; j < missResults.size(); j++) {
                     slots[missed[j]] = missResults.get(j);
                 }
+                fillWholeFileTail(batch, slots, waveLimit, n);
                 listener.onResponse(List.of(slots));
             }, listener::onFailure));
         } catch (Exception e) {
             listener.onFailure(e);
+        }
+    }
+
+    private void fillWholeFileTail(SurvivorBatch batch, PlanResult[] slots, int waveLimit, int total) {
+        for (int i = waveLimit; i < total; i++) {
+            slots[i] = wholeFilePlanResult(batch, i);
         }
     }
 
@@ -4234,6 +5111,7 @@ public class FileSplitProvider implements SplitProvider {
             // A parsed footer with no row groups. A harvest that says 0 rows has to stay on the split;
             // the whole-file fallback carries no count, so a partition aggregate would scan the file.
             if (zeroRows(file.statistics())) {
+                FormatReader reader = resolveConfiguredReader(file.filePath(), file.config());
                 return new PlanResult.Splits(
                     List.of(
                         harvestSplit(
@@ -4249,8 +5127,9 @@ public class FileSplitProvider implements SplitProvider {
                             file.inferredFileTypes(),
                             file.statistics(),
                             file.foldedSourceMetadata(),
-                            implicitNullsFor(file),
-                            file.unknownNativeTypes()
+                            reader != null && implicitNullsFor(reader),
+                            file.unknownNativeTypes(),
+                            DeclaredTypeCoercions.coercionSupport(reader)
                         )
                     )
                 );
@@ -4269,6 +5148,7 @@ public class FileSplitProvider implements SplitProvider {
                 )
             );
         }
+        FormatReader reader = resolveConfiguredReader(file.filePath(), file.config());
         List<ExternalSplit> splits = new ArrayList<>(ranges.size());
         addRangeAwareSplits(
             file.filePath(),
@@ -4284,15 +5164,11 @@ public class FileSplitProvider implements SplitProvider {
             ranges,
             splits,
             file.foldedSourceMetadata(),
-            implicitNullsFor(file),
-            file.unknownNativeTypes()
+            reader != null && implicitNullsFor(reader),
+            file.unknownNativeTypes(),
+            DeclaredTypeCoercions.coercionSupport(reader)
         );
         return new PlanResult.Splits(splits);
-    }
-
-    private boolean implicitNullsFor(ResolvedFile file) {
-        FormatReader reader = resolveConfiguredReader(file.filePath(), file.config());
-        return reader != null && implicitNullsFor(reader);
     }
 
     /**
@@ -5050,14 +5926,17 @@ public class FileSplitProvider implements SplitProvider {
             this.usable = demand != FormatReader.NO_LIMIT;
         }
 
-        static RowBudget of(SplitDiscoveryContext context, @Nullable FormatReader reader) {
-            if (context.rowLimit() == FormatReader.NO_LIMIT) {
-                return UNUSABLE;
-            }
+        static boolean isUsable(SplitDiscoveryContext context, @Nullable FormatReader reader) {
             // forReader never returns null: FormatReader#defaultErrorPolicy defaults to STRICT and a null reader
             // resolves to STRICT too, so there is no absent-policy case to guard here. A mock that returns one is
             // a fixture that is not shaped like a reader.
-            if (ErrorPolicy.forReader(context.config(), reader).mode() != ErrorPolicy.Mode.FAIL_FAST) {
+            return context.rowLimit() != FormatReader.NO_LIMIT
+                && context.filteredLimit() == false
+                && ErrorPolicy.forReader(context.config(), reader).mode() == ErrorPolicy.Mode.FAIL_FAST;
+        }
+
+        static RowBudget of(SplitDiscoveryContext context, @Nullable FormatReader reader) {
+            if (isUsable(context, reader) == false) {
                 return UNUSABLE;
             }
             return new RowBudget(context.rowLimit());
@@ -5776,7 +6655,8 @@ public class FileSplitProvider implements SplitProvider {
                         fileStatistics,
                         foldedSourceMetadata,
                         implicitNullsFor(reader),
-                        unknownNativeTypes
+                        unknownNativeTypes,
+                        DeclaredTypeCoercions.coercionSupport(reader)
                     )
                 );
                 return true;
@@ -5805,7 +6685,8 @@ public class FileSplitProvider implements SplitProvider {
                     splits,
                     foldedSourceMetadata,
                     implicitNullsFor(reader),
-                    unknownNativeTypes
+                    unknownNativeTypes,
+                    DeclaredTypeCoercions.coercionSupport(reader)
                 );
                 return true;
             } catch (IOException e) {
@@ -5841,7 +6722,8 @@ public class FileSplitProvider implements SplitProvider {
         SourceStatistics fileStatistics,
         @Nullable Map<String, Object> foldedSourceMetadata,
         boolean implicitNulls,
-        boolean unknownNativeTypes
+        boolean unknownNativeTypes,
+        BiPredicate<DataType, DataType> coercionSupport
     ) {
         Map<String, Object> stats = normalizeSplitStats(
             SourceStatisticsSerializer.embedStatistics(Map.of(), fileStatistics),
@@ -5851,7 +6733,8 @@ public class FileSplitProvider implements SplitProvider {
             inferredFileTypes,
             foldedSourceMetadata,
             implicitNulls,
-            unknownNativeTypes
+            unknownNativeTypes,
+            coercionSupport
         );
         return FileSplit.withStatisticsAndReadSchema(
             "file",
@@ -5921,7 +6804,8 @@ public class FileSplitProvider implements SplitProvider {
                         task.statistics(),
                         task.foldedSourceMetadata(),
                         implicitNullsFor(reader),
-                        task.unknownNativeTypes()
+                        task.unknownNativeTypes(),
+                        DeclaredTypeCoercions.coercionSupport(reader)
                     )
                 )
             );
@@ -5953,7 +6837,8 @@ public class FileSplitProvider implements SplitProvider {
                             splits,
                             task.foldedSourceMetadata(),
                             implicitNullsFor(reader),
-                            task.unknownNativeTypes()
+                            task.unknownNativeTypes(),
+                            DeclaredTypeCoercions.coercionSupport(reader)
                         );
                         closing.onResponse(splits);
                     } catch (Exception e) {
@@ -5989,7 +6874,8 @@ public class FileSplitProvider implements SplitProvider {
         List<ExternalSplit> splits,
         @Nullable Map<String, Object> foldedSourceMetadata,
         boolean implicitNulls,
-        boolean unknownNativeTypes
+        boolean unknownNativeTypes,
+        BiPredicate<DataType, DataType> coercionSupport
     ) {
         Map<String, Object> splitConfig = new HashMap<>(config);
         splitConfig.put(RANGE_SPLIT_KEY, "true");
@@ -6009,7 +6895,8 @@ public class FileSplitProvider implements SplitProvider {
                 fileTypes,
                 foldedSourceMetadata,
                 implicitNulls,
-                unknownNativeTypes && fileTypes == null
+                unknownNativeTypes && fileTypes == null,
+                coercionSupport
             );
             // The cached SplitStats was built from the raw footer map. Reuse it only when normalization
             // returned that same map. FileSplit stores the compact class, so the SPI value is cast here.
@@ -6064,7 +6951,8 @@ public class FileSplitProvider implements SplitProvider {
         @Nullable Map<String, DataType> inferredFileTypes,
         @Nullable Map<String, Object> foldedSourceMetadata,
         boolean implicitNulls,
-        boolean unknownNativeTypes
+        boolean unknownNativeTypes,
+        BiPredicate<DataType, DataType> coercionSupport
     ) {
         Map<String, Object> stats = rawStats == null || rawStats.isEmpty() ? null : rawStats;
         if (stats == null) {
@@ -6085,7 +6973,8 @@ public class FileSplitProvider implements SplitProvider {
                 inferredFileTypes,
                 readSchema != null ? attributesToTypeMap(readSchema) : null,
                 implicitNulls,
-                declaredReadSpec.declaredTypeColumns()
+                declaredReadSpec.declaredTypeColumns(),
+                coercionSupport
             );
             return SourceStatisticsSerializer.alignHarvestWithFold(stats, foldedSourceMetadata);
         }
@@ -6152,7 +7041,8 @@ public class FileSplitProvider implements SplitProvider {
                 statsFileTypes,
                 attributesToTypeMap(readSchema),
                 implicitNulls,
-                declaredReadSpec.declaredTypeColumns()
+                declaredReadSpec.declaredTypeColumns(),
+                coercionSupport
             );
             Map<String, Object> beforeFold = stats;
             stats = SourceStatisticsSerializer.alignHarvestWithFold(stats, foldedSourceMetadata);
@@ -6175,7 +7065,8 @@ public class FileSplitProvider implements SplitProvider {
             statsFileTypes,
             attributesToTypeMap(readSchema),
             implicitNulls,
-            declaredReadSpec.declaredTypeColumns()
+            declaredReadSpec.declaredTypeColumns(),
+            coercionSupport
         );
         return SourceStatisticsSerializer.alignHarvestWithFold(stats, foldedSourceMetadata);
     }

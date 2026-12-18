@@ -18,6 +18,13 @@ import org.elasticsearch.plugins.ActionPlugin;
 import org.elasticsearch.plugins.ExtensiblePlugin;
 import org.elasticsearch.plugins.Plugin;
 import org.elasticsearch.rest.RestHandler;
+import org.elasticsearch.xpack.metering.usagestore.rest.RestGetUsageTotalsAction;
+import org.elasticsearch.xpack.metering.usagestore.rest.RestStoreUsageAction;
+import org.elasticsearch.xpack.metering.usagestore.storage.NoopUsageRecordStore;
+import org.elasticsearch.xpack.metering.usagestore.storage.UsageRecordStore;
+import org.elasticsearch.xpack.metering.usagestore.transport.GetUsageTotalsAction;
+import org.elasticsearch.xpack.metering.usagestore.transport.TransportGetUsageTotalsAction;
+import org.elasticsearch.xpack.metering.usagestore.transport.TransportStoreUsageAction;
 
 import java.time.Clock;
 import java.util.Collection;
@@ -79,7 +86,10 @@ public class MeteringUsageStorePlugin extends Plugin implements ActionPlugin, Ex
         if (enabled == false) {
             return List.of();
         }
-        return List.of(new ActionHandler(StoreUsageAction.INSTANCE, TransportStoreUsageAction.class));
+        return List.of(
+            new ActionHandler(StoreUsageAction.INSTANCE, TransportStoreUsageAction.class),
+            new ActionHandler(GetUsageTotalsAction.INSTANCE, TransportGetUsageTotalsAction.class)
+        );
     }
 
     @Override
@@ -91,6 +101,6 @@ public class MeteringUsageStorePlugin extends Plugin implements ActionPlugin, Ex
         if (enabled == false) {
             return List.of();
         }
-        return List.of(new RestStoreUsageAction(Clock.systemUTC()));
+        return List.of(new RestStoreUsageAction(Clock.systemUTC()), new RestGetUsageTotalsAction());
     }
 }

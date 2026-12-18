@@ -52,8 +52,14 @@ public final class ExpansionRequest {
      * expanded when none is left.
      */
     public ExpansionRequest reading(Collection<String> names) {
-        SortedMap<String, DatasetField> read = new TreeMap<>(children);
-        read.keySet().retainAll(names);
+        // By name and not by retaining: names may be a list, and a list is searched for each child.
+        SortedMap<String, DatasetField> read = new TreeMap<>();
+        for (String name : names) {
+            DatasetField child = children.get(name);
+            if (child != null) {
+                read.put(name, child);
+            }
+        }
         return new ExpansionRequest(column, read);
     }
 

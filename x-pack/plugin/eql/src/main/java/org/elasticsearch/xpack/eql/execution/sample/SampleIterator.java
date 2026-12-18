@@ -17,6 +17,7 @@ import org.elasticsearch.action.search.SearchRequest;
 import org.elasticsearch.action.search.ShardSearchFailure;
 import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.core.TimeValue;
+import org.elasticsearch.index.shard.ShardId;
 import org.elasticsearch.search.SearchHit;
 import org.elasticsearch.search.aggregations.Aggregation;
 import org.elasticsearch.search.aggregations.bucket.composite.InternalComposite;
@@ -386,11 +387,21 @@ public class SampleIterator implements Executable {
         if (hits.size() < hitsCount) {
             return List.of();
         }
-        // a document served by two nodes gives two unequal hits; its reference, which only hits sorted by _shard_doc carry, identifies it
-        Function<SearchHit, Object> identity = withDocReferences ? EventDocReference::of : hit -> hit;
+        Function<SearchHit, Object> identity = withDocReferences ? EventDocReference::of : DocumentKey::of;
         List<List<SearchHit>> result = new ArrayList<>(maxSamplesPerKey);
         match(0, hits, result, new ArrayList<>(hitsCount), new ArrayList<>(hitsCount), hitsCount, maxSamplesPerKey, identity);
         return result;
+    }
+
+    // EQL's own PIT does not sort sample hits by _shard_doc. A shard can move between searches, so use the
+    // document's identity within its shard, independent of the node that happened to serve the hit.
+    private record DocumentKey(String clusterAlias, ShardId shard, String id, SearchHit.NestedIdentity nested) {
+        static Object of(SearchHit hit) {
+            if (hit.getShard() == null || hit.getId() == null) {
+                return hit;
+            }
+            return new DocumentKey(hit.getClusterAlias(), hit.getShard().getShardId(), hit.getId(), hit.getNestedIdentity());
+        }
     }
 
     private static void match(

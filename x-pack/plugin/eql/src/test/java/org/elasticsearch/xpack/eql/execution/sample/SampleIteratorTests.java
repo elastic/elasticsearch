@@ -93,11 +93,29 @@ public class SampleIteratorTests extends ESTestCase {
 
         assertEquals(List.of(List.of(beforeRelocation, other)), SampleIterator.matchSamples(hits, 2, 2, true));
         assertEquals(List.of(List.of(beforeRelocation, other)), SampleIterator.matchSamples(hits, 2, 1, true));
-        assertEquals(
-            List.of(List.of(beforeRelocation, afterRelocation), List.of(beforeRelocation, other)),
-            SampleIterator.matchSamples(hits, 2, 2, false)
-        );
         assertEquals(List.of(), SampleIterator.matchSamples(asList(List.of(beforeRelocation), List.of(afterRelocation)), 2, 1, true));
+    }
+
+    public void testSameDocumentServedByTwoNodesWithoutShardDocSort() {
+        ShardId shard = new ShardId("logs", IndexMetadata.INDEX_UUID_NA_VALUE, 0);
+        SearchHit before = hit("a", shard, "node_1", null, 7);
+        SearchHit after = hit("a", shard, "node_2", null, 7);
+        SearchHit other = hit("b", shard, "node_2", null, 8);
+
+        assertTrue(matchSamples(List.of(List.of(before), List.of(after)), 2, 1).isEmpty());
+        assertEquals(List.of(List.of(before, other)), matchSamples(List.of(List.of(before), List.of(after, other)), 2, 1));
+    }
+
+    public void testSameIdOnDifferentShardsOrClustersWithoutShardDocSort() {
+        ShardId shard = new ShardId("logs", IndexMetadata.INDEX_UUID_NA_VALUE, 0);
+        SearchHit local = hit("a", shard, "node_1", null, 7);
+        SearchHit otherShard = hit("a", new ShardId("logs", IndexMetadata.INDEX_UUID_NA_VALUE, 1), "node_1", null, 7);
+        SearchHit remote = hit("a", shard, "node_1", "remote", 7);
+
+        assertEquals(
+            List.of(List.of(local, otherShard, remote)),
+            matchSamples(List.of(List.of(local), List.of(otherShard), List.of(remote)), 3, 1)
+        );
     }
 
     public void testWithAnExternalPointInTimeTheSameIdOnTwoShardsIsTwoDocuments() {
@@ -113,10 +131,15 @@ public class SampleIteratorTests extends ESTestCase {
         return SampleIterator.matchSamples(hits, hitsCount, maxSamplesPerKey, false);
     }
 
-    private SearchHit referencedHit(String id, ShardId shard, int shardRequestIndex, String node, int doc) {
+    private SearchHit hit(String id, ShardId shard, String node, String clusterAlias, int doc) {
         SearchHit hit = new SearchHit(doc, id);
         pooledHitsToRelease.add(hit);
-        hit.shard(new SearchShardTarget(node, shard, null));
+        hit.shard(new SearchShardTarget(node, shard, clusterAlias));
+        return hit;
+    }
+
+    private SearchHit referencedHit(String id, ShardId shard, int shardRequestIndex, String node, int doc) {
+        SearchHit hit = hit(id, shard, node, null, doc);
         long shardDoc = ShardDocSortField.encodeShardAndDoc(shardRequestIndex, doc);
         hit.sortValues(new SearchSortValues(new Object[] { shardDoc }, new DocValueFormat[] { DocValueFormat.RAW }));
         return hit;

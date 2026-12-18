@@ -15,6 +15,7 @@ import org.apache.parquet.column.page.DataPageV1;
 import org.apache.parquet.column.page.DataPageV2;
 import org.apache.parquet.column.page.DictionaryPage;
 import org.apache.parquet.column.page.PageReader;
+import org.apache.parquet.io.ParquetDecodingException;
 import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Releasable;
@@ -52,9 +53,6 @@ final class ChildPageReader implements PageReader, Releasable {
 
     private final String name;
     private final String fileLocation;
-    /** The last failure this named the column and the file in, so that whoever catches it does not name them again. */
-    @Nullable
-    private RuntimeException named;
 
     /**
      * @param listDepth how many lists the list whose entries are the positions is in, itself included
@@ -80,7 +78,9 @@ final class ChildPageReader implements PageReader, Releasable {
         boolean innerList = descriptor.getMaxRepetitionLevel() > listDepth;
         this.rows = new Levels("repetition", innerList ? new int[] { 1, listDepth + 1 } : new int[] { 1 }, breaker);
         this.entries = innerList ? Entries.AROUND_AN_INNER_LIST : Entries.ALL;
-        assert innerList == false || missing.knowsInnerList() : name + " is in a list of the element that its levels are not read for";
+        if (innerList && missing.knowsInnerList() == false) {
+            throw new IllegalStateException("[" + name + "] is in a list of the element that its levels are not read for");
+        }
     }
 
     /** Which of the entries read and not yet dropped start a row. */
@@ -111,19 +111,21 @@ final class ChildPageReader implements PageReader, Releasable {
         }
     }
 
-    /** Whether {@code e} is a failure of this to read a page, which says which column of which file it is. */
-    boolean named(RuntimeException e) {
-        return e == named;
-    }
-
+    /** The failure with the column and the file in its message, of a kind that whoever catches it does not place again. */
     private RuntimeException failure(Exception e, String what) {
-        RuntimeException failure = ParquetReadFailures.wrap(
-            e,
-            "Failed to read the " + what + " of [" + name + "] in file [" + fileLocation + "]"
-        );
-        // A failure that is no read failure comes back as it was, and names nothing.
-        named = failure == e ? null : failure;
-        return failure;
+        String context = "Failed to read the " + what + " of [" + name + "] in file [" + fileLocation + "]";
+        return switch (e) {
+            case ParquetReadFailures.Placed placed when e instanceof RuntimeException complete -> complete;
+            case IllegalArgumentException damaged -> new ListExpansionException(
+                context + ": " + ParquetReadFailures.detailOf(damaged),
+                damaged
+            );
+            case ParquetDecodingException undecodable -> new ListDecodingException(
+                context + ": " + ParquetReadFailures.detailOf(undecodable),
+                undecodable
+            );
+            default -> ParquetReadFailures.wrap(e, context);
+        };
     }
 
     @Override

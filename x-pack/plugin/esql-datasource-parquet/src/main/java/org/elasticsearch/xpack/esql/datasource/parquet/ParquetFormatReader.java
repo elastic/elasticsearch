@@ -3574,7 +3574,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
                 List<BlockMetaData> blocks = reader.getRowGroups();
                 boolean[] pruningSurvivors = computePruningSurvivors(reader, blocks, pruningPredicate);
                 // The count depends on the list even though no column of it is read. A file that gives no row has none to warn of.
-                if (rowCount(blocks, pruningSurvivors) > 0) {
+                if (resolvedExpansion.nullReasons().isEmpty() == false && rowCount(blocks, pruningSurvivors) > 0) {
                     warnReadsNull(safeObjectName(object.path()), resolvedExpansion.nullReasons(), warningSink);
                 }
                 if (counters != null && pruningSurvivors != null) {
@@ -3688,7 +3688,9 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
             declaredTypeColumns,
             errorPolicy,
             // A file that gives no row has no row whose list reads null, as on the read that needs no columns.
-            rowCount(blocks, pruningSurvivors) > 0 ? resolvedExpansion.nullReasons() : List.of(),
+            resolvedExpansion.nullReasons().isEmpty() || rowCount(blocks, pruningSurvivors) > 0
+                ? resolvedExpansion.nullReasons()
+                : List.of(),
             resolvedExpansion.unconvertible(),
             warningSink
         );
@@ -5695,6 +5697,9 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
     }
 
     private static void warnReadsNull(String fileLocation, List<String> details, @Nullable Consumer<String> warningSink) {
+        if (details.isEmpty()) {
+            return;
+        }
         SkipWarnings warnings = new SkipWarnings(DeclaredTypeCoercions.uncoercibleColumnsNullSummary(fileLocation), warningSink);
         details.forEach(warnings::add);
     }

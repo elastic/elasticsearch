@@ -39,6 +39,8 @@ import java.util.function.Predicate;
  * @param steps     the lists of the request that the file has, outermost first; never empty
  * @param fields    one per requested child, the children of an outer list before those of the list inside it
  * @param reference the narrowest child of the innermost step that is read, or another column of its element when none is
+ * @param innerListDefLevel the definition level from which a list inside the element, that {@code reference} is in, has an
+ *                  entry; 0 when it is in none
  * @param sharedStructs the structs of an element that two children read are both in
  */
 record ExpansionPlan(

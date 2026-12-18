@@ -40,7 +40,6 @@ import org.elasticsearch.sourcebatch.ObjectField;
 import org.elasticsearch.sourcebatch.ObjectFieldSink;
 import org.elasticsearch.sourcebatch.SourceBatchEncodeHelper;
 import org.elasticsearch.sourcebatch.SourceValueType;
-import org.elasticsearch.tdigest.Centroid;
 import org.elasticsearch.xcontent.XContentParser;
 import org.elasticsearch.xcontent.XContentParserConfiguration;
 import org.elasticsearch.xcontent.XContentString;
@@ -131,6 +130,8 @@ final class PageToEscfBatch {
         ExponentialHistogramEscfSchema.Writer histogramWriter;
         @Nullable
         TDigestHolder digest;
+        @Nullable
+        TDigestEscfSchema.Writer digestWriter;
 
         long[] numeric(int count) {
             if (numeric.length < count) {
@@ -521,40 +522,24 @@ final class PageToEscfBatch {
         return (index, sink) -> writer.write(sink, block.getExponentialHistogram(index, histogram));
     }
 
-    // The minimum, the maximum and the sum of a digest are written when it has them, as TDigestHolder#toString shows them
+    // A digest without centroids has empty arrays, which a column cannot tell the type of, so it is written whole
     private static ObjectWriter tDigests(TDigestBlock block, Scratch scratch) {
         if (scratch.digest == null) {
             scratch.digest = new TDigestHolder();
+            scratch.digestWriter = new TDigestEscfSchema.Writer();
         }
         TDigestHolder holder = scratch.digest;
+        TDigestEscfSchema.Writer writer = scratch.digestWriter;
         return new ObjectWriter() {
             @Override
             public void write(int index, ObjectFieldSink sink) {
                 TDigestHolder digest = block.getTDigestHolder(index, holder);
-                if (Double.isNaN(digest.getMin()) == false) {
-                    TDigestEscfSchema.writeMin(sink, digest.getMin());
-                }
-                if (Double.isNaN(digest.getMax()) == false) {
-                    TDigestEscfSchema.writeMax(sink, digest.getMax());
-                }
-                if (Double.isNaN(digest.getSum()) == false) {
-                    TDigestEscfSchema.writeSum(sink, digest.getSum());
-                }
-                int centroids = digest.centroidCount();
-                long[] meanBits = scratch.numeric(centroids);
-                long[] counts = scratch.moreNumeric(centroids);
-                int c = 0;
-                for (Centroid centroid : digest.centroids()) {
-                    meanBits[c] = Double.doubleToRawLongBits(centroid.mean());
-                    counts[c] = centroid.count();
-                    c++;
-                }
-                TDigestEscfSchema.write(sink, meanBits, counts, centroids);
+                writer.write(sink, digest.getEncodedDigest(), digest.getMin(), digest.getMax(), digest.getSum());
             }
 
             @Override
             public boolean hasColumnForm(int index) {
-                return block.getTDigestHolder(index, holder).centroidCount() > 0;
+                return block.getTDigestHolder(index, holder).getEncodedDigest().length > 0;
             }
         };
     }

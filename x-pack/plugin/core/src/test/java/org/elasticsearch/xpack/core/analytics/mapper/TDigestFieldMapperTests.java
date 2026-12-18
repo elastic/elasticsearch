@@ -6,6 +6,7 @@
  */
 package org.elasticsearch.xpack.core.analytics.mapper;
 
+import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.common.Strings;
 import org.elasticsearch.core.CheckedConsumer;
 import org.elasticsearch.index.mapper.DocumentMapper;
@@ -89,18 +90,13 @@ public class TDigestFieldMapperTests extends MapperTestCase {
      */
     public void testParseWhatTheEscfSchemaWrites() throws Exception {
         DocumentMapper mapper = createDocumentMapper(fieldMapping(this::minimalMapping));
-        // The arrays are longer than the digest
-        long[] meanBits = { Double.doubleToRawLongBits(2), Double.doubleToRawLongBits(3.5), 99 };
-        long[] counts = { 1, 4, 99 };
+        BytesRef centroids = EncodedTDigest.encodeCentroids(List.of(2.0, 3.5), List.of(1L, 4L));
         boolean optional = randomBoolean();
-        for (SourceToParse source : sourcesOfWrittenObject("field", sink -> {
-            if (optional) {
-                TDigestEscfSchema.writeMin(sink, 2);
-                TDigestEscfSchema.writeMax(sink, 3.5);
-                TDigestEscfSchema.writeSum(sink, 16);
-            }
-            TDigestEscfSchema.write(sink, meanBits, counts, 2);
-        })) {
+        double min = optional ? 2 : Double.NaN;
+        double max = optional ? 3.5 : Double.NaN;
+        double sum = optional ? 16 : Double.NaN;
+        TDigestEscfSchema.Writer writer = new TDigestEscfSchema.Writer();
+        for (SourceToParse source : sourcesOfWrittenObject("field", sink -> writer.write(sink, centroids, min, max, sum))) {
             ParsedDocument doc = mapper.parse(source);
             assertThat(doc.rootDoc().getField("field"), notNullValue());
         }

@@ -7,6 +7,8 @@
 
 package org.elasticsearch.xpack.core.analytics.mapper;
 
+import org.apache.lucene.util.ArrayUtil;
+import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.sourcebatch.ObjectField;
 import org.elasticsearch.sourcebatch.ObjectFieldSink;
 import org.elasticsearch.sourcebatch.SourceSchema;
@@ -38,36 +40,54 @@ public record TDigestEscfSchema(int centroidsColIdx, int countsColIdx, int sumCo
         return new TDigestEscfSchema(centroids, counts, sum, min, max);
     };
 
-    /** The fields of a {@code tdigest} value, for an {@link ObjectFieldSink}. */
-    public static final ObjectField CENTROIDS = new ObjectField(TDigestParser.CENTROIDS_NAME, 0);
-    public static final ObjectField COUNTS = new ObjectField(TDigestParser.COUNTS_NAME, 1);
-    public static final ObjectField SUM = new ObjectField(TDigestParser.SUM_FIELD_NAME, 2);
-    public static final ObjectField MIN = new ObjectField(TDigestParser.MIN_FIELD_NAME, 3);
-    public static final ObjectField MAX = new ObjectField(TDigestParser.MAX_FIELD_NAME, 4);
+    // The fields of a tdigest value, for an ObjectFieldSink
+    private static final ObjectField CENTROIDS = new ObjectField(TDigestParser.CENTROIDS_NAME, 0);
+    private static final ObjectField COUNTS = new ObjectField(TDigestParser.COUNTS_NAME, 1);
+    private static final ObjectField SUM = new ObjectField(TDigestParser.SUM_FIELD_NAME, 2);
+    private static final ObjectField MIN = new ObjectField(TDigestParser.MIN_FIELD_NAME, 3);
+    private static final ObjectField MAX = new ObjectField(TDigestParser.MAX_FIELD_NAME, 4);
 
     /**
-     * Writes the centroids of a {@code tdigest} value to {@code sink}: the mean of each of the {@code centroids} centroids as
-     * the raw bits of a double ({@link Double#doubleToRawLongBits}), in increasing order, and its count.
+     * Writes {@code tdigest} values to an {@link ObjectFieldSink}, from the encoded centroids of a digest, see
+     * {@link EncodedTDigest}. It reads the centroids from their bytes, with no object for each, and keeps the arrays that it
+     * copies them to, so one writer serves the values of a writer of source batches, on one thread.
      */
-    public static void write(ObjectFieldSink sink, long[] meanBits, long[] counts, int centroids) {
-        sink.doubleArrayField(CENTROIDS, meanBits, centroids);
-        sink.longArrayField(COUNTS, counts, centroids);
-    }
+    public static final class Writer {
+        private final EncodedTDigest digest = new EncodedTDigest();
+        private long[] meanBits = new long[16];
+        private long[] counts = new long[16];
 
-    // The sum, the minimum and the maximum are optional, so each is written on its own
-
-    /** Writes the sum of the values of a {@code tdigest} value to {@code sink}. */
-    public static void writeSum(ObjectFieldSink sink, double sum) {
-        sink.doubleField(SUM, sum);
-    }
-
-    /** Writes the smallest value of a {@code tdigest} value to {@code sink}. */
-    public static void writeMin(ObjectFieldSink sink, double min) {
-        sink.doubleField(MIN, min);
-    }
-
-    /** Writes the largest value of a {@code tdigest} value to {@code sink}. */
-    public static void writeMax(ObjectFieldSink sink, double max) {
-        sink.doubleField(MAX, max);
+        /**
+         * Writes a digest: its minimum, its maximum and the sum of its values, each unless it is {@code NaN}, which stands for
+         * a digest that does not have it, and then its centroids and their counts.
+         *
+         * @param encodedCentroids the centroids of the digest, as {@link EncodedTDigest} encodes them. A digest without
+         *     centroids is written with two empty arrays.
+         */
+        public void write(ObjectFieldSink sink, BytesRef encodedCentroids, double min, double max, double sum) {
+            if (Double.isNaN(min) == false) {
+                sink.doubleField(MIN, min);
+            }
+            if (Double.isNaN(max) == false) {
+                sink.doubleField(MAX, max);
+            }
+            if (Double.isNaN(sum) == false) {
+                sink.doubleField(SUM, sum);
+            }
+            digest.reset(encodedCentroids);
+            int size = 0;
+            EncodedTDigest.CentroidIterator centroid = digest.centroidIterator();
+            while (centroid.next()) {
+                if (size == meanBits.length) {
+                    meanBits = ArrayUtil.grow(meanBits, size + 1);
+                    counts = ArrayUtil.grow(counts, meanBits.length);
+                }
+                meanBits[size] = Double.doubleToRawLongBits(centroid.currentMean());
+                counts[size] = centroid.currentCount();
+                size++;
+            }
+            sink.doubleArrayField(CENTROIDS, meanBits, size);
+            sink.longArrayField(COUNTS, counts, size);
+        }
     }
 }

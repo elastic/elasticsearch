@@ -38,6 +38,8 @@ import java.util.function.Predicate;
  * @param elementOptional whether an element can be null; its entries are then one level below {@code elementDefLevel}
  * @param fields          one per requested child, in the order of the request
  * @param reference       the narrowest child that is read, or another column of the element when none is
+ * @param innerListDefLevel the definition level from which a list inside the element, that {@code reference} is in, has an
+ *                        entry; 0 when it is in none
  * @param sharedStructs   the structs of the element that two children read are both in
  */
 record ExpansionPlan(

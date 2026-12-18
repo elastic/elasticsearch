@@ -83,20 +83,15 @@ final class ListExpander implements Releasable {
                     }
                 }
             } catch (RuntimeException e) {
-                readFailed = true;
                 throw readFailure(e);
             }
             if (starts.size() == 0 && pages.allPagesRead() == false) {
-                readFailed = true;
                 throw endsEarly(this);
             }
             return starts.size();
         }
 
         RuntimeException readFailure(RuntimeException e) {
-            if (pages.named(e)) {
-                return e;
-            }
             // A decoder that runs off its buffer was given a page shorter than the page says: the file's fault, like bad levels.
             RuntimeException cause = e instanceof BufferUnderflowException
                 ? new IllegalArgumentException("the page ends before its values", e)
@@ -267,6 +262,15 @@ final class ListExpander implements Releasable {
     boolean nextBatch(int maxEntries) {
         assert maxEntries > 0;
         checkNoReadFailed();
+        try {
+            return advance(maxEntries);
+        } catch (RuntimeException e) {
+            readFailed = true;
+            throw e;
+        }
+    }
+
+    private boolean advance(int maxEntries) {
         // What is left of one page: where it ends before the batch is full, the batch is the smaller.
         int left = reference.entriesKnown();
         EntryBits starts = reference.pages.rowStarts();
@@ -312,11 +316,16 @@ final class ListExpander implements Releasable {
      */
     boolean hasMore() {
         checkNoReadFailed();
-        if (reference.entriesKnown() > 0) {
-            return true;
+        try {
+            if (reference.entriesKnown() > 0) {
+                return true;
+            }
+            checkAllRowsRead();
+            return false;
+        } catch (RuntimeException e) {
+            readFailed = true;
+            throw e;
         }
-        checkAllRowsRead();
-        return false;
     }
 
     private void checkAllRowsRead() {
@@ -326,7 +335,6 @@ final class ListExpander implements Releasable {
                 try {
                     leaf.readOn();
                 } catch (RuntimeException e) {
-                    readFailed = true;
                     throw leaf.readFailure(e);
                 }
             }

@@ -122,11 +122,11 @@ public final class FilterAdaptation {
         for (Expression conjunct : filterConjuncts) {
             Expression result = referencesAny(conjunct, unpushableColumnNames)
                 ? UNKNOWN_SENTINEL
-                : adaptExpression(conjunct, fileColumnNames, fileColumnTypes);
+                : adaptExpression(conjunct, fileColumnNames, fileColumnTypes, false);
             if (result == UNKNOWN_SENTINEL) {
                 continue; // nothing can be assumed about this conjunct for this file, so push none of it
             }
-            if (result == null || result == FALSE_SENTINEL) {
+            if (result == null || result == FALSE_SENTINEL || result == FALSE_OR_UNKNOWN_SENTINEL) {
                 return List.of();
             }
             if (result != TRUE_SENTINEL) {
@@ -149,6 +149,17 @@ public final class FilterAdaptation {
      * {@code TRUE} whereas {@code NOT(UNKNOWN)} remains {@code UNKNOWN}.
      */
     private static final Expression FALSE_SENTINEL = new Literal(Source.EMPTY, Boolean.FALSE, DataType.BOOLEAN);
+
+    /**
+     * Sentinel value indicating an expression whose row values are restricted to SQL {@code FALSE} or
+     * {@code UNKNOWN} (never {@code TRUE} on this file — e.g. {@code missing = 1 AND a = 1}, which
+     * evaluates to {@code FALSE} when {@code a != 1} and {@code UNKNOWN} when {@code a == 1}).
+     * At top-level {@code WHERE} or in a positive {@code OR} arm it cannot admit any row, just like
+     * {@code null} ({@code UNKNOWN}). Unlike {@code null}, its negation {@code NOT(...)} can be
+     * {@code TRUE} on rows where the inner expression is {@code FALSE}, so enclosing {@code NOT}
+     * must treat it as {@link #UNKNOWN_SENTINEL} rather than collapsing it away.
+     */
+    private static final Expression FALSE_OR_UNKNOWN_SENTINEL = new Literal(Source.EMPTY, Boolean.FALSE, DataType.BOOLEAN);
 
     /**
      * An expression whose value for this file is neither known true nor known false, so no answer may be assumed for it
@@ -174,7 +185,12 @@ public final class FilterAdaptation {
      * @return the adapted expression, {@link #TRUE_SENTINEL} if always true, {@link #UNKNOWN_SENTINEL}
      *         if it cannot safely be pushed, or {@code null} if always false/unknown for a missing column
      */
-    private static Expression adaptExpression(Expression expr, Set<String> fileColumnNames, Map<String, DataType> fileColumnTypes) {
+    private static Expression adaptExpression(
+        Expression expr,
+        Set<String> fileColumnNames,
+        Map<String, DataType> fileColumnTypes,
+        boolean underNot
+    ) {
         if (expr instanceof BinaryComparison bc) {
             return adaptComparison(bc, fileColumnNames, fileColumnTypes);
         }
@@ -211,16 +227,13 @@ public final class FilterAdaptation {
             return fileColumnNames.contains(mvColumn) && fileColumnTypes.containsKey(mvColumn) == false ? expr : UNKNOWN_SENTINEL;
         }
         if (expr instanceof And and) {
-            Expression left = adaptExpression(and.left(), fileColumnNames, fileColumnTypes);
-            Expression right = adaptExpression(and.right(), fileColumnNames, fileColumnTypes);
+            Expression left = adaptExpression(and.left(), fileColumnNames, fileColumnTypes, underNot);
+            Expression right = adaptExpression(and.right(), fileColumnNames, fileColumnTypes, underNot);
             if (left == UNKNOWN_SENTINEL || right == UNKNOWN_SENTINEL) {
                 return UNKNOWN_SENTINEL;
             }
             if (left == FALSE_SENTINEL || right == FALSE_SENTINEL) {
                 return FALSE_SENTINEL;
-            }
-            if (left == null || right == null) {
-                return null;
             }
             if (left == TRUE_SENTINEL) {
                 return right;
@@ -228,30 +241,47 @@ public final class FilterAdaptation {
             if (right == TRUE_SENTINEL) {
                 return left;
             }
+            if (left == null && right == null) {
+                return null;
+            }
+            if (left == null || left == FALSE_OR_UNKNOWN_SENTINEL || right == null || right == FALSE_OR_UNKNOWN_SENTINEL) {
+                // UNKNOWN AND runtime (or FALSE_OR_UNKNOWN AND anything non-TRUE/non-FALSE) is FALSE when the
+                // runtime side is FALSE and UNKNOWN otherwise; under NOT it can become TRUE, so keep it distinct
+                // from pure UNKNOWN (null).
+                return FALSE_OR_UNKNOWN_SENTINEL;
+            }
             if (left == and.left() && right == and.right()) {
                 return expr;
             }
             return new And(and.source(), left, right);
         }
         if (expr instanceof Or or) {
-            Expression left = adaptExpression(or.left(), fileColumnNames, fileColumnTypes);
-            Expression right = adaptExpression(or.right(), fileColumnNames, fileColumnTypes);
+            Expression left = adaptExpression(or.left(), fileColumnNames, fileColumnTypes, underNot);
+            Expression right = adaptExpression(or.right(), fileColumnNames, fileColumnTypes, underNot);
             if (left == UNKNOWN_SENTINEL || right == UNKNOWN_SENTINEL) {
                 return UNKNOWN_SENTINEL;
             }
             if (left == TRUE_SENTINEL || right == TRUE_SENTINEL) {
                 return TRUE_SENTINEL;
             }
-            boolean leftFalseOrUnknown = left == null || left == FALSE_SENTINEL;
-            boolean rightFalseOrUnknown = right == null || right == FALSE_SENTINEL;
-            if (leftFalseOrUnknown && rightFalseOrUnknown) {
-                return (left == FALSE_SENTINEL && right == FALSE_SENTINEL) ? FALSE_SENTINEL : null;
-            }
-            if (leftFalseOrUnknown) {
+            if (left == FALSE_SENTINEL) {
                 return right;
             }
-            if (rightFalseOrUnknown) {
+            if (right == FALSE_SENTINEL) {
                 return left;
+            }
+            boolean leftNonTrue = left == null || left == FALSE_OR_UNKNOWN_SENTINEL;
+            boolean rightNonTrue = right == null || right == FALSE_OR_UNKNOWN_SENTINEL;
+            if (leftNonTrue && rightNonTrue) {
+                return (left == null || right == null) ? null : FALSE_OR_UNKNOWN_SENTINEL;
+            }
+            if (leftNonTrue || rightNonTrue) {
+                if (underNot) {
+                    // Under NOT, dropping an UNKNOWN / FALSE_OR_UNKNOWN arm flips NOT(UNKNOWN OR FALSE) = UNKNOWN
+                    // to NOT(FALSE) = TRUE, or drops NOT(FALSE OR FALSE) = TRUE; decline simplification.
+                    return UNKNOWN_SENTINEL;
+                }
+                return leftNonTrue ? right : left;
             }
             if (left == or.left() && right == or.right()) {
                 return expr;
@@ -259,8 +289,8 @@ public final class FilterAdaptation {
             return new Or(or.source(), left, right);
         }
         if (expr instanceof Not not) {
-            Expression child = adaptExpression(not.field(), fileColumnNames, fileColumnTypes);
-            if (child == UNKNOWN_SENTINEL) {
+            Expression child = adaptExpression(not.field(), fileColumnNames, fileColumnTypes, true);
+            if (child == UNKNOWN_SENTINEL || child == FALSE_OR_UNKNOWN_SENTINEL) {
                 return UNKNOWN_SENTINEL;
             }
             if (child == FALSE_SENTINEL) {

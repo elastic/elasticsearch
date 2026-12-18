@@ -429,7 +429,10 @@ public class PushStatsToExternalSource extends PhysicalOptimizerRules.Parameteri
             // Opaque pushedFilter alone: cannot prove coverage.
             return null;
         }
-        FilterPushdownSupport support = formatReader.filterPushdownSupport();
+        FilterPushdownSupport baseSupport = formatReader.filterPushdownSupport();
+        FilterPushdownSupport support = baseSupport != null
+            ? baseSupport.withMultivaluedColumns(externalExec.multivaluedColumnNames())
+            : null;
         if (support == null) {
             return null;
         }

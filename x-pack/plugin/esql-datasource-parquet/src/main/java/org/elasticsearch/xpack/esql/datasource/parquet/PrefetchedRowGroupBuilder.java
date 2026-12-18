@@ -27,6 +27,7 @@ import org.apache.parquet.format.Util;
 import org.apache.parquet.format.converter.ParquetMetadataConverter;
 import org.apache.parquet.hadoop.metadata.BlockMetaData;
 import org.apache.parquet.hadoop.metadata.ColumnChunkMetaData;
+import org.apache.parquet.hadoop.metadata.ColumnPath;
 import org.apache.parquet.internal.column.columnindex.OffsetIndex;
 import org.apache.parquet.schema.MessageType;
 import org.apache.parquet.schema.PrimitiveType;
@@ -133,9 +134,9 @@ final class PrefetchedRowGroupBuilder {
         if (prefetchedChunks == null) {
             throw new IllegalArgumentException("prefetchedChunks must not be null");
         }
-        Map<String, ColumnDescriptor> descriptorsByPath = new HashMap<>();
+        Map<ColumnPath, ColumnDescriptor> descriptorsByPath = new HashMap<>();
         for (ColumnDescriptor desc : projectedSchema.getColumns()) {
-            descriptorsByPath.put(String.join(".", desc.getPath()), desc);
+            descriptorsByPath.put(ColumnPath.get(desc.getPath()), desc);
         }
 
         Map<ColumnDescriptor, PrefetchedPageReader> readers = new HashMap<>();
@@ -159,7 +160,7 @@ final class PrefetchedRowGroupBuilder {
                             + "]"
                     );
                 }
-                ColumnDescriptor descriptor = descriptorsByPath.get(path);
+                ColumnDescriptor descriptor = descriptorsByPath.get(column.getPath());
                 if (descriptor == null) {
                     continue;
                 }
@@ -176,7 +177,9 @@ final class PrefetchedRowGroupBuilder {
                         e
                     );
                 }
-                OffsetIndex offsetIndex = preloadedMetadata != null ? preloadedMetadata.getOffsetIndex(rowGroupOrdinal, path) : null;
+                OffsetIndex offsetIndex = preloadedMetadata != null
+                    ? preloadedMetadata.getOffsetIndex(rowGroupOrdinal, column.getPath())
+                    : null;
 
                 PrefetchedSource source = new PrefetchedSource(prefetchedChunks, rowGroupOrdinal);
                 PrimitiveType primitiveType = descriptor.getPrimitiveType();

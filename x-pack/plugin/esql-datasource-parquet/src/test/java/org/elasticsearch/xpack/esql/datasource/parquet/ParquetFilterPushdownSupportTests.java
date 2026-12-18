@@ -1746,6 +1746,33 @@ public class ParquetFilterPushdownSupportTests extends ESTestCase {
         assertEquals(FilterPushdownSupport.Pushability.RECHECK, ParquetFilterPushdownSupport.canPushForNested(scalarEq));
     }
 
+    public void testMultivaluedColumnsExcludedFromYesPromotion() {
+        Attribute id = attr("id", DataType.LONG);
+        Attribute tags = attr("tags", DataType.KEYWORD);
+        Expression flatEq = new Equals(Source.EMPTY, id, longLit(1L), null);
+        Expression mvEq = new Equals(Source.EMPTY, tags, keywordLit("x"), null);
+        Expression mvNotEq = new Not(Source.EMPTY, mvEq);
+        Expression mvIn = new In(Source.EMPTY, tags, List.of(keywordLit("x"), keywordLit("y")));
+        Expression mvLike = new WildcardLike(Source.EMPTY, tags, new WildcardPattern("x*"));
+        Expression mvNotLike = new Not(Source.EMPTY, mvLike);
+        Expression mvStartsWith = new StartsWith(Source.EMPTY, tags, keywordLit("x"));
+        Expression mixedAnd = new And(Source.EMPTY, flatEq, mvEq);
+
+        FilterPushdownSupport mvSupport = new ParquetFilterPushdownSupport().withMultivaluedColumns(Set.of("tags"));
+        assertEquals(FilterPushdownSupport.Pushability.YES, mvSupport.canPush(flatEq));
+        for (Expression expr : List.of(mvEq, mvNotEq, mvIn, mvLike, mvNotLike, mvStartsWith, mixedAnd)) {
+            assertEquals(
+                "Expected RECHECK for MV column predicate " + expr,
+                FilterPushdownSupport.Pushability.RECHECK,
+                mvSupport.canPush(expr)
+            );
+        }
+
+        FilterPushdownSupport.PushdownResult res = mvSupport.pushFilters(List.of(flatEq, mvEq, mvLike));
+        assertTrue(res.hasPushedFilter());
+        assertEquals(List.of(mvEq, mvLike), res.remainder());
+    }
+
     // --- helpers ---
 
     private static Attribute attr(String name, DataType type) {

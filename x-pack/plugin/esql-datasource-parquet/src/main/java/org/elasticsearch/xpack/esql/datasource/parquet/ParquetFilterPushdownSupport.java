@@ -39,6 +39,7 @@ import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.Not
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Set;
 import java.util.function.Predicate;
 
 import static org.elasticsearch.xpack.esql.expression.Foldables.literalValueOf;
@@ -90,6 +91,24 @@ public class ParquetFilterPushdownSupport implements FilterPushdownSupport {
 
     private static final Logger logger = LogManager.getLogger(ParquetFilterPushdownSupport.class);
 
+    private final Set<String> multivaluedColumns;
+
+    public ParquetFilterPushdownSupport() {
+        this(Set.of());
+    }
+
+    ParquetFilterPushdownSupport(Set<String> multivaluedColumns) {
+        this.multivaluedColumns = multivaluedColumns == null || multivaluedColumns.isEmpty() ? Set.of() : Set.copyOf(multivaluedColumns);
+    }
+
+    @Override
+    public FilterPushdownSupport withMultivaluedColumns(Set<String> multivaluedColumns) {
+        if (multivaluedColumns == null || multivaluedColumns.isEmpty()) {
+            return this.multivaluedColumns.isEmpty() ? this : new ParquetFilterPushdownSupport();
+        }
+        return new ParquetFilterPushdownSupport(multivaluedColumns);
+    }
+
     static final Predicate<DataType> TYPE_SUPPORTED = dt -> dt == DataType.INTEGER
         || dt == DataType.LONG
         || dt == DataType.UNSIGNED_LONG
@@ -112,7 +131,7 @@ public class ParquetFilterPushdownSupport implements FilterPushdownSupport {
             // Rewrite only the pushed side so late-mat / FilterPredicate see column-typed bounds.
             // Remainder keeps the original expression — FilterExec re-checks the user's predicate.
             Expression rewritten = PushdownLiteralConversion.rewrite(filter);
-            Pushability p = pushabilityOfRewritten(rewritten);
+            Pushability p = pushabilityOfRewritten(rewritten, multivaluedColumns);
             if (p == Pushability.YES) {
                 pushed.add(rewritten);
             } else if (p == Pushability.RECHECK) {
@@ -133,20 +152,29 @@ public class ParquetFilterPushdownSupport implements FilterPushdownSupport {
             filters.size(),
             remainder.size()
         );
-        return new PushdownResult(new ParquetPushedExpressions(pushed), pushed, remainder);
+        return new PushdownResult(new ParquetPushedExpressions(pushed, multivaluedColumns), pushed, remainder);
     }
 
     @Override
     public Pushability canPush(Expression expr) {
-        return pushabilityOfRewritten(PushdownLiteralConversion.rewrite(expr));
+        return pushabilityOfRewritten(PushdownLiteralConversion.rewrite(expr), multivaluedColumns);
     }
 
     /** Pushability for an expression that has already been through {@link PushdownLiteralConversion#rewrite}. */
     static Pushability pushabilityOfRewritten(Expression expr) {
+        return pushabilityOfRewritten(expr, Set.of());
+    }
+
+    /**
+     * Pushability for an already-rewritten expression, excluding predicates that reference known
+     * physically multivalued / {@code LIST}-backed columns from {@link Pushability#YES} promotion
+     * so {@code FilterExec} stays in the plan and preserves ES|QL multi-value warnings.
+     */
+    static Pushability pushabilityOfRewritten(Expression expr, Set<String> multivaluedColumns) {
         if (canConvert(expr) == false) {
             return Pushability.NO;
         }
-        if (isFullyEvaluable(expr) == false) {
+        if (isFullyEvaluable(expr) == false || referencesAnyColumn(expr, multivaluedColumns)) {
             return Pushability.RECHECK;
         }
         // YES requires the late-mat evaluator to be exactly equivalent to FilterExec for this
@@ -158,6 +186,10 @@ public class ParquetFilterPushdownSupport implements FilterPushdownSupport {
         // per query at plan time, and the result is cached for runtime via the evaluator's
         // own per-instance cache (different cache, same cost class).
         return canCompileAllPatterns(expr) ? Pushability.YES : Pushability.RECHECK;
+    }
+
+    private static boolean referencesAnyColumn(Expression expr, Set<String> columns) {
+        return columns.isEmpty() == false && expr.references().stream().anyMatch(a -> columns.contains(a.name()));
     }
 
     /**

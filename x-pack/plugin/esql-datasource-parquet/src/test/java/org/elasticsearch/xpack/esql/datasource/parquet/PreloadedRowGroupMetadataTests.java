@@ -2241,4 +2241,87 @@ public class PreloadedRowGroupMetadataTests extends ESTestCase {
         drain(q);
         assertTrue(s.openedBuffers.get() == s.closeCalls.get() && b.getUsed() == 0L && w.used() == 0L);
     }
+
+    /**
+     * Regression pin for colliding literal top-level {@code ["a.b"]} and nested {@code ["a", "b"]}
+     * leaves: when the literal field exists in the schema, its absent index must not fall through
+     * to {@code ["a", "b"]}, and independent indexes must stay distinct under {@link ColumnPath}.
+     */
+    public void testCollidingLiteralDottedAndNestedIndexesStayIndependent() {
+        MessageType collidingSchema = Types.buildMessage()
+            .required(PrimitiveType.PrimitiveTypeName.INT64)
+            .named("a.b")
+            .requiredGroup()
+            .required(PrimitiveType.PrimitiveTypeName.INT64)
+            .named("b")
+            .named("a")
+            .named("colliding");
+
+        ColumnPath literalPath = ColumnPath.get("a.b");
+        ColumnPath nestedPath = ColumnPath.get("a", "b");
+
+        OffsetIndex literalOi = ParquetMetadataConverter.fromParquetOffsetIndex(
+            new org.apache.parquet.format.OffsetIndex(List.of(new PageLocation(100, 32, 0), new PageLocation(132, 32, 50)))
+        );
+        OffsetIndex nestedOi = ParquetMetadataConverter.fromParquetOffsetIndex(
+            new org.apache.parquet.format.OffsetIndex(List.of(new PageLocation(500, 64, 0), new PageLocation(564, 64, 100)))
+        );
+        ColumnIndex literalCi = org.apache.parquet.internal.column.columnindex.ColumnIndexBuilder.build(
+            Types.required(PrimitiveType.PrimitiveTypeName.INT64).named("a.b"),
+            org.apache.parquet.internal.column.columnindex.BoundaryOrder.ASCENDING,
+            List.of(false),
+            List.of(0L),
+            List.of(ByteBuffer.allocate(8).putLong(1L).flip()),
+            List.of(ByteBuffer.allocate(8).putLong(10L).flip())
+        );
+        ColumnIndex nestedCi = org.apache.parquet.internal.column.columnindex.ColumnIndexBuilder.build(
+            Types.required(PrimitiveType.PrimitiveTypeName.INT64).named("b"),
+            org.apache.parquet.internal.column.columnindex.BoundaryOrder.ASCENDING,
+            List.of(false),
+            List.of(0L),
+            List.of(ByteBuffer.allocate(8).putLong(100L).flip()),
+            List.of(ByteBuffer.allocate(8).putLong(200L).flip())
+        );
+
+        // Literal a.b has NO indexes while nested ["a", "b"] DOES: string lookup must not fall through.
+        PreloadedRowGroupMetadata absentLiteral = new PreloadedRowGroupMetadata(
+            Map.of(PreloadedRowGroupMetadata.key(0, nestedPath), nestedCi),
+            Map.of(PreloadedRowGroupMetadata.key(0, nestedPath), nestedOi),
+            collidingSchema
+        );
+        assertNull(absentLiteral.getOffsetIndex(0, "a.b"));
+        assertNull(absentLiteral.getOffsetIndex(0, literalPath));
+        assertSame(nestedOi, absentLiteral.getOffsetIndex(0, nestedPath));
+        assertNull(absentLiteral.getColumnIndex(0, "a.b"));
+        assertNull(absentLiteral.getColumnIndex(0, literalPath));
+        assertSame(nestedCi, absentLiteral.getColumnIndex(0, nestedPath));
+
+        // Both have independent indexes: ColumnPath and String lookups return their exact leaf index.
+        PreloadedRowGroupMetadata bothPresent = new PreloadedRowGroupMetadata(
+            Map.of(PreloadedRowGroupMetadata.key(0, literalPath), literalCi, PreloadedRowGroupMetadata.key(0, nestedPath), nestedCi),
+            Map.of(PreloadedRowGroupMetadata.key(0, literalPath), literalOi, PreloadedRowGroupMetadata.key(0, nestedPath), nestedOi),
+            collidingSchema
+        );
+        assertSame(literalOi, bothPresent.getOffsetIndex(0, "a.b"));
+        assertSame(literalOi, bothPresent.getOffsetIndex(0, literalPath));
+        assertSame(nestedOi, bothPresent.getOffsetIndex(0, nestedPath));
+        assertSame(literalCi, bothPresent.getColumnIndex(0, "a.b"));
+        assertSame(literalCi, bothPresent.getColumnIndex(0, literalPath));
+        assertSame(nestedCi, bothPresent.getColumnIndex(0, nestedPath));
+
+        // Non-colliding schema (only nested ["a", "b"]): dot-string lookup still resolves nested index.
+        MessageType nestedOnlySchema = Types.buildMessage()
+            .requiredGroup()
+            .required(PrimitiveType.PrimitiveTypeName.INT64)
+            .named("b")
+            .named("a")
+            .named("nested_only");
+        PreloadedRowGroupMetadata nestedOnly = new PreloadedRowGroupMetadata(
+            Map.of(PreloadedRowGroupMetadata.key(0, nestedPath), nestedCi),
+            Map.of(PreloadedRowGroupMetadata.key(0, nestedPath), nestedOi),
+            nestedOnlySchema
+        );
+        assertSame(nestedOi, nestedOnly.getOffsetIndex(0, "a.b"));
+        assertSame(nestedCi, nestedOnly.getColumnIndex(0, "a.b"));
+    }
 }

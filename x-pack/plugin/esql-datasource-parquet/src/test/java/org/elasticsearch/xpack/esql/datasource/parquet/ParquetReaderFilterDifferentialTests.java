@@ -68,6 +68,7 @@ import org.elasticsearch.xpack.esql.datasources.ExternalSliceQueue;
 import org.elasticsearch.xpack.esql.datasources.FileSplit;
 import org.elasticsearch.xpack.esql.datasources.PhysicalNames;
 import org.elasticsearch.xpack.esql.datasources.SchemaReconciliation;
+import org.elasticsearch.xpack.esql.datasources.SourceStatisticsSerializer;
 import org.elasticsearch.xpack.esql.datasources.cache.ExternalSourceCacheSettings;
 import org.elasticsearch.xpack.esql.datasources.cache.FooterByteCache;
 import org.elasticsearch.xpack.esql.datasources.pushdown.PatternPrefixBound;
@@ -5677,5 +5678,488 @@ public class ParquetReaderFilterDifferentialTests extends ESTestCase {
             }
         }
         assertEquals(List.of(200L, 201L, 202L, 203L, 204L), firstFive);
+    }
+
+    /**
+     * Regression pin for narrowed {@code readSchema} (e.g. {@link ParquetPreWarmReleaseTests}):
+     * when {@code FormatReadContext#readSchema()} lists only projected columns and omits a
+     * physical predicate column that exists in the Parquet file, {@code buildProjectedAttributes}
+     * must still resolve it from the file schema so {@code missingColumnMask} does not mistake
+     * an unprojected physical column for a missing column (yielding 0 rows) and the reader still
+     * enforces it.
+     */
+    public void testExactYesUnprojectedPredicateColumnWithNarrowReadSchema() throws IOException {
+        MessageType schema = Types.buildMessage()
+            .required(PrimitiveType.PrimitiveTypeName.INT64)
+            .named("id")
+            .required(PrimitiveType.PrimitiveTypeName.BINARY)
+            .as(LogicalTypeAnnotation.stringType())
+            .named("tag")
+            .named("narrow_schema");
+
+        // Rows 200..209 have tag="target"; rows 210..219 have tag="other" (both satisfy id >= 205).
+        byte[] bytes = writeMultiGroupRawIpParquet(
+            schema,
+            100,
+            4096,
+            300,
+            (i, g) -> { g.add("tag", (i >= 200 && i < 210) ? "target" : "other"); }
+        );
+
+        ReferenceAttribute idAttr = new ReferenceAttribute(Source.EMPTY, "id", DataType.LONG);
+        ReferenceAttribute tagAttr = new ReferenceAttribute(Source.EMPTY, "tag", DataType.KEYWORD);
+        Expression filter = and(
+            new GreaterThanOrEqual(Source.EMPTY, idAttr, new Literal(Source.EMPTY, 205L, DataType.LONG), null),
+            eq(tagAttr, "target", DataType.KEYWORD)
+        );
+
+        ParquetFilterPushdownSupport support = new ParquetFilterPushdownSupport();
+        assertEquals(FilterPushdownSupport.Pushability.YES, support.canPush(filter));
+        FilterPushdownSupport.PushdownResult push = support.pushFilters(List.of(filter));
+        assertTrue(push.remainder().isEmpty());
+
+        ParquetFormatReader reader = new ParquetFormatReader(blockFactory, true).withPushedFilter(push.pushedFilter());
+        // Narrow readSchema lists only [id], omitting physical column [tag].
+        FormatReadContext narrowCtx = FormatReadContext.builder()
+            .readSchema(ExternalSchema.fieldsOf(List.of(idAttr)))
+            .projectedColumns(List.of("id"))
+            .errorPolicy(ErrorPolicy.STRICT)
+            .informationalWarningSink(w -> {})
+            .batchSize(READ_BATCH_SIZE)
+            .build();
+        List<Long> ids = new ArrayList<>();
+        try (CloseableIterator<Page> iter = reader.read(inMemoryStorageObject(bytes), narrowCtx)) {
+            while (iter.hasNext()) {
+                Page page = iter.next();
+                try {
+                    for (int i = 0; i < page.getPositionCount(); i++) {
+                        ids.add(((LongBlock) page.getBlock(0)).getLong(i));
+                    }
+                } finally {
+                    page.releaseBlocks();
+                }
+            }
+        }
+        assertEquals(List.of(205L, 206L, 207L, 208L, 209L), ids);
+    }
+
+    /**
+     * Regression pin for narrow {@code readSchema} + widened predicate type (t39 P2 #1):
+     * physical {@code INT32 x} with a {@code LONG} predicate {@code x >= 2147483648L} and narrow
+     * {@code readSchema = [id]}. Falling back to physical {@code INTEGER} decodes {@code x} into
+     * an {@code IntBlock} where {@code literal.intValue()} wraps {@code 2147483648L} to
+     * {@code Integer.MIN_VALUE} and admits every row; preserving the predicate's {@code LONG}
+     * type decodes {@code x} into a {@code LongBlock} and matches 0 rows.
+     */
+    public void testExactYesWidenedLongPredicateOnNarrowInt32ColumnWithNarrowReadSchema() throws IOException {
+        MessageType schema = Types.buildMessage()
+            .required(PrimitiveType.PrimitiveTypeName.INT64)
+            .named("id")
+            .required(PrimitiveType.PrimitiveTypeName.INT32)
+            .named("x")
+            .named("narrow_widened_schema");
+
+        byte[] bytes = writeMultiGroupRawIpParquet(schema, 5, 4096, 5, (i, g) -> { g.add("x", i); });
+
+        ReferenceAttribute idAttr = new ReferenceAttribute(Source.EMPTY, "id", DataType.LONG);
+        ReferenceAttribute xLongAttr = new ReferenceAttribute(Source.EMPTY, "x", DataType.LONG);
+        ParquetFilterPushdownSupport support = new ParquetFilterPushdownSupport();
+
+        Expression geWrap = new GreaterThanOrEqual(Source.EMPTY, xLongAttr, new Literal(Source.EMPTY, 2147483648L, DataType.LONG), null);
+        assertEquals(FilterPushdownSupport.Pushability.YES, support.canPush(geWrap));
+        FilterPushdownSupport.PushdownResult gePush = support.pushFilters(List.of(geWrap));
+        assertTrue(gePush.remainder().isEmpty());
+
+        FormatReadContext narrowCtx = FormatReadContext.builder()
+            .readSchema(ExternalSchema.fieldsOf(List.of(idAttr)))
+            .projectedColumns(List.of("id"))
+            .errorPolicy(ErrorPolicy.STRICT)
+            .informationalWarningSink(w -> {})
+            .batchSize(READ_BATCH_SIZE)
+            .build();
+
+        ParquetFormatReader geReader = new ParquetFormatReader(blockFactory, true).withPushedFilter(gePush.pushedFilter());
+        assertEquals(List.of(), readLongColumn(geReader, bytes, narrowCtx));
+
+        Expression ltWrap = new LessThan(Source.EMPTY, xLongAttr, new Literal(Source.EMPTY, 2147483648L, DataType.LONG), null);
+        FilterPushdownSupport.PushdownResult ltPush = support.pushFilters(List.of(ltWrap));
+        ParquetFormatReader ltReader = new ParquetFormatReader(blockFactory, true).withPushedFilter(ltPush.pushedFilter());
+        assertEquals(List.of(0L, 1L, 2L, 3L, 4L), readLongColumn(ltReader, bytes, narrowCtx));
+    }
+
+    /**
+     * Regression pin for narrow {@code readSchema} + literal-top-level vs STRUCT dotted collision
+     * (t39 P2 #2): literal top-level {@code LONG a.b} must always take precedence over
+     * {@code STRUCT a { KEYWORD b }} regardless of footer field order.
+     */
+    public void testExactYesLiteralTopLevelWinsOverStructCollisionWithNarrowReadSchema() throws IOException {
+        for (boolean structFirst : new boolean[] { false, true }) {
+            MessageType schema = structFirst
+                ? Types.buildMessage()
+                    .required(PrimitiveType.PrimitiveTypeName.INT64)
+                    .named("id")
+                    .requiredGroup()
+                    .required(PrimitiveType.PrimitiveTypeName.BINARY)
+                    .as(LogicalTypeAnnotation.stringType())
+                    .named("b")
+                    .named("a")
+                    .required(PrimitiveType.PrimitiveTypeName.INT64)
+                    .named("a.b")
+                    .named("collision_schema_true")
+                : Types.buildMessage()
+                    .required(PrimitiveType.PrimitiveTypeName.INT64)
+                    .named("id")
+                    .required(PrimitiveType.PrimitiveTypeName.INT64)
+                    .named("a.b")
+                    .requiredGroup()
+                    .required(PrimitiveType.PrimitiveTypeName.BINARY)
+                    .as(LogicalTypeAnnotation.stringType())
+                    .named("b")
+                    .named("a")
+                    .named("collision_schema_false");
+
+            byte[] bytes = writeMultiGroupRawIpParquet(schema, 4, 4096, 4, (i, g) -> {
+                g.add("a.b", 100L + i);
+                g.addGroup("a").add("b", "k" + i);
+            });
+
+            ReferenceAttribute idAttr = new ReferenceAttribute(Source.EMPTY, "id", DataType.LONG);
+            ReferenceAttribute abLongAttr = new ReferenceAttribute(Source.EMPTY, "a.b", DataType.LONG);
+            ReferenceAttribute abKeywordAttr = new ReferenceAttribute(Source.EMPTY, "a.b", DataType.KEYWORD);
+            ParquetFilterPushdownSupport support = new ParquetFilterPushdownSupport();
+
+            FormatReadContext narrowCtx = FormatReadContext.builder()
+                .readSchema(ExternalSchema.fieldsOf(List.of(idAttr)))
+                .projectedColumns(List.of("id"))
+                .errorPolicy(ErrorPolicy.STRICT)
+                .informationalWarningSink(w -> {})
+                .batchSize(READ_BATCH_SIZE)
+                .build();
+
+            Expression matchTopLevel = eq(abLongAttr, 102L, DataType.LONG);
+            FilterPushdownSupport.PushdownResult longPush = support.pushFilters(List.of(matchTopLevel));
+            assertTrue(longPush.remainder().isEmpty());
+            ParquetFormatReader longReader = new ParquetFormatReader(blockFactory, true).withPushedFilter(longPush.pushedFilter());
+            assertEquals("structFirst=" + structFirst, List.of(2L), readLongColumn(longReader, bytes, narrowCtx));
+
+            // Keyword predicate against winning top-level LONG a.b must null-fill via validatePlannerTypesAgainstFile,
+            // never falling through to STRUCT a.b.
+            Expression mismatchStruct = eq(abKeywordAttr, "k2", DataType.KEYWORD);
+            FilterPushdownSupport.PushdownResult kwPush = support.pushFilters(List.of(mismatchStruct));
+            assertTrue(kwPush.remainder().isEmpty());
+            ParquetFormatReader kwReader = new ParquetFormatReader(blockFactory, true).withPushedFilter(kwPush.pushedFilter());
+            assertEquals("structFirst=" + structFirst, List.of(), readLongColumn(kwReader, bytes, narrowCtx));
+        }
+    }
+
+    /**
+     * Regression pin for Libra 4983190475: {@code ParquetFormatReader#metadata} stamps
+     * {@code LIST}-backed columns in {@code sourceMetadata}, {@link ParquetFilterPushdownSupport}
+     * keeps single-value predicates on those columns at {@link FilterPushdownSupport.Pushability#RECHECK},
+     * and {@link ParquetPushedExpressions} preserves multivalued rows so {@code FilterExec} emits
+     * the standard ES|QL multi-value warning while still evaluating non-MV companion conjuncts.
+     */
+    public void testListColumnScalarPredicateKeepsMultivaluedRowsForRecheck() throws IOException {
+        MessageType mvSchema = Types.buildMessage()
+            .required(PrimitiveType.PrimitiveTypeName.INT64)
+            .named("id")
+            .optionalGroup()
+            .as(LogicalTypeAnnotation.listType())
+            .repeatedGroup()
+            .optional(PrimitiveType.PrimitiveTypeName.INT32)
+            .named("element")
+            .named("list")
+            .named("v")
+            .optionalGroup()
+            .as(LogicalTypeAnnotation.listType())
+            .repeatedGroup()
+            .optional(PrimitiveType.PrimitiveTypeName.BINARY)
+            .as(LogicalTypeAnnotation.stringType())
+            .named("element")
+            .named("list")
+            .named("tags")
+            .named("mv_warning_schema");
+
+        byte[] bytes = writeMvParquet(mvSchema);
+        ParquetFormatReader baseReader = new ParquetFormatReader(blockFactory, true);
+        SourceMetadata metadata = baseReader.metadata(inMemoryStorageObject(bytes));
+        Set<String> mvCols = SourceStatisticsSerializer.multivaluedColumnNames(metadata.sourceMetadata());
+        assertEquals(Set.of("v", "tags"), mvCols);
+
+        ReferenceAttribute tagsAttr = attr("tags", DataType.KEYWORD);
+        Expression eqTags = eq(tagsAttr, "Manager", DataType.KEYWORD);
+        FilterPushdownSupport support = baseReader.filterPushdownSupport().withMultivaluedColumns(mvCols);
+        assertEquals(FilterPushdownSupport.Pushability.RECHECK, support.canPush(eqTags));
+        FilterPushdownSupport.PushdownResult push = support.pushFilters(List.of(eqTags));
+        assertEquals(List.of(eqTags), push.remainder());
+
+        ParquetFormatReader reader = baseReader.withPushedFilter(push.pushedFilter());
+        Set<Long> actualIds = new TreeSet<>();
+        try (CloseableIterator<Page> iter = reader.read(inMemoryStorageObject(bytes), FormatReadContext.of(null, READ_BATCH_SIZE))) {
+            while (iter.hasNext()) {
+                Page page = iter.next();
+                try {
+                    LongBlock idBlock = (LongBlock) page.getBlock(0);
+                    for (int i = 0; i < page.getPositionCount(); i++) {
+                        actualIds.add(idBlock.getLong(i));
+                    }
+                } finally {
+                    page.releaseBlocks();
+                }
+            }
+        }
+        // Row 1 (tags=["Architect","Senior X"]) must NOT be dropped inside the reader so FilterExec
+        // observes getValueCount(1) == 2 and emits "single-value function encountered multi-value".
+        assertTrue("Multivalued row 1 must reach FilterExec", actualIds.contains(1L));
+        assertEquals(Set.of(0L, 1L, 2L, 3L), actualIds);
+    }
+
+    /**
+     * Regression pin for colliding literal top-level {@code ["a.b"]} and nested {@code ["a", "b"]}
+     * leaves in {@link OptimizedParquetColumnIterator}: projection-only page skipping and
+     * {@code allProjectionPagesPresent} must resolve each column's {@code OffsetIndex} by
+     * {@code ColumnPath} rather than dot-string fallback.
+     */
+    public void testCollidingProjectionOffsetIndexesUseExactColumnPath() throws IOException {
+        for (boolean structFirst : new boolean[] { false, true }) {
+            MessageType schema = structFirst
+                ? Types.buildMessage()
+                    .required(PrimitiveType.PrimitiveTypeName.INT64)
+                    .named("id")
+                    .requiredGroup()
+                    .required(PrimitiveType.PrimitiveTypeName.BINARY)
+                    .as(LogicalTypeAnnotation.stringType())
+                    .named("b")
+                    .named("a")
+                    .required(PrimitiveType.PrimitiveTypeName.INT64)
+                    .named("a.b")
+                    .named("colliding_proj_true")
+                : Types.buildMessage()
+                    .required(PrimitiveType.PrimitiveTypeName.INT64)
+                    .named("id")
+                    .required(PrimitiveType.PrimitiveTypeName.INT64)
+                    .named("a.b")
+                    .requiredGroup()
+                    .required(PrimitiveType.PrimitiveTypeName.BINARY)
+                    .as(LogicalTypeAnnotation.stringType())
+                    .named("b")
+                    .named("a")
+                    .named("colliding_proj_false");
+
+            // 400 rows in 1 row group with pageRowCountLimit=100 -> 4+ data pages per column and
+            // distinct OffsetIndex layouts between literal ["a.b"] (INT64) and nested ["a", "b"] (STRING).
+            byte[] bytes = writeMultiGroupRawIpParquet(schema, 400, 128, 400, (i, g) -> {
+                g.add("a.b", 10_000L + i);
+                g.addGroup("a").add("b", "nested-value-" + i + "-" + "x".repeat(i % 24));
+            });
+
+            // Verify both colliding columns have OffsetIndex references in the footer.
+            try (
+                ParquetFileReader fileReader = ParquetFileReader.open(
+                    new ParquetStorageObjectAdapter(asyncCapableStorageObject(bytes), footerByteCache, NoopCircuitBreaker.INSTANCE),
+                    PlainParquetReadOptions.builder(new PlainCompressionCodecFactory()).build()
+                )
+            ) {
+                for (ColumnChunkMetaData col : fileReader.getRowGroups().get(0).getColumns()) {
+                    assertNotNull("Expected OffsetIndex reference for " + col.getPath(), col.getOffsetIndexReference());
+                }
+            }
+
+            ReferenceAttribute idAttr = new ReferenceAttribute(Source.EMPTY, "id", DataType.LONG);
+            ReferenceAttribute abLongAttr = new ReferenceAttribute(Source.EMPTY, "a.b", DataType.LONG);
+            Expression idFilter = eq(idAttr, 350L, DataType.LONG);
+            FilterPushdownSupport.PushdownResult push = new ParquetFilterPushdownSupport().pushFilters(List.of(idFilter));
+            assertTrue(push.remainder().isEmpty());
+
+            ParquetFormatReader reader = new ParquetFormatReader(blockFactory, true).withPushedFilter(push.pushedFilter());
+            FormatReadContext ctx = FormatReadContext.builder()
+                .readSchema(ExternalSchema.fieldsOf(List.of(idAttr, abLongAttr)))
+                .projectedColumns(List.of("id", "a.b"))
+                .errorPolicy(ErrorPolicy.STRICT)
+                .informationalWarningSink(w -> {})
+                .batchSize(READ_BATCH_SIZE)
+                .build();
+
+            List<Long> ids = new ArrayList<>();
+            List<Long> abs = new ArrayList<>();
+            try (CloseableIterator<Page> iter = reader.read(asyncCapableStorageObject(bytes), ctx)) {
+                while (iter.hasNext()) {
+                    Page page = iter.next();
+                    try {
+                        LongBlock idBlock = (LongBlock) page.getBlock(0);
+                        LongBlock abBlock = (LongBlock) page.getBlock(1);
+                        for (int i = 0; i < page.getPositionCount(); i++) {
+                            ids.add(idBlock.getLong(i));
+                            abs.add(abBlock.getLong(i));
+                        }
+                    } finally {
+                        page.releaseBlocks();
+                    }
+                }
+            }
+            assertEquals("structFirst=" + structFirst, List.of(350L), ids);
+            assertEquals("structFirst=" + structFirst, List.of(10_350L), abs);
+        }
+    }
+
+    /**
+     * Regression pin for t39 P2 #2: under {@code FIRST_FILE_WINS} where an earlier scalar anchor
+     * keeps {@code WHERE tags == "x"} (and {@code WHERE NOT (tags == "x")}) at {@code Pushability.YES},
+     * reading a follower file whose actual footer has {@code LIST<STRING> tags} must emit
+     * {@link ParquetPushedExpressions#MULTI_VALUE_WARNING} through {@code informationalWarningSink}
+     * while matching unpushed {@code FilterExec} row survival (both positive and negated 3VL).
+     * When {@code tags} is in {@code recheckMultivaluedColumns} or when rows have only single-element
+     * lists, the reader must stay silent.
+     */
+    public void testFirstFileWinsScalarAnchorListFollowerEmitsMultiValueWarningAndMatchesFilterExec() throws IOException {
+        MessageType listSchema = Types.buildMessage()
+            .required(PrimitiveType.PrimitiveTypeName.INT64)
+            .named("id")
+            .optionalGroup()
+            .as(LogicalTypeAnnotation.listType())
+            .repeatedGroup()
+            .optional(PrimitiveType.PrimitiveTypeName.BINARY)
+            .as(LogicalTypeAnnotation.stringType())
+            .named("element")
+            .named("list")
+            .named("tags")
+            .named("list_follower");
+
+        ByteArrayOutputStream mvOut = new ByteArrayOutputStream();
+        SimpleGroupFactory mvFactory = new SimpleGroupFactory(listSchema);
+        try (
+            ParquetWriter<Group> writer = ExampleParquetWriter.builder(outputFile(mvOut))
+                .withConf(new PlainParquetConfiguration())
+                .withType(listSchema)
+                .withCompressionCodec(CompressionCodecName.UNCOMPRESSED)
+                .build()
+        ) {
+            // Row 1: ["x"] (single-element match)
+            Group r1 = mvFactory.newGroup();
+            r1.add("id", 1L);
+            r1.addGroup("tags").addGroup("list").add("element", "x");
+            writer.write(r1);
+
+            // Row 2: ["x", "y"] (multivalued -> 3VL NULL, MUST emit MV warning, dropped by == AND NOT(==))
+            Group r2 = mvFactory.newGroup();
+            r2.add("id", 2L);
+            Group t2 = r2.addGroup("tags");
+            t2.addGroup("list").add("element", "x");
+            t2.addGroup("list").add("element", "y");
+            writer.write(r2);
+
+            // Row 3: ["z"] (single-element mismatch -> FALSE for ==, TRUE for NOT(==))
+            Group r3 = mvFactory.newGroup();
+            r3.add("id", 3L);
+            r3.addGroup("tags").addGroup("list").add("element", "z");
+            writer.write(r3);
+
+            // Row 4: [] (empty list -> 3VL NULL, dropped by == AND NOT(==))
+            Group r4 = mvFactory.newGroup();
+            r4.add("id", 4L);
+            r4.addGroup("tags");
+            writer.write(r4);
+        }
+        byte[] mvBytes = mvOut.toByteArray();
+
+        // Single-element-only LIST file: no multivalued rows -> must NOT emit MV warning.
+        ByteArrayOutputStream singleOnlyOut = new ByteArrayOutputStream();
+        try (
+            ParquetWriter<Group> writer = ExampleParquetWriter.builder(outputFile(singleOnlyOut))
+                .withConf(new PlainParquetConfiguration())
+                .withType(listSchema)
+                .withCompressionCodec(CompressionCodecName.UNCOMPRESSED)
+                .build()
+        ) {
+            Group r1 = mvFactory.newGroup();
+            r1.add("id", 10L);
+            r1.addGroup("tags").addGroup("list").add("element", "x");
+            writer.write(r1);
+        }
+        byte[] singleOnlyBytes = singleOnlyOut.toByteArray();
+
+        ReferenceAttribute idAttr = attr("id", DataType.LONG);
+        ReferenceAttribute tagsAttr = attr("tags", DataType.KEYWORD);
+        Expression eqTags = eq(tagsAttr, "x", DataType.KEYWORD);
+        Expression notEqTags = not(eqTags);
+
+        // Simulate FIRST_FILE_WINS scalar anchor: FilterPushdownSupport has NO multivalued columns -> YES!
+        ParquetFilterPushdownSupport yesSupport = new ParquetFilterPushdownSupport();
+        assertEquals(FilterPushdownSupport.Pushability.YES, yesSupport.canPush(eqTags));
+        assertEquals(FilterPushdownSupport.Pushability.YES, yesSupport.canPush(notEqTags));
+
+        FilterPushdownSupport.PushdownResult eqPush = yesSupport.pushFilters(List.of(eqTags));
+        assertTrue(eqPush.remainder().isEmpty());
+        FilterPushdownSupport.PushdownResult notEqPush = yesSupport.pushFilters(List.of(notEqTags));
+        assertTrue(notEqPush.remainder().isEmpty());
+
+        ParquetFormatReader eqReader = new ParquetFormatReader(blockFactory, true).withPushedFilter(eqPush.pushedFilter());
+        ParquetFormatReader notEqReader = new ParquetFormatReader(blockFactory, true).withPushedFilter(notEqPush.pushedFilter());
+
+        List<String> eqWarnings = new ArrayList<>();
+        FormatReadContext eqCtx = FormatReadContext.builder()
+            .readSchema(ExternalSchema.fieldsOf(List.of(idAttr, tagsAttr)))
+            .projectedColumns(List.of("id"))
+            .errorPolicy(ErrorPolicy.LENIENT)
+            .informationalWarningSink(eqWarnings::add)
+            .batchSize(READ_BATCH_SIZE)
+            .build();
+        assertEquals(List.of(1L), readLongColumn(eqReader, mvBytes, eqCtx));
+        assertEquals(List.of(ParquetPushedExpressions.MULTI_VALUE_WARNING), eqWarnings);
+
+        List<String> notEqWarnings = new ArrayList<>();
+        FormatReadContext notEqCtx = FormatReadContext.builder()
+            .readSchema(ExternalSchema.fieldsOf(List.of(idAttr, tagsAttr)))
+            .projectedColumns(List.of("id"))
+            .errorPolicy(ErrorPolicy.LENIENT)
+            .informationalWarningSink(notEqWarnings::add)
+            .batchSize(READ_BATCH_SIZE)
+            .build();
+        assertEquals(List.of(3L), readLongColumn(notEqReader, mvBytes, notEqCtx));
+        assertEquals(List.of(ParquetPushedExpressions.MULTI_VALUE_WARNING), notEqWarnings);
+
+        // Single-element-only LIST rows: no MV warning emitted.
+        List<String> singleOnlyWarnings = new ArrayList<>();
+        FormatReadContext singleOnlyCtx = FormatReadContext.builder()
+            .readSchema(ExternalSchema.fieldsOf(List.of(idAttr, tagsAttr)))
+            .projectedColumns(List.of("id"))
+            .errorPolicy(ErrorPolicy.LENIENT)
+            .informationalWarningSink(singleOnlyWarnings::add)
+            .batchSize(READ_BATCH_SIZE)
+            .build();
+        assertEquals(List.of(10L), readLongColumn(eqReader, singleOnlyBytes, singleOnlyCtx));
+        assertTrue(singleOnlyWarnings.isEmpty());
+
+        // Known LIST column (RECHECK): reader preserves multivalued row for FilterExec and stays silent.
+        FilterPushdownSupport recheckSupport = yesSupport.withMultivaluedColumns(Set.of("tags"));
+        FilterPushdownSupport.PushdownResult recheckPush = recheckSupport.pushFilters(List.of(eqTags));
+        ParquetFormatReader recheckReader = new ParquetFormatReader(blockFactory, true).withPushedFilter(recheckPush.pushedFilter());
+        List<String> recheckWarnings = new ArrayList<>();
+        FormatReadContext recheckCtx = FormatReadContext.builder()
+            .readSchema(ExternalSchema.fieldsOf(List.of(idAttr, tagsAttr)))
+            .projectedColumns(List.of("id", "tags"))
+            .errorPolicy(ErrorPolicy.LENIENT)
+            .informationalWarningSink(recheckWarnings::add)
+            .batchSize(READ_BATCH_SIZE)
+            .build();
+        assertEquals(List.of(1L, 2L, 3L, 4L), readLongColumn(recheckReader, mvBytes, recheckCtx));
+        assertTrue(recheckWarnings.isEmpty());
+    }
+
+    private static List<Long> readLongColumn(ParquetFormatReader reader, byte[] bytes, FormatReadContext ctx) throws IOException {
+        List<Long> ids = new ArrayList<>();
+        try (CloseableIterator<Page> iter = reader.read(inMemoryStorageObject(bytes), ctx)) {
+            while (iter.hasNext()) {
+                Page page = iter.next();
+                try {
+                    for (int i = 0; i < page.getPositionCount(); i++) {
+                        ids.add(((LongBlock) page.getBlock(0)).getLong(i));
+                    }
+                } finally {
+                    page.releaseBlocks();
+                }
+            }
+        }
+        return ids;
     }
 }

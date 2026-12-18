@@ -1724,7 +1724,7 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
                     // FilterExec via castConjuncts, so exclude them here.
                     Set<String> castColumns = mapping.castColumnNames(queryDataSchema);
                     List<Expression> yesConjuncts = pushedExpressions.stream()
-                        .filter(e -> pushdownSupport.canPush(e) == FilterPushdownSupport.Pushability.YES)
+                        .filter(e -> pushdownSupport.canPush(physicalForCanPush(e)) == FilterPushdownSupport.Pushability.YES)
                         .filter(e -> castColumns.isEmpty() || e.references().stream().noneMatch(r -> castColumns.contains(r.name())))
                         .toList();
                     reader = applyPushedFilter(yesConjuncts);
@@ -1743,6 +1743,13 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
      * returns a reader variant carrying the resulting pushed filter, or one with no filter when
      * nothing pushes. Shared by both branches of {@link #readerForMapping}.
      */
+    private Expression physicalForCanPush(Expression logicalExpr) {
+        if (renames.isEmpty()) {
+            return logicalExpr;
+        }
+        return PhysicalNames.translateExpressionNames(List.of(logicalExpr), renames).get(0);
+    }
+
     private FormatReader applyPushedFilter(List<Expression> logicalExprs) {
         if (logicalExprs.isEmpty()) {
             return formatReader.withPushedFilter(null);

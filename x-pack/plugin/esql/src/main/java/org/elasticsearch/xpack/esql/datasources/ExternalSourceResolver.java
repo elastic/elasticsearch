@@ -3225,6 +3225,16 @@ public class ExternalSourceResolver {
                         buildUnifiedMetadata(firstMeta, unifiedSchema, config, aggregatedStats),
                         datasetFormat
                     );
+                    Set<String> unionMultivalued = new LinkedHashSet<>();
+                    for (SourceMetadata meta : allMetadata.values()) {
+                        unionMultivalued.addAll(SourceStatisticsSerializer.multivaluedColumnNames(meta.sourceMetadata()));
+                    }
+                    if (unionMultivalued.isEmpty() == false) {
+                        extMetadata = replaceSourceMetadata(
+                            extMetadata,
+                            SourceStatisticsSerializer.stampMultivaluedColumns(extMetadata.sourceMetadata(), unionMultivalued)
+                        );
+                    }
 
                     // Mirror the FFW invariants: file count enables canSkipSplitDiscovery. Partial-stats
                     // marking is gated on fileCount > 1 (a genuine single-file glob has no other file missing
@@ -5382,7 +5392,7 @@ public class ExternalSourceResolver {
         rejectDeclaredMappingViolations(singletonList.partitionMetadata(), declaredMapping);
         long mtimeMillis = meta.mtimeMillis();
         String version = meta.version();
-        rejectStrictColumnarUncoercibleTypes(
+        Set<String> multivaluedColumns = rejectStrictColumnarUncoercibleTypes(
             sourceType,
             provider,
             storageIdentity,
@@ -5404,7 +5414,8 @@ public class ExternalSourceResolver {
             logicalSchema,
             sourceType,
             mtimeMillis,
-            version
+            version,
+            multivaluedColumns
         );
         PartitionMetadata partitionMetadata = singletonList.partitionMetadata();
         if (partitionMetadata != null && partitionMetadata.isEmpty() == false) {
@@ -5487,7 +5498,8 @@ public class ExternalSourceResolver {
         List<DatasetField> logicalSchema,
         String sourceType,
         long mtimeMillis,
-        @Nullable String version
+        @Nullable String version,
+        Set<String> multivaluedColumns
     ) throws Exception {
         if (isCacheable(provider) && FILE_TYPED_FORMATS.contains(sourceType) == false && warmsRowCountSafely(sourceType, config)) {
             SchemaCacheKey schemaKey = SchemaCacheKey.build(
@@ -5538,7 +5550,15 @@ public class ExternalSourceResolver {
             return replaceSourceMetadata(full, rowCountOnlyStats(full.sourceMetadata()));
         }
         return wrapAsExternalSourceMetadata(
-            new SimpleSourceMetadata(logicalSchema, sourceType, path),
+            new SimpleSourceMetadata(
+                logicalSchema,
+                sourceType,
+                path,
+                null,
+                null,
+                SourceStatisticsSerializer.stampMultivaluedColumns(Map.of(), multivaluedColumns),
+                null
+            ),
             config,
             declaredReadSpecOf(declaredMapping)
         );
@@ -5707,8 +5727,8 @@ public class ExternalSourceResolver {
             // throws, never alters the schema, and every query that reads rows still runs it. The footer read is
             // async: this may be running on a listing thread, which must not block on a read that pool also serves.
             final PartitionMetadata finalPartitionMetadata = partitionMetadata;
-            ActionListener<Void> footerChecked = ActionListener.wrap(
-                ignored -> finishStrictMultiFile(
+            ActionListener<Set<String>> footerChecked = ActionListener.wrap(
+                multivaluedColumns -> finishStrictMultiFile(
                     listing,
                     path,
                     config,
@@ -5716,12 +5736,13 @@ public class ExternalSourceResolver {
                     sourceType,
                     logicalSchema,
                     finalPartitionMetadata,
+                    multivaluedColumns,
                     listener
                 ),
                 listener::onFailure
             );
             if (demand.isSchemaDiscovery()) {
-                footerChecked.onResponse(null);
+                footerChecked.onResponse(Set.of());
             } else {
                 rejectStrictColumnarUncoercibleTypesAsync(
                     sourceType,
@@ -5749,11 +5770,20 @@ public class ExternalSourceResolver {
         String sourceType,
         List<DatasetField> logicalSchema,
         @Nullable PartitionMetadata partitionMetadata,
+        Set<String> multivaluedColumns,
         ActionListener<ExternalSourceResolution.ResolvedSource> listener
     ) {
         try {
             ExternalSourceMetadata extMetadata = wrapAsExternalSourceMetadata(
-                new SimpleSourceMetadata(logicalSchema, sourceType, path),
+                new SimpleSourceMetadata(
+                    logicalSchema,
+                    sourceType,
+                    path,
+                    null,
+                    null,
+                    SourceStatisticsSerializer.stampMultivaluedColumns(Map.of(), multivaluedColumns),
+                    null
+                ),
                 config,
                 declaredReadSpecOf(declaredMapping)
             );
@@ -5905,15 +5935,21 @@ public class ExternalSourceResolver {
         ListingHint anchorHint,
         Map<String, Object> config,
         DatasetMapping declaredMapping,
-        ActionListener<Void> listener
+        ActionListener<Set<String>> listener
     ) {
         if (sourceType == null || FILE_TYPED_FORMATS.contains(sourceType) == false || declaredMapping.mappings() == null) {
-            listener.onResponse(null);
+            listener.onResponse(Set.of());
             return;
         }
         ActionListener<SourceMetadata> checked = ActionListener.wrap(metadata -> {
             rejectUncoercibleFileTypedRetypes(metadata.schema(), sourceType, declaredMapping);
-            listener.onResponse(null);
+            Map<String, String> physicalToLogical = PhysicalNames.inverse(declaredReadSpecOf(declaredMapping).renames());
+            listener.onResponse(
+                SourceStatisticsSerializer.rekeyMultivaluedColumns(
+                    SourceStatisticsSerializer.multivaluedColumnNames(metadata.sourceMetadata()),
+                    physicalToLogical
+                )
+            );
         }, listener::onFailure);
         Map<String, Object> probeConfig = declaredProbeConfig(sourceType, config);
         if (isCacheable(provider)) {
@@ -5934,7 +5970,7 @@ public class ExternalSourceResolver {
      * either a working read-time coercion or an actionable resolution error. No-op for text formats, which parse into
      * the declared type.
      */
-    private void rejectStrictColumnarUncoercibleTypes(
+    private Set<String> rejectStrictColumnarUncoercibleTypes(
         String sourceType,
         StorageProvider provider,
         String storageIdentity,
@@ -5949,13 +5985,18 @@ public class ExternalSourceResolver {
         // throws, so the null branch is defensive-only today; it is kept so a future null-returning resolution path
         // cannot silently NPE on Set.contains(null) and resurrect the earlier NPE-wrapped-500.
         if (sourceType == null || FILE_TYPED_FORMATS.contains(sourceType) == false || declaredMapping.mappings() == null) {
-            return;
+            return Set.of();
         }
         Map<String, Object> probeConfig = declaredProbeConfig(sourceType, config);
-        List<DatasetField> physicalSchema = (isCacheable(provider)
+        SourceMetadata metadata = isCacheable(provider)
             ? cachedResolveSingleSource(anchor, anchorMtime, anchorVersion, storageIdentity, secretIdentity, probeConfig)
-            : resolveSingleSource(anchor.toString(), probeConfig)).schema();
-        rejectUncoercibleFileTypedRetypes(physicalSchema, sourceType, declaredMapping);
+            : resolveSingleSource(anchor.toString(), probeConfig);
+        rejectUncoercibleFileTypedRetypes(metadata.schema(), sourceType, declaredMapping);
+        Map<String, String> physicalToLogical = PhysicalNames.inverse(declaredReadSpecOf(declaredMapping).renames());
+        return SourceStatisticsSerializer.rekeyMultivaluedColumns(
+            SourceStatisticsSerializer.multivaluedColumnNames(metadata.sourceMetadata()),
+            physicalToLogical
+        );
     }
 
     /**

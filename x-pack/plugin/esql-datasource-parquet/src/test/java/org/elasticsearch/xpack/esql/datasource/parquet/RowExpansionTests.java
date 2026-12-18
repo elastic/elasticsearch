@@ -16,7 +16,7 @@ import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import java.util.List;
 import java.util.function.Function;
 
-/** The calls of a row group's expansion that find a damaged list, each on hand-built pages. */
+/** The calls of a row group's expansion that find a damaged list, each on hand-built pages, and what the expansion asks of the read. */
 public class RowExpansionTests extends ListReadTestCase {
 
     private static final String PREFIX = "Failed to expand [items] at row group [1] in file ["
@@ -53,6 +53,15 @@ public class RowExpansionTests extends ListReadTestCase {
             ListExpansionException e = expectThrows(ListExpansionException.class, () -> rows.nextBatch(16, 1));
             assertEquals(PREFIX + "[items.x] has more than the [1] rows of the row group after row [100]", e.getMessage());
         }
+    }
+
+    /**
+     * Today's behaviour, not the goal. An expansion needs every page of a row group, because row ranges do not select list
+     * entries. So an expanding read skips no page by row range, and never takes the two-phase decode that reads the filter's
+     * columns first.
+     */
+    public void testNeedsEveryPage() {
+        assertTrue(expansion().needsEveryPage());
     }
 
     private RowExpansion expansion() {

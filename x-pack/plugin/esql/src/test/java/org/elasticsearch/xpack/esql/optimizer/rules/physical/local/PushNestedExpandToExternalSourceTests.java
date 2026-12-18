@@ -7,6 +7,7 @@
 
 package org.elasticsearch.xpack.esql.optimizer.rules.physical.local;
 
+import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.TransportVersion;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.operator.CloseableIterator;
@@ -29,6 +30,7 @@ import org.elasticsearch.xpack.esql.datasources.FileMetadataColumns;
 import org.elasticsearch.xpack.esql.datasources.FormatReaderRegistry;
 import org.elasticsearch.xpack.esql.datasources.SourceStatisticsSerializer;
 import org.elasticsearch.xpack.esql.datasources.spi.AggregatePushdownSupport;
+import org.elasticsearch.xpack.esql.datasources.spi.ColumnExtractorAware;
 import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.ExpansionRequest;
 import org.elasticsearch.xpack.esql.datasources.spi.FilterPushdownSupport;
@@ -39,6 +41,8 @@ import org.elasticsearch.xpack.esql.datasources.spi.RowPositionStrategy;
 import org.elasticsearch.xpack.esql.datasources.spi.SourceMetadata;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageObject;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.Count;
+import org.elasticsearch.xpack.esql.expression.function.aggregate.Max;
+import org.elasticsearch.xpack.esql.expression.function.aggregate.Min;
 import org.elasticsearch.xpack.esql.expression.predicate.nulls.IsNotNull;
 import org.elasticsearch.xpack.esql.io.stream.PlanStreamOutput;
 import org.elasticsearch.xpack.esql.optimizer.AbstractLogicalPlanOptimizerTests;
@@ -54,6 +58,7 @@ import org.elasticsearch.xpack.esql.plan.physical.DatasetNestedExpandExec;
 import org.elasticsearch.xpack.esql.plan.physical.DissectExec;
 import org.elasticsearch.xpack.esql.plan.physical.EvalExec;
 import org.elasticsearch.xpack.esql.plan.physical.ExchangeExec;
+import org.elasticsearch.xpack.esql.plan.physical.ExternalFieldExtractExec;
 import org.elasticsearch.xpack.esql.plan.physical.ExternalSourceExec;
 import org.elasticsearch.xpack.esql.plan.physical.FilterExec;
 import org.elasticsearch.xpack.esql.plan.physical.FragmentExec;
@@ -553,6 +558,78 @@ public class PushNestedExpandToExternalSourceTests extends AbstractLogicalPlanOp
     }
 
     /**
+     * A filter on the file column {@code id} OR the element field {@code items.qty} needs both sides of the expansion, so it
+     * stays above the scan and nothing reaches the reader.
+     */
+    public void testParentOrChildFilterIsNotPushed() {
+        PhysicalPlan plan = localPlan(analyze("FROM ds | NESTED_EXPAND items | WHERE id == \"1\" OR items.qty > 1 | KEEP id, items.sku"));
+        assertMoved(plan);
+        FilterExec above = plan.collect(FilterExec.class).getFirst();
+        assertThat(names(above.references().stream().toList()), containsInAnyOrder("id", "items.qty"));
+        ExternalSourceExec scan = as(above.child(), ExternalSourceExec.class);
+        assertThat(scan.pushedExpressions(), empty());
+        assertNull(scan.pushedFilter());
+    }
+
+    /**
+     * Today's behaviour, not the goal. Without the expansion a Top-N reads only its sort key from the file and the other
+     * columns later, for the rows it keeps. Over the expansion it reads every column up front: the rule that defers the
+     * reads runs before the expansion moves into the scan, and it stops at the expansion.
+     */
+    public void testTopNReadsEveryColumnUpFrontOverTheExpansion() {
+        FormatReaderRegistry lateReading = registry(new LateReadingReader());
+
+        PhysicalPlan direct = nodePlan(coordinatorPlan(analyze("FROM ds | SORT id | LIMIT 3")), lateReading);
+        assertThat(direct.collect(ExternalFieldExtractExec.class), hasSize(1));
+
+        PhysicalPlan expanding = nodePlan(coordinatorPlan(analyze("FROM ds | NESTED_EXPAND items | SORT id | LIMIT 3")), lateReading);
+        assertMoved(expanding);
+        assertThat(expanding.collect(ExternalFieldExtractExec.class), empty());
+    }
+
+    /**
+     * Today's behaviour. The Top-N over the groups of an aggregate is planned on the coordinator only, so a node's plan has no
+     * Top-N above its aggregate and its scan gets no hint, with or without the expansion. The rule that gives the hint stops
+     * at the expansion too, which {@code PushTopNIntoExternalSourceTests} checks on a plan built by hand.
+     */
+    public void testGroupedTopNHintIsNotGivenOnANode() {
+        PhysicalPlan direct = localPlan(analyze("FROM ds | STATS c = COUNT(*) BY id | SORT id | LIMIT 2"));
+        assertNull(scan(direct).pushedTopN());
+
+        PhysicalPlan expanding = localPlan(analyze("FROM ds | NESTED_EXPAND items | STATS c = COUNT(*) BY id | SORT id | LIMIT 2"));
+        assertMoved(expanding);
+        assertNull(scan(expanding).pushedTopN());
+    }
+
+    /**
+     * Today's behaviour, not the goal. The smallest and largest {@code id} of the element rows are those of the file rows,
+     * because every file row gives at least one element row. The file statistics could answer them, but over the expansion
+     * the coordinator does not ask: it only takes an aggregate right above the relation.
+     */
+    public void testParentMinMaxOverTheExpansionIsNotAnsweredFromStatistics() {
+        FormatReaderRegistry statistics = registry(new MinMaxReader());
+        Map<String, Object> idStatistics = Map.of(
+            SourceStatisticsSerializer.STATS_ROW_COUNT,
+            100L,
+            SourceStatisticsSerializer.columnMinKey("id"),
+            new BytesRef("1"),
+            SourceStatisticsSerializer.columnMaxKey("id"),
+            new BytesRef("3"),
+            SourceStatisticsSerializer.columnNullCountKey("id"),
+            0L
+        );
+
+        PhysicalPlan direct = coordinatorPlan(analyze("FROM ds | STATS mn = MIN(id), mx = MAX(id)"), idStatistics);
+        assertTrue(ComputeService.canSkipSplitDiscovery(direct, statistics));
+
+        PhysicalPlan expanding = coordinatorPlan(analyze("FROM ds | NESTED_EXPAND items | STATS mn = MIN(id), mx = MAX(id)"), idStatistics);
+        assertFalse(ComputeService.canSkipSplitDiscovery(expanding, statistics));
+        PhysicalPlan node = nodePlan(expanding, statistics);
+        assertThat(node.collect(LocalSourceExec.class), empty());
+        assertThat(expanded(scan(node)).name(), equalTo("items"));
+    }
+
+    /**
      * When view boundaries are not kept, the analyzer collapses a view over one dataset to the dataset. So the expansion
      * moves as it would without the view.
      */
@@ -657,12 +734,17 @@ public class PushNestedExpandToExternalSourceTests extends AbstractLogicalPlanOp
      * too. The relation gets file statistics that hold its row count.
      */
     private PhysicalPlan coordinatorPlan(LogicalPlan analyzed) {
+        return coordinatorPlan(analyzed, Map.of(SourceStatisticsSerializer.STATS_ROW_COUNT, 100L));
+    }
+
+    /** Like {@link #coordinatorPlan(LogicalPlan)}, with these file statistics. */
+    private PhysicalPlan coordinatorPlan(LogicalPlan analyzed, Map<String, Object> statistics) {
         LogicalPlan withStatistics = optimizeUnverified(analyzed).transformUp(
             ExternalRelation.class,
             r -> new ExternalRelation(
                 r.source(),
                 r.sourcePath(),
-                withRowCount(r.metadata()),
+                withStatistics(r.metadata(), statistics),
                 r.output(),
                 r.fileList(),
                 r.schemaMap(),
@@ -674,7 +756,7 @@ public class PushNestedExpandToExternalSourceTests extends AbstractLogicalPlanOp
         return new Mapper().map(new Versioned<>(withStatistics, version()));
     }
 
-    private static SourceMetadata withRowCount(SourceMetadata metadata) {
+    private static SourceMetadata withStatistics(SourceMetadata metadata, Map<String, Object> statistics) {
         return new SourceMetadata() {
             @Override
             public List<DatasetField> schema() {
@@ -693,7 +775,7 @@ public class PushNestedExpandToExternalSourceTests extends AbstractLogicalPlanOp
 
             @Override
             public Map<String, Object> sourceMetadata() {
-                return Map.of(SourceStatisticsSerializer.STATS_ROW_COUNT, 100L);
+                return statistics;
             }
         };
     }
@@ -801,6 +883,19 @@ public class PushNestedExpandToExternalSourceTests extends AbstractLogicalPlanOp
         @Override
         public AggregatePushdownSupport aggregatePushdownSupport() {
             return (aggregates, groupings) -> groupings.isEmpty() && aggregates.stream().allMatch(Count.class::isInstance)
+                ? AggregatePushdownSupport.Pushability.YES
+                : AggregatePushdownSupport.Pushability.NO;
+        }
+    }
+
+    /** Like {@link FilteringReader}, and can read columns late for the rows a Top-N keeps. */
+    private static class LateReadingReader extends FilteringReader implements ColumnExtractorAware {}
+
+    /** Like {@link FilteringReader}, but also answers an ungrouped MIN and MAX from the file statistics. */
+    private static class MinMaxReader extends FilteringReader {
+        @Override
+        public AggregatePushdownSupport aggregatePushdownSupport() {
+            return (aggregates, groupings) -> groupings.isEmpty() && aggregates.stream().allMatch(a -> a instanceof Min || a instanceof Max)
                 ? AggregatePushdownSupport.Pushability.YES
                 : AggregatePushdownSupport.Pushability.NO;
         }

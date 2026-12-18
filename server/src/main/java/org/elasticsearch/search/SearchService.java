@@ -551,33 +551,6 @@ public class SearchService extends AbstractLifecycleComponent implements IndexEv
         CircuitBreakerService circuitBreakerService,
         ExecutorSelector executorSelector,
         OnlinePrewarmingService onlinePrewarmingService,
-        TaskManager taskManager
-    ) {
-        this(
-            clusterService,
-            indicesService,
-            threadPool,
-            scriptService,
-            bigArrays,
-            fetchPhase,
-            circuitBreakerService,
-            executorSelector,
-            onlinePrewarmingService,
-            taskManager,
-            MeterRegistry.NOOP
-        );
-    }
-
-    public SearchService(
-        ClusterService clusterService,
-        IndicesService indicesService,
-        ThreadPool threadPool,
-        ScriptService scriptService,
-        BigArrays bigArrays,
-        FetchPhase fetchPhase,
-        CircuitBreakerService circuitBreakerService,
-        ExecutorSelector executorSelector,
-        OnlinePrewarmingService onlinePrewarmingService,
         TaskManager taskManager,
         MeterRegistry meterRegistry
     ) {

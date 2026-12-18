@@ -21,6 +21,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.is;
+import static org.hamcrest.Matchers.not;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyString;
@@ -31,19 +32,24 @@ import static org.mockito.Mockito.when;
 
 public class DeprecationLoggerTests extends ESTestCase {
 
+    static class LoggerTest {}
+
     public void testMultipleSlowLoggersUseSingleLog4jLogger() {
-        org.apache.logging.log4j.core.LoggerContext context = (org.apache.logging.log4j.core.LoggerContext) LogManager.getContext(false);
+        var firstDeprecationLogger = DeprecationLogger.getLogger(DeprecationLoggerTests.class);
+        var firstLogger = getLogger("org.elasticsearch.deprecation.common.logging.DeprecationLoggerTests");
 
-        DeprecationLogger deprecationLogger = DeprecationLogger.getLogger(DeprecationLoggerTests.class);
-        int numberOfLoggersBefore = context.getLoggers().size();
+        var secondDeprecationLogger = DeprecationLogger.getLogger(LoggerTest.class);
+        var secondLogger = getLogger("org.elasticsearch.deprecation.common.logging.DeprecationLoggerTests.LoggerTest");
 
-        class LoggerTest {}
-        DeprecationLogger deprecationLogger2 = DeprecationLogger.getLogger(LoggerTest.class);
+        assertThat(firstLogger, not(equalTo(secondLogger)));
+    }
 
-        context = (LoggerContext) LogManager.getContext(false);
-        int numberOfLoggersAfter = context.getLoggers().size();
-
-        assertThat(numberOfLoggersAfter, equalTo(numberOfLoggersBefore + 1));
+    private static Logger getLogger(String name) {
+        return ((LoggerContext) LogManager.getContext(false)).getLoggers()
+            .stream()
+            .filter(l -> l.getName().equals(name))
+            .findFirst()
+            .orElseThrow(() -> new AssertionError("logger " + name + " not found"));
     }
 
     public void testLogPermissions() {

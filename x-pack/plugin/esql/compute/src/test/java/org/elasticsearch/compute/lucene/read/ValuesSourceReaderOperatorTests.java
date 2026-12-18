@@ -1749,6 +1749,71 @@ public class ValuesSourceReaderOperatorTests extends OperatorTestCase {
         assertDriverContext(driverContext);
     }
 
+    /**
+     * Two names with an equal load identity read one column: the second name gets the first's block and builds no reader.
+     */
+    public void testSharedIdentityReadsOnce() {
+        ValuesSourceReaderOperatorStatus status = loadTwins("same", "same");
+        assertThat(status.readersBuilt().keySet().stream().filter(k -> k.startsWith("twin:")).toList(), hasSize(0));
+        assertThat(status.readersBuilt().keySet().stream().filter(k -> k.startsWith("long:")).toList(), hasSize(1));
+    }
+
+    /**
+     * Two names with different load identities each read their own column, even if the loaders are alike.
+     */
+    public void testDifferentIdentityReadsTwice() {
+        ValuesSourceReaderOperatorStatus status = loadTwins("one", "two");
+        assertThat(status.readersBuilt().keySet().stream().filter(k -> k.startsWith("twin:")).toList(), hasSize(1));
+        assertThat(status.readersBuilt().keySet().stream().filter(k -> k.startsWith("long:")).toList(), hasSize(1));
+    }
+
+    /**
+     * Loads the {@code long} field as {@code long} and as {@code twin} with the given identities and checks that both
+     * columns have the same values in every page, whether or not the read was shared.
+     */
+    private ValuesSourceReaderOperatorStatus loadTwins(Object longIdentity, Object twinIdentity) {
+        DriverContext driverContext = driverContext();
+        // Single doc pages are always single segment, so each page takes the path that can share.
+        List<Page> input = CannedSourceOperator.collectPages(simpleInput(driverContext, between(10, 50), 10, 1));
+        MappedFieldType ft = mapperService.fieldType("long");
+        Operator load = new ValuesSourceReaderOperator.Factory(
+            ByteSizeValue.ofGb(1),
+            List.of(
+                new ValuesSourceReaderOperator.FieldInfo(
+                    "long",
+                    ElementType.LONG,
+                    false,
+                    (ctx, shardIdx) -> ValuesSourceReaderOperator.load(ft.blockLoader(blContext()), longIdentity)
+                ),
+                new ValuesSourceReaderOperator.FieldInfo(
+                    "twin",
+                    ElementType.LONG,
+                    false,
+                    (ctx, shardIdx) -> ValuesSourceReaderOperator.load(ft.blockLoader(blContext()), twinIdentity)
+                )
+            ),
+            new IndexedByShardIdFromSingleton<>(
+                new ValuesSourceReaderOperator.ShardContext(
+                    reader,
+                    (sourcePaths) -> SourceLoader.FROM_STORED_SOURCE,
+                    STORED_FIELDS_SEQUENTIAL_PROPORTIONS
+                )
+            ),
+            randomBoolean(),
+            0,
+            randomDoubleBetween(0.1, 10.0, true),
+            docSequenceBytesRefFieldThreshold(),
+            () -> 0L
+        ).get(driverContext);
+        List<Page> results = new TestDriverRunner().numThreads(1).builder(driverContext).input(input).run(load);
+        assertThat(results, hasSize(input.size()));
+        for (Page page : results) {
+            assertThat(page.getBlockCount(), equalTo(3));
+            assertThat(page.getBlock(2), equalTo(page.getBlock(1)));
+        }
+        return (ValuesSourceReaderOperatorStatus) load.status();
+    }
+
     public void testSequentialStoredFieldsTooSmall() throws IOException {
         testSequentialStoredFields(false, between(1, ValuesFromSingleReader.SEQUENTIAL_BOUNDARY - 1));
     }

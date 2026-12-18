@@ -69,10 +69,17 @@ public final class LoadAllFromLoad {
         return LOAD_SETTING.matcher(query).replaceAll("$1\"LOAD_ALL\"");
     }
 
+    private static final Set<String> COMMAND_UNSUPPORTED_BY_LOAD_ALL = Set.of(
+        "nested_expand.parentColumnIsNotInTheOutputWhenUnmappedFieldsAreLoaded"
+    );
+
     /** Why the test is not run with {@code LOAD_ALL}, or {@code null} if it is. */
     public static String skipReason(String testId) {
         if (DIFFERS_BY_DESIGN.contains(testId)) {
             return "LOAD_ALL differs from LOAD by design here: it loads the field in the other branches too";
+        }
+        if (COMMAND_UNSUPPORTED_BY_LOAD_ALL.contains(testId)) {
+            return "LOAD_ALL does not support NESTED_EXPAND";
         }
         if (UNSUPPORTED_BY_LOAD_ALL.contains(testId)) {
             return "LOAD_ALL doesn't support DESCRIBE yet";

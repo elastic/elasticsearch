@@ -26,6 +26,7 @@ import org.elasticsearch.xpack.esql.datasources.ExternalSourceResolver;
 import org.elasticsearch.xpack.esql.datasources.ExternalSourceSpec;
 import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.FileList;
+import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedPredicate;
 import org.elasticsearch.xpack.esql.plan.logical.BranchIdentity;
 import org.elasticsearch.xpack.esql.plan.logical.BranchPlan;
 import org.elasticsearch.xpack.esql.plan.logical.DatasetNestedExpand;
@@ -49,9 +50,11 @@ import static org.elasticsearch.xpack.esql.core.type.DataType.DOUBLE;
 import static org.elasticsearch.xpack.esql.core.type.DataType.INTEGER;
 import static org.elasticsearch.xpack.esql.core.type.DataType.KEYWORD;
 import static org.elasticsearch.xpack.esql.core.type.DataType.LONG;
+import static org.elasticsearch.xpack.esql.core.type.DataType.NESTED;
 import static org.elasticsearch.xpack.esql.core.type.DataType.UNSUPPORTED;
 import static org.hamcrest.Matchers.contains;
 import static org.hamcrest.Matchers.containsString;
+import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.endsWith;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.everyItem;
@@ -80,6 +83,7 @@ public class AnalyzerNestedExpandDatasetTests extends AnalyzerTestCase {
     private static final String LOST = "it is not a list of structs, or it comes from a FORK, a JOIN subquery or several sources; "
         + "use NESTED_EXPAND there instead";
     private static final String PATH = "s3://bucket/ds.parquet";
+    private static final TransportVersion NESTED_TYPE = TransportVersion.fromName("esql_nested_data_type");
     private static final DatasetField PARTS = parts();
     private static final DatasetField ITEMS = DatasetField.list(
         "items",
@@ -156,7 +160,7 @@ public class AnalyzerNestedExpandDatasetTests extends AnalyzerTestCase {
         DatasetNestedExpand expand = expand(plan);
         assertThat(names(expand.expanded()), contains("items.dims.w", "items.parts", "items.qty", "items.sku", "items.tags"));
         assertThat(expand.paths(), contains("dims.w", "parts", "qty", "sku", "tags"));
-        assertThat(types(expand.expanded()), contains(DOUBLE, UNSUPPORTED, LONG, KEYWORD, UNSUPPORTED));
+        assertThat(types(expand.expanded()), contains(DOUBLE, NESTED, LONG, KEYWORD, UNSUPPORTED));
         assertThat(expand.expanded().stream().map(Attribute::synthetic).toList(), everyItem(is(false)));
         assertThat(expand.expanded().get(0).getClass(), equalTo(ReferenceAttribute.class));
         assertThat(expand.expanded().get(1), instanceOf(DatasetNestedAttribute.class));
@@ -170,28 +174,118 @@ public class AnalyzerNestedExpandDatasetTests extends AnalyzerTestCase {
         assertThat(expand.expanded().stream().map(Attribute::nullable).toList(), everyItem(equalTo(Nullability.TRUE)));
     }
 
-    /** The command reads the relation's own list column, which like an index's nested field is no column afterwards. */
-    public void testReadsTheListColumnAndDropsIt() {
+    /**
+     * A list of structs is a column of the nested type, as an index's nested parent is, and the result leaves it out. A list of
+     * values or of lists, and a map, stay unsupported columns.
+     */
+    public void testAListOfStructsIsANestedColumnThatTheResultLeavesOut() {
+        LogicalPlan plan = analyze("FROM ds");
+        assertThat(types(relation(plan).output()), contains(KEYWORD, NESTED, NESTED, UNSUPPORTED, UNSUPPORTED, UNSUPPORTED, UNSUPPORTED));
+        assertThat(names(plan.output()), contains("id", "codes", "grid", "attrs", "odd"));
+        assertThat(analyze("FROM ds | KEEP items").output(), is(empty()));
+        assertThat(names(analyze("FROM ds | KEEP id, events").output()), contains("id"));
+    }
+
+    /** The command reads the relation's own list column, which stays a column, as an index's nested parent does. */
+    public void testReadsTheListColumnAndKeepsIt() {
         LogicalPlan plan = analyze("FROM ds | NESTED_EXPAND items");
         DatasetNestedExpand expand = expand(plan);
         Attribute items = relation(plan).output().get(1);
         assertThat(expand.column(), sameInstance(items));
         assertThat(expand.column().field(), sameInstance(ITEMS));
         assertThat(expand.references().stream().toList(), contains(items));
+        assertThat(expand.output(), hasItem(items));
         assertThat(
             names(plan.output()),
-            contains("id", "events", "codes", "grid", "attrs", "odd", "items.dims.w", "items.parts", "items.qty", "items.sku", "items.tags")
+            contains("id", "codes", "grid", "attrs", "odd", "items.dims.w", "items.qty", "items.sku", "items.tags")
         );
         assertThat(names(analyze("FROM ds | NESTED_EXPAND items | KEEP *").output()), equalTo(names(plan.output())));
+        assertThat(analyze("FROM ds | NESTED_EXPAND items | KEEP items").output(), is(empty()));
+        assertThat(names(analyze("FROM ds | NESTED_EXPAND items | DROP items").output()), equalTo(names(plan.output())));
+        for (String tail : List.of("NESTED_EXPAND items | KEEP items", "NESTED_EXPAND items | KEEP id, items, items.sku")) {
+            assertThat(
+                tail,
+                names(analyze("FROM ds | " + tail).output()),
+                equalTo(names(nestedAnalyzer().statement("FROM ne | " + tail).output()))
+            );
+        }
+    }
+
+    /** A list of structs is no value, as an index's nested parent is not: the same queries fail with the same words. */
+    public void testReadingTheListAsAValueFailsAsForAnIndex() {
+        for (String tail : List.of(
+            "WHERE items IS NOT NULL",
+            "EVAL o = items | NESTED_EXPAND items | WHERE o IS NOT NULL",
+            "NESTED_EXPAND items | WHERE items IS NOT NULL",
+            "STATS v = VALUES(items)",
+            "MV_EXPAND items"
+        )) {
+            String index = expectThrows(VerificationException.class, () -> nestedAnalyzer().statement("FROM ne | " + tail)).getMessage();
+            String dataset = expectThrows(VerificationException.class, () -> analyze("FROM ds | " + tail)).getMessage();
+            assertThat(tail, dataset, equalTo(index));
+            assertThat(tail, dataset, containsString("] is a nested collection [items]"));
+        }
+    }
+
+    /** A copy of the list is the list, as for an index, and it keeps the field it was made from. */
+    public void testACopyOfTheListIsTheList() {
+        LogicalPlan plan = analyze("FROM ds | EVAL c = items | NESTED_EXPAND c | KEEP id, c.sku");
+        DatasetNestedExpand expand = expand(plan);
+        assertThat(expand.column().name(), equalTo("c"));
+        assertThat(expand.column().dataType(), equalTo(NESTED));
+        assertThat(expand.column().field(), sameInstance(ITEMS));
+        assertThat(names(plan.output()), contains("id", "c.sku"));
+        AnalyzerNestedExpandTests.assertConsistent(plan);
+        assertThat(analyze("FROM ds | EVAL c = items | KEEP id, c").output(), hasSize(1));
+    }
+
+    /** Whatever name it goes by, a list is expanded once. */
+    public void testAListIsExpandedOnce() {
+        for (String query : List.of(
+            "FROM ds | NESTED_EXPAND items | NESTED_EXPAND items",
+            "FROM ds | NESTED_EXPAND items | EVAL c = items | NESTED_EXPAND c",
+            "FROM ds | NESTED_EXPAND items | RENAME items AS c | NESTED_EXPAND c",
+            "FROM ds | EVAL c = items | NESTED_EXPAND c | NESTED_EXPAND items"
+        )) {
+            String target = query.substring(query.lastIndexOf(' ') + 1);
+            assertError(
+                query,
+                equalTo(
+                    "1:" + (query.lastIndexOf(' ') + 2) + ": NESTED_EXPAND cannot read [" + target + "]: NESTED_EXPAND already expanded it"
+                )
+            );
+        }
+    }
+
+    /** An expansion of the list in an {@code IN} subquery is of the subquery's rows, not of those the outer one reads. */
+    public void testAnExpansionInAnInSubqueryIsOfOtherRows() {
+        LogicalPlan plan = analyze(
+            "FROM ds | WHERE id IN (FROM ds | NESTED_EXPAND items | KEEP id) | NESTED_EXPAND items | KEEP id, items.sku"
+        );
+        assertThat(names(plan.output()), contains("id", "items.sku"));
+        assertThat(plan.collect(DatasetNestedExpand.class), hasSize(2));
+    }
+
+    /** Where a node does not know the nested type, a list of structs is the unsupported column it is on such a node. */
+    public void testAListOfStructsIsUnsupportedWhereANodeDoesNotKnowTheNestedType() {
+        LogicalPlan plan = analyze("FROM ds", NestedPredicate.VERSION);
+        assertThat(types(relation(plan).output()), everyItem(not(equalTo(NESTED))));
+        assertThat(names(plan.output()), contains("id", "items", "events", "codes", "grid", "attrs", "odd"));
+        assertThat(plan.output().get(1).dataType(), equalTo(UNSUPPORTED));
+        LogicalPlan expanded = analyze("FROM ds | NESTED_EXPAND items", NestedPredicate.VERSION);
+        assertThat(expand(expanded).column().field(), sameInstance(ITEMS));
+        assertThat(
+            names(expanded.output()),
+            contains("id", "events", "codes", "grid", "attrs", "odd", "items.dims.w", "items.parts", "items.qty", "items.sku", "items.tags")
+        );
     }
 
     /** These fail for an index as well, at the same place and with the same words. */
     public void testSameErrorsAsAnIndex() {
         for (String tail : List.of(
-            "NESTED_EXPAND items | KEEP items",
-            "NESTED_EXPAND items | DROP items",
             "KEEP id | NESTED_EXPAND items",
             "STATS c = COUNT(*) BY id | NESTED_EXPAND items",
+            "LOOKUP JOIN ne_lookup ON id | NESTED_EXPAND items",
             "NESTED_EXPAND missing"
         )) {
             String index = withoutSuggestions(
@@ -217,10 +311,6 @@ public class AnalyzerNestedExpandDatasetTests extends AnalyzerTestCase {
         assertError(
             "FROM ds | NESTED_EXPAND items | NESTED_EXPAND items.dims",
             equalTo("1:47: NESTED_EXPAND cannot read [items.dims]: it is not a list of structs")
-        );
-        assertError(
-            "FROM ds | NESTED_EXPAND items | NESTED_EXPAND items",
-            equalTo("1:47: NESTED_EXPAND cannot read [items]: it is not a list of structs")
         );
         // Another column has the name since
         assertError(
@@ -286,7 +376,7 @@ public class AnalyzerNestedExpandDatasetTests extends AnalyzerTestCase {
             "RENAME id AS x",
             "WHERE id == \"1\"",
             "SORT id | LIMIT 5",
-            "LOOKUP JOIN ne_lookup ON id"
+            "LOOKUP JOIN ne_lookup_note ON id"
         )) {
             LogicalPlan plan = analyze("FROM ds | " + commands + " | NESTED_EXPAND items | KEEP items.sku");
             assertThat(commands, expand(plan).column().field(), sameInstance(ITEMS));
@@ -309,7 +399,7 @@ public class AnalyzerNestedExpandDatasetTests extends AnalyzerTestCase {
     /** An element column replaces a column that has its name already, as any column a command adds does. */
     public void testElementColumnReplacesAColumnOfItsName() {
         LogicalPlan plan = analyze("FROM ds_dots | NESTED_EXPAND items");
-        assertThat(names(plan.output()), contains("parts", "items.a.b", "items.parts", "items.sku"));
+        assertThat(names(plan.output()), contains("items.a.b", "items.sku"));
         assertThat(plan.output().getLast().dataType(), equalTo(KEYWORD));
 
         assertThat(
@@ -494,8 +584,9 @@ public class AnalyzerNestedExpandDatasetTests extends AnalyzerTestCase {
         return new UnresolvedExternalRelation(r.source(), Literal.keyword(r.source(), PATH), config(dataset), r.metadataFields(), dataset);
     }
 
+    /** Analyzes for nodes that all know the nested type, so that a list of structs is a nested column. */
     private TestAnalyzer nestedAnalyzer() {
-        return AnalyzerNestedExpandTests.nestedAnalyzer(minimumVersionAtLeast(NestedExpand.VERSION));
+        return AnalyzerNestedExpandTests.nestedAnalyzer(minimumVersionAtLeast(NESTED_TYPE));
     }
 
     private void assertError(String query, Matcher<String> message) {

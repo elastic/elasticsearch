@@ -8,6 +8,7 @@
 package org.elasticsearch.xpack.esql.analysis;
 
 import org.apache.lucene.util.BytesRef;
+import org.elasticsearch.Build;
 import org.elasticsearch.TransportVersion;
 import org.elasticsearch.common.logging.HeaderWarning;
 import org.elasticsearch.common.logging.LoggerMessageFormat;
@@ -32,6 +33,7 @@ import org.elasticsearch.xpack.esql.EsqlIllegalArgumentException;
 import org.elasticsearch.xpack.esql.VerificationException;
 import org.elasticsearch.xpack.esql.analysis.AnalyzerRules.ParameterizedAnalyzerRule;
 import org.elasticsearch.xpack.esql.analysis.rules.BindNestedAny;
+import org.elasticsearch.xpack.esql.analysis.rules.CollectionColumnBoundary;
 import org.elasticsearch.xpack.esql.analysis.rules.DetermineUnmappedFieldsToKeep;
 import org.elasticsearch.xpack.esql.analysis.rules.NestedRowChecks;
 import org.elasticsearch.xpack.esql.analysis.rules.ReplaceAnyParams;
@@ -397,6 +399,7 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                 // doesn't type check is given the type error it would have for any value of the parameter.
                 ReplaceAnyParams.lastResort(),
                 new HideNestedScopeFields(),
+                new CollectionColumnBoundary(),
                 new RejectCollisionsPolicyIntoDataStream(),
                 new DropMetadataColumnsFromInto(),
                 new ResolveDescribe(),
@@ -780,9 +783,10 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
      * <p>
      *     Public for testing.
      * </p>
-     * TODO: One path. The parent of nested objects is no column here, and its children are the private nested schema. When
-     * its field is a {@code NestedEsField}, it is a column that a query can name, and the nested commands find it as they
-     * find a dataset's list, see {@code NestedAttribute#of}.
+     * The parent of nested objects is a column of the nested type whose field is a {@code NestedEsField}, which carries its
+     * children, see {@code NestedAttribute#of}.
+     * TODO: One path. The nested commands still read the children of an index from the private nested schema. They should find
+     * the column as they find a dataset's list.
      */
     public static List<Attribute> mappingAsAttributes(Source source, Map<String, EsField> mapping) {
         var list = new ArrayList<Attribute>();
@@ -793,12 +797,20 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
 
     /**
      * The attributes a query plans with for a dataset's columns, one per top-level field, in order: the dataset counterpart
-     * of {@link #mappingAsAttributes}. A list or a map is one attribute, which carries its field.
+     * of {@link #mappingAsAttributes}. A list or a map is one attribute, which carries its field. Each has the type its field has.
      */
     public static List<Attribute> datasetFieldsAsAttributes(Source source, List<DatasetField> fields) {
+        return datasetFieldsAsAttributes(source, fields, false);
+    }
+
+    /**
+     * {@link #datasetFieldsAsAttributes(Source, List)}, where a list of structs is a {@link DataType#NESTED} column if
+     * {@code nestedType}, which is whether every node of the cluster knows that type.
+     */
+    public static List<Attribute> datasetFieldsAsAttributes(Source source, List<DatasetField> fields, boolean nestedType) {
         List<Attribute> attributes = new ArrayList<>(fields.size());
         for (DatasetField field : fields) {
-            attributes.add(datasetFieldAsAttribute(source, field));
+            attributes.add(DatasetNestedAttribute.column(source, field, nestedType));
         }
         return attributes;
     }
@@ -1038,7 +1050,8 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
         @Override
         public LogicalPlan apply(LogicalPlan plan) {
             if (plan.anyMatch(AbstractNestedExpand.class::isInstance) == false
-                && plan.anyMatch(p -> AbstractNestedPredicate.usedBy(p, NestedPredicate.class)) == false) {
+                && plan.anyMatch(p -> AbstractNestedPredicate.usedBy(p, NestedPredicate.class)) == false
+                && CollectionColumnBoundary.readsACollection(plan) == false) {
                 return plan;
             }
             Set<String> hidden = new HashSet<>();
@@ -1144,7 +1157,8 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
             }
 
             var sourceMetadata = resolvedSource.metadata();
-            var attributes = datasetFieldsAsAttributes(plan.source(), sourceMetadata.schema());
+            boolean nestedType = DataType.NESTED.supportedVersion().supportedOn(context.minimumVersion(), Build.current().isSnapshot());
+            var attributes = datasetFieldsAsAttributes(plan.source(), sourceMetadata.schema(), nestedType);
             dropShadowedColumns(attributes, metadata, plan.datasetName(), context);
             attributes.addAll(metadata);
 
@@ -2057,11 +2071,17 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                     "NESTED_EXPAND cannot read [" + name + "] from a LOOKUP JOIN index; that index's documents are not the rows being read"
                 );
             }
-            if (childrenOutput.stream().anyMatch(a -> a.synthetic() == false && a.name().equals(path))) {
+            if (childrenOutput.stream()
+                .anyMatch(a -> a.synthetic() == false && a.name().equals(path) && CollectionColumnBoundary.isMappedParent(a) == false)) {
                 throw nestedExpandError(target, "NESTED_EXPAND cannot use [" + path + "]: a column of that name replaces it here");
             }
             if (collections.stream().anyMatch(parent -> path.startsWith(parent + "."))) {
                 throw nestedExpandError(target, "NESTED_EXPAND supports one nesting level");
+            }
+            // The collection is still found by its mapped name, so its column must still be there under that name: a RENAME or a DROP
+            // of the column takes the collection away too.
+            if (childrenOutput.stream().noneMatch(a -> a.name().equals(path) && CollectionColumnBoundary.isMappedParent(a))) {
+                throw nestedExpandError(target, "NESTED_EXPAND requires a mapped nested field, not [" + name + "]");
             }
             checkNestedExpandReadsInputRows(expand.child(), target, "nested documents");
             List<FieldAttribute> children = new ArrayList<>();
@@ -2139,7 +2159,9 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
 
         /** Whether a list or map of that name went through a plan whose output does not keep its field. */
         private static boolean lostItsField(LogicalPlan plan, String name) {
-            boolean unsupported = plan.output().stream().anyMatch(a -> a.name().equals(name) && a.dataType() == UNSUPPORTED);
+            boolean listOrMap = plan.output()
+                .stream()
+                .anyMatch(a -> a.name().equals(name) && (a.dataType() == UNSUPPORTED || a.dataType() == DataType.NESTED));
             return plan.anyMatch(p -> {
                 if (p instanceof SubqueryJoin == false && (p instanceof MergePlan == false || p.children().size() == 1)) {
                     return false;
@@ -2150,7 +2172,7 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                     .filter(a -> a.name().equals(name))
                     .toList();
                 // A column renamed since is only known by its type
-                return inBranches.isEmpty() ? unsupported : inBranches.stream().anyMatch(DatasetNestedAttribute.class::isInstance);
+                return inBranches.isEmpty() ? listOrMap : inBranches.stream().anyMatch(DatasetNestedAttribute.class::isInstance);
             });
         }
 
@@ -2165,7 +2187,19 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                 throw notAListOfStructs(expand, "");
             }
             // The same field in the same place, both of which a rename keeps: one source may describe two lists with one
-            // field, and a top-level list may be named like the path of a list inside another column
+            // field, and a top-level list may be named like the path of a list inside another column. Only an expansion of the rows
+            // this one reads counts, and not one in an IN subquery or another join's right side
+            if (NestedRowChecks.anyMatchAlongRows(
+                expand.child(),
+                p -> p instanceof DatasetNestedExpand outer
+                    && outer.column().field() == column.field()
+                    && outer.column().fieldPath().equals(column.fieldPath())
+            )) {
+                throw nestedExpandError(
+                    expand.target(),
+                    "NESTED_EXPAND cannot read [" + expand.target().name() + "]: NESTED_EXPAND already expanded it"
+                );
+            }
             if (expand.child()
                 .anyMatch(
                     p -> p instanceof DatasetNestedExpand outer
@@ -2823,6 +2857,11 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                 : new SemiJoin(subqueryJoin.source(), subqueryJoin.left(), right, joinConfig);
         }
 
+        /** The columns the subquery returns: a nested collection column is not one, as it is not one of a result either. */
+        private static List<Attribute> subqueryColumns(AbstractInSubqueryJoin semiJoin) {
+            return semiJoin.right().output().stream().filter(a -> CollectionColumnBoundary.isCollectionColumn(a) == false).toList();
+        }
+
         private static List<Attribute> resolveRightFields(AbstractInSubqueryJoin semiJoin) {
             List<Attribute> rightFields = semiJoin.config().rightFields();
             if (rightFields.isEmpty() == false) {
@@ -2835,7 +2874,7 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                 }
                 // Re-resolve rightFields if they became stale (e.g. after ImplicitCasting recreated the right subtree)
                 if (rightFields.stream().anyMatch(a -> a.resolved() == false)) {
-                    List<Attribute> rightOutput = semiJoin.right().output();
+                    List<Attribute> rightOutput = subqueryColumns(semiJoin);
                     int expectedCount2 = semiJoin.config().leftFields().size();
                     if (rightOutput.size() == expectedCount2) {
                         List<Attribute> reresolved = new ArrayList<>(expectedCount2);
@@ -2847,7 +2886,7 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                 }
                 return rightFields;
             }
-            List<Attribute> rightOutput = semiJoin.right().output();
+            List<Attribute> rightOutput = subqueryColumns(semiJoin);
             int expectedCount = semiJoin.config().leftFields().size();
             if (rightOutput.size() != expectedCount) {
                 String foundCols = rightOutput.stream().map(Attribute::name).collect(Collectors.joining(", "));

@@ -7,6 +7,7 @@
 
 package org.elasticsearch.xpack.esql.analysis;
 
+import org.elasticsearch.TransportVersion;
 import org.elasticsearch.cluster.metadata.DataSourceReference;
 import org.elasticsearch.cluster.metadata.Dataset;
 import org.elasticsearch.cluster.metadata.ProjectId;
@@ -14,6 +15,7 @@ import org.elasticsearch.cluster.metadata.ProjectMetadata;
 import org.elasticsearch.common.util.CollectionUtils;
 import org.elasticsearch.indices.TestIndexNameExpressionResolver;
 import org.elasticsearch.test.ESTestCase;
+import org.elasticsearch.test.TransportVersionUtils;
 import org.elasticsearch.xpack.esql.TestAnalyzer;
 import org.elasticsearch.xpack.esql.VerificationException;
 import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
@@ -1274,12 +1276,24 @@ public class AnalyzerExternalTests extends ESTestCase {
     /**
      * {@code query}, with every {@code FROM sales} read as a dataset over {@code schema}, analyzed.
      */
+    /**
+     * {@code query} over a dataset {@code sales} of {@code schema}, for nodes that do not know the nested type, where a list of
+     * structs is an unsupported column. {@link AnalyzerNestedExpandDatasetTests} covers it as a nested column.
+     */
     private LogicalPlan analyzeOverDataset(List<DatasetField> schema, String query) {
         assumeTrue("requires dataset-in-FROM support", EsqlCapabilities.Cap.DATASET_IN_FROM_COMMAND.isEnabled());
         Map<ExternalSourceSpec, ExternalSourceResolution.ResolvedSource> sources = new HashMap<>();
         LogicalPlan plan = TEST_PARSER.parseQuery(query)
             .transformUp(UnresolvedRelation.class, r -> datasetRead(sources, "sales", schema, List.of()));
-        return analyzer().externalSourceResolution(new ExternalSourceResolution(sources)).buildAnalyzer().analyze(plan);
+        return withoutTheNestedType(analyzer()).externalSourceResolution(new ExternalSourceResolution(sources))
+            .buildAnalyzer()
+            .analyze(plan);
+    }
+
+    private static TestAnalyzer withoutTheNestedType(TestAnalyzer analyzer) {
+        return analyzer.minimumTransportVersion(
+            TransportVersionUtils.randomVersionNotSupporting(TransportVersion.fromName("esql_nested_data_type"))
+        );
     }
 
     /**
@@ -1518,7 +1532,10 @@ public class AnalyzerExternalTests extends ESTestCase {
             datasetRead(sources, "sales", List.of(ANSWERS), List.of()),
             datasetRead(sources, "returns", List.of(otherAnswers), List.of())
         );
-        LogicalPlan plan = analyzeUnion(analyzer().externalSourceResolution(new ExternalSourceResolution(sources)), reads);
+        LogicalPlan plan = analyzeUnion(
+            withoutTheNestedType(analyzer()).externalSourceResolution(new ExternalSourceResolution(sources)),
+            reads
+        );
 
         var leaves = new ArrayList<ExternalRelation>();
         plan.forEachDown(ExternalRelation.class, leaves::add);

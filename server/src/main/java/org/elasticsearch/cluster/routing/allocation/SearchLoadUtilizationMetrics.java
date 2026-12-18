@@ -55,9 +55,10 @@ public class SearchLoadUtilizationMetrics {
      */
     private static final double NEGLIGIBLE_SHARE = 0.01;
 
+    private static final int[] TRACKED_PERCENTILES = new int[] { 50, 90, 95, 99, 100 };
+
     private final ClusterService clusterService;
     private final DoubleHistogram copyShareHistogram;
-    private final int[] trackedPercentiles;
     private final AtomicReference<ClusterInfo> latestClusterInfo = new AtomicReference<>();
     private final AtomicReference<List<DoubleWithAttributes>> pendingCpuUtilization = new AtomicReference<>();
     private final AtomicReference<List<DoubleWithAttributes>> pendingThreadUtilization = new AtomicReference<>();
@@ -65,16 +66,15 @@ public class SearchLoadUtilizationMetrics {
 
     public SearchLoadUtilizationMetrics(MeterRegistry meterRegistry, ClusterService clusterService) {
         this.clusterService = clusterService;
-        this.trackedPercentiles = new int[] { 50, 90, 95, 99, 100 };
         // 2 significant digits means error < 1% of any value in the range
         this.copyShareHistogram = new DoubleHistogram(2, IntCountsHistogram.class);
-        this.pendingCopyShareDistribution = new AtomicReferenceArray<>(trackedPercentiles.length);
-        for (int i = 0; i < trackedPercentiles.length; i++) {
+        this.pendingCopyShareDistribution = new AtomicReferenceArray<>(TRACKED_PERCENTILES.length);
+        for (int i = 0; i < TRACKED_PERCENTILES.length; i++) {
             final int percentileIndex = i;
             meterRegistry.registerDoubleAsyncGauge(
-                Strings.format(COPY_SHARE_DISTRIBUTION_METRIC_NAME, trackedPercentiles[i]),
+                Strings.format(COPY_SHARE_DISTRIBUTION_METRIC_NAME, TRACKED_PERCENTILES[i]),
                 "The "
-                    + trackedPercentiles[i]
+                    + TRACKED_PERCENTILES[i]
                     + "th percentile of how large a share of this search node's reported capacity each search copy is using."
                     + " The share is the larger of that copy's CPU use and its thread use.",
                 "1",
@@ -112,7 +112,7 @@ public class SearchLoadUtilizationMetrics {
         if (pendingCpuUtilization.get() != null || pendingThreadUtilization.get() != null) {
             return;
         }
-        for (int i = 0; i < trackedPercentiles.length; i++) {
+        for (int i = 0; i < TRACKED_PERCENTILES.length; i++) {
             if (pendingCopyShareDistribution.get(i) != null) {
                 return;
             }
@@ -138,8 +138,8 @@ public class SearchLoadUtilizationMetrics {
         final List<DoubleWithAttributes> cpuUtilization = new ArrayList<>();
         final List<DoubleWithAttributes> threadUtilization = new ArrayList<>();
         @SuppressWarnings("unchecked")
-        final List<DoubleWithAttributes>[] copyShare = (List<DoubleWithAttributes>[]) new List<?>[trackedPercentiles.length];
-        for (int i = 0; i < trackedPercentiles.length; i++) {
+        final List<DoubleWithAttributes>[] copyShare = (List<DoubleWithAttributes>[]) new List<?>[TRACKED_PERCENTILES.length];
+        for (int i = 0; i < TRACKED_PERCENTILES.length; i++) {
             copyShare[i] = new ArrayList<>();
         }
 
@@ -157,7 +157,7 @@ public class SearchLoadUtilizationMetrics {
         }
         pendingCpuUtilization.set(cpuUtilization);
         pendingThreadUtilization.set(threadUtilization);
-        for (int i = 0; i < trackedPercentiles.length; i++) {
+        for (int i = 0; i < TRACKED_PERCENTILES.length; i++) {
             pendingCopyShareDistribution.set(i, copyShare[i]);
         }
     }
@@ -198,8 +198,8 @@ public class SearchLoadUtilizationMetrics {
         final Map<String, Object> attributes = Map.of("es_node_id", node.getId(), "es_node_name", node.getName());
         cpuUtilization.add(new DoubleWithAttributes(load.utilCpu(), attributes));
         threadUtilization.add(new DoubleWithAttributes(load.utilThreads(), attributes));
-        for (int i = 0; i < trackedPercentiles.length; i++) {
-            copyShare[i].add(new DoubleWithAttributes(copyShareHistogram.getValueAtPercentile(trackedPercentiles[i]), attributes));
+        for (int i = 0; i < TRACKED_PERCENTILES.length; i++) {
+            copyShare[i].add(new DoubleWithAttributes(copyShareHistogram.getValueAtPercentile(TRACKED_PERCENTILES[i]), attributes));
         }
     }
 

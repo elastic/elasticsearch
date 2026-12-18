@@ -74,8 +74,8 @@ public class SearchLoadUtilizationMetricsTests extends ESTestCase {
         final Node twoCopyNode = node();
         final Node idleNode = node();
         final Node indexNode = node();
-        final NodeSearchCapacity oneCapacity = capacity();
-        final NodeSearchCapacity twoCapacity = capacity();
+        final NodeSearchCapacity oneCapacity = randomNodeCapacity();
+        final NodeSearchCapacity twoCapacity = randomNodeCapacity();
         final ChargedCopy oneCopy = chargedCopy(oneCapacity);
         final ChargedCopy firstCopy = chargedCopy(twoCapacity);
         final ChargedCopy secondCopy = chargedCopy(twoCapacity);
@@ -87,11 +87,11 @@ public class SearchLoadUtilizationMetricsTests extends ESTestCase {
         demands.put(new ClusterInfo.NodeAndShard(oneCopyNode.id, shard0), oneCopy.demand);
         demands.put(new ClusterInfo.NodeAndShard(twoCopyNode.id, shard1), firstCopy.demand);
         demands.put(new ClusterInfo.NodeAndShard(twoCopyNode.id, shard2), secondCopy.demand);
-        demands.put(new ClusterInfo.NodeAndShard(indexNode.id, shard0), chargedCopy(capacity()).demand);
+        demands.put(new ClusterInfo.NodeAndShard(indexNode.id, shard0), chargedCopy(randomNodeCapacity()).demand);
 
         final ClusterInfo info = ClusterInfo.builder()
             .searchCopyDemands(demands)
-            .nodeSearchCapacities(Map.of(oneCopyNode.id, oneCapacity, twoCopyNode.id, twoCapacity, idleNode.id, capacity()))
+            .nodeSearchCapacities(Map.of(oneCopyNode.id, oneCapacity, twoCopyNode.id, twoCapacity, idleNode.id, randomNodeCapacity()))
             .perShardDemands(
                 Map.of(
                     shard0,
@@ -164,7 +164,7 @@ public class SearchLoadUtilizationMetricsTests extends ESTestCase {
         final IndexMetadata index = indexMetadata(1, replicas);
         final Node searchNode = node();
         final Node indexNode = node();
-        final NodeSearchCapacity nodeCapacity = capacity();
+        final NodeSearchCapacity nodeCapacity = randomNodeCapacity();
         final ChargedCopy perCopy = chargedCopy(nodeCapacity);
         final ShardId shardId = new ShardId(index.getIndex(), 0);
         final SearchCopyDemand shardTotal = new SearchCopyDemand(
@@ -172,7 +172,7 @@ public class SearchLoadUtilizationMetricsTests extends ESTestCase {
             perCopy.demand.threadDemand() * replicas
         );
         final Map<ClusterInfo.NodeAndShard, SearchCopyDemand> demands = new HashMap<>();
-        demands.put(new ClusterInfo.NodeAndShard(indexNode.id, shardId), chargedCopy(capacity()).demand);
+        demands.put(new ClusterInfo.NodeAndShard(indexNode.id, shardId), chargedCopy(randomNodeCapacity()).demand);
 
         final ClusterInfo info = ClusterInfo.builder()
             .searchCopyDemands(demands)
@@ -211,7 +211,7 @@ public class SearchLoadUtilizationMetricsTests extends ESTestCase {
         final Node missingCapacity = node();
         final Node reportedCapacity = node();
         final Node indexNode = node();
-        final NodeSearchCapacity nodeCapacity = capacity();
+        final NodeSearchCapacity nodeCapacity = randomNodeCapacity();
         final ChargedCopy reported = chargedCopy(nodeCapacity);
         final ShardId missingShard = new ShardId(index.getIndex(), 0);
         final ShardId reportedShard = new ShardId(index.getIndex(), 1);
@@ -220,7 +220,7 @@ public class SearchLoadUtilizationMetricsTests extends ESTestCase {
             .searchCopyDemands(
                 Map.of(
                     new ClusterInfo.NodeAndShard(missingCapacity.id, missingShard),
-                    chargedCopy(capacity()).demand,
+                    chargedCopy(randomNodeCapacity()).demand,
                     new ClusterInfo.NodeAndShard(reportedCapacity.id, reportedShard),
                     reported.demand
                 )
@@ -284,9 +284,9 @@ public class SearchLoadUtilizationMetricsTests extends ESTestCase {
         final Node source = node();
         final Node destination = node();
         final Node indexNode = node();
-        final NodeSearchCapacity sourceCapacity = capacity();
+        final NodeSearchCapacity sourceCapacity = randomNodeCapacity();
         final ChargedCopy sourceDemand = chargedCopy(sourceCapacity);
-        final ChargedCopy destinationDemand = chargedCopy(capacity());
+        final ChargedCopy destinationDemand = chargedCopy(randomNodeCapacity());
         final ShardId shardId = new ShardId(index.getIndex(), 0);
         final ShardRouting leaving = buildSearchCopy(index, 0, source.id, STARTED).relocate(
             destination.id,
@@ -303,7 +303,7 @@ public class SearchLoadUtilizationMetricsTests extends ESTestCase {
                     destinationDemand.demand
                 )
             )
-            .nodeSearchCapacities(Map.of(source.id, sourceCapacity, destination.id, capacity()))
+            .nodeSearchCapacities(Map.of(source.id, sourceCapacity, destination.id, randomNodeCapacity()))
             .perShardDemands(Map.of(shardId, demandDifferentFrom(sourceDemand.demand)))
             .build();
         final ClusterState state = clusterState(
@@ -424,7 +424,7 @@ public class SearchLoadUtilizationMetricsTests extends ESTestCase {
         final IndexMetadata index = indexMetadata(1, randomIntBetween(1, 4));
         final Node searchNode = node();
         final Node indexNode = node();
-        final NodeSearchCapacity nodeCapacity = capacity();
+        final NodeSearchCapacity nodeCapacity = randomNodeCapacity();
         final ChargedCopy copy = chargedCopy(nodeCapacity);
         final ShardId shardId = new ShardId(index.getIndex(), 0);
         final ClusterInfo info = ClusterInfo.builder()
@@ -507,7 +507,7 @@ public class SearchLoadUtilizationMetricsTests extends ESTestCase {
     }
 
     /** A capacity large enough that a copy charged from {@link #chargedCopy} stays a clear share of it. */
-    private static NodeSearchCapacity capacity() {
+    private static NodeSearchCapacity randomNodeCapacity() {
         return new NodeSearchCapacity(randomDoubleBetween(4d, 16d, true), randomDoubleBetween(4d, 16d, true));
     }
 

@@ -278,7 +278,8 @@ public interface FormatReader extends Closeable {
      * Rows that carry no element:
      * <ul>
      *   <li>A null or empty list gives one row whose element fields are null. So does a null element.</li>
-     *   <li>A file without the column, or with another shape there, gives one row per file row with null element fields.</li>
+     *   <li>A file without the column, or with another shape there, gives one row per file row with null element fields.
+     *   For another shape the reader may warn that the column reads null.</li>
      * </ul>
      * <p>
      * The projection names an element field {@code <column>.<path>}, such as {@code items.qty}, as

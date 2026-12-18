@@ -138,4 +138,16 @@ public class ParquetExpansionContractTests extends ExpansionContractTestCase {
             }
         }
     }
+
+    /** A column of another type reads null, and the reader says so. A file without the column needs no warning. */
+    @Override
+    protected List<String> warningsFor(ItemsShape shape) {
+        if (shape == ItemsShape.KEYWORD) {
+            return List.of(
+                "Some columns in [] have a type the query cannot read; returning null",
+                "column [items]: [keyword] in the file, [a list of structs] in the query"
+            );
+        }
+        return List.of();
+    }
 }

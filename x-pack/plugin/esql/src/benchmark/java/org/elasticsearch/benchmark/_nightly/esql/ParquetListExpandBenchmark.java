@@ -206,7 +206,7 @@ public class ParquetListExpandBenchmark {
             // The first read has no footer cached, so the content is checked on it.
             // A child that the reader cannot resolve reads as null, with the right number of rows.
             // And the repeated column, which a row count does not show: where every row is read, each output row has the name of its
-            // file row. With a filter or a limit the names are not read.
+            // file row. With a filter or a limit the rows that are read are not known here, so the names are not compared.
             boolean readsNames = query.equals("all");
             int row = 0;
             int actual = 0;

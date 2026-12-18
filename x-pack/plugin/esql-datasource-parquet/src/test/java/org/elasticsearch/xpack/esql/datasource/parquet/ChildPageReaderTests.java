@@ -323,7 +323,7 @@ public class ChildPageReaderTests extends ListReadTestCase {
             )
         ) {
             assertEquals(
-                "Failed to read the levels of [items.x] in file ["
+                "Failed to read Parquet column [items.x] in file ["
                     + FILE
                     + "]: the "
                     + levels
@@ -344,7 +344,7 @@ public class ChildPageReaderTests extends ListReadTestCase {
                 ChildPageReader x = childPages(pages(page), plan().reference().descriptor(), "items.x", MissingElements.of(plan(), breaker))
             ) {
                 assertEquals(
-                    "Failed to read the levels of [items.x] in file [" + FILE + "]: repetition levels: level [2] is outside [0, 1]",
+                    "Failed to read Parquet column [items.x] in file [" + FILE + "]: repetition levels: level [2] is outside [0, 1]",
                     expectThrows(IllegalArgumentException.class, x::readPage).getMessage()
                 );
             }
@@ -410,7 +410,7 @@ public class ChildPageReaderTests extends ListReadTestCase {
                 ChildPageReader x = childPages(pages(page), plan().reference().descriptor(), "items.x", missing)
             ) {
                 assertEquals(
-                    "Failed to read the levels of [items.x] in file [" + FILE + "]: definition levels: level [5] is outside [0, 4]",
+                    "Failed to read Parquet column [items.x] in file [" + FILE + "]: definition levels: level [5] is outside [0, 4]",
                     expectThrows(IllegalArgumentException.class, x::readPage).getMessage()
                 );
             }
@@ -441,7 +441,7 @@ public class ChildPageReaderTests extends ListReadTestCase {
         ) {
             assertNotNull(x.readPage());
             assertEquals(
-                "Failed to read the levels of [items.x] in file ["
+                "Failed to read Parquet column [items.x] in file ["
                     + FILE
                     + "]: the page has ["
                     + (Integer.MAX_VALUE - 10)
@@ -532,7 +532,7 @@ public class ChildPageReaderTests extends ListReadTestCase {
                 ChildPageReader x = childPages(pages(page), plan().reference().descriptor(), "items.x", missing)
             ) {
                 assertEquals(
-                    "Failed to read the levels of [items.x] in file [" + FILE + "]: " + expected,
+                    "Failed to read Parquet column [items.x] in file [" + FILE + "]: " + expected,
                     expectThrows(IllegalArgumentException.class, x::readPage).getMessage()
                 );
             }
@@ -549,7 +549,7 @@ public class ChildPageReaderTests extends ListReadTestCase {
         DataPage page = new DataPageV1(BytesInput.from(broken, 8), 1, 8, statistics(), Encoding.RLE, Encoding.RLE, Encoding.PLAIN);
         try (ChildPageReader x = childPages(pages(page), plan().reference().descriptor(), "items.x", MissingElements.of(plan(), breaker))) {
             Exception e = expectThrows(Exception.class, x::readPage);
-            assertThat(e.getMessage(), containsString("Failed to read the levels of [items.x] in file [" + FILE + "]"));
+            assertThat(e.getMessage(), containsString("Failed to read Parquet column [items.x] in file [" + FILE + "]"));
         }
     }
 
@@ -577,7 +577,7 @@ public class ChildPageReaderTests extends ListReadTestCase {
         };
         try (ChildPageReader x = childPages(broken, plan().reference().descriptor(), "items.x", MissingElements.of(plan(), breaker))) {
             Exception e = expectThrows(ParquetDecodingException.class, x::readDictionaryPage);
-            assertEquals("Failed to read the dictionary of [items.x] in file [" + FILE + "]: could not decompress", e.getMessage());
+            assertEquals("Failed to read Parquet column [items.x] in file [" + FILE + "]: could not decompress", e.getMessage());
         }
     }
 

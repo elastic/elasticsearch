@@ -71,12 +71,11 @@ final class ChildPageReader implements PageReader, Releasable {
         this.totalLevels = pages.getTotalValueCount();
         this.rowStarts = new EntryBits(breaker);
         this.missing = missing;
-        boolean innerList = descriptor.getMaxRepetitionLevel() > 1;
+        // The plan says whether the leaf is in a list of the element, and the levels say where that list has entries.
+        boolean innerList = missing.knowsInnerList();
+        assert innerList == descriptor.getMaxRepetitionLevel() > 1 : name + " in an inner list is " + innerList;
         this.rows = new Levels("repetition", innerList ? new int[] { 1, 2 } : new int[] { 1 }, breaker);
         this.entries = innerList ? Entries.AROUND_AN_INNER_LIST : Entries.ALL;
-        if (innerList && missing.knowsInnerList() == false) {
-            throw new IllegalStateException("[" + name + "] is in a list of the element that its levels are not read for");
-        }
     }
 
     /** Which of the entries read and not yet dropped start a row. */
@@ -103,13 +102,16 @@ final class ChildPageReader implements PageReader, Releasable {
         try {
             return pages.readDictionaryPage();
         } catch (RuntimeException e) {
-            throw failure(e, "dictionary");
+            throw failure(e);
         }
     }
 
-    /** The failure with the column and the file in its message, of a kind that whoever catches it does not place again. */
-    private RuntimeException failure(Exception e, String what) {
-        String context = "Failed to read the " + what + " of [" + name + "] in file [" + fileLocation + "]";
+    /**
+     * A failure to read this leaf, with the column and the file in its message, of a kind that whoever catches it does not
+     * place again. Its levels, its pages and the values decoded from them all fail through this.
+     */
+    RuntimeException failure(Exception e) {
+        String context = "Failed to read Parquet column [" + name + "] in file [" + fileLocation + "]";
         return switch (e) {
             case ParquetReadFailures.Placed placed when e instanceof RuntimeException complete -> complete;
             case IllegalArgumentException damaged -> new ListExpansionException(
@@ -135,7 +137,13 @@ final class ChildPageReader implements PageReader, Releasable {
      */
     @Override
     public DataPage readPage() {
-        return flattened(pages.readPage());
+        DataPage page;
+        try {
+            page = pages.readPage();
+        } catch (RuntimeException e) {
+            throw failure(e);
+        }
+        return flattened(page);
     }
 
     @Nullable
@@ -150,7 +158,7 @@ final class ChildPageReader implements PageReader, Releasable {
                 default -> throw new IllegalArgumentException("Unexpected page type: " + page.getClass().getName());
             };
         } catch (IOException | IllegalArgumentException e) {
-            throw failure(e, "levels");
+            throw failure(e);
         }
     }
 

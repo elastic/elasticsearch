@@ -2706,7 +2706,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
         }
         if (expansion != null) {
             // A condition on a name below the list must not bind to a top-level column of the same dotted name, read or not.
-            for (String name : pruningExpressions.predicateColumnNames()) {
+            for (String name : pruningExpressions.referencedColumnNames()) {
                 if (expansion.covers(name)) {
                     boundPhysicalPaths.put(name, null);
                 }

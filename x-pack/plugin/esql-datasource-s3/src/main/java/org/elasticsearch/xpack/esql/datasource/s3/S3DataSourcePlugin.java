@@ -91,7 +91,8 @@ public class S3DataSourcePlugin extends Plugin implements DataSourcePlugin {
                 checkEndpointAgainstCurrentAllowlist(cfg, allowedByOperator);
                 return new S3StorageProvider(cfg, sources.webIdentity(), sources.containerCredentials(), maxConnections);
             },
-            services.credentialPolicy()
+            services.credentialPolicy(),
+            S3Configuration.queryFieldNames()
         );
         StorageProviderFactory s3Factory = StorageProviderFactory.withTestConnection(s3Base, config -> {
             S3Configuration cfg = S3Configuration.fromQueryConfig(config).value();

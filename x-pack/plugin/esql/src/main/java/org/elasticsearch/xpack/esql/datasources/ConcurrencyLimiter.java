@@ -315,6 +315,9 @@ class ConcurrencyLimiter implements AdmissionGate {
     }
 
     void wakeAsyncWaiters() {
+        if (asyncLock.isHeldByCurrentThread()) {
+            return;
+        }
         List<Runnable> completions;
         asyncLock.lock();
         try {
@@ -324,6 +327,10 @@ class ConcurrencyLimiter implements AdmissionGate {
             asyncLock.unlock();
         }
         runCompletions(completions);
+    }
+
+    boolean isAsyncLockHeldByCurrentThread() {
+        return asyncLock.isHeldByCurrentThread();
     }
 
     boolean isEnabled() {

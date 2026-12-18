@@ -1848,10 +1848,13 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
                 }
                 transferred = true;
                 completeFromAvailableTail(object, length, cacheKey, tail, executor, listener);
-            } catch (Exception e) {
+            } catch (Throwable t) {
                 tail.close();
                 transferred = true;
-                listener.onFailure(e);
+                listener.onFailure(asExceptionFailure(t));
+                if (t instanceof Error err) {
+                    throw err;
+                }
             } finally {
                 if (transferred == false) {
                     tail.close();
@@ -1935,10 +1938,13 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
             transferred = true;
             tail.close();
             readExactFooterAndParse(object, length, cacheKey, (int) footerRegion, executor, listener);
-        } catch (Exception e) {
+        } catch (Throwable t) {
             tail.close();
             transferred = true;
-            listener.onFailure(e);
+            listener.onFailure(asExceptionFailure(t));
+            if (t instanceof Error err) {
+                throw err;
+            }
         } finally {
             if (transferred == false) {
                 tail.close();
@@ -2001,10 +2007,13 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
                     executor,
                     parsed
                 );
-            } catch (Exception e) {
+            } catch (Throwable t) {
                 footerBuf.close();
                 transferred = true;
-                parsed.onFailure(e);
+                parsed.onFailure(asExceptionFailure(t));
+                if (t instanceof Error err) {
+                    throw err;
+                }
             } finally {
                 if (transferred == false) {
                     footerBuf.close();
@@ -2091,6 +2100,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
         ActionListener<ParsedParquetFooter> listener
     ) {
         ActionListener<ParsedParquetFooter> released = ActionListener.releaseBefore(release, listener);
+        AtomicBoolean delivered = new AtomicBoolean();
         try {
             executor.execute(() -> {
                 try {
@@ -2098,14 +2108,29 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
                     if (tailSource == TailSource.STORAGE_READ && cacheKey != null) {
                         footerBytes.put(cacheKey, tailBytes);
                     }
+                    delivered.set(true);
                     released.onResponse(footer);
-                } catch (Exception e) {
-                    released.onFailure(e);
+                } catch (Throwable t) {
+                    if (delivered.compareAndSet(false, true)) {
+                        released.onFailure(asExceptionFailure(t));
+                    }
+                    if (t instanceof Error err) {
+                        throw err;
+                    }
                 }
             });
-        } catch (Exception e) {
-            released.onFailure(e);
+        } catch (Throwable t) {
+            if (delivered.compareAndSet(false, true)) {
+                released.onFailure(asExceptionFailure(t));
+            }
+            if (t instanceof Error err) {
+                throw err;
+            }
         }
+    }
+
+    private static Exception asExceptionFailure(Throwable t) {
+        return t instanceof Exception e ? e : new ElasticsearchException("parquet footer parse failed", t);
     }
 
     /**

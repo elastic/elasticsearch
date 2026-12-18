@@ -528,6 +528,39 @@ public class FileSplitProvider implements SplitProvider {
         this(targetSplitSizeBytes, codecRegistry, storageRegistry, formatRegistry, settings, null);
     }
 
+    /** Pre-dispatch request, byte, and throttling gate for background dataset warming. */
+    public interface WarmingGate {
+        /** Token bound to a single admitted pre-dispatch reservation; must be reconciled at most once. */
+        @FunctionalInterface
+        interface IoReservation {
+            void reconcile(long actualBytes, long actualRequests);
+        }
+
+        int maxFooterConcurrency(int defaultConcurrency);
+
+        /**
+         * Atomically reserves {@code requestedRequests} and {@code requestedBytes} before dispatching a storage
+         * read/attempt. Returns {@code null} (and stops the budget) if remaining requests &lt;
+         * {@code requestedRequests} or remaining bytes &lt; {@code requestedBytes}.
+         */
+        @Nullable
+        IoReservation tryReserveIo(int requestedRequests, long requestedBytes);
+
+        @Nullable
+        default IoReservation tryReserveIo(long requestedBytes) {
+            return tryReserveIo(1, requestedBytes);
+        }
+
+        /**
+         * Records I/O observed on an unreserved path without releasing any concurrent attempt's in-flight
+         * reservation.
+         */
+        void recordUnreservedIo(long actualBytes, long actualRequests);
+
+        /** Stops the warming budget immediately when a 429/503 throttling error is observed. */
+        void onThrottled();
+    }
+
     public FileSplitProvider(
         long targetSplitSizeBytes,
         DecompressionCodecRegistry codecRegistry,

@@ -118,10 +118,12 @@ public final class ExceptionsHelper {
         int counter = 0;
         Throwable result = t;
         while (result instanceof ElasticsearchWrapperException) {
-            if (result.getCause() == null) {
+            // called once per level, since getCause() is not necessarily a plain getter, see SerializedException
+            final Throwable cause = result.getCause();
+            if (cause == null) {
                 return result;
             }
-            if (result.getCause() == result) {
+            if (cause == result) {
                 return result;
             }
             if (counter++ > 10) {
@@ -129,7 +131,7 @@ public final class ExceptionsHelper {
                 logger.warn("Exception cause unwrapping ran for 10 levels...", t);
                 return result;
             }
-            result = result.getCause();
+            result = cause;
         }
         return result;
     }

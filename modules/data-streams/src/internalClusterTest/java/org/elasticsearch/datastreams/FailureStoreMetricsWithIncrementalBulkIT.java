@@ -9,6 +9,7 @@
 
 package org.elasticsearch.datastreams;
 
+import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.DocWriteRequest;
 import org.elasticsearch.action.admin.indices.template.put.TransportPutComposableIndexTemplateAction;
 import org.elasticsearch.action.bulk.BulkResponse;
@@ -136,7 +137,7 @@ public class FailureStoreMetricsWithIncrementalBulkIT extends ESIntegTestCase {
             assertBusy(() -> assertTrue(nextRequested.get()));
 
             PlainActionFuture<BulkResponse> future = new PlainActionFuture<>();
-            handler.lastItems(List.of(indexRequest(DATA_STREAM_NAME)), refCounted::decRef, future);
+            handler.lastItems(List.of(indexRequest(DATA_STREAM_NAME)), refCounted::decRef, retaining(future));
 
             BulkResponse bulkResponse = safeGet(future);
 
@@ -146,15 +147,12 @@ public class FailureStoreMetricsWithIncrementalBulkIT extends ESIntegTestCase {
                 assertThat(bulkResponse.getItems()[i].isFailed(), is(hasFailed));
                 assertThat(bulkResponse.getItems()[i].getFailureStoreStatus(), is(IndexDocFailureStoreStatus.NOT_APPLICABLE_OR_UNKNOWN));
             }
+            final int itemCount = bulkResponse.getItems().length;
+            bulkResponse.decRef();
 
             metrics = collectTelemetry();
-            assertDataStreamMetric(metrics, FailureStoreMetrics.METRIC_TOTAL, DATA_STREAM_NAME, bulkResponse.getItems().length);
-            assertDataStreamMetric(
-                metrics,
-                FailureStoreMetrics.METRIC_REJECTED,
-                DATA_STREAM_NAME,
-                bulkResponse.getItems().length - successfullyStored
-            );
+            assertDataStreamMetric(metrics, FailureStoreMetrics.METRIC_TOTAL, DATA_STREAM_NAME, itemCount);
+            assertDataStreamMetric(metrics, FailureStoreMetrics.METRIC_REJECTED, DATA_STREAM_NAME, itemCount - successfullyStored);
             assertDataStreamMetric(metrics, FailureStoreMetrics.METRIC_FAILURE_STORE, DATA_STREAM_NAME, 0);
         }
     }
@@ -248,5 +246,16 @@ public class FailureStoreMetricsWithIncrementalBulkIT extends ESIntegTestCase {
             }
         }
         throw new AssertionError("IndexShard instance not found for shard " + new ShardId(index, shardId));
+    }
+
+    /**
+     * Acquires a reference to the response, which the caller must release once it is done with it. The response is otherwise only
+     * valid while the listener is called, since the handler releases its own reference afterwards, and it must not be read after that.
+     */
+    private static ActionListener<BulkResponse> retaining(ActionListener<BulkResponse> listener) {
+        return listener.map(response -> {
+            response.mustIncRef();
+            return response;
+        });
     }
 }

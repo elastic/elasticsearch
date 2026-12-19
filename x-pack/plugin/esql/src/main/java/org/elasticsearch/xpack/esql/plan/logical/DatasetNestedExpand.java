@@ -11,8 +11,6 @@ import org.elasticsearch.TransportVersion;
 import org.elasticsearch.common.io.stream.NamedWriteableRegistry;
 import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.io.stream.StreamOutput;
-import org.elasticsearch.core.Nullable;
-import org.elasticsearch.xpack.esql.common.Failure;
 import org.elasticsearch.xpack.esql.common.Failures;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.AttributeSet;
@@ -23,14 +21,11 @@ import org.elasticsearch.xpack.esql.datasources.DatasetExpansionChain;
 import org.elasticsearch.xpack.esql.datasources.DatasetFieldSerialization;
 import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.io.stream.PlanStreamInput;
-import org.elasticsearch.xpack.esql.plan.logical.inference.InferencePlan;
 
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
-
-import static org.elasticsearch.xpack.esql.common.Failure.fail;
 
 /**
  * {@code NESTED_EXPAND} of a dataset's list of structs, whose objects are the elements of a list in the parent row. It reads
@@ -103,42 +98,7 @@ public final class DatasetNestedExpand extends AbstractNestedExpand {
      * runs only on the coordinator: a data node's plan is the coordinator's plan, optimized again.
      */
     public static void checkPlan(LogicalPlan plan, Failures failures) {
-        if (plan instanceof DatasetNestedExpand expand) {
-            failures.add(whyNot(expand, DatasetExpansionChain.rowsNeededAbove(null)));
-        }
-        plan.forEachDown(parent -> {
-            if (parent instanceof InferencePlan<?> inference) {
-                List<DatasetNestedExpand> below = inference.child().collect(DatasetNestedExpand.class);
-                if (below.isEmpty() == false) {
-                    failures.add(
-                        fail(
-                            inference,
-                            "[{}] after [{}] over a dataset is not supported yet",
-                            inference.sourceText(),
-                            below.getFirst().sourceText()
-                        )
-                    );
-                }
-            }
-            for (LogicalPlan child : parent.children()) {
-                if (child instanceof DatasetNestedExpand expand) {
-                    failures.add(whyNot(expand, DatasetExpansionChain.rowsNeededAbove(DatasetExpansionChain.step(parent))));
-                }
-            }
-        });
-    }
-
-    @Nullable
-    private static Failure whyNot(DatasetNestedExpand expand, long needed) {
-        return DatasetExpansionChain.check(
-            expand,
-            expand.column(),
-            expand.expanded(),
-            expand.paths(),
-            expand.child(),
-            needed,
-            DatasetExpansionChain::step
-        );
+        DatasetExpansionChain.checkPlan(plan, failures);
     }
 
     /**

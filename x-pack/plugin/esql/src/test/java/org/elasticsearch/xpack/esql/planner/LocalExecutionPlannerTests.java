@@ -607,6 +607,22 @@ public class LocalExecutionPlannerTests extends MapperServiceTestCase {
         assertEquals(List.of(), captured.get().expandedColumns());
     }
 
+    /** The reader's context gives the same answer as the scan on whether the rows are elements. */
+    public void testContextAgreesWithTheScanOnElementRows() throws IOException {
+        for (ExternalSourceExec scan : List.of(scanThatExpandsItems(), scanThatExpandsItems().withExpandedColumns(List.of()))) {
+            AtomicReference<SourceOperatorContext> captured = new AtomicReference<>();
+            planner(capturingRegistry(captured)).plan(
+                "test",
+                FoldContext.small(),
+                PlannerSettings.DEFAULTS,
+                scan,
+                EmptyIndexedByShardId.instance(),
+                randomBoolean()
+            );
+            assertEquals(scan.rowsAreElements(), captured.get().rowsAreElements());
+        }
+    }
+
     /**
      * The planner refuses a scan that expands when its source type is not the file source. Only the file source hands the
      * columns to the reader, so any other would read the scan without expanding it.

@@ -60,7 +60,10 @@ public class EsqlQueryProfileTests extends AbstractWireSerializingTestCase<EsqlQ
             randomNonNegativeLong(),
             randomIntBetween(0, 1000),
             randomNonNegativeLong(),
-            randomNonNegativeLong()
+            randomNonNegativeLong(),
+            randomBoolean() ? null : randomFrom(EsqlQueryProfile.ExternalListingMode.values()),
+            randomIntBetween(0, 100),
+            randomIntBetween(0, 100)
         );
     }
 
@@ -91,7 +94,10 @@ public class EsqlQueryProfileTests extends AbstractWireSerializingTestCase<EsqlQ
         long externalResolutionRequests = instance.externalResolutionRequests();
         int splitDiscoveryProbes = instance.splitDiscoveryProbes();
         long planningCpu = instance.planningCpuNanos();
-        switch (randomIntBetween(0, 24)) {
+        EsqlQueryProfile.ExternalListingMode externalListingMode = instance.externalListingMode();
+        int externalListingRefillPages = instance.externalListingRefillPages();
+        int externalListingEmptyWaits = instance.externalListingEmptyWaits();
+        switch (randomIntBetween(0, 27)) {
             case 0 -> query = randomValueOtherThan(query, EsqlQueryProfileTests::randomTimeSpan);
             case 1 -> planning = randomValueOtherThan(planning, EsqlQueryProfileTests::randomTimeSpan);
             case 2 -> parsing = randomValueOtherThan(parsing, EsqlQueryProfileTests::randomTimeSpan);
@@ -117,6 +123,12 @@ public class EsqlQueryProfileTests extends AbstractWireSerializingTestCase<EsqlQ
             case 22 -> splitDiscoveryProbes = randomValueOtherThan(splitDiscoveryProbes, () -> randomIntBetween(0, 1000));
             case 23 -> planningCpu = randomValueOtherThan(planningCpu, ESTestCase::randomNonNegativeLong);
             case 24 -> bytesScanned = randomValueOtherThan(bytesScanned, ESTestCase::randomNonNegativeLong);
+            case 25 -> externalListingMode = randomValueOtherThan(
+                externalListingMode,
+                () -> randomBoolean() ? null : randomFrom(EsqlQueryProfile.ExternalListingMode.values())
+            );
+            case 26 -> externalListingRefillPages = randomValueOtherThan(externalListingRefillPages, () -> randomIntBetween(0, 100));
+            case 27 -> externalListingEmptyWaits = randomValueOtherThan(externalListingEmptyWaits, () -> randomIntBetween(0, 100));
         }
         return new EsqlQueryProfile(
             query,
@@ -143,7 +155,10 @@ public class EsqlQueryProfileTests extends AbstractWireSerializingTestCase<EsqlQ
             externalResolutionRequests,
             splitDiscoveryProbes,
             planningCpu,
-            bytesScanned
+            bytesScanned,
+            externalListingMode,
+            externalListingRefillPages,
+            externalListingEmptyWaits
         );
     }
 
@@ -347,6 +362,46 @@ public class EsqlQueryProfileTests extends AbstractWireSerializingTestCase<EsqlQ
         assertThat(toJson(withProbes), containsString("\"split_discovery_probes\":16"));
     }
 
+    public void testPagedListingProfileOmittedWhenAbsentAndFollowsMaxMode() throws IOException {
+        EsqlQueryProfile empty = new EsqlQueryProfile();
+        String emptyJson = toJson(empty);
+        assertThat(emptyJson, not(containsString(EsqlQueryProfile.EXTERNAL_LISTING_MODE)));
+        assertThat(emptyJson, not(containsString(EsqlQueryProfile.EXTERNAL_LISTING_REFILL_PAGES)));
+        assertThat(emptyJson, not(containsString(EsqlQueryProfile.EXTERNAL_LISTING_EMPTY_WAITS)));
+
+        EsqlQueryProfile profile = new EsqlQueryProfile();
+        profile.recordExternalListingMode(EsqlQueryProfile.ExternalListingMode.PAGED_LOCAL);
+        profile.recordExternalListingMode(EsqlQueryProfile.ExternalListingMode.EAGER);
+        assertEquals(EsqlQueryProfile.ExternalListingMode.PAGED_LOCAL, profile.externalListingMode());
+        profile.recordExternalListingMode(EsqlQueryProfile.ExternalListingMode.PAGED_BROKER);
+        profile.recordExternalListingMode(EsqlQueryProfile.ExternalListingMode.PAGED_LOCAL);
+        assertEquals(EsqlQueryProfile.ExternalListingMode.PAGED_BROKER, profile.externalListingMode());
+        profile.addExternalListingRefillPages(3);
+        profile.addExternalListingEmptyWaits(2);
+
+        String json = toJson(profile);
+        assertThat(json, containsString("\"external_listing_mode\":\"paged_broker\""));
+        assertThat(json, containsString("\"external_listing_refill_pages\":3"));
+        assertThat(json, containsString("\"external_listing_empty_waits\":2"));
+
+        TransportVersion version = TransportVersion.fromName("esql_paged_listing_profile");
+        TransportVersion older = TransportVersionUtils.randomVersionNotSupporting(version);
+        EsqlQueryProfile olderCopy = copyInstance(profile, older);
+        assertNull(olderCopy.externalListingMode());
+        assertEquals(0, olderCopy.externalListingRefillPages());
+        assertEquals(0, olderCopy.externalListingEmptyWaits());
+        String olderJson = toJson(olderCopy);
+        assertThat(olderJson, not(containsString(EsqlQueryProfile.EXTERNAL_LISTING_MODE)));
+        assertThat(olderJson, not(containsString(EsqlQueryProfile.EXTERNAL_LISTING_REFILL_PAGES)));
+        assertThat(olderJson, not(containsString(EsqlQueryProfile.EXTERNAL_LISTING_EMPTY_WAITS)));
+
+        TransportVersion newer = TransportVersionUtils.randomVersionSupporting(version);
+        EsqlQueryProfile newerCopy = copyInstance(profile, newer);
+        assertEquals(EsqlQueryProfile.ExternalListingMode.PAGED_BROKER, newerCopy.externalListingMode());
+        assertEquals(3, newerCopy.externalListingRefillPages());
+        assertEquals(2, newerCopy.externalListingEmptyWaits());
+    }
+
     public void testFoldCompletionExternalStatsFoldsRefillsWithoutDoubleCountingPageOne() {
         ExternalPlanningReservation reservation = new ExternalPlanningReservation(NoopCircuitBreaker.INSTANCE);
         try (var ignored = ExternalPlanningIo.activate(reservation.planningIo())) {
@@ -362,6 +417,9 @@ public class EsqlQueryProfileTests extends AbstractWireSerializingTestCase<EsqlQ
             ExternalPlanningIo.addMetadataGet(40);
         }
         reservation.planningIo().addRefillScanStats(4, 6, 1200L);
+        reservation.planningIo().incRefillPages();
+        reservation.planningIo().incRefillPages();
+        reservation.planningIo().incRefillEmptyWaits();
 
         profile.foldCompletionExternalStats(reservation);
         assertEquals(6, profile.filesScanned());
@@ -369,6 +427,8 @@ public class EsqlQueryProfileTests extends AbstractWireSerializingTestCase<EsqlQ
         assertEquals(1700L, profile.bytesPlanned());
         assertEquals(140L, profile.externalPlanningBytesRead());
         assertEquals(2L, profile.externalPlanningRequests());
+        assertEquals(2, profile.externalListingRefillPages());
+        assertEquals(1, profile.externalListingEmptyWaits());
 
         profile.foldCompletionExternalStats(reservation);
         assertEquals(6, profile.filesScanned());
@@ -376,6 +436,8 @@ public class EsqlQueryProfileTests extends AbstractWireSerializingTestCase<EsqlQ
         assertEquals(1700L, profile.bytesPlanned());
         assertEquals(140L, profile.externalPlanningBytesRead());
         assertEquals(2L, profile.externalPlanningRequests());
+        assertEquals(2, profile.externalListingRefillPages());
+        assertEquals(1, profile.externalListingEmptyWaits());
 
         profile.foldCompletionExternalStats(null);
         assertEquals(6, profile.filesScanned());

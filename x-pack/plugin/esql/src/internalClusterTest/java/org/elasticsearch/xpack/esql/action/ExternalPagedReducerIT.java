@@ -7,7 +7,6 @@
 
 package org.elasticsearch.xpack.esql.action;
 
-import org.elasticsearch.Build;
 import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.action.ActionFuture;
 import org.elasticsearch.action.admin.cluster.node.tasks.cancel.CancelTasksRequest;
@@ -96,25 +95,21 @@ public class ExternalPagedReducerIT extends AbstractExternalDataSourceIT {
     }
 
     public void testStatsCountEqualsEager() throws Exception {
-        assumeTrue("external_paged_reducers is snapshot-only", Build.current().isSnapshot());
         String dataset = registerCsvDataset("stats_count", FILES, ROWS_PER_FILE);
         assertPagedEqualsEager(dataset, "FROM " + dataset + " | STATS c = COUNT(*)");
     }
 
     public void testStatsByEqualsEager() throws Exception {
-        assumeTrue("external_paged_reducers is snapshot-only", Build.current().isSnapshot());
         String dataset = registerCsvDataset("stats_by", FILES, ROWS_PER_FILE);
         assertPagedEqualsEager(dataset, "FROM " + dataset + " | STATS c = COUNT(*) BY grp | SORT grp");
     }
 
     public void testTopNEqualsEager() throws Exception {
-        assumeTrue("external_paged_reducers is snapshot-only", Build.current().isSnapshot());
         String dataset = registerCsvDataset("topn", FILES, ROWS_PER_FILE);
         assertPagedEqualsEager(dataset, "FROM " + dataset + " | SORT id | LIMIT 10");
     }
 
     public void testLimitByEqualsEager() throws Exception {
-        assumeTrue("external_paged_reducers is snapshot-only", Build.current().isSnapshot());
         String dataset = registerCsvDataset("limit_by", FILES, ROWS_PER_FILE);
         // Row identity for LIMIT BY depends on file order; compare per-group counts.
         assertPagedEqualsEager(dataset, "FROM " + dataset + " | LIMIT 2 BY grp | STATS c = COUNT(*) BY grp | SORT grp");
@@ -126,7 +121,6 @@ public class ExternalPagedReducerIT extends AbstractExternalDataSourceIT {
      * on {@code placeCoordinatorScan}; a hive {@code WHERE year=} is a listing hint and stays eager.
      */
     public void testEmptyPageOneStillRefills() throws Exception {
-        assumeTrue("external_paged_reducers is snapshot-only", Build.current().isSnapshot());
         String dataset = registerCsvActionDataset(
             "empty_page1",
             FILES,
@@ -157,7 +151,6 @@ public class ExternalPagedReducerIT extends AbstractExternalDataSourceIT {
      * listing with page size 2 would only see the {@code .txt} keys and never infer columns.
      */
     public void testZeroSplitPageOneStillRefills() throws Exception {
-        assumeTrue("external_paged_reducers is snapshot-only", Build.current().isSnapshot());
         Path dir = createTempDir();
         Files.writeString(dir.resolve("aaa.txt"), "not csv\n", StandardCharsets.UTF_8);
         Files.writeString(dir.resolve("aab.txt"), "not csv\n", StandardCharsets.UTF_8);
@@ -190,8 +183,15 @@ public class ExternalPagedReducerIT extends AbstractExternalDataSourceIT {
             CountingStorageProvider.listingPages(),
             greaterThan(1L)
         );
+        assertEquals(EsqlQueryProfile.ExternalListingMode.PAGED_LOCAL, pagedProfile.externalListingMode());
+        assertThat(pagedProfile.externalListingRefillPages(), greaterThan(0));
         EsqlQueryProfile eagerProfile;
         try (EsqlQueryResponse response = queryWithProfile(coordinator, q, eagerPragmas())) {
+            assertThat(getValuesList(response), equalTo(pagedRows));
+            eagerProfile = response.getExecutionInfo().queryProfile();
+            assertEquals(EsqlQueryProfile.ExternalListingMode.EAGER, eagerProfile.externalListingMode());
+            assertEquals(0, eagerProfile.externalListingRefillPages());
+            assertEquals(0, eagerProfile.externalListingEmptyWaits());
             assertThat(getValuesList(response), equalTo(pagedRows));
             eagerProfile = response.getExecutionInfo().queryProfile();
         }
@@ -204,7 +204,6 @@ public class ExternalPagedReducerIT extends AbstractExternalDataSourceIT {
     }
 
     public void testStatsCountProfileMatchesEager() throws Exception {
-        assumeTrue("external_paged_reducers is snapshot-only", Build.current().isSnapshot());
         String dataset = registerCsvDataset("stats_profile", FILES, ROWS_PER_FILE);
         String coordinator = internalCluster().getNodeNames()[0];
         warmSchema(coordinator, dataset);
@@ -260,7 +259,6 @@ public class ExternalPagedReducerIT extends AbstractExternalDataSourceIT {
      * and at least Page 1 ({@code PAGE_SIZE .. FILES}) is counted.
      */
     public void testPagedLimitEarlyStopProfile() throws Exception {
-        assumeTrue("external_paged_reducers is snapshot-only", Build.current().isSnapshot());
         String dataset = registerCsvDataset("limit_profile", FILES, ROWS_PER_FILE);
         String coordinator = internalCluster().getNodeNames()[0];
         warmSchema(coordinator, dataset);
@@ -331,7 +329,6 @@ public class ExternalPagedReducerIT extends AbstractExternalDataSourceIT {
      * workers ⊆ {local}.
      */
     public void testAdaptiveSingleNodePagesWithoutPin() throws Exception {
-        assumeTrue("external_paged_reducers is snapshot-only", Build.current().isSnapshot());
         String dataset = registerCsvDataset("adaptive_single", FILES, ROWS_PER_FILE, Map.of("partition_sample_size", 1));
         String coordinator = internalCluster().getNodeNames()[0];
         CountingStorageProvider.reset();
@@ -347,7 +344,6 @@ public class ExternalPagedReducerIT extends AbstractExternalDataSourceIT {
      * One streamed leaf (multi-page) plus one eager leaf (single file, complete Phase 1 listing).
      */
     public void testUnionStreamedAndEagerLeaf() throws Exception {
-        assumeTrue("external_paged_reducers is snapshot-only", Build.current().isSnapshot());
         String streamed = registerCsvDataset("union_streamed", FILES, ROWS_PER_FILE, Map.of("partition_sample_size", 1));
         String eager = registerCsvDataset("union_eager", 1, ROWS_PER_FILE);
         String coordinator = internalCluster().getNodeNames()[0];
@@ -381,7 +377,6 @@ public class ExternalPagedReducerIT extends AbstractExternalDataSourceIT {
     }
 
     public void testStreamedStatsReturnsPlanningBreakerToBaseline() throws Exception {
-        assumeTrue("external_paged_reducers is snapshot-only", Build.current().isSnapshot());
         String dataset = registerCsvDataset("breaker_stats", FILES, ROWS_PER_FILE, Map.of("partition_sample_size", 1));
         String coordinator = internalCluster().getNodeNames()[0];
         warmSchema(coordinator, dataset);
@@ -394,7 +389,6 @@ public class ExternalPagedReducerIT extends AbstractExternalDataSourceIT {
     }
 
     public void testStatsListsEachPageOnce() throws Exception {
-        assumeTrue("external_paged_reducers is snapshot-only", Build.current().isSnapshot());
         String dataset = registerCsvDataset("stats_list_once", FILES, ROWS_PER_FILE);
         String coordinator = internalCluster().getNodeNames()[0];
 
@@ -419,7 +413,6 @@ public class ExternalPagedReducerIT extends AbstractExternalDataSourceIT {
      * Cancel while parked on a reducing refill LIST. The query task must not leak.
      */
     public void testCancelWhileParkedOnStatsRefill() throws Exception {
-        assumeTrue("external_paged_reducers is snapshot-only", Build.current().isSnapshot());
         String dataset = registerCsvDataset("stats_cancel_refill", FILES, ROWS_PER_FILE, Map.of("partition_sample_size", 1));
         String coordinator = internalCluster().getNodeNames()[0];
         warmSchema(coordinator, dataset);
@@ -459,7 +452,6 @@ public class ExternalPagedReducerIT extends AbstractExternalDataSourceIT {
     }
 
     public void testListingCapFailureReturnsPlanningBreakerToBaseline() throws Exception {
-        assumeTrue("external_paged_reducers is snapshot-only", Build.current().isSnapshot());
         String dataset = registerCsvDataset("breaker_refill_fail", FILES, ROWS_PER_FILE);
         String coordinator = internalCluster().getNodeNames()[0];
         // Fresh listing: a warm complete list would miss the listed-objects cap.
@@ -485,7 +477,6 @@ public class ExternalPagedReducerIT extends AbstractExternalDataSourceIT {
      * page Phase 2, while Parquet ungrouped {@code STATS} still lists {@code UNBOUNDED} in Phase 1.
      */
     public void testUngroupedWildcardFolderStatsPagesInsteadOfHoldingFullListing() throws Exception {
-        assumeTrue("external_paged_reducers is snapshot-only", Build.current().isSnapshot());
         int folders = 10;
         int filesPerFolder = 4;
         Path csvRoot = createTempDir();
@@ -599,7 +590,6 @@ public class ExternalPagedReducerIT extends AbstractExternalDataSourceIT {
     }
 
     public void testUngroupedStatsWithInferredPartitionColumnsKeepsBaseResult() throws Exception {
-        assumeTrue("external_paged_reducers is snapshot-only", Build.current().isSnapshot());
         Path root = createTempDir();
         Path p1 = root.resolve("p=1");
         Path pus = root.resolve("p=us");
@@ -697,7 +687,6 @@ public class ExternalPagedReducerIT extends AbstractExternalDataSourceIT {
     }
 
     public void testExactSampleSizeEqualityWhenEofKnownKeepsCompleteListingShortcut() throws Exception {
-        assumeTrue("external_paged_reducers is snapshot-only", Build.current().isSnapshot());
         Path root = createTempDir();
         Path y2024 = root.resolve("year=2024");
         Path y2023 = root.resolve("year=2023");
@@ -748,7 +737,6 @@ public class ExternalPagedReducerIT extends AbstractExternalDataSourceIT {
      * verifies warm repeats re-page ({@code listingPages() > 0}) because fan-out does not EOF-promote.
      */
     public void testWildcardFolderReducingScansPageAndBoundQueryHeld() throws Exception {
-        assumeTrue("external_paged_reducers is snapshot-only", Build.current().isSnapshot());
         String coordinator = internalCluster().getNodeNames()[0];
 
         // 1. Wildcard-folder CSV grouped STATS + late gated-LIST queryHeld bound + warm-repeat re-page pin.
@@ -1053,7 +1041,6 @@ public class ExternalPagedReducerIT extends AbstractExternalDataSourceIT {
      * pages when {@code external_paged_reducers = true}).
      */
     public void testWildcardFolderEagerShapesStayUnpaged() throws Exception {
-        assumeTrue("external_paged_reducers is snapshot-only", Build.current().isSnapshot());
         String coordinator = internalCluster().getNodeNames()[0];
 
         int folders = 4;
@@ -1270,7 +1257,12 @@ public class ExternalPagedReducerIT extends AbstractExternalDataSourceIT {
     }
 
     private static QueryPragmas eagerPragmas() {
-        return new QueryPragmas(Settings.builder().put(QueryPragmas.EXTERNAL_DISTRIBUTION.getKey(), "coordinator_only").build());
+        return new QueryPragmas(
+            Settings.builder()
+                .put(QueryPragmas.EXTERNAL_PAGED_REDUCERS.getKey(), false)
+                .put(QueryPragmas.EXTERNAL_DISTRIBUTION.getKey(), "coordinator_only")
+                .build()
+        );
     }
 
     private void awaitRequestBreakerZero(String coordinator) throws Exception {
@@ -1350,7 +1342,6 @@ public class ExternalPagedReducerIT extends AbstractExternalDataSourceIT {
     }
 
     public void testParquetStatsByAndTopNPageWithControls() throws Exception {
-        assumeTrue("external_paged_reducers is snapshot-only", Build.current().isSnapshot());
         String coordinator = internalCluster().getNodeNames()[0];
         List<String> templates = List.of("FROM %s | STATS c = COUNT(*) BY grp | SORT grp", "FROM %s | SORT id | LIMIT 5");
         for (int i = 0; i < templates.size(); i++) {
@@ -1391,7 +1382,6 @@ public class ExternalPagedReducerIT extends AbstractExternalDataSourceIT {
     }
 
     public void testParquetTopNDominanceStopsSubsequentLists() throws Exception {
-        assumeTrue("external_paged_reducers is snapshot-only", Build.current().isSnapshot());
         int files = 12;
         int pageSize = 4;
         String dataset = registerParquetTopNDominanceDataset("pq_topn_dominance", files);
@@ -1459,7 +1449,6 @@ public class ExternalPagedReducerIT extends AbstractExternalDataSourceIT {
     }
 
     public void testMixedServableAndUnservableParquetStatsReadsOnlyUnservableAndBoundsReservation() throws Exception {
-        assumeTrue("external_paged_reducers is snapshot-only", Build.current().isSnapshot());
         Path dir = createTempDir();
         int rowsPerFile = 2500;
         String schema = "message test { required binary s (UTF8); required int64 id; }";
@@ -1577,7 +1566,6 @@ public class ExternalPagedReducerIT extends AbstractExternalDataSourceIT {
     }
 
     public void testParquetMultiRangeSplitStatsAndAllNullExtremum() throws Exception {
-        assumeTrue("external_paged_reducers is snapshot-only", Build.current().isSnapshot());
         String schema = "message test { required int64 id; optional int64 val; required binary pad (UTF8); }";
         String coordinator = internalCluster().getNodeNames()[0];
         Path dir = createTempDir();
@@ -1664,7 +1652,6 @@ public class ExternalPagedReducerIT extends AbstractExternalDataSourceIT {
     }
 
     public void testCancelWhileParkedOnParquetPagedStatsRefill() throws Exception {
-        assumeTrue("external_paged_reducers is snapshot-only", Build.current().isSnapshot());
         String dataset = registerParquetReducerDataset("pq_stats_cancel", FILES);
         String coordinator = internalCluster().getNodeNames()[0];
         warmSchema(coordinator, dataset);
@@ -1704,7 +1691,6 @@ public class ExternalPagedReducerIT extends AbstractExternalDataSourceIT {
     }
 
     public void testLiveMaxDiscoveredFilesCapOnPagedParquetStats() throws Exception {
-        assumeTrue("external_paged_reducers is snapshot-only", Build.current().isSnapshot());
         String dataset = registerParquetReducerDataset("pq_stats_discovered_cap", 8);
         String coordinator = internalCluster().getNodeNames()[0];
         String q = "FROM " + dataset + " | STATS c = COUNT(*), mn = MIN(id), mx = MAX(id)";
@@ -1763,7 +1749,6 @@ public class ExternalPagedReducerIT extends AbstractExternalDataSourceIT {
     }
 
     public void testParquetStatsWarmRepeatAndNonStampableAvg() throws Exception {
-        assumeTrue("external_paged_reducers is snapshot-only", Build.current().isSnapshot());
         String coordinator = internalCluster().getNodeNames()[0];
 
         // 1. Warm repeat on the same dataset hits Phase 1 listing cache without Phase 2 paging or data reads.
@@ -1828,7 +1813,6 @@ public class ExternalPagedReducerIT extends AbstractExternalDataSourceIT {
     }
 
     public void testParquetStatsWithinSampleSizeShortCircuitsAtPhaseOne() throws Exception {
-        assumeTrue("external_paged_reducers is snapshot-only", Build.current().isSnapshot());
         Path dir = createTempDir();
         for (int f = 0; f < 4; f++) {
             int fileIdx = f;

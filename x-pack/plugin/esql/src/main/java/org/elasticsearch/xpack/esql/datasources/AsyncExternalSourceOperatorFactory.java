@@ -2441,6 +2441,7 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
                             return;
                         }
                         if (refill.isDone() == false) {
+                            state.queue.recordEmptyWait();
                             state.opening.set(false);
                             handedOff = true;
                             parkUntilReady(refill, state, completionListener);

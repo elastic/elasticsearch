@@ -8,6 +8,7 @@
 package org.elasticsearch.xpack.esql.datasources;
 
 import org.apache.lucene.util.BytesRef;
+import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.support.PlainActionFuture;
 import org.elasticsearch.action.support.SubscribableListener;
 import org.elasticsearch.common.breaker.CircuitBreaker;
@@ -56,6 +57,7 @@ import org.elasticsearch.xpack.esql.datasources.spi.ColumnExtractor;
 import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.DecompressionCodec;
 import org.elasticsearch.xpack.esql.datasources.spi.ErrorPolicy;
+import org.elasticsearch.xpack.esql.datasources.spi.ExternalPlanningIo;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalSourceMetrics;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalSplit;
 import org.elasticsearch.xpack.esql.datasources.spi.FileList;
@@ -6869,6 +6871,112 @@ public class AsyncExternalSourceOperatorFactoryTests extends ESTestCase {
             pool.shutdownNow();
             assertTrue(pool.awaitTermination(10, TimeUnit.SECONDS));
         }
+    }
+
+    /**
+     * Exercises the real {@link AsyncExternalSourceOperatorFactory} producer park path: a
+     * synchronous ready refill records 0 empty waits, whereas an in-flight refill that parks the
+     * producer records 1 empty wait.
+     */
+    public void testEmptyWaitCountedAtProducerParkNotReadyPrefetch() throws Exception {
+        FileSplit first = new FileSplit("test", StoragePath.of("s3://bucket/f0.parquet"), 0, 100, "parquet", Map.of(), Map.of());
+        FileSplit second = new FileSplit("test", StoragePath.of("s3://bucket/f1.parquet"), 0, 100, "parquet", Map.of(), Map.of());
+        SplitDiscoveryContext seed = new SplitDiscoveryContext(
+            new SimpleSourceMetadata(List.of(), "parquet", "s3://bucket/*.parquet"),
+            FileList.EMPTY,
+            Map.of(),
+            PartitionMetadata.EMPTY,
+            List.of()
+        ).withPagedListing(true);
+
+        ExecutorService pool = Executors.newCachedThreadPool(EsExecutors.daemonThreadFactory("test", "empty-wait-producer"));
+        try {
+            // 1. Synchronous ready refill: completes immediately inside refill(), 0 empty waits.
+            ExternalPlanningIo readyIo = new ExternalPlanningIo();
+            ExternalSliceQueue readyQueue = new ExternalSliceQueue(
+                List.of(first),
+                new ListingContinuation(seed, new ListingResume("tok-1", 0, 0), readyIo)
+            );
+            readyQueue.setRefill(
+                (cont, cancelled, listener) -> listener.onResponse(
+                    new SplitDiscoveryResult(List.of(second), 1, false, 0L, null, null, List.of())
+                )
+            );
+            runSingleDriverAndDrain(readyQueue, pool);
+            assertEquals(new ExternalPlanningIo.RefillPagingStats(1, 0), readyIo.snapshotAndResetRefillPagingStats());
+
+            // 2. Genuinely parked async refill: producer parks on in-flight refill, recording 1 empty wait.
+            ExternalPlanningIo parkedIo = new ExternalPlanningIo();
+            ExternalSliceQueue parkedQueue = new ExternalSliceQueue(
+                List.of(first),
+                new ListingContinuation(seed, new ListingResume("tok-1", 0, 0), parkedIo)
+            );
+            CountDownLatch refillStarted = new CountDownLatch(1);
+            AtomicReference<ActionListener<SplitDiscoveryResult>> pending = new AtomicReference<>();
+            parkedQueue.setRefill((cont, cancelled, listener) -> {
+                pending.set(listener);
+                refillStarted.countDown();
+            });
+            AtomicInteger readCount = new AtomicInteger();
+            CountDownLatch entered = new CountDownLatch(1);
+            CountDownLatch proceed = new CountDownLatch(1);
+            LatchedPageReader reader = new LatchedPageReader(readCount, entered, proceed, 1);
+            AsyncExternalSourceOperatorFactory factory = limitBudgetFactory(reader, parkedQueue, pool, FormatReader.NO_LIMIT, 10);
+            CountDownLatch done = new CountDownLatch(1);
+            DriverContext ctx = mockLimitBudgetDriverContext();
+            doAnswer(inv -> {
+                done.countDown();
+                return null;
+            }).when(ctx).removeAsyncAction();
+            SourceOperator op = factory.get(ctx);
+            assertTrue(entered.await(30, TimeUnit.SECONDS));
+            proceed.countDown();
+            assertTrue("producer must start refill after exhausting page 1", refillStarted.await(30, TimeUnit.SECONDS));
+            // Accumulate across retries since snapshotAndResetRefillPagingStats() clears on read.
+            AtomicInteger observedPages = new AtomicInteger();
+            AtomicInteger observedWaits = new AtomicInteger();
+            assertBusy(() -> {
+                Page drained = op.getOutput();
+                if (drained != null) {
+                    drained.releaseBlocks();
+                }
+                assertFalse("producer must park on in-flight refill", op.isBlocked().listener().isDone());
+                ExternalPlanningIo.RefillPagingStats stats = parkedIo.snapshotAndResetRefillPagingStats();
+                observedPages.addAndGet(stats.refillPages());
+                observedWaits.addAndGet(stats.emptyWaits());
+                assertEquals("producer must record empty wait while parked on in-flight refill", 1, observedWaits.get());
+            });
+            assertEquals(0, observedPages.get());
+
+            pending.get().onResponse(new SplitDiscoveryResult(List.of(second), 1, false, 0L, null, null, List.of()));
+            drainRemaining(op);
+            op.close();
+            assertTrue(done.await(30, TimeUnit.SECONDS));
+            assertEquals(new ExternalPlanningIo.RefillPagingStats(1, 0), parkedIo.snapshotAndResetRefillPagingStats());
+        } finally {
+            pool.shutdownNow();
+            assertTrue(pool.awaitTermination(10, TimeUnit.SECONDS));
+        }
+    }
+
+    private void runSingleDriverAndDrain(ExternalSliceQueue queue, ExecutorService pool) throws Exception {
+        AtomicInteger readCount = new AtomicInteger();
+        CountDownLatch entered = new CountDownLatch(1);
+        CountDownLatch proceed = new CountDownLatch(1);
+        LatchedPageReader reader = new LatchedPageReader(readCount, entered, proceed, 1);
+        AsyncExternalSourceOperatorFactory factory = limitBudgetFactory(reader, queue, pool, FormatReader.NO_LIMIT, 10);
+        CountDownLatch done = new CountDownLatch(1);
+        DriverContext ctx = mockLimitBudgetDriverContext();
+        doAnswer(inv -> {
+            done.countDown();
+            return null;
+        }).when(ctx).removeAsyncAction();
+        SourceOperator op = factory.get(ctx);
+        assertTrue(entered.await(30, TimeUnit.SECONDS));
+        proceed.countDown();
+        drainRemaining(op);
+        op.close();
+        assertTrue(done.await(30, TimeUnit.SECONDS));
     }
 
     /**

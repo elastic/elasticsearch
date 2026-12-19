@@ -3420,7 +3420,11 @@ public class FileSplitProvider implements SplitProvider {
                 );
             }
         }
-        return result;
+        // A single-shot warm complete-cache hit (tailResume == null and no continuation) reports eager;
+        // live paged discovery (including terminal page-1 EOF), warm prefixes with a live tail, and
+        // warm complete caches emitting a synthetic multi-page continuation report paged.
+        boolean usedPagedListing = warmPager == null || warmPager.tailResume != null || result.resume() != null;
+        return result.withUsedPagedListing(usedPagedListing);
     }
 
     void publishPrefetchedPage(ExternalSliceQueue.PrefetchedPage page) {

@@ -1234,7 +1234,8 @@ public class Security extends Plugin
             new DownsampleRequestInterceptor(
                 threadPool.getThreadContext(),
                 auditTrailService,
-                () -> projectResolver.getProjectMetadata(clusterService.state())
+                () -> projectResolver.getProjectMetadata(clusterService.state()),
+                coreSystemIndices::isSystemName
             ),
             new IndicesAliasesRequestInterceptor(threadPool.getThreadContext(), auditTrailService, dlsFlsEnabled.get()),
             new DatasetDatasourceRequestInterceptor(threadPool.getThreadContext(), auditTrailService)

@@ -103,8 +103,8 @@ import java.util.function.Supplier;
 import static org.elasticsearch.action.admin.cluster.stats.MappingVisitor.FIELD_TYPE;
 import static org.elasticsearch.action.admin.cluster.stats.MappingVisitor.PROPERTIES;
 import static org.elasticsearch.action.admin.cluster.stats.MappingVisitor.visitPropertiesAndCopyMapping;
+import static org.elasticsearch.action.downsample.DownsampleConfig.DOWNSAMPLED_INDEX_PREFIX;
 import static org.elasticsearch.index.mapper.TimeSeriesParams.TIME_SERIES_METRIC_PARAM;
-import static org.elasticsearch.xpack.core.ilm.DownsampleAction.DOWNSAMPLED_INDEX_PREFIX;
 
 /**
  * The master downsample action that coordinates

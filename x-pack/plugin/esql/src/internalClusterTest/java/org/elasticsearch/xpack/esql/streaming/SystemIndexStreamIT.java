@@ -381,16 +381,12 @@ public class SystemIndexStreamIT extends AbstractEsqlIntegTestCase {
         // takes the final status and not the started metadata.
         assertBusy(() -> assertThat(statusOnEachCopy(streamId), contains(StreamMetadata.Status.RUNNING, StreamMetadata.Status.RUNNING)));
 
-        List<CheckedRunnable<Exception>> held = holdTheNextReplicaWriteToTheStreamIndex();
+        HeldWrites held = holdTheNextReplicaWriteToTheStreamIndex();
         var finished = new SubscribableListener<Void>();
         writer.onFinished(finished);
         try {
             writer.markComplete(false, 10);
-            assertBusy(() -> {
-                synchronized (held) {
-                    assertThat("the replica write of the final status is held", held.size(), equalTo(1));
-                }
-            });
+            assertBusy(() -> { assertThat("the replica write of the final status is held", held.size(), equalTo(1)); });
             assertThat(
                 "the primary has the final status and the replica does not",
                 statusOnEachCopy(streamId),
@@ -398,12 +394,7 @@ public class SystemIndexStreamIT extends AbstractEsqlIntegTestCase {
             );
             assertFalse("the replica does not have the final status yet", finished.isDone());
         } finally {
-            synchronized (held) {
-                for (CheckedRunnable<Exception> write : held) {
-                    write.run();
-                }
-                held.clear();
-            }
+            held.release();
         }
         safeAwait(finished);
         assertThat(statusOnEachCopy(streamId), contains(StreamMetadata.Status.COMPLETE, StreamMetadata.Status.COMPLETE));
@@ -442,39 +433,30 @@ public class SystemIndexStreamIT extends AbstractEsqlIntegTestCase {
             }
         });
 
-        List<CheckedRunnable<Exception>> held = holdTheNextWriteToTheStreamIndex("[p]");
+        HeldWrites held = holdTheNextWriteToTheStreamIndex("[p]");
         var finished = new SubscribableListener<Void>();
         String streamId;
         try {
             streamId = writer.createStarted(StreamId.newStreamId(taskId), expiration, randomZone(), columns, Map.of(), List.of());
-            assertBusy(() -> {
-                synchronized (held) {
-                    assertThat("the bulk of the started metadata is held", held.size(), equalTo(1));
-                }
-            });
+            assertBusy(() -> { assertThat("the bulk of the started metadata is held", held.size(), equalTo(1)); });
             writer.onFinished(finished);
             writer.markComplete(false, 10);
             assertThat(safeGet(failure).getMessage(), containsString("simulated serialization failure"));
             assertFalse("the bulk of the started metadata is still in flight", finished.isDone());
         } finally {
-            synchronized (held) {
-                for (CheckedRunnable<Exception> write : held) {
-                    write.run();
-                }
-                held.clear();
-            }
+            held.release();
         }
         assertThat(safeAwaitFailure(Void.class, finished::addListener), instanceOf(IllegalStateException.class));
         // the started metadata was stored before the writer reported it writes nothing more
         assertThat(readMetadata(streamId).status(), equalTo(StreamMetadata.Status.RUNNING));
     }
 
-    private List<CheckedRunnable<Exception>> holdTheNextReplicaWriteToTheStreamIndex() {
+    private HeldWrites holdTheNextReplicaWriteToTheStreamIndex() {
         return holdTheNextWriteToTheStreamIndex("[r]");
     }
 
-    private List<CheckedRunnable<Exception>> holdTheNextWriteToTheStreamIndex(String phase) {
-        List<CheckedRunnable<Exception>> held = new ArrayList<>();
+    private HeldWrites holdTheNextWriteToTheStreamIndex(String phase) {
+        HeldWrites held = new HeldWrites();
         AtomicBoolean taken = new AtomicBoolean();
         for (String node : internalCluster().getNodeNames()) {
             MockTransportService.getInstance(node)
@@ -483,15 +465,49 @@ public class SystemIndexStreamIT extends AbstractEsqlIntegTestCase {
                         && concrete.getRequest() instanceof BulkShardRequest bulk
                         && bulk.index().startsWith(INDEX);
                     if (toTheStreamIndex && taken.compareAndSet(false, true)) {
-                        synchronized (held) {
-                            held.add(() -> handler.messageReceived(request, channel, task));
-                        }
+                        // a write that arrives after release() runs at once, so a late request is not left parked
+                        held.holdOrRun(() -> handler.messageReceived(request, channel, task));
                     } else {
                         handler.messageReceived(request, channel, task);
                     }
                 });
         }
         return held;
+    }
+
+    /**
+     * Writes held back by a transport rule. {@link #release} stops holding and runs what was held, outside the lock, so a request
+     * that reaches the handler after the cleanup started still runs instead of being parked for good.
+     */
+    private static final class HeldWrites {
+        private final List<CheckedRunnable<Exception>> writes = new ArrayList<>();
+        private boolean holding = true;
+
+        void holdOrRun(CheckedRunnable<Exception> write) throws Exception {
+            synchronized (this) {
+                if (holding) {
+                    writes.add(write);
+                    return;
+                }
+            }
+            write.run();
+        }
+
+        synchronized int size() {
+            return writes.size();
+        }
+
+        void release() throws Exception {
+            List<CheckedRunnable<Exception>> toRun;
+            synchronized (this) {
+                holding = false;
+                toRun = List.copyOf(writes);
+                writes.clear();
+            }
+            for (CheckedRunnable<Exception> write : toRun) {
+                write.run();
+            }
+        }
     }
 
     private List<StreamMetadata.Status> statusOnEachCopy(String streamId) throws IOException {

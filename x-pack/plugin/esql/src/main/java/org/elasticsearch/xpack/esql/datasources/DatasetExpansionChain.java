@@ -9,6 +9,7 @@ package org.elasticsearch.xpack.esql.datasources;
 
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.xpack.esql.common.Failure;
+import org.elasticsearch.xpack.esql.common.Failures;
 import org.elasticsearch.xpack.esql.core.expression.Alias;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.DatasetNestedAttribute;
@@ -28,6 +29,15 @@ import org.elasticsearch.xpack.esql.plan.logical.Limit;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.Project;
 import org.elasticsearch.xpack.esql.plan.logical.RegexExtract;
+import org.elasticsearch.xpack.esql.plan.physical.CompoundOutputEvalExec;
+import org.elasticsearch.xpack.esql.plan.physical.DatasetNestedExpandExec;
+import org.elasticsearch.xpack.esql.plan.physical.EvalExec;
+import org.elasticsearch.xpack.esql.plan.physical.ExternalSourceExec;
+import org.elasticsearch.xpack.esql.plan.physical.FilterExec;
+import org.elasticsearch.xpack.esql.plan.physical.LimitExec;
+import org.elasticsearch.xpack.esql.plan.physical.PhysicalPlan;
+import org.elasticsearch.xpack.esql.plan.physical.ProjectExec;
+import org.elasticsearch.xpack.esql.plan.physical.RegexExtractExec;
 
 import java.util.HashMap;
 import java.util.HashSet;
@@ -45,6 +55,8 @@ import static org.elasticsearch.xpack.esql.common.Failure.fail;
  * So only commands that give the same answer on element rows are allowed.
  * <p>
  * The coordinator walks its plan with {@link #check}, in {@link DatasetNestedExpand#checkCanMoveIntoScan}.
+ * {@code PushNestedExpandToExternalSource} walks a data node's physical plan with it too, before it moves an expansion into
+ * the scan. Both take the rows the query needs from {@link #rowsNeededUnder}.
  */
 public final class DatasetExpansionChain {
     /** The rows needed when nothing above the expansion limits them. It is above every limit, so no limit keeps them all. */
@@ -212,12 +224,49 @@ public final class DatasetExpansionChain {
         return new Step.Other();
     }
 
+    /** The same classification as {@link #step(LogicalPlan)}, of the physical form of each command. */
+    public static Step step(PhysicalPlan plan) {
+        if (plan instanceof ProjectExec project) {
+            return new Step.PassesColumn(project.projections());
+        }
+        if (plan instanceof EvalExec || plan instanceof RegexExtractExec || plan instanceof CompoundOutputEvalExec) {
+            return new Step.EachRow();
+        }
+        if (plan instanceof FilterExec) {
+            return new Step.DropsRows();
+        }
+        if (plan instanceof LimitExec limit) {
+            return new Step.KeepsFirst(limitRows(limit.limit()));
+        }
+        if (plan instanceof ExternalSourceExec scan) {
+            Iterable<String> schema = scan.unifiedSchema() != null
+                ? scan.unifiedSchema().names()
+                : scan.output().stream().map(Attribute::name).toList();
+            return new Step.Dataset(schema, scan.output(), scan.declaredReadSpec().renames());
+        }
+        if (plan instanceof DatasetNestedExpandExec expand) {
+            return new Step.AnotherExpansion(expand.column().name());
+        }
+        return new Step.Other();
+    }
+
     /**
      * How many of the expansion's rows the query needs, given the command right above the expansion, or {@code null} when
      * nothing is above it. Only a limit there bounds them; any rows will do.
      */
     public static long rowsNeededAbove(@Nullable Step above) {
         return above instanceof Step.KeepsFirst limit ? limit.rows() : ALL_ROWS;
+    }
+
+    /**
+     * How many rows the query needs from an expansion that is a child of {@code parent}, or that is the top of the plan when
+     * {@code parent} is {@code null}. The coordinator's check and the data node's rule both count through this, so for the
+     * same plan they need the same rows from the expansion.
+     *
+     * @param stepOf classifies {@code parent}, such as {@link #step(LogicalPlan)}
+     */
+    public static <P extends QueryPlan<?>> long rowsNeededUnder(@Nullable P parent, Function<? super P, Step> stepOf) {
+        return rowsNeededAbove(parent == null ? null : stepOf.apply(parent));
     }
 
     /**
@@ -272,6 +321,39 @@ public final class DatasetExpansionChain {
             }
             plan = plan.children().getFirst();
         }
+    }
+
+    /**
+     * The check behind {@link DatasetNestedExpand#checkCanMoveIntoScan}. It finds each expansion in {@code plan} and refuses
+     * it, with the reason {@link #check} gives when there is one.
+     */
+    public static void checkCanMoveIntoScan(LogicalPlan plan, Failures failures) {
+        if (plan instanceof DatasetNestedExpand expand) {
+            refuse(expand, DatasetExpansionChain.<LogicalPlan>rowsNeededUnder(null, DatasetExpansionChain::step), failures);
+        }
+        plan.forEachDown(parent -> {
+            for (LogicalPlan child : parent.children()) {
+                if (child instanceof DatasetNestedExpand expand) {
+                    refuse(expand, rowsNeededUnder(parent, DatasetExpansionChain::step), failures);
+                }
+            }
+        });
+    }
+
+    private static void refuse(DatasetNestedExpand expand, long needed, Failures failures) {
+        Failure failure = whyNot(expand, needed);
+        failures.add(
+            failure != null ? failure : fail(expand, "NESTED_EXPAND is not supported on a dataset yet: [{}]", expand.sourceText())
+        );
+    }
+
+    @Nullable
+    private static Failure whyNot(DatasetNestedExpand expand, long needed) {
+        // No dataset is left below, as after LIMIT 0, so there is no move to check
+        if (expand.child().anyMatch(ExternalRelation.class::isInstance) == false) {
+            return null;
+        }
+        return check(expand, expand.column(), expand.expanded(), expand.paths(), expand.child(), needed, DatasetExpansionChain::step);
     }
 
     /** Returns the child's attribute that the projection outputs as {@code column}. Below the projection it can have another name. */

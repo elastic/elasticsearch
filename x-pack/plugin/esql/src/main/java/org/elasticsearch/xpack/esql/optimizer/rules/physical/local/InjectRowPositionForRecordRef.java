@@ -55,7 +55,7 @@ public class InjectRowPositionForRecordRef extends PhysicalOptimizerRules.Parame
             if (a instanceof ExternalMetadataAttribute && FileMetadataColumns.RECORD_REF.equals(a.name())) {
                 positionRequested = true;
             }
-            if (a instanceof MetadataAttribute m && m.synthetic() && ColumnExtractor.ROW_POSITION_COLUMN.equals(a.name())) {
+            if (SyntheticColumns.isRowPosition(a)) {
                 rowPositionPresent = true;
             }
         }

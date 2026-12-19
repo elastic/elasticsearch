@@ -38,6 +38,8 @@ import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.concurrent.EsRejectedExecutionException;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.test.TestBlockFactory;
+import org.elasticsearch.core.Releasable;
+import org.elasticsearch.core.Releasables;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.index.IndexNotFoundException;
 import org.elasticsearch.indices.breaker.CircuitBreakerService;
@@ -58,6 +60,7 @@ import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.INDEX;
@@ -647,18 +650,20 @@ public class SystemIndexStreamDeleterIT extends AbstractEsqlIntegTestCase {
 
     /**
      * Stores one stream through {@link SystemIndexStreamWriter}, as the stream POST does. The writer sends its bulks in the
-     * background, so every method here returns only once what it stored can be read. That way a test never races the writer.
+     * background, so every method here returns only once its bulks are acknowledged and what it stored can be read. That way a
+     * test never races the writer.
      */
     private final class Writer {
         final String id;
         private final SystemIndexStreamWriter writer;
         private final AtomicReference<Exception> failure = new AtomicReference<>();
+        private final AtomicInteger bulksInFlight = new AtomicInteger();
         long rows = 0;
         int pages = 0;
 
         private Writer(StreamId streamId) {
             writer = new SystemIndexStreamWriter(
-                storeClient(),
+                countingBulks(storeClient()),
                 internalCluster().getInstance(EscfBulkService.class, nodeName),
                 internalCluster().getInstance(CircuitBreakerService.class, nodeName).getBreaker(CircuitBreaker.REQUEST),
                 TransportVersion.current(),
@@ -666,6 +671,31 @@ public class SystemIndexStreamDeleterIT extends AbstractEsqlIntegTestCase {
             );
             id = writer.createStarted(streamId, Instant.ofEpochMilli(farFuture()), ZoneOffset.UTC, columns(), Map.of(), List.of());
             awaitStored(() -> assertThat(metadata(id), notNullValue()));
+        }
+
+        /** {@code client}, counting the bulks sent through it that are not answered yet. */
+        private Client countingBulks(Client client) {
+            return new FilterClient(client) {
+                @Override
+                protected <Request extends ActionRequest, Response extends ActionResponse> void doExecute(
+                    ActionType<Response> action,
+                    Request request,
+                    ActionListener<Response> listener
+                ) {
+                    if (TransportBulkAction.TYPE.equals(action)) {
+                        bulksInFlight.incrementAndGet();
+                        Releasable release = Releasables.releaseOnce(bulksInFlight::decrementAndGet);
+                        try {
+                            super.doExecute(action, request, ActionListener.runBefore(listener, release::close));
+                        } catch (Throwable t) {
+                            release.close();
+                            throw t;
+                        }
+                    } else {
+                        super.doExecute(action, request, listener);
+                    }
+                }
+            };
         }
 
         /** Stores the next page of the stream, numbered from 0 in the order the pages are stored. */
@@ -708,8 +738,10 @@ public class SystemIndexStreamDeleterIT extends AbstractEsqlIntegTestCase {
         }
 
         /**
-         * Waits until {@code stored} passes. A read may fail while the index is being created, which counts as "not stored yet".
-         * A writer that failed drops its rows, so the wait ends there and the test fails.
+         * Waits until {@code stored} passes and the writer has no bulk in flight. A read may fail while the index is being created,
+         * which counts as "not stored yet". A get can see a write on the primary before the replica has it, and the next get can land
+         * on the replica, so a write counts as stored only once its bulk is acknowledged. A writer that failed drops its rows, so the
+         * wait ends there and the test fails.
          */
         private void awaitStored(Runnable stored) {
             try {
@@ -722,6 +754,7 @@ public class SystemIndexStreamDeleterIT extends AbstractEsqlIntegTestCase {
                     } catch (RuntimeException e) {
                         throw new AssertionError("stream [" + id + "] cannot be read yet", e);
                     }
+                    assertThat("bulks of stream [" + id + "] not acknowledged yet", bulksInFlight.get(), equalTo(0));
                 });
             } catch (Exception e) {
                 // assertBusy throws its last AssertionError as is, so what lands here is an interrupt of the wait

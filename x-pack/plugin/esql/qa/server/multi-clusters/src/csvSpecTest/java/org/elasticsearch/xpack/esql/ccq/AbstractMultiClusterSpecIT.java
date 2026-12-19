@@ -185,6 +185,13 @@ public abstract class AbstractMultiClusterSpecIT extends EsqlSpecTestCase {
     );
 
     /**
+     * Tests whose short form JOIN target ({@code JOIN x ON k}) is an index loaded into only one cluster. This harness does not
+     * rewrite a bare JOIN target, and can't rewrite it to {@code *:x,x} since the short form takes a single pattern, so the
+     * join reads the local copy of x, which may hold none of its rows.
+     */
+    private static final Set<String> SINGLE_CLUSTER_JOIN_SHORT_FORM_TARGET_TESTS = Set.of("loadAllLeftJoinIndexUnmappedFieldsFromLeftSide");
+
+    /**
      * The suite starts loading data and running queries as soon as the local node's own HTTP is up, but the cross-cluster
      * connection to the remote is established asynchronously. Because these suites run with
      * {@code skip_unavailable=true}, a query issued before the remote has connected silently skips it and fails. So we
@@ -292,6 +299,10 @@ public abstract class AbstractMultiClusterSpecIT extends EsqlSpecTestCase {
             assumeTrue(
                 "JOIN on a subquery in CCS not supported for this version",
                 hasCapabilities(adminClient(), List.of(JOIN_ON_SUBQUERY_REMOTE.capabilityName()))
+            );
+            assumeFalse(
+                "The short form JOIN target is an index loaded into only one cluster",
+                SINGLE_CLUSTER_JOIN_SHORT_FORM_TARGET_TESTS.contains(testName)
             );
         }
 

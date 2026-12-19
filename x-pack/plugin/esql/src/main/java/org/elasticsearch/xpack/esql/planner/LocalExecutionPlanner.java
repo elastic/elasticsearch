@@ -12,8 +12,10 @@ import org.apache.lucene.search.ScoreMode;
 import org.apache.lucene.search.Weight;
 import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.TransportVersion;
+import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.bulk.EscfBulkService;
 import org.elasticsearch.action.fieldcaps.FieldCapabilitiesResponse;
+import org.elasticsearch.action.support.SubscribableListener;
 import org.elasticsearch.client.internal.Client;
 import org.elasticsearch.cluster.ClusterName;
 import org.elasticsearch.cluster.ClusterState;
@@ -57,6 +59,7 @@ import org.elasticsearch.compute.operator.HashAggregationOperator;
 import org.elasticsearch.compute.operator.HighlightConfig;
 import org.elasticsearch.compute.operator.HighlightOperator;
 import org.elasticsearch.compute.operator.InsertEmptyBucketsOperator;
+import org.elasticsearch.compute.operator.IsBlockedResult;
 import org.elasticsearch.compute.operator.LimitOperator;
 import org.elasticsearch.compute.operator.LocalSourceOperator;
 import org.elasticsearch.compute.operator.LocalSourceOperator.LocalSourceFactory;
@@ -158,6 +161,7 @@ import org.elasticsearch.xpack.esql.datasources.AsyncExternalSourceOperatorFacto
 import org.elasticsearch.xpack.esql.datasources.CoalescedSplit;
 import org.elasticsearch.xpack.esql.datasources.DeclaredReadSpec;
 import org.elasticsearch.xpack.esql.datasources.DeferredExtractionCapable;
+import org.elasticsearch.xpack.esql.datasources.DynamicSplitSourceRef;
 import org.elasticsearch.xpack.esql.datasources.ExternalFieldExtractOperator;
 import org.elasticsearch.xpack.esql.datasources.ExternalLimitSplits;
 import org.elasticsearch.xpack.esql.datasources.ExternalMetadataColumns;
@@ -169,6 +173,7 @@ import org.elasticsearch.xpack.esql.datasources.ListingContinuation;
 import org.elasticsearch.xpack.esql.datasources.OperatorFactoryRegistry;
 import org.elasticsearch.xpack.esql.datasources.PhysicalNames;
 import org.elasticsearch.xpack.esql.datasources.spi.ColumnExtractor;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.ErrorPolicy;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalSplit;
 import org.elasticsearch.xpack.esql.datasources.spi.FileList;
@@ -193,6 +198,7 @@ import org.elasticsearch.xpack.esql.expression.Foldables;
 import org.elasticsearch.xpack.esql.expression.Order;
 import org.elasticsearch.xpack.esql.expression.function.fulltext.FullTextFunction;
 import org.elasticsearch.xpack.esql.expression.function.grouping.Bucket;
+import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedChildSearch;
 import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedChildren;
 import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedExpandOperator;
 import org.elasticsearch.xpack.esql.expression.predicate.Predicates;
@@ -405,20 +411,37 @@ public class LocalExecutionPlanner {
     private final ExternalComputeContext externalCompute;
 
     /**
+     * Pulls the next batch of splits for a worker executing a paged external scan against the coordinator's split
+     * broker.
+     */
+    @FunctionalInterface
+    public interface RemoteSplitPuller {
+        void pull(DynamicSplitSourceRef ref, BooleanSupplier isCancelled, ActionListener<ExternalSliceQueue.RemoteBatch> listener);
+    }
+
+    /**
+     * Pairs the serialized {@link DynamicSplitSourceRef} with the transport puller bound to this compute attempt.
+     */
+    public record RemoteSplitSource(DynamicSplitSourceRef ref, RemoteSplitPuller puller) {}
+
+    /**
      * Per-compute identity and load targets for federated (external) source operators.
      *
-     * @param queryId        coordinator task of the query, or {@code null} when the caller did not supply one
-     * @param load           fallback target that wraps the producer executor when no per-dataset entry matches;
-     *                       {@code null} leaves it unwrapped
-     * @param ioTarget       fallback target that wraps the file-read executor when no per-dataset entry matches;
-     *                       {@code null} leaves it unwrapped
-     * @param datasetTargets per-dataset targets keyed by {@link ExternalSourceExec#datasetName()}
+     * @param queryId           coordinator task of the query, or {@code null} when the caller did not supply one
+     * @param load              fallback target that wraps the producer executor when no per-dataset entry matches;
+     *                          {@code null} leaves it unwrapped
+     * @param ioTarget          fallback target that wraps the file-read executor when no per-dataset entry matches;
+     *                          {@code null} leaves it unwrapped
+     * @param datasetTargets    per-dataset targets keyed by {@link ExternalSourceExec#datasetName()}
+     * @param remoteSplitSource dynamic split broker pull configuration for a worker running a paged external source,
+     *                          or {@code null}
      */
     public record ExternalComputeContext(
         @Nullable TaskId queryId,
         @Nullable TaskLoadAttribution.Target load,
         @Nullable TaskLoadAttribution.Target ioTarget,
-        Map<String, TaskLoadAttribution.Target> datasetTargets
+        Map<String, TaskLoadAttribution.Target> datasetTargets,
+        @Nullable RemoteSplitSource remoteSplitSource
     ) {
         public ExternalComputeContext {
             datasetTargets = Map.copyOf(datasetTargets);
@@ -429,7 +452,7 @@ public class LocalExecutionPlanner {
             @Nullable TaskLoadAttribution.Target load,
             @Nullable TaskLoadAttribution.Target ioTarget
         ) {
-            this(queryId, load, ioTarget, Map.of());
+            this(queryId, load, ioTarget, Map.of(), null);
         }
 
         /** Identity: no query id, registry executors unwrapped. */
@@ -444,7 +467,7 @@ public class LocalExecutionPlanner {
             Map<String, TaskLoadAttribution.Target> datasetTargets,
             @Nullable TaskLoadAttribution.Target fallback
         ) {
-            return new ExternalComputeContext(queryId, fallback, fallback, datasetTargets);
+            return new ExternalComputeContext(queryId, fallback, fallback, datasetTargets, null);
         }
 
         @Nullable
@@ -561,9 +584,7 @@ public class LocalExecutionPlanner {
         @Nullable SharedSortBound sortBound
     ) {
         final boolean timeSeries = localPhysicalPlan.anyMatch(p -> p instanceof TimeSeriesAggregateExec);
-        final boolean reducingExternalScan = localPhysicalPlan.anyMatch(
-            p -> p instanceof AggregateExec || p instanceof TopNExec || p instanceof TopNByExec || p instanceof LimitByExec
-        );
+        final boolean reducingExternalScan = isReducingExternalScan(localPhysicalPlan);
         var context = new LocalExecutionPlannerContext(
             description,
             new ArrayList<>(),
@@ -581,7 +602,9 @@ public class LocalExecutionPlanner {
             new Holder<>(),
             singleNodeOptimizations,
             sortBound,
-            reducingExternalScan
+            reducingExternalScan,
+            new IdentityHashMap<>(),
+            new IdentityHashMap<>()
         );
 
         // workaround for https://github.com/elastic/elasticsearch/issues/99782
@@ -640,7 +663,7 @@ public class LocalExecutionPlanner {
     ) {
         Holder<ExternalSourceExec> matchSource = new Holder<>();
         localPhysicalPlan.forEachDown(ExternalSourceExec.class, e -> {
-            if (e.matchInitialPage() != null) {
+            if (e.matchInitialPage() != null || (e.listingContinuation() != null && e.listingContinuation().pagedStatsFoldSpec() != null)) {
                 matchSource.set(e);
             }
         });
@@ -652,8 +675,29 @@ public class LocalExecutionPlanner {
             throw new IllegalStateException("hybrid MATCH stats page requires an exchange sink");
         }
         ExchangeSinkExec sink = (ExchangeSinkExec) localPhysicalPlan;
-        LocalSourceExec local = new LocalSourceExec(source.source(), sink.output(), source.matchInitialPage());
-        PhysicalOperation matchOp = planLocal(local, context);
+        PhysicalOperation matchOp;
+        if (source.matchInitialPage() != null) {
+            LocalSourceExec local = new LocalSourceExec(source.source(), sink.output(), source.matchInitialPage());
+            matchOp = planLocal(local, context);
+        } else {
+            ExternalSliceQueue queue = context.pagedStatsQueues().get(source);
+            if (queue == null) {
+                throw new IllegalStateException("paged footer-stats fold requires an ExternalSliceQueue");
+            }
+            Layout.Builder layout = new Layout.Builder();
+            layout.append(sink.output());
+            matchOp = PhysicalOperation.fromSource(new SourceOperatorFactory() {
+                @Override
+                public SourceOperator get(DriverContext driverContext) {
+                    return new AsyncMatchSourceOperator(queue);
+                }
+
+                @Override
+                public String describe() {
+                    return "AsyncMatchSourceOperator";
+                }
+            }, layout.build());
+        }
         matchOp = matchOp.withSink(new ExchangeSinkOperatorFactory(exchangeSinkSupplier), matchOp.layout)
             .tagPlanNode(sink.planId().toString());
         context.addDriverFactory(
@@ -766,7 +810,7 @@ public class LocalExecutionPlanner {
         } else if (node instanceof ShowExec show) {
             return planShow(show);
         } else if (node instanceof EqlSourceExec eqlSource) {
-            return planEqlSource(eqlSource);
+            return planEqlSource(eqlSource, context);
         } else if (node instanceof ExchangeSourceExec exchangeSource) {
             return planExchangeSource(exchangeSource, exchangeSourceSupplier);
         } else if (node instanceof ExternalSourceExec externalSource) {
@@ -1459,10 +1503,7 @@ public class LocalExecutionPlanner {
         if (sourceKey == null) {
             return null;
         }
-        // Under UNION_BY_NAME widening (e.g. DATETIME widened to DATE_NANOS), ColumnMapping casts
-        // values above the reader, so the reader's raw/file-unit bounds do not match the published
-        // unified-unit threshold. Disable side-channel pruning when the key column needs a cast.
-        if (externalSource.reconciliationCastColumnNames(Set.of(sourceKey.name())).isEmpty() == false) {
+        if (thresholdMatchesFileColumn(externalSource, sourceKey.name()) == false) {
             return null;
         }
         SharedMinCompetitive.Supplier supplier = preexisting != null
@@ -1471,6 +1512,17 @@ public class LocalExecutionPlanner {
         externalSourceFactory.setMinCompetitiveSupplier(supplier, sourceKey.name(), leadingElementType, asc, nullsFirst);
         externalSourceFactory.reorderSplitsForThreshold();
         return supplier;
+    }
+
+    /**
+     * True when the reader can compare a Top-N threshold on {@code columnName} with the file's own values. Two cases fail.
+     * When {@code ColumnMapping} casts the column above the reader, such as DATETIME widened to DATE_NANOS, the threshold and
+     * the file's values are in different units. A field of a column to expand, such as {@code items.qty} under
+     * {@code items}, is not a column of the file at all.
+     */
+    static boolean thresholdMatchesFileColumn(ExternalSourceExec externalSource, String columnName) {
+        return externalSource.isBelowExpandedColumns(columnName) == false
+            && externalSource.reconciliationCastColumnNames(Set.of(columnName)).isEmpty();
     }
 
     /**
@@ -1587,7 +1639,7 @@ public class LocalExecutionPlanner {
         Attribute sourceSortAttribute = sourceOutput.get(0);
         if (source.sourceOperatorFactory instanceof AsyncExternalSourceOperatorFactory externalSourceFactory
             && sourceSortAttribute.id().equals(sortAttribute.id())
-            && externalSource.reconciliationCastColumnNames(Set.of(sourceSortAttribute.name())).isEmpty()) {
+            && thresholdMatchesFileColumn(externalSource, sourceSortAttribute.name())) {
             thresholdSupplier = new SharedNumericThreshold.Supplier(asc, nullsFirst);
             externalSourceFactory.setNumericThresholdSupplier(
                 thresholdSupplier,
@@ -2095,26 +2147,12 @@ public class LocalExecutionPlanner {
         // them without keeping them, and ColumnLoadOperator copies the values it keeps into each driver's block factory
         Page localData = localSourceExec.supplier().peek();
 
-        // see {@link Mapper#JOIN_MARKER_PREFIX}
-        Attribute marker = null;
-        for (Attribute f : join.addedFields()) {
-            if (Mapper.isJoinMarker(f) && localSourceExec.outputSet().contains(f) == false) {
-                marker = f;
-                break;
-            }
-        }
-
-        Layout.Builder layoutBuilder = source.layout.builder();
-        if (marker != null) {
-            layoutBuilder.append(marker);
-        }
-        for (Attribute f : join.output()) {
-            if (join.left().outputSet().contains(f) || f.equals(marker)) {
-                continue;
-            }
-            layoutBuilder.append(f);
-        }
-        Layout layout = layoutBuilder.build();
+        List<Attribute> addedFields = join.addedFields();
+        Layout layout = source.layout.builder().append(addedFields).build();
+        boolean hasMarker = addedFields.isEmpty() == false
+            && Mapper.isJoinMarker(addedFields.getFirst())
+            && localSourceExec.outputSet().contains(addedFields.getFirst()) == false;
+        List<Attribute> fieldsToLoad = hasMarker ? addedFields.subList(1, addedFields.size()) : addedFields;
 
         RowInTableLookupOperator.Key[] keys = new RowInTableLookupOperator.Key[join.leftFields().size()];
         int[] blockMapping = new int[join.leftFields().size()];
@@ -2146,12 +2184,8 @@ public class LocalExecutionPlanner {
         }
 
         // Load the "values" from each match
-        int loadedFields = 0;
         var joinDataOutput = join.joinData().output();
-        for (Attribute f : join.addedFields()) {
-            if (f.equals(marker)) {
-                continue;
-            }
+        for (Attribute f : fieldsToLoad) {
             Block localField = null;
             for (int l = 0; l < joinDataOutput.size(); l++) {
                 if (joinDataOutput.get(l).name().equals(f.name())) {
@@ -2165,17 +2199,16 @@ public class LocalExecutionPlanner {
                 new ColumnLoadOperator.Factory(new ColumnLoadOperator.Values(f.name(), localField), positionsChannel),
                 layout
             );
-            loadedFields++;
         }
 
-        if (marker != null) {
+        if (hasMarker) {
             // The "positions" channel is requested as an added field; nothing to drop.
             return source;
         }
         // Drop the "positions" of the match
         List<Integer> projection = new ArrayList<>();
         IntStream.range(0, positionsChannel).boxed().forEach(projection::add);
-        IntStream.range(positionsChannel + 1, positionsChannel + 1 + loadedFields).boxed().forEach(projection::add);
+        IntStream.range(positionsChannel + 1, positionsChannel + 1 + fieldsToLoad.size()).boxed().forEach(projection::add);
         return source.with(new ProjectOperatorFactory(projection), layout);
     }
 
@@ -2191,11 +2224,7 @@ public class LocalExecutionPlanner {
 
     private PhysicalOperation planLookupJoin(LookupJoinExec join, LocalExecutionPlannerContext context) {
         PhysicalOperation source = plan(join.left(), context);
-        Layout.Builder layoutBuilder = source.layout.builder();
-        for (Attribute f : join.addedFields()) {
-            layoutBuilder.append(f);
-        }
-        Layout layout = layoutBuilder.build();
+        Layout layout = source.layout.builder().append(join.addedFields()).build();
 
         EsRelation esRelation = findEsRelation(join.lookup());
         if (esRelation == null || esRelation.indexMode() != IndexMode.LOOKUP) {
@@ -2730,14 +2759,26 @@ public class LocalExecutionPlanner {
             throw new IllegalStateException("OperatorFactoryRegistry is required for external sources");
         }
         // The plan carries the source type, but registered dataset settings are only valid with the file source factory.
-        if (externalSource.datasetName() != null && operatorFactoryRegistry.isFileSourceFactory(externalSource.sourceType()) == false) {
-            throw new IllegalArgumentException(
-                "external dataset ["
-                    + externalSource.datasetName()
-                    + "] cannot be read through non-file source type ["
-                    + externalSource.sourceType()
-                    + "]"
-            );
+        // Only that factory hands the columns to expand to its reader. Any other would read one row per source row.
+        if (operatorFactoryRegistry.isFileSourceFactory(externalSource.sourceType()) == false) {
+            if (externalSource.datasetName() != null) {
+                throw new IllegalArgumentException(
+                    "external dataset ["
+                        + externalSource.datasetName()
+                        + "] cannot be read through non-file source type ["
+                        + externalSource.sourceType()
+                        + "]"
+                );
+            }
+            // The planner, not the query, gives a scan columns to expand, so a source that cannot read them is its mistake
+            if (externalSource.expandedColumns().isEmpty() == false) {
+                throw new IllegalStateException(
+                    "source type ["
+                        + externalSource.sourceType()
+                        + "] cannot expand "
+                        + externalSource.expandedColumns().stream().map(DatasetField::name).toList()
+                );
+            }
         }
 
         StoragePath path = StoragePath.of(externalSource.sourcePath());
@@ -2747,20 +2788,21 @@ public class LocalExecutionPlanner {
         }
 
         // ProjectAwayColumns inserts a single synthetic attribute when all real columns are pruned.
-        // Treat it the same as empty, so the decoder takes the row-count-only fast path.
+        // Treat it the same as empty, so the decoder takes the row-count-only fast path. Columns to expand still reach the
+        // reader through expandedColumns below, so the read still gives one row per element.
         if (projectedColumns.size() == 1 && ProjectAwayColumns.ALL_FIELDS_PROJECTED.equals(projectedColumns.getFirst())) {
             projectedColumns = List.of();
         }
 
         int pushedLimit = externalSource.pushedLimit();
         boolean filterPushed = externalSource.pushedFilter() != null;
-        int scanBoundingLimit = scanBoundingLimit(pushedLimit, filterPushed);
 
         FileList fileList = externalSource.fileList();
         int splitCount = externalSource.splits().size();
         ListingContinuation listingContinuation = externalSource.listingContinuation();
+        RemoteSplitSource remoteSplitSource = externalCompute.remoteSplitSource();
+        boolean hasDynamicSplitSource = remoteSplitSource != null;
         ExternalSliceQueue sliceQueue = null;
-        int instanceCount = 1;
 
         /*
          * Whenever explicit splits are assigned to this instance, route execution through the slice queue so
@@ -2771,50 +2813,38 @@ public class LocalExecutionPlanner {
          * double-counting the rows the slice-queue instances also read. The multi-file read path is therefore
          * only for the no-splits case, where this instance owns the whole resolved FileList.
          * <p>
-         * A paged-listing continuation keeps the slice-queue path open even when the first page produced
-         * zero splits: refill may still find survivors. instanceCount stays at least 1 so one driver starts.
+         * A paged-listing continuation or remote split broker keeps the slice-queue path open even when the
+         * initial seed has zero splits: refill may still deliver work. instanceCount stays at least 1 so one driver starts.
          */
-        boolean useSliceQueue = splitCount > 0 || listingContinuation != null;
+        boolean useSliceQueue = splitCount > 0 || listingContinuation != null || hasDynamicSplitSource;
         int taskConcurrency = context.queryPragmas().taskConcurrency(context.settings());
-        if (splitCount > 1) {
-            instanceCount = limitDriverCount(pushedLimit, splitCount, taskConcurrency);
-        }
-        // The drivers a LIMIT without a filter starts, covering-split cap included. With a pushed filter the LIMIT cannot
-        // bound the scan, so every driver starts, and the reader ramp opens this many splits first so a large LIMIT does
-        // not start below that, nor above what the same LIMIT without the filter would start.
-        int filteredLimitRampStart = capInstanceCountByCoveringSplits(
-            instanceCount,
-            pushedLimit,
-            externalSource.splits(),
-            externalSource.config()
+        int maxConcurrentOpenSegments = context.queryPragmas().maxConcurrentOpenSegments();
+        ExternalScanShape shape = externalScanShape(
+            externalSource,
+            taskConcurrency,
+            context.reducingExternalScan(),
+            false,
+            pageSize,
+            maxConcurrentOpenSegments,
+            hasDynamicSplitSource
         );
-        // Without a filter the ramp start is already the final count; with one the scan is unbounded, so the covering-split
-        // cap (scanBoundingLimit is NO_LIMIT) is a no-op and every driver starts.
-        instanceCount = filterPushed && splitCount > 1 ? fullScanDriverCount(splitCount, taskConcurrency) : filteredLimitRampStart;
-        // A paged reducing scan must fill task_concurrency from page 1, even when that page holds 0 or 1
-        // splits. limitDriverCount(splitCount<=1) would start a single driver and refill would feed it
-        // alone. LIMIT-only paging, including unpushed WHERE | LIMIT (filter not pushed so LIMIT is
-        // not either, pushedLimit == NO_LIMIT), keeps the existing driver count.
-        int lowWater = 0;
-        int coalesceFloor = 0;
-        // The scan fragment often has no AggregateExec/TopNExec (those sit above the exchange),
-        // so reducingExternalScan is false there. ListingContinuation.reducing is the coordinator
-        // stamp from requestPagedListing; the request pragma is not a reducer signal (unpushed
-        // WHERE | LIMIT also has a continuation and NO_LIMIT).
-        if (listingContinuation != null
-            && pushedLimit == FormatReader.NO_LIMIT
-            && (context.reducingExternalScan() || listingContinuation.reducing())) {
-            instanceCount = Math.max(1, taskConcurrency);
-            lowWater = instanceCount;
-            // Page 1 was coalesced with ComputeService.externalCoalesceFloor (task_concurrency
-            // times eligible workers). Refill pages use this node's instanceCount. Coordinator-only
-            // and single-node scans are the same value; a later multi-node hop is Step 3.
-            coalesceFloor = instanceCount;
-        }
+        int instanceCount = shape.instanceCount();
+        int filteredLimitRampStart = shape.filteredLimitRampStart();
         if (useSliceQueue) {
-            sliceQueue = new ExternalSliceQueue(externalSource.splits(), listingContinuation, lowWater, coalesceFloor);
+            if (hasDynamicSplitSource) {
+                sliceQueue = ExternalSliceQueue.forRemotePull(
+                    externalSource.splits(),
+                    (isCancelled, listener) -> remoteSplitSource.puller().pull(remoteSplitSource.ref(), isCancelled, listener),
+                    shape.lowWater()
+                );
+            } else {
+                sliceQueue = new ExternalSliceQueue(externalSource.splits(), listingContinuation, shape.lowWater(), shape.coalesceFloor());
+                if (listingContinuation != null && listingContinuation.pagedStatsFoldSpec() != null) {
+                    context.pagedStatsQueues().put(externalSource, sliceQueue);
+                }
+            }
         }
-        int effectiveBufferSize = externalSourceBufferSize(scanBoundingLimit, instanceCount, pageSize);
+        int effectiveBufferSize = shape.bufferPages();
         // Hive-style partition column names from the serialized PARTITION_COLUMNS_KEY stamp via the
         // node-safe accessor, not the fileList: on a data node the resolved FileList is not serialized
         // (see the slice-queue note above), so reading it there yields nothing, whereas the stamp
@@ -2840,7 +2870,7 @@ public class LocalExecutionPlanner {
             // Projection-independent, unlike attributes(): a read-configuration identity must not vary with what the query
             // selects, or a coordinator and a data node would derive different identities for the same read.
             .unifiedSchema(externalSource.unifiedSchema())
-            .batchSize(externalReaderBatchSize(pageSize, pushedLimit, externalSource.pushedFilter() != null, instanceCount))
+            .batchSize(externalReaderBatchSize(pageSize, pushedLimit, filterPushed, instanceCount))
             .maxBufferSize(effectiveBufferSize)
             .rowLimit(pushedLimit)
             .executor(attributedExecutor(externalSource.datasetName()))
@@ -2851,12 +2881,14 @@ public class LocalExecutionPlanner {
             .sourceMetadata(externalSource.sourceMetadata())
             .pushedFilter(externalSource.pushedFilter())
             .pushedExpressions(externalSource.pushedExpressions())
+            .pruningConditions(externalSource.pruningConditions())
+            .expandedColumns(externalSource.expandedColumns())
             .fileList(fileList)
             .schemaMap(externalSource.schemaMap())
             .partitionColumnNames(partitionColumnNames)
             .sliceQueue(sliceQueue)
             .parsingParallelism(context.queryPragmas().parsingParallelism(context.settings()))
-            .maxConcurrentOpenSegments(context.queryPragmas().maxConcurrentOpenSegments())
+            .maxConcurrentOpenSegments(maxConcurrentOpenSegments)
             .maxRecordBytes(Math.toIntExact(context.queryPragmas().maxRecordSize().getBytes()))
             .parallelism(instanceCount)
             .filteredLimitRampStart(filteredLimitRampStart)
@@ -2905,7 +2937,7 @@ public class LocalExecutionPlanner {
         return PhysicalOperation.fromSource(new ShowOperator.ShowOperatorFactory(showExec.values()), layout.build());
     }
 
-    private PhysicalOperation planEqlSource(EqlSourceExec eqlSource) {
+    private PhysicalOperation planEqlSource(EqlSourceExec eqlSource, LocalExecutionPlannerContext context) {
         Layout.Builder layout = new Layout.Builder();
         layout.append(eqlSource.output());
         assert executionInfo != null : "an EQL source is planned on the coordinator, which has the execution info";
@@ -2913,6 +2945,12 @@ public class LocalExecutionPlanner {
         String[] indices = EqlRequests.searchableIndices(pattern, executionInfo, crossProjectEnabled);
         Set<String> searchedClusters = EqlRequests.searchedClusters(indices, executionInfo.clusterAliases(), crossProjectEnabled);
         EqlSearchRequest request = indices.length == 0 ? null : eqlRequest(eqlSource, indices);
+        int rowSize = 0;
+        for (Attribute attribute : eqlSource.output()) {
+            if (attribute.dataType() != DataType.UNSUPPORTED) {
+                rowSize += attribute.dataType().estimatedSize();
+            }
+        }
         return PhysicalOperation.fromSource(
             new EqlSourceOperator.Factory(
                 client,
@@ -2920,6 +2958,8 @@ public class LocalExecutionPlanner {
                 searchedClusters,
                 eqlSource.mode(),
                 eqlSource.output(),
+                context.pageSize(eqlSource, Math.max(1, rowSize)),
+                context.plannerSettings().valuesLoadingJumboSize().getBytes(),
                 eqlSource.source(),
                 request != null && EqlRequests.usesDefaultSize(eqlSource.options(), eqlSource.pushedLimit()),
                 exchangeSinkSupplier != null,
@@ -2979,7 +3019,33 @@ public class LocalExecutionPlanner {
         return source.with(new ProjectOperatorFactory(projectionList), layout.build());
     }
 
+    /**
+     * Plans a filter that searches children of the expansion below it, see {@link NestedChildSearch}: the expansion also gives the
+     * child document of each row, which the searches read, and the filter drops that column.
+     */
+    private PhysicalOperation planChildSearchFilter(
+        FilterExec filter,
+        NestedChildSearch.Search search,
+        LocalExecutionPlannerContext context
+    ) {
+        ReferenceAttribute childDocs = new ReferenceAttribute(
+            Source.EMPTY,
+            null,
+            Attribute.rawTemporaryName("child_doc"),
+            DataType.DOC_DATA_TYPE
+        );
+        context.childDocsByExpansion().put(search.expand(), childDocs);
+        FilterExec childSearch = new FilterExec(filter.source(), filter.child(), search.wrap(filter.condition(), childDocs));
+        PhysicalOperation filtered = planFilter(childSearch, context);
+        List<Integer> channels = filter.output().stream().map(attribute -> filtered.layout.get(attribute.id()).channel()).toList();
+        return filtered.with(new ProjectOperatorFactory(channels), new Layout.Builder().append(filter.output()).build());
+    }
+
     private PhysicalOperation planFilter(FilterExec filter, LocalExecutionPlannerContext context) {
+        NestedChildSearch.Search search = NestedChildSearch.of(filter);
+        if (search != null) {
+            return planChildSearchFilter(filter, search, context);
+        }
         PhysicalOperation source = plan(filter.child(), context);
         // Scoring normally needs a data node, which can run the query against the resulting docs. A runtime search is the
         // exception: it scores per row from the values in the page, so it also contributes on the coordinator.
@@ -3056,7 +3122,8 @@ public class LocalExecutionPlanner {
                         context.foldCtx(),
                         filterOperation.layout,
                         context.shardContexts,
-                        context.analysisRegistry()
+                        context.analysisRegistry(),
+                        context.plannerSettings
                     )
                 ),
                 scoreBlock
@@ -3190,16 +3257,31 @@ public class LocalExecutionPlanner {
      * observation to be meaningful.
      */
     static boolean canObserveExternalLimit(PhysicalPlan plan) {
+        return observedExternalSource(plan) != null;
+    }
+
+    static boolean hasObservedExternalLimit(PhysicalPlan plan, ExternalSourceExec target) {
+        boolean[] observed = new boolean[1];
+        plan.forEachDown(LimitExec.class, limit -> {
+            if (observed[0] == false && observedExternalSource(limit.child()) == target) {
+                observed[0] = true;
+            }
+        });
+        return observed[0];
+    }
+
+    @Nullable
+    private static ExternalSourceExec observedExternalSource(PhysicalPlan plan) {
         PhysicalPlan p = plan;
         while (true) {
-            if (p instanceof ExternalSourceExec) {
-                return true;
+            if (p instanceof ExternalSourceExec source) {
+                return source;
             }
             if (p instanceof FilterExec || p instanceof EvalExec || p instanceof ProjectExec) {
                 p = ((UnaryExec) p).child();
                 continue;
             }
-            return false;
+            return null;
         }
     }
 
@@ -3585,6 +3667,82 @@ public class LocalExecutionPlanner {
         return Math.min(splitCount, Math.max(1, taskConcurrency));
     }
 
+    static boolean isReducingExternalScan(PhysicalPlan plan) {
+        return plan.anyMatch(
+            p -> p instanceof AggregateExec || p instanceof TopNExec || p instanceof TopNByExec || p instanceof LimitByExec
+        );
+    }
+
+    record ExternalScanShape(
+        int instanceCount,
+        int bufferPages,
+        int filteredLimitRampStart,
+        int lowWater,
+        int coalesceFloor,
+        long openSegmentWindow
+    ) {}
+
+    /**
+     * Computes driver count, per-driver page buffer size, open-segment window, and slice-queue parameters for an
+     * external source. Shared between {@link #planExternalSource} and {@link ExternalReadEstimate}.
+     */
+    static ExternalScanShape externalScanShape(
+        ExternalSourceExec externalSource,
+        int taskConcurrency,
+        boolean reducingExternalScan,
+        boolean hasObservedLimit,
+        int pageSize,
+        int maxConcurrentOpenSegments,
+        boolean hasDynamicSplitSource
+    ) {
+        int pushedLimit = externalSource.pushedLimit();
+        boolean filterPushed = externalSource.pushedFilter() != null;
+        int scanBoundingLimit = scanBoundingLimit(pushedLimit, filterPushed);
+        int splitCount = externalSource.splits().size();
+        ListingContinuation listingContinuation = externalSource.listingContinuation();
+        int instanceCount = 1;
+        if (splitCount > 1) {
+            instanceCount = limitDriverCount(pushedLimit, splitCount, taskConcurrency);
+        }
+        // The drivers a LIMIT without a filter starts, covering-split cap included. With a pushed filter the LIMIT cannot
+        // bound the scan, so every driver starts, and the reader ramp opens this many splits first so a large LIMIT does
+        // not start below that, nor above what the same LIMIT without the filter would start.
+        int filteredLimitRampStart = capInstanceCountByCoveringSplits(
+            instanceCount,
+            pushedLimit,
+            externalSource.splits(),
+            externalSource.config()
+        );
+        // Without a filter the ramp start is already the final count; with one the scan is unbounded, so the covering-split
+        // cap (scanBoundingLimit is NO_LIMIT) is a no-op and every driver starts.
+        instanceCount = filterPushed && splitCount > 1 ? fullScanDriverCount(splitCount, taskConcurrency) : filteredLimitRampStart;
+        // A paged reducing scan must fill task_concurrency from page 1, even when that page holds 0 or 1
+        // splits. limitDriverCount(splitCount<=1) would start a single driver and refill would feed it
+        // alone. LIMIT-only paging, including unpushed WHERE | LIMIT (filter not pushed so LIMIT is
+        // not either, pushedLimit == NO_LIMIT), keeps the existing driver count.
+        int lowWater = 0;
+        int coalesceFloor = 0;
+        // The scan fragment often has no AggregateExec/TopNExec (those sit above the exchange),
+        // so reducingExternalScan is false there. ListingContinuation.reducing is the coordinator
+        // stamp from requestPagedListing; remote workers pull from a coordinator broker and inherit
+        // the same reducing-scan sizing via hasDynamicSplitSource.
+        boolean pagedReducing = (listingContinuation != null && (reducingExternalScan || listingContinuation.reducing()))
+            || hasDynamicSplitSource;
+        if (pagedReducing && pushedLimit == FormatReader.NO_LIMIT) {
+            instanceCount = Math.max(1, taskConcurrency);
+            lowWater = instanceCount;
+            coalesceFloor = listingContinuation != null ? instanceCount : 0;
+        }
+        int bufferPages = externalSourceBufferSize(scanBoundingLimit, instanceCount, pageSize);
+        int perReaderSegmentWindow = AsyncExternalSourceOperatorFactory.effectiveOpenSegmentWindow(
+            pushedLimit != FormatReader.NO_LIMIT,
+            hasObservedLimit,
+            maxConcurrentOpenSegments
+        );
+        long openSegmentWindow = (long) Math.max(1, instanceCount) * perReaderSegmentWindow;
+        return new ExternalScanShape(instanceCount, bufferPages, filteredLimitRampStart, lowWater, coalesceFloor, openSegmentWindow);
+    }
+
     /**
      * Per-driver page buffer after {@code instanceCount} is final. Floor 2, cap 10. Not a row cap.
      */
@@ -3635,6 +3793,7 @@ public class LocalExecutionPlanner {
 
     private PhysicalOperation planNestedExpand(NestedExpandExec expand, LocalExecutionPlannerContext context) {
         PhysicalOperation source = plan(expand.child(), context);
+        ReferenceAttribute childDocs = context.childDocsByExpansion().get(expand);
         int docChannel = -1;
         for (Attribute attribute : expand.child().output()) {
             if (EsQueryExec.isDocAttribute(attribute)) {
@@ -3647,6 +3806,9 @@ public class LocalExecutionPlanner {
         }
         Layout.Builder layout = source.layout.builder();
         layout.append(expand.expanded());
+        if (childDocs != null) {
+            layout.append(childDocs);
+        }
         List<DataType> types = expand.expanded().stream().map(Attribute::dataType).toList();
         // Enumeration does not depend on how many child columns remain after pruning.
         NestedChildren.Factory children = NestedChildren.factory(
@@ -3659,7 +3821,13 @@ public class LocalExecutionPlanner {
             configuration
         );
         return source.with(
-            new NestedExpandOperator.Factory(docChannel, children, expand.path(), context.pageSize(expand, expand.estimatedRowSize())),
+            new NestedExpandOperator.Factory(
+                docChannel,
+                children,
+                expand.path(),
+                context.pageSize(expand, expand.estimatedRowSize()),
+                childDocs != null
+            ),
             layout.build()
         );
     }
@@ -4062,7 +4230,9 @@ public class LocalExecutionPlanner {
         Holder<LuceneMinCompetitiveTimestampTopN> luceneMinCompetitivePilot,
         boolean singleNodeOptimizations,
         @Nullable SharedSortBound sortBound,
-        boolean reducingExternalScan
+        boolean reducingExternalScan,
+        Map<NestedExpandExec, ReferenceAttribute> childDocsByExpansion,
+        Map<ExternalSourceExec, ExternalSliceQueue> pagedStatsQueues
     ) {
         void addDriverFactory(DriverFactory driverFactory) {
             driverFactories.add(driverFactory);
@@ -4088,9 +4258,102 @@ public class LocalExecutionPlanner {
             }
             if (timeSeries && node instanceof EsQueryExec) {
                 return TimeSeriesSourceOperator.pageSize(estimatedRowSize, plannerSettings.valuesLoadingJumboSize().getBytes());
+            } else if (node instanceof EsQueryExec) {
+                return sourcePageSize(
+                    estimatedRowSize,
+                    plannerSettings.valuesLoadingJumboSize().getBytes(),
+                    plannerSettings.wideRowPageSize()
+                );
             } else {
                 return Math.max(SourceOperator.MIN_TARGET_PAGE_SIZE, SourceOperator.TARGET_PAGE_SIZE / estimatedRowSize);
             }
+        }
+    }
+
+    /**
+     * Rows per Lucene source page: enough for {@link SourceOperator#TARGET_PAGE_SIZE} bytes, but at least
+     * {@code wideRowPageSize} rows while the page stays below {@code maxPageSizeInBytes},
+     * and never fewer than {@link SourceOperator#MIN_TARGET_PAGE_SIZE}. Uses estimated sizes.
+     */
+    static int sourcePageSize(long estimateRowSizeInBytes, long maxPageSizeInBytes, int wideRowPageSize) {
+        int byTarget = Math.toIntExact(SourceOperator.TARGET_PAGE_SIZE / estimateRowSizeInBytes);
+        long byMaxPageSize = maxPageSizeInBytes / estimateRowSizeInBytes;
+        int floor = Math.clamp(
+            byMaxPageSize,
+            SourceOperator.MIN_TARGET_PAGE_SIZE,
+            Math.max(SourceOperator.MIN_TARGET_PAGE_SIZE, wideRowPageSize)
+        );
+        return Math.max(byTarget, floor);
+    }
+
+    /**
+     * Emits the single INITIAL intermediate page accumulated by {@link ExternalSliceQueue} once
+     * paged listing reaches clean EOF, or finishes empty if zero splits folded. Any cancellation,
+     * listing error, or early queue close fails {@link ExternalSliceQueue#waitForStatsFold()} so no
+     * partial {@code COUNT}/{@code MIN}/{@code MAX} is ever emitted.
+     */
+    static final class AsyncMatchSourceOperator extends SourceOperator {
+        private final ExternalSliceQueue queue;
+        private SubscribableListener<Void> pendingWait;
+        private boolean finished;
+
+        AsyncMatchSourceOperator(ExternalSliceQueue queue) {
+            this.queue = queue;
+        }
+
+        @Override
+        public IsBlockedResult isBlocked() {
+            if (finished || queue.isStatsFoldDone()) {
+                return NOT_BLOCKED;
+            }
+            if (pendingWait == null || pendingWait.isDone()) {
+                pendingWait = queue.waitForStatsFold();
+                if (pendingWait.isDone()) {
+                    return NOT_BLOCKED;
+                }
+            }
+            return new IsBlockedResult(pendingWait, "waiting for paged footer stats fold");
+        }
+
+        @Override
+        public void finish() {
+            finished = true;
+        }
+
+        @Override
+        public boolean isFinished() {
+            return finished;
+        }
+
+        @Override
+        public Page getOutput() {
+            if (finished || queue.isStatsFoldDone() == false) {
+                return null;
+            }
+            finished = true;
+            try {
+                return queue.takeStatsFoldPage();
+            } catch (RuntimeException e) {
+                throw e;
+            } catch (Exception e) {
+                throw new IllegalStateException("paged footer stats fold failed", e);
+            }
+        }
+
+        @Override
+        public void close() {
+            try {
+                if (finished == false) {
+                    queue.close();
+                }
+            } finally {
+                queue.closeStatsFoldConsumer();
+            }
+        }
+
+        @Override
+        public String toString() {
+            return "AsyncMatchSourceOperator";
         }
     }
 

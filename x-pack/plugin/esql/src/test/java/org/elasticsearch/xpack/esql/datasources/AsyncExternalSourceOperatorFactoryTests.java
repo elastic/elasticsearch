@@ -34,6 +34,7 @@ import org.elasticsearch.compute.operator.SourceOperator;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Releasables;
 import org.elasticsearch.core.TimeValue;
+import org.elasticsearch.tasks.TaskCancelledException;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
@@ -114,6 +115,7 @@ import java.util.zip.GZIPOutputStream;
 
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.datasetColumn;
 import static org.hamcrest.Matchers.contains;
+import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.greaterThanOrEqualTo;
@@ -1216,6 +1218,51 @@ public class AsyncExternalSourceOperatorFactoryTests extends ESTestCase {
         }
         driverContext.finish();
         assertThat(driverContext.warnings(), contains(SkipWarnings.absentColumnMessage("city")));
+        Releasables.close(driverContext.getSnapshot());
+    }
+
+    /**
+     * Same zero-split arm, where the files disagree about {@code x} and the query has it as unsupported. This file has it as
+     * a number: the reader is asked for an unsupported column, the rows read null, and nothing says the file lacks it.
+     */
+    public void testZeroSplitTypedColumnTheQueryHasAsUnsupportedReadsNull() throws Exception {
+        StoragePath filePath = StoragePath.of("s3://bucket/data/f1.parquet");
+        List<StorageEntry> entries = List.of(new StorageEntry(filePath, 100, Instant.EPOCH));
+        FileList fileList = GlobExpander.fileListOf(entries, "s3://bucket/data/*.parquet");
+
+        ExternalSchema fileSchema = new ExternalSchema(List.of(datasetColumn("x", DataType.LONG, true)));
+        ColumnMapping mapping = new ColumnMapping(new int[] { -1 }, null);
+        DriverContext driverContext = new DriverContext(BigArrays.NON_RECYCLING_INSTANCE, TEST_BLOCK_FACTORY, null);
+        AsyncExternalSourceOperatorFactory factory = AsyncExternalSourceOperatorFactory.builder(
+            new StubMultiFileStorageProvider(),
+            new SinglePageReader(() -> new Page(TEST_BLOCK_FACTORY.newConstantNullBlock(2))),
+            filePath,
+            List.of(ref("x", DataType.UNSUPPORTED)),
+            100,
+            10,
+            (Runnable r) -> r.run()
+        ).fileList(fileList).schemaMap(Map.of(filePath, new SchemaReconciliation.FileSchemaInfo(fileSchema, mapping, null))).build();
+
+        List<Page> pages = new ArrayList<>();
+        SourceOperator operator = factory.get(driverContext);
+        try {
+            while (operator.isFinished() == false) {
+                Page page = operator.getOutput();
+                if (page != null) {
+                    pages.add(page);
+                }
+            }
+            assertEquals(1, pages.size());
+            assertEquals(2, pages.get(0).getPositionCount());
+            assertTrue(pages.get(0).getBlock(0).areAllValuesNull());
+        } finally {
+            for (Page p : pages) {
+                p.releaseBlocks();
+            }
+            operator.close();
+        }
+        driverContext.finish();
+        assertThat(driverContext.warnings(), empty());
         Releasables.close(driverContext.getSnapshot());
     }
 
@@ -5797,7 +5844,7 @@ public class AsyncExternalSourceOperatorFactoryTests extends ESTestCase {
             datasetColumn("age", DataType.INTEGER, true)
         );
         List<String> queryProjection = List.of("name", "age", "city");
-        List<String> result = AsyncExternalSourceOperatorFactory.perFileQueryProjection(queryProjection, fileSchema);
+        List<String> result = AsyncExternalSourceOperatorFactory.perFileQueryProjection(queryProjection, fileSchema, List.of(), Map.of());
         assertEquals(List.of("name", "age"), result);
     }
 
@@ -5813,7 +5860,7 @@ public class AsyncExternalSourceOperatorFactoryTests extends ESTestCase {
             datasetColumn("city", DataType.KEYWORD, true)
         );
         List<String> queryProjection = List.of("name", "city");
-        List<String> result = AsyncExternalSourceOperatorFactory.perFileQueryProjection(queryProjection, fileSchema);
+        List<String> result = AsyncExternalSourceOperatorFactory.perFileQueryProjection(queryProjection, fileSchema, List.of(), Map.of());
         assertEquals(List.of("name", "city"), result);
     }
 
@@ -5823,7 +5870,7 @@ public class AsyncExternalSourceOperatorFactoryTests extends ESTestCase {
      */
     public void testPerFileQueryProjectionPassesThroughWhenReadSchemaNull() {
         List<String> queryProjection = List.of("a", "b", "c");
-        assertSame(queryProjection, AsyncExternalSourceOperatorFactory.perFileQueryProjection(queryProjection, null));
+        assertSame(queryProjection, AsyncExternalSourceOperatorFactory.perFileQueryProjection(queryProjection, null, List.of(), Map.of()));
     }
 
     /**
@@ -5837,7 +5884,7 @@ public class AsyncExternalSourceOperatorFactoryTests extends ESTestCase {
             datasetColumn("city", DataType.KEYWORD, true)
         );
         List<String> queryProjection = List.of("name", "age", "city");
-        List<String> result = AsyncExternalSourceOperatorFactory.perFileQueryProjection(queryProjection, fileSchema);
+        List<String> result = AsyncExternalSourceOperatorFactory.perFileQueryProjection(queryProjection, fileSchema, List.of(), Map.of());
         assertEquals(List.of("name", "age", "city"), result);
     }
 
@@ -6821,6 +6868,315 @@ public class AsyncExternalSourceOperatorFactoryTests extends ESTestCase {
             proceed.countDown();
             pool.shutdownNow();
             assertTrue(pool.awaitTermination(10, TimeUnit.SECONDS));
+        }
+    }
+
+    /**
+     * Hard-cutting one driver ({@code op0.close()}) while a sibling driver ({@code op1}) is still
+     * running and sharing the in-flight {@link ExternalSliceQueue#refill} must not cancel the
+     * shared refill.
+     */
+    public void testSingleDriverHardCutDoesNotCancelSharedRefill() throws Exception {
+        FileSplit first = new FileSplit("test", StoragePath.of("s3://bucket/f0.parquet"), 0, 100, "parquet", Map.of(), Map.of());
+        FileSplit second = new FileSplit("test", StoragePath.of("s3://bucket/f1.parquet"), 0, 100, "parquet", Map.of(), Map.of());
+        SplitDiscoveryContext seed = new SplitDiscoveryContext(
+            new SimpleSourceMetadata(List.of(), "parquet", "s3://bucket/*.parquet"),
+            FileList.EMPTY,
+            Map.of(),
+            PartitionMetadata.EMPTY,
+            List.of()
+        ).withPagedListing(true);
+        ExternalSliceQueue queue = new ExternalSliceQueue(List.of(first), new ListingContinuation(seed, new ListingResume("tok-1", 0, 0)));
+
+        CountDownLatch refillEntered = new CountDownLatch(1);
+        CountDownLatch releaseRefill = new CountDownLatch(1);
+        CountDownLatch refillFinished = new CountDownLatch(1);
+        AtomicReference<Boolean> sawCancelled = new AtomicReference<>();
+        ExecutorService refillIo = Executors.newSingleThreadExecutor(EsExecutors.daemonThreadFactory("test", "shared-refill-io"));
+        queue.setRefill((cont, cancelled, listener) -> refillIo.execute(() -> {
+            refillEntered.countDown();
+            try {
+                if (releaseRefill.await(30, TimeUnit.SECONDS) == false) {
+                    listener.onFailure(new IllegalStateException("timed out waiting to release refill"));
+                    return;
+                }
+                boolean isCancelled = cancelled.getAsBoolean();
+                sawCancelled.set(isCancelled);
+                if (isCancelled) {
+                    listener.onFailure(new TaskCancelledException("cancelled"));
+                } else {
+                    listener.onResponse(new SplitDiscoveryResult(List.of(second), 1, false, 0L, null, null, List.of()));
+                }
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                listener.onFailure(e);
+            } finally {
+                refillFinished.countDown();
+            }
+        }));
+
+        AtomicInteger readCount = new AtomicInteger();
+        LatchedPageReader formatReader = new LatchedPageReader(readCount, new CountDownLatch(1), null, 1);
+        ExecutorService pool = Executors.newCachedThreadPool(EsExecutors.daemonThreadFactory("test", "shared-refill-prod"));
+        SourceOperator op0 = null;
+        SourceOperator op1 = null;
+        boolean op0Closed = false;
+        boolean op1Closed = false;
+        try {
+            AsyncExternalSourceOperatorFactory factory = limitBudgetFactory(formatReader, queue, pool, FormatReader.NO_LIMIT, 10);
+            CountDownLatch op0Done = new CountDownLatch(1);
+            DriverContext ctx0 = mockLimitBudgetDriverContext();
+            doAnswer(inv -> {
+                op0Done.countDown();
+                return null;
+            }).when(ctx0).removeAsyncAction();
+
+            op0 = factory.get(ctx0);
+            assertTrue(refillEntered.await(30, TimeUnit.SECONDS));
+
+            CountDownLatch op1Done = new CountDownLatch(1);
+            DriverContext ctx1 = mockLimitBudgetDriverContext();
+            doAnswer(inv -> {
+                op1Done.countDown();
+                return null;
+            }).when(ctx1).removeAsyncAction();
+            op1 = factory.get(ctx1);
+
+            // Hard-cut op0 while op1 is still alive and sharing the in-flight refill.
+            op0.close();
+            op0Closed = true;
+            assertTrue(op0Done.await(30, TimeUnit.SECONDS));
+
+            releaseRefill.countDown();
+            assertTrue(refillFinished.await(30, TimeUnit.SECONDS));
+            int rows1 = drainRemaining(op1);
+            op1.close();
+            op1Closed = true;
+            assertTrue(op1Done.await(30, TimeUnit.SECONDS));
+
+            assertThat("one driver's hard-cut must not cancel a shared refill", sawCancelled.get(), equalTo(false));
+            assertThat(rows1, equalTo(1));
+        } finally {
+            releaseRefill.countDown();
+            if (op0 != null && op0Closed == false) {
+                op0.close();
+            }
+            if (op1 != null && op1Closed == false) {
+                op1.close();
+            }
+            pool.shutdownNow();
+            refillIo.shutdownNow();
+            assertTrue(pool.awaitTermination(10, TimeUnit.SECONDS));
+            assertTrue(refillIo.awaitTermination(10, TimeUnit.SECONDS));
+        }
+    }
+
+    /**
+     * Hard-cutting the driver whose {@code quiesceThenRefill} started an observed-LIMIT refill
+     * while a sibling driver ({@code op1}) is still open must not cancel the shared refill.
+     */
+    public void testSingleDriverHardCutDoesNotCancelQuiescedRefill() throws Exception {
+        FileSplit first = new FileSplit("test", StoragePath.of("s3://bucket/f0.parquet"), 0, 100, "parquet", Map.of(), Map.of());
+        FileSplit second = new FileSplit("test", StoragePath.of("s3://bucket/f1.parquet"), 0, 100, "parquet", Map.of(), Map.of());
+        SplitDiscoveryContext seed = new SplitDiscoveryContext(
+            new SimpleSourceMetadata(List.of(), "parquet", "s3://bucket/*.parquet"),
+            FileList.EMPTY,
+            Map.of(),
+            PartitionMetadata.EMPTY,
+            List.of()
+        ).withPagedListing(true);
+        ExternalSliceQueue queue = new ExternalSliceQueue(List.of(first), new ListingContinuation(seed, new ListingResume("tok-1", 0, 0)));
+
+        CountDownLatch refillEntered = new CountDownLatch(1);
+        CountDownLatch releaseRefill = new CountDownLatch(1);
+        CountDownLatch refillFinished = new CountDownLatch(1);
+        AtomicReference<Boolean> sawCancelled = new AtomicReference<>();
+        ExecutorService refillIo = Executors.newSingleThreadExecutor(EsExecutors.daemonThreadFactory("test", "quiesced-refill-io"));
+        queue.setRefill((cont, cancelled, listener) -> refillIo.execute(() -> {
+            refillEntered.countDown();
+            try {
+                if (releaseRefill.await(30, TimeUnit.SECONDS) == false) {
+                    listener.onFailure(new IllegalStateException("timed out waiting to release refill"));
+                    return;
+                }
+                boolean isCancelled = cancelled.getAsBoolean();
+                sawCancelled.set(isCancelled);
+                if (isCancelled) {
+                    listener.onFailure(new TaskCancelledException("cancelled"));
+                } else {
+                    listener.onResponse(new SplitDiscoveryResult(List.of(second), 1, false, 0L, null, null, List.of()));
+                }
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                listener.onFailure(e);
+            } finally {
+                refillFinished.countDown();
+            }
+        }));
+
+        AtomicInteger readCount = new AtomicInteger();
+        CountDownLatch entered = new CountDownLatch(1);
+        CountDownLatch proceed = new CountDownLatch(1);
+        LatchedPageReader formatReader = new LatchedPageReader(readCount, entered, proceed, 1);
+        ExecutorService pool = Executors.newCachedThreadPool(EsExecutors.daemonThreadFactory("test", "quiesced-refill-prod"));
+        SourceOperator op0 = null;
+        SourceOperator op1 = null;
+        boolean op0Closed = false;
+        boolean op1Closed = false;
+        try {
+            AsyncExternalSourceOperatorFactory factory = limitBudgetFactory(formatReader, queue, pool, FormatReader.NO_LIMIT, 10);
+            factory.setObservedLimiter(new Limiter(100));
+
+            CountDownLatch op0Done = new CountDownLatch(1);
+            DriverContext ctx0 = mockLimitBudgetDriverContext();
+            doAnswer(inv -> {
+                op0Done.countDown();
+                return null;
+            }).when(ctx0).removeAsyncAction();
+            op0 = factory.get(ctx0);
+            assertTrue(entered.await(30, TimeUnit.SECONDS));
+            proceed.countDown();
+
+            AsyncExternalSourceOperator source0 = (AsyncExternalSourceOperator) op0;
+            assertBusy(() -> assertTrue("op0 must park on caughtUp inside quiesceThenRefill", factory.hasCaughtUpWaiter()));
+            assertTrue(source0.hasQueuedPage());
+
+            Page page = op0.getOutput();
+            assertNotNull(page);
+            page.releaseBlocks();
+            op0.isBlocked();
+            assertTrue(refillEntered.await(30, TimeUnit.SECONDS));
+
+            // Create op1 only after op0's quiesceThenRefill has started the refill so op1 cannot win
+            // the single-flight refill slot first.
+            CountDownLatch op1Done = new CountDownLatch(1);
+            DriverContext ctx1 = mockLimitBudgetDriverContext();
+            doAnswer(inv -> {
+                op1Done.countDown();
+                return null;
+            }).when(ctx1).removeAsyncAction();
+            op1 = factory.get(ctx1);
+
+            // Hard-cut op0 (whose quiesceThenRefill started the refill) while op1 is still open.
+            op0.close();
+            op0Closed = true;
+            assertTrue(op0Done.await(30, TimeUnit.SECONDS));
+
+            releaseRefill.countDown();
+            assertTrue(refillFinished.await(30, TimeUnit.SECONDS));
+            int rows1 = drainRemaining(op1);
+            op1.close();
+            op1Closed = true;
+            assertTrue(op1Done.await(30, TimeUnit.SECONDS));
+
+            assertThat("hard-cutting one driver must not cancel a quiesced shared refill", sawCancelled.get(), equalTo(false));
+            assertThat(rows1, equalTo(1));
+        } finally {
+            proceed.countDown();
+            releaseRefill.countDown();
+            if (op0 != null && op0Closed == false) {
+                op0.close();
+            }
+            if (op1 != null && op1Closed == false) {
+                op1.close();
+            }
+            pool.shutdownNow();
+            refillIo.shutdownNow();
+            assertTrue(pool.awaitTermination(10, TimeUnit.SECONDS));
+            assertTrue(refillIo.awaitTermination(10, TimeUnit.SECONDS));
+        }
+    }
+
+    /**
+     * Hard-cutting every live driver must cancel an in-flight {@link ExternalSliceQueue#refill}.
+     */
+    public void testAllDriversHardCutCancelsSharedRefill() throws Exception {
+        FileSplit first = new FileSplit("test", StoragePath.of("s3://bucket/f0.parquet"), 0, 100, "parquet", Map.of(), Map.of());
+        SplitDiscoveryContext seed = new SplitDiscoveryContext(
+            new SimpleSourceMetadata(List.of(), "parquet", "s3://bucket/*.parquet"),
+            FileList.EMPTY,
+            Map.of(),
+            PartitionMetadata.EMPTY,
+            List.of()
+        ).withPagedListing(true);
+        ExternalSliceQueue queue = new ExternalSliceQueue(List.of(first), new ListingContinuation(seed, new ListingResume("tok-1", 0, 0)));
+
+        CountDownLatch refillEntered = new CountDownLatch(1);
+        CountDownLatch releaseRefill = new CountDownLatch(1);
+        CountDownLatch refillFinished = new CountDownLatch(1);
+        AtomicReference<Boolean> sawCancelled = new AtomicReference<>();
+        ExecutorService refillIo = Executors.newSingleThreadExecutor(EsExecutors.daemonThreadFactory("test", "all-cut-refill-io"));
+        queue.setRefill((cont, cancelled, listener) -> refillIo.execute(() -> {
+            refillEntered.countDown();
+            try {
+                if (releaseRefill.await(30, TimeUnit.SECONDS) == false) {
+                    listener.onFailure(new IllegalStateException("timed out waiting to release refill"));
+                    return;
+                }
+                boolean isCancelled = cancelled.getAsBoolean();
+                sawCancelled.set(isCancelled);
+                if (isCancelled) {
+                    listener.onFailure(new TaskCancelledException("cancelled"));
+                } else {
+                    listener.onResponse(new SplitDiscoveryResult(List.of(), 0, false, 0L, null, null, List.of()));
+                }
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                listener.onFailure(e);
+            } finally {
+                refillFinished.countDown();
+            }
+        }));
+
+        AtomicInteger readCount = new AtomicInteger();
+        LatchedPageReader formatReader = new LatchedPageReader(readCount, new CountDownLatch(1), null, 1);
+        ExecutorService pool = Executors.newCachedThreadPool(EsExecutors.daemonThreadFactory("test", "all-cut-refill-prod"));
+        SourceOperator op0 = null;
+        SourceOperator op1 = null;
+        boolean op0Closed = false;
+        boolean op1Closed = false;
+        try {
+            AsyncExternalSourceOperatorFactory factory = limitBudgetFactory(formatReader, queue, pool, FormatReader.NO_LIMIT, 10);
+            CountDownLatch op0Done = new CountDownLatch(1);
+            DriverContext ctx0 = mockLimitBudgetDriverContext();
+            doAnswer(inv -> {
+                op0Done.countDown();
+                return null;
+            }).when(ctx0).removeAsyncAction();
+            op0 = factory.get(ctx0);
+            assertTrue(refillEntered.await(30, TimeUnit.SECONDS));
+
+            CountDownLatch op1Done = new CountDownLatch(1);
+            DriverContext ctx1 = mockLimitBudgetDriverContext();
+            doAnswer(inv -> {
+                op1Done.countDown();
+                return null;
+            }).when(ctx1).removeAsyncAction();
+            op1 = factory.get(ctx1);
+
+            op0.close();
+            op0Closed = true;
+            op1.close();
+            op1Closed = true;
+            releaseRefill.countDown();
+
+            assertTrue(refillFinished.await(30, TimeUnit.SECONDS));
+            assertTrue(op0Done.await(30, TimeUnit.SECONDS));
+            assertTrue(op1Done.await(30, TimeUnit.SECONDS));
+
+            assertThat("hard-cutting every driver must cancel the refill", sawCancelled.get(), equalTo(true));
+        } finally {
+            releaseRefill.countDown();
+            if (op0 != null && op0Closed == false) {
+                op0.close();
+            }
+            if (op1 != null && op1Closed == false) {
+                op1.close();
+            }
+            pool.shutdownNow();
+            refillIo.shutdownNow();
+            assertTrue(pool.awaitTermination(10, TimeUnit.SECONDS));
+            assertTrue(refillIo.awaitTermination(10, TimeUnit.SECONDS));
         }
     }
 

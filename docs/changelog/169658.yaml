@@ -1,0 +1,6 @@
+area: ES|QL
+issues:
+ - 167390
+pr: 169658
+summary: Reject `unsigned_long` as the `TBUCKET` bucket count
+type: bug

@@ -5512,6 +5512,13 @@ public class EsqlCapabilities {
         FIX_SCORE_AND_OR_FALSE_SIDE,
 
         /**
+         * The {@code <no-fields>} placeholder column is dropped from the result when the query produces other columns,
+         * e.g. {@code FROM <index without fields> | EVAL k = 1}.
+         * See https://github.com/elastic/elasticsearch/pull/162662.
+         */
+        DROP_NO_FIELDS_WITH_OTHER_COLUMNS,
+
+        /**
          * {@code STATS} can aggregate the original column after {@code MV_EXPAND} expands a copy of it.
          * See https://github.com/elastic/elasticsearch/issues/170921.
          */

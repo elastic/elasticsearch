@@ -140,6 +140,35 @@ public class ConcurrentSnapshotsIT extends AbstractSnapshotIntegTestCase {
         assertSuccessful(createSlowFuture);
     }
 
+    public void testShardRestoreDuringBlockedSnapshotUpload() throws Exception {
+        internalCluster().startMasterOnlyNode();
+        final String dataNode = internalCluster().startDataOnlyNode(Settings.builder().put("thread_pool.snapshot.max", 1).build());
+        createRepository("source", "fs");
+        createRepository("destination", "mock");
+        createIndexWithContent("index");
+        createSnapshot("source", "backup", List.of("index"));
+
+        updateClusterSettings(Settings.builder().put(BlobStoreRepository.USE_DEDICATED_RESTORE_POOL.getKey(), true));
+        blockDataNode("destination", dataNode);
+        final var upload = startFullSnapshot("destination", "upload");
+        try {
+            waitForBlock(dataNode, "destination");
+            final var restore = clusterAdmin().prepareRestoreSnapshot(TEST_REQUEST_TIMEOUT, "source", "backup")
+                .setIndices("index")
+                .setRenamePattern("index")
+                .setRenameReplacement("restored")
+                .setWaitForCompletion(true)
+                .execute()
+                .actionGet(TEST_REQUEST_TIMEOUT);
+            assertEquals(1, restore.getRestoreInfo().successfulShards());
+            assertDocCount("restored", 1);
+            assertFalse(upload.isDone());
+        } finally {
+            unblockNode("destination", dataNode);
+        }
+        assertSuccessful(upload);
+    }
+
     public void testRecreateCorruptedRepositoryDuringSnapshotsFails() throws Exception {
         internalCluster().startMasterOnlyNode();
         final String slowDataNode = internalCluster().startDataOnlyNode();

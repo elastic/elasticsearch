@@ -50,6 +50,9 @@ $$$search-throttled$$$`search_throttled`
 `snapshot`
 :   For snapshot/restore operations. Thread pool type is `scaling` with a keep-alive of `5m`. On nodes with at least 750MB of heap the maximum size of this pool is `10` by default. On nodes with less than 750MB of heap the maximum size of this pool is `min(5, (`[`# of allocated processors`](#node.processors)`) / 2)` by default.
 
+`snapshot_restore` {applies_to}`stack: ga 9.7`
+:   For blob-store shard restores when [`snapshot.use_dedicated_restore_pool`](/reference/elasticsearch/configuration-reference/snapshot-restore-settings.md#snapshot-dedicated-restore-pool) is enabled. This scaling pool uses the same default maximum size and keep-alive as the `snapshot` pool.
+
 `snapshot_meta`
 :   For snapshot repository metadata read operations. Thread pool type is `scaling` with a keep-alive of `5m` and a max of `min(50, (`[`# of allocated processors`](#node.processors)`* 3))`.
 

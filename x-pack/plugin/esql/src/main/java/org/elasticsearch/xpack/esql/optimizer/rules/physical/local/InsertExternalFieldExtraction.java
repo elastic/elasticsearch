@@ -259,7 +259,7 @@ public class InsertExternalFieldExtraction extends PhysicalOptimizerRules.Parame
         while (true) {
             // A scan that expands a column cannot read a column late; its constructor refuses it
             if (p instanceof ExternalSourceExec es) {
-                return es.rowsAreElements() ? null : es;
+                return es.expandedColumns().isEmpty() ? es : null;
             }
             // The scan below may still be made to expand the column
             if (p instanceof DatasetNestedExpandExec) {

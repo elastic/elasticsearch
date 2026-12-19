@@ -272,7 +272,7 @@ public class DatasetExpansionChainTests extends AbstractLogicalPlanOptimizerTest
 
     private static List<String> refusals(LogicalPlan plan) {
         Failures failures = new Failures();
-        DatasetExpansionChain.checkCanMoveIntoScan(plan, failures);
+        DatasetNestedExpand.checkCanMoveIntoScan(plan, failures);
         return failures.failures().stream().map(Failure::message).toList();
     }
 

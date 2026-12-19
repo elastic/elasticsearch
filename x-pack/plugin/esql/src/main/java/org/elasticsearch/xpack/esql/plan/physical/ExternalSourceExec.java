@@ -531,16 +531,15 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
         // column or an element field, nor a filter without its expressions, which cannot then be checked. It answers nothing
         // from footer statistics, which count file rows, not elements, and reads no column late.
         ExpandedColumns.checkNoFilterOnExpanded(this.expandedColumns, this.pushedExpressions, this.declaredReadSpec.renames());
-        boolean rowsAreElements = ExpandedColumns.rowsAreElements(this.expandedColumns);
-        if (rowsAreElements && pushedFilter != null && this.pushedExpressions.isEmpty()) {
+        if (this.expandedColumns.isEmpty() == false && pushedFilter != null && this.pushedExpressions.isEmpty()) {
             throw new IllegalStateException(
                 "a scan that expands " + expandedColumnNames() + " cannot give the reader a filter without its expressions"
             );
         }
-        if (rowsAreElements && answersFromFileStatistics(matchInitialPage, listingContinuation)) {
+        if (this.expandedColumns.isEmpty() == false && answersFromFileStatistics(matchInitialPage, listingContinuation)) {
             throw new IllegalStateException("a scan that expands " + expandedColumnNames() + " cannot answer from file statistics");
         }
-        if (rowsAreElements && deferredExtraction) {
+        if (this.expandedColumns.isEmpty() == false && deferredExtraction) {
             throw new IllegalStateException("a scan that expands " + expandedColumnNames() + " cannot read a column late");
         }
     }

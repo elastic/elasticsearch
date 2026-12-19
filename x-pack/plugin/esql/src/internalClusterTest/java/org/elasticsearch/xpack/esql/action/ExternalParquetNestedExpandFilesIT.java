@@ -11,6 +11,7 @@ import org.apache.parquet.example.data.Group;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.cluster.metadata.DatasetFieldMapping;
 import org.elasticsearch.common.util.concurrent.ThreadContext;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.plugins.Plugin;
 import org.elasticsearch.transport.TransportService;
 import org.elasticsearch.xpack.esql.VerificationException;
@@ -126,6 +127,72 @@ public class ExternalParquetNestedExpandFilesIT extends AbstractExternalDataSour
             List.of(row(5L, 5L))
         );
         assertRows(expand + " | WHERE items.qty > 0 | LIMIT 7 | STATS c = COUNT(*), n = COUNT(name)", List.of(row(7L, 7L)));
+    }
+
+    /**
+     * The first file gives the dataset an unsigned {@code qty}. Every element of every row of the next 40 files has a negative
+     * {@code qty}, which an unsigned long cannot hold, so under {@code skip_row} each of those rows gives no row at all, though
+     * no column outside the list fails. The limit is met from the first and last files, whose rows have two elements each. The
+     * dropped rows are spread over more files than split discovery plans at once, so a discovery that counted them towards
+     * the limit would stop before the last file.
+     */
+    public void testSkipRowWithALimitWhenEveryElementOfAFileIsDropped() throws Exception {
+        Path dir = createTempDir().resolve("skip_elements");
+        Files.createDirectories(dir);
+        int badFiles = 40;
+        int badRows = 10;
+        List<String> good = new ArrayList<>();
+        writeQuantities(dir.resolve("part-00.parquet"), true, 0, 1, good);
+        for (int f = 1; f <= badFiles; f++) {
+            writeQuantities(dir.resolve(String.format(Locale.ROOT, "part-%02d.parquet", f)), false, f * 100L, badRows, null);
+        }
+        writeQuantities(dir.resolve("part-99.parquet"), true, 10_000, 5, good);
+        String dataset = registerDataset(
+            "skip_elements",
+            glob(dir),
+            Map.of("error_mode", "skip_row", "schema_resolution", "first_file_wins", "file_sort_by", "name")
+        );
+        String expand = "FROM " + dataset + " | NESTED_EXPAND items";
+        // The limits run first: a query that reads every file caches its splits, and discovery skips no file it has cached
+        for (int limit : new int[] { 1, 2, 3, 5, 11, 12, 13, badFiles * badRows, 1000 }) {
+            int expected = Math.min(limit, good.size());
+            for (String query : List.of(
+                expand + " | KEEP id, items.qty | LIMIT " + limit,
+                "FROM " + dataset + " | WHERE id >= 0 | NESTED_EXPAND items | KEEP id, items.qty | LIMIT " + limit
+            )) {
+                List<String> rows = rows(query).stream().map(r -> r.get(0) + ":" + r.get(1)).toList();
+                assertThat(query, rows, hasSize(expected));
+                assertThat(query, rows, everyItem(in(good)));
+            }
+        }
+        assertRows(expand + " | STATS c = COUNT(*), q = COUNT(items.qty)", List.of(row(12L, 12L)));
+        assertRows("FROM " + dataset + " | STATS c = COUNT(*)", List.of(List.of(6L + badFiles * badRows)));
+    }
+
+    /**
+     * Writes {@code rows} rows from id {@code base}, each with two elements. An unsigned file has {@code qty = id * 10 + k},
+     * a signed one {@code qty = -1 - k}. Adds each element of an unsigned file to {@code good} as {@code "id:qty"}.
+     */
+    private static void writeQuantities(Path file, boolean unsigned, long base, int rows, @Nullable List<String> good) throws Exception {
+        String qty = unsigned ? "optional int64 qty (UINT_64);" : "optional int64 qty;";
+        String schema = "message m { required int64 id; optional group items (LIST) { repeated group list { optional group element { "
+            + qty
+            + " } } } }";
+        writeParquet(file, schema, rows, 1024, (g, r) -> {
+            long id = base + r;
+            g.add("id", id);
+            Group items = g.addGroup("items");
+            for (int k = 0; k < 2; k++) {
+                items.addGroup("list").addGroup("element").append("qty", unsigned ? id * 10 + k : -1L - k);
+            }
+        });
+        if (good != null) {
+            for (int r = 0; r < rows; r++) {
+                long id = base + r;
+                good.add(id + ":" + (id * 10));
+                good.add(id + ":" + (id * 10 + 1));
+            }
+        }
     }
 
     /**

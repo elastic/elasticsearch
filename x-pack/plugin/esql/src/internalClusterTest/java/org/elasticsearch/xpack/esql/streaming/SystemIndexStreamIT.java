@@ -13,33 +13,44 @@ import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.ActionRequest;
 import org.elasticsearch.action.ActionResponse;
 import org.elasticsearch.action.ActionType;
+import org.elasticsearch.action.DocWriteResponse;
 import org.elasticsearch.action.NoShardAvailableActionException;
 import org.elasticsearch.action.bulk.BatchIndexingEnabled;
+import org.elasticsearch.action.bulk.BulkRequest;
 import org.elasticsearch.action.bulk.BulkShardRequest;
 import org.elasticsearch.action.bulk.EscfBulkService;
 import org.elasticsearch.action.bulk.TransportShardBulkAction;
 import org.elasticsearch.action.get.GetResponse;
+import org.elasticsearch.action.index.IndexRequest;
+import org.elasticsearch.action.support.ActionFilter;
+import org.elasticsearch.action.support.ActionFilterChain;
 import org.elasticsearch.action.support.PlainActionFuture;
 import org.elasticsearch.action.support.SubscribableListener;
 import org.elasticsearch.action.support.replication.TransportReplicationAction;
+import org.elasticsearch.action.update.UpdateRequest;
 import org.elasticsearch.client.internal.Client;
 import org.elasticsearch.client.internal.FilterClient;
 import org.elasticsearch.cluster.metadata.ProjectId;
 import org.elasticsearch.cluster.service.ClusterService;
 import org.elasticsearch.common.breaker.CircuitBreaker;
-import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.compute.data.BlockFactory;
+import org.elasticsearch.compute.data.DocVector;
 import org.elasticsearch.compute.data.Page;
+import org.elasticsearch.compute.lucene.AlwaysReferencedIndexedByShardId;
 import org.elasticsearch.compute.test.TestBlockFactory;
 import org.elasticsearch.core.CheckedRunnable;
 import org.elasticsearch.core.Releasable;
 import org.elasticsearch.core.Releasables;
+import org.elasticsearch.core.TimeValue;
+import org.elasticsearch.index.seqno.SequenceNumbers;
 import org.elasticsearch.indices.breaker.CircuitBreakerService;
+import org.elasticsearch.plugins.ActionPlugin;
 import org.elasticsearch.plugins.Plugin;
+import org.elasticsearch.tasks.Task;
 import org.elasticsearch.tasks.TaskId;
 import org.elasticsearch.test.transport.MockTransportService;
-import org.elasticsearch.xcontent.ToXContent;
-import org.elasticsearch.xcontent.XContentBuilder;
+import org.elasticsearch.xcontent.XContentType;
 import org.elasticsearch.xpack.core.esql.action.ColumnInfo;
 import org.elasticsearch.xpack.esql.action.AbstractEsqlIntegTestCase;
 import org.elasticsearch.xpack.esql.action.ColumnInfoImpl;
@@ -54,15 +65,21 @@ import java.time.Instant;
 import java.time.ZoneId;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Consumer;
 
+import static org.elasticsearch.xpack.esql.plugin.TransportReadStreamPagesActionRequestTests.DEFAULT_MAX_BATCH_BYTES;
+import static org.elasticsearch.xpack.esql.plugin.TransportReadStreamPagesActionRequestTests.DEFAULT_MAX_BATCH_ROWS;
 import static org.elasticsearch.xpack.esql.plugin.TransportReadStreamPagesActionRequestTests.fromSeq;
 import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.INDEX;
+import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.STREAM_EXPIRATION_TIME_FIELD;
+import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.STREAM_STATUS;
 import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.createSystemIndexClient;
 import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.pageId;
 import static org.hamcrest.Matchers.contains;
@@ -77,6 +94,7 @@ public class SystemIndexStreamIT extends AbstractEsqlIntegTestCase {
     protected Collection<Class<? extends Plugin>> nodePlugins() {
         List<Class<? extends Plugin>> plugins = new ArrayList<>(super.nodePlugins());
         plugins.add(MockTransportService.TestPlugin.class);
+        plugins.add(MetadataWrites.class);
         return plugins;
     }
 
@@ -402,46 +420,48 @@ public class SystemIndexStreamIT extends AbstractEsqlIntegTestCase {
 
     public void testOnFinishedWaitsForBulksInFlightAfterAFailedRow() throws Exception {
         PlainActionFuture<Exception> failure = new PlainActionFuture<>();
-        var writer = newWriter(client(), TransportVersion.current(), failure::onResponse);
+        // counts the updates of the final status, which are sent after markComplete returns: reading the status right after it
+        // would not see one that is still on its way
+        AtomicInteger finalStatusUpdates = new AtomicInteger();
+        Client countingUpdates = new FilterClient(client()) {
+            @Override
+            protected <Request extends ActionRequest, Response extends ActionResponse> void doExecute(
+                ActionType<Response> action,
+                Request request,
+                ActionListener<Response> listener
+            ) {
+                if (request instanceof UpdateRequest) {
+                    finalStatusUpdates.incrementAndGet();
+                }
+                super.doExecute(action, request, listener);
+            }
+        };
+        var writer = newWriter(countingUpdates, TransportVersion.current(), failure::onResponse);
         TaskId taskId = new TaskId(randomIdentifier(), randomNonNegativeLong());
         Instant expiration = Instant.ofEpochMilli(System.currentTimeMillis()).plusSeconds(randomIntBetween(30, 3600));
-        // the final status fails to serialize, after the started metadata was sent
-        List<ColumnInfo> columns = List.of(new ColumnInfo() {
-            private final AtomicInteger calls = new AtomicInteger();
-
-            @Override
-            public XContentBuilder toXContent(XContentBuilder builder, ToXContent.Params params) throws IOException {
-                if (calls.incrementAndGet() > 1) {
-                    throw new IllegalStateException("simulated serialization failure");
-                }
-                return new ColumnInfoImpl("value", "integer", null).toXContent(builder, params);
-            }
-
-            @Override
-            public String name() {
-                return "value";
-            }
-
-            @Override
-            public String outputType() {
-                return "integer";
-            }
-
-            @Override
-            public void writeTo(StreamOutput out) {
-                throw new UnsupportedOperationException();
-            }
-        });
+        List<ColumnInfo> columns = List.of(new ColumnInfoImpl("value", "integer", null));
 
         HeldWrites held = holdTheNextWriteToTheStreamIndex("[p]");
         var finished = new SubscribableListener<Void>();
         String streamId;
-        try {
+        // a page that fails to serialize, after the started metadata was sent: documents without origins cannot leave their node
+        BlockFactory blockFactory = TestBlockFactory.getNonBreakingInstance();
+        try (
+            Page unserializable = new Page(
+                new DocVector(
+                    AlwaysReferencedIndexedByShardId.INSTANCE,
+                    blockFactory.newConstantIntVector(0, 1),
+                    blockFactory.newConstantIntVector(0, 1),
+                    blockFactory.newConstantIntVector(0, 1),
+                    DocVector.config()
+                ).asBlock()
+            )
+        ) {
             streamId = writer.createStarted(StreamId.newStreamId(taskId), expiration, randomZone(), columns, Map.of(), List.of());
             assertBusy(() -> { assertThat("the bulk of the started metadata is held", held.size(), equalTo(1)); });
             writer.onFinished(finished);
-            writer.markComplete(false, 10);
-            assertThat(safeGet(failure).getMessage(), containsString("simulated serialization failure"));
+            writer.appendPage(0, unserializable);
+            assertThat(safeGet(failure).getMessage(), containsString("DocVector has no origins"));
             assertFalse("the bulk of the started metadata is still in flight", finished.isDone());
         } finally {
             held.release();
@@ -449,6 +469,204 @@ public class SystemIndexStreamIT extends AbstractEsqlIntegTestCase {
         assertThat(safeAwaitFailure(Void.class, finished::addListener), instanceOf(IllegalStateException.class));
         // the started metadata was stored before the writer reported it writes nothing more
         assertThat(readMetadata(streamId).status(), equalTo(StreamMetadata.Status.RUNNING));
+        // a writer that failed stores no final status
+        writer.markComplete(false, 10);
+        assertThat("a failed writer sends no final status", finalStatusUpdates.get(), equalTo(0));
+        assertThat(readMetadata(streamId).status(), equalTo(StreamMetadata.Status.RUNNING));
+    }
+
+    public void testFinalStatusKeepsAnExpirationChangedWhileRunning() throws Exception {
+        var writer = newWriter(TransportVersion.current());
+        TaskId taskId = new TaskId(randomIdentifier(), randomNonNegativeLong());
+        Instant expiration = Instant.ofEpochMilli(System.currentTimeMillis()).plusSeconds(randomIntBetween(30, 3600));
+        List<ColumnInfo> columns = List.of(new ColumnInfoImpl("value", "integer", null));
+        Map<String, String> headers = Map.of(randomIdentifier(), randomIdentifier());
+        List<String> warnings = List.of(randomAlphaOfLengthBetween(5, 30));
+        ZoneId zoneId = randomZone();
+
+        String streamId = writer.createStarted(StreamId.newStreamId(taskId), expiration, zoneId, columns, headers, warnings);
+        StreamMetadata started = StreamMetadata.started(streamId, taskId, expiration, zoneId, columns, headers, warnings);
+        assertMetadata(streamId, started);
+
+        Instant newExpiration = expiration.plusSeconds(randomIntBetween(1, 3600));
+        client().update(
+            new UpdateRequest(INDEX, streamId).routing(streamId)
+                .doc(Map.of(STREAM_EXPIRATION_TIME_FIELD, newExpiration.toEpochMilli()), XContentType.JSON)
+        ).actionGet(TEST_REQUEST_TIMEOUT);
+        assertThat(readMetadata(streamId), equalTo(started.withExpiration(newExpiration)));
+
+        int rows = randomIntBetween(1, 5);
+        try (Page page = new Page(TestBlockFactory.getNonBreakingInstance().newConstantIntBlockWith(1, rows))) {
+            writer.appendPage(0, page);
+        }
+        var finished = new SubscribableListener<Void>();
+        writer.onFinished(finished);
+        StreamMetadata expected;
+        switch (randomFrom(StreamMetadata.Status.COMPLETE, StreamMetadata.Status.FAILED, StreamMetadata.Status.CANCELED)) {
+            case COMPLETE -> {
+                writer.markComplete(false, 10);
+                expected = started.complete(false, 10, 1, rows);
+            }
+            case FAILED -> {
+                RuntimeException failure = new RuntimeException("test");
+                writer.markFailed(10, failure);
+                expected = started.failed(10, 1, rows, failure);
+            }
+            case CANCELED -> {
+                writer.markCanceled(10);
+                expected = started.canceled(10, 1, rows);
+            }
+            default -> throw new AssertionError();
+        }
+        safeAwait(finished);
+
+        assertThat(readMetadata(streamId), equalTo(expected.withExpiration(newExpiration)));
+    }
+
+    public void testFinalStatusIsStoredWhileOtherUpdatesConflictWithIt() throws Exception {
+        var writer = newWriter(TransportVersion.current());
+        TaskId taskId = new TaskId(randomIdentifier(), randomNonNegativeLong());
+        Instant expiration = Instant.ofEpochMilli(System.currentTimeMillis()).plusSeconds(randomIntBetween(30, 3600));
+        ZoneId zoneId = randomZone();
+        String streamId = writer.createStarted(StreamId.newStreamId(taskId), expiration, zoneId, List.of(), Map.of(), List.of());
+        StreamMetadata started = StreamMetadata.started(streamId, taskId, expiration, zoneId, List.of(), Map.of(), List.of());
+        assertMetadata(streamId, started);
+
+        // The update reads the document and then writes it on the condition that it has not changed. Each write of the final status
+        // waits here for an update of the expiration time, as a read with keep_alive does, so the condition fails: no timing involved.
+        int conflicts = SystemIndexStreamWriter.FINAL_STATUS_RETRIES_ON_CONFLICT;
+        AtomicInteger finalStatusWrites = new AtomicInteger();
+        AtomicLong lastExpiration = new AtomicLong(expiration.toEpochMilli());
+        MetadataWrites.intercept = (write, proceed) -> {
+            if (streamId.equals(write.id()) == false
+                || StreamMetadata.Status.COMPLETE.name().equals(write.sourceAsMap().get(STREAM_STATUS)) == false
+                || finalStatusWrites.incrementAndGet() > conflicts) {
+                proceed.run();
+                return;
+            }
+            client().update(
+                new UpdateRequest(INDEX, streamId).routing(streamId)
+                    .doc(Map.of(STREAM_EXPIRATION_TIME_FIELD, lastExpiration.incrementAndGet()), XContentType.JSON),
+                ActionListener.running(proceed)
+            );
+        };
+        try {
+            writer.markComplete(false, 10);
+            // newWriter fails the test if the writer reports a failure
+            safeAwait((ActionListener<Void> l) -> writer.onFinished(l));
+        } finally {
+            MetadataWrites.intercept = null;
+        }
+
+        assertThat("every write but the last one conflicted", finalStatusWrites.get(), equalTo(conflicts + 1));
+        assertThat(
+            readMetadata(streamId),
+            equalTo(started.complete(false, 10, 0, 0).withExpiration(Instant.ofEpochMilli(expiration.toEpochMilli() + conflicts)))
+        );
+    }
+
+    public void testFinalStatusDoesNotRecreateDeletedMetadata() throws Exception {
+        var writer = newWriter(TransportVersion.current());
+        TaskId taskId = new TaskId(randomIdentifier(), randomNonNegativeLong());
+        Instant expiration = Instant.ofEpochMilli(System.currentTimeMillis()).plusSeconds(randomIntBetween(30, 3600));
+        ZoneId zoneId = randomZone();
+        String streamId = writer.createStarted(StreamId.newStreamId(taskId), expiration, zoneId, List.of(), Map.of(), List.of());
+        assertMetadata(streamId, StreamMetadata.started(streamId, taskId, expiration, zoneId, List.of(), Map.of(), List.of()));
+
+        assertThat(
+            client().prepareDelete(INDEX, streamId).setRouting(streamId).get(TEST_REQUEST_TIMEOUT).getResult(),
+            equalTo(DocWriteResponse.Result.DELETED)
+        );
+
+        var finished = new SubscribableListener<Void>();
+        writer.onFinished(finished);
+        switch (randomFrom(StreamMetadata.Status.COMPLETE, StreamMetadata.Status.FAILED, StreamMetadata.Status.CANCELED)) {
+            case COMPLETE -> writer.markComplete(false, 10);
+            case FAILED -> writer.markFailed(10, new RuntimeException("test"));
+            case CANCELED -> writer.markCanceled(10);
+            default -> throw new AssertionError();
+        }
+        // newWriter fails the test if the writer reports a failure
+        safeAwait(finished);
+
+        assertFalse(client().prepareGet(INDEX, streamId).setRouting(streamId).get(TEST_REQUEST_TIMEOUT).isExists());
+        expectThrows(ResourceNotFoundException.class, equalTo(streamId), () -> readMetadata(streamId));
+    }
+
+    public void testAFinalStatusThatCannotBeStoredFailsTheWriter() throws Exception {
+        // fails the update of the final status and lets everything else through, the bulks of the writer included
+        Client failingUpdates = new FilterClient(client()) {
+            @Override
+            protected <Request extends ActionRequest, Response extends ActionResponse> void doExecute(
+                ActionType<Response> action,
+                Request request,
+                ActionListener<Response> listener
+            ) {
+                if (request instanceof UpdateRequest) {
+                    listener.onFailure(new RuntimeException("simulated"));
+                } else {
+                    super.doExecute(action, request, listener);
+                }
+            }
+        };
+        List<Exception> failures = Collections.synchronizedList(new ArrayList<>());
+        var writer = newWriter(failingUpdates, TransportVersion.current(), failures::add);
+        TaskId taskId = new TaskId(randomIdentifier(), randomNonNegativeLong());
+        Instant expiration = Instant.ofEpochMilli(System.currentTimeMillis()).plusSeconds(randomIntBetween(30, 3600));
+        ZoneId zoneId = randomZone();
+        String streamId = writer.createStarted(StreamId.newStreamId(taskId), expiration, zoneId, List.of(), Map.of(), List.of());
+        StreamMetadata started = StreamMetadata.started(streamId, taskId, expiration, zoneId, List.of(), Map.of(), List.of());
+        assertMetadata(streamId, started);
+
+        writer.markComplete(false, 10);
+
+        Exception failure = safeAwaitFailure(Void.class, writer::onFinished);
+        assertThat(failure, instanceOf(RuntimeException.class));
+        assertThat(failure.getMessage(), equalTo("simulated"));
+        assertThat("the failure is reported once", failures, contains(failure));
+        // a writer that is done never holds back whatever waits for capacity
+        awaitCapacity(writer);
+        assertThat(readMetadata(streamId), equalTo(started));
+    }
+
+    public void testPagesCanBeSearchedOnceTheWriterIsFinished() throws Exception {
+        TransportVersion version = TransportVersion.current();
+        var writer = newWriter(version);
+        TaskId taskId = new TaskId(randomIdentifier(), randomNonNegativeLong());
+        Instant expiration = Instant.ofEpochMilli(System.currentTimeMillis()).plusSeconds(randomIntBetween(30, 3600));
+        String streamId = writer.createStarted(StreamId.newStreamId(taskId), expiration, randomZone(), List.of(), Map.of(), List.of());
+        awaitCapacity(writer);
+
+        TestPage[] pages = new TestPage[randomIntBetween(2, 8)];
+        try {
+            long rows = 0;
+            for (int i = 0; i < pages.length; i++) {
+                int size = randomIntBetween(1, 5);
+                pages[i] = new TestPage(i, rows, size);
+                rows += size;
+            }
+            var complete = new CountDownLatch(1);
+            appendPages(writer, pages, 0, complete);
+            safeAwait(complete);
+            safeAwait((ActionListener<Void> l) -> writer.onFinished(l));
+
+            // one read that does not refresh the shard itself, so the pages are only there because the writer refreshed it
+            assertPagesRead(
+                TransportReadStreamPagesAction.Request.fromSeq(
+                    streamId,
+                    0,
+                    DEFAULT_MAX_BATCH_ROWS,
+                    DEFAULT_MAX_BATCH_BYTES,
+                    TimeValue.ZERO,
+                    false
+                ),
+                pages,
+                version,
+                true
+            );
+        } finally {
+            Releasables.close(pages);
+        }
     }
 
     private HeldWrites holdTheNextReplicaWriteToTheStreamIndex() {
@@ -577,7 +795,16 @@ public class SystemIndexStreamIT extends AbstractEsqlIntegTestCase {
     }
 
     private void assertPagesRead(String streamId, TestPage[] specs, TransportVersion version, boolean resultEnded) throws IOException {
-        var response = readPages(streamId, specs[0].seq());
+        assertPagesRead(fromSeq(streamId, specs[0].seq()), specs, version, resultEnded);
+    }
+
+    private void assertPagesRead(
+        TransportReadStreamPagesAction.Request request,
+        TestPage[] specs,
+        TransportVersion version,
+        boolean resultEnded
+    ) throws IOException {
+        var response = readPages(request);
         try {
             assertThat(response.pages().size(), equalTo(specs.length));
             for (int i = 0; i < specs.length; i++) {
@@ -606,9 +833,13 @@ public class SystemIndexStreamIT extends AbstractEsqlIntegTestCase {
     }
 
     private TransportReadStreamPagesAction.Response readPages(String streamId, int fromSeq) {
+        return readPages(fromSeq(streamId, fromSeq));
+    }
+
+    private TransportReadStreamPagesAction.Response readPages(TransportReadStreamPagesAction.Request request) {
         Client systemIndexClient = createSystemIndexClient(client(), ProjectId.DEFAULT);
         PlainActionFuture<TransportReadStreamPagesAction.Response> future = new PlainActionFuture<>();
-        new SystemIndexStreamReader(systemIndexClient).getStreamPages(fromSeq(streamId, fromSeq), future.delegateFailure((l, response) -> {
+        new SystemIndexStreamReader(systemIndexClient).getStreamPages(request, future.delegateFailure((l, response) -> {
             response.incRef();
             l.onResponse(response);
         }));
@@ -622,6 +853,56 @@ public class SystemIndexStreamIT extends AbstractEsqlIntegTestCase {
         assertThat(page.version(), equalTo(version));
         try (var actual = page.asPage(TestBlockFactory.getNonBreakingInstance())) {
             assertThat(actual, equalTo(spec.page()));
+        }
+    }
+
+    /**
+     * Lets a test step in on the node of the primary, between the read and the write of an update of the stream index: an update reads
+     * the document and then sends its write as a bulk of one request that holds the sequence number it read. Doing something to the
+     * document before letting the write go makes the update conflict.
+     */
+    public static class MetadataWrites extends Plugin implements ActionPlugin {
+        @FunctionalInterface
+        interface Intercept {
+            /**
+             * @param proceed sends the write
+             */
+            void write(IndexRequest write, Runnable proceed);
+        }
+
+        /** Called for each write of an update of the stream index while set. */
+        static volatile Intercept intercept;
+
+        @Override
+        public Collection<ActionFilter> getActionFilters() {
+            return List.of(new ActionFilter() {
+                @Override
+                public int order() {
+                    return 0;
+                }
+
+                @Override
+                public <Request extends ActionRequest, Response extends ActionResponse> void apply(
+                    Task task,
+                    String action,
+                    Request request,
+                    ActionListener<Response> listener,
+                    ActionFilterChain<Request, Response> chain
+                ) {
+                    Runnable proceed = () -> chain.proceed(task, action, request, listener);
+                    Intercept current = intercept;
+                    if (current != null
+                        && request instanceof BulkRequest bulk
+                        && bulk.requests().size() == 1
+                        && bulk.requests().getFirst() instanceof IndexRequest write
+                        && INDEX.equals(write.index())
+                        && write.ifSeqNo() != SequenceNumbers.UNASSIGNED_SEQ_NO) {
+                        current.write(write, proceed);
+                    } else {
+                        proceed.run();
+                    }
+                }
+            });
         }
     }
 }

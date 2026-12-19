@@ -9,15 +9,19 @@ package org.elasticsearch.xpack.esql.streaming;
 
 import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.ElasticsearchException;
+import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.TransportVersion;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.DocWriteRequest.OpType;
+import org.elasticsearch.action.DocWriteResponse;
 import org.elasticsearch.action.bulk.BulkItemResponse;
 import org.elasticsearch.action.bulk.BulkResponse;
 import org.elasticsearch.action.bulk.EscfBulkService;
 import org.elasticsearch.action.bulk.EscfBulkWriter;
 import org.elasticsearch.action.index.IndexRequest;
 import org.elasticsearch.action.support.SubscribableListener;
+import org.elasticsearch.action.support.WriteRequest;
+import org.elasticsearch.action.update.UpdateRequest;
 import org.elasticsearch.client.internal.Client;
 import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.bytes.BytesReference;
@@ -26,6 +30,7 @@ import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.escf.EscfBatchBuilder;
 import org.elasticsearch.escf.EscfRowBuffer;
+import org.elasticsearch.index.engine.DocumentMissingException;
 import org.elasticsearch.rest.RestStatus;
 import org.elasticsearch.xcontent.ToXContent;
 import org.elasticsearch.xcontent.XContentBuilder;
@@ -55,15 +60,10 @@ import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescr
 import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.PAGE_TRANSPORT_VERSION_FIELD;
 import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.STREAM_COLUMNS;
 import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.STREAM_EXPIRATION_TIME_FIELD;
-import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.STREAM_FAILURE;
 import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.STREAM_HEADERS;
 import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.STREAM_ID_FIELD;
-import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.STREAM_PARTIAL;
 import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.STREAM_STATUS;
 import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.STREAM_TASK;
-import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.STREAM_TOOK;
-import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.STREAM_TOTAL_PAGES;
-import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.STREAM_TOTAL_ROWS;
 import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.STREAM_WARNINGS;
 import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.STREAM_ZONE_ID;
 import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.pageId;
@@ -75,12 +75,21 @@ import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescr
  * {@link #markComplete}, {@link #markFailed} or {@link #markCanceled}. Once a final status is set, later calls do not change it.
  * <p>
  * The stream is kept in the system index defined by {@link EsqlStreamResultsIndexDescriptor}:
- * one metadata document and one document per page. Everything goes through one {@link EscfBulkWriter} with one bulk in flight,
- * so the rows are indexed in the order they are added. Each metadata row starts a new batch, so that a bulk never holds the same
- * document twice. A failed bulk or item fails the writer: it drops the rows it has not sent and passes the failure to the
- * {@code onFailure} callback once. Use {@link #onCapacity} to wait until more pages may be appended.
+ * one metadata document and one document per page. The metadata of the started stream and the pages go through one
+ * {@link EscfBulkWriter} with one bulk in flight, so the rows are indexed in the order they are added. A failed bulk or item fails the
+ * writer: it drops the rows it has not sent and passes the failure to the {@code onFailure} callback once. Use {@link #onCapacity} to
+ * wait until more pages may be appended.
+ * <p>
+ * The final status is not a row of a bulk. It is stored once every bulk is acknowledged, as a partial update of the metadata document.
+ * So it keeps what another request stored there while the stream ran, such as a new expiration time, and it does not bring back the
+ * metadata of a stream that was deleted in the meantime.
  */
 public class SystemIndexStreamWriter {
+
+    // align the number of retries async does in updateExpirationTime
+    static final int FINAL_STATUS_RETRIES_ON_CONFLICT = 5;
+
+    private final Client client;
 
     private final TransportVersion version;
     private final EscfBulkWriter writer;
@@ -106,6 +115,7 @@ public class SystemIndexStreamWriter {
         TransportVersion version,
         Consumer<Exception> onFailure
     ) {
+        this.client = client;
         this.version = version;
         this.onFailure = onFailure;
         this.writer = escfBulkService.newWriter(
@@ -195,9 +205,10 @@ public class SystemIndexStreamWriter {
     }
 
     /**
-     * Completes the listener once this writer writes nothing more: when the bulk with the final status is acknowledged, so every copy,
-     * primary and replica, has it, or with the failure when the writer fails, once the bulks it sent before have settled. A writer that
-     * is never terminated and does not fail never completes it.
+     * Completes the listener once this writer writes nothing more: when the update with the final status is acknowledged, so every
+     * copy, primary and replica, has it, or with the failure when the writer fails, once the bulks it sent before have settled. A
+     * stream that was deleted while it ran completes it without a failure. A writer that is never terminated and does not fail never
+     * completes it.
      */
     public void onFinished(ActionListener<Void> listener) {
         finished.addListener(listener);
@@ -222,6 +233,13 @@ public class SystemIndexStreamWriter {
         Exception failure = writer.failure();
         if (failure != null && failureReported.compareAndSet(false, true)) {
             finishAfterFailure();
+            onFailure.accept(failure);
+        }
+    }
+
+    /** Reports a final status that could not be stored, which is not a failure of the bulk writer. */
+    private void reportFinalStatusFailure(Exception failure) {
+        if (failureReported.compareAndSet(false, true)) {
             onFailure.accept(failure);
         }
     }
@@ -254,18 +272,56 @@ public class SystemIndexStreamWriter {
     }
 
     private void terminate(Supplier<StreamMetadata> finalStatus) {
+        StreamMetadata finalMetadata;
         synchronized (this) {
             if (started == null || terminated) {
                 return;
             }
             terminated = true;
-            producer.add(new MetadataRow(finalStatus.get()), true);
+            finalMetadata = finalStatus.get();
             producer.close();
         }
-        writer.finish(ActionListener.runAfter(ActionListener.wrap(ignored -> finished.onResponse(null), e -> {
+        // after every bulk is acknowledged, so the pages are stored first; a writer that failed stores no final status
+        writer.finish(ActionListener.wrap(ignored -> storeFinalStatus(finalMetadata), e -> {
             reportFailure();
-            finished.onFailure(e);
-        }), () -> runWaiting(true)));
+            finish(e);
+        }));
+    }
+
+    /** Stores the final status with an update that has no upsert, and refreshes the shard so the pages can be searched. */
+    private void storeFinalStatus(StreamMetadata finalMetadata) {
+        ActionListener<DocWriteResponse> afterUpdate = ActionListener.wrap(response -> finish(null), e -> {
+            if (ExceptionsHelper.unwrapCause(e) instanceof DocumentMissingException) {
+                // the stream was deleted: nothing to mark, and not a failure of the writer
+                finish(null);
+            } else {
+                reportFinalStatusFailure(e);
+                finish(e);
+            }
+        });
+        ActionListener.run(
+            afterUpdate,
+            l -> client.update(
+                new UpdateRequest(INDEX, finalMetadata.streamId()).routing(finalMetadata.streamId())
+                    .retryOnConflict(FINAL_STATUS_RETRIES_ON_CONFLICT)
+                    .doc(StreamMetadataDocument.finalStatusUpdate(finalMetadata))
+                    .setRefreshPolicy(WriteRequest.RefreshPolicy.IMMEDIATE),
+                l.map(response -> response)
+            )
+        );
+    }
+
+    /** Completes {@link #onFinished} and wakes whatever waits for capacity. */
+    private void finish(@Nullable Exception failure) {
+        try {
+            if (failure == null) {
+                finished.onResponse(null);
+            } else {
+                finished.onFailure(failure);
+            }
+        } finally {
+            runWaiting(true);
+        }
     }
 
     private Exception failure(BulkResponse response) {
@@ -312,42 +368,13 @@ public class SystemIndexStreamWriter {
             });
             jsonField(row, STREAM_HEADERS, json -> json.map(metadata.headers()));
             jsonField(row, STREAM_WARNINGS, json -> json.value(metadata.warnings()));
-            StreamMetadata.StreamCompletionInfo completion = metadata.completionInfo();
-            if (completion != null) {
-                row.booleanField(STREAM_PARTIAL, completion.partial());
-                row.longField(STREAM_TOOK, completion.tookMillis());
-                row.longField(STREAM_TOTAL_PAGES, completion.pages());
-                row.longField(STREAM_TOTAL_ROWS, completion.rows());
-                StreamMetadata.StreamFailure failure = completion.failure();
-                if (failure != null) {
-                    jsonField(
-                        row,
-                        STREAM_FAILURE,
-                        json -> json.startObject()
-                            .field("type", failure.type())
-                            .field("reason", failure.reason())
-                            .field("status", failure.status().getStatus())
-                            .endObject()
-                    );
-                }
-            }
             row.finishRow();
             builder.commit(0);
         }
 
         @Override
         public IndexRequest request(int row) {
-            OpType opType = isFinalStatus() ? OpType.INDEX : OpType.CREATE;
-            return new IndexRequest(INDEX).id(metadata.streamId()).routing(metadata.streamId()).opType(opType);
-        }
-
-        @Override
-        public boolean refresh() {
-            return isFinalStatus();
-        }
-
-        private boolean isFinalStatus() {
-            return metadata.status() != StreamMetadata.Status.RUNNING;
+            return new IndexRequest(INDEX).id(metadata.streamId()).routing(metadata.streamId()).opType(OpType.CREATE);
         }
 
         @FunctionalInterface

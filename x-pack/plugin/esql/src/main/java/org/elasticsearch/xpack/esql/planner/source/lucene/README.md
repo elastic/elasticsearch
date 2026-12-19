@@ -1,8 +1,7 @@
 # Source-local execution over Lucene
 
 **Design draft for [#171152](https://github.com/elastic/elasticsearch/pull/171152).** The Java types in this package
-illustrate the proposal. They do not yet participate in planning or execution. This document describes the target and calls out contract changes
-that the sketches still need.
+illustrate the proposal. They do not yet participate in planning or execution. This document describes the target.
 
 The goal is to evaluate an eligible part of an ES|QL query in **one forward pass over a shard's candidates**.
 Each driver advances through its assigned segment ranges in bounded windows. Within a window, Lucene and
@@ -137,8 +136,8 @@ The output consumes the final `current`. Branches can fork and rejoin inside a f
 never escape it.
 
 If the worked query ended in a standalone `STATS COUNT(*)`, `Count(S3, count, seen)` would be
-valid. `Count(S2, count, seen)` would incorrectly include order 5. The illustrative validator checks
-whether a selection is known. It also needs to check whether it is current.
+valid. `Count(S2, count, seen)` would incorrectly include order 5. [SourcePlan](SourcePlan.java) rejects it
+because `S2` is no longer current.
 
 A value has one producer, before its first use. A computed value must cover every consumer. The sum
 reads `loss` by projecting the positions of `S3` into the block computed on `S2`. Compiling attributes
@@ -149,7 +148,6 @@ and position mapping within a window. Array identity alone cannot establish eith
 
 **Proposed load contract.** A logical [Load](SourceStage.java) makes the field available on the named
 selection. The compiler may defer or fuse the physical read with its consumers when semantics permit.
-The current stage documentation implies eager materialization and needs to reflect this distinction.
 
 The same logical `OR` in the worked example can run differently on two shards under
 [#168134](https://github.com/elastic/elasticsearch/pull/168134).

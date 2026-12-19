@@ -12,10 +12,8 @@ import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.NameId;
 
 import java.util.ArrayList;
-import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
-import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 
@@ -30,12 +28,13 @@ import java.util.Set;
  * A plan is immutable, and valid by construction: the constructor rejects a plan that breaks any rule below, so the compiler never
  * sees an invalid one.
  * <ul>
- *     <li>every stage runs on {@link Selection#ALL} or on a selection an earlier filter produced, and no selection is produced twice;</li>
+ *     <li>every stage runs on the current selection: {@link Selection#ALL} until the first filter, then the selection the last filter
+ *     produced. Only a {@link SourceStage.Filter} advances it, to a selection no earlier filter produced;</li>
  *     <li>every value is produced once, by a {@link SourceStage.Load} or a {@link SourceStage.Compute}, before any stage reads it;</li>
- *     <li>a computed value covers every stage and output that reads it: they run on a selection within the one it was computed on.
- *     A loaded field the source can load again for docs it did not load it for; a computed value it cannot;</li>
- *     <li>every column of the output is produced, and the output runs on a known selection.</li>
+ *     <li>the output runs on the final selection, and every column of it is produced.</li>
  * </ul>
+ * Selections only narrow, so a value computed on an earlier selection covers every later stage and the output: a computed value,
+ * which the source cannot compute again for docs it skipped, always covers the stages and output that read it.
  * <p>
  * A stage is known by its index in {@link #stages()}. The compiler carries that index into the runtime stage it builds, and the
  * profile reports against it, so what the profile shows maps back to the plan.
@@ -90,56 +89,26 @@ public record SourcePlan(QueryBuilder query, List<SourceStage> stages, SourceOut
     }
 
     private static void validate(List<SourceStage> stages, SourceOutput output) {
-        Map<Selection, Selection> narrowedFrom = new HashMap<>();
+        Selection current = Selection.ALL;
+        Set<Selection> selections = new HashSet<>(Set.of(Selection.ALL));
         Set<NameId> produced = new HashSet<>();
-        Map<NameId, Selection> computedOn = new HashMap<>();
         for (SourceStage stage : stages) {
-            check(known(narrowedFrom, stage.on()), stage, "runs on a selection no earlier filter produced");
+            check(stage.on().equals(current), stage, "runs on " + stage.on() + ", not the current selection " + current);
             for (Attribute input : stage.inputs()) {
                 check(produced.contains(input.id()), stage, "reads [" + input + "] before a stage produces it");
-                check(covers(narrowedFrom, computedOn, input, stage.on()), stage, "reads [" + input + "] where it was not computed");
             }
             for (Attribute value : stage.outputs()) {
                 check(produced.add(value.id()), stage, "produces [" + value + "] a second time");
             }
-            switch (stage) {
-                case SourceStage.Compute compute -> computedOn.put(compute.column().id(), compute.on());
-                case SourceStage.Filter filter -> check(
-                    filter.produces().equals(Selection.ALL) == false && narrowedFrom.put(filter.produces(), filter.on()) == null,
-                    stage,
-                    "produces a selection a second time"
-                );
-                case SourceStage.Load load -> {
-                }
+            if (stage instanceof SourceStage.Filter filter) {
+                check(selections.add(filter.produces()), stage, "produces a selection a second time");
+                current = filter.produces();
             }
         }
-        check(known(narrowedFrom, output.on()), output, "runs on a selection no filter produced");
+        check(output.on().equals(current), output, "runs on " + output.on() + ", not the final selection " + current);
         for (Attribute column : output.columns()) {
             check(produced.contains(column.id()), output, "reads [" + column + "], which no stage produces");
-            check(covers(narrowedFrom, computedOn, column, output.on()), output, "reads [" + column + "] where it was not computed");
         }
-    }
-
-    private static boolean known(Map<Selection, Selection> narrowedFrom, Selection selection) {
-        return selection.equals(Selection.ALL) || narrowedFrom.containsKey(selection);
-    }
-
-    /** Whether {@code value} is loaded, or computed on a selection {@code on} is within. */
-    private static boolean covers(
-        Map<Selection, Selection> narrowedFrom,
-        Map<NameId, Selection> computedOn,
-        Attribute value,
-        Selection on
-    ) {
-        Selection computed = computedOn.get(value.id());
-        Selection at = on;
-        while (computed != null && at.equals(computed) == false) {
-            at = narrowedFrom.get(at);
-            if (at == null) {
-                return false;
-            }
-        }
-        return true;
     }
 
     private static void check(boolean valid, Object what, String problem) {

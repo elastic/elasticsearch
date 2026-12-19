@@ -23,9 +23,11 @@ import java.util.List;
  * <p>
  * How a stage runs, for every kind:
  * <ul>
- *     <li>once per window, on the docs of {@link #on()} still in play, and not at all in a window where none are;</li>
- *     <li>a {@link Load} or {@link Compute} produces one position per doc it runs on, in doc order, which later stages read narrowed
- *     to their own docs;</li>
+ *     <li>a {@link Compute} or {@link Filter} runs once per window, on the docs of {@link #on()} still in play, and not at all in a
+ *     window where none are;</li>
+ *     <li>a {@link Compute} produces one position per doc it runs on, in doc order, which later stages read narrowed to their own
+ *     docs;</li>
+ *     <li>a {@link Load} is logical: it makes a field's values available, and the compiler decides when they are read;</li>
  *     <li>a {@link Filter} only narrows: the docs it produces are some of the docs it ran on, never others;</li>
  *     <li>a stage keeps no state from one window to the next, and has no effect but its result and the warnings its evaluator
  *     raises.</li>
@@ -41,7 +43,12 @@ public sealed interface SourceStage {
     /** The docs the stage runs on. */
     Selection on();
 
-    /** Loads {@code field} for the docs of {@code on}, the way a field extraction would. */
+    /**
+     * Makes {@code field} available on the docs of {@code on}: a later stage or the output reads its values for their own docs, as a
+     * field extraction would load them. The compiler decides when the read happens: up front, at the first stage that reads the
+     * field, not at all where a Lucene leaf answers a branch without decoding it, or again for docs an earlier read skipped. Unlike a
+     * computed value, a field can always be read again.
+     */
     record Load(Attribute field, Selection on) implements SourceStage {
         @Override
         public AttributeSet inputs() {

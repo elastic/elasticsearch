@@ -36,6 +36,7 @@ import org.elasticsearch.core.Releasable;
 import org.elasticsearch.core.Releasables;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.datasources.spi.DeclaredTypeCoercions;
+import org.elasticsearch.xpack.esql.datasources.spi.DictionaryDensity;
 import org.elasticsearch.xpack.esql.datasources.spi.SkipWarnings;
 
 import java.io.IOException;
@@ -468,7 +469,7 @@ final class PageColumnReader implements Releasable {
      * Filters an ordinal block. Survivors that each hold the same single value become a constant
      * block, as {@link #buildOrdinalResult} does for a batch, even when rows that were filtered out
      * are null; a constant holds no dictionary ref, so the dictionary size does not matter. Otherwise,
-     * when the survivors are dense over the dictionary ({@link OrdinalBytesRefBlock#isDense}), only
+     * when the survivors are dense over the dictionary ({@link DictionaryDensity#isDense}), only
      * the ordinals are filtered and the dictionary vector, which every batch of the column chunk
      * shares, is kept. {@link OrdinalBytesRefBlock#filter} would copy every surviving value's bytes
      * instead, which is what a sparse result gets: consumers with a dictionary fast path (hashing,
@@ -484,7 +485,7 @@ final class PageColumnReader implements Releasable {
             // newConstantBytesRefBlockWith deep-copies the value, so the block holds no dictionary ref.
             return blockFactory.newConstantBytesRefBlockWith(dictionary.getBytesRef(constantOrdinal, new BytesRef()), positions.length);
         }
-        if (OrdinalBytesRefBlock.isDense(sourceOrdinals, positions, dictionary.getPositionCount()) == false) {
+        if (DictionaryDensity.isDense(sourceOrdinals, positions, dictionary.getPositionCount()) == false) {
             return source.filter(false, positions);
         }
         IntBlock ordinals = sourceOrdinals.filter(false, positions);

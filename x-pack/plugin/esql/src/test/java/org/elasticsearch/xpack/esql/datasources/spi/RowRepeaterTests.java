@@ -38,6 +38,7 @@ import java.util.stream.IntStream;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.not;
+import static org.hamcrest.Matchers.nullValue;
 import static org.hamcrest.Matchers.sameInstance;
 
 public class RowRepeaterTests extends ComputeTestCase {
@@ -184,18 +185,39 @@ public class RowRepeaterTests extends ComputeTestCase {
     }
 
     /** An optional dictionary-encoded column has null rows, and a list of strings several values in one. */
-    public void testDictionaryWithNullAndMultiValuedRows() {
+    public void testDictionaryWithNullRows() {
         BlockFactory factory = blockFactory();
-        int[] rows = { 0, 0, 0, 1, 1, 2, 2, 2, 3, 3, 3 };
+        int[] rows = IntStream.range(0, 16).map(i -> i / 4).toArray();
         try (
             BytesRefBlock dictionary = strings(factory, "a", "b");
             IntBlock.Builder ordinals = factory.newIntBlockBuilder(4);
             RowRepeater repeater = new RowRepeater(factory, rows, 4)
         ) {
-            ordinals.appendInt(1).appendNull().beginPositionEntry().appendInt(0).appendInt(1).endPositionEntry().appendInt(0);
+            ordinals.appendInt(1).appendNull().appendInt(0).appendInt(1);
             dictionary.asVector().incRef();
             try (Block block = new OrdinalBytesRefBlock(ordinals.build(), dictionary.asVector()); Block repeated = repeater.repeat(block)) {
                 assertThat(((OrdinalBytesRefBlock) repeated).getDictionaryVector(), sameInstance(dictionary.asVector()));
+                assertMatchesFilter(repeater, block, rows);
+            }
+        }
+    }
+
+    /**
+     * A row holding two ordinals of the same string would be grouped twice under one key if its dictionary were kept, so a
+     * multivalued dictionary is repeated by copying the strings.
+     */
+    public void testMultiValuedDictionaryIsCopied() {
+        BlockFactory factory = blockFactory();
+        int[] rows = { 0, 0, 0, 0, 0, 1, 1, 1, 1, 1 };
+        try (
+            BytesRefBlock dictionary = strings(factory, "a", "a");
+            IntBlock.Builder ordinals = factory.newIntBlockBuilder(2);
+            RowRepeater repeater = new RowRepeater(factory, rows, 2)
+        ) {
+            ordinals.beginPositionEntry().appendInt(0).appendInt(1).endPositionEntry().appendInt(0);
+            dictionary.asVector().incRef();
+            try (Block block = new OrdinalBytesRefBlock(ordinals.build(), dictionary.asVector()); Block repeated = repeater.repeat(block)) {
+                assertThat(((BytesRefBlock) repeated).asOrdinals(), nullValue());
                 assertMatchesFilter(repeater, block, rows);
             }
         }
@@ -235,22 +257,6 @@ public class RowRepeaterTests extends ComputeTestCase {
             try (Block block = new OrdinalBytesRefBlock(ordinals.build(), dictionary.asVector()); Block repeated = repeater.repeat(block)) {
                 assertThat(repeated, not(instanceOf(OrdinalBytesRefBlock.class)));
                 assertMatchesFilter(repeater, block, nullRows);
-            }
-        }
-        // Eight output rows over six entries, but twenty-four values: the dictionary is kept.
-        int[] manyValued = IntStream.range(0, 8).map(i -> i / 2).toArray();
-        try (
-            BytesRefBlock dictionary = strings(factory, "a", "b", "c", "d", "e", "f");
-            IntBlock.Builder ordinals = factory.newIntBlockBuilder(4);
-            RowRepeater repeater = new RowRepeater(factory, manyValued, 4)
-        ) {
-            for (int row = 0; row < 4; row++) {
-                ordinals.beginPositionEntry().appendInt(row).appendInt(row + 1).appendInt(row + 2).endPositionEntry();
-            }
-            dictionary.asVector().incRef();
-            try (Block block = new OrdinalBytesRefBlock(ordinals.build(), dictionary.asVector()); Block repeated = repeater.repeat(block)) {
-                assertThat(((OrdinalBytesRefBlock) repeated).getDictionaryVector(), sameInstance(dictionary.asVector()));
-                assertMatchesFilter(repeater, block, manyValued);
             }
         }
     }

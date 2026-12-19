@@ -40,7 +40,7 @@ public final class EscfDoubleArrayIterator extends EscfNumericArrayIterator {
             case SourceValueType.INT -> elements.intValue();
             case SourceValueType.LONG -> elements.longValue();
             case SourceValueType.FLOAT -> elements.floatValue();
-            case SourceValueType.DOUBLE -> elements.doubleValue();
+            case SourceValueType.DOUBLE, SourceValueType.DOUBLE_TEXT -> elements.doubleValue();
             default -> throw notANumber(type);
         };
         return true;

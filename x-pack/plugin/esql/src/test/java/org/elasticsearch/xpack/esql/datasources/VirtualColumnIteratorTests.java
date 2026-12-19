@@ -214,6 +214,39 @@ public class VirtualColumnIteratorTests extends ESTestCase {
     }
 
     /**
+     * A scan that expands a column, with its columns in the order the local optimizer leaves them. The element columns
+     * come before the row position, which is added after the expansion moves and which every reader emits last. The
+     * record reference is built from the positions.
+     */
+    public void testRecordRefOfAScanThatExpandsAColumn() {
+        List<Attribute> fullOutput = List.of(
+            attr("id", DataType.LONG),
+            partAttr(FileMetadataColumns.RECORD_REF, DataType.LONG),
+            attr("items.qty", DataType.LONG),
+            attr(ColumnExtractor.ROW_POSITION_COLUMN, DataType.LONG)
+        );
+        Set<String> partitionCols = new LinkedHashSet<>(List.of(FileMetadataColumns.RECORD_REF));
+        VirtualColumnIterator it = new VirtualColumnIterator(emptyDelegate(), fullOutput, partitionCols, Map.of(), blockFactory);
+        // The reader's page: data columns in projection order, then the position channel
+        Page data = new Page(
+            2,
+            blockFactory.newLongArrayVector(new long[] { 1, 2 }, 2).asBlock(),
+            blockFactory.newLongArrayVector(new long[] { 70, 80 }, 2).asBlock(),
+            blockFactory.newLongArrayVector(new long[] { 5, 6 }, 2).asBlock()
+        );
+        Page injected = it.inject(data);
+        try {
+            LongBlock refs = injected.getBlock(1);
+            assertEquals(5L, refs.getLong(0));
+            assertEquals(6L, refs.getLong(1));
+            LongBlock qty = injected.getBlock(2);
+            assertEquals(70L, qty.getLong(0));
+        } finally {
+            injected.releaseBlocks();
+        }
+    }
+
+    /**
      * {@code _file.record_ref} is composed from the reader-emitted {@code _rowPosition} channel, which the
      * optimizer injects whenever it is requested. When the slot is present but the channel is missing, the
      * iterator fails loud rather than emitting wrong tokens.

@@ -630,6 +630,14 @@ public class ExternalSourceExecTests extends ESTestCase {
         assertEquals(List.of(), plain.expandedColumns());
     }
 
+    /** The scan's rows are elements exactly when it expands a column. */
+    public void testRowsAreElementsWhenTheScanExpands() {
+        ExternalSourceExec plain = plainScan();
+        assertFalse(plain.rowsAreElements());
+        assertTrue(plain.withExpandedColumns(List.of(ITEMS)).rowsAreElements());
+        assertFalse(plain.withExpandedColumns(List.of(ITEMS)).withExpandedColumns(List.of()).rowsAreElements());
+    }
+
     public void testScanWithExpandedColumnsIsNotSerialized() {
         ExternalSourceExec expanding = plainScan().withExpandedColumns(List.of(ITEMS));
         IllegalStateException e = expectThrows(IllegalStateException.class, () -> expanding.writeTo(new BytesStreamOutput()));
@@ -661,6 +669,23 @@ public class ExternalSourceExecTests extends ESTestCase {
         assertFalse(insideStruct.isExpandedColumnOrBelow("order"));
         assertFalse(insideStruct.isExpandedColumnOrBelow("order.id"));
         assertFalse(insideStruct.isExpandedColumnOrBelow("items.qty"));
+    }
+
+    /** An element field's column has the field's type. */
+    public void testElementColumnsHaveTheFieldsType() {
+        ExternalSourceExec wrongType = new ExternalSourceExec(
+            Source.EMPTY,
+            "s3://bucket/file.parquet",
+            "parquet",
+            List.of(field("id", DataType.LONG), field("items.qty", DataType.KEYWORD)),
+            Map.of(),
+            Map.of(),
+            10
+        );
+        IllegalStateException e = expectThrows(IllegalStateException.class, () -> wrongType.withExpandedColumns(List.of(ITEMS)));
+        assertEquals("a scan that expands [items] cannot read [items.qty] as [keyword], the field is [long]", e.getMessage());
+        // With the field's type it is accepted
+        assertEquals(List.of(ITEMS), plainScan().withExpandedColumns(List.of(ITEMS)).expandedColumns());
     }
 
     private static FieldAttribute field(String name, DataType type) {

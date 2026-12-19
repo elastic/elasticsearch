@@ -2780,7 +2780,7 @@ public class LocalExecutionPlanner {
                 );
             }
             // The planner, not the query, gives a scan columns to expand, so a source that cannot read them is its mistake
-            if (externalSource.expandedColumns().isEmpty() == false) {
+            if (externalSource.rowsAreElements()) {
                 throw new IllegalStateException(
                     "source type ["
                         + externalSource.sourceType()

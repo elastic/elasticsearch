@@ -62,6 +62,7 @@ import org.elasticsearch.index.SliceSelection;
 import org.elasticsearch.index.seqno.SequenceNumbers;
 import org.elasticsearch.index.shard.IndexShard;
 import org.elasticsearch.index.shard.ShardId;
+import org.elasticsearch.logging.Level;
 import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
 import org.elasticsearch.node.NodeClosedException;
@@ -2904,6 +2905,20 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
         );
     }
 
+    /**
+     * Logs that planning the external source compute on this node failed. A client error, such as a query the node refuses,
+     * goes back to the client as its answer, so it is logged at DEBUG, as {@code EsqlResponseListener.logOnFailure} does. A
+     * server error is logged at WARN.
+     */
+    static void logLocalPlanFailure(String nodeName, String sessionId, Exception e) {
+        Level level = ExceptionsHelper.status(e).getStatus() >= 500 ? Level.WARN : Level.DEBUG;
+        LOGGER.log(
+            level,
+            () -> Strings.format("failed to plan external source compute on data node [%s], session [%s]", nodeName, sessionId),
+            e
+        );
+    }
+
     private void handleExternalSourceRequest(
         DataNodeRequest request,
         CancellableTask task,
@@ -2973,12 +2988,7 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
                 hasDynamicSplitSource
             );
         } catch (Exception e) {
-            LOGGER.warn(
-                "failed to plan external source compute on data node [{}], session [{}]",
-                transportService.getLocalNode().getName(),
-                sessionId,
-                e
-            );
+            logLocalPlanFailure(transportService.getLocalNode().getName(), sessionId, e);
             failWithoutStarting(request, listener, e);
             return;
         }

@@ -455,9 +455,11 @@ public final class ExternalSourceAggregatePushdown {
      * {@link ExternalSourceExec} (or {@code null}) for callers that don't need the alias map or filter
      * condition. Cross-package callers (the planner, other optimizer rules) use this so they share the
      * same set of recognized wrapper shapes — adding a new shape here automatically propagates.
+     * Unlike {@link #extractExternalSource}, it also returns a source that reads one row per element: its callers only set or
+     * read the Top-N hint, which counts no rows.
      */
     public static ExternalSourceExec findExternalSource(PhysicalPlan child) {
-        ExternalSourceInfo info = extractExternalSource(child);
+        ExternalSourceInfo info = matchShape(child);
         return info == null ? null : info.externalExec();
     }
 
@@ -472,9 +474,16 @@ public final class ExternalSourceAggregatePushdown {
      *   <li>{@code FilterExec -> EvalExec -> ExternalSourceExec}</li>
      *   <li>{@code FilterExec -> ProjectExec -> ExternalSourceExec}</li>
      * </ul>
-     * Returns null if the subtree doesn't match any recognized pattern.
+     * Returns null if the subtree doesn't match any recognized pattern, or if the source reads one row per element of a list:
+     * every answer built on this, such as a count from file statistics, counts file rows.
      */
     static ExternalSourceInfo extractExternalSource(PhysicalPlan child) {
+        ExternalSourceInfo info = matchShape(child);
+        return info == null || info.externalExec().rowsAreElements() ? null : info;
+    }
+
+    /** The shapes {@link #extractExternalSource} recognizes, whatever rows the source reads. */
+    private static ExternalSourceInfo matchShape(PhysicalPlan child) {
         if (child instanceof ExternalSourceExec ext) {
             if (ext.pushedFilter() != null) {
                 return null;

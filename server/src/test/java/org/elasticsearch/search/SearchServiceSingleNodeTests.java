@@ -2116,6 +2116,43 @@ public class SearchServiceSingleNodeTests extends ESSingleNodeTestCase {
     }
 
     /**
+     * The aggregation context is built before the task is set on the search context, but must still report why the search was cancelled.
+     */
+    public void testAggregationContextCancellationReason() throws IOException {
+        createIndex("index");
+        final SearchService service = getInstanceFromNode(SearchService.class);
+        final IndicesService indicesService = getInstanceFromNode(IndicesService.class);
+        final IndexService indexService = indicesService.indexServiceSafe(resolveIndex("index"));
+        final IndexShard indexShard = indexService.getShard(0);
+
+        SearchRequest searchRequest = new SearchRequest().allowPartialSearchResults(true);
+        searchRequest.source(new SearchSourceBuilder().aggregation(new TermsAggregationBuilder("terms").field("field")));
+        final ShardSearchRequest request = new ShardSearchRequest(
+            OriginalIndices.NONE,
+            searchRequest,
+            indexShard.shardId(),
+            0,
+            1,
+            AliasFilter.EMPTY,
+            1.0f,
+            -1,
+            null
+        );
+        SearchShardTask task = new SearchShardTask(123L, "", "", "", null, emptyMap());
+        try (
+            ReaderContext reader = createReaderContext(indexService, indexShard);
+            SearchContext context = service.createContext(reader, request, task, ResultsType.QUERY, true)
+        ) {
+            AggregationContext aggregationContext = context.aggregations().factories().context();
+            aggregationContext.ensureNotCancelled();
+
+            TaskCancelHelper.cancel(task, "test reason");
+            TaskCancelledException e = expectThrows(TaskCancelledException.class, aggregationContext::ensureNotCancelled);
+            assertThat(e.getMessage(), equalTo("task cancelled [test reason]"));
+        }
+    }
+
+    /**
      * test that getting more than the allowed number of docvalue_fields throws an exception
      */
     public void testMaxDocvalueFieldsSearch() throws IOException {

@@ -1581,12 +1581,10 @@ public final class GlobExpander {
                         return false;
                     }
                 }
-                case TemplateSegment.Composite composite -> {
-                    if (composite.matchesRaw(dirs.get(offset + t)) == false) {
-                        return false;
-                    }
-                }
                 case TemplateSegment.Placeholder ignored -> {
+                }
+                case TemplateSegment.Composite ignored -> {
+                    // Composite mismatches bind null partition values and still remain valid files and schema anchors.
                 }
             }
         }
@@ -5196,6 +5194,7 @@ public final class GlobExpander {
             }
             // An identity bind and a filter on the virtual column prune differently once a declared double rounds.
             sb.append(hint.identityBind() ? '1' : '0');
+            sb.append(hint.specProjected() ? '1' : '0');
             encoded.add(sb.toString());
         }
         Collections.sort(encoded);
@@ -5369,7 +5368,10 @@ public final class GlobExpander {
     private static boolean anyColumnConstrained(TemplateSegment.Composite composite, Map<String, PartitionFilterHint> rewritableHints) {
         for (String col : composite.distinctSurfacedNames()) {
             PartitionFilterHint hint = rewritableHints.get(col);
-            if (hint != null && hint.operator().canRewriteGlob() && hint.values().stream().anyMatch(v -> v != null)) {
+            if (hint != null
+                && hint.specProjected() == false
+                && hint.operator().canRewriteGlob()
+                && hint.values().stream().anyMatch(v -> v != null)) {
                 return true;
             }
         }
@@ -5389,7 +5391,11 @@ public final class GlobExpander {
         Map<String, PartitionFilterHint> byColumn = Maps.newHashMapWithExpectedSize(hints.size());
         for (PartitionFilterHint hint : hints) {
             if (hint.operator().canRewriteGlob()) {
-                byColumn.putIfAbsent(hint.columnName(), hint);
+                byColumn.merge(
+                    hint.columnName(),
+                    hint,
+                    (existing, candidate) -> existing.specProjected() && candidate.specProjected() == false ? candidate : existing
+                );
             }
         }
         return byColumn;

@@ -836,6 +836,42 @@ public class ExternalPartitionSpecPruningIT extends AbstractExternalDataSourceIT
             1
         );
         assertEquals(List.of(List.of(2)), rfRows);
+
+        // Libra P2 4984948914: projected partition_spec hints do NOT splice dt=* and keep non-matching sibling folders
+        // whose physical file column satisfies the WHERE filter.
+        Path specSiblingRoot = createTempDir().resolve("comp_spec_sibling");
+        String[] specFolders = { "dt=2026-08-28", "dt=2026-08-29", "other" };
+        String[] specTimes = { "2026-08-28T12:00:00Z", "2026-08-29T12:00:00Z", "2026-08-29T13:00:00Z" };
+        for (int i = 0; i < specFolders.length; i++) {
+            Path dir = specSiblingRoot.resolve(specFolders[i]);
+            Files.createDirectories(dir);
+            Files.writeString(
+                dir.resolve("f.csv"),
+                "id:integer,ts:datetime\n" + (i + 1) + "," + specTimes[i] + "\n",
+                StandardCharsets.UTF_8
+            );
+        }
+        String specSiblingDs = registerDataset(
+            "comp_spec_sibling_ds",
+            StoragePath.fileUri(specSiblingRoot) + "/*/*.csv",
+            Map.of(
+                "partition_detection",
+                "template",
+                "partition_path",
+                "dt={year}-{month}-{day}",
+                "partition_spec",
+                "year(ts), month(ts), day(ts)",
+                "file_exclusions",
+                List.of()
+            )
+        );
+        List<List<Object>> specSiblingRows = runPruned(
+            specSiblingDs,
+            "WHERE ts >= \"2026-08-29T00:00:00Z\" AND ts < \"2026-08-30T00:00:00Z\" | KEEP id, year | SORT id ASC",
+            3,
+            2
+        );
+        assertEquals(List.of(List.of(2, 2026), Arrays.asList(3, null)), specSiblingRows);
     }
 
     public void testCompositeAutoRegistrationRejectedAndHiveLegacyKeepsDt() throws Exception {
@@ -954,6 +990,20 @@ public class ExternalPartitionSpecPruningIT extends AbstractExternalDataSourceIT
             ) {
                 assertEquals(List.of(List.of(1), List.of(3)), getValuesList(response));
             }
+        }
+
+        // Libra P2 4984948897: composite mismatch stays eligible as a schema-inference anchor when all dirs prune.
+        Path anchorRoot = createTempDir().resolve("comp_anchor_only");
+        Path anchorDir = anchorRoot.resolve("us/other");
+        Files.createDirectories(anchorDir);
+        Files.writeString(anchorDir.resolve("f.csv"), "id:integer\n1\n", StandardCharsets.UTF_8);
+        String anchorDs = registerDataset(
+            "comp_anchor_only_ds",
+            StoragePath.fileUri(anchorRoot) + "/*/*/*.csv",
+            Map.of("partition_detection", "template", "partition_path", "{region}/dt={year}-{month}", "file_exclusions", List.of())
+        );
+        try (var response = run(syncEsqlQueryRequest("FROM " + anchorDs + " | WHERE region == \"eu\" | KEEP id, region, year"))) {
+            assertEquals(List.of(), getValuesList(response));
         }
     }
 

@@ -822,7 +822,11 @@ public class GlobExpanderTests extends ESTestCase {
         );
         assertEquals(
             List.of(
-                new PartitionFilterHintExtractor.PartitionFilterHint("year", PartitionFilterHintExtractor.Operator.IN, List.of(2024, 2025))
+                PartitionFilterHintExtractor.PartitionFilterHint.specProjected(
+                    "year",
+                    PartitionFilterHintExtractor.Operator.IN,
+                    List.of(2024, 2025)
+                )
             ),
             hints
         );
@@ -4478,6 +4482,50 @@ public class GlobExpanderTests extends ESTestCase {
             "s3://bucket/data/y=*/m=*/d=*/*.parquet",
             GlobExpander.rewriteGlobWithHints("s3://bucket/data/*/*/*/*.parquet", ymdHints, ymdConfig)
         );
+
+        // Projected partition_spec hints do NOT prove a composite column is non-null, so they leave * unspliced.
+        var specProjectedYear = List.of(
+            PartitionFilterHintExtractor.PartitionFilterHint.specProjected("year", PartitionFilterHintExtractor.Operator.IN, List.of(2026))
+        );
+        assertEquals(
+            "s3://bucket/data/*/*.parquet",
+            GlobExpander.rewriteGlobWithHints("s3://bucket/data/*/*.parquet", specProjectedYear, dtConfig)
+        );
+        var identityYear = List.of(
+            PartitionFilterHintExtractor.PartitionFilterHint.identityBind(
+                "year",
+                PartitionFilterHintExtractor.Operator.EQUALS,
+                List.of(2026)
+            )
+        );
+        assertEquals(
+            "s3://bucket/data/*/*.parquet",
+            GlobExpander.rewriteGlobWithHints("s3://bucket/data/*/*.parquet", identityYear, dtConfig)
+        );
+        // When both a specProjected hint and a direct partition-column hint exist on the same column, direct wins.
+        var specAndDirect = List.of(specProjectedYear.getFirst(), yearHint.getFirst());
+        assertEquals(
+            "s3://bucket/data/dt=*/*.parquet",
+            GlobExpander.rewriteGlobWithHints("s3://bucket/data/*/*.parquet", specAndDirect, dtConfig)
+        );
+    }
+
+    public void testCompositeMismatchRemainsInferenceAnchorWhenAllFoldersPruned() throws IOException {
+        ListingWalkHarness provider = new ListingWalkHarness(List.of(ListingWalkHarness.entry("s3://bucket/data/us/other/a.parquet")));
+        Map<String, Object> config = Map.of(
+            PartitionConfig.CONFIG_PARTITIONING_DETECTION,
+            "template",
+            PartitionConfig.CONFIG_PARTITIONING_PATH,
+            "{region}/dt={year}-{month}",
+            "file_exclusions",
+            List.of()
+        );
+        List<PartitionFilterHintExtractor.PartitionFilterHint> euOnly = List.of(
+            hint("region", PartitionFilterHintExtractor.Operator.EQUALS, "eu")
+        );
+        FileList listed = GlobExpander.expand("s3://bucket/data/*/*/*.parquet", provider, euOnly, config, MAX, MAX);
+        assertTrue(listed.isInferenceAnchor());
+        assertEquals(List.of("s3://bucket/data/us/other/a.parquet"), paths(listed));
     }
 
     public void testCompositeUnrelatedPredicatePreservesNullBoundRow() throws IOException {

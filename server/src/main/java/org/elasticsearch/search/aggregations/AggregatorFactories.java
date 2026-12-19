@@ -27,6 +27,7 @@ import org.elasticsearch.search.aggregations.pipeline.PipelineAggregator.Pipelin
 import org.elasticsearch.search.aggregations.support.AggregationContext;
 import org.elasticsearch.search.aggregations.support.AggregationPath;
 import org.elasticsearch.search.aggregations.support.AggregationPath.PathElement;
+import org.elasticsearch.search.aggregations.support.FieldCardinalityResolver;
 import org.elasticsearch.xcontent.NamedObjectNotFoundException;
 import org.elasticsearch.xcontent.ToXContentObject;
 import org.elasticsearch.xcontent.XContentBuilder;
@@ -49,7 +50,6 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Queue;
 import java.util.Set;
-import java.util.function.ToLongFunction;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -428,7 +428,7 @@ public class AggregatorFactories {
          * As a result, a request including such aggregation is always executed sequentially despite concurrency is enabled for the query
          * phase.
          */
-        public boolean supportsParallelCollection(ToLongFunction<String> fieldCardinalityResolver) {
+        public boolean supportsParallelCollection(FieldCardinalityResolver fieldCardinalityResolver) {
             for (AggregationBuilder builder : aggregationBuilders) {
                 if (builder.supportsParallelCollection(fieldCardinalityResolver) == false) {
                     return false;

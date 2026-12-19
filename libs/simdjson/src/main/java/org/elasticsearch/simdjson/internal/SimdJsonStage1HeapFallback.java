@@ -62,8 +62,10 @@ public final class SimdJsonStage1HeapFallback {
                 adjustIndices = offset != 0;
             }
 
-            MemorySegment nativeOut = outBuf.isNative() ? outBuf : arena.allocate((long) outBufCapacity * Integer.BYTES);
-            MemorySegment nativeCount = outCount.isNative() ? outCount : arena.allocate(Integer.BYTES);
+            MemorySegment nativeOut = outBuf.isNative()
+                ? outBuf
+                : arena.allocate((long) outBufCapacity * Integer.BYTES, JAVA_INT.byteAlignment());
+            MemorySegment nativeCount = outCount.isNative() ? outCount : arena.allocate(Integer.BYTES, JAVA_INT.byteAlignment());
 
             int err = (int) mh.invokeExact(ctx, inputBuf, inputOffset, len, nativeOut, outBufCapacity, nativeCount);
 

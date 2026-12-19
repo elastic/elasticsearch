@@ -17,6 +17,7 @@ import org.elasticsearch.xpack.esql.core.expression.MetadataAttribute;
 import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.datasources.ExternalSchema;
 import org.elasticsearch.xpack.esql.datasources.spi.FileList;
 import org.elasticsearch.xpack.esql.datasources.spi.SimpleSourceMetadata;
 import org.elasticsearch.xpack.esql.datasources.spi.SourceMetadata;
@@ -162,7 +163,7 @@ public class MaterializeRelationClassAndNameTests extends AbstractLogicalPlanOpt
             new ReferenceAttribute(Source.EMPTY, "emp_no", DataType.INTEGER),
             new ExternalMetadataAttribute(Source.EMPTY, MetadataAttribute.RELATION_NAME, DataType.KEYWORD)
         );
-        SourceMetadata metadata = new SimpleSourceMetadata(output, "test", RESOURCE);
+        SourceMetadata metadata = new SimpleSourceMetadata(ExternalSchema.fieldsOf(output), "test", RESOURCE);
         // The six-argument constructor is the one the wire takes below esql_external_dataset_name: no name.
         ExternalRelation unnamed = new ExternalRelation(Source.EMPTY, RESOURCE, metadata, output, FileList.UNRESOLVED, Map.of());
         assertThat(unnamed.datasetName(), nullValue());

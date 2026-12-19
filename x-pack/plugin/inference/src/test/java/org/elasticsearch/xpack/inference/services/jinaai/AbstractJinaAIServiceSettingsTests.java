@@ -18,13 +18,16 @@ import org.elasticsearch.xpack.inference.services.ServiceFields;
 import org.elasticsearch.xpack.inference.services.settings.DefaultSecretSettings;
 import org.elasticsearch.xpack.inference.services.settings.RateLimitSettings;
 
+import java.net.URI;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 
 import static org.hamcrest.Matchers.endsWith;
+import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.is;
+import static org.hamcrest.Matchers.startsWith;
 
 /**
  * Base test case for the JinaAI service-settings classes. Holds the assertions for the fields common to every JinaAI task (model
@@ -67,7 +70,14 @@ public abstract class AbstractJinaAIServiceSettingsTests<T extends ServiceSettin
     /**
      * Creates a settings instance with the given common fields and defaults for any task-specific fields.
      */
-    protected abstract T createServiceSettings(String modelId, RateLimitSettings rateLimitSettings);
+    protected abstract T createServiceSettings(String modelId, @Nullable URI url, RateLimitSettings rateLimitSettings);
+
+    /**
+     * Creates a settings instance without a custom url, see {@link #createServiceSettings(String, URI, RateLimitSettings)}.
+     */
+    protected final T createServiceSettings(String modelId, RateLimitSettings rateLimitSettings) {
+        return createServiceSettings(modelId, null, rateLimitSettings);
+    }
 
     /**
      * The task-specific immutable fields an update request must reject, in addition to the common {@code model_id} field. Subclasses
@@ -163,10 +173,44 @@ public abstract class AbstractJinaAIServiceSettingsTests<T extends ServiceSettin
         assertThat(updatedServiceSettings, is(originalServiceSettings));
     }
 
+    /**
+     * A url that is not a syntactically valid URI must be rejected when parsing, with an error that names the offending field.
+     */
+    public void testFromMap_InvalidUrl_ThrowsException() {
+        var invalidUrl = "^^^";
+        var map = buildCommonServiceSettingsMap(TEST_MODEL_ID, TEST_RATE_LIMIT);
+        map.put(ServiceFields.URL, invalidUrl);
+
+        var thrownException = expectThrows(
+            XContentParseException.class,
+            () -> fromMap(map, randomFrom(ConfigurationParseContext.values()))
+        );
+
+        assertThat(thrownException.getMessage(), endsWith("[service_settings] failed to parse field [url]"));
+        assertThat(thrownException.getCause(), instanceOf(IllegalArgumentException.class));
+        assertThat(
+            thrownException.getCause().getMessage(),
+            startsWith("[service_settings] Invalid url [" + invalidUrl + "] received for field [url]. Error: unable to parse url [")
+        );
+    }
+
+    /**
+     * The url cannot be changed by an update, so every update must carry the existing value over to the new settings instance.
+     */
+    public void testUpdateServiceSettings_KeepsUrl() {
+        var url = URI.create("https://my-host.example.com/v1/endpoint");
+        var originalServiceSettings = createServiceSettings(INITIAL_TEST_MODEL_ID, url, new RateLimitSettings(INITIAL_TEST_RATE_LIMIT));
+
+        var updatedServiceSettings = originalServiceSettings.updateServiceSettings(buildCommonServiceSettingsMap(null, TEST_RATE_LIMIT));
+
+        assertThat(updatedServiceSettings, is(createServiceSettings(INITIAL_TEST_MODEL_ID, url, new RateLimitSettings(TEST_RATE_LIMIT))));
+        assertThat(((JinaAIServiceSettings) updatedServiceSettings).url(), is(url));
+    }
+
     public void testUpdateServiceSettings_GivenImmutableFields_ThrowsException() {
         var serviceSettings = createServiceSettings(INITIAL_TEST_MODEL_ID, new RateLimitSettings(INITIAL_TEST_RATE_LIMIT));
 
-        var immutableFields = new ArrayList<>(List.of(ServiceFields.MODEL_ID));
+        var immutableFields = new ArrayList<>(List.of(ServiceFields.MODEL_ID, ServiceFields.URL));
         immutableFields.addAll(additionalImmutableFields());
         for (String immutableField : immutableFields) {
             var e = expectThrows(

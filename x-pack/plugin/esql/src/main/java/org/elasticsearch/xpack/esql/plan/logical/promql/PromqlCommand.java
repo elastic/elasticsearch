@@ -78,7 +78,7 @@ public class PromqlCommand extends UnaryPlan implements TelemetryAware, Timestam
     public static final String DEFAULT_PROMQL_INDEX_PATTERN = "metrics-*";
 
     /**
-     * Lets PromQL plans read and rewrite labels in {@code _timeseries} with the label container functions. Off in a release
+     * Lets PromQL plans read and rewrite labels in {@code _timeseries} with the time series metadata functions. Off in a release
      * build until they are ready to ship; see {@link #enableTsMetaFunctions}.
      */
     public static final FeatureFlag TIMESERIES_METADATA_FUNCTIONS_FEATURE_FLAG = new FeatureFlag(
@@ -419,7 +419,7 @@ public class PromqlCommand extends UnaryPlan implements TelemetryAware, Timestam
     }
 
     /**
-     * Whether a translation may use the label container functions: only with {@link #TIMESERIES_METADATA_FUNCTIONS_FEATURE_FLAG},
+     * Whether a translation may use the time series metadata functions: only with {@link #TIMESERIES_METADATA_FUNCTIONS_FEATURE_FLAG},
      * and only when every node, as of {@code minimumVersion}, knows them.
      */
     public static boolean enableTsMetaFunctions(TransportVersion minimumVersion) {
@@ -427,7 +427,7 @@ public class PromqlCommand extends UnaryPlan implements TelemetryAware, Timestam
             && minimumVersion.supports(AbstractTimeSeriesMetadataFunction.ENABLE_TSMETADATA_FN);
     }
 
-    public void verify(Failures failures, int maxBranches, String limitSource, boolean containerFunctions) {
+    public void verify(Failures failures, int maxBranches, String limitSource, boolean enableTsMetaFunctions) {
         LogicalPlan p = promqlPlan();
         boolean hasStep = step.value() != null;
         boolean hasRangeAndBuckets = start.value() != null && end.value() != null && buckets.value() != null;
@@ -511,10 +511,10 @@ public class PromqlCommand extends UnaryPlan implements TelemetryAware, Timestam
                     }
                 }
                 case CountValuesAggregate countValues -> {
-                    verifyAcrossSeriesAggregate(countValues, failures, containerFunctions);
+                    verifyAcrossSeriesAggregate(countValues, failures, enableTsMetaFunctions);
                     verifyCountValues(countValues, failures);
                 }
-                case AcrossSeriesAggregate agg -> verifyAcrossSeriesAggregate(agg, failures, containerFunctions);
+                case AcrossSeriesAggregate agg -> verifyAcrossSeriesAggregate(agg, failures, enableTsMetaFunctions);
                 case AcrossSeriesReduction reduction -> {
                     for (Attribute grouping : reduction.groupings()) {
                         checkBuiltInColumnCollision(reduction, PromqlLabels.labelName(grouping), failures);
@@ -524,8 +524,8 @@ public class PromqlCommand extends UnaryPlan implements TelemetryAware, Timestam
                     LogicalPlan buckets = histogram.child();
                     // Regrouping by every label but `le` needs the labels as named columns. A reduction or a WITHOUT over
                     // raw series keeps them packed in one `_timeseries` column instead.
-                    // With the label container functions the packing of every label but `le` derives from the series' one.
-                    if (containerFunctions == false
+                    // With the time series metadata functions the packing of every label but `le` derives from the series' one.
+                    if (enableTsMetaFunctions == false
                         && hasConcreteLabels(buckets) == false
                         && (usesReduction(buckets) || usesWithoutGrouping(buckets))) {
                         failures.add(
@@ -541,11 +541,11 @@ public class PromqlCommand extends UnaryPlan implements TelemetryAware, Timestam
                 }
                 case PromqlFunctionCall functionCall -> {
                     // sort and sort_desc below the top level pass their input through; AddPromqlResultOrder orders the result
-                    // where the order they give survives. Like the other shapes lifted with the label container functions, they
+                    // where the order they give survives. Like the other shapes lifted with the time series metadata functions, they
                     // are accepted only where every node knows those. sort_by_label and sort_by_label_desc stay at the top level.
                     if (functionCall instanceof ResultOrderingFunction
                         && root.get() == false
-                        && (containerFunctions == false || functionCall instanceof SortByLabelFunction)) {
+                        && (enableTsMetaFunctions == false || functionCall instanceof SortByLabelFunction)) {
                         failures.add(
                             fail(
                                 lp,
@@ -809,8 +809,10 @@ public class PromqlCommand extends UnaryPlan implements TelemetryAware, Timestam
         );
     }
 
-    private void verifyAcrossSeriesAggregate(AcrossSeriesAggregate agg, Failures failures, boolean containerFunctions) {
-        if (containerFunctions == false && agg.grouping() == AcrossSeriesAggregate.Grouping.WITHOUT && usesWithoutGrouping(agg.child())) {
+    private void verifyAcrossSeriesAggregate(AcrossSeriesAggregate agg, Failures failures, boolean enableTsMetaFunctions) {
+        if (enableTsMetaFunctions == false
+            && agg.grouping() == AcrossSeriesAggregate.Grouping.WITHOUT
+            && usesWithoutGrouping(agg.child())) {
             failures.add(fail(agg, "nested WITHOUT over WITHOUT is not supported at this time [{}]", agg.sourceText()));
         }
         // Reject labels whose name collides with a built-in output column.

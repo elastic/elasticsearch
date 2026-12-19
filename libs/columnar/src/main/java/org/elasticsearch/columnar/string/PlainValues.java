@@ -18,6 +18,7 @@ import org.elasticsearch.columnar.FormatVersion;
 import org.elasticsearch.columnar.numeric.LongBlocks;
 import org.elasticsearch.columnar.numeric.NumericPipeline;
 import org.elasticsearch.columnar.substrate.BlockBytesCodec;
+import org.elasticsearch.columnar.substrate.BlockWindows;
 import org.elasticsearch.columnar.substrate.BytesSink;
 import org.elasticsearch.columnar.substrate.ChunkBounds;
 import org.elasticsearch.columnar.substrate.ChunkCodec;
@@ -177,11 +178,12 @@ final class PlainValues {
             long numValues,
             int constantLength,
             ColumnOutputs outputs,
+            BlockWindows windows,
             boolean tracksOwnerChunk
         ) {
             assert valuesPerBlock <= lengthBlockSize : valuesPerBlock + " > " + lengthBlockSize;
             this.tracksOwnerChunk = tracksOwnerChunk;
-            this.chunks = new ChunkedBytesWriter(codec, bounds, outputs.data(), outputs.navigation());
+            this.chunks = new ChunkedBytesWriter(codec, bounds, windows, outputs.data(), outputs.navigation());
             this.constantLength = constantLength;
             if (constantLength >= 0) {
                 this.lengths = null;
@@ -231,8 +233,12 @@ final class PlainValues {
 
         private void store(BytesRef value, boolean repeat) throws IOException {
             startSlot();
+            final boolean storesBytes = lengths == null || repeat == false || count % lengthBlockSize == 0;
+            if (storesBytes) {
+                chunks.fit(value.length);
+            }
             recordOwnerChunk();
-            if (lengths != null && repeat && count % lengthBlockSize != 0) {
+            if (storesBytes == false) {
                 lengths.add(REPEAT);
             } else {
                 chunks.append(value.bytes, value.offset, value.length);
@@ -259,8 +265,12 @@ final class PlainValues {
             }
             assert repeat == false || (count > 0 && previousNull == false) : "only a value can be repeated";
             startSlot();
+            final boolean storesBytes = lengths == null || repeat == false || count % lengthBlockSize == 0;
+            if (storesBytes) {
+                chunks.fit(length);
+            }
             recordOwnerChunk();
-            if (lengths != null && repeat && count % lengthBlockSize != 0) {
+            if (storesBytes == false) {
                 lengths.add(REPEAT);
             } else {
                 final long before = chunks.uncompressedLength();
@@ -297,6 +307,11 @@ final class PlainValues {
             }
             previousNull = true;
             count++;
+        }
+
+        /** Marks the start of document {@code doc}; see {@link ChunkedBytesWriter#startDoc}. */
+        void startDoc(int doc) {
+            chunks.startDoc(doc);
         }
 
         /**
@@ -429,6 +444,10 @@ final class PlainValues {
 
         long numValues() {
             return numValues;
+        }
+
+        long bytesToCharge() {
+            return chunks.bytesToCharge();
         }
 
         /**
@@ -632,8 +651,8 @@ final class PlainValues {
         }
 
         /**
-         * Loads the block of values {@code valueBlock} as one span, unless it holds more bytes than a chunk, and answers
-         * whether it did.
+         * Loads the block of values {@code valueBlock} as one span, unless it holds more bytes than a chunk or lies across
+         * two, and answers whether it did. A block that is not loaded is read a value at a time.
          */
         private boolean loadBlock(long valueBlock) throws IOException {
             final long first = valueBlock << valuesShift;
@@ -642,7 +661,7 @@ final class PlainValues {
                     final long end = Math.min(first + valuesPerBlock, numValues);
                     final long length = (end - first) * constantLength;
                     blockStart = first * constantLength;
-                    blockWhole = length <= chunkTargetBytes;
+                    blockWhole = length <= chunkTargetBytes && chunks.inOneChunk(blockStart, (int) length);
                     if (blockWhole) {
                         chunks.span(blockStart, (int) length, block);
                     }
@@ -658,7 +677,7 @@ final class PlainValues {
                 final int last = Math.min(at + valuesPerBlock, loadedCount) - 1;
                 blockStart = slotStarts[at];
                 final long length = slotStarts[last] + slotLengths[last] - blockStart;
-                blockWhole = length <= chunkTargetBytes;
+                blockWhole = length <= chunkTargetBytes && chunks.inOneChunk(blockStart, (int) length);
                 if (blockWhole) {
                     chunks.span(blockStart, (int) length, block);
                 }

@@ -52,6 +52,7 @@ import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.common.util.BigArrays;
 import org.elasticsearch.common.util.concurrent.CountDown;
 import org.elasticsearch.common.util.concurrent.DeterministicTaskQueue;
+import org.elasticsearch.common.util.concurrent.EsExecutors;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.SuppressForbidden;
 import org.elasticsearch.core.TimeValue;
@@ -221,6 +222,7 @@ public class GoogleCloudStorageBlobContainerRetriesTests extends AbstractBlobCon
         var clientsManager = new GoogleCloudStorageClientsManager(
             clusterService,
             clientBuilder,
+            EsExecutors.DIRECT_EXECUTOR_SERVICE,
             TestProjectResolvers.DEFAULT_PROJECT_ONLY.supportsMultipleProjects()
         );
         final GoogleCloudStorageService service = new GoogleCloudStorageService(clusterService.getSettings(), clientsManager);

@@ -106,6 +106,7 @@ public class EstimatedHeapUsageAllocationDecider extends AbstractEstimatedHeapAl
             CLUSTER_ROUTING_ALLOCATION_ESTIMATED_HEAP_LOW_WATERMARK,
             CLUSTER_ROUTING_ALLOCATION_ESTIMATED_HEAP_HIGH_WATERMARK_ENABLED,
             CLUSTER_ROUTING_ALLOCATION_ESTIMATED_HEAP_HIGH_WATERMARK,
+            CLUSTER_ROUTING_ALLOCATION_ESTIMATED_HEAP_REROUTE_INTERVAL,
             EstimatedHeapUsageAllocationDecider::nodeUsagePercentages
         );
     }

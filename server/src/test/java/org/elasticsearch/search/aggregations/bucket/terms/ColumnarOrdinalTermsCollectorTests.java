@@ -37,8 +37,12 @@ import org.apache.lucene.tests.util.TestUtil;
 import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.columnar.ColumNARDocValuesFormat;
 import org.elasticsearch.columnar.ColumnarFieldType;
+import org.elasticsearch.columnar.FormatVersion;
+import org.elasticsearch.columnar.numeric.NumericPipeline;
 import org.elasticsearch.columnar.string.DictionaryStringColumnReader;
 import org.elasticsearch.columnar.string.StringBinaryPayload;
+import org.elasticsearch.columnar.string.StringColumnOptions;
+import org.elasticsearch.columnar.string.StringColumnOptionsSelector;
 import org.elasticsearch.common.breaker.NoopCircuitBreaker;
 import org.elasticsearch.common.lucene.search.Queries;
 import org.elasticsearch.common.settings.Settings;
@@ -271,7 +275,7 @@ public class ColumnarOrdinalTermsCollectorTests extends ESTestCase {
 
     /** Deleted documents are left out. */
     public void testDeletedDocumentsAreLeftOut() throws IOException {
-        final String[] docs = randomDocs(5000, 6, 0.05, 0.05);
+        final String[] docs = randomDocs(5000, 6, 0.05, randomNullRate());
         final Set<Integer> deleted = new HashSet<>();
         for (int doc = 0; doc < docs.length; doc += randomIntBetween(1, 30)) {
             deleted.add(doc);
@@ -282,7 +286,7 @@ public class ColumnarOrdinalTermsCollectorTests extends ESTestCase {
 
     /** Owning bucket zero is read from ordinals, and any other goes to the per-document collector. */
     public void testOtherOwningBucketsUseTheFallback() throws IOException {
-        final String[] docs = randomDocs(3000, 5, 0.05, 0.05);
+        final String[] docs = randomDocs(3000, 5, 0.05, randomNullRate());
         final Search search = new Search(docs).withOwners();
         final Outcome outcome = search(search);
         assertThat(outcome.counts(0), equalTo(expected(search, null, 0)));
@@ -318,6 +322,7 @@ public class ColumnarOrdinalTermsCollectorTests extends ESTestCase {
      * per-document collector, which drops the repeats.
      */
     public void testAValueRepeatedInADocumentCountsOnce() throws IOException {
+        final boolean nulls = randomBoolean();
         final String[] docs = new String[3000];
         for (int i = 0; i < docs.length; i++) {
             final String value = COMMON[i % COMMON.length];
@@ -325,7 +330,7 @@ public class ColumnarOrdinalTermsCollectorTests extends ESTestCase {
             docs[i] = switch (i % 5) {
                 case 0 -> value + "|" + value;
                 case 1 -> value + "|" + other + "|" + value;
-                case 2 -> NULL_SLOT + "|" + value + "|" + value;
+                case 2 -> (nulls ? NULL_SLOT : other) + "|" + value + "|" + value;
                 case 3, 4 -> value;
                 default -> throw new IllegalStateException();
             };
@@ -360,8 +365,9 @@ public class ColumnarOrdinalTermsCollectorTests extends ESTestCase {
         for (int round = 0; round < 10; round++) {
             final List<String[]> segments = new ArrayList<>();
             final int vocabulary = randomFrom(2, 10, 200, 20000);
+            final double nullRate = randomNullRate();
             for (int segment = 0; segment < randomIntBetween(1, 4); segment++) {
-                segments.add(randomDocs(randomIntBetween(1, 3000), vocabulary, 0.05, 0.05));
+                segments.add(randomDocs(randomIntBetween(1, 3000), vocabulary, 0.05, nullRate));
             }
             final int numDocs = segments.stream().mapToInt(s -> s.length).sum();
             final Set<Integer> deleted = new HashSet<>();
@@ -412,6 +418,11 @@ public class ColumnarOrdinalTermsCollectorTests extends ESTestCase {
         for (int ordinal = 0; ordinal < 60; ordinal++) {
             assertThat("no bucket known yet, which the collector marks as -1", cache[ordinal], equalTo(-1L));
         }
+    }
+
+    /** Some null slots, or none, so a run writes the format that holds them or the current one. */
+    private static double randomNullRate() {
+        return randomBoolean() ? 0.05 : 0;
     }
 
     /** A document is {@code null} for no field, {@link #NULL_SLOT} for a null value, or its value. */
@@ -490,7 +501,11 @@ public class ColumnarOrdinalTermsCollectorTests extends ESTestCase {
         final long[] escaped = new long[1];
         final Query query = search.tagged == null ? Queries.ALL_DOCS_INSTANCE : new TermQuery(new Term("tag", "yes"));
         try (Directory dir = newDirectory()) {
-            final IndexWriterConfig config = new IndexWriterConfig().setCodec(columnarCodec()).setMergePolicy(NoMergePolicy.INSTANCE);
+            final boolean nullSlots = search.segments.stream()
+                .flatMap(Arrays::stream)
+                .anyMatch(value -> value != null && Arrays.asList(value.split("\\|")).contains(NULL_SLOT));
+            final IndexWriterConfig config = new IndexWriterConfig().setCodec(columnarCodec(nullSlots))
+                .setMergePolicy(NoMergePolicy.INSTANCE);
             try (IndexWriter writer = new IndexWriter(dir, config)) {
                 int id = 0;
                 for (String[] segment : search.segments) {
@@ -583,9 +598,21 @@ public class ColumnarOrdinalTermsCollectorTests extends ESTestCase {
         return type;
     }
 
-    private static Codec columnarCodec() {
+    /** Written in the current version, or in {@link FormatVersion#VERSION_VALUES_LENGTH}, the last with null slots, where needed. */
+    private static Codec columnarCodec(boolean nullSlots) {
         final Codec base = TestUtil.getDefaultCodec();
-        final DocValuesFormat columnar = new ColumNARDocValuesFormat(field -> ColumnarFieldType.STRING);
+        final DocValuesFormat columnar = new ColumNARDocValuesFormat(
+            (fieldName, type) -> NumericPipeline::defaultPipeline,
+            field -> ColumnarFieldType.STRING,
+            ColumNARDocValuesFormat.DEFAULT_BLOCK_SIZE,
+            StringColumnOptionsSelector.always(
+                StringColumnOptions.DEFAULT.withPolicies(
+                    ColumNARDocValuesFormat.DEFAULT_DICTIONARY_POLICY,
+                    ColumNARDocValuesFormat.DEFAULT_SUMMARY_POLICY
+                )
+            ),
+            nullSlots ? FormatVersion.VERSION_VALUES_LENGTH : FormatVersion.CURRENT
+        );
         return new FilterCodec(base.getName(), base) {
             private final DocValuesFormat perField = new PerFieldDocValuesFormat() {
                 @Override

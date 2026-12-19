@@ -86,8 +86,9 @@ final class PartitionPruningRule {
     }
 
     /**
-     * Whether a <em>pre-resolution</em> partition hint may cross {@code plan} — the listing layer's stricter counterpart
-     * to {@link #rowPreserving(LogicalPlan)}.
+     * Whether a <em>pre-resolution</em> hint may cross {@code plan} — the stricter counterpart to
+     * {@link #rowPreserving(LogicalPlan)} that index resolution uses, and that {@link #listingHintTransparent} extends for
+     * the listing of a dataset's files.
      *
      * <p>It rests on the same argument, that the filter commutes with the node, and needs one thing more: every column
      * the node introduces has to be knowable <em>by name</em>, because before resolution a name is all a hint has. That rules out
@@ -101,9 +102,6 @@ final class PartitionPruningRule {
      * <p>So this is an explicit allowlist of nodes whose name changes are fully visible in the parsed tree, and it fails
      * closed: an unrecognized node stops the hint, the glob is not rewritten, and the folders are listed. That costs a
      * wider listing. Getting it wrong costs the user rows.
-     *
-     * <p>This is the list for index resolution. The listing of a dataset's files also accepts
-     * {@link #listingHintTransparent} nodes.
      */
     static boolean hintTransparent(LogicalPlan plan) {
         return plan instanceof Filter
@@ -127,8 +125,11 @@ final class PartitionPruningRule {
      * filter below it too). Those columns are only known as {@code <target>.*} before binding, which {@link #shadowed}
      * covers. A bound expansion is past this layer and stops the hint.
      *
-     * <p>Index resolution keeps stopping here, as it always has: narrowing it changes which mappings the expansion is
-     * bound against, so a query could fail, or succeed, or get other columns, depending on the range of its filter.
+     * <p>The narrower listing is also the set of files the dataset's schema is resolved from, so the expansion is bound
+     * against the columns of those files only: {@code items} can be unknown, or have other children, than with the full
+     * listing. That is what the same filter written before the expansion already does.
+     *
+     * <p>Index resolution still stops here, to keep its behaviour unchanged.
      *
      * <p>{@code MV_EXPAND} is left out: it keeps its column's name while changing its values per row, and
      * {@link #shadowed} only sees names a node generates or renames.

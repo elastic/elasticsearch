@@ -16,6 +16,7 @@ import org.apache.parquet.hadoop.metadata.CompressionCodecName;
 import org.apache.parquet.io.OutputFile;
 import org.apache.parquet.schema.MessageType;
 import org.apache.parquet.schema.MessageTypeParser;
+import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.cluster.metadata.DatasetFieldMapping;
 import org.elasticsearch.cluster.metadata.View;
 import org.elasticsearch.common.settings.Settings;
@@ -25,6 +26,7 @@ import org.elasticsearch.rest.RestStatus;
 import org.elasticsearch.xpack.core.esql.action.ColumnInfo;
 import org.elasticsearch.xpack.esql.VerificationException;
 import org.elasticsearch.xpack.esql.datasource.parquet.ParquetDataSourcePlugin;
+import org.elasticsearch.xpack.esql.datasources.ExternalSourceResolver;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
 import org.elasticsearch.xpack.esql.plugin.QueryPragmas;
 import org.elasticsearch.xpack.esql.view.DeleteViewAction;
@@ -207,7 +209,7 @@ public class ExternalParquetMapColumnIT extends AbstractExternalDataSourceIT imp
 
     /**
      * A condition on a partition column narrows the listing after the expansion as it does before it. With
-     * {@code max_discovered_files} at one, listing both folders fails the query.
+     * {@code max_discovered_files} at one, listing both folders fails the query while its source is resolved.
      */
     public void testPartitionFilterAfterNestedExpandNarrowsTheListing() throws Exception {
         assumeTrue("NESTED_EXPAND needs the nested feature flag", EsqlCapabilities.Cap.NESTED_EXPAND_DATASET.isEnabled());
@@ -219,12 +221,25 @@ public class ExternalParquetMapColumnIT extends AbstractExternalDataSourceIT imp
         registerDataset("hive_items", glob, Map.of("partition_detection", "hive"));
         updateClusterSettings(Settings.builder().put("esql.external.max_discovered_files", 1));
         try {
-            Exception e = expectThrows(Exception.class, () -> run(syncEsqlQueryRequest("FROM hive_items | NESTED_EXPAND items")).close());
-            assertThat(e.getMessage(), containsString("discovered too many files"));
+            String tail = " | SORT items.qty | KEEP id, items.qty";
+            Exception e = expectThrows(
+                Exception.class,
+                () -> run(syncEsqlQueryRequest("FROM hive_items | NESTED_EXPAND items" + tail)).close()
+            );
+            Throwable cause = ExceptionsHelper.unwrapCause(e);
+            assertThat(cause.getMessage(), containsString("discovered too many files"));
+            // Raised by the listing that resolves the source, not by the scan
+            assertTrue(
+                Arrays.stream(cause.getStackTrace())
+                    .anyMatch(
+                        f -> f.getClassName().equals(ExternalSourceResolver.class.getName())
+                            && f.getMethodName().equals("withDatasetContext")
+                    )
+            );
             List<List<Object>> expected = List.of(row(1L, 1L), row(1L, 2L));
             for (String query : List.of(
-                "FROM hive_items | WHERE year == 2024 | NESTED_EXPAND items | SORT items.qty | KEEP id, items.qty",
-                "FROM hive_items | NESTED_EXPAND items | WHERE year == 2024 | SORT items.qty | KEEP id, items.qty"
+                "FROM hive_items | WHERE year == 2024 | NESTED_EXPAND items" + tail,
+                "FROM hive_items | NESTED_EXPAND items | WHERE year == 2024" + tail
             )) {
                 assertColumnsAndRows(query, List.of("id:LONG", "items.qty:LONG"), expected);
             }

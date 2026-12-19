@@ -93,8 +93,8 @@ public class PartitionFilterHintExtractorTests extends ESTestCase {
     }
 
     /**
-     * A partition value is the same for every row of a file, so a filter on it keeps the same files whether it runs
-     * before or after NESTED_EXPAND: the listing is narrowed the same way.
+     * NESTED_EXPAND repeats the parent columns unchanged, so a filter on a partition column keeps the same rows whether
+     * it runs before or after it: the listing is narrowed the same way.
      */
     public void testHintPastNestedExpand() {
         UnresolvedExternalRelation rel = externalRelation(PATH);

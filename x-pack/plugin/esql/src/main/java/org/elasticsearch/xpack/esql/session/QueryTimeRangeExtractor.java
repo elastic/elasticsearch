@@ -195,8 +195,9 @@ final class QueryTimeRangeExtractor {
     /**
      * The range that the query restricts each of its index patterns to, the widest one for a pattern that is read more than once.
      * <p>
-     * The walk is the one that external sources are listed with, see {@link PartitionFilterHintExtractor#forEachGuardedRelation}:
-     * it hands over each relation with the conjuncts of the filters that apply to its rows.
+     * The walk is the one that external sources are listed with, except that it stops at {@code NESTED_EXPAND}, see
+     * {@link PartitionFilterHintExtractor#forEachGuardedRelation}: it hands over each relation with the conjuncts of the filters
+     * that apply to its rows.
      */
     static Map<IndexPattern, TimeRange> ranges(LogicalPlan parsed, Configuration configuration, EsqlFunctionRegistry functionRegistry) {
         Map<IndexPattern, TimeRange> ranges = new HashMap<>();

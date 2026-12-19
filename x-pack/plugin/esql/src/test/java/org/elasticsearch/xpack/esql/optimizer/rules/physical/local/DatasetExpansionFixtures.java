@@ -18,18 +18,15 @@ import org.elasticsearch.xpack.esql.plan.physical.DatasetNestedExpandExec;
 import org.elasticsearch.xpack.esql.plan.physical.PhysicalPlan;
 
 import java.util.List;
-import java.util.Map;
+
+import static org.elasticsearch.xpack.esql.datasources.ExpandedColumnsFixtures.itemsWithQty;
 
 /**
  * A dataset's column to expand, {@code items}: a list of structs with one field, {@code qty}. Also its expansion as a separate
  * step above a scan. The rule tests use these to show what each rule does to a scan with the expansion above it.
  */
 public final class DatasetExpansionFixtures {
-    private static final DatasetField ITEMS = DatasetField.list(
-        "items",
-        true,
-        DatasetField.struct("element", true, Map.of("qty", DatasetField.value("qty", DataType.LONG, true)))
-    );
+    private static final DatasetField ITEMS = itemsWithQty(DataType.LONG);
 
     private DatasetExpansionFixtures() {}
 

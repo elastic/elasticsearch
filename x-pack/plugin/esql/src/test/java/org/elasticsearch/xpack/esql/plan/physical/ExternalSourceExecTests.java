@@ -34,6 +34,7 @@ import org.elasticsearch.xpack.esql.datasources.spi.SimpleSourceMetadata;
 import org.elasticsearch.xpack.esql.datasources.spi.SplitDiscoveryContext;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.Count;
 import org.elasticsearch.xpack.esql.expression.predicate.nulls.IsNotNull;
+import org.elasticsearch.xpack.esql.plan.logical.local.EmptyLocalSupplier;
 import org.elasticsearch.xpack.esql.plan.logical.local.LocalSupplier;
 
 import java.lang.reflect.Method;
@@ -173,6 +174,7 @@ public class ExternalSourceExecTests extends ESTestCase {
         copies.put("withSchemaMap", e -> e.withSchemaMap(Map.of()));
         copies.put("withPagedListing", e -> e.withPagedListing(true));
         copies.put("withListingContinuation", e -> e.withListingContinuation(null));
+        copies.put("withoutPagedListing", ExternalSourceExec::withoutPagedListing);
         copies.put("withPushedFilter", e -> e.withPushedFilter(null));
         copies.put(
             "withPushedFilterAndExpressions",
@@ -242,6 +244,68 @@ public class ExternalSourceExecTests extends ESTestCase {
             }
         }
         assertEquals(declared, new TreeSet<>(copies().keySet()));
+    }
+
+    /**
+     * Verifies every copy method in {@link #copies()} preserves both {@code #170901} fields
+     * ({@code matchInitialPage}, {@code listingContinuation} with {@code pagedStatsFoldSpec}) and
+     * {@code #170874} fields ({@code pagedListing}, {@code pruningConditions}),
+     * except for the field(s) each copy intentionally updates or clears. The scan expands nothing: a scan that expands
+     * cannot answer from file statistics, so {@link #testEveryCopyKeepsTheExpandedColumns} covers {@code expandedColumns}.
+     */
+    public void testEveryCopyPreservesPagedListingAndMatchInitialPageFields() {
+        FieldAttribute idAttr = field("id", DataType.LONG);
+        SplitDiscoveryContext seed = new SplitDiscoveryContext(
+            new SimpleSourceMetadata(List.of(), "parquet", "s3://bucket/file.parquet"),
+            FileList.EMPTY,
+            Map.of(),
+            PartitionMetadata.EMPTY,
+            List.of()
+        ).withPagedListing(true);
+        PagedStatsFoldSpec statsFoldSpec = new PagedStatsFoldSpec(
+            List.of(new Count(Source.EMPTY, idAttr)),
+            List.of(DataType.LONG),
+            true,
+            Set.of(),
+            AttributeSet.of(idAttr)
+        );
+        ListingContinuation continuation = new ListingContinuation(seed, new ListingResume("tok-1", 1, 1)).withPagedStatsFoldSpec(
+            statsFoldSpec
+        );
+        LocalSupplier initialPage = EmptyLocalSupplier.EMPTY;
+        ExternalSourceExec scan = plainScan().withMatchInitialPage(initialPage)
+            .withListingContinuation(continuation)
+            .withPagedListing(true)
+            .withPruningConditions(List.of(Literal.FALSE));
+
+        ExternalSourceExec plain = plainScan();
+        assertSame(scan, scan.withPagedListing(false));
+        assertSame(plain, plain.withoutPagedListing());
+
+        copies().forEach((name, copy) -> {
+            ExternalSourceExec copied = copy.apply(scan);
+            if (name.equals("withMatchInitialPage")) {
+                assertNull(name, copied.matchInitialPage());
+            } else {
+                assertSame(name, initialPage, copied.matchInitialPage());
+            }
+            if (name.equals("withListingContinuation")) {
+                assertNull(name, copied.listingContinuation());
+                assertTrue(name, copied.pagedListing());
+            } else if (name.equals("withoutPagedListing")) {
+                assertNull(name, copied.listingContinuation());
+                assertFalse(name, copied.pagedListing());
+            } else {
+                assertSame(name, continuation, copied.listingContinuation());
+                assertEquals(name, statsFoldSpec, copied.listingContinuation().pagedStatsFoldSpec());
+                assertTrue(name, copied.pagedListing());
+            }
+            if (name.equals("withPruningConditions")) {
+                assertEquals(name, List.of(Literal.FALSE, Literal.TRUE), copied.pruningConditionsHolder().conditions());
+            } else {
+                assertEquals(name, List.of(Literal.FALSE), copied.pruningConditionsHolder().conditions());
+            }
+        });
     }
 
     /** A column to expand must fit the scan's columns. For example, each element field it reads needs a column. */

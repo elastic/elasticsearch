@@ -28,6 +28,7 @@ import org.elasticsearch.xpack.esql.plan.logical.Limit;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.Project;
 import org.elasticsearch.xpack.esql.plan.logical.RegexExtract;
+import org.elasticsearch.xpack.esql.plan.logical.Sample;
 import org.elasticsearch.xpack.esql.plan.logical.inference.Completion;
 import org.elasticsearch.xpack.esql.plan.logical.inference.DenseVector;
 import org.elasticsearch.xpack.esql.plan.logical.inference.Rerank;
@@ -48,6 +49,7 @@ import java.util.TreeSet;
 
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.empty;
+import static org.hamcrest.Matchers.hasItem;
 
 /**
  * How {@link DatasetExpansionChain} classifies the commands between a dataset's expansion and the dataset, on plans the
@@ -181,11 +183,20 @@ public class DatasetExpansionChainTests extends AbstractLogicalPlanOptimizerTest
     public void testCommandWithoutTextIsNamedByItsKind() {
         LogicalPlan plan = analyze("FROM ds | NESTED_EXPAND items").transformUp(
             DatasetNestedExpand.class,
+            expand -> expand.replaceChild(new Sample(Source.EMPTY, new Literal(Source.EMPTY, 0.5, DataType.DOUBLE), expand.child()))
+        );
+        assertEquals(List.of("[Sample] cannot run before [NESTED_EXPAND items] on a dataset"), refusals(plan));
+    }
+
+    /** A limit is named by the rows it keeps, whatever its text, as the optimizer's copies of limits keep another's text. */
+    public void testLimitIsNamedByItsRows() {
+        LogicalPlan plan = analyze("FROM ds | NESTED_EXPAND items").transformUp(
+            DatasetNestedExpand.class,
             expand -> expand.replaceChild(new Limit(Source.EMPTY, new Literal(Source.EMPTY, 2, DataType.INTEGER), expand.child()))
         );
         assertEquals(
             List.of(
-                "[Limit] cannot run before [NESTED_EXPAND items] on a dataset unless a LIMIT of at most 2 comes right after the "
+                "[LIMIT 2] cannot run before [NESTED_EXPAND items] on a dataset unless a LIMIT of at most 2 comes right after the "
                     + "expansion, with no WHERE between the two limits"
             ),
             refusals(plan)
@@ -202,7 +213,7 @@ public class DatasetExpansionChainTests extends AbstractLogicalPlanOptimizerTest
             expand -> expand.replaceChild(new Project(Source.EMPTY, expand.child(), expand.child().output()))
         );
         Project project = plan.collect(Project.class).getLast();
-        assertTrue(project.references().contains(plan.collect(DatasetNestedExpand.class).getFirst().column()));
+        assertThat(project.references(), hasItem(plan.collect(DatasetNestedExpand.class).getFirst().column()));
         assertEquals(List.of(), refusals(plan));
     }
 

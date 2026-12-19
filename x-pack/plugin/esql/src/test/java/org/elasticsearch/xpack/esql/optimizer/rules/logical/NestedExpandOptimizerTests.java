@@ -21,6 +21,8 @@ import org.elasticsearch.xpack.esql.core.expression.Literal;
 import org.elasticsearch.xpack.esql.core.tree.Node;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.datasources.DatasetExpansionChain;
+import org.elasticsearch.xpack.esql.datasources.DatasetExpansionChain.Step;
 import org.elasticsearch.xpack.esql.expression.function.fulltext.Match;
 import org.elasticsearch.xpack.esql.expression.function.fulltext.MatchOperator;
 import org.elasticsearch.xpack.esql.expression.function.fulltext.MatchPhrase;
@@ -47,6 +49,7 @@ import org.junit.Before;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.as;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.asLimit;
@@ -530,6 +533,35 @@ public class NestedExpandOptimizerTests extends AbstractLogicalPlanOptimizerTest
             )
         );
         assertThat(rule.apply(sampled).collect(DatasetNestedExpand.class), hasSize(1));
+    }
+
+    /** The rule follows what each step answers to {@link Step#sameOnRepeatedRows}, not the step's other answers. */
+    public void testRuleFollowsWhetherTheStepIsTheSameOnRepeatedRows() {
+        LogicalPlan limited = analyzeDataset("FROM ds | NESTED_EXPAND items | LIMIT 10 | STATS MIN(id)");
+        assertThat(new PruneNestedExpandUnderSetAggregate().apply(limited).collect(DatasetNestedExpand.class), hasSize(1));
+        PruneNestedExpandUnderSetAggregate limitAsEachRow = new PruneNestedExpandUnderSetAggregate(
+            p -> p instanceof Limit ? new Step.EachRow() : DatasetExpansionChain.step(p)
+        );
+        assertThat(limitAsEachRow.apply(limited).collect(DatasetNestedExpand.class), empty());
+
+        LogicalPlan filtered = analyzeDataset("FROM ds | NESTED_EXPAND items | WHERE id == \"1\" | STATS MIN(id)");
+        assertThat(new PruneNestedExpandUnderSetAggregate().apply(filtered).collect(DatasetNestedExpand.class), empty());
+        PruneNestedExpandUnderSetAggregate filterAsOther = new PruneNestedExpandUnderSetAggregate(
+            p -> p instanceof Filter ? new Step.Other() : DatasetExpansionChain.step(p)
+        );
+        assertThat(filterAsOther.apply(filtered).collect(DatasetNestedExpand.class), hasSize(1));
+    }
+
+    /** Each kind of step answers on its own whether it does the same to every copy of a row. */
+    public void testWhichStepsAreTheSameOnRepeatedRows() {
+        assertTrue(new Step.PassesColumn(List.of()).sameOnRepeatedRows());
+        assertTrue(new Step.EachRow().sameOnRepeatedRows());
+        assertTrue(new Step.DropsRows().sameOnRepeatedRows());
+        assertFalse(new Step.KeepsFirst(1).sameOnRepeatedRows());
+        assertFalse(new Step.Dataset(List.of(), List.of(), Map.of()).sameOnRepeatedRows());
+        assertFalse(new Step.AnotherExpansion("items").sameOnRepeatedRows());
+        assertFalse(new Step.ThroughView("v").sameOnRepeatedRows());
+        assertFalse(new Step.Other().sameOnRepeatedRows());
     }
 
     public void testLocalOptimizerKeepsAnOrdinaryChild() {

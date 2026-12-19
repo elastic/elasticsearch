@@ -22,6 +22,7 @@ import org.elasticsearch.xpack.esql.plan.logical.UnaryPlan;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.function.Function;
 
 /**
  * Removes a dataset's {@code NESTED_EXPAND} that only repeats rows for an aggregate that cannot tell. For example
@@ -35,11 +36,21 @@ import java.util.List;
  * repeated rows, and the grouping keys of a file row are the same on each of its copies.
  * <p>
  * Only a plain {@link Aggregate}, grouped by columns, with only those functions. Between it and the expansion only
- * commands {@link DatasetExpansionChain#step} calls {@link Step.PassesColumn} or {@link Step.MovesBelow}: each passes a
- * row on or decides on it alone, so it does the same on every copy. None of them may read a child column. An index's
- * expansion is left alone, so plans over an index do not change.
+ * commands whose {@link Step#sameOnRepeatedRows} is true, and none of them may read a child column. An index's expansion is
+ * left alone, so plans over an index do not change.
  */
 public final class PruneNestedExpandUnderSetAggregate extends OptimizerRules.OptimizerRule<Aggregate> {
+    private final Function<LogicalPlan, Step> stepOf;
+
+    public PruneNestedExpandUnderSetAggregate() {
+        this(DatasetExpansionChain::step);
+    }
+
+    /** With another classifier of the commands between, so a test can see the rule follow what a step answers. */
+    PruneNestedExpandUnderSetAggregate(Function<LogicalPlan, Step> stepOf) {
+        this.stepOf = stepOf;
+    }
+
     @Override
     protected LogicalPlan rule(Aggregate aggregate) {
         if (aggregate.getClass() != Aggregate.class || ignoresRepeats(aggregate) == false) {
@@ -47,16 +58,11 @@ public final class PruneNestedExpandUnderSetAggregate extends OptimizerRules.Opt
         }
         List<UnaryPlan> between = new ArrayList<>();
         LogicalPlan plan = aggregate.child();
-        while (plan instanceof UnaryPlan unary && givesTheSameRowsOnRepeats(DatasetExpansionChain.step(plan))) {
+        while (plan instanceof UnaryPlan unary && stepOf.apply(plan).sameOnRepeatedRows()) {
             between.add(unary);
             plan = unary.child();
         }
         return plan instanceof DatasetNestedExpand expand ? prune(aggregate, between, expand) : aggregate;
-    }
-
-    /** A command that passes rows on, or decides on each row alone, does the same on each copy of a row. */
-    private static boolean givesTheSameRowsOnRepeats(Step step) {
-        return step instanceof Step.PassesColumn || step instanceof Step.MovesBelow;
     }
 
     private static LogicalPlan prune(Aggregate aggregate, List<UnaryPlan> between, DatasetNestedExpand expand) {

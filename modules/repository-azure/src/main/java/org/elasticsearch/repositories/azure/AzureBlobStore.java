@@ -738,7 +738,9 @@ public class AzureBlobStore implements BlobStore {
                 executeMultipartUpload(purpose, blobName, inputStream, blobSize, getUploadBlockSize(), failIfAlreadyExists);
             } else if (atomic == false) {
                 // A non-atomic write's blob is not used until the write returns, so one Put Blob is enough: it is checked as soon as Azure
-                // stores it, and a mismatch fails the write before anything can use the blob.
+                // stores it, and a mismatch fails the write before anything can use the blob. The blob is not deleted, so a caller that
+                // retries with failIfAlreadyExists must not take FileAlreadyExistsException to mean an earlier attempt succeeded: the SDK
+                // retry of a Put Blob whose response was lost ends that way too, and that blob was never checked.
                 executeSingleUpload(purpose, blobName, markedStreamBody(inputStream, blobSize), failIfAlreadyExists);
             } else if (blobSize == 0L) {
                 // Azure does not accept an empty block, and an empty body has nothing that could be corrupted

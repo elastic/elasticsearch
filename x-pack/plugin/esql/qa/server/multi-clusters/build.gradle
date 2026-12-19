@@ -75,10 +75,24 @@ def fillNullCurrentToCurrent = restTests.register("fillNullCurrentToCurrent") {
     includeTestsMatching fillNullTestPattern
   }
 }
+// NESTED_EXPAND and NESTED_ANY need every cluster a query reads to support them. The newToOld matrix run below proves an older remote
+// is rejected; this runner proves current clusters run them, and keeps the suite under `check` without a BWC distribution.
+def nestedCcsTestPattern = "org.elasticsearch.xpack.esql.ccq.NestedCcsIT"
+def nestedCcsCurrentToCurrent = restTests.register("nestedCcsCurrentToCurrent") {
+  systemProperty("tests.version.remote_cluster", currentVersion)
+  systemProperty("tests.version.local_cluster", currentVersion)
+  maxParallelForks = 1
+  testClassesDirs = sourceSets.javaRestTest.output.classesDirs
+  classpath = sourceSets.javaRestTest.runtimeClasspath
+  filter {
+    includeTestsMatching nestedCcsTestPattern
+  }
+}
 tasks.named("check").configure {
   dependsOn remoteDatasetInvisibleTest
   dependsOn currentToCurrent
   dependsOn fillNullCurrentToCurrent
+  dependsOn nestedCcsCurrentToCurrent
 }
 
 def supportedVersion = bwcVersion -> {

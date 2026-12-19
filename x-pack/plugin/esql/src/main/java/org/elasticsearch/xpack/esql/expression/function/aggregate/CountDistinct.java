@@ -58,6 +58,7 @@ public class CountDistinct extends UnaryAggregateFunction
         OptionalArgument,
         ToAggregator,
         SurrogateExpression,
+        DependsOnlyOnDistinctValues,
         UnitAware.Unitless {
 
     public static final NamedWriteableRegistry.Entry ENTRY = new NamedWriteableRegistry.Entry(

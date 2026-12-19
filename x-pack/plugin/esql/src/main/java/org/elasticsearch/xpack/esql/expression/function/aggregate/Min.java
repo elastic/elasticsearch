@@ -60,6 +60,7 @@ public class Min extends UnaryAggregateFunction
         SurrogateExpression,
         AggregateMetricDoubleNativeSupport,
         AnyNullIsNull,
+        DependsOnlyOnDistinctValues,
         NonFiniteSupport,
         UnitAware.PreservesUnit {
     public static final NamedWriteableRegistry.Entry ENTRY = new NamedWriteableRegistry.Entry(Expression.class, "Min", Min::new);

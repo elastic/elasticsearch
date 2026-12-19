@@ -44,7 +44,12 @@ import static org.elasticsearch.xpack.esql.core.expression.TypeResolutions.Param
 import static org.elasticsearch.xpack.esql.core.expression.TypeResolutions.isType;
 import static org.elasticsearch.xpack.esql.core.type.DataType.isRepresentableInExpression;
 
-public class Values extends UnaryAggregateFunction implements ToAggregator, AnyNullIsNull, UnitAware.PreservesUnit {
+public class Values extends UnaryAggregateFunction
+    implements
+        ToAggregator,
+        AnyNullIsNull,
+        DependsOnlyOnDistinctValues,
+        UnitAware.PreservesUnit {
     public static final NamedWriteableRegistry.Entry ENTRY = new NamedWriteableRegistry.Entry(Expression.class, "Values", Values::new);
     public static final FunctionDefinition DEFINITION = FunctionDefinition.def(Values.class)
         .unary(Values::new)

@@ -11,6 +11,7 @@ import org.elasticsearch.common.io.Streams;
 import org.elasticsearch.core.Tuple;
 import org.relique.io.TableReader;
 import org.relique.jdbc.csv.CsvConnection;
+import org.relique.jdbc.csv.StringConverter;
 
 import java.io.BufferedReader;
 import java.io.BufferedWriter;
@@ -22,6 +23,7 @@ import java.sql.Connection;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.Properties;
@@ -60,15 +62,54 @@ public final class CsvTestUtils {
      * Use {@link #executeCsvQuery} to obtain ResultSet from this connection
      */
     public static Connection csvConnection(CsvTestCase csvTest) throws IOException, SQLException {
+        Tuple<String, String> resultsAndTypes = extractColumnTypesAndStripCli(csvTest.earlySchema, csvTest.expectedResults);
+        if (resultsAndTypes.v2().isEmpty() == false) {
+            validateNumericValues(resultsAndTypes.v1(), resultsAndTypes.v2());
+        }
+        return csvConnection(resultsAndTypes.v1(), resultsAndTypes.v2());
+    }
+
+    // csvjdbc silently converts malformed numbers to null. Read the same CSV as strings to distinguish those from expected nulls.
+    private static void validateNumericValues(String csv, String columnTypes) throws SQLException {
+        StringConverter converter = new StringConverter("", "", "", "UTC");
+        String[] types = Strings.delimitedListToStringArray(columnTypes, ",");
+        List<Integer> numericColumns = new ArrayList<>();
+        for (int i = 0; i < types.length; i++) {
+            Class<?> type = converter.forSQLName(types[i]);
+            if (type != null && Number.class.isAssignableFrom(type)) {
+                numericColumns.add(i);
+            }
+        }
+        if (numericColumns.isEmpty()) {
+            return;
+        }
+        try (
+            Connection connection = csvConnection(csv, "String");
+            Statement statement = connection.createStatement();
+            ResultSet rows = statement.executeQuery("SELECT * FROM expected")
+        ) {
+            while (rows.next()) {
+                for (int i : numericColumns) {
+                    String value = rows.getString(i + 1);
+                    if (Strings.hasText(value) && "null".equalsIgnoreCase(value) == false && converter.convert(types[i], value) == null) {
+                        throw new SQLException(
+                            Strings.format("Invalid %s value [%s] at row %d, column %d", types[i], value, rows.getRow(), i + 1)
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    private static Connection csvConnection(String csv, String columnTypes) throws SQLException {
         Properties csvProperties = new Properties();
         csvProperties.setProperty("charset", "UTF-8");
         csvProperties.setProperty("separator", "|");
         csvProperties.setProperty("trimValues", "true");
         // Format to read and compare java.sql.Time values
         csvProperties.setProperty("timeFormat", "HH:mm:ss.SSSX");
-        Tuple<String, String> resultsAndTypes = extractColumnTypesAndStripCli(csvTest.earlySchema, csvTest.expectedResults);
-        csvProperties.setProperty("columnTypes", resultsAndTypes.v2());
-        Reader reader = new StringReader(resultsAndTypes.v1());
+        csvProperties.setProperty("columnTypes", columnTypes);
+        Reader reader = new StringReader(csv);
         TableReader tableReader = new TableReader() {
             @Override
             public Reader getReader(Statement statement, String tableName) throws SQLException {

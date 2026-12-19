@@ -5512,7 +5512,7 @@ public class EsqlCapabilities {
         FIX_SCORE_AND_OR_FALSE_SIDE,
 
         /**
-         * {@code STATS} over an {@code MV_EXPAND} that copied a column no longer fails with "Potential cycle detected".
+         * {@code STATS} can aggregate the original column after {@code MV_EXPAND} expands a copy of it.
          * See https://github.com/elastic/elasticsearch/issues/170921.
          */
         FIX_STATS_AFTER_MV_EXPAND_POTENTIAL_CYCLE,

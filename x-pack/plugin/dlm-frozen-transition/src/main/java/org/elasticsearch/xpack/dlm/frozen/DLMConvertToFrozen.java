@@ -241,6 +241,7 @@ public class DLMConvertToFrozen implements DLMFrozenTransitionRunnable {
         }
         if (RepositoriesService.isReadOnly(registeredRepo.settings())) {
             throw new DLMUnrecoverableException(
+                indexName,
                 "Repository [{}] required for convert-to-frozen steps is configured as read-only in project [{}]",
                 repositoryName,
                 projectId

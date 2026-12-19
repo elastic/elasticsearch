@@ -14,7 +14,6 @@ import org.elasticsearch.xpack.esql.analysis.AnalyzerNestedExpandDatasetTests;
 import org.elasticsearch.xpack.esql.optimizer.AbstractLogicalPlanOptimizerTests;
 import org.elasticsearch.xpack.esql.plan.logical.DatasetNestedExpand;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
-import org.elasticsearch.xpack.esql.plan.logical.NestedExpand;
 import org.elasticsearch.xpack.esql.plan.physical.DatasetNestedExpandExec;
 import org.elasticsearch.xpack.esql.plan.physical.ExternalSourceExec;
 import org.elasticsearch.xpack.esql.plan.physical.FragmentExec;
@@ -78,7 +77,7 @@ public class DatasetNestedExpandMapperTests extends AbstractLogicalPlanOptimizer
     }
 
     private TransportVersion version() {
-        return minimumVersion.supports(NestedExpand.VERSION) ? minimumVersion : NestedExpand.VERSION;
+        return minimumVersion.supports(DatasetNestedExpand.VERSION) ? minimumVersion : DatasetNestedExpand.VERSION;
     }
 
     /** The coordinator's optimization, without the verification that refuses every dataset expansion left in the plan. */

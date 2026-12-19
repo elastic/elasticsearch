@@ -19,6 +19,7 @@ import com.google.cloud.storage.StorageException;
 import com.google.cloud.storage.multipartupload.model.AbortMultipartUploadRequest;
 import com.google.cloud.storage.multipartupload.model.AbortMultipartUploadResponse;
 import com.google.cloud.storage.multipartupload.model.CreateMultipartUploadResponse;
+import com.google.cloud.storage.multipartupload.model.UploadPartRequest;
 import com.google.cloud.storage.multipartupload.model.UploadPartResponse;
 
 import org.elasticsearch.cluster.metadata.ProjectId;
@@ -26,6 +27,7 @@ import org.elasticsearch.common.BackoffPolicy;
 import org.elasticsearch.common.blobstore.BlobContainer;
 import org.elasticsearch.common.blobstore.BlobPath;
 import org.elasticsearch.common.blobstore.BlobStore;
+import org.elasticsearch.common.blobstore.ConcurrentMultipartHelper;
 import org.elasticsearch.common.blobstore.OperationPurpose;
 import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.common.util.BigArrays;
@@ -34,14 +36,18 @@ import org.mockito.ArgumentCaptor;
 
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Comparator;
 import java.util.List;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
 import static org.elasticsearch.repositories.blobstore.BlobStoreTestUtil.randomPurpose;
+import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.instanceOf;
+import static org.hamcrest.Matchers.lessThanOrEqualTo;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
@@ -49,6 +55,7 @@ import static org.mockito.Mockito.doNothing;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -236,6 +243,175 @@ public class GoogleCloudStorageBlobStoreContainerTests extends ESTestCase {
             verify(meteredStorage, times(nbParts)).meteredUploadPart(any(), any(), any());
             verify(meteredStorage, times(1)).meteredCompleteMultipartUpload(any(), any());
         }
+    }
+
+    public void testMultipartUploadPartSizeIsChunkSizeWhenBlobFitsInMaxParts() {
+        final long chunkSize = randomLongBetween(1, ByteSizeValue.ofGb(1).getBytes());
+        final long blobSize = randomLongBetween(1, chunkSize * GoogleCloudStorageBlobStore.MAX_MULTIPART_UPLOAD_PARTS);
+
+        assertEquals(chunkSize, GoogleCloudStorageBlobStore.multipartUploadPartSize(blobSize, chunkSize));
+    }
+
+    public void testMultipartUploadPartSizeGrowsWhenBlobDoesNotFitInMaxParts() {
+        final long maxPartSize = GoogleCloudStorageBlobStore.MAX_GROWN_MULTIPART_UPLOAD_PART_SIZE;
+        final int maxParts = GoogleCloudStorageBlobStore.MAX_MULTIPART_UPLOAD_PARTS;
+        final long chunkSize = randomLongBetween(1, maxPartSize - 1);
+        final long blobSize = randomLongBetween(chunkSize * maxParts + 1, maxPartSize * maxParts);
+
+        final long partSize = GoogleCloudStorageBlobStore.multipartUploadPartSize(blobSize, chunkSize);
+        assertThat(partSize, greaterThan(chunkSize));
+        assertThat(partSize, lessThanOrEqualTo(maxPartSize));
+        // the blob fits in the largest number of parts
+        assertThat(ConcurrentMultipartHelper.numberOfParts(blobSize, partSize), lessThanOrEqualTo(maxParts));
+        // parts that are one byte smaller would be too many, so this is the smallest part size that fits
+        assertThat(ConcurrentMultipartHelper.numberOfParts(blobSize, partSize - 1), greaterThan(maxParts));
+    }
+
+    public void testMultipartUploadPartSizeWith32mbChunkSize() {
+        final long chunkSize = ByteSizeValue.ofMb(32).getBytes();
+
+        // the largest blob that fits in 10,000 parts of 32mb
+        assertEquals(chunkSize, GoogleCloudStorageBlobStore.multipartUploadPartSize(ByteSizeValue.ofMb(320_000).getBytes(), chunkSize));
+        // one byte more needs larger parts
+        assertEquals(
+            chunkSize + 1,
+            GoogleCloudStorageBlobStore.multipartUploadPartSize(ByteSizeValue.ofMb(320_000).getBytes() + 1, chunkSize)
+        );
+        // the largest blob that can be uploaded, in 10,000 parts of 160mb
+        assertEquals(
+            ByteSizeValue.ofMb(160).getBytes(),
+            GoogleCloudStorageBlobStore.multipartUploadPartSize(ByteSizeValue.ofMb(1_600_000).getBytes(), chunkSize)
+        );
+    }
+
+    public void testMultipartUploadPartSizeDoesNotGrowBeyondTheLimit() {
+        final long maxPartSize = GoogleCloudStorageBlobStore.MAX_GROWN_MULTIPART_UPLOAD_PART_SIZE;
+        final int maxParts = GoogleCloudStorageBlobStore.MAX_MULTIPART_UPLOAD_PARTS;
+        final long chunkSize = randomLongBetween(1, maxPartSize);
+
+        // the largest blob that fits in the largest number of parts of the largest size that parts are grown to
+        assertEquals(maxPartSize, GoogleCloudStorageBlobStore.multipartUploadPartSize(maxPartSize * maxParts, chunkSize));
+
+        // anything more does not fit
+        final long blobSize = maxPartSize * maxParts + randomLongBetween(1, maxPartSize);
+        final IllegalArgumentException e = expectThrows(
+            IllegalArgumentException.class,
+            () -> GoogleCloudStorageBlobStore.multipartUploadPartSize(blobSize, chunkSize)
+        );
+        assertEquals(
+            "Multipart upload request size ["
+                + blobSize
+                + "] can't be uploaded in at most ["
+                + maxParts
+                + "] parts no larger than "
+                + ByteSizeValue.ofBytes(maxPartSize),
+            e.getMessage()
+        );
+    }
+
+    public void testMultipartUploadPartSizeUsesAChunkSizeConfiguredAboveTheLimit() {
+        final long maxPartSize = GoogleCloudStorageBlobStore.MAX_GROWN_MULTIPART_UPLOAD_PART_SIZE;
+        final long chunkSize = randomLongBetween(maxPartSize + 1, maxPartSize * 4);
+        final long blobSize = randomLongBetween(1, chunkSize * GoogleCloudStorageBlobStore.MAX_MULTIPART_UPLOAD_PARTS);
+
+        assertEquals(chunkSize, GoogleCloudStorageBlobStore.multipartUploadPartSize(blobSize, chunkSize));
+    }
+
+    public void testConcurrentWriteBlobAtomicGrowsPartSizeToFitMaxParts() throws Exception {
+        final String bucketName = randomAlphaOfLengthBetween(1, 10);
+        final String blobName = randomAlphaOfLengthBetween(1, 10);
+        final int maxParts = GoogleCloudStorageBlobStore.MAX_MULTIPART_UPLOAD_PARTS;
+        final long chunkSize = randomLongBetween(10, 100);
+        // needs more than the largest number of parts of the chunk size
+        final long blobSize = randomLongBetween(chunkSize * maxParts + 1, chunkSize * maxParts * 3);
+        final long expectedPartSize = GoogleCloudStorageBlobStore.multipartUploadPartSize(blobSize, chunkSize);
+        final int expectedParts = ConcurrentMultipartHelper.numberOfParts(blobSize, expectedPartSize);
+        assertThat(expectedPartSize, greaterThan(chunkSize));
+        assertThat(expectedParts, lessThanOrEqualTo(maxParts));
+
+        final MeteredStorage meteredStorage = mock(MeteredStorage.class);
+        when(meteredStorage.meteredCreateMultipartUpload(any(), any())).thenReturn(
+            CreateMultipartUploadResponse.builder().uploadId(randomAlphaOfLength(25)).build()
+        );
+        final ArgumentCaptor<UploadPartRequest> uploadPartCaptor = ArgumentCaptor.forClass(UploadPartRequest.class);
+        when(meteredStorage.meteredUploadPart(any(), uploadPartCaptor.capture(), any())).thenAnswer(
+            inv -> UploadPartResponse.builder().eTag("test-etag").build()
+        );
+
+        // the offset and the length of the range of the blob that is requested for each part
+        final List<long[]> requestedRanges = new ArrayList<>();
+        try (GoogleCloudStorageBlobStore blobStore = buildBlobStore(bucketName, meteredStorage, chunkSize)) {
+            blobStore.blobContainer(BlobPath.EMPTY).writeBlobAtomic(randomPurpose(), blobName, blobSize, (offset, length) -> {
+                requestedRanges.add(new long[] { offset, length });
+                return new ByteArrayInputStream(new byte[0]);
+            }, false, Runnable::run);
+
+            verify(meteredStorage, times(1)).meteredCreateMultipartUpload(any(), any());
+            verify(meteredStorage, times(expectedParts)).meteredUploadPart(any(), any(), any());
+            verify(meteredStorage, times(1)).meteredCompleteMultipartUpload(any(), any());
+            verify(meteredStorage, never()).meteredAbortMultipartUpload(any(), any());
+        }
+        assertEquals(expectedParts, uploadPartCaptor.getAllValues().stream().mapToInt(UploadPartRequest::partNumber).max().getAsInt());
+        assertEquals(expectedParts, requestedRanges.size());
+        assertPartsCoverBlob(requestedRanges, blobSize, expectedPartSize);
+    }
+
+    public void testConcurrentWriteBlobAtomicUploadsNothingWhenPartSizeWouldBeTooLarge() throws Exception {
+        final long maxPartSize = GoogleCloudStorageBlobStore.MAX_GROWN_MULTIPART_UPLOAD_PART_SIZE;
+        final int maxParts = GoogleCloudStorageBlobStore.MAX_MULTIPART_UPLOAD_PARTS;
+        final long chunkSize = randomLongBetween(10, 100);
+        // one byte too many for the largest number of parts of the largest size that parts are grown to
+        final long blobSize = maxPartSize * maxParts + 1;
+
+        final MeteredStorage meteredStorage = mock(MeteredStorage.class);
+        try (GoogleCloudStorageBlobStore blobStore = buildBlobStore(randomAlphaOfLengthBetween(1, 10), meteredStorage, chunkSize)) {
+            final IllegalArgumentException e = expectThrows(
+                IllegalArgumentException.class,
+                () -> blobStore.blobContainer(BlobPath.EMPTY)
+                    .writeBlobAtomic(randomPurpose(), randomAlphaOfLengthBetween(1, 10), blobSize, (offset, length) -> {
+                        throw new AssertionError("no part of the blob should be read");
+                    }, false, Runnable::run)
+            );
+            assertEquals(
+                "Multipart upload request size ["
+                    + blobSize
+                    + "] can't be uploaded in at most ["
+                    + maxParts
+                    + "] parts no larger than "
+                    + ByteSizeValue.ofBytes(maxPartSize),
+                e.getMessage()
+            );
+            // the upload is rejected before it is created, so no request is sent and there is no multipart upload to abort
+            verify(meteredStorage, never()).meteredCreateMultipartUpload(any(), any());
+            verify(meteredStorage, never()).meteredUploadPart(any(), any(), any());
+            verify(meteredStorage, never()).meteredCompleteMultipartUpload(any(), any());
+            verify(meteredStorage, never()).meteredAbortMultipartUpload(any(), any());
+        }
+    }
+
+    /**
+     * Asserts that the parts are consecutive ranges that start at the beginning of the blob and end at its end, and that every part
+     * has the expected size except for the last one, which may be smaller.
+     *
+     * @param ranges the offset and the length of each part, in any order
+     */
+    private static void assertPartsCoverBlob(List<long[]> ranges, long blobSize, long expectedPartSize) {
+        final List<long[]> sortedRanges = new ArrayList<>(ranges);
+        sortedRanges.sort(Comparator.comparingLong(range -> range[0]));
+        long expectedOffset = 0;
+        for (int i = 0; i < sortedRanges.size(); i++) {
+            final long offset = sortedRanges.get(i)[0];
+            final long length = sortedRanges.get(i)[1];
+            assertEquals("offset of part " + i, expectedOffset, offset);
+            if (i < sortedRanges.size() - 1) {
+                assertEquals("length of part " + i, expectedPartSize, length);
+            } else {
+                assertThat("length of the last part", length, greaterThan(0L));
+                assertThat("length of the last part", length, lessThanOrEqualTo(expectedPartSize));
+            }
+            expectedOffset += length;
+        }
+        assertEquals(blobSize, expectedOffset);
     }
 
     private static GoogleCloudStorageBlobStore buildBlobStore(

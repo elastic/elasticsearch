@@ -130,9 +130,6 @@ final class PartitionPruningRule {
      * listing. That is what the same filter written before the expansion already does.
      *
      * <p>Index resolution still stops here, to keep its behaviour unchanged.
-     *
-     * <p>{@code MV_EXPAND} is left out: it keeps its column's name while changing its values per row, and
-     * {@link #shadowed} only sees names a node generates or renames.
      */
     static boolean listingHintTransparent(LogicalPlan plan) {
         return hintTransparent(plan) || plan instanceof NestedExpand expand && expand.bound() == false;

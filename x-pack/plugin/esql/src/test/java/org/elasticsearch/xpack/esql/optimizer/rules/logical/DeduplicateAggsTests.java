@@ -36,6 +36,8 @@ import org.elasticsearch.xpack.esql.plan.logical.inference.Rerank;
 import org.elasticsearch.xpack.esql.plan.logical.join.InlineJoin;
 import org.elasticsearch.xpack.esql.plan.logical.join.Join;
 
+import java.util.List;
+
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.as;
 import static org.hamcrest.Matchers.contains;
 import static org.hamcrest.Matchers.containsString;
@@ -853,31 +855,28 @@ public class DeduplicateAggsTests extends AbstractLogicalPlanOptimizerTests {
         as(copy.child(), Aggregate.class);
     }
 
+    /**
+     * {@code y2} and the {@code y + 1} of the second {@code STATS} are the same column only through their aliases, while
+     * {@code MIN(y)} reads the column that is renamed back above the expansion.
+     */
     public void testDuplicateAggsOverMvExpandOfDuplicatedAggregate() {
         var plan = plan("""
             from test
             | stats y = count(*), j = count(*) by languages
             | mv_expand j
-            | stats a = min(y), b = min(y), c = max(y) + min(y) by y
+            | eval y2 = y + 1
+            | stats a = min(y2), b = min(y + 1), m = min(y) by y
             """);
 
         var project = as(plan, Project.class);
         var projections = project.projections();
-        assertThat(Expressions.names(projections), contains("a", "b", "c", "y"));
+        assertThat(Expressions.names(projections), contains("a", "b", "m", "y"));
         assertThat(Expressions.name(aliased(projections.get(1), ReferenceAttribute.class)), is("a"));
-        var eval = as(project.child(), Eval.class);
-        var limit = as(eval.child(), Limit.class);
+        var limit = as(project.child(), Limit.class);
         var agg = as(limit.child(), Aggregate.class);
-        var aggs = agg.aggregates();
-        assertThat(aggs, hasSize(3));
-        assertThat(Expressions.name(aggs.get(0)), is("a"));
-        var min = aliased(aggs.get(0), Min.class);
-        var max = aliased(aggs.get(1), Max.class);
-        assertThat(max.field(), is(min.field()));
-        var add = aliased(eval.fields().getFirst(), Add.class);
-        assertThat(add.left(), is(aggs.get(1).toAttribute()));
-        assertThat(add.right(), is(aggs.get(0).toAttribute()));
-        as(agg.child(), MvExpand.class);
+        assertThat(Expressions.names(agg.aggregates()), contains("a", "m", "y"));
+        aliased(agg.aggregates().get(0), Min.class);
+        assertTrue(agg.child().anyMatch(MvExpand.class::isInstance));
     }
 
     /**
@@ -900,5 +899,162 @@ public class DeduplicateAggsTests extends AbstractLogicalPlanOptimizerTests {
         assertThat(aliased(aggs.get(1), Min.class).field(), is(mvExpand.expanded()));
         var copy = as(mvExpand.child(), Eval.class);
         assertThat(aliased(aggs.get(0), Min.class).field(), is(copy.fields().getFirst().toAttribute()));
+    }
+
+    /**
+     * {@code INLINE STATS} keeps the projection that renames the copy back to {@code y} on its left-hand side, so the aliases
+     * that define {@code y} above the expansion and its copy below it are both below the second {@code STATS}.
+     */
+    public void testStatsOverInlineStatsOverMvExpandOfDuplicatedAggregate() {
+        var plan = plan("""
+            row a = 1
+            | stats y = count(*), j = count(*)
+            | mv_expand j
+            | inline stats c = count(*)
+            | stats x = min(y) + 1, n = max(c) by y
+            """);
+
+        var project = as(plan, Project.class);
+        assertThat(Expressions.names(project.projections()), contains("x", "n", "y"));
+        var eval = as(project.child(), Eval.class);
+        var limit = as(eval.child(), Limit.class);
+        var agg = as(limit.child(), Aggregate.class);
+        var aggs = agg.aggregates();
+        assertThat(aggs, hasSize(3));
+        var y = Expressions.attribute(aggs.get(2));
+        assertThat(y.name(), is("y"));
+        assertThat(aliased(aggs.get(0), Min.class).field(), is(y));
+        var join = as(agg.child(), InlineJoin.class);
+        var restore = as(join.left(), Project.class);
+        var restored = as(restore.projections().getFirst(), Alias.class);
+        assertThat(restored.toAttribute(), is(y));
+        var mvExpand = as(restore.child(), MvExpand.class);
+        assertThat(mvExpand.target(), is(y));
+        var copy = as(mvExpand.child(), Eval.class);
+        assertThat(restored.child(), is(copy.fields().getFirst().toAttribute()));
+    }
+
+    public void testDuplicateAggsOverInlineStatsOverMvExpandOfDuplicatedAggregate() {
+        var plan = plan("""
+            from test
+            | stats y = count(*), j = count(*) by languages
+            | mv_expand j
+            | inline stats c = count(*) by languages
+            | eval y2 = y + 1
+            | stats a = min(y2), b = min(y + 1), m = min(y), n = max(c) by y
+            """);
+
+        var project = as(plan, Project.class);
+        var projections = project.projections();
+        assertThat(Expressions.names(projections), contains("a", "b", "m", "n", "y"));
+        assertThat(Expressions.name(aliased(projections.get(1), ReferenceAttribute.class)), is("a"));
+        var limit = as(project.child(), Limit.class);
+        var agg = as(limit.child(), Aggregate.class);
+        assertThat(Expressions.names(agg.aggregates()), contains("a", "m", "n", "y"));
+        aliased(agg.aggregates().get(0), Min.class);
+        assertTrue(agg.child().anyMatch(InlineJoin.class::isInstance));
+    }
+
+    /**
+     * {@code SAMPLE} keeps the projection that renames the copy back to {@code emp_no} below it, as {@code INLINE STATS} does,
+     * so the same pair of aliases is below the {@code STATS} without any join.
+     */
+    public void testStatsOverSampleOverMvExpandOfCopiedColumn() {
+        var plan = plan("""
+            from test
+            | eval d2 = emp_no
+            | mv_expand d2
+            | sample 0.5
+            | stats a = min(emp_no), b = min(d2)
+            """);
+
+        var limit = as(plan, Limit.class);
+        var agg = as(limit.child(), Aggregate.class);
+        var aggs = agg.aggregates();
+        assertThat(Expressions.names(aggs), contains("a", "b"));
+        var mvExpand = as(agg.child().collect(MvExpand.class::isInstance).getFirst(), MvExpand.class);
+        assertThat(aliased(aggs.get(1), Min.class).field(), is(mvExpand.expanded()));
+        var copy = as(mvExpand.child(), Eval.class);
+        assertThat(aliased(aggs.get(0), Min.class).field(), is(copy.fields().getFirst().toAttribute()));
+    }
+
+    /**
+     * {@code MV_EXPAND s} expands the search score under its {@code _score} id, so below the projection that renames the
+     * {@code RERANK} score back to {@code _score} no plan outputs that id any more, while {@code t} still reads the search
+     * score through it.
+     */
+    public void testRerankScoreAliasedBackOverMvExpandIsNotResolved() {
+        var plan = optimize(defaultAnalyzer().addAnalysisTestsInferenceResolution().query("""
+            from test metadata _score
+            | eval s = _score, t = _score
+            | rerank "query" on first_name with { "inference_id" : "reranking-inference-id" }
+            | mv_expand s
+            | inline stats c = count(*)
+            | stats a = max(t), b = max(_score), mc = max(c)
+            """));
+
+        var limit = as(plan, Limit.class);
+        var agg = as(limit.child(), Aggregate.class);
+        var aggs = agg.aggregates();
+        assertThat(Expressions.names(aggs), contains("a", "b", "mc"));
+        var rerankScore = Expressions.attribute(aliased(aggs.get(1), Max.class).field());
+        assertThat(Expressions.attribute(aliased(aggs.get(0), Max.class).field()).id(), not(rerankScore.id()));
+        var join = as(agg.child(), InlineJoin.class);
+        var project = as(join.left(), Project.class);
+        assertTrue(project.projections().stream().anyMatch(p -> p instanceof Alias alias && alias.id().equals(rerankScore.id())));
+        assertThat(project.child().outputSet().contains(rerankScore), is(false));
+    }
+
+    /**
+     * As above, with no copy of the search score left to rename: {@code u} is computed from the search score below the
+     * {@code RERANK} and {@code v} by the same expression from the {@code RERANK} score above it.
+     */
+    public void testRerankScoreExpressionOverMvExpandIsNotResolved() {
+        var plan = optimize(defaultAnalyzer().addAnalysisTestsInferenceResolution().query("""
+            from test metadata _score
+            | eval u = _score * 2
+            | eval s = _score
+            | rerank "query" on first_name with { "inference_id" : "reranking-inference-id" }
+            | mv_expand s
+            | inline stats c = count(*)
+            | eval v = _score * 2
+            | stats a = max(u), b = max(v), mc = max(c)
+            """));
+
+        var limit = as(plan, Limit.class);
+        var agg = as(limit.child(), Aggregate.class);
+        var aggs = agg.aggregates();
+        assertThat(Expressions.names(aggs), contains("a", "b", "mc"));
+        assertThat(aliased(aggs.get(0), Max.class).field(), not(aliased(aggs.get(1), Max.class).field()));
+    }
+
+    /**
+     * {@code RERANK} writes its score into the existing {@code _score} id although the {@code MV_EXPAND} below it has taken that
+     * id out of its output, and {@code t} is a copy of the search score from below the expansion. No query builds this plan today;
+     * it is what moving {@code RERANK} below the projection that renames the copy back would give.
+     */
+    public void testGeneratedAttributeNotInItsInputIsNotResolved() {
+        var analyzed = defaultAnalyzer().addAnalysisTestsInferenceResolution().query("""
+            from test metadata _score
+            | eval t = _score, s = _score
+            | mv_expand s
+            | rerank "query" on first_name with { "inference_id" : "reranking-inference-id" }
+            | stats a = max(t), b = max(_score)
+            """);
+        var agg = as(analyzed.collect(Aggregate.class::isInstance).getFirst(), Aggregate.class);
+        var rerank = as(analyzed.collect(Rerank.class::isInstance).getFirst(), Rerank.class);
+        var mvExpand = as(analyzed.collect(MvExpand.class::isInstance).getFirst(), MvExpand.class);
+        var eval = as(analyzed.collect(Eval.class::isInstance).getFirst(), Eval.class);
+        var copy = eval.fields().stream().filter(f -> f.name().equals("t")).findFirst().orElseThrow();
+        var expandScore = new MvExpand(
+            mvExpand.source(),
+            new Eval(eval.source(), eval.child(), List.of(copy)),
+            rerank.scoreAttribute(),
+            mvExpand.expanded()
+        );
+        assertThat(expandScore.outputSet().contains(rerank.scoreAttribute()), is(false));
+        var input = agg.replaceChild(rerank.replaceChild(expandScore));
+
+        assertThat(new DeduplicateAggs().apply(input), is(input));
     }
 }

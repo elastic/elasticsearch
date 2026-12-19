@@ -5117,3 +5117,18 @@ n:long | min_a:integer | min_b:integer | max_b:integer | a:integer
 3      | 1             | 1             | 3             | 2
 3      | 1             | 1             | 3             | 3
 ;
+
+statsOverInlineStatsOverMvExpandOfDuplicatedAggregate
+required_capability: fix_stats_after_mv_expand_potential_cycle
+required_capability: inline_stats
+
+ROW a = 1
+| STATS y = COUNT(*), j = COUNT(*)
+| MV_EXPAND j
+| INLINE STATS c = COUNT(*)
+| STATS x = MIN(y) + 1, n = MAX(c) BY y
+;
+
+x:long | n:long | y:long
+2      | 1      | 1
+;

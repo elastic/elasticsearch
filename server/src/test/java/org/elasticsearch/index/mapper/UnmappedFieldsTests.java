@@ -229,6 +229,27 @@ public class UnmappedFieldsTests extends MapperServiceTestCase {
     }
 
     /**
+     * A {@code _source} whose format cannot be told from its bytes, such as YAML stored without its leading {@code ---}, has nothing
+     * to walk, as when {@code _source} is disabled: a null value, not an exception that fails the request.
+     */
+    public void testASourceOfNoDetectableFormatHasNothingToRead() throws IOException {
+        MapperService mapperService = createMapperService(topMapping(b -> b.field("dynamic", false)));
+        UnmappedFields unmappedFields = createSearchExecutionContext(mapperService).unmappedFields();
+        Source source = Source.fromBytes(new BytesArray("a: 1\nb: two\n"));
+        assertNull(source.sourceContentType());
+        for (BlockLoader loader : List.of(
+            unmappedFields.blockLoader("a"),
+            unmappedFields.allFieldsBlockLoader(new UnmappedFields.Walk(Set.of(), UnmappedFields.Filter.ALL, 2.0))
+        )) {
+            try (BlockLoader.RowStrideReader reader = loader.rowStrideReader(newLimitedBreaker(ByteSizeValue.ofMb(1)), null)) {
+                BlockLoader.Builder builder = loader.builder(TestBlock.factory(), 1);
+                reader.read(0, storedFields(source), builder);
+                assertNull(loader.toString(), ((TestBlock) builder.build()).get(0));
+            }
+        }
+    }
+
+    /**
      * A key of the value of a mapped field is not an unmapped field, for the walk and by name. That holds for the types
      * that take an object as their value only.
      */

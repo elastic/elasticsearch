@@ -183,6 +183,93 @@ final class FixedCapacityExponentialHistogram extends AbstractExponentialHistogr
         }
     }
 
+    int rangeStartSlot(boolean isPositive) {
+        return isPositive ? negativeBuckets.numBuckets : 0;
+    }
+
+    int rangeEndSlot(boolean isPositive) {
+        return isPositive ? negativeBuckets.numBuckets + positiveBuckets.numBuckets : negativeBuckets.numBuckets;
+    }
+
+    long bucketIndexAt(int slot) {
+        return bucketIndices[slot];
+    }
+
+    long bucketCountAt(int slot) {
+        return bucketCounts[slot];
+    }
+
+    void addCountAtSlot(int slot, long count) {
+        bucketCounts[slot] += count;
+    }
+
+    void invalidateCachedCountsSum(boolean isPositive) {
+        if (isPositive) {
+            positiveBuckets.cachedCountsSum = null;
+        } else {
+            negativeBuckets.cachedCountsSum = null;
+        }
+    }
+
+    CopyableBucketIterator iteratorFromSlot(int startSlot, int endSlot) {
+        return BucketArrayIterator.create(bucketScale, bucketCounts, bucketIndices, startSlot, endSlot);
+    }
+
+    /**
+     * Finds the slot of {@code index} in {@code bucketIndices[lo..end)}, or returns {@code -1} if absent.
+     */
+    int findBucketSlot(long index, int lo, int end) {
+        if (lo >= end) {
+            return -1;
+        }
+        long minIdx = bucketIndices[lo];
+        if (index < minIdx) {
+            return -1;
+        }
+        if (index == minIdx) {
+            return lo;
+        }
+        long maxIdx = bucketIndices[end - 1];
+        if (index > maxIdx) {
+            return -1;
+        }
+        int len = end - lo;
+        if (maxIdx - minIdx == len - 1) {
+            return lo + (int) (index - minIdx);
+        }
+        // Galloping search from lo: O(log(gap)) when looking up sorted indices
+        int step = 1;
+        int prev = lo;
+        int curr = lo + 1;
+        while (curr < end && bucketIndices[curr] < index) {
+            prev = curr;
+            if (step >= end - lo) {
+                curr = end;
+                break;
+            }
+            step <<= 1;
+            curr = lo + step;
+        }
+        int hi = curr < end ? curr : end - 1;
+        if (bucketIndices[hi] == index) {
+            return hi;
+        }
+        int left = prev + 1;
+        int right = hi - 1;
+        while (left <= right) {
+            int mid = (left + right) >>> 1;
+            long midVal = bucketIndices[mid];
+            if (midVal < index) {
+                left = mid + 1;
+            } else if (midVal > index) {
+                right = mid - 1;
+            } else {
+                return mid;
+            }
+        }
+        return -1;
+    }
+
     /**
      * Scales all bucket counts (negative, zero, positive) so that the total count equals the desired value.
      * <p>

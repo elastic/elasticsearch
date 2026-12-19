@@ -156,12 +156,13 @@ public class MergerFactoryImplTests extends ExponentialHistogramTestCase {
             assertThat(merger.get().scale(), equalTo(0));
             assertThat(merger.get().positiveBuckets().bucketCount(), equalTo(10));
 
-            // The buckets overlap completely, but the buffer is sized for the upper bound of 20 buckets
+            // The buckets overlap completely, so the merge happens in place without growing the buffer
             merger.add(histogramWithPositiveBuckets(0, 10));
-            assertThat(resultCapacity(merger), equalTo(32));
+            assertThat(resultCapacity(merger), equalTo(16));
             assertThat(merger.get().scale(), equalTo(0));
             assertThat(merger.get().positiveBuckets().bucketCount(), equalTo(10));
 
+            // Disjoint buckets fall back to a full merge sized for the upper bound of 20 buckets
             merger.add(histogramWithPositiveBuckets(100, 10));
             assertThat(resultCapacity(merger), equalTo(32));
             assertThat(merger.get().scale(), equalTo(0));

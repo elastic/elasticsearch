@@ -21,9 +21,13 @@
 
 package org.elasticsearch.exponentialhistogram;
 
+import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.common.breaker.CircuitBreaker;
+import org.elasticsearch.common.breaker.CircuitBreakingException;
 import org.elasticsearch.common.unit.ByteSizeValue;
 
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -215,7 +219,13 @@ public class ExponentialHistogramMergerTests extends ExponentialHistogramTestCas
             assertThat(singleBufferSize, greaterThan(emptyMergerSize));
             assertThat(esBreaker.getUsed(), equalTo(singleBufferSize));
 
+            // Identical buckets merge in place without allocating a second buffer
             merger.add(createAutoReleasedHistogram(10, 1.0, 2.0, 3.0));
+            assertThat(merger.ramBytesUsed() + factory.ramBytesUsed(), equalTo(singleBufferSize));
+            assertThat(esBreaker.getUsed(), equalTo(singleBufferSize));
+
+            // New buckets require a second buffer from the pool
+            merger.add(createAutoReleasedHistogram(10, 10.0, 20.0, 30.0));
 
             long doubleBufferSize = merger.ramBytesUsed() + factory.ramBytesUsed();
             assertThat(doubleBufferSize, greaterThan(singleBufferSize));
@@ -620,6 +630,148 @@ public class ExponentialHistogramMergerTests extends ExponentialHistogramTestCas
             assertThat(isCumulative, equalTo(false));
             assertThat(merger.get(), equalTo(expected));
         }
+    }
+
+    public void testAddAfterDifferenceRespectsMaxScale() {
+        ExponentialHistogram first = createAutoReleasedHistogram(b -> b.scale(3).setPositiveBucket(4, 2));
+        ExponentialHistogram second = createAutoReleasedHistogram(b -> b.scale(3).setPositiveBucket(4, 1));
+        try (ExponentialHistogramMerger merger = ExponentialHistogramMerger.createWithMaxScale(16, 1, breaker())) {
+            merger.setToDifference(first, second);
+            merger.add(second);
+            assertThat(merger.get().scale(), equalTo(1));
+            assertThat(merger.get().valueCount(), equalTo(2L));
+        }
+    }
+
+    public void testFailedFallbackPreservesAccumulator() {
+        ExponentialHistogram initial = createAutoReleasedHistogram(b -> b.setNegativeBucket(1, 3).setPositiveBucket(1, 2));
+        ExponentialHistogram input = createAutoReleasedHistogram(
+            b -> b.setNegativeBucket(1, 1).setPositiveBucket(1, 1).setPositiveBucket(5, 1)
+        );
+        ByteSizeValue limit = ByteSizeValue.ofMb(1);
+        CircuitBreaker breaker = newLimitedBreaker(limit);
+        try (ExponentialHistogramMerger merger = ExponentialHistogramMerger.create(breaker(breaker))) {
+            merger.add(initial);
+            long reservation = limit.getBytes() - breaker.getUsed();
+            breaker.addEstimateBytesAndMaybeBreak(reservation, "force fallback allocation to fail");
+            try {
+                expectThrows(CircuitBreakingException.class, () -> merger.add(input));
+                assertThat(merger.get(), equalTo(initial));
+            } finally {
+                breaker.addWithoutBreaking(-reservation);
+            }
+        }
+    }
+
+    public void testInPlaceMergeMatchesOutOfPlace() throws IOException {
+        int bucketLimit = randomIntBetween(4, 64);
+        int maxScale = randomIntBetween(0, 8);
+        CompressedExponentialHistogram compressedScratch = new CompressedExponentialHistogram();
+        try (
+            ExponentialHistogramMerger fastMerger = ExponentialHistogramMerger.createWithMaxScale(bucketLimit, maxScale, breaker());
+            ExponentialHistogramMerger refMerger = ExponentialHistogramMerger.createWithMaxScale(bucketLimit, maxScale, breaker())
+        ) {
+            int numDocs = randomIntBetween(50, 200);
+            for (int doc = 0; doc < numDocs; doc++) {
+                int scale = randomIntBetween(0, 8);
+                ReleasableExponentialHistogram built;
+                try (ExponentialHistogramBuilder builder = ExponentialHistogram.builder(scale, breaker())) {
+                    if (randomBoolean()) {
+                        double threshold = frequently() ? 0.0 : randomDoubleBetween(0.0, 5.0, false);
+                        long zeroCount = randomBoolean() ? 0 : randomLongBetween(1, 5);
+                        builder.zeroBucket(ZeroBucket.create(threshold, zeroCount));
+                    }
+                    int negBuckets = randomIntBetween(0, 6);
+                    for (int i = 0; i < negBuckets; i++) {
+                        long idx = randomBoolean() ? randomLongBetween(0, 40) : randomLongBetween(-100, 1000);
+                        builder.setNegativeBucket(idx, randomLongBetween(1, 10));
+                    }
+                    int posBuckets = randomIntBetween(0, 6);
+                    for (int i = 0; i < posBuckets; i++) {
+                        long idx = randomBoolean() ? randomLongBetween(0, 40) : randomLongBetween(-100, 1000);
+                        builder.setPositiveBucket(idx, randomLongBetween(1, 10));
+                    }
+                    built = builder.build();
+                }
+
+                try (built) {
+                    ExponentialHistogram input = switch (randomIntBetween(0, 2)) {
+                        case 0 -> built;
+                        case 1 -> {
+                            ByteArrayOutputStream out = new ByteArrayOutputStream();
+                            CompressedExponentialHistogram.writeHistogramBytes(out, built);
+                            compressedScratch.reset(
+                                built.zeroBucket().zeroThreshold(),
+                                built.valueCount(),
+                                built.sum(),
+                                built.min(),
+                                built.max(),
+                                new BytesRef(out.toByteArray())
+                            );
+                            yield compressedScratch;
+                        }
+                        case 2 -> wrapAsGenericHistogram(built);
+                        default -> throw new AssertionError("unreachable");
+                    };
+
+                    fastMerger.add(input);
+                    if (input.isEmpty() == false) {
+                        refMerger.setToMerged(refMerger.get(), input);
+                    }
+
+                    assertThat("Mismatch after doc " + doc, fastMerger.get(), equalTo(refMerger.get()));
+                    assertThat(
+                        "Value count mismatch after doc " + doc,
+                        fastMerger.get().valueCount(),
+                        equalTo(refMerger.get().valueCount())
+                    );
+                }
+            }
+        }
+    }
+
+    private static ExponentialHistogram wrapAsGenericHistogram(ExponentialHistogram delegate) {
+        return new AbstractExponentialHistogram() {
+            @Override
+            public int scale() {
+                return delegate.scale();
+            }
+
+            @Override
+            public ZeroBucket zeroBucket() {
+                return delegate.zeroBucket();
+            }
+
+            @Override
+            public Buckets positiveBuckets() {
+                return delegate.positiveBuckets();
+            }
+
+            @Override
+            public Buckets negativeBuckets() {
+                return delegate.negativeBuckets();
+            }
+
+            @Override
+            public double sum() {
+                return delegate.sum();
+            }
+
+            @Override
+            public double min() {
+                return delegate.min();
+            }
+
+            @Override
+            public double max() {
+                return delegate.max();
+            }
+
+            @Override
+            public long ramBytesUsed() {
+                return delegate.ramBytesUsed();
+            }
+        };
     }
 
     private void assertBucketsEqual(ExponentialHistogram.Buckets bucketsA, ExponentialHistogram.Buckets bucketsB) {

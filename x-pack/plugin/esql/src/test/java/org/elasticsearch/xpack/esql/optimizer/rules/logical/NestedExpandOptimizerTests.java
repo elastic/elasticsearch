@@ -17,6 +17,12 @@ import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Expressions;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.FoldContext;
+import org.elasticsearch.xpack.esql.core.expression.Literal;
+import org.elasticsearch.xpack.esql.core.tree.Node;
+import org.elasticsearch.xpack.esql.core.tree.Source;
+import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.datasources.DatasetExpansionChain;
+import org.elasticsearch.xpack.esql.datasources.DatasetExpansionChain.Step;
 import org.elasticsearch.xpack.esql.expression.function.fulltext.Match;
 import org.elasticsearch.xpack.esql.expression.function.fulltext.MatchOperator;
 import org.elasticsearch.xpack.esql.expression.function.fulltext.MatchPhrase;
@@ -27,6 +33,7 @@ import org.elasticsearch.xpack.esql.optimizer.AbstractLogicalPlanOptimizerTests;
 import org.elasticsearch.xpack.esql.optimizer.LocalLogicalOptimizerContext;
 import org.elasticsearch.xpack.esql.optimizer.LocalLogicalPlanOptimizer;
 import org.elasticsearch.xpack.esql.plan.logical.AbstractNestedExpand;
+import org.elasticsearch.xpack.esql.plan.logical.Aggregate;
 import org.elasticsearch.xpack.esql.plan.logical.DatasetNestedExpand;
 import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
 import org.elasticsearch.xpack.esql.plan.logical.ExternalRelation;
@@ -36,11 +43,13 @@ import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.NestedExpand;
 import org.elasticsearch.xpack.esql.plan.logical.OrderBy;
 import org.elasticsearch.xpack.esql.plan.logical.Project;
+import org.elasticsearch.xpack.esql.plan.logical.SampledAggregate;
 import org.elasticsearch.xpack.esql.plan.logical.local.LocalRelation;
 import org.junit.Before;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.as;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.asLimit;
@@ -453,6 +462,108 @@ public class NestedExpandOptimizerTests extends AbstractLogicalPlanOptimizerTest
         }
     }
 
+    /**
+     * Every row of {@code ds} gives at least one row, so an aggregate that only sees the set of parent values gets the same
+     * answer without the expansion. The plan is then the one of the query without it, and the coordinator accepts it.
+     */
+    public void testDatasetExpansionUnderSetAggregateIsRemoved() {
+        for (String tail : List.of(
+            "STATS MIN(id), MAX(id)",
+            "STATS m = MAX(id) BY k = LENGTH(id)",
+            "STATS COUNT_DISTINCT(id), VALUES(id)",
+            "STATS BY id",
+            "WHERE id == \"1\" | STATS MIN(id)",
+            "EVAL k = CONCAT(id, \"x\") | STATS MIN(k)",
+            "DISSECT id \"%{a}-%{b}\" | STATS MIN(a), MAX(b)"
+        )) {
+            assertRemoved("FROM ds | NESTED_EXPAND items | " + tail, "FROM ds | " + tail);
+        }
+        // The child column the projection keeps is pruned, and then the expansion goes
+        assertRemoved(
+            "FROM ds | NESTED_EXPAND items | KEEP id, items.qty | EVAL k = LENGTH(id) | STATS MIN(k)",
+            "FROM ds | KEEP id | EVAL k = LENGTH(id) | STATS MIN(k)"
+        );
+    }
+
+    /** An index's expansion stays under the same aggregates, so plans over an index do not change. */
+    public void testIndexExpansionUnderSetAggregateStays() {
+        for (String tail : List.of("STATS MIN(id), MAX(id)", "STATS c = COUNT_DISTINCT(id) BY id")) {
+            assertThat(tail, nestedPlan("FROM ne | NESTED_EXPAND items | " + tail).collect(NestedExpand.class), hasSize(1));
+        }
+    }
+
+    /**
+     * A count, sum or average sees how often each parent row repeats, a child column only exists after the expansion, and
+     * {@code CATEGORIZE} builds its categories from every row it sees.
+     */
+    public void testExpansionStaysWhenTheAggregateCanTell() {
+        for (String tail : List.of(
+            "STATS COUNT(*)",
+            "STATS MIN(id), COUNT(*)",
+            "STATS COUNT(id)",
+            "STATS SUM(LENGTH(id))",
+            "STATS AVG(LENGTH(id))",
+            "STATS MAX(items.qty)",
+            "STATS MAX(id) BY items.sku",
+            "STATS MIN(id) WHERE items.qty > 1",
+            "WHERE items.qty > 1 | STATS MIN(id)",
+            "EVAL q = items.qty + LENGTH(id) | STATS MAX(q)",
+            "EVAL k = CONCAT(id, items.sku) | STATS MIN(id) BY k",
+            "LIMIT 10 | STATS MIN(id)",
+            "STATS MIN(id) BY CATEGORIZE(id)"
+        )) {
+            assertThat(tail, datasetPlan("FROM ds | NESTED_EXPAND items | " + tail).collect(DatasetNestedExpand.class), hasSize(1));
+        }
+    }
+
+    /** A sampled aggregate keeps the expansion: each copy of a row is sampled on its own. */
+    public void testExpansionStaysUnderASampledAggregate() {
+        LogicalPlan analyzed = analyzeDataset("FROM ds | NESTED_EXPAND items | STATS MIN(id)");
+        PruneNestedExpandUnderSetAggregate rule = new PruneNestedExpandUnderSetAggregate();
+        assertThat(rule.apply(analyzed).collect(DatasetNestedExpand.class), empty());
+        LogicalPlan sampled = analyzed.transformUp(
+            Aggregate.class,
+            a -> new SampledAggregate(
+                a.source(),
+                a.child(),
+                a.groupings(),
+                a.aggregates(),
+                a.aggregates(),
+                new Literal(Source.EMPTY, 0.5, DataType.DOUBLE)
+            )
+        );
+        assertThat(rule.apply(sampled).collect(DatasetNestedExpand.class), hasSize(1));
+    }
+
+    /** The rule follows what each step answers to {@link Step#sameOnRepeatedRows}, not the step's other answers. */
+    public void testRuleFollowsWhetherTheStepIsTheSameOnRepeatedRows() {
+        LogicalPlan limited = analyzeDataset("FROM ds | NESTED_EXPAND items | LIMIT 10 | STATS MIN(id)");
+        assertThat(new PruneNestedExpandUnderSetAggregate().apply(limited).collect(DatasetNestedExpand.class), hasSize(1));
+        PruneNestedExpandUnderSetAggregate limitAsEachRow = new PruneNestedExpandUnderSetAggregate(
+            p -> p instanceof Limit ? new Step.EachRow() : DatasetExpansionChain.step(p)
+        );
+        assertThat(limitAsEachRow.apply(limited).collect(DatasetNestedExpand.class), empty());
+
+        LogicalPlan filtered = analyzeDataset("FROM ds | NESTED_EXPAND items | WHERE id == \"1\" | STATS MIN(id)");
+        assertThat(new PruneNestedExpandUnderSetAggregate().apply(filtered).collect(DatasetNestedExpand.class), empty());
+        PruneNestedExpandUnderSetAggregate filterAsOther = new PruneNestedExpandUnderSetAggregate(
+            p -> p instanceof Filter ? new Step.Other() : DatasetExpansionChain.step(p)
+        );
+        assertThat(filterAsOther.apply(filtered).collect(DatasetNestedExpand.class), hasSize(1));
+    }
+
+    /** Each kind of step answers on its own whether it does the same to every copy of a row. */
+    public void testWhichStepsAreTheSameOnRepeatedRows() {
+        assertTrue(new Step.PassesColumn(List.of()).sameOnRepeatedRows());
+        assertTrue(new Step.EachRow().sameOnRepeatedRows());
+        assertTrue(new Step.DropsRows().sameOnRepeatedRows());
+        assertFalse(new Step.KeepsFirst(1).sameOnRepeatedRows());
+        assertFalse(new Step.Dataset(List.of(), List.of(), Map.of()).sameOnRepeatedRows());
+        assertFalse(new Step.AnotherExpansion("items").sameOnRepeatedRows());
+        assertFalse(new Step.ThroughView("v").sameOnRepeatedRows());
+        assertFalse(new Step.Other().sameOnRepeatedRows());
+    }
+
     public void testLocalOptimizerKeepsAnOrdinaryChild() {
         LogicalPlan local = localPlan(nestedPlan("FROM ne_types | NESTED_EXPAND items | EVAL q = items.small + 1 | WHERE q > 2 | KEEP q"));
         assertThat(fieldNames(local), hasItem("items.small"));
@@ -491,6 +602,17 @@ public class NestedExpandOptimizerTests extends AbstractLogicalPlanOptimizerTest
 
     private LogicalPlan nestedPlan(String query) {
         return optimize(analyze(query));
+    }
+
+    private void assertRemoved(String query, String withoutTheExpansion) {
+        LogicalPlan expanded = optimize(analyzeDataset(query));
+        assertThat(query, expanded.collect(AbstractNestedExpand.class), empty());
+        assertThat(query, fullWithoutIds(expanded), equalTo(fullWithoutIds(optimize(analyzeDataset(withoutTheExpansion)))));
+    }
+
+    /** The whole plan, without the ids two analyses of a query give its attributes. */
+    private static String fullWithoutIds(LogicalPlan plan) {
+        return plan.toString(Node.NodeStringFormat.FULL).replaceAll("#\\d+", "#");
     }
 
     private LogicalPlan analyzeDataset(String query) {

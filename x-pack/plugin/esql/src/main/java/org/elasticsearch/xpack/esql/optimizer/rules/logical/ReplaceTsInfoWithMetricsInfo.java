@@ -8,10 +8,7 @@ package org.elasticsearch.xpack.esql.optimizer.rules.logical;
 
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.AggregateFunction;
-import org.elasticsearch.xpack.esql.expression.function.aggregate.CountDistinct;
-import org.elasticsearch.xpack.esql.expression.function.aggregate.Max;
-import org.elasticsearch.xpack.esql.expression.function.aggregate.Min;
-import org.elasticsearch.xpack.esql.expression.function.aggregate.Values;
+import org.elasticsearch.xpack.esql.expression.function.aggregate.DependsOnlyOnDistinctValues;
 import org.elasticsearch.xpack.esql.plan.logical.Aggregate;
 import org.elasticsearch.xpack.esql.plan.logical.Filter;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
@@ -68,9 +65,6 @@ public final class ReplaceTsInfoWithMetricsInfo extends OptimizerRules.Optimizer
 
     /** True for aggregates whose result changes with the number of time_series rows */
     private static boolean needsTimeSeriesRows(Expression expression) {
-        return expression.anyMatch(
-            e -> e instanceof AggregateFunction f
-                && (f instanceof Values || f instanceof Min || f instanceof Max || f instanceof CountDistinct) == false
-        );
+        return expression.anyMatch(e -> e instanceof AggregateFunction f && f instanceof DependsOnlyOnDistinctValues == false);
     }
 }

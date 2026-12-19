@@ -73,6 +73,13 @@ public final class DatasetExpansionChain {
             return command.references().contains(column);
         }
 
+        /**
+         * Whether the command does the same to each copy of a row when its input rows repeat, so that the set of rows it gives
+         * does not depend on how often each input row occurs. This is a question about a command above an expansion, not
+         * about moving the expansion below it, and each kind answers it on its own.
+         */
+        boolean sameOnRepeatedRows();
+
         /** A command the expansion can always move below. */
         sealed interface MovesBelow extends Step {
             /** How many rows below the command are enough when {@code needed} rows are needed above it. */
@@ -98,6 +105,11 @@ public final class DatasetExpansionChain {
          */
         record PassesColumn(List<? extends NamedExpression> projections) implements Step {
             @Override
+            public boolean sameOnRepeatedRows() {
+                return true;
+            }
+
+            @Override
             public boolean readsColumn(QueryPlan<?> command, Attribute column) {
                 return false;
             }
@@ -106,6 +118,11 @@ public final class DatasetExpansionChain {
         /** Decides on each row alone, so it gives the same answer on the element rows. */
         record EachRow() implements MovesBelow {
             @Override
+            public boolean sameOnRepeatedRows() {
+                return true;
+            }
+
+            @Override
             public long rowsNeededBelow(long needed) {
                 return needed;
             }
@@ -113,6 +130,11 @@ public final class DatasetExpansionChain {
 
         /** Drops rows, so below it any number of rows can be needed. */
         record DropsRows() implements MovesBelow {
+            @Override
+            public boolean sameOnRepeatedRows() {
+                return true;
+            }
+
             @Override
             public long rowsNeededBelow(long needed) {
                 return ALL_ROWS;
@@ -130,6 +152,12 @@ public final class DatasetExpansionChain {
          * name a limit that is not in the way.
          */
         record KeepsFirst(int rows) implements MayStop {
+            @Override
+            public boolean sameOnRepeatedRows() {
+                // How many copies a row has decides which rows are kept
+                return false;
+            }
+
             /** A smaller limit chooses which rows are expanded. */
             @Override
             public OptionalLong rowsNeededBelow(long needed) {
@@ -150,10 +178,20 @@ public final class DatasetExpansionChain {
         }
 
         /** The dataset, at the end of the chain. */
-        record Dataset(Iterable<String> schema, List<Attribute> read, Map<String, String> renames) implements Step {}
+        record Dataset(Iterable<String> schema, List<Attribute> read, Map<String, String> renames) implements Step {
+            @Override
+            public boolean sameOnRepeatedRows() {
+                return false;
+            }
+        }
 
         /** Another expansion of a dataset's column. */
         record AnotherExpansion(String column) implements MayStop {
+            @Override
+            public boolean sameOnRepeatedRows() {
+                return false;
+            }
+
             @Override
             public OptionalLong rowsNeededBelow(long needed) {
                 return OptionalLong.empty();
@@ -172,6 +210,11 @@ public final class DatasetExpansionChain {
          */
         record ThroughView(String view) implements MayStop {
             @Override
+            public boolean sameOnRepeatedRows() {
+                return false;
+            }
+
+            @Override
             public boolean readsColumn(QueryPlan<?> command, Attribute column) {
                 return false;
             }
@@ -189,6 +232,11 @@ public final class DatasetExpansionChain {
 
         /** Any other command. */
         record Other() implements MayStop {
+            @Override
+            public boolean sameOnRepeatedRows() {
+                return false;
+            }
+
             @Override
             public OptionalLong rowsNeededBelow(long needed) {
                 return OptionalLong.empty();

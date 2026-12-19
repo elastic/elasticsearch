@@ -46,6 +46,7 @@ import org.elasticsearch.xpack.esql.optimizer.rules.logical.PruneEmptyMergeBranc
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.PruneFilters;
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.PruneLiteralsInChangePointBy;
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.PruneLiteralsInLimitBy;
+import org.elasticsearch.xpack.esql.optimizer.rules.logical.PruneNestedExpandUnderSetAggregate;
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.PruneRedundantAggregateGroupings;
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.PruneRedundantOrderBy;
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.PruneRedundantSortClauses;
@@ -378,6 +379,7 @@ public class LogicalPlanOptimizer extends ParameterizedRuleExecutor<LogicalPlan,
             new ReplaceCountFieldWithCountStar(),
             // prune/elimination
             new PruneFilters(),
+            new PruneNestedExpandUnderSetAggregate(),
             new PruneColumns(),
             new PruneConstantSortKeysFromOrderBy(),
             new PruneLiteralsInLimitBy(),

@@ -59,6 +59,7 @@ import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertAcke
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.getValuesList;
 import static org.elasticsearch.xpack.esql.action.EsqlQueryRequest.syncEsqlQueryRequest;
 import static org.hamcrest.Matchers.containsString;
+import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.hasItem;
@@ -313,6 +314,38 @@ public class ExternalParquetMapColumnIT extends AbstractExternalDataSourceIT imp
             List.of("c:LONG", "id:LONG"),
             List.of(List.of(2L, 1L), List.of(1L, 2L), List.of(1L, 3L), List.of(2L, 4L))
         );
+    }
+
+    /**
+     * {@code MIN}, {@code MAX} and {@code COUNT_DISTINCT} of parent columns answer as without the expansion, which the
+     * optimizer removes. Rows 2 and 3, with a null and an empty list, count: with {@code COUNT(*)} the expansion stays and
+     * gives the same values. Without the expansion the file statistics answer {@code MIN} and {@code MAX}, and nothing is
+     * scanned.
+     */
+    public void testNestedExpandThenSetAggregateOfParentColumns() throws Exception {
+        registerItems();
+        assertColumnsAndRows(
+            "FROM items | NESTED_EXPAND items | STATS mn = MIN(id), mx = MAX(id), d = COUNT_DISTINCT(id), c = COUNT(*)",
+            List.of("mn:LONG", "mx:LONG", "d:LONG", "c:LONG"),
+            List.of(List.of(1L, 4L, 4L, 6L))
+        );
+        assertColumnsAndRows(
+            "FROM items | NESTED_EXPAND items | STATS mn = MIN(id), mx = MAX(id), d = COUNT_DISTINCT(id)",
+            List.of("mn:LONG", "mx:LONG", "d:LONG"),
+            List.of(List.of(1L, 4L, 4L))
+        );
+        assertColumnsAndRows(
+            "FROM items | NESTED_EXPAND items | STATS mx = MAX(id) BY name | SORT name",
+            List.of("mx:LONG", "name:KEYWORD"),
+            List.of(List.of(1L, "a"), List.of(2L, "b"), List.of(3L, "c"), List.of(4L, "d"))
+        );
+        EsqlQueryRequest request = syncEsqlQueryRequest("FROM items | NESTED_EXPAND items | STATS mn = MIN(id), mx = MAX(id)");
+        request.profile(true);
+        try (var response = run(request)) {
+            assertThat(getValuesList(response), equalTo(List.of(List.of(1L, 4L))));
+            assertThat("no scan", externalScanNodeNames(response), empty());
+            assertThat(response.documentsFound(), equalTo(0L));
+        }
     }
 
     public void testNestedExpandThenSortOnAnElementColumnWithLimit() throws Exception {

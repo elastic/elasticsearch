@@ -52,8 +52,8 @@ import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageProvider;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageProviderFactory;
 import org.elasticsearch.xpack.esql.optimizer.AbstractLogicalPlanOptimizerTests;
+import org.elasticsearch.xpack.esql.plan.logical.DatasetNestedExpand;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
-import org.elasticsearch.xpack.esql.plan.logical.NestedExpand;
 import org.elasticsearch.xpack.esql.plan.physical.ExternalSourceExec;
 import org.elasticsearch.xpack.esql.plan.physical.FragmentExec;
 import org.elasticsearch.xpack.esql.plan.physical.LocalSourceExec;
@@ -257,9 +257,9 @@ public class DatasetExpansionReadTests extends ESTestCase {
     /** What a node makes of the coordinator's optimized plan, given as one fragment, with {@link PlannerUtils#localPlan}. */
     private static PhysicalPlan nodePlan(String query, FormatReaderRegistry formats) {
         TransportVersion version = TransportVersion.current();
-        assertTrue(version.supports(NestedExpand.VERSION));
+        assertTrue(version.supports(DatasetNestedExpand.VERSION));
         LogicalPlan analyzed = AnalyzerNestedExpandDatasetTests.analyze(query, version);
-        // The coordinator optimizes and then refuses every expansion for now. This runs the optimization without that check
+        // The coordinator optimizes and then checks each expansion. This runs the optimization without that check
         LogicalPlan optimized = AbstractLogicalPlanOptimizerTests.optimizeWithoutVerification(
             logicalOptimizerContext(TEST_CFG, FoldContext.small(), version),
             analyzed

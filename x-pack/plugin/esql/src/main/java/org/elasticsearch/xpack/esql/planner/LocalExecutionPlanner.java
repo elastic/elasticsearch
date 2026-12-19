@@ -755,7 +755,10 @@ public class LocalExecutionPlanner {
         } else if (node instanceof DatasetNestedExpandExec datasetExpand) {
             // Only the dataset's scan reads the elements. Reaching here means the expansion never moved into the scan.
             throw new IllegalStateException(
-                "[" + datasetExpand.sourceText() + "] was not moved into the dataset's scan, and nothing else can expand a column"
+                "the expansion of ["
+                    + datasetExpand.column().name()
+                    + "] was not moved into the dataset's scan, and nothing else can"
+                    + " expand a column"
             );
         } else if (node instanceof TimeSeriesCollapseExec tsCollapse) {
             return planTimeSeriesCollapse(tsCollapse, context);

@@ -12,6 +12,7 @@ import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
 import org.elasticsearch.xpack.esql.analysis.AnalyzerNestedExpandDatasetTests;
 import org.elasticsearch.xpack.esql.common.Failure;
 import org.elasticsearch.xpack.esql.common.Failures;
+import org.elasticsearch.xpack.esql.core.expression.Alias;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Literal;
 import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
@@ -25,9 +26,11 @@ import org.elasticsearch.xpack.esql.plan.logical.DatasetNestedExpand;
 import org.elasticsearch.xpack.esql.plan.logical.ExternalRelation;
 import org.elasticsearch.xpack.esql.plan.logical.Limit;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
-import org.elasticsearch.xpack.esql.plan.logical.NestedExpand;
 import org.elasticsearch.xpack.esql.plan.logical.Project;
 import org.elasticsearch.xpack.esql.plan.logical.RegexExtract;
+import org.elasticsearch.xpack.esql.plan.logical.inference.Completion;
+import org.elasticsearch.xpack.esql.plan.logical.inference.DenseVector;
+import org.elasticsearch.xpack.esql.plan.logical.inference.Rerank;
 import org.elasticsearch.xpack.esql.plan.physical.PhysicalPlan;
 import org.elasticsearch.xpack.esql.planner.mapper.LocalMapper;
 import org.elasticsearch.xpack.esql.tree.EsqlNodeSubclassTests;
@@ -117,11 +120,11 @@ public class DatasetExpansionChainTests extends AbstractLogicalPlanOptimizerTest
     /**
      * A request filter keeps a view as a merge of one branch, such as {@code FROM items_view} over {@code FROM ds}. The
      * expansion cannot move through that merge, and the refusal names the view. Without the merge the same plan reaches the
-     * dataset and is refused as any dataset expansion is.
+     * dataset and is not refused.
      */
     public void testAViewKeptAsAMergeIsNamed() {
         LogicalPlan plan = analyze("FROM ds | NESTED_EXPAND items");
-        assertEquals(List.of("NESTED_EXPAND is not supported on a dataset yet: [NESTED_EXPAND items]"), refusals(plan));
+        assertEquals(List.of(), refusals(plan));
 
         LogicalPlan throughView = plan.transformUp(DatasetNestedExpand.class, expand -> {
             LinkedHashMap<String, LogicalPlan> branches = new LinkedHashMap<>();
@@ -200,7 +203,7 @@ public class DatasetExpansionChainTests extends AbstractLogicalPlanOptimizerTest
         );
         Project project = plan.collect(Project.class).getLast();
         assertTrue(project.references().contains(plan.collect(DatasetNestedExpand.class).getFirst().column()));
-        assertEquals(List.of("NESTED_EXPAND is not supported on a dataset yet: [NESTED_EXPAND items]"), refusals(plan));
+        assertEquals(List.of(), refusals(plan));
     }
 
     /** A projection that does not output the column to expand is a planner mistake. */
@@ -209,6 +212,49 @@ public class DatasetExpansionChainTests extends AbstractLogicalPlanOptimizerTest
         Attribute id = new ReferenceAttribute(Source.EMPTY, "id", DataType.KEYWORD);
         IllegalStateException e = expectThrows(IllegalStateException.class, () -> DatasetExpansionChain.columnBelow(List.of(id), items));
         assertThat(e.getMessage(), containsString("does not output [items"));
+    }
+
+    /**
+     * {@code COMPLETION}, {@code RERANK} and {@code DENSE_VECTOR} after an expansion of a dataset are refused, also when other
+     * commands sit between them and the expansion.
+     */
+    public void testInferenceAfterTheExpansionIsRefused() {
+        LogicalPlan expanded = analyze("FROM ds | NESTED_EXPAND items | KEEP id | LIMIT 5");
+        Attribute id = expanded.output().getFirst();
+        LogicalPlan completion = new Completion(
+            new Source(1, 52, "COMPLETION c = id"),
+            expanded,
+            Literal.keyword(Source.EMPTY, "completion-inference-id"),
+            Literal.integer(Source.EMPTY, 10),
+            id,
+            new ReferenceAttribute(Source.EMPTY, "c", DataType.KEYWORD)
+        );
+        assertEquals(List.of("[COMPLETION c = id] after [NESTED_EXPAND items] over a dataset is not supported yet"), refusals(completion));
+        LogicalPlan rerank = new Rerank(
+            new Source(1, 52, "RERANK \"q\" ON id"),
+            expanded,
+            Literal.keyword(Source.EMPTY, "reranking-inference-id"),
+            Literal.integer(Source.EMPTY, 10),
+            Literal.keyword(Source.EMPTY, "q"),
+            List.of(new Alias(Source.EMPTY, "id", id)),
+            new ReferenceAttribute(Source.EMPTY, "_score", DataType.DOUBLE)
+        );
+        assertEquals(List.of("[RERANK \"q\" ON id] after [NESTED_EXPAND items] over a dataset is not supported yet"), refusals(rerank));
+        LogicalPlan denseVector = new DenseVector(
+            new Source(1, 52, "DENSE_VECTOR ON id"),
+            expanded,
+            Literal.integer(Source.EMPTY, 10),
+            List.of(id)
+        );
+        assertEquals(
+            List.of("[DENSE_VECTOR ON id] after [NESTED_EXPAND items] over a dataset is not supported yet"),
+            refusals(denseVector)
+        );
+        // Without the expansion below, none is refused here
+        LogicalPlan plain = analyze("FROM ds | KEEP id | LIMIT 5");
+        assertEquals(List.of(), refusals(completion.replaceChildrenSameSize(List.of(plain))));
+        assertEquals(List.of(), refusals(rerank.replaceChildrenSameSize(List.of(plain))));
+        assertEquals(List.of(), refusals(denseVector.replaceChildrenSameSize(List.of(plain))));
     }
 
     /**
@@ -272,12 +318,12 @@ public class DatasetExpansionChainTests extends AbstractLogicalPlanOptimizerTest
 
     private static List<String> refusals(LogicalPlan plan) {
         Failures failures = new Failures();
-        DatasetNestedExpand.checkCanMoveIntoScan(plan, failures);
+        DatasetNestedExpand.checkPlan(plan, failures);
         return failures.failures().stream().map(Failure::message).toList();
     }
 
     private LogicalPlan analyze(String query) {
-        TransportVersion version = minimumVersion.supports(NestedExpand.VERSION) ? minimumVersion : NestedExpand.VERSION;
+        TransportVersion version = minimumVersion.supports(DatasetNestedExpand.VERSION) ? minimumVersion : DatasetNestedExpand.VERSION;
         return AnalyzerNestedExpandDatasetTests.analyze(query, version);
     }
 }

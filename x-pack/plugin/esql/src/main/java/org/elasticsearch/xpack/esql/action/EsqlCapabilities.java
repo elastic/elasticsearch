@@ -5258,6 +5258,12 @@ public class EsqlCapabilities {
         NESTED_RUNTIME_FIELDS(NESTED_EXPAND.isEnabled()),
 
         /**
+         * {@code NESTED_EXPAND} turns one row of a dataset into one row per element of a list of structs. Nodes without this
+         * refuse it.
+         */
+        NESTED_EXPAND_DATASET(NESTED_EXPAND.isEnabled()),
+
+        /**
          * {@code NESTED_EXPAND} of no rows, such as after {@code LIMIT 0}, returns no rows. Nodes without this fail the query, so
          * a mixed cluster must not run tests of it.
          */

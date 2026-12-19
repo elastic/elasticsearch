@@ -42,6 +42,7 @@ import org.elasticsearch.xpack.esql.datasources.spi.SourceMetadata;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageObject;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.Count;
 import org.elasticsearch.xpack.esql.expression.predicate.nulls.IsNotNull;
+import org.elasticsearch.xpack.esql.io.stream.PlanStreamOutput;
 import org.elasticsearch.xpack.esql.optimizer.AbstractLogicalPlanOptimizerTests;
 import org.elasticsearch.xpack.esql.optimizer.ExternalOptimizerContext;
 import org.elasticsearch.xpack.esql.optimizer.LocalPhysicalOptimizerContext;
@@ -50,7 +51,6 @@ import org.elasticsearch.xpack.esql.optimizer.LogicalPlanOptimizer;
 import org.elasticsearch.xpack.esql.plan.logical.DatasetNestedExpand;
 import org.elasticsearch.xpack.esql.plan.logical.ExternalRelation;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
-import org.elasticsearch.xpack.esql.plan.logical.NestedExpand;
 import org.elasticsearch.xpack.esql.plan.physical.AggregateExec;
 import org.elasticsearch.xpack.esql.plan.physical.DatasetNestedExpandExec;
 import org.elasticsearch.xpack.esql.plan.physical.DissectExec;
@@ -83,6 +83,7 @@ import java.util.Map;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.TEST_CFG;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.TEST_SEARCH_STATS;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.as;
+import static org.elasticsearch.xpack.esql.SerializationTestUtils.serializeDeserialize;
 import static org.elasticsearch.xpack.esql.analysis.AnalyzerNestedExpandDatasetTests.withRenames;
 import static org.hamcrest.Matchers.contains;
 import static org.hamcrest.Matchers.containsInAnyOrder;
@@ -298,6 +299,41 @@ public class PushNestedExpandToExternalSourceTests extends AbstractLogicalPlanOp
         assertThat(alias.name(), equalTo("i.sku"));
     }
 
+    /**
+     * A node that reads the dataset gets the fragment over the wire. The expansion it reads back, under a limit and a rename,
+     * still moves into the scan, and an element column that is a list keeps its place in the query's output.
+     */
+    public void testFragmentReadBackFromTheWireMoves() {
+        LogicalPlan analyzed = analyze("FROM ds | RENAME items AS i | NESTED_EXPAND i | LIMIT 5 | KEEP id, i.sku, i.parts");
+        PhysicalPlan mapped = new Mapper().map(new Versioned<>(optimizeUnverified(analyzed), version()));
+        List<DatasetNestedExpand> sent = new ArrayList<>();
+        PhysicalPlan received = mapped.transformUp(FragmentExec.class, fragment -> {
+            LogicalPlan copy = serializeDeserialize(
+                fragment.fragment(),
+                PlanStreamOutput::writeNamedWriteable,
+                in -> in.readNamedWriteable(LogicalPlan.class)
+            );
+            fragment.fragment().forEachDown(DatasetNestedExpand.class, sent::add);
+            // A limit reads back without knowing it was copied below the expansion, so only the expansion itself is compared
+            List<DatasetNestedExpand> readBack = copy.collect(DatasetNestedExpand.class);
+            assertThat(readBack, hasSize(sent.size()));
+            for (int i = 0; i < sent.size(); i++) {
+                assertThat(readBack.get(i).replaceChild(sent.get(i).child()), equalTo(sent.get(i)));
+            }
+            return fragment.withFragment(copy);
+        });
+        assertThat(sent, hasSize(1));
+        PhysicalPlan plan = nodePlan(received);
+
+        assertMoved(plan);
+        ExternalSourceExec scan = scan(plan);
+        assertThat(expanded(scan).name(), equalTo("items"));
+        // A list below the element is not read, so the scan has no column for it
+        assertThat(names(scan.output()), contains("id", "items.sku"));
+        assertThat(scan.pushedLimit(), equalTo(5));
+        assertThat(plan.output(), equalTo(analyzed.output()));
+    }
+
     /** A declared rename gives {@code items} the name {@code stuff} in the file. The scan uses the file's name. */
     public void testColumnWithAnotherNameInTheFile() {
         LogicalPlan analyzed = withRenames(analyze("FROM ds | NESTED_EXPAND items | KEEP id, items.sku"), Map.of("items", "stuff"));
@@ -342,6 +378,27 @@ public class PushNestedExpandToExternalSourceTests extends AbstractLogicalPlanOp
         PhysicalPlan plan = applyRule(LocalMapper.INSTANCE.map(analyze("FROM ds | LIMIT 10 | NESTED_EXPAND items | LIMIT 5")));
         assertMoved(plan);
         assertThat(plan.collect(LimitExec.class).stream().map(l -> l.limit().fold(FoldContext.small())).toList(), hasItem(10));
+    }
+
+    /**
+     * With {@code LIMIT 0} before the expansion, nothing is read. The expansion is removed with its input, so the plan maps
+     * to no rows on the coordinator, with the expansion's columns.
+     */
+    public void testNoRowsBefore() {
+        for (String query : List.of(
+            "FROM ds | LIMIT 0 | NESTED_EXPAND items",
+            "FROM ds | LIMIT 0 | EVAL x = CONCAT(id, \"a\") | NESTED_EXPAND items",
+            "FROM ds | LIMIT 0 | NESTED_EXPAND items | WHERE items.qty > 1 | KEEP id, items.sku"
+        )) {
+            LogicalPlan analyzed = analyze(query);
+            LogicalPlan optimized = coordinatorOptimize(analyzed);
+            assertThat(query, optimized.collect(DatasetNestedExpand.class), empty());
+            assertThat(query, optimized.collect(ExternalRelation.class), empty());
+            PhysicalPlan plan = new Mapper().map(new Versioned<>(optimized, version()));
+            assertThat(query, plan.collect(LocalSourceExec.class), not(empty()));
+            assertThat(query, plan.collect(FragmentExec.class), empty());
+            assertThat(query, plan.output(), equalTo(analyzed.output()));
+        }
     }
 
     /**
@@ -518,7 +575,7 @@ public class PushNestedExpandToExternalSourceTests extends AbstractLogicalPlanOp
             "FROM v | WHERE id == \"1\" | NESTED_EXPAND items | LIMIT 5",
             version()
         );
-        assertCoordinatorRefuses(analyzed, "line 1:28: NESTED_EXPAND is not supported on a dataset yet: [NESTED_EXPAND items]");
+        coordinatorOptimize(analyzed);
         PhysicalPlan plan = localPlan(analyzed);
         assertMoved(plan);
         assertThat(scan(plan).pushedLimit(), equalTo(5));
@@ -578,8 +635,14 @@ public class PushNestedExpandToExternalSourceTests extends AbstractLogicalPlanOp
             "FROM ds | LIMIT 2 | NESTED_EXPAND items"
         )) {
             LogicalPlan plan = analyze(query);
-            String reasons = expectThrows(VerificationException.class, () -> coordinatorOptimize(plan)).getMessage();
-            if (reasons.contains("NESTED_EXPAND is not supported on a dataset yet")) {
+            String reasons;
+            try {
+                coordinatorOptimize(plan);
+                reasons = null;
+            } catch (VerificationException e) {
+                reasons = e.getMessage();
+            }
+            if (reasons == null) {
                 assertMoved(fragmentPlan(plan));
                 moved.add(query);
             } else {
@@ -652,7 +715,7 @@ public class PushNestedExpandToExternalSourceTests extends AbstractLogicalPlanOp
     }
 
     private TransportVersion version() {
-        return minimumVersion.supports(NestedExpand.VERSION) ? minimumVersion : NestedExpand.VERSION;
+        return minimumVersion.supports(DatasetNestedExpand.VERSION) ? minimumVersion : DatasetNestedExpand.VERSION;
     }
 
     private LogicalPlan coordinatorOptimize(LogicalPlan analyzed) {
@@ -677,8 +740,8 @@ public class PushNestedExpandToExternalSourceTests extends AbstractLogicalPlanOp
     }
 
     /**
-     * Optimizes and maps a plan over {@code ds} as the coordinator does, without the check that refuses every expansion for
-     * now. The relation gets file statistics that hold its row count.
+     * Optimizes and maps a plan over {@code ds} as the coordinator does, without its check, so a plan it would refuse is mapped
+     * too. The relation gets file statistics that hold its row count.
      */
     private PhysicalPlan coordinatorPlan(LogicalPlan analyzed) {
         LogicalPlan withStatistics = optimizeUnverified(analyzed).transformUp(

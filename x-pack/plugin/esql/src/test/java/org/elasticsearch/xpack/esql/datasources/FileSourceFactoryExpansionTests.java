@@ -60,6 +60,7 @@ import java.util.Map;
 import java.util.concurrent.TimeUnit;
 
 import static org.elasticsearch.xpack.esql.datasources.ExpandedColumnsFixtures.itemsWithQty;
+import static org.elasticsearch.xpack.esql.datasources.ExpandedColumnsFixtures.listOfStructs;
 import static org.hamcrest.Matchers.not;
 
 /**
@@ -288,6 +289,62 @@ public class FileSourceFactoryExpansionTests extends ESTestCase {
             String what = "mapping " + (mapping == null ? "null" : "set");
             assertEquals(what, expectedRows(output), drive(factory(recording, false), context));
             assertEquals(what, List.of("name", "id"), recording.reads.getFirst().projectedColumns());
+        }
+    }
+
+    /**
+     * Discovery cuts a split's column mapping against the dataset's columns before the expansion, with {@code items} in its
+     * place. The scan that expands has other columns: {@code items} is gone and its element fields are appended. A filter on
+     * a parent column is still adapted to the file through that mapping. Here the file lacks {@code name}, which the dataset's
+     * other files have, so the mapping is {@code [0, -1, 1]}.
+     */
+    public void testASplitMappingCutBeforeTheExpansionStillAdaptsTheFilter() throws IOException {
+        FieldAttribute name = field("name", DataType.KEYWORD);
+        ColumnMapping beforeExpansion = new ColumnMapping(new int[] { 0, -1, 1 }, null);
+        Expression idIsOne = new Equals(Source.EMPTY, id, new Literal(Source.EMPTY, 1L, DataType.LONG));
+        record Case(List<Attribute> output, DatasetField expanded, List<List<Object>> rows) {}
+        for (Case c : List.of(
+            new Case(List.of(id, name), ITEMS_NONE, List.of(row(1L, null), row(1L, null))),
+            new Case(List.of(id, name, qty), ITEMS_QTY, List.of(row(1L, null, 10L), row(1L, null, 20L)))
+        )) {
+            Recording recording = new Recording();
+            SourceOperatorContext context = context(c.output()).expandedColumns(List.of(c.expanded()))
+                .pushedFilter(keepIdOne())
+                .pushedExpressions(List.of(idIsOne))
+                .sliceQueue(new ExternalSliceQueue(List.of(split(beforeExpansion, splitReadSchema()))))
+                .build();
+            String what = "output " + c.output().stream().map(Attribute::name).toList();
+            assertEquals(what, c.rows(), drive(factory(recording, false), context));
+        }
+    }
+
+    /**
+     * A file may also have a top-level column whose name is literally that of an element field, such as {@code items.sku}
+     * beside {@code items}, of another type. The scan's {@code items.sku} is still the element field, with its type and values.
+     * The cases are a long column beside a keyword field, and a date column beside a date_nanos field.
+     */
+    public void testATopLevelColumnNamedLikeAnElementFieldKeepsTheFieldsType() throws IOException {
+        record Case(DatasetField expanded, FieldAttribute child, DataType topLevelType, List<List<Object>> rows) {}
+        for (Case c : List.of(
+            new Case(
+                listOfStructs("items", "sku", DataType.KEYWORD),
+                field("items.sku", DataType.KEYWORD),
+                DataType.LONG,
+                List.of(row(1L, "x"), row(1L, "y"), row(2L, null), row(3L, "z"))
+            ),
+            new Case(
+                itemsWithQty(DataType.DATE_NANOS),
+                field("items.qty", DataType.DATE_NANOS),
+                DataType.DATETIME,
+                List.of(row(1L, 10L), row(1L, 20L), row(2L, null), row(3L, 30L))
+            )
+        )) {
+            List<DatasetField> readSchema = new ArrayList<>(splitReadSchema());
+            readSchema.add(DatasetField.value(c.child().name(), c.topLevelType(), true));
+            SourceOperatorContext context = context(List.of(id, c.child())).expandedColumns(List.of(c.expanded()))
+                .sliceQueue(new ExternalSliceQueue(List.of(split(new ColumnMapping(new int[] { 0, 1, 2 }, null), readSchema))))
+                .build();
+            assertEquals(c.child().dataType().typeName(), c.rows(), drive(factory(new Recording(), false), context));
         }
     }
 

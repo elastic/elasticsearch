@@ -68,7 +68,7 @@ public final class RowRepeater implements Releasable {
             if (encoded != null) {
                 // Grouping tells a row's values apart by ordinal, so a dictionary holding one string twice would count it twice.
                 if (encoded.doesHaveMultivaluedFields() == false
-                    && OrdinalBytesRefBlock.isDense(encoded.getOrdinalsBlock(), rows, encoded.getDictionaryVector().getPositionCount())) {
+                    && DictionaryDensity.isDense(encoded.getOrdinalsBlock(), rows, encoded.getDictionaryVector().getPositionCount())) {
                     return withDictionary(repeat(encoded.getOrdinalsBlock()), encoded.getDictionaryVector());
                 }
             } else {

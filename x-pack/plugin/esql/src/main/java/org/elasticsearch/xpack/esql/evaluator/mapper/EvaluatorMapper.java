@@ -41,6 +41,15 @@ public interface EvaluatorMapper {
 
         FoldContext foldCtx();
 
+        /**
+         * Is the expression evaluated on the data node below a time-series aggregation, where the rows of each time
+         * series arrive in timestamp order? Evaluators like time buckets then see long runs of the same result and can
+         * compute it once per run. Elsewhere, for example under {@code FROM}, rows come in no useful order.
+         */
+        default boolean timeSeries() {
+            return false;
+        }
+
         default IndexedByShardId<? extends EsPhysicalOperationProviders.ShardContext> shardContexts() {
             throw new UnsupportedOperationException("Shard contexts should only be needed for evaluation operations");
         }

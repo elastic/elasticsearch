@@ -19,6 +19,7 @@ import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
 import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.expression.predicate.operator.comparison.BinaryComparison;
 import org.elasticsearch.xpack.esql.core.querydsl.query.Query;
+import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.util.CollectionUtils;
 import org.elasticsearch.xpack.esql.core.util.Queries;
 import org.elasticsearch.xpack.esql.datasources.FilterEvaluationOrderEstimator;
@@ -31,6 +32,9 @@ import org.elasticsearch.xpack.esql.datasources.spi.FormatReader;
 import org.elasticsearch.xpack.esql.expression.function.scalar.multivalue.MvInRange;
 import org.elasticsearch.xpack.esql.expression.predicate.Predicates;
 import org.elasticsearch.xpack.esql.expression.predicate.Range;
+import org.elasticsearch.xpack.esql.expression.predicate.logical.And;
+import org.elasticsearch.xpack.esql.expression.predicate.logical.Not;
+import org.elasticsearch.xpack.esql.expression.predicate.logical.Or;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.EsqlBinaryComparison;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.GreaterThan;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.GreaterThanOrEqual;
@@ -81,13 +85,14 @@ public class PushFiltersToSource extends PhysicalOptimizerRules.ParameterizedOpt
 
     private static PhysicalPlan planFilterExec(FilterExec filterExec, EsQueryExec queryExec, LocalPhysicalOptimizerContext ctx) {
         LucenePushdownPredicates pushdownPredicates = LucenePushdownPredicates.from(ctx.searchStats(), ctx.flags());
+        FilterExec filter = pushNegationIntoDisjunctions(filterExec, ctx);
         PushdownClassification classified = classifyFilters(
-            filterExec.condition(),
+            filter.condition(),
             pushdownPredicates,
             AttributeMap.emptyAttributeMap(),
             pushdownPredicates.bestEffort()
         );
-        return rewrite(pushdownPredicates, filterExec, queryExec, classified, List.of());
+        return rewrite(pushdownPredicates, filter, queryExec, classified, List.of());
     }
 
     private static PhysicalPlan planFilterExec(
@@ -98,14 +103,46 @@ public class PushFiltersToSource extends PhysicalOptimizerRules.ParameterizedOpt
     ) {
         LucenePushdownPredicates pushdownPredicates = LucenePushdownPredicates.from(ctx.searchStats(), ctx.flags());
         AttributeMap<Attribute> aliasReplacedBy = getAliasReplacedBy(evalExec);
+        FilterExec filter = pushNegationIntoDisjunctions(filterExec, ctx);
         PushdownClassification classified = classifyFilters(
-            filterExec.condition(),
+            filter.condition(),
             pushdownPredicates,
             aliasReplacedBy,
             pushdownPredicates.bestEffort()
         );
         classified.pushable.replaceAll(e -> e.transformDown(ReferenceAttribute.class, r -> aliasReplacedBy.resolve(r, r)));
-        return rewrite(pushdownPredicates, filterExec, queryExec, classified, evalExec.fields());
+        return rewrite(pushdownPredicates, filter, queryExec, classified, evalExec.fields());
+    }
+
+    /**
+     * With the {@code source_pass} pragma, rewrites {@code NOT (a OR b)} to {@code NOT a AND NOT b} and drops a double negation, so
+     * that each negated leaf is classified on its own and a leaf Lucene can run is not kept back by one it cannot. Both rewrites hold in
+     * three-valued logic.
+     */
+    private static FilterExec pushNegationIntoDisjunctions(FilterExec filterExec, LocalPhysicalOptimizerContext ctx) {
+        if (ctx.configuration().pragmas().sourcePass() == false) {
+            return filterExec;
+        }
+        Expression condition = filterExec.condition().transformUp(Not.class, PushFiltersToSource::simplifyNot);
+        return condition == filterExec.condition() ? filterExec : new FilterExec(filterExec.source(), filterExec.child(), condition);
+    }
+
+    private static Expression simplifyNot(Not not) {
+        if (not.field() instanceof Not || not.field() instanceof Or) {
+            return negate(not.field());
+        }
+        return not;
+    }
+
+    private static Expression negate(Expression expression) {
+        if (expression instanceof Not not) {
+            return not.field();
+        }
+        Source negated = new Source(expression.source().source(), "NOT (" + expression.source().text() + ")");
+        if (expression instanceof Or or) {
+            return new And(negated, negate(or.left()), negate(or.right()));
+        }
+        return new Not(negated, expression);
     }
 
     static AttributeMap<Attribute> getAliasReplacedBy(EvalExec evalExec) {

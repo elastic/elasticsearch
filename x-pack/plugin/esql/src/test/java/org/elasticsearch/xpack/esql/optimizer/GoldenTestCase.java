@@ -13,6 +13,7 @@ import org.apache.lucene.tests.util.LuceneTestCase;
 import org.elasticsearch.TransportVersion;
 import org.elasticsearch.cluster.metadata.ProjectMetadata;
 import org.elasticsearch.common.Strings;
+import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.compute.operator.PlanTimeProfile;
 import org.elasticsearch.core.IOUtils;
 import org.elasticsearch.core.PathUtils;
@@ -877,7 +878,12 @@ public abstract class GoldenTestCase extends ESTestCase {
             );
             Analyzer analyzer = testAnalyzer.buildAnalyzer();
             List<Tuple<Stage, TestResult>> result = new ArrayList<>();
-            var configuration = EsqlTestUtils.configuration(QueryPragmas.EMPTY, esqlQuery, statement);
+            // The golden plans pin the filter that stays after the source; LocalPhysicalPlanOptimizerSourcePassTests covers the pass
+            var configuration = EsqlTestUtils.configuration(
+                new QueryPragmas(Settings.builder().put(QueryPragmas.SOURCE_PASS.getKey(), false).build()),
+                esqlQuery,
+                statement
+            );
             var analyzed = analyzer.analyze(parsedPlan);
             if (requestFilter != null) {
                 // Mirror EsqlSession: the request filter is installed on the analyzed plan, before optimization.

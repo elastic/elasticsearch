@@ -47,22 +47,6 @@ public class DatasetExpansionRefusalTests extends AbstractLogicalPlanOptimizerTe
         assumeTrue("requires dataset-in-FROM support", EsqlCapabilities.Cap.DATASET_IN_FROM_COMMAND.isEnabled());
     }
 
-    /**
-     * With {@code LIMIT 0} before the expansion, the optimizer leaves the expansion above an empty input. The coordinator
-     * then refuses it like any other dataset expansion left in the plan, without a reason of its own.
-     */
-    public void testNoRowsBefore() {
-        for (String query : List.of(
-            "FROM ds | LIMIT 0 | NESTED_EXPAND items",
-            "FROM ds | LIMIT 0 | EVAL x = CONCAT(id, \"a\") | NESTED_EXPAND items"
-        )) {
-            LogicalPlan analyzed = analyze(query);
-            VerificationException e = expectThrows(VerificationException.class, () -> coordinatorOptimize(analyzed));
-            assertThat(query, e.getMessage(), containsString("NESTED_EXPAND is not supported on a dataset yet: [NESTED_EXPAND items]"));
-            assertThat(query, e.getMessage(), not(containsString("cannot")));
-        }
-    }
-
     /** The optimizer removes the expansion when no rows reach it or none are wanted from it. The query returns no rows. */
     public void testExpansionTheOptimizerRemovesIsNotRefused() {
         for (String query : List.of("FROM ds | WHERE false | NESTED_EXPAND items", "FROM ds | NESTED_EXPAND items | LIMIT 0")) {

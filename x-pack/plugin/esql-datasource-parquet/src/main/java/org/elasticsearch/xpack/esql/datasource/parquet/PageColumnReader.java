@@ -36,6 +36,7 @@ import org.elasticsearch.core.Releasable;
 import org.elasticsearch.core.Releasables;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.datasources.spi.DeclaredTypeCoercions;
+import org.elasticsearch.xpack.esql.datasources.spi.DictionaryDensity;
 import org.elasticsearch.xpack.esql.datasources.spi.SkipWarnings;
 
 import java.io.IOException;
@@ -106,9 +107,6 @@ import java.util.function.IntConsumer;
 final class PageColumnReader implements Releasable {
 
     private static final ByteBuffer EMPTY_BYTE_BUFFER = ByteBuffer.allocate(0).asReadOnlyBuffer();
-
-    /** Survivors counted between density checks in {@link #survivorsAreDense}. */
-    private static final int DENSITY_CHUNK = 256;
 
     private final PageReader pageReader;
     private final ColumnDescriptor descriptor;
@@ -471,7 +469,7 @@ final class PageColumnReader implements Releasable {
      * Filters an ordinal block. Survivors that each hold the same single value become a constant
      * block, as {@link #buildOrdinalResult} does for a batch, even when rows that were filtered out
      * are null; a constant holds no dictionary ref, so the dictionary size does not matter. Otherwise,
-     * when the survivors are dense over the dictionary ({@link OrdinalBytesRefBlock#isDense}), only
+     * when the survivors are dense over the dictionary ({@link DictionaryDensity#isDense}), only
      * the ordinals are filtered and the dictionary vector, which every batch of the column chunk
      * shares, is kept. {@link OrdinalBytesRefBlock#filter} would copy every surviving value's bytes
      * instead, which is what a sparse result gets: consumers with a dictionary fast path (hashing,
@@ -487,37 +485,13 @@ final class PageColumnReader implements Releasable {
             // newConstantBytesRefBlockWith deep-copies the value, so the block holds no dictionary ref.
             return blockFactory.newConstantBytesRefBlockWith(dictionary.getBytesRef(constantOrdinal, new BytesRef()), positions.length);
         }
-        if (survivorsAreDense(sourceOrdinals, positions, dictionary.getPositionCount()) == false) {
+        if (DictionaryDensity.isDense(sourceOrdinals, positions, dictionary.getPositionCount()) == false) {
             return source.filter(false, positions);
         }
         IntBlock ordinals = sourceOrdinals.filter(false, positions);
         // Nothing below can throw, so the dictionary ref is handed to the result as soon as it is taken.
         dictionary.incRef();
         return new OrdinalBytesRefBlock(ordinals, dictionary);
-    }
-
-    /**
-     * Whether the non-null values at {@code positions} are dense over the dictionary, counting
-     * values as {@link OrdinalBytesRefBlock#isDense()} counts a whole block's: a null takes a position
-     * but gives a dictionary fast path nothing to work on. The count is checked against the threshold
-     * between fixed-size chunks rather than per survivor, so the counting loop keeps no exit branch,
-     * yet stops once dense survivors settle the answer instead of scanning all of them.
-     */
-    private static boolean survivorsAreDense(IntBlock ordinals, int[] positions, int dictionarySize) {
-        if (ordinals.asVector() != null) {
-            return OrdinalBytesRefBlock.isDense(positions.length, dictionarySize);
-        }
-        long values = 0;
-        for (int start = 0; start < positions.length; start += DENSITY_CHUNK) {
-            int end = Math.min(start + DENSITY_CHUNK, positions.length);
-            for (int i = start; i < end; i++) {
-                values += ordinals.getValueCount(positions[i]);
-            }
-            if (OrdinalBytesRefBlock.isDense(values, dictionarySize)) {
-                return true;
-            }
-        }
-        return false;
     }
 
     /**

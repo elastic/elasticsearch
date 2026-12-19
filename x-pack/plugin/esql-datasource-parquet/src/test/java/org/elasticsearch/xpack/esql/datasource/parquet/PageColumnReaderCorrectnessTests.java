@@ -80,6 +80,7 @@ import org.elasticsearch.xpack.esql.datasources.spi.AbstractTestStorageObject;
 import org.elasticsearch.xpack.esql.datasources.spi.DeclaredTypeCoercions;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalSourceMetrics;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReadContext;
+import org.elasticsearch.xpack.esql.datasources.spi.RowRepeater;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageIdentity;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageObject;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
@@ -3452,5 +3453,36 @@ public class PageColumnReaderCorrectnessTests extends ESTestCase {
 
         @Override
         public void release() {}
+    }
+
+    /** A filtered dictionary column and a repeated one keep or copy a dictionary by one count, here at its threshold. */
+    public void testFilterAndRepeatAgreeOnDensity() {
+        int[] nineValues = IntStream.range(0, 10).toArray();
+        int[] tenValues = IntStream.range(1, 11).toArray();
+        for (int[] positions : List.of(nineValues, tenValues)) {
+            boolean dense = positions == tenValues;
+            try (
+                BytesRefVector.Builder strings = blockFactory.newBytesRefVectorBuilder(5);
+                IntBlock.Builder ordinals = blockFactory.newIntBlockBuilder(12)
+            ) {
+                for (String string : List.of("a", "b", "c", "d", "e")) {
+                    strings.appendBytesRef(new BytesRef(string));
+                }
+                ordinals.appendNull();
+                for (int position = 1; position < 12; position++) {
+                    ordinals.appendInt(position % 5);
+                }
+                try (
+                    Block source = new OrdinalBytesRefBlock(ordinals.build(), strings.build());
+                    Block filtered = PageColumnReader.filterBlockKeepSource(source, positions, positions.length, blockFactory);
+                    RowRepeater repeater = new RowRepeater(blockFactory, positions, 12);
+                    Block repeated = repeater.repeat(source)
+                ) {
+                    assertEquals(dense, filtered instanceof OrdinalBytesRefBlock);
+                    assertEquals(dense, repeated instanceof OrdinalBytesRefBlock);
+                    assertEquals(filtered, repeated);
+                }
+            }
+        }
     }
 }

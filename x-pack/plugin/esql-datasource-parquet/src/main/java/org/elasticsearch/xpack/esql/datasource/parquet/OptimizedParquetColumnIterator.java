@@ -89,6 +89,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
+import java.util.function.Function;
 import java.util.function.IntConsumer;
 
 /**
@@ -599,7 +600,7 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
         this.dynamicThreshold = dynamicThreshold;
         this.sortColumnDescriptor = sortColumnDescriptor;
         String resolvedSortPath = sortColumnDescriptor == null ? null : String.join(".", sortColumnDescriptor.getPath());
-        ColumnInfo sortInfo = findSortColumnInfo(resolvedSortPath, columnInfos);
+        ColumnInfo sortInfo = findSortColumnInfo(sortColumnDescriptor, columnInfos);
         // When the sort column has no ColumnInfo (e.g. unreadable due to a divergent physical type
         // under first_file_wins, so the iterator emits nulls instead of decoding it), its on-disk
         // statistics do not reflect the emitted values and must not drive threshold pruning.
@@ -1560,12 +1561,11 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
         if (dynamicThreshold == null || sortColumnPath == null || sortColumnPrimitiveType == null) {
             return null;
         }
-        // BYTES_REF thresholding is intentionally row-group level only for now: the page-index path
-        // below interprets bounds as fixed-width numerics, which does not apply to variable-length
-        // string min/max. String TopN therefore prunes at row-group granularity while numeric TopN
-        // also prunes at page granularity. Page-level string pruning (decoding ColumnIndex string
-        // bounds) is a possible follow-up, not an oversight.
-        if (dynamicThreshold.elementType() == ElementType.BYTES_REF) {
+        if (hasAmbiguousDottedPath(block, sortColumnPath)) {
+            return null;
+        }
+        boolean isBytesRef = dynamicThreshold.elementType() == ElementType.BYTES_REF;
+        if (isBytesRef && isStringSortColumn() == false) {
             return null;
         }
         ColumnIndex columnIndex = preloadedMetadata.getColumnIndex(rowGroupOrdinal, sortColumnPath);
@@ -1573,6 +1573,25 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
         if (columnIndex == null || offsetIndex == null) {
             return null;
         }
+        return thresholdRowRanges(
+            dynamicThreshold,
+            isBytesRef,
+            columnIndex,
+            offsetIndex,
+            block.getRowCount(),
+            isBytesRef ? null : this::rawValueFromPageIndex
+        );
+    }
+
+    /** Package-private so tests can cover synthetic {@link ColumnIndex} cases such as absent {@code nullCounts}. */
+    static RowRanges thresholdRowRanges(
+        DynamicThreshold threshold,
+        boolean isBytesRef,
+        ColumnIndex columnIndex,
+        OffsetIndex offsetIndex,
+        long rowCount,
+        @Nullable Function<ByteBuffer, Long> rawValueDecoder
+    ) {
         int pageCount = offsetIndex.getPageCount();
         List<ByteBuffer> minValues = columnIndex.getMinValues();
         List<ByteBuffer> maxValues = columnIndex.getMaxValues();
@@ -1584,31 +1603,59 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
         List<long[]> surviving = new ArrayList<>();
         for (int page = 0; page < pageCount; page++) {
             long pageStart = offsetIndex.getFirstRowIndex(page);
-            long pageEnd = (page + 1 < pageCount) ? offsetIndex.getFirstRowIndex(page + 1) : block.getRowCount();
+            long pageEnd = (page + 1 < pageCount) ? offsetIndex.getFirstRowIndex(page + 1) : rowCount;
             if (nullPages != null && page < nullPages.size() && Boolean.TRUE.equals(nullPages.get(page))) {
-                if (dynamicThreshold.dominatesNulls(pageEnd - pageStart) == false) {
+                if (threshold.dominatesNulls(pageEnd - pageStart) == false) {
                     surviving.add(new long[] { pageStart, pageEnd });
                 }
                 continue;
             }
-            Long rawMin = rawValueFromPageIndex(minValues.get(page));
-            Long rawMax = rawValueFromPageIndex(maxValues.get(page));
             boolean hasNullCount = nullCounts != null && page < nullCounts.size();
-            if (hasNullCount == false && dynamicThreshold.nullsFirst()) {
+            if (hasNullCount == false && threshold.nullsFirst()) {
                 surviving.add(new long[] { pageStart, pageEnd });
                 continue;
             }
             long nullCount = hasNullCount ? nullCounts.get(page) : 0L;
-            if (rawMin == null || rawMax == null || dynamicThreshold.dominates(rawMin, rawMax, nullCount) == false) {
+            boolean dominated;
+            if (isBytesRef) {
+                BytesRef min = bytesRefFromPageIndex(minValues.get(page));
+                BytesRef max = bytesRefFromPageIndex(maxValues.get(page));
+                dominated = min != null && max != null && threshold.dominates(min, max, nullCount);
+            } else {
+                Long rawMin = rawValueDecoder.apply(minValues.get(page));
+                Long rawMax = rawValueDecoder.apply(maxValues.get(page));
+                dominated = rawMin != null && rawMax != null && threshold.dominates(rawMin, rawMax, nullCount);
+            }
+            if (dominated == false) {
                 surviving.add(new long[] { pageStart, pageEnd });
             }
         }
-        return RowRanges.fromUnsorted(surviving, block.getRowCount());
+        return RowRanges.fromUnsorted(surviving, rowCount);
+    }
+
+    /**
+     * Returns {@code true} when more than one column chunk in {@code block} shares {@code dottedPath}.
+     * {@link PreloadedRowGroupMetadata} keys column and offset indexes by dotted path, so lookup is
+     * unsafe when literal and nested paths collide (e.g. {@code ["a.b"]} and {@code ["a", "b"]}).
+     */
+    static boolean hasAmbiguousDottedPath(BlockMetaData block, String dottedPath) {
+        int matches = 0;
+        for (ColumnChunkMetaData column : block.getColumns()) {
+            if (column.getPath().toDotString().equals(dottedPath) && ++matches > 1) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private ColumnChunkMetaData sortColumn(BlockMetaData block) {
+        return sortColumn(block, sortColumnDescriptor);
+    }
+
+    static ColumnChunkMetaData sortColumn(BlockMetaData block, ColumnDescriptor descriptor) {
+        String[] expected = descriptor.getPath();
         for (ColumnChunkMetaData column : block.getColumns()) {
-            if (column.getPath().toDotString().equals(sortColumnPath)) {
+            if (Arrays.equals(column.getPath().toArray(), expected)) {
                 return column;
             }
         }
@@ -1630,12 +1677,36 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
      * return {@code null} so the row group is never skipped.
      */
     private BytesRef bytesRefFromStats(Object value) {
-        if (value instanceof Binary binary
-            && sortColumnPrimitiveType.getPrimitiveTypeName() == PrimitiveType.PrimitiveTypeName.BINARY
-            && sortColumnPrimitiveType.getLogicalTypeAnnotation() instanceof LogicalTypeAnnotation.StringLogicalTypeAnnotation) {
+        if (value instanceof Binary binary && isStringSortColumn()) {
             return new BytesRef(binary.getBytes());
         }
         return null;
+    }
+
+    private boolean isStringSortColumn() {
+        return sortColumnPrimitiveType.getPrimitiveTypeName() == PrimitiveType.PrimitiveTypeName.BINARY
+            && sortColumnPrimitiveType.getLogicalTypeAnnotation() instanceof LogicalTypeAnnotation.StringLogicalTypeAnnotation;
+    }
+
+    /**
+     * Zero-copy view of a page-index string bound without mutating {@code buf.position()} or
+     * {@code buf.limit()}. An empty buffer represents the valid empty string {@code ""}, not null.
+     */
+    @Nullable
+    static BytesRef bytesRefFromPageIndex(@Nullable ByteBuffer buf) {
+        if (buf == null) {
+            return null;
+        }
+        int len = buf.remaining();
+        if (len == 0) {
+            return new BytesRef();
+        }
+        if (buf.hasArray()) {
+            return new BytesRef(buf.array(), buf.arrayOffset() + buf.position(), len);
+        }
+        byte[] copy = new byte[len];
+        buf.get(buf.position(), copy, 0, len);
+        return new BytesRef(copy);
     }
 
     private Long rawValueFromStats(Object value) {
@@ -1826,12 +1897,13 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
      * type and its declared date format are no longer re-scanned independently.
      */
     @Nullable
-    private static ColumnInfo findSortColumnInfo(String sortColumnPath, ColumnInfo[] columnInfos) {
-        if (sortColumnPath == null) {
+    private static ColumnInfo findSortColumnInfo(@Nullable ColumnDescriptor sortColumnDescriptor, ColumnInfo[] columnInfos) {
+        if (sortColumnDescriptor == null) {
             return null;
         }
+        String[] expected = sortColumnDescriptor.getPath();
         for (ColumnInfo info : columnInfos) {
-            if (info != null && info.descriptor() != null && String.join(".", info.descriptor().getPath()).equals(sortColumnPath)) {
+            if (info != null && info.descriptor() != null && Arrays.equals(info.descriptor().getPath(), expected)) {
                 return info;
             }
         }

@@ -16,7 +16,6 @@ import org.elasticsearch.xpack.esql.optimizer.AbstractLogicalPlanOptimizerTests;
 import org.elasticsearch.xpack.esql.optimizer.LogicalPlanOptimizer;
 import org.elasticsearch.xpack.esql.plan.logical.DatasetNestedExpand;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
-import org.elasticsearch.xpack.esql.plan.logical.NestedExpand;
 import org.elasticsearch.xpack.esql.plan.logical.local.LocalRelation;
 import org.junit.Before;
 
@@ -363,7 +362,7 @@ public class DatasetExpansionRefusalTests extends AbstractLogicalPlanOptimizerTe
     }
 
     private LogicalPlan analyze(String query) {
-        TransportVersion version = minimumVersion.supports(NestedExpand.VERSION) ? minimumVersion : NestedExpand.VERSION;
+        TransportVersion version = minimumVersion.supports(DatasetNestedExpand.VERSION) ? minimumVersion : DatasetNestedExpand.VERSION;
         return AnalyzerNestedExpandDatasetTests.analyze(query, version);
     }
 }

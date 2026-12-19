@@ -463,6 +463,17 @@ public class AnalyzerNestedExpandDatasetTests extends AnalyzerTestCase {
         assertThat(e.getMessage(), containsString("1:25: NESTED_EXPAND requires all nodes to support nested expansion"));
     }
 
+    /** A node that can expand an index's nested field but not a dataset's list would get a plan it cannot read. */
+    public void testNodeWithoutDatasetExpansion() {
+        TransportVersion version = TransportVersionUtils.getPreviousVersion(DatasetNestedExpand.VERSION);
+        assertTrue(version.supports(NestedExpand.VERSION));
+        TestAnalyzer analyzer = AnalyzerNestedExpandTests.nestedAnalyzer(version);
+        VerificationException e = expectThrows(VerificationException.class, () -> analyze(analyzer, "FROM ds | NESTED_EXPAND items"));
+        assertThat(e.getMessage(), containsString("1:25: NESTED_EXPAND requires all nodes to support nested expansion of a dataset"));
+        // An index's nested field is not refused
+        assertThat(analyze(analyzer, "FROM ne | NESTED_EXPAND items").collect(NestedExpand.class), hasSize(1));
+    }
+
     /** {@code query} over the datasets and indices this class describes, analyzed for nodes of {@code minimumVersion}. */
     public static LogicalPlan analyze(String query, TransportVersion minimumVersion) {
         return analyze(AnalyzerNestedExpandTests.nestedAnalyzer(minimumVersion), query);
@@ -522,7 +533,7 @@ public class AnalyzerNestedExpandDatasetTests extends AnalyzerTestCase {
     }
 
     private TestAnalyzer nestedAnalyzer() {
-        return AnalyzerNestedExpandTests.nestedAnalyzer(minimumVersionAtLeast(NestedExpand.VERSION));
+        return AnalyzerNestedExpandTests.nestedAnalyzer(minimumVersionAtLeast(DatasetNestedExpand.VERSION));
     }
 
     private void assertError(String query, Matcher<String> message) {

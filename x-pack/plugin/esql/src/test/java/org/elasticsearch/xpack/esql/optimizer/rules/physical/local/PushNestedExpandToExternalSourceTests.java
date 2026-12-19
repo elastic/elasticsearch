@@ -635,8 +635,14 @@ public class PushNestedExpandToExternalSourceTests extends AbstractLogicalPlanOp
             "FROM ds | LIMIT 2 | NESTED_EXPAND items"
         )) {
             LogicalPlan plan = analyze(query);
-            String reasons = expectThrows(VerificationException.class, () -> coordinatorOptimize(plan)).getMessage();
-            if (reasons.contains("NESTED_EXPAND is not supported on a dataset yet")) {
+            String reasons;
+            try {
+                coordinatorOptimize(plan);
+                reasons = null;
+            } catch (VerificationException e) {
+                reasons = e.getMessage();
+            }
+            if (reasons == null) {
                 assertMoved(fragmentPlan(plan));
                 moved.add(query);
             } else {

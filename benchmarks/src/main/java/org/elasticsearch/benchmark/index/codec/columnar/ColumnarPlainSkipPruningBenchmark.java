@@ -79,8 +79,11 @@ public class ColumnarPlainSkipPruningBenchmark {
     @Param({ "SMALL_32K_128", "MEDIUM_128K_4096", "DEFAULT_512K_16384" })
     PlainSkipChunks chunks;
 
-    /** The share of the groups the query asks for. The bounds can rule out the chunks of the rest. */
-    @Param({ "100", "95", "75", "50", "5" })
+    /**
+     * The share of the groups the query asks for. The bounds can rule out the chunks of the rest. The defaults suit both
+     * queries; a {@code RANGE} query can also ask for 95 or 75.
+     */
+    @Param({ "100", "50", "5" })
     int keptPercent;
 
     /** {@code PREFIX} can ask for 100, 50 or 5 percent only. */

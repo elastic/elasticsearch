@@ -8,7 +8,6 @@ applies_to:
 
 # Local gateway [modules-gateway]
 
-$$$dangling-indices$$$
 The local gateway stores the cluster state and shard data across full cluster restarts.
 
 The following *static* settings, which must be set on every [master-eligible node](docs-content://deploy-manage/distributed-architecture/clusters-nodes-shards/node-roles.md#master-node-role), control how long a freshly elected master should wait before it tries to recover the [cluster state](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-cluster-state) and the cluster’s data.
@@ -37,4 +36,18 @@ gateway.expected_data_nodes: 3
 gateway.recover_after_time: 600s
 gateway.recover_after_data_nodes: 3
 ```
+
+## Dangling indices [dangling-indices-settings]
+
+$$$dangling-indices$$$
+An index is *dangling* if its data is present on a node's disk but its metadata is absent from the current [cluster state]({{es-apis}}operation/operation-cluster-state). For example, this can happen if you delete more than [`cluster.indices.tombstones.size`](/reference/elasticsearch/configuration-reference/miscellaneous-cluster-settings.md#cluster-max-tombstones) indices while a node is offline. To make this detectable, each data node optionally writes a copy of the metadata of every index of which it holds a shard, alongside the shard data, which the Dangling indices API can later use to [list]({{es-apis}}operation/operation-dangling-indices-list-dangling-indices), [import]({{es-apis}}operation/operation-dangling-indices-import-dangling-index) or [delete]({{es-apis}}operation/operation-dangling-indices-delete-dangling-index) the index.
+
+::::{warning}
+Do not rely on dangling indices as a backup or recovery mechanism. This metadata is not needed in normal operation: the authoritative copy of the cluster's metadata is held by a majority of the [master-eligible nodes](docs-content://deploy-manage/distributed-architecture/clusters-nodes-shards/node-roles.md#master-node-role), and your data is protected by [snapshots](docs-content://deploy-manage/tools/snapshot-and-restore.md).
+
+A data node's copy of the index metadata can be stale, and the node has no information about [which shard copies are in-sync](docs-content://deploy-manage/distributed-architecture/reading-and-writing-documents.md). Importing a dangling index can therefore silently select a stale shard copy as the primary, or import shards that are incompatible with the imported mappings, losing an arbitrary amount of data without any error or warning. Always restore from a snapshot instead of importing dangling indices.
+::::
+
+`gateway.write_dangling_indices_info`
+:   ([Static](docs-content://deploy-manage/stack-settings.md#static-cluster-setting)) Controls whether this node writes the index metadata copies that allow its indices to be detected as dangling. Defaults to `true`. The information written is not needed in normal operation and its use risks arbitrary silent data loss. Set this setting to `false` to suppress the unnecessary writes.
 

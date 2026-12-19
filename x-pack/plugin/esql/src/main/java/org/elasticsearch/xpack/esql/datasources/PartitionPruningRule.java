@@ -7,6 +7,7 @@
 
 package org.elasticsearch.xpack.esql.datasources;
 
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.xpack.esql.core.expression.Alias;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.plan.GeneratingPlan;
@@ -125,14 +126,30 @@ final class PartitionPruningRule {
      * filter below it too). Those columns are only known as {@code <target>.*} before binding, which {@link #shadowed}
      * covers. A bound expansion is past this layer and stops the hint.
      *
-     * <p>The narrower listing is also the set of files the dataset's schema is resolved from, so the expansion is bound
-     * against the columns of those files only: {@code items} can be unknown, or have other children, than with the full
-     * listing. That is what the same filter written before the expansion already does.
+     * <p>When the schema is inferred from the files, the narrower listing is also what it is read from, so the expansion
+     * is bound against the columns of those files only: {@code items} can be unknown, or have other children, than with
+     * the full listing. That is what the same filter written before the expansion already does.
      *
      * <p>Index resolution still stops here, to keep its behaviour unchanged.
      */
     static boolean listingHintTransparent(LogicalPlan plan) {
-        return hintTransparent(plan) || plan instanceof NestedExpand expand && expand.bound() == false;
+        return hintTransparent(plan) || expansionShadow(plan) != null;
+    }
+
+    /**
+     * The names an unbound {@code NESTED_EXPAND} shadows, its target and every name below it, or {@code null} when
+     * {@code plan} is not one. The listing walk crosses the expansion only because this is not null, and drops the
+     * conditions on those names at it, so crossing it without shadowing its columns cannot happen.
+     */
+    @Nullable
+    private static Predicate<String> expansionShadow(LogicalPlan plan) {
+        if (plan instanceof NestedExpand expand && expand.bound() == false) {
+            // Before binding the expansion has no columns; it adds the target's children, named <target>.<child>
+            String target = expand.target().name();
+            String prefix = target + ".";
+            return name -> name.equals(target) || name.startsWith(prefix);
+        }
+        return null;
     }
 
     /**
@@ -152,11 +169,9 @@ final class PartitionPruningRule {
      * {@code items.qty} an element's value, which no listing hint may stand for.
      */
     static Predicate<String> shadowed(LogicalPlan plan) {
-        if (plan instanceof NestedExpand expand && expand.bound() == false) {
-            // Before binding the expansion has no columns; it adds the target's children, named <target>.<child>
-            String target = expand.target().name();
-            String prefix = target + ".";
-            return name -> name.equals(target) || name.startsWith(prefix);
+        Predicate<String> expansion = expansionShadow(plan);
+        if (expansion != null) {
+            return expansion;
         }
         Set<String> names = shadowedNames(plan);
         return names::contains;

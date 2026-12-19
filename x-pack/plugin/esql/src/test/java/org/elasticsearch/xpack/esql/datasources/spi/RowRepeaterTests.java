@@ -223,6 +223,24 @@ public class RowRepeaterTests extends ComputeTestCase {
         }
     }
 
+    /** Even when every row is kept once, a multivalued dictionary column is copied, as it would be by a filter. */
+    public void testUnchangedMultiValuedDictionaryIsCopied() {
+        BlockFactory factory = blockFactory();
+        int[] rows = { 0, 1 };
+        try (
+            BytesRefBlock dictionary = strings(factory, "a", "a");
+            IntBlock.Builder ordinals = factory.newIntBlockBuilder(2);
+            RowRepeater repeater = new RowRepeater(factory, rows, 2)
+        ) {
+            ordinals.beginPositionEntry().appendInt(0).appendInt(1).endPositionEntry().appendInt(0);
+            dictionary.asVector().incRef();
+            try (Block block = new OrdinalBytesRefBlock(ordinals.build(), dictionary.asVector()); Block repeated = repeater.repeat(block)) {
+                assertThat(((BytesRefBlock) repeated).asOrdinals(), nullValue());
+                assertMatchesFilter(repeater, block, rows);
+            }
+        }
+    }
+
     /** The source's vector is the result's dictionary, and stays after the source is closed. */
     public void testRepeatedBlockOutlivesItsSource() {
         BlockFactory factory = blockFactory();

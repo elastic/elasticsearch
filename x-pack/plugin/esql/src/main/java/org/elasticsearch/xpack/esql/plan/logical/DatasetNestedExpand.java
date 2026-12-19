@@ -29,9 +29,9 @@ import java.util.Objects;
 
 /**
  * {@code NESTED_EXPAND} of a dataset's list of structs, whose objects are the elements of a list in the parent row. It reads
- * that list's column and replaces it. It stays a separate step until the last rule of the local physical optimizer moves it
- * into the dataset's scan. The coordinator refuses an expansion that rule could not move, with
- * {@link #checkPlan}.
+ * that list's column and replaces it. It stays a separate step until the local physical optimizer moves it into the
+ * dataset's scan, after the pushdowns and before field extraction. The coordinator refuses an expansion the optimizer
+ * could not move, with {@link #checkPlan}.
  */
 public final class DatasetNestedExpand extends AbstractNestedExpand {
     public static final TransportVersion VERSION = TransportVersion.fromName("esql_dataset_nested_expand");

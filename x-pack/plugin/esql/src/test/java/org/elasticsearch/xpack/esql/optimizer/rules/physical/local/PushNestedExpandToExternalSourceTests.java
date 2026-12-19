@@ -565,6 +565,33 @@ public class PushNestedExpandToExternalSourceTests extends AbstractLogicalPlanOp
     }
 
     /**
+     * The coordinator and a node take the rows the query needs from an expansion from the same place, the limit right above
+     * it. So for each plan either the coordinator finds no reason to refuse it and the node moves the expansion, or both
+     * refuse it with the same reason. Here only the limit above decides.
+     */
+    public void testCoordinatorAndNodeNeedTheSameRows() {
+        List<String> moved = new ArrayList<>();
+        for (String query : List.of(
+            "FROM ds | LIMIT 5 | NESTED_EXPAND items | LIMIT 5",
+            "FROM ds | LIMIT 10 | EVAL x = CONCAT(id, \"a\") | NESTED_EXPAND items | LIMIT 5",
+            "FROM ds | LIMIT 2 | NESTED_EXPAND items | LIMIT 5",
+            "FROM ds | LIMIT 2 | NESTED_EXPAND items"
+        )) {
+            LogicalPlan plan = analyze(query);
+            String reasons = expectThrows(VerificationException.class, () -> coordinatorOptimize(plan)).getMessage();
+            if (reasons.contains("NESTED_EXPAND is not supported on a dataset yet")) {
+                assertMoved(fragmentPlan(plan));
+                moved.add(query);
+            } else {
+                VerificationException e = expectThrows(VerificationException.class, () -> fragmentPlan(plan));
+                assertThat(query, reasons, containsString(e.getMessage().substring(e.getMessage().indexOf('\n') + 1)));
+            }
+        }
+        // Both answers are seen: the two larger limits before the expansion let it move, the two smaller ones do not
+        assertThat(moved, hasSize(2));
+    }
+
+    /**
      * A filter on the column to expand. The coordinator refuses the query. A node that gets the plan anyway gives the filter
      * to the reader before the expansion moves, so the walk no longer sees it, and the scan cannot expand the column. That is
      * a planner mistake, and the node names the filter. A copy of the implicit limit sits between the expansion and the scan,

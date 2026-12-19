@@ -54,7 +54,9 @@ import static org.elasticsearch.xpack.esql.common.Failure.fail;
  * the dataset's scan. A scan that expands reads one row per element, so the commands in between would run on element rows.
  * So only commands that give the same answer on element rows are allowed.
  * <p>
- * The coordinator walks its plan with {@link #check}, in {@link #checkCanMoveIntoScan}.
+ * The coordinator walks its plan with {@link #check}, in {@link DatasetNestedExpand#checkCanMoveIntoScan}.
+ * {@code PushNestedExpandToExternalSource} walks a data node's physical plan with it too, before it moves an expansion into
+ * the scan. Both take the rows the query needs from {@link #rowsNeededUnder}.
  */
 public final class DatasetExpansionChain {
     /** The rows needed when nothing above the expansion limits them. It is above every limit, so no limit keeps them all. */
@@ -257,6 +259,17 @@ public final class DatasetExpansionChain {
     }
 
     /**
+     * How many rows the query needs from an expansion that is a child of {@code parent}, or that is the top of the plan when
+     * {@code parent} is {@code null}. The coordinator's check and the data node's rule both count through this, so for the
+     * same plan they need the same rows from the expansion.
+     *
+     * @param stepOf classifies {@code parent}, such as {@link #step(LogicalPlan)}
+     */
+    public static <P extends QueryPlan<?>> long rowsNeededUnder(@Nullable P parent, Function<? super P, Step> stepOf) {
+        return rowsNeededAbove(parent == null ? null : stepOf.apply(parent));
+    }
+
+    /**
      * Walks down from an expansion of {@code column} to the dataset. Returns why the expansion cannot move into the dataset's
      * scan, or {@code null} when it can. When the walk reaches the dataset, a clash with the dataset's column names wins.
      * Otherwise the first command that blocks the move gives the reason.
@@ -311,21 +324,17 @@ public final class DatasetExpansionChain {
     }
 
     /**
-     * Refuses every expansion of a dataset's column in {@code plan}, the optimized plan. When something in the plan keeps an
-     * expansion from moving into the dataset's scan, the failure says why. Otherwise it says that dataset expansion is not
-     * supported yet.
-     * <p>
-     * The rows the query needs come from a limit just above each expansion, so this checks the whole plan, not one node. It
-     * runs only on the coordinator: a data node's plan is the coordinator's plan, optimized again.
+     * The check behind {@link DatasetNestedExpand#checkCanMoveIntoScan}. It finds each expansion in {@code plan} and refuses
+     * it, with the reason {@link #check} gives when there is one.
      */
     public static void checkCanMoveIntoScan(LogicalPlan plan, Failures failures) {
         if (plan instanceof DatasetNestedExpand expand) {
-            refuse(expand, rowsNeededAbove(null), failures);
+            refuse(expand, DatasetExpansionChain.<LogicalPlan>rowsNeededUnder(null, DatasetExpansionChain::step), failures);
         }
         plan.forEachDown(parent -> {
             for (LogicalPlan child : parent.children()) {
                 if (child instanceof DatasetNestedExpand expand) {
-                    refuse(expand, rowsNeededAbove(step(parent)), failures);
+                    refuse(expand, rowsNeededUnder(parent, DatasetExpansionChain::step), failures);
                 }
             }
         });

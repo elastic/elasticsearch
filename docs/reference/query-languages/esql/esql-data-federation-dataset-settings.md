@@ -75,11 +75,11 @@ $$$partition-path$$$
 :   A template that names partition columns for paths that don't use `key=value` directories.
 
     - **Default:** None
-    - **Valid values:** A path template that uses `{column}` placeholders, for example `{year}/{month}`
-    - **Conflicts with:** `partition_detection` set to `hive` or `none`
+    - **Valid values:** A path template that uses `{column}` placeholders, for example `{year}/{month}` or `dt={year}-{month}-{day}`
+    - **Conflicts with:** `partition_detection` set to `hive` or `none` (`auto` rejects composite segments that combine text and placeholders in one segment)
     - **Related:** `partition_detection`, `partition_spec`
 
-    Each placeholder labels one path segment. For example, `{year}/{month}` extracts `year` and `month` columns from a two-level path. The default `partition_detection` of `auto` reads Hive directory names first and uses the template for other paths. For placeholder syntax, refer to [define partition paths](esql-data-federation-patterns.md#define-partition-paths).
+    Each whole-segment placeholder labels one path segment; when `partition_detection` is `template`, a segment can also combine literal text and multiple placeholders (such as `dt={year}-{month}-{day}` or `{year}{month}{day}`). For example, `{year}/{month}` extracts `year` and `month` columns from a two-level path. The default `partition_detection` of `auto` reads Hive directory names first and uses whole-segment `partition_path` templates for other paths; any template with a composite segment (pure composite or mixed whole-segment and composite) stays on legacy Hive detection under `auto`, so changing a stored dataset from `auto` to `template` flips its partition schema from Hive keys (such as `dt`) to the template's columns. Upgrading a dataset already stored with `partition_detection` set to `template` and embedded placeholders (either pure composite like `dt={year}-{month}-{day}` or mixed like `{region}/dt={year}-{month}`) also changes its partition schema: previously those embedded-placeholder segments were treated as literal directory names, whereas after upgrade they parse into the segment's partition columns. For placeholder syntax, refer to [define partition paths](esql-data-federation-patterns.md#define-partition-paths).
 
 $$$partition-spec$$$
 

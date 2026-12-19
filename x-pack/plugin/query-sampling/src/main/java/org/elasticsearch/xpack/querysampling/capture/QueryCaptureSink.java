@@ -33,6 +33,7 @@ import java.util.List;
 import java.util.Random;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.atomic.LongAdder;
 import java.util.function.LongSupplier;
 import java.util.function.Predicate;
@@ -69,16 +70,27 @@ public final class QueryCaptureSink extends QuerySink<QueryCaptureContext> {
     private final Predicate<CapturedSearch> handoff;
     private final Supplier<Random> random;
     private volatile boolean enabled;
-    private volatile double captureRate;
+    private final CaptureRate captureRate = new CaptureRate(0, 0);
     private final LongSupplier millis;
+    private final AtomicReference<Mark> lastUpdate;
     private final AtomicLong lastWarning = new AtomicLong(NEVER);
+
+    // How often the capture rate is brought up to date with the traffic, by the searches themselves. Short, because the first
+    // search after a quiet spell, or after sampling is switched on, sees no traffic and raises the rate to that of a quiet node:
+    // on a busy node this is how long it stays there.
+    private static final long UPDATE_INTERVAL_MILLIS = TimeUnit.SECONDS.toMillis(1);
+
+    /** The number of kNN searches there had been when the capture rate was last brought up to date, and when. */
+    private record Mark(long knnSearches, long millis) {}
 
     private final LongAdder knnSearches = new LongAdder();
     private final LongAdder captured = new LongAdder();
 
     /**
      * @param handoff takes a capture and says whether it took it: it may drop one, for example when its queue is full
-     * @param millis  a clock in milliseconds, to log a failure to capture at most once a minute
+     * @param millis  a clock in milliseconds that is cheap to read: it is read by every kNN search, and a call to the system
+     *                clock costs far more than the rest of the sink when many threads make it at once, so the cached time
+     *                of the thread pool is the one to give
      */
     public QueryCaptureSink(ClusterSettings clusterSettings, Predicate<CapturedSearch> handoff, LongSupplier millis) {
         this(clusterSettings, handoff, millis, Randomness::get);
@@ -95,8 +107,30 @@ public final class QueryCaptureSink extends QuerySink<QueryCaptureContext> {
         this.handoff = handoff;
         this.random = random;
         this.millis = millis;
+        this.lastUpdate = new AtomicReference<>(new Mark(0, millis.getAsLong()));
         clusterSettings.initializeAndWatch(QuerySamplingSettings.ENABLED, value -> this.enabled = value);
-        clusterSettings.initializeAndWatch(QuerySamplingSettings.CAPTURE_RATE, value -> this.captureRate = value);
+        clusterSettings.initializeAndWatch(QuerySamplingSettings.CAPTURE_RATE, captureRate::baseRate);
+        clusterSettings.initializeAndWatch(QuerySamplingSettings.MIN_CAPTURES_PER_HOUR, captureRate::minPerHour);
+    }
+
+    /**
+     * Brings the capture rate up to date with the traffic once an interval has passed. The searches do it, so a node
+     * without kNN searches does nothing, and the one that finds it due does it for all: the others go on.
+     */
+    private void updateRateIfDue() {
+        Mark last = lastUpdate.get();
+        long now = millis.getAsLong();
+        if (now - last.millis() < UPDATE_INTERVAL_MILLIS) {
+            return;
+        }
+        long total = knnSearches.sum();
+        if (lastUpdate.compareAndSet(last, new Mark(total, now))) {
+            captureRate.observe(total - last.knnSearches(), (now - last.millis()) / 1000.0);
+        }
+    }
+
+    public double effectiveCaptureRate() {
+        return captureRate.effective();
     }
 
     @Override
@@ -128,8 +162,9 @@ public final class QueryCaptureSink extends QuerySink<QueryCaptureContext> {
             return;
         }
         knnSearches.increment();
+        updateRateIfDue();
         // read once: the draw and the rate recorded with the search must be the same value
-        double rate = captureRate;
+        double rate = captureRate.effective();
         if (random.get().nextDouble() >= rate) {
             return;
         }

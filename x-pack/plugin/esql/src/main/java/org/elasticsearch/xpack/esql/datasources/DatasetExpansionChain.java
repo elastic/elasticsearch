@@ -110,6 +110,11 @@ public final class DatasetExpansionChain {
          * Keeps the first {@code rows} rows. It is allowed when it keeps at least the rows needed above it. Without a sort it
          * may keep any rows, so expanding the rows it keeps is as good an answer as any. This does not rely on each file row
          * giving an element row, which is false under {@code skip_row}.
+         * <p>
+         * The refusal names the limit by the rows it keeps, not by its source text. The optimizer's
+         * {@code PushDownAndCombineLimits} copies the limit after an expansion to below it, and lowers that copy to the rows of
+         * a smaller limit further down. The copy keeps the source text of the limit after the expansion, so its text would
+         * name a limit that is not in the way.
          */
         record KeepsFirst(int rows) implements MayStop {
             /** A smaller limit chooses which rows are expanded. */
@@ -124,7 +129,7 @@ public final class DatasetExpansionChain {
                     expansion,
                     "[{}] cannot run before [{}] on a dataset unless a LIMIT of at most {} comes right after the expansion, "
                         + "with no WHERE between the two limits",
-                    text(command),
+                    "LIMIT " + rows,
                     expansion.sourceText(),
                     rows
                 );
@@ -213,8 +218,8 @@ public final class DatasetExpansionChain {
     }
 
     /**
-     * How many of the expansion's rows the query needs, given the command right above the expansion, or {@code null} when
-     * nothing is above it. Only a limit there bounds them; any rows will do.
+     * How many of the expansion's rows the query needs, given the command right above the expansion. {@code above} is null
+     * when nothing is above it. Only a limit there bounds them; any rows will do.
      */
     public static long rowsNeededAbove(@Nullable Step above) {
         return above instanceof Step.KeepsFirst limit ? limit.rows() : ALL_ROWS;
@@ -339,7 +344,7 @@ public final class DatasetExpansionChain {
                 );
             }
         }
-        String taken = columnNamed(inFile, dataset.schema(), renames, field.name());
+        String taken = otherColumnNamedInFile(inFile, dataset.schema(), renames, field.name());
         if (taken != null) {
             return fail(
                 expansion,
@@ -368,11 +373,14 @@ public final class DatasetExpansionChain {
         return null;
     }
 
-    /** Returns a column other than {@code except} whose name, as given or in the file, is {@code name}, or {@code null}. */
+    /**
+     * Returns a column other than {@code except} whose name in the file is {@code nameInFile}, or {@code null}. Only names in
+     * the file count: the scan finds the column to expand by its name in the file, and never looks it up by a name in the query.
+     */
     @Nullable
-    private static String columnNamed(String name, Iterable<String> schema, Map<String, String> renames, @Nullable String except) {
+    private static String otherColumnNamedInFile(String nameInFile, Iterable<String> schema, Map<String, String> renames, String except) {
         for (String column : schema) {
-            if (column.equals(except) == false && (name.equals(column) || name.equals(PhysicalNames.translate(column, renames)))) {
+            if (column.equals(except) == false && nameInFile.equals(PhysicalNames.translate(column, renames))) {
                 return column;
             }
         }

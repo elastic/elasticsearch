@@ -1,0 +1,1 @@
+FROM ds | NESTED_EXPAND items | WHERE id == "1" | KEEP id, items.sku

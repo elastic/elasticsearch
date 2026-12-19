@@ -126,3 +126,919 @@ id:keyword | items.sku:keyword
 3          | c
 2          | null
 ;
+
+datasetLimitZeroBeforeExpand
+required_capability: dataset_in_from_command
+required_capability: nested_expand
+required_capability: nested_expand_dataset
+required_capability: nested_expand_of_no_rows
+dataset: nested_orders_ds: "{{nested_orders}}"
+
+FROM nested_orders_ds
+| LIMIT 0
+| NESTED_EXPAND items
+| KEEP id, items.sku
+;
+
+id:keyword | items.sku:keyword
+;
+
+datasetFilterOnParentAfterExpand
+required_capability: dataset_in_from_command
+required_capability: nested_expand
+required_capability: nested_expand_dataset
+dataset: nested_orders_ds: "{{nested_orders}}"
+
+FROM nested_orders_ds
+| NESTED_EXPAND items
+| WHERE id == "1"
+| KEEP id, items.sku
+| SORT items.sku
+;
+
+id:keyword | items.sku:keyword
+1          | a
+1          | b
+;
+
+datasetEvalOnChild
+required_capability: dataset_in_from_command
+required_capability: nested_expand
+required_capability: nested_expand_dataset
+dataset: nested_orders_ds: "{{nested_orders}}"
+
+FROM nested_orders_ds
+| NESTED_EXPAND items
+| EVAL total = items.qty * 10
+| KEEP id, total
+| SORT id, total
+;
+
+id:keyword | total:long
+1          | 10
+1          | 20
+2          | null
+3          | 50
+;
+
+datasetRenameParentBeforeExpand
+required_capability: dataset_in_from_command
+required_capability: nested_expand
+required_capability: nested_expand_dataset
+dataset: nested_orders_ds: "{{nested_orders}}"
+
+FROM nested_orders_ds
+| RENAME id AS order
+| NESTED_EXPAND items
+| KEEP order, items.sku, items.qty
+| SORT order, items.sku
+;
+
+order:keyword | items.sku:keyword | items.qty:long
+1             | a                 | 1
+1             | b                 | 2
+2             | null              | null
+3             | c                 | 5
+;
+
+datasetRenameParentAfterExpand
+required_capability: dataset_in_from_command
+required_capability: nested_expand
+required_capability: nested_expand_dataset
+dataset: nested_orders_ds: "{{nested_orders}}"
+
+FROM nested_orders_ds
+| NESTED_EXPAND items
+| RENAME id AS order
+| KEEP order, items.sku, items.qty
+| SORT order, items.sku
+;
+
+order:keyword | items.sku:keyword | items.qty:long
+1             | a                 | 1
+1             | b                 | 2
+2             | null              | null
+3             | c                 | 5
+;
+
+datasetDropParentBeforeExpand
+required_capability: dataset_in_from_command
+required_capability: nested_expand
+required_capability: nested_expand_dataset
+dataset: nested_orders_ds: "{{nested_orders}}"
+
+FROM nested_orders_ds
+| DROP id, events
+| NESTED_EXPAND items
+| SORT items.sku NULLS LAST
+;
+
+items.qty:long | items.sku:keyword
+1              | a
+2              | b
+5              | c
+null           | null
+;
+
+datasetFilterOnParentRenamedBeforeExpand
+required_capability: dataset_in_from_command
+required_capability: nested_expand
+required_capability: nested_expand_dataset
+dataset: nested_orders_ds: "{{nested_orders}}"
+
+FROM nested_orders_ds
+| RENAME id AS order
+| NESTED_EXPAND items
+| WHERE order == "1"
+| KEEP order, items.sku
+| SORT items.sku
+;
+
+order:keyword | items.sku:keyword
+1             | a
+1             | b
+;
+
+datasetEvalOnParentBeforeExpand
+required_capability: dataset_in_from_command
+required_capability: nested_expand
+required_capability: nested_expand_dataset
+dataset: nested_orders_ds: "{{nested_orders}}"
+
+FROM nested_orders_ds
+| EVAL label = CONCAT("order-", id)
+| NESTED_EXPAND items
+| KEEP label, items.sku
+| SORT label, items.sku
+;
+
+label:keyword | items.sku:keyword
+order-1       | a
+order-1       | b
+order-2       | null
+order-3       | c
+;
+
+datasetStatsByParentRenamedBeforeExpand
+required_capability: dataset_in_from_command
+required_capability: nested_expand
+required_capability: nested_expand_dataset
+dataset: nested_orders_ds: "{{nested_orders}}"
+
+FROM nested_orders_ds
+| RENAME id AS order
+| NESTED_EXPAND items
+| STATS rows = COUNT(*), skus = COUNT(items.sku) BY order
+| SORT order
+;
+
+rows:long | skus:long | order:keyword
+2         | 2         | 1
+1         | 0         | 2
+1         | 1         | 3
+;
+
+// The other list stays as an unsupported column, which the index hides. The children come last, in name order.
+datasetExpandWithoutKeep
+required_capability: dataset_in_from_command
+required_capability: nested_expand
+required_capability: nested_expand_dataset
+dataset: nested_orders_ds: "{{nested_orders}}"
+
+FROM nested_orders_ds
+| NESTED_EXPAND items
+| SORT id, items.sku
+;
+
+id:keyword | events:unsupported | items.qty:long | items.sku:keyword
+1          | null               | 1              | a
+1          | null               | 2              | b
+2          | null               | null           | null
+3          | null               | 5              | c
+;
+
+datasetExpandInForkBranches
+required_capability: dataset_in_from_command
+required_capability: nested_expand
+required_capability: nested_expand_dataset
+required_capability: fork_v9
+dataset: nested_orders_ds: "{{nested_orders}}"
+
+FROM nested_orders_ds
+| FORK (NESTED_EXPAND items | WHERE items.qty > 1) (NESTED_EXPAND items | WHERE items.qty <= 1)
+| KEEP _fork, id, items.sku
+| SORT _fork, id, items.sku
+;
+
+_fork:keyword | id:keyword | items.sku:keyword
+fork1         | 1          | b
+fork1         | 3          | c
+fork2         | 1          | a
+;
+
+datasetExpandInSubquery
+required_capability: dataset_in_from_command
+required_capability: nested_expand
+required_capability: nested_expand_dataset
+required_capability: subquery_in_from_command
+dataset: nested_orders_ds: "{{nested_orders}}"
+
+FROM nested_orders_ds, (FROM nested_orders_ds | NESTED_EXPAND items | KEEP id, items.sku)
+| KEEP id, items.sku
+| SORT id, items.sku
+;
+
+id:keyword | items.sku:keyword
+1          | a
+1          | b
+1          | null
+2          | null
+2          | null
+3          | c
+3          | null
+;
+
+datasetExpandInSubqueryWithoutKeep
+required_capability: dataset_in_from_command
+required_capability: nested_expand
+required_capability: nested_expand_dataset
+required_capability: subquery_in_from_command
+dataset: nested_orders_ds: "{{nested_orders}}"
+
+FROM nested_orders_ds, (FROM nested_orders_ds | NESTED_EXPAND items)
+| STATS rows = COUNT(*), skus = COUNT(items.sku), qty = SUM(items.qty)
+;
+
+rows:long | skus:long | qty:long
+7         | 3         | 8
+;
+
+datasetExpandInTwoSubqueries
+required_capability: dataset_in_from_command
+required_capability: nested_expand
+required_capability: nested_expand_dataset
+required_capability: subquery_in_from_command
+dataset: nested_orders_ds: "{{nested_orders}}"
+
+FROM (FROM nested_orders_ds | NESTED_EXPAND items), (FROM nested_orders_ds | WHERE id == "3" | NESTED_EXPAND items)
+| KEEP id, items.sku
+| SORT id, items.sku
+;
+
+id:keyword | items.sku:keyword
+1          | a
+1          | b
+2          | null
+3          | c
+3          | c
+;
+
+// events.start is long here: the fixture writes whole numbers as INT64. The index maps it as integer.
+datasetExpandOtherList
+required_capability: dataset_in_from_command
+required_capability: nested_expand
+required_capability: nested_expand_dataset
+dataset: nested_orders_ds: "{{nested_orders}}"
+
+FROM nested_orders_ds
+| NESTED_EXPAND events
+| KEEP id, events.start
+| SORT id, events.start
+;
+
+id:keyword | events.start:long
+1          | 10
+2          | null
+3          | 30
+3          | 31
+;
+
+datasetLimitInsideExpansion
+required_capability: dataset_in_from_command
+required_capability: nested_expand
+required_capability: nested_expand_dataset
+dataset: nested_orders_ds: "{{nested_orders}}"
+
+FROM nested_orders_ds
+| NESTED_EXPAND items
+| LIMIT 3
+| STATS c = COUNT(*)
+;
+
+c:long
+3
+;
+
+datasetLimitAboveExpansion
+required_capability: dataset_in_from_command
+required_capability: nested_expand
+required_capability: nested_expand_dataset
+dataset: nested_orders_ds: "{{nested_orders}}"
+
+FROM nested_orders_ds
+| NESTED_EXPAND items
+| LIMIT 100
+| STATS c = COUNT(*)
+;
+
+c:long
+4
+;
+
+datasetLimitZeroAfterExpand
+required_capability: dataset_in_from_command
+required_capability: nested_expand
+required_capability: nested_expand_dataset
+required_capability: nested_expand_of_no_rows
+dataset: nested_orders_ds: "{{nested_orders}}"
+
+FROM nested_orders_ds
+| NESTED_EXPAND items
+| LIMIT 0
+| KEEP id
+;
+
+id:keyword
+;
+
+datasetLimitBeforeAndAfterExpand
+required_capability: dataset_in_from_command
+required_capability: nested_expand
+required_capability: nested_expand_dataset
+dataset: nested_orders_ds: "{{nested_orders}}"
+
+FROM nested_orders_ds
+| LIMIT 10
+| NESTED_EXPAND items
+| LIMIT 10
+| STATS c = COUNT(*)
+;
+
+c:long
+4
+;
+
+datasetAggregatesOfChild
+required_capability: dataset_in_from_command
+required_capability: nested_expand
+required_capability: nested_expand_dataset
+dataset: nested_orders_ds: "{{nested_orders}}"
+
+FROM nested_orders_ds
+| NESTED_EXPAND items
+| STATS s = SUM(items.qty), mn = MIN(items.qty), mx = MAX(items.qty), a = AVG(items.qty), c = COUNT(items.qty)
+;
+
+s:long | mn:long | mx:long | a:double           | c:long
+8      | 1       | 5       | 2.6666666666666665 | 3
+;
+
+// COUNT(id) counts element rows: 4. Counting file rows would give 3.
+datasetAggregatesOfParent
+required_capability: dataset_in_from_command
+required_capability: nested_expand
+required_capability: nested_expand_dataset
+dataset: nested_orders_ds: "{{nested_orders}}"
+
+FROM nested_orders_ds
+| NESTED_EXPAND items
+| STATS mn = MIN(id), mx = MAX(id), d = COUNT_DISTINCT(id), c = COUNT(id)
+;
+
+mn:keyword | mx:keyword | d:long | c:long
+1          | 3          | 3      | 4
+;
+
+datasetCountByChild
+required_capability: dataset_in_from_command
+required_capability: nested_expand
+required_capability: nested_expand_dataset
+dataset: nested_orders_ds: "{{nested_orders}}"
+
+FROM nested_orders_ds
+| NESTED_EXPAND items
+| STATS c = COUNT(*) BY items.sku
+| SORT items.sku NULLS LAST
+;
+
+c:long | items.sku:keyword
+1      | a
+1      | b
+1      | c
+1      | null
+;
+
+datasetValuesOfChildByParent
+required_capability: dataset_in_from_command
+required_capability: nested_expand
+required_capability: nested_expand_dataset
+dataset: nested_orders_ds: "{{nested_orders}}"
+
+FROM nested_orders_ds
+| NESTED_EXPAND items
+| STATS v = MV_SORT(VALUES(items.sku)) BY id
+| SORT id
+;
+
+v:keyword | id:keyword
+[a, b]    | 1
+null      | 2
+c         | 3
+;
+
+datasetChildIsNull
+required_capability: dataset_in_from_command
+required_capability: nested_expand
+required_capability: nested_expand_dataset
+dataset: nested_orders_ds: "{{nested_orders}}"
+
+FROM nested_orders_ds
+| NESTED_EXPAND items
+| WHERE items.sku IS NULL
+| KEEP id
+;
+
+id:keyword
+2
+;
+
+datasetChildIsNotNull
+required_capability: dataset_in_from_command
+required_capability: nested_expand
+required_capability: nested_expand_dataset
+dataset: nested_orders_ds: "{{nested_orders}}"
+
+FROM nested_orders_ds
+| NESTED_EXPAND items
+| WHERE items.sku IS NOT NULL
+| STATS c = COUNT(*)
+;
+
+c:long
+3
+;
+
+datasetFilterParentAndChild
+required_capability: dataset_in_from_command
+required_capability: nested_expand
+required_capability: nested_expand_dataset
+dataset: nested_orders_ds: "{{nested_orders}}"
+
+FROM nested_orders_ds
+| NESTED_EXPAND items
+| WHERE id != "2" AND items.qty >= 2
+| KEEP id, items.sku
+| SORT id
+;
+
+id:keyword | items.sku:keyword
+1          | b
+3          | c
+;
+
+datasetFilterParentOrChild
+required_capability: dataset_in_from_command
+required_capability: nested_expand
+required_capability: nested_expand_dataset
+dataset: nested_orders_ds: "{{nested_orders}}"
+
+FROM nested_orders_ds
+| NESTED_EXPAND items
+| WHERE id == "2" OR items.qty == 1
+| KEEP id, items.sku
+| SORT id
+;
+
+id:keyword | items.sku:keyword
+1          | a
+2          | null
+;
+
+datasetFilterParentBeforeChildAfter
+required_capability: dataset_in_from_command
+required_capability: nested_expand
+required_capability: nested_expand_dataset
+dataset: nested_orders_ds: "{{nested_orders}}"
+
+FROM nested_orders_ds
+| WHERE id IN ("1", "3")
+| NESTED_EXPAND items
+| WHERE items.qty > 1
+| STATS c = COUNT(*)
+;
+
+c:long
+2
+;
+
+datasetEvalOverParentAndChild
+required_capability: dataset_in_from_command
+required_capability: nested_expand
+required_capability: nested_expand_dataset
+dataset: nested_orders_ds: "{{nested_orders}}"
+
+FROM nested_orders_ds
+| NESTED_EXPAND items
+| EVAL label = CONCAT(id, "-", items.sku), dbl = items.qty * 2
+| KEEP label, dbl
+| SORT label NULLS LAST
+;
+
+label:keyword | dbl:long
+1-a           | 2
+1-b           | 4
+3-c           | 10
+null          | null
+;
+
+datasetRenameChild
+required_capability: dataset_in_from_command
+required_capability: nested_expand
+required_capability: nested_expand_dataset
+dataset: nested_orders_ds: "{{nested_orders}}"
+
+FROM nested_orders_ds
+| NESTED_EXPAND items
+| RENAME items.sku AS sku
+| WHERE sku == "b"
+| KEEP id, sku
+;
+
+id:keyword | sku:keyword
+1          | b
+;
+
+datasetDropChildAndOtherList
+required_capability: dataset_in_from_command
+required_capability: nested_expand
+required_capability: nested_expand_dataset
+dataset: nested_orders_ds: "{{nested_orders}}"
+
+FROM nested_orders_ds
+| NESTED_EXPAND items
+| DROP items.qty, events
+| SORT id, items.sku
+;
+
+id:keyword | items.sku:keyword
+1          | a
+1          | b
+2          | null
+3          | c
+;
+
+datasetKeepOnlyChild
+required_capability: dataset_in_from_command
+required_capability: nested_expand
+required_capability: nested_expand_dataset
+dataset: nested_orders_ds: "{{nested_orders}}"
+
+FROM nested_orders_ds
+| NESTED_EXPAND items
+| KEEP items.qty
+| SORT items.qty NULLS LAST
+;
+
+items.qty:long
+1
+2
+5
+null
+;
+
+datasetSortChildNullsFirst
+required_capability: dataset_in_from_command
+required_capability: nested_expand
+required_capability: nested_expand_dataset
+dataset: nested_orders_ds: "{{nested_orders}}"
+
+FROM nested_orders_ds
+| NESTED_EXPAND items
+| SORT items.qty ASC NULLS FIRST
+| KEEP id, items.qty
+;
+
+id:keyword | items.qty:long
+2          | null
+1          | 1
+1          | 2
+3          | 5
+;
+
+datasetSortParentAndChildDesc
+required_capability: dataset_in_from_command
+required_capability: nested_expand
+required_capability: nested_expand_dataset
+dataset: nested_orders_ds: "{{nested_orders}}"
+
+FROM nested_orders_ds
+| NESTED_EXPAND items
+| SORT id DESC, items.qty DESC NULLS LAST
+| KEEP id, items.qty
+;
+
+id:keyword | items.qty:long
+3          | 5
+2          | null
+1          | 2
+1          | 1
+;
+
+datasetLimitOneInsideFirstRow
+required_capability: dataset_in_from_command
+required_capability: nested_expand
+required_capability: nested_expand_dataset
+dataset: nested_orders_ds: "{{nested_orders}}"
+
+FROM nested_orders_ds
+| NESTED_EXPAND items
+| SORT id, items.sku
+| LIMIT 1
+| KEEP id, items.sku
+;
+
+id:keyword | items.sku:keyword
+1          | a
+;
+
+datasetInlineStatsAfterExpand
+required_capability: dataset_in_from_command
+required_capability: nested_expand
+required_capability: nested_expand_dataset
+required_capability: inline_stats
+dataset: nested_orders_ds: "{{nested_orders}}"
+
+FROM nested_orders_ds
+| NESTED_EXPAND items
+| INLINE STATS c = COUNT(*) BY id
+| KEEP id, items.sku, c
+| SORT id, items.sku
+;
+
+id:keyword | items.sku:keyword | c:long
+1          | a                 | 2
+1          | b                 | 2
+2          | null              | 1
+3          | c                 | 1
+;
+
+datasetMvExpandAfterExpand
+required_capability: dataset_in_from_command
+required_capability: nested_expand
+required_capability: nested_expand_dataset
+dataset: nested_orders_ds: "{{nested_orders}}"
+
+FROM nested_orders_ds
+| NESTED_EXPAND items
+| EVAL t = MV_APPEND(id, "z")
+| MV_EXPAND t
+| STATS c = COUNT(*)
+;
+
+c:long
+8
+;
+
+datasetWhereFalseAfterExpand
+required_capability: dataset_in_from_command
+required_capability: nested_expand
+required_capability: nested_expand_dataset
+required_capability: nested_expand_of_no_rows
+dataset: nested_orders_ds: "{{nested_orders}}"
+
+FROM nested_orders_ds
+| NESTED_EXPAND items
+| WHERE false
+| KEEP id
+;
+
+id:keyword
+;
+
+datasetKeepListBeforeExpand
+required_capability: dataset_in_from_command
+required_capability: nested_expand
+required_capability: nested_expand_dataset
+dataset: nested_orders_ds: "{{nested_orders}}"
+
+FROM nested_orders_ds
+| KEEP items, id
+| NESTED_EXPAND items
+| KEEP id, items.qty
+| SORT id, items.qty
+;
+
+id:keyword | items.qty:long
+1          | 1
+1          | 2
+2          | null
+3          | 5
+;
+
+datasetRenameListBeforeExpand
+required_capability: dataset_in_from_command
+required_capability: nested_expand
+required_capability: nested_expand_dataset
+dataset: nested_orders_ds: "{{nested_orders}}"
+
+FROM nested_orders_ds
+| RENAME items AS i
+| NESTED_EXPAND i
+| KEEP id, i.sku
+| SORT id, i.sku
+;
+
+id:keyword | i.sku:keyword
+1          | a
+1          | b
+2          | null
+3          | c
+;
+
+datasetLookupJoinAfterExpand
+required_capability: dataset_in_from_command
+required_capability: nested_expand
+required_capability: nested_expand_dataset
+required_capability: join_lookup_v12
+dataset: nested_notes_ds: "{{nested_notes}}"
+
+FROM nested_notes_ds
+| EVAL language_code = rank
+| NESTED_EXPAND items
+| LOOKUP JOIN languages_lookup ON language_code
+| KEEP id, items.tag, language_name
+| SORT id, items.tag
+;
+
+id:keyword | items.tag:keyword | language_name:keyword
+a          | x1                | English
+a          | y                 | English
+b          | x2                | French
+c          | null              | null
+d          | x1                | English
+;
+
+datasetMatchOnKeywordChild
+required_capability: dataset_in_from_command
+required_capability: nested_expand
+required_capability: nested_expand_dataset
+dataset: nested_notes_ds: "{{nested_notes}}"
+
+FROM nested_notes_ds
+| NESTED_EXPAND items
+| WHERE MATCH(items.tag, "x1")
+| KEEP id, items.tag
+| SORT id
+;
+
+id:keyword | items.tag:keyword
+a          | x1
+d          | x1
+;
+
+datasetStatsByChildTag
+required_capability: dataset_in_from_command
+required_capability: nested_expand
+required_capability: nested_expand_dataset
+dataset: nested_notes_ds: "{{nested_notes}}"
+
+FROM nested_notes_ds
+| NESTED_EXPAND items
+| STATS c = COUNT(*), q = SUM(items.qty) BY items.tag
+| SORT items.tag NULLS LAST
+;
+
+c:long | q:long | items.tag:keyword
+2      | 2      | x1
+1      | 2      | x2
+1      | 2      | y
+1      | null   | null
+;
+
+// The fixture writes flag as a string: the generator only writes whole numbers and strings.
+datasetFilterOnStringFlag
+required_capability: dataset_in_from_command
+required_capability: nested_expand
+required_capability: nested_expand_dataset
+dataset: nested_notes_ds: "{{nested_notes}}"
+
+FROM nested_notes_ds
+| NESTED_EXPAND items
+| WHERE items.flag == "true"
+| KEEP id
+| SORT id
+;
+
+id:keyword
+a
+b
+;
+
+datasetFilterParentIntegerBeforeExpand
+required_capability: dataset_in_from_command
+required_capability: nested_expand
+required_capability: nested_expand_dataset
+dataset: nested_notes_ds: "{{nested_notes}}"
+
+FROM nested_notes_ds
+| WHERE rank == 1
+| NESTED_EXPAND items
+| STATS c = COUNT(*)
+;
+
+c:long
+3
+;
+
+datasetCountsWithNullChildren
+required_capability: dataset_in_from_command
+required_capability: nested_expand
+required_capability: nested_expand_dataset
+dataset: nested_any_nulls_ds: "{{nested_any_nulls}}"
+
+FROM nested_any_nulls_ds
+| NESTED_EXPAND items
+| STATS rows = COUNT(*), skus = COUNT(items.sku), qtys = COUNT(items.qty), s = SUM(items.qty)
+;
+
+rows:long | skus:long | qtys:long | s:long
+12        | 10        | 6         | 15
+;
+
+datasetCountsWithNullChildrenById
+required_capability: dataset_in_from_command
+required_capability: nested_expand
+required_capability: nested_expand_dataset
+dataset: nested_any_nulls_ds: "{{nested_any_nulls}}"
+
+FROM nested_any_nulls_ds
+| NESTED_EXPAND items
+| STATS rows = COUNT(*), q = COUNT(items.qty) BY id
+| SORT id
+;
+
+rows:long | q:long | id:keyword
+2         | 2      | 1
+2         | 1      | 2
+2         | 0      | 3
+2         | 1      | 4
+2         | 2      | 5
+1         | 0      | 6
+1         | 0      | 7
+;
+
+datasetNullFieldInPresentElement
+required_capability: dataset_in_from_command
+required_capability: nested_expand
+required_capability: nested_expand_dataset
+dataset: nested_any_nulls_ds: "{{nested_any_nulls}}"
+
+FROM nested_any_nulls_ds
+| NESTED_EXPAND items
+| WHERE items.qty IS NULL AND items.sku IS NOT NULL
+| STATS c = COUNT(*) BY id
+| SORT id
+;
+
+c:long | id:keyword
+1      | 2
+2      | 3
+1      | 4
+;
+
+datasetNullAndEmptyListRows
+required_capability: dataset_in_from_command
+required_capability: nested_expand
+required_capability: nested_expand_dataset
+dataset: nested_any_nulls_ds: "{{nested_any_nulls}}"
+
+FROM nested_any_nulls_ds
+| NESTED_EXPAND items
+| WHERE items.sku IS NULL
+| KEEP id
+| SORT id
+;
+
+id:keyword
+6
+7
+;
+
+datasetTopNOnChildWithNulls
+required_capability: dataset_in_from_command
+required_capability: nested_expand
+required_capability: nested_expand_dataset
+dataset: nested_any_nulls_ds: "{{nested_any_nulls}}"
+
+FROM nested_any_nulls_ds
+| NESTED_EXPAND items
+| SORT items.qty DESC NULLS LAST, id
+| LIMIT 3
+| KEEP id, items.qty
+;
+
+id:keyword | items.qty:long
+1          | 5
+4          | 5
+5          | 2
+;

@@ -1,0 +1,1 @@
+FROM ds_renamed | NESTED_EXPAND line_items | KEEP line_items.qty

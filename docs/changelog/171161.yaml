@@ -1,0 +1,6 @@
+area: Machine Learning
+issues:
+ - 170350
+pr: 171161
+summary: Stop retrying single-document machine learning bulk requests that exceed the coordinating limit
+type: bug

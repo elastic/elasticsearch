@@ -9,36 +9,88 @@ Each driver advances through its assigned segment ranges in bounded windows. Wit
 ES|QL narrow the same set of documents. The source can then emit rows, count survivors or feed them to
 an existing aggregation operator. A field may be read again. Aggregation state can outlive the window.
 
-## Follow one query
+## What the plan must express
 
 ```esql
-FROM idx
-| EVAL x = a + b
-| WHERE x > 100
-| EVAL y = x * 2
-| STATS SUM(y) BY k
+FROM idx | EVAL x = a + b | WHERE x > 100 | EVAL y = x * 2 | STATS SUM(y) BY k
 ```
 
-In the incremental implementation, pushing the filter through `EVAL` can inline `a + b` in the filter and
-compute it again for surviving rows. The proposed plan makes the shared value explicit.
+The filter and `y` both need `x`. Inlining `a + b` into the filter can compute it twice for surviving
+rows. A **value dependency** lets both consumers share the result. A **selection dependency** tells the
+source to load `k` only for survivors. Even `COUNT(*)`, which reads no column, depends on that selection.
+
+## Follow a query from shard to result
+
+A retailer wants to rank regions by total losses. Consider paid orders that lost money and included
+at least one unit of SKU A sold below cost. Include an order if it had high priority or if the retailer
+absorbed part of the shipping cost.
+
+```esql
+FROM orders
+| WHERE status == "paid"
+    AND (priority == "high" OR shipping_cost > shipping_fee)
+    AND NESTED_ANY(items.sku == "A" AND items.unit_price < items.unit_cost)
+| EVAL loss = item_cost + shipping_cost - revenue
+| WHERE loss > 0
+| STATS order_count = COUNT(*), total_loss = SUM(loss) BY region
+| SORT total_loss DESC, region ASC
+| LIMIT 10
+```
+
+Each root document is an order. `items` is nested. All amounts are in cents. `item_cost` is the
+total cost of the order's items and `revenue` includes the shipping fee. The loss is for the whole order.
+Two matching items still contribute one order and one loss.
+
+**Target plan.** The drafts implement parts of this example on separate branches.
+[#168005](https://github.com/elastic/elasticsearch/pull/168005) still excludes nested predicates from
+its residual pass. [#168002](https://github.com/elastic/elasticsearch/pull/168002) adds nested filtering
+on top of [#169888](https://github.com/elastic/elasticsearch/pull/169888). Use this query to test the combined plan as the branches
+converge.
+
+### One possible shard plan
+
+Assume Lucene can answer the status check exactly. In this pseudocode, `Select` denotes the existing
+Lucene query and `S0` is `Selection.ALL` within its current window. The nested filter binds its fields
+in a separate child batch.
 
 ```text
-S0  = Select(match_all)
-a   = Load(a, S0)
-b   = Load(b, S0)
-x   = Compute(a + b, S0)
-S1  = Filter(x > 100, S0)
-y   = Compute(x * 2, S1)
-k   = Load(k, S1)
-out = Aggregate(S1, SUM(y) BY k)
+S0   = Select(status == "paid")
+       Load(priority, S0)
+       Load(shipping_cost, S0)
+       Load(shipping_fee, S0)
+S1   = Filter(priority == "high" OR shipping_cost > shipping_fee, S0)
+S2   = Filter(NESTED_ANY(items.sku == "A" AND items.unit_price < items.unit_cost), S1)
+       Load(item_cost, S2)
+       Load(revenue, S2)
+loss = Compute(item_cost + shipping_cost - revenue, S2)
+S3   = Filter(loss > 0, S2)
+       Load(region, S3)
+out  = Aggregate(S3, COUNT(*), SUM(loss) BY region)
 ```
 
-The examples use pseudocode. `Select` denotes the source's existing Lucene query. `S0` is
-`Selection.ALL` within the current candidate window. Only `Load`, `Compute` and `Filter` are stages.
+The source feeds the two aggregates from the same surviving orders. Grouped `COUNT(*)` belongs to
+`Aggregate` here. The specialized `Count` output is for an eligible ungrouped count alone. The rest
+of the physical plan merges partial results and ranks regions globally. `LIMIT 10` cannot stop a
+driver after ten orders or ten local groups.
 
-Two dependencies explain the plan. The **value** dependency lets the filter and `y` share `x`.
-The **selection** dependency ensures that only survivors need `k`. Even if the query ends with
-`STATS COUNT(*)`, which reads no column, the count still depends on `S1`.
+### Trace one window
+
+Suppose this shard can answer the priority test exactly in Lucene. Five paid orders enter the window.
+
+| Selection | Order IDs | What happened |
+| --- | --- | --- |
+| `S0` | 1, 2, 3, 4, 5 | Lucene selected paid orders. |
+| `S1` | 1, 3, 4, 5 | High priority admits 1 and 4. The shipping comparison runs on 2, 3 and 5 and admits 3 and 5. |
+| `S2` | 1, 3, 5 | Order 4 has SKU A and a below-cost item, but they are different children. Order 1 has two qualifying items. |
+| `S3` | 1, 3 | The three losses are 200, 500 and −400 cents respectively. Only positive losses survive. |
+
+The shipping comparison cached `shipping_cost` for **2, 3 and 5**. Computing `loss` needs the field
+for **1, 3 and 5**. The two sets even have the same size. Using the cached block by position would
+silently charge order 1 for order 2's shipping. The source must fetch the missing value or reload
+the field for `S2`.
+
+The filter and sum share the `loss` block. Only orders 1 and 3 need `region`. If both are in the
+West, this window contributes **2 orders and 700 cents** to that group.
 
 ## Who decides what
 
@@ -67,62 +119,45 @@ evaluation may suppress warnings for skipped documents. Fusion must never introd
 - For `WHERE p | LIMIT n`, early termination is safe once enough rows have passed every required filter.
   Moving that stop past a filter in `LIMIT n | WHERE p` changes the result. A per-driver limit requires
   a global limit above it. A limit on aggregate output generally says nothing about input rows.
-- [SourceCapabilities](SourceCapabilities.java) must establish a valid implementation on every participating
-  shard. For the initial predicate model, every accepted leaf has an evaluator fallback. The weakest
-  shard then sets the guaranteed support. Exact native execution can replace evaluation for a filter.
-  A candidate query must include every true document and be rechecked. A native-only operation would
-  require a separate capability decision.
+- Before removing a predicate from `FilterExec`, establish **where it is answered exactly**. The
+  implementation must see the right rows and values and preserve the truth outcomes its consumer needs.
+  Candidate pruning alone leaves a recheck obligation. The plan must identify who performs that recheck.
+- The planner checks [SourceCapabilities](SourceCapabilities.java) across the local shards. For ordinary
+  Lucene leaves with an evaluator fallback, the weakest shard sets the guaranteed support. A specialized
+  implementation such as a nested child pass must establish its own eligibility before fusion.
 - An unsupported operation stays above the source. Discovering a missing implementation after removing
   its operator is a planning error. I/O failures, cancellation and breaker trips follow normal cleanup.
 
 ## One current selection per window
 
-**Proposed validation rule.** Start with `current = S0`. Each top-level stage reads `current`.
-Only a filter advances it, producing a fresh selection containing a subset of the current documents.
+**Proposed validation rule.** Each batch has its own current selection. Start with `current = S0`.
+Each top-level stage reads `current`. Only a filter advances it, producing a fresh selection that
+contains a subset of the current documents.
 The output consumes the final `current`. Branches can fork and rejoin inside a filter. Branch selections
 never escape it.
 
-For the query above, `Count(S1, count, seen)` would count the survivors if it replaced the aggregation.
-`Count(S0, count, seen)` must be rejected. The illustrative validator currently checks whether a
-selection is known. It also needs to check that the requested selection is current.
+If the worked query ended in a standalone `STATS COUNT(*)`, `Count(S3, count, seen)` would be
+valid. `Count(S2, count, seen)` would incorrectly include order 5. The illustrative validator checks
+whether a selection is known. It also needs to check whether it is current.
 
-A value has one producer, before its first use. A computed value must cover every consumer. For example,
-`y` can read `x` by projecting the positions of `S1` into the block computed on `S0`. Compiling attributes
+A value has one producer, before its first use. A computed value must cover every consumer. The sum
+reads `loss` by projecting the positions of `S3` into the block computed on `S2`. Compiling attributes
 to integer slots preserves identity even when names collide. Cached blocks need explicit document coverage
 and position mapping within a window. Array identity alone cannot establish either.
 
 ### What a load promises
 
-Consider two shards where both can evaluate the predicate, but only one has an exact Lucene translation
-for `k == "x"`.
-
-```esql
-FROM idx | WHERE k == "x" OR a > b | STATS SUM(a)
-```
-
-```text
-S0  = Select(match_all)
-k   = Load(k, S0)
-a   = Load(a, S0)
-b   = Load(b, S0)
-S1  = Filter(Or(Leaf(k == "x", EVALUATED), Leaf(a > b, EVALUATED)), S0)
-out = Aggregate(S1, SUM(a))
-```
-
 **Proposed load contract.** A logical [Load](SourceStage.java) makes the field available on the named
 selection. The compiler may defer or fuse the physical read with its consumers when semantics permit.
-For example, an exact native branch can avoid reading the corresponding field into a block. The
-current stage documentation implies eager materialization and needs to reflect this distinction.
+The current stage documentation implies eager materialization and needs to reflect this distinction.
 
-| Shard | Execution |
-| --- | --- |
-| Exact translation for the first branch | Lucene accepts the matching documents. Evaluate `a > b` only on the rest, then reunite the survivors in document order. |
-| Neither branch translates exactly | Evaluate the original disjunction as one expression, as [#168134](https://github.com/elastic/elasticsearch/pull/168134) allows. |
+The same logical `OR` in the worked example can run differently on two shards under
+[#168134](https://github.com/elastic/elasticsearch/pull/168134).
 
-Suppose Lucene accepts document 1 and the evaluator reads `a` on documents 2 and 3, accepting 3.
-The sum needs `a` on **1 and 3**. The cached block for 2 and 3 is insufficient. The runtime may reload
-`a` for the survivors or fill the missing positions. It must never substitute a branch's partial block
-for a complete result.
+- With an exact native priority check, Lucene can accept high-priority orders without decoding
+  `priority`. The evaluator reads the shipping fields only for the remaining candidates.
+- If neither branch has an exact translation, the evaluator can run the original disjunction as a
+  single expression. Both shards must produce the same selection for the same input.
 
 ### Where true documents are insufficient
 
@@ -130,22 +165,27 @@ A filter retains only single-valued true results. For `NOT p`, it needs the fals
 A null remains null. Normalize safe cases such as `NOT (p OR q)` to `NOT p AND NOT q`, preserve
 single-value guards for negated native leaves and evaluate the whole expression otherwise.
 
-Nested predicates exercise the same boundary. In the following conceptual example both conditions must
-hold for **the same child**.
+### Nested predicates run in a child scope
 
-```esql
-FROM orders | WHERE NESTED_ANY(items.sku == "a" AND items.qty > items.price)
-```
+In [#168002](https://github.com/elastic/elasticsearch/pull/168002), `NestedAnyStage` runs ordinary
+pass stages in a separate child `Batch`. In the worked example, both conditions must hold for **the
+same child**. Lucene can select children matching the SKU and ES|QL evaluates the price comparison
+on those children. A match marks the parent and lets later windows skip its remaining children.
+Only the parent selection leaves the stage.
 
-A nested implementation can reuse the pass primitives over bounded child windows. It must map children
-to parents and reduce their results before narrowing the parent selection. A parent may span windows.
-A positive filter only needs a true witness. With no children, `ANY` is false and `NOT ANY` passes.
-With one null result and no true match, `ANY` is null and `NOT ANY` rejects the parent.
-This distinction belongs in the child-to-parent reduction. See [#168002](https://github.com/elastic/elasticsearch/pull/168002).
+For `WHERE NOT NESTED_ANY(...)`, a parent passes only if every child is definitely false. A parent with
+no children passes. A parent with one null result and no true match is rejected. The draft keeps the
+whole child predicate and uses `ExpressionStage.keepingUnknown` because pruning to true children would
+lose that distinction.
 
-Projecting `ANY` would return one nullable boolean per parent. Expanding children changes row
-cardinality and needs its own output contract. A key lookup on a `flattened` field stays a value
-on the parent selection.
+The logical [SourcePredicate](SourcePredicate.java) should retain the original predicate, nested path
+and child dependencies. The parent plan must not require a parent `Load` for a child field. The compiler
+can split the predicate into a native child query and a residual once it has established that both can
+run in the child scope. The residual alone cannot serve as a fallback for the original predicate.
+
+The draft handles eligible top-level conjuncts and their negations. A nested predicate inside `OR` or
+`EVAL` remains outside this optimization. Projecting `ANY` would require a nullable boolean per parent.
+Expanding children would change cardinality. A `flattened` key lookup stays on the parent selection.
 
 ## Output and lifetime
 
@@ -173,20 +213,35 @@ operator closes the pass on every exit path and accounts for scorer memory withi
 | [#168003](https://github.com/elastic/elasticsearch/pull/168003) | Count the final selection |
 | [#168004](https://github.com/elastic/elasticsearch/pull/168004) | Compute and carry values with explicit dependencies |
 | [#168005](https://github.com/elastic/elasticsearch/pull/168005) | Feed the final selection to existing aggregators |
+| [#168002](https://github.com/elastic/elasticsearch/pull/168002) | Evaluate a child predicate in its own batch and narrow the parent selection |
 
 1. **Establish a baseline.** Compare results and warnings with fusion enabled and disabled. Extend
    [#171154](https://github.com/elastic/elasticsearch/pull/171154) to record stage input and output, branch
    evaluations, loads, reuse, reloads, time and peak batch memory. Identify stages by index within a plan.
 2. **Introduce the minimal plan.** Replace the separate fields on `EsQueryExec` while preserving existing
    eligibility decisions. Test stale selections, missing inputs, repeated producers and output layouts.
-3. **Share computed values.** Verify that the opening query computes `x` once per candidate and reads
-   `k` only for survivors. Cover empty windows and partially cached fields.
+3. **Share computed values.** Verify that the worked example computes `loss` once per order in `S2` and reads
+   `region` only for `S3`. Include equal-sized selections covering different orders and empty windows.
 4. **Consolidate planning and compilation.** Check refusal reasons, mixed shard capabilities, native
-   rechecks and null-aware negation. Exercise early termination and cleanup on failure.
+   rechecks and null-aware negation. For nested filters, test a parent spanning multiple child
+   windows and two children that each satisfy only one conjunct. Exercise cleanup on failure.
 5. **Make outputs explicit.** Move count and aggregation decisions into the plan. Compare partial layouts,
-   empty inputs and grouped results with ordinary execution before tuning scheduling or release policies.
+   empty inputs and grouped results with ordinary execution. Check that a region can enter the global
+   top ten even when it falls outside the top ten on each shard.
 
-Keep these contracts in `planner.source.lucene` initially. External datasets such as
-[Parquet](https://github.com/elastic/elasticsearch/pull/167998) also support filtering and late materialization.
-A second implementation can establish which planning contracts are shared and which depend on Lucene's
-document identities, segment readers and shard capabilities.
+## What carries over to Parquet
+
+[#167998](https://github.com/elastic/elasticsearch/pull/167998) implements residual filtering for a
+second source using the external data source SPI. Consider the simpler filter
+`WHERE status == "paid" AND item_cost + shipping_cost > revenue` when Parquet can push the status check.
+
+- The reader applies native filtering. `SourceResidualFilter` identifies the arithmetic comparison
+  that `SourceResidualPages` evaluates exactly on decoded pages using the compute engine's `FilterOperator`.
+  Apply the row limit after this residual so that only surviving rows count.
+- If a file requires a cast of `revenue` above the reader, the comparison stays in `FilterExec` so it sees
+  the converted value. A native predicate that only prunes candidates also keeps its recheck in `FilterExec`.
+
+Both implementations must establish which predicates the source answers exactly, which values are
+available there and which checks remain above it. Keep `SourcePlan` in `planner.source.lucene` for now.
+Parquet can make those guarantees over pages through its existing SPI without adopting Lucene document
+IDs, segment readers or the shard compiler.

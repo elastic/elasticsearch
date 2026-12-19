@@ -1,0 +1,1 @@
+FROM ds | NESTED_EXPAND items | STATS mn = MIN(id), mx = MAX(id)

@@ -1,0 +1,1 @@
+FROM ds | NESTED_EXPAND items | WHERE items.qty > 1

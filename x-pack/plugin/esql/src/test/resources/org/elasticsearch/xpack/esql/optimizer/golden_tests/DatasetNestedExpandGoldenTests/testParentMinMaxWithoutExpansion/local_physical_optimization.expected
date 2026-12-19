@@ -1,0 +1,5 @@
+LimitExec[1000[INTEGER],null]
+\_AggregateExec[[],[MIN(id{r}#0,true[BOOLEAN],PT0S[TIME_DURATION]) AS mn#1, MAX(id{r}#0,true[BOOLEAN],PT0S[TIME_DURATION]) AS mx#2],FINAL,[$$mn$min{r}#3, $$mn$seen{r}#4, $$mx$max{r}#5, $$mx$seen{r}#6],null]
+  \_ExchangeExec[[$$mn$min{r}#3, $$mn$seen{r}#4, $$mx$max{r}#5, $$mx$seen{r}#6],true]
+    \_AggregateExec[[],[MIN(id{r}#0,true[BOOLEAN],PT0S[TIME_DURATION]) AS mn#1, MAX(id{r}#0,true[BOOLEAN],PT0S[TIME_DURATION]) AS mx#2],INITIAL,[$$mn$min{r}#7, $$mn$seen{r}#8, $$mx$max{r}#9, $$mx$seen{r}#10],100]
+      \_ExternalSourceExec[orders.parquet][parquet][dataset=ds][id{r}#0]

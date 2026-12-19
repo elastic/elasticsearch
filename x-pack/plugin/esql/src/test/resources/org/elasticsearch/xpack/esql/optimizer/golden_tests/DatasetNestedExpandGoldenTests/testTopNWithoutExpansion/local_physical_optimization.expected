@@ -1,0 +1,5 @@
+TopNExec[[Order[id{r}#0,ASC,LAST]],3[INTEGER],null]
+\_ExchangeExec[[id{r}#0, name{r}#1, items{r}#2, events{r}#3],false]
+  \_ProjectExec[[id{r}#0, name{r}#1, items{r}#2, events{r}#3]]
+    \_TopNExec[[Order[id{r}#0,ASC,LAST]],3[INTEGER],2148]
+      \_ExternalSourceExec[orders.parquet][parquet][dataset=ds][id{r}#0, name{r}#1, items{r}#2, events{r}#3]

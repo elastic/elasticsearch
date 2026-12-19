@@ -1112,7 +1112,8 @@ public class ExpansionPlanTests extends ESTestCase {
                 case 4 -> VARIANT.replace("%s", name);
                 case 5 -> "repeated " + randomFrom(PRIMITIVES).replace("%s", name) + ";";
                 case 6 -> list(repetition, name, randomFrom("standard", "required-element", "wrapper"), "optional int32 c0;");
-                default -> "repeated group " + name + " { optional int32 c0; }";
+                case 7 -> "repeated group " + name + " { optional int32 c0; }";
+                default -> throw new AssertionError("unexpected field shape");
             }).append(' ');
         }
         return out.toString();

@@ -1,0 +1,6 @@
+area: ES|QL
+issues:
+ - 169739
+pr: 169803
+summary: Don't report unmapped parents of runtime fields in field caps
+type: bug

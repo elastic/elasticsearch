@@ -1,0 +1,138 @@
+---
+setup:
+  - requires:
+      cluster_features: "mapper.field_caps.runtime_field_parents"
+      reason: Runtime fields no longer add a parent object that is not mapped
+
+  - do:
+      indices.create:
+        index: runtime_only
+        body:
+          mappings:
+            dynamic: false
+            properties:
+              id:
+                type: keyword
+            runtime:
+              items.calc:
+                type: long
+
+  - do:
+      indices.create:
+        index: mapped_nested
+        body:
+          mappings:
+            properties:
+              id:
+                type: keyword
+              items:
+                type: nested
+                properties:
+                  qty:
+                    type: long
+                  calc:
+                    type: long
+
+  - do:
+      indices.create:
+        index: shadowed_nested
+        body:
+          mappings:
+            properties:
+              items:
+                type: nested
+                properties:
+                  calc:
+                    type: keyword
+            runtime:
+              items.calc:
+                type: long
+
+  - do:
+      indices.create:
+        index: mapped_object
+        body:
+          mappings:
+            properties:
+              obj:
+                properties:
+                  name:
+                    type: keyword
+            runtime:
+              obj.calc:
+                type: long
+              obj.unmapped.calc:
+                type: long
+
+---
+"Runtime field under an unmapped path does not add a parent object":
+  - do:
+      field_caps:
+        index: runtime_only
+        fields: "*"
+
+  - match: { fields.items\.calc.long.type: long }
+  - match: { fields.id.keyword.type: keyword }
+  - is_false: fields.items
+
+---
+"Runtime field under an unmapped path does not conflict with a nested mapping in another index":
+  - do:
+      field_caps:
+        index: runtime_only,mapped_nested
+        fields: "items*"
+
+  - match: { fields.items.nested.type: nested }
+  - is_false: fields.items.object
+  - is_false: fields.items.nested.indices
+
+---
+"Runtime field shadowing the only child of a nested object keeps the nested parent":
+  - do:
+      field_caps:
+        index: shadowed_nested
+        fields: "*"
+
+  - match: { fields.items.nested.type: nested }
+  - match: { fields.items\.calc.long.type: long }
+
+---
+"Runtime fields next to mapped siblings only keep the parents that are mapped":
+  - do:
+      field_caps:
+        index: mapped_object
+        fields: "*"
+
+  - match: { fields.obj.object.type: object }
+  - match: { fields.obj\.name.keyword.type: keyword }
+  - match: { fields.obj\.calc.long.type: long }
+  - match: { fields.obj\.unmapped\.calc.long.type: long }
+  - is_false: fields.obj\.unmapped
+
+---
+"Request runtime mapping under an unmapped path does not add a parent object":
+  - do:
+      field_caps:
+        index: mapped_nested
+        fields: "*"
+        body:
+          runtime_mappings:
+            other.calc:
+              type: long
+
+  - match: { fields.other\.calc.long.type: long }
+  - is_false: fields.other
+
+---
+"Request runtime mapping shadowing the only child of a nested object keeps the nested parent":
+  - do:
+      field_caps:
+        index: shadowed_nested
+        fields: "items*"
+        body:
+          runtime_mappings:
+            items.calc:
+              type: double
+
+  - match: { fields.items.nested.type: nested }
+  - match: { fields.items\.calc.double.type: double }

@@ -930,6 +930,78 @@ public class MetadataCreateIndexServiceTests extends ESTestCase {
         assertThat(IndexSortConfig.INDEX_SORT_FIELD_SETTING.exists(aggregatedIndexSettings), equalTo(false));
     }
 
+    private Settings aggregateIgnoreDynamicBeyondLimit(Settings templateSettings, Settings requestSettings) {
+        IndexTemplateMetadata templateMetadata = addMatchingTemplate(builder -> builder.settings(templateSettings));
+        ProjectMetadata projectMetadata = ProjectMetadata.builder(projectId).templates(Map.of("template_1", templateMetadata)).build();
+        ClusterState clusterState = ClusterState.builder(ClusterName.DEFAULT).putProjectMetadata(projectMetadata).build();
+        request.settings(requestSettings);
+        return aggregateIndexSettings(
+            clusterState,
+            request,
+            templateMetadata.settings(),
+            null,
+            null,
+            Settings.EMPTY,
+            IndexScopedSettings.DEFAULT_SCOPED_SETTINGS,
+            randomShardLimitService(),
+            Collections.emptySet()
+        );
+    }
+
+    public void testAggregateSettingsTrimsIgnoreDynamicBeyondLimitFromTemplateSilently() {
+        String key = MapperService.INDEX_MAPPING_IGNORE_DYNAMIC_BEYOND_LIMIT_SETTING.getKey();
+        Settings aggregated = aggregateIgnoreDynamicBeyondLimit(
+            Settings.builder().put(key, true).put(IndexSettings.MODE.getKey(), randomFrom("columnar", "logsdb_columnar")).build(),
+            Settings.EMPTY
+        );
+        assertFalse(aggregated.hasValue(key));
+        assertFalse(MapperService.INDEX_MAPPING_IGNORE_DYNAMIC_BEYOND_LIMIT_SETTING.get(aggregated));
+    }
+
+    public void testAggregateSettingsTrimsIgnoreDynamicBeyondLimitFromRequestWithWarning() {
+        String key = MapperService.INDEX_MAPPING_IGNORE_DYNAMIC_BEYOND_LIMIT_SETTING.getKey();
+        Settings aggregated = aggregateIgnoreDynamicBeyondLimit(
+            Settings.EMPTY,
+            Settings.builder().put(key, true).put(IndexSettings.MODE.getKey(), randomFrom("columnar", "logsdb_columnar")).build()
+        );
+        assertFalse(aggregated.hasValue(key));
+        assertWarnings(
+            "[index.mapping.total_fields.ignore_dynamic_beyond_limit: true] is ignored in columnar index modes, because fields beyond "
+                + "the limit can't be kept in _source. Documents that exceed the limit are rejected instead."
+        );
+    }
+
+    public void testAggregateSettingsKeepsIgnoreDynamicBeyondLimitFalseInColumnarMode() {
+        String key = MapperService.INDEX_MAPPING_IGNORE_DYNAMIC_BEYOND_LIMIT_SETTING.getKey();
+        Settings aggregated = aggregateIgnoreDynamicBeyondLimit(
+            Settings.EMPTY,
+            Settings.builder().put(key, false).put(IndexSettings.MODE.getKey(), "columnar").build()
+        );
+        assertThat(aggregated.get(key), equalTo("false"));
+    }
+
+    public void testAggregateSettingsKeepsIgnoreDynamicBeyondLimitOutsideStrictColumnarModes() {
+        String key = MapperService.INDEX_MAPPING_IGNORE_DYNAMIC_BEYOND_LIMIT_SETTING.getKey();
+        Settings aggregated = aggregateIgnoreDynamicBeyondLimit(
+            Settings.builder().put(key, true).build(),
+            Settings.builder().put(IndexSettings.MODE.getKey(), "logsdb").build()
+        );
+        assertThat(aggregated.get(key), equalTo("true"));
+    }
+
+    public void testAggregateSettingsKeepsIgnoreDynamicBeyondLimitOnOldColumnarIndices() {
+        String key = MapperService.INDEX_MAPPING_IGNORE_DYNAMIC_BEYOND_LIMIT_SETTING.getKey();
+        IndexVersion oldVersion = IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_IGNORES_DYNAMIC_BEYOND_LIMIT);
+        Settings aggregated = aggregateIgnoreDynamicBeyondLimit(
+            Settings.builder().put(key, true).build(),
+            Settings.builder()
+                .put(IndexSettings.MODE.getKey(), "columnar")
+                .put(IndexMetadata.SETTING_INDEX_VERSION_CREATED.getKey(), oldVersion)
+                .build()
+        );
+        assertThat(aggregated.get(key), equalTo("true"));
+    }
+
     public void testAggregateSettingsProviderOverrulesSettingsFromRequest() {
         IndexTemplateMetadata templateMetadata = addMatchingTemplate(builder -> {
             builder.settings(Settings.builder().put("template_setting", "value1"));

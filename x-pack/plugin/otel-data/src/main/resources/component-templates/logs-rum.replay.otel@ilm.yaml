@@ -1,0 +1,8 @@
+---
+version: ${xpack.oteldata.template.version}
+_meta:
+  description: Default ILM policy for OpenTelemetry RUM session replay
+  managed: true
+template:
+  settings:
+    index.lifecycle.name: logs-rum.replay.otel-default-policy

@@ -13,9 +13,10 @@ import org.elasticsearch.xpack.esql.core.expression.Expression;
 /**
  * Illustrative, not wired: see {@code README.md} in this package.
  * <p>
- * What a source can do, for the planner on the node and again for the compiler on each shard: shards of one query can differ in
- * mappings and indexing, so the same predicate can be a Lucene query on one shard and an evaluated expression on another, and both
- * must keep the same docs.
+ * What a source can do. The planner asks it about every shard of the query together, to decide what the source takes; the compiler
+ * asks it about one shard, to decide how. Shards can differ in mappings and indexing, so a predicate can be a Lucene query on one
+ * shard and an evaluated expression on another, and both must keep the same docs. It replaces the checks each rule makes on its own
+ * today: {@code canRunPass}, {@code loadable}, {@code searchesTheIndex} and the rest.
  */
 public interface SourceCapabilities {
     /** How {@code predicate} can run in the source. */

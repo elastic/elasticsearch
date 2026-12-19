@@ -10,8 +10,26 @@ package org.elasticsearch.xpack.esql.planner.source;
 /**
  * Illustrative, not wired: see {@code README.md} in this package.
  * <p>
- * What one stage did on one driver, for the profile of the source operator: how many docs it saw and kept, how many values it
- * loaded or computed, and the time it took. Without it, a fused source is one opaque operator in the profile, and there is no
- * measured selectivity for {@link SourceCostModel} to learn from.
+ * What one stage did on one driver, for the status of the source operator. A fused source replaces operators that each had their
+ * own profile, so without this a slow query has one opaque operator, and there is no measured selectivity to base any later
+ * scheduling decision on.
+ *
+ * @param stage          the stage, as the plan describes it
+ * @param docsIn         docs in play when the stage ran
+ * @param docsOut        docs in play after it: the actual selectivity of a filter
+ * @param valuesLoaded   values read from the index
+ * @param valuesReused   values answered from a block an earlier stage loaded or computed
+ * @param valuesReloaded values read again because the cached block did not cover the docs asked for
+ * @param nanos          time spent in the stage
+ * @param peakBlockBytes the most memory the batch held in blocks while the stage ran
  */
-public record SourceStageProfile(String stage, long docsIn, long docsOut, long valuesProduced, long nanos) {}
+public record SourceStageProfile(
+    String stage,
+    long docsIn,
+    long docsOut,
+    long valuesLoaded,
+    long valuesReused,
+    long valuesReloaded,
+    long nanos,
+    long peakBlockBytes
+) {}

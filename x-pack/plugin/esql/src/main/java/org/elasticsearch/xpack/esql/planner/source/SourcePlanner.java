@@ -9,23 +9,32 @@ package org.elasticsearch.xpack.esql.planner.source;
 
 import org.elasticsearch.xpack.esql.plan.physical.PhysicalPlan;
 
+import java.util.List;
 import java.util.Optional;
 
 /**
  * Illustrative, not wired: see {@code README.md} in this package.
  * <p>
- * Decides what the source computes. Given the plan directly above a source (filters, {@code EVAL}s, field extractions, an
- * aggregation), it builds the {@link SourcePlan} of what the source can and should take, and returns the rest of the plan, which
- * runs as ordinary operators. This is where the fusion decisions the rules make one operation at a time today
- * ({@code PushResidualToSourcePass}, {@code PushEvalToSourcePass}, {@code PushCountToSourcePass}, the carry rules, the
- * aggregation fusion in {@code LocalExecutionPlanner}) would be made together, from the same capabilities and cost model.
+ * Decides what the source computes: one coordinated decision for the plan directly above a source (filters, {@code EVAL}s, field
+ * extractions, a count or an aggregation), made from small eligibility checks that can be reused and tested alone. Today the same
+ * decisions are made one operation at a time by {@code PushResidualToSourcePass}, {@code PushEvalToSourcePass},
+ * {@code PushCountToSourcePass}, the carry rules and the aggregation fusion in {@code LocalExecutionPlanner}.
  * <p>
- * Taking nothing is always a valid answer: the ordinary operators are the fallback for anything the source does not take.
+ * The planner owns whether an operation is fused, whether removing its ordinary operator is safe, the output the plan above needs,
+ * and the legal order of the stages. Because it removes operators, it must establish that every stage it takes has a valid
+ * implementation on every shard of the query: the evaluated form of a predicate or value, with {@link SourceCapabilities} computed
+ * over all of the shards. A shard can then only do better, never fail to do it at all. Taking nothing is always valid.
+ * <p>
+ * The general physical planner keeps exchanges, sorts, joins, distributed aggregation and the execution topology. This planner's
+ * scope ends at the source.
  */
 public interface SourcePlanner {
     /** The source plan for {@code subtree} and the plan left above it, or empty when the source takes nothing. */
-    Optional<Planned> plan(PhysicalPlan subtree, SourceCapabilities capabilities, SourceCostModel costs);
+    Optional<Planned> plan(PhysicalPlan subtree, SourceCapabilities everyShard);
 
-    /** {@code plan} runs in the source; {@code remainder} runs above it and reads {@link SourcePlan#output()}. */
-    record Planned(SourcePlan plan, PhysicalPlan remainder) {}
+    /**
+     * {@code plan} runs in the source and {@code remainder} runs above it, reading {@link SourceOutput#output()}. {@code refusals}
+     * say why each operation the source did not take stayed out, for the profile and for tests.
+     */
+    record Planned(SourcePlan plan, PhysicalPlan remainder, List<String> refusals) {}
 }

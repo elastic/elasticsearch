@@ -273,7 +273,8 @@ public class DatasetExpansionReadTests extends ESTestCase {
             TEST_SEARCH_STATS,
             formats,
             List.of(),
-            null
+            null,
+            false
         );
     }
 

@@ -35,6 +35,7 @@ import org.elasticsearch.xpack.esql.datasources.WarningSinks;
 import org.elasticsearch.xpack.esql.datasources.metadata.DataSource;
 import org.elasticsearch.xpack.esql.datasources.metadata.DataSourceMetadata;
 import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
+import org.elasticsearch.xpack.esql.datasources.spi.ListDatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.SimpleSourceMetadata;
 import org.elasticsearch.xpack.esql.datasources.spi.SourceMetadata;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
@@ -103,12 +104,11 @@ public class AnalyzerNestedAnyDatasetTests extends ESTestCase {
 
     /** The list is the dataset's own field, with the element fields the body reads and nothing else. */
     public void testTheListIsTheDatasetFieldRestrictedToWhatTheBodyReads() {
-        DatasetField answers = answers();
+        ListDatasetField answers = answers();
         DatasetNestedPredicate predicate = datasetPredicate(
             bind("FROM dns | WHERE NESTED_ANY(answers, answers.type == \"CNAME\" AND answers.meta.src == \"x\")")
         );
         assertThat(predicate.list().name(), equalTo("answers"));
-        assertThat(predicate.list().kind(), equalTo(DatasetField.Kind.LIST));
         assertThat(predicate.list().nullable(), equalTo(answers.nullable()));
         assertThat(predicate.list().element().children().keySet(), containsInAnyOrder("type", "meta"));
         assertThat(predicate.list().childFields().keySet(), contains("meta.src", "type"));
@@ -808,8 +808,8 @@ public class AnalyzerNestedAnyDatasetTests extends ESTestCase {
     }
 
     /** The {@code answers} list of {@link #schema}. */
-    private static DatasetField answers() {
-        return schema().get(2);
+    private static ListDatasetField answers() {
+        return (ListDatasetField) schema().get(2);
     }
 
     private static List<DatasetField> schema() {

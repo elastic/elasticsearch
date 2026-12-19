@@ -21,6 +21,7 @@ import org.elasticsearch.xpack.esql.datasources.DeclaredReadSpec;
 import org.elasticsearch.xpack.esql.datasources.spi.ColumnExtractor;
 import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.ExpansionRequest;
+import org.elasticsearch.xpack.esql.datasources.spi.ListDatasetField;
 
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
@@ -31,6 +32,7 @@ import java.util.Set;
 import java.util.TreeSet;
 import java.util.function.UnaryOperator;
 
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.elementOf;
 import static org.elasticsearch.xpack.esql.datasources.ExpandedColumnsFixtures.itemsWithQty;
 import static org.elasticsearch.xpack.esql.datasources.ExpandedColumnsFixtures.listOfStructs;
 import static org.hamcrest.Matchers.containsString;
@@ -135,8 +137,8 @@ public class ExternalSourceExecTests extends ESTestCase {
         assertFalse("EXPLAIN output must not contain the secret value", rendered.contains("PLAINTEXT_DO_NOT_LEAK_String"));
     }
 
-    private static final DatasetField ITEMS = itemsWithQty(DataType.LONG);
-    private static final DatasetField TAGS = listOfStructs("tags", "code", DataType.KEYWORD);
+    private static final ListDatasetField ITEMS = itemsWithQty(DataType.LONG);
+    private static final ListDatasetField TAGS = listOfStructs("tags", "code", DataType.KEYWORD);
 
     private static ExternalSourceExec plainScan() {
         return new ExternalSourceExec(
@@ -434,7 +436,7 @@ public class ExternalSourceExecTests extends ESTestCase {
             );
         }
         ExternalSourceExec narrowed = expanding.withAttributes(List.of(field("items.qty", DataType.LONG)));
-        assertEquals(Set.of("qty"), narrowed.expandedColumns().getFirst().element().children().keySet());
+        assertEquals(Set.of("qty"), elementOf(narrowed.expandedColumns().getFirst()).children().keySet());
     }
 
     public void testExpandedColumnsInEqualityAndNodeString() {

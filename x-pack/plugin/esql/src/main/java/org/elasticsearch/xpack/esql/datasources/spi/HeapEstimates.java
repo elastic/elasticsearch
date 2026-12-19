@@ -30,8 +30,11 @@ public final class HeapEstimates {
      */
     private static final long COLUMN_SHELL_BYTES = 128L;
 
-    /** Shallow size of a {@link DatasetField} record on this JVM. */
-    private static final long DATASET_FIELD_SHELL_BYTES = RamUsageEstimator.shallowSizeOfInstance(DatasetField.class);
+    /** Shallow size of each {@link DatasetField} record on this JVM. They differ: each holds only what its kind has. */
+    private static final long VALUE_FIELD_SHELL_BYTES = RamUsageEstimator.shallowSizeOfInstance(ValueDatasetField.class);
+    private static final long STRUCT_FIELD_SHELL_BYTES = RamUsageEstimator.shallowSizeOfInstance(StructDatasetField.class);
+    private static final long LIST_FIELD_SHELL_BYTES = RamUsageEstimator.shallowSizeOfInstance(ListDatasetField.class);
+    private static final long MAP_FIELD_SHELL_BYTES = RamUsageEstimator.shallowSizeOfInstance(MapDatasetField.class);
 
     private HeapEstimates() {}
 
@@ -52,28 +55,39 @@ public final class HeapEstimates {
      */
     public static long columnBytes(DatasetField field) {
         long bytes = columnBytes(field.name().length());
-        for (DatasetField child : field.children().values()) {
-            bytes += columnBytes(child);
-        }
-        return bytes;
+        return switch (field) {
+            case ValueDatasetField value -> bytes;
+            case StructDatasetField struct -> {
+                for (DatasetField child : struct.fields().values()) {
+                    bytes += columnBytes(child);
+                }
+                yield bytes;
+            }
+            case ListDatasetField list -> bytes + columnBytes(list.element());
+            case MapDatasetField map -> bytes + columnBytes(map.key()) + columnBytes(map.value());
+        };
     }
 
     /**
-     * Heap a {@link DatasetField} keeps reachable: the record itself and its name and, when it has children, the
-     * entries of their map and, recursively, each child. A field without children holds the shared empty map and is
-     * charged nothing for it. Unlike {@link #columnBytes(DatasetField)}, which charges every field the allowance of a
+     * Heap a {@link DatasetField} keeps reachable: the record itself and its name and, recursively, each child. Only a
+     * struct holds a map of its children and is charged for that map's entries: a list and a map hold theirs directly,
+     * and a value holds none. Unlike {@link #columnBytes(DatasetField)}, which charges every field the allowance of a
      * planning column, this is the shape of the field itself.
      */
     public static long fieldBytes(DatasetField field) {
-        long bytes = DATASET_FIELD_SHELL_BYTES + stringBytes(field.name());
-        Map<String, DatasetField> children = field.children();
-        if (children.isEmpty() == false) {
-            bytes += mapShapeBytes(children);
-            for (DatasetField child : children.values()) {
-                bytes += fieldBytes(child);
+        long name = stringBytes(field.name());
+        return switch (field) {
+            case ValueDatasetField value -> VALUE_FIELD_SHELL_BYTES + name;
+            case StructDatasetField struct -> {
+                long bytes = STRUCT_FIELD_SHELL_BYTES + name + mapShapeBytes(struct.fields());
+                for (DatasetField child : struct.fields().values()) {
+                    bytes += fieldBytes(child);
+                }
+                yield bytes;
             }
-        }
-        return bytes;
+            case ListDatasetField list -> LIST_FIELD_SHELL_BYTES + name + fieldBytes(list.element());
+            case MapDatasetField map -> MAP_FIELD_SHELL_BYTES + name + fieldBytes(map.key()) + fieldBytes(map.value());
+        };
     }
 
     /**

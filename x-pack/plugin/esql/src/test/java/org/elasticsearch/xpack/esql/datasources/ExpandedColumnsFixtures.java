@@ -9,6 +9,7 @@ package org.elasticsearch.xpack.esql.datasources;
 
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
+import org.elasticsearch.xpack.esql.datasources.spi.ListDatasetField;
 
 import java.util.Map;
 
@@ -18,12 +19,12 @@ public final class ExpandedColumnsFixtures {
     private ExpandedColumnsFixtures() {}
 
     /** {@code items}, a list of structs whose element has one field, {@code qty}. */
-    public static DatasetField itemsWithQty(DataType qtyType) {
+    public static ListDatasetField itemsWithQty(DataType qtyType) {
         return listOfStructs("items", "qty", qtyType);
     }
 
     /** A list of structs named {@code name} whose element has one field, {@code child}. */
-    public static DatasetField listOfStructs(String name, String child, DataType childType) {
+    public static ListDatasetField listOfStructs(String name, String child, DataType childType) {
         return DatasetField.list(
             name,
             true,

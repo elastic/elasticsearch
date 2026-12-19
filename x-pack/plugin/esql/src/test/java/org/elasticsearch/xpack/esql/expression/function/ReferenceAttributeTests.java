@@ -21,6 +21,7 @@ import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.EsField;
 import org.elasticsearch.xpack.esql.core.type.NestedEsField;
 import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
+import org.elasticsearch.xpack.esql.datasources.spi.ListDatasetField;
 import org.elasticsearch.xpack.esql.expression.AbstractNamedExpressionSerializationTests;
 import org.elasticsearch.xpack.esql.expression.function.scalar.convert.ToText;
 import org.elasticsearch.xpack.esql.io.stream.PlanStreamOutput;
@@ -118,7 +119,7 @@ public class ReferenceAttributeTests extends AbstractNamedExpressionSerializatio
      * without the field.
      */
     public void testDatasetNestedAttributeIsWrittenAsReferenceAttribute() throws IOException {
-        DatasetField field = DatasetField.list("answers", true, DatasetField.value("e", DataType.KEYWORD, true));
+        ListDatasetField field = DatasetField.list("answers", true, DatasetField.value("e", DataType.KEYWORD, true));
         NameId id = new NameId();
         ReferenceAttribute column = new DatasetNestedAttribute(
             Source.EMPTY,

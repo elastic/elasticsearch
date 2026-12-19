@@ -12,11 +12,15 @@ import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalClientException;
 import org.elasticsearch.xpack.esql.datasources.spi.FileList;
+import org.elasticsearch.xpack.esql.datasources.spi.ListDatasetField;
+import org.elasticsearch.xpack.esql.datasources.spi.MapDatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.SkipWarnings;
 import org.elasticsearch.xpack.esql.datasources.spi.SourceMetadata;
 import org.elasticsearch.xpack.esql.datasources.spi.SourceStatistics;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
+import org.elasticsearch.xpack.esql.datasources.spi.StructDatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.TypeWidening;
+import org.elasticsearch.xpack.esql.datasources.spi.ValueDatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.WidenedColumn;
 
 import java.util.ArrayList;
@@ -461,64 +465,79 @@ public final class SchemaReconciliation {
         boolean element,
         Function<StoragePath, String> label
     ) {
-        if (refAttr.kind() != fileAttr.kind() || refAttr.dataType() != fileAttr.dataType()) {
-            throw new IllegalArgumentException(
-                "["
-                    + label.apply(filePath)
-                    + "]: column "
-                    + path
-                    + (element ? " element" : "")
-                    + " is ["
-                    + fileAttr.typeName()
-                    + "], in ["
-                    + label.apply(refPath)
-                    + "] it is ["
-                    + refAttr.typeName()
-                    + "]"
-                    + STRICT_MISMATCH_FIX
-            );
+        // Each kind goes down into what it holds when the file's field is of its kind too. What is left is a mismatch.
+        switch (refAttr) {
+            case ValueDatasetField ref -> {
+                if (fileAttr instanceof ValueDatasetField file && file.dataType() == ref.dataType()) {
+                    return;
+                }
+            }
+            case StructDatasetField ref -> {
+                if (fileAttr instanceof StructDatasetField file) {
+                    validateStrictFieldsMatch(refPath, ref, filePath, file, path, label);
+                    return;
+                }
+            }
+            case ListDatasetField ref -> {
+                if (fileAttr instanceof ListDatasetField file) {
+                    String elementPath = element ? path + " element" : path;
+                    validateStrictTypeMatch(refPath, ref.element(), filePath, file.element(), elementPath, true, label);
+                    return;
+                }
+            }
+            case MapDatasetField ref -> {
+                if (fileAttr instanceof MapDatasetField file) {
+                    String mapPath = path + (element ? " element" : "");
+                    validateStrictTypeMatch(refPath, ref.key(), filePath, file.key(), mapPath + " key", false, label);
+                    validateStrictTypeMatch(refPath, ref.value(), filePath, file.value(), mapPath + " value", false, label);
+                    return;
+                }
+            }
         }
-        if (refAttr.children().equals(fileAttr.children())) {
+        throw new IllegalArgumentException(
+            "["
+                + label.apply(filePath)
+                + "]: column "
+                + path
+                + (element ? " element" : "")
+                + " is ["
+                + fileAttr.typeName()
+                + "], in ["
+                + label.apply(refPath)
+                + "] it is ["
+                + refAttr.typeName()
+                + "]"
+                + STRICT_MISMATCH_FIX
+        );
+    }
+
+    /** The struct's part of {@link #validateStrictTypeMatch}: each field of either struct, in the other too and matching. */
+    private static void validateStrictFieldsMatch(
+        StoragePath refPath,
+        StructDatasetField ref,
+        StoragePath filePath,
+        StructDatasetField file,
+        String path,
+        Function<StoragePath, String> label
+    ) {
+        if (ref.fields().equals(file.fields())) {
             return;
         }
         // By name, so the same files give the same message whatever order a map gives its fields in.
-        TreeSet<String> childNames = new TreeSet<>(refAttr.children().keySet());
-        childNames.addAll(fileAttr.children().keySet());
-        for (String childName : childNames) {
-            DatasetField refChild = refAttr.children().get(childName);
-            DatasetField fileChild = fileAttr.children().get(childName);
-            switch (refAttr.kind()) {
-                case VALUE -> throw new AssertionError("a value has no children");
-                case STRUCT -> {
-                    String fieldPath = withField(path, childName);
-                    // Only a struct can have a field the other lacks.
-                    if (fileChild == null) {
-                        throw strictMissingField(filePath, refPath, fieldPath, label);
-                    }
-                    if (refChild == null) {
-                        throw strictMissingField(refPath, filePath, fieldPath, label);
-                    }
-                    validateStrictTypeMatch(refPath, refChild, filePath, fileChild, fieldPath, false, label);
-                }
-                case LIST -> validateStrictTypeMatch(
-                    refPath,
-                    refChild,
-                    filePath,
-                    fileChild,
-                    element ? path + " element" : path,
-                    true,
-                    label
-                );
-                case MAP -> validateStrictTypeMatch(
-                    refPath,
-                    refChild,
-                    filePath,
-                    fileChild,
-                    path + (element ? " element" : "") + (childName.equals(DatasetField.KEY_NAME) ? " key" : " value"),
-                    false,
-                    label
-                );
+        TreeSet<String> fieldNames = new TreeSet<>(ref.fields().keySet());
+        fieldNames.addAll(file.fields().keySet());
+        for (String fieldName : fieldNames) {
+            String fieldPath = withField(path, fieldName);
+            DatasetField refField = ref.fields().get(fieldName);
+            DatasetField fileField = file.fields().get(fieldName);
+            // Only a struct can have a field the other lacks.
+            if (fileField == null) {
+                throw strictMissingField(filePath, refPath, fieldPath, label);
             }
+            if (refField == null) {
+                throw strictMissingField(refPath, filePath, fieldPath, label);
+            }
+            validateStrictTypeMatch(refPath, refField, filePath, fileField, fieldPath, false, label);
         }
     }
 
@@ -621,7 +640,7 @@ public final class SchemaReconciliation {
             for (DatasetField attr : fileSchema) {
                 String name = attr.name();
                 contributions.computeIfAbsent(name, ColumnContributions::new).add(filePath, attr);
-                merged.computeIfAbsent(name, MergedField::new).add(attr);
+                merged.compute(name, (n, m) -> MergedField.add(m, attr));
                 if (merged.size() > maxFields) {
                     throw unionTooWide(maxFields);
                 }
@@ -871,85 +890,188 @@ public final class SchemaReconciliation {
 
     /**
      * One field as the files so far describe it: values widen or become keyword, structs join their fields, lists their
-     * elements, maps their keys and values. Different kinds are unsupported, and unsupported stays unsupported whatever it
-     * meets, so the result does not depend on the order of the files.
+     * elements, maps their keys and values, each in the merge class of its field class. Different kinds are unsupported,
+     * and unsupported stays unsupported whatever it meets, so the result does not depend on the order of the files.
      * <p>
      * Adding a file costs that file's own fields, however many the files before it had. The merge holds at most one of
      * these per field of the files' schemas, which are all in memory already.
      */
-    private static final class MergedField {
-        private final String name;
-        private DatasetField.Kind kind;
-        private DataType type;
-        private boolean nullable;
-        private int count;
-        /** Null for a value, which is most fields. */
-        private Map<String, MergedField> children;
+    private abstract static class MergedField {
+        final String name;
+        boolean nullable;
+        int count;
 
         MergedField(String name) {
             this.name = name;
         }
 
-        void add(DatasetField field) {
-            nullable |= field.nullable();
-            if (count++ == 0) {
-                kind = field.kind();
-                type = field.dataType();
-            } else if (kind != field.kind()) {
-                kind = DatasetField.Kind.VALUE;
+        /**
+         * {@code merged} with {@code field} added. With no merge yet, it starts the one for the field's class. A merge that
+         * meets a field of another class is replaced by an unsupported value, which takes any field from then on.
+         */
+        static MergedField add(@Nullable MergedField merged, DatasetField field) {
+            if (merged == null) {
+                merged = switch (field) {
+                    case ValueDatasetField value -> new MergedValue(value.name(), value.dataType());
+                    case StructDatasetField struct -> new MergedStruct(struct.name());
+                    case ListDatasetField list -> new MergedList(list.name());
+                    case MapDatasetField map -> new MergedMap(map.name());
+                };
+            }
+            MergedField next = merged.plus(field);
+            next.nullable |= field.nullable();
+            next.count++;
+            return next;
+        }
+
+        /** Takes the field in and gives the merge that stands for it from now on: this one, or {@link #unsupported()}. */
+        abstract MergedField plus(DatasetField field);
+
+        /** The unsupported value that takes this merge's place when a file has the field as another class. */
+        final MergedValue unsupported() {
+            MergedValue value = new MergedValue(name, DataType.UNSUPPORTED);
+            value.nullable = nullable;
+            value.count = count;
+            return value;
+        }
+
+        /** This field and every field below it. */
+        abstract long fields();
+
+        /** The merged field, nullable if it is in any file or fewer than {@code parents} of them have it. */
+        abstract DatasetField toField(int parents);
+
+        final boolean orMissing(int parents) {
+            return nullable || count < parents;
+        }
+    }
+
+    private static final class MergedValue extends MergedField {
+        private DataType type;
+
+        MergedValue(String name, DataType type) {
+            super(name);
+            this.type = type;
+        }
+
+        @Override
+        MergedField plus(DatasetField field) {
+            if (field instanceof ValueDatasetField == false) {
                 type = DataType.UNSUPPORTED;
-                children = null;
             } else if (type != field.dataType()) {
                 type = type == DataType.UNSUPPORTED || field.dataType() == DataType.UNSUPPORTED
                     ? DataType.UNSUPPORTED
                     : widenToCommonOrKeyword(type, field.dataType());
             }
-            if (kind == field.kind() && kind != DatasetField.Kind.VALUE) {
-                if (children == null) {
-                    children = new HashMap<>();
-                }
-                for (DatasetField child : field.children().values()) {
-                    children.computeIfAbsent(child.name(), MergedField::new).add(child);
-                }
-            }
+            return this;
         }
 
-        /** This field and every field below it. */
+        @Override
         long fields() {
-            long fields = 1;
-            if (children != null) {
-                for (MergedField child : children.values()) {
-                    fields += child.fields();
-                }
-            }
-            return fields;
+            return 1;
         }
 
-        /** The merged field, nullable if it is in any file or fewer than {@code parents} of them have it. */
+        @Override
         DatasetField toField(int parents) {
-            boolean orMissing = nullable || count < parents;
-            return switch (kind) {
-                case VALUE -> DatasetField.value(name, type, orMissing);
-                case STRUCT -> {
-                    Map<String, DatasetField> fields = Maps.newHashMapWithExpectedSize(children.size());
-                    for (MergedField child : children.values()) {
-                        fields.put(child.name, child.toField(count));
-                    }
-                    yield DatasetField.struct(name, orMissing, fields);
+            return DatasetField.value(name, type, orMissing(parents));
+        }
+    }
+
+    private static final class MergedStruct extends MergedField {
+        private final Map<String, MergedField> fields = new HashMap<>();
+
+        MergedStruct(String name) {
+            super(name);
+        }
+
+        @Override
+        MergedField plus(DatasetField field) {
+            if (field instanceof StructDatasetField struct) {
+                for (DatasetField child : struct.fields().values()) {
+                    fields.compute(child.name(), (n, merged) -> add(merged, child));
                 }
-                case LIST -> DatasetField.list(name, orMissing, children.get(DatasetField.ELEMENT_NAME).toField(count));
-                case MAP -> DatasetField.map(
-                    name,
-                    orMissing,
-                    children.get(DatasetField.KEY_NAME).toField(count),
-                    children.get(DatasetField.VALUE_NAME).toField(count)
-                );
-            };
+                return this;
+            }
+            return unsupported();
+        }
+
+        @Override
+        long fields() {
+            long total = 1;
+            for (MergedField child : fields.values()) {
+                total += child.fields();
+            }
+            return total;
+        }
+
+        @Override
+        DatasetField toField(int parents) {
+            Map<String, DatasetField> merged = Maps.newHashMapWithExpectedSize(fields.size());
+            for (MergedField child : fields.values()) {
+                merged.put(child.name, child.toField(count));
+            }
+            return DatasetField.struct(name, orMissing(parents), merged);
+        }
+    }
+
+    private static final class MergedList extends MergedField {
+        private MergedField element;
+
+        MergedList(String name) {
+            super(name);
+        }
+
+        @Override
+        MergedField plus(DatasetField field) {
+            if (field instanceof ListDatasetField list) {
+                element = add(element, list.element());
+                return this;
+            }
+            return unsupported();
+        }
+
+        @Override
+        long fields() {
+            return 1 + element.fields();
+        }
+
+        @Override
+        DatasetField toField(int parents) {
+            return DatasetField.list(name, orMissing(parents), element.toField(count));
+        }
+    }
+
+    private static final class MergedMap extends MergedField {
+        private MergedField key;
+        private MergedField value;
+
+        MergedMap(String name) {
+            super(name);
+        }
+
+        @Override
+        MergedField plus(DatasetField field) {
+            if (field instanceof MapDatasetField map) {
+                key = add(key, map.key());
+                value = add(value, map.value());
+                return this;
+            }
+            return unsupported();
+        }
+
+        @Override
+        long fields() {
+            return 1 + key.fields() + value.fields();
+        }
+
+        @Override
+        DatasetField toField(int parents) {
+            return DatasetField.map(name, orMissing(parents), key.toField(count), value.toField(count));
         }
     }
 
     private static boolean isUnsupportedValue(DatasetField field) {
-        return field.kind() == DatasetField.Kind.VALUE && field.dataType() == DataType.UNSUPPORTED;
+        return field instanceof ValueDatasetField && field.dataType() == DataType.UNSUPPORTED;
     }
 
     private static ExternalClientException unionTooWide(int maxFields) {

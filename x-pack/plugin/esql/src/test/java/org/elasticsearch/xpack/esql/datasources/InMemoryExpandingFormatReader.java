@@ -37,6 +37,7 @@ import org.elasticsearch.xpack.esql.datasources.spi.SimpleSourceMetadata;
 import org.elasticsearch.xpack.esql.datasources.spi.SourceMetadata;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageObject;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
+import org.elasticsearch.xpack.esql.datasources.spi.ValueDatasetField;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.Equals;
 
 import java.io.ByteArrayInputStream;
@@ -327,7 +328,7 @@ final class InMemoryExpandingFormatReader implements NoConfigFormatReader {
             );
         }
         DatasetField column = fileColumn(schema, name);
-        if (column == null || column.kind() != DatasetField.Kind.VALUE) {
+        if (column instanceof ValueDatasetField == false) {
             throw new IllegalArgumentException("no column [" + name + "]");
         }
         return column.dataType();

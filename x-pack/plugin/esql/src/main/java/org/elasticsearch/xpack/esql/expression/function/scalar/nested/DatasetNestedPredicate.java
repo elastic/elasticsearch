@@ -14,6 +14,7 @@ import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.tree.NodeInfo;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
+import org.elasticsearch.xpack.esql.datasources.spi.ListDatasetField;
 import org.elasticsearch.xpack.esql.evaluator.mapper.EvaluatorMapper;
 import org.elasticsearch.xpack.esql.plan.logical.DatasetNestedExpand;
 import org.elasticsearch.xpack.esql.session.Configuration;
@@ -30,7 +31,7 @@ import java.util.Objects;
  * of a {@link DatasetField} is added once its shape is settled, for this and {@link DatasetNestedExpand} together.
  */
 public final class DatasetNestedPredicate extends AbstractNestedPredicate {
-    private final DatasetField list;
+    private final ListDatasetField list;
 
     public DatasetNestedPredicate(
         Source source,
@@ -42,13 +43,14 @@ public final class DatasetNestedPredicate extends AbstractNestedPredicate {
         Configuration configuration
     ) {
         super(source, path, body, inputs, relativePaths, configuration);
-        if (list.kind() != DatasetField.Kind.LIST || list.element() == null) {
+        if (list instanceof ListDatasetField == false) {
             throw new IllegalArgumentException("NESTED_ANY over a dataset requires a list of elements, not [" + list.typeName() + "]");
         }
+        ListDatasetField typed = (ListDatasetField) list;
         if (path.equals(list.name()) == false && path.endsWith("." + list.name()) == false) {
             throw new IllegalArgumentException("list [" + list.name() + "] is not the field at [" + path + "]");
         }
-        this.list = list;
+        this.list = typed;
     }
 
     /** It is refused at analysis, before a plan is sent, as {@link DatasetNestedExpand} is. */
@@ -70,7 +72,7 @@ public final class DatasetNestedPredicate extends AbstractNestedPredicate {
      * in its own parent, so for {@code items.shipments} the path is {@code items.shipments} and {@link DatasetField#name()}
      * is {@code shipments}. The two are equal only for a top-level list.
      */
-    public DatasetField list() {
+    public ListDatasetField list() {
         return list;
     }
 

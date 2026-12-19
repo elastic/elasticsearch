@@ -18,6 +18,7 @@ import org.elasticsearch.xpack.esql.core.expression.Nullability;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.UnionTypeEsField;
 import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
+import org.elasticsearch.xpack.esql.datasources.spi.ListDatasetField;
 
 import java.io.IOException;
 import java.util.ArrayList;
@@ -91,7 +92,7 @@ public class NestedExpandSerializationTests extends AbstractLogicalPlanSerializa
     }
 
     private static DatasetNestedExpand datasetExpand(LogicalPlan child) {
-        DatasetField field = DatasetField.list("answers", true, DatasetField.struct("e", true, Map.of()));
+        ListDatasetField field = DatasetField.list("answers", true, DatasetField.struct("e", true, Map.of()));
         DatasetNestedAttribute column = new DatasetNestedAttribute(
             Source.EMPTY,
             null,

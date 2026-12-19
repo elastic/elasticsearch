@@ -35,6 +35,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.function.IntConsumer;
 
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.elementOf;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.lessThanOrEqualTo;
 
@@ -144,7 +145,7 @@ public abstract class ExpansionContractTestCase extends ESTestCase {
         Map<String, DatasetField> fields = new HashMap<>();
         for (String child : children) {
             DatasetField field = switch (child) {
-                case "qty", "sku" -> FILE_SCHEMA.get(2).element().children().get(child);
+                case "qty", "sku" -> elementOf(FILE_SCHEMA.get(2)).children().get(child);
                 case "color" -> COLOR;
                 default -> throw new IllegalArgumentException("no child [" + child + "]");
             };

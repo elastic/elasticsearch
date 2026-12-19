@@ -10,6 +10,7 @@ package org.elasticsearch.xpack.esql.datasources;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.ExpansionRequest;
+import org.elasticsearch.xpack.esql.datasources.spi.ListDatasetField;
 
 import java.util.ArrayList;
 import java.util.HashSet;
@@ -73,7 +74,11 @@ public final class ExpandedColumns {
         }
         List<DatasetField> narrowed = new ArrayList<>(expandedColumns.size());
         for (DatasetField expanded : expandedColumns) {
-            narrowed.add(expanded.withChildFields(path -> namesInFile.contains(expanded.name() + "." + path)));
+            narrowed.add(
+                expanded instanceof ListDatasetField list
+                    ? list.withChildFields(path -> namesInFile.contains(list.name() + "." + path))
+                    : expanded
+            );
         }
         return List.copyOf(narrowed);
     }

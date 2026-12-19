@@ -11,6 +11,8 @@ import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.ChildTypes;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
+import org.elasticsearch.xpack.esql.datasources.spi.ListDatasetField;
+import org.elasticsearch.xpack.esql.datasources.spi.NestedDatasetField;
 import org.elasticsearch.xpack.esql.expression.function.scalar.map.MapLike;
 
 import java.util.List;
@@ -21,9 +23,9 @@ import static org.hamcrest.Matchers.contains;
 import static org.hamcrest.Matchers.equalTo;
 
 public class DatasetNestedAttributeTests extends ESTestCase {
-    private static final DatasetField ANSWERS = DatasetField.list("answers", true, DatasetField.value("e", DataType.KEYWORD, true));
+    private static final ListDatasetField ANSWERS = DatasetField.list("answers", true, DatasetField.value("e", DataType.KEYWORD, true));
 
-    private static DatasetNestedAttribute attribute(DatasetField field) {
+    private static DatasetNestedAttribute attribute(NestedDatasetField field) {
         return new DatasetNestedAttribute(Source.EMPTY, null, field.name(), field, field.name(), Nullability.TRUE, null, false);
     }
 
@@ -52,7 +54,7 @@ public class DatasetNestedAttributeTests extends ESTestCase {
 
     public void testNotEqualWithDifferentField() {
         DatasetNestedAttribute a = attribute(ANSWERS);
-        DatasetField other = DatasetField.list("answers", true, DatasetField.value("e", DataType.LONG, true));
+        ListDatasetField other = DatasetField.list("answers", true, DatasetField.value("e", DataType.LONG, true));
         DatasetNestedAttribute b = new DatasetNestedAttribute(
             Source.EMPTY,
             null,
@@ -94,14 +96,6 @@ public class DatasetNestedAttributeTests extends ESTestCase {
         assertThat(e.getMessage(), equalTo("DatasetNestedAttribute obtains its type from the contained DatasetField."));
     }
 
-    public void testFieldIsAListOrAMap() {
-        DatasetField key = DatasetField.value("k", DataType.KEYWORD, false);
-        DatasetField value = DatasetField.value("v", DataType.LONG, true);
-        assertThat(attribute(DatasetField.map("tags", true, key, value)).name(), equalTo("tags"));
-        expectThrows(AssertionError.class, () -> attribute(value));
-        expectThrows(AssertionError.class, () -> attribute(DatasetField.struct("s", true, Map.of("v", value))));
-    }
-
     public void testAliasKeepsField() {
         DatasetNestedAttribute attr = attribute(ANSWERS);
         Attribute renamed = new Alias(Source.EMPTY, "a", attr).toAttribute();
@@ -119,7 +113,7 @@ public class DatasetNestedAttributeTests extends ESTestCase {
         DatasetField pn = DatasetField.value("pn", DataType.KEYWORD, true);
         DatasetField parts = DatasetField.list("parts", true, DatasetField.struct("e", true, Map.of("pn", pn)));
         DatasetField qty = DatasetField.value("qty", DataType.LONG, false);
-        DatasetField items = DatasetField.list("items", true, DatasetField.struct("e", true, Map.of("qty", qty, "parts", parts)));
+        ListDatasetField items = DatasetField.list("items", true, DatasetField.struct("e", true, Map.of("qty", qty, "parts", parts)));
         DatasetNestedAttribute renamed = (DatasetNestedAttribute) new Alias(Source.EMPTY, "i", attribute(items)).toAttribute();
         assertThat(renamed.fieldPath(), equalTo("items"));
 
@@ -163,7 +157,7 @@ public class DatasetNestedAttributeTests extends ESTestCase {
         DatasetField parts = DatasetField.list("parts", true, DatasetField.struct("e", true, Map.of("pn", w.withName("pn"))));
         DatasetField ab = DatasetField.struct("a", true, Map.of("b", DatasetField.value("b", DataType.LONG, true)));
         DatasetField dotted = DatasetField.value("a.b", DataType.KEYWORD, true);
-        DatasetField items = DatasetField.list(
+        ListDatasetField items = DatasetField.list(
             "items",
             true,
             DatasetField.struct("e", true, Map.of("dims", dims, "parts", parts, "a", ab, "a.b", dotted))
@@ -197,11 +191,11 @@ public class DatasetNestedAttributeTests extends ESTestCase {
     public void testIsExpandable() {
         DatasetField key = DatasetField.value("k", DataType.KEYWORD, false);
         DatasetField value = DatasetField.value("v", DataType.LONG, true);
-        DatasetField map = DatasetField.map("tags", true, key, value);
-        DatasetField lists = DatasetField.list("ll", true, ANSWERS.withName("e"));
-        DatasetField structs = DatasetField.list("items", true, DatasetField.struct("e", true, Map.of("v", value)));
+        NestedDatasetField map = DatasetField.map("tags", true, key, value);
+        NestedDatasetField lists = DatasetField.list("ll", true, ANSWERS.withName("e"));
+        NestedDatasetField structs = DatasetField.list("items", true, DatasetField.struct("e", true, Map.of("v", value)));
         assertTrue(attribute(structs).isExpandable());
-        for (DatasetField field : List.of(ANSWERS, map, lists)) {
+        for (NestedDatasetField field : List.of(ANSWERS, map, lists)) {
             assertFalse(field.name(), attribute(field).isExpandable());
             assertTrue(field.name(), attribute(field).childFields().isEmpty());
             assertNull(field.name(), field.childType("e"));

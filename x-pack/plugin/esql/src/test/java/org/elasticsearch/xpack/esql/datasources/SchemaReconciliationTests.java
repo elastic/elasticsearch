@@ -36,6 +36,7 @@ import java.util.Map;
 import java.util.Set;
 
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.datasetColumn;
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.elementOf;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.hasItem;
@@ -1999,6 +2000,38 @@ public class SchemaReconciliationTests extends ESTestCase {
         );
     }
 
+    /**
+     * A field that the files describe as a list, a struct and a list again is unsupported from the second file on. It keeps
+     * what the merge knew before the second file. It is in all three files, so it is required when each file has it
+     * required, and nullable when the first file or the second has it nullable. A field that one file lacks is nullable.
+     */
+    public void testUnionKeepsCountAndNullabilityWhenAFieldTurnsUnsupported() {
+        for (boolean nullableFirst : new boolean[] { false, true }) {
+            for (boolean nullableSecond : new boolean[] { false, true }) {
+                DatasetField first = DatasetField.list("a", nullableFirst, below("e", DataType.LONG));
+                DatasetField second = DatasetField.struct("a", nullableSecond, Map.of("n", below("n", DataType.LONG)));
+                DatasetField third = DatasetField.list("a", false, below("e", DataType.LONG));
+                DatasetField b = DatasetField.value("b", DataType.LONG, false);
+                Map<StoragePath, SourceMetadata> metadata = new LinkedHashMap<>();
+                metadata.put(path("s3://b/a.parquet"), meta(List.of(listOfStructs("x", first, b))));
+                metadata.put(path("s3://b/b.parquet"), meta(List.of(listOfStructs("x", second, b))));
+                metadata.put(path("s3://b/c.parquet"), meta(List.of(listOfStructs("x", third))));
+                assertEquals(
+                    new ExternalSchema(
+                        List.of(
+                            listOfStructs(
+                                "x",
+                                DatasetField.value("a", DataType.UNSUPPORTED, nullableFirst || nullableSecond),
+                                DatasetField.value("b", DataType.LONG, true)
+                            )
+                        )
+                    ),
+                    SchemaReconciliation.reconcileUnionByName(metadata, WarningSinks.FAILING).unifiedSchema()
+                );
+            }
+        }
+    }
+
     /** A merge of too many columns is refused when the column that passes the cap is added: the files after that are not looked at. */
     public void testUnionOfTooManyColumnsStopsBeforeTheRemainingFiles() {
         SourceMetadata neverRead = new SimpleMetadata(List.of(), "parquet", List.of()) {
@@ -2133,7 +2166,7 @@ public class SchemaReconciliationTests extends ESTestCase {
             metadata.put(path("s3://b/" + i + ".parquet"), meta(List.of(listOfStructs("x", fields))));
         }
         ExternalSchema merged = SchemaReconciliation.reconcileUnionByName(metadata, warning -> {}).unifiedSchema();
-        assertEquals(expected, merged.get(0).element().children());
+        assertEquals(expected, elementOf(merged.get(0)).children());
     }
 
     /** A struct field only one file has is nullable in the merged struct, and one both have is nullable if either is. */

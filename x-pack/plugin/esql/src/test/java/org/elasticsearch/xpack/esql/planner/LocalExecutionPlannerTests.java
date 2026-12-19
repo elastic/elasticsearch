@@ -161,6 +161,7 @@ import org.elasticsearch.xpack.esql.datasources.spi.FormatReadContext;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReader;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReaderFactory;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatSpec;
+import org.elasticsearch.xpack.esql.datasources.spi.ListDatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.ListingResume;
 import org.elasticsearch.xpack.esql.datasources.spi.NoConfigFormatReader;
 import org.elasticsearch.xpack.esql.datasources.spi.PassThroughRowPositionStrategy;
@@ -508,7 +509,7 @@ public class LocalExecutionPlannerTests extends MapperServiceTestCase {
         assertThat(captured.get().sliceQueue().totalSlices(), equalTo(1));
     }
 
-    private static final DatasetField ITEMS = itemsWithQty(DataType.LONG);
+    private static final ListDatasetField ITEMS = itemsWithQty(DataType.LONG);
 
     private static ExternalSourceExec scanThatExpandsItems() {
         List<Attribute> attributes = List.of(

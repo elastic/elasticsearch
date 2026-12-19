@@ -20,6 +20,7 @@ import org.elasticsearch.xpack.esql.action.ExternalPlanningReservation;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.HeapEstimates;
+import org.elasticsearch.xpack.esql.datasources.spi.ListDatasetField;
 
 import java.util.List;
 import java.util.Map;
@@ -205,7 +206,7 @@ public class SchemaInternerTests extends ESTestCase {
         assertThat(describedReservation.queryHeld() - bareReservation.queryHeld(), equalTo(childBytes));
     }
 
-    private static DatasetField withChildren(String name) {
+    private static ListDatasetField withChildren(String name) {
         return DatasetField.list(
             name,
             true,

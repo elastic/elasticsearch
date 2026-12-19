@@ -13,6 +13,9 @@ import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.ChildTypes;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
+import org.elasticsearch.xpack.esql.datasources.spi.NestedDatasetField;
+import org.elasticsearch.xpack.esql.datasources.spi.StructDatasetField;
+import org.elasticsearch.xpack.esql.datasources.spi.ValueDatasetField;
 
 import java.util.Collections;
 import java.util.List;
@@ -28,7 +31,7 @@ import java.util.SortedMap;
  * the field.
  */
 public final class DatasetNestedAttribute extends ReferenceAttribute implements NestedAttribute<DatasetField> {
-    private final DatasetField field;
+    private final NestedDatasetField field;
     private final String fieldPath;
     private volatile SortedMap<String, List<DatasetField>> lazyChildFields;
 
@@ -36,7 +39,7 @@ public final class DatasetNestedAttribute extends ReferenceAttribute implements 
         Source source,
         @Nullable String qualifier,
         String name,
-        DatasetField field,
+        NestedDatasetField field,
         String fieldPath,
         Nullability nullability,
         @Nullable NameId id,
@@ -45,7 +48,6 @@ public final class DatasetNestedAttribute extends ReferenceAttribute implements 
         super(source, qualifier, name, field.dataType(), nullability, id, synthetic);
         this.field = field;
         this.fieldPath = fieldPath;
-        assert field.kind() == DatasetField.Kind.LIST || field.kind() == DatasetField.Kind.MAP : field;
     }
 
     /**
@@ -67,9 +69,10 @@ public final class DatasetNestedAttribute extends ReferenceAttribute implements 
 
     /** As above, for a column whose nullability is not the field's, so that the field stays as the dataset gives it. */
     private static ReferenceAttribute column(Source source, DatasetField field, String name, String fieldPath, Nullability nullability) {
-        return switch (field.kind()) {
-            case VALUE, STRUCT -> new ReferenceAttribute(source, null, name, field.dataType(), nullability, null, false);
-            case LIST, MAP -> new DatasetNestedAttribute(source, null, name, field, fieldPath, nullability, null, false);
+        return switch (field) {
+            case ValueDatasetField value -> new ReferenceAttribute(source, null, name, value.dataType(), nullability, null, false);
+            case StructDatasetField struct -> new ReferenceAttribute(source, null, name, struct.dataType(), nullability, null, false);
+            case NestedDatasetField nested -> new DatasetNestedAttribute(source, null, name, nested, fieldPath, nullability, null, false);
         };
     }
 
@@ -100,7 +103,7 @@ public final class DatasetNestedAttribute extends ReferenceAttribute implements 
 
     /** The field keeps its own name when the attribute is renamed. */
     @Override
-    public DatasetField field() {
+    public NestedDatasetField field() {
         return field;
     }
 
@@ -112,7 +115,7 @@ public final class DatasetNestedAttribute extends ReferenceAttribute implements 
     /** The field's answer, from the child fields this attribute keeps: the field is a record and walks its schema on each call. */
     @Override
     public ChildTypes childTypes() {
-        return path -> DatasetField.childType(childFields(), path);
+        return path -> NestedDatasetField.childType(childFields(), path);
     }
 
     @Override

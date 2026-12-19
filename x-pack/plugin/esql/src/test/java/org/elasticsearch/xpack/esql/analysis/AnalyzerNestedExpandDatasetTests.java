@@ -26,6 +26,7 @@ import org.elasticsearch.xpack.esql.datasources.ExternalSourceResolver;
 import org.elasticsearch.xpack.esql.datasources.ExternalSourceSpec;
 import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.FileList;
+import org.elasticsearch.xpack.esql.datasources.spi.ListDatasetField;
 import org.elasticsearch.xpack.esql.plan.logical.BranchIdentity;
 import org.elasticsearch.xpack.esql.plan.logical.BranchPlan;
 import org.elasticsearch.xpack.esql.plan.logical.DatasetNestedExpand;
@@ -81,7 +82,7 @@ public class AnalyzerNestedExpandDatasetTests extends AnalyzerTestCase {
         + "use NESTED_EXPAND there instead";
     private static final String PATH = "s3://bucket/ds.parquet";
     private static final DatasetField PARTS = parts();
-    private static final DatasetField ITEMS = DatasetField.list(
+    private static final ListDatasetField ITEMS = DatasetField.list(
         "items",
         true,
         struct(

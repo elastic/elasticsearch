@@ -28,6 +28,8 @@ import org.elasticsearch.xpack.esql.core.type.TypeConflictedField;
 import org.elasticsearch.xpack.esql.core.type.UnionTypeEsField;
 import org.elasticsearch.xpack.esql.core.type.UnsupportedEsField;
 import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
+import org.elasticsearch.xpack.esql.datasources.spi.ListDatasetField;
+import org.elasticsearch.xpack.esql.datasources.spi.ValueDatasetField;
 import org.elasticsearch.xpack.esql.expression.function.fulltext.FullTextFunction;
 import org.elasticsearch.xpack.esql.expression.function.fulltext.SingleFieldFullTextFunction;
 import org.elasticsearch.xpack.esql.expression.function.scalar.nested.DatasetNestedPredicate;
@@ -544,7 +546,7 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
             column = list;
             String relative = attribute.name().substring(list.name().length() + 1);
             DatasetField read = datasetField(list, relative, nested);
-            requireValue(nested, attribute.name(), read != null && read.kind() == DatasetField.Kind.VALUE);
+            requireValue(nested, attribute.name(), read instanceof ValueDatasetField);
             Attribute channel = list.fieldPath().equals(list.name()) ? attribute : attribute.withName(list.fieldPath() + "." + relative);
             channels.add(channel);
             channelsByName.put(attribute.name(), channel);
@@ -564,7 +566,7 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
             bound,
             channels,
             relativePaths,
-            column.field().withChildFields(Set.copyOf(relativePaths)::contains),
+            column.field() instanceof ListDatasetField list ? list.withChildFields(Set.copyOf(relativePaths)::contains) : column.field(),
             configuration
         );
     }

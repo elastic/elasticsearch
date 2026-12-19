@@ -19,9 +19,13 @@ import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.esql.datasources.SchemaReconciliation;
 import org.elasticsearch.xpack.esql.datasources.spi.AbstractTestStorageObject;
 import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
+import org.elasticsearch.xpack.esql.datasources.spi.ListDatasetField;
+import org.elasticsearch.xpack.esql.datasources.spi.MapDatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.SourceMetadata;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageObject;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
+import org.elasticsearch.xpack.esql.datasources.spi.StructDatasetField;
+import org.elasticsearch.xpack.esql.datasources.spi.ValueDatasetField;
 import org.junit.AfterClass;
 import org.junit.BeforeClass;
 
@@ -448,11 +452,11 @@ public class ParquetSchemaMergeTests extends ESTestCase {
     }
 
     private static String type(DatasetField field) {
-        String type = switch (field.kind()) {
-            case VALUE -> field.dataType().typeName().toLowerCase(Locale.ROOT);
-            case STRUCT -> "struct<" + print(new ArrayList<>(new TreeMap<>(field.children()).values())) + ">";
-            case LIST -> "list<" + type(field.element()) + ">";
-            case MAP -> "map<" + type(field.key()) + ", " + type(field.value()) + ">";
+        String type = switch (field) {
+            case ValueDatasetField value -> value.dataType().typeName().toLowerCase(Locale.ROOT);
+            case StructDatasetField struct -> "struct<" + print(new ArrayList<>(new TreeMap<>(struct.fields()).values())) + ">";
+            case ListDatasetField list -> "list<" + type(list.element()) + ">";
+            case MapDatasetField map -> "map<" + type(map.key()) + ", " + type(map.value()) + ">";
         };
         return field.nullable() ? type : type + "!";
     }

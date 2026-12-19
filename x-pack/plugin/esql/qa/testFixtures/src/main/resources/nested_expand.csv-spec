@@ -869,3 +869,152 @@ FROM nested_notes
 id:keyword | items.note:text
 a          | hello world
 ;
+
+terminalKeepOfTheMappedParentLeavesItOutOfTheResult
+required_capability: nested_expand
+required_capability: nested_collection_column
+required_capability: fn_nested_any
+
+FROM nested_orders
+| WHERE NESTED_ANY(items.qty > 1)
+| KEEP id, items
+| SORT id
+;
+
+id:keyword
+1
+3
+;
+
+
+describeAfterNestedExpandLeavesTheCollectionColumnsOut
+required_capability: nested_expand
+required_capability: nested_collection_column
+
+FROM nested_orders
+| NESTED_EXPAND items
+| DESCRIBE
+| KEEP name, type
+| SORT name
+;
+
+name:keyword | type:keyword
+id           | keyword
+items.qty    | long
+items.sku    | keyword
+;
+
+
+fillnullOnAllColumnsAfterNestedExpandLeavesTheCollectionColumnsAlone
+skip_flattened_rewrite: fillnull_cannot_fill_flattened_keyword
+required_capability: nested_expand
+required_capability: nested_collection_column
+required_capability: fillnull
+
+FROM nested_orders
+| NESTED_EXPAND items
+| FILLNULL DEFAULT ON *
+| KEEP id, items.qty
+| SORT id, items.qty
+;
+
+id:keyword | items.qty:long
+1          | 1
+1          | 2
+2          | 0
+3          | 5
+;
+
+
+dedupAfterNestedExpandIgnoresTheCollectionColumns
+required_capability: nested_expand
+required_capability: nested_collection_column
+required_capability: dedup_command
+
+FROM nested_orders
+| NESTED_EXPAND items
+| DEDUP
+| KEEP id, items.sku
+| SORT id, items.sku
+;
+
+id:keyword | items.sku:keyword
+1          | a
+1          | b
+2          | null
+3          | c
+;
+
+
+parentColumnIsNotInTheOutputWhenUnmappedFieldsAreNullified
+required_capability: nested_expand
+required_capability: nested_collection_column
+required_capability: optional_fields_nullify_tech_preview
+
+SET unmapped_fields="nullify"\;
+FROM nested_orders
+| NESTED_EXPAND items
+| KEEP *
+| SORT id, items.sku
+| LIMIT 1
+;
+
+id:keyword | items.qty:long | items.sku:keyword
+1          | 1              | a
+;
+
+
+parentColumnIsNotInTheOutputWhenUnmappedFieldsAreLoaded
+required_capability: nested_expand
+required_capability: nested_collection_column
+required_capability: optional_fields_fix_partially_unmapped_small_numeric
+
+SET unmapped_fields="load"\;
+FROM nested_orders
+| NESTED_EXPAND items
+| KEEP *
+| SORT id, items.sku
+| LIMIT 1
+;
+
+id:keyword | items.qty:long | items.sku:keyword
+1          | 1              | a
+;
+
+
+forkOfExpansionsLeavesTheCollectionColumnsOutOfTheResult
+required_capability: nested_expand
+required_capability: nested_collection_column
+required_capability: fork_v9
+
+FROM nested_orders
+| FORK (NESTED_EXPAND items) (NESTED_EXPAND items)
+;
+ignoreOrder:true
+
+id:keyword | items.qty:long | items.sku:keyword | _fork:keyword
+1          | 1              | a                 | fork1
+1          | 2              | b                 | fork1
+2          | null           | null              | fork1
+3          | 5              | c                 | fork1
+1          | 1              | a                 | fork2
+1          | 2              | b                 | fork2
+2          | null           | null              | fork2
+3          | 5              | c                 | fork2
+;
+
+
+subqueriesOfExpansionsLeaveTheCollectionColumnsOutOfTheResult
+required_capability: nested_expand
+required_capability: nested_collection_column
+required_capability: subquery_in_from_command
+
+FROM (FROM nested_orders | WHERE id == "1" | NESTED_EXPAND items), (FROM nested_orders | WHERE id == "3" | NESTED_EXPAND items)
+| SORT id, items.sku
+;
+
+id:keyword | items.qty:long | items.sku:keyword
+1          | 1              | a
+1          | 2              | b
+3          | 5              | c
+;

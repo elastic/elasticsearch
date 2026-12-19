@@ -1,0 +1,1 @@
+FROM ds | NESTED_EXPAND items | LIMIT 5

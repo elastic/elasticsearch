@@ -1,0 +1,5 @@
+TopNExec[[Order[id{r}#0,ASC,LAST]],2[INTEGER],null]
+\_AggregateExec[[id{r}#0],[COUNT(*[KEYWORD],true[BOOLEAN],PT0S[TIME_DURATION]) AS c#1, id{r}#0],FINAL,[id{r}#0, $$c$count{r}#2, $$c$seen{r}#3],null]
+  \_ExchangeExec[[id{r}#0, $$c$count{r}#2, $$c$seen{r}#3],true]
+    \_AggregateExec[[id{r}#0],[COUNT(*[KEYWORD],true[BOOLEAN],PT0S[TIME_DURATION]) AS c#1, id{r}#0],INITIAL,[id{r}#0, $$c$count{r}#4, $$c$seen{r}#5],58]
+      \_ExternalSourceExec[orders.parquet][parquet][dataset=ds][id{r}#0]

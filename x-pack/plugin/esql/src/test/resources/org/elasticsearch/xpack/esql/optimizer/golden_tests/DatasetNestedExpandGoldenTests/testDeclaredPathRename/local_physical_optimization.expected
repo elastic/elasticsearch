@@ -1,0 +1,8 @@
+ProjectExec[[line_items.qty{r}#0]]
+\_LimitExec[1000[INTEGER],null]
+  \_ExchangeExec[[line_items.qty{r}#0],false]
+    \_ProjectExec[[line_items.qty{r}#0]]
+      \_LimitExec[1000[INTEGER],8]
+        \_LimitExec[1000[INTEGER],8]
+          \_ProjectExec[[items.qty{r}#1 AS line_items.qty#0]]
+            \_ExternalSourceExec[orders_renamed.parquet][parquet][limit=1000][dataset=ds_renamed][expand=items][items.qty{r}#1]

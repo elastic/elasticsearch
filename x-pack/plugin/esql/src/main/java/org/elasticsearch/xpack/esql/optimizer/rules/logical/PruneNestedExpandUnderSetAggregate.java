@@ -12,16 +12,12 @@ import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.AttributeSet;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
-import org.elasticsearch.xpack.esql.expression.function.aggregate.CountDistinct;
-import org.elasticsearch.xpack.esql.expression.function.aggregate.Max;
-import org.elasticsearch.xpack.esql.expression.function.aggregate.Min;
-import org.elasticsearch.xpack.esql.expression.function.aggregate.Values;
+import org.elasticsearch.xpack.esql.datasources.DatasetExpansionChain;
+import org.elasticsearch.xpack.esql.datasources.DatasetExpansionChain.Step;
+import org.elasticsearch.xpack.esql.expression.function.aggregate.DependsOnlyOnDistinctValues;
 import org.elasticsearch.xpack.esql.plan.logical.Aggregate;
 import org.elasticsearch.xpack.esql.plan.logical.DatasetNestedExpand;
-import org.elasticsearch.xpack.esql.plan.logical.Eval;
-import org.elasticsearch.xpack.esql.plan.logical.Filter;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
-import org.elasticsearch.xpack.esql.plan.logical.Project;
 import org.elasticsearch.xpack.esql.plan.logical.UnaryPlan;
 
 import java.util.ArrayList;
@@ -29,17 +25,19 @@ import java.util.List;
 
 /**
  * Removes a dataset's {@code NESTED_EXPAND} that only repeats rows for an aggregate that cannot tell. For example
- * {@code NESTED_EXPAND items | STATS MIN(id), MAX(id) BY name} becomes {@code STATS MIN(id), MAX(id) BY name}, which the
- * statistics paths can then answer.
+ * {@code NESTED_EXPAND items | STATS MIN(id), MAX(id)} becomes {@code STATS MIN(id), MAX(id)}, which the file statistics
+ * can then answer.
  * <p>
- * Each file row gives at least one row, as one whose list is null or empty keeps one row with null child columns. So when nothing
- * reads a child column, the expansion repeats parent rows and changes nothing else. {@code MIN}, {@code MAX},
- * {@code COUNT_DISTINCT} and {@code VALUES} depend only on the set of values in each group, and the grouping keys of a
- * parent row are the same on each of its copies.
+ * The expansion gives each file row as many rows as its list has elements, and one row with null child columns when the
+ * list is null or empty. It drops more rows than the plain read only when a child field it reads fails to convert under
+ * {@code skip_row}. So the rule needs that nothing reads a child column: then the expansion reads no child field, drops no
+ * more rows, and only repeats file rows. Functions that are {@link DependsOnlyOnDistinctValues} give the same answer on the
+ * repeated rows, and the grouping keys of a file row are the same on each of its copies.
  * <p>
- * Only a plain {@link Aggregate}, grouped by columns, with only those functions; between it and the expansion only
- * {@code WHERE}, {@code EVAL} and projections, and none of them reads a child column.
- * An index's expansion is left alone, so plans over an index do not change.
+ * Only a plain {@link Aggregate}, grouped by columns, with only those functions. Between it and the expansion only
+ * commands {@link DatasetExpansionChain#step} calls {@link Step.PassesColumn} or {@link Step.MovesBelow}: each passes a
+ * row on or decides on it alone, so it does the same on every copy. None of them may read a child column. An index's
+ * expansion is left alone, so plans over an index do not change.
  */
 public final class PruneNestedExpandUnderSetAggregate extends OptimizerRules.OptimizerRule<Aggregate> {
     @Override
@@ -49,11 +47,16 @@ public final class PruneNestedExpandUnderSetAggregate extends OptimizerRules.Opt
         }
         List<UnaryPlan> between = new ArrayList<>();
         LogicalPlan plan = aggregate.child();
-        while (plan instanceof Filter || plan instanceof Eval || plan instanceof Project) {
-            between.add((UnaryPlan) plan);
-            plan = ((UnaryPlan) plan).child();
+        while (plan instanceof UnaryPlan unary && givesTheSameRowsOnRepeats(DatasetExpansionChain.step(plan))) {
+            between.add(unary);
+            plan = unary.child();
         }
         return plan instanceof DatasetNestedExpand expand ? prune(aggregate, between, expand) : aggregate;
+    }
+
+    /** A command that passes rows on, or decides on each row alone, does the same on each copy of a row. */
+    private static boolean givesTheSameRowsOnRepeats(Step step) {
+        return step instanceof Step.PassesColumn || step instanceof Step.MovesBelow;
     }
 
     private static LogicalPlan prune(Aggregate aggregate, List<UnaryPlan> between, DatasetNestedExpand expand) {
@@ -83,11 +86,7 @@ public final class PruneNestedExpandUnderSetAggregate extends OptimizerRules.Opt
             if (named instanceof Attribute) {
                 continue;
             }
-            if (named instanceof Alias alias
-                && (alias.child() instanceof Min
-                    || alias.child() instanceof Max
-                    || alias.child() instanceof CountDistinct
-                    || alias.child() instanceof Values)) {
+            if (named instanceof Alias alias && alias.child() instanceof DependsOnlyOnDistinctValues) {
                 continue;
             }
             return false;

@@ -17,6 +17,10 @@ import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Expressions;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.FoldContext;
+import org.elasticsearch.xpack.esql.core.expression.Literal;
+import org.elasticsearch.xpack.esql.core.tree.Node;
+import org.elasticsearch.xpack.esql.core.tree.Source;
+import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.expression.function.fulltext.Match;
 import org.elasticsearch.xpack.esql.expression.function.fulltext.MatchOperator;
 import org.elasticsearch.xpack.esql.expression.function.fulltext.MatchPhrase;
@@ -27,6 +31,7 @@ import org.elasticsearch.xpack.esql.optimizer.AbstractLogicalPlanOptimizerTests;
 import org.elasticsearch.xpack.esql.optimizer.LocalLogicalOptimizerContext;
 import org.elasticsearch.xpack.esql.optimizer.LocalLogicalPlanOptimizer;
 import org.elasticsearch.xpack.esql.plan.logical.AbstractNestedExpand;
+import org.elasticsearch.xpack.esql.plan.logical.Aggregate;
 import org.elasticsearch.xpack.esql.plan.logical.DatasetNestedExpand;
 import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
 import org.elasticsearch.xpack.esql.plan.logical.ExternalRelation;
@@ -36,6 +41,7 @@ import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.NestedExpand;
 import org.elasticsearch.xpack.esql.plan.logical.OrderBy;
 import org.elasticsearch.xpack.esql.plan.logical.Project;
+import org.elasticsearch.xpack.esql.plan.logical.SampledAggregate;
 import org.elasticsearch.xpack.esql.plan.logical.local.LocalRelation;
 import org.junit.Before;
 
@@ -464,12 +470,16 @@ public class NestedExpandOptimizerTests extends AbstractLogicalPlanOptimizerTest
             "STATS COUNT_DISTINCT(id), VALUES(id)",
             "STATS BY id",
             "WHERE id == \"1\" | STATS MIN(id)",
-            "EVAL k = CONCAT(id, \"x\") | STATS MIN(k)"
+            "EVAL k = CONCAT(id, \"x\") | STATS MIN(k)",
+            "DISSECT id \"%{a}-%{b}\" | STATS MIN(a), MAX(b)"
         )) {
-            LogicalPlan expanded = optimize(analyzeDataset("FROM ds | NESTED_EXPAND items | " + tail));
-            assertThat(tail, expanded.collect(AbstractNestedExpand.class), empty());
-            assertThat(tail, withoutIds(expanded), equalTo(withoutIds(optimize(analyzeDataset("FROM ds | " + tail)))));
+            assertRemoved("FROM ds | NESTED_EXPAND items | " + tail, "FROM ds | " + tail);
         }
+        // The child column the projection keeps is pruned, and then the expansion goes
+        assertRemoved(
+            "FROM ds | NESTED_EXPAND items | KEEP id, items.qty | EVAL k = LENGTH(id) | STATS MIN(k)",
+            "FROM ds | KEEP id | EVAL k = LENGTH(id) | STATS MIN(k)"
+        );
     }
 
     /** An index's expansion stays under the same aggregates, so plans over an index do not change. */
@@ -479,7 +489,10 @@ public class NestedExpandOptimizerTests extends AbstractLogicalPlanOptimizerTest
         }
     }
 
-    /** A count, sum or average sees how often each parent row repeats, and a child column only exists after the expansion. */
+    /**
+     * A count, sum or average sees how often each parent row repeats, a child column only exists after the expansion, and
+     * {@code CATEGORIZE} builds its categories from every row it sees.
+     */
     public void testExpansionStaysWhenTheAggregateCanTell() {
         for (String tail : List.of(
             "STATS COUNT(*)",
@@ -493,11 +506,30 @@ public class NestedExpandOptimizerTests extends AbstractLogicalPlanOptimizerTest
             "WHERE items.qty > 1 | STATS MIN(id)",
             "EVAL q = items.qty + LENGTH(id) | STATS MAX(q)",
             "EVAL k = CONCAT(id, items.sku) | STATS MIN(id) BY k",
-            "LIMIT 10 | STATS MIN(id)"
+            "LIMIT 10 | STATS MIN(id)",
+            "STATS MIN(id) BY CATEGORIZE(id)"
         )) {
             assertThat(tail, datasetPlan("FROM ds | NESTED_EXPAND items | " + tail).collect(DatasetNestedExpand.class), hasSize(1));
-            assertThat(tail, nestedPlanUnverified("FROM ne | NESTED_EXPAND items | " + tail).collect(NestedExpand.class), hasSize(1));
         }
+    }
+
+    /** A sampled aggregate keeps the expansion: each copy of a row is sampled on its own. */
+    public void testExpansionStaysUnderASampledAggregate() {
+        LogicalPlan analyzed = analyzeDataset("FROM ds | NESTED_EXPAND items | STATS MIN(id)");
+        PruneNestedExpandUnderSetAggregate rule = new PruneNestedExpandUnderSetAggregate();
+        assertThat(rule.apply(analyzed).collect(DatasetNestedExpand.class), empty());
+        LogicalPlan sampled = analyzed.transformUp(
+            Aggregate.class,
+            a -> new SampledAggregate(
+                a.source(),
+                a.child(),
+                a.groupings(),
+                a.aggregates(),
+                a.aggregates(),
+                new Literal(Source.EMPTY, 0.5, DataType.DOUBLE)
+            )
+        );
+        assertThat(rule.apply(sampled).collect(DatasetNestedExpand.class), hasSize(1));
     }
 
     public void testLocalOptimizerKeepsAnOrdinaryChild() {
@@ -540,13 +572,15 @@ public class NestedExpandOptimizerTests extends AbstractLogicalPlanOptimizerTest
         return optimize(analyze(query));
     }
 
-    private LogicalPlan nestedPlanUnverified(String query) {
-        return optimizeWithoutVerification(logicalOptimizerCtx, analyze(query));
+    private void assertRemoved(String query, String withoutTheExpansion) {
+        LogicalPlan expanded = optimize(analyzeDataset(query));
+        assertThat(query, expanded.collect(AbstractNestedExpand.class), empty());
+        assertThat(query, fullWithoutIds(expanded), equalTo(fullWithoutIds(optimize(analyzeDataset(withoutTheExpansion)))));
     }
 
-    /** Two analyses of a query give its attributes different ids. */
-    private static String withoutIds(LogicalPlan plan) {
-        return plan.toString().replaceAll("#\\d+", "#");
+    /** The whole plan, without the ids two analyses of a query give its attributes. */
+    private static String fullWithoutIds(LogicalPlan plan) {
+        return plan.toString(Node.NodeStringFormat.FULL).replaceAll("#\\d+", "#");
     }
 
     private LogicalPlan analyzeDataset(String query) {

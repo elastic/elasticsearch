@@ -716,10 +716,20 @@ public class LocalExecutionPlannerTests extends MapperServiceTestCase {
     public void testExpansionDoesNotChangeTheScanShape() {
         ExternalSourceExec scan = scanThatExpandsItems().withPushedLimit(5);
         for (boolean reducing : List.of(true, false)) {
-            assertEquals(
-                LocalExecutionPlanner.externalScanShape(scan.withExpandedColumns(List.of()), 4, reducing, true, 1000, 8),
-                LocalExecutionPlanner.externalScanShape(scan, 4, reducing, true, 1000, 8)
-            );
+            for (boolean dynamicSplitSource : List.of(true, false)) {
+                assertEquals(
+                    LocalExecutionPlanner.externalScanShape(
+                        scan.withExpandedColumns(List.of()),
+                        4,
+                        reducing,
+                        true,
+                        1000,
+                        8,
+                        dynamicSplitSource
+                    ),
+                    LocalExecutionPlanner.externalScanShape(scan, 4, reducing, true, 1000, 8, dynamicSplitSource)
+                );
+            }
         }
         LimitExec limit = new LimitExec(Source.EMPTY, scan, new Literal(Source.EMPTY, 5, DataType.INTEGER), null);
         assertTrue(LocalExecutionPlanner.hasObservedExternalLimit(limit, scan));

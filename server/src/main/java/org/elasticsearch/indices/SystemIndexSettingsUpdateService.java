@@ -18,7 +18,9 @@ import org.elasticsearch.cluster.ClusterState;
 import org.elasticsearch.cluster.ClusterStateListener;
 import org.elasticsearch.cluster.block.ClusterBlockLevel;
 import org.elasticsearch.cluster.metadata.DataStream;
+import org.elasticsearch.cluster.metadata.DataStreamFailureStoreDefinition;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
+import org.elasticsearch.cluster.metadata.MetadataIndexTemplateService;
 import org.elasticsearch.cluster.metadata.MetadataUpdateSettingsService;
 import org.elasticsearch.cluster.metadata.ProjectMetadata;
 import org.elasticsearch.cluster.metadata.Template;
@@ -160,15 +162,31 @@ public class SystemIndexSettingsUpdateService implements ClusterStateListener {
                     continue;
                 }
                 Settings dsSettings = Settings.EMPTY;
-                Template template = dsDescriptor.getComposableIndexTemplate().template();
-                if (template != null && template.settings() != null) {
-                    dsSettings = template.settings();
+                if (dsDescriptor.isAutomaticallyManaged()) {
+                    Template template = dsDescriptor.getComposableIndexTemplate().template();
+                    if (template != null && template.settings() != null) {
+                        dsSettings = template.settings();
+                    }
+                } else {
+                    String templateName = MetadataIndexTemplateService.findV2Template(
+                        projectMetadata,
+                        ds.getName(),
+                        ds.isHidden(),
+                        systemIndices
+                    );
+                    if (templateName != null) {
+                        dsSettings = MetadataIndexTemplateService.resolveSettings(projectMetadata, templateName);
+                    }
                 }
                 for (Index idx : ds.getIndices()) {
                     backingIndexToDescriptorSettings.put(idx.getName(), dsSettings);
                 }
+                // failure indices get their replica settings from the failure store definition, not from templates
                 for (Index idx : ds.getFailureIndices()) {
-                    backingIndexToDescriptorSettings.put(idx.getName(), dsSettings);
+                    backingIndexToDescriptorSettings.put(
+                        idx.getName(),
+                        DataStreamFailureStoreDefinition.DATA_STREAM_FAILURE_STORE_SETTINGS
+                    );
                 }
             }
         }

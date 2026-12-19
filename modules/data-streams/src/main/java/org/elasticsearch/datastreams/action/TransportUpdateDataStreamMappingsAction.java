@@ -173,6 +173,7 @@ public class TransportUpdateDataStreamMappingsAction extends TransportMasterNode
                                 mappingsOverrides,
                                 dataStream.getEffectiveMappings(
                                     clusterService.state().metadata().getProject(projectId),
+                                    systemIndices,
                                     indicesService,
                                     indexSettingProviders
                                 )

@@ -46,6 +46,7 @@ import org.elasticsearch.plugins.Plugin;
 import org.elasticsearch.plugins.SystemIndexPlugin;
 import org.elasticsearch.test.ESIntegTestCase;
 import org.elasticsearch.transport.netty4.Netty4Plugin;
+import org.elasticsearch.xcontent.ObjectPath;
 import org.elasticsearch.xcontent.XContentType;
 import org.junit.After;
 
@@ -59,9 +60,11 @@ import java.util.Map;
 import java.util.stream.Collectors;
 
 import static org.elasticsearch.cluster.metadata.MetadataIndexTemplateService.DEFAULT_TIMESTAMP_FIELD;
+import static org.elasticsearch.test.rest.ESRestTestCase.entityAsMap;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.is;
+import static org.hamcrest.Matchers.nullValue;
 import static org.hamcrest.Matchers.startsWith;
 
 public class SystemDataStreamIT extends ESIntegTestCase {
@@ -359,6 +362,97 @@ public class SystemDataStreamIT extends ESIntegTestCase {
         }
     }
 
+    public void testUnmanagedSystemDataStreamUsesTemplateForItsName() throws Exception {
+        String dataStreamName = ".test-unmanaged";
+        RequestOptions productHeader = RequestOptions.DEFAULT.toBuilder().addHeader("X-elastic-product-origin", "product").build();
+        try (RestClient restClient = createRestClient()) {
+            // A broader template with a higher priority doesn't apply, not even its pipeline, so it can't take the data stream over
+            Request broaderTemplate = new Request("PUT", "/_index_template/test-broader");
+            broaderTemplate.setJsonEntity("""
+                {"index_patterns":[".test-*"],"priority":500,"data_stream":{},"template":{"settings":{"index.refresh_interval":"5s",
+                "index.default_pipeline":"missing"},"mappings":{"properties":{"broader":{"type":"keyword"}}}}}""");
+            restClient.performRequest(broaderTemplate);
+            Request indexRequest = new Request("POST", "/" + dataStreamName + "/_doc");
+            indexRequest.setOptions(productHeader);
+            indexRequest.setJsonEntity("{\"@timestamp\":\"2099-03-08T11:06:07.000Z\"}");
+            ResponseException re = expectThrows(ResponseException.class, () -> restClient.performRequest(indexRequest));
+            assertThat(re.getMessage(), containsString("no matching index template found for data stream [" + dataStreamName + "]"));
+
+            restClient.performRequest(putTemplateRequest("test-unmanaged", dataStreamName, "first"));
+            restClient.performRequest(indexRequest);
+
+            restClient.performRequest(putTemplateRequest("test-unmanaged", dataStreamName, "second"));
+            Request rolloverRequest = new Request("POST", "/" + dataStreamName + "/_rollover");
+            rolloverRequest.setOptions(productHeader);
+            restClient.performRequest(rolloverRequest);
+
+            var project = internalCluster().getCurrentMasterNodeInstance(ClusterService.class).state().metadata().getProject();
+            var dataStream = project.dataStreams().get(dataStreamName);
+            assertTrue(project.getIndexSafe(dataStream.getIndices().getFirst()).isHidden());
+            var writeIndex = project.getIndexSafe(dataStream.getWriteIndex());
+            assertThat(writeIndex.isSystem(), is(true));
+            assertTrue(writeIndex.isHidden());
+            Map<String, Object> writeIndexMapping = writeIndex.mapping().sourceAsMap();
+            assertThat(ObjectPath.eval("properties.second.type", writeIndexMapping), equalTo("keyword"));
+            assertThat(ObjectPath.eval("properties.broader", writeIndexMapping), nullValue());
+
+            // The APIs that report the template of the data stream use the same template
+            Map<String, Object> getResponse = entityAsMap(restClient.performRequest(new Request("GET", "/_data_stream/" + dataStreamName)));
+            assertThat(ObjectPath.eval("data_streams.0.template", getResponse), equalTo("test-unmanaged"));
+            Request getMappings = new Request("GET", "/_data_stream/" + dataStreamName + "/_mappings");
+            getMappings.setOptions(productHeader);
+            Map<String, Object> mappings = entityAsMap(restClient.performRequest(getMappings));
+            assertThat(ObjectPath.eval("data_streams.0.effective_mappings.properties.second.type", mappings), equalTo("keyword"));
+            assertThat(ObjectPath.eval("data_streams.0.effective_mappings.properties.broader", mappings), nullValue());
+            Request getSettings = new Request("GET", "/_data_stream/" + dataStreamName + "/_settings");
+            getSettings.setOptions(productHeader);
+            Map<String, Object> settings = entityAsMap(restClient.performRequest(getSettings));
+            assertThat(ObjectPath.eval("data_streams.0.name", settings), equalTo(dataStreamName));
+            assertThat(ObjectPath.eval("data_streams.0.effective_settings.index.refresh_interval", settings), nullValue());
+            Map<String, Object> simulated = entityAsMap(
+                restClient.performRequest(new Request("POST", "/_index_template/_simulate_index/" + dataStreamName))
+            );
+            assertThat(ObjectPath.eval("template.mappings.properties.second.type", simulated), equalTo("keyword"));
+            assertThat(ObjectPath.eval("template.mappings.properties.broader", simulated), nullValue());
+
+            // The template of the data stream can't be removed or stop matching it, even though the broader template matches it
+            re = expectThrows(
+                ResponseException.class,
+                () -> restClient.performRequest(new Request("DELETE", "/_index_template/test-unmanaged"))
+            );
+            assertThat(re.getMessage(), containsString("as they are in use by a data streams [" + dataStreamName + "]"));
+            re = expectThrows(
+                ResponseException.class,
+                () -> restClient.performRequest(putTemplateRequest("test-unmanaged", ".test-other", "second"))
+            );
+            assertThat(re.getMessage(), containsString("would cause data streams [" + dataStreamName + "] to no longer match"));
+
+            // The settings and mappings of the data stream can't be overridden
+            Map<String, String> overrides = Map.of(
+                "_mappings",
+                "{\"properties\":{\"third\":{\"type\":\"keyword\"}}}",
+                "_settings",
+                "{\"index.refresh_interval\":\"7s\"}"
+            );
+            for (Map.Entry<String, String> override : overrides.entrySet()) {
+                Request overrideRequest = new Request("PUT", "/_data_stream/" + dataStreamName + "/" + override.getKey());
+                overrideRequest.setOptions(productHeader);
+                overrideRequest.setJsonEntity(override.getValue());
+                Map<String, Object> response = entityAsMap(restClient.performRequest(overrideRequest));
+                assertThat(ObjectPath.eval("data_streams.0.error", response), equalTo("Cannot update a system data stream"));
+            }
+        }
+    }
+
+    private static Request putTemplateRequest(String name, String indexPattern, String keywordField) {
+        Request request = new Request("PUT", "/_index_template/" + name);
+        request.setJsonEntity(Strings.format("""
+            {"index_patterns":["%s"],"data_stream":{},"template":{"settings":{"index.hidden":false},
+             "mappings":{"properties":{"%s":{"type":"keyword"}}}}}
+            """, indexPattern, keywordField));
+        return request;
+    }
+
     @After
     public void cleanup() {
         try {
@@ -422,6 +516,16 @@ public class SystemDataStreamIT extends ESIntegTestCase {
                             )
                             .dataStreamTemplate(new ComposableIndexTemplate.DataStreamTemplate())
                             .build(),
+                        Map.of(),
+                        List.of("product"),
+                        "product",
+                        ExecutorNames.DEFAULT_SYSTEM_DATA_STREAM_THREAD_POOLS
+                    ),
+                    new SystemDataStreamDescriptor(
+                        ".test-unmanaged",
+                        "unmanaged system data stream test",
+                        Type.EXTERNAL_UNMANAGED,
+                        null,
                         Map.of(),
                         List.of("product"),
                         "product",

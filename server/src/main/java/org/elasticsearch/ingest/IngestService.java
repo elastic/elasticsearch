@@ -78,6 +78,7 @@ import org.elasticsearch.grok.MatcherWatchdog;
 import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.VersionType;
 import org.elasticsearch.index.analysis.AnalysisRegistry;
+import org.elasticsearch.indices.SystemIndices;
 import org.elasticsearch.iplocation.api.IpLocationService;
 import org.elasticsearch.node.ReportingService;
 import org.elasticsearch.plugins.IngestPlugin;
@@ -405,12 +406,26 @@ public class IngestService implements ClusterStateApplier, ReportingService<Inge
         final ProjectMetadata projectMetadata,
         final long epochMillis
     ) {
+        return resolvePipelines(originalRequest, indexRequest, projectMetadata, epochMillis, null);
+    }
+
+    /**
+     * As {@link #resolvePipelines(DocWriteRequest, IndexRequest, ProjectMetadata, long)}, but given {@code systemIndices}, an unmanaged
+     * system data stream takes no pipelines from index templates.
+     */
+    public static Pipelines resolvePipelines(
+        final DocWriteRequest<?> originalRequest,
+        final IndexRequest indexRequest,
+        final ProjectMetadata projectMetadata,
+        final long epochMillis,
+        @Nullable final SystemIndices systemIndices
+    ) {
         if (isRolloverOnWrite(projectMetadata, indexRequest)) {
-            return resolvePipelinesFromIndexTemplates(indexRequest, projectMetadata) //
+            return resolvePipelinesFromIndexTemplates(indexRequest, projectMetadata, systemIndices) //
                 .orElse(Pipelines.NO_PIPELINES_DEFINED);
         } else {
             return resolvePipelinesFromMetadata(originalRequest, indexRequest, projectMetadata, epochMillis) //
-                .or(() -> resolvePipelinesFromIndexTemplates(indexRequest, projectMetadata)) //
+                .or(() -> resolvePipelinesFromIndexTemplates(indexRequest, projectMetadata, systemIndices)) //
                 .orElse(Pipelines.NO_PIPELINES_DEFINED);
         }
     }
@@ -2065,8 +2080,18 @@ public class IngestService implements ClusterStateApplier, ReportingService<Inge
         return Optional.of(new Pipelines(IndexSettings.DEFAULT_PIPELINE.get(settings), IndexSettings.FINAL_PIPELINE.get(settings)));
     }
 
-    private static Optional<Pipelines> resolvePipelinesFromIndexTemplates(IndexRequest indexRequest, ProjectMetadata projectMetadata) {
+    private static Optional<Pipelines> resolvePipelinesFromIndexTemplates(
+        IndexRequest indexRequest,
+        ProjectMetadata projectMetadata,
+        @Nullable SystemIndices systemIndices
+    ) {
         if (indexRequest.index() == null) {
+            return Optional.empty();
+        }
+
+        // an unmanaged system data stream only uses the templates for its name, which can't reference pipelines
+        if (systemIndices != null
+            && systemIndices.isUnmanagedSystemDataStream(IndexNameExpressionResolver.resolveDateMathExpression(indexRequest.index()))) {
             return Optional.empty();
         }
 

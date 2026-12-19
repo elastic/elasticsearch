@@ -615,8 +615,8 @@ public class MetadataCreateIndexService {
             // The backing index may have a different name or prefix than the data stream name.
             final String name = request.dataStreamName() != null ? request.dataStreamName() : request.index();
 
-            // The index being created is for a system data stream, so the backing index will also be a system index
-            if (request.systemDataStreamDescriptor() != null) {
+            // Managed system data streams build their backing indices from the descriptor template
+            if (request.systemDataStreamDescriptor() != null && request.systemDataStreamDescriptor().isAutomaticallyManaged()) {
                 return applyCreateIndexRequestForSystemDataStream(
                     currentState,
                     request,

@@ -34,6 +34,7 @@ import org.elasticsearch.common.regex.Regex;
 import org.elasticsearch.common.settings.IndexScopedSettings;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.set.Sets;
+import org.elasticsearch.common.xcontent.XContentHelper;
 import org.elasticsearch.core.Assertions;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.TimeValue;
@@ -53,9 +54,13 @@ import org.elasticsearch.indices.IndexTemplateMissingException;
 import org.elasticsearch.indices.IndicesService;
 import org.elasticsearch.indices.InvalidIndexTemplateException;
 import org.elasticsearch.indices.SystemIndices;
+import org.elasticsearch.indices.SystemIndices.DataStreamTemplateSource;
 import org.elasticsearch.ingest.IngestMetadata;
 import org.elasticsearch.ingest.PipelineConfiguration;
 import org.elasticsearch.xcontent.NamedXContentRegistry;
+import org.elasticsearch.xcontent.XContentParser;
+import org.elasticsearch.xcontent.XContentParserConfiguration;
+import org.elasticsearch.xcontent.XContentType;
 
 import java.io.IOException;
 import java.time.Instant;
@@ -690,9 +695,11 @@ public class MetadataIndexTemplateService {
             throw new IllegalArgumentException("index template [" + name + "] already exists");
         }
 
-        Map<String, List<String>> overlaps = v2TemplateOverlaps(project.templatesV2(), name, template, validateV2Overlaps);
+        if (validateV2Overlaps) {
+            validateV2TemplateOverlaps(project, name, template);
+        }
 
-        overlaps = findConflictingV1Templates(project, name, template.indexPatterns());
+        Map<String, List<String>> overlaps = findConflictingV1Templates(project, name, template.indexPatterns());
         if (overlaps.size() > 0) {
             String warning = String.format(
                 Locale.ROOT,
@@ -792,8 +799,81 @@ public class MetadataIndexTemplateService {
         return overlaps;
     }
 
+    /**
+     * Fails if the template has index patterns that overlap with those of a template of the project with the same priority. The template
+     * of an unmanaged system data stream only applies to that data stream, so it only overlaps with the other templates for it.
+     */
+    public void validateV2TemplateOverlaps(ProjectMetadata project, String name, ComposableIndexTemplate template) {
+        final String dataStream = systemIndices.findUnmanagedDataStreamForTemplate(template);
+        final Map<String, ComposableIndexTemplate> templatesThatCanOverlap = project.templatesV2()
+            .entrySet()
+            .stream()
+            .filter(entry -> Objects.equals(systemIndices.findUnmanagedDataStreamForTemplate(entry.getValue()), dataStream))
+            .collect(Collectors.toMap(Map.Entry::getKey, Map.Entry::getValue));
+        v2TemplateOverlaps(templatesThatCanOverlap, name, template, true);
+    }
+
+    private static final Set<String> SETTINGS_REFERENCING_RESOURCES = Set.of(
+        IndexSettings.DEFAULT_PIPELINE.getKey(),
+        IndexSettings.FINAL_PIPELINE.getKey(),
+        IndexMetadata.LIFECYCLE_NAME,
+        // defined by the inference plugin, which this module doesn't depend on
+        "index.semantic_text.default_inference_id"
+    );
+    private static final Set<String> MAPPING_PARAMETERS_REFERENCING_RESOURCES = Set.of("inference_id", "search_inference_id");
+
+    /**
+     * Changing the template of an unmanaged system data stream requires privileges on the data stream so it
+     * must not reference resources by name that can be changed without them.
+     */
+    private void validateUnmanagedSystemDataStreamTemplate(String name, ComposableIndexTemplate template) throws IOException {
+        final String dataStreamName = systemIndices.findUnmanagedDataStreamForTemplate(template);
+        if (dataStreamName == null) {
+            return;
+        }
+        final List<String> references = new ArrayList<>();
+        if (template.composedOf().isEmpty() == false) {
+            references.add("composed_of");
+        }
+        final Template innerTemplate = template.template();
+        if (innerTemplate != null && innerTemplate.settings() != null) {
+            for (String setting : innerTemplate.settings().keySet()) {
+                if (SETTINGS_REFERENCING_RESOURCES.contains(setting)
+                    || (setting.startsWith("index.analysis.") && setting.endsWith(".synonyms_set"))) {
+                    references.add(setting);
+                }
+            }
+        }
+        if (innerTemplate != null && innerTemplate.mappings() != null) {
+            try (
+                XContentParser parser = XContentHelper.createParser(
+                    XContentParserConfiguration.EMPTY,
+                    innerTemplate.mappings().compressedReference(),
+                    XContentType.JSON
+                )
+            ) {
+                for (XContentParser.Token token = parser.nextToken(); token != null; token = parser.nextToken()) {
+                    if (token == XContentParser.Token.VALUE_STRING
+                        && MAPPING_PARAMETERS_REFERENCING_RESOURCES.contains(parser.currentName())) {
+                        references.add(parser.currentName() + " [" + parser.text() + "]");
+                    }
+                }
+            }
+        }
+        if (references.isEmpty() == false) {
+            throw new InvalidIndexTemplateException(
+                name,
+                "the template of system data stream ["
+                    + dataStreamName
+                    + "] must not reference other resources by name, found "
+                    + references
+            );
+        }
+    }
+
     // Visibility for testing
-    void validateIndexTemplateV2(ProjectMetadata projectMetadata, String name, ComposableIndexTemplate indexTemplate) {
+    void validateIndexTemplateV2(ProjectMetadata projectMetadata, String name, ComposableIndexTemplate indexTemplate) throws IOException {
+        validateUnmanagedSystemDataStreamTemplate(name, indexTemplate);
         // Workaround for the fact that start_time and end_time are injected by the MetadataCreateDataStreamService upon creation,
         // but when validating templates that create data streams the MetadataCreateDataStreamService isn't used.
         var finalTemplate = indexTemplate.template();
@@ -835,7 +915,7 @@ public class MetadataIndexTemplateService {
         var templateToValidate = indexTemplate.toBuilder().template(Template.builder(finalTemplate).settings(finalSettings)).build();
 
         validate(name, templateToValidate, additionalSettings);
-        maybeValidateDataStreamsStillReferenced(projectMetadata, name, templateToValidate);
+        maybeValidateDataStreamsStillReferenced(projectMetadata, systemIndices, name, templateToValidate);
         validateLifecycle(componentTemplates, name, templateToValidate, dataStreamLifecycleSettings.getGlobalRetention(false));
         validateDataStreamOptions(componentTemplates, name, templateToValidate, dataStreamLifecycleSettings.getGlobalRetention(true));
 
@@ -966,6 +1046,7 @@ public class MetadataIndexTemplateService {
      */
     private static void maybeValidateDataStreamsStillReferenced(
         ProjectMetadata project,
+        SystemIndices systemIndices,
         String templateName,
         ComposableIndexTemplate newTemplate
     ) {
@@ -991,14 +1072,14 @@ public class MetadataIndexTemplateService {
             && Objects.equals(existingTemplate.priorityOrZero(), newTemplate.priorityOrZero())) {
             if (Assertions.ENABLED) {
                 try {
-                    validateDataStreamsStillReferenced(project, templateName, newTemplate);
+                    validateDataStreamsStillReferenced(project, systemIndices, templateName, newTemplate);
                 } catch (IllegalArgumentException e) {
                     assert false : "Data stream reference validation took a shortcut but the full check failed: " + e.getMessage();
                 }
             }
             return;
         }
-        validateDataStreamsStillReferenced(project, templateName, newTemplate);
+        validateDataStreamsStillReferenced(project, systemIndices, templateName, newTemplate);
     }
 
     /**
@@ -1009,6 +1090,7 @@ public class MetadataIndexTemplateService {
      */
     private static void validateDataStreamsStillReferenced(
         ProjectMetadata project,
+        SystemIndices systemIndices,
         String templateName,
         ComposableIndexTemplate newTemplate
     ) {
@@ -1017,12 +1099,18 @@ public class MetadataIndexTemplateService {
             // For each data stream that we have, see whether it's covered by a different
             // template (which is great), or whether it's now uncovered by any template
             for (var dataStreamEntry : project.dataStreams().entrySet()) {
-                // Exclude system data streams
-                if (dataStreamEntry.getValue().isSystem()) {
+                // Exclude data streams that use the templates of their system descriptor
+                if (systemIndices.getTemplateSource(dataStreamEntry.getValue()) == DataStreamTemplateSource.DESCRIPTOR) {
                     continue;
                 }
                 final String dataStream = dataStreamEntry.getKey();
-                final String matchingTemplate = findV2Template(project, composableTemplates.entrySet(), dataStream, false, false);
+                final String matchingTemplate = findV2Template(
+                    project,
+                    candidateTemplates(composableTemplates, dataStream, systemIndices),
+                    dataStream,
+                    false,
+                    false
+                );
                 if (matchingTemplate == null) {
                     unreferenced.add(dataStream);
                 } else {
@@ -1177,7 +1265,7 @@ public class MetadataIndexTemplateService {
     }
 
     // Public because it's used by ReservedComposableIndexTemplateAction
-    public static ProjectMetadata innerRemoveIndexTemplateV2(ProjectMetadata project, String... names) {
+    public ProjectMetadata innerRemoveIndexTemplateV2(ProjectMetadata project, String... names) {
         Set<String> templateNames = new HashSet<>();
 
         if (names.length > 1) {
@@ -1220,7 +1308,7 @@ public class MetadataIndexTemplateService {
             }
         }
 
-        Set<String> dataStreamsUsingTemplates = dataStreamsExclusivelyUsingTemplates(project, templateNames);
+        Set<String> dataStreamsUsingTemplates = dataStreamsExclusivelyUsingTemplates(project, templateNames, systemIndices);
         if (dataStreamsUsingTemplates.size() > 0) {
             throw new IllegalArgumentException(
                 "unable to remove composable templates "
@@ -1239,27 +1327,34 @@ public class MetadataIndexTemplateService {
     }
 
     /**
-     * Returns the data stream names that solely match the patterns of the template names that were provided and no
-     * other templates. This means that the returned data streams depend on these templates which has implications for
+     * Returns the data stream names that can only use the templates with the names that were provided and no other
+     * templates. This means that the returned data streams depend on these templates which has implications for
      * these templates, for example they cannot be removed.
      */
-    static Set<String> dataStreamsExclusivelyUsingTemplates(final ProjectMetadata projectMetadata, final Set<String> templateNames) {
-        Set<String> namePatterns = templateNames.stream()
-            .map(templateName -> projectMetadata.templatesV2().get(templateName))
-            .filter(Objects::nonNull)
-            .map(ComposableIndexTemplate::indexPatterns)
-            .flatMap(List::stream)
-            .collect(Collectors.toSet());
+    static Set<String> dataStreamsExclusivelyUsingTemplates(
+        final ProjectMetadata projectMetadata,
+        final Set<String> templateNames,
+        final SystemIndices systemIndices
+    ) {
+        final Map<String, ComposableIndexTemplate> templates = projectMetadata.templatesV2()
+            .entrySet()
+            .stream()
+            .filter(entry -> templateNames.contains(entry.getKey()))
+            .collect(Collectors.toMap(Map.Entry::getKey, Map.Entry::getValue));
 
         return projectMetadata.dataStreams()
             .values()
             .stream()
-            // Limit to checking data streams that match any of the templates' index patterns
-            .filter(ds -> namePatterns.stream().anyMatch(pattern -> Regex.simpleMatch(pattern, ds.getName())))
+            // Limit to checking data streams that can use any of the templates
+            .filter(
+                ds -> candidateTemplates(templates, ds.getName(), systemIndices).stream()
+                    .flatMap(entry -> entry.getValue().indexPatterns().stream())
+                    .anyMatch(pattern -> Regex.simpleMatch(pattern, ds.getName()))
+            )
             .filter(ds -> {
-                // Retrieve the templates that match the data stream name ordered by priority
+                // Retrieve the templates that the data stream can use ordered by priority
                 List<Tuple<String, ComposableIndexTemplate>> candidates = findV2CandidateTemplates(
-                    projectMetadata.templatesV2().entrySet(),
+                    candidateTemplates(projectMetadata.templatesV2(), ds.getName(), systemIndices),
                     ds.getName(),
                     ds.isHidden(),
                     false
@@ -1512,6 +1607,7 @@ public class MetadataIndexTemplateService {
     /**
      * Return the name (id) of the highest matching index template for the given index name. In
      * the event that no templates are matched, {@code null} is returned.
+     * Use {@link #findV2Template(ProjectMetadata, String, boolean, SystemIndices)} for names that can be system data streams.
      */
     @Nullable
     public static String findV2Template(ProjectMetadata projectMetadata, String indexName, boolean isHidden) {
@@ -1530,6 +1626,40 @@ public class MetadataIndexTemplateService {
         boolean isHidden
     ) {
         return findV2Template(projectMetadata, templates, indexName, isHidden, true);
+    }
+
+    /**
+     * As {@link #findV2Template(ProjectMetadata, String, boolean)}, but an unmanaged system data stream only matches the templates whose
+     * only index pattern is its name.
+     */
+    @Nullable
+    public static String findV2Template(ProjectMetadata projectMetadata, String indexName, boolean isHidden, SystemIndices systemIndices) {
+        return findV2Template(
+            projectMetadata,
+            candidateTemplates(projectMetadata.templatesV2(), indexName, systemIndices),
+            indexName,
+            isHidden,
+            false
+        );
+    }
+
+    /**
+     * Returns the templates that the given index name can use: all of them, except for an unmanaged system data stream, which can only use
+     * the ones whose only index pattern is its name.
+     */
+    private static Collection<Map.Entry<String, ComposableIndexTemplate>> candidateTemplates(
+        Map<String, ComposableIndexTemplate> templates,
+        String indexName,
+        SystemIndices systemIndices
+    ) {
+        final String resolvedIndexName = IndexNameExpressionResolver.DateMathExpressionResolver.resolveExpression(indexName);
+        if (systemIndices.isUnmanagedSystemDataStream(resolvedIndexName) == false) {
+            return templates.entrySet();
+        }
+        return templates.entrySet()
+            .stream()
+            .filter(entry -> resolvedIndexName.equals(systemIndices.findUnmanagedDataStreamForTemplate(entry.getValue())))
+            .toList();
     }
 
     /**

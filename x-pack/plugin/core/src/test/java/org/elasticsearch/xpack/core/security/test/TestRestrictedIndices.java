@@ -40,8 +40,11 @@ import static org.elasticsearch.xpack.core.ClientHelper.SECURITY_ORIGIN;
 
 public class TestRestrictedIndices {
 
+    public static final SystemIndices SYSTEM_INDICES;
     public static final RestrictedIndices RESTRICTED_INDICES;
     public static final IndexNameExpressionResolver RESOLVER;
+
+    public static final String UNMANAGED_SYSTEM_DATA_STREAM = ".unmanaged-system-data-stream";
 
     public static final String SECURITY_MAIN_ALIAS = ".security";
     public static final String INTERNAL_SECURITY_MAIN_INDEX_7 = ".security-7";
@@ -173,9 +176,29 @@ public class TestRestrictedIndices {
             )
         );
 
-        SystemIndices systemIndices = new SystemIndices(features);
-        RESTRICTED_INDICES = new RestrictedIndices(systemIndices.getSystemNameAutomaton());
-        RESOLVER = TestIndexNameExpressionResolver.newInstance(systemIndices);
+        features.add(
+            new Feature(
+                "unmanaged-data-stream-mock",
+                "fake feature whose product installs the template of its system data stream",
+                List.of(),
+                List.of(
+                    new SystemDataStreamDescriptor(
+                        UNMANAGED_SYSTEM_DATA_STREAM,
+                        "unmanaged system data stream",
+                        SystemDataStreamDescriptor.Type.EXTERNAL_UNMANAGED,
+                        null,
+                        Map.of(),
+                        List.of("kibana"),
+                        "kibana",
+                        null
+                    )
+                )
+            )
+        );
+
+        SYSTEM_INDICES = new SystemIndices(features);
+        RESTRICTED_INDICES = new RestrictedIndices(SYSTEM_INDICES.getSystemNameAutomaton());
+        RESOLVER = TestIndexNameExpressionResolver.newInstance(SYSTEM_INDICES);
     }
 
     private static SystemIndexDescriptor.Builder getInitializedDescriptorBuilder(int indexFormat) {

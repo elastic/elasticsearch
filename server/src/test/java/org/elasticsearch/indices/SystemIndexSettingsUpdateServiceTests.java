@@ -15,20 +15,26 @@ import org.elasticsearch.cluster.ClusterName;
 import org.elasticsearch.cluster.ClusterState;
 import org.elasticsearch.cluster.block.ClusterBlockLevel;
 import org.elasticsearch.cluster.block.ClusterBlocks;
+import org.elasticsearch.cluster.metadata.ComposableIndexTemplate;
+import org.elasticsearch.cluster.metadata.DataStream;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
 import org.elasticsearch.cluster.metadata.Metadata;
 import org.elasticsearch.cluster.metadata.MetadataUpdateSettingsService;
 import org.elasticsearch.cluster.metadata.ProjectMetadata;
+import org.elasticsearch.cluster.metadata.Template;
 import org.elasticsearch.cluster.node.DiscoveryNode;
 import org.elasticsearch.cluster.node.DiscoveryNodeUtils;
 import org.elasticsearch.cluster.node.DiscoveryNodes;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.gateway.GatewayService;
+import org.elasticsearch.index.Index;
 import org.elasticsearch.index.IndexVersion;
 import org.elasticsearch.test.ESTestCase;
 import org.mockito.ArgumentCaptor;
 
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 
 import static org.hamcrest.Matchers.equalTo;
 import static org.mockito.ArgumentMatchers.any;
@@ -297,6 +303,86 @@ public class SystemIndexSettingsUpdateServiceTests extends ESTestCase {
         );
         verify(updateService).updateSettings(captor.capture(), any());
         assertThat(captor.getValue().settings().get(IndexMetadata.SETTING_AUTO_EXPAND_REPLICAS), equalTo("0-1"));
+    }
+
+    public void testDynamicClusterSettingRemovalUsesTemplateValueForUnmanagedSystemDataStream() {
+        String dataStreamName = ".test-unmanaged";
+        SystemDataStreamDescriptor descriptor = new SystemDataStreamDescriptor(
+            dataStreamName,
+            "unmanaged system data stream",
+            SystemDataStreamDescriptor.Type.EXTERNAL_UNMANAGED,
+            null,
+            Map.of(),
+            List.of("test"),
+            "test",
+            null
+        );
+        SystemIndices systemIndices = new SystemIndices(
+            List.of(new SystemIndices.Feature("test", "test feature", List.of(), List.of(descriptor)))
+        );
+
+        MetadataUpdateSettingsService updateService = mock(MetadataUpdateSettingsService.class);
+        SystemIndexSettingsUpdateService service = new SystemIndexSettingsUpdateService(updateService, systemIndices, Settings.EMPTY);
+
+        IndexMetadata backingIndex = IndexMetadata.builder(DataStream.getDefaultBackingIndexName(dataStreamName, 1))
+            .settings(settings(IndexVersion.current()))
+            .numberOfShards(1)
+            .numberOfReplicas(0)
+            .system(true)
+            .build();
+        IndexMetadata failureIndex = IndexMetadata.builder(
+            DataStream.getDefaultFailureStoreName(dataStreamName, 1, System.currentTimeMillis())
+        ).settings(settings(IndexVersion.current())).numberOfShards(1).numberOfReplicas(0).system(true).build();
+        ProjectMetadata.Builder project = ProjectMetadata.builder(Metadata.DEFAULT_PROJECT_ID)
+            .put(backingIndex, false)
+            .put(failureIndex, false)
+            .put(
+                DataStream.builder(dataStreamName, List.of(backingIndex.getIndex()))
+                    .setFailureIndices(DataStream.DataStreamIndices.failureIndicesBuilder(List.of(failureIndex.getIndex())).build())
+                    .setSystem(true)
+                    .setHidden(true)
+                    .build()
+            );
+        boolean hasTemplate = randomBoolean();
+        if (hasTemplate) {
+            project.put(
+                "unmanaged",
+                ComposableIndexTemplate.builder()
+                    .indexPatterns(List.of(dataStreamName))
+                    .template(
+                        Template.builder()
+                            .settings(Settings.builder().put(IndexMetadata.INDEX_AUTO_EXPAND_REPLICAS_SETTING.getKey(), "0-3"))
+                    )
+                    .dataStreamTemplate(new ComposableIndexTemplate.DataStreamTemplate())
+                    .build()
+            );
+        }
+        Metadata metadata = Metadata.builder().put(project).build();
+
+        Settings clusterWithAutoExpand = Settings.builder().put(SystemIndices.AUTO_EXPAND_REPLICAS_SETTING.getKey(), "0-2").build();
+        ClusterState withSetting = masterState(Metadata.builder(metadata).persistentSettings(clusterWithAutoExpand).build());
+        service.clusterChanged(event(withSetting, withSetting)); // prime: marks flag true
+        verifyNoInteractions(updateService);
+
+        // Cluster API removes the setting → the backing index gets the value of the template for the data stream name, or the generic
+        // default "false", and the failure index gets the failure store default "0-1", as on creation
+        ClusterState withoutSetting = masterState(Metadata.builder(metadata).persistentSettings(Settings.EMPTY).build());
+        service.clusterChanged(event(withoutSetting, withSetting));
+
+        ArgumentCaptor<UpdateSettingsClusterStateUpdateRequest> captor = ArgumentCaptor.forClass(
+            UpdateSettingsClusterStateUpdateRequest.class
+        );
+        verify(updateService, times(2)).updateSettings(captor.capture(), any());
+        Map<String, String> autoExpandReplicas = new HashMap<>();
+        for (UpdateSettingsClusterStateUpdateRequest request : captor.getAllValues()) {
+            for (Index index : request.indices()) {
+                autoExpandReplicas.put(index.getName(), request.settings().get(IndexMetadata.SETTING_AUTO_EXPAND_REPLICAS));
+            }
+        }
+        assertThat(
+            autoExpandReplicas,
+            equalTo(Map.of(backingIndex.getIndex().getName(), hasTemplate ? "0-3" : "false", failureIndex.getIndex().getName(), "0-1"))
+        );
     }
 
     public void testNoUpdateWhenNoSystemIndicesExist() {

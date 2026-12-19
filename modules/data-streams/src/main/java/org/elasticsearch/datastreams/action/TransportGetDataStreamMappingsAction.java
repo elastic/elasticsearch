@@ -24,6 +24,7 @@ import org.elasticsearch.cluster.project.ProjectResolver;
 import org.elasticsearch.cluster.service.ClusterService;
 import org.elasticsearch.index.IndexSettingProviders;
 import org.elasticsearch.indices.IndicesService;
+import org.elasticsearch.indices.SystemIndices;
 import org.elasticsearch.injection.guice.Inject;
 import org.elasticsearch.tasks.Task;
 import org.elasticsearch.threadpool.ThreadPool;
@@ -39,6 +40,7 @@ public class TransportGetDataStreamMappingsAction extends TransportLocalProjectM
     private final IndexNameExpressionResolver indexNameExpressionResolver;
     private final IndicesService indicesService;
     private final IndexSettingProviders indexSettingProviders;
+    private final SystemIndices systemIndices;
 
     @Inject
     public TransportGetDataStreamMappingsAction(
@@ -49,7 +51,8 @@ public class TransportGetDataStreamMappingsAction extends TransportLocalProjectM
         ProjectResolver projectResolver,
         IndexNameExpressionResolver indexNameExpressionResolver,
         IndicesService indicesService,
-        IndexSettingProviders indexSettingProviders
+        IndexSettingProviders indexSettingProviders,
+        SystemIndices systemIndices
     ) {
         super(
             GetSettingsAction.NAME,
@@ -62,6 +65,7 @@ public class TransportGetDataStreamMappingsAction extends TransportLocalProjectM
         this.indexNameExpressionResolver = indexNameExpressionResolver;
         this.indicesService = indicesService;
         this.indexSettingProviders = indexSettingProviders;
+        this.systemIndices = systemIndices;
     }
 
     @Override
@@ -89,7 +93,7 @@ public class TransportGetDataStreamMappingsAction extends TransportLocalProjectM
                 new GetDataStreamMappingsAction.DataStreamMappingsResponse(
                     dataStreamName,
                     dataStream.getMappings(),
-                    dataStream.getEffectiveMappings(project.metadata(), indicesService, indexSettingProviders)
+                    dataStream.getEffectiveMappings(project.metadata(), systemIndices, indicesService, indexSettingProviders)
                 )
             );
         }

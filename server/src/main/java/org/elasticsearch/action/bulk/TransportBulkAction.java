@@ -970,7 +970,7 @@ public class TransportBulkAction extends TransportAbstractBulkAction {
         // Check to see if the index name matches any templates such that an index would have been attributed
         // We don't check v1 templates at all because failure stores can only exist on data streams via a v2 template
         // N.B. This currently does date math resolution itself and does *not* use epochMillis (it gets the system time again)
-        String template = MetadataIndexTemplateService.findV2Template(projectMetadata, indexName, false);
+        String template = MetadataIndexTemplateService.findV2Template(projectMetadata, indexName, false, systemIndices);
         if (template != null) {
             // Check if this is a data stream template or if it is just a normal index.
             ComposableIndexTemplate composableIndexTemplate = projectMetadata.templatesV2().get(template);

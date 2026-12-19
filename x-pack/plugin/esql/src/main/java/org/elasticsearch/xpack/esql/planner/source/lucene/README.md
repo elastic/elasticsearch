@@ -158,12 +158,10 @@ only when that shard translates it exactly, and is evaluated otherwise.
 
 ## API contracts
 
-The contract the interfaces are reviewed against:
-
-> The planner produces a valid, immutable description of source-local computation. The compiler specializes that description for
-> a shard while preserving its semantics, value identities and output schema. The runtime executes the compiled computation within
-> explicit selection and resource ownership boundaries. Every optimization remains observationally equivalent to the ordinary
-> execution path under the documented warning semantics.
+The planner produces a valid, immutable description of source-local computation. The compiler specializes that description for a
+shard while preserving its semantics, value identities and output schema. The runtime executes the compiled computation within
+explicit selection and resource ownership boundaries. Every optimization remains observationally equivalent to the ordinary
+execution path under the documented warning semantics.
 
 Each boundary below states what crosses it and what the side that receives it may rely on.
 

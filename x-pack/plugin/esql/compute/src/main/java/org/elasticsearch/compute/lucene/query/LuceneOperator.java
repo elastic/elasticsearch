@@ -27,6 +27,7 @@ import org.elasticsearch.compute.lucene.IndexedByShardId;
 import org.elasticsearch.compute.lucene.PartialLeafReaderContext;
 import org.elasticsearch.compute.lucene.ShardContext;
 import org.elasticsearch.compute.lucene.pass.PassBatches;
+import org.elasticsearch.compute.lucene.pass.PassProfile;
 import org.elasticsearch.compute.lucene.pass.PassSource;
 import org.elasticsearch.compute.operator.Driver;
 import org.elasticsearch.compute.operator.DriverContext;
@@ -107,6 +108,8 @@ public abstract class LuceneOperator extends SourceOperator {
 
     @Nullable
     private PassSource passSource;
+    @Nullable
+    private PassProfile passProfile;
 
     long processingNanos;
     int pagesEmitted;
@@ -287,6 +290,7 @@ public abstract class LuceneOperator extends SourceOperator {
     /** Makes the scorers of this operator run a pass over the docs their query matches. */
     final void runPass(PassSource passSource) {
         this.passSource = passSource;
+        this.passProfile = new PassProfile();
     }
 
     protected abstract Page getCheckedOutput() throws IOException;
@@ -349,6 +353,7 @@ public abstract class LuceneOperator extends SourceOperator {
                         currentScorer = new LuceneScorer(
                             driverContext,
                             passSource,
+                            passProfile,
                             currentSlice.shardContext(),
                             weight,
                             currentSlice.tags(),
@@ -532,6 +537,8 @@ public abstract class LuceneOperator extends SourceOperator {
         @Nullable
         private final PassSource passSource;
         @Nullable
+        private final PassProfile passProfile;
+        @Nullable
         private PassBatches passBatches;
 
         private BulkScorer bulkScorer;
@@ -542,6 +549,7 @@ public abstract class LuceneOperator extends SourceOperator {
         LuceneScorer(
             DriverContext driverContext,
             @Nullable PassSource passSource,
+            @Nullable PassProfile passProfile,
             ShardContext shardContext,
             Weight weight,
             List<Object> tags,
@@ -549,6 +557,7 @@ public abstract class LuceneOperator extends SourceOperator {
         ) {
             this.driverContext = driverContext;
             this.passSource = passSource;
+            this.passProfile = passProfile;
             this.shardContext = shardContext;
             this.weight = weight;
             this.tags = tags;
@@ -578,7 +587,8 @@ public abstract class LuceneOperator extends SourceOperator {
             PassBatches batches = new PassBatches(
                 weight,
                 passSource.builder().build(driverContext, shardContext.index()),
-                passSource.windowSize()
+                passSource.windowSize(),
+                passProfile
             );
             try {
                 batches.prepare(leafReaderContext);
@@ -739,6 +749,7 @@ public abstract class LuceneOperator extends SourceOperator {
             .required("bytes_read", ProfileSchema.integer())
             .required("partitioning_strategies", ProfileSchema.dynamicObject(ProfileSchema.string()))
             .optional("min_competitive", MinCompetitiveQuery.Status.PROFILE_SCHEMA.schema())
+            .optional("source_pass", PassProfile.Status.PROFILE_SCHEMA.schema())
             .build();
 
         private static final TransportVersion ESQL_REPORT_SHARD_PARTITIONING = TransportVersion.fromName("esql_report_shard_partitioning");
@@ -747,6 +758,9 @@ public abstract class LuceneOperator extends SourceOperator {
         );
         private static final TransportVersion ESQL_LUCENE_OPERATOR_MIN_COMPETITIVE = TransportVersion.fromName(
             "esql_lucene_operator_min_competitive"
+        );
+        private static final TransportVersion ESQL_LUCENE_OPERATOR_SOURCE_PASS = TransportVersion.fromName(
+            "esql_lucene_operator_source_pass"
         );
 
         private final int processedSlices;
@@ -764,6 +778,8 @@ public abstract class LuceneOperator extends SourceOperator {
         private final Map<String, LuceneSliceQueue.PartitioningStrategy> partitioningStrategies;
         @Nullable
         private final MinCompetitiveQuery.Status minCompetitive;
+        @Nullable
+        private final PassProfile.Status sourcePass;
 
         public static final int QUERY_STRING_TRUNCATION = 500;
 
@@ -807,6 +823,7 @@ public abstract class LuceneOperator extends SourceOperator {
             bytesRead = operator.totalBytesRead;
             partitioningStrategies = operator.sliceQueue.partitioningStrategies();
             minCompetitive = operator.minCompetitiveStatus();
+            sourcePass = operator.passProfile == null ? null : operator.passProfile.status();
         }
 
         Status(
@@ -823,7 +840,8 @@ public abstract class LuceneOperator extends SourceOperator {
             long rowsEmitted,
             long bytesRead,
             Map<String, LuceneSliceQueue.PartitioningStrategy> partitioningStrategies,
-            @Nullable MinCompetitiveQuery.Status minCompetitive
+            @Nullable MinCompetitiveQuery.Status minCompetitive,
+            @Nullable PassProfile.Status sourcePass
         ) {
             this.processedSlices = processedSlices;
             this.processedQueries = processedQueries;
@@ -839,6 +857,7 @@ public abstract class LuceneOperator extends SourceOperator {
             this.bytesRead = bytesRead;
             this.partitioningStrategies = partitioningStrategies;
             this.minCompetitive = minCompetitive;
+            this.sourcePass = sourcePass;
         }
 
         Status(StreamInput in) throws IOException {
@@ -860,6 +879,7 @@ public abstract class LuceneOperator extends SourceOperator {
             minCompetitive = serializeMinCompetitive(in.getTransportVersion())
                 ? in.readOptionalWriteable(MinCompetitiveQuery.Status::readFrom)
                 : null;
+            sourcePass = serializeSourcePass(in.getTransportVersion()) ? in.readOptionalWriteable(PassProfile.Status::readFrom) : null;
         }
 
         @Override
@@ -884,10 +904,17 @@ public abstract class LuceneOperator extends SourceOperator {
             if (serializeMinCompetitive(out.getTransportVersion())) {
                 out.writeOptionalWriteable(minCompetitive);
             }
+            if (serializeSourcePass(out.getTransportVersion())) {
+                out.writeOptionalWriteable(sourcePass);
+            }
         }
 
         private static boolean serializeMinCompetitive(TransportVersion version) {
             return version.supports(ESQL_LUCENE_OPERATOR_MIN_COMPETITIVE);
+        }
+
+        private static boolean serializeSourcePass(TransportVersion version) {
+            return version.supports(ESQL_LUCENE_OPERATOR_SOURCE_PASS);
         }
 
         private static boolean serializeShardPartitioning(TransportVersion version) {
@@ -962,6 +989,12 @@ public abstract class LuceneOperator extends SourceOperator {
             return minCompetitive;
         }
 
+        /** What the source pass of the operator did, or {@code null} when it runs none. */
+        @Nullable
+        public PassProfile.Status sourcePass() {
+            return sourcePass;
+        }
+
         @Override
         public long documentsFound() {
             return rowsEmitted;
@@ -998,6 +1031,9 @@ public abstract class LuceneOperator extends SourceOperator {
             if (minCompetitive != null) {
                 builder.field("min_competitive", minCompetitive);
             }
+            if (sourcePass != null) {
+                builder.field("source_pass", sourcePass);
+            }
         }
 
         @Override
@@ -1018,7 +1054,8 @@ public abstract class LuceneOperator extends SourceOperator {
                 && rowsEmitted == status.rowsEmitted
                 && bytesRead == status.bytesRead
                 && partitioningStrategies.equals(status.partitioningStrategies)
-                && Objects.equals(minCompetitive, status.minCompetitive);
+                && Objects.equals(minCompetitive, status.minCompetitive)
+                && Objects.equals(sourcePass, status.sourcePass);
         }
 
         @Override
@@ -1034,7 +1071,8 @@ public abstract class LuceneOperator extends SourceOperator {
                 rowsEmitted,
                 bytesRead,
                 partitioningStrategies,
-                minCompetitive
+                minCompetitive,
+                sourcePass
             );
         }
 

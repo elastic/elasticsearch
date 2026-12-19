@@ -104,6 +104,11 @@ public final class ExpressionStage implements PassStage {
     }
 
     @Override
+    public String toString() {
+        return "ExpressionStage[" + evaluator + "]";
+    }
+
+    @Override
     public void close() {
         evaluator.close();
     }

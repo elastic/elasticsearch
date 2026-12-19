@@ -9,6 +9,7 @@ package org.elasticsearch.compute.lucene.query;
 
 import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.io.stream.Writeable;
+import org.elasticsearch.compute.lucene.pass.PassProfile;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.test.AbstractWireSerializingTestCase;
 import org.elasticsearch.test.ESTestCase;
@@ -37,6 +38,7 @@ public class LuceneSourceOperatorStatusTests extends AbstractWireSerializingTest
             222,
             4096,
             Map.of("b:0", LuceneSliceQueue.PartitioningStrategy.SHARD, "a:1", LuceneSliceQueue.PartitioningStrategy.DOC),
+            null,
             null
         );
     }
@@ -88,7 +90,8 @@ public class LuceneSourceOperatorStatusTests extends AbstractWireSerializingTest
             222,
             4096,
             Map.of("b:0", LuceneSliceQueue.PartitioningStrategy.SHARD, "a:1", LuceneSliceQueue.PartitioningStrategy.DOC),
-            MinCompetitiveQueryStatusTests.simple()
+            MinCompetitiveQueryStatusTests.simple(),
+            null
         );
         assertThat(Strings.toString(status, true, true), equalTo("""
             {
@@ -147,7 +150,8 @@ public class LuceneSourceOperatorStatusTests extends AbstractWireSerializingTest
             randomNonNegativeLong(),
             randomNonNegativeLong(),
             randomPartitioningStrategies(),
-            randomMinCompetitiveStatus()
+            randomMinCompetitiveStatus(),
+            randomBoolean() ? null : randomSourcePass()
         );
     }
 
@@ -163,6 +167,24 @@ public class LuceneSourceOperatorStatusTests extends AbstractWireSerializingTest
                 randomNonNegativeInt(),
                 randomNonNegativeLong()
             );
+    }
+
+    private static PassProfile.Status randomSourcePass() {
+        return new PassProfile.Status(
+            randomNonNegativeLong(),
+            randomNonNegativeLong(),
+            randomNonNegativeLong(),
+            randomNonNegativeLong(),
+            randomList(
+                3,
+                () -> new PassProfile.Stage(
+                    randomAlphaOfLength(5),
+                    randomNonNegativeLong(),
+                    randomNonNegativeLong(),
+                    randomNonNegativeLong()
+                )
+            )
+        );
     }
 
     private static List<String> randomProcessedQueries() {
@@ -211,7 +233,8 @@ public class LuceneSourceOperatorStatusTests extends AbstractWireSerializingTest
         long bytesRead = instance.bytesRead();
         Map<String, LuceneSliceQueue.PartitioningStrategy> partitioningStrategies = instance.partitioningStrategies();
         MinCompetitiveQuery.Status minCompetitive = instance.minCompetitive();
-        switch (between(0, 13)) {
+        PassProfile.Status sourcePass = instance.sourcePass();
+        switch (between(0, 14)) {
             case 0 -> processedSlices = randomValueOtherThan(processedSlices, ESTestCase::randomNonNegativeInt);
             case 1 -> processedQueries = randomValueOtherThan(processedQueries, LuceneSourceOperatorStatusTests::randomProcessedQueries);
             case 2 -> processedShards = randomValueOtherThan(processedShards, LuceneSourceOperatorStatusTests::randomProcessedShards);
@@ -231,6 +254,7 @@ public class LuceneSourceOperatorStatusTests extends AbstractWireSerializingTest
             case 13 -> minCompetitive = minCompetitive == null
                 ? MinCompetitiveQueryStatusTests.simple()
                 : (randomBoolean() ? null : MinCompetitiveQueryStatusTests.simple());
+            case 14 -> sourcePass = sourcePass == null ? randomSourcePass() : null;
             default -> throw new UnsupportedOperationException();
         }
         return new LuceneSourceOperator.Status(
@@ -247,7 +271,8 @@ public class LuceneSourceOperatorStatusTests extends AbstractWireSerializingTest
             rowsEmitted,
             bytesRead,
             partitioningStrategies,
-            minCompetitive
+            minCompetitive,
+            sourcePass
         );
     }
 }

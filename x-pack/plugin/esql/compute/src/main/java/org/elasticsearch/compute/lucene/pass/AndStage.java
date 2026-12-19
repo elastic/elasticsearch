@@ -11,6 +11,7 @@ import org.apache.lucene.index.LeafReaderContext;
 import org.elasticsearch.core.Releasables;
 
 import java.io.IOException;
+import java.util.ArrayList;
 import java.util.List;
 
 /**
@@ -25,6 +26,19 @@ public final class AndStage implements PassStage {
         this.children = List.of(children);
     }
 
+    /** An and of {@code stages} that takes over the children of each of them that is an and itself. */
+    static AndStage flatten(PassStage... stages) {
+        List<PassStage> flat = new ArrayList<>();
+        for (PassStage stage : stages) {
+            if (stage instanceof AndStage and) {
+                flat.addAll(and.children);
+            } else {
+                flat.add(stage);
+            }
+        }
+        return new AndStage(flat.toArray(PassStage[]::new));
+    }
+
     @Override
     public void run(Batch batch) throws IOException {
         for (PassStage child : children) {
@@ -33,6 +47,25 @@ public final class AndStage implements PassStage {
             }
             child.run(batch);
         }
+    }
+
+    /** {@link #run}, recording in {@code profile} the docs each child was given and kept, and the time it took. */
+    void run(Batch batch, PassProfile profile) throws IOException {
+        Selection selection = batch.selection();
+        for (PassStage child : children) {
+            int docsIn = selection.count();
+            if (docsIn == 0) {
+                return;
+            }
+            long start = System.nanoTime();
+            child.run(batch);
+            profile.stage(child.toString(), docsIn, selection.count(), System.nanoTime() - start);
+        }
+    }
+
+    @Override
+    public String toString() {
+        return "AndStage" + children;
     }
 
     @Override

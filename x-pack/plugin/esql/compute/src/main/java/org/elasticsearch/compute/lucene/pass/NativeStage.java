@@ -131,6 +131,12 @@ public final class NativeStage implements PassStage {
         return state;
     }
 
+    /** Only the kind of stage: the query, which the operator already reports, can be long, and differs from shard to shard. */
+    @Override
+    public String toString() {
+        return "NativeStage";
+    }
+
     private static final class SegmentState {
         private static final SegmentState EMPTY = new SegmentState(null, null);
 

@@ -41,14 +41,17 @@ public final class PassBatches implements Releasable {
     private final SourcePass pass;
     @Nullable
     private final NativeStage nativeStage;
-    private final PassStage root;
+    private final AndStage root;
     private final int windowSize;
+    private final PassProfile profile;
 
-    public PassBatches(Weight weight, SourcePass pass, int windowSize) {
+    /** Records in {@code profile} what each top level stage of the pass, the source's query first, did with each window. */
+    public PassBatches(Weight weight, SourcePass pass, int windowSize, PassProfile profile) {
         this.pass = pass;
         this.nativeStage = weight.getQuery() instanceof MatchAllDocsQuery ? null : NativeStage.of(weight);
-        this.root = nativeStage == null ? pass.root() : new AndStage(nativeStage, pass.root());
+        this.root = nativeStage == null ? AndStage.flatten(pass.root()) : AndStage.flatten(nativeStage, pass.root());
         this.windowSize = windowSize;
+        this.profile = profile;
     }
 
     public void prepare(LeafReaderContext leaf) throws IOException {
@@ -71,6 +74,7 @@ public final class PassBatches implements Releasable {
         int limit = Math.min(end, maxDoc);
         int exhausted = limit >= maxDoc ? DocIdSetIterator.NO_MORE_DOCS : limit;
         Batch batch = pass.batch(windowSize);
+        batch.profileInto(profile);
         while (from < limit) {
             int next = root.nextCandidate(leaf, from);
             if (competitive != null) {
@@ -88,7 +92,8 @@ public final class PassBatches implements Releasable {
             if (competitive != null) {
                 batch.restrictTo(competitive);
             }
-            root.run(batch);
+            profile.window();
+            root.run(batch, profile);
             if (batch.selection().isEmpty() == false) {
                 Block[] carried = pass.carries() ? pass.carry(batch) : null;
                 if (sink.window(batch.selection(), carried) == false) {

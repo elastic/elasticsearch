@@ -99,7 +99,7 @@ public class EmptyPassTests extends ComputeTestCase {
         int windowSize = randomFrom(37, 64, 128);
         for (LeafReaderContext leaf : index.reader.leaves()) {
             int[] seen = new int[1];
-            try (PassBatches batches = new PassBatches(weight, SourcePass.of(new AndStage(), columns), windowSize)) {
+            try (PassBatches batches = new PassBatches(weight, SourcePass.of(new AndStage(), columns), windowSize, new PassProfile())) {
                 batches.prepare(leaf);
                 batches.run(leaf, leaf.reader().getLiveDocs(), 0, leaf.reader().maxDoc(), null, (passing, carried) -> {
                     assertThat(passing.count(), lessThanOrEqualTo(windowSize));

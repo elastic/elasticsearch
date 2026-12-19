@@ -83,7 +83,7 @@ public class SparseWindowsTests extends ComputeTestCase {
         Weight weight = index.searcher.createWeight(index.searcher.rewrite(query), ScoreMode.COMPLETE_NO_SCORES, 1f);
         List<Integer> collected = new ArrayList<>();
         for (LeafReaderContext leaf : index.reader.leaves()) {
-            try (PassBatches batches = new PassBatches(weight, SourcePass.of(root), windowSize)) {
+            try (PassBatches batches = new PassBatches(weight, SourcePass.of(root), windowSize, new PassProfile())) {
                 batches.prepare(leaf);
                 batches.run(leaf, leaf.reader().getLiveDocs(), 0, leaf.reader().maxDoc(), null, (passing, carried) -> {
                     for (int doc : passing.docs()) {

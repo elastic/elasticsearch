@@ -134,7 +134,7 @@ public class CompetitiveDocsTests extends ComputeTestCase {
 
     private int run(LeafReaderContext leaf, PassStage stage, DocIdSetIterator competitive, TreeSet<Integer> collected) throws IOException {
         Weight weight = index.searcher.createWeight(index.searcher.rewrite(Queries.ALL_DOCS_INSTANCE), ScoreMode.COMPLETE_NO_SCORES, 1f);
-        try (PassBatches batches = new PassBatches(weight, SourcePass.of(stage), randomFrom(37, 64, 128, 4096))) {
+        try (PassBatches batches = new PassBatches(weight, SourcePass.of(stage), randomFrom(37, 64, 128, 4096), new PassProfile())) {
             batches.prepare(leaf);
             return batches.run(leaf, leaf.reader().getLiveDocs(), 0, DocIdSetIterator.NO_MORE_DOCS, competitive, (passing, carried) -> {
                 for (int doc : passing.docs()) {

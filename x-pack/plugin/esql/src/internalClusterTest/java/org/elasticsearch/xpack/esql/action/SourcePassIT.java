@@ -16,6 +16,7 @@ import org.elasticsearch.common.logging.HeaderWarning;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.CollectionUtils;
 import org.elasticsearch.common.util.concurrent.ThreadContext;
+import org.elasticsearch.compute.lucene.pass.PassProfile;
 import org.elasticsearch.compute.lucene.query.LuceneSourceOperator;
 import org.elasticsearch.compute.operator.DriverProfile;
 import org.elasticsearch.compute.operator.HashAggregationOperator;
@@ -324,6 +325,35 @@ public class SourcePassIT extends AbstractEsqlIntegTestCase {
             }
         }
         return queries;
+    }
+
+    public void testTheProfileShowsWhatEachStageOfThePassDid() {
+        String query = "FROM " + INDEX + " | WHERE a > b AND ABS(a) > 10 | KEEP id | LIMIT 1000";
+        EsqlQueryRequest request = EsqlQueryRequest.syncEsqlQueryRequest(query);
+        request.profile(true);
+        request.pragmas(pragmas(true));
+        List<PassProfile.Status> passes = new ArrayList<>();
+        try (EsqlQueryResponse response = run(request)) {
+            for (DriverProfile driver : response.profile().drivers()) {
+                for (OperatorStatus operator : driver.operators()) {
+                    if (operator.status() instanceof LuceneSourceOperator.Status status && status.sourcePass() != null) {
+                        passes.add(status.sourcePass());
+                    }
+                }
+            }
+        }
+        assertThat(passes, not(empty()));
+        long kept = 0;
+        for (PassProfile.Status pass : passes) {
+            List<PassProfile.Stage> stages = pass.stages();
+            for (int i = 1; i < stages.size(); i++) {
+                assertThat(stages.toString(), stages.get(i).docsIn(), equalTo(stages.get(i - 1).docsOut()));
+            }
+            if (stages.isEmpty() == false) {
+                kept += stages.getLast().docsOut();
+            }
+        }
+        assertThat((long) rows(query, true).size(), equalTo(kept));
     }
 
     private Set<String> operators(String query, QueryPragmas pragmas) {

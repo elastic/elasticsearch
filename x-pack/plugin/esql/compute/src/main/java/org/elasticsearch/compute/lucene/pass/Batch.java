@@ -32,6 +32,7 @@ public final class Batch implements Releasable {
     private final Map<String, Loaded> loaded = new HashMap<>();
     private FixedBitSet competitiveDocs;
     private DocWindow window;
+    private PassProfile profile = new PassProfile();
     private boolean closed;
 
     public Batch(int capacity, DocColumns source) {
@@ -104,6 +105,7 @@ public final class Batch implements Releasable {
         Loaded cached = loaded.get(field);
         if (cached != null) {
             if (cached.docs == docs) {
+                profile.reused(docs.length);
                 cached.block.incRef();
                 return cached.block;
             }
@@ -112,10 +114,19 @@ public final class Batch implements Releasable {
                 positions = positionsBetween(cached.docs, docs);
             }
             if (positions != null) {
+                profile.reused(docs.length);
                 return keep(field, docs, cached.block.filter(false, positions));
             }
+            profile.reloaded(docs.length);
+        } else {
+            profile.loaded(docs.length);
         }
         return keep(field, docs, source.load(field, window.leaf(), docs));
+    }
+
+    /** Counts in {@code into}, from now on, the column values asked for: one for each doc in play, for each column. */
+    void profileInto(PassProfile into) {
+        profile = into;
     }
 
     private Block keep(String field, int[] docs, Block block) {

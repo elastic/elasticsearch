@@ -184,6 +184,11 @@ final class SourcePassFixture implements Closeable {
 
         @Override
         public void close() {}
+
+        @Override
+        public String toString() {
+            return "ProductGreaterThan[" + threshold + "]";
+        }
     }
 
     ExpressionStage expensive(BlockFactory factory) {

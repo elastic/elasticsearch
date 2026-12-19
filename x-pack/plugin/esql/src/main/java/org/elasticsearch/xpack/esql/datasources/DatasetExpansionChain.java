@@ -9,6 +9,7 @@ package org.elasticsearch.xpack.esql.datasources;
 
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.xpack.esql.common.Failure;
+import org.elasticsearch.xpack.esql.common.Failures;
 import org.elasticsearch.xpack.esql.core.expression.Alias;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.DatasetNestedAttribute;
@@ -28,6 +29,7 @@ import org.elasticsearch.xpack.esql.plan.logical.Limit;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.Project;
 import org.elasticsearch.xpack.esql.plan.logical.RegexExtract;
+import org.elasticsearch.xpack.esql.plan.logical.inference.InferencePlan;
 import org.elasticsearch.xpack.esql.plan.physical.CompoundOutputEvalExec;
 import org.elasticsearch.xpack.esql.plan.physical.DatasetNestedExpandExec;
 import org.elasticsearch.xpack.esql.plan.physical.EvalExec;
@@ -54,6 +56,8 @@ import static org.elasticsearch.xpack.esql.common.Failure.fail;
  * So only commands that give the same answer on element rows are allowed.
  * <p>
  * The coordinator walks its plan with {@link #check}, in {@link DatasetNestedExpand#checkPlan}.
+ * {@code PushNestedExpandToExternalSource} walks a data node's physical plan with it too, before it moves an expansion into
+ * the scan. Both take the rows the query needs from {@link #rowsNeededUnder}.
  */
 public final class DatasetExpansionChain {
     /** The rows needed when nothing above the expansion limits them. It is above every limit, so no limit keeps them all. */
@@ -256,6 +260,17 @@ public final class DatasetExpansionChain {
     }
 
     /**
+     * How many rows the query needs from an expansion that is a child of {@code parent}, or that is the top of the plan when
+     * {@code parent} is {@code null}. The coordinator's check and the data node's rule both count through this, so for the
+     * same plan they need the same rows from the expansion.
+     *
+     * @param stepOf classifies {@code parent}, such as {@link #step(LogicalPlan)}
+     */
+    public static <P extends QueryPlan<?>> long rowsNeededUnder(@Nullable P parent, Function<? super P, Step> stepOf) {
+        return rowsNeededAbove(parent == null ? null : stepOf.apply(parent));
+    }
+
+    /**
      * Walks down from an expansion of {@code column} to the dataset. Returns why the expansion cannot move into the dataset's
      * scan, or {@code null} when it can. When the walk reaches the dataset, a clash with the dataset's column names wins.
      * Otherwise the first command that blocks the move gives the reason.
@@ -307,6 +322,41 @@ public final class DatasetExpansionChain {
             }
             plan = plan.children().getFirst();
         }
+    }
+
+    /**
+     * The check behind {@link DatasetNestedExpand#checkPlan}. It refuses each expansion in {@code plan} that could not move
+     * into the dataset's scan, with the reason {@link #check} gives, and each inference command after an expansion.
+     */
+    public static void checkPlan(LogicalPlan plan, Failures failures) {
+        if (plan instanceof DatasetNestedExpand expand) {
+            failures.add(whyNot(expand, DatasetExpansionChain.<LogicalPlan>rowsNeededUnder(null, DatasetExpansionChain::step)));
+        }
+        plan.forEachDown(parent -> {
+            if (parent instanceof InferencePlan<?> inference) {
+                List<DatasetNestedExpand> below = inference.child().collect(DatasetNestedExpand.class);
+                if (below.isEmpty() == false) {
+                    failures.add(
+                        fail(
+                            inference,
+                            "[{}] after [{}] over a dataset is not supported yet",
+                            inference.sourceText(),
+                            below.getFirst().sourceText()
+                        )
+                    );
+                }
+            }
+            for (LogicalPlan child : parent.children()) {
+                if (child instanceof DatasetNestedExpand expand) {
+                    failures.add(whyNot(expand, rowsNeededUnder(parent, DatasetExpansionChain::step)));
+                }
+            }
+        });
+    }
+
+    @Nullable
+    private static Failure whyNot(DatasetNestedExpand expand, long needed) {
+        return check(expand, expand.column(), expand.expanded(), expand.paths(), expand.child(), needed, DatasetExpansionChain::step);
     }
 
     /** Returns the child's attribute that the projection outputs as {@code column}. Below the projection it can have another name. */

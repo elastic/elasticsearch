@@ -679,13 +679,12 @@ final class FileSourceFactory implements ExternalSourceFactory {
                     // coordinator keeps such files whole, but an older coordinator does not): bind a headered file as it
                     // does, so one result never mixes rows bound by name with rows bound by position.
                     .withHeaderBindingByProvenance(bindsHeaderByProvenance(context.minTransportVersion()));
-                boolean expands = context.expandedColumns().isEmpty() == false;
                 List<Expression> pruningConditions = physicalPruningConditions(context);
                 if (pruningConditions.isEmpty() == false) {
                     format = format.withPruningConditions(pruningConditions);
                 }
                 // Set on the base reader, so every per-file reader the operator factory derives from it keeps the expansion.
-                if (expands) {
+                if (context.rowsAreElements()) {
                     format = format.withExpansion(context.expandedColumns());
                 }
                 ErrorPolicy errorPolicy = resolveErrorPolicy(config, format);
@@ -755,11 +754,11 @@ final class FileSourceFactory implements ExternalSourceFactory {
                 boolean deferredExtraction = format instanceof ColumnExtractorAware
                     && context.deferredExtraction()
                     && dropsRowsOnCoercionFailure == false
-                    && expands == false;
+                    && context.rowsAreElements() == false;
 
                 // Once per read, so the two stats arguments below cannot straddle a toggle. A read that expands harvests
                 // nothing. Its rows are elements, so their count recorded as the file's row count would break a later COUNT(*).
-                boolean harvestStatistics = externalSourceCacheEnabled.getAsBoolean() && expands == false;
+                boolean harvestStatistics = externalSourceCacheEnabled.getAsBoolean() && context.rowsAreElements() == false;
 
                 wirePagedRefill(context);
 

@@ -655,7 +655,7 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
 
     @Override
     public void writeTo(StreamOutput out) throws IOException {
-        if (expandedColumns.isEmpty() == false) {
+        if (rowsAreElements()) {
             // The wire format has no slot for the columns to expand. The receiving node would read one row per file row.
             throw new IllegalStateException("a scan that expands " + expandedColumnNames() + " cannot be sent to another node");
         }
@@ -1479,7 +1479,7 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
      * reads them from file statistics or reads columns by file row asks this first.
      */
     public boolean rowsAreElements() {
-        return expandedColumns.isEmpty() == false;
+        return ExpandedColumns.rowsAreElements(expandedColumns);
     }
 
     private List<String> expandedColumnNames() {

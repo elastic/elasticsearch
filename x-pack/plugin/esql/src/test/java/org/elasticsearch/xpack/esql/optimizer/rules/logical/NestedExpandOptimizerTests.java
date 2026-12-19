@@ -485,7 +485,7 @@ public class NestedExpandOptimizerTests extends AbstractLogicalPlanOptimizerTest
 
     private LogicalPlan analyzeDataset(String query) {
         assumeTrue("requires dataset-in-FROM support", EsqlCapabilities.Cap.DATASET_IN_FROM_COMMAND.isEnabled());
-        TransportVersion version = minimumVersion.supports(NestedExpand.VERSION) ? minimumVersion : NestedExpand.VERSION;
+        TransportVersion version = minimumVersion.supports(DatasetNestedExpand.VERSION) ? minimumVersion : DatasetNestedExpand.VERSION;
         return AnalyzerNestedExpandDatasetTests.analyze(query, version);
     }
 

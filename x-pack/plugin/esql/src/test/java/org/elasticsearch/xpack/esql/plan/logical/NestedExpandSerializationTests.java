@@ -11,6 +11,7 @@ import org.elasticsearch.common.io.stream.BytesStreamOutput;
 import org.elasticsearch.test.TransportVersionUtils;
 import org.elasticsearch.xpack.esql.SerializationTestUtils;
 import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
+import org.elasticsearch.xpack.esql.analysis.AnalyzerNestedExpandDatasetTests;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.DatasetNestedAttribute;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
@@ -18,6 +19,7 @@ import org.elasticsearch.xpack.esql.core.expression.Nullability;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.UnionTypeEsField;
 import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
+import org.elasticsearch.xpack.esql.io.stream.PlanStreamOutput;
 
 import java.io.IOException;
 import java.util.ArrayList;
@@ -73,11 +75,25 @@ public class NestedExpandSerializationTests extends AbstractLogicalPlanSerializa
         }
     }
 
-    /** It exists only on the coordinator. */
-    public void testDatasetExpansionIsNotSerialized() {
-        DatasetNestedExpand expand = datasetExpand(randomChild(0));
-        expectThrows(UnsupportedOperationException.class, () -> expand.writeTo(new BytesStreamOutput()));
-        expectThrows(UnsupportedOperationException.class, expand::getWriteableName);
+    /**
+     * An analyzed expansion of a dataset's list reads back with the same column and child columns, written in one stream with
+     * the relation whose column it expands. The relation itself does not read back equal: it leaves its file list behind.
+     */
+    public void testDatasetExpansionRoundTrips() {
+        assumeTrue("NESTED_EXPAND needs the nested feature flag", EsqlCapabilities.Cap.NESTED_EXPAND.isEnabled());
+        LogicalPlan plan = AnalyzerNestedExpandDatasetTests.analyze(
+            "FROM ds | NESTED_EXPAND items | LIMIT 10",
+            DatasetNestedExpand.VERSION
+        );
+        DatasetNestedExpand expand = plan.collect(DatasetNestedExpand.class).getFirst();
+        assertThat(expand.child(), instanceOf(ExternalRelation.class));
+        DatasetNestedExpand copy = SerializationTestUtils.serializeDeserialize(
+            expand,
+            PlanStreamOutput::writeNamedWriteable,
+            in -> (DatasetNestedExpand) in.readNamedWriteable(LogicalPlan.class)
+        );
+        assertThat(copy.child(), instanceOf(ExternalRelation.class));
+        assertEquals(expand, copy.replaceChild(expand.child()));
     }
 
     public void testColumnIsPartOfEquality() {

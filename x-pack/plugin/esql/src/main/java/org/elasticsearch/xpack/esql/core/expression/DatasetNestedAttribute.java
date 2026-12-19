@@ -25,7 +25,8 @@ import java.util.SortedMap;
  * attribute.
  * <p>
  * It is written as the {@link ReferenceAttribute} it extends: a plan read back from the wire has that attribute, without
- * the field.
+ * the field. {@code DatasetNestedExpand} writes the field beside its column and rebuilds the column, and its child columns
+ * that are lists or maps, with their fields.
  */
 public final class DatasetNestedAttribute extends ReferenceAttribute implements NestedAttribute<DatasetField> {
     private final DatasetField field;

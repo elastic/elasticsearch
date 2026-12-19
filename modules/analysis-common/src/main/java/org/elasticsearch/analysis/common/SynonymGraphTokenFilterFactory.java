@@ -9,7 +9,6 @@
 
 package org.elasticsearch.analysis.common;
 
-import org.apache.lucene.analysis.Analyzer;
 import org.apache.lucene.analysis.TokenStream;
 import org.apache.lucene.analysis.synonym.SynonymGraphFilter;
 import org.apache.lucene.analysis.synonym.SynonymMap;
@@ -19,6 +18,7 @@ import org.elasticsearch.env.Environment;
 import org.elasticsearch.index.IndexService.IndexCreationContext;
 import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.analysis.CharFilterFactory;
+import org.elasticsearch.index.analysis.CustomAnalyzer;
 import org.elasticsearch.index.analysis.TokenFilterFactory;
 import org.elasticsearch.index.analysis.TokenizerFactory;
 import org.elasticsearch.synonyms.SynonymsManagementAPIService;
@@ -34,9 +34,10 @@ public class SynonymGraphTokenFilterFactory extends SynonymTokenFilterFactory {
         String name,
         Settings settings,
         SynonymsManagementAPIService synonymsManagementAPIService,
-        CircuitBreaker circuitBreaker
+        CircuitBreaker circuitBreaker,
+        SynonymMapCache synonymMaps
     ) {
-        super(indexSettings, env, name, settings, synonymsManagementAPIService, circuitBreaker);
+        super(indexSettings, env, name, settings, synonymsManagementAPIService, circuitBreaker, synonymMaps);
     }
 
     @Override
@@ -52,7 +53,7 @@ public class SynonymGraphTokenFilterFactory extends SynonymTokenFilterFactory {
         List<TokenFilterFactory> previousTokenFilters,
         Function<String, TokenFilterFactory> allFilters
     ) {
-        final Analyzer analyzer = buildSynonymAnalyzer(tokenizer, charFilters, previousTokenFilters);
+        CustomAnalyzer analyzer = buildSynonymAnalyzer(tokenizer, charFilters, previousTokenFilters);
         ReaderWithOrigin rulesReader = synonymsSource.getRulesReader(this, context);
         final SynonymMap synonyms = buildSynonyms(analyzer, rulesReader);
         return buildChainedFactory(name(), synonyms, analysisMode, rulesReader, ts -> new SynonymGraphFilter(ts, synonyms, false));

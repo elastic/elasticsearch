@@ -1090,7 +1090,7 @@ public final class AnalysisRegistry implements Closeable {
         if (indexSettings != null && sharingActive()) {
             AnalyzerKey key = computeAnalyzerKey(analyzerFactory, analyzerSettings, tokenizers, charFilters, tokenFilters);
             if (key == null) {
-                // Reloadable chain with a component whose key does not survive an in-place reload.
+                // Reloadable chain: built per index.
                 return buildNamedAnalyzer(context, name, analyzerFactory, tokenFilters, charFilters, tokenizers);
             }
             CacheEntry cached = analyzerCache.get(key);
@@ -1302,8 +1302,7 @@ public final class AnalysisRegistry implements Closeable {
 
     /**
      * Whether a freshly built analyzer holds a filter that fell back after a lenient load failed. A
-     * {@link ReloadableCustomAnalyzer} retries such a load itself and must stay shared so reloads reach
-     * every sharer, so only other analyzers count.
+     * {@link ReloadableCustomAnalyzer} is never cached, so only other analyzers reach this.
      */
     private static boolean isDegraded(NamedAnalyzer analyzer) {
         return analyzer.analyzer() instanceof CustomAnalyzer custom
@@ -1365,8 +1364,7 @@ public final class AnalysisRegistry implements Closeable {
 
     /**
      * Derives the cache key for one analyzer recipe, or {@code null} when the analyzer must not be
-     * shared at all (a reloadable chain containing a filter whose key does not survive an in-place
-     * reload).
+     * shared at all (a reloadable chain).
      */
     private static AnalyzerKey computeAnalyzerKey(
         AnalyzerProvider<?> provider,
@@ -1391,11 +1389,10 @@ public final class AnalysisRegistry implements Closeable {
                 .stream()
                 .map(tokenFilterFactories::get)
                 .toList();
-            // A chain with any SEARCH_TIME filter becomes a ReloadableCustomAnalyzer, rebuilt in place from
-            // current resource state on reload. Sharing one is only sound when every filter's key stays true
-            // across that rebuild (see TokenFilterFactory#sharingKeyStableOnReload); otherwise build privately.
-            if (chainTokenFilters.stream().anyMatch(f -> f != null && f.getAnalysisMode() == AnalysisMode.SEARCH_TIME)
-                && chainTokenFilters.stream().anyMatch(f -> f != null && f.sharingKeyStableOnReload() == false)) {
+            // A chain with any SEARCH_TIME filter becomes a ReloadableCustomAnalyzer, whose resources each index
+            // loads and reloads on its own schedule. Sharing one would let one index's load or reload change
+            // another's analysis, so build it per index; filters may share the immutable parts they load.
+            if (chainTokenFilters.stream().anyMatch(f -> f != null && f.getAnalysisMode() == AnalysisMode.SEARCH_TIME)) {
                 return null;
             }
             List<Object> tokenFilterKeys = chainTokenFilters.stream().map(AnalysisRegistry::sharingKey).toList();
@@ -1436,21 +1433,15 @@ public final class AnalysisRegistry implements Closeable {
     /**
      * Reload the synonyms (and any other reloadable resources) of {@code currentReference} in place,
      * rebuilding its {@link ReloadableCustomAnalyzer} components from the current resource state. The
-     * mutation is observed by existing mapping references and by every index sharing this instance; see
-     * {@link ReloadableCustomAnalyzer#reload} for why that is safe and how {@code reloadToken} dedups a
-     * shared instance to a single rebuild per request.
+     * mutation is observed by existing mapping references of this index only; see
+     * {@link ReloadableCustomAnalyzer#reload} for how {@code reloadToken} dedups the index's shards to a
+     * single rebuild per request.
      */
     public void reloadAnalyzerInPlace(IndexSettings indexSettings, String name, NamedAnalyzer currentReference, ReloadToken reloadToken)
         throws IOException {
         ReloadableCustomAnalyzer reloadable = (ReloadableCustomAnalyzer) currentReference.analyzer();
-        // Look up the recipe under {@code name} — the requesting index's LOCAL analyzer name — rather
-        // than {@code currentReference.name()}: a shared analyzer keeps the name of whichever index
-        // built it first, which need not match this index's name for the same recipe. Using the
-        // embedded name would read the wrong (or a missing) settings group for every other sharer.
         Settings analyzerSettings = indexSettings.getSettings().getGroups(INDEX_ANALYSIS_ANALYZER).get(name);
         if (analyzerSettings == null) {
-            // No recipe under this index's local name — reloadable analyzers always have one. Bail
-            // WITHOUT claiming the token, so a sharer that does carry the recipe can still reload it.
             return;
         }
         if (reloadable.shouldReload(reloadToken) == false) {

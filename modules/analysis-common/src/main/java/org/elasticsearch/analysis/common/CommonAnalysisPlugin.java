@@ -109,6 +109,7 @@ import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.env.Environment;
 import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.IndexVersions;
+import org.elasticsearch.index.analysis.AnalysisRegistry;
 import org.elasticsearch.index.analysis.AnalyzerProvider;
 import org.elasticsearch.index.analysis.CharFilterFactory;
 import org.elasticsearch.index.analysis.PreBuiltAnalyzerProviderFactory;
@@ -146,6 +147,7 @@ public class CommonAnalysisPlugin extends Plugin implements AnalysisPlugin, Scri
     private final SetOnce<ScriptService> scriptServiceHolder = new SetOnce<>();
     private final SetOnce<SynonymsManagementAPIService> synonymsManagementServiceHolder = new SetOnce<>();
     private final SetOnce<CircuitBreakerService> circuitBreakerServiceHolder = new SetOnce<>();
+    private final SynonymMapCache synonymMapCache = new SynonymMapCache(AnalysisRegistry.SHARED_ANALYZERS_FEATURE_FLAG.isEnabled());
 
     @Override
     public Collection<?> createComponents(PluginServices services) {
@@ -154,6 +156,11 @@ public class CommonAnalysisPlugin extends Plugin implements AnalysisPlugin, Scri
             new SynonymsManagementAPIService(services.client(), services.clusterService(), services.featureService())
         );
         this.circuitBreakerServiceHolder.set(services.indicesService().getCircuitBreakerService());
+        if (AnalysisRegistry.SHARED_ANALYZERS_FEATURE_FLAG.isEnabled()) {
+            services.clusterService()
+                .getClusterSettings()
+                .initializeAndWatch(AnalysisRegistry.SHARED_ANALYZERS_ENABLED_SETTING, synonymMapCache::setEnabled);
+        }
         return Collections.emptyList();
     }
 
@@ -342,7 +349,8 @@ public class CommonAnalysisPlugin extends Plugin implements AnalysisPlugin, Scri
                     n,
                     s,
                     synonymsManagementServiceHolder.get(),
-                    circuitBreakerServiceHolder.get().getBreaker(CircuitBreaker.FIELDDATA)
+                    circuitBreakerServiceHolder.get().getBreaker(CircuitBreaker.FIELDDATA),
+                    synonymMapCache
                 )
             )
         );
@@ -355,7 +363,8 @@ public class CommonAnalysisPlugin extends Plugin implements AnalysisPlugin, Scri
                     n,
                     s,
                     synonymsManagementServiceHolder.get(),
-                    circuitBreakerServiceHolder.get().getBreaker(CircuitBreaker.FIELDDATA)
+                    circuitBreakerServiceHolder.get().getBreaker(CircuitBreaker.FIELDDATA),
+                    synonymMapCache
                 )
             )
         );

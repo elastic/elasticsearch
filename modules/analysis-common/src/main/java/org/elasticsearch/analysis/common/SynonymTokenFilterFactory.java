@@ -36,6 +36,8 @@ import java.io.Reader;
 import java.io.StringReader;
 import java.io.StringWriter;
 import java.io.UncheckedIOException;
+import java.text.ParseException;
+import java.util.ArrayList;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Set;
@@ -181,6 +183,7 @@ public class SynonymTokenFilterFactory extends AbstractTokenFilterFactory {
     private final SynonymsManagementAPIService synonymsManagementAPIService;
     protected final SynonymsSource synonymsSource;
     protected final CircuitBreaker circuitBreaker;
+    private final SynonymMapCache synonymMaps;
     // Read on first use by sharingKey() or the chain build, so a filter no analyzer is built from is never read.
     private boolean fixedRulesRead;
     private String fixedRules;
@@ -192,7 +195,8 @@ public class SynonymTokenFilterFactory extends AbstractTokenFilterFactory {
         String name,
         Settings settings,
         SynonymsManagementAPIService synonymsManagementAPIService,
-        CircuitBreaker circuitBreaker
+        CircuitBreaker circuitBreaker,
+        SynonymMapCache synonymMaps
     ) {
         super(name);
         this.settings = settings;
@@ -209,6 +213,7 @@ public class SynonymTokenFilterFactory extends AbstractTokenFilterFactory {
         this.environment = env;
         this.synonymsManagementAPIService = synonymsManagementAPIService;
         this.circuitBreaker = circuitBreaker;
+        this.synonymMaps = synonymMaps;
     }
 
     private String readInlineRules() {
@@ -262,24 +267,18 @@ public class SynonymTokenFilterFactory extends AbstractTokenFilterFactory {
      * <ul>
      *   <li>{@code synonyms} and non-updateable {@code synonyms_path}: a SHA-256 of the rule text that is parsed. When both
      *       are set the file's rules are used, so the file is what is hashed.</li>
-     *   <li>{@code synonyms_set}: the set names. These filters are always updateable, and a synonyms API
-     *       update reloads the one shared instance for every sharer. An update made with
-     *       {@code refresh=false} is not seen by an index that joins an already-loaded instance until the
-     *       next reload.</li>
-     *   <li>updateable {@code synonyms_path}: never shares. Nothing reloads the file on change, and a shared
-     *       instance loads it only once per node, so an index joining it could see rules the file no
-     *       longer has.</li>
+     *   <li>{@code synonyms_set} and updateable {@code synonyms_path}: identity, as their rules are read at load time. These
+     *       filters are updateable, and analyzers with updateable filters are never shared anyway; their
+     *       {@link SynonymMap}s are shared by content instead (see {@link SynonymMapCache}).</li>
      * </ul>
      */
     private Object buildSharingKey() {
-        Object rules = switch (synonymsSource) {
+        String rules = switch (synonymsSource) {
             case INLINE, LOCAL_FILE -> {
                 String fixedRules = fixedRules();
                 yield fixedRules == null ? null : Analysis.sha256Hex(fixedRules);
             }
-            // Rules are fetched with one query sorted by rule id, so the order the sets are named in does
-            // not affect the loaded rules.
-            case INDEX -> settings.getAsList(SynonymsSource.INDEX.getSettingName()).stream().distinct().sorted().toList();
+            case INDEX -> null;
         };
         if (rules == null) {
             return this;
@@ -287,18 +286,7 @@ public class SynonymTokenFilterFactory extends AbstractTokenFilterFactory {
         return new Key(synonymsSource, "wordnet".equalsIgnoreCase(format), expand, lenient, analysisMode, rules);
     }
 
-    private record Key(SynonymsSource source, boolean wordnet, boolean expand, boolean lenient, AnalysisMode mode, Object rules) {}
-
-    /**
-     * A non-updateable {@code synonyms_path} keys on the file content read at build time, but a reload of a
-     * chain made reloadable by ANOTHER filter re-reads the file into the shared instance, stranding the entry
-     * under the old content's key. Inline rules rebuild from the same settings and {@code synonyms_set} rules
-     * reload uniformly for every sharer, so only the local file source is unstable.
-     */
-    @Override
-    public boolean sharingKeyStableOnReload() {
-        return synonymsSource != SynonymsSource.LOCAL_FILE;
-    }
+    private record Key(SynonymsSource source, boolean wordnet, boolean expand, boolean lenient, AnalysisMode mode, String rules) {}
 
     @Override
     public synchronized Object sharingKey() {
@@ -326,7 +314,7 @@ public class SynonymTokenFilterFactory extends AbstractTokenFilterFactory {
         List<TokenFilterFactory> previousTokenFilters,
         Function<String, TokenFilterFactory> allFilters
     ) {
-        final Analyzer analyzer = buildSynonymAnalyzer(tokenizer, charFilters, previousTokenFilters);
+        CustomAnalyzer analyzer = buildSynonymAnalyzer(tokenizer, charFilters, previousTokenFilters);
         ReaderWithOrigin rulesReader = synonymsSource.getRulesReader(this, context);
         final SynonymMap synonyms = buildSynonyms(analyzer, rulesReader);
         return buildChainedFactory(name(), synonyms, analysisMode, rulesReader, ts -> new SynonymFilter(ts, synonyms, false));
@@ -343,78 +331,130 @@ public class SynonymTokenFilterFactory extends AbstractTokenFilterFactory {
         ReaderWithOrigin rules,
         Function<TokenStream, TokenStream> createFilter
     ) {
-        Set<String> resourceNames = rules.resources();
         // buildSynonyms only returns EMPTY_SYNONYM_MAP when lenient swallowed a failure to build the rules.
         boolean degraded = rules.degraded() || synonyms == EMPTY_SYNONYM_MAP;
-        return new TokenFilterFactory() {
-            @Override
-            public String name() {
-                return name;
-            }
-
-            @Override
-            public TokenStream create(TokenStream tokenStream) {
-                return synonyms.fst == null ? tokenStream : createFilter.apply(tokenStream);
-            }
-
-            @Override
-            public TokenFilterFactory getSynonymFilter() {
-                // When building a synonym filter, we must prevent previous synonym filters in the chain
-                // from being active, as this would cause recursive synonym expansion during the building phase.
-                //
-                // Without this fix, when chaining multiple synonym filters (e.g., synonym_A → synonym_B → synonym_C),
-                // building synonym_C would use an analyzer containing active synonym_A and synonym_B filters.
-                // This causes:
-                // 1. Recursive synonym expansion when parsing synonym rules (e.g., synonyms are expanded via previous filters)
-                // 2. Each SynonymMap inflates since it applies all previous synonym rules again
-                // 3. Triggering O(n²) operations in SynonymGraphFilter.bufferOutputTokens()
-                // 4. Massive memory allocation during analyzer reload → OutOfMemoryError
-                //
-                // This matches the behavior of SynonymTokenFilterFactory and prevents OOM with chained
-                // synonym filters (critical for users with many chained synonym sets).
-                return IDENTITY_FILTER;
-            }
-
-            @Override
-            public AnalysisMode getAnalysisMode() {
-                return analysisMode;
-            }
-
-            @Override
-            public Set<String> getResourceNames() {
-                return resourceNames;
-            }
-
-            @Override
-            public boolean isDegraded() {
-                return degraded;
-            }
-        };
+        return new ChainedSynonymFilterFactory(name, synonyms, analysisMode, rules.resources(), degraded, createFilter);
     }
 
-    static Analyzer buildSynonymAnalyzer(
+    /** A synonym filter specialized for one analysis chain. */
+    static final class ChainedSynonymFilterFactory implements TokenFilterFactory {
+        private final String name;
+        private final SynonymMap synonyms;
+        private final AnalysisMode analysisMode;
+        private final Set<String> resourceNames;
+        private final boolean degraded;
+        private final Function<TokenStream, TokenStream> createFilter;
+
+        private ChainedSynonymFilterFactory(
+            String name,
+            SynonymMap synonyms,
+            AnalysisMode analysisMode,
+            Set<String> resourceNames,
+            boolean degraded,
+            Function<TokenStream, TokenStream> createFilter
+        ) {
+            this.name = name;
+            this.synonyms = synonyms;
+            this.analysisMode = analysisMode;
+            this.resourceNames = resourceNames;
+            this.degraded = degraded;
+            this.createFilter = createFilter;
+        }
+
+        SynonymMap synonyms() {
+            return synonyms;
+        }
+
+        @Override
+        public String name() {
+            return name;
+        }
+
+        @Override
+        public TokenStream create(TokenStream tokenStream) {
+            return synonyms.fst == null ? tokenStream : createFilter.apply(tokenStream);
+        }
+
+        @Override
+        public TokenFilterFactory getSynonymFilter() {
+            // When building a synonym filter, we must prevent previous synonym filters in the chain
+            // from being active, as this would cause recursive synonym expansion during the building phase.
+            //
+            // Without this fix, when chaining multiple synonym filters (e.g., synonym_A → synonym_B → synonym_C),
+            // building synonym_C would use an analyzer containing active synonym_A and synonym_B filters.
+            // This causes:
+            // 1. Recursive synonym expansion when parsing synonym rules (e.g., synonyms are expanded via previous filters)
+            // 2. Each SynonymMap inflates since it applies all previous synonym rules again
+            // 3. Triggering O(n²) operations in SynonymGraphFilter.bufferOutputTokens()
+            // 4. Massive memory allocation during analyzer reload → OutOfMemoryError
+            //
+            // This matches the behavior of SynonymTokenFilterFactory and prevents OOM with chained
+            // synonym filters (critical for users with many chained synonym sets).
+            return IDENTITY_FILTER;
+        }
+
+        @Override
+        public AnalysisMode getAnalysisMode() {
+            return analysisMode;
+        }
+
+        @Override
+        public Set<String> getResourceNames() {
+            return resourceNames;
+        }
+
+        @Override
+        public boolean isDegraded() {
+            return degraded;
+        }
+    }
+
+    static CustomAnalyzer buildSynonymAnalyzer(
         TokenizerFactory tokenizer,
         List<CharFilterFactory> charFilters,
         List<TokenFilterFactory> tokenFilters
     ) {
         return new CustomAnalyzer(
             tokenizer,
-            charFilters.toArray(new CharFilterFactory[0]),
+            charFilters.toArray(CharFilterFactory[]::new),
             tokenFilters.stream().map(TokenFilterFactory::getSynonymFilter).toArray(TokenFilterFactory[]::new)
         );
     }
 
-    SynonymMap buildSynonyms(Analyzer analyzer, ReaderWithOrigin rules) {
+    private record ComponentKey(Class<?> type, Object sharingKey) {}
+
+    /** Keys the actual components used to parse rules, including each token filter's synonym-compatible variant. */
+    private static List<ComponentKey> parseChainKey(CustomAnalyzer analyzer) {
+        List<ComponentKey> key = new ArrayList<>();
+        TokenizerFactory tokenizer = analyzer.tokenizerFactory();
+        key.add(new ComponentKey(tokenizer.getClass(), tokenizer.sharingKey()));
+        for (CharFilterFactory charFilter : analyzer.charFilters()) {
+            key.add(new ComponentKey(charFilter.getClass(), charFilter.sharingKey()));
+        }
+        for (TokenFilterFactory filter : analyzer.tokenFilters()) {
+            key.add(new ComponentKey(filter.getClass(), filter.sharingKey()));
+        }
+        return List.copyOf(key);
+    }
+
+    /** Everything a parsed {@link SynonymMap} depends on: the rule text, the parser options, and the chain the rules are parsed through. */
+    private record MapKey(String rulesSha256, boolean wordnet, boolean expand, boolean lenient, List<ComponentKey> parseChain) {}
+
+    SynonymMap buildSynonyms(CustomAnalyzer analyzer, ReaderWithOrigin rules) {
         try {
-            SynonymMap.Builder parser;
-            if ("wordnet".equalsIgnoreCase(format)) {
-                parser = new ESWordnetSynonymParser(true, expand, lenient, analyzer, circuitBreaker);
-                ((ESWordnetSynonymParser) parser).parse(rules.reader);
-            } else {
-                parser = new ESSolrSynonymParser(true, expand, lenient, analyzer, circuitBreaker);
-                ((ESSolrSynonymParser) parser).parse(rules.reader);
+            boolean wordnet = "wordnet".equalsIgnoreCase(format);
+            String ruleText;
+            try (Reader reader = rules.reader) {
+                if (synonymMaps.isEnabled() == false) {
+                    // Keep the streaming parser path when there is no cache key to compute.
+                    return parse(analyzer, reader, wordnet);
+                }
+                StringWriter text = new StringWriter();
+                reader.transferTo(text);
+                ruleText = text.toString();
             }
-            return parser.build();
+            MapKey key = new MapKey(Analysis.sha256Hex(ruleText), wordnet, expand, lenient, parseChainKey(analyzer));
+            return synonymMaps.getOrBuild(key, () -> parse(analyzer, new StringReader(ruleText), wordnet));
         } catch (Exception e) {
             String message = "failed to build synonyms from [" + rules.origin + "]";
             if (lenient && e instanceof CircuitBreakingException) {
@@ -424,6 +464,17 @@ public class SynonymTokenFilterFactory extends AbstractTokenFilterFactory {
 
             throw new IllegalArgumentException(message, e);
         }
+    }
+
+    private SynonymMap parse(Analyzer analyzer, Reader rules, boolean wordnet) throws IOException, ParseException {
+        if (wordnet) {
+            ESWordnetSynonymParser parser = new ESWordnetSynonymParser(true, expand, lenient, analyzer, circuitBreaker);
+            parser.parse(rules);
+            return parser.build();
+        }
+        ESSolrSynonymParser parser = new ESSolrSynonymParser(true, expand, lenient, analyzer, circuitBreaker);
+        parser.parse(rules);
+        return parser.build();
     }
 
     /** {@code degraded}: lenient loading skipped a missing set or swallowed a failure, so {@code reader} lacks some of the rules. */

@@ -141,26 +141,26 @@ public final class ReloadableCustomAnalyzer extends Analyzer implements Analyzer
         return result;
     }
 
-    // The reload-request token of the last attempt on this shared instance (success or failure), or null
-    // before any explicit reload. Written under the reload() monitor; volatile so shouldReload() can read
-    // it without the lock.
+    // The reload-request token of the last attempt on this instance (success or failure), or null before any
+    // explicit reload. Written under the reload() monitor; volatile so shouldReload() can read it without the
+    // lock.
     private volatile ReloadToken lastReloadToken;
 
-    // The failure from the attempt recorded in lastReloadToken, or null if it succeeded. Replayed to later
-    // sharers carrying the same token rather than rebuilding: sharers have a byte-identical recipe, so a
-    // rebuild would only repeat the failure (and, for a resource failure such as a synonym map tripping the
-    // circuit breaker, do so on every sharing shard). Cleared on the next successful rebuild. Volatile;
-    // written under the monitor, before lastReloadToken.
+    // The failure from the attempt recorded in lastReloadToken, or null if it succeeded. Replayed to the
+    // index's other shards carrying the same token rather than rebuilding: a rebuild would only repeat the
+    // failure (and, for a resource failure such as a synonym map tripping the circuit breaker, do so on every
+    // shard). Cleared on the next successful rebuild. Volatile; written under the monitor, before
+    // lastReloadToken.
     private volatile RuntimeException lastReloadFailure;
 
     // Set once this instance has loaded all of its resources (synonyms etc.). The initial load is deferred to
-    // shard recovery (a null-token reload); because one instance is shared across indices it only needs to
-    // load once per node, so later null-token reloads are no-ops. Stays false when a lenient filter fell back
-    // to partial or empty rules (TokenFilterFactory#isDegraded), so the next sharer's recovery load retries
-    // rather than inheriting the fallback. Volatile for shouldReload().
+    // shard recovery (a null-token reload); the index's shards on a node share this instance, so it only needs
+    // to load once, and later null-token reloads are no-ops. Stays false when a lenient filter fell back to
+    // partial or empty rules (TokenFilterFactory#isDegraded), so the next shard's recovery load retries rather
+    // than inheriting the fallback. Volatile for shouldReload().
     private volatile boolean loaded;
 
-    // Set by close() when the last sharer releases this instance. reload() discards its result rather than
+    // Set by close() when the index releases this instance. reload() discards its result rather than
     // mutate an unreferenced analyzer; getStoredComponents() fails fast with AlreadyClosedException.
     // Volatile so close() can set it without taking the reload monitor (it must not block behind a build).
     private volatile boolean closed;
@@ -191,13 +191,13 @@ public final class ReloadableCustomAnalyzer extends Analyzer implements Analyzer
      * needed, decided atomically under the lock so concurrent reloads never rebuild the same instance
      * more than once for the same reason:
      * <ul>
-     *   <li>a {@code null} token is the deferred initial resource load fired by shard recovery; because
-     *       one instance is shared across indices it only needs to load once per node, so it is a no-op
+     *   <li>a {@code null} token is the deferred initial resource load fired by shard recovery; the
+     *       index's shards share this instance, so it only needs to load once per node, and it is a no-op
      *       once {@link #loaded};</li>
-     *   <li>a non-null token is an explicit {@code _reload_search_analyzers} request. The first sharer
-     *       carrying a given token attempts the rebuild; later sharers carrying the same token observe its
-     *       outcome rather than rebuild — coasting if it succeeded (the rebuild published in place) or
-     *       re-throwing its failure if not. A subsequent request carries a new token and rebuilds.</li>
+     *   <li>a non-null token is an explicit {@code _reload_search_analyzers} request. The first shard
+     *       carrying a given token attempts the rebuild; the index's other shards carrying the same token
+     *       observe its outcome rather than rebuild — coasting if it succeeded (the rebuild published in
+     *       place) or re-throwing its failure if not. A subsequent request carries a new token and rebuilds.</li>
      * </ul>
      * {@code synchronized} so reloads serialize and never build in parallel; {@link #close} does NOT take
      * this monitor (it only flips the volatile {@link #closed} flag), so it never blocks behind a build.
@@ -220,9 +220,9 @@ public final class ReloadableCustomAnalyzer extends Analyzer implements Analyzer
                 return;
             }
         } else if (reloadToken == lastReloadToken) {
-            // This request already attempted this shared instance. Replay that outcome instead of
-            // rebuilding: re-throw a remembered failure so this sharer's shard reports it too, or coast
-            // (the successful rebuild already published in place, so this sharer is up to date).
+            // This request already attempted this instance. Replay that outcome instead of rebuilding:
+            // re-throw a remembered failure so this shard reports it too, or coast (the successful rebuild
+            // already published in place).
             if (lastReloadFailure != null) {
                 throw lastReloadFailure;
             }
@@ -239,7 +239,7 @@ public final class ReloadableCustomAnalyzer extends Analyzer implements Analyzer
                 tokenFilters
             );
         } catch (RuntimeException e) {
-            // Remember an explicit reload's failure so same-request sharers replay it instead of re-running
+            // Remember an explicit reload's failure so same-request shards replay it instead of re-running
             // the identically failing build; a null-token recovery load is per-shard and idempotent, so
             // leave it to retry. Skip recording if close() already won. Write the failure before the token.
             if (reloadToken != null && closed == false) {
@@ -249,7 +249,7 @@ public final class ReloadableCustomAnalyzer extends Analyzer implements Analyzer
             throw e;
         }
         if (closed) {
-            // The last sharer released this instance while we were rebuilding: drop the freshly built
+            // The index released this instance while we were rebuilding: drop the freshly built
             // components rather than publish them onto a torn-down analyzer.
             return;
         }
@@ -299,7 +299,7 @@ public final class ReloadableCustomAnalyzer extends Analyzer implements Analyzer
     }
 
     /**
-     * close() runs at refcount 0 (the last sharer released this instance) and tears down the
+     * close() runs when the index releases this instance and tears down the
      * {@link CloseableThreadLocal}. A query that was already tokenizing when that happened must fail like
      * any other closed Lucene analyzer rather than NPE on the now-null thread-local. The {@link #closed}
      * flag handles the common case; the {@code NullPointerException} catch above closes the tiny

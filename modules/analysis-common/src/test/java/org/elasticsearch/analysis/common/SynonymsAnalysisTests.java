@@ -17,6 +17,8 @@ import org.apache.lucene.analysis.tokenattributes.CharTermAttribute;
 import org.apache.lucene.tests.analysis.BaseTokenStreamTestCase;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
 import org.elasticsearch.common.CheckedBiConsumer;
+import org.elasticsearch.common.breaker.CircuitBreaker;
+import org.elasticsearch.common.breaker.NoopCircuitBreaker;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.env.Environment;
 import org.elasticsearch.features.FeatureService;
@@ -40,6 +42,8 @@ import org.junit.Before;
 
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.StringReader;
+import java.io.Writer;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -72,6 +76,31 @@ public class SynonymsAnalysisTests extends ESTestCase {
     @After
     public void cleanup() {
         threadPool.shutdownNow();
+    }
+
+    public void testDisabledSharingStreamsSynonymRules() {
+        Settings settings = Settings.builder().putList("synonyms", "hello => hi").build();
+        IndexSettings indexSettings = IndexSettingsModule.newIndexSettings("index", Settings.EMPTY);
+        // Inline rules need neither an environment nor a synonym management service.
+        var factory = new SynonymTokenFilterFactory(
+            indexSettings,
+            null,
+            "synonyms",
+            settings,
+            null,
+            new NoopCircuitBreaker(CircuitBreaker.FIELDDATA),
+            new SynonymMapCache(false)
+        );
+        var tokenizer = new KeywordTokenizerFactory(indexSettings, null, "keyword", Settings.EMPTY);
+        var reader = new StringReader("hello => hi") {
+            @Override
+            public long transferTo(Writer out) {
+                throw new AssertionError("disabled sharing must not buffer the rules for hashing");
+            }
+        };
+        try (var analyzer = SynonymTokenFilterFactory.buildSynonymAnalyzer(tokenizer, List.of(), List.of())) {
+            assertNotNull(factory.buildSynonyms(analyzer, new SynonymTokenFilterFactory.ReaderWithOrigin(reader, "test")).fst);
+        }
     }
 
     public void testSynonymsAnalysis() throws IOException {

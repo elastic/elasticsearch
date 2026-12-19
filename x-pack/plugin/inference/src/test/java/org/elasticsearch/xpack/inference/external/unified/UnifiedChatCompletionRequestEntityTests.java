@@ -77,7 +77,6 @@ public class UnifiedChatCompletionRequestEntityTests extends ESTestCase {
                     }
                 ],
                 "model": "test-endpoint",
-                "n": 1,
                 "stream": true,
                 "stream_options": {
                     "include_usage": true
@@ -143,7 +142,6 @@ public class UnifiedChatCompletionRequestEntityTests extends ESTestCase {
                 ],
                 "model": "model-name",
                 "max_completion_tokens": 100,
-                "n": 1,
                 "stop": ["stop"],
                 "temperature": 0.9,
                 "tool_choice": "tool_choice",
@@ -219,7 +217,6 @@ public class UnifiedChatCompletionRequestEntityTests extends ESTestCase {
                     }
                 ],
                 "model": "model-name",
-                "n": 1,
                 "stream": true,
                 "stream_options": {
                     "include_usage": true
@@ -269,7 +266,6 @@ public class UnifiedChatCompletionRequestEntityTests extends ESTestCase {
                     }
                 ],
                 "model": "model-name",
-                "n": 1,
                 "stream": true,
                 "stream_options": {
                     "include_usage": true
@@ -349,7 +345,6 @@ public class UnifiedChatCompletionRequestEntityTests extends ESTestCase {
                     ],
                     "model": "%s",
                     "max_completion_tokens": 100,
-                    "n": 1,
                     "stop": ["%s"],
                     "temperature": %.5f,
                     "tool_choice": {
@@ -475,7 +470,6 @@ public class UnifiedChatCompletionRequestEntityTests extends ESTestCase {
                     }
                 ],
                 "model": "model-name",
-                "n": 1,
                 "stream": true,
                 "stream_options": {
                     "include_usage": true
@@ -541,7 +535,6 @@ public class UnifiedChatCompletionRequestEntityTests extends ESTestCase {
                     }
                 ],
                 "model": "model-name",
-                "n": 1,
                 "stream": true,
                 "stream_options": {
                     "include_usage": true
@@ -584,7 +577,6 @@ public class UnifiedChatCompletionRequestEntityTests extends ESTestCase {
                     }
                 ],
                 "model": "model-name",
-                "n": 1,
                 "stream": true,
                 "stream_options": {
                     "include_usage": true
@@ -609,7 +601,6 @@ public class UnifiedChatCompletionRequestEntityTests extends ESTestCase {
                     }
                 ],
                 "model": "model-name",
-                "n": 1,
                 "stream": false
             }
             """;
@@ -670,7 +661,6 @@ public class UnifiedChatCompletionRequestEntityTests extends ESTestCase {
                    }
                 ],
                 "model": "test-endpoint",
-                "n": 1,
                 "stream": true,
                 "stream_options": {
                     "include_usage": true

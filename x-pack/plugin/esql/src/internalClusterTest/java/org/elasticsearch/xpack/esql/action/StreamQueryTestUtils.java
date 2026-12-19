@@ -8,7 +8,6 @@
 package org.elasticsearch.xpack.esql.action;
 
 import org.elasticsearch.action.ActionFuture;
-import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.ActionResponse;
 import org.elasticsearch.action.NoShardAvailableActionException;
 import org.elasticsearch.action.bulk.EscfBulkService;
@@ -18,6 +17,8 @@ import org.elasticsearch.cluster.metadata.ProjectId;
 import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.Page;
+import org.elasticsearch.compute.operator.StreamFooter;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.index.IndexNotFoundException;
 import org.elasticsearch.rest.AbstractRestChannel;
@@ -45,7 +46,6 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CountDownLatch;
-import java.util.concurrent.Flow;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
@@ -95,7 +95,7 @@ public final class StreamQueryTestUtils {
         CircuitBreaker breaker,
         EsqlQueryRequest queryRequest,
         StreamOptions options,
-        Consumer<EsqlStreamQueryAction.ResultStream> onStreamStarted
+        Consumer<StreamHeader> onStreamStarted
     ) throws IOException {
         PlainActionFuture<RestResponse> responseFuture = new PlainActionFuture<>();
         var channel = new AbstractRestChannel(new FakeRestRequest(), true) {
@@ -115,12 +115,31 @@ public final class StreamQueryTestUtils {
             EsqlQueryRequest.DEFAULT_KEEP_ALIVE,
             StreamMetrics.NOOP
         );
+        var streamListener = new EsqlStreamListener() {
+            @Override
+            public void onStart(StreamHeader header, EsqlStreamSubscription subscription) {
+                onStreamStarted.accept(header);
+                listener.onStart(header, subscription);
+            }
+
+            @Override
+            public void onNext(StreamedQueryStats stats, Page page) {
+                listener.onNext(stats, page);
+            }
+
+            @Override
+            public void onComplete(StreamFooter footer) {
+                listener.onComplete(footer);
+            }
+
+            @Override
+            public void onError(@Nullable StreamFooter footer, Throwable throwable) {
+                listener.onError(footer, throwable);
+            }
+        };
         queryClient.execute(
             EsqlStreamQueryAction.INSTANCE,
-            new EsqlStreamQueryRequest(queryRequest, listener.resultStreamListener().delegateFailure((delegate, resultStream) -> {
-                onStreamStarted.accept(resultStream);
-                delegate.onResponse(resultStream);
-            }), false, options.store() == StreamOptions.Store.NONE, listener::setPreHeaderFailureFooter),
+            new EsqlStreamQueryRequest(queryRequest, streamListener, false, options.store() == StreamOptions.Store.NONE),
             listener
         );
         try (RestResponse response = ESTestCase.safeGet(responseFuture)) {
@@ -133,9 +152,24 @@ public final class StreamQueryTestUtils {
      * Public so that tests of other packages can run a stream query, whose request is not.
      */
     public static Exception executeStreamExpectingFailure(Client client, EsqlQueryRequest queryRequest) {
+        var unreadStream = new EsqlStreamListener() {
+            @Override
+            public void onStart(StreamHeader header, EsqlStreamSubscription subscription) {}
+
+            @Override
+            public void onNext(StreamedQueryStats stats, Page page) {
+                page.releaseBlocks();
+            }
+
+            @Override
+            public void onComplete(StreamFooter footer) {}
+
+            @Override
+            public void onError(@Nullable StreamFooter footer, Throwable throwable) {}
+        };
         ActionFuture<ActionResponse.Empty> future = client.execute(
             EsqlStreamQueryAction.INSTANCE,
-            new EsqlStreamQueryRequest(queryRequest, ActionListener.noop(), false)
+            new EsqlStreamQueryRequest(queryRequest, unreadStream, false)
         );
         return ESTestCase.expectThrows(Exception.class, () -> future.actionGet(TimeValue.timeValueSeconds(30)));
     }
@@ -179,54 +213,47 @@ public final class StreamQueryTestUtils {
         }
     }
 
-    public static EsqlStreamQueryAction.ResultStream executeStreamRequest(
-        Client client,
-        EsqlQueryRequest source,
-        CountingStreamSubscriber subscriber
-    ) throws Exception {
+    public static StreamHeader executeStreamRequest(Client client, EsqlQueryRequest source, CountingStreamSubscriber subscriber)
+        throws Exception {
         return executeStreamRequest(client, source, subscriber, false);
     }
 
-    public static EsqlStreamQueryAction.ResultStream executeStreamRequest(
+    public static StreamHeader executeStreamRequest(
         Client client,
         EsqlQueryRequest source,
         CountingStreamSubscriber subscriber,
         boolean dropNullColumns
     ) throws Exception {
-        AtomicReference<EsqlStreamQueryAction.ResultStream> startRef = new AtomicReference<>();
         ActionFuture<ActionResponse.Empty> future = client.execute(
             EsqlStreamQueryAction.INSTANCE,
-            new EsqlStreamQueryRequest(source, ActionListener.wrap(resultStream -> {
-                startRef.set(resultStream);
-                resultStream.publisher().subscribe(subscriber);
-            }, subscriber.failure::set), dropNullColumns)
+            new EsqlStreamQueryRequest(source, subscriber, dropNullColumns)
         );
         future.actionGet(ESTestCase.TEST_REQUEST_TIMEOUT);
-        EsqlStreamQueryAction.ResultStream resultStream = startRef.get();
-        ESTestCase.assertNotNull(
-            "resultStreamListener was never called — no HTTP response would have been sent for this query",
-            resultStream
-        );
+        StreamHeader header = subscriber.header;
+        ESTestCase.assertNotNull("the stream never started — no HTTP response would have been sent for this query", header);
         ESTestCase.safeAwait(subscriber.completed);
         subscriber.rethrowIfFailed();
-        return resultStream;
+        return header;
     }
 
-    public static class CountingStreamSubscriber implements Flow.Subscriber<Page> {
+    public static class CountingStreamSubscriber implements EsqlStreamListener {
 
         public final AtomicInteger rowCount = new AtomicInteger();
         public final AtomicReference<Throwable> failure = new AtomicReference<>();
         public final CountDownLatch completed = new CountDownLatch(1);
-        private volatile Flow.Subscription subscription;
+        public volatile StreamHeader header;
+        public volatile StreamFooter footer;
+        private volatile EsqlStreamSubscription subscription;
 
         @Override
-        public void onSubscribe(Flow.Subscription subscription) {
+        public void onStart(StreamHeader header, EsqlStreamSubscription subscription) {
+            this.header = header;
             this.subscription = subscription;
             subscription.request(1);
         }
 
         @Override
-        public void onNext(Page page) {
+        public void onNext(StreamedQueryStats stats, Page page) {
             try {
                 rowCount.addAndGet(page.getPositionCount());
                 page.releaseBlocks();
@@ -236,13 +263,15 @@ public final class StreamQueryTestUtils {
         }
 
         @Override
-        public void onError(Throwable throwable) {
+        public void onError(@Nullable StreamFooter footer, Throwable throwable) {
+            this.footer = footer;
             failure.set(throwable);
             completed.countDown();
         }
 
         @Override
-        public void onComplete() {
+        public void onComplete(StreamFooter footer) {
+            this.footer = footer;
             completed.countDown();
         }
 
@@ -286,6 +315,7 @@ public final class StreamQueryTestUtils {
         long offset,
         long maxRows,
         long maxBytes,
+        @Nullable TimeValue waitTimeout,
         boolean cancelBefore
     ) throws IOException {
         SystemIndexStreamReader reader = new SystemIndexStreamReader(
@@ -305,8 +335,8 @@ public final class StreamQueryTestUtils {
             new StreamOptions(StreamOptions.Store.NONE, maxRows, maxBytes),
             offset
         );
-        GetStreamResultRequest request = new GetStreamResultRequest(streamId, offset, maxRows, maxBytes, null).withResultStreamListener(
-            listener.resultStreamListener()
+        GetStreamResultRequest request = new GetStreamResultRequest(streamId, offset, maxRows, maxBytes, waitTimeout).withStreamListener(
+            listener
         );
         CancellableTask task = new CancellableTask(1, "test", "test", "read of a stored stream", TaskId.EMPTY_TASK_ID, Map.of());
         if (cancelBefore) {
@@ -320,7 +350,8 @@ public final class StreamQueryTestUtils {
             blockFactory,
             listener,
             DEFAULT_MAX_BATCH_ROWS,
-            DEFAULT_MAX_BATCH_BYTES
+            DEFAULT_MAX_BATCH_BYTES,
+            client.threadPool()::relativeTimeInMillis
         ).start();
         try (RestResponse response = ESTestCase.safeGet(responseFuture)) {
             List<String> lines = response.isChunked() ? drain(response) : response.content().utf8ToString().lines().toList();

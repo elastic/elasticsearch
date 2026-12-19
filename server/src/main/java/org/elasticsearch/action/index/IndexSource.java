@@ -195,7 +195,7 @@ public class IndexSource implements Writeable, Releasable {
             builder.map(source);
             source(builder);
         } catch (IOException e) {
-            throw new ElasticsearchGenerationException("Failed to generate [" + source + "]", e);
+            throw new ElasticsearchGenerationException("Failed to generate the source document", e);
         }
     }
 
@@ -206,7 +206,7 @@ public class IndexSource implements Writeable, Releasable {
             builder.map(source, ensureNoSelfReferences);
             source(builder);
         } catch (IOException e) {
-            throw new ElasticsearchGenerationException("Failed to generate [" + source + "]", e);
+            throw new ElasticsearchGenerationException("Failed to generate the source document", e);
         }
     }
 

@@ -36,9 +36,11 @@ import org.elasticsearch.xpack.esql.datasources.spi.SourceStatistics;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageObject;
 import org.elasticsearch.xpack.esql.datasources.spi.StripeColumnScope;
 import org.elasticsearch.xpack.esql.datasources.spi.StripeStatsSink;
+import org.elasticsearch.xpack.esql.datasources.spi.TextObjectCheck;
 
 import java.io.IOException;
 import java.io.InputStream;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.LinkedHashSet;
@@ -82,7 +84,7 @@ final class NdJsonPageIterator extends BufferingPageIterator {
     /**
      * Storage objects up to this size use Jackson's {@code createParser(byte[])} fast path.
      * {@link ByteRegionInputStream} chunks wrap in place; other streams still copy via
-     * {@code readAllBytes()}. Streaming-parallel chunks are ~4 MiB, single-file reads are usually
+     * {@code readAllBytes()}. Streaming-parallel chunks are ~1 MiB, single-file reads are usually
      * well under this; very large files fall back to streaming so they do not pin a
      * multi-hundred-MiB array.
      */
@@ -211,6 +213,7 @@ final class NdJsonPageIterator extends BufferingPageIterator {
         int rowLimit,
         BlockFactory blockFactory,
         boolean skipFirstLine,
+        boolean firstSplit,
         boolean trimLastPartialLine,
         List<DatasetField> resolvedAttributes,
         ErrorPolicy errorPolicy,
@@ -259,6 +262,16 @@ final class NdJsonPageIterator extends BufferingPageIterator {
             ? new StripeStatsHarvester(this.statsStripeSize, statsFileFinal, statsStripeSink, statsMaxExtremumBytes)
             : null;
         InputStream inputStream = object.newStream();
+        if (firstSplit) {
+            // The split that owns the object's first bytes learns that it is not text, which a declared-mapping read,
+            // never having sampled the body, would otherwise not. Later splits can start inside a multi-byte sequence.
+            try {
+                inputStream = TextObjectCheck.require(inputStream, StandardCharsets.UTF_8, object.path(), "NDJSON", false);
+            } catch (IOException | RuntimeException e) {
+                IOUtils.close(e, inputStream);
+                throw e;
+            }
+        }
         NdJsonRecordSplitter recordSplitter = new NdJsonRecordSplitter(maxRecordBytes);
         // File-global byte offset of the first byte the decoder will read. When this split starts
         // mid-record (skipFirstLine), the leading partial record is dropped here, so the first full

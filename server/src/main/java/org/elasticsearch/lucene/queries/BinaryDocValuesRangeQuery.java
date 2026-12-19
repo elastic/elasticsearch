@@ -50,8 +50,8 @@ public final class BinaryDocValuesRangeQuery extends Query {
         this.fieldName = fieldName;
         this.queryType = queryType;
         this.lengthType = lengthType;
-        this.from = from;
-        this.to = to;
+        this.from = from == null ? null : BytesRef.deepCopyOf(from);
+        this.to = to == null ? null : BytesRef.deepCopyOf(to);
         this.originalFrom = originalFrom;
         this.originalTo = originalTo;
     }

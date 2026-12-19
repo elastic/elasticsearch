@@ -9711,10 +9711,9 @@ public class LogicalPlanOptimizerTests extends AbstractLogicalPlanOptimizerTests
      * {@snippet lang="text":
      *    Limit[1000[INTEGER],false]
      *    \_Sample[0.5[DOUBLE],null]
-     *      \_Limit[1000[INTEGER],false]
-     *        \_ChangePoint[emp_no{f}#6,hire_date{f}#13,type{r}#4,pvalue{r}#5]
-     *          \_TopN[[Order[hire_date{f}#13,ASC,ANY]],1001[INTEGER]]
-     *            \_EsRelation[test][_meta_field{f}#12, emp_no{f}#6, first_name{f}#7, ge..]
+     *      \_ChangePoint[emp_no{f}#6,hire_date{f}#13,type{r}#4,pvalue{r}#5]
+     *        \_TopN[[Order[hire_date{f}#13,ASC,ANY]],1001[INTEGER]]
+     *          \_EsRelation[test][_meta_field{f}#12, emp_no{f}#6, first_name{f}#7, ge..]
      * }
      */
     public void testSampleNoPushDownChangePoint() {
@@ -9729,10 +9728,54 @@ public class LogicalPlanOptimizerTests extends AbstractLogicalPlanOptimizerTests
 
         var limit = as(optimized, Limit.class);
         var sample = as(limit.child(), Sample.class);
-        limit = as(sample.child(), Limit.class);
-        var changePoint = as(limit.child(), ChangePoint.class);
+        var changePoint = as(sample.child(), ChangePoint.class);
         var topN = as(changePoint.child(), TopN.class);
         var source = as(topN.child(), EsRelation.class);
+    }
+
+    /**
+     * When {@code AS} reuses the name of a {@code BY} column, nothing above {@code ChangePoint} refers to the input grouping:
+     * the only limit by group sits below it, and {@code ChangePointOperator} truncates the output.
+     * {@snippet lang="text":
+     *    Limit[1000[INTEGER],false,false]
+     *    \_ChangePoint[salary{f}#31,hire_date{f}#33,first_name{r}#23,salary{r}#24,[first_name{f}#27]]
+     *      \_TopNBy[[Order[first_name{f}#27,ASC,LAST], Order[hire_date{f}#33,ASC,LAST]],1001[INTEGER],[first_name{f}#27]]
+     *        \_EsRelation[test][..]
+     * }
+     */
+    public void testChangePointKeepsInputGroupingWhenOutputShadowsIt() {
+        assumeTrue("requires the fix", EsqlCapabilities.Cap.FIX_CHANGE_POINT_GROUPING_SHADOW.isEnabled());
+
+        var optimized = optimizedPlan("""
+            FROM test
+            | CHANGE_POINT salary ON hire_date AS first_name, salary BY first_name
+            """);
+
+        var limit = as(optimized, Limit.class);
+        var changePoint = as(limit.child(), ChangePoint.class);
+        var outputTail = changePoint.output().subList(changePoint.output().size() - 2, changePoint.output().size());
+        assertThat(outputTail.stream().map(Attribute::name).toList(), equalTo(List.of("first_name", "salary")));
+        var grouping = as(changePoint.groupings().get(0), FieldAttribute.class);
+        assertThat(grouping.name(), equalTo("first_name"));
+        var topNBy = as(changePoint.child(), TopNBy.class);
+        assertThat(as(topNBy.groupings().get(0), FieldAttribute.class).id(), equalTo(grouping.id()));
+        as(topNBy.child(), EsRelation.class);
+    }
+
+    /**
+     * Grouped and ungrouped plans have no limit between {@code ChangePoint} and the query's own limit beyond the default one.
+     */
+    public void testChangePointWithoutShadowingKeepsOriginalGrouping() {
+        var optimized = optimizedPlan("""
+            FROM test
+            | CHANGE_POINT salary ON hire_date BY first_name
+            """);
+
+        var limit = as(optimized, Limit.class);
+        var changePoint = as(limit.child(), ChangePoint.class);
+        assertThat(as(changePoint.groupings().get(0), FieldAttribute.class).name(), equalTo("first_name"));
+        var topNBy = as(changePoint.child(), TopNBy.class);
+        as(topNBy.child(), EsRelation.class);
     }
 
     public void testPushDownConjunctionsToKnnPrefilter() {
@@ -11381,6 +11424,29 @@ public class LogicalPlanOptimizerTests extends AbstractLogicalPlanOptimizerTests
         var fork = as(limit.child(), Fork.class);
         assertThat(fork.children(), hasSize(2));
         assertThat(Expressions.names(fork.output()), contains("total", "languages", "_fork"));
+    }
+
+    public void testForkBranchMissingCounterColumns() {
+        var analyzed = analyzer().addIndex("tsdb", "tsdb-mapping.json", IndexMode.TIME_SERIES).query("""
+            from tsdb
+             | fork (sort @timestamp desc
+                     | limit 1 by host
+                     | keep @timestamp, host, network.bytes_in, network.message_in, network.message_out)
+                    (stats count = count(*) by host)
+             | sort _fork, host desc
+            """);
+        var plan = optimize(analyzed);
+        var topN = as(plan, TopN.class);
+        var fork = as(topN.child(), Fork.class);
+        assertThat(fork.children(), hasSize(2));
+        assertThat(
+            Expressions.names(fork.output()),
+            contains("@timestamp", "host", "network.bytes_in", "network.message_in", "network.message_out", "_fork", "count")
+        );
+        Map<String, DataType> outputTypes = fork.output().stream().collect(Collectors.toMap(Attribute::name, Attribute::dataType));
+        assertThat(outputTypes.get("network.bytes_in"), equalTo(DataType.COUNTER_LONG));
+        assertThat(outputTypes.get("network.message_in"), equalTo(DataType.COUNTER_DOUBLE));
+        assertThat(outputTypes.get("network.message_out"), equalTo(DataType.COUNTER_INTEGER));
     }
 
     public void testPushDownLimitInFork() {

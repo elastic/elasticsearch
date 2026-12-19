@@ -1057,4 +1057,24 @@ public class DeduplicateAggsTests extends AbstractLogicalPlanOptimizerTests {
 
         assertThat(new DeduplicateAggs().apply(input), is(input));
     }
+
+    /**
+     * {@code RERANK} writes its score into the {@code _score} that the {@code EVAL} below it defines, so that alias no longer
+     * says what {@code _score} holds above the {@code RERANK}.
+     */
+    public void testRerankOverEvaluatedScoreIsNotResolved() {
+        var plan = optimize(defaultAnalyzer().addAnalysisTestsInferenceResolution().query("""
+            from test metadata _score
+            | eval _score = salary * 1.0
+            | rerank "query" on first_name with { "inference_id" : "reranking-inference-id" }
+            | eval y = salary * 1.0
+            | stats a = max(_score), b = max(y)
+            """));
+
+        var limit = as(plan, Limit.class);
+        var agg = as(limit.child(), Aggregate.class);
+        var aggs = agg.aggregates();
+        assertThat(Expressions.names(aggs), contains("a", "b"));
+        assertThat(aliased(aggs.get(0), Max.class).field(), not(aliased(aggs.get(1), Max.class).field()));
+    }
 }

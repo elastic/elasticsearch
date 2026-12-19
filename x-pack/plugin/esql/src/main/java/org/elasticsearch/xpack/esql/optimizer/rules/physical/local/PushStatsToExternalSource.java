@@ -150,10 +150,14 @@ public class PushStatsToExternalSource extends PhysicalOptimizerRules.Parameteri
             return aggregateExec;
         }
 
-        // Stats describe the splits currently on the plan. A ListingContinuation means later pages
-        // exist, so folding at plan time would answer COUNT/MIN/MAX from page 1 only. Instead, stamp
-        // eligibility for runtime footer-stats folding in ExternalSliceQueue when strictly unfiltered
-        // ungrouped COUNT/MIN/MAX qualifies.
+        // Stats describe the splits currently on the plan. A dynamic split source means later pages
+        // arrive remotely from the coordinator broker, so folding on page 1 splits would under-count.
+        if (ctx.external().hasDynamicSplitSource()) {
+            return aggregateExec;
+        }
+        // A ListingContinuation means later pages exist locally, so folding at plan time would answer
+        // COUNT/MIN/MAX from page 1 only. Instead, stamp eligibility for runtime footer-stats folding
+        // in ExternalSliceQueue when strictly unfiltered ungrouped COUNT/MIN/MAX qualifies.
         if (externalExec.listingContinuation() != null) {
             return stampPagedStatsFoldIfEligible(aggregateExec, externalExec, aliasReplacedBy, filterCondition, mode, formatReader);
         }

@@ -593,7 +593,14 @@ public class InsertExternalFieldExtractionTests extends ESTestCase {
     }
 
     private static LocalPhysicalOptimizerContext contextWith(FormatReaderRegistry registry) {
-        return new LocalPhysicalOptimizerContext(null, null, null, FoldContext.small(), null, new ExternalOptimizerContext(registry));
+        return new LocalPhysicalOptimizerContext(
+            null,
+            null,
+            null,
+            FoldContext.small(),
+            null,
+            new ExternalOptimizerContext(registry, false)
+        );
     }
 
     private static PhysicalPlan applyRule(TopNExec topN, FormatReaderRegistry registry) {

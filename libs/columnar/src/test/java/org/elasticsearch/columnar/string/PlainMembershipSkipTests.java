@@ -13,13 +13,18 @@ import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.columnar.ColumnarTestUtils;
 
 import java.io.IOException;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.NavigableSet;
 import java.util.Set;
 import java.util.TreeSet;
 
+import static org.hamcrest.Matchers.anyOf;
+import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
 
 public class PlainMembershipSkipTests extends ColumnarStringTestCase {
@@ -59,6 +64,129 @@ public class PlainMembershipSkipTests extends ColumnarStringTestCase {
                 StringMatchOracle.assertMatches(docSlots, value -> true, () -> reader.matchRange(null, true, null, true));
             });
         }
+    }
+
+    public void testSegmentFilterAgreesWithTheValuesWhateverTheShape() throws IOException {
+        for (int round = 0; round < 10; round++) {
+            final StringColumnOptions.Sizes sizes = PlainStringColumnSkipperTests.sizes(
+                randomValidBlockSize(),
+                randomFrom(256, 1024, 8192),
+                randomFrom(32, 200, 4096)
+            );
+            final BytesRef[] pool = randomPool(between(2, 3000), between(0, 20));
+            final BytesRef[][] docSlots = randomDocSlotsFrom(pool, between(300, 3000), randomBoolean(), randomBoolean());
+            final StringColumnOptions options = membership(sizes, between(2, 32)).withMembershipSegmentFilter(true);
+            withColumn(docSlots, options, (metadata, reader) -> {
+                final StringColumnMetadata.Plain.Skipper skipper = ((StringColumnMetadata.Plain) metadata).skipper();
+                if (skipper != null) {
+                    // The filters, or the intervals where the values are in runs.
+                    assertThat(skipper.kind(), anyOf(equalTo(BloomSkip.SEGMENT_ID), equalTo(IntervalSkip.ID)));
+                }
+                for (int q = 0; q < 20; q++) {
+                    final BytesRef term = randomBoolean() ? randomFrom(pool) : new BytesRef(randomAlphaOfLengthBetween(0, 24));
+                    StringMatchOracle.assertMatches(docSlots, term::equals, () -> reader.matchTerm(term));
+                }
+                StringMatchOracle.assertMatches(docSlots, value -> true, () -> reader.matchRange(null, true, null, true));
+            });
+        }
+    }
+
+    public void testGroupFiltersAgreeWithTheValuesAcrossManyGroups() throws IOException {
+        for (int round = 0; round < 5; round++) {
+            final StringColumnOptions.Sizes sizes = PlainStringColumnSkipperTests.sizes(128, 256, 32);
+            final BytesRef[] pool = randomPool(between(2000, 4000), between(8, 20));
+            final BytesRef[][] docSlots = randomDocSlotsFrom(pool, between(3000, 4000), randomBoolean(), randomBoolean());
+            final StringColumnOptions options = membership(sizes, between(2, 32)).withMembershipSegmentFilter(true);
+            withColumn(docSlots, options, (metadata, reader) -> {
+                final StringColumnMetadata.Plain.Skipper skipper = ((StringColumnMetadata.Plain) metadata).skipper();
+                assertNotNull(skipper);
+                assertEquals(BloomSkip.SEGMENT_ID, skipper.kind());
+                assertThat("the column spans several groups", skipper.entryCount(), greaterThan(3 * BloomSkip.GROUP_SIZE));
+                for (int q = 0; q < 30; q++) {
+                    final BytesRef term = randomBoolean() ? randomFrom(pool) : new BytesRef(randomAlphaOfLengthBetween(0, 24));
+                    StringMatchOracle.assertMatches(docSlots, term::equals, () -> reader.matchTerm(term));
+                }
+                for (int q = 0; q < 5; q++) {
+                    final NavigableSet<BytesRef> terms = new TreeSet<>();
+                    final int size = between(1, 40);
+                    while (terms.size() < size) {
+                        terms.add(randomBoolean() ? randomFrom(pool) : new BytesRef(randomAlphaOfLength(14) + terms.size()));
+                    }
+                    final Set<BytesRef> membership = new HashSet<>(terms);
+                    StringMatchOracle.assertMatches(docSlots, terms::contains, () -> reader.matchAnyOf(terms, membership));
+                }
+            });
+        }
+    }
+
+    /** Values that fall in runs, as the ids a node generates do: each run counts down by a few, then the counter jumps. */
+    private static BytesRef[][] runsOfValues(int docs) {
+        final BytesRef[][] docSlots = new BytesRef[docs][];
+        long counter = between(1_000_000, 2_000_000);
+        int left = 0;
+        for (int doc = 0; doc < docs; doc++) {
+            if (left-- <= 0) {
+                counter = between(1_000_000, 90_000_000);
+                left = between(20, 200);
+            }
+            counter -= between(1, 4);
+            docSlots[doc] = new BytesRef[] { new BytesRef(String.format(Locale.ROOT, "id-%010d", counter)) };
+        }
+        return docSlots;
+    }
+
+    public void testIntervalsStandInForFiltersWhereValuesFallInRuns() throws IOException {
+        for (int round = 0; round < 5; round++) {
+            final StringColumnOptions.Sizes sizes = PlainStringColumnSkipperTests.sizes(128, 4096, 1024);
+            final BytesRef[][] docSlots = runsOfValues(between(5000, 8000));
+            final StringColumnOptions options = membership(sizes, between(12, 24)).withMembershipSegmentFilter(true);
+            withColumn(docSlots, options, (metadata, reader) -> {
+                final StringColumnMetadata.Plain.Skipper skipper = ((StringColumnMetadata.Plain) metadata).skipper();
+                assertNotNull(skipper);
+                assertEquals(IntervalSkip.ID, skipper.kind());
+                assertThat(skipper.entryCount(), greaterThan(10));
+                for (int q = 0; q < 40; q++) {
+                    final BytesRef held = randomFrom(randomFrom(docSlots));
+                    final BytesRef term = switch (between(0, 2)) {
+                        case 0 -> held;
+                        // Next to a value that is there, where an interval may hold what a chunk does not.
+                        case 1 -> new BytesRef(
+                            String.format(Locale.ROOT, "id-%010d", Long.parseLong(held.utf8ToString().substring(3)) + between(-2, 2))
+                        );
+                        case 2 -> new BytesRef(randomAlphaOfLengthBetween(0, 24));
+                        default -> throw new AssertionError();
+                    };
+                    StringMatchOracle.assertMatches(docSlots, term::equals, () -> reader.matchTerm(term));
+                }
+                for (int q = 0; q < 5; q++) {
+                    final NavigableSet<BytesRef> terms = new TreeSet<>();
+                    final int size = between(1, 40);
+                    while (terms.size() < size) {
+                        terms.add(
+                            randomBoolean() ? randomFrom(randomFrom(docSlots)) : new BytesRef(randomAlphaOfLength(14) + terms.size())
+                        );
+                    }
+                    final Set<BytesRef> membership = new HashSet<>(terms);
+                    StringMatchOracle.assertMatches(docSlots, terms::contains, () -> reader.matchAnyOf(terms, membership));
+                }
+                StringMatchOracle.assertMatches(docSlots, value -> true, () -> reader.matchRange(null, true, null, true));
+            });
+        }
+    }
+
+    public void testValuesInNoOrderKeepTheirFilters() throws IOException {
+        final StringColumnOptions.Sizes sizes = PlainStringColumnSkipperTests.sizes(128, 4096, 1024);
+        final BytesRef[][] docSlots = runsOfValues(6000);
+        final List<BytesRef[]> shuffled = new ArrayList<>(Arrays.asList(docSlots));
+        Collections.shuffle(shuffled, random());
+        final BytesRef[][] shuffledSlots = shuffled.toArray(new BytesRef[0][]);
+        withColumn(shuffledSlots, membership(sizes, 16).withMembershipSegmentFilter(true), (metadata, reader) -> {
+            final StringColumnMetadata.Plain.Skipper skipper = ((StringColumnMetadata.Plain) metadata).skipper();
+            assertNotNull(skipper);
+            assertEquals(BloomSkip.SEGMENT_ID, skipper.kind());
+            final BytesRef term = randomFrom(randomFrom(shuffledSlots));
+            StringMatchOracle.assertMatches(shuffledSlots, term::equals, () -> reader.matchTerm(term));
+        });
     }
 
     public void testSetQueriesAgreeWithTheValuesWhateverTheSizeOfTheSet() throws IOException {

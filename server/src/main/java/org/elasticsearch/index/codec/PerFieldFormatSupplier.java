@@ -31,6 +31,7 @@ import org.elasticsearch.index.IndexVersions;
 import org.elasticsearch.index.codec.bloomfilter.ES87BloomFilterPostingsFormat;
 import org.elasticsearch.index.codec.bloomfilter.ES94BloomFilterDocValuesFormat;
 import org.elasticsearch.index.codec.columnar.ColumnarDocValuesFormatSelector;
+import org.elasticsearch.index.codec.columnar.ColumnarIdPostingsFormat;
 import org.elasticsearch.index.codec.postings.ES812PostingsFormat;
 import org.elasticsearch.index.codec.tsdb.TSDBDocValuesFormatSelector;
 import org.elasticsearch.index.codec.tsdb.TSDBSyntheticIdPostingsFormat;
@@ -107,6 +108,7 @@ public class PerFieldFormatSupplier {
 
     private final PostingsFormat defaultPostingsFormat;
     private final TSDBSyntheticIdPostingsFormat syntheticIdPostingsFormat;
+    private final ColumnarIdPostingsFormat columnarIdPostingsFormat = new ColumnarIdPostingsFormat();
     private final ES94BloomFilterDocValuesFormat idBloomFilterDocValuesFormat;
     private final DocValuesFormat tsdbDocValuesFormat;
     @Nullable
@@ -205,6 +207,10 @@ public class PerFieldFormatSupplier {
             // it delegates that decision to the codec.
             return syntheticIdPostingsFormat;
         }
+        if (useColumnarIdBloomFilter(field)) {
+            // The segment has no terms for _id: the Bloom filters of its doc values column answer the lookups.
+            return columnarIdPostingsFormat;
+        }
         if (useBloomFilter(field)) {
             return bloomFilterPostingsFormat;
         }
@@ -259,6 +265,10 @@ public class PerFieldFormatSupplier {
                 || IndexSettings.isBloomFilterIdFieldWithDataStreamTimestampEnabled(indexSettings.getNodeSettings());
         }
         return true;
+    }
+
+    private boolean useColumnarIdBloomFilter(String field) {
+        return mapperService != null && IdFieldMapper.NAME.equals(field) && mapperService.getIndexSettings().useColumnarIdBloomFilter();
     }
 
     private boolean useTSDBSyntheticId(String field) {
@@ -391,6 +401,13 @@ public class PerFieldFormatSupplier {
         private static final int VECTORDB_MAX_CHUNK_BYTES = 32 * 1024;
         /** Bits a value spends in a Bloom filter; about 1% of absent terms pass at 10. */
         private static final int BLOOM_FILTER_BITS_PER_VALUE = 10;
+        /**
+         * Ids are looked up by every indexing operation and no inverted index backs them, so their filters are larger: about 0.1%
+         * of absent ids pass at 16. The filters of groups of chunks and of all the values rule most lookups out before these.
+         */
+        private static final int ID_BLOOM_FILTER_BITS_PER_VALUE = 16;
+        /** A present id decodes one chunk, so these are small: 200k updates took 8 s at 8KB, against 11 s at 16KB and 67 s at 128KB. */
+        private static final ChunkBounds ID_PLAIN_CHUNKS = new ChunkBounds(8 * 1024, Integer.MAX_VALUE / 2);
         private static final ChunkBounds VECTORDB_PLAIN_CHUNKS = new ChunkBounds(VECTORDB_MAX_CHUNK_BYTES, VECTORDB_MAX_VALUES_PER_CHUNK);
         /** Escaped values are reached one at a time, so they are chunked no larger than the values. */
         private static final ChunkBounds VECTORDB_ESCAPE_CHUNKS = new ChunkBounds(VECTORDB_MAX_CHUNK_BYTES, VECTORDB_MAX_VALUES_PER_CHUNK);
@@ -503,6 +520,11 @@ public class PerFieldFormatSupplier {
                 && ((FieldMapper) mapper).fieldType().indexType().hasDenseIndex() == false;
         }
 
+        /** Whether this is the {@code _id} of an index that has no inverted index for it, which its filters stand in for. */
+        private boolean writesIdBloomFilters(final String field) {
+            return IdFieldMapper.NAME.equals(field) && mapperService.getIndexSettings().useColumnarIdBloomFilter();
+        }
+
         /**
          * How a string column is written, asked once per field by the codec. A field that is not stored as one is
          * never asked, and asking about one fails rather than guessing the options. The primary field of the index sort
@@ -519,7 +541,26 @@ public class PerFieldFormatSupplier {
             final StringColumnOptions options = mapperService.getIndexSettings().getIndexSortConfig().hasPrimarySortOnField(field)
                 ? fieldOptions.withPlainSkipIndex(true)
                 : writesBloomFilters(field) ? fieldOptions.withMembershipFilter(BLOOM_FILTER_BITS_PER_VALUE)
+                : writesIdBloomFilters(field)
+                    ? fieldOptions.withMembershipFilter(ID_BLOOM_FILTER_BITS_PER_VALUE).withMembershipSegmentFilter(true)
+
                 : fieldOptions;
+            if (writesIdBloomFilters(field)) {
+                // Ids are read one at a time: a lookup decodes and compares the whole chunk its filter lets through.
+                final StringColumnOptions.Sizes sizes = options.sizes();
+                return options.withSizes(
+                    new StringColumnOptions.Sizes(
+                        sizes.valuesPerBlock(),
+                        ID_PLAIN_CHUNKS,
+                        sizes.escapeChunks(),
+                        sizes.packedOrdinalBlockSize(),
+                        sizes.compressedOrdinalBlockSize(),
+                        sizes.escapeRankBlockSize(),
+                        sizes.slotCountsBlockSize(),
+                        sizes.lengthBlockSize()
+                    )
+                );
+            }
             if (mapperService.getIndexSettings().getMode() != IndexMode.VECTORDB_COLUMNAR) {
                 return options;
             }

@@ -5258,6 +5258,12 @@ public class EsqlCapabilities {
         NESTED_RUNTIME_FIELDS(NESTED_EXPAND.isEnabled()),
 
         /**
+         * {@code NESTED_EXPAND} of no rows, such as after {@code LIMIT 0}, returns no rows. Nodes without this fail the query, so
+         * a mixed cluster must not run tests of it.
+         */
+        NESTED_EXPAND_OF_NO_ROWS(NESTED_EXPAND.isEnabled()),
+
+        /**
          * A runtime field named under a nested path is a column of the parent documents, rather than hidden with the nested object's
          * children.
          */

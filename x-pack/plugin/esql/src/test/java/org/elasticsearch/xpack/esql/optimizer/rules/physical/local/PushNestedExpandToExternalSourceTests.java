@@ -344,6 +344,27 @@ public class PushNestedExpandToExternalSourceTests extends AbstractLogicalPlanOp
     }
 
     /**
+     * With {@code LIMIT 0} before the expansion, nothing is read. The expansion is removed with its input, so the plan maps
+     * to no rows on the coordinator, with the expansion's columns.
+     */
+    public void testNoRowsBefore() {
+        for (String query : List.of(
+            "FROM ds | LIMIT 0 | NESTED_EXPAND items",
+            "FROM ds | LIMIT 0 | EVAL x = CONCAT(id, \"a\") | NESTED_EXPAND items",
+            "FROM ds | LIMIT 0 | NESTED_EXPAND items | WHERE items.qty > 1 | KEEP id, items.sku"
+        )) {
+            LogicalPlan analyzed = analyze(query);
+            LogicalPlan optimized = coordinatorOptimize(analyzed);
+            assertThat(query, optimized.collect(DatasetNestedExpand.class), empty());
+            assertThat(query, optimized.collect(ExternalRelation.class), empty());
+            PhysicalPlan plan = new Mapper().map(new Versioned<>(optimized, version()));
+            assertThat(query, plan.collect(LocalSourceExec.class), not(empty()));
+            assertThat(query, plan.collect(FragmentExec.class), empty());
+            assertThat(query, plan.output(), equalTo(analyzed.output()));
+        }
+    }
+
+    /**
      * Every element row carries its file row's record reference. So the scan keeps the reference, and the row position that
      * renders it. The row position is added after the expansion moves, by the whole local optimization run here, and so comes
      * after the element columns.

@@ -4301,7 +4301,7 @@ public class StreamingParallelParsingCoordinatorTests extends ESTestCase {
     }
 
     /**
-     * Tiny known objects must not reserve {@code minimumSegmentSize} (NDJSON 4 MiB) per pooled fill
+     * Tiny known objects must not reserve {@code minimumSegmentSize} (this test's 4 MiB ceiling) per pooled fill
      * buffer. Peak charge is the object size times the pool depth ({@code parallelism + 1}).
      */
     public void testTinyKnownObjectFillClampsBelowMinimumSegmentSize() throws Exception {
@@ -4325,7 +4325,7 @@ public class StreamingParallelParsingCoordinatorTests extends ESTestCase {
 
     /**
      * Gzip wrappers leave {@code knownLength()} as {@code READ_TO_END}. Fill still clamps to the
-     * compressed delegate size, not the format 4 MiB ceiling.
+     * compressed delegate size, not the 4 MiB ceiling this test requests.
      */
     public void testGzipFillClampsToCompressedHint() throws Exception {
         int requested = 4 * 1024 * 1024;
@@ -4416,7 +4416,7 @@ public class StreamingParallelParsingCoordinatorTests extends ESTestCase {
     }
 
     /**
-     * Unknown object length keeps the format fill size (NDJSON 4 MiB). Regression against clamping
+     * Unknown object length keeps the format fill size (this test requests 4 MiB). Regression against clamping
      * every streaming read to the payload that happens to fit in the first chunk.
      */
     public void testUnknownLengthKeepsMinimumSegmentSize() throws Exception {

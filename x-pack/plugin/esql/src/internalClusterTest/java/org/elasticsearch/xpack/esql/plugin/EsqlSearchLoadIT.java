@@ -179,7 +179,6 @@ public class EsqlSearchLoadIT extends AbstractExternalDataSourceIT {
      * shards they read too.
      */
     public void testFetchTasksChargeTheShardsTheyRead() throws Exception {
-        assumeTrue("the fetch phase needs its feature flag", EsqlFlags.FETCH_PHASE_FEATURE_FLAG.isEnabled());
         QueryPragmas fetchPhase = new QueryPragmas(Settings.builder().put(QueryPragmas.FETCH_PHASE.getKey(), true).build());
         assertDataNodeTasksChargeTheShardsTheyRead(
             () -> syncEsqlQueryRequest("FROM read METADATA _source | SORT v DESC | LIMIT 10 | KEEP v, _source").acceptedPragmaRisks(true)

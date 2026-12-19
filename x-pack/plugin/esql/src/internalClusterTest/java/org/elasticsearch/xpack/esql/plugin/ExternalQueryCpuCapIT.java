@@ -126,6 +126,21 @@ public class ExternalQueryCpuCapIT extends AbstractExternalDataSourceIT {
         assertThat("no compute ran", metrics.get(QueryMetricsListener.READ_CPU_NANOS), equalTo(0L));
     }
 
+    /** A query that is cut by the cap with {@code profile: true} fails with the error that names the cap and is reported as capped. */
+    public void testCappedQueryWithProfileFailsAndIsReportedAsCapped() throws Exception {
+        String coordinator = startClusterWithDataNodes();
+        String dataset = registerBigDataset(1);
+        setCap("1nanos");
+
+        Exception e = expectThrows(Exception.class, () -> {
+            EsqlQueryRequest request = request("FROM " + dataset + HEAVY_QUERY, "round_robin").profile(true);
+            client(coordinator).execute(EsqlQueryAction.INSTANCE, request).actionGet(TIMEOUT).close();
+        });
+
+        assertCapError(e);
+        assertReportedAsCappedOnce();
+    }
+
     /** A data node that alone spends more than the cap fails its part of the query, which cancels the whole query. */
     public void testDataNodeAboveTheCapFailsTheQuery() throws Exception {
         String coordinator = startClusterWithDataNodes();

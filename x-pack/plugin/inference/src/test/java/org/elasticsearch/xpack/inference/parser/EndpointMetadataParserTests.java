@@ -21,6 +21,7 @@ import java.util.Map;
 import static org.elasticsearch.inference.metadata.EndpointMetadata.CAPABILITIES_FIELD_NAME;
 import static org.elasticsearch.inference.metadata.EndpointMetadata.Capabilities.CONTEXT_WINDOW_FIELD_NAME;
 import static org.elasticsearch.inference.metadata.EndpointMetadata.Capabilities.REASONING_FIELD_NAME;
+import static org.elasticsearch.inference.metadata.EndpointMetadata.Capabilities.RERANK_FIELD_NAME;
 import static org.elasticsearch.inference.metadata.EndpointMetadata.Capabilities.TEMPLATES_FIELD_NAME;
 import static org.elasticsearch.inference.metadata.EndpointMetadata.ContextWindow.MAX_INPUT_TOKENS_FIELD_NAME;
 import static org.elasticsearch.inference.metadata.EndpointMetadata.ContextWindow.MAX_OUTPUT_TOKENS_FIELD_NAME;
@@ -49,6 +50,7 @@ import static org.elasticsearch.inference.metadata.EndpointMetadata.ModelIdentit
 import static org.elasticsearch.inference.metadata.EndpointMetadata.REGIONS_FIELD_NAME;
 import static org.elasticsearch.inference.metadata.EndpointMetadata.ReasoningCapability.DEFAULT_EFFORT_LEVEL_FIELD_NAME;
 import static org.elasticsearch.inference.metadata.EndpointMetadata.ReasoningCapability.SUPPORTED_EFFORT_LEVELS_FIELD_NAME;
+import static org.elasticsearch.inference.metadata.EndpointMetadata.RerankCapability.SCORING_FIELD_NAME;
 import static org.elasticsearch.inference.metadata.EndpointMetadata.TemplatesCapability.POLICY_FIELD_NAME;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
@@ -544,6 +546,65 @@ public class EndpointMetadataParserTests extends ESTestCase {
 
         var e = expectThrows(IllegalArgumentException.class, () -> EndpointMetadataParser.templatesCapabilityFromMap(map, ROOT));
         assertThat(e.getMessage(), containsString(POLICY_FIELD_NAME));
+    }
+
+    public void testCapabilitiesFromMap_RerankOnly_IsNotCollapsedToEmpty() {
+        var rerankMap = new HashMap<String, Object>();
+        rerankMap.put(SCORING_FIELD_NAME, "listwise");
+
+        var map = new HashMap<String, Object>();
+        map.put(RERANK_FIELD_NAME, rerankMap);
+
+        var result = EndpointMetadataParser.capabilitiesFromMap(map, ROOT);
+
+        assertThat(result.reasoning(), nullValue());
+        assertThat(result.contextWindow(), nullValue());
+        assertThat(result.templates(), nullValue());
+        assertThat(result.rerank(), equalTo(new EndpointMetadata.RerankCapability(EndpointMetadata.RerankScoring.LISTWISE)));
+        assertFalse(result.isEmpty());
+    }
+
+    public void testRerankCapabilityFromMap_ParsesEachScoring() {
+        for (var scoring : EndpointMetadata.RerankScoring.values()) {
+            var map = new HashMap<String, Object>();
+            map.put(SCORING_FIELD_NAME, scoring.toString());
+
+            assertThat(EndpointMetadataParser.rerankCapabilityFromMap(map, ROOT), equalTo(new EndpointMetadata.RerankCapability(scoring)));
+        }
+    }
+
+    public void testRerankCapabilityFromMap_ReturnsNull_WhenMapIsNullOrEmpty() {
+        assertThat(EndpointMetadataParser.rerankCapabilityFromMap(null, ROOT), nullValue());
+        assertThat(EndpointMetadataParser.rerankCapabilityFromMap(new HashMap<>(), ROOT), nullValue());
+    }
+
+    /**
+     * A scoring from a newer upstream service is kept as {@code unknown}, not dropped, so callers can tell it apart from a missing
+     * block and avoid assuming scores are comparable across requests.
+     */
+    public void testRerankCapabilityFromMap_UnrecognizedScoring_IsUnknown() {
+        var map = new HashMap<String, Object>();
+        map.put(SCORING_FIELD_NAME, "unrecognized_future_scoring");
+
+        assertThat(
+            EndpointMetadataParser.rerankCapabilityFromMap(map, ROOT),
+            equalTo(new EndpointMetadata.RerankCapability(EndpointMetadata.RerankScoring.UNKNOWN))
+        );
+    }
+
+    public void testRerankCapabilityFromMap_MissingScoring_ReturnsNull() {
+        var map = new HashMap<String, Object>();
+        map.put("some_other_field", "value");
+
+        assertThat(EndpointMetadataParser.rerankCapabilityFromMap(map, ROOT), nullValue());
+    }
+
+    public void testRerankCapabilityFromMap_Throws_WhenScoringWrongType() {
+        var map = new HashMap<String, Object>();
+        map.put(SCORING_FIELD_NAME, 42);
+
+        var e = expectThrows(IllegalArgumentException.class, () -> EndpointMetadataParser.rerankCapabilityFromMap(map, ROOT));
+        assertThat(e.getMessage(), containsString(SCORING_FIELD_NAME));
     }
 
     public void testCapabilitiesFromMap_Throws_WhenTemplatesWrongType() {

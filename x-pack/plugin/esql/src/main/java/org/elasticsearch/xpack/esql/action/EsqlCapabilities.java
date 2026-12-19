@@ -5518,6 +5518,12 @@ public class EsqlCapabilities {
          */
         DROP_NO_FIELDS_WITH_OTHER_COLUMNS,
 
+        /**
+         * {@code STATS} can aggregate the original column after {@code MV_EXPAND} expands a copy of it.
+         * See https://github.com/elastic/elasticsearch/issues/170921.
+         */
+        FIX_STATS_AFTER_MV_EXPAND_POTENTIAL_CYCLE,
+
         // Last capability should still have a comma for fewer merge conflicts when adding new ones :)
         // This comment prevents the semicolon from being on the previous capability when Spotless formats the file.
         ;

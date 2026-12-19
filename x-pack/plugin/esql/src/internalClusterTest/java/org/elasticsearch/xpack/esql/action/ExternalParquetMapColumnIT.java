@@ -16,6 +16,7 @@ import org.apache.parquet.hadoop.metadata.CompressionCodecName;
 import org.apache.parquet.io.OutputFile;
 import org.apache.parquet.schema.MessageType;
 import org.apache.parquet.schema.MessageTypeParser;
+import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.cluster.metadata.DatasetFieldMapping;
 import org.elasticsearch.cluster.metadata.View;
@@ -29,6 +30,7 @@ import org.elasticsearch.transport.TransportService;
 import org.elasticsearch.xpack.core.esql.action.ColumnInfo;
 import org.elasticsearch.xpack.esql.VerificationException;
 import org.elasticsearch.xpack.esql.datasource.parquet.ParquetDataSourcePlugin;
+import org.elasticsearch.xpack.esql.datasources.ExternalSourceResolver;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
 import org.elasticsearch.xpack.esql.plugin.QueryPragmas;
 import org.elasticsearch.xpack.esql.view.DeleteViewAction;
@@ -210,6 +212,79 @@ public class ExternalParquetMapColumnIT extends AbstractExternalDataSourceIT imp
         )) {
             assertColumnsAndRows(query, List.of("id:LONG", "items.qty:LONG"), expected);
         }
+    }
+
+    /**
+     * A condition on a partition column narrows the listing after the expansion as it does before it. With
+     * {@code max_discovered_files} at one, listing both folders fails the query while its source is resolved.
+     */
+    public void testPartitionFilterAfterNestedExpandNarrowsTheListing() throws Exception {
+        assumeTrue("NESTED_EXPAND needs the nested feature flag", EsqlCapabilities.Cap.NESTED_EXPAND_DATASET.isEnabled());
+        Path root = createTempDir().resolve("hive_items");
+        writeHiveItems(root.resolve("year=2024"), 1L);
+        writeHiveItems(root.resolve("year=2025"), 2L);
+        @SuppressWarnings("checkstyle:EmptyJavadoc") // the glob's '/**/' is misread as Javadoc
+        String glob = StoragePath.fileUri(root) + "/**/*.parquet";
+        registerDataset("hive_items", glob, Map.of("partition_detection", "hive"));
+        updateClusterSettings(Settings.builder().put("esql.external.max_discovered_files", 1));
+        try {
+            String tail = " | SORT items.qty | KEEP id, items.qty";
+            Exception e = expectThrows(
+                Exception.class,
+                () -> run(syncEsqlQueryRequest("FROM hive_items | NESTED_EXPAND items" + tail)).close()
+            );
+            Throwable cause = ExceptionsHelper.unwrapCause(e);
+            assertThat(cause.getMessage(), containsString("discovered too many files"));
+            // Raised by the listing that resolves the source, not by the scan
+            assertTrue(
+                Arrays.stream(cause.getStackTrace())
+                    .anyMatch(
+                        f -> f.getClassName().equals(ExternalSourceResolver.class.getName())
+                            && f.getMethodName().equals("withDatasetContext")
+                    )
+            );
+            List<List<Object>> expected = List.of(row(1L, 1L), row(1L, 2L));
+            for (String query : List.of(
+                "FROM hive_items | WHERE year == 2024 | NESTED_EXPAND items" + tail,
+                "FROM hive_items | NESTED_EXPAND items | WHERE year == 2024" + tail
+            )) {
+                assertColumnsAndRows(query, List.of("id:LONG", "items.qty:LONG"), expected);
+            }
+        } finally {
+            updateClusterSettings(Settings.builder().putNull("esql.external.max_discovered_files"));
+        }
+    }
+
+    /** Writes one row {@code id} with two elements in {@code items}, {@code qty} 1 and 2, to a file in {@code dir}. */
+    private static void writeHiveItems(Path dir, long id) throws IOException {
+        MessageType schema = MessageTypeParser.parseMessageType("""
+            message test {
+              required int64 id;
+              optional group items (LIST) {
+                repeated group list {
+                  optional group element {
+                    optional int64 qty;
+                  }
+                }
+              }
+            }
+            """);
+        ByteArrayOutputStream baos = new ByteArrayOutputStream();
+        try (
+            ParquetWriter<Group> writer = ExampleParquetWriter.builder(createOutputFile(baos))
+                .withConf(new PlainParquetConfiguration())
+                .withType(schema)
+                .withCompressionCodec(CompressionCodecName.UNCOMPRESSED)
+                .build()
+        ) {
+            Group row = new SimpleGroupFactory(schema).newGroup().append("id", id);
+            Group items = row.addGroup("items");
+            items.addGroup("list").addGroup("element").append("qty", 1L);
+            items.addGroup("list").addGroup("element").append("qty", 2L);
+            writer.write(row);
+        }
+        Files.createDirectories(dir);
+        Files.write(dir.resolve("data.parquet"), baos.toByteArray());
     }
 
     /**

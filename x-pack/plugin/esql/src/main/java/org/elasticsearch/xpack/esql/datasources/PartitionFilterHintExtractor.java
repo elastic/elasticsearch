@@ -276,10 +276,11 @@ public final class PartitionFilterHintExtractor {
      * <p>Two things can disqualify a conjunct on the way down, and both are decided by {@link PartitionPruningRule}:
      *
      * <ul>
-     *   <li>A node that changes the row count — a {@code LIMIT}, {@code STATS}, {@code SAMPLE}, a join. A {@code WHERE}
-     *       above one of those does not commute with it, so nothing collected above may be used to narrow the listing
-     *       below it. The accumulator resets.</li>
-     *   <li>A node that redefines a name a conjunct depends on — {@code EVAL year = ...} or {@code RENAME x AS year}.
+     *   <li>A node a {@code WHERE} above does not commute with — a {@code LIMIT}, {@code STATS}, {@code SAMPLE}, a join,
+     *       or any node not on the list of {@link PartitionPruningRule#listingHintTransparent}. Nothing collected above
+     *       may be used to narrow the listing below it. The accumulator resets.</li>
+     *   <li>A node that redefines a name a conjunct depends on — {@code EVAL year = ...}, {@code RENAME x AS year}, or
+     *       {@code NESTED_EXPAND items} for {@code items.qty}.
      *       That {@code year} is a row value, not the {@code year=2024/} folder the row came from, so a hint on it must
      *       be dropped before it can rewrite the glob.</li>
      * </ul>
@@ -292,7 +293,8 @@ public final class PartitionFilterHintExtractor {
      * partition column and the {@code EVAL} only affects what comes after it.
      */
     private static void collectHints(LogicalPlan plan, Map<String, List<List<PartitionFilterHint>>> result) {
-        forEachGuardedRelation(plan, node -> node instanceof UnresolvedExternalRelation, (node, guardingConjuncts) -> {
+        Predicate<LogicalPlan> isRelation = node -> node instanceof UnresolvedExternalRelation;
+        walk(plan, List.of(), PartitionPruningRule::listingHintTransparent, isRelation, (node, guardingConjuncts) -> {
             UnresolvedExternalRelation rel = (UnresolvedExternalRelation) node;
             String path = extractPath(rel);
             if (path != null) {
@@ -315,15 +317,17 @@ public final class PartitionFilterHintExtractor {
 
     /**
      * The walk of {@link #collectHints}, for any kind of relation: hands each node that {@code isRelation} accepts to
-     * {@code consumer} with the conjuncts that guard it, and does not look below it.
+     * {@code consumer} with the conjuncts that guard it, and does not look below it. It crosses only the nodes of
+     * {@link PartitionPruningRule#hintTransparent}, so it stops at {@code NESTED_EXPAND} where the listing does not.
      */
     public static void forEachGuardedRelation(LogicalPlan plan, Predicate<LogicalPlan> isRelation, GuardedRelationConsumer consumer) {
-        walk(plan, List.of(), isRelation, consumer);
+        walk(plan, List.of(), PartitionPruningRule::hintTransparent, isRelation, consumer);
     }
 
     private static void walk(
         LogicalPlan node,
         List<Expression> guardingConjuncts,
+        Predicate<LogicalPlan> transparent,
         Predicate<LogicalPlan> isRelation,
         GuardedRelationConsumer consumer
     ) {
@@ -332,10 +336,10 @@ public final class PartitionFilterHintExtractor {
             return;
         }
 
-        List<Expression> conjuncts = PartitionPruningRule.hintTransparent(node) ? guardingConjuncts : List.of();
+        List<Expression> conjuncts = transparent.test(node) ? guardingConjuncts : List.of();
 
-        Set<String> shadowed = PartitionPruningRule.shadowedNames(node);
-        if (shadowed.isEmpty() == false && conjuncts.isEmpty() == false) {
+        if (conjuncts.isEmpty() == false) {
+            Predicate<String> shadowed = PartitionPruningRule.shadowed(node);
             conjuncts = conjuncts.stream().filter(c -> referencesAny(c, shadowed) == false).toList();
         }
 
@@ -346,13 +350,13 @@ public final class PartitionFilterHintExtractor {
         }
 
         for (LogicalPlan child : node.children()) {
-            walk(child, conjuncts, isRelation, consumer);
+            walk(child, conjuncts, transparent, isRelation, consumer);
         }
     }
 
-    /** Whether {@code expression} reads any of {@code names} — matched on the attribute name, all a hint has pre-resolution. */
-    private static boolean referencesAny(Expression expression, Set<String> names) {
-        return expression.anyMatch(e -> e instanceof Attribute attr && names.contains(attr.name()));
+    /** Whether {@code expression} reads a name {@code shadowed} accepts — matched by name, all a hint has pre-resolution. */
+    private static boolean referencesAny(Expression expression, Predicate<String> shadowed) {
+        return expression.anyMatch(e -> e instanceof Attribute attr && shadowed.test(attr.name()));
     }
 
     /**

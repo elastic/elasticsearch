@@ -58,7 +58,7 @@ public final class RowRepeater implements Releasable {
     /** The repeated block. The caller closes both it and {@code block}. */
     public Block repeat(Block block) {
         assert block.getPositionCount() == rowCount : block.getPositionCount() + " positions, expected " + rowCount;
-        if (unchanged) {
+        if (unchanged && multiValuedDictionary(block) == false) {
             block.incRef();
             return block;
         }
@@ -66,8 +66,7 @@ public final class RowRepeater implements Releasable {
         if (block instanceof BytesRefBlock strings && block instanceof BytesRefArrowBufBlock == false) {
             OrdinalBytesRefBlock encoded = strings.asOrdinals();
             if (encoded != null) {
-                // Grouping tells a row's values apart by ordinal, so a dictionary holding one string twice would count it twice.
-                if (encoded.doesHaveMultivaluedFields() == false
+                if (multiValuedDictionary(block) == false
                     && DictionaryDensity.isDense(encoded.getOrdinalsBlock(), rows, encoded.getDictionaryVector().getPositionCount())) {
                     return withDictionary(repeat(encoded.getOrdinalsBlock()), encoded.getDictionaryVector());
                 }
@@ -81,6 +80,15 @@ public final class RowRepeater implements Releasable {
             }
         }
         return block.filter(true, rows);
+    }
+
+    /**
+     * Whether {@code block} is a dictionary column with several values in some row. Grouping tells a row's values apart by
+     * ordinal, so a dictionary holding one string twice would count it twice; such a column is always copied, even when its
+     * rows are unchanged.
+     */
+    private static boolean multiValuedDictionary(Block block) {
+        return block instanceof BytesRefBlock strings && strings.asOrdinals() != null && strings.asOrdinals().doesHaveMultivaluedFields();
     }
 
     private static Block withDictionary(Block ordinals, BytesRefVector dictionary) {

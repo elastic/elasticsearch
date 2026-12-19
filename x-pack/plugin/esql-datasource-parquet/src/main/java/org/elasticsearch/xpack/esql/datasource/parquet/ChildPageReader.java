@@ -29,8 +29,8 @@ import java.nio.ByteOrder;
  * {@link PageColumnReader} can decode them. The repetition levels are taken out of each page and kept as one bit per entry:
  * whether it starts a row.
  * <p>
- * A leaf of a list inside the element can only be used to count elements: its bits are one per entry of the outer list, but
- * its pages have one position per value of the inner list.
+ * A leaf of a list inside the element can only be used to count elements: its bits are one per entry of the list whose entries
+ * are the positions, but its pages have one position per value of the inner list.
  */
 final class ChildPageReader implements PageReader, Releasable {
 
@@ -53,16 +53,20 @@ final class ChildPageReader implements PageReader, Releasable {
     private final String name;
     private final String fileLocation;
 
-    /** @param missing what the definition levels of each page say of the list and its element; closed with this */
+    /**
+     * @param listDepth how many lists the list whose entries are the positions is in, itself included
+     * @param missing   what the definition levels of each page say of the list and its element; closed with this
+     */
     ChildPageReader(
         PageReader pages,
         ColumnDescriptor descriptor,
         String name,
         String fileLocation,
+        int listDepth,
         CircuitBreaker breaker,
         MissingElements missing
     ) {
-        assert descriptor.getMaxRepetitionLevel() >= 1 : name + " is not below a list";
+        assert listDepth >= 1 && descriptor.getMaxRepetitionLevel() >= listDepth : name + " is not below [" + listDepth + "] lists";
         this.pages = pages;
         this.descriptor = descriptor;
         this.name = name;
@@ -72,8 +76,8 @@ final class ChildPageReader implements PageReader, Releasable {
         this.missing = missing;
         // The plan says whether the leaf is in a list of the element, and the levels say where that list has entries.
         boolean innerList = missing.knowsInnerList();
-        assert innerList == descriptor.getMaxRepetitionLevel() > 1 : name + " in an inner list is " + innerList;
-        this.rows = new Levels("repetition", innerList ? new int[] { 1, 2 } : new int[] { 1 }, breaker);
+        assert innerList == descriptor.getMaxRepetitionLevel() > listDepth : name + " in an inner list is " + innerList;
+        this.rows = new Levels("repetition", innerList ? new int[] { 1, listDepth + 1 } : new int[] { 1 }, breaker);
         this.entries = innerList ? Entries.AROUND_AN_INNER_LIST : Entries.ALL;
     }
 
@@ -248,7 +252,7 @@ final class ChildPageReader implements PageReader, Releasable {
                 return 0;
             }
         },
-        /** A level above 1 continues an element's inner list, and is no entry of the expanded one. */
+        /** A level above the list's depth continues an element's inner list, and is no entry of the expanded one. */
         AROUND_AN_INNER_LIST {
             @Override
             long word(Levels repetition, int index, int count) {

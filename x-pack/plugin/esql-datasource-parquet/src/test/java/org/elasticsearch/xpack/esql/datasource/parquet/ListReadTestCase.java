@@ -9,7 +9,9 @@ package org.elasticsearch.xpack.esql.datasource.parquet;
 
 import org.apache.lucene.util.BytesRef;
 import org.apache.parquet.bytes.BytesInput;
+import org.apache.parquet.bytes.BytesUtils;
 import org.apache.parquet.bytes.HeapByteBufferAllocator;
+import org.apache.parquet.column.ColumnDescriptor;
 import org.apache.parquet.column.Encoding;
 import org.apache.parquet.column.ParquetProperties.WriterVersion;
 import org.apache.parquet.column.page.DataPage;
@@ -128,16 +130,39 @@ public abstract class ListReadTestCase extends ESTestCase {
     }
 
     static DataPageV1 v1(int[] reps, int repWidth, int[] defs, long firstValue) {
+        return v1(reps, repWidth, defs, 3, VALUE, statistics(), firstValue);
+    }
+
+    /** A page of {@code leaf}, a column of longs of any schema: levels as wide as it needs, and a value where it has one. */
+    static DataPageV1 v1(ColumnDescriptor leaf, int[] reps, int[] defs, long firstValue) {
+        return v1(
+            reps,
+            BytesUtils.getWidthFromMaxInt(leaf.getMaxRepetitionLevel()),
+            defs,
+            BytesUtils.getWidthFromMaxInt(leaf.getMaxDefinitionLevel()),
+            leaf.getMaxDefinitionLevel(),
+            Statistics.createStats(leaf.getPrimitiveType()),
+            firstValue
+        );
+    }
+
+    private static DataPageV1 v1(int[] reps, int repWidth, int[] defs, int defWidth, int valueDef, Statistics<?> stats, long firstValue) {
         try {
             BytesInput r = levels(reps, repWidth);
-            BytesInput d = levels(defs, 3);
+            BytesInput d = levels(defs, defWidth);
             BytesInput bytes = BytesInput.copy(
-                BytesInput.concat(BytesInput.fromInt((int) r.size()), r, BytesInput.fromInt((int) d.size()), d, values(defs, firstValue))
+                BytesInput.concat(
+                    BytesInput.fromInt((int) r.size()),
+                    r,
+                    BytesInput.fromInt((int) d.size()),
+                    d,
+                    values(defs, valueDef, firstValue)
+                )
             );
             int size = (int) bytes.size();
             int rows = (int) Arrays.stream(reps).filter(rep -> rep == 0).count();
             // Says where its first row is, as a file with page indexes does. That is no position among entries.
-            return new DataPageV1(bytes, reps.length, size, 50, rows, statistics(), Encoding.RLE, Encoding.RLE, Encoding.PLAIN);
+            return new DataPageV1(bytes, reps.length, size, 50, rows, stats, Encoding.RLE, Encoding.RLE, Encoding.PLAIN);
         } catch (IOException e) {
             throw new AssertionError(e);
         }
@@ -177,9 +202,14 @@ public abstract class ListReadTestCase extends ESTestCase {
     }
 
     static BytesInput values(int[] defs, long firstValue) throws IOException {
+        return values(defs, VALUE, firstValue);
+    }
+
+    /** @param valueDef the definition level of an entry that has a value */
+    static BytesInput values(int[] defs, int valueDef, long firstValue) throws IOException {
         try (PlainValuesWriter writer = new PlainValuesWriter(64, 1024, allocator())) {
             for (int def : defs) {
-                if (def == VALUE) {
+                if (def == valueDef) {
                     writer.writeLong(firstValue++);
                 }
             }
@@ -316,7 +346,7 @@ public abstract class ListReadTestCase extends ESTestCase {
         for (DatasetField child : children) {
             byName.put(child.name(), child);
         }
-        return ExpansionRequest.of(DatasetField.list("items", true, DatasetField.struct("element", true, byName)));
+        return ExpansionRequest.ofChain(DatasetField.list("items", true, DatasetField.struct("element", true, byName)));
     }
 
     static DatasetField value(String name, DataType type) {

@@ -184,7 +184,7 @@ public class RowRepeaterTests extends ComputeTestCase {
         }
     }
 
-    /** An optional dictionary-encoded column has null rows, and a list of strings several values in one. */
+    /** An optional dictionary-encoded column has null rows. */
     public void testDictionaryWithNullRows() {
         BlockFactory factory = blockFactory();
         int[] rows = IntStream.range(0, 16).map(i -> i / 4).toArray();
@@ -257,7 +257,7 @@ public class RowRepeaterTests extends ComputeTestCase {
         }
     }
 
-    /** Density counts values, not rows: nulls give a dictionary nothing to do, and a row can hold several values. */
+    /** Density counts values, not rows: nulls give a dictionary nothing to do. */
     public void testDensityCountsValues() {
         BlockFactory factory = blockFactory();
         // Twenty output rows over five entries, but two values: copied.

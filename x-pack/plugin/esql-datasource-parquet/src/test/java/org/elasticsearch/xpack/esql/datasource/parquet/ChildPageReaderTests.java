@@ -21,8 +21,10 @@ import org.apache.parquet.example.data.simple.NanoTime;
 import org.apache.parquet.example.data.simple.SimpleGroupFactory;
 import org.apache.parquet.io.ParquetDecodingException;
 import org.apache.parquet.io.api.Binary;
+import org.apache.parquet.schema.GroupType;
 import org.apache.parquet.schema.MessageType;
 import org.apache.parquet.schema.MessageTypeParser;
+import org.apache.parquet.schema.Type;
 import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.common.util.LimitedBreaker;
@@ -31,6 +33,7 @@ import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.operator.CloseableIterator;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
+import org.elasticsearch.xpack.esql.datasources.spi.ExpansionRequest;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReadContext;
 
 import java.io.IOException;
@@ -152,6 +155,146 @@ public class ChildPageReaderTests extends ListReadTestCase {
                 File file = new File(schema, write(schema, version, false, pageSize, 1 << 20, groups(schema, rows)));
                 assertEquals(expected, entries(file, plan(file)));
             }
+        }
+    }
+
+    /** The same column read for the entries of its own list: every level is a position, and still only some start a row. */
+    public void testPositionsAreTheEntriesOfTheListAtTheGivenDepth() throws IOException {
+        File file = file(
+            TAGS,
+            List.of(Map.of("tags", List.of("a", "b")), Map.of(), Map.of("tags", List.of())),
+            List.of(Map.of("tags", List.of("x", "y", "z"))),
+            Arrays.asList((Object) null),
+            null
+        );
+        ColumnDescriptor tags = plan(file).reference().descriptor();
+        assertEquals(2, tags.getMaxRepetitionLevel());
+        List<Boolean> rowStarts = onRowGroup(file.data(), rowGroup -> {
+            ChildPageReader pages = new ChildPageReader(
+                rowGroup.getPageReader(tags),
+                tags,
+                "items.tags",
+                FILE,
+                2,
+                breaker,
+                // The outer list's levels, without its inner list: this reads only the row starts, at the inner list's depth.
+                MissingElements.of(plan(file).innermost(), plan(file).elementDefLevel(), breaker)
+            );
+            try (pages) {
+                while (pages.allPagesRead() == false) {
+                    pages.readPage();
+                }
+                List<Boolean> starts = new ArrayList<>();
+                for (int i = 0; i < pages.rowStarts().size(); i++) {
+                    starts.add(pages.rowStarts().get(i));
+                }
+                return starts;
+            }
+        });
+        assertEquals(List.of(true, false, false, false, true, false, false, true, true), rowStarts);
+    }
+
+    /**
+     * A list of structs inside the element, in each way to write it, read for its own entries: which start a row, and which
+     * have no element because the inner list is empty or null, an outer list has no element, or the inner element is null.
+     */
+    public void testEntriesOfAListInsideTheElementForEachEncoding() throws IOException {
+        for (String encoding : new String[] { "standard", "required-element", "wrapper", "array", "tuple", "two-level" }) {
+            String inner = ExpansionPlanTests.list(
+                randomFrom("optional", "required"),
+                "parts",
+                encoding,
+                "optional int64 n; optional int64 m;"
+            );
+            MessageType schema = MessageTypeParser.parseMessageType(items("optional int64 x; " + inner));
+            DatasetField parts = DatasetField.list(
+                "parts",
+                true,
+                DatasetField.struct("element", true, Map.of("n", value("n", DataType.LONG)))
+            );
+            ExpansionPlan plan = ExpansionPlan.resolve(schema, request(parts), FILE).plan();
+            boolean optionalList = schema.getType("items", "list", "element", "parts").isRepetition(Type.Repetition.OPTIONAL);
+            boolean nullElements = plan.steps().get(1).elementOptional();
+
+            SimpleGroupFactory groups = new SimpleGroupFactory(schema);
+            List<Group> rows = new ArrayList<>();
+            List<String> expected = new ArrayList<>();
+            // Two parts, then an element with no parts, and one without the list where it can be null.
+            Group first = groups.newGroup();
+            Group items = first.addGroup("items");
+            Group twoParts = items.addGroup(0).addGroup("element").addGroup("parts");
+            part(twoParts.addGroup(0)).append("n", 1L);
+            part(twoParts.addGroup(0)).append("n", 2L);
+            expected.addAll(List.of("row", ""));
+            items.addGroup(0).addGroup("element").addGroup("parts");
+            expected.add("none");
+            if (optionalList) {
+                items.addGroup(0).addGroup("element");
+                expected.add("none");
+            }
+            rows.add(first);
+            // An empty outer list, a null one, and one with a null element.
+            Group empty = groups.newGroup();
+            empty.addGroup("items");
+            rows.add(empty);
+            rows.add(groups.newGroup());
+            Group nullOuter = groups.newGroup();
+            nullOuter.addGroup("items").addGroup(0);
+            rows.add(nullOuter);
+            expected.addAll(List.of("row none", "row none", "row none"));
+            if (nullElements) {
+                Group nullPart = groups.newGroup();
+                Group twoEntries = nullPart.addGroup("items").addGroup(0).addGroup("element").addGroup("parts");
+                twoEntries.addGroup(0);
+                part(twoEntries.addGroup(0)).append("n", 5L);
+                rows.add(nullPart);
+                expected.addAll(List.of("row none", ""));
+            }
+            File file = new File(schema, write(schema, randomFrom(WriterVersion.values()), randomBoolean(), 64, 1 << 20, rows));
+            assertEquals(encoding, expected, entries(file, plan, 2));
+        }
+    }
+
+    /** The element of an entry of a list: a group of its own in the three-level layouts, else the entry. */
+    private static Group part(Group entry) {
+        GroupType type = entry.getType();
+        return type.getFieldCount() == 1 && type.getType(0).isPrimitive() == false ? entry.addGroup(0) : entry;
+    }
+
+    /** Below three lists, read for the second: a level below 3 starts an entry of it, which has an element from level 2. */
+    public void testEntriesOfTheSecondListAroundAThird() {
+        MessageType schema = MessageTypeParser.parseMessageType(
+            "message m { required group a (LIST) { repeated group list { required group element { "
+                + "required group b (LIST) { repeated group list { required group element { "
+                + "required group c (LIST) { repeated group list { required int64 element; } } } } } } } } }"
+        );
+        DatasetField b = DatasetField.list("b", true, DatasetField.struct("element", true, Map.of()));
+        DatasetField a = DatasetField.list("a", true, DatasetField.struct("element", true, Map.of("b", b)));
+        ExpansionPlan plan = ExpansionPlan.resolve(schema, ExpansionRequest.ofChain(a), FILE).plan();
+        // No child of b is asked for, so the plan counts its entries on the one column of its element.
+        ColumnDescriptor leaf = plan.reference().descriptor();
+        assertEquals(schema.getColumns().get(0), leaf);
+        assertEquals(3, leaf.getMaxRepetitionLevel());
+        assertEquals(3, leaf.getMaxDefinitionLevel());
+        ExpansionPlan.Step list = plan.innermost();
+        assertEquals("a.b", list.column());
+        assertEquals(2, list.depth());
+        // Two elements of b and then one, an element of a with an empty b, an element of b with an empty c, and an empty a.
+        int[] reps = reps(0, 3, 2, 1, 3, 0, 1, 0);
+        int[] defs = defs(3, 3, 3, 3, 3, 1, 2, 0);
+        DataPage page = v1(leaf, reps, defs, 0);
+        MissingElements missing = MissingElements.of(plan, breaker);
+        try (ChildPageReader pages = new ChildPageReader(pages(page), leaf, list.column(), FILE, list.depth(), breaker, missing)) {
+            pages.readPage();
+            assertEquals(6, pages.rowStarts().size());
+            List<Boolean> starts = new ArrayList<>();
+            List<Boolean> none = new ArrayList<>();
+            for (int i = 0; i < 6; i++) {
+                starts.add(pages.rowStarts().get(i));
+                none.add(missing.isMissing(i));
+            }
+            assertEquals(List.of(true, false, false, true, false, true), starts);
+            assertEquals(List.of(false, false, false, true, false, true), none);
         }
     }
 
@@ -472,7 +615,7 @@ public class ChildPageReaderTests extends ListReadTestCase {
         };
         ColumnDescriptor x = plan().reference().descriptor();
         PageReader pages = pages(first, longer, shorter);
-        try (ChildPageReader reader = new ChildPageReader(pages, x, "items.x", FILE, counting, MissingElements.of(plan(), counting))) {
+        try (ChildPageReader reader = new ChildPageReader(pages, x, "items.x", FILE, 1, counting, MissingElements.of(plan(), counting))) {
             assertNotNull(reader.readPage());
             long firstLevels = first.getRepetitionLevels().size() + first.getDefinitionLevels().size();
             assertEquals(firstLevels, charged[0]);
@@ -607,7 +750,7 @@ public class ChildPageReaderTests extends ListReadTestCase {
     }
 
     private ChildPageReader childPages(PageReader pages, ColumnDescriptor leaf, String name, MissingElements levels) {
-        return new ChildPageReader(pages, leaf, name, FILE, breaker, levels);
+        return new ChildPageReader(pages, leaf, name, FILE, 1, breaker, levels);
     }
 
     /** Every value of one child, decoded by the reader of flat columns. */
@@ -631,11 +774,16 @@ public class ChildPageReaderTests extends ListReadTestCase {
 
     /** What each entry of the reference is: {@code row} starts a row, {@code none} has no element. */
     private List<String> entries(File file, ExpansionPlan plan) throws IOException {
+        return entries(file, plan, 1);
+    }
+
+    /** @param listDepth of the list whose entries they are */
+    private List<String> entries(File file, ExpansionPlan plan, int listDepth) throws IOException {
         ColumnDescriptor leaf = plan.reference().descriptor();
         return onRowGroup(file.data(), rowGroup -> {
             try (
                 MissingElements missing = MissingElements.of(plan, breaker);
-                ChildPageReader pages = childPages(rowGroup.getPageReader(leaf), leaf, "items", missing)
+                ChildPageReader pages = new ChildPageReader(rowGroup.getPageReader(leaf), leaf, "items", FILE, listDepth, breaker, missing)
             ) {
                 List<String> out = new ArrayList<>();
                 while (pages.allPagesRead() == false) {

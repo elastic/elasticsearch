@@ -140,6 +140,9 @@ final class ColumNARDocValuesConsumer extends DocValuesConsumer {
         if (options.enablePlainSkipIndex() && writeVersion.onOrAfter(FormatVersion.VERSION_SKIP_INDEX_PLAIN) == false) {
             options = options.withPlainSkipIndex(false);
         }
+        if (options.chunkRangesEnabled() && writeVersion.onOrAfter(FormatVersion.VERSION_PLAIN_CHUNK_RANGES) == false) {
+            options = options.withChunkRanges(false);
+        }
         if (options.membershipBitsPerValue() > 0 && writeVersion.onOrAfter(FormatVersion.VERSION_MEMBERSHIP_FILTER) == false) {
             options = options.withMembershipFilter(0);
         }

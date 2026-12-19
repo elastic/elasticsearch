@@ -87,9 +87,11 @@ public class PushNestedExpandToExternalSource extends PhysicalOptimizerRules.Par
         // The plan is walked from the top. Either arm replaces the expansion or throws, so the walk never reaches an
         // expansion whose parent was already handled, and the second arm sees only an expansion at the top of the plan.
         if (plan instanceof UnaryExec parent && parent.child() instanceof DatasetNestedExpandExec expand) {
-            return parent.replaceChild(move(expand, DatasetExpansionChain.rowsNeededAbove(DatasetExpansionChain.step(parent))));
+            return parent.replaceChild(move(expand, DatasetExpansionChain.rowsNeededUnder(parent, DatasetExpansionChain::step)));
         }
-        return plan instanceof DatasetNestedExpandExec expand ? move(expand, DatasetExpansionChain.rowsNeededAbove(null)) : plan;
+        return plan instanceof DatasetNestedExpandExec expand
+            ? move(expand, DatasetExpansionChain.<PhysicalPlan>rowsNeededUnder(null, DatasetExpansionChain::step))
+            : plan;
     }
 
     /**

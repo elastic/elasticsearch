@@ -58,7 +58,10 @@ public final class RowRepeater implements Releasable {
     /** The repeated block. The caller closes both it and {@code block}. */
     public Block repeat(Block block) {
         assert block.getPositionCount() == rowCount : block.getPositionCount() + " positions, expected " + rowCount;
-        if (unchanged && multiValuedDictionary(block) == false) {
+        if (multiValuedDictionary(block)) {
+            return block.filter(true, rows);
+        }
+        if (unchanged) {
             block.incRef();
             return block;
         }
@@ -66,8 +69,7 @@ public final class RowRepeater implements Releasable {
         if (block instanceof BytesRefBlock strings && block instanceof BytesRefArrowBufBlock == false) {
             OrdinalBytesRefBlock encoded = strings.asOrdinals();
             if (encoded != null) {
-                if (multiValuedDictionary(block) == false
-                    && DictionaryDensity.isDense(encoded.getOrdinalsBlock(), rows, encoded.getDictionaryVector().getPositionCount())) {
+                if (DictionaryDensity.isDense(encoded.getOrdinalsBlock(), rows, encoded.getDictionaryVector().getPositionCount())) {
                     return withDictionary(repeat(encoded.getOrdinalsBlock()), encoded.getDictionaryVector());
                 }
             } else {
@@ -88,7 +90,9 @@ public final class RowRepeater implements Releasable {
      * rows are unchanged.
      */
     private static boolean multiValuedDictionary(Block block) {
-        return block instanceof BytesRefBlock strings && strings.asOrdinals() != null && strings.asOrdinals().doesHaveMultivaluedFields();
+        return block instanceof BytesRefBlock strings
+            && strings.asOrdinals() instanceof OrdinalBytesRefBlock o
+            && o.doesHaveMultivaluedFields();
     }
 
     private static Block withDictionary(Block ordinals, BytesRefVector dictionary) {

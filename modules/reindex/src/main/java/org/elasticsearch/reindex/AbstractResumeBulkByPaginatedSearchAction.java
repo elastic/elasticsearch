@@ -9,6 +9,7 @@
 
 package org.elasticsearch.reindex;
 
+import org.elasticsearch.ElasticsearchStatusException;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.ActionType;
 import org.elasticsearch.action.support.ActionFilters;
@@ -24,10 +25,13 @@ import org.elasticsearch.index.reindex.ResumeBulkByPaginatedSearchResponse;
 import org.elasticsearch.index.reindex.ResumeInfo;
 import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
+import org.elasticsearch.rest.RestStatus;
 import org.elasticsearch.tasks.Task;
 import org.elasticsearch.tasks.TaskId;
+import org.elasticsearch.tasks.TaskManager;
 import org.elasticsearch.transport.TransportService;
 
+import java.util.List;
 import java.util.concurrent.Executor;
 
 /// Abstract transport action for resuming BulkByPaginatedSearchAction operations asynchronously. Delegates to the corresponding action on
@@ -37,6 +41,25 @@ public abstract class AbstractResumeBulkByPaginatedSearchAction<Request extends 
 
     private static final Logger logger = LogManager.getLogger(AbstractResumeBulkByPaginatedSearchAction.class);
 
+    private static final String REJECTED_NODE = "es.reindex_rejected_before_resume";
+
+    static ElasticsearchStatusException shutdownRejection(String nodeId) {
+        var failure = new ElasticsearchStatusException(
+            "node [{}] is shutting down before reindex resume",
+            RestStatus.SERVICE_UNAVAILABLE,
+            nodeId
+        );
+        failure.addMetadata(REJECTED_NODE, nodeId);
+        return failure;
+    }
+
+    static boolean rejectedBeforeResume(Throwable failure, String nodeId) {
+        return failure instanceof ElasticsearchStatusException status
+            && status.status() == RestStatus.SERVICE_UNAVAILABLE
+            && List.of(nodeId).equals(status.getMetadata(REJECTED_NODE));
+    }
+
+    private final TaskManager taskManager;
     private final ClusterService clusterService;
     private final ActionType<BulkByPaginatedSearchResponse> delegateAction;
     private final NodeClient nodeClient;
@@ -52,6 +75,7 @@ public abstract class AbstractResumeBulkByPaginatedSearchAction<Request extends 
         NodeClient nodeClient
     ) {
         super(actionName, transportService, actionFilters, requestReader, executor);
+        this.taskManager = transportService.getTaskManager();
         this.clusterService = clusterService;
         this.delegateAction = delegateAction;
         this.nodeClient = nodeClient;
@@ -67,8 +91,10 @@ public abstract class AbstractResumeBulkByPaginatedSearchAction<Request extends 
         assert request.getDelegate().getResumeInfo().isPresent();
         final ResumeInfo resumeInfo = request.getDelegate().getResumeInfo().get();
         final var originalTaskId = resumeInfo.relocationOrigin().originalTaskId();
-        if (clusterService.state().metadata().nodeShutdowns().contains(clusterService.localNode().getId())) {
-            logger.info("received relocated reindex task [{}] when I'm marked for shutdown in cluster state", originalTaskId);
+        if (taskManager.isDrainingReindexTasks()
+            || clusterService.state().metadata().nodeShutdowns().contains(clusterService.localNode().getId())) {
+            listener.onFailure(shutdownRejection(clusterService.localNode().getId()));
+            return;
         }
 
         var responseListener = new SubscribableListener<BulkByPaginatedSearchResponse>();

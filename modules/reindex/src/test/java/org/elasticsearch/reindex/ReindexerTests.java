@@ -91,6 +91,7 @@ import org.elasticsearch.test.MockLog;
 import org.elasticsearch.test.client.NoOpClient;
 import org.elasticsearch.threadpool.TestThreadPool;
 import org.elasticsearch.threadpool.ThreadPool;
+import org.elasticsearch.transport.RemoteTransportException;
 import org.elasticsearch.transport.TransportRequest;
 import org.elasticsearch.transport.TransportResponseHandler;
 import org.elasticsearch.transport.TransportService;
@@ -104,6 +105,7 @@ import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.URLDecoder;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -383,6 +385,49 @@ public class ReindexerTests extends ESTestCase {
         verify(original).onResponse(response);
         verify(original).delegateFailureAndWrap(any());
         verifyNoMoreInteractions(original);
+    }
+
+    public void testRetryResumeAfterShutdownRejectionWithStaleClusterState() {
+        var source = dataNode("source");
+        var first = dataNode("first");
+        var second = dataNode("second");
+        var nodes = DiscoveryNodes.builder().add(source).add(first).add(second).localNodeId(source.getId()).build();
+        var cluster = mock(ClusterService.class);
+        when(cluster.state()).thenReturn(clusterState(nodes, NodesShutdownMetadata.EMPTY));
+        when(cluster.localNode()).thenReturn(source);
+        // Deliver the rejection before the shutdown marker reaches the source.
+        var transport = mock(TransportService.class);
+        var attempts = new ArrayList<String>();
+        doAnswer(invocation -> {
+            DiscoveryNode target = invocation.getArgument(0);
+            attempts.add(target.getId());
+            TransportResponseHandler<ResumeBulkByPaginatedSearchResponse> handler = invocation.getArgument(3);
+            if (target.equals(first)) {
+                handler.handleException(
+                    new RemoteTransportException("resume", AbstractResumeBulkByPaginatedSearchAction.shutdownRejection(first.getId()))
+                );
+            } else {
+                handler.handleResponse(new ResumeBulkByPaginatedSearchResponse(new TaskId(second.getId(), 123)));
+            }
+            return null;
+        }).when(transport)
+            .sendRequest(any(DiscoveryNode.class), eq(ResumeReindexAction.NAME), any(ResumeBulkByPaginatedSearchRequest.class), any());
+        var reindexer = reindexerWithRelocation(
+            cluster,
+            transport,
+            (available, shutdowns) -> Optional.of(available.get(first.getId()) != null ? first.getId() : second.getId())
+        );
+        var task = createTaskWithParentIdAndRelocationEnabled(TaskId.EMPTY_TASK_ID);
+        task.setWorker(Float.POSITIVE_INFINITY, null);
+        task.getWorkerState().setHasNodeToRelocateToSupplier(() -> true);
+        task.requestRelocation();
+        var future = new PlainActionFuture<BulkByPaginatedSearchResponse>();
+        var origin = new ResumeInfo.RelocationOrigin(new TaskId(source.getId(), 987), randomNonNegativeLong());
+        reindexer.listenerWithRelocations(task, reindexRequest(), ActionListener.noop(), future)
+            .onResponse(reindexResponseWithResumeInfo(origin));
+        assertEquals(List.of(first.getId(), second.getId()), attempts);
+        var relocated = expectThrows(TaskRelocatedException.class, future::actionGet);
+        assertEquals(List.of("second:123"), relocated.getMetadata("es.relocated_task_id"));
     }
 
     public void testListenerWithRelocationsTriggersRelocationWhenResumeInfoPresent() {

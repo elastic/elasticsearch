@@ -65,6 +65,17 @@ import static org.elasticsearch.http.HttpTransportSettings.SETTING_HTTP_MAX_HEAD
  * Task Manager service for keeping track of currently running tasks on the nodes
  */
 public class TaskManager implements ClusterStateApplier {
+    private volatile boolean drainingReindexTasks;
+
+    /** Close admission before shutdown takes its first snapshot of running reindex tasks. */
+    public void startReindexDrain() {
+        drainingReindexTasks = true;
+    }
+
+    /** A resume task registered before the drain is already visible to the shutdown poller. */
+    public boolean isDrainingReindexTasks() {
+        return drainingReindexTasks;
+    }
 
     private static final Logger logger = LogManager.getLogger(TaskManager.class);
 

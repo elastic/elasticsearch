@@ -616,11 +616,11 @@ public class PushNestedExpandToExternalSourceTests extends AbstractLogicalPlanOp
     }
 
     /**
-     * Today's behaviour, not the goal. The smallest and largest {@code id} of the element rows are those of the file rows,
-     * because every file row gives at least one element row. The file statistics could answer them, but over the expansion
-     * the coordinator does not ask: it only takes an aggregate right above the relation.
+     * The smallest and largest {@code id} of the element rows are those of the file rows, because repeating a row does not
+     * change them. The logical optimizer drops the expansion under them, so the file statistics answer them as they do
+     * without the expansion.
      */
-    public void testParentMinMaxOverTheExpansionIsNotAnsweredFromStatistics() {
+    public void testParentMinMaxOverTheExpansionIsAnsweredFromStatistics() {
         FormatReaderRegistry statistics = registry(new MinMaxReader());
         Map<String, Object> idStatistics = Map.of(
             SourceStatisticsSerializer.STATS_ROW_COUNT,
@@ -637,10 +637,8 @@ public class PushNestedExpandToExternalSourceTests extends AbstractLogicalPlanOp
         assertTrue(ComputeService.canSkipSplitDiscovery(direct, statistics));
 
         PhysicalPlan expanding = coordinatorPlan(analyze("FROM ds | NESTED_EXPAND items | STATS mn = MIN(id), mx = MAX(id)"), idStatistics);
-        assertFalse(ComputeService.canSkipSplitDiscovery(expanding, statistics));
-        PhysicalPlan node = nodePlan(expanding, statistics);
-        assertThat(node.collect(LocalSourceExec.class), empty());
-        assertThat(expanded(scan(node)).name(), equalTo("items"));
+        assertThat(expanding.collect(FragmentExec.class).getFirst().fragment().collect(DatasetNestedExpand.class), empty());
+        assertTrue(ComputeService.canSkipSplitDiscovery(expanding, statistics));
     }
 
     /**

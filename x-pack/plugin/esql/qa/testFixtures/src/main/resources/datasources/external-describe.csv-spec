@@ -1,9 +1,10 @@
 // DESCRIBE over a dataset. The columns come from the dataset schema, which has no mapping,
-// so only what the schema says is reported.
+// so only what the schema says is reported, and a column's role follows from its type.
 
 describeDataset
 required_capability: dataset_in_from_command
 required_capability: describe_command
+required_capability: describe_dataset_field_semantics
 dataset: employees_no_mv: "{{employees_no_mv}}"
 
 FROM employees_no_mv
@@ -14,15 +15,16 @@ FROM employees_no_mv
 | KEEP name, type, field, origin, role;
 
 name:keyword | type:keyword | field:keyword | origin:keyword | role:keyword
-emp_no       | integer      | emp_no        | dataset        | null
-first_name   | keyword      | first_name    | dataset        | null
-pay          | integer      | salary        | renamed        | null
+emp_no       | integer      | emp_no        | dataset        | numeric
+first_name   | keyword      | first_name    | dataset        | attribute
+pay          | integer      | salary        | renamed        | numeric
 double_pay   | integer      | null          | computed       | null
 ;
 
 describeDatasetFileMetadata
 required_capability: dataset_in_from_command
 required_capability: describe_command
+required_capability: describe_dataset_field_semantics
 dataset: employees_no_mv: "{{employees_no_mv}}"
 
 FROM employees_no_mv METADATA _file.path
@@ -31,13 +33,14 @@ FROM employees_no_mv METADATA _file.path
 | KEEP name, field, origin, role;
 
 name:keyword | field:keyword | origin:keyword | role:keyword
-emp_no       | emp_no        | dataset        | null
-_file.path   | _file.path    | metadata       | metadata
+emp_no       | emp_no        | dataset        | numeric
+_file.path   | null          | metadata       | metadata
 ;
 
 describeDatasetTimeColumn
 required_capability: dataset_in_from_command
 required_capability: describe_time_columns
+required_capability: describe_dataset_field_semantics
 dataset: employees_by_hire: "{{employees_no_mv}}" WITH {"mappings": {"dynamic": "true", "properties": {"@timestamp": {"type": "date", "path": "hire_date"}}}}
 
 FROM employees_by_hire
@@ -48,7 +51,7 @@ FROM employees_by_hire
 ;
 
 name:keyword | field:keyword | origin:keyword | role:keyword
-emp_no       | emp_no        | dataset        | null
+emp_no       | emp_no        | dataset        | numeric
 @timestamp   | @timestamp    | dataset        | time
 year         | null          | computed       | time
 ;

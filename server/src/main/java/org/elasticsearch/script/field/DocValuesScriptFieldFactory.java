@@ -9,6 +9,7 @@
 
 package org.elasticsearch.script.field;
 
+import org.elasticsearch.core.BytesChargeable;
 import org.elasticsearch.index.fielddata.ScriptDocValues;
 
 import java.io.IOException;
@@ -17,7 +18,7 @@ import java.io.IOException;
  * This interface is used to mark classes that generate
  * both {@link Field} and {@link ScriptDocValues} for use in a script.
  */
-public interface DocValuesScriptFieldFactory extends ScriptFieldFactory {
+public interface DocValuesScriptFieldFactory extends ScriptFieldFactory, BytesChargeable {
 
     /** Set the current document ID. */
     void setNextDocId(int docId) throws IOException;
@@ -30,12 +31,13 @@ public interface DocValuesScriptFieldFactory extends ScriptFieldFactory {
     ScriptDocValues<?> toScriptDocValues();
 
     /**
-     * The most heap, in bytes, that this factory's underlying doc-values reader can buffer for a single decode (for
-     * example a binary-block decompression buffer), or {@code -1} when there is no estimate. The script lookup uses
-     * this to account for the buffer this reader retains while it is live in a circuit breaker. The default is {@code -1};
-     * factories backed by a buffering binary doc-values reader override it.
+     * The heap, in bytes, that this factory's underlying doc-values reader needs, for example a
+     * binary-block decompression buffer. The script lookup reserves it on the request circuit breaker
+     * while the reader is live. The default is {@code 0}; factories backed by a buffering binary
+     * doc-values reader override it.
      */
-    default long maxDecodeBytes() {
-        return -1L;
+    @Override
+    default long bytesToCharge() {
+        return 0L;
     }
 }

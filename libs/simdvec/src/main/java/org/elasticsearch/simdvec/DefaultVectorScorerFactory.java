@@ -20,9 +20,8 @@ import org.apache.lucene.util.quantization.LegacyQuantizedByteVectorValues;
 import org.apache.lucene.util.quantization.QuantizedByteVectorValues;
 import org.elasticsearch.simdvec.internal.ESDefaultFlatVectorScorer;
 import org.elasticsearch.simdvec.internal.vectorization.AshFastScanScorer;
-import org.elasticsearch.simdvec.internal.vectorization.BBQDotProduct;
+import org.elasticsearch.simdvec.internal.vectorization.D4Q8PackedScorer;
 import org.elasticsearch.simdvec.internal.vectorization.DefaultES93BinaryQuantizedVectorScorer;
-import org.elasticsearch.simdvec.internal.vectorization.ES970AshBBQVectorsScorer;
 
 import java.util.Optional;
 
@@ -57,18 +56,13 @@ final class DefaultVectorScorerFactory implements VectorScorerFactory {
     }
 
     @Override
-    public AshScorer<float[]> newES970AshFloatVectorsScorer(IndexInput input, int nDims, int bitsPerDim) {
-        return ES970AshVectorsScorer.createFloat(input, nDims, bitsPerDim);
-    }
-
-    @Override
-    public AshScorer<ScoringQuery> newES970AshIntegerVectorsScorer(IndexInput input, int nDims, int bitsPerDim, int queryBitsPerDim) {
-        return new ES970AshBBQVectorsScorer(BBQDotProduct.create(input, nDims, new BBQEncoding(bitsPerDim, queryBitsPerDim)));
-    }
-
-    @Override
     public AshBlockScorer newAshFastScanScorer(IndexInput input, int nDims, int bitsPerDim) {
         return new AshFastScanScorer(input, nDims, bitsPerDim);
+    }
+
+    @Override
+    public AshBlockScorer newAshD4Q8Scorer(IndexInput input, int nDims) {
+        return new D4Q8PackedScorer(input, nDims);
     }
 
     @Override

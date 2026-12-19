@@ -220,3 +220,99 @@ FROM books_ds METADATA _score
 book_no:keyword | _score:double
 2714            | 1.0
 ;
+
+// A runtime MATCH stays above the FORK when every branch ends in a pipeline breaker, so it is not pushed into the
+// branches. Branches that keep the metadata _score must still have the MATCH's score added onto it.
+matchOnExternalRuntimeTextAfterFork
+required_capability: match_function
+required_capability: metadata_score
+required_capability: fn_match_runtime_score
+required_capability: dataset_in_from_command
+required_capability: external_source_standard_metadata_columns
+required_capability: external_source_score_fix
+required_capability: fork_v9
+required_capability: fork_merge_keeps_metadata_score
+dataset: books_ds: "{{books}}"
+
+FROM books_ds METADATA _score
+| EVAL content = to_text(concat(title, " ", description))
+| FORK (WHERE book_no IN ("1463", "2130") | LIMIT 1000)
+       (WHERE book_no IN ("2301", "2675", "2714") | LIMIT 1000)
+| WHERE match(content, "Tolkien Rings")
+| KEEP book_no, _score, _fork
+| SORT book_no
+;
+
+book_no:keyword | _score:double | _fork:keyword
+1463            | 2.0           | fork1
+2130            | 1.0           | fork1
+2301            | 1.0           | fork2
+2675            | 1.0           | fork2
+2714            | 2.0           | fork2
+;
+
+// Each branch scores its own runtime search; the runtime MATCH after the FORK adds onto the branch's score.
+// fork1 scores "Tolkien" (1.0), fork2 the boosted phrase (2.0); the later match adds 2.0 for books holding both
+// "Tolkien" and "Rings" (1463, 2714) and 1.0 for books holding one (2130, 2675).
+matchOnExternalRuntimeTextAfterScoringForkBranches
+required_capability: match_function
+required_capability: match_phrase_function
+required_capability: metadata_score
+required_capability: fn_match_runtime_score
+required_capability: fn_match_phrase_runtime_score
+required_capability: dataset_in_from_command
+required_capability: external_source_standard_metadata_columns
+required_capability: external_source_score_fix
+required_capability: fork_v9
+required_capability: fork_merge_keeps_metadata_score
+dataset: books_ds: "{{books}}"
+
+FROM books_ds METADATA _score
+| WHERE book_no IN ("1463", "2130", "2675", "2714")
+| EVAL content = to_text(concat(title, " ", description))
+| FORK (WHERE match(content, "Tolkien") | LIMIT 1000)
+       (WHERE match_phrase(content, "Lord of the Rings", {"boost": 2.0}) | LIMIT 1000)
+| WHERE match(content, "Tolkien Rings")
+| KEEP book_no, _score, _fork
+| SORT book_no, _fork
+;
+
+book_no:keyword | _score:double | _fork:keyword
+1463            | 3.0           | fork1
+1463            | 4.0           | fork2
+2130            | 2.0           | fork1
+2675            | 3.0           | fork2
+2714            | 3.0           | fork1
+2714            | 4.0           | fork2
+;
+
+// Baseline for the next test: FUSE LINEAR (no normalizer, unit weights) sums each book's branch scores.
+fuseLinearOverExternalRuntimeSearchBranches
+required_capability: match_function
+required_capability: match_phrase_function
+required_capability: metadata_score
+required_capability: fn_match_runtime_score
+required_capability: fn_match_phrase_runtime_score
+required_capability: dataset_in_from_command
+required_capability: external_source_standard_metadata_columns
+required_capability: external_source_score_fix
+required_capability: fork_v9
+required_capability: fuse_v6
+dataset: books_ds: "{{books}}"
+
+FROM books_ds METADATA _score
+| WHERE book_no IN ("1463", "2130", "2675", "2714")
+| EVAL content = to_text(concat(title, " ", description))
+| FORK (WHERE match(content, "Tolkien") | LIMIT 1000)
+       (WHERE match_phrase(content, "Lord of the Rings", {"boost": 2.0}) | LIMIT 1000)
+| FUSE LINEAR KEY BY book_no
+| KEEP book_no, _score
+| SORT book_no
+;
+
+book_no:keyword | _score:double
+1463            | 3.0
+2130            | 1.0
+2675            | 2.0
+2714            | 3.0
+;

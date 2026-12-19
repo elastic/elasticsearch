@@ -50,6 +50,7 @@ import org.elasticsearch.xpack.esql.core.type.EsField;
 import org.elasticsearch.xpack.esql.datasource.parquet.ParquetDataSourcePlugin;
 import org.elasticsearch.xpack.esql.datasource.parquet.ParquetReaderStatus;
 import org.elasticsearch.xpack.esql.datasources.AsyncExternalSourceOperator;
+import org.elasticsearch.xpack.esql.datasources.ExternalSchema;
 import org.elasticsearch.xpack.esql.datasources.FileSplit;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
 import org.elasticsearch.xpack.esql.expression.Order;
@@ -241,7 +242,7 @@ public class ExternalParquetNumericTopNSideChannelIT extends AbstractExternalDat
                 Map.of(),
                 Map.of(),
                 null,
-                List.of(id, grp)
+                ExternalSchema.fieldsOf(List.of(id, grp))
             );
             ExternalSourceExec externalSource = new ExternalSourceExec(
                 Source.EMPTY,

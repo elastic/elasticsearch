@@ -10,6 +10,7 @@ import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.xpack.esql.capabilities.PostAnalysisVerificationAware;
 import org.elasticsearch.xpack.esql.capabilities.TelemetryAware;
 import org.elasticsearch.xpack.esql.common.Failures;
+import org.elasticsearch.xpack.esql.core.capabilities.Resolvables;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.Literal;
@@ -21,21 +22,56 @@ import org.elasticsearch.xpack.esql.core.type.DataType;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
-
-import static org.elasticsearch.xpack.esql.common.Failure.fail;
+import java.util.Objects;
 
 /**
  * Removes duplicate rows from the result set (similar in spirit to SQL {@code DISTINCT}).
  * <p>
- * Implemented as a {@link SurrogateLogicalPlan} that rewrites to
- * {@code LIMIT 1 BY <child.output()>} during the optimizer's substitutions phase.
- * The node itself does not need to escape the coordinator, so it is not registered
- * with the {@code NamedWriteableRegistry}.
+ * Its {@link #keys() keys} are the columns the user sees, and the verifier checks them the way it checks the keys of
+ * {@code LIMIT 1 BY}. It is a {@link SurrogateLogicalPlan} that rewrites to {@code LIMIT 1 BY <keys>} during the optimizer's
+ * substitutions phase. The node itself does not need to escape the coordinator, so it is not registered with the
+ * {@code NamedWriteableRegistry}.
  */
 public class Dedup extends UnaryPlan implements SurrogateLogicalPlan, TelemetryAware, PostAnalysisVerificationAware, DocPreserving {
 
+    private final List<Attribute> keys;
+
     public Dedup(Source source, LogicalPlan child) {
+        this(source, child, visibleColumns(source, child));
+    }
+
+    public Dedup(Source source, LogicalPlan child, List<Attribute> keys) {
         super(source, child);
+        this.keys = keys;
+    }
+
+    /**
+     * The columns of {@code child} that can tell two rows apart. Synthetic attributes (e.g. union-type conversions pushed into
+     * UnionAll branches) are dropped before the final output, {@code _doc} is internal, and an
+     * {@link UnsupportedAttribute#isAlwaysNull() always null} column is {@code null} in every row. Every other column is a key,
+     * whatever its type: the verifier checks it as it checks a {@code LIMIT BY} key, and reports it at the position of the
+     * command, under the name of the column. While {@code child} is unresolved its output is not known yet, so there are none.
+     */
+    private static List<Attribute> visibleColumns(Source source, LogicalPlan child) {
+        if (child.resolved() == false) {
+            return List.of();
+        }
+        List<Attribute> columns = new ArrayList<>();
+        for (Attribute attr : child.output()) {
+            boolean alwaysNull = attr instanceof UnsupportedAttribute ua && ua.isAlwaysNull();
+            if (attr.dataType() != DataType.DOC_DATA_TYPE && attr.synthetic() == false && alwaysNull == false) {
+                columns.add(attr.withLocation(new Source(source.source(), attr.name(), source.viewName())));
+            }
+        }
+        return columns;
+    }
+
+    /**
+     * The columns DEDUP compares. Rules late in analysis add columns to the child, so they are derived again whenever the
+     * child changes.
+     */
+    public List<Attribute> keys() {
+        return keys;
     }
 
     @Override
@@ -45,12 +81,12 @@ public class Dedup extends UnaryPlan implements SurrogateLogicalPlan, TelemetryA
 
     @Override
     public boolean expressionsResolved() {
-        return true;
+        return Resolvables.resolved(keys);
     }
 
     @Override
     protected NodeInfo<Dedup> info() {
-        return NodeInfo.create(this, Dedup::new, child());
+        return NodeInfo.create(this, Dedup::new, child(), keys);
     }
 
     @Override
@@ -61,43 +97,34 @@ public class Dedup extends UnaryPlan implements SurrogateLogicalPlan, TelemetryA
     @Override
     public LogicalPlan surrogate() {
         Literal one = new Literal(source(), 1, DataType.INTEGER);
-        List<Expression> groupings = new ArrayList<>();
-        for (Attribute attr : child().output()) {
-            if (isDedupKey(attr)) {
-                groupings.add(attr);
-            }
-        }
-        if (groupings.isEmpty()) {
+        if (keys.isEmpty()) {
             return new Limit(source(), one, child());
         }
-        return new LimitBy(source(), one, child(), groupings);
-    }
-
-    /**
-     * The columns DEDUP compares. Synthetic attributes (e.g. union-type conversions pushed into UnionAll branches)
-     * are dropped before the final output, so the user never dedups on them. Unsupported columns are always null,
-     * so they cannot tell rows apart. The {@code _unmapped_fields} column that {@code LOAD_ALL} adds is a key like
-     * any other: rows that differ only in unmapped fields are different rows. {@code _doc} is internal and
-     * implicitly dropped.
-     */
-    private static boolean isDedupKey(Attribute attr) {
-        return attr.dataType() != DataType.DOC_DATA_TYPE && attr instanceof UnsupportedAttribute == false && attr.synthetic() == false;
+        return new LimitBy(source(), one, child(), List.<Expression>copyOf(keys));
     }
 
     @Override
     public void postAnalysisVerification(Failures failures) {
-        for (Attribute attr : child().output()) {
-            if (isDedupKey(attr) && Aggregate.isUnsupportedGrouping(attr)) {
-                failures.add(
-                    fail(
-                        attr,
-                        "cannot dedup on [{}] type for column [{}]; use a groupable type or drop it",
-                        attr.dataType().typeName(),
-                        attr.name()
-                    )
-                );
+        switch (surrogate()) {
+            case LimitBy limitBy -> limitBy.postAnalysisVerification(failures);
+            case Limit unused -> {
+                // No keys: nothing can be rejected.
             }
+            default -> throw new IllegalStateException("unexpected DEDUP surrogate");
         }
+    }
+
+    @Override
+    public int hashCode() {
+        return Objects.hash(child(), keys);
+    }
+
+    @Override
+    public boolean equals(Object obj) {
+        if (super.equals(obj) == false) {
+            return false;
+        }
+        return Objects.equals(keys, ((Dedup) obj).keys);
     }
 
     @Override

@@ -1,8 +1,3 @@
-```yaml {applies_to}
-serverless: ga
-stack: preview 9.2-9.4, ga 9.5+
-```
-
 The `FUSE` [processing command](/reference/query-languages/esql/commands/processing-commands.md) merges rows from multiple result sets and assigns
 new relevance scores.
 
@@ -37,6 +32,10 @@ However, as a best practice and to avoid issues when upgrading to newer versions
 :::
 
 ::::
+
+Search functions, such as [`MATCH`](/reference/query-languages/esql/functions-operators/search-functions/match.md) and
+[`KNN`](/reference/query-languages/esql/functions-operators/dense-vector-functions/knn.md), can't be used after `FUSE`.
+Run searches before `FUSE`, for example in the `FORK` branches.
 
 :::{note}
 Previously, `FUSE` collected all values for each passthrough column across fork branches. `FUSE` now picks the first non-null value, or null in the absence of a value.

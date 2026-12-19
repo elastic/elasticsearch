@@ -62,7 +62,7 @@ public class DesiredNodesMetadataSerializationTests extends ChunkedToXContentDif
     @Override
     protected Metadata.ClusterCustom mutateInstance(Metadata.ClusterCustom instance) {
         DesiredNodesMetadata metadata = (DesiredNodesMetadata) instance;
-        return randomValueOtherThan(metadata, () -> mutate(metadata));
+        return mutate(metadata);
     }
 
     private static DesiredNodesMetadata randomDesiredNodesMetadata() {

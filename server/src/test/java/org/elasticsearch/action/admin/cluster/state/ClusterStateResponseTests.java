@@ -47,9 +47,10 @@ public class ClusterStateResponseTests extends AbstractWireSerializingTestCase<C
         ClusterName clusterName = instance.getClusterName();
         ClusterState clusterState = instance.getState();
         boolean waitForTimedOut = instance.isWaitForTimedOut();
-        switch (between(0, 2)) {
+        switch (between(0, 3)) {
             case 0 -> clusterName = randomValueOtherThan(clusterName, () -> new ClusterName(randomAlphaOfLength(4)));
-            case 1 -> {
+            case 1 -> waitForTimedOut = waitForTimedOut == false;
+            case 2 -> {
                 if (clusterState == null) {
                     clusterState = randomClusterState(clusterName);
                 } else {
@@ -58,7 +59,19 @@ public class ClusterStateResponseTests extends AbstractWireSerializingTestCase<C
                         .build();
                 }
             }
-            case 2 -> waitForTimedOut = waitForTimedOut == false;
+            case 3 -> {
+                if (clusterState == null) {
+                    clusterState = randomClusterState(clusterName);
+                } else {
+                    String currentMasterNodeId = clusterState.nodes().getMasterNodeId();
+                    final DiscoveryNode masterNode = DiscoveryNodeUtils.builder(
+                        randomValueOtherThan(currentMasterNodeId, () -> randomAlphaOfLength(4))
+                    ).roles(new HashSet<>(DiscoveryNodeRole.roles())).build();
+                    clusterState = ClusterState.builder(clusterState)
+                        .nodes(DiscoveryNodes.builder().add(masterNode).masterNodeId(masterNode.getId()).build())
+                        .build();
+                }
+            }
             default -> throw new AssertionError("Illegal randomisation branch");
         }
         return new ClusterStateResponse(clusterName, clusterState, waitForTimedOut);

@@ -37,6 +37,7 @@ final class BloomSkipWriter implements PlainSkipKind.Writer {
     private final int bitsPerValue;
     private final boolean escapes;
     private final MembershipFilterBuilder segment;
+    private final IntervalSkipWriter intervals;
     private final BytesRefBuilder previous = new BytesRefBuilder();
     private long[] hashes = new long[256];
     private int hashCount;
@@ -87,6 +88,7 @@ final class BloomSkipWriter implements PlainSkipKind.Writer {
                 numValues
             )
             : null;
+        this.intervals = segment == null ? null : new IntervalSkipWriter();
     }
 
     @Override
@@ -110,6 +112,9 @@ final class BloomSkipWriter implements PlainSkipKind.Writer {
             }
             lastHash = Hash64.ofBytes(value);
             lastAdded = false;
+            if (intervals != null) {
+                intervals.setLast(value);
+            }
             if (ordered && escapes == false) {
                 trackOrder(value);
             }
@@ -119,6 +124,7 @@ final class BloomSkipWriter implements PlainSkipKind.Writer {
             addHash(lastHash);
             if (segment != null) {
                 segment.add(lastHash);
+                intervals.addLast();
             }
             lastAdded = true;
         }
@@ -146,6 +152,9 @@ final class BloomSkipWriter implements PlainSkipKind.Writer {
             }
             flush();
             flushGroup();
+            if (intervals != null && intervals.worthwhile(filtersLength + groupsLength + segment.filterBytes())) {
+                return intervals.finish(skipIndex);
+            }
             final IndexOutput groupsStaged = groupsOutput;
             groupsOutput = null;
             IOUtils.close(groupsStaged);
@@ -313,6 +322,9 @@ final class BloomSkipWriter implements PlainSkipKind.Writer {
             if (++groupEntries == BloomSkip.GROUP_SIZE) {
                 flushGroup();
             }
+        }
+        if (intervals != null) {
+            intervals.endEntry(pendingSlot, pendingDoc);
         }
         directoryOutput.writeLong(pendingSlot);
         directoryOutput.writeInt(pendingDoc);

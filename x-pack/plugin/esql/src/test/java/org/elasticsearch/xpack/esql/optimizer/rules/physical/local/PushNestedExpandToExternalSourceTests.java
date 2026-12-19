@@ -736,7 +736,8 @@ public class PushNestedExpandToExternalSourceTests extends AbstractLogicalPlanOp
             TEST_SEARCH_STATS,
             registry,
             List.of(),
-            null
+            null,
+            false
         );
     }
 
@@ -765,7 +766,7 @@ public class PushNestedExpandToExternalSourceTests extends AbstractLogicalPlanOp
             TEST_CFG,
             FoldContext.small(),
             TEST_SEARCH_STATS,
-            new ExternalOptimizerContext(registry())
+            new ExternalOptimizerContext(registry(), false)
         );
     }
 

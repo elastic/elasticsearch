@@ -27,7 +27,6 @@ import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.Gre
 import org.elasticsearch.xpack.esql.optimizer.AbstractLogicalPlanOptimizerTests;
 import org.elasticsearch.xpack.esql.optimizer.LocalLogicalOptimizerContext;
 import org.elasticsearch.xpack.esql.optimizer.LocalLogicalPlanOptimizer;
-import org.elasticsearch.xpack.esql.optimizer.LogicalPlanOptimizer;
 import org.elasticsearch.xpack.esql.plan.logical.AbstractNestedExpand;
 import org.elasticsearch.xpack.esql.plan.logical.DatasetNestedExpand;
 import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
@@ -389,7 +388,7 @@ public class NestedExpandOptimizerTests extends AbstractLogicalPlanOptimizerTest
         assertThat(as(expand.child(), Limit.class).limit().fold(FoldContext.small()), equalTo(1));
     }
 
-    /** The refusal of datasets is the one error shown for the command, so this asks the check itself. */
+    /** The query also lists the unbounded sort as a problem of its own, so this asks the check itself. */
     public void testDatasetUnboundedSortBefore() {
         LogicalPlan plan = datasetPlan("FROM ds | SORT id | NESTED_EXPAND items | WHERE items.qty > 1 | LIMIT 10");
         Failures failures = new Failures();
@@ -492,12 +491,7 @@ public class NestedExpandOptimizerTests extends AbstractLogicalPlanOptimizerTest
 
     /** Verification refuses the plan, so this leaves it out. */
     private LogicalPlan datasetPlan(String query) {
-        LogicalPlan analyzed = analyzeDataset(query);
-        return new LogicalPlanOptimizer(logicalOptimizerCtx) {
-            LogicalPlan withoutVerification() {
-                return execute(analyzed);
-            }
-        }.withoutVerification();
+        return optimizeWithoutVerification(logicalOptimizerCtx, analyzeDataset(query));
     }
 
     private static AbstractNestedExpand expand(LogicalPlan plan) {

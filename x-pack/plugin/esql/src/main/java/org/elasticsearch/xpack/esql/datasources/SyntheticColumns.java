@@ -7,6 +7,7 @@
 
 package org.elasticsearch.xpack.esql.datasources;
 
+import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.MetadataAttribute;
 import org.elasticsearch.xpack.esql.core.expression.Nullability;
 import org.elasticsearch.xpack.esql.core.tree.Source;
@@ -104,6 +105,14 @@ public final class SyntheticColumns {
     /** The {@link Kind} matching {@code name}, or {@code null} when {@code name} is not synthetic. */
     public static Kind kindOf(String name) {
         return BY_NAME.get(name);
+    }
+
+    /**
+     * True when {@code attribute} is the synthetic row-position column that the optimizer adds to a scan. Every reader emits
+     * this column after the scan's other file columns.
+     */
+    public static boolean isRowPosition(Attribute attribute) {
+        return attribute instanceof MetadataAttribute m && m.synthetic() && ColumnExtractor.ROW_POSITION_COLUMN.equals(attribute.name());
     }
 
     /**

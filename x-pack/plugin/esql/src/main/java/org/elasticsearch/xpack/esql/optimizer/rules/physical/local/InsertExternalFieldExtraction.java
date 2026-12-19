@@ -23,6 +23,7 @@ import org.elasticsearch.xpack.esql.optimizer.ExternalOptimizerContext;
 import org.elasticsearch.xpack.esql.optimizer.LocalPhysicalOptimizerContext;
 import org.elasticsearch.xpack.esql.optimizer.PhysicalOptimizerRules;
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.OptimizerRules;
+import org.elasticsearch.xpack.esql.plan.physical.DatasetNestedExpandExec;
 import org.elasticsearch.xpack.esql.plan.physical.ExternalFieldExtractExec;
 import org.elasticsearch.xpack.esql.plan.physical.ExternalSourceExec;
 import org.elasticsearch.xpack.esql.plan.physical.PhysicalPlan;
@@ -256,8 +257,13 @@ public class InsertExternalFieldExtraction extends PhysicalOptimizerRules.Parame
     static ExternalSourceExec findExternalSource(PhysicalPlan start) {
         PhysicalPlan p = start;
         while (true) {
+            // A scan that expands a column cannot read a column late; its constructor refuses it
             if (p instanceof ExternalSourceExec es) {
-                return es;
+                return es.expandedColumns().isEmpty() ? es : null;
+            }
+            // The scan below may still be made to expand the column
+            if (p instanceof DatasetNestedExpandExec) {
+                return null;
             }
             if (p instanceof UnaryExec u) {
                 p = u.child();

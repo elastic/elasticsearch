@@ -527,6 +527,21 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
         this.pruningConditions = Objects.requireNonNull(pruningConditions);
         this.expandedColumns = List.copyOf(expandedColumns);
         ExpandedColumns.check(this.expandedColumns, attributes, this.declaredReadSpec.renames());
+        // Each refuses a planner mistake, whichever rule ran first. A scan that expands gives the reader no filter on the
+        // column or an element field, nor a filter without its expressions, which cannot then be checked. It answers nothing
+        // from footer statistics, which count file rows, not elements, and reads no column late.
+        ExpandedColumns.checkNoFilterOnExpanded(this.expandedColumns, this.pushedExpressions, this.declaredReadSpec.renames());
+        if (this.expandedColumns.isEmpty() == false && pushedFilter != null && this.pushedExpressions.isEmpty()) {
+            throw new IllegalStateException(
+                "a scan that expands " + expandedColumnNames() + " cannot give the reader a filter without its expressions"
+            );
+        }
+        if (this.expandedColumns.isEmpty() == false && answersFromFileStatistics(matchInitialPage, listingContinuation)) {
+            throw new IllegalStateException("a scan that expands " + expandedColumnNames() + " cannot answer from file statistics");
+        }
+        if (this.expandedColumns.isEmpty() == false && deferredExtraction) {
+            throw new IllegalStateException("a scan that expands " + expandedColumnNames() + " cannot read a column late");
+        }
     }
 
     /**
@@ -640,7 +655,7 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
 
     @Override
     public void writeTo(StreamOutput out) throws IOException {
-        if (expandedColumns.isEmpty() == false) {
+        if (rowsAreElements()) {
             // The wire format has no slot for the columns to expand. The receiving node would read one row per file row.
             throw new IllegalStateException("a scan that expands " + expandedColumnNames() + " cannot be sent to another node");
         }
@@ -842,6 +857,21 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
     @Nullable
     public LocalSupplier matchInitialPage() {
         return matchInitialPage;
+    }
+
+    /**
+     * True when splits are answered from footer statistics rather than read: through {@link #matchInitialPage()}, or through
+     * the paged fold of {@link ListingContinuation#pagedStatsFoldSpec()}.
+     */
+    public boolean answersFromFileStatistics() {
+        return answersFromFileStatistics(matchInitialPage, listingContinuation);
+    }
+
+    private static boolean answersFromFileStatistics(
+        @Nullable LocalSupplier matchInitialPage,
+        @Nullable ListingContinuation listingContinuation
+    ) {
+        return matchInitialPage != null || (listingContinuation != null && listingContinuation.pagedStatsFoldSpec() != null);
     }
 
     /**
@@ -1071,6 +1101,10 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
         );
     }
 
+    /**
+     * A copy with {@code newFilter} and no expressions, so a filter never keeps the expressions of the one it replaces. To
+     * keep the expressions it was built from, use {@link #withPushedFilterAndExpressions}.
+     */
     public ExternalSourceExec withPushedFilter(Object newFilter) {
         return new ExternalSourceExec(
             source(),
@@ -1080,7 +1114,7 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
             config,
             sourceMetadata,
             newFilter,
-            pushedExpressions,
+            List.of(),
             pushedLimit,
             pushedTopN,
             estimatedRowSize,
@@ -1440,16 +1474,25 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
         return expandedColumns;
     }
 
+    /**
+     * True when this scan gives one row per element of a list it expands, not one row per file row. A rule that counts rows,
+     * reads them from file statistics or reads columns by file row asks this first.
+     */
+    public boolean rowsAreElements() {
+        return ExpandedColumns.rowsAreElements(expandedColumns);
+    }
+
     private List<String> expandedColumnNames() {
         return expandedColumns.stream().map(DatasetField::name).toList();
     }
 
     /**
-     * True when the column's name in the file is below a column this scan expands, such as {@code items.qty} under
-     * {@code items}. Such a column is not a column of the file. See {@link ExpandedColumns#isBelow}.
+     * True when the column's name in the file is a column this scan expands, or is below one, such as {@code items} or
+     * {@code items.qty} under {@code items}. The scan returns neither as the file holds it. See
+     * {@link ExpandedColumns#isExpandedOrBelow}.
      */
-    public boolean isBelowExpandedColumns(String columnName) {
-        return ExpandedColumns.isBelow(expandedColumns, columnName, declaredReadSpec.renames());
+    public boolean isExpandedColumnOrBelow(String columnName) {
+        return ExpandedColumns.isExpandedOrBelow(expandedColumns, columnName, declaredReadSpec.renames());
     }
 
     /** A copy of this scan that expands {@code newExpandedColumns}. The constructor checks them against the scan. */

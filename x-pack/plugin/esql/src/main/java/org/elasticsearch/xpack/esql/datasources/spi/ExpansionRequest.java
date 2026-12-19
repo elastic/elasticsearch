@@ -9,6 +9,7 @@ package org.elasticsearch.xpack.esql.datasources.spi;
 
 import java.util.Collection;
 import java.util.Collections;
+import java.util.List;
 import java.util.SortedMap;
 import java.util.TreeMap;
 
@@ -38,13 +39,27 @@ public final class ExpansionRequest {
             if (fields.size() > 1) {
                 throw new IllegalArgumentException("cannot expand [" + list.name() + "]: more than one field has the path [" + name + "]");
             }
-            DatasetField child = fields.getFirst();
-            if (child.kind() != DatasetField.Kind.VALUE) {
+            if (canRead(fields) == false) {
                 throw new IllegalArgumentException("cannot expand [" + list.name() + "]: [" + name + "] is a list or a map");
             }
-            children.put(name, child.withName(name));
+            children.put(name, fields.getFirst().withName(name));
         });
         return new ExpansionRequest(list.name(), children);
+    }
+
+    /**
+     * Returns {@code list} with only the children {@link #of} accepts: values reached through structs, such as
+     * {@code meta.code}, whose path no other field shares. A list or a map inside the element, or a path two fields share, is
+     * left out, because no reader can read it from an element.
+     */
+    public static DatasetField readable(DatasetField list) {
+        SortedMap<String, List<DatasetField>> children = list.childFields();
+        return list.withChildFields(path -> canRead(children.get(path)));
+    }
+
+    /** Whether a reader can read the fields at one path of an element: a single value. */
+    private static boolean canRead(List<DatasetField> fields) {
+        return fields.size() == 1 && fields.getFirst().kind() == DatasetField.Kind.VALUE;
     }
 
     /**
@@ -87,6 +102,11 @@ public final class ExpansionRequest {
      * so nothing outside the expanding read can answer for it, not even a column of the file that has that name.
      */
     public boolean covers(String name) {
+        return covers(column, name);
+    }
+
+    /** Whether {@code name} is the list named {@code column} or a name below it. The planner asks the same question as the reader. */
+    public static boolean covers(String column, String name) {
         return name.equals(column) || name.startsWith(column + ".");
     }
 }

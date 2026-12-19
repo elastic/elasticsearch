@@ -8,6 +8,7 @@
 package org.elasticsearch.xpack.esql.datasources;
 
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
+import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.ExpansionRequest;
 
@@ -37,15 +38,39 @@ public final class ExpandedColumns {
     private ExpandedColumns() {}
 
     /**
-     * True when the column's name in the file starts with the name of a column to expand, such as {@code items.qty} under
-     * {@code items}. {@code renames} gives the name in the file. The match is wide on purpose: a top-level file column whose
-     * name happens to start with {@code items.} matches too. A scan cannot read such a column, since {@link #check} refuses
-     * it. So among a scan's own columns this is true exactly for the element fields.
+     * True when a read that expands {@code expandedColumns} gives one row per element, not one row per file row. The scan and
+     * the read context both answer through this. The planner gives the context the scan's columns to expand, so for one read
+     * the two give the same answer.
      */
-    public static boolean isBelow(List<DatasetField> expandedColumns, String columnName, Map<String, String> renames) {
+    public static boolean rowsAreElements(List<DatasetField> expandedColumns) {
+        return expandedColumns.isEmpty() == false;
+    }
+
+    /**
+     * True when the column's name in the file is a column to expand, or starts with one, such as {@code items} or
+     * {@code items.qty} under {@code items}. {@code renames} gives the name in the file. The match is wide on purpose: a
+     * top-level file column whose name happens to start with {@code items.} matches too. A scan cannot read such a column,
+     * nor the column to expand itself, since {@link #check} refuses both. So among a scan's own columns this is true exactly
+     * for the element fields.
+     */
+    public static boolean isExpandedOrBelow(List<DatasetField> expandedColumns, String columnName, Map<String, String> renames) {
         if (expandedColumns.isEmpty()) {
             return false;
         }
+        String nameInFile = PhysicalNames.translate(columnName, renames);
+        for (DatasetField expanded : expandedColumns) {
+            if (ExpansionRequest.covers(expanded.name(), nameInFile)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * True when the column's name in the file starts with the name of a column to expand and a dot, such as {@code items.qty}
+     * under {@code items}. Unlike {@link #isExpandedOrBelow}, the column to expand itself does not match.
+     */
+    public static boolean isBelow(List<DatasetField> expandedColumns, String columnName, Map<String, String> renames) {
         String nameInFile = PhysicalNames.translate(columnName, renames);
         for (DatasetField expanded : expandedColumns) {
             if (isBelow(expanded, nameInFile)) {
@@ -79,10 +104,33 @@ public final class ExpandedColumns {
     }
 
     /**
+     * Fails when a filter given to the reader reads a column to expand or an element field. This guards against a planner
+     * mistake: a rule that pushes such a filter into a scan that expands, or that moves an expansion into a scan that already
+     * has such a filter. For example, a scan that expands {@code items} cannot give the reader the filter
+     * {@code items.qty > 5}, nor {@code items IS NOT NULL}. The reader matches a filter against the file's rows, and the scan
+     * returns element rows.
+     *
+     * @throws IllegalStateException when {@code pushed} has such a filter
+     */
+    public static void checkNoFilterOnExpanded(List<DatasetField> expandedColumns, List<Expression> pushed, Map<String, String> renames) {
+        if (expandedColumns.isEmpty()) {
+            return;
+        }
+        for (Expression filter : pushed) {
+            if (filter.references().stream().anyMatch(a -> isExpandedOrBelow(expandedColumns, a.name(), renames))) {
+                throw new IllegalStateException(
+                    "a scan that expands " + names(expandedColumns) + " cannot give the reader the filter [" + filter + "]"
+                );
+            }
+        }
+    }
+
+    /**
      * Fails when the columns to expand do not fit the scan's columns. Each column to expand must be a list of structs that
      * {@link ExpansionRequest#of} accepts, so the reader can be asked for it: each element field it reads is a value, not a
      * list or a map, and no two have one path. Each element field it reads needs a scan column. The scan cannot also read
      * the column to expand itself as a column.
+     * Each element field's column has the field's type.
      * No column is expanded twice, and none lies below another, such as {@code items.sub} below {@code items}. No query asks
      * for those last two.
      * <p>
@@ -138,6 +186,20 @@ public final class ExpandedColumns {
         }
         for (Attribute column : columns) {
             String nameInFile = PhysicalNames.translate(column.name(), renames);
+            DatasetField field = request.children().get(nameInFile);
+            if (field != null && column.dataType() != field.dataType()) {
+                throw new IllegalStateException(
+                    "a scan that expands ["
+                        + expanded.name()
+                        + "] cannot read ["
+                        + column.name()
+                        + "] as ["
+                        + column.dataType().typeName()
+                        + "], the field is ["
+                        + field.dataType().typeName()
+                        + "]"
+                );
+            }
             if (isBelow(expanded, nameInFile) && request.children().containsKey(nameInFile) == false) {
                 String read = nameInFile.equals(column.name())
                     ? "[" + column.name() + "],"
@@ -147,5 +209,9 @@ public final class ExpandedColumns {
                 );
             }
         }
+    }
+
+    private static List<String> names(List<DatasetField> expandedColumns) {
+        return expandedColumns.stream().map(DatasetField::name).toList();
     }
 }

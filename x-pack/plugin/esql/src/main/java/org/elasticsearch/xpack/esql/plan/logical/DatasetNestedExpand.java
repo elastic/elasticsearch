@@ -11,13 +11,13 @@ import org.elasticsearch.TransportVersion;
 import org.elasticsearch.common.io.stream.NamedWriteableRegistry;
 import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.io.stream.StreamOutput;
-import org.elasticsearch.xpack.esql.capabilities.PostOptimizationVerificationAware;
 import org.elasticsearch.xpack.esql.common.Failures;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.AttributeSet;
 import org.elasticsearch.xpack.esql.core.expression.DatasetNestedAttribute;
 import org.elasticsearch.xpack.esql.core.tree.NodeInfo;
 import org.elasticsearch.xpack.esql.core.tree.Source;
+import org.elasticsearch.xpack.esql.datasources.DatasetExpansionChain;
 import org.elasticsearch.xpack.esql.datasources.DatasetFieldSerialization;
 import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.io.stream.PlanStreamInput;
@@ -27,13 +27,15 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
 
-import static org.elasticsearch.xpack.esql.common.Failure.fail;
-
 /**
  * {@code NESTED_EXPAND} of a dataset's list of structs, whose objects are the elements of a list in the parent row. It reads
- * that list's column and replaces it.
+ * that list's column and replaces it. Only a scan that expands the column reads the elements, so the expansion has to move
+ * into the dataset's scan. For now the coordinator refuses every dataset expansion left in the optimized plan:
+ * {@link #checkCanMoveIntoScan} adds a failure for each one, saying why it could not move into the scan when there is a
+ * reason, and that it is not supported yet otherwise. An expansion the optimizer removes, as over {@code WHERE false} or
+ * under {@code LIMIT 0}, is not refused, and the query returns no rows.
  */
-public final class DatasetNestedExpand extends AbstractNestedExpand implements PostOptimizationVerificationAware {
+public final class DatasetNestedExpand extends AbstractNestedExpand {
     public static final TransportVersion VERSION = TransportVersion.fromName("esql_dataset_nested_expand");
     public static final NamedWriteableRegistry.Entry ENTRY = new NamedWriteableRegistry.Entry(
         LogicalPlan.class,
@@ -54,7 +56,7 @@ public final class DatasetNestedExpand extends AbstractNestedExpand implements P
         this.column = column;
     }
 
-    /** The list whose elements become the rows. */
+    /** The column to expand, a list of structs whose elements become the rows. */
     public DatasetNestedAttribute column() {
         return column;
     }
@@ -89,10 +91,16 @@ public final class DatasetNestedExpand extends AbstractNestedExpand implements P
         return attribute.semanticEquals(column);
     }
 
-    /** No operator reads the elements of a list yet. */
-    @Override
-    public void postOptimizationVerification(Failures failures) {
-        failures.add(fail(this, "NESTED_EXPAND is not supported on a dataset yet: [{}]", sourceText()));
+    /**
+     * Refuses every expansion of a dataset's column in {@code plan}, the optimized plan. When something in the plan keeps an
+     * expansion from moving into the dataset's scan, the failure says why. Otherwise it says that dataset expansion is not
+     * supported yet.
+     * <p>
+     * The rows the query needs come from a limit just above each expansion, so this checks the whole plan, not one node. It
+     * runs only on the coordinator: a data node's plan is the coordinator's plan, optimized again.
+     */
+    public static void checkCanMoveIntoScan(LogicalPlan plan, Failures failures) {
+        DatasetExpansionChain.checkCanMoveIntoScan(plan, failures);
     }
 
     /**

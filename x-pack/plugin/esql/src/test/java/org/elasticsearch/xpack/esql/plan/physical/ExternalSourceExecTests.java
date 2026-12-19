@@ -9,8 +9,11 @@ package org.elasticsearch.xpack.esql.plan.physical;
 
 import org.elasticsearch.common.io.stream.BytesStreamOutput;
 import org.elasticsearch.common.settings.SecureString;
+import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
+import org.elasticsearch.xpack.esql.core.expression.AttributeSet;
+import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.Literal;
 import org.elasticsearch.xpack.esql.core.expression.MetadataAttribute;
@@ -18,9 +21,20 @@ import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.EsField;
 import org.elasticsearch.xpack.esql.datasources.DeclaredReadSpec;
+import org.elasticsearch.xpack.esql.datasources.ExpandedColumns;
+import org.elasticsearch.xpack.esql.datasources.ListingContinuation;
+import org.elasticsearch.xpack.esql.datasources.PagedStatsFoldSpec;
+import org.elasticsearch.xpack.esql.datasources.PartitionMetadata;
 import org.elasticsearch.xpack.esql.datasources.spi.ColumnExtractor;
 import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.ExpansionRequest;
+import org.elasticsearch.xpack.esql.datasources.spi.FileList;
+import org.elasticsearch.xpack.esql.datasources.spi.ListingResume;
+import org.elasticsearch.xpack.esql.datasources.spi.SimpleSourceMetadata;
+import org.elasticsearch.xpack.esql.datasources.spi.SplitDiscoveryContext;
+import org.elasticsearch.xpack.esql.expression.function.aggregate.Count;
+import org.elasticsearch.xpack.esql.expression.predicate.nulls.IsNotNull;
+import org.elasticsearch.xpack.esql.plan.logical.local.LocalSupplier;
 
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
@@ -159,8 +173,11 @@ public class ExternalSourceExecTests extends ESTestCase {
         copies.put("withSchemaMap", e -> e.withSchemaMap(Map.of()));
         copies.put("withPagedListing", e -> e.withPagedListing(true));
         copies.put("withListingContinuation", e -> e.withListingContinuation(null));
-        copies.put("withPushedFilter", e -> e.withPushedFilter("filter"));
-        copies.put("withPushedFilterAndExpressions", e -> e.withPushedFilterAndExpressions("filter", List.of()));
+        copies.put("withPushedFilter", e -> e.withPushedFilter(null));
+        copies.put(
+            "withPushedFilterAndExpressions",
+            e -> e.withPushedFilterAndExpressions("filter", List.of(new IsNotNull(Source.EMPTY, field("id", DataType.LONG))))
+        );
         copies.put("withPushedLimit", e -> e.withPushedLimit(5));
         copies.put("withAttributes", e -> e.withAttributes(List.of()));
         copies.put("withPushedTopN", e -> e.withPushedTopN(null));
@@ -178,6 +195,12 @@ public class ExternalSourceExecTests extends ESTestCase {
     public void testEveryCopyKeepsTheExpandedColumns() {
         ExternalSourceExec scan = plainScan().withExpandedColumns(List.of(ITEMS));
         copies().forEach((name, copy) -> {
+            if (name.equals("withDeferredExtraction")) {
+                // Refused only because the copy kept the columns to expand
+                IllegalStateException e = expectThrows(IllegalStateException.class, () -> copy.apply(scan));
+                assertEquals("a scan that expands [items] cannot read a column late", e.getMessage());
+                return;
+            }
             List<DatasetField> copied = copy.apply(scan).expandedColumns();
             if (name.equals("withAttributes")) {
                 // The copy drops the items.qty column, so the element loses qty
@@ -324,15 +347,22 @@ public class ExternalSourceExecTests extends ESTestCase {
         assertEquals(List.of(ITEMS, TAGS), scan.withExpandedColumns(List.of(ITEMS, TAGS)).expandedColumns());
         ExternalSourceExec expanding = scan.withExpandedColumns(List.of(TAGS, ITEMS));
         assertEquals(List.of(TAGS, ITEMS), expanding.expandedColumns());
-        assertTrue(expanding.isBelowExpandedColumns("items.qty"));
-        assertTrue(expanding.isBelowExpandedColumns("tags.code"));
-        assertFalse(expanding.isBelowExpandedColumns("id"));
+        assertTrue(expanding.isExpandedColumnOrBelow("items.qty"));
+        assertTrue(expanding.isExpandedColumnOrBelow("tags.code"));
+        assertFalse(expanding.isExpandedColumnOrBelow("id"));
         assertThat(expanding.nodeString(), containsString("[expand=tags][expand=items]"));
 
         ExternalSourceExec withoutQty = expanding.withAttributes(List.of(field("id", DataType.LONG), field("tags.code", DataType.KEYWORD)));
         assertEquals(List.of(TAGS, ITEMS.withChildFields(path -> false)), withoutQty.expandedColumns());
         ExternalSourceExec withoutCode = expanding.withAttributes(List.of(field("items.qty", DataType.LONG)));
         assertEquals(List.of(TAGS.withChildFields(path -> false), ITEMS), withoutCode.expandedColumns());
+
+        Expression onCode = new IsNotNull(Source.EMPTY, field("tags.code", DataType.KEYWORD));
+        IllegalStateException e = expectThrows(
+            IllegalStateException.class,
+            () -> expanding.withPushedFilterAndExpressions("filter", List.of(onCode))
+        );
+        assertThat(e.getMessage(), containsString("a scan that expands [tags, items] cannot give the reader the filter"));
     }
 
     /**
@@ -437,6 +467,93 @@ public class ExternalSourceExecTests extends ESTestCase {
         assertEquals(Set.of("qty"), narrowed.expandedColumns().getFirst().element().children().keySet());
     }
 
+    /**
+     * A scan refuses a planner mistake that moves an expansion where it cannot apply. One is a filter on the column to expand
+     * or on an element field, such as {@code items} or {@code items.qty}, given to the reader. Another is a filter given
+     * without its expressions, whose columns cannot be checked. Another is an answer from file statistics, through a page or
+     * through the paged fold. The last is a column read late.
+     */
+    public void testExpandedColumnsRefuseWhatWasPushedBefore() {
+        Expression onQty = new IsNotNull(Source.EMPTY, field("items.qty", DataType.LONG));
+        Expression onId = new IsNotNull(Source.EMPTY, field("id", DataType.LONG));
+        ExternalSourceExec filtered = plainScan().withPushedFilterAndExpressions("filter", List.of(onId, onQty));
+        IllegalStateException e = expectThrows(IllegalStateException.class, () -> filtered.withExpandedColumns(List.of(ITEMS)));
+        assertThat(e.getMessage(), containsString("a scan that expands [items] cannot give the reader the filter"));
+        ExternalSourceExec expanding = plainScan().withExpandedColumns(List.of(ITEMS));
+        e = expectThrows(IllegalStateException.class, () -> expanding.withPushedFilterAndExpressions("filter", List.of(onQty)));
+        assertThat(e.getMessage(), containsString("a scan that expands [items] cannot give the reader the filter"));
+        // A filter on a file column, such as id, still goes to the reader
+        assertEquals(List.of(ITEMS), expanding.withPushedFilterAndExpressions("filter", List.of(onId)).expandedColumns());
+
+        // A filter on the column to expand itself, also under another name, is refused in either order
+        Expression onItems = new IsNotNull(Source.EMPTY, field("items", DataType.UNSUPPORTED));
+        Expression onBasket = new IsNotNull(Source.EMPTY, field("basket", DataType.UNSUPPORTED));
+        e = expectThrows(IllegalStateException.class, () -> expanding.withPushedFilterAndExpressions("filter", List.of(onItems)));
+        assertThat(e.getMessage(), containsString("a scan that expands [items] cannot give the reader the filter"));
+        ExternalSourceExec onItemsFiltered = plainScan().withPushedFilterAndExpressions("filter", List.of(onItems));
+        e = expectThrows(IllegalStateException.class, () -> onItemsFiltered.withExpandedColumns(List.of(ITEMS)));
+        assertThat(e.getMessage(), containsString("a scan that expands [items] cannot give the reader the filter"));
+        ExternalSourceExec renamed = expanding.withDeclaredReadSpec(DeclaredReadSpec.of(Map.of("basket", "items")));
+        e = expectThrows(IllegalStateException.class, () -> renamed.withPushedFilterAndExpressions("filter", List.of(onBasket)));
+        assertThat(e.getMessage(), containsString("a scan that expands [items] cannot give the reader the filter"));
+
+        // A filter without its expressions cannot be checked, so it is refused in either order
+        e = expectThrows(IllegalStateException.class, () -> expanding.withPushedFilterAndExpressions("filter", List.of()));
+        assertEquals("a scan that expands [items] cannot give the reader a filter without its expressions", e.getMessage());
+        e = expectThrows(IllegalStateException.class, () -> expanding.withPushedFilter("filter"));
+        assertEquals("a scan that expands [items] cannot give the reader a filter without its expressions", e.getMessage());
+        ExternalSourceExec untracked = plainScan().withPushedFilter("filter");
+        e = expectThrows(IllegalStateException.class, () -> untracked.withExpandedColumns(List.of(ITEMS)));
+        assertEquals("a scan that expands [items] cannot give the reader a filter without its expressions", e.getMessage());
+
+        ExternalSourceExec folded = plainScan().withMatchInitialPage(LocalSupplier.of(new Page(0)));
+        e = expectThrows(IllegalStateException.class, () -> folded.withExpandedColumns(List.of(ITEMS)));
+        assertEquals("a scan that expands [items] cannot answer from file statistics", e.getMessage());
+        ExternalSourceExec pagedFold = plainScan().withListingContinuation(pagedStatsFold());
+        e = expectThrows(IllegalStateException.class, () -> pagedFold.withExpandedColumns(List.of(ITEMS)));
+        assertEquals("a scan that expands [items] cannot answer from file statistics", e.getMessage());
+        e = expectThrows(IllegalStateException.class, () -> expanding.withListingContinuation(pagedStatsFold()));
+        assertEquals("a scan that expands [items] cannot answer from file statistics", e.getMessage());
+
+        ExternalSourceExec deferred = plainScan().withDeferredExtraction();
+        e = expectThrows(IllegalStateException.class, () -> deferred.withExpandedColumns(List.of(ITEMS)));
+        assertEquals("a scan that expands [items] cannot read a column late", e.getMessage());
+        e = expectThrows(IllegalStateException.class, expanding::withDeferredExtraction);
+        assertEquals("a scan that expands [items] cannot read a column late", e.getMessage());
+    }
+
+    /** Replacing a filter drops the expressions of the one it replaces, which no longer describe what the reader gets. */
+    public void testReplacingTheFilterDropsItsExpressions() {
+        Expression onId = new IsNotNull(Source.EMPTY, field("id", DataType.LONG));
+        ExternalSourceExec filtered = plainScan().withPushedFilterAndExpressions("filter on id", List.of(onId));
+        ExternalSourceExec replaced = filtered.withPushedFilter("another filter");
+        assertEquals("another filter", replaced.pushedFilter());
+        assertEquals(List.of(), replaced.pushedExpressions());
+
+        ExternalSourceExec expanding = filtered.withExpandedColumns(List.of(ITEMS));
+        IllegalStateException e = expectThrows(IllegalStateException.class, () -> expanding.withPushedFilter("on items.qty"));
+        assertEquals("a scan that expands [items] cannot give the reader a filter without its expressions", e.getMessage());
+    }
+
+    /** A continuation whose splits are answered from footer statistics, as for {@code STATS COUNT(*)}. */
+    private static ListingContinuation pagedStatsFold() {
+        SplitDiscoveryContext seed = new SplitDiscoveryContext(
+            new SimpleSourceMetadata(List.of(), "parquet", "s3://bucket/*.parquet"),
+            FileList.EMPTY,
+            Map.of(),
+            PartitionMetadata.EMPTY,
+            List.of()
+        ).withPagedListing(true);
+        PagedStatsFoldSpec foldSpec = new PagedStatsFoldSpec(
+            List.of(new Count(Source.EMPTY, Literal.keyword(Source.EMPTY, "*"))),
+            List.of(DataType.LONG),
+            true,
+            Set.of(),
+            AttributeSet.EMPTY
+        );
+        return new ListingContinuation(seed, new ListingResume("token", 1, 1)).withPagedStatsFoldSpec(foldSpec);
+    }
+
     public void testExpandedColumnsInEqualityAndNodeString() {
         ExternalSourceExec plain = plainScan();
         ExternalSourceExec expanding = plain.withExpandedColumns(List.of(ITEMS));
@@ -449,27 +566,62 @@ public class ExternalSourceExecTests extends ESTestCase {
         assertEquals(List.of(), plain.expandedColumns());
     }
 
+    /** The scan's rows are elements exactly when it expands a column. */
+    public void testRowsAreElementsWhenTheScanExpands() {
+        ExternalSourceExec plain = plainScan();
+        assertFalse(plain.rowsAreElements());
+        assertTrue(plain.withExpandedColumns(List.of(ITEMS)).rowsAreElements());
+        assertFalse(plain.withExpandedColumns(List.of(ITEMS)).withExpandedColumns(List.of()).rowsAreElements());
+    }
+
     public void testScanWithExpandedColumnsIsNotSerialized() {
         ExternalSourceExec expanding = plainScan().withExpandedColumns(List.of(ITEMS));
         IllegalStateException e = expectThrows(IllegalStateException.class, () -> expanding.writeTo(new BytesStreamOutput()));
         assertEquals("a scan that expands [items] cannot be sent to another node", e.getMessage());
     }
 
-    public void testIsBelowExpandedColumns() {
+    /** Only a name below a column to expand is below it; the column itself is not. */
+    public void testIsBelowLeavesOutTheColumnItself() {
+        assertTrue(ExpandedColumns.isBelow(List.of(ITEMS), "items.qty", Map.of()));
+        assertFalse(ExpandedColumns.isBelow(List.of(ITEMS), "items", Map.of()));
+        assertFalse(ExpandedColumns.isBelow(List.of(ITEMS), "items_total", Map.of()));
+        assertTrue("by its name in the file", ExpandedColumns.isBelow(List.of(ITEMS), "basket.qty", Map.of("basket.qty", "items.qty")));
+    }
+
+    public void testIsExpandedColumnOrBelow() {
         ExternalSourceExec expanding = plainScan().withExpandedColumns(List.of(ITEMS));
-        assertTrue(expanding.isBelowExpandedColumns("items.qty"));
-        assertTrue("also when it was not requested", expanding.isBelowExpandedColumns("items.sku"));
-        assertFalse(expanding.isBelowExpandedColumns("id"));
-        assertFalse(expanding.isBelowExpandedColumns("items_total"));
-        assertFalse("the column itself", expanding.isBelowExpandedColumns("items"));
-        assertTrue(expanding.isBelowExpandedColumns("items.size.width"));
-        assertFalse(plainScan().isBelowExpandedColumns("items.qty"));
+        assertTrue(expanding.isExpandedColumnOrBelow("items.qty"));
+        assertTrue("also when it was not requested", expanding.isExpandedColumnOrBelow("items.sku"));
+        assertFalse(expanding.isExpandedColumnOrBelow("id"));
+        assertFalse(expanding.isExpandedColumnOrBelow("items_total"));
+        assertTrue("the column itself", expanding.isExpandedColumnOrBelow("items"));
+        assertTrue(expanding.isExpandedColumnOrBelow("items.size.width"));
+        assertFalse(plainScan().isExpandedColumnOrBelow("items.qty"));
 
         ExternalSourceExec insideStruct = plainScan().withAttributes(List.of(field("order.items.qty", DataType.LONG)))
             .withExpandedColumns(List.of(ITEMS.withName("order.items")));
-        assertTrue(insideStruct.isBelowExpandedColumns("order.items.qty"));
-        assertFalse(insideStruct.isBelowExpandedColumns("order.id"));
-        assertFalse(insideStruct.isBelowExpandedColumns("items.qty"));
+        assertTrue(insideStruct.isExpandedColumnOrBelow("order.items.qty"));
+        assertTrue(insideStruct.isExpandedColumnOrBelow("order.items"));
+        assertFalse(insideStruct.isExpandedColumnOrBelow("order"));
+        assertFalse(insideStruct.isExpandedColumnOrBelow("order.id"));
+        assertFalse(insideStruct.isExpandedColumnOrBelow("items.qty"));
+    }
+
+    /** An element field's column has the field's type. */
+    public void testElementColumnsHaveTheFieldsType() {
+        ExternalSourceExec wrongType = new ExternalSourceExec(
+            Source.EMPTY,
+            "s3://bucket/file.parquet",
+            "parquet",
+            List.of(field("id", DataType.LONG), field("items.qty", DataType.KEYWORD)),
+            Map.of(),
+            Map.of(),
+            10
+        );
+        IllegalStateException e = expectThrows(IllegalStateException.class, () -> wrongType.withExpandedColumns(List.of(ITEMS)));
+        assertEquals("a scan that expands [items] cannot read [items.qty] as [keyword], the field is [long]", e.getMessage());
+        // With the field's type it is accepted
+        assertEquals(List.of(ITEMS), plainScan().withExpandedColumns(List.of(ITEMS)).expandedColumns());
     }
 
     private static FieldAttribute field(String name, DataType type) {

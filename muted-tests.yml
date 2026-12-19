@@ -453,3 +453,8 @@ tests:
   - :x-pack:plugin:security:internalClusterTest
   method: testThatPluginRealmIsLoadedAndClosed
   issue: https://github.com/elastic/elasticsearch/issues/171141
+- class: org.elasticsearch.xpack.stateless.reshard.StatelessReshardIT
+  tasks:
+  - :x-pack:plugin:stateless:internalClusterTest
+  method: testMultiTermVectorsApiRealtimeGet
+  issue: https://github.com/elastic/elasticsearch/issues/171147

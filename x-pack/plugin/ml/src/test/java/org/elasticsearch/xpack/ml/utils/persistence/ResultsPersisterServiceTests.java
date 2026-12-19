@@ -30,9 +30,11 @@ import org.elasticsearch.cluster.service.ClusterService;
 import org.elasticsearch.cluster.service.MasterService;
 import org.elasticsearch.common.settings.ClusterSettings;
 import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.common.util.concurrent.EsRejectedExecutionException;
 import org.elasticsearch.common.util.concurrent.ThreadContext;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.index.Index;
+import org.elasticsearch.index.IndexingPressure;
 import org.elasticsearch.index.mapper.DocumentParsingException;
 import org.elasticsearch.index.shard.ShardId;
 import org.elasticsearch.indices.IndexClosedException;
@@ -475,6 +477,60 @@ public class ResultsPersisterServiceTests extends ESTestCase {
         assertThat(ex.rejectedDocIds(), containsInAnyOrder("rejected"));
     }
 
+    public void testOversizedSingleDocumentIsNotRetried() {
+        BulkRequest request = new BulkRequest().add(INDEX_REQUEST_SUCCESS);
+        assertPressureRejectionAttempts(request, request.ramBytesUsed() - 1, 0, 1);
+    }
+
+    public void testDocumentAtLimitRetriesAfterTransientPressure() {
+        BulkRequest request = new BulkRequest().add(INDEX_REQUEST_SUCCESS);
+        assertPressureRejectionAttempts(request, request.ramBytesUsed(), 1, 2);
+    }
+
+    public void testOversizedMultiDocumentBulkStillRetries() {
+        BulkRequest request = new BulkRequest().add(INDEX_REQUEST_SUCCESS).add(INDEX_REQUEST_FAILURE);
+        assertPressureRejectionAttempts(request, request.ramBytesUsed() - 1, 0, 2);
+    }
+
+    private void assertPressureRejectionAttempts(BulkRequest request, long limit, long inFlightBytes, int attempts) {
+        Settings settings = Settings.builder().put(IndexingPressure.MAX_COORDINATING_BYTES.getKey(), limit + "b").build();
+        IndexingPressure pressure = new IndexingPressure(settings);
+        try (var ignored = pressure.markCoordinatingOperationStarted(1, inFlightBytes, false)) {
+            EsRejectedExecutionException rejection = expectThrows(
+                EsRejectedExecutionException.class,
+                () -> pressure.markCoordinatingOperationStarted(request.numberOfActions(), request.ramBytesUsed(), false)
+            );
+            assertRejectionAttempts(request, settings, rejection, attempts);
+        }
+    }
+
+    public void testOversizedDocumentRetriesExecutorRejection() {
+        Settings settings = Settings.builder().put(IndexingPressure.MAX_COORDINATING_BYTES.getKey(), "1b").build();
+        BulkRequest request = new BulkRequest().add(INDEX_REQUEST_SUCCESS);
+        assertRejectionAttempts(request, settings, new EsRejectedExecutionException("queue full", false), 2);
+    }
+
+    public void testExecutorShutdownIsNotRetried() {
+        BulkRequest request = new BulkRequest().add(INDEX_REQUEST_SUCCESS);
+        assertRejectionAttempts(request, Settings.EMPTY, new EsRejectedExecutionException("shutdown", true), 1);
+    }
+
+    private void assertRejectionAttempts(BulkRequest request, Settings settings, EsRejectedExecutionException rejection, int attempts) {
+        ResultsPersisterService service = buildResultsPersisterService(originSettingClient, settings);
+        service.setMaxFailureRetries(1);
+        BulkResponse success = new BulkResponse(new BulkItemResponse[] { BULK_ITEM_RESPONSE_SUCCESS }, 0L);
+        doAnswer(withFailure(rejection)).doAnswer(withResponse(success)).when(client).execute(eq(TransportBulkAction.TYPE), any(), any());
+
+        List<String> messages = new ArrayList<>();
+        if (attempts == 1) {
+            expectThrows(EsRejectedExecutionException.class, () -> service.bulkIndexWithRetry(request, JOB_ID, () -> true, messages::add));
+        } else {
+            assertSame(success, service.bulkIndexWithRetry(request, JOB_ID, () -> true, messages::add));
+        }
+        verify(client, times(attempts)).execute(eq(TransportBulkAction.TYPE), any(), any());
+        assertThat(messages, hasSize(attempts - 1));
+    }
+
     public void testBulkRequestDoesNotRetryWhenSupplierIsFalse() {
         doAnswerWithResponses(
             new BulkResponse(new BulkItemResponse[] { BULK_ITEM_RESPONSE_FAILURE, BULK_ITEM_RESPONSE_SUCCESS }, 0L),
@@ -592,6 +648,10 @@ public class ResultsPersisterServiceTests extends ESTestCase {
     }
 
     public static ResultsPersisterService buildResultsPersisterService(OriginSettingClient client) {
+        return buildResultsPersisterService(client, Settings.EMPTY);
+    }
+
+    private static ResultsPersisterService buildResultsPersisterService(OriginSettingClient client, Settings settings) {
         ThreadPool tp = mock(ThreadPool.class);
         when(tp.getThreadContext()).thenReturn(new ThreadContext(Settings.EMPTY));
         ClusterSettings clusterSettings = new ClusterSettings(
@@ -621,7 +681,7 @@ public class ResultsPersisterServiceTests extends ESTestCase {
             ((Runnable) invocationOnMock.getArguments()[0]).run();
             return null;
         }).when(tp).schedule(any(Runnable.class), any(TimeValue.class), any(Executor.class));
-        return new ResultsPersisterService(tp, client, clusterService, Settings.EMPTY);
+        return new ResultsPersisterService(tp, client, clusterService, settings);
     }
 
 }

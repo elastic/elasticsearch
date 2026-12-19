@@ -28,7 +28,9 @@ import org.elasticsearch.common.settings.Setting;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.CancellableThreads;
 import org.elasticsearch.common.util.concurrent.ConcurrentCollections;
+import org.elasticsearch.common.util.concurrent.EsRejectedExecutionException;
 import org.elasticsearch.core.TimeValue;
+import org.elasticsearch.index.IndexingPressure;
 import org.elasticsearch.index.mapper.DocumentParsingException;
 import org.elasticsearch.index.mapper.MapperParsingException;
 import org.elasticsearch.rest.RestStatus;
@@ -73,6 +75,7 @@ public class ResultsPersisterService {
     private static final int MAX_RETRY_EXPONENT = 24;
 
     private final ThreadPool threadPool;
+    private final long coordinatingLimit;
     private final OriginSettingClient client;
     private final Map<Object, RetryableAction<?>> onGoingRetryableSearchActions = ConcurrentCollections.newConcurrentMap();
     private final Map<Object, RetryableAction<?>> onGoingRetryableBulkActions = ConcurrentCollections.newConcurrentMap();
@@ -84,6 +87,7 @@ public class ResultsPersisterService {
     public ResultsPersisterService(ThreadPool threadPool, OriginSettingClient client, ClusterService clusterService, Settings settings) {
         this.threadPool = threadPool;
         this.client = client;
+        this.coordinatingLimit = IndexingPressure.MAX_COORDINATING_BYTES.get(settings).getBytes();
         this.maxFailureRetries = PERSIST_RESULTS_MAX_RETRIES.get(settings);
         clusterService.getClusterSettings().addSettingsUpdateConsumer(PERSIST_RESULTS_MAX_RETRIES, this::setMaxFailureRetries);
         clusterService.addLifecycleListener(new LifecycleListener() {
@@ -421,6 +425,27 @@ public class ResultsPersisterService {
                 listener
             );
             this.bulkRequestRewriter = bulkRequestRewriter;
+        }
+
+        @Override
+        public boolean shouldRetry(Exception e) {
+            // IndexingPressure and full executor queues share an exception type. Only the former checks the bulk's RAM usage.
+            if (ExceptionsHelper.unwrapCause(e) instanceof EsRejectedExecutionException rejection
+                && rejection.isExecutorShutdown() == false
+                && rejection.getMessage() != null
+                && rejection.getMessage().startsWith("rejected execution of coordinating operation [")) {
+                BulkRequest request = buildRequest();
+                if (request.numberOfActions() == 1 && request.ramBytesUsed() > coordinatingLimit) {
+                    LOGGER.warn(
+                        "[{}] cannot retry single-document bulk of [{}] bytes exceeding the coordinating limit of [{}] bytes",
+                        jobId,
+                        request.ramBytesUsed(),
+                        coordinatingLimit
+                    );
+                    return false;
+                }
+            }
+            return super.shouldRetry(e);
         }
 
         @Override

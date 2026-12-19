@@ -34,7 +34,7 @@ public interface EsqlStreamListener {
      * The stream does not send more pages than the listener requests.
      * The listener owns the page and must release it with {@link Page#releaseBlocks()}.
      */
-    void onNext(Page page);
+    void onNext(StreamedQueryStats stats, Page page);
 
     /**
      * The stream calls this method one time, after the last page.

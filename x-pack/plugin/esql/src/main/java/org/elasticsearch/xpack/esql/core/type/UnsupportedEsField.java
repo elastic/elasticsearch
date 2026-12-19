@@ -94,6 +94,12 @@ public class UnsupportedEsField extends EsField {
         return originalTypes;
     }
 
+    /** The parent of an index's nested objects where a node does not know the nested type yet. */
+    @Override
+    public boolean isCollection() {
+        return originalTypes.contains(DataType.NESTED.esType());
+    }
+
     public String getInherited() {
         return inherited;
     }

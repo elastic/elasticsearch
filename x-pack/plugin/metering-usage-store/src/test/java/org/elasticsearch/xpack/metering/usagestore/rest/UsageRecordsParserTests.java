@@ -5,7 +5,7 @@
  * 2.0.
  */
 
-package org.elasticsearch.xpack.metering.usagestore;
+package org.elasticsearch.xpack.metering.usagestore.rest;
 
 import org.elasticsearch.common.ParsingException;
 import org.elasticsearch.common.Strings;
@@ -14,10 +14,10 @@ import org.elasticsearch.xcontent.XContentBuilder;
 import org.elasticsearch.xcontent.XContentParser;
 import org.elasticsearch.xcontent.XContentParserConfiguration;
 import org.elasticsearch.xcontent.json.JsonXContent;
+import org.elasticsearch.xpack.metering.usagestore.StoreUsageAction;
 
 import java.io.IOException;
 import java.math.BigInteger;
-import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -40,7 +40,7 @@ public class UsageRecordsParserTests extends ESTestCase {
     private static final Instant NOW = Instant.parse("2027-03-10T12:00:00Z");
 
     public void testRequiredFieldsOnly() throws IOException {
-        assertThat(parse(List.of(record("id-1"))), contains(new UsageRecord("workflows", "id-1", NOW, 3)));
+        assertThat(parse(List.of(record("id-1"))), contains(parsed("workflows", "id-1", NOW, 3)));
     }
 
     public void testOptionalFieldsAreDiscarded() throws IOException {
@@ -50,17 +50,16 @@ public class UsageRecordsParserTests extends ESTestCase {
         source(record).put("account", "account-1");
         source(record).put("provider", "aws");
         source(record).put("region", "us-east-1");
-        assertThat(parse(List.of(record)), contains(new UsageRecord("workflows", "id-1", NOW, 3)));
+        assertThat(parse(List.of(record)), contains(parsed("workflows", "id-1", NOW, 3)));
     }
 
-    public void testOptionalFieldsMayBeNull() throws IOException {
-        Map<String, Object> record = record("id-1");
-        usage(record).put("metadata", null);
-        source(record).put("metadata", null);
-        source(record).put("account", null);
-        source(record).put("provider", null);
-        source(record).put("region", null);
-        assertThat(parse(List.of(record)), contains(new UsageRecord("workflows", "id-1", NOW, 3)));
+    /** As by the Usage API: no field is nullable, optional ones are omitted instead. */
+    public void testOptionalFieldsMustNotBeNull() {
+        for (String path : List.of("usage.metadata", "source.metadata", "source.account", "source.provider", "source.region")) {
+            Map<String, Object> record = record("id-1");
+            put(record, path, null);
+            assertInvalid(List.of(record), fieldFailure(path), unsupported(path));
+        }
     }
 
     public void testEachRequiredFieldIsRequired() {
@@ -133,22 +132,11 @@ public class UsageRecordsParserTests extends ESTestCase {
         }
     }
 
-    public void testAnyPrintableAsciiTypeWithoutAColonIsAccepted() throws IOException {
-        char[] chars = new char[between(1, 100)];
-        for (int i = 0; i < chars.length; i++) {
-            chars[i] = randomValueOtherThan(':', () -> (char) between(0x20, 0x7E));
-        }
-        String type = new String(chars);
-        Map<String, Object> record = record("id-1");
-        usage(record).put("type", type);
-        assertThat(parse(List.of(record)), contains(new UsageRecord(type, "id-1", NOW, 3)));
-    }
-
     public void testQuantityIsAnIntegerOfAtLeastZero() throws IOException {
         for (long quantity : new long[] { 0, 1, Integer.MAX_VALUE + 1L, Long.MAX_VALUE }) {
             Map<String, Object> record = record("id-1");
             usage(record).put("quantity", quantity);
-            assertThat(parse(List.of(record)), contains(new UsageRecord("workflows", "id-1", NOW, quantity)));
+            assertThat(parse(List.of(record)), contains(parsed("workflows", "id-1", NOW, quantity)));
         }
         String message = "must be an integer of at least 0 and at most " + Long.MAX_VALUE;
         for (Object invalid : List.of(-1, Long.MIN_VALUE, BigInteger.TWO.pow(63), 1.5, 1.0, "3")) {
@@ -162,82 +150,80 @@ public class UsageRecordsParserTests extends ESTestCase {
         assertInvalid(List.of(record), unsupported("usage.quantity"));
     }
 
-    public void testIdTooLong() throws IOException {
-        // "workflows:" takes 10 of the 512 bytes
-        Map<String, Object> record = record("a".repeat(502));
-        assertThat(parse(List.of(record)), hasSize(1));
-        record = record("a".repeat(503));
-        assertInvalid(List.of(record), "usage record [0]: [id] id must not exceed 512 characters including its type prefix");
-    }
-
-    public void testOnlyPrintableAsciiIsAccepted() throws IOException {
-        String invalidId = "usage record [0]: [id] id must only contain printable ASCII characters";
-        String invalidType = "usage record [0]: [usage.type] type must only contain printable ASCII characters other than [:]";
-        assertThat(parse(List.of(record(" !~id-1:/"))), hasSize(1));
-        assertInvalid(List.of(record("id-€")), invalidId);
-        Map<String, Object> record = record("id-1");
-        usage(record).put("type", "workflows-€");
-        assertInvalid(List.of(record), invalidType);
-        // JSON escapes can produce control characters and unpaired surrogates
-        String valid = json(List.of(record("id-1")));
-        assertInvalid(valid.replace("\"id-1\"", "\"id-\\ud83d\""), invalidId);
-        assertInvalid(valid.replace("\"id-1\"", "\"id-\\u0000\""), invalidId);
-        assertInvalid(valid.replace("\"workflows\"", "\"workflows\\ude00\""), invalidType);
-        assertInvalid(valid.replace("\"workflows\"", "\"workflows:sub\""), invalidType);
-    }
-
-    public void testTypeLongerThanATermIsRejected() {
-        String tooLongForATerm = "usage record [0]: [usage.type] type must not exceed 32766 characters";
-        // a type that fits a term still makes the document id too long
-        String tooLongForAnId = "usage record [0]: [id] id must not exceed 512 characters including its type prefix";
-        Map<String, String> cases = Map.of("a".repeat(32766), tooLongForAnId, "a".repeat(32767), tooLongForATerm);
-        cases.forEach((type, message) -> {
-            Map<String, Object> record = record("id-1");
-            usage(record).put("type", type);
-            assertInvalid(List.of(record), message);
-        });
-    }
-
     public void testTimestampsAreParsedAsByTheUsageApi() throws IOException {
         Map<String, Object> record = record("id-1");
         record.put("usage_timestamp", "2027-03-10T13:00:00+01:00");
         record.put("creation_timestamp", "2027-03-10T12:00:00.123456789Z");
-        assertThat(parse(List.of(record)), contains(new UsageRecord("workflows", "id-1", NOW, 3)));
+        assertThat(parse(List.of(record)), contains(parsed("workflows", "id-1", NOW, 3)));
         for (String path : List.of("usage_timestamp", "creation_timestamp")) {
             record = record("id-1");
             record.put(path, "2027-03-10T12:00:00");
-            assertInvalid(List.of(record), fieldFailure(path), "must be an RFC 3339 date-time such as [2027-01-01T00:00:00Z]");
+            assertInvalid(List.of(record), fieldFailure(path), "must be an RFC 3339 date-time");
             record.put(path, NOW.toEpochMilli());
             assertInvalid(List.of(record), unsupported(path));
         }
     }
 
-    public void testUsageTimestampMustBeNearTheCurrentTime() throws IOException {
-        String message = "usage record [0]: [usage_timestamp] must not be more than 7 days before or 1 day after [" + NOW + "]";
-        Instant earliest = NOW.minus(Duration.ofDays(7));
-        Instant latest = NOW.plus(Duration.ofDays(1));
-        for (Instant accepted : List.of(earliest, latest)) {
-            Map<String, Object> record = record("id-1");
-            record.put("usage_timestamp", accepted.toString());
-            assertThat(parse(List.of(record)), contains(new UsageRecord("workflows", "id-1", accepted, 3)));
-        }
-        for (Instant rejected : List.of(earliest.minusNanos(1), latest.plusNanos(1), Instant.EPOCH)) {
-            Map<String, Object> record = record("id-1");
-            record.put("usage_timestamp", rejected.toString());
-            assertInvalid(List.of(record), message);
-        }
+    /** Validation is up to {@link RestStoreUsageAction.RecordValidator}. */
+    public void testTimestampsAreNotWindowed() throws IOException {
+        Map<String, Object> record = record("id-1");
+        record.put("usage_timestamp", "2000-01-01T00:00:00Z");
+        record.put("creation_timestamp", "2000-01-01T00:00:00Z");
+        assertThat(parse(List.of(record)), contains(parsed("workflows", "id-1", Instant.parse("2000-01-01T00:00:00Z"), 3)));
     }
 
-    public void testCreationTimestampIsNotWindowed() throws IOException {
-        Map<String, Object> record = record("id-1");
-        record.put("creation_timestamp", "2000-01-01T00:00:00Z");
-        assertThat(parse(List.of(record)), hasSize(1));
+    /** Validation is up to {@link RestStoreUsageAction.RecordValidator}: JSON escapes can produce control characters and surrogates. */
+    public void testIdAndTypeAreKeptAsSent() throws IOException {
+        String json = json(List.of(record("id-1"))).replace("\"id-1\"", "\"id-\\u0000\"").replace("\"workflows\"", "\"wf-\\ude00\"");
+        assertThat(parse(json), contains(parsed("wf-\ude00", "id-\u0000", NOW, 3)));
+    }
+
+    /** Each record is validated once parsed, in order, and replaced by what the validator returns. */
+    public void testEachRecordIsValidatedOnceParsed() throws IOException {
+        List<Integer> indices = new ArrayList<>();
+        String json = json(List.of(record("id-0"), record("id-1"), record("id-2")));
+        try (XContentParser parser = JsonXContent.jsonXContent.createParser(XContentParserConfiguration.EMPTY, json)) {
+            List<StoreUsageAction.UsageRecord> records = UsageRecordsParser.parse(parser, (index, id, usageTimestamp, type, quantity) -> {
+                assertThat(parsed(type, id, usageTimestamp, quantity), equalTo(parsed("workflows", "id-" + index, NOW, 3)));
+                indices.add(index);
+                return parsed("validated", id, NOW, 3);
+            });
+            assertThat(
+                records,
+                contains(parsed("validated", "id-0", NOW, 3), parsed("validated", "id-1", NOW, 3), parsed("validated", "id-2", NOW, 3))
+            );
+        }
+        assertThat(indices, contains(0, 1, 2));
+    }
+
+    /** The first record the validator rejects fails the batch, and parsing stops there. */
+    public void testAValidatorFailureFailsTheBatch() throws IOException {
+        List<Integer> indices = new ArrayList<>();
+        String json = json(List.of(record("id-0"), record("id-1"), record("id-2")));
+        try (XContentParser parser = JsonXContent.jsonXContent.createParser(XContentParserConfiguration.EMPTY, json)) {
+            IllegalArgumentException e = expectThrows(
+                IllegalArgumentException.class,
+                () -> UsageRecordsParser.parse(parser, (index, id, usageTimestamp, type, quantity) -> {
+                    indices.add(index);
+                    if (index == 1) {
+                        throw new IllegalArgumentException("invalid");
+                    }
+                    return id;
+                })
+            );
+            assertThat(e.getMessage(), equalTo("invalid"));
+        }
+        assertThat(indices, contains(0, 1));
     }
 
     public void testOneInvalidRecordFailsTheBatch() {
         Map<String, Object> invalid = record("id-2");
         usage(invalid).put("quantity", -1);
-        assertInvalid(List.of(record("id-1"), invalid, record("id-3")), "failed to parse usage record [1]", "must be an integer");
+        assertInvalid(
+            List.of(record("id-1"), invalid, record("id-3")),
+            "[usage_record] failed to parse field [usage]",
+            "must be an integer"
+        );
     }
 
     public void testAtMostOneThousandRecords() throws IOException {
@@ -260,7 +246,7 @@ public class UsageRecordsParserTests extends ESTestCase {
         assertInvalid("[\"x\"]", "expecting token of type [START_OBJECT] but found [VALUE_STRING]");
         assertInvalid("[[]]", "expecting token of type [START_OBJECT] but found [START_ARRAY]");
         assertInvalid("[\"x\", " + json(record("id-1")) + "]", "expecting token of type [START_OBJECT] but found [VALUE_STRING]");
-        assertInvalid("[] []", "the request body must hold nothing but the array of usage records");
+        assertInvalid("[] []", "unexpected token [START_ARRAY]");
     }
 
     private static Map<String, Object> record(String id) {
@@ -305,13 +291,22 @@ public class UsageRecordsParserTests extends ESTestCase {
         }
     }
 
-    private static List<UsageRecord> parse(List<Map<String, Object>> records) throws IOException {
+    private static List<StoreUsageAction.UsageRecord> parse(List<Map<String, Object>> records) throws IOException {
         return parse(json(records));
     }
 
-    private static List<UsageRecord> parse(String json) throws IOException {
+    /** The record as the parser builds it, with the id as sent. */
+    private static StoreUsageAction.UsageRecord parsed(int index, String id, Instant usageTimestamp, String type, long quantity) {
+        return parsed(type, id, usageTimestamp, quantity);
+    }
+
+    private static StoreUsageAction.UsageRecord parsed(String type, String id, Instant usageTimestamp, long quantity) {
+        return new StoreUsageAction.UsageRecord(type, id, usageTimestamp, quantity);
+    }
+
+    private static List<StoreUsageAction.UsageRecord> parse(String json) throws IOException {
         try (XContentParser parser = JsonXContent.jsonXContent.createParser(XContentParserConfiguration.EMPTY, json)) {
-            return UsageRecordsParser.parse(parser, NOW);
+            return UsageRecordsParser.parse(parser, UsageRecordsParserTests::parsed);
         }
     }
 
@@ -332,10 +327,13 @@ public class UsageRecordsParserTests extends ESTestCase {
         }
     }
 
-    /** The failure for a field of the first record, such as {@code usage.type}. */
+    /**
+     * The failure wrapping a nested field, such as {@code usage.type}. Nothing for a top-level field: the record parser reports it
+     * directly, and a missing one as a bare {@code Required [x]}.
+     */
     private static String fieldFailure(String path) {
         String[] parts = path.split("\\.");
-        return parts.length == 1 ? "failed to parse usage record [0]" : "[usage_record] failed to parse field [" + parts[0] + "]";
+        return parts.length == 1 ? "" : "[usage_record] failed to parse field [" + parts[0] + "]";
     }
 
     private static String unsupported(String path) {
@@ -364,7 +362,7 @@ public class UsageRecordsParserTests extends ESTestCase {
             Map.entry("2026-12-14T23:59:59.999999999+14:00", Instant.parse("2026-12-14T09:59:59.999999999Z")),
             Map.entry("2024-02-29T00:00:00Z", Instant.parse("2024-02-29T00:00:00Z"))
         );
-        accepted.forEach((value, expected) -> assertThat(value, UsageRecordsParser.parseTimestamp(value), equalTo(expected)));
+        accepted.forEach((value, expected) -> assertThat(value, UsageRecordsParser.rfc3339Timestamp(value), equalTo(expected)));
     }
 
     public void testTimestampFractionOfOneToNineDigits() {
@@ -372,7 +370,7 @@ public class UsageRecordsParserTests extends ESTestCase {
         for (int length = 1; length <= 9; length++) {
             String fraction = digits.substring(0, length);
             String value = "2026-12-14T10:15:30." + fraction + "Z";
-            assertThat(value, UsageRecordsParser.parseTimestamp(value), equalTo(Instant.parse(value)));
+            assertThat(value, UsageRecordsParser.rfc3339Timestamp(value), equalTo(Instant.parse(value)));
         }
         assertTimestampRejected("2026-12-14T10:15:30.1234567890Z");
         assertTimestampRejected("2026-12-14T10:15:30.Z");
@@ -420,7 +418,7 @@ public class UsageRecordsParserTests extends ESTestCase {
     }
 
     private static void assertTimestampRejected(String value) {
-        IllegalArgumentException e = expectThrows(IllegalArgumentException.class, () -> UsageRecordsParser.parseTimestamp(value));
-        assertThat(value, e.getMessage(), equalTo("must be an RFC 3339 date-time such as [2027-01-01T00:00:00Z]"));
+        IllegalArgumentException e = expectThrows(IllegalArgumentException.class, () -> UsageRecordsParser.rfc3339Timestamp(value));
+        assertThat(value, e.getMessage(), equalTo("must be an RFC 3339 date-time"));
     }
 }

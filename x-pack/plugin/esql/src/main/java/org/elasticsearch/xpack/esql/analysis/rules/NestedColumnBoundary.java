@@ -102,7 +102,7 @@ public final class NestedColumnBoundary extends Rule<LogicalPlan, LogicalPlan> {
                 && field.getOriginalTypes().isEmpty() == false
                 && field.getOriginalTypes().stream().allMatch(DataType.NESTED.esType()::equals);
         }
-        return expression instanceof FieldAttribute field && field.dataType() == DataType.NESTED;
+        return expression instanceof FieldAttribute field && field.field().isCollection();
     }
 
     /**

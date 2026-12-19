@@ -20,6 +20,16 @@ import java.util.List;
  * One per-batch step of a {@link SourcePlan}. A stage has two kinds of dependencies: the values it reads, by {@link Attribute}, and
  * the {@link Selection} of docs it runs on. A value is the same {@link Attribute} inside and outside the source, so a value a filter
  * loaded or computed is the one an aggregation later reads. Stateful reduction is not a stage: it is a {@link SourceOutput}.
+ * <p>
+ * How a stage runs, for every kind:
+ * <ul>
+ *     <li>once per window, on the docs of {@link #on()} still in play, and not at all in a window where none are;</li>
+ *     <li>a {@link Load} or {@link Compute} produces one position per doc it runs on, in doc order, which later stages read narrowed
+ *     to their own docs;</li>
+ *     <li>a {@link Filter} only narrows: the docs it produces are some of the docs it ran on, never others;</li>
+ *     <li>a stage keeps no state from one window to the next, and has no effect but its result and the warnings its evaluator
+ *     raises.</li>
+ * </ul>
  */
 public sealed interface SourceStage {
     /** The values the stage reads: fields the source loads, or values a {@link Compute} produces. */

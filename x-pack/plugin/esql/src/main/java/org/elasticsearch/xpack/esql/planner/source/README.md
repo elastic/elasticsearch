@@ -3,6 +3,11 @@
 Status: draft for discussion. Nothing in this package is wired into planning or execution, and nothing here changes behavior.
 Every name is a proposal. The point is to agree on the responsibilities and the boundaries between them, not on class names.
 
+The design is meant to guide development, but the planning types (`SourcePlan`, `SourcePredicate`, `SourceCapabilities`,
+`ExecutionRequirements`, `SourceOutput`, `SourcePlanner`, `SourceCompiler`) are not stable: they get revised when the minimal source
+plan meets real code. The runtime types they compile to (`PassStage`, `PassBatches.Sink`, `PassSource`, from #169888) are more
+mature, so the planning types are written from them inward: each says what the compiler needs to build the runtime ones.
+
 ## Why
 
 The source pass PRs teach the ES|QL source to run more of the plan above it, one batch of docs at a time, inside the source
@@ -100,8 +105,7 @@ the missing positions and merging are all reasonable; which is best depends on t
 happened.
 
 A computed value is different: the source cannot reload it. **A computed value must be computed on a selection that covers every
-stage and output that reads it.** A plan that breaks this is invalid, not slower, and the planner checks it
-(`SourcePlan#computedValuesCoverTheirConsumers`).
+stage and output that reads it.** A plan that breaks this is invalid, not slower, and `SourcePlan` cannot be built with it.
 
 ## Output strategies
 
@@ -136,20 +140,90 @@ the evaluated form, checked with the capabilities of all the shards together. Th
 query on a shard that supports it, never fail to run it. This is what #168134 does today: a branch is a Lucene leaf on a shard
 only when that shard translates it exactly, and is evaluated otherwise.
 
-## Contracts
+## API contracts
+
+The contract the interfaces are reviewed against:
+
+> The planner produces a valid, immutable description of source-local computation. The compiler specializes that description for
+> a shard while preserving its semantics, value identities and output schema. The runtime executes the compiled computation within
+> explicit selection and resource ownership boundaries. Every optimization remains observationally equivalent to the ordinary
+> execution path under the documented warning semantics.
+
+Each boundary below states what crosses it and what the side that receives it may rely on.
+
+### Planner to plan
+
+`SourcePlanner` and `SourcePlan`.
+
+- The planner answers `NotTaken(refusals)` or `Taken(plan, remainder, refusals)`. With `Taken`, the remainder over the plan is
+  equivalent to the subtree it replaces: the same output attributes in the same order, the same rows, and no warning the subtree
+  would not raise. `NotTaken` is always a valid answer.
+- A `SourcePlan` is immutable and cannot be built invalid. Its constructor checks that every stage runs on `ALL` or on a selection
+  an earlier filter produced; that every value is produced once, before any stage reads it; that every computed value covers the
+  stages and output that read it; and that every output column is produced.
+- Every predicate leaf is at least `EVALUATED` on every shard: `SourcePredicate.Leaf` cannot be built `UNSUPPORTED`. Every computed
+  expression is computable on every shard.
+- The planner takes nothing it cannot satisfy in `ExecutionRequirements`: no stages when the plan above reads `_score`, or relies
+  on any order.
+
+### Plan to compiler
+
+`SourceCompiler`.
+
+- `SourcePredicate` is logical: which docs pass, and what every shard guarantees for each leaf. The compiler picks, per shard,
+  whether a leaf runs as a Lucene query or its evaluator, never weaker than the leaf's `everyShard`. That per-shard physical tree
+  is what `ResidualNode` builds in #168134, lowered into the runtime stages.
+- `SourceCapabilities` compose by one rule: the answer for every shard is the weakest answer of any one shard, so one shard is
+  never weaker than what the planner relied on. Questions are asked per leaf; the planner composes the answers into the predicate.
+- Compiling is total for a plan the planner accepted. The ordinary operators are already gone, so a failure is a planner bug.
+- It keeps semantics, value identities (every `Attribute` keeps its `NameId`) and the output schema.
+- What it builds (`PassSource` today) is built once per shard, shared by the drivers that read the shard, and owns nothing that
+  needs releasing. Each driver builds its own runtime pass from it.
+
+### Compiler to runtime
+
+`PassSource`, `PassStage`, `Batch` and `Selection`, from #169888. These are the most mature contracts:
+
+- a `PassStage` runs on the docs of one window still in play and only narrows them;
+- `PassBatches.Sink` receives the docs that passed and the blocks loaded for them, owns the blocks, and can stop the run;
+- the runtime pass owns every block it loads or computes, releases them when the window moves or the pass closes, and is closed by
+  the operator that built it, on every path.
+
+Two need tightening before computed values move through them:
+
+- **Value identity is a string.** `Batch` keys columns by field name, so a computed column needs an invented key. The compiler
+  should give each attribute an integer slot, and `Batch` should index by slot.
+- **`Selection` exposes its array.** `Batch.column` decides to reuse a cached block because the docs array is the same object, so
+  copying or rebuilding the array silently stops reuse. A version that changes whenever the selection narrows would make the rule
+  explicit, and the array could be read-only.
+
+### Runtime to operator and profile
+
+`SourceOutput` and `SourceStageProfile`.
+
+- Every output fixes its page layout, in the order of `SourceOutput#output()`, which the `Layout` above is built from:
+  - `Rows`: the doc block first when the plan above extracts more fields, then one block per column;
+  - `Count`: the intermediate state of `COUNT(*)`, a long count and a boolean that is always true, as `LuceneCountOperator` emits it;
+  - `Aggregate`: the blocks of `AggregateExec#output()`, intermediate in partial modes, as the existing operators lay them out.
+- An output keeps its state across batches, segments and shards. Finishing and draining stay with the operator, as today.
+- The profile reports each stage against its index in `SourcePlan#stages()`, which the compiler carries into the runtime stage, so
+  profiles of all shards and drivers add up and map back to the plan. #171154 reports a first version keyed by the runtime stage's
+  description, until plans give stages an index.
+
+### Types
 
 | Type | Responsibility | Today |
 |---|---|---|
-| `SourcePlan` | stages, output and requirements; derives what is loaded, what is computed and who produces what | fields of `EsQueryExec` and `EsStatsQueryExec` |
+| `SourcePlan` | stages, output and requirements; valid by construction; derives what is loaded, what is computed and who produces what | fields of `EsQueryExec` and `EsStatsQueryExec` |
 | `SourceStage` | `Load`, `Compute` or `Filter`, each with its inputs and its selection | conjuncts, `Alias`es, carried attributes |
-| `SourcePredicate` | a filter as a tree of Lucene and evaluated leaves | `ResidualNode` (#168134), to be grown, not replaced |
-| `SourceOutput` | `Rows`, `Count` or `Aggregate` | three operators and three decision points |
-| `SourceCapabilities` | what all shards, or one shard, can run natively, load or evaluate | `LucenePushdownPredicates`, `canRunPass`, `loadable`, per-rule checks |
-| `ExecutionRequirements` | doc ids, scores, order and limit the plan above needs | per-rule checks |
-| `SourcePlanner` | the fusion decision, with refusal reasons | the five rules and `LocalExecutionPlanner` |
+| `SourcePredicate` | the logical tree of a filter, with what every shard guarantees for each leaf | the residual filter; per shard, `ResidualNode` (#168134) |
+| `SourceOutput` | `Rows`, `Count` or `Aggregate`, with their page layout | three operators and three decision points |
+| `SourceCapabilities` | what all shards, or one shard, can run natively, load or evaluate, per leaf | `LucenePushdownPredicates`, `canRunPass`, `loadable`, per-rule checks |
+| `ExecutionRequirements` | the attributes, order and limit the plan above needs | per-rule checks |
+| `SourcePlanner` | the fusion decision: taken or not, with refusal reasons | the five rules and `LocalExecutionPlanner` |
 | `SourceCompiler` | per-shard lowering within the planner's guarantees | `EsPhysicalOperationProviders#passSource` |
 | `SourcePass` | run the stages, own the blocks | `SourcePass`, `PassBatches`, `Batch` (#169888) |
-| `SourceStageProfile` | what each stage did | nothing yet |
+| `SourceStageProfile` | what each stage did | #171154, by description |
 
 The stages are the single source of truth. What earlier drafts kept as a separate schema and dependency graph is derived from
 them, so there is one representation to keep consistent. A cost model is deferred until profiles exist.
@@ -184,8 +258,8 @@ FROM idx | WHERE k == "x" AND a > b
 ```
 S0 = Select(k == "x")
 a = Load(a, S0); b = Load(b, S0)
-S1 = Filter(Evaluated(a > b), S0)
-out: Rows(S1, [])                      doc ids, for the field extraction above
+S1 = Filter(Leaf(a > b, EVALUATED), S0)
+out: Rows(S1, docIds, [])              doc ids, for the field extraction above
 ```
 
 ### A disjunction that differs per shard
@@ -195,11 +269,15 @@ FROM idx | WHERE k == "x" OR a > b
 ```
 
 ```
-S1 = Filter(Or(Native(k == "x", exact), Evaluated(a > b)), S0)   on a shard where k is indexed
-S1 = Filter(Evaluated(k == "x" OR a > b), S0)                     on a shard where it is not
+S1 = Filter(Or(Leaf(k == "x", EVALUATED), Leaf(a > b, EVALUATED)), S0)
 ```
 
-One plan; the compiler lowers it per shard. The planner checked that the evaluated form is valid everywhere.
+`k == "x"` is `EVALUATED` for every shard because one shard does not index `k`. The compiler lowers the one logical plan per shard:
+
+```
+OrStage(NativeStage(k:x), ExpressionStage(a > b))       on a shard where k is indexed
+OrStage(ExpressionStage(k == "x"), ExpressionStage(a > b))   on a shard where it is not
+```
 
 ### A negation
 
@@ -219,7 +297,7 @@ FROM idx | WHERE a > b | STATS COUNT(*)
 
 ```
 S1 = Filter(a > b, S0)
-out: Count(S1)                         adds up the docs each window keeps
+out: Count(S1, count, seen)            adds up the docs each window keeps
 ```
 
 ## Decisions
@@ -252,8 +330,8 @@ queries, high-cardinality grouping, expensive field loads and residual filters t
 
 | PR | Target responsibility | Note |
 |---|---|---|
-| #169888 | `Filter` stages with `Native` and `Evaluated` leaves; the runtime `SourcePass`, `Batch` and `Selection` | essential foundation |
-| #168134 | `SourcePredicate.Or`, per-shard lowering in the compiler | complex selection semantics |
+| #169888 | `Filter` stages; the runtime `SourcePass`, `PassStage`, `Batch` and `Selection` | essential foundation |
+| #168134 | `SourcePredicate.Or`, and per-shard lowering in the compiler through `ResidualNode` | complex selection semantics |
 | #169889 | predicate normalization before the planner builds predicates | belongs with predicate optimization |
 | #168003 | `SourceOutput.Count` | specialized output |
 | #168004 | `Compute` stages, reuse of loaded fields | exposes the need for explicit dependencies |
@@ -265,10 +343,10 @@ None of them needs to change to land. #168004 and #168005 should keep their repr
 
 | Phase | Work | Priority |
 |---|---|---|
-| 1 | Profiling of the pass, and a randomized comparison of results and warnings with the pass on and off (`SourcePassIT` compares fixed queries today) | immediate |
+| 1 | Profiling of the pass (#171154), and a randomized comparison of results and warnings with the pass on and off (in #168004 and #168005) | in review |
 | 2 | A minimal `SourcePlan` on `EsQueryExec` with value and selection dependencies, replacing the per-operation fields without changing what the rules decide | immediate |
 | 3 | Remove the duplicate `EVAL` computation: a filter reads the computed column instead of inlining it | high |
 | 4 | One capability check and one fusion decision | high |
-| 5 | `SourcePredicate` grown from `ResidualNode`, and per-shard compilation within the planner's guarantees | high |
+| 5 | `SourcePredicate` as the logical tree, `ResidualNode` as its per-shard lowering, integer value slots in `Batch` | high |
 | 6 | `Rows`, `Count` and `Aggregate` outputs, absorbing `PushCountToSourcePass`, the residual on `EsStatsQueryExec` and the aggregation fusion in `LocalExecutionPlanner` | high |
 | 7 | Scheduling and cost estimation from measured profiles | later |

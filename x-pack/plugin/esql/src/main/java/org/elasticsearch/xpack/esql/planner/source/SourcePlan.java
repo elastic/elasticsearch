@@ -9,9 +9,15 @@ package org.elasticsearch.xpack.esql.planner.source;
 
 import org.elasticsearch.index.query.QueryBuilder;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
+import org.elasticsearch.xpack.esql.core.expression.NameId;
 
 import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+import java.util.Set;
 
 /**
  * Illustrative, not wired: see {@code README.md} in this package.
@@ -21,19 +27,35 @@ import java.util.List;
  * source and how. The stages are the only source of truth: what the plan loads, what it computes and which stage depends on which
  * are derived from them, not kept beside them.
  * <p>
+ * A plan is immutable, and valid by construction: the constructor rejects a plan that breaks any rule below, so the compiler never
+ * sees an invalid one.
+ * <ul>
+ *     <li>every stage runs on {@link Selection#ALL} or on a selection an earlier filter produced, and no selection is produced twice;</li>
+ *     <li>every value is produced once, by a {@link SourceStage.Load} or a {@link SourceStage.Compute}, before any stage reads it;</li>
+ *     <li>a computed value covers every stage and output that reads it: they run on a selection within the one it was computed on.
+ *     A loaded field the source can load again for docs it did not load it for; a computed value it cannot;</li>
+ *     <li>every column of the output is produced, and the output runs on a known selection.</li>
+ * </ul>
+ * <p>
+ * A stage is known by its index in {@link #stages()}. The compiler carries that index into the runtime stage it builds, and the
+ * profile reports against it, so what the profile shows maps back to the plan.
+ * <p>
  * It describes a part of a physical plan, not a second physical plan: it reads and produces the same {@link Attribute}s as the plan
  * around it, and lives on the existing source node. It is built on the data node during local physical optimization, so it has no
  * wire format.
  *
  * @param query        the Lucene query that selects {@link Selection#ALL}, as {@code EsQueryExec} holds it today
- * @param stages       in an order the planner declared legal: a stage comes after the stages that produce the values and the
- *                     selection it reads. The compiler may reorder stages only where that stays true
+ * @param stages       in an order the planner declared legal. The compiler may reorder stages only where the rules above still hold
  * @param output       what leaves the source
  * @param requirements what the plan above needs from the source
  */
 public record SourcePlan(QueryBuilder query, List<SourceStage> stages, SourceOutput output, ExecutionRequirements requirements) {
     public SourcePlan {
+        Objects.requireNonNull(query);
         stages = List.copyOf(stages);
+        Objects.requireNonNull(output);
+        Objects.requireNonNull(requirements);
+        validate(stages, output);
     }
 
     /**
@@ -49,7 +71,7 @@ public record SourcePlan(QueryBuilder query, List<SourceStage> stages, SourceOut
     /** The stage that computes {@code value}, or {@code null} when the source loads it. */
     public SourceStage.Compute producer(Attribute value) {
         for (SourceStage stage : stages) {
-            if (stage instanceof SourceStage.Compute compute && compute.column().toAttribute().semanticEquals(value)) {
+            if (stage instanceof SourceStage.Compute compute && compute.column().id().equals(value.id())) {
                 return compute;
             }
         }
@@ -67,11 +89,52 @@ public record SourcePlan(QueryBuilder query, List<SourceStage> stages, SourceOut
         return loaded;
     }
 
-    /** Whether every doc of {@code inner} is a doc of {@code outer}: {@code inner} is {@code outer} or a filter narrowed it from it. */
-    public boolean within(Selection inner, Selection outer) {
-        Selection at = inner;
-        while (at.equals(outer) == false) {
-            at = narrowedFrom(at);
+    private static void validate(List<SourceStage> stages, SourceOutput output) {
+        Map<Selection, Selection> narrowedFrom = new HashMap<>();
+        Set<NameId> produced = new HashSet<>();
+        Map<NameId, Selection> computedOn = new HashMap<>();
+        for (SourceStage stage : stages) {
+            check(known(narrowedFrom, stage.on()), stage, "runs on a selection no earlier filter produced");
+            for (Attribute input : stage.inputs()) {
+                check(produced.contains(input.id()), stage, "reads [" + input + "] before a stage produces it");
+                check(covers(narrowedFrom, computedOn, input, stage.on()), stage, "reads [" + input + "] where it was not computed");
+            }
+            for (Attribute value : stage.outputs()) {
+                check(produced.add(value.id()), stage, "produces [" + value + "] a second time");
+            }
+            switch (stage) {
+                case SourceStage.Compute compute -> computedOn.put(compute.column().id(), compute.on());
+                case SourceStage.Filter filter -> check(
+                    filter.produces().equals(Selection.ALL) == false && narrowedFrom.put(filter.produces(), filter.on()) == null,
+                    stage,
+                    "produces a selection a second time"
+                );
+                case SourceStage.Load load -> {
+                }
+            }
+        }
+        check(known(narrowedFrom, output.on()), output, "runs on a selection no filter produced");
+        for (Attribute column : output.columns()) {
+            check(produced.contains(column.id()), output, "reads [" + column + "], which no stage produces");
+            check(covers(narrowedFrom, computedOn, column, output.on()), output, "reads [" + column + "] where it was not computed");
+        }
+    }
+
+    private static boolean known(Map<Selection, Selection> narrowedFrom, Selection selection) {
+        return selection.equals(Selection.ALL) || narrowedFrom.containsKey(selection);
+    }
+
+    /** Whether {@code value} is loaded, or computed on a selection {@code on} is within. */
+    private static boolean covers(
+        Map<Selection, Selection> narrowedFrom,
+        Map<NameId, Selection> computedOn,
+        Attribute value,
+        Selection on
+    ) {
+        Selection computed = computedOn.get(value.id());
+        Selection at = on;
+        while (computed != null && at.equals(computed) == false) {
+            at = narrowedFrom.get(at);
             if (at == null) {
                 return false;
             }
@@ -79,29 +142,9 @@ public record SourcePlan(QueryBuilder query, List<SourceStage> stages, SourceOut
         return true;
     }
 
-    /**
-     * Whether every computed value covers its consumers: each stage that reads it runs on a selection within the one it was
-     * computed on. A loaded field the source can load again for docs it did not load it for; a computed value it cannot, so a plan
-     * that breaks this rule is invalid, not just slower.
-     */
-    public boolean computedValuesCoverTheirConsumers() {
-        for (SourceStage stage : stages) {
-            for (Attribute input : stage.inputs()) {
-                SourceStage.Compute producer = producer(input);
-                if (producer != null && within(stage.on(), producer.on()) == false) {
-                    return false;
-                }
-            }
+    private static void check(boolean valid, Object what, String problem) {
+        if (valid == false) {
+            throw new IllegalArgumentException("[" + what + "] " + problem);
         }
-        return output.columns().stream().map(this::producer).allMatch(p -> p == null || within(output.on(), p.on()));
-    }
-
-    private Selection narrowedFrom(Selection selection) {
-        for (SourceStage stage : stages) {
-            if (stage instanceof SourceStage.Filter filter && filter.produces().equals(selection)) {
-                return filter.on();
-            }
-        }
-        return null;
     }
 }

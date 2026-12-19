@@ -12,9 +12,11 @@ package org.elasticsearch.xpack.esql.planner.source;
  * <p>
  * What one stage did on one driver, for the status of the source operator. A fused source replaces operators that each had their
  * own profile, so without this a slow query has one opaque operator, and there is no measured selectivity to base any later
- * scheduling decision on.
+ * scheduling decision on. #171154 reports a first version, keyed by the description of the runtime stage until plans give stages an
+ * index.
  *
- * @param stage          the stage, as the plan describes it
+ * @param stage          the index of the stage in {@link SourcePlan#stages()}, the same on every shard and driver, so profiles add up
+ * @param description    the stage, as the plan describes it, for people
  * @param docsIn         docs in play when the stage ran
  * @param docsOut        docs in play after it: the actual selectivity of a filter
  * @param valuesLoaded   values read from the index
@@ -24,7 +26,8 @@ package org.elasticsearch.xpack.esql.planner.source;
  * @param peakBlockBytes the most memory the batch held in blocks while the stage ran
  */
 public record SourceStageProfile(
-    String stage,
+    int stage,
+    String description,
     long docsIn,
     long docsOut,
     long valuesLoaded,

@@ -7,43 +7,60 @@
 
 package org.elasticsearch.xpack.esql.planner.source;
 
-import org.elasticsearch.index.query.QueryBuilder;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
+import org.elasticsearch.xpack.esql.planner.source.SourceCapabilities.PredicateSupport;
 
 import java.util.List;
 
 /**
  * Illustrative, not wired: see {@code README.md} in this package.
  * <p>
- * A predicate a {@link SourceStage.Filter} runs, as a tree whose leaves are either a Lucene query or an ordinary evaluator. This is
- * {@code ResidualNode} of #168134 grown to cover the whole predicate, not a new representation beside it. Branches fork and rejoin
- * selections inside the filter, so a value a branch computes is scoped to that branch and is not visible to later stages.
+ * The logical form of a predicate a {@link SourceStage.Filter} runs: which docs it keeps, and what every shard of the query
+ * guarantees about each leaf. It says nothing about how a shard runs it. The compiler picks that per shard and builds the physical
+ * tree out of the runtime stages ({@code AndStage}, {@code OrStage}, {@code NativeStage}, {@code ExpressionStage}), as
+ * {@code ResidualNode} of #168134 does today. So there is one logical tree, built once by the planner, and one physical tree per
+ * shard, and nothing in between.
  * <p>
  * An ES|QL predicate has three outcomes for a doc: true, false, or neither (null, or a multivalued input that a single-value function
  * turns into null with a warning). A filter keeps only the true docs, so the docs a predicate rejects are not the docs its
- * negation keeps: {@link Not} keeps the false docs, never the null ones. Selections track only the true docs, so a {@link Not} is
- * only ever over a leaf that answers "false" by itself, such as a Lucene query behind its single-value guard. Other negations are
- * normalized away where that is safe, as #169889 does, and are otherwise evaluated whole.
+ * negation keeps: {@link Not} keeps the false docs, never the null ones. Branches fork and rejoin selections inside the filter, so a
+ * value a branch computes is scoped to that branch and is not visible to later stages.
  */
 public sealed interface SourcePredicate {
     /** The ES|QL expression this predicate stands for, which defines its result for every doc. */
     Expression expression();
 
     /**
-     * A leaf Lucene answers. {@code exact} when the docs the query matches are exactly the true docs; otherwise the query only
-     * narrows the candidates and the expression must still be evaluated on what it matches.
+     * A predicate with no {@code AND}, {@code OR} or {@code NOT} the source splits. {@code everyShard} is the weakest support any shard
+     * of the query has for it, and is never {@link PredicateSupport#UNSUPPORTED}: a shard may run it a stronger way, never a weaker
+     * one.
      */
-    record Native(Expression expression, QueryBuilder query, boolean exact) implements SourcePredicate {}
-
-    /** A leaf the ordinary evaluator of {@code expression} answers on the docs in play. */
-    record Evaluated(Expression expression) implements SourcePredicate {}
+    record Leaf(Expression expression, PredicateSupport everyShard) implements SourcePredicate {
+        public Leaf {
+            if (everyShard == PredicateSupport.UNSUPPORTED) {
+                throw new IllegalArgumentException("every shard must be able to run [" + expression + "]");
+            }
+        }
+    }
 
     /** True when every child is true. Each child needs to see only the docs the earlier children kept. */
-    record And(Expression expression, List<SourcePredicate> children) implements SourcePredicate {}
+    record And(Expression expression, List<SourcePredicate> children) implements SourcePredicate {
+        public And {
+            children = List.copyOf(children);
+        }
+    }
 
     /** True when any child is true. Each child needs to see only the docs the earlier children did not keep. */
-    record Or(Expression expression, List<SourcePredicate> children) implements SourcePredicate {}
+    record Or(Expression expression, List<SourcePredicate> children) implements SourcePredicate {
+        public Or {
+            children = List.copyOf(children);
+        }
+    }
 
-    /** True when {@code child}, a leaf, is false. Not the complement of what {@code child} keeps: a null stays rejected. */
-    record Not(Expression expression, SourcePredicate child) implements SourcePredicate {}
+    /**
+     * True when {@code child} is false. Not the complement of what {@code child} keeps: a null stays rejected. Only ever over a leaf,
+     * which a shard runs either as a negated Lucene query behind its single-value guard or by evaluating the negated expression whole.
+     * Other negations are normalized away where that is safe, as #169889 does, and are otherwise one evaluated leaf.
+     */
+    record Not(Expression expression, Leaf child) implements SourcePredicate {}
 }

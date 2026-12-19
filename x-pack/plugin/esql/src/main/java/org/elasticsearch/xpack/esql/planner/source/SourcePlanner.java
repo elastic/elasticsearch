@@ -10,7 +10,6 @@ package org.elasticsearch.xpack.esql.planner.source;
 import org.elasticsearch.xpack.esql.plan.physical.PhysicalPlan;
 
 import java.util.List;
-import java.util.Optional;
 
 /**
  * Illustrative, not wired: see {@code README.md} in this package.
@@ -23,18 +22,34 @@ import java.util.Optional;
  * The planner owns whether an operation is fused, whether removing its ordinary operator is safe, the output the plan above needs,
  * and the legal order of the stages. Because it removes operators, it must establish that every stage it takes has a valid
  * implementation on every shard of the query: the evaluated form of a predicate or value, with {@link SourceCapabilities} computed
- * over all of the shards. A shard can then only do better, never fail to do it at all. Taking nothing is always valid.
+ * over all of the shards. A shard can then only do better, never fail to do it at all.
  * <p>
  * The general physical planner keeps exchanges, sorts, joins, distributed aggregation and the execution topology. This planner's
  * scope ends at the source.
  */
 public interface SourcePlanner {
-    /** The source plan for {@code subtree} and the plan left above it, or empty when the source takes nothing. */
-    Optional<Planned> plan(PhysicalPlan subtree, SourceCapabilities everyShard);
+    Result plan(PhysicalPlan subtree, SourceCapabilities everyShard, ExecutionRequirements requirements);
+
+    /** What the planner decided, with the reason for every operation the source did not take, for the profile and for tests. */
+    sealed interface Result {
+        List<String> refusals();
+    }
+
+    /** The source takes nothing, and {@code subtree} stays as it was. Always a valid answer. */
+    record NotTaken(List<String> refusals) implements Result {
+        public NotTaken {
+            refusals = List.copyOf(refusals);
+        }
+    }
 
     /**
-     * {@code plan} runs in the source and {@code remainder} runs above it, reading {@link SourceOutput#output()}. {@code refusals}
-     * say why each operation the source did not take stayed out, for the profile and for tests.
+     * {@code plan} runs in the source and {@code remainder} runs above it, reading {@link SourceOutput#output()}. The two together are
+     * equivalent to the {@code subtree} they replace: the same output attributes in the same order, the same rows, and no warning
+     * the subtree would not raise.
      */
-    record Planned(SourcePlan plan, PhysicalPlan remainder, List<String> refusals) {}
+    record Taken(SourcePlan plan, PhysicalPlan remainder, List<String> refusals) implements Result {
+        public Taken {
+            refusals = List.copyOf(refusals);
+        }
+    }
 }

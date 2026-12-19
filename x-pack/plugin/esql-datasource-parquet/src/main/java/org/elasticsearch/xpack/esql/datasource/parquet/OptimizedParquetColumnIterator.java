@@ -664,7 +664,16 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
         this.listColumnPaths = buildListColumnPaths(columnInfos);
         this.emitter = expansionPlan == null
             ? RowEmitter.AS_READ
-            : new RowExpansion(expansionPlan, attributes, fileLocation, blockFactory, coercionWarnings(), warningSink);
+            : new RowExpansion(
+                expansionPlan,
+                attributes,
+                fileLocation,
+                blockFactory,
+                rowDropHelper != null,
+                coercionWarnings(),
+                warningSink
+            );
+        // Not listColumnPaths: a child's pages follow row ranges only for a limit's prefix, which checks every projected column.
         projectedColumnPaths.addAll(emitter.leafPaths());
         // For full-file reads the prefix sum can be derived from the reader's blocks directly.
         // For range-restricted reads the caller must supply file-global offsets — those are the
@@ -674,19 +683,19 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
             : null;
         this.predicateColumnPaths = buildColumnPaths(columnInfos, isPredicateColumn, true);
         this.projectionOnlyColumnPaths = buildColumnPaths(columnInfos, isPredicateColumn, false);
-        this.useTwoPhase = shouldUseTwoPhase(
-            lateMaterialization,
-            storageObject,
-            columnInfos,
-            reader.getRowGroups(),
-            projectedColumnPaths,
-            predicateColumnPaths,
-            projectionOnlyColumnPaths,
-            fileLocation
-        );
-        // Neither of those paths gives its rows to the emitter, so an expansion on one would emit rows as they were read.
-        assert expansionPlan == null || (lateMaterialization == false && useTwoPhase == false)
-            : "an expanding read must not filter rows while it reads";
+        this.useTwoPhase = emitter.needsEveryPage() == false
+            && shouldUseTwoPhase(
+                lateMaterialization,
+                storageObject,
+                columnInfos,
+                reader.getRowGroups(),
+                projectedColumnPaths,
+                predicateColumnPaths,
+                projectionOnlyColumnPaths,
+                fileLocation
+            );
+        // That path does not give its rows to the emitter, so an expansion on it would emit rows as they were read.
+        assert expansionPlan == null || useTwoPhase == false : "an expanding read must not take the two-phase path";
         this.prefetchDepthFloor = computePrefetchDepth(reader.getRowGroups(), this.projectedColumnPaths);
         this.prefetchDepth = this.prefetchDepthFloor;
 
@@ -797,6 +806,9 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
                     // is for groups that still have rows (unsupported-only KEEP).
                     nextOrdinal = nextSurvivingRowGroupOrdinal(nextOrdinal + 1);
                     continue;
+                }
+                if (expandsWholeRowGroups()) {
+                    nextRowRanges = null;
                 }
                 long prefetchBytes;
                 if (nextRowRanges != null) {
@@ -1487,6 +1499,15 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
             return null;
         }
         return RowRanges.of(0, end, rgRows);
+    }
+
+    /**
+     * Whether an expansion needs every page of a row group. The positions of a child are list entries, which row ranges do
+     * not select, so a group is skipped whole or not at all. The exception is the prefix of an unfiltered limit: each row
+     * gives at least one output row, so the limit is met before the pages that were fetched run out.
+     */
+    private boolean expandsWholeRowGroups() {
+        return emitter.needsEveryPage() && unfilteredLimit == false;
     }
 
     private boolean hasAllOffsetIndexes(int ordinal, Set<String> columnPaths) {
@@ -2546,7 +2567,7 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
                 // drops rows incorrectly. The trivially-passes case is handled the same way:
                 // we already know all rows match, so leaving page filtering off is consistent and
                 // safe (RowRanges would be all() anyway).
-                RowRanges buildRowRanges = lateMaterialization ? null : currentRowRanges;
+                RowRanges buildRowRanges = lateMaterialization || expandsWholeRowGroups() ? null : currentRowRanges;
                 if (buildRowRanges != null && canSynchronizeListRows(rowGroupOrdinal) == false) {
                     buildRowRanges = null;
                 }
@@ -3997,7 +4018,12 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
         columnReaders = null;
         listColumnReaders = null;
         validateListExhaustion = currentRowRanges == null || currentRowRanges.isAll();
-        groupRows = emitter.startRowGroup(rowGroup, rowGroupOrdinal, emitter.namesFileRows() ? rowGroupFirstRowGlobal[rowGroupOrdinal] : 0);
+        groupRows = emitter.startRowGroup(
+            rowGroup,
+            rowGroupOrdinal,
+            emitter.namesFileRows() ? rowGroupFirstRowGlobal[rowGroupOrdinal] : 0,
+            validateListExhaustion
+        );
         for (int i = 0; i < columnInfos.length; i++) {
             if (columnInfos[i] != null && columnInfos[i].isRowPosition() == false && columnInfos[i].maxRepLevel() == 0) {
                 ColumnDescriptor desc = columnInfos[i].descriptor();
@@ -4654,22 +4680,22 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
         int rowsToRead = groupRows.nextBatch(effectiveBatch, rowsRemainingInGroup);
         // Captured before the row counts are subtracted: the in-block index of the first row this
         // batch is about to emit. The row-position injector uses it to compute file-global ids.
-        int firstRowOfBatchInRG = (int) (reader.getRowGroups().get(rowGroupOrdinal).getRowCount() - rowsRemainingInGroup);
+        // A row group whose every page is needed is read from its first row, but a limit can cut its end off.
+        long rowsInGroup = emitter.needsEveryPage() ? currentGroupRowsForBudget : reader.getRowGroups().get(rowGroupOrdinal).getRowCount();
+        int firstRowOfBatchInRG = (int) (rowsInGroup - rowsRemainingInGroup);
 
         boolean useLateMaterialization = lateMaterialization && currentRowGroupTriviallyPasses == false;
-        Page result;
+        RowEmitter.Emitted emitted;
         if (groupRows.continuesLastRow()) {
-            result = counted(groupRows.restOfLastRow());
+            emitted = counted(groupRows.restOfLastRow());
+        } else if (useLateMaterialization) {
+            emitted = nextWithLateMaterialization(rowsToRead, firstRowOfBatchInRG);
         } else {
-            result = useLateMaterialization
-                ? nextWithLateMaterialization(rowsToRead, firstRowOfBatchInRG)
-                : nextStandard(rowsToRead, firstRowOfBatchInRG);
+            emitted = nextStandard(rowsToRead, firstRowOfBatchInRG);
         }
-        // Both reading paths open the batch with beginBatch, so the count is this batch's. A row goes on only in a read
-        // that has no drop helper.
-        int droppedRows = rowDropHelper != null ? rowDropHelper.failedCount() : 0;
+        Page result = emitted.page();
         try {
-            listCorruptionHandler.completeBatch(rowsToRead, droppedRows);
+            listCorruptionHandler.completeBatch(emitted.rows(), emitted.errors());
         } catch (RuntimeException e) {
             result.releaseBlocks();
             throw e;
@@ -4693,11 +4719,16 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
         return result;
     }
 
-    private Page counted(Page page) {
+    /** Both paths open the batch with beginBatch, so the count is this batch's. */
+    private int failedRows() {
+        return rowDropHelper != null ? rowDropHelper.failedCount() : 0;
+    }
+
+    private RowEmitter.Emitted counted(RowEmitter.Emitted emitted) {
         if (counters != null) {
-            counters.addRowsEmitted(page.getPositionCount());
+            counters.addRowsEmitted(emitted.page().getPositionCount());
         }
-        return page;
+        return emitted;
     }
 
     /**
@@ -4933,7 +4964,7 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
         return out;
     }
 
-    private Page nextStandard(int rowsToRead, int firstRowOfBatchInRG) {
+    private RowEmitter.Emitted nextStandard(int rowsToRead, int firstRowOfBatchInRG) {
         Block[] blocks = new Block[attributes.size()];
         int producedRows = -1;
         if (rowDropHelper != null) {
@@ -4970,6 +5001,7 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
             if (producedRows < 0) {
                 producedRows = rowsToRead;
             }
+            int[] keptRows = null;
             if (rowDropHelper != null && rowDropHelper.hasFailures()) {
                 // Compact all blocks to exclude failed rows. filterBlocks closes each original
                 // block and replaces it with a filtered copy (or a 0-position constant-null
@@ -4980,13 +5012,14 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
                 // what the blocks above actually carry, and it is what the null-fill below must match.
                 blocks = rowDropHelper.filterBlocks(blocks, blockFactory);
                 producedRows -= rowDropHelper.failedCount();
+                keptRows = emitter.needsKeptRows() ? rowDropHelper.survivorPositions() : null;
             }
             for (int col = 0; col < columnInfos.length; col++) {
                 if (blocks[col] == null) {
                     blocks[col] = blockFactory.newConstantNullBlock(producedRows);
                 }
             }
-            return counted(groupRows.emit(blocks, producedRows));
+            return counted(groupRows.emit(blocks, new RowEmitter.ReadRows(rowsToRead, keptRows, producedRows, failedRows())));
         } catch (CircuitBreakingException | Error e) {
             ParquetReadFailures.closePreservingCause(e, blocks);
             throw e;
@@ -5005,7 +5038,7 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
         }
     }
 
-    private Page nextWithLateMaterialization(int rowsToRead, int firstRowOfBatchInRG) {
+    private RowEmitter.Emitted nextWithLateMaterialization(int rowsToRead, int firstRowOfBatchInRG) {
         Block[] blocks = new Block[attributes.size()];
         if (rowDropHelper != null) {
             // Unconditional: emitReadyPage charges failedCount() for every batch, so a stale one must not survive.
@@ -5114,10 +5147,7 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
                 }
             }
 
-            if (counters != null) {
-                counters.addRowsEmitted(survivorCount);
-            }
-            return new Page(blocks);
+            return counted(groupRows.emit(blocks, new RowEmitter.ReadRows(rowsToRead, positions, survivorCount, failedRows())));
         } catch (CircuitBreakingException | Error e) {
             ParquetReadFailures.closePreservingCause(e, blocks);
             throw e;

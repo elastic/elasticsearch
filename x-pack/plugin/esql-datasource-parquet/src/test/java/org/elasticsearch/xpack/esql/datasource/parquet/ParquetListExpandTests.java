@@ -92,6 +92,7 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.Executor;
@@ -1702,6 +1703,89 @@ public class ParquetListExpandTests extends ESTestCase {
                         + ": Could not decompress"
                 )
             );
+        }
+    }
+
+    private static final DatasetField QTY = DatasetField.value("qty", DataType.LONG, true);
+    private static final String ELEMENT_WITH = "message m { optional int32 id; optional group items (LIST) { repeated group list {"
+        + " optional group element { optional int64 qty; %s } } } }";
+
+    /**
+     * A request names a child by its dotted path, so a field of the element with a dot in its own name is the child of that
+     * name, as a top-level column with a dot in its name is the column of that name.
+     */
+    public void testFieldWithADotInItsNameIsTheChildOfThatName() throws IOException {
+        DatasetField metaCode = DatasetField.value("meta.code", DataType.LONG, true);
+        List<String> columns = List.of("id", "items.qty", "items.meta.code");
+        List<String> expected = IntStream.range(0, 10).mapToObj(i -> i + "," + i + "," + (1000 + i)).toList();
+        byte[] dotted = writeSchema(String.format(Locale.ROOT, ELEMENT_WITH, "optional int64 meta.code;"), 10, 10, (g, i) -> {
+            g.add("id", i);
+            Group element = g.addGroup("items").addGroup("list").addGroup("element");
+            element.add("qty", (long) i);
+            element.add("meta.code", 1000L + i);
+        });
+        assertEquals(expected, read(reader(QTY, metaCode), storage(dotted), context(columns, 4)));
+        assertEquals(List.of(), warnings);
+
+        byte[] struct = writeSchema(
+            String.format(Locale.ROOT, ELEMENT_WITH, "optional group meta { optional int64 code; }"),
+            10,
+            10,
+            (g, i) -> {
+                g.add("id", i);
+                Group element = g.addGroup("items").addGroup("list").addGroup("element");
+                element.add("qty", (long) i);
+                element.addGroup("meta").add("code", 1000L + i);
+            }
+        );
+        assertEquals(expected, read(reader(QTY, metaCode), storage(struct), context(columns, 4)));
+        assertEquals(List.of(), warnings);
+    }
+
+    /**
+     * An element with both a struct {@code meta} holding {@code code} and a field named {@code meta.code} has two fields at the
+     * one path {@code meta.code}. The field named {@code meta.code} is the one looked up, and where it can be read as the
+     * child asked for the read refuses, since it cannot tell the two columns apart. Where it cannot, the child is null and the
+     * read says so of that field, although the struct's {@code code} could have been read.
+     */
+    public void testElementWithAStructLeafAndADottedFieldOfOnePath() throws IOException {
+        for (String order : List.of("struct first", "dotted first")) {
+            for (String dottedType : List.of("int64", "binary")) {
+                String struct = "optional group meta { optional int64 code; }";
+                String dotted = dottedType.equals("int64") ? "optional int64 meta.code;" : "optional binary meta.code (STRING);";
+                String fields = order.equals("struct first") ? struct + " " + dotted : dotted + " " + struct;
+                byte[] file = writeSchema(String.format(Locale.ROOT, ELEMENT_WITH, fields), 10, 10, (g, i) -> {
+                    g.add("id", i);
+                    Group element = g.addGroup("items").addGroup("list").addGroup("element");
+                    element.add("qty", (long) i);
+                    element.addGroup("meta").add("code", 1000L + i);
+                    if (dottedType.equals("int64")) {
+                        element.add("meta.code", 2000L + i);
+                    } else {
+                        element.add("meta.code", "s" + i);
+                    }
+                });
+                List<String> columns = List.of("id", "items.meta.code");
+                for (DataType type : List.of(DataType.LONG, DataType.KEYWORD)) {
+                    String what = fields + " as " + type;
+                    warnings.clear();
+                    DatasetField metaCode = DatasetField.value("meta.code", type, true);
+                    String inFile = dottedType.equals("int64") ? "long" : "keyword";
+                    if (inFile.equals(type.typeName()) == false) {
+                        List<String> rows = read(reader(QTY, metaCode), storage(file), context(columns, 4));
+                        assertEquals(what, IntStream.range(0, 10).mapToObj(i -> i + ",null").toList(), rows);
+                        String reason = "column [items.meta.code]: [" + inFile + "] in the file, [" + type.typeName() + "] in the query";
+                        assertThat(what, String.join(";", warnings), containsString(reason));
+                        continue;
+                    }
+                    Exception e = expectThrows(Exception.class, () -> read(reader(QTY, metaCode), storage(file), context(columns, 4)));
+                    assertThat(
+                        what,
+                        ExceptionsHelper.stackTrace(e),
+                        containsString("the file has two columns with the path [items.list.element.meta.code]")
+                    );
+                }
+            }
         }
     }
 

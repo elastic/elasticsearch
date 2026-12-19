@@ -1,0 +1,1 @@
+FROM ds | EVAL x = CONCAT(id, "-") | NESTED_EXPAND items | KEEP x, items.sku

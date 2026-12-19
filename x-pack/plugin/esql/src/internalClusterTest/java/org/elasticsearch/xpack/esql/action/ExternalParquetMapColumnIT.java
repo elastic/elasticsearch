@@ -17,12 +17,16 @@ import org.apache.parquet.io.OutputFile;
 import org.apache.parquet.schema.MessageType;
 import org.apache.parquet.schema.MessageTypeParser;
 import org.elasticsearch.ExceptionsHelper;
+import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.cluster.metadata.DatasetFieldMapping;
 import org.elasticsearch.cluster.metadata.View;
+import org.elasticsearch.cluster.node.DiscoveryNode;
 import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.common.util.concurrent.ThreadContext;
 import org.elasticsearch.index.query.QueryBuilders;
 import org.elasticsearch.plugins.Plugin;
 import org.elasticsearch.rest.RestStatus;
+import org.elasticsearch.transport.TransportService;
 import org.elasticsearch.xpack.core.esql.action.ColumnInfo;
 import org.elasticsearch.xpack.esql.VerificationException;
 import org.elasticsearch.xpack.esql.datasource.parquet.ParquetDataSourcePlugin;
@@ -47,6 +51,9 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertAcked;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.getValuesList;
@@ -805,6 +812,141 @@ public class ExternalParquetMapColumnIT extends AbstractExternalDataSourceIT imp
             columns,
             List.of(row(1L, 0L, 0L), row(2L, 10L, 10L), row(4L, 30L, 30L))
         );
+    }
+
+    /**
+     * One file's element holds {@code code} inside a struct {@code meta}, the other's a field named {@code meta.code}. Both
+     * are the element field {@code items.meta.code}, as a document's {@code {"meta": {"code": 11}}} and
+     * {@code {"meta.code": 22}} are the one field of an index: whichever file the schema comes from, the two are read as
+     * one field, and a file whose field has another type reads null with a warning. Merging the schemas finds two fields
+     * at that path, which is a field whose type cannot be told, and a strict schema refuses files that differ.
+     */
+    public void testElementFieldWithADotInItsNameInOneFile() throws Exception {
+        assumeTrue("NESTED_EXPAND needs the nested feature flag", EsqlCapabilities.Cap.NESTED_EXPAND_DATASET.isEnabled());
+        String query = "FROM %s | NESTED_EXPAND items | SORT id | KEEP id, items.qty, items.meta.code";
+        for (boolean structFirst : List.of(true, false)) {
+            Path dir = writeStructAndDottedFiles("optional int64 meta.code;", 22L, structFirst);
+            String suffix = structFirst ? "_struct_first" : "_dotted_first";
+
+            String first = registerDataset("first" + suffix, StoragePath.fileUri(dir) + "/*.parquet", schemaResolution("first_file_wins"));
+            Outcome read = outcome(String.format(Locale.ROOT, query, first));
+            assertThat(read.columns(), equalTo(List.of("id:LONG", "items.qty:LONG", "items.meta.code:LONG")));
+            assertThat(read.rows(), equalTo(List.of(row(1L, 1L, 11L), row(2L, 2L, 22L))));
+            assertThat(read.warnings(), equalTo(List.of()));
+
+            String union = registerDataset("union" + suffix, StoragePath.fileUri(dir) + "/*.parquet", schemaResolution("union_by_name"));
+            Outcome merged = outcome(String.format(Locale.ROOT, query, union));
+            assertThat(merged.columns(), equalTo(List.of("id:LONG", "items.qty:LONG", "items.meta.code:UNSUPPORTED")));
+            assertThat(merged.rows(), equalTo(List.of(row(1L, 1L, null), row(2L, 2L, null))));
+            assertThat(merged.warnings(), equalTo(List.of()));
+
+            String strict = registerDataset("strict" + suffix, StoragePath.fileUri(dir) + "/*.parquet", schemaResolution("strict"));
+            Exception e = expectThrows(Exception.class, () -> run(syncEsqlQueryRequest(String.format(Locale.ROOT, query, strict))).close());
+            String structFile = structFirst ? "a.parquet" : "b.parquet";
+            String dottedFile = structFirst ? "b.parquet" : "a.parquet";
+            assertThat(e.getMessage(), containsString("[" + dottedFile + "] has no column [items.meta], which [" + structFile + "] has"));
+        }
+    }
+
+    /** Where the field named {@code meta.code} has another type, the file whose type the schema does not have reads null. */
+    public void testElementFieldWithADotInItsNameOfAnotherType() throws Exception {
+        assumeTrue("NESTED_EXPAND needs the nested feature flag", EsqlCapabilities.Cap.NESTED_EXPAND_DATASET.isEnabled());
+        String query = "FROM %s | NESTED_EXPAND items | SORT id | KEEP id, items.qty, items.meta.code";
+        for (boolean structFirst : List.of(true, false)) {
+            Path dir = writeStructAndDottedFiles("optional binary meta.code (UTF8);", "v22", structFirst);
+            String name = registerDataset(
+                "typed" + (structFirst ? "_struct_first" : "_dotted_first"),
+                StoragePath.fileUri(dir) + "/*.parquet",
+                schemaResolution("first_file_wins")
+            );
+            Outcome read = outcome(String.format(Locale.ROOT, query, name));
+            if (structFirst) {
+                assertThat(read.columns(), equalTo(List.of("id:LONG", "items.qty:LONG", "items.meta.code:LONG")));
+                assertThat(read.rows(), equalTo(List.of(row(1L, 1L, 11L), row(2L, 2L, null))));
+            } else {
+                assertThat(read.columns(), equalTo(List.of("id:LONG", "items.qty:LONG", "items.meta.code:KEYWORD")));
+                assertThat(read.rows(), equalTo(List.of(row(1L, 1L, null), row(2L, 2L, "v22"))));
+            }
+            String reason = structFirst
+                ? "column [items.meta.code]: [keyword] in the file, [long] in the query"
+                : "column [items.meta.code]: [long] in the file, [keyword] in the query";
+            assertThat(read.warnings(), hasItem(containsString("Some columns in [b.parquet] have a type the query cannot read")));
+            assertThat(read.warnings(), hasItem(containsString(reason)));
+        }
+    }
+
+    /** With {@code first_file_wins}, files in order of name, so the schema is {@code a.parquet}'s. */
+    private static Map<String, Object> schemaResolution(String mode) {
+        return mode.equals("first_file_wins")
+            ? Map.of("schema_resolution", mode, "file_sort_by", "name")
+            : Map.of("schema_resolution", mode);
+    }
+
+    /**
+     * Writes {@code a.parquet} and {@code b.parquet}. The file with the struct has {@code id} 1 and {@code meta.code} 11, and
+     * is {@code a.parquet} when {@code structFirst}; the one with {@code dottedField} has {@code id} 2 and {@code dottedValue}.
+     */
+    private Path writeStructAndDottedFiles(String dottedField, Object dottedValue, boolean structFirst) throws IOException {
+        Path dir = createTempDir().resolve("dotted");
+        Files.createDirectories(dir);
+        String struct = "message m { required int64 id; " + elementWith("optional group meta { optional int64 code; }") + " }";
+        writeParquet(dir.resolve(structFirst ? "a.parquet" : "b.parquet"), struct, 1, 1024, (g, r) -> {
+            g.add("id", 1L);
+            Group element = g.addGroup("items").addGroup("list").addGroup("element");
+            element.add("qty", 1L);
+            element.addGroup("meta").add("code", 11L);
+        });
+        String dotted = "message m { required int64 id; " + elementWith(dottedField) + " }";
+        writeParquet(dir.resolve(structFirst ? "b.parquet" : "a.parquet"), dotted, 1, 1024, (g, r) -> {
+            g.add("id", 2L);
+            Group element = g.addGroup("items").addGroup("list").addGroup("element");
+            element.add("qty", 2L);
+            if (dottedValue instanceof Long value) {
+                element.add("meta.code", value);
+            } else {
+                element.add("meta.code", (String) dottedValue);
+            }
+        });
+        return dir;
+    }
+
+    private static String elementWith(String fields) {
+        return "optional group items (LIST) { repeated group list { optional group element { optional int64 qty; " + fields + " } } }";
+    }
+
+    /** @param warnings the warnings about reading a column, without those about settings or limits */
+    private record Outcome(List<String> columns, List<List<Object>> rows, List<String> warnings) {}
+
+    /** Runs {@code query} on a node and returns what it answered along with its warnings. */
+    private Outcome outcome(String query) throws InterruptedException {
+        DiscoveryNode coordinator = randomFrom(clusterService().state().nodes().stream().toList());
+        CountDownLatch latch = new CountDownLatch(1);
+        AtomicReference<Outcome> result = new AtomicReference<>();
+        AtomicReference<Exception> failure = new AtomicReference<>();
+        client(coordinator.getName()).execute(EsqlQueryAction.INSTANCE, syncEsqlQueryRequest(query), ActionListener.wrap(response -> {
+            try {
+                ThreadContext threadContext = internalCluster().getInstance(TransportService.class, coordinator.getName())
+                    .getThreadPool()
+                    .getThreadContext();
+                List<String> warnings = threadContext.getResponseHeaders()
+                    .getOrDefault("Warning", List.of())
+                    .stream()
+                    .filter(w -> w.contains("column [") || w.contains("returning null"))
+                    .toList();
+                List<String> columns = response.columns().stream().map(c -> c.name() + ":" + c.type()).toList();
+                result.set(new Outcome(columns, getValuesList(response), warnings));
+            } finally {
+                latch.countDown();
+            }
+        }, e -> {
+            failure.set(e);
+            latch.countDown();
+        }));
+        assertTrue("query did not complete within timeout", latch.await(1, TimeUnit.MINUTES));
+        if (failure.get() != null) {
+            throw new AssertionError(query, failure.get());
+        }
+        return result.get();
     }
 
     private static final String ITEMS_LIST = """

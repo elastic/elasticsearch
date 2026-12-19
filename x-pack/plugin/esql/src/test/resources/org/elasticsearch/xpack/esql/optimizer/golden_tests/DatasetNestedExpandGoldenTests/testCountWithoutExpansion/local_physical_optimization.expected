@@ -1,0 +1,5 @@
+LimitExec[1000[INTEGER],null]
+\_AggregateExec[[],[COUNT(*[KEYWORD],true[BOOLEAN],PT0S[TIME_DURATION]) AS c#0],FINAL,[$$c$count{r}#1, $$c$seen{r}#2],null]
+  \_ExchangeExec[[$$c$count{r}#1, $$c$seen{r}#2],true]
+    \_AggregateExec[[],[COUNT(*[KEYWORD],true[BOOLEAN],PT0S[TIME_DURATION]) AS c#0],INITIAL,[$$c$count{r}#3, $$c$seen{r}#4],8]
+      \_ExternalSourceExec[orders.parquet][parquet][dataset=ds][]

@@ -1,0 +1,8 @@
+TopNExec[[Order[items.qty{r}#0,DESC,FIRST]],3[INTEGER],null]
+\_ExchangeExec[[id{r}#1, name{r}#2, events{r}#3, items.qty{r}#0, items.sku{r}#4, items.tags{r}#5],false]
+  \_ProjectExec[[id{r}#1, name{r}#2, events{r}#3, items.qty{r}#0, items.sku{r}#4, items.tags{r}#5]]
+    \_TopNExec[[Order[items.qty{r}#0,DESC,FIRST]],3[INTEGER],2206]
+      \_ProjectExec[[id{r}#1, name{r}#2, events{r}#3, items.qty{r}#0, items.sku{r}#4, items.tags{r}#5]]
+        \_ProjectExec[[id{r}#1, name{r}#2, events{r}#3, items.qty{r}#0, items.sku{r}#4, items.tags{r}#5]]
+          \_EvalExec[[null[UNSUPPORTED] AS items.tags#5]]
+            \_ExternalSourceExec[orders.parquet][parquet][dataset=ds][expand=items][id{r}#1, name{r}#2, events{r}#3, items.qty{r}#0, items.sku{r}#4]

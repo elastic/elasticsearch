@@ -1,0 +1,424 @@
+// NESTED_EXPAND over nested_big, which NestedParquetFixtureGenerator writes: 5000 rows in row groups of 300 rows and pages of
+// about 1 KB, so a read goes over many row groups, pages and batches. Row r has id r and name "n" + r. Its list is null when
+// r % 10 == 5, empty when r % 10 == 0, and has r % 5 elements otherwise; row 2500 has 20000 elements, more than one batch.
+// Element k of row r has sku "s" + (k % 3) and qty r * 1000000 + k. The expected values were computed from the file with
+// another Parquet reader, unnesting each list and keeping one row of nulls for a null or empty list.
+
+bigCounts
+required_capability: dataset_in_from_command
+required_capability: nested_expand
+required_capability: nested_expand_dataset
+dataset: nested_big_ds: "{{nested_big}}"
+
+FROM nested_big_ds
+| NESTED_EXPAND items
+| STATS rows = COUNT(*), q = COUNT(items.qty), s = SUM(items.qty)
+;
+
+rows:long | q:long | s:long
+30999     | 30000  | 75005200000000
+;
+
+bigLongRow
+required_capability: dataset_in_from_command
+required_capability: nested_expand
+required_capability: nested_expand_dataset
+dataset: nested_big_ds: "{{nested_big}}"
+
+FROM nested_big_ds
+| NESTED_EXPAND items
+| WHERE id == 2500
+| STATS c = COUNT(*), mn = MIN(items.qty), mx = MAX(items.qty)
+;
+
+c:long | mn:long    | mx:long
+20000  | 2500000000 | 2500019999
+;
+
+bigLongRowFilteredBeforeTheExpansion
+required_capability: dataset_in_from_command
+required_capability: nested_expand
+required_capability: nested_expand_dataset
+dataset: nested_big_ds: "{{nested_big}}"
+
+FROM nested_big_ds
+| WHERE name == "n2500"
+| NESTED_EXPAND items
+| STATS c = COUNT(*), mn = MIN(items.qty), mx = MAX(items.qty), names = COUNT_DISTINCT(name)
+;
+
+c:long | mn:long    | mx:long    | names:long
+20000  | 2500000000 | 2500019999 | 1
+;
+
+bigRowsBySku
+required_capability: dataset_in_from_command
+required_capability: nested_expand
+required_capability: nested_expand_dataset
+dataset: nested_big_ds: "{{nested_big}}"
+
+FROM nested_big_ds
+| NESTED_EXPAND items
+| STATS c = COUNT(*) BY items.sku
+| SORT items.sku NULLS LAST
+;
+
+c:long | items.sku:keyword
+11667  | s0
+9667   | s1
+8666   | s2
+999    | null
+;
+
+bigLimitInsideRows
+required_capability: dataset_in_from_command
+required_capability: nested_expand
+required_capability: nested_expand_dataset
+dataset: nested_big_ds: "{{nested_big}}"
+
+FROM nested_big_ds
+| NESTED_EXPAND items
+| LIMIT 10000
+| STATS c = COUNT(*)
+;
+
+c:long
+10000
+;
+
+bigLimitInsideTheLongRow
+required_capability: dataset_in_from_command
+required_capability: nested_expand
+required_capability: nested_expand_dataset
+dataset: nested_big_ds: "{{nested_big}}"
+
+FROM nested_big_ds
+| WHERE id == 2500
+| NESTED_EXPAND items
+| LIMIT 15000
+| STATS c = COUNT(*), ids = COUNT_DISTINCT(id)
+;
+
+c:long | ids:long
+15000  | 1
+;
+
+bigLimitAcrossTheLongRow
+required_capability: dataset_in_from_command
+required_capability: nested_expand
+required_capability: nested_expand_dataset
+dataset: nested_big_ds: "{{nested_big}}"
+
+FROM nested_big_ds
+| WHERE id >= 2490
+| NESTED_EXPAND items
+| LIMIT 20010
+| STATS c = COUNT(*)
+;
+
+c:long
+20010
+;
+
+bigLimitOfEveryRow
+required_capability: dataset_in_from_command
+required_capability: nested_expand
+required_capability: nested_expand_dataset
+dataset: nested_big_ds: "{{nested_big}}"
+
+FROM nested_big_ds
+| NESTED_EXPAND items
+| LIMIT 30999
+| STATS c = COUNT(*), s = SUM(items.qty)
+;
+
+c:long | s:long
+30999  | 75005200000000
+;
+
+bigLimitAboveEveryRow
+required_capability: dataset_in_from_command
+required_capability: nested_expand
+required_capability: nested_expand_dataset
+dataset: nested_big_ds: "{{nested_big}}"
+
+FROM nested_big_ds
+| NESTED_EXPAND items
+| LIMIT 31000
+| STATS c = COUNT(*)
+;
+
+c:long
+30999
+;
+
+bigTopOnChild
+required_capability: dataset_in_from_command
+required_capability: nested_expand
+required_capability: nested_expand_dataset
+dataset: nested_big_ds: "{{nested_big}}"
+
+FROM nested_big_ds
+| NESTED_EXPAND items
+| SORT items.qty DESC NULLS LAST
+| LIMIT 3
+| KEEP id, items.qty
+;
+
+id:long | items.qty:long
+4999    | 4999000003
+4999    | 4999000002
+4999    | 4999000001
+;
+
+bigTopOnParent
+required_capability: dataset_in_from_command
+required_capability: nested_expand
+required_capability: nested_expand_dataset
+dataset: nested_big_ds: "{{nested_big}}"
+
+FROM nested_big_ds
+| NESTED_EXPAND items
+| SORT id DESC, items.qty
+| LIMIT 2
+| KEEP id, items.qty
+;
+
+id:long | items.qty:long
+4999    | 4999000000
+4999    | 4999000001
+;
+
+bigTopOnParentWithChildFilter
+required_capability: dataset_in_from_command
+required_capability: nested_expand
+required_capability: nested_expand_dataset
+dataset: nested_big_ds: "{{nested_big}}"
+
+FROM nested_big_ds
+| NESTED_EXPAND items
+| WHERE items.sku == "s1"
+| SORT id DESC
+| LIMIT 3
+| KEEP id, items.qty
+;
+
+id:long | items.qty:long
+4999    | 4999000001
+4998    | 4998000001
+4997    | 4997000001
+;
+
+bigFirstRows
+required_capability: dataset_in_from_command
+required_capability: nested_expand
+required_capability: nested_expand_dataset
+dataset: nested_big_ds: "{{nested_big}}"
+
+FROM nested_big_ds
+| NESTED_EXPAND items
+| SORT id, items.qty
+| LIMIT 5
+| KEEP id, items.qty
+;
+
+id:long | items.qty:long
+0       | null
+1       | 1000000
+2       | 2000000
+2       | 2000001
+3       | 3000000
+;
+
+bigTopOfTheLongRow
+required_capability: dataset_in_from_command
+required_capability: nested_expand
+required_capability: nested_expand_dataset
+dataset: nested_big_ds: "{{nested_big}}"
+
+FROM nested_big_ds
+| WHERE id == 2500
+| NESTED_EXPAND items
+| SORT items.qty DESC
+| LIMIT 2
+| KEEP id, items.sku, items.qty
+;
+
+id:long | items.sku:keyword | items.qty:long
+2500    | s1                | 2500019999
+2500    | s0                | 2500019998
+;
+
+bigParentRangeAroundTheLongRow
+required_capability: dataset_in_from_command
+required_capability: nested_expand
+required_capability: nested_expand_dataset
+dataset: nested_big_ds: "{{nested_big}}"
+
+FROM nested_big_ds
+| WHERE id >= 2499 AND id <= 2501
+| NESTED_EXPAND items
+| STATS c = COUNT(*)
+;
+
+c:long
+20005
+;
+
+bigParentRangeAfterTheExpansion
+required_capability: dataset_in_from_command
+required_capability: nested_expand
+required_capability: nested_expand_dataset
+dataset: nested_big_ds: "{{nested_big}}"
+
+FROM nested_big_ds
+| NESTED_EXPAND items
+| WHERE id >= 2400 AND id < 2600
+| STATS c = COUNT(*), s = SUM(items.qty), q = COUNT(items.qty)
+;
+
+c:long | s:long         | q:long
+20439  | 51000399990400 | 20400
+;
+
+bigRowsAfterTheLongRow
+required_capability: dataset_in_from_command
+required_capability: nested_expand
+required_capability: nested_expand_dataset
+dataset: nested_big_ds: "{{nested_big}}"
+
+FROM nested_big_ds
+| NESTED_EXPAND items
+| WHERE id > 2500
+| STATS c = COUNT(*), s = SUM(items.qty)
+;
+
+c:long | s:long
+5499   | 18752500005000
+;
+
+bigRowsBeforeTheLongRow
+required_capability: dataset_in_from_command
+required_capability: nested_expand
+required_capability: nested_expand_dataset
+dataset: nested_big_ds: "{{nested_big}}"
+
+FROM nested_big_ds
+| NESTED_EXPAND items
+| WHERE id < 2500
+| STATS c = COUNT(*), s = SUM(items.qty)
+;
+
+c:long | s:long
+5500   | 6252500005000
+;
+
+bigFilterOnChildInsideTheLongRow
+required_capability: dataset_in_from_command
+required_capability: nested_expand
+required_capability: nested_expand_dataset
+dataset: nested_big_ds: "{{nested_big}}"
+
+FROM nested_big_ds
+| NESTED_EXPAND items
+| WHERE items.qty % 1000000 >= 19990
+| STATS c = COUNT(*), mn = MIN(items.qty), mx = MAX(items.qty)
+;
+
+c:long | mn:long    | mx:long
+10     | 2500019990 | 2500019999
+;
+
+bigFilterOnOneSku
+required_capability: dataset_in_from_command
+required_capability: nested_expand
+required_capability: nested_expand_dataset
+dataset: nested_big_ds: "{{nested_big}}"
+
+FROM nested_big_ds
+| NESTED_EXPAND items
+| WHERE items.sku == "s2"
+| STATS c = COUNT(*), s = SUM(items.qty)
+;
+
+c:long | s:long
+8666   | 21667066660667
+;
+
+bigParentOrChildFilter
+required_capability: dataset_in_from_command
+required_capability: nested_expand
+required_capability: nested_expand_dataset
+dataset: nested_big_ds: "{{nested_big}}"
+
+FROM nested_big_ds
+| NESTED_EXPAND items
+| WHERE id % 1000 == 0 OR items.qty % 1000000 == 3
+| STATS c = COUNT(*)
+;
+
+c:long
+1006
+;
+
+bigRowsPerParent
+required_capability: dataset_in_from_command
+required_capability: nested_expand
+required_capability: nested_expand_dataset
+dataset: nested_big_ds: "{{nested_big}}"
+
+FROM nested_big_ds
+| NESTED_EXPAND items
+| STATS c = COUNT(*) BY id
+| STATS parents = COUNT(*), rows = SUM(c), most = MAX(c), fewest = MIN(c)
+;
+
+parents:long | rows:long | most:long | fewest:long
+5000         | 30999     | 20000     | 1
+;
+
+bigNullsFirstWithLimit
+required_capability: dataset_in_from_command
+required_capability: nested_expand
+required_capability: nested_expand_dataset
+dataset: nested_big_ds: "{{nested_big}}"
+
+FROM nested_big_ds
+| NESTED_EXPAND items
+| SORT items.qty DESC NULLS FIRST
+| LIMIT 1000
+| STATS c = COUNT(*), q = COUNT(items.qty), mx = MAX(items.qty)
+;
+
+c:long | q:long | mx:long
+1000   | 1      | 4999000003
+;
+
+bigCountWithoutTheExpansion
+required_capability: dataset_in_from_command
+required_capability: nested_expand
+required_capability: nested_expand_dataset
+dataset: nested_big_ds: "{{nested_big}}"
+
+FROM nested_big_ds
+| STATS c = COUNT(*), i = COUNT(id), mn = MIN(id), mx = MAX(id)
+;
+
+c:long | i:long | mn:long | mx:long
+5000   | 5000   | 0       | 4999
+;
+
+bigParentStatsOverTheExpansion
+required_capability: dataset_in_from_command
+required_capability: nested_expand
+required_capability: nested_expand_dataset
+dataset: nested_big_ds: "{{nested_big}}"
+
+FROM nested_big_ds
+| NESTED_EXPAND items
+| STATS c = COUNT(*), i = COUNT(id), n = COUNT(name), mn = MIN(id), mx = MAX(id)
+;
+
+c:long | i:long | n:long | mn:long | mx:long
+30999  | 30999  | 30999  | 0       | 4999
+;

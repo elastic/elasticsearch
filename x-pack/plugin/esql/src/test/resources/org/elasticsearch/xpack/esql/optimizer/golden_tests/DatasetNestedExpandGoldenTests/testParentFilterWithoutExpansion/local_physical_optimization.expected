@@ -1,0 +1,7 @@
+ProjectExec[[id{r}#0]]
+\_LimitExec[1000[INTEGER],null]
+  \_ExchangeExec[[id{r}#0],false]
+    \_ProjectExec[[id{r}#0]]
+      \_LimitExec[1000[INTEGER],50]
+        \_FilterExec[id{r}#0 == 1[KEYWORD]]
+          \_ExternalSourceExec[orders.parquet][parquet][dataset=ds][id{r}#0]

@@ -1,0 +1,1 @@
+FROM ds | FORK (NESTED_EXPAND items | KEEP id, items.qty) (NESTED_EXPAND events | KEEP id, events.start)

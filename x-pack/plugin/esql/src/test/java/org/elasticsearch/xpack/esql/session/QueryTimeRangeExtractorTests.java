@@ -11,6 +11,7 @@ import org.elasticsearch.core.Nullable;
 import org.elasticsearch.index.query.QueryBuilder;
 import org.elasticsearch.index.query.RangeQueryBuilder;
 import org.elasticsearch.test.ESTestCase;
+import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
 import org.elasticsearch.xpack.esql.action.RequestedTimeRange;
 import org.elasticsearch.xpack.esql.core.querydsl.QueryDslTimestampBoundsExtractor.TimestampBounds;
 import org.elasticsearch.xpack.esql.expression.function.EsqlFunctionRegistry;
@@ -317,6 +318,17 @@ public class QueryTimeRangeExtractorTests extends ESTestCase {
             "DISSECT message \"%{@timestamp} %{rest}\"" }) {
             assertRanges("FROM logs | " + command + " | WHERE @timestamp >= \"2024-05-01T00:00:00Z\"", Map.of("logs", TimeRange.UNBOUNDED));
         }
+    }
+
+    /**
+     * NESTED_EXPAND keeps the range only below it. Narrowing index resolution would change the mappings the expansion is
+     * bound against, so a filter after it leaves index resolution as it is.
+     */
+    public void testNestedExpandResetsTheRange() {
+        assumeTrue("NESTED_EXPAND needs the nested feature flag", EsqlCapabilities.Cap.NESTED_EXPAND.isEnabled());
+        String filter = "WHERE @timestamp >= \"2024-05-01T00:00:00Z\"";
+        assertRanges("FROM logs | " + filter + " | NESTED_EXPAND items", Map.of("logs", new TimeRange(T1, null)));
+        assertRanges("FROM logs | NESTED_EXPAND items | " + filter, Map.of("logs", TimeRange.UNBOUNDED));
     }
 
     /** The commands that extract columns from a string keep the range, unless they extract the timestamp. */

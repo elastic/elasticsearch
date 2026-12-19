@@ -7,6 +7,7 @@
 
 package org.elasticsearch.xpack.esql.datasources;
 
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.xpack.esql.core.expression.Alias;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.plan.GeneratingPlan;
@@ -15,6 +16,7 @@ import org.elasticsearch.xpack.esql.plan.logical.Enrich;
 import org.elasticsearch.xpack.esql.plan.logical.Eval;
 import org.elasticsearch.xpack.esql.plan.logical.Filter;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
+import org.elasticsearch.xpack.esql.plan.logical.NestedExpand;
 import org.elasticsearch.xpack.esql.plan.logical.OrderBy;
 import org.elasticsearch.xpack.esql.plan.logical.Project;
 import org.elasticsearch.xpack.esql.plan.logical.RegexExtract;
@@ -27,6 +29,7 @@ import org.elasticsearch.xpack.esql.plan.physical.PhysicalPlan;
 import org.elasticsearch.xpack.esql.plan.physical.RowCountPreserving;
 
 import java.util.Set;
+import java.util.function.Predicate;
 import java.util.stream.Collectors;
 
 /**
@@ -47,11 +50,12 @@ final class PartitionPruningRule {
      * Whether a filter above {@code plan} may still prune the files beneath it.
      *
      * <p>Pruning is licensed by this argument: if no row of a file can satisfy the filter, that file cannot contribute
-     * to the result, so not reading it changes nothing. The argument holds only while every node between the filter and
-     * the source leaves the row <em>count</em> alone. As soon as one selects rows by cardinality it collapses —
+     * to the result, so not reading it changes nothing. The argument holds only while the filter commutes with every node
+     * between it and the source: running it below the node must keep the same rows. A node that leaves the row
+     * <em>count</em> alone commutes with any filter. As soon as one selects rows by cardinality it collapses —
      * {@code FROM ds | SORT id | LIMIT 4 | WHERE year == 2025} must take four rows and filter them <em>afterwards</em>,
      * so pruning the non-2025 files first refills the {@code LIMIT} window from the survivors and returns rows the query
-     * never asked for. {@code SAMPLE}, {@code STATS}, {@code MV_EXPAND} and joins break it the same way.
+     * never asked for. {@code SAMPLE}, {@code STATS} and joins break it the same way.
      *
      * <p>{@link Streaming} already means "does not add or remove rows", so it carries the rule and keeps carrying it as
      * commands are added. Two more qualify: {@link Filter}, which only ever removes rows — pruning yet more of them
@@ -83,11 +87,12 @@ final class PartitionPruningRule {
     }
 
     /**
-     * Whether a <em>pre-resolution</em> partition hint may cross {@code plan} — the listing layer's stricter counterpart
-     * to {@link #rowPreserving(LogicalPlan)}.
+     * Whether a <em>pre-resolution</em> hint may cross {@code plan} — the stricter counterpart to
+     * {@link #rowPreserving(LogicalPlan)} that index resolution uses, and that {@link #listingHintTransparent} extends for
+     * the listing of a dataset's files.
      *
-     * <p>It must satisfy everything {@code rowPreserving} does, and one thing more: every column the node introduces has
-     * to be knowable <em>by name</em>, because before resolution a name is all a hint has. That rules out
+     * <p>It rests on the same argument, that the filter commutes with the node, and needs one thing more: every column
+     * the node introduces has to be knowable <em>by name</em>, because before resolution a name is all a hint has. That rules out
      * {@link Streaming} as the test. {@link Enrich} is the counterexample that forces this: it is {@code Streaming} and a
      * {@link GeneratingPlan}, but until the analyzer loads the policy its {@code enrichFields} are empty unless the query
      * spelled out a {@code WITH} clause. So {@code FROM ds | ENRICH policy ON k | WHERE year == 615}, with a policy that
@@ -113,7 +118,42 @@ final class PartitionPruningRule {
     }
 
     /**
-     * The column names {@code plan} introduces or redefines, which therefore no longer mean what the storage path means.
+     * Whether a pre-resolution hint on a dataset's files may cross {@code plan}: the nodes of {@link #hintTransparent}, and
+     * an unbound {@code NESTED_EXPAND}.
+     *
+     * <p>The expansion changes the row count, but it repeats the parent columns unchanged in each row it makes, so a filter
+     * that reads none of the columns it adds keeps the same parent rows below it as above it (the optimizer moves such a
+     * filter below it too). Those columns are only known as {@code <target>.*} before binding, which {@link #shadowed}
+     * covers. A bound expansion is past this layer and stops the hint.
+     *
+     * <p>When the schema is inferred from the files, the narrower listing is also what it is read from, so the expansion
+     * is bound against the columns of those files only: {@code items} can be unknown, or have other children, than with
+     * the full listing. That is what the same filter written before the expansion already does.
+     *
+     * <p>Index resolution still stops here, to keep its behaviour unchanged.
+     */
+    static boolean listingHintTransparent(LogicalPlan plan) {
+        return hintTransparent(plan) || expansionShadow(plan) != null;
+    }
+
+    /**
+     * The names an unbound {@code NESTED_EXPAND} shadows, its target and every name below it, or {@code null} when
+     * {@code plan} is not one. The listing walk crosses the expansion only because this is not null, and drops the
+     * conditions on those names at it, so crossing it without shadowing its columns cannot happen.
+     */
+    @Nullable
+    private static Predicate<String> expansionShadow(LogicalPlan plan) {
+        if (plan instanceof NestedExpand expand && expand.bound() == false) {
+            // Before binding the expansion has no columns; it adds the target's children, named <target>.<child>
+            String target = expand.target().name();
+            String prefix = target + ".";
+            return name -> name.equals(target) || name.startsWith(prefix);
+        }
+        return null;
+    }
+
+    /**
+     * Accepts the column names {@code plan} introduces or redefines, which therefore no longer mean what the storage path means.
      * {@code EVAL year = id % 10000} turns {@code year} into a row-derived value with nothing to do with the
      * {@code year=2024/} folder the row came from, so a {@code WHERE year == 615} above it must not prune a single folder.
      *
@@ -124,8 +164,20 @@ final class PartitionPruningRule {
      * <p>For {@link Rename} the <em>new</em> name is the dangerous one: {@code RENAME id AS year} makes {@code year}
      * row-derived. The old name disappearing is harmless — a filter still referencing it fails analysis, which is an
      * error, never a wrong row.
+     *
+     * <p>For {@link NestedExpand} it is the target and every name below it: {@code NESTED_EXPAND items} makes
+     * {@code items.qty} an element's value, which no listing hint may stand for.
      */
-    static Set<String> shadowedNames(LogicalPlan plan) {
+    static Predicate<String> shadowed(LogicalPlan plan) {
+        Predicate<String> expansion = expansionShadow(plan);
+        if (expansion != null) {
+            return expansion;
+        }
+        Set<String> names = shadowedNames(plan);
+        return names::contains;
+    }
+
+    private static Set<String> shadowedNames(LogicalPlan plan) {
         if (plan instanceof GeneratingPlan<?> generating) {
             return generating.generatedAttributes().stream().map(Attribute::name).collect(Collectors.toSet());
         }

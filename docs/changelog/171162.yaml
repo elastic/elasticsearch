@@ -1,0 +1,6 @@
+area: ES|QL
+issues:
+ - 171136
+pr: 171162
+summary: Match empty strings for empty ES|QL LIKE patterns
+type: bug

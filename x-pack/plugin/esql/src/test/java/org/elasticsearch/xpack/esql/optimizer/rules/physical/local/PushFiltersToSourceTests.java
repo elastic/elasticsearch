@@ -633,7 +633,7 @@ public class PushFiltersToSourceTests extends ESTestCase {
             null,
             FoldContext.small(),
             null,
-            new ExternalOptimizerContext(registry)
+            new ExternalOptimizerContext(registry, false)
         );
         return new PushFiltersToSource().apply(filterExec, ctx);
     }

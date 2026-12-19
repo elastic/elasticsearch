@@ -847,7 +847,7 @@ public class SourceRowXContentParserTests extends ESTestCase {
 
     /**
      * A scalar double keeps the client's spelling for text consumers while numeric consumers see the value (#163555).
-     * A double in a union column, here next to a string in another document, still renders canonically.
+     * A double in a union column, here next to a string in another document, keeps it as well.
      */
     public void testScalarDoubleKeepsSpelling() throws IOException {
         List<BytesReference> sources = List.of(
@@ -867,7 +867,7 @@ public class SourceRowXContentParserTests extends ESTestCase {
                 assertEquals(-1, parser.intValue());
                 assertFieldName(parser, "u");
                 assertToken(parser, Token.VALUE_NUMBER);
-                assertEquals("12.4", parser.text()); // a union row does not carry its spelling yet (#163555 part 2)
+                assertEquals("12.40", parser.text());
                 assertEquals(12.4, parser.doubleValue(), 0.0);
                 assertToken(parser, Token.END_OBJECT);
                 assertNull(parser.nextToken());
@@ -903,6 +903,52 @@ public class SourceRowXContentParserTests extends ESTestCase {
                 assertToken(parser, Token.VALUE_NUMBER);
                 assertEquals("123.41999816894531", parser.text());
                 assertEquals(123.41999816894531, parser.doubleValue(), 0.0);
+                assertToken(parser, Token.END_ARRAY);
+                assertToken(parser, Token.END_OBJECT);
+                assertNull(parser.nextToken());
+            }
+        }
+    }
+
+    /** A double keeps its spelling in an array of mixed types, in a nested array and as a value of an object in an array. */
+    public void testInlineValuesKeepSpelling() throws IOException {
+        BytesReference source = new BytesArray("""
+            {"mixed": [12.40, 3.14, "x"], "nested": [[1.20, 2.5]], "items": [{"v": 7.50, "w": 0.5}]}""");
+        try (EscfBatch batch = EscfEncoder.encode(List.of(source), XContentType.JSON)) {
+            SourceRowXContentParser.SchemaNode tree = SourceRowXContentParser.buildSchemaTree(batch.schema());
+            try (SourceRowXContentParser parser = new SourceRowXContentParser(tree, batch.row(0))) {
+                assertToken(parser, Token.START_OBJECT);
+                assertFieldName(parser, "mixed");
+                assertToken(parser, Token.START_ARRAY);
+                assertToken(parser, Token.VALUE_NUMBER);
+                assertEquals(XContentParser.NumberType.DOUBLE, parser.numberType());
+                assertEquals("12.40", parser.text());
+                assertEquals(12.4, parser.doubleValue(), 0.0);
+                assertToken(parser, Token.VALUE_NUMBER);
+                assertEquals("3.14", parser.text());
+                assertToken(parser, Token.VALUE_STRING);
+                assertToken(parser, Token.END_ARRAY);
+                assertFieldName(parser, "nested");
+                assertToken(parser, Token.START_ARRAY);
+                assertToken(parser, Token.START_ARRAY);
+                assertToken(parser, Token.VALUE_NUMBER);
+                assertEquals("1.20", parser.text());
+                assertToken(parser, Token.VALUE_NUMBER);
+                assertEquals("2.5", parser.text());
+                assertToken(parser, Token.END_ARRAY);
+                assertToken(parser, Token.END_ARRAY);
+                assertFieldName(parser, "items");
+                assertToken(parser, Token.START_ARRAY);
+                assertToken(parser, Token.START_OBJECT);
+                assertFieldName(parser, "v");
+                assertToken(parser, Token.VALUE_NUMBER);
+                assertEquals("7.50", parser.text());
+                assertEquals("7.50", parser.optimizedText().string());
+                assertEquals(7.5, parser.doubleValue(), 0.0);
+                assertFieldName(parser, "w");
+                assertToken(parser, Token.VALUE_NUMBER);
+                assertEquals("0.5", parser.text());
+                assertToken(parser, Token.END_OBJECT);
                 assertToken(parser, Token.END_ARRAY);
                 assertToken(parser, Token.END_OBJECT);
                 assertNull(parser.nextToken());

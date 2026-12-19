@@ -186,25 +186,24 @@ public class DeltaByteArrayDecoderTests extends ESTestCase {
 
     /** Case 4: Deltas with bitWidth &gt; 32 (width 33) match parquet-mr's long-accumulate + (int) wrap parity. */
     public void testWidthGreaterThan32DeltasMatchParquetMr() throws IOException {
-        // Construct a prefix stream whose delta jumps 0 -> 1 -> 0 using bitWidth=33 and negative minDelta
-        // such that (minDelta + unpacked) wraps in int32 cleanly to produce valid lengths [0, 3, 2, 0].
-        // Using minDelta = -(1L << 32) and unpacked values = { (1L << 32) + 3, (1L << 32) - 1, (1L << 32) - 2, ... }
-        long minDelta = -10L;
+        // Construct a 4-value prefix stream using bitWidth=33 and minDelta = -(1L << 32) so a needed
+        // delta slot carries bit 32 (>= 2^32) and the (int)-truncated running sum yields [0, 3, 2, 0].
+        long minDelta = -(1L << 32);
         long[] deltas = new long[8];
-        deltas[0] = 3L - minDelta; // -> running = 3
-        deltas[1] = -1L - minDelta; // -> running = 2
-        deltas[2] = -2L - minDelta; // -> running = 0
-        // Set bit 32 on an unneeded padded slot so bitWidth=33 is genuinely exercised.
-        deltas[7] = (1L << 32) + 5L;
+        deltas[0] = (1L << 32) + 3L; // minDelta + d0 = +3 -> running = 3
+        deltas[1] = (1L << 32) - 1L; // minDelta + d1 = -1 -> running = 2
+        deltas[2] = (1L << 32) - 2L; // minDelta + d2 = -2 -> running = 0
 
         int[] suffixes = { 5, 2, 1, 4 };
         byte[] suffixData = "hello!!?abcd".getBytes(StandardCharsets.UTF_8);
+        byte[][] expected = utf8Array("hello", "hel!!", "he?", "abcd");
 
         byte[] prefixStream = encodeCustomSingleBlockDeltaStream(128, 4, 4, 0L, minDelta, 33, deltas);
         byte[] suffixStream = encodeDeltaInt32Stream(128, 4, suffixes, new int[0]);
         byte[] pageBytes = concat(prefixStream, suffixStream, suffixData);
 
         byte[][] mrValues = decodeWithParquetMr(pageBytes, 4);
+        assertByteArraysEqual(expected, mrValues);
         DeltaByteArrayDecoder dec = new DeltaByteArrayDecoder();
         assertTrue(dec.init(ByteBuffer.wrap(pageBytes), 4, true, "s", ParquetDecodeBudget.NOOP, NoopCircuitBreaker.INSTANCE));
         assertByteArraysEqual(mrValues, readAllFromDecoder(dec, 4));

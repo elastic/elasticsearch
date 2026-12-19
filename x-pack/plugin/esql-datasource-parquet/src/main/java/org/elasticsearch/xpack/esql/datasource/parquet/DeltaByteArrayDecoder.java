@@ -17,7 +17,10 @@ import org.elasticsearch.common.breaker.NoopCircuitBreaker;
 import org.elasticsearch.compute.data.UninitializedArrays;
 import org.elasticsearch.core.Releasable;
 
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.VarHandle;
 import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 
 /**
  * Bulk decoder for Parquet {@code DELTA_BYTE_ARRAY} {@code BINARY} pages (V1 and V2).
@@ -40,9 +43,13 @@ final class DeltaByteArrayDecoder implements Releasable {
 
     private static final int MAX_FAST_BLOCK_SIZE = 4096;
     private static final int MAX_FAST_MINIBLOCKS = 64;
+    private static final int SMALL_COPY_LIMIT = 16;
     private static final int[] EMPTY_INTS = new int[0];
     private static final String LENGTHS_BREAKER_LABEL = "parquet delta_byte_array lengths";
     private static final String PREV_BREAKER_LABEL = "parquet delta_byte_array prevBytes";
+    private static final VarHandle LONG_VIEW = MethodHandles.byteArrayViewVarHandle(long[].class, ByteOrder.nativeOrder());
+    private static final VarHandle INT_VIEW = MethodHandles.byteArrayViewVarHandle(int[].class, ByteOrder.nativeOrder());
+    private static final VarHandle SHORT_VIEW = MethodHandles.byteArrayViewVarHandle(short[].class, ByteOrder.nativeOrder());
 
     private static final BytePacker[] INT_PACKERS = new BytePacker[33];
 
@@ -76,6 +83,7 @@ final class DeltaByteArrayDecoder implements Releasable {
 
     private int totalValueCount;
     private int cursor;
+    private long lastFittingBytes;
 
     private ParquetDecodeBudget decodeBudget = ParquetDecodeBudget.NOOP;
     private CircuitBreaker activeBreaker = NoopCircuitBreaker.INSTANCE;
@@ -203,6 +211,7 @@ final class DeltaByteArrayDecoder implements Releasable {
         suffixLimit = 0;
         totalValueCount = 0;
         cursor = 0;
+        lastFittingBytes = 0L;
         prevLen = 0;
     }
 
@@ -286,17 +295,26 @@ final class DeltaByteArrayDecoder implements Releasable {
      */
     int maxFittingCount(int maxValues, long maxBytes) {
         requireRemaining(maxValues);
+        int[] pLens = prefixLengths;
+        int[] sLens = suffixLengths;
+        int cur = cursor;
         long total = 0L;
         int n = 0;
         while (n < maxValues) {
-            long len = (long) prefixLengths[cursor + n] + suffixLengths[cursor + n];
+            long len = (long) pLens[cur + n] + sLens[cur + n];
             if (total + len > maxBytes) {
                 break;
             }
             total += len;
             n++;
         }
+        lastFittingBytes = total;
         return n;
+    }
+
+    /** Exact reconstructed byte sum of the prefix returned by the most recent {@link #maxFittingCount} call. */
+    long lastFittingBytes() {
+        return lastFittingBytes;
     }
 
     long payloadBytes(int count) {
@@ -325,71 +343,111 @@ final class DeltaByteArrayDecoder implements Releasable {
             return 0;
         }
         requireRemaining(count);
+        int[] pLens = prefixLengths;
+        int[] sLens = suffixLengths;
+        int cur = cursor;
+        int sp = suffixPos;
         int d = destOff;
         int prevStart = destOff;
-
-        int p0 = prefixLengths[cursor];
-        int s0 = suffixLengths[cursor];
-        if (p0 > 0) {
-            System.arraycopy(prevBytes, 0, dest, d, p0);
-        }
-        if (s0 > 0) {
-            copySuffixBytes(suffixPos, dest, d + p0, s0);
-            suffixPos += s0;
-        }
-        d += p0 + s0;
-        exclusiveEnds[0] = d - destOff;
-
-        if (suffixArray != null) {
-            byte[] src = suffixArray;
-            int srcBase = suffixArrayOffset;
-            for (int i = 1; i < count; i++) {
-                int idx = cursor + i;
-                int p = prefixLengths[idx];
-                int s = suffixLengths[idx];
-                if (p > 0) {
-                    System.arraycopy(dest, prevStart, dest, d, p);
-                }
-                if (s > 0) {
-                    System.arraycopy(src, srcBase + suffixPos, dest, d + p, s);
-                    suffixPos += s;
-                }
-                prevStart = d;
-                d += p + s;
-                exclusiveEnds[i] = d - destOff;
+        try {
+            int p0 = pLens[cur];
+            int s0 = sLens[cur];
+            if (p0 > 0) {
+                copyBytes(prevBytes, 0, dest, d, p0);
             }
-        } else {
-            ByteBuffer src = suffixBuffer;
-            for (int i = 1; i < count; i++) {
-                int idx = cursor + i;
-                int p = prefixLengths[idx];
-                int s = suffixLengths[idx];
-                if (p > 0) {
-                    System.arraycopy(dest, prevStart, dest, d, p);
+            if (s0 > 0) {
+                if (suffixArray != null) {
+                    copyBytes(suffixArray, suffixArrayOffset + sp, dest, d + p0, s0);
+                } else {
+                    suffixBuffer.get(sp, dest, d + p0, s0);
                 }
-                if (s > 0) {
-                    src.get(suffixPos, dest, d + p, s);
-                    suffixPos += s;
-                }
-                prevStart = d;
-                d += p + s;
-                exclusiveEnds[i] = d - destOff;
+                sp += s0;
             }
+            d += p0 + s0;
+            exclusiveEnds[0] = d - destOff;
+
+            if (suffixArray != null) {
+                byte[] src = suffixArray;
+                int srcBase = suffixArrayOffset;
+                int absSp = srcBase + sp;
+                try {
+                    for (int i = 1; i < count; i++) {
+                        int idx = cur + i;
+                        int p = pLens[idx];
+                        int s = sLens[idx];
+                        if (p > 0) {
+                            copyBytes(dest, prevStart, dest, d, p);
+                        }
+                        if (s > 0) {
+                            copyBytes(src, absSp, dest, d + p, s);
+                            absSp += s;
+                        }
+                        prevStart = d;
+                        d += p + s;
+                        exclusiveEnds[i] = d - destOff;
+                    }
+                } finally {
+                    sp = absSp - srcBase;
+                }
+            } else {
+                ByteBuffer src = suffixBuffer;
+                for (int i = 1; i < count; i++) {
+                    int idx = cur + i;
+                    int p = pLens[idx];
+                    int s = sLens[idx];
+                    if (p > 0) {
+                        copyBytes(dest, prevStart, dest, d, p);
+                    }
+                    if (s > 0) {
+                        src.get(sp, dest, d + p, s);
+                        sp += s;
+                    }
+                    prevStart = d;
+                    d += p + s;
+                    exclusiveEnds[i] = d - destOff;
+                }
+            }
+        } finally {
+            suffixPos = sp;
         }
 
-        if (cursor + count < totalValueCount) {
+        if (cur + count < totalValueCount) {
             int lastLen = d - prevStart;
             if (lastLen > 0) {
                 ensurePrevCapacity(lastLen, 0);
-                System.arraycopy(dest, prevStart, prevBytes, 0, lastLen);
+                copyBytes(dest, prevStart, prevBytes, 0, lastLen);
             }
-            cursor += count;
+            cursor = cur + count;
             prevLen = lastLen;
         } else {
-            cursor += count;
+            cursor = cur + count;
             prevLen = 0;
         }
         return d - destOff;
+    }
+
+    /** Copies {@code len} bytes ({@code len > 0}); safe for overlapping {@code src == dst} because both reads precede both writes. */
+    private static void copyBytes(byte[] src, int srcPos, byte[] dst, int dstPos, int len) {
+        if (len > SMALL_COPY_LIMIT) {
+            System.arraycopy(src, srcPos, dst, dstPos, len);
+        } else if (len >= Long.BYTES) {
+            long lo = (long) LONG_VIEW.get(src, srcPos);
+            long hi = (long) LONG_VIEW.get(src, srcPos + len - Long.BYTES);
+            LONG_VIEW.set(dst, dstPos, lo);
+            LONG_VIEW.set(dst, dstPos + len - Long.BYTES, hi);
+        } else if (len >= Integer.BYTES) {
+            int lo = (int) INT_VIEW.get(src, srcPos);
+            int hi = (int) INT_VIEW.get(src, srcPos + len - Integer.BYTES);
+            INT_VIEW.set(dst, dstPos, lo);
+            INT_VIEW.set(dst, dstPos + len - Integer.BYTES, hi);
+        } else if (len >= Short.BYTES) {
+            short lo = (short) SHORT_VIEW.get(src, srcPos);
+            short hi = (short) SHORT_VIEW.get(src, srcPos + len - Short.BYTES);
+            SHORT_VIEW.set(dst, dstPos, lo);
+            SHORT_VIEW.set(dst, dstPos + len - Short.BYTES, hi);
+        } else {
+            dst[dstPos] = src[srcPos];
+        }
     }
 
     /** Fallback read returning breaker-admitted freshly allocated {@link BytesRef} instances. */

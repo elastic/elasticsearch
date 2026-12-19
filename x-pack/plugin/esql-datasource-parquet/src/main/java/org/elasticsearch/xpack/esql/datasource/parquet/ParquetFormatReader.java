@@ -64,6 +64,7 @@ import org.elasticsearch.compute.data.Utf8Sanitizer;
 import org.elasticsearch.compute.operator.CloseableIterator;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Releasable;
+import org.elasticsearch.core.Releasables;
 import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
@@ -6046,7 +6047,16 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
             }
         }
 
+        private void closePageColumnReaders() {
+            if (pageColumnReaders != null) {
+                PageColumnReader[] readers = pageColumnReaders;
+                pageColumnReaders = null;
+                Releasables.close(readers);
+            }
+        }
+
         private boolean advanceRowGroup() throws IOException {
+            closePageColumnReaders();
             if (rowGroup != null) {
                 rowsBeforeCurrentGroup += rowGroup.getRowCount();
                 rowGroup.close();
@@ -6657,11 +6667,16 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
         @Override
         public void close() throws IOException {
             try {
-                if (rowGroup != null) {
-                    rowGroup.close();
-                }
+                closePageColumnReaders();
             } finally {
-                reader.close();
+                try {
+                    if (rowGroup != null) {
+                        rowGroup.close();
+                        rowGroup = null;
+                    }
+                } finally {
+                    reader.close();
+                }
             }
         }
     }

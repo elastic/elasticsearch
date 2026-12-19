@@ -1964,7 +1964,7 @@ final class PageColumnReader implements Releasable {
                                 deltaLeft -= 1;
                                 continue;
                             }
-                            int subBytes = (int) deltaDecoder.payloadBytes(subCount);
+                            int subBytes = (int) deltaDecoder.lastFittingBytes();
                             int[] ends = new int[subCount];
                             int off = flat.reserve(subBytes);
                             byte[] bytes = flat.bytes();
@@ -2002,10 +2002,13 @@ final class PageColumnReader implements Releasable {
                         } else {
                             long maxScratch = Math.min(DELTA_SLOW_CHUNK_BYTES, Math.max(1L, blockFactory.maxPrimitiveArrayBytes()));
                             int subCount = deltaDecoder.maxFittingCount(deltaLeft, maxScratch);
+                            long subBytes;
                             if (subCount == 0) {
                                 subCount = 1;
+                                subBytes = deltaDecoder.nextValueBytes();
+                            } else {
+                                subBytes = deltaDecoder.lastFittingBytes();
                             }
-                            long subBytes = deltaDecoder.payloadBytes(subCount);
                             appendDeltaChunkToArray(array, subCount, subBytes, blockFactory.breaker());
                             advancePosition(subCount);
                             produced += subCount;
@@ -2172,7 +2175,7 @@ final class PageColumnReader implements Releasable {
                     if (nonNull > 0) {
                         boolean canTryFlat = builder == null && nonNull == fromPage && flat.count() == produced && flat.fits(0);
                         if (canTryFlat && deltaDecoder.maxFittingCount(nonNull, flat.remainingPayloadBytes()) == nonNull) {
-                            int chunkBytes = (int) deltaDecoder.payloadBytes(nonNull);
+                            int chunkBytes = (int) deltaDecoder.lastFittingBytes();
                             assert flat.fits(chunkBytes);
                             int[] ends = new int[nonNull];
                             int packedOff = flat.reserve(chunkBytes);
@@ -2390,10 +2393,13 @@ final class PageColumnReader implements Releasable {
             int runLeft = runEnd - row;
             while (runLeft > 0) {
                 int subCount = deltaDecoder.maxFittingCount(runLeft, maxScratch);
+                long subBytes;
                 if (subCount == 0) {
                     subCount = 1;
+                    subBytes = deltaDecoder.nextValueBytes();
+                } else {
+                    subBytes = deltaDecoder.lastFittingBytes();
                 }
-                long subBytes = deltaDecoder.payloadBytes(subCount);
                 appendDeltaChunkToBuilder(builder, subCount, subBytes, breaker);
                 row += subCount;
                 runLeft -= subCount;
@@ -2808,10 +2814,13 @@ final class PageColumnReader implements Releasable {
                         int deltaLeft = fromPage;
                         while (deltaLeft > 0) {
                             int subCount = deltaDecoder.maxFittingCount(deltaLeft, maxScratch);
+                            long subBytes;
                             if (subCount == 0) {
                                 subCount = 1;
+                                subBytes = deltaDecoder.nextValueBytes();
+                            } else {
+                                subBytes = deltaDecoder.lastFittingBytes();
                             }
-                            long subBytes = deltaDecoder.payloadBytes(subCount);
                             appendDeltaChunkToBuilder(builder, subCount, subBytes, blockFactory.breaker());
                             deltaLeft -= subCount;
                         }

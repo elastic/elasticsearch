@@ -5,10 +5,10 @@
  * 2.0.
  */
 
-package org.elasticsearch.xpack.esql.planner.source;
+package org.elasticsearch.xpack.esql.planner.source.lucene;
 
 import org.elasticsearch.xpack.esql.core.expression.Expression;
-import org.elasticsearch.xpack.esql.planner.source.SourceCapabilities.PredicateSupport;
+import org.elasticsearch.xpack.esql.planner.source.lucene.SourceCapabilities.PredicateSupport;
 
 import java.util.List;
 

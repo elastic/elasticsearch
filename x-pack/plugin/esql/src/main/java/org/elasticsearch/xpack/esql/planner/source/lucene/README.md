@@ -48,6 +48,22 @@ capability, and the main risk to avoid is building a second query planner inside
   bounded scope: the general physical planner keeps exchanges, sorts, joins, distributed aggregation and the execution topology.
 - Not a general executable DAG. Stages are ordered transformations; branching lives inside predicate trees.
 
+## Scope and future extensibility
+
+The initial architecture targets Elasticsearch indices backed by Lucene. It establishes the planning, compilation and execution
+contracts required for source-local computation over Lucene documents.
+
+External datasets, including Parquet, have similar opportunities for predicate evaluation, late materialization, computed columns
+and aggregation. Their storage and execution models differ, and supporting them is outside the initial scope. The model was
+checked against them only conceptually: `FilterPushdownSupport` already classifies a predicate as exact, recheck or not pushable,
+a pushed filter is translated again for each file's schema much as a predicate is lowered per shard, and #167998 evaluates the
+part Parquet cannot push on the pages it emits.
+
+As source-local execution evolves across multiple source types, we expect to identify and extract common abstractions from
+concrete implementations. The current design preserves the separation between computation semantics and source-specific execution
+to facilitate that evolution. That is why these types live in `planner.source.lucene`: `planner.source` is left for the shared
+abstractions once a second source needs them.
+
 ## Target layers
 
 ```

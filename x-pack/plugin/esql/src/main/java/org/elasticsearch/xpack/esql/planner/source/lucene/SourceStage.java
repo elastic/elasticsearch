@@ -5,12 +5,12 @@
  * 2.0.
  */
 
-package org.elasticsearch.xpack.esql.planner.source;
+package org.elasticsearch.xpack.esql.planner.source.lucene;
 
 import org.elasticsearch.xpack.esql.core.expression.Alias;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.AttributeSet;
-import org.elasticsearch.xpack.esql.planner.source.SourcePlan.Selection;
+import org.elasticsearch.xpack.esql.planner.source.lucene.SourcePlan.Selection;
 
 import java.util.List;
 

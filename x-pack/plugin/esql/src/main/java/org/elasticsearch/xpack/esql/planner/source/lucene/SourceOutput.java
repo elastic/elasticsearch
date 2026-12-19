@@ -5,12 +5,12 @@
  * 2.0.
  */
 
-package org.elasticsearch.xpack.esql.planner.source;
+package org.elasticsearch.xpack.esql.planner.source.lucene;
 
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.plan.physical.AggregateExec;
-import org.elasticsearch.xpack.esql.planner.source.SourcePlan.Selection;
+import org.elasticsearch.xpack.esql.planner.source.lucene.SourcePlan.Selection;
 
 import java.util.ArrayList;
 import java.util.List;

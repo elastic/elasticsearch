@@ -5,7 +5,7 @@
  * 2.0.
  */
 
-package org.elasticsearch.xpack.esql.planner.source;
+package org.elasticsearch.xpack.esql.planner.source.lucene;
 
 /**
  * Illustrative, not wired: see {@code README.md} in this package.

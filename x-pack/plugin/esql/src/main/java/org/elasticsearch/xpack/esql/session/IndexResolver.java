@@ -635,11 +635,12 @@ public class IndexResolver {
         }
 
         // For each field name, store a list of the field caps responses from each index
+        Set<String> keyNames = fieldsInfo.keyNames();
         var collectedFieldCaps = collectFieldCaps(
             fieldsInfo.caps,
             trackUnmappedFieldIndices,
             fieldsInfo.objectsAreNotLeaves(),
-            fieldsInfo.keyNames(),
+            keyNames,
             fieldsInfo.nestedScope()
         );
         Map<String, IndexFieldCapabilitiesWithSourceHash> fieldsCaps = collectedFieldCaps.fieldsCaps;
@@ -649,6 +650,7 @@ public class IndexResolver {
         String[] names = fieldsCaps.keySet().toArray(new String[0]);
         Arrays.sort(names);
         Map<String, EsField> rootFields = new HashMap<>();
+        List<EsField> flattenedKeys = keyNames.isEmpty() ? List.of() : new ArrayList<>();
         Map<String, FieldSemantics> fieldSemantics = fieldsInfo.needsFieldSemantics()
             ? Maps.newMapWithExpectedSize(names.length)
             : Map.of();
@@ -701,6 +703,9 @@ public class IndexResolver {
                 field = wrapIfPartiallyUnmapped(field, name, fullName, mappedIndices, numberOfIndices, indexDedupCache);
             }
             fields.put(name, field);
+            if (collectedFieldCaps.synthesizedKeyNames.contains(fullName)) {
+                flattenedKeys.add(field);
+            }
         }
 
         EsField nestedNamespace = fieldsInfo.nestedScope()
@@ -717,11 +722,12 @@ public class IndexResolver {
                     indexDedupCache,
                     true
                 ),
-                fieldsInfo.keyNames(),
+                keyNames,
                 (name, fields) -> {
                     IndexFieldCapabilities root = flattenedRoot(fields, name);
                     return root != null && NestedScopeField.inNestedScope(root, fields) ? key(name, root) : null;
-                }
+                },
+                flattenedKeys::add
             )
             : null;
         if (nestedNamespace != null) {
@@ -760,7 +766,8 @@ public class IndexResolver {
             // once all remotes support it (v9.3+)
             originalIndexExtractor.apply(indexPattern, fieldsInfo.caps),
             concreteIndices,
-            fieldSemantics
+            fieldSemantics,
+            flattenedKeys
         );
         var failures = EsqlCCSUtils.groupFailuresPerCluster(fieldsInfo.caps.getFailures());
         return IndexResolution.valid(index, indexProperties.keySet(), failures);
@@ -772,7 +779,8 @@ public class IndexResolver {
         Map<String, IndexFieldCapabilitiesWithSourceHash> fieldsCaps,
         // The map won't contain entries without duplicates, i.e., it's number of occurrences - 1.
         Map<String, Integer> indexMappingHashDuplicates,
-        Map<String, Set<String>> fieldToMappedIndices
+        Map<String, Set<String>> fieldToMappedIndices,
+        Set<String> synthesizedKeyNames
     ) {}
 
     /**
@@ -789,6 +797,8 @@ public class IndexResolver {
         Map<String, Integer> indexMappingHashToDuplicateCount = new HashMap<>();
         Map<String, IndexFieldCapabilitiesWithSourceHash> fieldsCaps = new HashMap<>();
         Map<String, Set<String>> fieldToMappedIndices = trackUnmappedFieldIndices ? new HashMap<>() : null;
+        Set<String> mappedFieldNames = keyNames.isEmpty() ? Set.of() : new HashSet<>();
+        Set<String> synthesizedKeyNames = keyNames.isEmpty() ? Set.of() : new HashSet<>();
 
         for (FieldCapabilitiesIndexResponse response : fieldCapsResponse.getIndexResponses()) {
             boolean isNew = indexMappingHashToDuplicateCount.compute(response.getIndexMappingHash(), (k, v) -> v == null ? 1 : v + 1) <= 1;
@@ -801,6 +811,9 @@ public class IndexResolver {
                 // Nested fields are visible only through the private scope attached above, never as ordinary columns.
                 if (nestedScope && NestedScopeField.inNestedScope(fc, response.get())) {
                     continue;
+                }
+                if (keyNames.contains(fc.name()) && isObject(fc) == false && isNested(fc) == false) {
+                    mappedFieldNames.add(fc.name());
                 }
                 if (isNew) {
                     List<IndexFieldCapabilities> all = fieldsCaps.computeIfAbsent(
@@ -819,6 +832,7 @@ public class IndexResolver {
                 if (root == null || (nestedScope && NestedScopeField.inNestedScope(root, response.get()))) {
                     continue;
                 }
+                synthesizedKeyNames.add(name);
                 if (isNew) {
                     fieldsCaps.computeIfAbsent(
                         name,
@@ -829,6 +843,9 @@ public class IndexResolver {
                     fieldToMappedIndices.computeIfAbsent(name, k -> new HashSet<>()).add(indexName);
                 }
             }
+        }
+        if (synthesizedKeyNames.isEmpty() == false) {
+            synthesizedKeyNames.removeAll(mappedFieldNames);
         }
 
         if (objectsAreNotLeaves) {
@@ -850,7 +867,7 @@ public class IndexResolver {
             }
         }
 
-        return new CollectedFieldCaps(fieldsCaps, indexMappingHashToDuplicateCount, fieldToMappedIndices);
+        return new CollectedFieldCaps(fieldsCaps, indexMappingHashToDuplicateCount, fieldToMappedIndices, synthesizedKeyNames);
     }
 
     /**

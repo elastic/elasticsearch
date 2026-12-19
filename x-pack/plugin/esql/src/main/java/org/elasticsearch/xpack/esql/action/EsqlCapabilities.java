@@ -616,6 +616,12 @@ public class EsqlCapabilities {
         FLATTENED_KEYS(EsqlPlugin.FLATTENED_KEYS_FEATURE_FLAG),
 
         /**
+         * A key named only in a JOIN subquery, IN subquery, or sibling merge branch does not add a column to another scope's
+         * flattened fields.
+         */
+        FLATTENED_KEYS_SUBQUERY_SCOPE(FLATTENED_KEYS.isEnabled()),
+
+        /**
          * The root of a {@code flattened} field has no value that {@code ignore_above} left out, as a {@code keyword} field.
          */
         FLATTENED_ROOT_DROPS_IGNORED_VALUES,

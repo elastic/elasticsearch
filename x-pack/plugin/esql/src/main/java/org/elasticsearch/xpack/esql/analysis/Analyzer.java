@@ -350,6 +350,7 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                 new ResolveExternalRelations(),
                 new ResolveEqlRelation(),
                 new PruneEmptyUnionAllBranch(),
+                new ScopeFlattenedKeys(),
                 new ResolveEnrich(),
                 new ResolveIpLocation(),
                 new ResolveLookupTables(),
@@ -1024,6 +1025,90 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                 esIndex.indexProperties(),
                 attributes.isEmpty() ? NO_FIELDS : attributes
             );
+        }
+    }
+
+    /**
+     * Field caps is shared by all reads of an index, including both sides of a self-join and sibling branches of a merge.
+     * A flattened key, unlike a mapped field, is a column only where the query names it in that relation's scope. Restrict
+     * the keys before projections and joins bind their inputs.
+     */
+    private static class ScopeFlattenedKeys extends ParameterizedRule<LogicalPlan, LogicalPlan, AnalyzerContext> {
+        @Override
+        public LogicalPlan apply(LogicalPlan plan, AnalyzerContext context) {
+            if (context.configuration().flattenedKeys() == false
+                || (plan.anyMatch(IndependentSubqueryJoin.class::isInstance) == false
+                    && plan.anyMatch(MergePlan.class::isInstance) == false)) {
+                return plan;
+            }
+            // A mapped keyword on one side can be equal to a key on the other side.
+            Set<EsField> keys = Collections.newSetFromMap(new IdentityHashMap<>());
+            Stream.concat(context.indexResolution().values().stream(), context.linkedResolution().values().stream())
+                .filter(IndexResolution::isValid)
+                .forEach(r -> keys.addAll(r.get().flattenedKeys()));
+            return keys.isEmpty() ? plan : scope(plan, keys, Set.of());
+        }
+
+        private static LogicalPlan scope(LogicalPlan plan, Set<EsField> keys, Set<String> inherited) {
+            if (plan instanceof EsRelation relation) {
+                List<Attribute> output = filterKeys(relation.output(), keys, inherited);
+                return output == null ? relation : relation.withAttributes(output);
+            }
+            if (plan instanceof EqlRelation relation) {
+                List<Attribute> output = filterKeys(relation.output(), keys, inherited);
+                return output == null ? relation : relation.withAttributes(output);
+            }
+            List<LogicalPlan> children = plan.children();
+            if (children.isEmpty()) {
+                return plan;
+            }
+            Set<String> names = collectNames(plan, inherited);
+            List<LogicalPlan> newChildren = null;
+            for (int i = 0; i < children.size(); i++) {
+                LogicalPlan child = children.get(i);
+                // The right side of a JOIN or IN subquery is an independent scope, matching ResolveUnmapped.
+                Set<String> childNames = IndependentSubqueryJoin.isSubqueryBranch(plan, i) ? Set.of() : names;
+                LogicalPlan scoped = scope(child, keys, childNames);
+                if (scoped != child) {
+                    if (newChildren == null) {
+                        newChildren = new ArrayList<>(children);
+                    }
+                    newChildren.set(i, scoped);
+                }
+            }
+            return newChildren == null ? plan : plan.replaceChildren(newChildren);
+        }
+
+        @Nullable
+        private static List<Attribute> filterKeys(List<Attribute> attributes, Set<EsField> keys, Set<String> names) {
+            List<Attribute> output = new ArrayList<>(attributes);
+            boolean removed = output.removeIf(
+                a -> a instanceof FieldAttribute f && keys.contains(f.field()) && names.contains(keyName(a, f)) == false
+            );
+            if (removed == false) {
+                return null;
+            }
+            return output.isEmpty() ? NO_FIELDS : output;
+        }
+
+        private static String keyName(Attribute attribute, FieldAttribute field) {
+            if (field.field() instanceof NestedScopeField && attribute.name().startsWith(NestedScopeField.PREFIX)) {
+                return attribute.name().substring(NestedScopeField.PREFIX.length());
+            }
+            return attribute.name();
+        }
+
+        private static Set<String> collectNames(LogicalPlan node, Set<String> inherited) {
+            Holder<Set<String>> names = new Holder<>(inherited);
+            node.forEachExpression(UnresolvedAttribute.class, attr -> {
+                if (names.get().contains(attr.name()) == false) {
+                    if (names.get() == inherited) {
+                        names.set(new HashSet<>(inherited));
+                    }
+                    names.get().add(attr.name());
+                }
+            });
+            return names.get();
         }
     }
 

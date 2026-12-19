@@ -7,13 +7,21 @@
 
 package org.elasticsearch.xpack.esql.analysis;
 
+import org.elasticsearch.TransportVersion;
+import org.elasticsearch.action.fieldcaps.FieldCapabilitiesIndexResponse;
+import org.elasticsearch.action.fieldcaps.FieldCapabilitiesResponse;
+import org.elasticsearch.action.fieldcaps.IndexFieldCapabilities;
+import org.elasticsearch.action.fieldcaps.IndexFieldCapabilitiesBuilder;
 import org.elasticsearch.core.Strings;
+import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.xpack.esql.TestAnalyzer;
 import org.elasticsearch.xpack.esql.VersionMode;
+import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Expressions;
 import org.elasticsearch.xpack.esql.core.expression.Literal;
 import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.index.IndexResolution;
 import org.elasticsearch.xpack.esql.parser.EsqlConfig;
 import org.elasticsearch.xpack.esql.plan.logical.Enrich;
 import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
@@ -21,12 +29,16 @@ import org.elasticsearch.xpack.esql.plan.logical.Limit;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.UnmappedFieldsAttribute;
 import org.elasticsearch.xpack.esql.plan.logical.join.SubqueryJoin;
+import org.elasticsearch.xpack.esql.session.IndexResolver;
 import org.junit.Before;
 
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 import static org.elasticsearch.xpack.core.enrich.EnrichPolicy.MATCH_TYPE;
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.TEST_CFG;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.TEST_FUNCTION_REGISTRY;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.as;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.withDefaultLimitWarning;
@@ -649,6 +661,167 @@ public class AnalyzerSubqueryJoinTests extends AnalyzerTestCase {
             | KEEP c
             """);
         assertThat(plan.output().getFirst().dataType(), equalTo(DataType.DATE_NANOS));
+    }
+
+    public void testFlattenedKeyNotInheritedByJoinSubquery() {
+        assumeTrue("requires flattened keys", minimumVersion.supports(TransportVersion.fromName("esql_flattened_keys")));
+        TestAnalyzer analyzer = flattenedAnalyzer(
+            "flat",
+            Set.of("attributes.host"),
+            false,
+            capsIndex("flat", cap("id", "keyword"), cap("attributes", "flattened"))
+        );
+
+        analyzer.error("""
+            ROW id = "f2"
+            | LEFT OUTER JOIN (FROM flat) ON id
+            | KEEP attributes.host
+            """, containsString("Unknown column [attributes.host]"));
+
+        LogicalPlan dropped = analyzer.query("""
+            FROM flat
+            | WHERE attributes.host == "a"
+            | KEEP id
+            | LEFT OUTER JOIN (FROM flat) ON id
+            | KEEP id, attributes*
+            """);
+        assertThat(Expressions.names(dropped.output()), contains("id", "attributes"));
+
+        LogicalPlan leftKeyword = analyzer.query("""
+            FROM kw
+            | LEFT OUTER JOIN (FROM flat) ON id
+            | KEEP id, attributes.host
+            """);
+        assertThat(Expressions.names(leftKeyword.output()), contains("id", "attributes.host"));
+        assertThat(hasColumn(findJoin(leftKeyword).right(), "attributes.host"), equalTo(false));
+    }
+
+    public void testFlattenedKeyUnderUnsupportedParentScopedInJoin() {
+        assumeTrue("requires flattened keys", minimumVersion.supports(TransportVersion.fromName("esql_flattened_keys")));
+        TestAnalyzer analyzer = flattenedAnalyzer(
+            "flat_unsup",
+            Set.of("attributes.host"),
+            false,
+            capsIndex("flat", cap("id", "keyword"), cap("attributes", "flattened")),
+            capsIndex("unsup", cap("id", "keyword"), cap("attributes", "completion"))
+        );
+
+        LogicalPlan plan = analyzer.query("""
+            FROM flat_unsup
+            | INNER JOIN (FROM kw | SORT attributes.host | KEEP id) ON id
+            | KEEP id, attributes*
+            """);
+        assertThat(Expressions.names(plan.output()), contains("id", "attributes"));
+    }
+
+    public void testNestedFlattenedKeyScopedInJoin() {
+        assumeTrue("requires flattened keys", minimumVersion.supports(TransportVersion.fromName("esql_flattened_keys")));
+        assumeTrue("NESTED_EXPAND needs the nested feature flag", EsqlCapabilities.Cap.NESTED_EXPAND.isEnabled());
+        TestAnalyzer analyzer = flattenedAnalyzer(
+            "nested_flat",
+            Set.of("items.attributes.host"),
+            true,
+            capsIndex("nested_flat", cap("id", "keyword"), cap("items", "nested"), cap("items.attributes", "flattened"))
+        ).addIndex(
+            "nested_kw",
+            resolvedIndex(
+                "nested_kw",
+                Set.of(),
+                false,
+                capsIndex("nested_kw", cap("id", "keyword"), cap("items.attributes.host", "keyword"))
+            )
+        );
+
+        LogicalPlan scopedOut = analyzer.query("""
+            FROM nested_flat
+            | NESTED_EXPAND items
+            | INNER JOIN (FROM nested_kw | SORT items.attributes.host | KEEP id) ON id
+            | KEEP id, items.*
+            """);
+        assertThat(Expressions.names(scopedOut.output()), contains("id", "items.attributes"));
+
+        LogicalPlan namedInOuter = analyzer.query("""
+            FROM nested_flat
+            | NESTED_EXPAND items
+            | WHERE items.attributes.host == "a"
+            | INNER JOIN (FROM nested_kw | KEEP id) ON id
+            | KEEP id, items.attributes.host
+            """);
+        assertThat(Expressions.names(namedInOuter.output()), contains("id", "items.attributes.host"));
+    }
+
+    public void testFlattenedKeyScopedAcrossMergeBranches() {
+        assumeTrue("requires flattened keys", minimumVersion.supports(TransportVersion.fromName("esql_flattened_keys")));
+        TestAnalyzer analyzer = flattenedAnalyzer(
+            "flat",
+            Set.of("attributes.host"),
+            false,
+            capsIndex("flat", cap("id", "keyword"), cap("attributes", "flattened"))
+        );
+
+        LogicalPlan unionPlan = analyzer.query("""
+            FROM flat, (FROM kw | SORT attributes.host | KEEP id)
+            | KEEP id, attributes*
+            """);
+        assertThat(Expressions.names(unionPlan.output()), contains("id", "attributes"));
+
+        LogicalPlan forkPlan = analyzer.query("""
+            FROM flat
+            | FORK (WHERE attributes.host == "a" | KEEP id) (KEEP id, attributes*)
+            | KEEP _fork, id, attributes*
+            """);
+        assertThat(Expressions.names(forkPlan.output()), contains("_fork", "id", "attributes"));
+    }
+
+    private TestAnalyzer flattenedAnalyzer(
+        String indexPattern,
+        Set<String> keyNames,
+        boolean nestedScope,
+        FieldCapabilitiesIndexResponse... indices
+    ) {
+        return super.analyzer().configuration(TEST_CFG.withFlattenedKeys(true))
+            .addIndex(indexPattern, resolvedIndex(indexPattern, keyNames, nestedScope, indices))
+            .addIndex("kw", resolvedIndex("kw", Set.of(), false, capsIndex("kw", cap("id", "keyword"), cap("attributes.host", "keyword"))));
+    }
+
+    private IndexResolution resolvedIndex(
+        String indexPattern,
+        Set<String> keyNames,
+        boolean nestedScope,
+        FieldCapabilitiesIndexResponse... indices
+    ) {
+        FieldCapabilitiesResponse caps = FieldCapabilitiesResponse.builder().withIndexResponses(List.of(indices)).build();
+        return IndexResolver.mergedMappings(
+            indexPattern,
+            false,
+            new IndexResolver.FieldsInfo(
+                caps,
+                minimumVersion,
+                false,
+                false,
+                false,
+                false,
+                false,
+                false,
+                true,
+                new IndexResolver.NamedFields(keyNames, Set.of()),
+                nestedScope
+            ),
+            false,
+            IndexResolver.DO_NOT_GROUP
+        );
+    }
+
+    private static IndexFieldCapabilities cap(String name, String type) {
+        return new IndexFieldCapabilitiesBuilder(name, type).build();
+    }
+
+    private static FieldCapabilitiesIndexResponse capsIndex(String name, IndexFieldCapabilities... fields) {
+        Map<String, IndexFieldCapabilities> byName = new HashMap<>();
+        for (IndexFieldCapabilities field : fields) {
+            byName.put(field.name(), field);
+        }
+        return new FieldCapabilitiesIndexResponse(name, name, byName, true, IndexMode.STANDARD, 1, 0, 1L, 1L, null);
     }
 
     @Override

@@ -7,6 +7,11 @@
 
 package org.elasticsearch.xpack.esql.analysis;
 
+import org.elasticsearch.TransportVersion;
+import org.elasticsearch.action.fieldcaps.FieldCapabilitiesIndexResponse;
+import org.elasticsearch.action.fieldcaps.FieldCapabilitiesResponse;
+import org.elasticsearch.action.fieldcaps.IndexFieldCapabilities;
+import org.elasticsearch.action.fieldcaps.IndexFieldCapabilitiesBuilder;
 import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.esql.VerificationException;
@@ -30,13 +35,16 @@ import org.elasticsearch.xpack.esql.plan.logical.Enrich;
 import org.elasticsearch.xpack.esql.plan.logical.EqlRelation;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.UnresolvedEqlRelation;
+import org.elasticsearch.xpack.esql.session.IndexResolver;
 
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.TEST_CFG;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.TEST_PARSER;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.analyzer;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.withDefaultLimitWarning;
@@ -546,6 +554,88 @@ public class AnalyzerEqlTests extends ESTestCase {
         );
 
         assertThat(names(output), contains("@timestamp", "category", "ingested", "name", "pid"));
+    }
+
+    public void testFlattenedKeyScopedInEqlMembershipSubquery() {
+        assumeTrue("requires EQL command support", EsqlCapabilities.Cap.EQL_COMMAND.isEnabled());
+
+        FieldCapabilitiesIndexResponse flatIndex = capsIndex(
+            "eql_flat",
+            cap("@timestamp", "date"),
+            cap("category", "keyword"),
+            cap("id", "keyword"),
+            cap("attributes", "flattened")
+        );
+        FieldCapabilitiesIndexResponse kwIndex = capsIndex("eql_kw", cap("id", "keyword"), cap("attributes.host", "keyword"));
+        IndexResolution flatResolution = IndexResolver.mergedMappings(
+            "eql_flat",
+            false,
+            new IndexResolver.FieldsInfo(
+                FieldCapabilitiesResponse.builder().withIndexResponses(List.of(flatIndex)).build(),
+                TransportVersion.current(),
+                false,
+                false,
+                false,
+                false,
+                false,
+                false,
+                true,
+                new IndexResolver.NamedFields(Set.of("attributes.host"), Set.of()),
+                false
+            ),
+            false,
+            IndexResolver.DO_NOT_GROUP
+        );
+        IndexResolution kwResolution = IndexResolver.mergedMappings(
+            "eql_kw",
+            false,
+            new IndexResolver.FieldsInfo(
+                FieldCapabilitiesResponse.builder().withIndexResponses(List.of(kwIndex)).build(),
+                TransportVersion.current(),
+                false,
+                false,
+                false,
+                false,
+                false,
+                false,
+                true,
+                new IndexResolver.NamedFields(Set.of(), Set.of()),
+                false
+            ),
+            false,
+            IndexResolver.DO_NOT_GROUP
+        );
+
+        var eqlAnalyzer = analyzer().configuration(TEST_CFG.withFlattenedKeys(true))
+            .minimumTransportVersion(TransportVersion.current())
+            .addIndex("eql_flat", flatResolution)
+            .addIndex("eql_kw", kwResolution);
+
+        LogicalPlan scopedOut = eqlAnalyzer.query("""
+            EQL eql_flat "process where true"
+            | WHERE id IN (FROM eql_kw | WHERE attributes.host == "k" | KEEP id)
+            | KEEP id, attributes*
+            """);
+        assertThat(names(scopedOut.output()), contains("id", "attributes"));
+
+        LogicalPlan namedInOuter = eqlAnalyzer.query("""
+            EQL eql_flat "process where true"
+            | WHERE id IN (FROM eql_kw | KEEP id)
+            | KEEP id, attributes.host
+            """);
+        assertThat(names(namedInOuter.output()), contains("id", "attributes.host"));
+    }
+
+    private static IndexFieldCapabilities cap(String name, String type) {
+        return new IndexFieldCapabilitiesBuilder(name, type).build();
+    }
+
+    private static FieldCapabilitiesIndexResponse capsIndex(String name, IndexFieldCapabilities... fields) {
+        Map<String, IndexFieldCapabilities> byName = new HashMap<>();
+        for (IndexFieldCapabilities field : fields) {
+            byName.put(field.name(), field);
+        }
+        return new FieldCapabilitiesIndexResponse(name, name, byName, true, IndexMode.STANDARD, 1, 0, 1L, 1L, null);
     }
 
     private static LogicalPlan analyze(String query) {

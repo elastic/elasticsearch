@@ -47,6 +47,19 @@ public class Crc64Tests extends ESTestCase {
         }
     }
 
+    public void testEveryLengthAroundTheBlocks() {
+        // the four-stream loop starts at two 32-byte blocks and leaves a partial block and words to the simpler loops
+        final byte[] bytes = randomByteArrayOfLength(between(300, 1000));
+        for (int length = 0; length <= 300; length++) {
+            final int offset = between(0, bytes.length - length);
+            assertThat(
+                "length " + length + " at offset " + offset,
+                Crc64.toBase64(Crc64.update(0L, bytes, offset, length)),
+                equalTo(AzureHttpHandler.contentCrc64(new BytesArray(bytes, offset, length)))
+            );
+        }
+    }
+
     public void testUpdateInPieces() {
         final byte[] bytes = randomByteArrayOfLength(between(0, 1 << 16));
         long crc = 0L;

@@ -16,4 +16,9 @@ final class ListExpansionException extends IllegalArgumentException implements P
     ListExpansionException(String message, IllegalArgumentException cause) {
         super(message, cause);
     }
+
+    @Override
+    public RuntimeException failure() {
+        return this;
+    }
 }

@@ -1325,3 +1325,87 @@ PROMQL index=prometheus-k8s step=10m result=(sum by (cluster) (network.eth0.tx) 
 
 result:double | step:datetime | cluster:keyword
 ;
+
+// The remote-write layout stores the label `cluster` in the field `labels.cluster`, and a query can spell the label either
+// way. The cases below have no counterpart over `index=k8s`, where the prefix does not exist: each returns the rows of the
+// case it names, which spells the labels bare.
+
+// on(labels.cluster) over operands grouped by labels.cluster: the rows of `vector_match_on_cluster`.
+vector_match_on_prefixed_label
+required_capability: promql_command_v0
+required_capability: promql_vector_matching_v0
+required_capability: fix_ts_block_loader_passthrough_aliasing
+required_capability: fix_promql_vector_matching_prefixed_labels
+PROMQL index=prometheus-k8s step=10m ratio=(sum by (labels.cluster) (network.eth0.tx) / on (labels.cluster) sum by (labels.cluster) (network.eth0.rx))
+| SORT `labels.cluster`, step;
+
+ratio:double       | step:datetime            | labels.cluster:keyword
+1.103305785123967  | 2024-05-10T00:10:00.000Z | prod
+1.1411513859275053 | 2024-05-10T00:20:00.000Z | prod
+1.16072408118486   | 2024-05-10T00:30:00.000Z | prod
+0.9730554143365532 | 2024-05-10T00:10:00.000Z | qa
+1.219419184511587  | 2024-05-10T00:20:00.000Z | qa
+1.1905023332418336 | 2024-05-10T00:30:00.000Z | qa
+0.9343173431734317 | 2024-05-10T00:10:00.000Z | staging
+1.0426854537919603 | 2024-05-10T00:20:00.000Z | staging
+0.9903225806451613 | 2024-05-10T00:30:00.000Z | staging
+;
+
+// ignoring(labels.pod) over operands that spell their labels bare: the rows of `vector_match_ignoring_group_left`.
+vector_match_ignoring_prefixed_label
+required_capability: promql_command_v0
+required_capability: promql_vector_matching_v0
+required_capability: fix_ts_block_loader_passthrough_aliasing
+required_capability: fix_promql_vector_matching_prefixed_labels
+PROMQL index=prometheus-k8s step=10m ratio=(sum by (cluster, pod) (network.eth0.tx) / ignoring (labels.pod) group_left sum by (cluster) (network.eth0.rx))
+| SORT cluster, pod, step;
+
+ratio:double        | step:datetime            | cluster:keyword | pod:keyword
+0.4225206611570248  | 2024-05-10T00:10:00.000Z | prod            | one
+0.432409381663113   | 2024-05-10T00:20:00.000Z | prod            | one
+0.6302797586396051  | 2024-05-10T00:30:00.000Z | prod            | one
+0.37293388429752067 | 2024-05-10T00:10:00.000Z | prod            | three
+0.3957356076759062  | 2024-05-10T00:20:00.000Z | prod            | three
+0.30785123966942146 | 2024-05-10T00:10:00.000Z | prod            | two
+0.3130063965884861  | 2024-05-10T00:20:00.000Z | prod            | two
+0.5304443225452551  | 2024-05-10T00:30:00.000Z | prod            | two
+0.257244534824606   | 2024-05-10T00:10:00.000Z | qa              | one
+0.3660897623936638  | 2024-05-10T00:20:00.000Z | qa              | one
+0.3788086741696404  | 2024-05-10T00:30:00.000Z | qa              | one
+0.2541942043721403  | 2024-05-10T00:10:00.000Z | qa              | three
+0.35200938691698447 | 2024-05-10T00:20:00.000Z | qa              | three
+0.340653307713423   | 2024-05-10T00:30:00.000Z | qa              | three
+0.4616166751398068  | 2024-05-10T00:10:00.000Z | qa              | two
+0.5013200352009387  | 2024-05-10T00:20:00.000Z | qa              | two
+0.47104035135877026 | 2024-05-10T00:30:00.000Z | qa              | two
+0.25535055350553504 | 2024-05-10T00:10:00.000Z | staging         | one
+0.22213012847078326 | 2024-05-10T00:20:00.000Z | staging         | one
+0.2082437275985663  | 2024-05-10T00:30:00.000Z | staging         | one
+0.33062730627306275 | 2024-05-10T00:10:00.000Z | staging         | three
+0.4728553667633651  | 2024-05-10T00:20:00.000Z | staging         | three
+0.43333333333333335 | 2024-05-10T00:30:00.000Z | staging         | three
+0.34833948339483395 | 2024-05-10T00:10:00.000Z | staging         | two
+0.34769995855781183 | 2024-05-10T00:20:00.000Z | staging         | two
+0.3487455197132617  | 2024-05-10T00:30:00.000Z | staging         | two
+;
+
+// group_left(labels.pod) copies pod from the "one" side: the rows of `vector_match_group_left_include_label`.
+vector_match_group_left_include_prefixed_label
+required_capability: promql_command_v0
+required_capability: promql_vector_matching_v0
+required_capability: fix_ts_block_loader_passthrough_aliasing
+required_capability: fix_promql_vector_matching_prefixed_labels
+PROMQL index=prometheus-k8s step=10m result=(sum by (labels.cluster) (network.eth0.tx) / on (labels.cluster) group_left (labels.pod) sum by (labels.cluster, labels.pod) (network.eth0.rx{pod="one"}))
+| SORT `labels.cluster`, `labels.pod`, step;
+
+result:double       | step:datetime            | labels.cluster:keyword | labels.pod:keyword
+2.4272727272727272  | 2024-05-10T00:10:00.000Z | prod            | one
+2.7817047817047817  | 2024-05-10T00:20:00.000Z | prod            | one
+1.9448529411764706  | 2024-05-10T00:30:00.000Z | prod            | one
+2.3398533007334965  | 2024-05-10T00:10:00.000Z | qa              | one
+3.2939778129952457  | 2024-05-10T00:20:00.000Z | qa              | one
+3.1022889842632333  | 2024-05-10T00:30:00.000Z | qa              | one
+3.478021978021978   | 2024-05-10T00:10:00.000Z | staging         | one
+4.186356073211314   | 2024-05-10T00:20:00.000Z | staging         | one
+4.123880597014925   | 2024-05-10T00:30:00.000Z | staging         | one
+;

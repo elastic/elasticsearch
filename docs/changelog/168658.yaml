@@ -1,0 +1,5 @@
+area: PromQL
+issues: []
+pr: 168658
+summary: Fix PromQL vector matching on a label spelled with the `labels.` prefix
+type: bug

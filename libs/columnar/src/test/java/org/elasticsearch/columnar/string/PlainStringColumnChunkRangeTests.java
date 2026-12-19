@@ -185,6 +185,7 @@ public class PlainStringColumnChunkRangeTests extends ColumnarStringTestCase {
         }
         withColumn(docSlots, withBounds(PlainStringColumnSkipperTests.sizes(128, 4096)), (metadata, reader) -> {
             assertNull(skipperOf(metadata));
+            assertNull(chunkRangesOf(metadata));
             assertTrue(reader.valuesSorted());
             StringMatchOracle.checkRandomQueries(reader, docSlots, pool, 20);
         });

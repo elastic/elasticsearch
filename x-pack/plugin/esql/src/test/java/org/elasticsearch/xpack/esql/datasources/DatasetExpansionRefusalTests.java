@@ -16,7 +16,6 @@ import org.elasticsearch.xpack.esql.optimizer.AbstractLogicalPlanOptimizerTests;
 import org.elasticsearch.xpack.esql.optimizer.LogicalPlanOptimizer;
 import org.elasticsearch.xpack.esql.plan.logical.DatasetNestedExpand;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
-import org.elasticsearch.xpack.esql.plan.logical.NestedExpand;
 import org.elasticsearch.xpack.esql.plan.logical.local.LocalRelation;
 import org.junit.Before;
 
@@ -87,6 +86,14 @@ public class DatasetExpansionRefusalTests extends AbstractLogicalPlanOptimizerTe
         assertRefused(analyze("FROM ds | LIMIT 10 | NESTED_EXPAND items | WHERE items.qty > 1 | LIMIT 5"), "[LIMIT 10] cannot run before");
         // The filter between the two limits can drop some of the ten rows
         assertRefused(analyze("FROM ds | LIMIT 10 | WHERE id == \"1\" | NESTED_EXPAND items | LIMIT 5"), "[LIMIT 10] cannot run before");
+        // The optimizer copies LIMIT 5 below the expansion and lowers the copy to 2 rows. LIMIT 2 is the limit in the way
+        for (String between : List.of("WHERE id == \"1\"", "SAMPLE 0.5")) {
+            assertRefused(
+                analyze("FROM ds | LIMIT 2 | " + between + " | NESTED_EXPAND items | LIMIT 5"),
+                "[LIMIT 2] cannot run before [NESTED_EXPAND items] on a dataset unless a LIMIT of at most 2 comes right "
+                    + "after the expansion, with no WHERE between the two limits"
+            );
+        }
         // Nothing limits the rows above the expansion, so even the largest limit before it is refused
         assertRefused(
             analyze("FROM ds | LIMIT 2147483647 | NESTED_EXPAND items | STATS c = COUNT(*)"),
@@ -108,8 +115,13 @@ public class DatasetExpansionRefusalTests extends AbstractLogicalPlanOptimizerTe
                 "[" + command + "] cannot run before [NESTED_EXPAND items]"
             );
         }
+        // These are refused as any other command, not as a limit
         for (String command : List.of("LIMIT 2 BY id", "LOOKUP JOIN ne_lookup ON id", "SORT id | LIMIT 5")) {
-            assertRefused(analyze("FROM ds | " + command + " | NESTED_EXPAND items"), "cannot run before [NESTED_EXPAND items]");
+            String message = assertRefused(
+                analyze("FROM ds | " + command + " | NESTED_EXPAND items"),
+                "cannot run before [NESTED_EXPAND items]"
+            );
+            assertThat(message, not(containsString("unless")));
         }
     }
 
@@ -282,13 +294,12 @@ public class DatasetExpansionRefusalTests extends AbstractLogicalPlanOptimizerTe
         );
     }
 
-    /** A list column whose name in the file is another column's name in the query is refused. */
+    /**
+     * A list column whose name in the file is another column's name in the query is not refused for it. The scan finds the
+     * list by its name in the file, where id is code, so no names clash.
+     */
     public void testListColumnNamedInTheFileLikeAnotherColumn() {
-        // id is code in the file, so only its name in the query clashes
-        assertRefused(
-            withRenames(analyze("FROM ds | NESTED_EXPAND items | KEEP items.sku"), Map.of("items", "id", "id", "code")),
-            "[NESTED_EXPAND items] cannot expand [items]: its name in the dataset is [id], which the column [id] also uses"
-        );
+        assertNotSupportedYet(withRenames(analyze("FROM ds | NESTED_EXPAND items | KEEP items.sku"), Map.of("items", "id", "id", "code")));
     }
 
     /** The second expansion is named as the query names it, after a rename. */
@@ -338,10 +349,12 @@ public class DatasetExpansionRefusalTests extends AbstractLogicalPlanOptimizerTe
         assertThat(analyzed.toString(), e.getMessage(), not(containsString("cannot")));
     }
 
-    private void assertRefused(LogicalPlan analyzed, String message) {
+    /** Asserts the query is refused with {@code message}, and returns the whole error message. */
+    private String assertRefused(LogicalPlan analyzed, String message) {
         VerificationException e = expectThrows(VerificationException.class, () -> coordinatorOptimize(analyzed));
         assertThat(e.getMessage(), containsString(message));
         assertThat(e.status(), equalTo(RestStatus.BAD_REQUEST));
+        return e.getMessage();
     }
 
     private LogicalPlan coordinatorOptimize(LogicalPlan analyzed) {
@@ -349,7 +362,7 @@ public class DatasetExpansionRefusalTests extends AbstractLogicalPlanOptimizerTe
     }
 
     private LogicalPlan analyze(String query) {
-        TransportVersion version = minimumVersion.supports(NestedExpand.VERSION) ? minimumVersion : NestedExpand.VERSION;
+        TransportVersion version = minimumVersion.supports(DatasetNestedExpand.VERSION) ? minimumVersion : DatasetNestedExpand.VERSION;
         return AnalyzerNestedExpandDatasetTests.analyze(query, version);
     }
 }

@@ -14,6 +14,7 @@ import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.compute.ann.Evaluator;
 import org.elasticsearch.compute.data.DoubleRangeBlockBuilder;
 import org.elasticsearch.compute.data.LongRangeBlockBuilder;
+import org.elasticsearch.compute.expression.ConstantEvaluators;
 import org.elasticsearch.compute.expression.ExpressionEvaluator;
 import org.elasticsearch.xpack.esql.capabilities.TranslationAware;
 import org.elasticsearch.xpack.esql.core.expression.AnyNullIsNull;
@@ -210,6 +211,10 @@ public class RangeWithin extends EsqlScalarFunction implements TranslationAware,
 
     @Override
     public ExpressionEvaluator.Factory toEvaluator(ToEvaluator toEvaluator) {
+        if (left.dataType() == DataType.NULL || right.dataType() == DataType.NULL) {
+            // The result is null, but the optimizer does not fold every NULL-typed argument away before planning.
+            return ConstantEvaluators.CONSTANT_NULL_FACTORY;
+        }
         var leftEvaluator = toEvaluator.apply(left);
         var rightEvaluator = toEvaluator.apply(right);
         if (right.dataType() == DOUBLE_RANGE) {

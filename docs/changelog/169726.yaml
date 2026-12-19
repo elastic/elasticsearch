@@ -1,0 +1,6 @@
+area: ES|QL
+issues:
+ - 162183
+pr: 169726
+summary: Return null from `RANGE_WITHIN` for NULL-typed arguments
+type: bug

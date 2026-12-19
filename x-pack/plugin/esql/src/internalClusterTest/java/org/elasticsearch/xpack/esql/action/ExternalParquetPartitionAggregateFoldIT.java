@@ -24,7 +24,7 @@ import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
 
 /**
- * MIN/MAX/COUNT_DISTINCT of hive partition columns, and COUNT(*) BY those columns, are answered from
+ * MIN/MAX/COUNT_DISTINCT/VALUES of hive partition columns, and COUNT(*) BY those columns, are answered from
  * the listing and footer row counts. A flat parquet file with the same values is the scan oracle.
  * An empty file and the hive null sentinel must not change the result, and a data filter scans only
  * the splits the footer cannot decide.
@@ -53,6 +53,7 @@ public class ExternalParquetPartitionAggregateFoldIT extends AbstractExternalDat
         );
         assertFolded(fixture, "STATS min = MIN(dt), max = MAX(dt)", "the empty file's later date does not win MAX");
         assertFolded(fixture, "STATS d = COUNT_DISTINCT(service)", "the empty-only service is not a distinct value");
+        assertFolded(fixture, "STATS v = MV_SORT(VALUES(month))", "VALUES lists each month once, without the empty file's");
         assertFolded(fixture, "STATS min = MIN(month), c = COUNT(*)", "COUNT(*) next to a partition MIN is the footer row count");
         assertFolded(fixture, "STATS c = COUNT(*) BY month, service", "row counts sum per partition, including the null month");
     }

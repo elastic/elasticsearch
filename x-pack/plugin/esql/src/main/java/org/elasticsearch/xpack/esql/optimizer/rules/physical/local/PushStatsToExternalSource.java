@@ -101,7 +101,7 @@ import java.util.Set;
  * reader (see {@code ParquetColumnDecoding#decodeTemporalStat}), so the pushed values already match
  * the scan path.
  * <p>
- * {@link PartitionAggregateFold} answers MIN/MAX/COUNT_DISTINCT of a partition column (with
+ * {@link PartitionAggregateFold} answers MIN/MAX/COUNT_DISTINCT/VALUES of a partition column (with
  * {@code COUNT(*)} next to them), and {@code COUNT(*) BY} partition columns, from the listing values
  * and footer row counts. When nothing folds it still drops the MISS splits. That fold does not use
  * column statistics, so it is not gated on {@code canPushAggregates}.

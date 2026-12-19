@@ -37,9 +37,7 @@ import org.elasticsearch.xpack.esql.datasources.spi.ExternalSplit;
 import org.elasticsearch.xpack.esql.datasources.spi.SplitStats;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.AggregateFunction;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.Count;
-import org.elasticsearch.xpack.esql.expression.function.aggregate.CountDistinct;
-import org.elasticsearch.xpack.esql.expression.function.aggregate.Max;
-import org.elasticsearch.xpack.esql.expression.function.aggregate.Min;
+import org.elasticsearch.xpack.esql.expression.function.aggregate.DependsOnlyOnDistinctValues;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.UnaryAggregateFunction;
 import org.elasticsearch.xpack.esql.optimizer.rules.physical.local.SplitFilterClassifier.SplitMatch;
 import org.elasticsearch.xpack.esql.plan.logical.local.LocalSupplier;
@@ -61,7 +59,7 @@ import java.util.Set;
 /**
  * Folds partition-column aggregates from the listing and footer row counts.
  * <p>
- * Ungrouped {@code MIN}/{@code MAX}/{@code COUNT_DISTINCT} and {@code COUNT(*) BY} partition columns
+ * Ungrouped {@code MIN}/{@code MAX}/{@code COUNT_DISTINCT}/{@code VALUES} and {@code COUNT(*) BY} partition columns
  * never appear in file statistics. Each non-empty split contributes its path value; a zero row count
  * does not. {@code COUNT(*)} next to an ungrouped partition aggregate is the matched row count; on its
  * own it stays with the footer fold. Any data-column aggregate ({@code MIN(p), MAX(v)}) leaves the
@@ -311,9 +309,12 @@ final class PartitionAggregateFold {
             if (function instanceof Count count) {
                 return isCountStar(count);
             }
-            if (grouped == false && (function instanceof Min || function instanceof Max || function instanceof CountDistinct)) {
-                return ((UnaryAggregateFunction) function).field() instanceof Attribute attr
-                    && isPartition(exec, resolve(attr, aliasReplacedBy));
+            // Each matched split gives its value once, which is enough only when repeats do not matter
+            if (grouped == false
+                && function instanceof DependsOnlyOnDistinctValues
+                && function instanceof ToAggregator
+                && function instanceof UnaryAggregateFunction unary) {
+                return unary.field() instanceof Attribute attr && isPartition(exec, resolve(attr, aliasReplacedBy));
             }
             return false;
         }

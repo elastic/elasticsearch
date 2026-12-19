@@ -1581,7 +1581,7 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
         }
         Set<String> wanted = new HashSet<>(queryProjection);
         List<String> result = new ArrayList<>(Math.min(queryProjection.size(), perFileReadSchema.size()));
-        if (expandedColumns.isEmpty() == false) {
+        if (ExpandedColumns.rowsAreElements(expandedColumns)) {
             // Keep the query's order. Columns below a column to expand are not file columns, so the file's order cannot place
             // them. A split with no column mapping takes the page as the reader returns it.
             Set<String> inFile = new HashSet<>();

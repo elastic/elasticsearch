@@ -38,6 +38,15 @@ public final class ExpandedColumns {
     private ExpandedColumns() {}
 
     /**
+     * True when a read that expands {@code expandedColumns} gives one row per element, not one row per file row. The scan and
+     * the read context both answer through this. The planner gives the context the scan's columns to expand, so for one read
+     * the two give the same answer.
+     */
+    public static boolean rowsAreElements(List<DatasetField> expandedColumns) {
+        return expandedColumns.isEmpty() == false;
+    }
+
+    /**
      * True when the column's name in the file is a column to expand, or starts with one, such as {@code items} or
      * {@code items.qty} under {@code items}. {@code renames} gives the name in the file. The match is wide on purpose: a
      * top-level file column whose name happens to start with {@code items.} matches too. A scan cannot read such a column,

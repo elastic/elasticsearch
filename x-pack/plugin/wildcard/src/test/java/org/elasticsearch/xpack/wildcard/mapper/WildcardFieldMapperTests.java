@@ -19,6 +19,7 @@ import org.apache.lucene.document.StringField;
 import org.apache.lucene.document.column.BinaryColumn;
 import org.apache.lucene.document.column.Column;
 import org.apache.lucene.document.column.LongColumn;
+import org.apache.lucene.document.column.LongTupleCursor;
 import org.apache.lucene.document.column.ObjectTupleCursor;
 import org.apache.lucene.index.DirectoryReader;
 import org.apache.lucene.index.IndexWriterConfig;
@@ -2488,6 +2489,86 @@ public class WildcardFieldMapperTests extends MapperTestCase {
 
             assertEquals("payload must keep both slots in document order", List.of("ab", "cd"), payloadSlots);
             assertFalse("a ColumNAR payload carries its own count, so no counts companion is written", foundCounts);
+        }, "{\"field\":[\"ab\",\"cd\"]}");
+    }
+
+    public void testColumnBatchNgramWrappingShapeBeforeWildcardPayload() throws Exception {
+        Settings columnarSettings = Settings.builder().put(IndexSettings.MODE.getKey(), IndexMode.COLUMNAR.getName()).build();
+        MapperService ms = createMapperService(
+            IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_WILDCARD_PAYLOAD),
+            columnarSettings,
+            fieldMapping(b -> b.field("type", "wildcard"))
+        );
+
+        final String value = "hello";
+        final byte[] expectedNgram = ("\0" + value + "\0\0").getBytes(StandardCharsets.UTF_8);
+        final byte[] expectedDv = value.getBytes(StandardCharsets.UTF_8);
+
+        withColumnBatch(ms, "field", columns -> {
+            boolean foundNgram = false;
+            boolean foundDv = false;
+            long dvCount = -1;
+
+            for (Column col : columns.toColumnBatch().columns()) {
+                if (col instanceof BinaryColumn binCol) {
+                    ObjectTupleCursor<BytesRef> cursor = binCol.tuples();
+                    if (cursor.nextDoc() != DocIdSetIterator.NO_MORE_DOCS) {
+                        BytesRef val = cursor.value();
+                        byte[] colBytes = Arrays.copyOfRange(val.bytes, val.offset, val.offset + val.length);
+                        if (Arrays.equals(colBytes, expectedNgram)) {
+                            foundNgram = true;
+                        } else if (Arrays.equals(colBytes, expectedDv)) {
+                            foundDv = true;
+                        }
+                    }
+                } else if (col instanceof LongColumn longCol && col.name().endsWith(".counts")) {
+                    LongTupleCursor cursor = longCol.tuples();
+                    if (cursor.nextDoc() != DocIdSetIterator.NO_MORE_DOCS) {
+                        dvCount = cursor.longValue();
+                    }
+                }
+            }
+
+            assertTrue(
+                "ngram terms column must carry \\0-wrapped bytes (" + new String(expectedNgram, StandardCharsets.UTF_8) + ")",
+                foundNgram
+            );
+            assertTrue("dv column must carry raw UTF-8 bytes (" + value + ")", foundDv);
+            assertEquals("counts companion must reflect 1 slot for a single-value doc", 1L, dvCount);
+        }, "{\"field\":\"" + value + "\"}");
+    }
+
+    public void testColumnBatchMultiValueArrayOrderShapeBeforeWildcardPayload() throws Exception {
+        Settings columnarSettings = Settings.builder().put(IndexSettings.MODE.getKey(), IndexMode.COLUMNAR.getName()).build();
+        MapperService ms = createMapperService(
+            IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_WILDCARD_PAYLOAD),
+            columnarSettings,
+            fieldMapping(b -> b.field("type", "wildcard"))
+        );
+
+        withColumnBatch(ms, "field", columns -> {
+            long dvCount = -1;
+            boolean foundMultiSlotBlob = false;
+
+            for (Column col : columns.toColumnBatch().columns()) {
+                if (col instanceof LongColumn longCol && col.name().endsWith(".counts")) {
+                    LongTupleCursor cursor = longCol.tuples();
+                    if (cursor.nextDoc() != DocIdSetIterator.NO_MORE_DOCS) {
+                        dvCount = cursor.longValue();
+                    }
+                } else if (col instanceof BinaryColumn binCol && col.name().equals("field")) {
+                    ObjectTupleCursor<BytesRef> cursor = binCol.tuples();
+                    if (cursor.nextDoc() != DocIdSetIterator.NO_MORE_DOCS) {
+                        BytesRef val = cursor.value();
+                        if (val.length > 0 && val.bytes[val.offset] == 3) {
+                            foundMultiSlotBlob = true;
+                        }
+                    }
+                }
+            }
+
+            assertEquals("counts must be 2 for two non-null slots", 2L, dvCount);
+            assertTrue("binary dv blob must use [len+1][val] multi-slot framing for two values", foundMultiSlotBlob);
         }, "{\"field\":[\"ab\",\"cd\"]}");
     }
 

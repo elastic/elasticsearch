@@ -839,6 +839,71 @@ public class SourcePassIT extends AbstractEsqlIntegTestCase {
         assertThat(rows(query, true), equalTo(expected));
     }
 
+    /**
+     * Random pipelines over the fields of the index: comparisons, arithmetic that can divide by zero, null checks, keyword functions,
+     * multivalued and missing fields, and nested {@code AND}, {@code OR} and {@code NOT}, alone, behind an {@code EVAL} or in front of
+     * a {@code STATS}. With the pass each returns the rows it returns without, and raises no warning it does not raise without.
+     */
+    public void testRandomPipelinesMatchTheSeparateOperators() throws Exception {
+        for (int i = 0; i < 25; i++) {
+            String query = "FROM " + INDEX + " | " + randomPipeline();
+            assertThat(query, rows(query, true), equalTo(rows(query, false)));
+            assertThat(query, warnings(query, true), everyItem(is(in(warnings(query, false)))));
+        }
+    }
+
+    private static String randomPipeline() {
+        return switch (between(0, 4)) {
+            case 0 -> "WHERE " + randomPredicate(3, List.of()) + " | KEEP id | SORT id | LIMIT 1000";
+            case 1 -> "EVAL c = " + randomNumber(2, List.of()) + " | WHERE " + randomPredicate(3, List.of("c")) + " | KEEP id, c | SORT id";
+            case 2 -> "WHERE " + randomPredicate(3, List.of()) + " | STATS n = COUNT(*)";
+            case 3 -> "WHERE " + randomPredicate(3, List.of()) + " | STATS n = COUNT(*), s = SUM(a), m = MAX(b) BY k | SORT k";
+            case 4 -> "EVAL c = "
+                + randomNumber(2, List.of())
+                + " | WHERE "
+                + randomPredicate(3, List.of("c"))
+                + " | STATS s = SUM(c) BY k | SORT k";
+            default -> throw new AssertionError();
+        };
+    }
+
+    private static String randomPredicate(int depth, List<String> computed) {
+        if (depth > 0 && randomBoolean()) {
+            return switch (between(0, 2)) {
+                case 0 -> "(" + randomPredicate(depth - 1, computed) + " AND " + randomPredicate(depth - 1, computed) + ")";
+                case 1 -> "(" + randomPredicate(depth - 1, computed) + " OR " + randomPredicate(depth - 1, computed) + ")";
+                case 2 -> "NOT (" + randomPredicate(depth - 1, computed) + ")";
+                default -> throw new AssertionError();
+            };
+        }
+        return switch (between(0, 4)) {
+            case 0 -> randomNumber(1, computed) + randomFrom(" > ", " >= ", " < ", " <= ", " == ", " != ") + randomNumber(1, computed);
+            case 1 -> randomNumber(1, computed) + randomFrom(" IS NULL", " IS NOT NULL");
+            case 2 -> "k " + randomFrom("== \"x\"", "!= \"zz\"", "IN (\"x\", \"wwww\")", "LIKE \"w*\"", "IS NULL", "IS NOT NULL");
+            case 3 -> "STARTS_WITH(k, \"w\")";
+            case 4 -> "LENGTH(k) " + randomFrom("> 1", "== 2");
+            default -> throw new AssertionError();
+        };
+    }
+
+    private static String randomNumber(int depth, List<String> computed) {
+        if (depth > 0 && randomBoolean()) {
+            return switch (between(0, 2)) {
+                case 0 -> "("
+                    + randomNumber(depth - 1, computed)
+                    + randomFrom(" + ", " - ", " * ", " / ", " % ")
+                    + randomNumber(depth - 1, computed)
+                    + ")";
+                case 1 -> "ABS(" + randomNumber(depth - 1, computed) + ")";
+                case 2 -> "COALESCE(" + randomNumber(depth - 1, computed) + ", " + between(0, 50) + ")";
+                default -> throw new AssertionError();
+            };
+        }
+        List<String> leaves = new ArrayList<>(List.of("a", "b", "mv", "id", Integer.toString(between(0, 50))));
+        leaves.addAll(computed);
+        return randomFrom(leaves);
+    }
+
     public void testAConjunctNeverRaisesAWarningTheSeparateFilterDoesNot() throws Exception {
         for (String where : List.of(
             "a / b > 1 AND ABS(a) > 100",

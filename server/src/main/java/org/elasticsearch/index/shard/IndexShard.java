@@ -2954,8 +2954,9 @@ public class IndexShard extends AbstractIndexShardComponent implements IndicesCl
                                             // In case an ongoing flush was detected, revert active flag so that a next flushOnIdle request
                                             // will retry (#87888)
                                             active.set(true);
-                                        } else {
-                                            // after the flush, which can add to what the codecs hold while the shard is written to
+                                        } else if (active.get() == false) {
+                                            // after the flush, which can add to what the codecs hold while the shard is written to,
+                                            // unless indexing resumed meanwhile
                                             store.releaseTransientCodecState();
                                         }
                                         periodicFlushMetric.inc();

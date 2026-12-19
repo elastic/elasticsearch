@@ -145,7 +145,10 @@ public class ExternalParquetMapColumnIT extends AbstractExternalDataSourceIT {
         assertRefused("FROM lists | NESTED_EXPAND m", "NESTED_EXPAND cannot read [m]: it is not a list of structs");
     }
 
-    /** A request filter keeps the view as a merge of one branch, and the list is found through it. */
+    /**
+     * The list is found through a view. Without a request filter the view is inlined, so the query is refused like one on the
+     * dataset. A request filter keeps the view as a merge of one branch, and the expansion cannot move through that merge.
+     */
     public void testNestedExpandOfAFilteredViewIsRefused() throws Exception {
         assumeTrue("NESTED_EXPAND needs the nested feature flag", EsqlCapabilities.Cap.NESTED_EXPAND.isEnabled());
         registerDataset("lists", StoragePath.fileUri(writeListOfStructsParquetFile()), Map.of());
@@ -160,7 +163,7 @@ public class ExternalParquetMapColumnIT extends AbstractExternalDataSourceIT {
             assertRefused(request, "NESTED_EXPAND is not supported on a dataset yet: [NESTED_EXPAND answers]");
             assertRefused(
                 request.filter(QueryBuilders.rangeQuery("id").gte(0)),
-                "NESTED_EXPAND is not supported on a dataset yet: [NESTED_EXPAND answers]"
+                "[NESTED_EXPAND answers] cannot expand a column read through the view [lists_view] yet"
             );
         } finally {
             assertAcked(

@@ -130,6 +130,11 @@ public final class SimplifyComparisonsArithmetics extends OptimizerRules.Optimiz
                 return true;
             }
 
+            // Constant folding can introduce typed nulls after FoldNull ran. Leave them for its next pass.
+            if (opLiteral.value() == null || bcLiteral.value() == null) {
+                return true;
+            }
+
             // Only operations on fixed point literals are supported, since optimizing float point operations can also change the
             // outcome of the filtering:
             // x + 1e18 > 1e18::long will yield different results with a field value in [-2^6, 2^6], optimised vs original;

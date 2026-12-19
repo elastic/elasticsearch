@@ -10,6 +10,7 @@ package org.elasticsearch.xpack.esql.datasource.parquet;
 import org.apache.parquet.column.page.PageReadStore;
 import org.elasticsearch.compute.data.Block;
 import org.elasticsearch.compute.data.Page;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Releasable;
 
 import java.util.Set;
@@ -23,8 +24,18 @@ interface RowEmitter {
     /** One row for each row read. */
     RowEmitter AS_READ = new RowEmitter() {
         @Override
-        public Rows startRowGroup(PageReadStore rowGroup, int ordinal, long firstRow) {
+        public Rows startRowGroup(PageReadStore rowGroup, int ordinal, long firstRow, boolean allPages) {
             return Rows.AS_READ;
+        }
+
+        @Override
+        public boolean needsEveryPage() {
+            return false;
+        }
+
+        @Override
+        public boolean needsKeptRows() {
+            return false;
         }
 
         @Override
@@ -41,14 +52,40 @@ interface RowEmitter {
     /**
      * @param ordinal  the place of {@code rowGroup} among the row groups that the iterator reads
      * @param firstRow the place of its first row in the file, when this {@link #namesFileRows}
+     * @param allPages whether {@code rowGroup} has every page, and not only the first ones that a limit needs
      */
-    Rows startRowGroup(PageReadStore rowGroup, int ordinal, long firstRow);
+    Rows startRowGroup(PageReadStore rowGroup, int ordinal, long firstRow, boolean allPages);
 
     /** Whether {@link #startRowGroup} needs where the row group starts in the file. */
     boolean namesFileRows();
 
     /** The dotted paths of the columns it reads itself, besides the ones the iterator decodes. */
     Set<String> leafPaths();
+
+    /** Whether pages cannot be skipped by the rows that are wanted, so that a row group is read whole or not at all. */
+    boolean needsEveryPage();
+
+    /** Whether {@link Rows#emit} looks at {@link ReadRows#kept}; when it does not, the positions need not be listed for it. */
+    boolean needsKeptRows();
+
+    /**
+     * The rows read for a batch, of which {@code blocks} hold the kept ones.
+     *
+     * @param read   how many rows were read
+     * @param kept   positions of the kept rows among those, ascending; may be {@code null} when all or none were kept, or when
+     *               the emitter does not need them
+     * @param failed how many of the rows that were not kept held a value that could not be converted. A filter rejected the
+     *               others, which is no error.
+     */
+    record ReadRows(int read, @Nullable int[] kept, int keptCount, int failed) {}
+
+    /**
+     * A batch as it is emitted.
+     *
+     * @param rows   what the batch counts as in the error budget of the read
+     * @param errors how many of those were dropped for an error
+     */
+    record Emitted(Page page, int rows, int errors) {}
 
     /**
      * The rows of one row group. For each batch: {@link #nextBatch}, and then either {@link #restOfLastRow}, when the batch
@@ -74,13 +111,13 @@ interface RowEmitter {
             }
 
             @Override
-            public Page restOfLastRow() {
+            public Emitted restOfLastRow() {
                 throw new IllegalStateException("a row is emitted whole");
             }
 
             @Override
-            public Page emit(Block[] blocks, int rows) {
-                return new Page(rows, blocks);
+            public Emitted emit(Block[] blocks, ReadRows rows) {
+                return new Emitted(new Page(rows.keptCount(), blocks), rows.read(), rows.failed());
             }
 
             @Override
@@ -102,12 +139,12 @@ interface RowEmitter {
         boolean continuesLastRow();
 
         /** The batch, when it {@link #continuesLastRow}. */
-        Page restOfLastRow();
+        Emitted restOfLastRow();
 
         /**
-         * The batch, from the {@code rows} that were read for it. Puts the blocks of the page into {@code blocks}, which the
-         * caller closes when this fails.
+         * The batch, from the rows that were read for it. Puts the blocks of the page into {@code blocks}, which the caller
+         * closes when this fails.
          */
-        Page emit(Block[] blocks, int rows);
+        Emitted emit(Block[] blocks, ReadRows rows);
     }
 }

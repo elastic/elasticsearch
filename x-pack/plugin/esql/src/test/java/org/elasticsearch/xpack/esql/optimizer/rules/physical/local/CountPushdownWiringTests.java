@@ -15,6 +15,7 @@ import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.esql.core.expression.Alias;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
+import org.elasticsearch.xpack.esql.core.expression.DatasetNestedAttribute;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.FoldContext;
 import org.elasticsearch.xpack.esql.core.expression.Literal;
@@ -40,6 +41,7 @@ import org.elasticsearch.xpack.esql.expression.function.aggregate.Max;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.Min;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.Sum;
 import org.elasticsearch.xpack.esql.plan.logical.Aggregate;
+import org.elasticsearch.xpack.esql.plan.logical.DatasetNestedExpand;
 import org.elasticsearch.xpack.esql.plan.logical.ExternalRelation;
 import org.elasticsearch.xpack.esql.plan.physical.AggregateExec;
 import org.elasticsearch.xpack.esql.plan.physical.FragmentExec;
@@ -77,7 +79,7 @@ public class CountPushdownWiringTests extends ESTestCase {
     private static final ReferenceAttribute AGE = referenceAttribute("age", DataType.INTEGER);
 
     /**
-     * Core scenario: EXTERNAL "file" | STATS c = COUNT(*) with multiple row-group splits.
+     * Core scenario: FROM a dataset | STATS c = COUNT(*) with multiple row-group splits.
      * Each split carries per-row-group statistics. The optimizer should replace the
      * AggregateExec → ExternalSourceExec subtree with a LocalSourceExec.
      */
@@ -422,6 +424,19 @@ public class CountPushdownWiringTests extends ESTestCase {
             "must still skip discovery for MIN of a servable column (fold serves from stats)",
             ComputeService.canSkipSplitDiscovery(fragment, buildParquetRegistry())
         );
+    }
+
+    /** While a dataset's expansion is a separate step, the aggregate is not directly over the relation. So files are discovered. */
+    public void testCannotSkipSplitDiscoveryOverADatasetExpansion() {
+        Aggregate agg = countStarAggregate();
+        ExternalRelation relation = (ExternalRelation) agg.child();
+        DatasetNestedAttribute items = DatasetExpansionFixtures.itemsColumn();
+        List<Attribute> output = new ArrayList<>(relation.output());
+        output.add(items);
+        ExternalRelation withItems = relation.withAttributes(output);
+        assertTrue(ComputeService.canSkipSplitDiscovery(new FragmentExec(agg.replaceChild(withItems)), buildParquetRegistry()));
+        DatasetNestedExpand expand = new DatasetNestedExpand(Source.EMPTY, withItems, items, List.of(), List.of());
+        assertFalse(ComputeService.canSkipSplitDiscovery(new FragmentExec(agg.replaceChild(expand)), buildParquetRegistry()));
     }
 
     /**

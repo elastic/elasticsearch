@@ -5505,6 +5505,19 @@ public class EsqlCapabilities {
          */
         NO_FIELDS_ON_DATA_NODE,
 
+        /**
+         * A scored {@code AND} adds the score of its searches only for the rows where it is true, so a false or null
+         * {@code AND} no longer adds a score to a row that an enclosing {@code OR} keeps through its other side.
+         */
+        FIX_SCORE_AND_OR_FALSE_SIDE,
+
+        /**
+         * The {@code <no-fields>} placeholder column is dropped from the result when the query produces other columns,
+         * e.g. {@code FROM <index without fields> | EVAL k = 1}.
+         * See https://github.com/elastic/elasticsearch/pull/162662.
+         */
+        DROP_NO_FIELDS_WITH_OTHER_COLUMNS,
+
         // Last capability should still have a comma for fewer merge conflicts when adding new ones :)
         // This comment prevents the semicolon from being on the previous capability when Spotless formats the file.
         ;

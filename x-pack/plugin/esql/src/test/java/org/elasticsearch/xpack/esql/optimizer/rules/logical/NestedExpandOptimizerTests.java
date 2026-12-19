@@ -27,7 +27,6 @@ import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.Gre
 import org.elasticsearch.xpack.esql.optimizer.AbstractLogicalPlanOptimizerTests;
 import org.elasticsearch.xpack.esql.optimizer.LocalLogicalOptimizerContext;
 import org.elasticsearch.xpack.esql.optimizer.LocalLogicalPlanOptimizer;
-import org.elasticsearch.xpack.esql.optimizer.LogicalPlanOptimizer;
 import org.elasticsearch.xpack.esql.plan.logical.AbstractNestedExpand;
 import org.elasticsearch.xpack.esql.plan.logical.DatasetNestedExpand;
 import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
@@ -492,12 +491,7 @@ public class NestedExpandOptimizerTests extends AbstractLogicalPlanOptimizerTest
 
     /** Verification refuses the plan, so this leaves it out. */
     private LogicalPlan datasetPlan(String query) {
-        LogicalPlan analyzed = analyzeDataset(query);
-        return new LogicalPlanOptimizer(logicalOptimizerCtx) {
-            LogicalPlan withoutVerification() {
-                return execute(analyzed);
-            }
-        }.withoutVerification();
+        return optimizeWithoutVerification(logicalOptimizerCtx, analyzeDataset(query));
     }
 
     private static AbstractNestedExpand expand(LogicalPlan plan) {

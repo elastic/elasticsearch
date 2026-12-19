@@ -1109,11 +1109,11 @@ final class FileSourceFactory implements ExternalSourceFactory {
         Map<String, String> renames = context.declaredReadSpec().renames();
         Map<NameId, Attribute> bindings = new HashMap<>(attrs.size());
         for (Attribute attr : attrs) {
-            // A column below a column to expand, such as items.qty, binds no condition. The reader matches conditions
-            // against the file's own columns and statistics, and those do not include it.
+            // A column to expand, or a column below one such as items.qty, binds no condition. The reader matches conditions
+            // against the file's rows, and the scan returns element rows.
             if (isDataFieldBinding(attr)
                 && (partitionCols == null || partitionCols.contains(attr.name()) == false)
-                && ExpandedColumns.isBelow(context.expandedColumns(), attr.name(), renames) == false) {
+                && ExpandedColumns.isExpandedOrBelow(context.expandedColumns(), attr.name(), renames) == false) {
                 bindings.put(attr.id(), attr);
             }
         }

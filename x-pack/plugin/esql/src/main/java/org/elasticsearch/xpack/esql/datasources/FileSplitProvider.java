@@ -2043,6 +2043,17 @@ public class FileSplitProvider implements SplitProvider {
      * parallel ahead of {@code nextEmitSlot}, buffers out-of-order completions, and emits
      * {@link ListedPage}s strictly in slot-index order. Implements {@link Releasable} so queue
      * close, drop, or failure aborts unstarted slots and releases buffered page reservations.
+     * <p>
+     * {@code concurrency} is {@code C = 16} when blob-store permits are disabled ({@code <= 0}),
+     * otherwise {@code min(MAX_PARALLEL_SPLIT_DISCOVERY = 16, blobStoreConcurrency) <= 16}. For
+     * FIFO queues when {@code lowWater <= splitsPerPage}, this bounds coordinator + queue memory to
+     * {@code <= C + 3} pages (up to 2 planned plus {@code C + 1} unplanned) and
+     * {@code slots * 700 + 2 * (pageListedEntries * 700 + Phase2Reservation(pageKeptFiles)) + (C + 1) * (pageListedEntries * 700)}
+     * bytes, where {@code pageListedEntries} includes retained partition/folder rejects reserved by
+     * {@code filterListingEntries} and {@code pageKeptFiles} is kept files passed to
+     * {@code Phase2Reservation}; when {@code lowWater > splitsPerPage}, or when ranked/best-first
+     * polling retains partially-drained pages across refills, additional planned pages can overlap
+     * until pending splits exceed {@code lowWater} or retained pages drain.
      */
     static final class SlotListingCoordinator implements Releasable {
         private static final int FILE_SLOT_BATCH_SIZE = 1000;
@@ -2462,6 +2473,28 @@ public class FileSplitProvider implements SplitProvider {
                 }
                 return count;
             }
+        }
+
+        record CoordinatorPageSnapshot(int inFlight, int buffered) {
+            int unplannedTotal() {
+                return inFlight + buffered;
+            }
+        }
+
+        CoordinatorPageSnapshot pageSnapshotForTest() {
+            synchronized (lock) {
+                int buffered = 0;
+                for (int i = nextEmitSlot; i < slotStates.length; i++) {
+                    if (slotStates[i].readyPage != null) {
+                        buffered++;
+                    }
+                }
+                return new CoordinatorPageSnapshot(inFlightCount, buffered);
+            }
+        }
+
+        int concurrencyForTest() {
+            return concurrency;
         }
 
         private static void closeAll(List<Releasable> toClose) {
@@ -3740,6 +3773,28 @@ public class FileSplitProvider implements SplitProvider {
      * filtered {@code LIMIT} queries ({@link #isReducingPagedScan}). Callers clear {@code pagedListing} before invoking
      * {@code discoverSplitsOnce} / {@code discoverSplitsAsyncOnce} rather than reordering {@link #queryFileSetIfAlreadyKnown},
      * because {@code planListedPage} calls into {@code discoverSplitsOver} with {@code pagedListing == true}.
+     * <p>
+     * Wildcard-folder reducing scans page via {@link SlotListingCoordinator} only when paging prerequisites hold
+     * ({@code schema_resolution = first_file_wins} or declared schema, default {@code file_order},
+     * {@code coordinator_only} distribution or single-node adaptive where eligible workers are {@code <= {local}}, and
+     * {@code external_paged_reducers = true}). Non-recursive globs, providers without key-ordered listing, or globs
+     * whose {@link GlobExpander#buildFanOutSlots} finds no folder slots fall back to single-prefix page 1
+     * ({@link #runSinglePrefixPageOne}). Under folder fan-out, for FIFO queues with
+     * {@code lowWater <= splitsPerPage}, {@link SlotListingCoordinator} bounds residency to
+     * {@code <= C + 3} pages plus the slot table (where {@code C} is {@link #splitDiscoveryConcurrency()}:
+     * {@code min(16, blobStoreConcurrency)} when permits are enabled, or {@code 16}), and re-pages on warm repeats
+     * because fan-out pages do not carry a single-prefix EOF promotion token; ranked TopN can keep older
+     * page leases alive across refills, and sparse pages can leave pending splits below the watermark.
+     * <p>
+     * Eager shapes stay bounded by {@link ExternalSourceSettings#MAX_DISCOVERED_FILES} in two distinct ways:
+     * <ul>
+     * <li>Complete Phase 1 listings reused here ({@code union_by_name}/{@code strict}, custom {@code file_order},
+     * Hive/template/{@code partition_types} ungrouped {@code STATS}, and {@code external_paged_reducers = false}
+     * ungrouped {@code STATS} including Parquet/ORC, which starts unbounded in Phase 1);</li>
+     * <li>Shapes that sample in Phase 1 (truncated listing, returning {@code false} here) and list eagerly in Phase 2
+     * (multi-node adaptive, brace/comma multi-prefix globs, or {@code external_paged_reducers = false} grouped
+     * {@code STATS}/{@code SORT}).</li>
+     * </ul>
      */
     static boolean shouldReuseCompleteListing(SplitDiscoveryContext handed) {
         return handed.resume() == null

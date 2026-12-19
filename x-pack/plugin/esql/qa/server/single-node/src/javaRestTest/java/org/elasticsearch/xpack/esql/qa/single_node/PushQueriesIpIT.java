@@ -285,7 +285,8 @@ public class PushQueriesIpIT extends ESRestTestCase {
         PushQueriesStringIT.ComputeSignature dataNodeSignature,
         int expectedHitCount
     ) throws IOException {
-        RestEsqlTestCase.RequestObjectBuilder builder = requestObjectBuilder().query(esqlQuery).profile(true);
+        RestEsqlTestCase.RequestObjectBuilder builder = PushQueriesStringIT.withoutSourcePass(requestObjectBuilder().query(esqlQuery))
+            .profile(true);
         Map<String, Object> result = runEsql(builder, new AssertWarnings.NoWarnings(), profileLogger, RestEsqlTestCase.Mode.SYNC);
 
         @SuppressWarnings("unchecked")

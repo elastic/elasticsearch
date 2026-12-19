@@ -14,6 +14,7 @@ import org.elasticsearch.client.Request;
 import org.elasticsearch.client.Response;
 import org.elasticsearch.client.ResponseException;
 import org.elasticsearch.common.collect.Iterators;
+import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.compute.lucene.query.LuceneOperator;
 import org.elasticsearch.test.ListMatcher;
 import org.elasticsearch.test.MapMatcher;
@@ -858,6 +859,14 @@ public class PushQueriesStringIT extends ESRestTestCase {
         }
     }
 
+    /**
+     * These tests pin what Lucene runs and what the compute engine runs after it. With the {@code source_pass} pragma the part Lucene
+     * cannot run moves into the source instead, which {@code SourcePassIT} covers, so they turn it off.
+     */
+    static RestEsqlTestCase.RequestObjectBuilder withoutSourcePass(RestEsqlTestCase.RequestObjectBuilder builder) throws IOException {
+        return builder.pragmasOk().pragmas(Settings.builder().put("source_pass", false).build());
+    }
+
     private void testPushQuery(
         String value,
         String differentValue,
@@ -869,7 +878,7 @@ public class PushQueriesStringIT extends ESRestTestCase {
         indexValue(value, differentValue);
 
         String replacedQuery = readsTestAs(esqlQuery.replaceAll("%value", value).replaceAll("%different_value", differentValue));
-        RestEsqlTestCase.RequestObjectBuilder builder = requestObjectBuilder().query(replacedQuery + "\n| KEEP test");
+        RestEsqlTestCase.RequestObjectBuilder builder = withoutSourcePass(requestObjectBuilder().query(replacedQuery + "\n| KEEP test"));
         builder.profile(true);
         Map<String, Object> result = runEsql(builder, new AssertWarnings.NoWarnings(), profileLogger, RestEsqlTestCase.Mode.SYNC);
         assertResultMap(

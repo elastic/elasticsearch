@@ -316,6 +316,15 @@ public record SourceOperatorContext(
         return ExpandedColumns.rowsAreElements(expandedColumns);
     }
 
+    /**
+     * True when the column's name in the file is a column this read expands, or is below one, such as {@code items} or
+     * {@code items.qty} under {@code items}. The declared renames give the name in the file. The same answer as
+     * {@code ExternalSourceExec#isExpandedColumnOrBelow} for the scan this read came from.
+     */
+    public boolean isExpandedColumnOrBelow(String columnName) {
+        return ExpandedColumns.isExpandedOrBelow(expandedColumns, columnName, declaredReadSpec.renames());
+    }
+
     public static Builder builder() {
         return new Builder();
     }

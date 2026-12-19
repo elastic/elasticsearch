@@ -39,7 +39,8 @@ public final class ExpandedColumns {
 
     /**
      * True when a read that expands {@code expandedColumns} gives one row per element, not one row per file row. The scan and
-     * the read context both answer through this, so the planner and the operator factory cannot disagree.
+     * the read context both answer through this. The planner gives the context the scan's columns to expand, so for one read
+     * the two give the same answer.
      */
     public static boolean rowsAreElements(List<DatasetField> expandedColumns) {
         return expandedColumns.isEmpty() == false;

@@ -11,6 +11,7 @@ import org.elasticsearch.TransportVersion;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.test.TransportVersionUtils;
 import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.datasources.DeclaredReadSpec;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -115,6 +116,29 @@ public class SourceOperatorContextTests extends ESTestCase {
         assertFalse(builder.expandedColumns(List.of()).build().rowsAreElements());
         assertTrue(builder.expandedColumns(List.of(itemsWithQty(DataType.LONG))).build().rowsAreElements());
         assertFalse(new SourceOperatorContext("file", StoragePath.of("s3://b/f.csv"), null, null, 1, 1, DIRECT, null).rowsAreElements());
+    }
+
+    /**
+     * A context answers which columns are the expanded column or below it from its own columns to expand and its own declared
+     * renames, so a query name renamed onto an element field matches.
+     */
+    public void testExpandedColumnOrBelowUsesTheContextsRenames() {
+        SourceOperatorContext.Builder builder = SourceOperatorContext.builder()
+            .sourceType("file")
+            .path(StoragePath.of("s3://bucket/file.parquet"))
+            .executor(DIRECT);
+        SourceOperatorContext expanding = builder.expandedColumns(List.of(itemsWithQty(DataType.LONG)))
+            .declaredReadSpec(DeclaredReadSpec.of(Map.of("code", "items.qty")))
+            .build();
+        assertTrue(expanding.isExpandedColumnOrBelow("items"));
+        assertTrue(expanding.isExpandedColumnOrBelow("items.qty"));
+        assertTrue("renamed onto an element field", expanding.isExpandedColumnOrBelow("code"));
+        assertFalse(expanding.isExpandedColumnOrBelow("id"));
+        assertFalse(expanding.isExpandedColumnOrBelow("items_total"));
+
+        SourceOperatorContext plain = builder.expandedColumns(List.of()).build();
+        assertFalse(plain.isExpandedColumnOrBelow("items.qty"));
+        assertFalse(plain.isExpandedColumnOrBelow("code"));
     }
 
     public void testBackwardCompatConstructorHasEmptyPartitionColumns() {

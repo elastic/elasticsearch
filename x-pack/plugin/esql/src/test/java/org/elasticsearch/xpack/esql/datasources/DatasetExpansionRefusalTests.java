@@ -31,9 +31,9 @@ import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.not;
 
 /**
- * The coordinator refuses every dataset expansion left in the optimized plan, for now. When something keeps the expansion
- * from moving into the dataset's scan, the error says why. An expansion the optimizer removes is not refused. The datasets
- * are those of {@link AnalyzerNestedExpandDatasetTests}.
+ * The coordinator refuses a dataset expansion left in the optimized plan when something keeps it from moving into the
+ * dataset's scan, and the error says why. It accepts any other, and an expansion the optimizer removes. The datasets are
+ * those of {@link AnalyzerNestedExpandDatasetTests}.
  */
 public class DatasetExpansionRefusalTests extends AbstractLogicalPlanOptimizerTests {
 
@@ -83,12 +83,12 @@ public class DatasetExpansionRefusalTests extends AbstractLogicalPlanOptimizerTe
             analyze("FROM ds | LIMIT 2147483647 | NESTED_EXPAND items | STATS c = COUNT(*)"),
             "[LIMIT 2147483647] cannot run before [NESTED_EXPAND items] on a dataset unless a LIMIT of at most 2147483647"
         );
-        // Each of these keeps no more rows after the expansion than before it, so no reason is given
+        // Each of these keeps no more rows after the expansion than before it, so it is accepted
         for (String query : List.of(
             "FROM ds | LIMIT 2 | NESTED_EXPAND items | LIMIT 2",
             "FROM ds | LIMIT 10 | EVAL x = CONCAT(id, \"a\") | NESTED_EXPAND items | LIMIT 5"
         )) {
-            assertNotSupportedYet(query);
+            assertAccepted(query);
         }
     }
 
@@ -151,10 +151,7 @@ public class DatasetExpansionRefusalTests extends AbstractLogicalPlanOptimizerTe
             queries.add("FROM ne_orders | LEFT OUTER JOIN (FROM ds | NESTED_EXPAND items | KEEP id, items.sku) ON id");
         }
         for (String query : queries) {
-            VerificationException e = expectThrows(VerificationException.class, () -> coordinatorOptimize(analyze(query)));
-            assertThat(query, e.getMessage(), containsString("NESTED_EXPAND is not supported on a dataset yet"));
-            assertThat(query, e.getMessage(), not(containsString("cannot")));
-            assertThat(query, e.getMessage(), not(containsString("not both")));
+            assertAccepted(query);
         }
     }
 
@@ -231,21 +228,18 @@ public class DatasetExpansionRefusalTests extends AbstractLogicalPlanOptimizerTe
         );
     }
 
-    /** Any other dataset expansion left in the plan is refused for now, without a reason of its own. */
-    public void testEveryOtherExpansionIsRefusedForNow() {
-        assertRefused(
-            analyze("FROM ds | NESTED_EXPAND items | KEEP id, items.sku"),
-            "line 1:11: NESTED_EXPAND is not supported on a dataset yet: [NESTED_EXPAND items]"
-        );
+    /** The coordinator accepts an expansion that can move into the scan, and keeps it for the node that reads the dataset. */
+    public void testAnExpansionThatCanMoveIsAccepted() {
+        assertAccepted("FROM ds | NESTED_EXPAND items | KEEP id, items.sku");
     }
 
     /**
      * Commands that run on each row alone, as {@code DISSECT}, {@code GROK} and the commands that add several columns do, can
      * sit between the expansion and the dataset.
      */
-    public void testCommandsThatRunOnEachRowGiveNoReason() {
+    public void testCommandsThatRunOnEachRowAreAccepted() {
         for (String command : List.of("DISSECT id \"%{a} %{b}\"", "GROK id \"%{WORD:a}\"", "URI_PARTS u = id")) {
-            assertNotSupportedYet("FROM ds | " + command + " | NESTED_EXPAND items");
+            assertAccepted("FROM ds | " + command + " | NESTED_EXPAND items");
         }
     }
 
@@ -273,7 +267,7 @@ public class DatasetExpansionRefusalTests extends AbstractLogicalPlanOptimizerTe
                 + "[lst.total], which is below that of the expanded column"
         );
         // ds_dots has a column named items.sku. Here it is code in the file and the element field is lst.sku, so no names clash
-        assertNotSupportedYet(
+        assertAccepted(
             withRenames(analyze("FROM ds_dots | NESTED_EXPAND items | KEEP items.sku"), Map.of("items", "lst", "items.sku", "code"))
         );
     }
@@ -283,7 +277,7 @@ public class DatasetExpansionRefusalTests extends AbstractLogicalPlanOptimizerTe
      * list by its name in the file, where id is code, so no names clash.
      */
     public void testListColumnNamedInTheFileLikeAnotherColumn() {
-        assertNotSupportedYet(withRenames(analyze("FROM ds | NESTED_EXPAND items | KEEP items.sku"), Map.of("items", "id", "id", "code")));
+        assertAccepted(withRenames(analyze("FROM ds | NESTED_EXPAND items | KEEP items.sku"), Map.of("items", "id", "id", "code")));
     }
 
     /** The second expansion is named as the query names it, after a rename. */
@@ -318,19 +312,18 @@ public class DatasetExpansionRefusalTests extends AbstractLogicalPlanOptimizerTe
     public void testRefusedAfterSubqueryResultsArePutInPlace() {
         VerificationException e = expectThrows(
             VerificationException.class,
-            () -> LogicalPlanOptimizer.optimizePostSubstitution(analyze("FROM ds | NESTED_EXPAND items"), logicalOptimizerCtx)
+            () -> LogicalPlanOptimizer.optimizePostSubstitution(analyze("FROM ds | SAMPLE 0.5 | NESTED_EXPAND items"), logicalOptimizerCtx)
         );
-        assertThat(e.getMessage(), containsString("NESTED_EXPAND is not supported on a dataset yet: [NESTED_EXPAND items]"));
+        assertThat(e.getMessage(), containsString("[SAMPLE 0.5] cannot run before [NESTED_EXPAND items] on a dataset"));
     }
 
-    private void assertNotSupportedYet(String query) {
-        assertNotSupportedYet(analyze(query));
+    private void assertAccepted(String query) {
+        assertAccepted(analyze(query));
     }
 
-    private void assertNotSupportedYet(LogicalPlan analyzed) {
-        VerificationException e = expectThrows(VerificationException.class, () -> coordinatorOptimize(analyzed));
-        assertThat(analyzed.toString(), e.getMessage(), containsString("NESTED_EXPAND is not supported on a dataset yet"));
-        assertThat(analyzed.toString(), e.getMessage(), not(containsString("cannot")));
+    private void assertAccepted(LogicalPlan analyzed) {
+        LogicalPlan optimized = coordinatorOptimize(analyzed);
+        assertThat(analyzed.toString(), optimized.collect(DatasetNestedExpand.class), not(empty()));
     }
 
     /** Asserts the query is refused with {@code message}, and returns the whole error message. */

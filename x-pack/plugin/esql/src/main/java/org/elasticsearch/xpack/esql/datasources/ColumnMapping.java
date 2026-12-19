@@ -289,11 +289,20 @@ public final class ColumnMapping implements Writeable {
      * (null-fill). A file/query type disagreement becomes a cast to the query type when the pair
      * is a {@link CastType} target that {@link DeclaredTypeCoercions#supports} admits; otherwise
      * this fails at open rather than on a later page.
+     * <p>
+     * A query column below a column the read expands, such as {@code items.qty} under {@code items}, is
+     * an element field, which the reader gives in the query's type. It is never cast to the type of a
+     * top-level file column of that dotted name.
+     *
+     * @param expandedColumns the columns the read expands, empty when it expands nothing
+     * @param renames         the declared renames, which give a query column's name in the file
      */
     static ColumnMapping alignToQuery(
         ExternalSchema queryDataSchema,
         @Nullable List<DatasetField> perFileReadSchema,
-        List<String> perFileCols
+        List<String> perFileCols,
+        List<DatasetField> expandedColumns,
+        Map<String, String> renames
     ) {
         assert perFileCols != null : "perFileCols comes from perFileQueryProjection and is never null at adaptSchema";
         int width = queryDataSchema.size();
@@ -316,7 +325,7 @@ public final class ColumnMapping implements Writeable {
             if (local == -1) {
                 continue;
             }
-            DataType fileType = fileTypes.get(name);
+            DataType fileType = ExpandedColumns.isBelow(expandedColumns, name, renames) ? null : fileTypes.get(name);
             DataType queryType = queryAttr.dataType();
             if (fileType != null && fileType != queryType) {
                 if (DeclaredTypeCoercions.supports(fileType, queryType) == false) {

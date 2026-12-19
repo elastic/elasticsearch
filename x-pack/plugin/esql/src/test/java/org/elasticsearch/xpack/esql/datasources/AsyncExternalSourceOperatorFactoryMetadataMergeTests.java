@@ -112,7 +112,7 @@ public class AsyncExternalSourceOperatorFactoryMetadataMergeTests extends ESTest
                 path,
                 new SchemaReconciliation.FileSchemaInfo(
                     fileSchema,
-                    ColumnMapping.alignToQuery(querySchema, fileSchema.attributes(), List.of("value")),
+                    ColumnMapping.alignToQuery(querySchema, fileSchema.attributes(), List.of("value"), List.of(), Map.of()),
                     null
                 )
             );

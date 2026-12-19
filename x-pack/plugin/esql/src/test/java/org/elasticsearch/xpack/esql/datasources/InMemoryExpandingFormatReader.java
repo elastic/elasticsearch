@@ -424,7 +424,7 @@ final class InMemoryExpandingFormatReader implements NoConfigFormatReader {
 
     private Block block(List<List<Object>> rows, int column, DataType type) {
         switch (type) {
-            case LONG -> {
+            case LONG, DATETIME, DATE_NANOS -> {
                 try (LongBlock.Builder builder = blockFactory.newLongBlockBuilder(rows.size())) {
                     for (List<Object> row : rows) {
                         if (row.get(column) == null) {

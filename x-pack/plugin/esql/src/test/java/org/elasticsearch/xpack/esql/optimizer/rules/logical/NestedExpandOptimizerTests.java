@@ -8,7 +8,6 @@
 package org.elasticsearch.xpack.esql.optimizer.rules.logical;
 
 import org.elasticsearch.TransportVersion;
-import org.elasticsearch.rest.RestStatus;
 import org.elasticsearch.xpack.esql.EsqlTestUtils;
 import org.elasticsearch.xpack.esql.VerificationException;
 import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
@@ -389,7 +388,7 @@ public class NestedExpandOptimizerTests extends AbstractLogicalPlanOptimizerTest
         assertThat(as(expand.child(), Limit.class).limit().fold(FoldContext.small()), equalTo(1));
     }
 
-    /** The query also lists the unbounded sort as a problem of its own, so this asks the check itself. */
+    /** An unbounded sort before a dataset's expansion is refused by the sort's own check, which this asks directly. */
     public void testDatasetUnboundedSortBefore() {
         LogicalPlan plan = datasetPlan("FROM ds | SORT id | NESTED_EXPAND items | WHERE items.qty > 1 | LIMIT 10");
         Failures failures = new Failures();
@@ -400,8 +399,8 @@ public class NestedExpandOptimizerTests extends AbstractLogicalPlanOptimizerTest
         );
     }
 
-    /** Refused before a subquery of the query runs. */
-    public void testDatasetIsRefused() {
+    /** The coordinator accepts a dataset expansion with any command after it, and keeps it for the node that reads the dataset. */
+    public void testDatasetIsAccepted() {
         List<String> tails = new ArrayList<>(
             List.of(
                 "",
@@ -415,19 +414,13 @@ public class NestedExpandOptimizerTests extends AbstractLogicalPlanOptimizerTest
             tails.add(" | LEFT OUTER JOIN (FROM ne_orders) ON id");
         }
         for (String tail : tails) {
-            LogicalPlan plan = analyzeDataset("FROM ds | NESTED_EXPAND items" + tail);
-            VerificationException e = expectThrows(VerificationException.class, () -> optimize(plan));
-            assertThat(
-                tail,
-                e.getMessage(),
-                containsString("line 1:11: NESTED_EXPAND is not supported on a dataset yet: [NESTED_EXPAND items]")
-            );
-            assertThat(tail, e.status(), equalTo(RestStatus.BAD_REQUEST));
+            LogicalPlan plan = optimize(analyzeDataset("FROM ds | NESTED_EXPAND items" + tail));
+            assertThat(tail, plan.collect(DatasetNestedExpand.class), hasSize(1));
         }
     }
 
     /** Wherever the command is in the query. */
-    public void testDatasetIsRefusedInABranchAndASubquery() {
+    public void testDatasetIsAcceptedInABranchAndASubquery() {
         List<String> queries = new ArrayList<>(
             List.of(
                 "FROM ds | FORK (NESTED_EXPAND items | KEEP id) (WHERE id == \"1\" | KEEP id)",
@@ -438,9 +431,8 @@ public class NestedExpandOptimizerTests extends AbstractLogicalPlanOptimizerTest
             queries.add("FROM ne_orders | LEFT OUTER JOIN (FROM ds | NESTED_EXPAND items | KEEP id) ON id");
         }
         for (String query : queries) {
-            LogicalPlan plan = analyzeDataset(query);
-            VerificationException e = expectThrows(VerificationException.class, () -> optimize(plan));
-            assertThat(query, e.getMessage(), containsString("NESTED_EXPAND is not supported on a dataset yet: [NESTED_EXPAND items]"));
+            LogicalPlan plan = optimize(analyzeDataset(query));
+            assertThat(query, plan.collect(DatasetNestedExpand.class), hasSize(1));
         }
     }
 

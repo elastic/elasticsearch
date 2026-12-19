@@ -13,6 +13,7 @@ import org.apache.parquet.hadoop.example.ExampleParquetWriter;
 import org.apache.parquet.hadoop.metadata.CompressionCodecName;
 import org.apache.parquet.io.OutputFile;
 import org.apache.parquet.io.PositionOutputStream;
+import org.apache.parquet.schema.GroupType;
 import org.apache.parquet.schema.LogicalTypeAnnotation;
 import org.apache.parquet.schema.MessageType;
 import org.apache.parquet.schema.PrimitiveType;
@@ -202,8 +203,12 @@ public final class ParquetFixtureGenerator {
                 }
             }
         }
+        List<Map<String, String>> structFields = new ArrayList<>(columns.size());
+        for (int c = 0; c < columns.size(); c++) {
+            structFields.add(isListColumn[c] ? structFieldsOf(rows, c) : null);
+        }
 
-        MessageType schema = buildSchema(columns, isListColumn);
+        MessageType schema = buildSchema(columns, isListColumn, structFields);
         java.io.ByteArrayOutputStream baos = new java.io.ByteArrayOutputStream();
         OutputFile outputFile = createOutputFile(baos);
         SimpleGroupFactory factory = new SimpleGroupFactory(schema);
@@ -223,12 +228,98 @@ public final class ParquetFixtureGenerator {
                     Object value = i < row.length ? row[i] : null;
                     Group target = resolveParent(g, columnPaths[i], parentCache);
                     String leafName = columnPaths[i][columnPaths[i].length - 1];
-                    addValueAt(target, leafName, columns.get(i).type(), isListColumn[i], value);
+                    if (structFields.get(i) != null) {
+                        addStructListAt(target, leafName, structFields.get(i), value);
+                    } else {
+                        addValueAt(target, leafName, columns.get(i).type(), isListColumn[i], value);
+                    }
                 }
                 writer.write(g);
             }
         }
         return baos.toByteArray();
+    }
+
+    /**
+     * The fields of a list column whose elements are objects, as the nested test data writes them:
+     * {@code [{"sku":"a"\,"qty":1},{"sku":"b"\,"qty":2}]}. {@link CsvFixtureParser} hands each element over as
+     * {@code {sku:a,qty:1}}, with the quotes removed, so a value cannot hold a comma or a colon. A field whose
+     * every value is a whole number is written as INT64, any other as a UTF-8 string. Returns null when the column
+     * holds anything but objects, leaving it a list of scalars.
+     */
+    private static Map<String, String> structFieldsOf(List<Object[]> rows, int column) {
+        Map<String, String> types = new LinkedHashMap<>();
+        boolean anyElement = false;
+        for (Object[] row : rows) {
+            Object cell = column < row.length ? row[column] : null;
+            if (cell instanceof List<?> list) {
+                for (Object element : list) {
+                    Map<String, String> fields = parseObject(element);
+                    if (fields == null) {
+                        return null;
+                    }
+                    anyElement = true;
+                    for (Map.Entry<String, String> field : fields.entrySet()) {
+                        String type = isWholeNumber(field.getValue()) ? "long" : "text";
+                        types.merge(field.getKey(), type, (a, b) -> a.equals(b) ? a : "text");
+                    }
+                }
+            }
+        }
+        return anyElement ? types : null;
+    }
+
+    /** The fields of one {@code {name:value,...}} element, in order, or null if the element is not an object. */
+    private static Map<String, String> parseObject(Object element) {
+        if (element instanceof String s && s.startsWith("{") && s.endsWith("}")) {
+            Map<String, String> fields = new LinkedHashMap<>();
+            String body = s.substring(1, s.length() - 1).trim();
+            if (body.isEmpty()) {
+                return fields;
+            }
+            for (String pair : body.split(",")) {
+                int colon = pair.indexOf(':');
+                if (colon < 0) {
+                    return null;
+                }
+                fields.put(pair.substring(0, colon).trim(), pair.substring(colon + 1).trim());
+            }
+            return fields;
+        }
+        return null;
+    }
+
+    private static boolean isWholeNumber(String value) {
+        try {
+            Long.parseLong(value);
+            return true;
+        } catch (NumberFormatException e) {
+            return false;
+        }
+    }
+
+    /** Writes a list of objects in the standard three-level list layout; a blank or null cell is an absent list. */
+    private static void addStructListAt(Group g, String leafName, Map<String, String> fieldTypes, Object value) {
+        if (value instanceof List<?> list && list.isEmpty() == false) {
+            writeStructList(g.addGroup(leafName), fieldTypes, list);
+        }
+    }
+
+    private static void writeStructList(Group listGroup, Map<String, String> fieldTypes, List<?> list) {
+        for (Object element : list) {
+            Group struct = listGroup.addGroup("list").addGroup("element");
+            for (Map.Entry<String, String> field : parseObject(element).entrySet()) {
+                String raw = field.getValue();
+                if (raw.equalsIgnoreCase("null")) {
+                    continue;
+                }
+                if (fieldTypes.get(field.getKey()).equals("long")) {
+                    struct.add(field.getKey(), Long.parseLong(raw));
+                } else {
+                    struct.add(field.getKey(), raw);
+                }
+            }
+        }
     }
 
     /**
@@ -267,7 +358,11 @@ public final class ParquetFixtureGenerator {
      * to preserve backward compatibility with existing fixtures that rely on literal-dot
      * top-level column names.
      */
-    private static MessageType buildSchema(List<CsvFixtureParser.ColumnSpec> columns, boolean[] isListColumn) {
+    private static MessageType buildSchema(
+        List<CsvFixtureParser.ColumnSpec> columns,
+        boolean[] isListColumn,
+        List<Map<String, String>> structFields
+    ) {
         boolean[] flatten = CsvFixtureParser.computeFlatten(columns);
         Node root = new Node();
         for (int i = 0; i < columns.size(); i++) {
@@ -288,26 +383,47 @@ public final class ParquetFixtureGenerator {
         }
         List<Type> fields = new ArrayList<>();
         for (Map.Entry<String, Node> e : root.children.entrySet()) {
-            fields.add(buildType(e.getKey(), e.getValue(), columns, isListColumn));
+            fields.add(buildType(e.getKey(), e.getValue(), columns, isListColumn, structFields));
         }
         return new MessageType("schema", fields);
     }
 
-    private static Type buildType(String name, Node node, List<CsvFixtureParser.ColumnSpec> columns, boolean[] isListColumn) {
+    private static Type buildType(
+        String name,
+        Node node,
+        List<CsvFixtureParser.ColumnSpec> columns,
+        boolean[] isListColumn,
+        List<Map<String, String>> structFields
+    ) {
         if (node.columnIndex >= 0) {
             int i = node.columnIndex;
             CsvFixtureParser.ColumnSpec col = columns.get(i);
+            if (structFields.get(i) != null) {
+                return structListType(name, structFields.get(i));
+            }
             if (isListColumn[i]) {
                 // Reuse list-type construction but force the user-facing leaf name.
                 return parquetListType(new CsvFixtureParser.ColumnSpec(name, col.type()));
             }
             return parquetScalarType(col.type()).named(name);
         }
-        Types.GroupBuilder<org.apache.parquet.schema.GroupType> builder = Types.optionalGroup();
+        Types.GroupBuilder<GroupType> builder = Types.optionalGroup();
         for (Map.Entry<String, Node> e : node.children.entrySet()) {
-            builder = builder.addField(buildType(e.getKey(), e.getValue(), columns, isListColumn));
+            builder = builder.addField(buildType(e.getKey(), e.getValue(), columns, isListColumn, structFields));
         }
         return builder.named(name);
+    }
+
+    /** A list of structs in the standard three-level layout: {@code <name> (LIST) > repeated list > element}. */
+    private static Type structListType(String name, Map<String, String> fieldTypes) {
+        Types.GroupBuilder<GroupType> element = Types.optionalGroup();
+        for (Map.Entry<String, String> field : fieldTypes.entrySet()) {
+            element = element.addField(parquetScalarType(field.getValue()).named(field.getKey()));
+        }
+        return Types.optionalGroup()
+            .as(LogicalTypeAnnotation.listType())
+            .addField(Types.repeatedGroup().addField(element.named("element")).named("list"))
+            .named(name);
     }
 
     /** Trie node for grouping dotted CSV columns into nested Parquet groups. */

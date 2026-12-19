@@ -29,11 +29,9 @@ import java.util.Objects;
 
 /**
  * {@code NESTED_EXPAND} of a dataset's list of structs, whose objects are the elements of a list in the parent row. It reads
- * that list's column and replaces it. Only a scan that expands the column reads the elements, so the expansion has to move
- * into the dataset's scan. For now the coordinator refuses every dataset expansion left in the optimized plan:
- * {@link #checkCanMoveIntoScan} adds a failure for each one, saying why it could not move into the scan when there is a
- * reason, and that it is not supported yet otherwise. An expansion the optimizer removes, as over {@code WHERE false} or
- * under {@code LIMIT 0}, is not refused, and the query returns no rows.
+ * that list's column and replaces it. It stays a separate step until the local physical optimizer moves it into the
+ * dataset's scan, after the pushdowns and before field extraction. The coordinator refuses an expansion the optimizer
+ * could not move, with {@link #checkPlan}.
  */
 public final class DatasetNestedExpand extends AbstractNestedExpand {
     public static final TransportVersion VERSION = TransportVersion.fromName("esql_dataset_nested_expand");
@@ -92,15 +90,15 @@ public final class DatasetNestedExpand extends AbstractNestedExpand {
     }
 
     /**
-     * Refuses every expansion of a dataset's column in {@code plan}, the optimized plan. When something in the plan keeps an
-     * expansion from moving into the dataset's scan, the failure says why. Otherwise it says that dataset expansion is not
-     * supported yet.
+     * Refuses each expansion of a dataset's column in {@code plan} that could not move into the dataset's scan, saying why,
+     * and each inference command after an expansion, such as {@code COMPLETION}, {@code RERANK} and {@code DENSE_VECTOR}:
+     * none runs over the element rows of a dataset yet.
      * <p>
      * The rows the query needs come from a limit just above each expansion, so this checks the whole plan, not one node. It
      * runs only on the coordinator: a data node's plan is the coordinator's plan, optimized again.
      */
-    public static void checkCanMoveIntoScan(LogicalPlan plan, Failures failures) {
-        DatasetExpansionChain.checkCanMoveIntoScan(plan, failures);
+    public static void checkPlan(LogicalPlan plan, Failures failures) {
+        DatasetExpansionChain.checkPlan(plan, failures);
     }
 
     /**

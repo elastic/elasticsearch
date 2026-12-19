@@ -55,6 +55,7 @@ import org.elasticsearch.action.ingest.GetPipelineAction;
 import org.elasticsearch.action.ingest.PutPipelineTransportAction;
 import org.elasticsearch.action.ingest.SimulatePipelineAction;
 import org.elasticsearch.action.search.TransportMultiSearchAction;
+import org.elasticsearch.action.search.TransportOpenPointInTimeAction;
 import org.elasticsearch.action.search.TransportSearchAction;
 import org.elasticsearch.action.search.TransportSearchShardsAction;
 import org.elasticsearch.action.support.PlainActionFuture;
@@ -435,7 +436,7 @@ public class ReservedRolesStoreTests extends ESTestCase {
                 Map.entry(".alerts-security.alerts-sample", Set.of("index", "maintenance", "read", "view_index_metadata")),
                 Map.entry(".alerts-security.attack.discovery.alerts-sample", Set.of()),
                 Map.entry(".internal.adhoc.alerts-security.attack.discovery.alerts-sample", Set.of()),
-                Map.entry(".internal.alerts-security.alerts-sample", Set.of("index", "maintenance")),
+                Map.entry(".internal.alerts-security.alerts-sample", Set.of("index", "maintenance", "read")),
                 Map.entry(".internal.alerts-security.attack.discovery.alerts-sample", Set.of()),
                 Map.entry(".internal.preview.alerts-security.alerts-sample", Set.of("read")),
                 Map.entry(".kibana-elastic-ai-assistant-anonymization-fields-sample", Set.of()),
@@ -4945,6 +4946,11 @@ public class ReservedRolesStoreTests extends ESTestCase {
                 assertThat(
                     reason,
                     role.indices().allowedIndicesMatcher(TransportSearchAction.TYPE.name()).test(indexAbstraction),
+                    is(privileges.contains("read"))
+                );
+                assertThat(
+                    reason,
+                    role.indices().allowedIndicesMatcher(TransportOpenPointInTimeAction.TYPE.name()).test(indexAbstraction),
                     is(privileges.contains("read"))
                 );
                 assertThat(

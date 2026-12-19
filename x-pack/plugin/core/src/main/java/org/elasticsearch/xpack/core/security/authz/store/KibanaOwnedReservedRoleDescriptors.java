@@ -1123,7 +1123,8 @@ class KibanaOwnedReservedRoleDescriptors {
                 .build(),
             RoleDescriptor.IndicesPrivileges.builder()
                 .indices(".internal.alerts-security.alerts-*")
-                .privileges("index", "maintenance")
+                // read: ES|QL opens a point in time on the concrete index for multi-pass queries (INLINE STATS)
+                .privileges("read", "index", "maintenance")
                 .build(),
             RoleDescriptor.IndicesPrivileges.builder()
                 .indices(".preview.alerts-security.alerts-*", ".internal.preview.alerts-security.alerts-*")

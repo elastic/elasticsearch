@@ -1098,15 +1098,17 @@ public class RestController implements HttpServerTransport.Dispatcher {
             // stats yet; thus we need run-once semantics here:
             final var routeStatsTracker = getAndSet(null);
             if (routeStatsTracker != null) {
-                // if we started sending chunks then we're closed on the transport worker, no need for sync
-                assert responseLength == 0L || Transports.assertTransportThread();
+                // No need for sync: this runs after the last call to addChunkLength, on the same thread or on one that got the response
+                // from it.
                 routeStatsTracker.addResponseStats(responseLength);
             }
         }
 
         void addChunkLength(long chunkLength) {
             assert chunkLength >= 0L : chunkLength;
-            assert Transports.assertTransportThread(); // always called on the transport worker, no need for sync
+            // No need for sync: the REST channel can encode the first chunk on the thread that sends the response, and it hands the
+            // response to the transport worker after that. Each other chunk is encoded on the transport worker.
+            assert responseLength == 0L || Transports.assertTransportThread();
             assert get() != null : "already closed";
             responseLength += chunkLength;
         }

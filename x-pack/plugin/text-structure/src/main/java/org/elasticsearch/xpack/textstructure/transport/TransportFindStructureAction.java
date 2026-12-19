@@ -48,7 +48,7 @@ public class TransportFindStructureAction extends HandledTransportAction<FindStr
 
     @Override
     protected void doExecute(Task task, FindStructureAction.Request request, ActionListener<FindStructureResponse> listener) {
-        executor.execute(listener, () -> buildTextStructureResponse(request));
+        executor.execute(listener, request.getSample().length(), () -> buildTextStructureResponse(request));
     }
 
     private FindStructureResponse buildTextStructureResponse(FindStructureAction.Request request) throws Exception {

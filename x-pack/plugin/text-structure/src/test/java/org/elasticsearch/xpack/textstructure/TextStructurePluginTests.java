@@ -8,8 +8,10 @@
 package org.elasticsearch.xpack.textstructure;
 
 import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.common.util.concurrent.EsExecutors;
 import org.elasticsearch.env.Environment;
+import org.elasticsearch.indices.IndicesService;
 import org.elasticsearch.plugins.Plugin;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.threadpool.TestThreadPool;
@@ -30,6 +32,9 @@ public class TextStructurePluginTests extends ESTestCase {
         when(environment.settings()).thenReturn(settings);
         Plugin.PluginServices services = mock(Plugin.PluginServices.class);
         when(services.environment()).thenReturn(environment);
+        IndicesService indicesService = mock(IndicesService.class);
+        when(indicesService.getCircuitBreakerService()).thenReturn(newLimitedBreakerService(ByteSizeValue.ofMb(1)));
+        when(services.indicesService()).thenReturn(indicesService);
 
         try (TestThreadPool threadPool = new TestThreadPool(getTestName(), settings)) {
             when(services.threadPool()).thenReturn(threadPool);

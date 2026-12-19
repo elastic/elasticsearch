@@ -1,0 +1,6 @@
+area: Machine Learning
+issues:
+ - 158932
+pr: 170814
+summary: Meter find_structure memory against the request circuit breaker
+type: bug

@@ -231,7 +231,12 @@ public abstract class MergePlan extends LogicalPlan implements PostAnalysisPlanV
         List<? extends NamedExpression> mergedColumns,
         List<Attribute> existingOutput
     ) {
-        return withScoreAttributeFromChildren(branches, Expressions.toReferenceAttributesPreservingIds(mergedColumns, existingOutput));
+        // Several branches may hold different nested fields under one name
+        boolean keepNestedFields = branches.size() == 1;
+        return withScoreAttributeFromChildren(
+            branches,
+            Expressions.toReferenceAttributesPreservingIds(mergedColumns, existingOutput, keepNestedFields)
+        );
     }
 
     /**

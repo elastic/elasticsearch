@@ -385,6 +385,8 @@ public abstract class AbstractExternalMetadataMatrixIT extends AbstractExternalD
         Set<String> names = new LinkedHashSet<>();
         names.addAll(MetadataAttribute.ATTRIBUTES_MAP.keySet());
         names.addAll(FileMetadataColumns.COLUMNS.keySet());
+        // _tsid can only be returned, so grouping by it fails verification
+        names.remove(MetadataAttribute.TSID_FIELD);
         List<String> failures = new ArrayList<>();
         for (String name : names) {
             String query = "FROM employees METADATA " + name + " | STATS c = COUNT(*) BY " + name;

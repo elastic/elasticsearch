@@ -13,6 +13,8 @@ import org.apache.logging.log4j.Logger;
 import org.apache.lucene.index.LogByteSizeMergePolicy;
 import org.apache.lucene.index.MergePolicy;
 import org.apache.lucene.index.NoMergePolicy;
+import org.apache.lucene.index.SegmentCommitInfo;
+import org.apache.lucene.index.SegmentInfos;
 import org.apache.lucene.index.TieredMergePolicy;
 import org.elasticsearch.ElasticsearchParseException;
 import org.elasticsearch.common.settings.Setting;
@@ -20,6 +22,9 @@ import org.elasticsearch.common.settings.Setting.Property;
 import org.elasticsearch.common.unit.ByteSizeUnit;
 import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.core.SuppressForbidden;
+
+import java.io.IOException;
+import java.util.List;
 
 /**
  * A shard in elasticsearch is a Lucene index, and a Lucene index is broken
@@ -109,7 +114,7 @@ public final class MergePolicyConfig {
      * A merge policy that optimizes for time-based data. It uses Lucene's LogByteSizeMergePolicy, which only merges adjacent segments. In
      * turn, this creates segments that have non-overlapping @timestamp ranges if data gets ingested in order.
      */
-    private final LogByteSizeMergePolicy timeBasedMergePolicy = new LogByteSizeMergePolicy();
+    private final LogByteSizeMergePolicy timeBasedMergePolicy = new TimeBasedMergePolicy();
     private final Logger logger;
     private final boolean mergesEnabled;
     private volatile Type mergePolicyType;
@@ -457,6 +462,76 @@ public final class MergePolicyConfig {
             } else {
                 return "max CFS size: " + noCFSSize;
             }
+        }
+    }
+
+    /**
+     * {@link LogByteSizeMergePolicy} subclass that enforces {@link #maxMergeSize} and {@link #maxMergeDocs}
+     * in {@link #findForcedDeletesMerges(SegmentInfos, MergeContext)}, mirroring {@code apache/lucene#17174}.
+     * Can be removed once Elasticsearch upgrades to Lucene 11.
+     */
+    static class TimeBasedMergePolicy extends LogByteSizeMergePolicy {
+        @Override
+        public MergeSpecification findForcedDeletesMerges(SegmentInfos segmentInfos, MergeContext mergeContext) throws IOException {
+            assert mergeContext != null;
+            final List<SegmentCommitInfo> segments = segmentInfos.asList();
+            final int numSegments = segments.size();
+            if (verbose(mergeContext)) {
+                message("findForcedDeleteMerges: " + numSegments + " segments", mergeContext);
+            }
+
+            MergeSpecification spec = new MergeSpecification();
+            int firstSegmentWithDeletions = -1;
+            long mergeSize = 0;
+            long mergeDocs = 0;
+            for (int i = 0; i < numSegments; i++) {
+                final SegmentCommitInfo info = segmentInfos.info(i);
+                final int delCount = mergeContext.numDeletesToMerge(info);
+                assert assertDelCount(delCount, info);
+                if (delCount > 0) {
+                    if (verbose(mergeContext)) {
+                        message("  segment " + info.info.name + " has deletions", mergeContext);
+                    }
+                    final long segmentSize = size(info, mergeContext);
+                    final long segmentDocs = sizeDocs(info, mergeContext);
+                    if (firstSegmentWithDeletions != -1
+                        && (i - firstSegmentWithDeletions == mergeFactor
+                            || segmentSize > maxMergeSize - mergeSize
+                            || segmentDocs > maxMergeDocs - mergeDocs)) {
+                        if (verbose(mergeContext)) {
+                            message("  add merge " + firstSegmentWithDeletions + " to " + (i - 1) + " inclusive", mergeContext);
+                        }
+                        spec.add(new OneMerge(segments.subList(firstSegmentWithDeletions, i)));
+                        firstSegmentWithDeletions = i;
+                        mergeSize = segmentSize;
+                        mergeDocs = segmentDocs;
+                    } else if (firstSegmentWithDeletions == -1) {
+                        firstSegmentWithDeletions = i;
+                        mergeSize = segmentSize;
+                        mergeDocs = segmentDocs;
+                    } else {
+                        mergeSize += segmentSize;
+                        mergeDocs += segmentDocs;
+                    }
+                } else if (firstSegmentWithDeletions != -1) {
+                    if (verbose(mergeContext)) {
+                        message("  add merge " + firstSegmentWithDeletions + " to " + (i - 1) + " inclusive", mergeContext);
+                    }
+                    spec.add(new OneMerge(segments.subList(firstSegmentWithDeletions, i)));
+                    firstSegmentWithDeletions = -1;
+                    mergeSize = 0;
+                    mergeDocs = 0;
+                }
+            }
+
+            if (firstSegmentWithDeletions != -1) {
+                if (verbose(mergeContext)) {
+                    message("  add merge " + firstSegmentWithDeletions + " to " + (numSegments - 1) + " inclusive", mergeContext);
+                }
+                spec.add(new OneMerge(segments.subList(firstSegmentWithDeletions, numSegments)));
+            }
+
+            return spec;
         }
     }
 }

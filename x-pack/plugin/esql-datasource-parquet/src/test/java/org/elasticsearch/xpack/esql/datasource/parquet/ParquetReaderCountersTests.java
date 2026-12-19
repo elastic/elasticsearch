@@ -32,6 +32,7 @@ public class ParquetReaderCountersTests extends ESTestCase {
         assertEquals(0L, snap.rowGroupsTotal());
         assertEquals(0L, snap.rowGroupsKept());
         assertEquals(0L, snap.rowGroupsDictionaryFilterSkipped());
+        assertEquals(0L, snap.rowGroupsBloomFilterSkipped());
         // Page index
         assertEquals(false, snap.pageIndexUsed());
         assertEquals(0L, snap.rowsInKeptRowGroups());
@@ -77,6 +78,7 @@ public class ParquetReaderCountersTests extends ESTestCase {
         assertEquals(3L, snap.rowGroupsTotal());
         assertEquals(1L, snap.rowGroupsKept());
         assertEquals(0L, snap.rowGroupsDictionaryFilterSkipped());
+        assertEquals(0L, snap.rowGroupsBloomFilterSkipped());
     }
 
     public void testRowGroupsDictionaryFilterSkippedAccumulates() {
@@ -86,6 +88,18 @@ public class ParquetReaderCountersTests extends ESTestCase {
         c.addRowGroupsDictionaryFilterSkipped(5);
 
         assertEquals(7L, c.snapshot().rowGroupsDictionaryFilterSkipped());
+    }
+
+    public void testRowGroupsBloomFilterSkippedAccumulates() {
+        ParquetReaderCounters c = new ParquetReaderCounters();
+        c.addRowGroupsBloomFilterSkipped(2);
+        c.addRowGroupsBloomFilterSkipped(0);
+        c.addRowGroupsBloomFilterSkipped(-1);
+        c.addRowGroupsBloomFilterSkipped(5);
+
+        var snap = c.snapshot();
+        assertEquals(7L, snap.rowGroupsBloomFilterSkipped());
+        assertEquals(0L, snap.rowGroupsDictionaryFilterSkipped());
     }
 
     public void testPageIndexCounters() {

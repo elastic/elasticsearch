@@ -46,6 +46,10 @@ public class XmlUtils {
         dbf.setNamespaceAware(true);
         // Ensure that Schema Validation is enabled for the factory
         dbf.setValidating(true);
+        dbf.setFeature("http://apache.org/xml/features/honour-all-schemaLocations", true);
+        dbf.setAttribute("http://apache.org/xml/features/validation/schema", true);
+        dbf.setAttribute("http://apache.org/xml/features/validation/schema-full-checking", true);
+        dbf.setAttribute("http://java.sun.com/xml/jaxp/properties/schemaLanguage", XMLConstants.W3C_XML_SCHEMA_NS_URI);
         // This is required, otherwise schema validation causes signature invalidation
         dbf.setFeature("http://apache.org/xml/features/validation/schema/normalized-value", false);
         // Make sure that URL schema namespaces are not resolved/downloaded from URLs we do not control
@@ -59,7 +63,11 @@ public class XmlUtils {
     }
 
     /**
-     * Returns a DocumentBuilderFactory pre-configured to be secure
+     * Returns a DocumentBuilderFactory pre-configured to be secure.
+     * <p>
+     * The factory does not enable XML Schema validation: it has no schema to validate against and denies all external
+     * schema access, a combination that newer JDKs reject on every parse. Use {@link #getHardenedBuilder(String[])}
+     * to validate against trusted schema files.
      */
     @SuppressForbidden(reason = "This is the only allowed way to construct a DocumentBuilder")
     public static DocumentBuilderFactory getHardenedBuilderFactory() throws ParserConfigurationException {
@@ -69,21 +77,16 @@ public class XmlUtils {
         dbf.setFeature("http://xml.org/sax/features/external-general-entities", false);
         dbf.setFeature("http://xml.org/sax/features/external-parameter-entities", false);
         dbf.setFeature("http://apache.org/xml/features/nonvalidating/load-external-dtd", false);
-        dbf.setFeature("http://xml.org/sax/features/validation", true);
         dbf.setFeature("http://apache.org/xml/features/nonvalidating/load-dtd-grammar", false);
         dbf.setIgnoringComments(true);
         dbf.setAttribute(XMLConstants.ACCESS_EXTERNAL_DTD, "");
         dbf.setAttribute(XMLConstants.ACCESS_EXTERNAL_SCHEMA, "");
-        dbf.setFeature("http://apache.org/xml/features/honour-all-schemaLocations", true);
         // Ensure we do not resolve XIncludes. Defaults to false, but set it explicitly to be future-proof
         dbf.setXIncludeAware(false);
         // Ensure we do not expand entity reference nodes
         dbf.setExpandEntityReferences(false);
         // Further limit danger from denial of service attacks
         dbf.setFeature(XMLConstants.FEATURE_SECURE_PROCESSING, true);
-        dbf.setAttribute("http://apache.org/xml/features/validation/schema", true);
-        dbf.setAttribute("http://apache.org/xml/features/validation/schema-full-checking", true);
-        dbf.setAttribute("http://java.sun.com/xml/jaxp/properties/schemaLanguage", XMLConstants.W3C_XML_SCHEMA_NS_URI);
 
         return dbf;
     }

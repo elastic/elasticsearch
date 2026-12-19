@@ -20,12 +20,12 @@ import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.operator.CloseableIterator;
 import org.elasticsearch.test.ESTestCase;
-import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.datasources.DrainSimulatingStorageObject;
 import org.elasticsearch.xpack.esql.datasources.ExternalSourceSettings;
 import org.elasticsearch.xpack.esql.datasources.cache.ExternalStats;
 import org.elasticsearch.xpack.esql.datasources.spi.AbstractTestStorageObject;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalClientException;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReadContext;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReader;
@@ -48,6 +48,7 @@ import java.util.Map;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.datasetColumn;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.not;
 
@@ -384,7 +385,7 @@ public class NdJsonFormatReaderTests extends ESTestCase {
             }
         };
 
-        List<Attribute> schema = new NdJsonFormatReader(null, blockFactory).withSchemaSampleBytes(budget).metadata(object).schema();
+        List<DatasetField> schema = new NdJsonFormatReader(null, blockFactory).withSchemaSampleBytes(budget).metadata(object).schema();
         assertEquals(DataType.INTEGER, schema.get(0).dataType());
         assertEquals("schema sampling must not open an unranged GET", 0, wholeOpens[0]);
         assertEquals(1, ranges.size());
@@ -602,7 +603,7 @@ public class NdJsonFormatReaderTests extends ESTestCase {
     public void testFourDigitNumbersNotInferredAsDatetime() throws IOException {
         // JSON numeric values: 5327 and 4536 must be inferred as INTEGER, not DATETIME.
         byte[] numericBytes = "{\"code\":5327,\"id\":4536}\n".getBytes(StandardCharsets.UTF_8);
-        List<Attribute> numericSchema = new NdJsonFormatReader(null, blockFactory).metadata(new BytesObject(numericBytes)).schema();
+        List<DatasetField> numericSchema = new NdJsonFormatReader(null, blockFactory).metadata(new BytesObject(numericBytes)).schema();
         assertEquals(2, numericSchema.size());
         assertEquals("code", numericSchema.get(0).name());
         assertEquals(DataType.INTEGER, numericSchema.get(0).dataType());
@@ -612,7 +613,7 @@ public class NdJsonFormatReaderTests extends ESTestCase {
         // JSON string values containing only digits must not be inferred as DATETIME by the
         // default strict_date_optional_time formatter — they must resolve to KEYWORD.
         byte[] stringBytes = "{\"code\":\"5327\",\"id\":\"4536\"}\n".getBytes(StandardCharsets.UTF_8);
-        List<Attribute> stringSchema = new NdJsonFormatReader(null, blockFactory).metadata(new BytesObject(stringBytes)).schema();
+        List<DatasetField> stringSchema = new NdJsonFormatReader(null, blockFactory).metadata(new BytesObject(stringBytes)).schema();
         assertEquals(2, stringSchema.size());
         assertEquals("code", stringSchema.get(0).name());
         assertEquals(DataType.KEYWORD, stringSchema.get(0).dataType());
@@ -834,6 +835,54 @@ public class NdJsonFormatReaderTests extends ESTestCase {
     }
 
     // -- helpers --
+
+    /**
+     * An object that is not text is reported as not an NDJSON file instead of resolving to no columns; empty, blank and
+     * {@code {}} objects are text and still resolve to none. https://github.com/elastic/esql-planning/issues/2115
+     */
+    public void testNonTextObjectIsRejectedAsNotNdjson() throws IOException {
+        NdJsonFormatReader reader = new NdJsonFormatReader(null, blockFactory);
+        byte[] zipAndGzip = { 'P', 'K', 0x03, 0x04, 0x14, 0x00, '\n', 0x1f, (byte) 0x8b, 0x08, 0x00, '\n' };
+        for (byte[] bytes : List.of(zipAndGzip, new byte[4096], "\u00ff\u00fe\n".repeat(40).getBytes(StandardCharsets.ISO_8859_1))) {
+            ExternalClientException e = expectThrows(ExternalClientException.class, () -> reader.metadata(new BytesObject(bytes)));
+            assertThat(e.getMessage(), Matchers.containsString("is not an NDJSON file"));
+        }
+        for (String text : List.of("", "\n  \n", "{}\n")) {
+            assertEquals(0, reader.metadata(new BytesObject(text.getBytes(StandardCharsets.UTF_8))).schema().size());
+        }
+    }
+
+    /** The first split's read refuses a non-text object even when a declared schema means nothing sampled the body. */
+    public void testNonTextObjectIsRejectedOnFirstSplitRead() {
+        NdJsonFormatReader reader = new NdJsonFormatReader(null, blockFactory);
+        byte[] bytes = { 'P', 'K', 0x03, 0x04, 0x14, 0x00, '\n' };
+        FormatReadContext context = FormatReadContext.builder()
+            .firstSplit(true)
+            .batchSize(10)
+            .readSchema(List.of(datasetColumn("a", DataType.KEYWORD, true)))
+            .build();
+        ExternalClientException e = expectThrows(ExternalClientException.class, () -> reader.read(new BytesObject(bytes), context));
+        assertThat(e.getMessage(), Matchers.containsString("is not an NDJSON file"));
+    }
+
+    /**
+     * A split that starts mid-object is not checked: its bytes may begin in the middle of a character, and the first
+     * split already answered for the object.
+     */
+    public void testLaterSplitIsNotCheckedForText() throws IOException {
+        NdJsonFormatReader reader = new NdJsonFormatReader(null, blockFactory);
+        byte[] bytes = { 'P', 'K', 0x03, 0x04, 0x14, 0x00, '\n', '{', '"', 'a', '"', ':', '1', '}', '\n' };
+        FormatReadContext context = FormatReadContext.builder()
+            .firstSplit(false)
+            .batchSize(10)
+            .readSchema(List.of(datasetColumn("a", DataType.LONG, true)))
+            .build();
+        try (var pages = reader.read(new BytesObject(bytes), context)) {
+            while (pages.hasNext()) {
+                pages.next().releaseBlocks();
+            }
+        }
+    }
 
     private static class BytesObject extends AbstractTestStorageObject {
         protected final byte[] bytes;

@@ -60,7 +60,6 @@ public abstract class EsqlFetchPhaseTestCase extends AbstractEsqlIntegTestCase {
 
     @Before
     public void setupIndex() {
-        assumeTrue("the fetch phase needs its feature flag", EsqlFlags.FETCH_PHASE_FEATURE_FLAG.isEnabled());
         indexName = "fetch_phase_" + getTestName().toLowerCase(Locale.ROOT).replaceAll("[^a-z0-9]+", "_");
         assertAcked(
             indicesAdmin().prepareCreate(indexName)

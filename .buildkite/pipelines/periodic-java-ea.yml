@@ -531,8 +531,8 @@ steps:
             - signal_reason: agent_stop
               limit: 3
 
-      - label: 9.5.8 / bwc
-        command: .ci/scripts/run-gradle.sh -Druntime.java=$$JAVA_EA_VERSION -Dbwc.checkout.align=true v9.5.8#bwcTest
+      - label: 9.5.9 / bwc
+        command: .ci/scripts/run-gradle.sh -Druntime.java=$$JAVA_EA_VERSION -Dbwc.checkout.align=true v9.5.9#bwcTest
         timeout_in_minutes: 300
         agents:
           provider: gcp
@@ -543,7 +543,7 @@ steps:
           preemptible: true
           spotZones: '${GCP_SPOT_ZONES?}'
         env:
-          BWC_VERSION: 9.5.8
+          BWC_VERSION: 9.5.9
         retry:
           automatic:
             - exit_status: "-1"
@@ -671,7 +671,7 @@ steps:
         timeout_in_minutes: 300
         matrix:
           setup:
-            BWC_VERSION: ["8.19.27", "9.5.8", "9.6.1", "9.7.0"]
+            BWC_VERSION: ["8.19.27", "9.5.9", "9.6.1", "9.7.0"]
         agents:
           provider: gcp
           image: family/elasticsearch-ubuntu-2404

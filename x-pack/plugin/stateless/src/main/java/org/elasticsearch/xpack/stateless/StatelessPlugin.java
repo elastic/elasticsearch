@@ -50,6 +50,7 @@ import org.elasticsearch.cluster.routing.allocation.WriteLoadConstraintSettings;
 import org.elasticsearch.cluster.routing.allocation.allocator.BalancedShardsAllocator;
 import org.elasticsearch.cluster.routing.allocation.allocator.BalancerSettings;
 import org.elasticsearch.cluster.routing.allocation.allocator.BalancingWeightsFactory;
+import org.elasticsearch.cluster.routing.allocation.allocator.DesiredBalanceComputer;
 import org.elasticsearch.cluster.routing.allocation.allocator.ShardRelocationOrder;
 import org.elasticsearch.cluster.routing.allocation.decider.AllocationDecider;
 import org.elasticsearch.cluster.service.ClusterService;
@@ -775,7 +776,12 @@ public class StatelessPlugin extends Plugin
         );
         var consistencyService = new StatelessClusterConsistencyService(clusterService, statelessElectionStrategy, threadPool, settings);
         components.add(consistencyService);
-        var commitCleaner = new StatelessCommitCleaner(consistencyService, threadPool, objectStoreService);
+        var commitCleaner = new StatelessCommitCleaner(
+            consistencyService,
+            threadPool,
+            objectStoreService,
+            clusterService.getClusterSettings()
+        );
         components.add(commitCleaner);
 
         components.add(new PluginComponentBinding<>(WarmingRatioProviderFactory.class, warmingRatioProviderFactoryRef.get()));
@@ -795,6 +801,8 @@ public class StatelessPlugin extends Plugin
             clusterService.getClusterSettings(),
             searchRecoveryTimeoutCalculationService
         );
+        // createSharedBlobCacheWarmingService may return a subclass, so we bind the component explicitly
+        components.add(new PluginComponentBinding<>(SharedBlobCacheWarmingService.class, cacheWarmingService));
         setAndGet(this.sharedBlobCacheWarmingService, cacheWarmingService);
 
         var clusterStateCleanupService = new StatelessClusterStateCleanupService(threadPool, objectStoreService, clusterService);
@@ -916,6 +924,7 @@ public class StatelessPlugin extends Plugin
             .addListener(
                 new EstimatedHeapUsageMonitor(
                     clusterService.getClusterSettings(),
+                    threadPool.relativeTimeInMillisSupplier(),
                     clusterService::state,
                     rerouteService,
                     EstimatedHeapUsageAllocationDecider.monitorConfiguration()
@@ -1377,6 +1386,7 @@ public class StatelessPlugin extends Plugin
             ObjectStoreGCTask.STALE_TRANSLOGS_GC_ENABLED_SETTING,
             ObjectStoreGCTask.STALE_TRANSLOGS_GC_FILES_LIMIT_SETTING,
             ObjectStoreGCTask.GC_INTERVAL_SETTING,
+            StatelessCommitCleaner.DELETED_INDEX_BLOB_DELETION_DELAY_SETTING,
             TransportStatelessPrimaryRelocationAction.SLOW_RELOCATION_THRESHOLD_SETTING,
             TransportStatelessPrimaryRelocationAction.SLOW_HANDOFF_THRESHOLD_SETTING,
             TransportStatelessPrimaryRelocationAction.ID_LOOKUP_RECENCY_THRESHOLD_SETTING,
@@ -1413,6 +1423,7 @@ public class StatelessPlugin extends Plugin
             EstimatedHeapUsageAllocationDecider.CLUSTER_ROUTING_ALLOCATION_ESTIMATED_HEAP_LOW_WATERMARK,
             EstimatedHeapUsageAllocationDecider.CLUSTER_ROUTING_ALLOCATION_ESTIMATED_HEAP_HIGH_WATERMARK,
             EstimatedHeapUsageAllocationDecider.CLUSTER_ROUTING_ALLOCATION_ESTIMATED_HEAP_HIGH_WATERMARK_ENABLED,
+            AbstractEstimatedHeapAllocationDecider.CLUSTER_ROUTING_ALLOCATION_ESTIMATED_HEAP_REROUTE_INTERVAL,
             AbstractEstimatedHeapAllocationDecider.MINIMUM_LOGGING_INTERVAL,
             AbstractEstimatedHeapAllocationDecider.MINIMUM_HEAP_SIZE_FOR_ENABLEMENT,
             SharedCacheCapacityAllocationDecider.ENABLED_SETTING,
@@ -1461,6 +1472,7 @@ public class StatelessPlugin extends Plugin
             MetadataMappingService.PUT_MAPPING_MAX_TIMEOUT_SETTING,
             ShardStartedTaskExecutor.SHARD_STARTED_REROUTE_SOME_UNASSIGNED_PRIORITY,
             ShardStartedTaskExecutor.SHARD_STARTED_REROUTE_ALL_ASSIGNED_PRIORITY,
+            DesiredBalanceComputer.START_SHARDS_INLINE_SETTING,
             ScalingExecutorBuilder.HOT_THREADS_ON_LARGE_QUEUE_SIZE_THRESHOLD_SETTING,
             ScalingExecutorBuilder.HOT_THREADS_ON_LARGE_QUEUE_DURATION_THRESHOLD_SETTING,
             ScalingExecutorBuilder.HOT_THREADS_ON_LARGE_QUEUE_INTERVAL_SETTING,

@@ -1,0 +1,6 @@
+area: Geo
+issues:
+ - 168137
+pr: 170836
+summary: "Do not index POINT EMPTY as a point at (0, 0)"
+type: bug

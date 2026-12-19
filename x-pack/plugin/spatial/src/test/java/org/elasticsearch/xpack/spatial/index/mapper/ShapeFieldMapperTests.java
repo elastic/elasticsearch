@@ -378,6 +378,22 @@ public class ShapeFieldMapperTests extends CartesianFieldMapperTests {
         assertWarnings("Adding multifields to [" + getFieldName() + "] mappers has no effect");
     }
 
+    /**
+     * An empty point must not be indexed as a point at (0, 0), and a value that is only an empty point indexes nothing.
+     */
+    public void testEmptyPointIsNotIndexed() throws IOException {
+        DocumentMapper mapper = createDocumentMapper(fieldMapping(this::minimalMapping));
+        ParsedDocument doc = mapper.parse(source(b -> b.field(FIELD_NAME, "POINT EMPTY")));
+        assertThat(doc.rootDoc().getFields(FIELD_NAME), hasSize(0));
+
+        String line = "LINESTRING (10 10, 20 20)";
+        List<IndexableField> lineFields = mapper.parse(source(b -> b.field(FIELD_NAME, line))).rootDoc().getFields(FIELD_NAME);
+        List<IndexableField> fields = mapper.parse(source(b -> b.field(FIELD_NAME, "GEOMETRYCOLLECTION (POINT EMPTY, " + line + ")")))
+            .rootDoc()
+            .getFields(FIELD_NAME);
+        assertThat(fields, hasSize(lineFields.size()));
+    }
+
     public void testSelfIntersectPolygon() throws IOException {
         DocumentMapper mapper = createDocumentMapper(fieldMapping(this::minimalMapping));
         DocumentParsingException ex = expectThrows(

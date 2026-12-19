@@ -625,13 +625,16 @@ public class GeoShapeWithDocValuesFieldMapper extends AbstractShapeGeometryField
         }
         if (fieldType().hasDocValues()) {
             final String name = fieldType().name();
-            BinaryShapeDocValuesField docValuesField = (BinaryShapeDocValuesField) context.doc().getByKey(name);
-            if (docValuesField == null) {
-                docValuesField = new BinaryShapeDocValuesField(name, CoordinateEncoder.GEO, fieldType().docValueFormat());
-                context.doc().addWithKey(name, docValuesField);
+            // An empty geometry has no triangles, and adds nothing to the triangle tree, extent or centroid
+            if (fields.isEmpty() == false) {
+                BinaryShapeDocValuesField docValuesField = (BinaryShapeDocValuesField) context.doc().getByKey(name);
+                if (docValuesField == null) {
+                    docValuesField = new BinaryShapeDocValuesField(name, CoordinateEncoder.GEO, fieldType().docValueFormat());
+                    context.doc().addWithKey(name, docValuesField);
+                }
+                // the original geometry gives the precise centroid, and the normalized geometry is persisted for reconstruction
+                docValuesField.add(fields, geometry, normalizedGeometry);
             }
-            // the original geometry gives the precise centroid, and the normalized geometry is persisted for reconstruction
-            docValuesField.add(fields, geometry, normalizedGeometry);
 
             if (fieldType().isColumnar() && context.mappingLookup().isMultiField(name) == false) {
                 // Columnar rebuilds _source from doc values, so keep the original geometries verbatim in this field-owned

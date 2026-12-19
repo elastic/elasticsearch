@@ -8,6 +8,8 @@
 package org.elasticsearch.compute.data;
 
 import org.apache.lucene.util.BytesRef;
+import org.elasticsearch.simdjson.SimdJsonSupport;
+import org.elasticsearch.simdjson.SimdJsonUtf8Validator;
 import org.elasticsearch.test.ESTestCase;
 
 import java.nio.ByteBuffer;
@@ -220,6 +222,82 @@ public class Utf8SanitizerTests extends ESTestCase {
         byte[] bad = { (byte) 0xFF, 'a' };
         assertFalse(Utf8Sanitizer.isPackedWellFormed(bad, 0, 2, new int[] { 1, 2 }, 2));
         assertTrue(Utf8Sanitizer.isPackedWellFormed(new byte[0], 0, 0, new int[] { 0, 0 }, 2));
+
+        // Large packed payloads (>= 64 B) exercising simdjson path + split continuation invariants.
+        byte[] large = new byte[1024 + 10];
+        Arrays.fill(large, (byte) 'a');
+        int off = 5;
+        int len = 1024;
+        // Valid 2-byte, 3-byte, and 4-byte UTF-8 sequences inside slice with invalid guard bytes outside.
+        large[0] = (byte) 0xFF;
+        large[off + len] = (byte) 0xFF;
+        large[off + 100] = (byte) 0xC3;
+        large[off + 101] = (byte) 0xA9; // é
+        large[off + 300] = (byte) 0xE2;
+        large[off + 301] = (byte) 0x82;
+        large[off + 302] = (byte) 0xAC; // €
+        large[off + 600] = (byte) 0xF0;
+        large[off + 601] = (byte) 0x9F;
+        large[off + 602] = (byte) 0x98;
+        large[off + 603] = (byte) 0x80; // 😀
+        assertTrue(Utf8Sanitizer.isWellFormed(large, off, len));
+        assertTrue(Utf8Sanitizer.isPackedWellFormed(large, off, len, new int[] { 102, 303, 604, len }, 4));
+        // Split right inside 2-byte, 3-byte, and 4-byte sequences must fail despite valid concatenation.
+        assertFalse(Utf8Sanitizer.isPackedWellFormed(large, off, len, new int[] { 101, len }, 2));
+        assertFalse(Utf8Sanitizer.isPackedWellFormed(large, off, len, new int[] { 301, len }, 2));
+        assertFalse(Utf8Sanitizer.isPackedWellFormed(large, off, len, new int[] { 302, len }, 2));
+        assertFalse(Utf8Sanitizer.isPackedWellFormed(large, off, len, new int[] { 601, len }, 2));
+        assertFalse(Utf8Sanitizer.isPackedWellFormed(large, off, len, new int[] { 603, len }, 2));
+        // Invalid byte near end (surrogate ED A0 80) must be caught.
+        large[off + 900] = (byte) 0xED;
+        large[off + 901] = (byte) 0xA0;
+        large[off + 902] = (byte) 0x80;
+        assertFalse(Utf8Sanitizer.isWellFormed(large, off, len));
+        assertFalse(Utf8Sanitizer.isPackedWellFormed(large, off, len, new int[] { len }, 1));
+    }
+
+    public void testNativeDispatchAndScalarFallback() {
+        assertEquals(SimdJsonUtf8Validator.isSupported(), Utf8Sanitizer.isUsingSimdJson());
+        if (Runtime.version().feature() < 22) {
+            assertFalse("native UTF-8 validation must stay disabled on JDK < 22", SimdJsonUtf8Validator.isSupported());
+            assertFalse("Utf8Sanitizer must use scalar fallback on JDK < 22", Utf8Sanitizer.isUsingSimdJson());
+        } else if (SimdJsonSupport.isSupported()) {
+            assertTrue("expected native simdjson UTF-8 validator when SimdJsonSupport is available", SimdJsonUtf8Validator.isSupported());
+            assertTrue("expected Utf8Sanitizer to dispatch to native simdjson", Utf8Sanitizer.isUsingSimdJson());
+            String impl = SimdJsonUtf8Validator.activeImplementation();
+            assertNotEquals("unavailable", impl);
+            assertNotEquals("best_supported_detector", impl);
+        }
+
+        // Multi-chunk (> 256 KiB) parity between dispatch path and explicit scalar fallback.
+        int len = 256 * 1024 + 4096;
+        int off = 5;
+        byte[] buf = new byte[off + len + 5];
+        Arrays.fill(buf, (byte) 'a');
+        int boundary = off + 256 * 1024;
+        // 4-byte emoji straddling the 256 KiB critical chunk boundary.
+        buf[boundary - 2] = (byte) 0xF0;
+        buf[boundary - 1] = (byte) 0x9F;
+        buf[boundary] = (byte) 0x98;
+        buf[boundary + 1] = (byte) 0x80;
+        assertTrue(Utf8Sanitizer.isWellFormedScalar(buf, off, len));
+        assertTrue(Utf8Sanitizer.isWellFormed(buf, off, len));
+        assertTrue(Utf8Sanitizer.isPackedWellFormed(buf, off, len, new int[] { len }, 1, false));
+        assertTrue(Utf8Sanitizer.isPackedWellFormed(buf, off, len, new int[] { len }, 1, Utf8Sanitizer.isUsingSimdJson()));
+        // Splitting inside the straddling emoji must fail on both paths.
+        int splitEnd = 256 * 1024;
+        assertFalse(Utf8Sanitizer.isPackedWellFormed(buf, off, len, new int[] { splitEnd, len }, 2, false));
+        assertFalse(Utf8Sanitizer.isPackedWellFormed(buf, off, len, new int[] { splitEnd, len }, 2, Utf8Sanitizer.isUsingSimdJson()));
+
+        // Invalid surrogate straddling the chunk boundary must fail on both paths.
+        buf[boundary - 2] = (byte) 'a';
+        buf[boundary - 1] = (byte) 0xED;
+        buf[boundary] = (byte) 0xA0;
+        buf[boundary + 1] = (byte) 0x80;
+        assertFalse(Utf8Sanitizer.isWellFormedScalar(buf, off, len));
+        assertFalse(Utf8Sanitizer.isWellFormed(buf, off, len));
+        assertFalse(Utf8Sanitizer.isPackedWellFormed(buf, off, len, new int[] { len }, 1, false));
+        assertFalse(Utf8Sanitizer.isPackedWellFormed(buf, off, len, new int[] { len }, 1, Utf8Sanitizer.isUsingSimdJson()));
     }
 
     public void testAsciiBlockThenTwoByteRunThenAscii() {

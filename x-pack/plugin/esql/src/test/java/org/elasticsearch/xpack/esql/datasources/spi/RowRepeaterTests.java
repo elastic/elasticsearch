@@ -223,6 +223,23 @@ public class RowRepeaterTests extends ComputeTestCase {
         }
     }
 
+    /** When every row is kept once, a dictionary column with one value in each row is returned as it was read. */
+    public void testUnchangedDictionaryIsShared() {
+        BlockFactory factory = blockFactory();
+        int[] rows = { 0, 1, 2 };
+        try (
+            BytesRefBlock dictionary = strings(factory, "a", "b");
+            IntBlock.Builder ordinals = factory.newIntBlockBuilder(3);
+            RowRepeater repeater = new RowRepeater(factory, rows, 3)
+        ) {
+            ordinals.appendInt(0).appendNull().appendInt(1);
+            dictionary.asVector().incRef();
+            try (Block block = new OrdinalBytesRefBlock(ordinals.build(), dictionary.asVector()); Block repeated = repeater.repeat(block)) {
+                assertSame(block, repeated);
+            }
+        }
+    }
+
     /** Even when every row is kept once, a multivalued dictionary column is copied, as it would be by a filter. */
     public void testUnchangedMultiValuedDictionaryIsCopied() {
         BlockFactory factory = blockFactory();

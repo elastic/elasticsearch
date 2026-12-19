@@ -329,6 +329,22 @@ public class PushFiltersToSourceTests extends ESTestCase {
         assertEquals(like, ((FilterExec) result).condition());
     }
 
+    /**
+     * A filter above a dataset's expansion works on element rows, so it stays there. A filter below the expansion works on
+     * file rows and reaches the scan as usual.
+     */
+    public void testFilterReachesTheScanOnlyBelowADatasetExpansion() {
+        FieldAttribute id = fieldAttr("id");
+        ExternalSourceExec source = parquetSourceWithSplits(List.of(id, DatasetExpansionFixtures.itemsColumn()));
+        Expression onId = new Equals(SRC, id, intLiteral(1));
+
+        FilterExec above = new FilterExec(SRC, DatasetExpansionFixtures.expandItems(source), onId);
+        assertSame(above, applyRule(above, registry(true)));
+
+        PhysicalPlan below = applyRule(new FilterExec(SRC, source, onId), registry(true));
+        assertEquals(List.of(onId), as(below, ExternalSourceExec.class).pushedExpressions());
+    }
+
     private static Expression likeOn(FieldAttribute field, String pattern) {
         return new WildcardLike(SRC, field, new WildcardPattern(pattern), false);
     }

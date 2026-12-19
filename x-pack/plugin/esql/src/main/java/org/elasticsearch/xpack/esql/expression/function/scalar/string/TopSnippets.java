@@ -361,9 +361,9 @@ public class TopSnippets extends EsqlScalarFunction
         }
         return resolve(options(), source(), THIRD, allowedOptions(), opts -> {
             validateOptions(opts);
-            topSnippetsOptions = topSnippetsOptions(opts);
+            TopSnippetsOptions parsed = topSnippetsOptions(opts);
             // Implicit casting can fold this call, or an enclosing expression, before post-analysis verification.
-            if (TYPE_OPTION_ENABLED && topSnippetsOptions.type() == Type.SEMANTIC) {
+            if (TYPE_OPTION_ENABLED && parsed.type() == Type.SEMANTIC) {
                 throw new InvalidArgumentException(
                     "'{}' option value '{}' of [{}] is not available yet",
                     TYPE,
@@ -371,6 +371,7 @@ public class TopSnippets extends EsqlScalarFunction
                     sourceText()
                 );
             }
+            topSnippetsOptions = parsed;
         });
     }
 

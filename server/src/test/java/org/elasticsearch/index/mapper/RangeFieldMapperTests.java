@@ -543,10 +543,8 @@ public abstract class RangeFieldMapperTests extends MapperTestCase {
         List<Object> ranges = twoDifferentRanges(mapperService);
         Object a = ranges.get(0);
         Object b = ranges.get(1);
-        DocumentMapper mapper = mapperService.documentMapper();
-
-        String expected = syntheticValues(mapper, b, a, b);
-        assertThat(syntheticSource(mapper, doc -> doc.field("field", List.of(b, a, b))), equalTo("{\"field\":" + expected + "}"));
+        String expected = syntheticValues(mapperService, b, a, b);
+        assertThat(syntheticSource(mapperService, doc -> doc.field("field", List.of(b, a, b))), equalTo("{\"field\":" + expected + "}"));
 
         List<Object> docValues = new ArrayList<>();
         for (Object range : List.of(b, a, b)) {
@@ -567,9 +565,9 @@ public abstract class RangeFieldMapperTests extends MapperTestCase {
         List<Object> ranges = twoDifferentRanges(mapperService);
         Object a = ranges.get(0);
         Object b = ranges.get(1);
-        DocumentMapper standard = createSytheticSourceMapperService(fieldMapping(this::minimalMapping)).documentMapper();
+        MapperService standard = createSytheticSourceMapperService(fieldMapping(this::minimalMapping));
 
-        String actual = syntheticSource(mapperService.documentMapper(), doc -> doc.field("field", List.of(b, a, b)));
+        String actual = syntheticSource(mapperService, doc -> doc.field("field", List.of(b, a, b)));
         assertThat(actual, equalTo(syntheticSource(standard, doc -> doc.field("field", List.of(b, a, b)))));
         List<Object> docValues = docValueFields(mapperService, List.of(b, a, b), null);
         assertThat(docValues, hasSize(2));
@@ -577,7 +575,7 @@ public abstract class RangeFieldMapperTests extends MapperTestCase {
             // ip_range ranges are kept in hash set order, which for two ranges in one bucket is the order they were added in.
             assertThat(docValues, containsInAnyOrder(docValueFields(mapperService, List.of(a, b), null).toArray()));
         } else {
-            assertThat(actual, equalTo(syntheticSource(mapperService.documentMapper(), doc -> doc.field("field", List.of(a, b)))));
+            assertThat(actual, equalTo(syntheticSource(mapperService, doc -> doc.field("field", List.of(a, b)))));
         }
     }
 
@@ -593,15 +591,17 @@ public abstract class RangeFieldMapperTests extends MapperTestCase {
         );
         Object a = ranges.get(0);
         Object b = ranges.get(1);
-        DocumentMapper mapper = mapperService.documentMapper();
         String expected = syntheticValues(
-            columnarMapperService(IndexVersions.COLUMNAR_RANGE_ARRAY_ORDER, fieldMapping(this::minimalMapping)).documentMapper(),
+            columnarMapperService(IndexVersions.COLUMNAR_RANGE_ARRAY_ORDER, fieldMapping(this::minimalMapping)),
             b,
             a,
             b
         );
         assertThat(
-            syntheticSource(mapper, doc -> doc.startArray("nested").startObject().field("field", List.of(b, a, b)).endObject().endArray()),
+            syntheticSource(
+                mapperService,
+                doc -> doc.startArray("nested").startObject().field("field", List.of(b, a, b)).endObject().endArray()
+            ),
             equalTo("{\"nested\":{\"field\":" + expected + "}}")
         );
     }
@@ -620,8 +620,8 @@ public abstract class RangeFieldMapperTests extends MapperTestCase {
         List<Object> ranges = twoDifferentRanges(flat);
         Object a = ranges.get(0);
         Object b = ranges.get(1);
-        String expected = syntheticValues(flat.documentMapper(), b, a, b);
-        assertThat(syntheticSource(mapperService.documentMapper(), doc -> {
+        String expected = syntheticValues(flat, b, a, b);
+        assertThat(syntheticSource(mapperService, doc -> {
             doc.startArray("o");
             for (Object range : List.of(b, a, b)) {
                 doc.startObject().field("field", range).endObject();
@@ -646,7 +646,7 @@ public abstract class RangeFieldMapperTests extends MapperTestCase {
     }
 
     /** The synthetic source of {@code ranges} as a JSON array, built from the synthetic source of each range on its own. */
-    private String syntheticValues(DocumentMapper mapper, Object... ranges) throws IOException {
+    private String syntheticValues(MapperService mapper, Object... ranges) throws IOException {
         List<String> values = new ArrayList<>();
         for (Object range : ranges) {
             String source = syntheticSource(mapper, doc -> doc.field("field", range));

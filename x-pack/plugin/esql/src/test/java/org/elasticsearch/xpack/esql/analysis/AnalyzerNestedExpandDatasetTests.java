@@ -20,6 +20,7 @@ import org.elasticsearch.xpack.esql.core.expression.Nullability;
 import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.NestedScopeField;
+import org.elasticsearch.xpack.esql.datasources.DeclaredReadSpec;
 import org.elasticsearch.xpack.esql.datasources.ExternalSourceMetadata;
 import org.elasticsearch.xpack.esql.datasources.ExternalSourceResolution;
 import org.elasticsearch.xpack.esql.datasources.ExternalSourceResolver;
@@ -148,6 +149,14 @@ public class AnalyzerNestedExpandDatasetTests extends AnalyzerTestCase {
     @Override
     protected List<String> filteredWarnings() {
         return withDefaultLimitWarning(super.filteredWarnings());
+    }
+
+    /** The column to expand cannot get a second name. So nothing below the expansion reads it under another name. */
+    public void testColumnToExpandHasNoSecondName() {
+        assertError(
+            "FROM ds | EVAL j = items | NESTED_EXPAND items",
+            containsString("1:16: EVAL does not support type [unsupported] as the return data type of expression [items]")
+        );
     }
 
     /** One column per value, list and map below the element, in name order as for an index; a struct is walked into. */
@@ -454,9 +463,38 @@ public class AnalyzerNestedExpandDatasetTests extends AnalyzerTestCase {
         assertThat(e.getMessage(), containsString("1:25: NESTED_EXPAND requires all nodes to support nested expansion"));
     }
 
+    /** A node that can expand an index's nested field but not a dataset's list would get a plan it cannot read. */
+    public void testNodeWithoutDatasetExpansion() {
+        TransportVersion version = TransportVersionUtils.getPreviousVersion(DatasetNestedExpand.VERSION);
+        assertTrue(version.supports(NestedExpand.VERSION));
+        TestAnalyzer analyzer = AnalyzerNestedExpandTests.nestedAnalyzer(version);
+        VerificationException e = expectThrows(VerificationException.class, () -> analyze(analyzer, "FROM ds | NESTED_EXPAND items"));
+        assertThat(e.getMessage(), containsString("1:25: NESTED_EXPAND requires all nodes to support nested expansion of a dataset"));
+        // An index's nested field is not refused
+        assertThat(analyze(analyzer, "FROM ne | NESTED_EXPAND items").collect(NestedExpand.class), hasSize(1));
+    }
+
     /** {@code query} over the datasets and indices this class describes, analyzed for nodes of {@code minimumVersion}. */
     public static LogicalPlan analyze(String query, TransportVersion minimumVersion) {
         return analyze(AnalyzerNestedExpandTests.nestedAnalyzer(minimumVersion), query);
+    }
+
+    /** {@code plan} with each dataset's columns read under the names {@code renames} gives them in the file. */
+    public static LogicalPlan withRenames(LogicalPlan plan, Map<String, String> renames) {
+        return plan.transformUp(
+            ExternalRelation.class,
+            r -> new ExternalRelation(
+                r.source(),
+                r.sourcePath(),
+                r.metadata(),
+                r.output(),
+                r.fileList(),
+                r.schemaMap(),
+                r.datasetName(),
+                r.metadataFields(),
+                DeclaredReadSpec.of(renames)
+            )
+        );
     }
 
     private LogicalPlan analyze(String query) {
@@ -495,7 +533,7 @@ public class AnalyzerNestedExpandDatasetTests extends AnalyzerTestCase {
     }
 
     private TestAnalyzer nestedAnalyzer() {
-        return AnalyzerNestedExpandTests.nestedAnalyzer(minimumVersionAtLeast(NestedExpand.VERSION));
+        return AnalyzerNestedExpandTests.nestedAnalyzer(minimumVersionAtLeast(DatasetNestedExpand.VERSION));
     }
 
     private void assertError(String query, Matcher<String> message) {

@@ -210,12 +210,42 @@ public final class InternalAggregations implements Iterable<InternalAggregation>
      * estimate is 0.6x to 0.8x of their heap.
      */
     public long estimateHeapBytes() {
-        try (ObjectCountingStreamOutput out = new ObjectCountingStreamOutput()) {
+        return estimateHeapBytesUpTo(Long.MAX_VALUE).bytes();
+    }
+
+    /**
+     * What {@link #estimateHeapBytesUpTo} counted. If it {@code stopped}, the aggregations take more than {@code bytes}, which are over
+     * the limit. Otherwise {@code bytes} is the whole estimate, which can be over the limit too.
+     */
+    public record HeapEstimate(long bytes, boolean stopped) {}
+
+    /**
+     * Like {@link #estimateHeapBytes()}, but stops counting at the first aggregation or list of sub-aggregations that takes the estimate
+     * over {@code limit}. Buckets that share their sub-aggregations are still counted one by one, so the whole estimate of a result
+     * that takes little heap can take minutes. A caller that rejects every result over {@code limit} doesn't need it.
+     */
+    public HeapEstimate estimateHeapBytesUpTo(long limit) {
+        ObjectCountingStreamOutput out = new ObjectCountingStreamOutput(limit);
+        boolean stopped = false;
+        try (out) {
             out.setTransportVersion(TransportVersion.current());
             writeTo(out);
-            return out.position() + OBJECT_OVERHEAD_BYTES * out.objects + out.stateBytes;
+        } catch (OverLimitException e) {
+            stopped = true;
         } catch (IOException e) {
             throw new UncheckedIOException(e);
+        }
+        return new HeapEstimate(out.estimate(), stopped);
+    }
+
+    /**
+     * Ends the write of an estimate that is over its limit. It is always caught, so it has no stack trace.
+     */
+    private static final class OverLimitException extends RuntimeException {
+        private static final OverLimitException INSTANCE = new OverLimitException();
+
+        private OverLimitException() {
+            super(null, null, false, false);
         }
     }
 
@@ -224,13 +254,29 @@ public final class InternalAggregations implements Iterable<InternalAggregation>
      * their serialized form.
      */
     private static final class ObjectCountingStreamOutput extends CountingStreamOutput {
+        private final long limit;
         private long objects;
         private long stateBytes;
+
+        private ObjectCountingStreamOutput(long limit) {
+            this.limit = limit;
+        }
+
+        private long estimate() {
+            return position() + OBJECT_OVERHEAD_BYTES * objects + stateBytes;
+        }
+
+        private void countObject() {
+            objects++;
+            if (estimate() > limit) {
+                throw OverLimitException.INSTANCE;
+            }
+        }
 
         @Override
         public void writeNamedWriteable(NamedWriteable namedWriteable) throws IOException {
             if (namedWriteable instanceof InternalAggregation aggregation) {
-                objects++;
+                countObject();
                 long before = position();
                 super.writeNamedWriteable(namedWriteable);
                 if (aggregation instanceof Accountable accountable) {
@@ -243,7 +289,7 @@ public final class InternalAggregations implements Iterable<InternalAggregation>
 
         @Override
         public void writeNamedWriteableCollection(Collection<? extends NamedWriteable> list) throws IOException {
-            objects++;
+            countObject();
             super.writeNamedWriteableCollection(list);
         }
     }

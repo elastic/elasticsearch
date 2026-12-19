@@ -31,6 +31,47 @@ import static org.hamcrest.Matchers.nullValue;
 
 public class RenameProcessorTests extends ESTestCase {
 
+    public void testFailedRenameRestoresArrayElement() throws Exception {
+        for (int sourceIndex : List.of(0, 1, 2)) {
+            IngestDocument document = TestIngestDocument.emptyIngestDocument();
+            List<String> original = List.of("item1", "item2", "item3");
+            document.setFieldValue("list", new ArrayList<>(original));
+            // The destination exists before removal but becomes out of range after the array shrinks.
+            Processor processor = createRenameProcessor("list." + sourceIndex, "list.2", false, true);
+            IllegalArgumentException exception = expectThrows(IllegalArgumentException.class, () -> processor.execute(document));
+            assertThat(exception.getMessage(), equalTo("[2] is out of bounds for array with length [2] as part of path [list.2]"));
+            assertThat(document.getFieldValue("list", List.class), equalTo(original));
+        }
+    }
+
+    public void testFailedRenameRestoresNestedArrayElement() throws Exception {
+        IngestDocument document = TestIngestDocument.emptyIngestDocument();
+        List<String> original = List.of("first", "second", "third");
+        document.setFieldValue("nested.list", new ArrayList<>(original));
+        Processor processor = createRenameProcessor("nested.list.0", "nested.list.2", false, true);
+        expectThrows(IllegalArgumentException.class, () -> processor.execute(document));
+        assertThat(document.getFieldValue("nested.list", List.class), equalTo(original));
+    }
+
+    public void testRenameFromNamespaceRootsWithShadowingSourceFields() throws Exception {
+        IngestDocument document = TestIngestDocument.emptyIngestDocument();
+        List<String> shadow = new ArrayList<>(List.of("unchanged"));
+        document.getSource().put("_ingest", shadow);
+        document.getSource().put("_source", new ArrayList<>(shadow));
+        document.getIngestMetadata().put("custom", "metadata value");
+        document.setFieldValue("original", "source value");
+
+        createRenameProcessor("_ingest.custom", "renamed_metadata", false, false).execute(document);
+        createRenameProcessor("_source.original", "renamed_source", false, false).execute(document);
+
+        assertEquals("metadata value", document.getFieldValue("renamed_metadata", String.class));
+        assertEquals("source value", document.getFieldValue("renamed_source", String.class));
+        assertFalse(document.hasField("_ingest.custom"));
+        assertFalse(document.hasField("_source.original"));
+        assertEquals(shadow, document.getSource().get("_ingest"));
+        assertEquals(shadow, document.getSource().get("_source"));
+    }
+
     public void testRename() throws Exception {
         IngestDocument ingestDocument = RandomDocumentPicks.randomIngestDocument(random());
         String fieldName = RandomDocumentPicks.randomExistingFieldName(random(), ingestDocument);

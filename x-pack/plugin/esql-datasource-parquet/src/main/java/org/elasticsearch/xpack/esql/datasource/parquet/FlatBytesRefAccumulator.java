@@ -76,6 +76,16 @@ final class FlatBytesRefAccumulator {
         return length + extraBytes + (maxValues + 1L) * Integer.BYTES <= maxBytes;
     }
 
+    /** Maximum total payload bytes allowed in this accumulator after reserving the offsets array. */
+    long maxPayloadBytes() {
+        return Math.max(0L, maxBytes - (maxValues + 1L) * Integer.BYTES);
+    }
+
+    /** Remaining payload bytes that still fit after the committed bytes. */
+    long remainingPayloadBytes() {
+        return Math.max(0L, maxPayloadBytes() - length);
+    }
+
     /**
      * Makes room for {@code extraBytes} after the committed values and returns the offset to decode them at.
      * <p>

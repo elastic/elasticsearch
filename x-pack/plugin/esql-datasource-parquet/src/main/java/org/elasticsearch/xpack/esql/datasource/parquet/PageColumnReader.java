@@ -22,6 +22,7 @@ import org.apache.parquet.column.page.PageReader;
 import org.apache.parquet.column.values.ValuesReader;
 import org.apache.parquet.schema.LogicalTypeAnnotation;
 import org.apache.parquet.schema.PrimitiveType;
+import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.util.BytesRefArray;
 import org.elasticsearch.compute.data.Block;
 import org.elasticsearch.compute.data.BlockFactory;
@@ -168,11 +169,25 @@ final class PageColumnReader implements Releasable {
     @Nullable
     private IntegerDictionaryIds lastIds;
 
+    /** Active decoder for the current data page; replaces boolean flags so DELTA_BA can never misroute to PLAIN. */
+    enum ActiveDecoder {
+        DICT,
+        PLAIN,
+        DELTA_BA,
+        FALLBACK
+    }
+
+    private static final int DELTA_SLOW_CHUNK_BYTES = 256 * 1024;
+    private static final String DELTA_SCRATCH_BREAKER_LABEL = "parquet delta_byte_array scratch";
+
     private final DefinitionLevelDecoder defDecoder = new DefinitionLevelDecoder();
     private final PlainValueDecoder plainDecoder = new PlainValueDecoder();
     private final DictionaryValueDecoder dictDecoder = new DictionaryValueDecoder();
+    private final DeltaByteArrayDecoder deltaDecoder = new DeltaByteArrayDecoder();
+    @Nullable
+    private CircuitBreaker activeBreaker;
     private ValuesReader fallbackReader;
-    private boolean useFallbackReader;
+    private ActiveDecoder activeDecoder = ActiveDecoder.PLAIN;
 
     private final DecodeBuffers buffers;
 
@@ -236,9 +251,26 @@ final class PageColumnReader implements Releasable {
         @Nullable SkipWarnings coercionWarnings,
         @Nullable Consumer<String> informationalWarningSink
     ) {
+        return ofListChild(pageReader, descriptor, info, name, coercionWarnings, informationalWarningSink, null);
+    }
+
+    /**
+     * Variant of {@link #ofListChild} that binds {@code breaker} at construction so first-page
+     * preload and initial skips admit decoder scratch against the real breaker before the first
+     * {@code readBatch}.
+     */
+    static PageColumnReader ofListChild(
+        PageReader pageReader,
+        ColumnDescriptor descriptor,
+        ColumnInfo info,
+        String name,
+        @Nullable SkipWarnings coercionWarnings,
+        @Nullable Consumer<String> informationalWarningSink,
+        @Nullable CircuitBreaker breaker
+    ) {
         assert descriptor.getMaxRepetitionLevel() >= 1 : name + " is not below a list";
         assert descriptor.getMaxRepetitionLevel() <= 1 : name + " is below an inner list, so its values are not one per entry";
-        return new PageColumnReader(pageReader, descriptor, info, name, null, coercionWarnings, informationalWarningSink);
+        return new PageColumnReader(pageReader, descriptor, info, name, null, coercionWarnings, informationalWarningSink, breaker);
     }
 
     private PageColumnReader(
@@ -250,6 +282,19 @@ final class PageColumnReader implements Releasable {
         @Nullable SkipWarnings coercionWarnings,
         @Nullable Consumer<String> informationalWarningSink
     ) {
+        this(pageReader, descriptor, info, name, rowRanges, coercionWarnings, informationalWarningSink, null);
+    }
+
+    private PageColumnReader(
+        PageReader pageReader,
+        ColumnDescriptor descriptor,
+        ColumnInfo info,
+        String name,
+        @Nullable RowRanges rowRanges,
+        @Nullable SkipWarnings coercionWarnings,
+        @Nullable Consumer<String> informationalWarningSink,
+        @Nullable CircuitBreaker breaker
+    ) {
         this.pageReader = pageReader;
         this.descriptor = descriptor;
         this.info = info;
@@ -257,6 +302,10 @@ final class PageColumnReader implements Releasable {
         this.rowRanges = rowRanges;
         this.coercionWarnings = coercionWarnings;
         this.informationalWarningSink = informationalWarningSink;
+        this.activeBreaker = breaker;
+        if (breaker != null) {
+            this.deltaDecoder.setActiveBreaker(breaker);
+        }
         this.maxDefLevel = descriptor.getMaxDefinitionLevel();
         this.maxRepLevel = descriptor.getMaxRepetitionLevel();
         this.columnExhausted = false;
@@ -841,6 +890,9 @@ final class PageColumnReader implements Releasable {
                 skipValues(nonNullSkipped);
                 rowPositionInRowGroup += remainder;
                 currentPageConsumed = physicalPageValueCount;
+                if (activeDecoder == ActiveDecoder.DELTA_BA) {
+                    deltaDecoder.requireExhausted();
+                }
             }
         }
     }
@@ -851,8 +903,9 @@ final class PageColumnReader implements Releasable {
         currentPageConsumed = 0;
         currentDefLevelBytes = null;
         currentValueBytes = null;
+        deltaDecoder.clear();
         fallbackReader = null;
-        useFallbackReader = false;
+        activeDecoder = ActiveDecoder.PLAIN;
     }
 
     private static final long NO_SKIP_TARGET = -1L;
@@ -987,23 +1040,40 @@ final class PageColumnReader implements Releasable {
         }
 
         if (currentEncoding.usesDictionary()) {
-            useFallbackReader = false;
+            activeDecoder = ActiveDecoder.DICT;
+            deltaDecoder.clear();
             fallbackReader = null;
             dictDecoder.init(currentValueBytes);
         } else if (currentEncoding == Encoding.PLAIN || currentEncoding == Encoding.BIT_PACKED) {
-            useFallbackReader = false;
+            activeDecoder = ActiveDecoder.PLAIN;
+            deltaDecoder.clear();
             fallbackReader = null;
             plainDecoder.init(currentValueBytes);
-        } else {
-            useFallbackReader = true;
-            try {
-                // Safe to alias currentValueBytes: fallback readers only consume the stream during this page
-                // (loadNextPage clears them before reading the next page), and readBinariesDispatch/readInt96Values
-                // copy out via Binary#getBytes().
-                fallbackReader = initFallbackReader(currentEncoding, descriptor, currentPageValueCount, currentValueBytes);
-            } catch (IOException e) {
-                throw ParquetReadFailures.wrap(e, "Failed to init fallback decoder for encoding " + currentEncoding);
+        } else if (currentEncoding == Encoding.DELTA_BYTE_ARRAY && info.parquetType() == PrimitiveType.PrimitiveTypeName.BINARY) {
+            PrefetchedPageReader prefetched = prefetchedPageReaderOrNull();
+            ParquetDecodeBudget budget = prefetched == null ? ParquetDecodeBudget.NOOP : prefetched.decodeBudget();
+            CircuitBreaker breaker = activeBreaker != null ? activeBreaker : (prefetched != null ? prefetched.breaker() : null);
+            if (deltaDecoder.init(currentValueBytes, currentPageValueCount, maxDefLevel == 0, name, budget, breaker)) {
+                activeDecoder = ActiveDecoder.DELTA_BA;
+                fallbackReader = null;
+            } else {
+                initFallbackDecoder();
             }
+        } else {
+            deltaDecoder.clear();
+            initFallbackDecoder();
+        }
+    }
+
+    private void initFallbackDecoder() {
+        activeDecoder = ActiveDecoder.FALLBACK;
+        try {
+            // Safe to alias currentValueBytes: fallback readers only consume the stream during this page
+            // (loadNextPage clears them before reading the next page), and readBinariesDispatch/readInt96Values
+            // copy out via Binary#getBytes().
+            fallbackReader = initFallbackReader(currentEncoding, descriptor, currentPageValueCount, currentValueBytes);
+        } catch (IOException e) {
+            throw ParquetReadFailures.wrap(e, "Failed to init fallback decoder for encoding " + currentEncoding);
         }
     }
 
@@ -1017,6 +1087,10 @@ final class PageColumnReader implements Releasable {
     @Nullable
     ValuesReader fallbackReaderForTest() {
         return fallbackReader;
+    }
+
+    ActiveDecoder activeDecoderForTest() {
+        return activeDecoder;
     }
 
     /** How many positions are left in the current page, loading the next one when it is used up; 0 after the last. */
@@ -1041,6 +1115,9 @@ final class PageColumnReader implements Releasable {
     private void advancePosition(int count) {
         currentPageConsumed += count;
         rowPositionInRowGroup += count;
+        if (activeDecoder == ActiveDecoder.DELTA_BA && currentPageConsumed == physicalPageValueCount) {
+            deltaDecoder.requireExhausted();
+        }
     }
 
     void skipRows(int count) {
@@ -1113,12 +1190,11 @@ final class PageColumnReader implements Releasable {
         if (nonNullCount == 0) {
             return;
         }
-        if (currentEncoding.usesDictionary()) {
-            dictDecoder.skip(nonNullCount);
-        } else if (useFallbackReader) {
-            fallbackReader.skip(nonNullCount);
-        } else {
-            skipPlainValues(nonNullCount);
+        switch (activeDecoder) {
+            case DICT -> dictDecoder.skip(nonNullCount);
+            case PLAIN -> skipPlainValues(nonNullCount);
+            case DELTA_BA -> deltaDecoder.skip(nonNullCount);
+            case FALLBACK -> fallbackReader.skip(nonNullCount);
         }
     }
 
@@ -1142,17 +1218,19 @@ final class PageColumnReader implements Releasable {
 
     /** As above, also leaving each value's dictionary id ({@code -1} off dictionary pages) in {@code ids}, when given. */
     private void readIntsDispatch(int[] values, int offset, int count, @Nullable int[] ids) {
-        if (currentEncoding.usesDictionary()) {
-            dictDecoder.readInts(values, offset, count, dictionary, ids);
-            return;
-        }
-        markPlainIds(ids, offset, count);
-        if (useFallbackReader) {
-            for (int i = 0; i < count; i++) {
-                values[offset + i] = fallbackReader.readInteger();
+        switch (activeDecoder) {
+            case DICT -> dictDecoder.readInts(values, offset, count, dictionary, ids);
+            case PLAIN -> {
+                markPlainIds(ids, offset, count);
+                plainDecoder.readInts(values, offset, count);
             }
-        } else {
-            plainDecoder.readInts(values, offset, count);
+            case FALLBACK -> {
+                markPlainIds(ids, offset, count);
+                for (int i = 0; i < count; i++) {
+                    values[offset + i] = fallbackReader.readInteger();
+                }
+            }
+            case DELTA_BA -> throw new AssertionError("DELTA_BA decoder cannot be active for INT32 column " + name);
         }
     }
 
@@ -1162,17 +1240,19 @@ final class PageColumnReader implements Releasable {
 
     /** As {@link #readIntsDispatch(int[], int, int, int[])}, for longs. */
     private void readLongsDispatch(long[] values, int offset, int count, @Nullable int[] ids) {
-        if (currentEncoding.usesDictionary()) {
-            dictDecoder.readLongs(values, offset, count, dictionary, ids);
-            return;
-        }
-        markPlainIds(ids, offset, count);
-        if (useFallbackReader) {
-            for (int i = 0; i < count; i++) {
-                values[offset + i] = fallbackReader.readLong();
+        switch (activeDecoder) {
+            case DICT -> dictDecoder.readLongs(values, offset, count, dictionary, ids);
+            case PLAIN -> {
+                markPlainIds(ids, offset, count);
+                plainDecoder.readLongs(values, offset, count);
             }
-        } else {
-            plainDecoder.readLongs(values, offset, count);
+            case FALLBACK -> {
+                markPlainIds(ids, offset, count);
+                for (int i = 0; i < count; i++) {
+                    values[offset + i] = fallbackReader.readLong();
+                }
+            }
+            case DELTA_BA -> throw new AssertionError("DELTA_BA decoder cannot be active for INT64 column " + name);
         }
     }
 
@@ -1184,54 +1264,62 @@ final class PageColumnReader implements Releasable {
     }
 
     private void readFloatsDispatch(double[] values, int offset, int count) {
-        if (currentEncoding.usesDictionary()) {
-            dictDecoder.readFloats(values, offset, count, dictionary);
-        } else if (useFallbackReader) {
-            for (int i = 0; i < count; i++) {
-                values[offset + i] = fallbackReader.readFloat();
+        switch (activeDecoder) {
+            case DICT -> dictDecoder.readFloats(values, offset, count, dictionary);
+            case PLAIN -> plainDecoder.readFloats(values, offset, count);
+            case FALLBACK -> {
+                for (int i = 0; i < count; i++) {
+                    values[offset + i] = fallbackReader.readFloat();
+                }
             }
-        } else {
-            plainDecoder.readFloats(values, offset, count);
+            case DELTA_BA -> throw new AssertionError("DELTA_BA decoder cannot be active for FLOAT column " + name);
         }
     }
 
     private void readDoublesDispatch(double[] values, int offset, int count) {
-        if (currentEncoding.usesDictionary()) {
-            dictDecoder.readDoubles(values, offset, count, dictionary);
-        } else if (useFallbackReader) {
-            for (int i = 0; i < count; i++) {
-                values[offset + i] = fallbackReader.readDouble();
+        switch (activeDecoder) {
+            case DICT -> dictDecoder.readDoubles(values, offset, count, dictionary);
+            case PLAIN -> plainDecoder.readDoubles(values, offset, count);
+            case FALLBACK -> {
+                for (int i = 0; i < count; i++) {
+                    values[offset + i] = fallbackReader.readDouble();
+                }
             }
-        } else {
-            plainDecoder.readDoubles(values, offset, count);
+            case DELTA_BA -> throw new AssertionError("DELTA_BA decoder cannot be active for DOUBLE column " + name);
         }
     }
 
     private void readBooleansDispatch(boolean[] values, int offset, int count) {
-        if (currentEncoding.usesDictionary()) {
-            dictDecoder.readBooleans(values, offset, count, dictionary);
-        } else if (useFallbackReader) {
-            for (int i = 0; i < count; i++) {
-                values[offset + i] = fallbackReader.readBoolean();
+        switch (activeDecoder) {
+            case DICT -> dictDecoder.readBooleans(values, offset, count, dictionary);
+            case PLAIN -> plainDecoder.readBooleans(values, offset, count);
+            case FALLBACK -> {
+                for (int i = 0; i < count; i++) {
+                    values[offset + i] = fallbackReader.readBoolean();
+                }
             }
-        } else {
-            plainDecoder.readBooleans(values, offset, count);
+            case DELTA_BA -> throw new AssertionError("DELTA_BA decoder cannot be active for BOOLEAN column " + name);
         }
     }
 
     private void readBinariesDispatch(BytesRef[] values, int offset, int count) {
-        if (currentEncoding.usesDictionary()) {
-            dictDecoder.readBinaries(values, offset, count, dictionary);
-        } else if (useFallbackReader) {
-            for (int i = 0; i < count; i++) {
-                org.apache.parquet.io.api.Binary bin = fallbackReader.readBytes();
-                byte[] bytes = bin.getBytes();
-                values[offset + i] = new BytesRef(bytes, 0, bytes.length);
+        switch (activeDecoder) {
+            case DICT -> dictDecoder.readBinaries(values, offset, count, dictionary);
+            case DELTA_BA -> deltaDecoder.readBinaries(values, offset, count);
+            case FALLBACK -> {
+                for (int i = 0; i < count; i++) {
+                    org.apache.parquet.io.api.Binary bin = fallbackReader.readBytes();
+                    byte[] bytes = bin.getBytes();
+                    values[offset + i] = new BytesRef(bytes, 0, bytes.length);
+                }
             }
-        } else if (descriptor.getPrimitiveType().getPrimitiveTypeName() == PrimitiveType.PrimitiveTypeName.FIXED_LEN_BYTE_ARRAY) {
-            plainDecoder.readFixedBinaries(values, offset, count, descriptor.getPrimitiveType().getTypeLength());
-        } else {
-            plainDecoder.readBinaries(values, offset, count);
+            case PLAIN -> {
+                if (descriptor.getPrimitiveType().getPrimitiveTypeName() == PrimitiveType.PrimitiveTypeName.FIXED_LEN_BYTE_ARRAY) {
+                    plainDecoder.readFixedBinaries(values, offset, count, descriptor.getPrimitiveType().getTypeLength());
+                } else {
+                    plainDecoder.readBinaries(values, offset, count);
+                }
+            }
         }
     }
 
@@ -1746,6 +1834,8 @@ final class PageColumnReader implements Releasable {
     // --- BytesRef (KEYWORD/TEXT/IP) ---
 
     private Block readBytesBatch(int maxRows, BlockFactory blockFactory, @Nullable ParquetColumnDecoding.IpDecode ipDecode) {
+        activeBreaker = blockFactory.breaker();
+        deltaDecoder.setActiveBreaker(activeBreaker);
         boolean isUuid = ipDecode == null && info.logicalType() instanceof LogicalTypeAnnotation.UUIDLogicalTypeAnnotation;
         // Dictionary-encoded chunk: emit an OrdinalBytesRefBlock so downstream BlockHash can
         // hash only k dictionary entries instead of N row values. Skip for UUID, where each
@@ -1842,6 +1932,87 @@ final class PageColumnReader implements Releasable {
                             }
                         }
                     }
+                    advancePosition(fromPage);
+                    produced += fromPage;
+                    remaining -= fromPage;
+                } else if (isUuid == false && canBulkAppendDelta()) {
+                    assert ipDecode == null;
+                    deltaDecoder.requireRemaining(fromPage);
+                    int deltaLeft = fromPage;
+                    while (deltaLeft > 0) {
+                        if (array == null) {
+                            if (flat.fits(0) == false) {
+                                long nextBytes = deltaDecoder.nextValueBytes();
+                                array = startSlowBytesBatch(flat, constant, produced, nextBytes, 1, maxRows, blockFactory);
+                                constant = null;
+                                continue;
+                            }
+                            long cap = flat.isEmpty() ? flat.maxPayloadBytes() : flat.remainingPayloadBytes();
+                            int subCount = deltaDecoder.maxFittingCount(deltaLeft, cap);
+                            if (subCount == 0 && flat.isEmpty() == false) {
+                                array = startSlowBytesBatch(flat, null, produced, deltaDecoder.nextValueBytes(), 1, maxRows, blockFactory);
+                                continue;
+                            }
+                            if (subCount == 0) {
+                                long singleBytes = deltaDecoder.nextValueBytes();
+                                array = startSlowBytesBatch(flat, constant, produced, singleBytes, 1, maxRows, blockFactory);
+                                constant = null;
+                                appendDeltaChunkToArray(array, 1, singleBytes, blockFactory.breaker());
+                                advancePosition(1);
+                                produced += 1;
+                                remaining -= 1;
+                                deltaLeft -= 1;
+                                continue;
+                            }
+                            int subBytes = (int) deltaDecoder.payloadBytes(subCount);
+                            int[] ends = new int[subCount];
+                            int off = flat.reserve(subBytes);
+                            byte[] bytes = flat.bytes();
+                            deltaDecoder.copyPayloads(bytes, off, ends, subCount);
+                            if (Utf8Sanitizer.isPackedWellFormed(bytes, off, subBytes, ends, subCount) == false) {
+                                long hint = Math.max(subBytes, subCount * 3L);
+                                array = startSlowBytesBatch(flat, constant, produced, hint, subCount, maxRows, blockFactory);
+                                constant = null;
+                                appendSanitizedPacked(array, bytes, off, ends, subCount);
+                            } else if (flat.isEmpty() == false) {
+                                flat.commit(ends, subCount);
+                            } else if (constant == null && packedAllEqual(bytes, off, ends, subCount)) {
+                                assert produced == 0;
+                                constant = BytesRef.deepCopyOf(new BytesRef(bytes, off, ends[0]));
+                            } else if (constant != null && packedEqualsConstant(bytes, off, ends, subCount, constant)) {
+                                // Still constant: scratch is dropped; deltaDecoder already copied prevBytes.
+                            } else {
+                                long runBytes = constant == null ? 0 : (long) produced * constant.length;
+                                if (flat.fits(runBytes + subBytes)) {
+                                    if (constant == null) {
+                                        flat.commit(ends, subCount);
+                                    } else {
+                                        flat.commitAfterConstantRun(constant, produced, ends, subCount);
+                                    }
+                                } else {
+                                    array = startSlowBytesBatch(flat, constant, produced, subBytes, subCount, maxRows, blockFactory);
+                                    BytesRefArrayUtils.appendPacked(array, bytes, off, subBytes, ends, subCount);
+                                }
+                                constant = null;
+                            }
+                            advancePosition(subCount);
+                            produced += subCount;
+                            remaining -= subCount;
+                            deltaLeft -= subCount;
+                        } else {
+                            long maxScratch = Math.min(DELTA_SLOW_CHUNK_BYTES, Math.max(1L, blockFactory.maxPrimitiveArrayBytes()));
+                            int subCount = deltaDecoder.maxFittingCount(deltaLeft, maxScratch);
+                            if (subCount == 0) {
+                                subCount = 1;
+                            }
+                            long subBytes = deltaDecoder.payloadBytes(subCount);
+                            appendDeltaChunkToArray(array, subCount, subBytes, blockFactory.breaker());
+                            advancePosition(subCount);
+                            produced += subCount;
+                            remaining -= subCount;
+                            deltaLeft -= subCount;
+                        }
+                    }
                 } else {
                     BytesRef[] vals = readBinaryValues(fromPage);
                     materializeBinaries(vals, fromPage, isUuid, ipDecode);
@@ -1873,10 +2044,10 @@ final class PageColumnReader implements Releasable {
                             constant = null;
                         }
                     }
+                    advancePosition(fromPage);
+                    produced += fromPage;
+                    remaining -= fromPage;
                 }
-                advancePosition(fromPage);
-                produced += fromPage;
-                remaining -= fromPage;
             }
             if (array != null) {
                 Block result = blockFactory.newBytesRefArrayVector(array, produced).asBlock();
@@ -1994,6 +2165,52 @@ final class PageColumnReader implements Releasable {
                         }
                         appendNullablePacked(builder, packed, packedLen, ends, wellFormed, pageNulls, fromPage, nonNull);
                     }
+                } else if (isUuid == false && canBulkAppendDelta()) {
+                    assert ipDecode == null;
+                    deltaDecoder.requireRemaining(nonNull);
+                    boolean committedToFlat = false;
+                    if (nonNull > 0) {
+                        boolean canTryFlat = builder == null && nonNull == fromPage && flat.count() == produced && flat.fits(0);
+                        if (canTryFlat && deltaDecoder.maxFittingCount(nonNull, flat.remainingPayloadBytes()) == nonNull) {
+                            int chunkBytes = (int) deltaDecoder.payloadBytes(nonNull);
+                            assert flat.fits(chunkBytes);
+                            int[] ends = new int[nonNull];
+                            int packedOff = flat.reserve(chunkBytes);
+                            byte[] packed = flat.bytes();
+                            int packedLen = deltaDecoder.copyPayloads(packed, packedOff, ends, nonNull);
+                            boolean wellFormed = Utf8Sanitizer.isPackedWellFormed(packed, packedOff, packedLen, ends, nonNull);
+                            if (firstPageBytes < 0) {
+                                firstPageBytes = packedLen;
+                            }
+                            if (wellFormed) {
+                                flat.commit(ends, nonNull);
+                            } else {
+                                builder = startSlowOptionalBytesBatch(flat, produced, maxRows, blockFactory);
+                                appendSanitizedPacked(builder, packed, packedOff, ends, nonNull);
+                            }
+                            committedToFlat = true;
+                        }
+                    }
+                    if (committedToFlat == false) {
+                        if (builder == null && flat.isEmpty() == false) {
+                            builder = startSlowOptionalBytesBatch(flat, produced, maxRows, blockFactory);
+                        }
+                        if (builder == null && nonNull > 0) {
+                            int sample = Math.min(nonNull, 64);
+                            long hint = Math.min(DELTA_SLOW_CHUNK_BYTES, deltaDecoder.payloadBytes(sample));
+                            builder = blockFactory.newBytesRefBlockBuilder(
+                                maxRows,
+                                extrapolateByteHint(hint, Math.min(fromPage, sample), maxRows)
+                            );
+                            for (int i = 0; i < produced; i++) {
+                                builder.appendNull();
+                            }
+                        }
+                        if (builder != null) {
+                            long maxScratch = Math.min(DELTA_SLOW_CHUNK_BYTES, Math.max(1L, blockFactory.maxPrimitiveArrayBytes()));
+                            appendNullableDelta(builder, pageNulls, fromPage, blockFactory.breaker(), maxScratch);
+                        }
+                    }
                 } else {
                     BytesRef[] vals = nonNull > 0 ? readBinaryValues(nonNull) : null;
                     if (vals != null) {
@@ -2086,9 +2303,115 @@ final class PageColumnReader implements Releasable {
     }
 
     private boolean canBulkAppendPlain() {
-        return useFallbackReader == false
+        return activeDecoder == ActiveDecoder.PLAIN
             && currentEncoding == Encoding.PLAIN
             && descriptor.getPrimitiveType().getPrimitiveTypeName() == PrimitiveType.PrimitiveTypeName.BINARY;
+    }
+
+    private boolean canBulkAppendDelta() {
+        return activeDecoder == ActiveDecoder.DELTA_BA
+            && descriptor.getPrimitiveType().getPrimitiveTypeName() == PrimitiveType.PrimitiveTypeName.BINARY;
+    }
+
+    private void appendDeltaChunkToArray(BytesRefArray array, int subCount, long subBytes, CircuitBreaker breaker) {
+        if (subBytes == 0L) {
+            deltaDecoder.skip(subCount);
+            BytesRef empty = new BytesRef();
+            for (int i = 0; i < subCount; i++) {
+                array.append(empty);
+            }
+            return;
+        }
+        breaker.addEstimateBytesAndMaybeBreak(subBytes, DELTA_SCRATCH_BREAKER_LABEL);
+        try {
+            int len = Math.toIntExact(subBytes);
+            byte[] scratch = UninitializedArrays.newByteArray(len);
+            int[] ends = new int[subCount];
+            int decoded = deltaDecoder.copyPayloads(scratch, 0, ends, subCount);
+            if (Utf8Sanitizer.isPackedWellFormed(scratch, 0, decoded, ends, subCount)) {
+                BytesRefArrayUtils.appendPacked(array, scratch, 0, decoded, ends, subCount);
+            } else {
+                appendSanitizedPacked(array, scratch, 0, ends, subCount);
+            }
+        } finally {
+            breaker.addWithoutBreaking(-subBytes);
+        }
+    }
+
+    private void appendDeltaChunkToBuilder(BytesRefBlock.Builder builder, int subCount, long subBytes, CircuitBreaker breaker) {
+        if (subBytes == 0L) {
+            deltaDecoder.skip(subCount);
+            BytesRef empty = new BytesRef();
+            for (int i = 0; i < subCount; i++) {
+                builder.appendBytesRef(empty);
+            }
+            return;
+        }
+        breaker.addEstimateBytesAndMaybeBreak(subBytes, DELTA_SCRATCH_BREAKER_LABEL);
+        try {
+            int len = Math.toIntExact(subBytes);
+            byte[] scratch = UninitializedArrays.newByteArray(len);
+            int[] ends = new int[subCount];
+            int decoded = deltaDecoder.copyPayloads(scratch, 0, ends, subCount);
+            boolean wellFormed = Utf8Sanitizer.isPackedWellFormed(scratch, 0, decoded, ends, subCount);
+            BytesRef scratchRef = new BytesRef();
+            scratchRef.bytes = scratch;
+            int start = 0;
+            for (int i = 0; i < subCount; i++) {
+                int end = ends[i];
+                scratchRef.offset = start;
+                scratchRef.length = end - start;
+                builder.appendBytesRef(wellFormed ? scratchRef : Utf8Sanitizer.sanitize(scratchRef));
+                start = end;
+            }
+        } finally {
+            breaker.addWithoutBreaking(-subBytes);
+        }
+    }
+
+    private void appendNullableDelta(
+        BytesRefBlock.Builder builder,
+        WordMask pageNulls,
+        int fromPage,
+        CircuitBreaker breaker,
+        long maxScratch
+    ) {
+        int row = 0;
+        while (row < fromPage) {
+            if (pageNulls.get(row)) {
+                builder.appendNull();
+                row++;
+                continue;
+            }
+            int runEnd = row + 1;
+            while (runEnd < fromPage && pageNulls.get(runEnd) == false) {
+                runEnd++;
+            }
+            int runLeft = runEnd - row;
+            while (runLeft > 0) {
+                int subCount = deltaDecoder.maxFittingCount(runLeft, maxScratch);
+                if (subCount == 0) {
+                    subCount = 1;
+                }
+                long subBytes = deltaDecoder.payloadBytes(subCount);
+                appendDeltaChunkToBuilder(builder, subCount, subBytes, breaker);
+                row += subCount;
+                runLeft -= subCount;
+            }
+        }
+    }
+
+    private static void appendSanitizedPacked(BytesRefBlock.Builder builder, byte[] packed, int packedOff, int[] exclusiveEnds, int count) {
+        BytesRef scratch = new BytesRef();
+        scratch.bytes = packed;
+        int start = packedOff;
+        for (int i = 0; i < count; i++) {
+            int end = packedOff + exclusiveEnds[i];
+            scratch.offset = start;
+            scratch.length = end - start;
+            builder.appendBytesRef(Utf8Sanitizer.sanitize(scratch));
+            start = end;
+        }
     }
 
     /** {@code exclusiveEnds} are relative to {@code packedOff} in all three packed helpers below. */
@@ -2430,6 +2753,8 @@ final class PageColumnReader implements Releasable {
     @Override
     public void close() {
         clearCurrentPage();
+        deltaDecoder.close();
+        activeBreaker = null;
         lastIds = null;
         Releasables.close(chunkDictionary);
         chunkDictionary = null;
@@ -2472,34 +2797,73 @@ final class PageColumnReader implements Releasable {
             while (remaining > 0 && ensurePage()) {
                 int fromPage = Math.min(remaining, availableInPage());
                 if (combinedNulls == null) {
-                    BytesRef[] vals = readBinaryValues(fromPage);
-                    materializeBinaries(vals, fromPage, false, ipDecode);
-                    if (builder == null) {
-                        builder = blockFactory.newBytesRefBlockBuilder(total, totalBytes(vals, fromPage));
+                    if (ipDecode == null && canBulkAppendDelta()) {
+                        deltaDecoder.requireRemaining(fromPage);
+                        long maxScratch = Math.min(DELTA_SLOW_CHUNK_BYTES, Math.max(1L, blockFactory.maxPrimitiveArrayBytes()));
+                        if (builder == null) {
+                            int sample = Math.min(fromPage, 64);
+                            long hint = Math.min(DELTA_SLOW_CHUNK_BYTES, deltaDecoder.payloadBytes(sample));
+                            builder = blockFactory.newBytesRefBlockBuilder(total, extrapolateByteHint(hint, sample, total));
+                        }
+                        int deltaLeft = fromPage;
+                        while (deltaLeft > 0) {
+                            int subCount = deltaDecoder.maxFittingCount(deltaLeft, maxScratch);
+                            if (subCount == 0) {
+                                subCount = 1;
+                            }
+                            long subBytes = deltaDecoder.payloadBytes(subCount);
+                            appendDeltaChunkToBuilder(builder, subCount, subBytes, blockFactory.breaker());
+                            deltaLeft -= subCount;
+                        }
+                    } else {
+                        BytesRef[] vals = readBinaryValues(fromPage);
+                        materializeBinaries(vals, fromPage, false, ipDecode);
+                        if (builder == null) {
+                            builder = blockFactory.newBytesRefBlockBuilder(total, totalBytes(vals, fromPage));
+                        }
+                        appendAll(builder, vals, fromPage);
                     }
-                    appendAll(builder, vals, fromPage);
                 } else {
                     WordMask pageNulls = buffers.valueSelection(fromPage);
                     int nonNull = defDecoder.readBatch(fromPage, pageNulls, 0);
-                    BytesRef[] vals = nonNull > 0 ? readBinaryValues(nonNull) : null;
-                    if (vals != null) {
-                        materializeBinaries(vals, nonNull, false, ipDecode);
-                    }
                     for (int i = 0; i < fromPage; i++) {
                         if (pageNulls.get(i)) {
                             combinedNulls.set(filled + i);
                         }
                     }
-                    if (builder == null) {
-                        if (nonNull > 0) {
-                            builder = blockFactory.newBytesRefBlockBuilder(total, totalBytes(vals, nonNull));
+                    if (ipDecode == null && canBulkAppendDelta()) {
+                        deltaDecoder.requireRemaining(nonNull);
+                        if (builder == null && nonNull > 0) {
+                            int sample = Math.min(nonNull, 64);
+                            long hint = Math.min(DELTA_SLOW_CHUNK_BYTES, deltaDecoder.payloadBytes(sample));
+                            builder = blockFactory.newBytesRefBlockBuilder(
+                                total,
+                                extrapolateByteHint(hint, Math.min(fromPage, sample), total)
+                            );
                             for (int i = 0; i < filled; i++) {
                                 builder.appendNull();
                             }
-                            appendNullableBinaries(builder, vals, pageNulls, fromPage);
+                        }
+                        if (builder != null) {
+                            long maxScratch = Math.min(DELTA_SLOW_CHUNK_BYTES, Math.max(1L, blockFactory.maxPrimitiveArrayBytes()));
+                            appendNullableDelta(builder, pageNulls, fromPage, blockFactory.breaker(), maxScratch);
                         }
                     } else {
-                        appendNullableBinaries(builder, vals, pageNulls, fromPage);
+                        BytesRef[] vals = nonNull > 0 ? readBinaryValues(nonNull) : null;
+                        if (vals != null) {
+                            materializeBinaries(vals, nonNull, false, ipDecode);
+                        }
+                        if (builder == null) {
+                            if (nonNull > 0) {
+                                builder = blockFactory.newBytesRefBlockBuilder(total, totalBytes(vals, nonNull));
+                                for (int i = 0; i < filled; i++) {
+                                    builder.appendNull();
+                                }
+                                appendNullableBinaries(builder, vals, pageNulls, fromPage);
+                            }
+                        } else {
+                            appendNullableBinaries(builder, vals, pageNulls, fromPage);
+                        }
                     }
                 }
                 advancePosition(fromPage);
@@ -2832,16 +3196,17 @@ final class PageColumnReader implements Releasable {
 
     private void readInt96Values(long[] values, int offset, int count) {
         BytesRef[] binaries = new BytesRef[count];
-        if (currentEncoding.usesDictionary()) {
-            dictDecoder.readBinaries(binaries, 0, count, dictionary);
-        } else if (useFallbackReader) {
-            for (int i = 0; i < count; i++) {
-                org.apache.parquet.io.api.Binary bin = fallbackReader.readBytes();
-                byte[] bytes = bin.getBytes();
-                binaries[i] = new BytesRef(bytes, 0, bytes.length);
+        switch (activeDecoder) {
+            case DICT -> dictDecoder.readBinaries(binaries, 0, count, dictionary);
+            case PLAIN -> plainDecoder.readFixedBinaries(binaries, 0, count, 12);
+            case FALLBACK -> {
+                for (int i = 0; i < count; i++) {
+                    org.apache.parquet.io.api.Binary bin = fallbackReader.readBytes();
+                    byte[] bytes = bin.getBytes();
+                    binaries[i] = new BytesRef(bytes, 0, bytes.length);
+                }
             }
-        } else {
-            plainDecoder.readFixedBinaries(binaries, 0, count, 12);
+            case DELTA_BA -> throw new AssertionError("DELTA_BA decoder cannot be active for INT96 column " + name);
         }
         for (int i = 0; i < count; i++) {
             values[offset + i] = ParquetColumnDecoding.int96ToEpochMillis(binaries[i].bytes, binaries[i].offset, binaries[i].length);

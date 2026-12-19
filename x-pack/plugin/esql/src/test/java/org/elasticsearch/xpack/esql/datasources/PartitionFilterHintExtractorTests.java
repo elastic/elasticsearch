@@ -108,8 +108,8 @@ public class PartitionFilterHintExtractorTests extends ESTestCase {
     }
 
     /**
-     * {@code items.qty} above NESTED_EXPAND is an element's value, not the {@code items.qty=3/} folder the row came from.
-     * Only the conjunct on the partition column is kept.
+     * {@code items.qty} above NESTED_EXPAND is an element's value, so it must not become a listing hint. Only the
+     * conjunct on the partition column is kept.
      */
     public void testNestedExpandDropsConjunctsOnItsColumns() {
         LogicalPlan expand = new NestedExpand(SRC, externalRelation(PATH), unresolved("items"));

@@ -152,7 +152,7 @@ final class PartitionPruningRule {
      * error, never a wrong row.
      *
      * <p>For {@link NestedExpand} it is the target and every name below it: {@code NESTED_EXPAND items} makes
-     * {@code items.qty} an element's value, so a folder {@code items.qty=3/} says nothing about it.
+     * {@code items.qty} an element's value, which no listing hint may stand for.
      */
     static Predicate<String> shadowed(LogicalPlan plan) {
         if (plan instanceof NestedExpand expand && expand.bound() == false) {

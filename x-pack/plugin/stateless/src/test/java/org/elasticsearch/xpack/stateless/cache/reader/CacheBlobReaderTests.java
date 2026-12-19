@@ -174,7 +174,7 @@ public class CacheBlobReaderTests extends ESTestCase {
                 primaryTerm,
                 commits.get(0).getGeneration(),
                 (fileName) -> {
-                    throw new AssertionError("Unexpected call");
+                    throw new AssertionError("Unexpected call for file [" + fileName + "]");
                 },
                 ESTestCase::randomNonNegativeLong,
                 sharedCacheService.getRegionSize(),

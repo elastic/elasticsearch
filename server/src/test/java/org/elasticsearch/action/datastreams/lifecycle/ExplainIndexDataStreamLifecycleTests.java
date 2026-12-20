@@ -447,7 +447,8 @@ public class ExplainIndexDataStreamLifecycleTests extends AbstractWireSerializin
     @Override
     protected ExplainIndexDataStreamLifecycle mutateInstance(ExplainIndexDataStreamLifecycle instance) throws IOException {
         if (instance.isManagedByLifecycle() == false) {
-            return switch (between(0, 2)) {
+            int maxChoice = instance.getUnmanagedReason() == null ? 2 : 1;
+            return switch (between(0, maxChoice)) {
                 case 0 -> ExplainIndexDataStreamLifecycle.unmanagedIndexResponse(
                     randomValueOtherThan(instance.getIndex(), () -> randomAlphaOfLengthBetween(10, 30)),
                     instance.getUnmanagedReason()
@@ -481,15 +482,12 @@ public class ExplainIndexDataStreamLifecycleTests extends AbstractWireSerializin
         boolean minimumLifecycleEnabled = instance.isMinimumLifecycleEnabled();
         Long tailMergeDate = instance.getTailMergeDate();
 
-        switch (between(0, 8)) {
+        switch (between(0, 7)) {
             case 0 -> index = randomValueOtherThan(index, () -> randomAlphaOfLengthBetween(10, 30));
-            case 1 -> {
-                return ExplainIndexDataStreamLifecycle.unmanagedIndexResponse(index, null);
-            }
-            case 2 -> indexCreationDate = randomValueOtherThan(indexCreationDate, () -> randomNonNegativeLong());
-            case 3 -> rolloverDate = randomValueOtherThan(rolloverDate, () -> randomNonNegativeLong());
-            case 4 -> lifecycle = lifecycle == null ? DataStreamLifecycle.DEFAULT_DATA_LIFECYCLE : null;
-            case 5 -> error = randomValueOtherThan(
+            case 1 -> indexCreationDate = randomValueOtherThan(indexCreationDate, () -> randomNonNegativeLong());
+            case 2 -> rolloverDate = randomValueOtherThan(rolloverDate, () -> randomNonNegativeLong());
+            case 3 -> lifecycle = lifecycle == null ? DataStreamLifecycle.DEFAULT_DATA_LIFECYCLE : null;
+            case 4 -> error = randomValueOtherThan(
                 error,
                 () -> new ErrorEntry(
                     randomNonNegativeLong(),
@@ -498,12 +496,12 @@ public class ExplainIndexDataStreamLifecycleTests extends AbstractWireSerializin
                     randomIntBetween(0, 30)
                 )
             );
-            case 6 -> frozenTransitionStatus = randomValueOtherThan(
+            case 5 -> frozenTransitionStatus = randomValueOtherThan(
                 frozenTransitionStatus,
                 () -> randomFrom(FrozenTransitionStatus.values())
             );
-            case 7 -> minimumLifecycleEnabled = !minimumLifecycleEnabled;
-            case 8 -> tailMergeDate = randomValueOtherThan(tailMergeDate, () -> randomNonNegativeLong());
+            case 6 -> minimumLifecycleEnabled = !minimumLifecycleEnabled;
+            case 7 -> tailMergeDate = randomValueOtherThan(tailMergeDate, () -> randomNonNegativeLong());
             default -> throw new AssertionError("unreachable");
         }
 

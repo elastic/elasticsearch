@@ -7,11 +7,14 @@
 
 package org.elasticsearch.xpack.knneval;
 
+import org.elasticsearch.TransportVersion;
 import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.common.io.stream.Writeable;
 import org.elasticsearch.core.Nullable;
+import org.elasticsearch.index.query.AbstractQueryBuilder;
+import org.elasticsearch.index.query.QueryBuilder;
 import org.elasticsearch.xcontent.ConstructingObjectParser;
 import org.elasticsearch.xcontent.ParseField;
 import org.elasticsearch.xcontent.ToXContentObject;
@@ -27,6 +30,8 @@ import java.util.Set;
 /** One recall-versus-cost evaluation: a query source, a baseline, and the settings measured against it. */
 final class KnnEvalSpec implements Writeable, ToXContentObject {
 
+    public static final TransportVersion KNN_EVAL_FILTER = TransportVersion.fromName("knn_eval_filter");
+
     static final int MAX_QUERIES = 1_000;
     static final int MAX_K = 1_000;
     static final int MAX_KNN_SETTINGS = 32;
@@ -37,6 +42,7 @@ final class KnnEvalSpec implements Writeable, ToXContentObject {
     static final ParseField BASELINE_FIELD = new ParseField("baseline");
     static final ParseField KNN_SETTINGS_FIELD = new ParseField("knn_settings");
     static final ParseField ALLOW_EXACT_BASELINE_FIELD = new ParseField("allow_exact_baseline");
+    static final ParseField FILTER_FIELD = new ParseField("filter");
 
     @SuppressWarnings("unchecked")
     private static final ConstructingObjectParser<KnnEvalSpec, Void> PARSER = new ConstructingObjectParser<>(
@@ -47,7 +53,8 @@ final class KnnEvalSpec implements Writeable, ToXContentObject {
             (KnnEvalQuerySource) args[2],
             (KnnEvalSettings) args[3],
             (List<KnnEvalSettings>) args[4],
-            Boolean.TRUE.equals(args[5])
+            Boolean.TRUE.equals(args[5]),
+            (QueryBuilder) args[6]
         )
     );
 
@@ -58,6 +65,11 @@ final class KnnEvalSpec implements Writeable, ToXContentObject {
         PARSER.declareObject(ConstructingObjectParser.optionalConstructorArg(), (p, c) -> KnnEvalSettings.fromXContent(p), BASELINE_FIELD);
         PARSER.declareObjectArray(ConstructingObjectParser.constructorArg(), (p, c) -> KnnEvalSettings.fromXContent(p), KNN_SETTINGS_FIELD);
         PARSER.declareBoolean(ConstructingObjectParser.optionalConstructorArg(), ALLOW_EXACT_BASELINE_FIELD);
+        PARSER.declareObject(
+            ConstructingObjectParser.optionalConstructorArg(),
+            (p, c) -> AbstractQueryBuilder.parseTopLevelQuery(p),
+            FILTER_FIELD
+        );
     }
 
     private final String field;
@@ -67,6 +79,8 @@ final class KnnEvalSpec implements Writeable, ToXContentObject {
     private final KnnEvalSettings baseline;
     private final List<KnnEvalSettings> knnSettings;
     private final boolean allowExactBaseline;
+    @Nullable
+    private final QueryBuilder filter;
 
     KnnEvalSpec(
         String field,
@@ -86,6 +100,18 @@ final class KnnEvalSpec implements Writeable, ToXContentObject {
         List<KnnEvalSettings> knnSettings,
         boolean allowExactBaseline
     ) {
+        this(field, k, querySource, baseline, knnSettings, allowExactBaseline, null);
+    }
+
+    KnnEvalSpec(
+        String field,
+        int k,
+        KnnEvalQuerySource querySource,
+        @Nullable KnnEvalSettings baseline,
+        List<KnnEvalSettings> knnSettings,
+        boolean allowExactBaseline,
+        @Nullable QueryBuilder filter
+    ) {
         validateBounds(field, k);
         Objects.requireNonNull(querySource, "[" + QUERY_SOURCE_FIELD.getPreferredName() + "] must be provided");
         validateVectorsSource(querySource, k);
@@ -104,6 +130,7 @@ final class KnnEvalSpec implements Writeable, ToXContentObject {
         this.baseline = baseline;
         this.knnSettings = List.copyOf(knnSettings);
         this.allowExactBaseline = allowExactBaseline;
+        this.filter = filter;
     }
 
     /** Exact scans every vector at full precision, so it needs an explicit opt-in. */
@@ -215,7 +242,8 @@ final class KnnEvalSpec implements Writeable, ToXContentObject {
             KnnEvalQuerySource.read(in),
             in.readOptionalWriteable(KnnEvalSettings::new),
             in.readCollectionAsList(KnnEvalSettings::new),
-            in.readBoolean()
+            in.readBoolean(),
+            in.getTransportVersion().supports(KNN_EVAL_FILTER) ? in.readOptionalNamedWriteable(QueryBuilder.class) : null
         );
     }
 
@@ -258,7 +286,12 @@ final class KnnEvalSpec implements Writeable, ToXContentObject {
     }
 
     KnnEvalSpec withBaseline(KnnEvalSettings resolved) {
-        return new KnnEvalSpec(field, k, querySource, resolved, knnSettings, allowExactBaseline);
+        return new KnnEvalSpec(field, k, querySource, resolved, knnSettings, allowExactBaseline, filter);
+    }
+
+    @Nullable
+    public QueryBuilder getFilter() {
+        return filter;
     }
 
     public List<KnnEvalSettings> getKnnSettings() {
@@ -277,6 +310,11 @@ final class KnnEvalSpec implements Writeable, ToXContentObject {
         out.writeOptionalWriteable(baseline);
         out.writeCollection(knnSettings);
         out.writeBoolean(allowExactBaseline);
+        if (out.getTransportVersion().supports(KNN_EVAL_FILTER)) {
+            out.writeOptionalNamedWriteable(filter);
+        } else if (filter != null) {
+            throw new IllegalArgumentException("cannot send a filtered [_knn_eval] request to a node that does not support [filter]");
+        }
     }
 
     @Override
@@ -284,6 +322,9 @@ final class KnnEvalSpec implements Writeable, ToXContentObject {
         builder.startObject();
         builder.field(FIELD_FIELD.getPreferredName(), field);
         builder.field(K_FIELD.getPreferredName(), k);
+        if (filter != null) {
+            builder.field(FILTER_FIELD.getPreferredName(), filter);
+        }
         builder.field(QUERY_SOURCE_FIELD.getPreferredName());
         querySource.toXContent(builder, params);
         if (baseline != null) {
@@ -321,11 +362,12 @@ final class KnnEvalSpec implements Writeable, ToXContentObject {
             && Objects.equals(querySource, other.querySource)
             && Objects.equals(baseline, other.baseline)
             && Objects.equals(knnSettings, other.knnSettings)
-            && allowExactBaseline == other.allowExactBaseline;
+            && allowExactBaseline == other.allowExactBaseline
+            && Objects.equals(filter, other.filter);
     }
 
     @Override
     public int hashCode() {
-        return Objects.hash(field, k, querySource, baseline, knnSettings, allowExactBaseline);
+        return Objects.hash(field, k, querySource, baseline, knnSettings, allowExactBaseline, filter);
     }
 }

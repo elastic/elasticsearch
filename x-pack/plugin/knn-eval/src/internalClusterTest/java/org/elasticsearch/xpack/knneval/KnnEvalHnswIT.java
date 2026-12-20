@@ -80,10 +80,59 @@ public class KnnEvalHnswIT extends ESIntegTestCase {
             randomInt(),
             knnSettings
         );
+        return evaluate(json);
+    }
+
+    private KnnEvalResponse evaluate(String json) throws IOException {
         try (XContentParser parser = createParser(JsonXContent.jsonXContent, json)) {
             return client().execute(KnnEvalPlugin.KNN_EVAL_ACTION, new KnnEvalRequest(KnnEvalSpec.parse(parser), new String[] { INDEX }))
                 .actionGet();
         }
+    }
+
+    public void testFilteredVectorsAndDocumentSampling() throws IOException {
+        assertAcked(prepareCreate(INDEX).setSettings(Settings.builder().put("index.number_of_shards", 1)).setMapping("""
+            { "properties": {
+              "tenant": { "type": "keyword" },
+              "emb": { "type": "dense_vector", "dims": 2, "similarity": "l2_norm", "index_options": { "type": "hnsw" } }
+            } }"""));
+        // Both of the nearest documents to the supplied vector belong to a different tenant.
+        indexRandom(
+            true,
+            prepareIndex(INDEX).setSource("tenant", "other", "emb", List.of(1, 0)),
+            prepareIndex(INDEX).setSource("tenant", "other", "emb", List.of(2, 0)),
+            prepareIndex(INDEX).setSource("tenant", "acme", "emb", List.of(3, 0)),
+            prepareIndex(INDEX).setSource("tenant", "acme", "emb", List.of(4, 0))
+        );
+
+        KnnEvalResponse supplied = evaluate("""
+            { "field": "emb", "k": 2, "filter": { "term": { "tenant": "acme" } },
+              "query_source": { "from": "vectors", "vectors": [{ "id": "q", "query_vector": [0, 0] }] },
+              "baseline": { "exact": true }, "allow_exact_baseline": true, "knn_settings": [{ "num_candidates": 4 }] }""");
+        assertThat(supplied.getFailures(), anEmptyMap());
+        assertEquals(2L, supplied.getBaselineVectorOps());
+        assertEquals(1.0, supplied.getResults().getFirst().recall(), 0.0);
+
+        String sampled = """
+            { "field": "emb", "k": %d, "filter": { "term": { "tenant": "acme" } },
+              "query_source": { "from": "docs", "size": 4 }, "knn_settings": [{ "num_candidates": 4 }] }""";
+        KnnEvalResponse matching = evaluate(Strings.format(sampled, 1));
+        assertThat(matching.getFailures(), anEmptyMap());
+        assertEquals(2L, matching.getResults().getFirst().includedQueries());
+        assertEquals(1.0, matching.getResults().getFirst().recall(), 0.0);
+
+        // After removing the sampled document itself there is just one eligible neighbor.
+        KnnEvalResponse shortfall = evaluate(Strings.format(sampled, 2));
+        assertEquals(2, shortfall.getFailures().size());
+        for (Exception failure : shortfall.getFailures().values()) {
+            assertThat(failure.getMessage(), containsString("fewer than [k=2]"));
+        }
+        assertNull(shortfall.getResults().getFirst().recall());
+
+        IllegalArgumentException empty = expectThrows(IllegalArgumentException.class, () -> evaluate("""
+            { "field": "emb", "k": 1, "filter": { "match_none": {} },
+              "query_source": { "from": "docs", "size": 4 }, "knn_settings": [{ "num_candidates": 4 }] }"""));
+        assertThat(empty.getMessage(), containsString("matching the [filter] query"));
     }
 
     public void testOmittedBaselineIsBoundedAndIndexInfoIsReported() throws IOException {

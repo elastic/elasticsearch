@@ -43,9 +43,8 @@ final class KnnEvalSearches {
             // a seeded random_score needs a field; _seq_no is unique per shard document
             randomScore.seed(sample.getSeed()).setField(SeqNoFieldMapper.NAME);
         }
-        SearchSourceBuilder source = new SearchSourceBuilder().query(
-            QueryBuilders.functionScoreQuery(QueryBuilders.existsQuery(spec.getField()), randomScore)
-        )
+        QueryBuilder documents = filtered(spec, QueryBuilders.existsQuery(spec.getField()));
+        SearchSourceBuilder source = new SearchSourceBuilder().query(QueryBuilders.functionScoreQuery(documents, randomScore))
             .size(sample.getSize())
             .fetchSource(false)
             .fetchField(new FieldAndFormat(spec.getField(), "array", null))
@@ -54,7 +53,7 @@ final class KnnEvalSearches {
     }
 
     static SearchRequest buildVectorCountRequest(KnnEvalSpec spec, BytesReference pointInTimeId) {
-        SearchSourceBuilder source = new SearchSourceBuilder().query(QueryBuilders.existsQuery(spec.getField()))
+        SearchSourceBuilder source = new SearchSourceBuilder().query(filtered(spec, QueryBuilders.existsQuery(spec.getField())))
             .size(0)
             .trackTotalHits(true)
             .fetchSource(false)
@@ -140,6 +139,9 @@ final class KnnEvalSearches {
             .rescoreVectorBuilder(
                 knnSettings.getRescoreOversample() == null ? null : new RescoreVectorBuilder(knnSettings.getRescoreOversample())
             );
+        if (spec.getFilter() != null) {
+            knnSearch.addFilterQueries(List.of(spec.getFilter()));
+        }
         // knn section, not the knn query: only the dfs path records vector_operations_count, hence profile(true)
         // build(size) applies the query form's 1.5 * k num_candidates default
         SearchSourceBuilder source = new SearchSourceBuilder().knnSearch(List.of(knnSearch.build(searchSize)))
@@ -157,6 +159,10 @@ final class KnnEvalSearches {
 
     /** Brute-force full-precision query, even if the mapping disables rescoring. */
     private static QueryBuilder exactQuery(KnnEvalSpec spec, KnnEvalQuery query) {
-        return new ExactKnnQueryBuilder(query.getQueryVector(), spec.getField(), null, EXACT_SCORING_OVERSAMPLE);
+        return filtered(spec, new ExactKnnQueryBuilder(query.getQueryVector(), spec.getField(), null, EXACT_SCORING_OVERSAMPLE));
+    }
+
+    private static QueryBuilder filtered(KnnEvalSpec spec, QueryBuilder query) {
+        return spec.getFilter() == null ? query : QueryBuilders.boolQuery().must(query).filter(spec.getFilter());
     }
 }

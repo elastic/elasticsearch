@@ -9,16 +9,10 @@
 
 package org.elasticsearch.index.mapper;
 
-import org.apache.lucene.analysis.TokenStream;
 import org.apache.lucene.document.Field;
 import org.apache.lucene.document.StringField;
-import org.apache.lucene.document.column.Column;
-import org.apache.lucene.document.column.ObjectTupleCursor;
-import org.apache.lucene.document.column.TokenStreamColumn;
 import org.apache.lucene.index.IndexableField;
-import org.apache.lucene.search.DocIdSetIterator;
 import org.apache.lucene.util.BytesRef;
-import org.apache.lucene.util.FixedBitSet;
 import org.elasticsearch.cluster.routing.IndexRouting;
 import org.elasticsearch.cluster.routing.RoutingHashBuilder;
 import org.elasticsearch.common.Strings;
@@ -29,16 +23,10 @@ import org.elasticsearch.escf.EscfLongColumn;
 import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.fielddata.FieldDataContext;
 import org.elasticsearch.index.fielddata.IndexFieldData;
-import org.elasticsearch.sourcebatch.CompactedColumns;
-import org.elasticsearch.sourcebatch.LuceneColumn;
 import org.elasticsearch.sourcebatch.MappedColumns;
 
-import java.util.List;
 import java.util.Locale;
-import java.util.Objects;
 import java.util.Set;
-
-import static org.elasticsearch.escf.EscfColumn.windowValidity;
 
 /**
  * A mapper for the {@code _id} field that builds the {@code _id} from the
@@ -398,109 +386,11 @@ public class TsidExtractingIdFieldMapper extends IdFieldMapper {
             // a BinaryColumn (DV) and a TokenStreamColumn (empty token streams, no actual terms).
             // The row-oriented fallback path (rowFieldCursor) emits a SyntheticIdField which handles both aspects.
             context.addColumn(MappedColumns.binaryDvOnlyColumn(derivedUids, SyntheticIdField.NAME, SyntheticIdField.COLUMNAR_DV_ONLY_TYPE));
-            context.addColumn(new SyntheticIdTokenStreamColumn(derivedUids, 0, docCount));
+            context.addColumn(
+                new IdTokenStreamColumn(derivedUids, 0, docCount, SyntheticIdField.COLUMNAR_INDEXED_TYPE, SyntheticIdField::new)
+            );
         } else {
             context.addColumn(MappedColumns.binaryColumn(derivedUids, NAME, StringField.TYPE_STORED));
-        }
-    }
-
-    /**
-     * Inverted-index-only column for the synthetic {@code _id} in the columnar batch path. Provides an empty
-     * {@link TokenStream} per document so the field is indexed with {@code IndexOptions.DOCS} but produces zero
-     * terms — matching what {@link SyntheticIdField#tokenStream} does on the row path. Binary doc values are
-     * handled by the companion {@code binaryDvOnlyColumn}. In the row-oriented fallback path, this column
-     * emits a full {@link SyntheticIdField} (which covers both binary DV and the empty-token inverted index).
-     */
-    private static final class SyntheticIdTokenStreamColumn extends TokenStreamColumn implements LuceneColumn {
-
-        private final BytesRef[] uids;
-        private final int from;
-        private final int count;
-        private final FixedBitSet filter;
-
-        SyntheticIdTokenStreamColumn(BytesRef[] uids, int from, int count) {
-            this(uids, from, count, null);
-        }
-
-        private SyntheticIdTokenStreamColumn(BytesRef[] uids, int from, int count, FixedBitSet filter) {
-            super(SyntheticIdField.NAME, SyntheticIdField.COLUMNAR_INDEXED_TYPE, filter != null ? Density.SPARSE : Density.DENSE);
-            this.uids = uids;
-            this.from = from;
-            this.count = count;
-            this.filter = filter;
-        }
-
-        @Override
-        public LuceneColumn withFilter(FixedBitSet newFilter) {
-            assert newFilter == null || newFilter.length() == count;
-            return new SyntheticIdTokenStreamColumn(uids, from, count, LuceneColumn.singleFilter(filter, newFilter));
-        }
-
-        @Override
-        public LuceneColumn slice(int from, int count) {
-            Objects.checkFromIndexSize(from, count, this.count);
-            return new SyntheticIdTokenStreamColumn(uids, this.from + from, count, windowValidity(filter, from, count));
-        }
-
-        @Override
-        public Column toLuceneColumn() {
-            return this;
-        }
-
-        @Override
-        public Column toLuceneColumn(int[] compactedDocIds) {
-            return CompactedColumns.of(this, compactedDocIds);
-        }
-
-        @Override
-        public ObjectTupleCursor<TokenStream> tuples() {
-            return new ObjectTupleCursor<>() {
-                private int doc = -1;
-                private final SyntheticIdField.EmptyTokenStream ts = new SyntheticIdField.EmptyTokenStream();
-
-                @Override
-                public int nextDoc() {
-                    ++doc;
-                    if (filter != null) {
-                        while (doc < count && filter.get(doc) == false) {
-                            ++doc;
-                        }
-                    }
-                    return doc < count ? doc : DocIdSetIterator.NO_MORE_DOCS;
-                }
-
-                @Override
-                public TokenStream value() {
-                    return ts;
-                }
-            };
-        }
-
-        @Override
-        public LuceneColumn.RowFieldCursor rowFieldCursor() {
-            return new LuceneColumn.RowFieldCursor() {
-                private int srcIdx = from - 1;
-                private SyntheticIdField field = null;
-
-                @Override
-                public int nextDoc() {
-                    srcIdx++;
-                    while (srcIdx < from + count && (uids[srcIdx] == null || (filter != null && filter.get(srcIdx - from) == false))) {
-                        srcIdx++;
-                    }
-                    return srcIdx < from + count ? srcIdx - from : DocIdSetIterator.NO_MORE_DOCS;
-                }
-
-                @Override
-                public void appendCurrentFields(List<? super IndexableField> out) {
-                    if (field == null) {
-                        field = new SyntheticIdField(uids[srcIdx]);
-                    } else {
-                        field.setBytesValue(uids[srcIdx]);
-                    }
-                    out.add(field);
-                }
-            };
         }
     }
 

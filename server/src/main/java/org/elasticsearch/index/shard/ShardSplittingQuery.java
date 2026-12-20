@@ -8,6 +8,7 @@
  */
 package org.elasticsearch.index.shard;
 
+import org.apache.lucene.codecs.perfield.PerFieldPostingsFormat;
 import org.apache.lucene.index.BinaryDocValues;
 import org.apache.lucene.index.DocValuesSkipper;
 import org.apache.lucene.index.DocValuesType;
@@ -43,6 +44,7 @@ import org.elasticsearch.core.Predicates;
 import org.elasticsearch.index.Index;
 import org.elasticsearch.index.IndexVersion;
 import org.elasticsearch.index.cache.bitset.BitsetFilterCache;
+import org.elasticsearch.index.codec.columnar.ColumnarIdPostingsFormat;
 import org.elasticsearch.index.mapper.IdFieldMapper;
 import org.elasticsearch.index.mapper.RoutingFieldMapper;
 import org.elasticsearch.index.mapper.Uid;
@@ -260,6 +262,20 @@ public final class ShardSplittingQuery extends Query {
     }
 
     static void findSplitDocsBasedOnId(Predicate<BytesRef> includeInShard, LeafReader leafReader, IntConsumer consumer) throws IOException {
+        final FieldInfo idInfo = leafReader.getFieldInfos().fieldInfo(IdFieldMapper.NAME);
+        if (idInfo != null
+            && ColumnarIdPostingsFormat.FORMAT_NAME.equals(idInfo.getAttribute(PerFieldPostingsFormat.PER_FIELD_FORMAT_KEY))) {
+            // The ids have no terms to walk, so read them from the doc values, which every document holds, nested ones included.
+            final BinaryDocValues ids = leafReader.getBinaryDocValues(IdFieldMapper.NAME);
+            if (ids != null) {
+                for (int doc = ids.nextDoc(); doc != DocIdSetIterator.NO_MORE_DOCS; doc = ids.nextDoc()) {
+                    if (includeInShard.test(ids.binaryValue()) == false) {
+                        consumer.accept(doc);
+                    }
+                }
+            }
+            return;
+        }
         Terms terms = leafReader.terms(IdFieldMapper.NAME);
         consumeLocalDocIds(includeInShard, consumer, terms);
     }

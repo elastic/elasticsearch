@@ -14,6 +14,7 @@ import org.apache.lucene.index.DocValuesType;
 import org.apache.lucene.index.FieldInfo;
 import org.apache.lucene.index.IndexWriter;
 import org.apache.lucene.index.LeafReaderContext;
+import org.apache.lucene.index.SegmentReader;
 import org.apache.lucene.store.IOContext;
 import org.apache.lucene.store.IndexInput;
 import org.elasticsearch.action.bulk.BulkRequestBuilder;
@@ -32,10 +33,12 @@ import org.elasticsearch.index.IndexVersions;
 import org.elasticsearch.index.codec.PerFieldFormatSupplier;
 import org.elasticsearch.index.engine.Engine;
 import org.elasticsearch.index.mapper.ColumnarNullPolicy;
+import org.elasticsearch.index.mapper.IdFieldMapper;
 import org.elasticsearch.index.query.QueryBuilder;
 import org.elasticsearch.index.query.QueryBuilders;
 import org.elasticsearch.index.shard.IndexShard;
 import org.elasticsearch.indices.IndicesService;
+import org.elasticsearch.lucene.store.DocValuesDiskUsage;
 import org.elasticsearch.search.collapse.CollapseBuilder;
 import org.elasticsearch.search.sort.SortOrder;
 import org.elasticsearch.test.ESSingleNodeTestCase;
@@ -697,10 +700,16 @@ public class ColumnarKeywordCodecTests extends ESSingleNodeTestCase {
         long bytes = 0;
         try (Engine.Searcher searcher = shard.acquireSearcher("test")) {
             for (LeafReaderContext leaf : searcher.getLeafContexts()) {
-                for (String file : Lucene.segmentReader(leaf.reader()).getSegmentInfo().files()) {
+                final SegmentReader segment = Lucene.segmentReader(leaf.reader());
+                for (String file : segment.getSegmentInfo().files()) {
                     if (file.endsWith(".cns")) {
                         bytes += shard.store().directory().fileLength(file);
                     }
+                }
+                // The filters of _id depend on its chunks and order, not on the field under test.
+                final FieldInfo idInfo = segment.getFieldInfos().fieldInfo(IdFieldMapper.NAME);
+                if (idInfo != null && segment.getDocValuesReader() instanceof DocValuesDiskUsage usage) {
+                    bytes -= usage.bloomFilterBytes(idInfo);
                 }
             }
         }

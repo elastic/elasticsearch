@@ -40,8 +40,6 @@ import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.Supplier;
 
-import static org.elasticsearch.index.mapper.IdFieldMapper.standardIdField;
-
 /**
  * Context used when parsing incoming documents. Holds everything that is needed to parse a document as well as
  * the lucene data structures and mappings to be dynamically created as the outcome of parsing a document.
@@ -1000,7 +998,7 @@ public abstract class DocumentParserContext {
         if (identityTerm != null) {
             // Store the identity term as an indexed field so IndexWriter#deleteDocuments(term) removes the child when the
             // root is deleted. It must match the engine uid: a slice index scopes that by (id, slice), not the plain id.
-            doc.add(standardIdField(identityTerm, Field.Store.NO));
+            doc.add(idFieldMapper.nestedIdentityField(identityTerm));
         } else if (indexSettings().getMode().isTsdb()) {
             // For time series indices, the _id is generated from the _tsid, which in turn is generated from the values of the configured
             // routing fields. At this point in document parsing, we can't guarantee that we've parsed all the routing fields yet, so the

@@ -216,6 +216,10 @@ final class PerThreadIDVersionAndSeqNoLookup {
             : "context's reader is not the same as the reader class was initialized on.";
 
         final Bits liveDocs = context.reader().getLiveDocs();
+        if (termsEnum.preferSeekExact()) {
+            // The terms cannot be walked in order, so each uid is its own seek.
+            return batchLookupVersionBySeekExact(context, sortedUids, loadSeqNo, results, liveDocs);
+        }
         int resolved = 0;
         // currentTerm tracks where the TermsEnum is positioned after a NOT_FOUND seek, allowing
         // subsequent UIDs that fall before it to be skipped without issuing another seek.
@@ -270,6 +274,34 @@ final class PerThreadIDVersionAndSeqNoLookup {
             }
         }
 
+        return resolved;
+    }
+
+    /** {@link #batchLookupVersion} for terms that are only seekable by exact match, such as the {@code _id} of a columnar index. */
+    private int batchLookupVersionBySeekExact(
+        LeafReaderContext context,
+        BytesRef[] uids,
+        boolean[] loadSeqNo,
+        DocIdAndVersion[] results,
+        Bits liveDocs
+    ) throws IOException {
+        int resolved = 0;
+        for (int i = 0; i < uids.length; i++) {
+            if (results[i] != null || termsEnum.seekExact(uids[i]) == false) {
+                continue;
+            }
+            final int docID = scanLiveDoc(liveDocs);
+            if (docID != DocIdSetIterator.NO_MORE_DOCS) {
+                final boolean ls = loadSeqNo[i];
+                final long seqNo = ls ? readNumericDocValues(context.reader(), SeqNoFieldMapper.NAME, docID) : UNASSIGNED_SEQ_NO;
+                final long term = ls
+                    ? readNumericDocValues(context.reader(), SeqNoFieldMapper.PRIMARY_TERM_NAME, docID)
+                    : UNASSIGNED_PRIMARY_TERM;
+                final long version = readNumericDocValues(context.reader(), VersionFieldMapper.NAME, docID);
+                results[i] = new DocIdAndVersion(docID, version, seqNo, term, context.reader(), context.docBase);
+                resolved++;
+            }
+        }
         return resolved;
     }
 

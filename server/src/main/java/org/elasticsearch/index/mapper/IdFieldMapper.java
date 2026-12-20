@@ -55,7 +55,10 @@ public abstract class IdFieldMapper extends MetadataFieldMapper {
             );
         } else {
             boolean useColumnarIdByDefault = mappingParserContext.getIndexSettings().isUseColumnarIdByDefault();
-            return new ProvidedIdFieldMapper.Builder(useColumnarIdByDefault);
+            return new ProvidedIdFieldMapper.Builder(
+                useColumnarIdByDefault,
+                mappingParserContext.getIndexSettings().useColumnarIdBloomFilter()
+            );
         }
     }) {
 
@@ -166,6 +169,11 @@ public abstract class IdFieldMapper extends MetadataFieldMapper {
     BytesRef nestedIdentityTerm(DocumentParserContext context) {
         String id = context.id();
         return id == null ? null : Uid.encodeId(id);
+    }
+
+    /** The field that carries {@link #nestedIdentityTerm} on a nested document. */
+    Field nestedIdentityField(BytesRef identityTerm) {
+        return standardIdField(identityTerm, Field.Store.NO);
     }
 
     /**

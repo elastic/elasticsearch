@@ -86,12 +86,16 @@ public class PositionToXContentFilteredTests extends ESTestCase {
         assertThat(valuesOf(unrenderable(DataType.SOURCE), Set.of(), Set.of("values")), equalTo("{\"columns\":[\"c\"]}"));
     }
 
-    /** The control: the same value, with no filter that drops it, is rendered, and so fails. */
-    public void testTheSameValueIsRenderedWhenTheFilterKeepsIt() {
+    /** The control: the same value, with no filter that drops it, is rendered, and so fails, except for SOURCE (see below). */
+    public void testTheSameValueIsRenderedWhenTheFilterKeepsIt() throws IOException {
         for (DataType type : new DataType[] { DataType.FLATTENED, DataType.SOURCE }) {
             PositionToXContent value = unrenderable(type);
-            if (type == DataType.FLATTENED) {
-                // Unfiltered, a _source value of JSON is copied raw, without being parsed, so it does not fail.
+            if (type == DataType.SOURCE) {
+                // Unfiltered, BROKEN_JSON is sniffed as JSON and copied raw via rawValue, without being parsed or validated, so it
+                // renders instead of failing. Asserting its exact output here makes a later change that returns null or throws
+                // instead visible.
+                assertThat(valuesOf(value, Set.of(), Set.of()), equalTo("{\"columns\":[\"c\"],\"values\":[[{{{{]]}"));
+            } else {
                 expectThrows(Exception.class, () -> valuesOf(value, Set.of(), Set.of()));
             }
             expectThrows(Exception.class, () -> valuesOf(value, Set.of("values"), Set.of()));

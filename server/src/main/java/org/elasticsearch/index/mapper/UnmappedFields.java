@@ -16,6 +16,8 @@ import org.apache.lucene.util.IOFunction;
 import org.apache.lucene.util.UnicodeUtil;
 import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.bytes.BytesReference;
+import org.elasticsearch.common.compress.CompressorFactory;
+import org.elasticsearch.common.compress.NotXContentException;
 import org.elasticsearch.common.xcontent.XContentHelper;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Releasable;
@@ -911,9 +913,20 @@ public final class UnmappedFields {
             BytesReference sourceBytes = source.internalSourceRef();
             XContentType sourceType = source.sourceContentType();
             if (sourceType == null) {
-                // A format cannot be told from the bytes, e.g. YAML stored without its leading "---": there is nothing to walk, as
-                // when _source is disabled. Failing here would fail the whole request on that one document.
-                return new Found(null, Map.of());
+                // sourceContentType() sniffs without decompressing, so this is also null for a legacy deflate-compressed _source,
+                // which can still be walked once uncompressed. Try that before giving up.
+                try {
+                    sourceBytes = CompressorFactory.uncompressIfNeeded(sourceBytes);
+                    sourceType = XContentHelper.xContentType(sourceBytes);
+                } catch (NotXContentException e) {
+                    sourceType = null;
+                }
+                if (sourceType == null) {
+                    // Genuinely not recognisable as xcontent even after decompression, e.g. YAML stored without its leading "---":
+                    // there is nothing to walk, as when _source is disabled. Failing here would fail the whole request on that one
+                    // document.
+                    return new Found(null, Map.of());
+                }
             }
             // Covers the JSON that is built and, up to the allowance below, the values held to build it. Neither is bounded by the
             // serialized size: a short value costs many times what it takes there, and the JSON spells each leaf as its full path, so

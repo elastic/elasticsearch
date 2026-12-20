@@ -38,6 +38,14 @@ public class ValueConversionsTests extends ESTestCase {
         assertEquals("{\"foo\": 42}", bytes2.utf8ToString());
     }
 
+    public void testUndetectableSourceToJsonIsNull() {
+        // YAML stored without its leading "---" cannot be told apart from plain text.
+        BytesRef bytes = new BytesRef("a: 1\nb:\n  - x\n");
+
+        BytesRef scratch = new BytesRef();
+        assertNull(ValueConversions.sourceToJson(bytes, scratch));
+    }
+
     public void testCborSourceToJson() throws Exception {
         XContentBuilder builder = XContentFactory.cborBuilder();
         builder.startObject();

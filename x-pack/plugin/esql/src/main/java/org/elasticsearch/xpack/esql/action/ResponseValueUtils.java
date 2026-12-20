@@ -10,6 +10,7 @@ package org.elasticsearch.xpack.esql.action;
 import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.common.bytes.BytesArray;
 import org.elasticsearch.common.collect.Iterators;
+import org.elasticsearch.common.compress.NotXContentException;
 import org.elasticsearch.common.xcontent.XContentHelper;
 import org.elasticsearch.compute.data.AggregateMetricDoubleBlock;
 import org.elasticsearch.compute.data.Block;
@@ -200,6 +201,9 @@ public final class ResponseValueUtils {
                         parser.nextToken();
                         return parser.mapOrdered();
                     }
+                } catch (NotXContentException e) {
+                    // Not recognisable as xcontent even after attempting decompression, e.g. YAML stored without its leading "---".
+                    return null;
                 } catch (IOException e) {
                     throw new UncheckedIOException(e);
                 }

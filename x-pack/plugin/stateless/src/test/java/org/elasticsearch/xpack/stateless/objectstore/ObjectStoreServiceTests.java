@@ -61,6 +61,7 @@ import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.env.Environment;
 import org.elasticsearch.env.NodeEnvironment;
 import org.elasticsearch.env.TestEnvironment;
+import org.elasticsearch.features.FeatureService;
 import org.elasticsearch.index.Index;
 import org.elasticsearch.index.engine.Engine;
 import org.elasticsearch.index.shard.ShardId;
@@ -873,7 +874,7 @@ public class ObjectStoreServiceTests extends ESTestCase {
                         } else {
                             return createFsRepository(xContentRegistry, projectId, metadata);
                         }
-                    }), Map.of(), threadPool, client, List.of());
+                    }), Map.of(), threadPool, client, List.of(), new FeatureService(List.of()));
                 }
             }
         ) {

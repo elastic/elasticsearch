@@ -26,6 +26,7 @@ import org.elasticsearch.common.unit.ByteSizeUnit;
 import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.common.util.MockBigArrays;
 import org.elasticsearch.env.Environment;
+import org.elasticsearch.features.FeatureService;
 import org.elasticsearch.indices.recovery.RecoverySettings;
 import org.elasticsearch.repositories.InvalidRepository;
 import org.elasticsearch.repositories.RepositoriesMetrics;
@@ -80,7 +81,8 @@ public class AzureRepositorySettingsTests extends ESTestCase {
             Map.of(),
             repositoryServiceThreadPool,
             client,
-            List.of()
+            List.of(),
+            new FeatureService(List.of())
         );
         repositoryServiceClusterService.start();
         repositoriesService.start();

@@ -15,6 +15,7 @@ import org.elasticsearch.common.settings.ClusterSettings;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.MockBigArrays;
 import org.elasticsearch.env.Environment;
+import org.elasticsearch.features.FeatureService;
 import org.elasticsearch.indices.recovery.RecoverySettings;
 import org.elasticsearch.plugins.RepositoryPlugin;
 import org.elasticsearch.plugins.internal.ShardGenerationSizeListener;
@@ -103,7 +104,8 @@ public class RepositoriesModuleTests extends ESTestCase {
             contentRegistry,
             recoverySettings,
             TelemetryProvider.NOOP,
-            ShardGenerationSizeListener.NOOP
+            ShardGenerationSizeListener.NOOP,
+            new FeatureService(List.of())
         );
     }
 
@@ -143,7 +145,8 @@ public class RepositoriesModuleTests extends ESTestCase {
                 contentRegistry,
                 recoverySettings,
                 TelemetryProvider.NOOP,
-                ShardGenerationSizeListener.NOOP
+                ShardGenerationSizeListener.NOOP,
+                new FeatureService(List.of())
             )
         );
 
@@ -170,7 +173,8 @@ public class RepositoriesModuleTests extends ESTestCase {
                 contentRegistry,
                 recoverySettings,
                 TelemetryProvider.NOOP,
-                ShardGenerationSizeListener.NOOP
+                ShardGenerationSizeListener.NOOP,
+                new FeatureService(List.of())
             )
         );
 
@@ -205,7 +209,8 @@ public class RepositoriesModuleTests extends ESTestCase {
                 contentRegistry,
                 recoverySettings,
                 TelemetryProvider.NOOP,
-                ShardGenerationSizeListener.NOOP
+                ShardGenerationSizeListener.NOOP,
+                new FeatureService(List.of())
             )
         );
 

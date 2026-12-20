@@ -20,6 +20,7 @@ import org.elasticsearch.cluster.project.TestProjectResolvers;
 import org.elasticsearch.cluster.service.ClusterService;
 import org.elasticsearch.common.transport.TransportAddress;
 import org.elasticsearch.common.unit.ByteSizeValue;
+import org.elasticsearch.features.FeatureService;
 import org.elasticsearch.index.IndexVersion;
 import org.elasticsearch.index.shard.ShardId;
 import org.elasticsearch.repositories.IndexId;
@@ -74,7 +75,8 @@ public class TransportSnapshotsStatusActionTests extends ESTestCase {
             Map.of(),
             threadPool,
             nodeClient,
-            List.of()
+            List.of(),
+            new FeatureService(List.of())
         );
         action = new TransportSnapshotsStatusAction(
             transportService,

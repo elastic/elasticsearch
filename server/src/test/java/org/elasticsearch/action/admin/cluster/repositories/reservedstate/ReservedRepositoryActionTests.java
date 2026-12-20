@@ -19,6 +19,7 @@ import org.elasticsearch.cluster.metadata.RepositoryMetadata;
 import org.elasticsearch.cluster.service.ClusterService;
 import org.elasticsearch.common.settings.ClusterSettings;
 import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.features.FeatureService;
 import org.elasticsearch.repositories.RepositoriesService;
 import org.elasticsearch.repositories.Repository;
 import org.elasticsearch.repositories.RepositoryException;
@@ -31,6 +32,7 @@ import org.elasticsearch.xcontent.XContentParserConfiguration;
 import org.elasticsearch.xcontent.XContentType;
 
 import java.util.Collections;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
@@ -157,7 +159,8 @@ public class ReservedRepositoryActionTests extends ESTestCase {
                 Map.of("fs", fsFactory),
                 threadPool,
                 mock(NodeClient.class),
-                null
+                null,
+                new FeatureService(List.of())
             )
         );
 

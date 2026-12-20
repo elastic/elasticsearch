@@ -37,12 +37,17 @@ final class BloomSkipWriter implements PlainSkipKind.Writer {
     private final int bitsPerValue;
     private final boolean escapes;
     private final MembershipFilterBuilder segment;
+    private final IntervalSkipWriter intervals;
     private final BytesRefBuilder previous = new BytesRefBuilder();
     private long[] hashes = new long[256];
     private int hashCount;
     private IndexOutput directoryOutput;
     private IndexOutput filtersOutput;
     private IndexOutput groupsOutput;
+    private IndexOutput lightOutput;
+    private String lightName;
+    private long lightLength;
+    private long[] lightOffsets = new long[16];
     private String groupsName;
     private long[] groupHashes = new long[256];
     private int groupHashCount;
@@ -87,6 +92,7 @@ final class BloomSkipWriter implements PlainSkipKind.Writer {
                 numValues
             )
             : null;
+        this.intervals = segment == null ? null : new IntervalSkipWriter();
     }
 
     @Override
@@ -110,6 +116,9 @@ final class BloomSkipWriter implements PlainSkipKind.Writer {
             }
             lastHash = Hash64.ofBytes(value);
             lastAdded = false;
+            if (intervals != null) {
+                intervals.setLast(value);
+            }
             if (ordered && escapes == false) {
                 trackOrder(value);
             }
@@ -119,6 +128,7 @@ final class BloomSkipWriter implements PlainSkipKind.Writer {
             addHash(lastHash);
             if (segment != null) {
                 segment.add(lastHash);
+                intervals.addLast();
             }
             lastAdded = true;
         }
@@ -146,6 +156,20 @@ final class BloomSkipWriter implements PlainSkipKind.Writer {
             }
             flush();
             flushGroup();
+            if (intervals != null) {
+                final long total = filtersLength + groupsLength + segment.filterBytes();
+                StringColumnMetadata.Plain.Skipper skipper = intervals.finishIfWorthwhile(total, skipIndex);
+                if (skipper != null) {
+                    return skipper;
+                }
+                if (lightOutput != null) {
+                    final long alongside = (long) (written + 1) * Long.BYTES + lightLength;
+                    skipper = intervals.finishIfWorthwhileWithFilters(total, alongside, skipIndex, this::appendLightFilters);
+                    if (skipper != null) {
+                        return skipper;
+                    }
+                }
+            }
             final IndexOutput groupsStaged = groupsOutput;
             groupsOutput = null;
             IOUtils.close(groupsStaged);
@@ -191,9 +215,15 @@ final class BloomSkipWriter implements PlainSkipKind.Writer {
         filtersOutput = null;
         final IndexOutput groupsStaged = groupsOutput;
         groupsOutput = null;
+        final IndexOutput lightStaged = lightOutput;
+        lightOutput = null;
         try {
-            IOUtils.close(directoryStaged, filtersStaged, groupsStaged);
+            IOUtils.close(directoryStaged, filtersStaged, groupsStaged, lightStaged);
         } finally {
+            if (lightName != null) {
+                IOUtils.deleteFilesIgnoringExceptions(directory, lightName);
+                lightName = null;
+            }
             if (groupsName != null) {
                 IOUtils.deleteFilesIgnoringExceptions(directory, groupsName);
                 groupsName = null;
@@ -208,6 +238,21 @@ final class BloomSkipWriter implements PlainSkipKind.Writer {
             directoryName = null;
             filtersName = null;
         }
+    }
+
+    /** Appends the offsets and the small filters of the entries, and returns the bytes they take. */
+    private long appendLightFilters(IndexOutput skipIndex) throws IOException {
+        final IndexOutput staged = lightOutput;
+        lightOutput = null;
+        IOUtils.close(staged);
+        lightOffsets = Arrays.copyOf(lightOffsets, written + 1);
+        lightOffsets[written] = lightLength;
+        for (int i = 0; i <= written; i++) {
+            skipIndex.writeLong(lightOffsets[i]);
+        }
+        append(lightName, skipIndex);
+        lightName = null;
+        return (long) (written + 1) * Long.BYTES + lightLength;
     }
 
     private void append(String staged, IndexOutput skipIndex) throws IOException {
@@ -281,6 +326,25 @@ final class BloomSkipWriter implements PlainSkipKind.Writer {
         groupEntries = 0;
     }
 
+    /** Writes the small filter of the entry that ends, which goes with its intervals where they alone rule out too little. */
+    private void writeLightFilter(int distinct) throws IOException {
+        if (lightOutput == null) {
+            lightOutput = directory.createTempOutput(dataName, "columnar-plain-membership-light", context);
+            lightName = lightOutput.getName();
+        }
+        final int bytes = MembershipFilterBuilder.filterBytes(distinct, IntervalSkip.LIGHT_BITS);
+        final MembershipFilterBuilder filter = new MembershipFilterBuilder(bytes, distinct);
+        for (int i = 0; i < distinct; i++) {
+            filter.add(hashes[i]);
+        }
+        if (written == lightOffsets.length) {
+            lightOffsets = Arrays.copyOf(lightOffsets, written * 2);
+        }
+        lightOffsets[written] = lightLength;
+        filter.writeTo(lightOutput);
+        lightLength += bytes;
+    }
+
     /**
      * Writes the entry that ends, with a filter for its distinct values. The filter size is known only now, so the directory
      * cannot go first in the skip index without staging both.
@@ -313,6 +377,12 @@ final class BloomSkipWriter implements PlainSkipKind.Writer {
             if (++groupEntries == BloomSkip.GROUP_SIZE) {
                 flushGroup();
             }
+        }
+        if (intervals != null) {
+            if (intervals.active()) {
+                writeLightFilter(distinct);
+            }
+            intervals.endEntry(pendingSlot, pendingDoc, filtersLength);
         }
         directoryOutput.writeLong(pendingSlot);
         directoryOutput.writeInt(pendingDoc);

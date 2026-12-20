@@ -207,6 +207,9 @@ public sealed interface StringColumnMetadata extends ColumnMetadata permits Stri
                 if (BloomSkip.isBloom(kind)) {
                     return (long) BloomSkip.ENTRY_BYTES * entryCount + payloadLength;
                 }
+                if (IntervalSkip.isIntervals(kind)) {
+                    return (long) IntervalSkip.ENTRY_BYTES * entryCount + payloadLength;
+                }
                 return SortedSeparatorsSkip.HEADER_BYTES + (long) SortedSeparatorsSkip.ENTRY_BYTES * entryCount + payloadLength;
             }
 

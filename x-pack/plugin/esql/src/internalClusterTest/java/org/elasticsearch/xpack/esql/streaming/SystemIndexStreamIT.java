@@ -629,6 +629,51 @@ public class SystemIndexStreamIT extends AbstractEsqlIntegTestCase {
         assertThat(readMetadata(streamId), equalTo(started));
     }
 
+    public void testNoFinalStatusIsStoredWhenABulkFailsAfterTheStreamEnded() {
+        AtomicInteger finalStatusUpdates = new AtomicInteger();
+        PlainActionFuture<Runnable> heldBulk = new PlainActionFuture<>();
+        // holds the bulk of the started metadata, so the test fails it after the stream ended, and counts the updates of the final status
+        Client holdingTheBulk = new FilterClient(client()) {
+            @Override
+            protected <Request extends ActionRequest, Response extends ActionResponse> void doExecute(
+                ActionType<Response> action,
+                Request request,
+                ActionListener<Response> listener
+            ) {
+                if (request instanceof UpdateRequest) {
+                    finalStatusUpdates.incrementAndGet();
+                    super.doExecute(action, request, listener);
+                } else if (request instanceof BulkRequest) {
+                    heldBulk.onResponse(() -> listener.onFailure(new RuntimeException("simulated")));
+                } else {
+                    super.doExecute(action, request, listener);
+                }
+            }
+        };
+        List<Exception> failures = Collections.synchronizedList(new ArrayList<>());
+        var writer = newWriter(holdingTheBulk, TransportVersion.current(), failures::add);
+        writer.createStarted(
+            StreamId.newStreamId(new TaskId(randomIdentifier(), randomNonNegativeLong())),
+            Instant.ofEpochMilli(System.currentTimeMillis()).plusSeconds(randomIntBetween(30, 3600)),
+            randomZone(),
+            List.of(),
+            Map.of(),
+            List.of()
+        );
+        Runnable failTheBulk = safeGet(heldBulk);
+
+        var finished = new SubscribableListener<Void>();
+        writer.onFinished(finished);
+        writer.markComplete(false, 10);
+        assertFalse("the bulk of the started metadata is still in flight", finished.isDone());
+
+        failTheBulk.run();
+        Exception failure = safeAwaitFailure(Void.class, finished::addListener);
+        assertThat(failure.getMessage(), equalTo("simulated"));
+        assertThat("the failure is reported once", failures, contains(failure));
+        assertThat("a failed writer sends no final status", finalStatusUpdates.get(), equalTo(0));
+    }
+
     public void testPagesCanBeSearchedOnceTheWriterIsFinished() throws Exception {
         TransportVersion version = TransportVersion.current();
         var writer = newWriter(version);

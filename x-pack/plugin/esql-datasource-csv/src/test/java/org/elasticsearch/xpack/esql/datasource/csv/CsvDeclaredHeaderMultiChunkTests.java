@@ -7,6 +7,7 @@
 
 package org.elasticsearch.xpack.esql.datasource.csv;
 
+import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.common.breaker.CircuitBreakingException;
 import org.elasticsearch.common.breaker.NoopCircuitBreaker;
@@ -19,17 +20,16 @@ import org.elasticsearch.compute.data.LongBlock;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.operator.CloseableIterator;
 import org.elasticsearch.test.ESTestCase;
-import org.elasticsearch.xpack.esql.core.expression.Attribute;
-import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
-import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.datasources.ExternalReadCounters;
 import org.elasticsearch.xpack.esql.datasources.ExternalSourceSettings;
 import org.elasticsearch.xpack.esql.datasources.ParallelParsingCoordinator;
 import org.elasticsearch.xpack.esql.datasources.StreamingParallelParsingCoordinator;
 import org.elasticsearch.xpack.esql.datasources.spi.AbstractTestStorageObject;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.ErrorPolicy;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalSourceMetrics;
+import org.elasticsearch.xpack.esql.datasources.spi.FormatReadContext;
 import org.elasticsearch.xpack.esql.datasources.spi.SegmentableFormatReader;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageObject;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
@@ -48,6 +48,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicInteger;
 
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.datasetColumn;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.greaterThan;
 
@@ -93,10 +94,7 @@ public class CsvDeclaredHeaderMultiChunkTests extends ESTestCase {
             csv.append('\n');
             rows++;
         }
-        List<Attribute> declared = List.of(
-            new ReferenceAttribute(Source.EMPTY, null, "c1100", DataType.LONG),
-            new ReferenceAttribute(Source.EMPTY, null, "c5", DataType.LONG)
-        );
+        List<DatasetField> declared = List.of(datasetColumn("c1100", DataType.LONG, false), datasetColumn("c5", DataType.LONG, false));
         CsvFormatReader reader = (CsvFormatReader) new CsvFormatReader(blockFactory).withConfig(Map.of("header_row", true))
             .withDeclaredProvenanceBinding(true)
             .withSchema(declared);
@@ -120,6 +118,7 @@ public class CsvDeclaredHeaderMultiChunkTests extends ESTestCase {
                 null,
                 -1L,
                 StripeColumnScope.PROJECTED,
+                FormatReadContext.DEFAULT_MAX_EXTREMUM_BYTES,
                 StreamingParallelParsingCoordinator.WarningSinks.NONE
             )
         ) {
@@ -179,7 +178,7 @@ public class CsvDeclaredHeaderMultiChunkTests extends ESTestCase {
             }
         };
         BlockFactory charged = new BlockFactory(breaker, BigArrays.NON_RECYCLING_INSTANCE);
-        List<Attribute> declared = List.of(new ReferenceAttribute(Source.EMPTY, null, "c4000", DataType.LONG));
+        List<DatasetField> declared = List.of(datasetColumn("c4000", DataType.LONG, false));
         CsvFormatReader reader = (CsvFormatReader) new CsvFormatReader(charged).withConfig(Map.of("header_row", true))
             .withDeclaredProvenanceBinding(true)
             .withSchema(declared);
@@ -202,6 +201,7 @@ public class CsvDeclaredHeaderMultiChunkTests extends ESTestCase {
                 null,
                 -1L,
                 StripeColumnScope.PROJECTED,
+                FormatReadContext.DEFAULT_MAX_EXTREMUM_BYTES,
                 StreamingParallelParsingCoordinator.WarningSinks.NONE
             )
         ) {
@@ -235,9 +235,9 @@ public class CsvDeclaredHeaderMultiChunkTests extends ESTestCase {
         assertTrue("fixture must span more than one chunk to exercise the defect", csv.length() > chunkSize);
 
         // Declared narrower than the file and in a different order, so a positional bind would be visibly wrong.
-        List<Attribute> declared = List.of(
-            new ReferenceAttribute(Source.EMPTY, null, "salary", DataType.LONG),
-            new ReferenceAttribute(Source.EMPTY, null, "first_name", DataType.KEYWORD)
+        List<DatasetField> declared = List.of(
+            datasetColumn("salary", DataType.LONG, false),
+            datasetColumn("first_name", DataType.KEYWORD, false)
         );
 
         CsvFormatReader reader = (CsvFormatReader) new CsvFormatReader(blockFactory).withConfig(Map.of("header_row", true))
@@ -264,6 +264,7 @@ public class CsvDeclaredHeaderMultiChunkTests extends ESTestCase {
                 null,
                 -1L,
                 StripeColumnScope.PROJECTED,
+                FormatReadContext.DEFAULT_MAX_EXTREMUM_BYTES,
                 StreamingParallelParsingCoordinator.WarningSinks.NONE
             )
         ) {
@@ -315,9 +316,9 @@ public class CsvDeclaredHeaderMultiChunkTests extends ESTestCase {
         }
         assertTrue("the ragged row must land past the first chunk", raggedRowIndex > 0);
 
-        List<Attribute> declared = List.of(
-            new ReferenceAttribute(Source.EMPTY, null, "salary", DataType.LONG),
-            new ReferenceAttribute(Source.EMPTY, null, "first_name", DataType.KEYWORD)
+        List<DatasetField> declared = List.of(
+            datasetColumn("salary", DataType.LONG, false),
+            datasetColumn("first_name", DataType.KEYWORD, false)
         );
         CsvFormatReader reader = (CsvFormatReader) new CsvFormatReader(blockFactory).withConfig(Map.of("header_row", true))
             .withDeclaredProvenanceBinding(true)
@@ -343,6 +344,7 @@ public class CsvDeclaredHeaderMultiChunkTests extends ESTestCase {
                 null,
                 -1L,
                 StripeColumnScope.PROJECTED,
+                FormatReadContext.DEFAULT_MAX_EXTREMUM_BYTES,
                 new StreamingParallelParsingCoordinator.WarningSinks(null, warnings::add)
             )
         ) {
@@ -374,7 +376,7 @@ public class CsvDeclaredHeaderMultiChunkTests extends ESTestCase {
         long minSegment = new CsvFormatReader(blockFactory).minimumSegmentSize();
         StringBuilder csv = new StringBuilder("emp_no,first_name,salary\n");
         int rows = appendRows(csv, 0, 3 * minSegment);
-        List<Attribute> pinned = salaryThenName();
+        List<DatasetField> pinned = salaryThenName();
         CsvFormatReader reader = (CsvFormatReader) new CsvFormatReader(blockFactory).withConfig(Map.of("header_row", true));
         StorageObject object = new BytesObject(csv.toString().getBytes(StandardCharsets.UTF_8));
 
@@ -416,7 +418,7 @@ public class CsvDeclaredHeaderMultiChunkTests extends ESTestCase {
         long minSegment = new CsvFormatReader(blockFactory).minimumSegmentSize();
         StringBuilder csv = new StringBuilder();
         int rows = appendRows(csv, 0, 3 * minSegment);
-        List<Attribute> pinned = salaryThenName();
+        List<DatasetField> pinned = salaryThenName();
         CsvFormatReader reader = (CsvFormatReader) new CsvFormatReader(blockFactory).withConfig(Map.of("header_row", true));
         StorageObject object = new BytesObject(csv.toString().getBytes(StandardCharsets.UTF_8));
 
@@ -432,6 +434,128 @@ public class CsvDeclaredHeaderMultiChunkTests extends ESTestCase {
         );
     }
 
+    /**
+     * Reads a CSV payload larger than the streaming chunk size with a quoted multiline field exceeding one chunk
+     * through {@link StreamingParallelParsingCoordinator} ({@code growUntilRecordBoundary}) and checks exact row
+     * parity against a serial {@link CsvFormatReader#read} pass.
+     */
+    public void testCoordinatorGrowPathWithMultilineFieldLongerThanChunk() throws Exception {
+        List<DatasetField> schema = List.of(datasetColumn("id", DataType.LONG, false), datasetColumn("note", DataType.KEYWORD, false));
+        CsvFormatReader reader = (CsvFormatReader) new CsvFormatReader(blockFactory).withConfig(
+            Map.of("header_row", true, "multiline_fields", true)
+        ).withDeclaredProvenanceBinding(true).withSchema(schema);
+        long chunkSize = reader.minimumSegmentSize();
+
+        StringBuilder csv = new StringBuilder("id,note\n");
+        long id = 0;
+        for (int i = 0; i < 40; i++) {
+            csv.append(id++).append(",\"pre-").append(i).append("\nline2\"\n");
+        }
+        // Single quoted multiline field longer than one streaming chunk (> chunkSize), forcing growUntilRecordBoundary.
+        csv.append(id++).append(",\"");
+        StringBuilder bigField = new StringBuilder();
+        while (bigField.length() < chunkSize + 32 * 1024) {
+            bigField.append("chunk-spanning-\"\"line\"\"-").append(bigField.length()).append('\n');
+        }
+        csv.append(bigField).append("\"\n");
+        for (int i = 0; i < 4000; i++) {
+            csv.append(id++).append(",\"post-").append(i).append("\nline2\"\n");
+        }
+        byte[] csvBytes = csv.toString().getBytes(StandardCharsets.UTF_8);
+
+        List<String> serialRows = new ArrayList<>();
+        try (
+            CloseableIterator<Page> serialPages = reader.read(
+                new BytesObject(csvBytes),
+                FormatReadContext.builder()
+                    .firstSplit(true)
+                    .lastSplit(true)
+                    .recordAligned(true)
+                    .batchSize(1000)
+                    .readSchema(schema)
+                    .projectedColumns(List.of("id", "note"))
+                    .build()
+            )
+        ) {
+            collectRows(serialPages, serialRows);
+        }
+
+        // Cap each read at 8 KiB ending at the last '\n' in that slice so growUntilNewline stops inside the
+        // still-open multiline field at an embedded newline before the closing quote.
+        InputStream shortGrowStream = new InputStream() {
+            private int pos;
+
+            @Override
+            public int read() {
+                return pos < csvBytes.length ? csvBytes[pos++] & 0xff : -1;
+            }
+
+            @Override
+            public int read(byte[] b, int off, int len) {
+                if (pos >= csvBytes.length) {
+                    return -1;
+                }
+                int max = Math.min(len, Math.min(8192, csvBytes.length - pos));
+                int n = max;
+                for (int i = max - 1; i >= 0; i--) {
+                    if (csvBytes[pos + i] == '\n') {
+                        n = i + 1;
+                        break;
+                    }
+                }
+                System.arraycopy(csvBytes, pos, b, off, n);
+                pos += n;
+                return n;
+            }
+        };
+
+        List<String> parallelRows = new ArrayList<>();
+        ExecutorService executor = Executors.newFixedThreadPool(4);
+        try (
+            CloseableIterator<Page> parallelPages = StreamingParallelParsingCoordinator.parallelRead(
+                reader,
+                shortGrowStream,
+                null,
+                List.of("id", "note"),
+                1000,
+                4,
+                executor,
+                ErrorPolicy.STRICT,
+                schema,
+                0L,
+                SegmentableFormatReader.DEFAULT_MAX_RECORD_BYTES,
+                null,
+                -1L,
+                StripeColumnScope.PROJECTED,
+                FormatReadContext.DEFAULT_MAX_EXTREMUM_BYTES,
+                StreamingParallelParsingCoordinator.WarningSinks.NONE
+            )
+        ) {
+            collectRows(parallelPages, parallelRows);
+        } finally {
+            executor.shutdownNow();
+        }
+
+        assertEquals(id, serialRows.size());
+        assertEquals(serialRows, parallelRows);
+    }
+
+    private static void collectRows(CloseableIterator<Page> pages, List<String> out) {
+        BytesRef scratch = new BytesRef();
+        while (pages.hasNext()) {
+            Page page = pages.next();
+            try {
+                LongBlock ids = (LongBlock) page.getBlock(0);
+                BytesRefBlock notes = (BytesRefBlock) page.getBlock(1);
+                for (int i = 0; i < page.getPositionCount(); i++) {
+                    out.add(ids.getLong(i) + ":" + notes.getBytesRef(notes.getFirstValueIndex(i), scratch).utf8ToString());
+                }
+            } finally {
+                page.releaseBlocks();
+            }
+        }
+    }
+
     private static int appendRows(StringBuilder csv, int from, long untilLength) {
         int row = from;
         while (csv.length() < untilLength) {
@@ -441,11 +565,8 @@ public class CsvDeclaredHeaderMultiChunkTests extends ESTestCase {
         return row - from;
     }
 
-    private static List<Attribute> salaryThenName() {
-        return List.of(
-            new ReferenceAttribute(Source.EMPTY, null, "salary", DataType.LONG),
-            new ReferenceAttribute(Source.EMPTY, null, "first_name", DataType.KEYWORD)
-        );
+    private static List<DatasetField> salaryThenName() {
+        return List.of(datasetColumn("salary", DataType.LONG, false), datasetColumn("first_name", DataType.KEYWORD, false));
     }
 
     /** Returns {rows read, sum of salary}. */
@@ -453,7 +574,7 @@ public class CsvDeclaredHeaderMultiChunkTests extends ESTestCase {
         CsvFormatReader reader,
         StorageObject object,
         boolean splitIncludesFileLeader,
-        List<Attribute> pinned,
+        List<DatasetField> pinned,
         List<String> fileHeaderColumns
     ) throws Exception {
         ExecutorService executor = Executors.newFixedThreadPool(4);
@@ -477,6 +598,7 @@ public class CsvDeclaredHeaderMultiChunkTests extends ESTestCase {
                 SegmentableFormatReader.DEFAULT_MAX_RECORD_BYTES,
                 -1L,
                 StripeColumnScope.PROJECTED,
+                FormatReadContext.DEFAULT_MAX_EXTREMUM_BYTES,
                 true,
                 ExternalSourceMetrics.NOOP,
                 null,

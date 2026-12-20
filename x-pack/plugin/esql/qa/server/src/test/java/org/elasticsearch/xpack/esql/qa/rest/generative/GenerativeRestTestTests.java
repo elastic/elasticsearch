@@ -10,8 +10,16 @@ package org.elasticsearch.xpack.esql.qa.rest.generative;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.generator.Column;
+import org.elasticsearch.xpack.esql.generator.GenerativeFeature;
+import org.elasticsearch.xpack.esql.generator.QueryExecuted;
+import org.elasticsearch.xpack.esql.generator.command.CommandGenerator;
+import org.elasticsearch.xpack.esql.generator.command.pipe.FillNullGenerator;
+import org.elasticsearch.xpack.esql.plan.logical.EqlRelation;
 
 import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.stream.Collectors;
 
 /**
  * Tests the predicates that classify known generative-test failures as allowed failures,
@@ -223,115 +231,48 @@ public class GenerativeRestTestTests extends ESTestCase {
         assertFalse(GenerativeRestTest.isFullTextAfterSubqueryInFromBug(error, query));
     }
 
-    public void testFillNullUnmappedFieldsPatternIsAllowed() {
-        String query = "SET unmapped_fields=\"load_all\";from colors_unmapped,date_nanos_union_types | fillnull DEFAULT ON _unmapped_*";
-        String error = "verification_exception: Found 1 problem\nline 1:98: No matches found for pattern [_unmapped_*]";
-        assertTrue(GenerativeRestTest.isFillNullUnmappedFieldsPatternBug(error, query));
-    }
+    /**
+     * {@code FILLNULL ON *} fills every column except the ones whose name starts with an underscore, turning the filled
+     * ones into reference attributes. {@code updateIndexMapped} must therefore clear the {@code indexMapped} flag of an
+     * ordinary column while leaving an underscore column's previous flag alone - not take the flag from the response
+     * schema, where every column is marked mapped. Otherwise a derived {@code _foo} would be classed as mapped and the
+     * generator could emit {@code MATCH} options that are invalid for it.
+     */
+    public void testFillNullAllFieldsUpdatesIndexMappedForUnderscoreColumns() {
+        GenerativeRestTest harness = new GenerativeRestTest() {
+            @Override
+            protected boolean supportsSourceFieldMapping() {
+                return false;
+            }
+        };
+        List<Column> previousSchema = List.of(
+            new Column("name", "keyword", List.of(), true),              // ordinary mapped column
+            new Column("_mapped_keyword", "keyword", List.of(), true),   // mapped underscore column, not a metadata name
+            new Column("_index", "keyword", List.of(), true),            // already-mapped underscore column (metadata)
+            new Column("_foo", "keyword", List.of(), false)              // derived underscore column (e.g. a rename), unmapped
+        );
+        // The schema rebuilt from a query response marks every column mapped, so the flags must come from previousSchema.
+        List<Column> responseSchema = List.of(
+            new Column("name", "keyword", List.of(), true),
+            new Column("_mapped_keyword", "keyword", List.of(), true),
+            new Column("_index", "keyword", List.of(), true),
+            new Column("_foo", "keyword", List.of(), true)
+        );
+        CommandGenerator.CommandDescription fillNullAllFields = new CommandGenerator.CommandDescription(
+            FillNullGenerator.FILL_NULL,
+            FillNullGenerator.INSTANCE,
+            "| FILLNULL DEFAULT ON *",
+            Map.of(FillNullGenerator.ALL_FIELDS, Boolean.TRUE)
+        );
 
-    public void testFillNullUnmappedFieldStarPatternIsAllowed() {
-        String query = "SET unmapped_fields=\"load_all\";from network_direction_networks | fillnull DEFAULT ON _unmapped_field*";
-        assertTrue(GenerativeRestTest.isFillNullUnmappedFieldsPatternBug(noMatches(query, "_unmapped_field*"), query));
-    }
+        Map<String, Boolean> mapped = harness.updateIndexMapped(responseSchema, previousSchema, fillNullAllFields)
+            .stream()
+            .collect(Collectors.toMap(Column::name, Column::indexMapped));
 
-    public void testFillNullShorterPrefixesThatCoverUnmappedFieldsAreAllowed() {
-        String unm = "SET unmapped_fields=\"load_all\";from colors | fillnull DEFAULT ON _unm*";
-        assertTrue(GenerativeRestTest.isFillNullUnmappedFieldsPatternBug(noMatches(unm, "_unm*"), unm));
-        String un = "SET unmapped_fields=\"load_all\";from colors | fillnull DEFAULT ON _un*";
-        assertTrue(GenerativeRestTest.isFillNullUnmappedFieldsPatternBug(noMatches(un, "_un*"), un));
-        String star = "SET unmapped_fields=\"load_all\";from colors | fillnull DEFAULT ON _*";
-        assertTrue(GenerativeRestTest.isFillNullUnmappedFieldsPatternBug(noMatches(star, "_*"), star));
-    }
-
-    public void testFillNullQuotedPrefixStarCoversUnmappedFields() {
-        String pattern = "`_unmapped_`*";
-        String query = "SET unmapped_fields=\"load_all\";from colors | fillnull DEFAULT ON " + pattern;
-        assertTrue(GenerativeRestTest.isFillNullUnmappedFieldsPatternBug(noMatches(query, pattern), query));
-    }
-
-    public void testFillNullPatternInsideSubqueryIsAllowed() {
-        String query = "SET unmapped_fields=\"load_all\";FROM (FROM colors | fillnull DEFAULT ON _un*)";
-        assertTrue(GenerativeRestTest.isFillNullUnmappedFieldsPatternBug(noMatches(query, "_un*"), query));
-    }
-
-    public void testFillNullUnrelatedPatternIsNotAllowed() {
-        String query = "SET unmapped_fields=\"load_all\";FROM test | FILLNULL 0 ON no_such_prefix_*";
-        assertFalse(GenerativeRestTest.isFillNullUnmappedFieldsPatternBug(noMatches(query, "no_such_prefix_*"), query));
-    }
-
-    public void testFillNullPatternThatDoesNotCoverUnmappedFieldsIsNotAllowed() {
-        String query = "SET unmapped_fields=\"load_all\";from colors | fillnull DEFAULT ON _unmapped_other*";
-        assertFalse(GenerativeRestTest.isFillNullUnmappedFieldsPatternBug(noMatches(query, "_unmapped_other*"), query));
-    }
-
-    public void testFillNullCoveringPatternWithoutLoadAllIsNotAllowed() {
-        String query = "FROM colors | fillnull DEFAULT ON _unmapped_*";
-        assertFalse(GenerativeRestTest.isFillNullUnmappedFieldsPatternBug(noMatches(query, "_unmapped_*"), query));
-        String load = "SET unmapped_fields=\"load\";from colors | fillnull DEFAULT ON _unmapped_*";
-        assertFalse(GenerativeRestTest.isFillNullUnmappedFieldsPatternBug(noMatches(load, "_unmapped_*"), load));
-    }
-
-    public void testLaterSetOverridesLoadAllIsNotAllowed() {
-        String query = "SET unmapped_fields=\"load_all\";SET unmapped_fields=\"load\";from colors | fillnull DEFAULT ON _unmapped_*";
-        assertFalse(GenerativeRestTest.isFillNullUnmappedFieldsPatternBug(noMatches(query, "_unmapped_*"), query));
-        String spaced = "SET unmapped_fields=\"load_all\";SET  `unmapped_fields`=\"load\";from colors | fillnull DEFAULT ON _unmapped_*";
-        assertFalse(GenerativeRestTest.isFillNullUnmappedFieldsPatternBug(noMatches(spaced, "_unmapped_*"), spaced));
-    }
-
-    public void testResponseExceptionBodyIsAllowed() {
-        String query = "SET unmapped_fields=\"load_all\";from colors | fillnull DEFAULT ON _un*";
-        int column = query.indexOf("_un*") + 1;
-        String reason = "reason: \"Found 1 problem\\nline 1:" + column + ": No matches found for pattern [_un*]\"";
-        assertTrue(GenerativeRestTest.isFillNullUnmappedFieldsPatternBug(reason, query));
-        String stack = "line 1:"
-            + column
-            + ": No matches found for pattern [_un*]\\r\\n\\tat org.elasticsearch.xpack.esql.analysis.Analyzer.verify";
-        assertTrue(GenerativeRestTest.isFillNullUnmappedFieldsPatternBug(stack, query));
-        String two = "reason: \"Found 2 problems\\nline 1:"
-            + column
-            + ": No matches found for pattern [_un*]\\nline 1:10: Unknown column [foo]\"";
-        assertFalse(GenerativeRestTest.isFillNullUnmappedFieldsPatternBug(two, query));
-    }
-
-    public void testFillNullInForkBranchIsAllowedAndDropBranchIsNot() {
-        String pattern = "_unmapped_*";
-        String query = "SET unmapped_fields=\"load_all\";FROM t | FORK (FILLNULL DEFAULT ON " + pattern + ") (DROP " + pattern + ")";
-        assertTrue(GenerativeRestTest.isFillNullUnmappedFieldsPatternBug(noMatches(query, pattern), query));
-        int dropPattern = query.lastIndexOf(pattern);
-        String dropError = "line 1:" + (dropPattern + 1) + ": No matches found for pattern [" + pattern + "]";
-        assertFalse(GenerativeRestTest.isFillNullUnmappedFieldsPatternBug(dropError, query));
-    }
-
-    public void testUnmappedFieldsPatternWithoutFillNullIsNotAllowed() {
-        String query = "SET unmapped_fields=\"load_all\";from colors | drop _unmapped_*";
-        assertFalse(GenerativeRestTest.isFillNullUnmappedFieldsPatternBug(noMatches(query, "_unmapped_*"), query));
-    }
-
-    public void testSamePatternOnDropIsNotAllowedWhenFillNullAlsoUsesIt() {
-        String pattern = "_unmapped_*";
-        String query = "SET unmapped_fields=\"load_all\";from colors | drop " + pattern + " | fillnull DEFAULT ON " + pattern;
-        assertFalse(GenerativeRestTest.isFillNullUnmappedFieldsPatternBug(noMatches(query, pattern), query));
-        int fillNullPattern = query.lastIndexOf(pattern);
-        String error = "line 1:" + (fillNullPattern + 1) + ": No matches found for pattern [" + pattern + "]";
-        assertTrue(GenerativeRestTest.isFillNullUnmappedFieldsPatternBug(error, query));
-    }
-
-    public void testFillNullWithAnotherProblemIsNotAllowed() {
-        String query = "SET unmapped_fields=\"load_all\";from colors | fillnull DEFAULT ON _un*";
-        String error = "Found 2 problems\n" + noMatches(query, "_un*") + "\nline 1:10: Unknown column [foo]";
-        assertFalse(GenerativeRestTest.isFillNullUnmappedFieldsPatternBug(error, query));
-    }
-
-    public void testFillNullErrorForADifferentPatternIsNotAllowed() {
-        String query = "SET unmapped_fields=\"load_all\";from colors | fillnull DEFAULT ON _unmapped_*";
-        String error = "line 1:" + (query.indexOf("_unmapped_*") + 1) + ": No matches found for pattern [no_such_prefix_*]";
-        assertFalse(GenerativeRestTest.isFillNullUnmappedFieldsPatternBug(error, query));
-    }
-
-    public void testFillNullPatternWithAProblemWithoutALocationIsNotAllowed() {
-        String query = "SET unmapped_fields=\"load_all\";from colors | fillnull DEFAULT ON _un*";
-        String error = "Found 2 problems\n" + noMatches(query, "_un*") + "\nline -1:-1: Unknown column [foo]";
-        assertFalse(GenerativeRestTest.isFillNullUnmappedFieldsPatternBug(error, query));
+        assertFalse("ordinary filled column is cleared", mapped.get("name"));
+        assertTrue("mapped non-metadata underscore column stays mapped", mapped.get("_mapped_keyword"));
+        assertTrue("already-mapped underscore metadata column stays mapped", mapped.get("_index"));
+        assertFalse("derived underscore column stays non-mapped", mapped.get("_foo"));
     }
 
     private static String noMatches(String query, String pattern) {
@@ -539,5 +480,38 @@ public class GenerativeRestTestTests extends ESTestCase {
 
     private static String unknownColumn(String query, String mention, String column) {
         return "line 1:" + (query.lastIndexOf(mention) + 1) + ": Unknown column [" + column + "]";
+    }
+
+    public void testEqlUnconvertibleFieldTypeIsAllowedUnderTheEqlFeature() {
+        assertTrue(allowsEqlFieldTypeError(Set.of(GenerativeFeature.EQL), "cartesian_point"));
+        assertTrue(allowsEqlFieldTypeError(Set.of(GenerativeFeature.EQL), "date_nanos"));
+        assertTrue(allowsEqlFieldTypeError(Set.of(GenerativeFeature.EQL), "double_range"));
+    }
+
+    public void testEqlConvertibleFieldTypeIsNotAllowed() {
+        for (DataType type : EqlRelation.CONVERTIBLE_TYPES) {
+            assertFalse(type.typeName(), allowsEqlFieldTypeError(Set.of(GenerativeFeature.EQL), type.typeName()));
+        }
+    }
+
+    public void testEqlUnconvertibleFieldTypeIsNotAllowedWithoutTheEqlFeature() {
+        assertFalse(allowsEqlFieldTypeError(Set.of(), "cartesian_point"));
+    }
+
+    private static boolean allowsEqlFieldTypeError(Set<GenerativeFeature> features, String type) {
+        GenerativeRestTest runner = new GenerativeRestTest() {
+            @Override
+            protected boolean supportsSourceFieldMapping() {
+                throw new AssertionError("no cluster is started for these tests");
+            }
+
+            @Override
+            protected Set<GenerativeFeature> enabledFeatures() {
+                return features;
+            }
+        };
+        String query = "EQL k8s \"any where true\" | KEEP event_location";
+        String error = "Found 1 problem\nline 1:33: EQL command does not yet support [" + type + "] fields";
+        return runner.isAllowedFailure(new QueryExecuted(query, 0, null, null, new RuntimeException(error)), List.of(), List.of());
     }
 }

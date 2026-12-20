@@ -10,9 +10,9 @@ package org.elasticsearch.xpack.esql.datasources.cache;
 import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.test.ESTestCase;
-import org.elasticsearch.xpack.esql.core.expression.Nullability;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.datasources.FileSetFingerprint;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -38,10 +38,7 @@ public class SchemaCacheWeightAccountingTests extends ESTestCase {
         meta.put("_stats.columns.c.min", min);
         meta.put("_stats.columns.c.max", min);
         return new SchemaCacheEntry(
-            new String[] { "c" },
-            new DataType[] { DataType.KEYWORD },
-            new Nullability[] { Nullability.TRUE },
-            new boolean[] { false },
+            List.of(DatasetField.value("c", DataType.KEYWORD, true)),
             "csv",
             path,
             meta,
@@ -104,10 +101,7 @@ public class SchemaCacheWeightAccountingTests extends ESTestCase {
     public void testSchemaEntryWeightDoesCountColumnNames() {
         Map<String, Object> meta = Map.of(ExternalStats.MTIME_MILLIS_KEY, 1000L);
         SchemaCacheEntry shortName = new SchemaCacheEntry(
-            new String[] { "c" },
-            new DataType[] { DataType.KEYWORD },
-            new Nullability[] { Nullability.TRUE },
-            new boolean[] { false },
+            List.of(DatasetField.value("c", DataType.KEYWORD, true)),
             "csv",
             "s3://b/f.csv",
             meta,
@@ -116,10 +110,7 @@ public class SchemaCacheWeightAccountingTests extends ESTestCase {
             List.of()
         );
         SchemaCacheEntry longName = new SchemaCacheEntry(
-            new String[] { "c".repeat(100_000) },
-            new DataType[] { DataType.KEYWORD },
-            new Nullability[] { Nullability.TRUE },
-            new boolean[] { false },
+            List.of(DatasetField.value("c".repeat(100_000), DataType.KEYWORD, true)),
             "csv",
             "s3://b/f.csv",
             meta,
@@ -132,10 +123,7 @@ public class SchemaCacheWeightAccountingTests extends ESTestCase {
 
     public void testSchemaEntryWeightChargesConnectorConfigValues() {
         SchemaCacheEntry small = new SchemaCacheEntry(
-            new String[] { "c" },
-            new DataType[] { DataType.KEYWORD },
-            new Nullability[] { Nullability.TRUE },
-            new boolean[] { false },
+            List.of(DatasetField.value("c", DataType.KEYWORD, true)),
             "csv",
             "s3://b/f.csv",
             Map.of(),
@@ -144,10 +132,7 @@ public class SchemaCacheWeightAccountingTests extends ESTestCase {
             List.of()
         );
         SchemaCacheEntry large = new SchemaCacheEntry(
-            new String[] { "c" },
-            new DataType[] { DataType.KEYWORD },
-            new Nullability[] { Nullability.TRUE },
-            new boolean[] { false },
+            List.of(DatasetField.value("c", DataType.KEYWORD, true)),
             "csv",
             "s3://b/f.csv",
             Map.of(),
@@ -170,10 +155,7 @@ public class SchemaCacheWeightAccountingTests extends ESTestCase {
         withStripes.put(ExternalStats.STRIPE_ENTRY_PREFIX + "0", stripeStats);
 
         SchemaCacheEntry bare = new SchemaCacheEntry(
-            new String[] { "c" },
-            new DataType[] { DataType.KEYWORD },
-            new Nullability[] { Nullability.TRUE },
-            new boolean[] { false },
+            List.of(DatasetField.value("c", DataType.KEYWORD, true)),
             "csv",
             "s3://b/f.csv",
             emptyStripes,
@@ -182,10 +164,7 @@ public class SchemaCacheWeightAccountingTests extends ESTestCase {
             List.of()
         );
         SchemaCacheEntry striped = new SchemaCacheEntry(
-            new String[] { "c" },
-            new DataType[] { DataType.KEYWORD },
-            new Nullability[] { Nullability.TRUE },
-            new boolean[] { false },
+            List.of(DatasetField.value("c", DataType.KEYWORD, true)),
             "csv",
             "s3://b/f.csv",
             withStripes,
@@ -228,10 +207,7 @@ public class SchemaCacheWeightAccountingTests extends ESTestCase {
                 cache.putSchema(
                     key,
                     new SchemaCacheEntry(
-                        new String[] { "c" },
-                        new DataType[] { DataType.KEYWORD },
-                        new Nullability[] { Nullability.TRUE },
-                        new boolean[] { false },
+                        List.of(DatasetField.value("c", DataType.KEYWORD, true)),
                         "csv",
                         "s3://bucket/f" + i + ".csv",
                         meta,
@@ -334,10 +310,7 @@ public class SchemaCacheWeightAccountingTests extends ESTestCase {
                 meta.put("_stats.columns.c.min", min);
                 meta.put("_stats.columns.c.max", max);
                 SchemaCacheEntry entry = new SchemaCacheEntry(
-                    new String[] { "c" },
-                    new DataType[] { DataType.KEYWORD },
-                    new Nullability[] { Nullability.TRUE },
-                    new boolean[] { false },
+                    List.of(DatasetField.value("c", DataType.KEYWORD, true)),
                     "csv",
                     "s3://bucket/mid" + i + ".csv",
                     meta,
@@ -423,10 +396,7 @@ public class SchemaCacheWeightAccountingTests extends ESTestCase {
         meta.put("_stats.columns.c.min", "a".repeat(valueChars));
         meta.put("_stats.columns.c.max", "b".repeat(valueChars));
         return new SchemaCacheEntry(
-            new String[] { "c" },
-            new DataType[] { DataType.KEYWORD },
-            new Nullability[] { Nullability.TRUE },
-            new boolean[] { false },
+            List.of(DatasetField.value("c", DataType.KEYWORD, true)),
             "csv",
             path,
             meta,

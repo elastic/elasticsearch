@@ -100,6 +100,7 @@ import org.elasticsearch.node.NodeValidationException;
 import org.elasticsearch.plugins.Plugin;
 import org.elasticsearch.script.ScriptService;
 import org.elasticsearch.search.SearchService;
+import org.elasticsearch.search.scheduling.QueryScheduler;
 import org.elasticsearch.tasks.TaskManager;
 import org.elasticsearch.test.disruption.ServiceDisruptionScheme;
 import org.elasticsearch.test.transport.MockTransportService;
@@ -125,6 +126,7 @@ import java.util.Map;
 import java.util.NavigableMap;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.OptionalLong;
 import java.util.Random;
 import java.util.Set;
 import java.util.TreeMap;
@@ -1468,6 +1470,15 @@ public final class InternalTestCluster extends TestCluster {
         }, 60, TimeUnit.SECONDS);
     }
 
+    /** Asserts that no node's analyzer cache holds references beyond those of its indices, e.g. from an unclosed MapperService. */
+    public void assertNoLeakedAnalyzerReferences() throws Exception {
+        assertBusy(() -> {
+            for (IndicesService indicesService : getInstances(IndicesService.class)) {
+                assertEquals(OptionalLong.of(0), indicesService.leakedAnalyzerReferences());
+            }
+        });
+    }
+
     /**
      * Asserts that the document history in Lucene index is consistent with Translog's on every index shard of the cluster.
      * This assertion might be expensive, thus we prefer not to execute on every test but only interesting tests.
@@ -2639,6 +2650,12 @@ public final class InternalTestCluster extends TestCluster {
                     });
                 } catch (Exception e) {
                     throw new AssertionError("Exception during check for request breaker reset to 0", e);
+                }
+                try {
+                    QueryScheduler queryScheduler = getInstanceFromNode(SearchService.class, nodeAndClient.node).queryScheduler();
+                    assertBusy(() -> assertThat("Queries still tracked on node: " + name, queryScheduler.queries(), equalTo(0)));
+                } catch (Exception e) {
+                    throw new AssertionError("Exception during check for queries no longer tracked", e);
                 }
 
                 NodeService nodeService = getInstanceFromNode(NodeService.class, nodeAndClient.node);

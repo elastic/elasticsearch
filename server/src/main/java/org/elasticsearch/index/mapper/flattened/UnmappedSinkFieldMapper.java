@@ -23,12 +23,14 @@ import org.elasticsearch.index.mapper.MapperParsingException;
 import org.elasticsearch.index.mapper.MappingLookup;
 import org.elasticsearch.index.mapper.MappingParserContext;
 import org.elasticsearch.index.mapper.MetadataFieldMapper;
+import org.elasticsearch.index.mapper.SubFieldPath;
 import org.elasticsearch.index.mapper.UnsearchableFieldType;
 
 import java.io.IOException;
 import java.util.HashMap;
 import java.util.Iterator;
 import java.util.Map;
+import java.util.Set;
 
 /**
  * The implicit {@code _unmapped} sink that absorbs unmapped fields on strict columnar indices as full dotted keys. It exists on every index
@@ -74,8 +76,11 @@ public final class UnmappedSinkFieldMapper extends MetadataFieldMapper {
     }
 
     private static FlattenedFieldMapper buildDelegate(MappingParserContext context) {
+        // Never indexed, whatever index.mapping.index_disabled_by_default says: _search cannot query the sink, and ES|QL queries on
+        // absorbed keys run on its keyed doc values.
+        Map<String, Object> params = new HashMap<>(Map.of("index", false));
         // Synthetic: the sink exists only in strict columnar index modes, which allow only synthetic or columnar_stored source.
-        return (FlattenedFieldMapper) FlattenedFieldMapper.PARSER.parse(FlattenedFieldMapper.UNMAPPED_SINK_NAME, new HashMap<>(), context)
+        return (FlattenedFieldMapper) FlattenedFieldMapper.PARSER.parse(FlattenedFieldMapper.UNMAPPED_SINK_NAME, params, context)
             .build(MapperBuilderContext.root(true, false));
     }
 
@@ -140,7 +145,7 @@ public final class UnmappedSinkFieldMapper extends MetadataFieldMapper {
      * Whether the columnar batch path can absorb unmapped leaves into the sink, which holds when its wrapped flattened mapper can batch.
      */
     public boolean supportsColumnarAbsorb(IndexSettings indexSettings) {
-        return delegate.supportsColumnarParse(indexSettings);
+        return delegate.supportsColumnarParse(indexSettings, Set.of());
     }
 
     /**
@@ -149,8 +154,8 @@ public final class UnmappedSinkFieldMapper extends MetadataFieldMapper {
      * back to the sequential parser, which rejects it, instead of being silently written into the sink.
      */
     @Override
-    public void mapColumnGroupBatch(BatchMappingContext ctx, EscfColumn[] columns, String[] relativeKeys) {
-        delegate.mapColumnGroupBatch(ctx, columns, relativeKeys);
+    public void mapColumnGroupBatch(BatchMappingContext ctx, EscfColumn[] columns, SubFieldPath[] relativePaths) {
+        delegate.mapColumnGroupBatch(ctx, columns, relativePaths);
     }
 
     /**

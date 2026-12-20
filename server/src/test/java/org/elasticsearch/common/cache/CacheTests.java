@@ -24,6 +24,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Random;
 import java.util.Set;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.CyclicBarrier;
@@ -32,9 +33,11 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.atomic.AtomicReferenceArray;
+import java.util.function.BooleanSupplier;
 import java.util.stream.Collectors;
 
 import static org.hamcrest.CoreMatchers.instanceOf;
@@ -500,6 +503,104 @@ public class CacheTests extends ESTestCase {
         }
         cache.invalidateAll();
         assertEquals(invalidated, notifications);
+    }
+
+    // invalidate the entries matching a random predicate, then check that exactly those entries are gone and notified
+    public void testRemoveIf() {
+        Set<Integer> notifications = new HashSet<>();
+        Cache<Integer, String> cache = CacheBuilder.<Integer, String>builder().removalListener(notification -> {
+            assertEquals(RemovalNotification.RemovalReason.INVALIDATED, notification.getRemovalReason());
+            notifications.add(notification.getKey());
+        }).build();
+        for (int i = 0; i < numberOfEntries; i++) {
+            cache.put(i, Integer.toString(i));
+        }
+        final int modulus = randomIntBetween(1, 10);
+        Set<Integer> invalidated = new HashSet<>();
+        for (int i = 0; i < numberOfEntries; i++) {
+            if (i % modulus == 0) {
+                invalidated.add(i);
+            }
+        }
+        cache.removeIf(key -> key % modulus == 0);
+        assertEquals(invalidated, notifications);
+        assertEquals(numberOfEntries - invalidated.size(), cache.count());
+        assertEquals(numberOfEntries - invalidated.size(), cache.weight());
+        for (int i = 0; i < numberOfEntries; i++) {
+            if (invalidated.contains(i)) {
+                assertNull(cache.get(i));
+            } else {
+                assertNotNull(cache.get(i));
+            }
+        }
+    }
+
+    // a predicate that throws part way through must not leave entries removed from a segment but still linked and counted
+    public void testRemoveIfWithThrowingPredicate() {
+        Set<Integer> notifications = new HashSet<>();
+        Cache<Integer, String> cache = CacheBuilder.<Integer, String>builder()
+            .removalListener(notification -> notifications.add(notification.getKey()))
+            .build();
+        for (int i = 0; i < numberOfEntries; i++) {
+            cache.put(i, Integer.toString(i));
+        }
+        // the first tested key matches and the second throws; with far more entries than segments both are in the same segment
+        final AtomicInteger calls = new AtomicInteger();
+        expectThrows(IllegalStateException.class, () -> cache.removeIf(key -> {
+            if (calls.incrementAndGet() == 2) {
+                throw new IllegalStateException("poison");
+            }
+            return true;
+        }));
+        assertEquals(numberOfEntries, cache.count());
+        assertThat(notifications, empty());
+        for (int i = 0; i < numberOfEntries; i++) {
+            assertNotNull("key [" + i + "] was removed by a removeIf that threw", cache.get(i));
+        }
+        cache.removeIf(key -> true);
+        assertEquals(0, cache.count());
+        assertEquals(numberOfEntries, notifications.size());
+    }
+
+    // reads promote entries in the LRU list, which must not make removeIf skip any matching entry
+    public void testRemoveIfWithConcurrentReads() throws Exception {
+        Cache<Integer, String> cache = CacheBuilder.<Integer, String>builder().build();
+        for (int i = 0; i < numberOfEntries; i++) {
+            cache.put(i, Integer.toString(i));
+        }
+        final int numberOfReaders = randomIntBetween(2, 8);
+        final CountDownLatch readersStarted = new CountDownLatch(numberOfReaders);
+        final AtomicBoolean done = new AtomicBoolean();
+        final List<Thread> readers = new ArrayList<>();
+        for (int i = 0; i < numberOfReaders; i++) {
+            final Random random = new Random(random().nextLong());
+            final Thread reader = new Thread(() -> {
+                cache.get(random.nextInt(numberOfEntries));
+                readersStarted.countDown();
+                while (done.get() == false) {
+                    cache.get(random.nextInt(numberOfEntries));
+                }
+            });
+            reader.start();
+            readers.add(reader);
+        }
+        safeAwait(readersStarted);
+        try {
+            cache.removeIf(key -> key % 2 == 0);
+        } finally {
+            done.set(true);
+            for (Thread reader : readers) {
+                reader.join();
+            }
+        }
+        for (int i = 0; i < numberOfEntries; i++) {
+            if (i % 2 == 0) {
+                assertNull("key [" + i + "] survived removeIf", cache.get(i));
+            } else {
+                assertNotNull(cache.get(i));
+            }
+        }
+        assertEquals(numberOfEntries / 2, cache.count());
     }
 
     // randomly replace some entries, increasing the weight by 1 for each replacement, then count that the cache size
@@ -1241,6 +1342,220 @@ public class CacheTests extends ESTestCase {
         void completeAndJoin() throws InterruptedException {
             complete();
             join();
+        }
+    }
+
+    // T1
+    public void testGetIfCompletedSkipsInFlightLoadWithoutBlocking() throws Exception {
+        Cache<Integer, String> cache = CacheBuilder.<Integer, String>builder().build();
+        var computation = new SlowComputation(cache, 1, "loaded");
+        CountDownLatch probeDone = new CountDownLatch(1);
+        AtomicReference<String> probed = new AtomicReference<>("unset");
+        Thread probe = new Thread(() -> {
+            try {
+                probed.set(cache.getIfCompleted(1));
+            } finally {
+                probeDone.countDown();
+            }
+        });
+        try {
+            probe.start();
+            assertTrue("in-flight probe must return without waiting for loader", probeDone.await(5, TimeUnit.SECONDS));
+            assertNull("in-flight compute must return null immediately", probed.get());
+        } finally {
+            computation.completeAndJoin();
+            probe.join(5000);
+        }
+        assertEquals("loaded", cache.getIfCompleted(1));
+    }
+
+    // T2
+    public void testGetIfCompletedIsObservationalNoStatsNoLruNoAccessRenewalNoEvict() {
+        AtomicLong now = new AtomicLong();
+        List<Integer> evictedKeys = new ArrayList<>();
+        Cache<Integer, String> cache = new Cache<>() {
+            @Override
+            protected long now() {
+                return now.get();
+            }
+        };
+        cache.setMaximumWeight(2);
+        cache.setExpireAfterAccessNanos(10);
+        cache.setRemovalListener(n -> {
+            if (n.getRemovalReason() == RemovalNotification.RemovalReason.EVICTED) {
+                evictedKeys.add(n.getKey());
+            }
+        });
+
+        now.set(0);
+        cache.put(1, "v1");
+        now.set(5);
+        cache.put(2, "v2");
+
+        Cache.Stats statsBefore = cache.stats();
+        now.set(8);
+        assertEquals("v1", cache.getIfCompleted(1));
+        assertEquals(statsBefore.getHits(), cache.stats().getHits());
+        assertEquals(statsBefore.getMisses(), cache.stats().getMisses());
+        assertEquals(statsBefore.getEvictions(), cache.stats().getEvictions());
+
+        // Key 1 must NOT be promoted by getIfCompleted, so inserting key 3 evicts tail key 1
+        cache.put(3, "v3");
+        assertEquals(List.of(1), evictedKeys);
+        assertNull(cache.getIfCompleted(1));
+        assertEquals("v2", cache.getIfCompleted(2));
+        assertEquals("v3", cache.getIfCompleted(3));
+
+        // Probe must NOT renew accessTime or trigger eviction when expired
+        AtomicLong now2 = new AtomicLong();
+        Cache<Integer, String> accessCache = new Cache<>() {
+            @Override
+            protected long now() {
+                return now2.get();
+            }
+        };
+        accessCache.setExpireAfterAccessNanos(10);
+        now2.set(0);
+        accessCache.put(1, "v1");
+        now2.set(5);
+        accessCache.put(2, "v2");
+        now2.set(8);
+        assertEquals("v1", accessCache.getIfCompleted(1));
+        now2.set(11);
+        assertNull(accessCache.getIfCompleted(1));
+        assertEquals(2, accessCache.count());
+        assertEquals(0L, accessCache.stats().getMisses());
+        assertEquals(0L, accessCache.stats().getEvictions());
+        accessCache.refresh();
+        assertEquals(1, accessCache.count());
+        assertNull(accessCache.get(1));
+        assertEquals("v2", accessCache.get(2));
+    }
+
+    // T3
+    public void testGetIfCompletedDoesNotBlockOnHeldLruLockOrInvokeWeigher() throws Exception {
+        AtomicBoolean parkWeigher = new AtomicBoolean(false);
+        AtomicInteger weigherCalls = new AtomicInteger();
+        CountDownLatch weigherEntered = new CountDownLatch(1);
+        CountDownLatch allowWeigherProceed = new CountDownLatch(1);
+
+        Cache<Integer, String> cache = CacheBuilder.<Integer, String>builder().setMaximumWeight(10).weigher((k, v) -> {
+            weigherCalls.incrementAndGet();
+            if (k == 2 && parkWeigher.get()) {
+                weigherEntered.countDown();
+                safeAwait(allowWeigherProceed);
+            }
+            return 1L;
+        }).build();
+
+        cache.put(1, "v1");
+        weigherCalls.set(0);
+        parkWeigher.set(true);
+        Thread putThread = new Thread(() -> cache.put(2, "v2"));
+        putThread.start();
+        safeAwait(weigherEntered);
+        try {
+            assertEquals("v1", cache.getIfCompleted(1));
+            assertEquals("getIfCompleted must make 0 weigher calls", 1, weigherCalls.get());
+        } finally {
+            allowWeigherProceed.countDown();
+            putThread.join(5000);
+        }
+        assertEquals("v2", cache.getIfCompleted(2));
+    }
+
+    // T4 (zero prod hooks: uses forEach re-entrant segment.readLock seam to park cleanupFailedFuture)
+    public void testGetIfCompletedTreatsFailedAndCancelledFutureAsMiss() throws Exception {
+        for (Exception failure : new Exception[] { new RuntimeException("boom"), new CancellationException("cancelled") }) {
+            Cache<Integer, String> cache = CacheBuilder.<Integer, String>builder().build();
+            int target = 0; // segment 0, HashMap bucket 0
+            int sentinel = 65536; // segment 0, HashMap bucket 1 (visited after target in forEach)
+            cache.put(sentinel, "s");
+
+            CountDownLatch loaderStarted = new CountDownLatch(1);
+            CountDownLatch allowFail = new CountDownLatch(1);
+            AtomicReference<Throwable> loaderUnexpected = new AtomicReference<>();
+            Thread loaderThread = new Thread(() -> {
+                try {
+                    cache.computeIfAbsent(target, k -> {
+                        loaderStarted.countDown();
+                        safeAwait(allowFail);
+                        throw failure;
+                    });
+                    loaderUnexpected.set(new AssertionError("expected ExecutionException"));
+                } catch (ExecutionException expected) {
+                    assertSame(failure, expected.getCause());
+                } catch (Throwable t) {
+                    loaderUnexpected.set(t);
+                }
+            });
+            loaderThread.start();
+            safeAwait(loaderStarted);
+
+            AtomicReference<String> probed = new AtomicReference<>("unset");
+            AtomicReference<Throwable> probeError = new AtomicReference<>();
+            cache.forEach((k, v) -> {
+                if (k == sentinel) {
+                    allowFail.countDown();
+                    try {
+                        awaitTrue(() -> loaderThread.getState() == Thread.State.WAITING);
+                        probed.set(cache.getIfCompleted(target));
+                    } catch (Throwable t) {
+                        probeError.set(t);
+                    }
+                }
+            });
+            loaderThread.join(5000);
+
+            assertNull(loaderUnexpected.get());
+            assertNull(probeError.get());
+            assertNull("failed/cancelled future before cleanup must return null", probed.get());
+            assertNull(cache.getIfCompleted(target));
+        }
+    }
+
+    // T5
+    public void testGetIfCompletedWriteAndAccessExpiryWithoutEviction() {
+        AtomicLong nowWrite = new AtomicLong();
+        Cache<Integer, String> writeCache = new Cache<>() {
+            @Override
+            protected long now() {
+                return nowWrite.get();
+            }
+        };
+        writeCache.setExpireAfterWriteNanos(5);
+        nowWrite.set(0);
+        writeCache.put(1, "v1");
+        nowWrite.set(6);
+        assertNull(writeCache.getIfCompleted(1));
+        assertEquals(1, writeCache.count());
+        assertEquals(0L, writeCache.stats().getMisses());
+        assertEquals(0L, writeCache.stats().getEvictions());
+
+        AtomicLong nowAccess = new AtomicLong();
+        Cache<Integer, String> accessCache = new Cache<>() {
+            @Override
+            protected long now() {
+                return nowAccess.get();
+            }
+        };
+        accessCache.setExpireAfterAccessNanos(5);
+        nowAccess.set(0);
+        accessCache.put(1, "v1");
+        nowAccess.set(6);
+        assertNull(accessCache.getIfCompleted(1));
+        assertEquals(1, accessCache.count());
+        assertEquals(0L, accessCache.stats().getMisses());
+        assertEquals(0L, accessCache.stats().getEvictions());
+    }
+
+    private static void awaitTrue(BooleanSupplier condition) {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+        while (condition.getAsBoolean() == false) {
+            if (System.nanoTime() > deadline) {
+                fail("timed out waiting for condition");
+            }
+            Thread.onSpinWait();
         }
     }
 }

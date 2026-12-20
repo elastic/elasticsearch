@@ -16,7 +16,8 @@
 #
 # Intended to be run inside the shared cross-compilation toolchain container
 # (es-native-cross-toolchain:8 — clang-21, GCC 8 libstdc++ cross libs, and llvm-mingw;
-# the open-source Darwin sysroot baked in). See publish_simdjson_binaries.sh.
+# the open-source Darwin sysroot baked in). Gradle runs it through the nativeLibraryBuild block in
+# ../build.gradle; see libs/native-toolchain/README.md.
 #
 # Linux cross builds pin libstdc++ to GCC 8 (GLIBCXX_3.4.25) while keeping
 # clang-21 codegen. Clang supplies intrinsics/SIMD headers; only C++ stdlib
@@ -99,7 +100,7 @@ SO_X64  = $(OUT_DIR_AMD64)/libsimdjson.so
 DLL_WIN = $(OUT_DIR_WIN_X64)/simdjson.dll
 PDB_WIN = $(OUT_DIR_WIN_X64)/simdjson.pdb
 
-.PHONY: all clean local local-install install verify-linux-abi
+.PHONY: all clean local local-install verify-linux-abi
 
 # --- local: build for the current platform using the native compiler ---
 # On Windows (MSYS/MinGW/Cygwin shell), reuses the same llvm-mingw driver as
@@ -142,12 +143,6 @@ ifndef DEST
 endif
 	mkdir -p $(DEST)/$(LOCAL_PLATFORM)
 	cp $(LOCAL_OUTPUT) $(DEST)/$(LOCAL_PLATFORM)/$(notdir $(LOCAL_OUTPUT))
-
-# Convenience target for manual installs into the native-libraries extract tree.
-INSTALL_DIR = ../../native/libraries/build/platform/$(LOCAL_PLATFORM)
-install: local
-	mkdir -p $(INSTALL_DIR)
-	cp $(LOCAL_OUTPUT) $(INSTALL_DIR)/$(notdir $(LOCAL_OUTPUT))
 
 # --- all: cross-compile all four targets (inside Docker) ---
 

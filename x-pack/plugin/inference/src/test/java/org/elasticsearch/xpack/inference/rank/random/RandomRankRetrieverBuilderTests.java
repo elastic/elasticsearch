@@ -8,14 +8,19 @@
 package org.elasticsearch.xpack.inference.rank.random;
 
 import org.elasticsearch.action.search.SearchRequest;
+import org.elasticsearch.common.Strings;
+import org.elasticsearch.common.xcontent.VectorFormat;
 import org.elasticsearch.core.Predicates;
 import org.elasticsearch.search.retriever.RetrieverBuilder;
 import org.elasticsearch.search.retriever.RetrieverParserContext;
+import org.elasticsearch.search.retriever.StandardRetrieverBuilder;
 import org.elasticsearch.search.retriever.TestRetrieverBuilder;
+import org.elasticsearch.search.vectors.KnnVectorQueryBuilder;
 import org.elasticsearch.test.AbstractXContentTestCase;
 import org.elasticsearch.usage.SearchUsage;
 import org.elasticsearch.xcontent.NamedXContentRegistry;
 import org.elasticsearch.xcontent.ParseField;
+import org.elasticsearch.xcontent.ToXContent;
 import org.elasticsearch.xcontent.XContentParseException;
 import org.elasticsearch.xcontent.XContentParser;
 import org.elasticsearch.xcontent.json.JsonXContent;
@@ -23,6 +28,7 @@ import org.elasticsearch.xcontent.json.JsonXContent;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 
 import static org.elasticsearch.search.rank.RankBuilder.DEFAULT_RANK_WINDOW_SIZE;
 import static org.hamcrest.Matchers.containsString;
@@ -41,6 +47,17 @@ public class RandomRankRetrieverBuilderTests extends AbstractXContentTestCase<Ra
             randomIntBetween(1, 10000),
             randomBoolean() ? randomIntBetween(1, 1000) : null
         );
+    }
+
+    public void testVectorFormatIsForwarded() {
+        var query = new KnnVectorQueryBuilder("vector", new float[] { randomFloat(), randomFloat() }, 5, 10, null, null, null);
+        var builder = new RandomRankRetrieverBuilder(new StandardRetrieverBuilder(query), "rank", 10, null);
+        String raw = Strings.toString(builder);
+        var params = new ToXContent.MapParams(Map.of(VectorFormat.PARAM, "elided"));
+        String elided = Strings.toString(builder, params);
+        String vector = "[" + query.queryVector().floatVector()[0] + "," + query.queryVector().floatVector()[1] + "]";
+        assertThat(raw, containsString("\"query_vector\":" + vector));
+        assertEquals(raw.replace("\"query_vector\":" + vector, "\"query_vector\":[]"), elided);
     }
 
     @Override

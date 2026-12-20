@@ -30,6 +30,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Optional;
+import java.util.function.Supplier;
 
 /**
  * Helper class for processing field data of any type, as provided by the {@link XContentParser}.
@@ -73,6 +74,33 @@ public final class XContentDataHelper {
         bytes[0] = (byte) STRING_ENCODING;
         System.arraycopy(utf8.bytes, utf8.offset, bytes, 1, utf8.length);
         return new BytesRef(bytes);
+    }
+
+    /** The encoding {@link #encodeToken(XContentParser)} produces for an integral number: an int when it fits, a long otherwise. */
+    static BytesRef encodeIntegral(long value) {
+        if (value >= Integer.MIN_VALUE && value <= Integer.MAX_VALUE) {
+            byte[] bytes = new byte[5];
+            bytes[0] = (byte) INTEGER_ENCODING;
+            ByteUtils.writeIntLE((int) value, bytes, 1);
+            return new BytesRef(bytes);
+        }
+        byte[] bytes = new byte[9];
+        bytes[0] = (byte) LONG_ENCODING;
+        ByteUtils.writeLongLE(value, bytes, 1);
+        return new BytesRef(bytes);
+    }
+
+    /** The encoding {@link #encodeToken(XContentParser)} produces for a floating point number. */
+    static BytesRef encodeDouble(double value) {
+        byte[] bytes = new byte[9];
+        bytes[0] = (byte) DOUBLE_ENCODING;
+        ByteUtils.writeDoubleLE(value, bytes, 1);
+        return new BytesRef(bytes);
+    }
+
+    /** The encoding {@link #encodeToken(XContentParser)} produces for a boolean. */
+    static BytesRef encodeBoolean(boolean value) {
+        return new BytesRef(new byte[] { value ? (byte) TRUE_ENCODING : (byte) FALSE_ENCODING });
     }
 
     /**
@@ -176,6 +204,25 @@ public final class XContentDataHelper {
      */
     static void writeMerged(XContentParserConfiguration parserConfig, XContentBuilder b, String fieldName, List<BytesRef> encodedParts)
         throws IOException {
+        writeMerged(() -> parserConfig, b, fieldName, encodedParts);
+    }
+
+    /**
+     * Like {@link #writeMerged(XContentParserConfiguration, XContentBuilder, String, List)}, but takes the configuration from a supplier
+     * that is only called for a part that is stored as XContent, which is parsed, so that a filter applies and an array is flattened into
+     * the result. Whether a part is parsed depends on how it was stored, not on what it holds: a part stored in one of the dedicated
+     * scalar encodings of {@link #encodeToken} is written as it is, without the configuration, and several of them are merged into an
+     * array that is assembled here, not parsed. A part stored as XContent, as {@link #encodeXContentBuilder} does for a value that a mapper
+     * keeps whole, is parsed whatever it holds, even a single scalar. A configuration that filters can be costly to make, so the caller
+     * can avoid making it when there is nothing to parse. The supplier should return the same configuration every time, as it is called
+     * once for each part that is parsed.
+     */
+    static void writeMerged(
+        Supplier<XContentParserConfiguration> parserConfig,
+        XContentBuilder b,
+        String fieldName,
+        List<BytesRef> encodedParts
+    ) throws IOException {
         if (encodedParts.isEmpty()) {
             return;
         }
@@ -211,7 +258,7 @@ public final class XContentDataHelper {
                 try (
                     XContentParser parser = encodedXContentType.get()
                         .xContent()
-                        .createParser(parserConfig, encodedValue.bytes, encodedValue.offset + 1, encodedValue.length - 1)
+                        .createParser(parserConfig.get(), encodedValue.bytes, encodedValue.offset + 1, encodedValue.length - 1)
                 ) {
                     if ((parser.currentToken() == null) && (parser.nextToken() == null)) {
                         // the entire content is filtered by include/exclude rules

@@ -37,7 +37,7 @@ final class EscfUnionColumn extends EscfColumn {
     private final BytesReference data;
 
     EscfUnionColumn(int docCount, FixedBitSet validity, BytesRef typeVec, IntsRef offsets, BytesReference data) {
-        super(docCount, validity);
+        super(docCount, validity, SourceValueType.NONE);
         this.typeVec = typeVec;
         this.offsets = offsets;
         this.data = data;
@@ -91,8 +91,13 @@ final class EscfUnionColumn extends EscfColumn {
 
     @Override
     public Text getStringValue(int row) {
-        // A numeric row's payload is the raw value, not text: render it canonically for numerics/
         byte type = byteAt(typeVec, row);
+        if (type == SourceValueType.DOUBLE_TEXT) {
+            // The stored spelling follows the eight bytes of the double.
+            BytesRef ref = value(row);
+            return new Text(new XContentString.UTF8Bytes(ref.bytes, ref.offset + Long.BYTES, ref.length - Long.BYTES));
+        }
+        // A numeric row's payload is the raw value, not text: render it canonically.
         if (type == SourceValueType.LONG) {
             return new Text(Long.toString(getLongValue(row)));
         }
@@ -106,6 +111,169 @@ final class EscfUnionColumn extends EscfColumn {
     @Override
     public BytesRef getBinaryValue(int row) {
         return value(row);
+    }
+
+    @Override
+    public EscfColumnCursor cursor() {
+        return new UnionCursor(this);
+    }
+
+    /** The cursor of a UNION column, which reads the type byte and payload of the row it is on. */
+    private static final class UnionCursor extends EscfColumnCursor {
+
+        UnionCursor(EscfUnionColumn column) {
+            super(column);
+        }
+
+        private UnionCursor(UnionCursor other) {
+            super(other);
+        }
+
+        private EscfUnionColumn column() {
+            return (EscfUnionColumn) column;
+        }
+
+        @Override
+        public UnionCursor copy() {
+            return new UnionCursor(this);
+        }
+
+        /** The offset of the current row's payload in the column's data. */
+        private int payloadOffset() {
+            return intAt(column().offsets, current());
+        }
+
+        @Override
+        byte typeByteForPresent() {
+            return byteAt(column().typeVec, current());
+        }
+
+        @Override
+        public boolean booleanValue() {
+            final byte t = typeByteForPresent();
+            if (t == SourceValueType.TRUE) {
+                return true;
+            }
+            if (t == SourceValueType.FALSE) {
+                return false;
+            }
+            throw new IllegalStateException("Doc " + current() + " is not boolean, type=" + SourceValueType.name(t));
+        }
+
+        @Override
+        public int intValue() {
+            // INT values are stored as 4 bytes in the UNION column, so this reads them directly rather than
+            // narrowing longValue(). Caller must have checked typeByte.
+            assert typeByteForPresent() == SourceValueType.INT : notOfType(SourceValueType.INT);
+            return column().data.getIntLE(payloadOffset());
+        }
+
+        @Override
+        public float floatValue() {
+            // FLOAT values are stored as 4 raw bytes (bit-identical IEEE 754), not as a narrowed double.
+            // Caller must have checked typeByte.
+            assert typeByteForPresent() == SourceValueType.FLOAT : notOfType(SourceValueType.FLOAT);
+            return Float.intBitsToFloat(column().data.getIntLE(payloadOffset()));
+        }
+
+        @Override
+        public long longValue() {
+            assert typeByteForPresent() == SourceValueType.LONG : notOfType(SourceValueType.LONG);
+            return column().data.getLongLE(payloadOffset());
+        }
+
+        @Override
+        public double doubleValue() {
+            // A DOUBLE_TEXT row starts with the eight bytes of the double, so it is read as a DOUBLE row is.
+            assert typeByteForPresent() == SourceValueType.DOUBLE || typeByteForPresent() == SourceValueType.DOUBLE_TEXT
+                : notOfType(SourceValueType.DOUBLE);
+            return Double.longBitsToDouble(column().data.getLongLE(payloadOffset()));
+        }
+
+        private String notOfType(byte expected) {
+            return "row " + current() + " is " + SourceValueType.name(typeByteForPresent()) + ", not " + SourceValueType.name(expected);
+        }
+
+        @Override
+        public Text stringValue() {
+            final byte type = typeByteForPresent();
+            if (type == SourceValueType.DOUBLE_TEXT) {
+                // The stored spelling follows the eight bytes of the double.
+                final BytesRef ref = column().value(current());
+                return new Text(new XContentString.UTF8Bytes(ref.bytes, ref.offset + Long.BYTES, ref.length - Long.BYTES));
+            }
+            // A numeric row's payload is the raw value, not text: render it canonically for numerics
+            if (type == SourceValueType.LONG) {
+                return new Text(Long.toString(longValue()));
+            }
+            if (type == SourceValueType.DOUBLE) {
+                return new Text(Double.toString(doubleValue()));
+            }
+            final BytesRef ref = column().value(current());
+            return new Text(new XContentString.UTF8Bytes(ref.bytes, ref.offset, ref.length));
+        }
+
+        @Override
+        public BytesRef binaryValue(BytesRef scratch) {
+            // TODO: return the scratch, repointed at the value, to keep this allocation free, once BytesReference supports that
+            return column().value(current());
+        }
+
+        @Override
+        public ArrayReader arrayValue() {
+            final boolean fixed = typeByteForPresent() == SourceValueType.FIXED_ARRAY;
+            // InlineArrayReader takes a byte[]; materialise this one value's bytes (zero-copy when contiguous).
+            final BytesRef ref = column().value(current());
+            return new InlineArrayReader(ref.bytes, ref.offset, ref.length, fixed);
+        }
+
+        @Override
+        public KeyValueReader keyValue() {
+            // KeyValueReader takes a byte[]; materialise this one value's bytes (zero-copy when contiguous).
+            final BytesRef ref = column().value(current());
+            return new KeyValueReader(ref.bytes, ref.offset, ref.length);
+        }
+
+        @Override
+        int sizeOfPresent() {
+            return column().sizeOfPresent(current());
+        }
+    }
+
+    /**
+     * A union row is multi-valued when it holds more than one leaf value, counting through nested arrays;
+     * nulls count only if {@code countNulls}.
+     */
+    @Override
+    public boolean hasMultiValueDoc(boolean countNulls) {
+        for (int row = 0; row < docCount; row++) {
+            if (isAbsent(row)) {
+                continue;
+            }
+            final byte type = byteAt(typeVec, row);
+            if ((type == SourceValueType.FIXED_ARRAY || type == SourceValueType.UNION_ARRAY)
+                && countLeaves(getArrayValue(row), 0, countNulls) > 1) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static int countLeaves(ArrayReader reader, int soFar, boolean countNulls) {
+        int count = soFar;
+        while (count <= 1 && reader.next()) {
+            if (reader.isNull()) {
+                if (countNulls) {
+                    count++;
+                }
+                continue;
+            }
+            final byte type = reader.type();
+            count = type == SourceValueType.FIXED_ARRAY || type == SourceValueType.UNION_ARRAY
+                ? countLeaves(reader.nestedArray(), count, countNulls)
+                : count + 1;
+        }
+        return count;
     }
 
     @Override
@@ -180,7 +348,8 @@ final class EscfUnionColumn extends EscfColumn {
         return switch (type) {
             case SourceValueType.STRING -> model.stringBytes(payloadLength(row));
             case SourceValueType.BINARY -> model.binaryBytes(payloadLength(row));
-            case SourceValueType.INT, SourceValueType.FLOAT, SourceValueType.LONG, SourceValueType.DOUBLE -> model.numberBytes();
+            case SourceValueType.INT, SourceValueType.FLOAT, SourceValueType.LONG, SourceValueType.DOUBLE, SourceValueType.DOUBLE_TEXT ->
+                model.numberBytes();
             case SourceValueType.TRUE, SourceValueType.FALSE -> model.booleanBytes();
             case SourceValueType.NULL -> 0;
             case SourceValueType.UNION_ARRAY, SourceValueType.FIXED_ARRAY -> meteredSize(getArrayValue(row), model);
@@ -201,7 +370,8 @@ final class EscfUnionColumn extends EscfColumn {
             final byte type = array.type();
             size += switch (type) {
                 case SourceValueType.STRING -> model.stringBytes(array.valueLength());
-                case SourceValueType.INT, SourceValueType.FLOAT, SourceValueType.LONG, SourceValueType.DOUBLE -> model.numberBytes();
+                case SourceValueType.INT, SourceValueType.FLOAT, SourceValueType.LONG, SourceValueType.DOUBLE,
+                    SourceValueType.DOUBLE_TEXT -> model.numberBytes();
                 case SourceValueType.TRUE, SourceValueType.FALSE -> model.booleanBytes();
                 case SourceValueType.NULL -> 0;
                 case SourceValueType.UNION_ARRAY, SourceValueType.FIXED_ARRAY -> meteredSize(array.nestedArray(), model);
@@ -219,7 +389,8 @@ final class EscfUnionColumn extends EscfColumn {
             final byte type = keyValues.type();
             size += switch (type) {
                 case SourceValueType.STRING -> model.stringBytes(keyValues.valueLength());
-                case SourceValueType.INT, SourceValueType.FLOAT, SourceValueType.LONG, SourceValueType.DOUBLE -> model.numberBytes();
+                case SourceValueType.INT, SourceValueType.FLOAT, SourceValueType.LONG, SourceValueType.DOUBLE,
+                    SourceValueType.DOUBLE_TEXT -> model.numberBytes();
                 case SourceValueType.TRUE, SourceValueType.FALSE -> model.booleanBytes();
                 case SourceValueType.NULL -> 0;
                 case SourceValueType.UNION_ARRAY, SourceValueType.FIXED_ARRAY -> meteredSize(keyValues.nestedArray(), model);
@@ -234,10 +405,14 @@ final class EscfUnionColumn extends EscfColumn {
      * Every row of a union carries its own type, so the size is settled per cell: a variable-length
      * value (string, binary, inline array or key-value) is its payload length, read from the offset fence
      * posts, and a fixed-width scalar is {@link SourceValueType#elemDataSize} of its type, floored at 0
-     * for the zero-byte types.
+     * for the zero-byte types. A double stored with its spelling ({@link SourceValueType#DOUBLE_TEXT}) sizes as
+     * the double alone, as it does in a dense DOUBLE column.
      */
     private int sizeOfPresent(int row) {
         byte type = byteAt(typeVec, row);
+        if (type == SourceValueType.DOUBLE_TEXT) {
+            return Long.BYTES;
+        }
         if (SourceValueType.isVariable(type)) {
             int base = offsets.offset + row;
             return offsets.ints[base + 1] - offsets.ints[base];

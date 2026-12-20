@@ -1,0 +1,5 @@
+area: ES|QL
+issues: []
+pr: 169700
+summary: Upgrade parquet-hadoop-bundle to 1.18.2
+type: upgrade

@@ -13,7 +13,6 @@ import org.elasticsearch.TransportVersion;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.search.SearchRequest;
 import org.elasticsearch.action.search.SearchResponse;
-import org.elasticsearch.action.search.ShardSearchFailure;
 import org.elasticsearch.action.search.TransportSearchAction;
 import org.elasticsearch.action.support.ActionTestUtils;
 import org.elasticsearch.client.internal.Client;
@@ -22,7 +21,6 @@ import org.elasticsearch.cluster.ClusterState;
 import org.elasticsearch.common.settings.SecureString;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.concurrent.ThreadContext;
-import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.core.Tuple;
 import org.elasticsearch.search.SearchModule;
 import org.elasticsearch.search.crossproject.CrossProjectModeDecider;
@@ -510,7 +508,7 @@ public class CredentialTransitionsTests extends ESTestCase {
         );
 
         assertThat(failure.get(), instanceOf(NoMatchingProjectException.class));
-        assertThat(failure.get().getMessage(), containsString("Cannot update datafeed [df]"));
+        assertThat(failure.get().getMessage(), containsString("Cannot create datafeed [df]"));
         assertThat(failure.get().getMessage(), containsString("_alias:*"));
         assertThat(failure.get().getMessage(), containsString("nonexistent_project"));
         assertThat(failure.get().getCause(), equalTo(noMatchingProject));
@@ -814,8 +812,6 @@ public class CredentialTransitionsTests extends ESTestCase {
     private static DatafeedConfig esqlDatafeed() {
         DatafeedConfig.Builder builder = new DatafeedConfig.Builder("df", "job");
         builder.setEsqlQuery(ESQL_QUERY);
-        builder.setSourceTimeField("@timestamp");
-        builder.setGroupingInterval(TimeValue.timeValueHours(1));
         builder.setProjectRouting("_alias:_origin");
         return builder.build();
     }
@@ -840,7 +836,7 @@ public class CredentialTransitionsTests extends ESTestCase {
                 listener.onResponse(new PutDatafeedAction.Response(req.getDatafeed()));
             }, ActionTestUtils.assertNoFailureListener(response::set));
 
-            assertThat(h.probeQueries, equalTo(List.of(ESQL_QUERY + " | LIMIT 0")));
+            assertThat(h.probeQueries, equalTo(List.of(ESQL_QUERY + "\n| LIMIT 0")));
             assertThat(h.probeRouting, equalTo(List.of("_alias:_origin")));
             assertThat(h.events, equalTo(List.of("probe", "mint", "persist")));
             assertThat(response.get().getResponse().getCloudInternalCredential(), equalTo(h.minted));
@@ -896,7 +892,7 @@ public class CredentialTransitionsTests extends ESTestCase {
             AtomicReference<PutDatafeedAction.Response> response = new AtomicReference<>();
             h.executeUpdate(ActionTestUtils.assertNoFailureListener(response::set));
 
-            assertThat(h.probeQueries, equalTo(List.of(ESQL_QUERY + " | LIMIT 0")));
+            assertThat(h.probeQueries, equalTo(List.of(ESQL_QUERY + "\n| LIMIT 0")));
             assertThat(h.probeRouting, equalTo(List.of("_alias:_origin")));
             assertThat(h.probeAuthenticationHeaders, equalTo(List.of("caller-authentication")));
             assertThat(h.probeClients, equalTo(List.of(h.wrappedClient)));
@@ -928,11 +924,25 @@ public class CredentialTransitionsTests extends ESTestCase {
             Exception failure = assertPutFails(h, qualified);
 
             assertThat(failure, instanceOf(NoMatchingProjectException.class));
-            assertThat(failure.getMessage(), containsString("Cannot update datafeed [df]"));
+            assertThat(failure.getMessage(), containsString("Cannot create datafeed [df]"));
             assertThat(failure.getMessage(), containsString("missing-alias"));
             assertThat(failure.getCause(), sameInstance(h.probeFailure));
             assertThat(h.events, equalTo(List.of("probe")));
             verify(h.apiKeyService, never()).grantCloudAuthentication(any(), anyString(), any());
+        }
+    }
+
+    public void testExecuteUpdateWithQualifiedEsqlSourceWhenProbeFindsNoMatchingProjectShouldSayUpdate() {
+        assumeTrue("CPS feature flag must be enabled", CloudCredentialsExtension.ML_CROSS_PROJECT.isEnabled());
+        try (EsqlProbeHarness h = new EsqlProbeHarness(xContentRegistry())) {
+            h.stubUpdateInvokingMintHook(esqlDatafeed());
+            h.probeFailure = NoMatchingProjectTestMessages.explicitMissingQualifiedProject();
+            AtomicReference<Exception> failure = new AtomicReference<>();
+            h.executeUpdate(ActionListener.wrap(ignored -> fail("expected probe failure"), failure::set));
+
+            assertThat(failure.get(), instanceOf(NoMatchingProjectException.class));
+            assertThat(failure.get().getMessage(), containsString("Cannot update datafeed [df]"));
+            assertThat(failure.get().getCause(), sameInstance(h.probeFailure));
         }
     }
 
@@ -1158,7 +1168,6 @@ public class CredentialTransitionsTests extends ESTestCase {
             SearchResponse response = mock(SearchResponse.class);
             when(response.status()).thenReturn(org.elasticsearch.rest.RestStatus.OK);
             when(response.getClusters()).thenReturn(SearchResponse.Clusters.EMPTY);
-            when(response.getShardFailures()).thenReturn(ShardSearchFailure.EMPTY_ARRAY);
             listener.onResponse(response);
             return null;
         }).when(client).execute(same(TransportSearchAction.TYPE), any(SearchRequest.class), any());

@@ -16,6 +16,7 @@ import org.apache.lucene.util.BytesRef;
 import org.apache.lucene.util.FixedBitSet;
 import org.apache.lucene.util.IntsRef;
 import org.elasticsearch.common.bytes.BytesReference;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.plugins.internal.MeteringModel;
 import org.elasticsearch.sourcebatch.ArrayReader;
 import org.elasticsearch.sourcebatch.KeyValueReader;
@@ -39,7 +40,13 @@ public abstract class EscfColumn implements SliceableColumn {
      */
     final FixedBitSet validity;
 
-    EscfColumn(int docCount, FixedBitSet validity) {
+    /**
+     * The {@link SourceValueType} of every present row when the column's kind fixes it, or {@link SourceValueType#NONE} when the
+     * type differs from row to row (BOOL, UNION). Lets {@link EscfColumnCursor#typeByte()} answer without a virtual call.
+     */
+    final byte constantTypeByte;
+
+    EscfColumn(int docCount, FixedBitSet validity, byte constantTypeByte) {
         if (docCount >= DocIdSetIterator.NO_MORE_DOCS) {
             throw new IllegalArgumentException(
                 "docCount " + docCount + " must be less than DocIdSetIterator.NO_MORE_DOCS (" + DocIdSetIterator.NO_MORE_DOCS + ")"
@@ -48,6 +55,7 @@ public abstract class EscfColumn implements SliceableColumn {
         assert validity == null || validity.length() == docCount : "validity length " + validity.length() + " != docCount " + docCount;
         this.docCount = docCount;
         this.validity = validity;
+        this.constantTypeByte = constantTypeByte;
     }
 
     /** The column kind (see {@link EscfColumnKind}). */
@@ -83,6 +91,7 @@ public abstract class EscfColumn implements SliceableColumn {
                 col.data(),
                 col.lexicalForms() == null ? null : (EscfStringColumn) from(col.lexicalForms())
             );
+            case EscfColumnKind.FLOAT -> new EscfFloatColumn(docCount, validity, col.data());
             case EscfColumnKind.BOOL -> new EscfBoolColumn(docCount, validity, windowBitSet(col.values(), 0, docCount));
             case EscfColumnKind.STRING -> new EscfStringColumn(docCount, validity, col.data(), new IntsRef(col.offsets(), 0, docCount + 1));
             case EscfColumnKind.BINARY -> new EscfBinaryColumn(docCount, validity, col.data(), new IntsRef(col.offsets(), 0, docCount + 1));
@@ -108,6 +117,9 @@ public abstract class EscfColumn implements SliceableColumn {
         return docCount;
     }
 
+    /** A forward-only cursor over this column's rows, positioned before the first one. */
+    public abstract EscfColumnCursor cursor();
+
     /** A forward-only iterator over this column's present (non-absent) doc ids. */
     public final PresentDocIterator presentDocs() {
         return new PresentDocIterator(validity, docCount);
@@ -132,13 +144,26 @@ public abstract class EscfColumn implements SliceableColumn {
         return validity == null;
     }
 
+    /** Returns {@code true} if at least one document in this column is present. */
+    public final boolean hasPresentDoc() {
+        return docCount > 0 && (validity == null || validity.nextSetBit(0) != DocIdSetIterator.NO_MORE_DOCS);
+    }
+
     /**
      * Returns {@code true} if any document in this column carries more than one value. Always
-     * {@code false} for scalar columns; {@link EscfArrayColumn} overrides this to scan its
-     * per-row element-range offsets. Used by {@link org.elasticsearch.index.mapper.FieldMapper#mapColumnBatch}
-     * to enforce {@code multi_value=false} before delegating to the field-specific implementation.
+     * {@code false} for scalar columns; {@link EscfArrayColumn} and {@link EscfUnionColumn} override this. Used by
+     * {@link org.elasticsearch.index.mapper.FieldMapper#mapColumnBatch} to enforce
+     * {@code multi_value=false} before delegating to the field-specific implementation.
      */
-    public boolean hasMultiValueDoc() {
+    public final boolean hasMultiValueDoc() {
+        return hasMultiValueDoc(true);
+    }
+
+    /**
+     * As {@link #hasMultiValueDoc()}, but a {@code null} array element counts as a value only when {@code countNulls} is {@code true}.
+     * An implementation may over-report, since the caller then just falls back to the row path.
+     */
+    public boolean hasMultiValueDoc(boolean countNulls) {
         return false;
     }
 
@@ -241,7 +266,8 @@ public abstract class EscfColumn implements SliceableColumn {
     /**
      * Returns the string value at {@code row}. The column kind must be {@link EscfColumnKind#STRING} or
      * {@link EscfColumnKind#DOUBLE}; a DOUBLE column answers with the value's stored spelling when it has one and
-     * with its canonical {@code Double.toString} rendering otherwise.
+     * with its canonical {@code Double.toString} rendering otherwise. A union answers the same way for a row that is a
+     * double: with the spelling of a {@link org.elasticsearch.sourcebatch.SourceValueType#DOUBLE_TEXT} row.
      */
     public Text getStringValue(int row) {
         throw notA("string");
@@ -260,6 +286,21 @@ public abstract class EscfColumn implements SliceableColumn {
     /** Returns the array value at {@code row}. The column kind must be {@link EscfColumnKind#ARRAY}. */
     public ArrayReader getArrayValue(int row) {
         throw notA("array");
+    }
+
+    /**
+     * The number elements of the array at {@code row} narrowed to floats, read in bulk, or {@code null} when this column does not
+     * keep that array as a run of numbers, as only an {@link EscfColumnKind#ARRAY} column of a {@code LONG}, {@code DOUBLE} or
+     * {@code FLOAT} element kind does, or when the array does not have exactly {@code length} elements. Callers that get
+     * {@code null} read the array element by element with {@link #getArrayValue}, which can stop at the first element past what
+     * they expect, so an overlong array is never decoded, or allocated for, in full.
+     *
+     * <p>A double element narrows with a cast, as {@code (float) getArrayValue(row).doubleValue()} would: exact for the elements
+     * an encoder parsed as floats, and otherwise rounded a second time (see {@link org.elasticsearch.sourcebatch.FloatNarrowing}).
+     */
+    @Nullable
+    public float[] numericArrayAsFloats(int row, int length) {
+        return null;
     }
 
     /** Returns the key-value reader at {@code row}. The column kind must be a key-value type. */
@@ -308,24 +349,18 @@ public abstract class EscfColumn implements SliceableColumn {
      * all-present), preserving the invariant that a {@code null} validity means every document is present.
      */
     public static FixedBitSet windowValidity(FixedBitSet src, int base, int count) {
-        if (src == null) {
+        if (src == null || count == 0) {
             return null;
         }
-        FixedBitSet out = null;
-        for (int i = 0; i < count; i++) {
-            if (src.get(base + i)) {
-                if (out != null) {
-                    out.set(i);
-                }
-            } else {
-                if (out == null) {
-                    out = new FixedBitSet(count);
-                    out.set(0, i); // backfill all prior docs in the window as present
-                }
-                // leave bit[i] clear — this doc is absent
-            }
+        // Bits of the window past the end of src read as clear (absent).
+        int end = Math.min(base + count, src.length());
+        if (end - base == count && src.nextClearBit(base, end) >= end) {
+            return null;
         }
-        return out;
+        if (base >= end) {
+            return new FixedBitSet(count);
+        }
+        return copyWindow(src, base, count, end, 0);
     }
 
     /**
@@ -338,18 +373,46 @@ public abstract class EscfColumn implements SliceableColumn {
         if (src == null) {
             return null;
         }
-        FixedBitSet out = null;
-        int cap = src.length();
-        for (int i = 0; i < count; i++) {
-            int idx = base + i;
-            if (idx < cap && src.get(idx)) {
-                if (out == null) {
-                    out = new FixedBitSet(count);
+        // src may end before the window does (the builder grows it only as far as its last true); the tail reads as clear.
+        int end = Math.min(base + count, src.length());
+        if (base >= end) {
+            return null;
+        }
+        int first = src.nextSetBit(base);
+        if (first >= end) {
+            return null;
+        }
+        // Words of the window before the one holding its first set bit are all zero, so copying starts there.
+        return copyWindow(src, base, count, end, (first - base) >>> 6);
+    }
+
+    /**
+     * Copies bits {@code [base, end)} of {@code src} into a new {@code count}-bit set, re-indexed to start at zero, starting
+     * at word {@code fromWord} of the window; earlier words, and the bits from {@code end - base} on, are left clear.
+     * Requires {@code base < end <= min(base + count, src.length())}.
+     */
+    private static FixedBitSet copyWindow(FixedBitSet src, int base, int count, int end, int fromWord) {
+        long[] srcWords = src.getBits();
+        long[] words = new long[FixedBitSet.bits2words(count)];
+        int srcBaseWord = base >>> 6;
+        int toWord = (end - base - 1) >>> 6;
+        int shift = base & 63;
+        if (shift == 0) {
+            System.arraycopy(srcWords, srcBaseWord + fromWord, words, fromWord, toWord - fromWord + 1);
+        } else {
+            int lastSrcWord = (end - 1) >>> 6;
+            for (int i = fromWord; i <= toWord; i++) {
+                int w = srcBaseWord + i;
+                long bits = srcWords[w] >>> shift;
+                if (w < lastSrcWord) {
+                    bits |= srcWords[w + 1] << -shift;
                 }
-                out.set(i);
+                words[i] = bits;
             }
         }
-        return out;
+        // Clear the bits of src past the window, which the last word picked up.
+        words[toWord] &= -1L >>> -(end - base);
+        return new FixedBitSet(words, count);
     }
 
     /**

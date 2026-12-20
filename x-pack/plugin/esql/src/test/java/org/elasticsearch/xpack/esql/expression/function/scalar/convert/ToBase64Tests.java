@@ -40,7 +40,6 @@ public class ToBase64Tests extends AbstractScalarFunctionTestCase {
         base.strings()
             .expectedFromString(s -> new BytesRef(Base64.getEncoder().encode(s.getBytes(StandardCharsets.UTF_8))))
             .build(suppliers);
-        base.tsid().expectedBytesRef(b -> new BytesRef(base64Encode(b).getBytes(StandardCharsets.UTF_8))).build(suppliers);
 
         return parameterSuppliersFromTypedDataWithDefaultChecks(true, suppliers);
     }
@@ -48,11 +47,5 @@ public class ToBase64Tests extends AbstractScalarFunctionTestCase {
     @Override
     protected Expression build(Source source, List<Expression> args) {
         return new ToBase64(source, args.get(0));
-    }
-
-    private static String base64Encode(final BytesRef bytesRef) {
-        byte[] bytes = new byte[bytesRef.length];
-        System.arraycopy(bytesRef.bytes, bytesRef.offset, bytes, 0, bytesRef.length);
-        return Base64.getEncoder().encodeToString(bytes);
     }
 }

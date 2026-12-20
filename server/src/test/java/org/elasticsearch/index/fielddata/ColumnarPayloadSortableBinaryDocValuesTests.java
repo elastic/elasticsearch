@@ -26,7 +26,11 @@ import org.apache.lucene.tests.util.TestUtil;
 import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.columnar.ColumNARDocValuesFormat;
 import org.elasticsearch.columnar.ColumnarFieldType;
+import org.elasticsearch.columnar.FormatVersion;
+import org.elasticsearch.columnar.numeric.NumericPipeline;
 import org.elasticsearch.columnar.string.StringBinaryPayload;
+import org.elasticsearch.columnar.string.StringColumnOptions;
+import org.elasticsearch.columnar.string.StringColumnOptionsSelector;
 import org.elasticsearch.columnar.string.StringColumnSource;
 import org.elasticsearch.test.ESTestCase;
 
@@ -90,7 +94,8 @@ public class ColumnarPayloadSortableBinaryDocValuesTests extends ESTestCase {
 
     /** The values are still there once something asks for them, after a count that did not. */
     public void testValuesSurviveACountThatDidNotReadThem() throws IOException {
-        withColumn(new String[][] { { "b", "a" }, { "d", null, "c" } }, values -> {
+        final String[] second = randomBoolean() ? new String[] { "d", null, "c" } : new String[] { "d", "c" };
+        withColumn(new String[][] { { "b", "a" }, second }, values -> {
             assertTrue(values.advanceExact(0));
             assertEquals(2, values.docValueCount());
             assertTrue(values.advanceExact(1));
@@ -166,7 +171,8 @@ public class ColumnarPayloadSortableBinaryDocValuesTests extends ESTestCase {
 
     /** Counting one document and reading the next, back and forth, over a column holding both shapes. */
     public void testCountingAndReadingInterleaved() throws IOException {
-        withColumn(new String[][] { { "b", "a" }, { "c" }, { "e", null, "d" }, { "f" } }, values -> {
+        final String[] third = randomBoolean() ? new String[] { "e", null, "d" } : new String[] { "e", "d" };
+        withColumn(new String[][] { { "b", "a" }, { "c" }, third, { "f" } }, values -> {
             assertTrue(values.advanceExact(0));
             assertEquals(2, values.docValueCount());
             assertTrue(values.advanceExact(1));
@@ -190,7 +196,8 @@ public class ColumnarPayloadSortableBinaryDocValuesTests extends ESTestCase {
     /** {@code null} in place of a document's slots writes no field for it at all. */
     private void withColumn(String[][] docs, Check check) throws IOException {
         try (Directory dir = newDirectory()) {
-            try (IndexWriter writer = new IndexWriter(dir, new IndexWriterConfig().setCodec(columnarCodec()))) {
+            final boolean nullSlots = Arrays.stream(docs).anyMatch(slots -> slots != null && Arrays.asList(slots).contains(null));
+            try (IndexWriter writer = new IndexWriter(dir, new IndexWriterConfig().setCodec(columnarCodec(nullSlots)))) {
                 for (String[] slots : docs) {
                     final Document doc = new Document();
                     if (slots != null) {
@@ -223,9 +230,21 @@ public class ColumnarPayloadSortableBinaryDocValuesTests extends ESTestCase {
         return type;
     }
 
-    private static Codec columnarCodec() {
+    /** Written in the current version, or in {@link FormatVersion#VERSION_VALUES_LENGTH}, the last with null slots, where needed. */
+    private static Codec columnarCodec(boolean nullSlots) {
         final Codec base = TestUtil.getDefaultCodec();
-        final DocValuesFormat columnar = new ColumNARDocValuesFormat(field -> ColumnarFieldType.STRING);
+        final DocValuesFormat columnar = new ColumNARDocValuesFormat(
+            (fieldName, type) -> NumericPipeline::defaultPipeline,
+            field -> ColumnarFieldType.STRING,
+            ColumNARDocValuesFormat.DEFAULT_BLOCK_SIZE,
+            StringColumnOptionsSelector.always(
+                StringColumnOptions.DEFAULT.withPolicies(
+                    ColumNARDocValuesFormat.DEFAULT_DICTIONARY_POLICY,
+                    ColumNARDocValuesFormat.DEFAULT_SUMMARY_POLICY
+                )
+            ),
+            nullSlots ? FormatVersion.VERSION_VALUES_LENGTH : FormatVersion.CURRENT
+        );
         return new FilterCodec(base.getName(), base) {
             private final DocValuesFormat perField = new PerFieldDocValuesFormat() {
                 @Override

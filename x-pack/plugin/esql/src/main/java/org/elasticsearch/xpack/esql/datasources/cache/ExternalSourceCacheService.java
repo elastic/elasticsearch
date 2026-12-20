@@ -8,7 +8,6 @@
 package org.elasticsearch.xpack.esql.datasources.cache;
 
 import org.elasticsearch.action.ActionListener;
-import org.elasticsearch.action.support.SubscribableListener;
 import org.elasticsearch.common.cache.Cache;
 import org.elasticsearch.common.cache.CacheBuilder;
 import org.elasticsearch.common.cache.CacheLoader;
@@ -20,11 +19,14 @@ import org.elasticsearch.core.Releasable;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
-import org.elasticsearch.tasks.TaskCancelledException;
 import org.elasticsearch.xpack.esql.action.PlanningCpuTracker;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.datasources.ColumnStatTypeSupport;
 import org.elasticsearch.xpack.esql.datasources.SourceStatisticsSerializer;
+import org.elasticsearch.xpack.esql.datasources.StorageEntry;
+import org.elasticsearch.xpack.esql.datasources.cache.SourceStatsContribution.Provenance;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
+import org.elasticsearch.xpack.esql.datasources.spi.ExternalFailures;
 import org.elasticsearch.xpack.esql.datasources.spi.FileList;
 import org.elasticsearch.xpack.esql.datasources.spi.SourceStatistics;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
@@ -44,9 +46,13 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.LongAdder;
+import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
+import java.util.function.Function;
 import java.util.function.LongFunction;
+import java.util.function.LongSupplier;
 
 /**
  * Coordinator-only, in-memory cache service for external source metadata. Maintains five independent caches, one per kind of fact:
@@ -68,8 +74,11 @@ import java.util.function.LongFunction;
  *   <li>File-metadata cache (count-bounded, listing TTL, five minutes by default) — {@code {length, mtime}}
  *       per path, so a repeated resolve skips the stat. Like listing it is freshness-discovery (it holds the
  *       CURRENT mtime, which gates the identity-keyed caches above), so it keeps that TTL.</li>
- *   <li>Listing cache (~63% of budget, five minutes by default) — the file set under a prefix, isolated by
- *       credential hash. Discovers file identity and has no per-file key to invalidate on, hence the TTL.</li>
+ *   <li>Listing cache (~63% of budget, five minutes by default) — shares one weighted store between complete
+ *       file sets ({@code CompleteListingEntry}, isolated by credential hash) and durable-continuation paged
+ *       prefixes ({@link PrefixListingEntry}, each capped at a quarter of the listing per-entry ceiling so a
+ *       single oversized prefix cannot flush the store and non-prefix deployments keep the full 63% slice,
+ *       though many prefix entries share the same LRU budget and can evict complete listings).</li>
  * </ul>
  * The identity-keyed caches are bounded by weight + LRU and by a clock — the schema store from
  * {@link ExternalSourceCacheSettings#SCHEMA_TTL}, the dataset aggregate from the listing's. The statistics
@@ -96,9 +105,11 @@ public class ExternalSourceCacheService implements Closeable {
      */
     private final WeightedStore<DatasetAggregateKey, DatasetAggregate> datasetAggregateStore;
     private final Cache<FileMetadataCacheKey, FileMetadata> fileMetadataCache;
-    private final WeightedStore<ListingCacheKey, FileList> listingStore;
-    /** In-flight async listings: concurrent cold misses for the same key share one compute. */
-    private final ConcurrentHashMap<ListingCacheKey, SubscribableListener<FileList>> inFlightListings = new ConcurrentHashMap<>();
+    private final WeightedStore<ListingCacheKey, ListingCacheEntry> listingStore;
+    private final long prefixListingMaxEntryBytes;
+    private final InFlightCache<ListingCacheKey, ListingCacheEntry> listingInFlightCache;
+    /** Strictly monotonic prefix-chain ids ({@code > 0}); never reset on clear or disable. */
+    private final AtomicLong nextPrefixChainId = new AtomicLong();
     private final long maxTotalBytes;
 
     /**
@@ -139,6 +150,7 @@ public class ExternalSourceCacheService implements Closeable {
         Map<String, Long> pathToMtimeMillis,
         String configFingerprint,
         Map<String, String> pathToReadConfig,
+        Map<String, String> pathToVersion,
         String sourceType,
         String location,
         long registeredAtNanos
@@ -185,13 +197,21 @@ public class ExternalSourceCacheService implements Closeable {
     private final LongAdder datasetAggregateMisses = new LongAdder();
     private final LongAdder statsAggregateIncomplete = new LongAdder();
     private final LongAdder schemaFanOutRefused = new LongAdder();
+    private final LongSupplier clockNanos;
+    private final long listingTtlNanos;
 
     public ExternalSourceCacheService(Settings settings) {
+        this(settings, System::nanoTime);
+    }
+
+    ExternalSourceCacheService(Settings settings, LongSupplier clockNanos) {
+        this.clockNanos = Objects.requireNonNull(clockNanos);
         ByteSizeValue totalBudget = ExternalSourceCacheSettings.CACHE_SIZE.get(settings);
         this.maxTotalBytes = totalBudget.getBytes();
         this.enabled = ExternalSourceCacheSettings.CACHE_ENABLED.get(settings);
 
         TimeValue listingTtl = ExternalSourceCacheSettings.LISTING_TTL.get(settings);
+        this.listingTtlNanos = listingTtl.nanos();
         // Zero is the documented way to turn the window off, and WeightedStore reads null as "no clock".
         TimeValue schemaTtlSetting = ExternalSourceCacheSettings.SCHEMA_TTL.get(settings);
         // Compare nanos, not millis: a sub-millisecond value rounds to zero millis and would silently remove
@@ -217,7 +237,8 @@ public class ExternalSourceCacheService implements Closeable {
         long schemaBudget = maxTotalBytes / 5;               // 20%: the fraction main used, so a pinned size is unchanged
         long statisticsBudget = maxTotalBytes * 3 / 20;      // 15%: new, carved from listing rather than from schema
         long datasetAggregateBudget = maxTotalBytes / 50;    // 2%: one row count per dataset, its own slice
-        long listingBudget = maxTotalBytes - schemaBudget - statisticsBudget - datasetAggregateBudget; // 63%
+        long totalListingBudget = maxTotalBytes - schemaBudget - statisticsBudget - datasetAggregateBudget; // 63%
+        long listingBudget = totalListingBudget;
         // Each store refuses a single entry heavier than its own per-entry ceiling, so one oversized harvest
         // cannot admit-then-flush that store's working set. See WeightedStore#perEntryCeiling.
 
@@ -250,12 +271,22 @@ public class ExternalSourceCacheService implements Closeable {
             .setExpireAfterWrite(listingTtl)
             .build();
 
-        this.listingStore = WeightedStore.of("listing_cache", listingBudget, FileList::estimatedBytes, listingTtl);
+        this.listingStore = WeightedStore.of("listing_cache", listingBudget, ListingCacheEntry::estimatedBytes, listingTtl);
+        this.prefixListingMaxEntryBytes = WeightedStore.perEntryCeiling(listingBudget / 4);
+        this.listingInFlightCache = new InFlightCache<>(
+            listingStore,
+            k -> listingPartitionOf(datasetId(k)),
+            PlanningCpuTracker::inheritMeteredCpu,
+            key -> {},
+            () -> enabled,
+            v -> v instanceof CompleteListingEntry complete && isListingExpired(complete) == false,
+            this::isCacheEntryExpired
+        );
 
         logger.info(
             "External source cache initialized: total=[{}], schema=[{}], schemaMaxEntry=[{}], statistics=[{}], "
                 + "statisticsMaxEntry=[{}], datasetAggregate=[{}], datasetAggregateMaxEntry=[{}], listing=[{}], "
-                + "fileMetadataMaxEntries=[{}], listingTTL=[{}]",
+                + "listingMaxEntry=[{}], prefixListingMaxEntry=[{}], fileMetadataMaxEntries=[{}], listingTTL=[{}]",
             totalBudget,
             ByteSizeValue.ofBytes(schemaBudget),
             ByteSizeValue.ofBytes(schemaStore.maxEntryBytes()),
@@ -264,6 +295,8 @@ public class ExternalSourceCacheService implements Closeable {
             ByteSizeValue.ofBytes(datasetAggregateBudget),
             ByteSizeValue.ofBytes(datasetAggregateStore.maxEntryBytes()),
             ByteSizeValue.ofBytes(listingBudget),
+            ByteSizeValue.ofBytes(listingStore.maxEntryBytes()),
+            ByteSizeValue.ofBytes(prefixListingMaxEntryBytes),
             FILE_METADATA_CACHE_MAX_ENTRIES,
             listingTtl
         );
@@ -447,6 +480,9 @@ public class ExternalSourceCacheService implements Closeable {
      * twice). {@code pathToMtimeMillis} is a map and therefore deduplicates; when the two disagree the
      * promise-side sum over unique paths would publish an undercount relative to the scan, so
      * registration is refused — the dataset stays on the re-scan path (correct-or-miss).
+     * <p>
+     * {@code pathToVersion} holds the listed object versions, where known: a rewrite can keep a file's mtime and size,
+     * and so the set's key, so only the version tells the listed file from its successor.
      */
     public void registerPendingDatasetAggregate(
         DatasetAggregateKey datasetKey,
@@ -454,6 +490,7 @@ public class ExternalSourceCacheService implements Closeable {
         int expectedFileCount,
         String configFingerprint,
         Map<String, String> pathToReadConfig,
+        Map<String, String> pathToVersion,
         String sourceType,
         String location
     ) {
@@ -474,6 +511,7 @@ public class ExternalSourceCacheService implements Closeable {
             Map.copyOf(pathToMtimeMillis),
             configFingerprint,
             pathToReadConfig == null ? Map.of() : Map.copyOf(pathToReadConfig),
+            pathToVersion == null ? Map.of() : Map.copyOf(pathToVersion),
             sourceType,
             location,
             System.nanoTime()
@@ -552,23 +590,30 @@ public class ExternalSourceCacheService implements Closeable {
         datasetAggregateMisses.increment();
     }
 
+    static int listingPartitionOf(List<String> datasetId) {
+        return datasetId.hashCode() & (InFlightCache.NUM_PARTITIONS - 1);
+    }
+
     /**
      * Returns a cached file listing or stores the provided one. The loader is only invoked
      * on a cache miss. When the cache is disabled, the loader is called directly (bypassing the cache).
      */
     public FileList getOrComputeListing(ListingCacheKey key, CacheLoader<ListingCacheKey, FileList> loader) throws Exception {
+        return getOrComputeListing(key, loader, () -> false);
+    }
+
+    public FileList getOrComputeListing(ListingCacheKey key, CacheLoader<ListingCacheKey, FileList> loader, BooleanSupplier cancelled)
+        throws Exception {
         if (enabled == false) {
             return loader.load(key);
         }
-        return listingStore.cache().computeIfAbsent(key, loader);
+        return ((CompleteListingEntry) listingInFlightCache.getOrLoadSync(key, k -> new OrdinaryListingEntry(loader.load(k)), cancelled))
+            .fileList();
     }
 
     /**
      * Async variant of {@link #getOrComputeListing} with in-flight coalescing: concurrent cold misses for
      * the same key share one {@code compute} invocation rather than each spawning a separate fan-out.
-     * Failures are never cached. When the leader's compute fails with a
-     * {@link TaskCancelledException} — because the leader query was cancelled — followers retry via a
-     * recursive call rather than inheriting the cancellation, so an unrelated query is not failed.
      */
     public void getOrComputeListingAsync(
         ListingCacheKey key,
@@ -579,51 +624,333 @@ public class ExternalSourceCacheService implements Closeable {
             compute.accept(listener);
             return;
         }
-        FileList cached = listingStore.get(key);
-        if (cached != null) {
-            listener.onResponse(cached);
-            return;
+        listingInFlightCache.getOrLoad(
+            key,
+            c -> compute.accept(c.map(OrdinaryListingEntry::new)),
+            listener.safeMap(e -> ((CompleteListingEntry) e).fileList())
+        );
+    }
+
+    public long captureListingGeneration(ListingCacheKey key) {
+        return listingInFlightCache.captureGeneration(key);
+    }
+
+    // Visible for testing
+    long listingMaxEntryBytes() {
+        return listingStore.maxEntryBytes();
+    }
+
+    /**
+     * Stores {@code listing} at {@code key} only when that address is idle and empty (no active sync or async
+     * flight and no completed resident entry) at {@code expectedGeneration}. A later arrival while a leader is in
+     * flight joins that leader rather than reading the alias. No-op when the cache is disabled.
+     */
+    public void publishListingIfAbsent(ListingCacheKey key, FileList listing, long expectedGeneration) {
+        if (enabled) {
+            listingInFlightCache.offerIfIdle(key, new OrdinaryListingEntry(listing), expectedGeneration);
         }
-        SubscribableListener<FileList> newFuture = new SubscribableListener<>();
-        SubscribableListener<FileList> existing = inFlightListings.putIfAbsent(key, newFuture);
-        if (existing != null) {
-            // Follower: if the leader was cancelled, retry rather than inheriting its TaskCancelledException.
-            // The leader's thread completes this listener, so it is metered for the follower's own query: both the
-            // follower's continuation and the listing its retry computes are planning CPU of the follower.
-            existing.addListener(PlanningCpuTracker.inheritMeteredCpu(listener.delegateResponse((l, e) -> {
-                if (e instanceof TaskCancelledException) {
-                    getOrComputeListingAsync(key, compute, l);
-                } else {
-                    l.onFailure(e);
-                }
-            })));
-            return;
+    }
+
+    /**
+     * Compacts and stores a terminal page-1 listing at {@code key} when caps, entry ceiling, and the
+     * generation/idle fences all hold.
+     */
+    public boolean publishListingIfAbsent(
+        ListingCacheKey key,
+        List<StorageEntry> entries,
+        long expectedGeneration,
+        long listedSoFar,
+        int maxDiscoveredFiles,
+        int maxListedObjects,
+        Function<List<StorageEntry>, FileList> compactor
+    ) {
+        if (enabled == false
+            || key == null
+            || expectedGeneration < 0
+            || entries == null
+            || withinListingAdmissionCaps(entries.size(), listedSoFar, maxDiscoveredFiles, maxListedObjects) == false) {
+            return false;
         }
-        // Re-check the cache after acquiring leadership: a concurrent leader may have completed and removed
-        // itself from inFlightListings between our initial cache-miss check and the putIfAbsent above.
-        FileList racedResult = listingStore.get(key);
-        if (racedResult != null) {
-            inFlightListings.remove(key, newFuture);
-            // Followers may have subscribed to newFuture since the putIfAbsent above; leaving it incomplete would strand them.
-            newFuture.onResponse(racedResult);
-            listener.onResponse(racedResult);
-            return;
+        CompleteListingEntry entry = new OrdinaryListingEntry(compactor.apply(entries));
+        return entry.estimatedBytes() <= listingStore.maxEntryBytes() && listingInFlightCache.offerIfIdle(key, entry, expectedGeneration);
+    }
+
+    /** Returns {@code key}'s cached listing if completed and unexpired, or {@code null} without stats or waiting on its sampled future;
+     * a concurrent {@code Cache.put} replacing a sync load in the same segment still holds that segment's write lock. */
+    @Nullable
+    public FileList getListingIfPresent(ListingCacheKey key) {
+        if (enabled == false) {
+            return null;
         }
-        newFuture.addListener(listener);
-        // Catch a synchronous throw from compute so neither the in-flight entry nor the listener is orphaned.
-        try {
-            compute.accept(ActionListener.wrap(result -> {
-                listingStore.put(key, result);
-                inFlightListings.remove(key, newFuture);
-                newFuture.onResponse(result);
-            }, e -> {
-                inFlightListings.remove(key, newFuture);
-                newFuture.onFailure(e);
-            }));
-        } catch (Exception e) {
-            inFlightListings.remove(key, newFuture);
-            newFuture.onFailure(e);
+        return listingStore.cache().getIfCompleted(key) instanceof CompleteListingEntry entry && isListingExpired(entry) == false
+            ? entry.fileList()
+            : null;
+    }
+
+    private boolean isListingExpired(CompleteListingEntry entry) {
+        return entry instanceof ExpiringListingEntry expiring && clockNanos.getAsLong() - expiring.expiresAtNanos() >= 0L;
+    }
+
+    private boolean isCacheEntryExpired(ListingCacheEntry entry) {
+        return switch (entry) {
+            case CompleteListingEntry complete -> isListingExpired(complete);
+            case PrefixListingEntry prefix -> isExpired(prefix);
+        };
+    }
+
+    static final long LISTING_ENTRY_SHALLOW_BYTES = 24L;
+
+    sealed interface ListingCacheEntry permits CompleteListingEntry, PrefixListingEntry {
+        long estimatedBytes();
+    }
+
+    /** Cache-private complete listing entry; only {@link ExpiringListingEntry} stores an inherited chain deadline and wrapper weight. */
+    sealed interface CompleteListingEntry extends ListingCacheEntry permits OrdinaryListingEntry, ExpiringListingEntry {
+        FileList fileList();
+    }
+
+    record OrdinaryListingEntry(FileList fileList) implements CompleteListingEntry {
+        OrdinaryListingEntry {
+            Objects.requireNonNull(fileList, "null listing");
         }
+
+        @Override
+        public long estimatedBytes() {
+            return fileList.estimatedBytes();
+        }
+    }
+
+    record ExpiringListingEntry(FileList fileList, long expiresAtNanos) implements CompleteListingEntry {
+        ExpiringListingEntry {
+            Objects.requireNonNull(fileList, "null listing");
+        }
+
+        @Override
+        public long estimatedBytes() {
+            return LISTING_ENTRY_SHALLOW_BYTES + fileList.estimatedBytes();
+        }
+    }
+
+    /**
+     * Immutable cached prefix of a paged listing.
+     * <p>
+     * Fence invariant: every event that can make a dataset's cached listing stale removes that dataset's
+     * resident {@code PrefixListingEntry} under its partition monitor ({@code invalidateListings},
+     * {@code invalidateListingsAt}, token-rejection invalidation, {@code clearAll}, and complete-listing
+     * publication). {@code chainId} values are strictly monotonic ({@code > 0}) and never reused (never
+     * reset on {@link #clearAll()} or {@link #setEnabled(boolean)}). Once a chain leaves the store, no
+     * walker can extend it or invalidate through it.
+     * <p>
+     * Freshness invariant: {@code expiresAtNanos} is stamped once when the head is admitted and copied
+     * verbatim onto tail extensions, so appending a tail never renews the head's TTL. Entries past
+     * {@code expiresAtNanos} are rejected by {@link #getPrefixListingIfPresent} (outside the listing
+     * partition monitor) and {@link #publishPrefetchedPage} and replaced by
+     * {@link #publishPrefixListingIfLonger}, though they stay counted in cache occupancy until the
+     * backing store expires or evicts them.
+     */
+    public record PrefixListingEntry(
+        List<StorageEntry> entries,
+        String nextToken,
+        long listedSoFar,
+        long estimatedBytes,
+        long chainId,
+        long expiresAtNanos
+    ) implements ListingCacheEntry {
+        public PrefixListingEntry {
+            entries = List.copyOf(entries);
+            if (nextToken == null || nextToken.isEmpty()) {
+                throw new IllegalArgumentException("prefix listing requires non-empty continuation token");
+            }
+            if (chainId <= 0) {
+                throw new IllegalArgumentException("prefix chainId must be > 0");
+            }
+        }
+
+        public int keptSoFar() {
+            return entries.size();
+        }
+
+        public static long estimateBytes(int count) {
+            return 64L + (long) count * FileList.LISTING_BYTES_PER_ENTRY;
+        }
+    }
+
+    private boolean isExpired(PrefixListingEntry entry) {
+        return clockNanos.getAsLong() - entry.expiresAtNanos() >= 0L;
+    }
+
+    @Nullable
+    public PrefixListingEntry getPrefixListingIfPresent(ListingCacheKey key) {
+        if (enabled == false) {
+            return null;
+        }
+        return listingStore.cache().getIfCompleted(key) instanceof PrefixListingEntry entry && isExpired(entry) == false ? entry : null;
+    }
+
+    public long publishPrefixListingIfLonger(
+        ListingCacheKey key,
+        List<StorageEntry> entries,
+        String nextToken,
+        long listedSoFar,
+        long expectedGeneration
+    ) {
+        if (enabled == false || key == null || entries == null || nextToken == null || nextToken.isEmpty() || expectedGeneration < 0) {
+            return -1L;
+        }
+        long estimatedBytes = PrefixListingEntry.estimateBytes(entries.size());
+        if (estimatedBytes > prefixListingMaxEntryBytes) {
+            return -1L;
+        }
+        long expiresAtNanos = clockNanos.getAsLong() + listingTtlNanos;
+        long[] minted = { -1L };
+        listingInFlightCache.runIfIdle(key, expectedGeneration, () -> {
+            ListingCacheEntry current = listingStore.cache().getIfCompleted(key);
+            if (current instanceof CompleteListingEntry complete && isListingExpired(complete) == false) {
+                return false;
+            }
+            PrefixListingEntry existing = current instanceof PrefixListingEntry p ? p : null;
+            if (existing == null || isExpired(existing) || existing.keptSoFar() < entries.size()) {
+                long chainId = nextPrefixChainId.incrementAndGet();
+                listingStore.put(key, new PrefixListingEntry(entries, nextToken, listedSoFar, estimatedBytes, chainId, expiresAtNanos));
+                minted[0] = chainId;
+                return true;
+            }
+            return false;
+        });
+        return minted[0];
+    }
+
+    /**
+     * Extends a resident {@link PrefixListingEntry} with the next live page.
+     * <p>
+     * Object identity ({@code getIfCompleted(key) == snapshot}) under {@link InFlightCache#runIfNoFlight}
+     * is the fence of record: every invalidation and complete-listing publish removes A's resident prefix
+     * under A's partition monitor, and every write puts a newly constructed record, so a still-matching
+     * {@code snapshot} proves A was never invalidated or superseded since the snapshot read. {@code chainId}
+     * avoids building {@code combined} on a stale chain. Future S2b-2 EOF promotion from a warm chain must
+     * likewise use {@code runIfNoFlight} + snapshot identity (skipping {@code chainId <= 0}), reserving
+     * {@code runIfIdle(startGen)} for single-page cold drains with no resident prefix.
+     */
+    public boolean publishPrefetchedPage(
+        ListingCacheKey key,
+        @Nullable String listedFromToken,
+        List<StorageEntry> pageEntries,
+        @Nullable String nextToken,
+        long listedSoFar,
+        long expectedChainId
+    ) {
+        return publishPrefetchedPage(key, listedFromToken, pageEntries, nextToken, listedSoFar, expectedChainId, null);
+    }
+
+    // Visible for testing deterministic post-read snapshot-identity race.
+    boolean publishPrefetchedPage(
+        ListingCacheKey key,
+        @Nullable String listedFromToken,
+        List<StorageEntry> pageEntries,
+        @Nullable String nextToken,
+        long listedSoFar,
+        long expectedChainId,
+        @Nullable Runnable afterSnapshotRead
+    ) {
+        if (enabled == false
+            || key == null
+            || listedFromToken == null
+            || nextToken == null
+            || nextToken.isEmpty()
+            || expectedChainId <= 0) {
+            return false;
+        }
+        PrefixListingEntry snapshot = listingStore.cache().getIfCompleted(key) instanceof PrefixListingEntry p ? p : null;
+        if (snapshot == null
+            || isExpired(snapshot)
+            || snapshot.chainId() != expectedChainId
+            || Objects.equals(snapshot.nextToken(), listedFromToken) == false) {
+            return false;
+        }
+        long combinedBytes = PrefixListingEntry.estimateBytes(snapshot.entries().size() + pageEntries.size());
+        if (combinedBytes > prefixListingMaxEntryBytes) {
+            return false;
+        }
+        List<StorageEntry> combined = new ArrayList<>(snapshot.entries().size() + pageEntries.size());
+        combined.addAll(snapshot.entries());
+        combined.addAll(pageEntries);
+        PrefixListingEntry extended = new PrefixListingEntry(
+            combined,
+            nextToken,
+            listedSoFar,
+            combinedBytes,
+            expectedChainId,
+            snapshot.expiresAtNanos()
+        );
+        if (afterSnapshotRead != null) {
+            afterSnapshotRead.run();
+        }
+        return listingInFlightCache.runIfNoFlight(key, () -> {
+            if (listingStore.cache().getIfCompleted(key) == snapshot && isExpired(snapshot) == false) {
+                listingStore.put(key, extended);
+                return true;
+            }
+            return false;
+        });
+    }
+
+    /**
+     * Promotes a warm prefix chain reaching EOF into the complete {@code listingStore}, keeping the
+     * chain's original deadline ({@code snapshot.expiresAtNanos()}) and replacing the superseded prefix
+     * atomically under the listing partition monitor.
+     */
+    public boolean promotePrefixToCompleteListing(
+        ListingCacheKey key,
+        @Nullable String listedFromToken,
+        List<StorageEntry> tailEntries,
+        long expectedChainId,
+        long listedSoFar,
+        int maxDiscoveredFiles,
+        int maxListedObjects,
+        Function<List<StorageEntry>, FileList> compactor
+    ) {
+        if (enabled == false || key == null || listedFromToken == null || tailEntries == null || expectedChainId <= 0) {
+            return false;
+        }
+        PrefixListingEntry snapshot = listingStore.cache().getIfCompleted(key) instanceof PrefixListingEntry p ? p : null;
+        if (snapshot == null
+            || hasPromotionTtlRemaining(snapshot) == false
+            || snapshot.chainId() != expectedChainId
+            || Objects.equals(snapshot.nextToken(), listedFromToken) == false) {
+            return false;
+        }
+        int totalKept = snapshot.entries().size() + tailEntries.size();
+        if (withinListingAdmissionCaps(totalKept, listedSoFar, maxDiscoveredFiles, maxListedObjects) == false) {
+            return false;
+        }
+        List<StorageEntry> combined = new ArrayList<>(totalKept);
+        combined.addAll(snapshot.entries());
+        combined.addAll(tailEntries);
+        CompleteListingEntry deadlineEntry = new ExpiringListingEntry(compactor.apply(combined), snapshot.expiresAtNanos());
+        if (deadlineEntry.estimatedBytes() > listingStore.maxEntryBytes()) {
+            return false;
+        }
+        return listingInFlightCache.runIfNoFlight(key, () -> {
+            if (listingStore.cache().getIfCompleted(key) == snapshot && hasPromotionTtlRemaining(snapshot)) {
+                listingStore.put(key, deadlineEntry);
+                return true;
+            }
+            return false;
+        });
+    }
+
+    private boolean hasPromotionTtlRemaining(PrefixListingEntry snapshot) {
+        // Require strictly positive remaining TTL and at least listingTtlNanos / 4 from one clock sample
+        // so compaction/monitor waits cannot park a near-dead entry in listingStore for a full physical TTL.
+        long remainingNanos = snapshot.expiresAtNanos() - clockNanos.getAsLong();
+        return remainingNanos > 0L && remainingNanos >= listingTtlNanos / 4L;
+    }
+
+    private boolean withinListingAdmissionCaps(int totalKept, long listedSoFar, int maxDiscoveredFiles, int maxListedObjects) {
+        return totalKept > 0
+            && totalKept <= maxDiscoveredFiles
+            && listedSoFar <= maxListedObjects
+            && PrefixListingEntry.estimateBytes(totalKept) <= listingStore.maxEntryBytes();
     }
 
     /**
@@ -642,11 +969,11 @@ public class ExternalSourceCacheService implements Closeable {
         Map<String, List<Map.Entry<SchemaCacheKey, SchemaCacheEntry>>> preCommitSnapshot = snapshotEntriesByPath(
             contributionsPerFile.keySet()
         );
-        // LinkedHashMap, not HashMap: commit whole-file entries in the caller's contribution order so the
-        // reconcile (and which sibling a capacity sweep hits during a commit) is deterministic rather
-        // than dependent on path hashCode. Final per-entry state is order-independent (each path keys a
-        // distinct entry; a swept sibling is recovered per key), so this only pins reproducibility.
-        Map<String, Map<String, Object>> merged = new LinkedHashMap<>(contributionsPerFile.size());
+        // A list in the caller's contribution order, so the reconcile (and which sibling a capacity sweep hits
+        // during a commit) is deterministic rather than dependent on path hashCode. Final per-entry state is
+        // order-independent (each path keys a distinct entry; a swept sibling is recovered per key), so this only
+        // pins reproducibility. One path can appear once per provenance group.
+        List<FileStats> merged = new ArrayList<>(contributionsPerFile.size());
         // Per-path whole-file stats this reconcile PROVED complete (a whole-file contribution, or a
         // stripe delta whose committed fold reached 0..K+EOF). Input to the pending dataset-aggregate
         // fulfillment below: a dataset promise is honored only when every one of its paths lands here.
@@ -658,74 +985,171 @@ public class ExternalSourceCacheService implements Closeable {
         synchronized (pendingDatasetAggregates) {
             anyPendingDatasetAggregate = pendingDatasetAggregates.isEmpty() == false;
         }
-        Map<String, Map<String, Object>> completedWholeFile = new HashMap<>(contributionsPerFile.size());
+        Map<String, List<FileStats>> completedWholeFile = new HashMap<>(contributionsPerFile.size());
         for (Map.Entry<String, List<Map<String, Object>>> e : contributionsPerFile.entrySet()) {
             List<Map<String, Object>> contributions = e.getValue();
             if (contributions == null || contributions.isEmpty()) {
                 continue;
             }
-            // Classify each wire blob into a SourceStatsContribution, then route through an
-            // exhaustive switch — a new contribution kind is a compile error here until its handling
-            // is written, rather than a silent fall-through. WholeFile and StripeFragment carry stats;
-            // Poison is gate-only.
-            boolean poisoned = false;
-            List<SourceStatsContribution.WholeFile> wholeFile = new ArrayList<>(contributions.size());
-            // Orthogonal-model stripe fragments. Each is the records of one canonical stripe a chunk
-            // observed, carrying the reader-assigned ordinal + record-canonical sub-range + tiling
-            // anchors; the reconciler interval-covers fragments per stripe — misaligned tilings from
-            // sibling scans (FORK branches, retries, different chunkings) fold to the same stripe
-            // stats — and commits complete stripes idempotently. Whole-file completeness is a
-            // cache-side predicate (stripes {@code 0..K} present + EOF marker), assembled across
-            // queries if need be, never a per-query whole-file tiling.
-            List<SourceStatsContribution.StripeFragment> fragments = new ArrayList<>(contributions.size());
-            for (Map<String, Object> raw : contributions) {
-                switch (SourceStatsContribution.classify(raw)) {
-                    case SourceStatsContribution.Poison ignored -> poisoned = true;
-                    case SourceStatsContribution.WholeFile wf -> wholeFile.add(wf);
-                    case SourceStatsContribution.StripeFragment f -> fragments.add(f);
-                }
-            }
-            // A poisoned file (a scan that did NOT complete cleanly -- error/truncation/cancel, so its
-            // extent is not deterministic) is discarded entirely. A row DROPPED by the error policy is
-            // not poison: survivors are deterministic and commit normally.
-            if (poisoned) {
-                continue;
-            }
-            if (wholeFile.isEmpty() == false) {
-                // A whole-file read is authoritative for the whole file; fragments (if any arrived
-                // alongside) add nothing and must not be summed on top.
-                Map<String, Object> mergedForFile = mergeWholeFileContributions(wholeFile);
-                if (mergedForFile != null && mergedForFile.isEmpty() == false) {
-                    merged.put(e.getKey(), mergedForFile);
-                    if (anyPendingDatasetAggregate) {
-                        completedWholeFile.put(e.getKey(), mergedForFile);
-                    }
-                }
-                continue;
-            }
-            StripeDelta delta = foldStripeFragments(fragments);
-            if (delta == null) {
-                logger.debug("dropping captured stats for [{}]: no complete stripe among fragments", e.getKey());
-                continue;
-            }
-            Map<String, Object> foldedWholeFile = commitStripeDelta(e.getKey(), delta, preCommitSnapshot.get(e.getKey()));
-            if (anyPendingDatasetAggregate) {
-                if (foldedWholeFile == null) {
-                    // The entry-side fold requires a matching schema entry to still be cached, but under the
-                    // exact LRU pressure the dataset aggregate exists for, those entries are already
-                    // weight-evicted at reconcile time. A full cold scan's delta is whole-file complete on
-                    // its own (every stripe 0..EOF observed by THIS query), so fold it directly — the
-                    // dataset promise must not depend on per-file cache survival.
-                    foldedWholeFile = foldQueryDeltaStripes(delta);
-                }
-                if (foldedWholeFile != null) {
-                    completedWholeFile.put(e.getKey(), foldedWholeFile);
-                }
+            // Contributions of one path from different sources, or of different object versions, measured different
+            // bytes: each group is reconciled on its own, against the records of its own source and version.
+            for (Map.Entry<Provenance, List<Map<String, Object>>> group : groupByProvenance(contributions).entrySet()) {
+                reconcileGroup(
+                    e.getKey(),
+                    group.getKey(),
+                    group.getValue(),
+                    preCommitSnapshot,
+                    anyPendingDatasetAggregate,
+                    merged,
+                    completedWholeFile
+                );
             }
         }
         reconcileSourceStats(merged, preCommitSnapshot);
         if (anyPendingDatasetAggregate) {
             fulfillPendingDatasetAggregates(completedWholeFile);
+        }
+    }
+
+    /** One file's merged statistics, with the provenance of the contributions they came from. */
+    private record FileStats(String path, Provenance provenance, Map<String, Object> stats) {}
+
+    /**
+     * Splits one path's contributions by {@link Provenance}, so no group can write over another's record. A contribution
+     * that cannot be placed in exactly one group is dropped, as it would match the records of every group it might
+     * belong to:
+     * <ul>
+     *   <li>one with no version joins its source's group when that source read one version, and is dropped when it
+     *       read several;</li>
+     *   <li>an unstamped one (an older node) joins the path's only stamped group, is reconciled on its own when there
+     *       is none, and is dropped when there are several or a source was poisoned. A group it joins matches as
+     *       unstamped (see {@link #collectMatchingEntries}).</li>
+     * </ul>
+     * A source that read several versions marks its groups {@link Provenance#rewritten}.
+     * A poison marker that cannot be placed poisons every group it might belong to.
+     */
+    private static Map<Provenance, List<Map<String, Object>>> groupByProvenance(List<Map<String, Object>> contributions) {
+        Map<String, Set<String>> versionsBySource = new HashMap<>();
+        for (Map<String, Object> raw : contributions) {
+            Provenance provenance = Provenance.of(raw);
+            if (provenance.source() != null && provenance.version() != null) {
+                versionsBySource.computeIfAbsent(provenance.source(), k -> new HashSet<>()).add(provenance.version());
+            }
+        }
+        Map<Provenance, List<Map<String, Object>>> groups = new LinkedHashMap<>();
+        List<Map<String, Object>> unstamped = new ArrayList<>();
+        Set<String> poisonedSources = new HashSet<>();
+        boolean unstampedPoison = false;
+        for (Map<String, Object> raw : contributions) {
+            Provenance provenance = Provenance.of(raw);
+            boolean poison = SourceStatsContribution.classify(raw) instanceof SourceStatsContribution.Poison;
+            if (provenance.source() == null) {
+                unstampedPoison |= poison;
+                unstamped.add(raw);
+                continue;
+            }
+            Set<String> versions = versionsBySource.getOrDefault(provenance.source(), Set.of());
+            if (provenance.version() == null) {
+                if (versions.size() > 1) {
+                    if (poison) {
+                        poisonedSources.add(provenance.source());
+                    }
+                    continue;
+                }
+                if (versions.size() == 1) {
+                    provenance = new Provenance(provenance.source(), versions.iterator().next(), false);
+                }
+            } else if (versions.size() > 1) {
+                provenance = new Provenance(provenance.source(), provenance.version(), true);
+            }
+            groups.computeIfAbsent(provenance, k -> new ArrayList<>()).add(raw);
+        }
+        if (unstampedPoison) {
+            return Map.of(); // cannot say which group it belongs to, so it may belong to any
+        }
+        groups.keySet().removeIf(provenance -> poisonedSources.contains(provenance.source()));
+        // Unstamped contributions might come from a poisoned source, so they go with it.
+        if (unstamped.isEmpty() || groups.size() > 1 || poisonedSources.isEmpty() == false) {
+            return groups;
+        }
+        // The unstamped part may come from any source, so the group no longer vouches for one: it matches as
+        // unstamped, under the cross-store ambiguity check, narrowed by the stamped part's version and bound to its source.
+        if (groups.isEmpty()) {
+            return Map.of(Provenance.UNKNOWN, unstamped);
+        }
+        Map.Entry<Provenance, List<Map<String, Object>>> only = groups.entrySet().iterator().next();
+        List<Map<String, Object>> joined = new ArrayList<>(only.getValue());
+        joined.addAll(unstamped);
+        return Map.of(new Provenance(null, only.getKey().version(), false, only.getKey().source()), joined);
+    }
+
+    private void reconcileGroup(
+        String path,
+        Provenance provenance,
+        List<Map<String, Object>> contributions,
+        Map<String, List<Map.Entry<SchemaCacheKey, SchemaCacheEntry>>> preCommitSnapshot,
+        boolean anyPendingDatasetAggregate,
+        List<FileStats> merged,
+        Map<String, List<FileStats>> completedWholeFile
+    ) {
+        // Classify each wire blob into a SourceStatsContribution, then route through an
+        // exhaustive switch — a new contribution kind is a compile error here until its handling
+        // is written, rather than a silent fall-through. WholeFile and StripeFragment carry stats;
+        // Poison is gate-only.
+        boolean poisoned = false;
+        List<SourceStatsContribution.WholeFile> wholeFile = new ArrayList<>(contributions.size());
+        // Orthogonal-model stripe fragments. Each is the records of one canonical stripe a chunk
+        // observed, carrying the reader-assigned ordinal + record-canonical sub-range + tiling
+        // anchors; the reconciler interval-covers fragments per stripe — misaligned tilings from
+        // sibling scans (FORK branches, retries, different chunkings) fold to the same stripe
+        // stats — and commits complete stripes idempotently. Whole-file completeness is a
+        // cache-side predicate (stripes {@code 0..K} present + EOF marker), assembled across
+        // queries if need be, never a per-query whole-file tiling.
+        List<SourceStatsContribution.StripeFragment> fragments = new ArrayList<>(contributions.size());
+        for (Map<String, Object> raw : contributions) {
+            switch (SourceStatsContribution.classify(raw)) {
+                case SourceStatsContribution.Poison ignored -> poisoned = true;
+                case SourceStatsContribution.WholeFile wf -> wholeFile.add(wf);
+                case SourceStatsContribution.StripeFragment f -> fragments.add(f);
+            }
+        }
+        // A poisoned file (a scan that did NOT complete cleanly -- error/truncation/cancel, so its
+        // extent is not deterministic) is discarded entirely. A row DROPPED by the error policy is
+        // not poison: survivors are deterministic and commit normally.
+        if (poisoned) {
+            return;
+        }
+        if (wholeFile.isEmpty() == false) {
+            // A whole-file read is authoritative for the whole file; fragments (if any arrived
+            // alongside) add nothing and must not be summed on top.
+            Map<String, Object> mergedForFile = mergeWholeFileContributions(path, wholeFile);
+            if (mergedForFile != null && mergedForFile.isEmpty() == false) {
+                FileStats stats = new FileStats(path, provenance, mergedForFile);
+                merged.add(stats);
+                if (anyPendingDatasetAggregate) {
+                    completedWholeFile.computeIfAbsent(path, k -> new ArrayList<>()).add(stats);
+                }
+            }
+            return;
+        }
+        StripeDelta delta = foldStripeFragments(fragments);
+        if (delta == null) {
+            logger.debug("dropping captured stats for [{}]: no complete stripe among fragments", path);
+            return;
+        }
+        Map<String, Object> foldedWholeFile = commitStripeDelta(path, provenance, delta, preCommitSnapshot.get(path));
+        if (anyPendingDatasetAggregate) {
+            if (foldedWholeFile == null) {
+                // The entry-side fold requires a matching schema entry to still be cached, but under the
+                // exact LRU pressure the dataset aggregate exists for, those entries are already
+                // weight-evicted at reconcile time. A full cold scan's delta is whole-file complete on
+                // its own (every stripe 0..EOF observed by THIS query), so fold it directly — the
+                // dataset promise must not depend on per-file cache survival.
+                foldedWholeFile = foldQueryDeltaStripes(delta);
+            }
+            if (foldedWholeFile != null) {
+                completedWholeFile.computeIfAbsent(path, k -> new ArrayList<>()).add(new FileStats(path, provenance, foldedWholeFile));
+            }
         }
     }
 
@@ -738,7 +1162,7 @@ public class ExternalSourceCacheService implements Closeable {
      * on the way through; an unfulfillable promise (poisoned file, cover gap, mid-flight modification)
      * stays registered until it expires — a later scan of the same set may still complete it.
      */
-    private void fulfillPendingDatasetAggregates(Map<String, Map<String, Object>> completedWholeFile) {
+    private void fulfillPendingDatasetAggregates(Map<String, List<FileStats>> completedWholeFile) {
         List<PendingDatasetAggregate> candidates;
         synchronized (pendingDatasetAggregates) {
             if (pendingDatasetAggregates.isEmpty()) {
@@ -859,7 +1283,7 @@ public class ExternalSourceCacheService implements Closeable {
             // fold branch. Losing it would leave a chunked FAIL_FAST read unable to license the crossing an
             // unchunked one can — a safe-miss, but one with no reason behind it.
             if (rowCountReadConfigIndependent) {
-                whole.put(ExternalStats.ROW_COUNT_READ_CONFIG_INDEPENDENT_KEY, Boolean.TRUE);
+                whole.put(ExternalStats.ROW_COUNT_READ_CONFIG_INDEPENDENT_KEY, ExternalStats.ROW_COUNT_LICENCE);
             }
         }
         return whole;
@@ -872,10 +1296,12 @@ public class ExternalSourceCacheService implements Closeable {
      * miss merely re-scans.
      */
     @Nullable
-    private static Long sumIfFullyCovered(PendingDatasetAggregate pending, Map<String, Map<String, Object>> completedWholeFile) {
+    private static Long sumIfFullyCovered(PendingDatasetAggregate pending, Map<String, List<FileStats>> completedWholeFile) {
         long sum = 0;
+        String producer = pending.datasetKey().dataset().producer();
         for (Map.Entry<String, Long> expected : pending.pathToMtimeMillis().entrySet()) {
-            Map<String, Object> stats = completedWholeFile.get(expected.getKey());
+            String path = expected.getKey();
+            Map<String, Object> stats = statsFrom(producer, pending.pathToVersion().get(path), completedWholeFile.get(path));
             if (stats == null) {
                 return null;
             }
@@ -894,10 +1320,10 @@ public class ExternalSourceCacheService implements Closeable {
             // of rows. Without it the multi-file rail is a way around that gate — a declared glob could be handed the
             // sum of an inferred read's counts. Compared per path, and only where this resolution recorded what it
             // expects for that path; an unrecorded path falls back to the config-level check alone.
-            String expectedReadConfig = pending.pathToReadConfig().get(expected.getKey());
+            String expectedReadConfig = pending.pathToReadConfig().get(path);
             if (expectedReadConfig != null) {
                 Object contributionReadConfig = stats.get(ExternalStats.READ_CONFIG_FINGERPRINT_KEY);
-                boolean licensed = Boolean.TRUE.equals(stats.get(ExternalStats.ROW_COUNT_READ_CONFIG_INDEPENDENT_KEY));
+                boolean licensed = ExternalStats.rowCountCrossesReadConfigs(stats);
                 if (Objects.equals(contributionReadConfig, expectedReadConfig) == false && licensed == false) {
                     return null;
                 }
@@ -905,6 +1331,37 @@ public class ExternalSourceCacheService implements Closeable {
             sum += ((Number) rowCount).longValue();
         }
         return sum;
+    }
+
+    /**
+     * The stats {@code producer} measured at the listed {@code version}, else those of an unstamped (older) producer, else
+     * {@code null}. A candidate of another known version measured another file. With no listed version, when
+     * {@code producer} read several versions, completed or not, none of them can be told to be the listed one: {@code null}.
+     * An unstamped candidate is unattributed, as before provenance was carried, unless part of it was stamped by another
+     * source ({@link Provenance#bound}): then it is not {@code producer}'s.
+     */
+    @Nullable
+    private static Map<String, Object> statsFrom(String producer, @Nullable String version, @Nullable List<FileStats> completed) {
+        if (completed == null) {
+            return null;
+        }
+        Map<String, Object> own = null;
+        Map<String, Object> unstamped = null;
+        for (FileStats candidate : completed) {
+            Provenance provenance = candidate.provenance();
+            if (version != null && provenance.version() != null && version.equals(provenance.version()) == false) {
+                continue;
+            }
+            if (producer.equals(provenance.source())) {
+                if (provenance.rewritten() && version == null) {
+                    return null;
+                }
+                own = candidate.stats();
+            } else if (provenance.source() == null && (provenance.bound() == null || producer.equals(provenance.bound()))) {
+                unstamped = candidate.stats();
+            }
+        }
+        return own != null ? own : unstamped;
     }
 
     /**
@@ -957,7 +1414,8 @@ public class ExternalSourceCacheService implements Closeable {
      * per-path {@link #stripeCommitLocks} lock. Callers read the returned entries for their resolved column
      * types and write a {@link StatisticsRecord}; none re-puts a schema entry any more.
      * <p>
-     * <b>Returns nothing when the matches disagree about what they were derived from.</b> A contribution says which
+     * <b>Returns nothing when the matches disagree about what they were derived from.</b> A stamped contribution names
+     * its source ({@link Provenance}), so only that store's entries match. An unstamped one (an older node) says which
      * path, at which mtime, under which format config — never which store. Two data sources over different stores
      * serving one bucket and key agree on all three, because object-store {@code Last-Modified} is second-granular,
      * so both their entries match and whichever harvest arrives would be written into both: one store's row count
@@ -969,8 +1427,11 @@ public class ExternalSourceCacheService implements Closeable {
         String path,
         long mtimeMillis,
         Object fingerprint,
+        Provenance provenance,
         @Nullable List<Map.Entry<SchemaCacheKey, SchemaCacheEntry>> fallback
     ) {
+        // A mixed contribution's version is its stamped part's: the ambiguity check below must see every version.
+        Provenance scan = provenance.bound() == null ? provenance : Provenance.UNKNOWN;
         List<Map.Entry<SchemaCacheKey, SchemaCacheEntry>> matches = new ArrayList<>();
         // Cache.forEach iterates each segment's HashMap under the segment's readLock, making it safe
         // against concurrent LRU mutations: promote() (called by get(), computeIfAbsent, etc. on any
@@ -979,7 +1440,7 @@ public class ExternalSourceCacheService implements Closeable {
         // are therefore unsafe here. Do NOT call get() or put() inside the forEach consumer — the
         // segment readLock is not reentrant and put() acquires the segment writeLock.
         schemaStore.forEach((key, existing) -> {
-            if (matchesContribution(key, existing, path, mtimeMillis, fingerprint)) {
+            if (matchesContribution(key, existing, path, mtimeMillis, fingerprint, scan)) {
                 matches.add(Map.entry(key, existing));
             }
         });
@@ -991,7 +1452,7 @@ public class ExternalSourceCacheService implements Closeable {
             int recovered = 0;
             for (Map.Entry<SchemaCacheKey, SchemaCacheEntry> candidate : fallback) {
                 if (liveKeys.contains(candidate.getKey()) == false
-                    && matchesContribution(candidate.getKey(), candidate.getValue(), path, mtimeMillis, fingerprint)) {
+                    && matchesContribution(candidate.getKey(), candidate.getValue(), path, mtimeMillis, fingerprint, scan)) {
                     matches.add(candidate);
                     recovered++;
                 }
@@ -999,6 +1460,16 @@ public class ExternalSourceCacheService implements Closeable {
             if (recovered > 0) {
                 logger.debug("recovering [{}] cache entries for [{}] swept by a sibling commit", recovered, path);
             }
+        }
+        if (provenance.bound() != null) {
+            if (matches.stream().anyMatch(m -> provenance.bound().equals(m.getKey().dataset().producer()) == false)) {
+                // The stamped part names its store, and the unstamped part may be another's: a record of any other store
+                // in reach, at any version, makes the whole ambiguous, which also covers the bound store's own record
+                // having been evicted.
+                logger.debug("refusing to enrich entries for [{}]: a mixed contribution may belong to another source", path);
+                return List.of();
+            }
+            matches.removeIf(m -> provenance.matches(m.getKey()) == false);
         }
         if (matches.size() > 1) {
             // Participants only, which is what this compared before the three components were bundled into one
@@ -1032,6 +1503,8 @@ public class ExternalSourceCacheService implements Closeable {
      * {@link ExternalStats#ROW_COUNT_READ_CONFIG_INDEPENDENT_KEY}) because a committed count there is the same number for
      * every way of reading the file. That licence is what keeps the strict warm {@code COUNT(*)} rail alive across
      * differently-declared datasets, and for a file every declaration can read to completion it is exactly right.
+     * It is honoured only where the licence was granted under the decode semantics this node reads by, since what a
+     * reader makes of the same bytes is code rather than configuration.
      * <p>
      * It carries one known exception, pre-existing and deliberately preserved: "the same number for every way of
      * reading the file" assumes every way of reading it SUCCEEDS. Both bindings carry a row-width tripwire, but they
@@ -1058,7 +1531,7 @@ public class ExternalSourceCacheService implements Closeable {
         if (Objects.equals(entryReadConfig, contributionReadConfig)) {
             return contribution;
         }
-        if (Boolean.TRUE.equals(contribution.get(ExternalStats.ROW_COUNT_READ_CONFIG_INDEPENDENT_KEY))
+        if (ExternalStats.rowCountCrossesReadConfigs(contribution)
             && contribution.get(SourceStatisticsSerializer.STATS_ROW_COUNT) instanceof Number rowCount) {
             return Map.of(SourceStatisticsSerializer.STATS_ROW_COUNT, rowCount);
         }
@@ -1076,21 +1549,24 @@ public class ExternalSourceCacheService implements Closeable {
      * corrupted its row-count-only contract. Declared-strict per-file entries are a per-file record and MUST
      * remain matchable.
      * <p>
-     * <b>It does not compare the key's identity or its definition version</b>, because a contribution carries
-     * neither. On its own that makes every entry for this path at this mtime under this format config a match,
-     * whichever store it describes. {@link #collectMatchingEntries} is where that is caught: it discards an
-     * ambiguous match rather than writing one store's harvest into another store's record.
+     * A stamped contribution must also come from the entry's source and, where both know it, read the entry's object
+     * version ({@link Provenance#matches}). <b>It does not compare the definition version</b>, which a contribution does
+     * not carry. An unstamped contribution matches every entry for this path at this mtime under this format config,
+     * whichever store it describes; {@link #collectMatchingEntries} catches that, discarding an ambiguous match rather
+     * than writing one store's harvest into another store's record.
      */
     private static boolean matchesContribution(
         SchemaCacheKey key,
         SchemaCacheEntry entry,
         String path,
         long mtimeMillis,
-        Object fingerprint
+        Object fingerprint,
+        Provenance provenance
     ) {
         return path.equals(key.location())
             && key.lastModifiedEpochMillis() == mtimeMillis
-            && Objects.equals(entry.safeMetadata().get(ExternalStats.CONFIG_FINGERPRINT_KEY), fingerprint);
+            && Objects.equals(entry.safeMetadata().get(ExternalStats.CONFIG_FINGERPRINT_KEY), fingerprint)
+            && provenance.matches(key);
     }
 
     /**
@@ -1119,7 +1595,7 @@ public class ExternalSourceCacheService implements Closeable {
             base.put(ExternalStats.READ_CONFIG_FINGERPRINT_KEY, readConfig);
         }
         if (rowCountReadConfigIndependent) {
-            base.put(ExternalStats.ROW_COUNT_READ_CONFIG_INDEPENDENT_KEY, Boolean.TRUE);
+            base.put(ExternalStats.ROW_COUNT_READ_CONFIG_INDEPENDENT_KEY, ExternalStats.ROW_COUNT_LICENCE);
         }
         return stats == null ? base : SourceStatisticsSerializer.embedStatistics(base, stats);
     }
@@ -1327,6 +1803,7 @@ public class ExternalSourceCacheService implements Closeable {
     @Nullable
     private Map<String, Object> commitStripeDelta(
         String path,
+        Provenance provenance,
         StripeDelta delta,
         @Nullable List<Map.Entry<SchemaCacheKey, SchemaCacheEntry>> fallback
     ) {
@@ -1340,7 +1817,7 @@ public class ExternalSourceCacheService implements Closeable {
         // same file would otherwise each copy the same entry snapshot and the later put would drop the
         // earlier stripe (lost update). Commits are coordinator-side and infrequent.
         try (Releasable ignored = stripeCommitLocks.acquire(path)) {
-            return applyStripeDelta(path, delta, fallback);
+            return applyStripeDelta(path, provenance, delta, fallback);
         }
     }
 
@@ -1354,6 +1831,7 @@ public class ExternalSourceCacheService implements Closeable {
     @Nullable
     private Map<String, Object> applyStripeDelta(
         String path,
+        Provenance provenance,
         StripeDelta delta,
         @Nullable List<Map.Entry<SchemaCacheKey, SchemaCacheEntry>> fallback
     ) {
@@ -1362,6 +1840,7 @@ public class ExternalSourceCacheService implements Closeable {
             path,
             delta.mtimeMillis(),
             delta.fingerprint(),
+            provenance,
             fallback
         );
         // Schema records differing only in their sample depth share one statistics address (see StatisticsKey),
@@ -1396,13 +1875,16 @@ public class ExternalSourceCacheService implements Closeable {
             // rolling restart, config drift), merging this delta's ordinals into it would let the 0..K fold
             // serve a silently wrong count over a "complete" cover. Clear the stale-grid state and restart
             // accumulation on this delta's grid (safe-miss, never mixed). Stripes with NO stamp predate the
-            // stamp — their grid is unknowable, same reset.
+            // stamp — their grid is unknowable, same reset. Likewise for the object version the stripes were read at.
             Object entryGrid = enriched.get(ExternalStats.STRIPE_GRID_KEY);
             boolean gridMatches = entryGrid instanceof Number n && n.longValue() == delta.stripeSize();
-            if (gridMatches == false) {
+            if (gridMatches == false || Objects.equals(enriched.get(ExternalStats.STRIPE_VERSION_KEY), provenance.version()) == false) {
                 clearStripeState(enriched);
             }
             enriched.put(ExternalStats.STRIPE_GRID_KEY, delta.stripeSize());
+            if (provenance.version() != null) {
+                enriched.put(ExternalStats.STRIPE_VERSION_KEY, provenance.version());
+            }
             for (Map.Entry<Long, Map<String, Object>> stripe : delta.stripes().entrySet()) {
                 // Push the resolved column type down to each stripe's min/max before it is stored, so the
                 // 0..K fold (foldCommittedStripes -> mergeStatistics) never folds a Long extremum against a
@@ -1410,12 +1892,7 @@ public class ExternalSourceCacheService implements Closeable {
                 // precisely because the gate above established that this delta's read IS that record's read.
                 // dropUnrepresentable=false: an unrepresentable value is left for that fold's POISON to
                 // safe-miss the whole column (a per-stripe drop would fold a subset).
-                Map<String, Object> stripeStats = coerceColumnStatsToResolvedTypes(
-                    stripe.getValue(),
-                    schemaRecord.columnNames(),
-                    schemaRecord.columnTypes(),
-                    false
-                );
+                Map<String, Object> stripeStats = coerceColumnStatsToResolvedTypes(stripe.getValue(), schemaRecord.schema(), false);
                 enriched.put(ExternalStats.STRIPE_ENTRY_PREFIX + stripe.getKey(), stripeStats);
             }
             if (delta.lastStripeOrdinal() >= 0) {
@@ -1437,7 +1914,7 @@ public class ExternalSourceCacheService implements Closeable {
     /**
      * Normalizes a contribution's per-column {@code min}/{@code max} to the cache entry's RESOLVED column
      * type before it is merged in. This pushes the aggregate's type down to the stats layer: a column's
-     * resolved {@link DataType} (the entry's {@code columnTypes}) is exactly the type the query's MIN/MAX
+     * resolved {@link DataType} (each field's type in the entry's {@code schema}) is exactly the type the query's MIN/MAX
      * aggregate reads the column as ({@code af.dataType()}), so once every contribution's min/max is in that
      * type, the merge only ever folds same-typed values and the served value is bit-identical to a full scan.
      *
@@ -1461,27 +1938,25 @@ public class ExternalSourceCacheService implements Closeable {
      */
     static Map<String, Object> coerceColumnStatsToResolvedTypes(
         Map<String, Object> statsMap,
-        String[] columnNames,
-        DataType[] columnTypes,
+        List<DatasetField> columns,
         boolean dropUnrepresentable
     ) {
-        if (statsMap == null || statsMap.isEmpty() || columnNames == null || columnTypes == null) {
+        if (statsMap == null || statsMap.isEmpty() || columns == null) {
             return statsMap;
         }
         Map<String, Object> out = null; // copied lazily, only if some column actually needs a change
-        int n = Math.min(columnNames.length, columnTypes.length);
-        for (int i = 0; i < n; i++) {
-            DataType type = columnTypes[i];
+        for (DatasetField column : columns) {
+            DataType type = column.dataType();
             if (isNumericStatType(type) == false) {
                 continue; // BYTESREF / BOOLEAN min/max carry no Long-vs-Double ambiguity
             }
             for (String[] pair : List.of(
                 new String[] {
-                    SourceStatisticsSerializer.columnMinKey(columnNames[i]),
-                    SourceStatisticsSerializer.columnMinUnservableKey(columnNames[i]) },
+                    SourceStatisticsSerializer.columnMinKey(column.name()),
+                    SourceStatisticsSerializer.columnMinUnservableKey(column.name()) },
                 new String[] {
-                    SourceStatisticsSerializer.columnMaxKey(columnNames[i]),
-                    SourceStatisticsSerializer.columnMaxUnservableKey(columnNames[i]) }
+                    SourceStatisticsSerializer.columnMaxKey(column.name()),
+                    SourceStatisticsSerializer.columnMaxUnservableKey(column.name()) }
             )) {
                 String key = pair[0];
                 Object value = statsMap.get(key);
@@ -1598,7 +2073,7 @@ public class ExternalSourceCacheService implements Closeable {
 
     /**
      * Drops the per-stripe accumulation state ({@code _stats.stripe.<k>} sub-entries, EOF marker, grid
-     * stamp) from an entry's metadata, once the stripes can no longer contribute. Two call sites:
+     * and version stamps) from an entry's metadata, once the stripes can no longer contribute. Two call sites:
      * <ul>
      *   <li>After {@link #foldCommittedStripes} materializes the whole-file {@code _stats.*}, as weight
      *   compaction — the stripes' only purpose was composing partial knowledge until the file was fully
@@ -1608,8 +2083,8 @@ public class ExternalSourceCacheService implements Closeable {
      *   safe because the file is fully known: a later scan of the same (path, mtime, fingerprint)
      *   re-emits identical stripes idempotently, and a partial re-scan folds to null but leaves the
      *   committed whole-file stats in place.</li>
-     *   <li>On the grid-mismatch reset in {@link #applyStripeDelta} — stale-grid ordinals are
-     *   incomparable with the delta's, so accumulation restarts on the delta's grid.</li>
+     *   <li>On the grid- or version-mismatch reset in {@link #applyStripeDelta} — stale-grid ordinals, or
+     *   stripes of another object version, are incomparable with the delta's, so accumulation restarts.</li>
      * </ul>
      */
     private static void clearStripeState(Map<String, Object> enriched) {
@@ -1617,15 +2092,16 @@ public class ExternalSourceCacheService implements Closeable {
     }
 
     /**
-     * Folds duplicate whole-file contributions for the same file into one map. Row count, mtime,
-     * and config fingerprint must agree across entries (asserted) since each contribution already
-     * covers the entire file under the same pinned config. Column-stats keys, however, may differ
-     * between callers — a schema-probe pass typically projects fewer columns than the data scan —
-     * so {@code _stats.columns.*} entries are unioned: for any key present in only one contribution
-     * the unique value is taken; for keys present in multiple contributions the values must agree
-     * (asserted) since they measure the same file under the same config.
+     * Folds duplicate whole-file contributions for one path into one map, or refuses them.
+     * <p>
+     * {@code _stats.columns.*} entries are unioned, since a schema-probe pass projects fewer columns than the
+     * data scan. Every other disagreement returns {@code null} and the caller skips caching that path.
+     * <p>
+     * No disagreement is asserted on. A contribution is addressed by its path alone, so two datasets reading
+     * different files under one object name arrive as one list and this method cannot tell them from one file
+     * measured twice. {@link #foldStripeFragments} safe-misses for the same reason.
      */
-    private static Map<String, Object> mergeWholeFileContributions(List<SourceStatsContribution.WholeFile> wholeFile) {
+    private static Map<String, Object> mergeWholeFileContributions(String path, List<SourceStatsContribution.WholeFile> wholeFile) {
         // The whole-file column-union below keys off the flat _stats.* layout, so re-serialize the
         // typed contributions to the wire map at this boundary (mirrors foldFragments).
         List<Map<String, Object>> maps = new ArrayList<>(wholeFile.size());
@@ -1639,33 +2115,31 @@ public class ExternalSourceCacheService implements Closeable {
         Map<String, Object> merged = new HashMap<>(base);
         for (int i = 1; i < maps.size(); i++) {
             Map<String, Object> next = maps.get(i);
-            if (sameReadConfig(base, next) == false) {
-                // Two branches of one query read this file differently — legitimate, and not something to merge:
-                // the merge keeps the FIRST contribution's identity and folds the others' columns into it, which
-                // would relabel one read's measurements as the other's. Safe-miss, no assertion; the stripe fold
-                // refuses the same disagreement.
-                return null;
+            if (sameRead(base, next) == false) {
+                // Merging would relabel one read's measurements as the other's: the merge keeps the first
+                // contribution's identity.
+                return refused(
+                    path,
+                    "read configuration",
+                    base.get(ExternalStats.READ_CONFIG_FINGERPRINT_KEY) + "/" + base.get(ExternalStats.CONFIG_FINGERPRINT_KEY),
+                    next.get(ExternalStats.READ_CONFIG_FINGERPRINT_KEY) + "/" + next.get(ExternalStats.CONFIG_FINGERPRINT_KEY)
+                );
             }
             if (agreesWithBase(base, next) == false) {
-                // Two whole-file scans of the SAME (path, config, mtime) file disagree on row count / mtime /
-                // fingerprint — non-deterministic, so neither can be trusted. Assert-and-bail: fail fast in test
-                // (an invariant violation), but in production SAFE-MISS (return null → the caller skips caching)
-                // rather than silently first-wins-merging a stat that would then serve wrong warm answers.
-                assert false
-                    : "whole-file contributions for the same file must agree on row count, mtime, and config fingerprint: "
-                        + base
-                        + " vs "
-                        + next;
-                return null;
+                // Same configuration, different row count or mtime: not one file measured twice.
+                String key = sameNumericOrEqual(
+                    base.get(SourceStatisticsSerializer.STATS_ROW_COUNT),
+                    next.get(SourceStatisticsSerializer.STATS_ROW_COUNT)
+                ) ? ExternalStats.MTIME_MILLIS_KEY : SourceStatisticsSerializer.STATS_ROW_COUNT;
+                return refused(path, key, base.get(key), next.get(key));
             }
             for (Map.Entry<String, Object> e : next.entrySet()) {
                 if (e.getKey().startsWith(SourceStatisticsSerializer.STATS_COL_PREFIX)) {
                     Object prev = merged.putIfAbsent(e.getKey(), e.getValue());
                     if (prev != null && Objects.equals(prev, e.getValue()) == false) {
-                        // Same-file column-stat disagreement — safe-miss for the same reason.
-                        assert false
-                            : "whole-file contributions disagree on column stat [" + e.getKey() + "]: " + prev + " vs " + e.getValue();
-                        return null;
+                        // Equal row count and mtime do not establish one file: a replica copied with its
+                        // timestamp preserved measures the same rows and different columns.
+                        return refusedOnColumnStat(path, e.getKey());
                     }
                 }
             }
@@ -1673,24 +2147,51 @@ public class ExternalSourceCacheService implements Closeable {
         return merged;
     }
 
-    /** Whether two contributions for one path were produced by the same read configuration; see {@link #agreesWithBase}. */
-    private static boolean sameReadConfig(Map<String, Object> a, Map<String, Object> b) {
-        return Objects.equals(a.get(ExternalStats.READ_CONFIG_FINGERPRINT_KEY), b.get(ExternalStats.READ_CONFIG_FINGERPRINT_KEY));
+    /**
+     * Names the disagreement that refused a merge, so a non-deterministic read of one file stays visible.
+     * Callers pass row counts, mtimes and fingerprints; a value out of the data goes to {@link #refusedOnColumnStat}.
+     * The path is redacted: for an https resource it is a pre-signed URL whose query string is the signature.
+     *
+     * @return {@code null} always, so a refusal reads as one statement
+     */
+    /**
+     * As {@link #refused}, naming the column statistic but not its values: a minimum or maximum is a value out of
+     * the data itself.
+     *
+     * @return {@code null} always, so a refusal reads as one statement
+     */
+    private static Map<String, Object> refusedOnColumnStat(String path, String key) {
+        logger.debug("whole-file contributions for [{}] disagree on column statistic [{}]", ExternalFailures.redactHttpUrl(path), key);
+        return null;
+    }
+
+    private static Map<String, Object> refused(String path, String what, Object mine, Object theirs) {
+        logger.debug(
+            "whole-file contributions for [{}] disagree on [{}]: [{}] against [{}]",
+            ExternalFailures.redactHttpUrl(path),
+            what,
+            mine,
+            theirs
+        );
+        return null;
     }
 
     /**
-     * Whether two whole-file contributions for the same path agree on the facts that CANNOT legitimately differ
-     * within one reconcile — the row count, the mtime and the config fingerprint. Disagreement there means a
-     * non-deterministic read, which is an invariant violation rather than a state to handle.
-     * <p>
-     * The read configuration is deliberately NOT here: two branches of one query (a FORK, a subquery) may read the
-     * same file differently, which is legitimate, not a bug. That difference is handled as a safe-miss by
-     * {@link #sameReadConfig} instead of tripping an assertion.
+     * Whether two contributions for one path came from the same read: same resolved read configuration and same
+     * format configuration. Either may legitimately differ, so this gate safe-misses rather than asserting.
+     */
+    private static boolean sameRead(Map<String, Object> a, Map<String, Object> b) {
+        return Objects.equals(a.get(ExternalStats.READ_CONFIG_FINGERPRINT_KEY), b.get(ExternalStats.READ_CONFIG_FINGERPRINT_KEY))
+            && Objects.equals(a.get(ExternalStats.CONFIG_FINGERPRINT_KEY), b.get(ExternalStats.CONFIG_FINGERPRINT_KEY));
+    }
+
+    /**
+     * Whether two identically configured whole-file contributions for one path agree on row count and mtime.
+     * The fingerprints belong to {@link #sameRead}, which refuses on either before this is reached.
      */
     private static boolean agreesWithBase(Map<String, Object> a, Map<String, Object> b) {
         return sameNumericOrEqual(a.get(SourceStatisticsSerializer.STATS_ROW_COUNT), b.get(SourceStatisticsSerializer.STATS_ROW_COUNT))
-            && sameNumericOrEqual(a.get(ExternalStats.MTIME_MILLIS_KEY), b.get(ExternalStats.MTIME_MILLIS_KEY))
-            && Objects.equals(a.get(ExternalStats.CONFIG_FINGERPRINT_KEY), b.get(ExternalStats.CONFIG_FINGERPRINT_KEY));
+            && sameNumericOrEqual(a.get(ExternalStats.MTIME_MILLIS_KEY), b.get(ExternalStats.MTIME_MILLIS_KEY));
     }
 
     private static boolean sameNumericOrEqual(Object a, Object b) {
@@ -1714,7 +2215,9 @@ public class ExternalSourceCacheService implements Closeable {
         if (enabled == false || mergedStatsPerFile == null || mergedStatsPerFile.isEmpty()) {
             return;
         }
-        reconcileSourceStats(mergedStatsPerFile, snapshotEntriesByPath(mergedStatsPerFile.keySet()));
+        List<FileStats> unstamped = new ArrayList<>(mergedStatsPerFile.size());
+        mergedStatsPerFile.forEach((path, stats) -> unstamped.add(new FileStats(path, Provenance.UNKNOWN, stats)));
+        reconcileSourceStats(unstamped, snapshotEntriesByPath(mergedStatsPerFile.keySet()));
     }
 
     /**
@@ -1724,15 +2227,15 @@ public class ExternalSourceCacheService implements Closeable {
      * {@link #applyStripeDelta}.
      */
     private void reconcileSourceStats(
-        Map<String, Map<String, Object>> mergedStatsPerFile,
+        List<FileStats> mergedStatsPerFile,
         Map<String, List<Map.Entry<SchemaCacheKey, SchemaCacheEntry>>> preCommitSnapshot
     ) {
-        if (enabled == false || mergedStatsPerFile == null || mergedStatsPerFile.isEmpty()) {
+        if (enabled == false || mergedStatsPerFile.isEmpty()) {
             return;
         }
-        for (Map.Entry<String, Map<String, Object>> entry : mergedStatsPerFile.entrySet()) {
-            String path = entry.getKey();
-            Map<String, Object> mergedStats = entry.getValue();
+        for (FileStats entry : mergedStatsPerFile) {
+            String path = entry.path();
+            Map<String, Object> mergedStats = entry.stats();
             if (path == null || mergedStats == null || mergedStats.isEmpty()) {
                 continue;
             }
@@ -1759,6 +2262,7 @@ public class ExternalSourceCacheService implements Closeable {
                     path,
                     mtimeMillis,
                     contributionFingerprint,
+                    entry.provenance(),
                     preCommitSnapshot.get(path)
                 );
                 // Read directly, as applicableStats does, and with its rule: an empty string is not a stamp, so
@@ -1788,12 +2292,7 @@ public class ExternalSourceCacheService implements Closeable {
                     // types precisely because this address IS this record's read. A strict licence admits the
                     // physical row count alone, so that is all this address takes.
                     if (applicable != null) {
-                        Map<String, Object> coerced = coerceColumnStatsToResolvedTypes(
-                            applicable,
-                            existing.columnNames(),
-                            existing.columnTypes(),
-                            true
-                        );
+                        Map<String, Object> coerced = coerceColumnStatsToResolvedTypes(applicable, existing.schema(), true);
                         pending.put(StatisticsKey.of(key, ownRead), new PendingStatistics(statisticsIdentity(existing), coerced));
                     }
 
@@ -1904,18 +2403,28 @@ public class ExternalSourceCacheService implements Closeable {
      */
     public void invalidateListings(Collection<ListingCacheKey> used) {
         Set<List<String>> datasets = new HashSet<>();
+        long mask = 0L;
         for (ListingCacheKey key : used) {
-            datasets.add(List.of(key.scheme(), key.bucketOrContainer(), key.prefixAndGlob(), key.storageIdentity()));
+            List<String> id = datasetId(key);
+            datasets.add(id);
+            mask |= 1L << listingPartitionOf(id);
         }
-        List<ListingCacheKey> matches = new ArrayList<>();
-        for (ListingCacheKey key : listingStore.cache().keys()) {
-            if (datasets.contains(List.of(key.scheme(), key.bucketOrContainer(), key.prefixAndGlob(), key.storageIdentity()))) {
-                matches.add(key);
-            }
+        for (; mask != 0L; mask &= mask - 1) {
+            listingInFlightCache.invalidatePartitionIf(Long.numberOfTrailingZeros(mask), k -> datasets.contains(datasetId(k)));
         }
-        for (ListingCacheKey key : matches) {
-            listingStore.cache().invalidate(key);
-        }
+    }
+
+    private static List<String> datasetId(ListingCacheKey key) {
+        return datasetId(key.scheme(), key.bucketOrContainer(), key.prefixAndGlob(), key.storageIdentity());
+    }
+
+    private static List<String> datasetId(String scheme, String bucket, String prefix, String identity) {
+        return List.of(
+            Objects.toString(scheme, ""),
+            Objects.toString(bucket, ""),
+            Objects.toString(prefix, ""),
+            Objects.toString(identity, "")
+        );
     }
 
     /**
@@ -1928,22 +2437,26 @@ public class ExternalSourceCacheService implements Closeable {
         if (location == null) {
             return;
         }
-        String scheme = Objects.toString(location.scheme(), "");
-        String bucket = Objects.toString(location.host(), "");
-        String prefix = Objects.toString(location.path(), "");
-        String identity = Objects.toString(storageIdentity, "");
-        List<ListingCacheKey> matches = new ArrayList<>();
-        for (ListingCacheKey key : listingStore.cache().keys()) {
-            if (scheme.equals(key.scheme())
-                && bucket.equals(key.bucketOrContainer())
-                && prefix.equals(key.prefixAndGlob())
-                && identity.equals(key.storageIdentity())) {
-                matches.add(key);
-            }
+        List<String> target = datasetId(location.scheme(), location.host(), location.path(), storageIdentity);
+        listingInFlightCache.invalidatePartitionIf(listingPartitionOf(target), key -> target.equals(datasetId(key)));
+    }
+
+    /**
+     * Invalidates all cached listings (complete and prefix) for {@code key}'s dataset only when
+     * the resident prefix's {@code chainId} and continuation token still match the caller's
+     * failing token. Prevents transient, late stale-token, or unrelated-partition errors from
+     * wiping a freshly listed entry.
+     */
+    public boolean invalidateIfPrefixTokenMatches(ListingCacheKey key, String expectedToken, long expectedChainId) {
+        if (enabled == false || key == null || expectedToken == null || expectedChainId <= 0) {
+            return false;
         }
-        for (ListingCacheKey key : matches) {
-            listingStore.cache().invalidate(key);
-        }
+        List<String> target = datasetId(key);
+        return listingInFlightCache.invalidatePartitionIf(key, () -> {
+            return listingStore.cache().getIfCompleted(key) instanceof PrefixListingEntry cur
+                && cur.chainId() == expectedChainId
+                && Objects.equals(cur.nextToken(), expectedToken);
+        }, k -> target.equals(datasetId(k)));
     }
 
     /** Drops the given file-metadata entries; see {@link #invalidateListings}. */
@@ -1958,8 +2471,7 @@ public class ExternalSourceCacheService implements Closeable {
         statisticsStore.invalidateAll();
         datasetAggregateStore.invalidateAll();
         fileMetadataCache.invalidateAll();
-        listingStore.invalidateAll();
-        inFlightListings.clear();
+        listingInFlightCache.clear();
         synchronized (pendingDatasetAggregates) {
             pendingDatasetAggregates.clear();
         }
@@ -2039,7 +2551,7 @@ public class ExternalSourceCacheService implements Closeable {
     }
 
     // Visible for testing
-    Cache<ListingCacheKey, FileList> listingCache() {
+    Cache<ListingCacheKey, ListingCacheEntry> listingCache() {
         return listingStore.cache();
     }
 }

@@ -8,6 +8,7 @@
 package org.elasticsearch.compute.operator.topn;
 
 import org.apache.lucene.util.BytesRef;
+import org.apache.lucene.util.NumericUtils;
 import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.compute.data.Block;
 import org.elasticsearch.compute.data.BlockFactory;
@@ -54,12 +55,13 @@ public class SharedMinCompetitive extends SideChannel {
     private final List<KeyConfig> keyConfig;
 
     /**
-     * Bumped under the {@link #value} monitor on every accepted {@link #offer}. Lets
-     * {@link #minCompetitiveValue()} cache the decoded bound and skip the copy+decode work while the
-     * bound is unchanged. {@link #cachedBound} stays {@code null} until the first decode.
+     * Bumped under the {@link #value} monitor on every accepted {@link #offer}. Volatile so
+     * {@link #minCompetitiveValue()} can confirm its cached decoded bound is current without
+     * acquiring a lock on the reader hot path.
      */
-    private long generation;
+    private volatile long generation;
     private volatile DecodedBound cachedBound;
+    private volatile DecodedLong cachedLongBound;
 
     /**
      * Set once the source can be abandoned entirely: under {@code NULLS FIRST} the top-K is full of
@@ -69,6 +71,10 @@ public class SharedMinCompetitive extends SideChannel {
     private volatile boolean noFurtherCandidates;
 
     private record DecodedBound(long generation, @Nullable BytesRef value) {}
+
+    private record DecodedLong(long generation, @Nullable Long value) {}
+
+    private record EncodedSnapshot(long generation, @Nullable byte[] copy) {}
 
     private SharedMinCompetitive(CircuitBreaker breaker, List<KeyConfig> keyConfig, Supplier supplier) {
         super(supplier);
@@ -116,9 +122,7 @@ public class SharedMinCompetitive extends SideChannel {
      * Generation of the current competitive bound. Incremented on every accepted {@link #offer}.
      */
     public long generation() {
-        synchronized (value) {
-            return generation;
-        }
+        return generation;
     }
 
     /**
@@ -177,12 +181,12 @@ public class SharedMinCompetitive extends SideChannel {
     }
 
     /**
-     * Decode the competitive bound of a <strong>single</strong> sort key into its raw
-     * {@link BytesRef} form, suitable for comparing directly against a format reader's column
-     * min/max statistics.
+     * Decode the leading sort key's competitive bound into its raw {@link BytesRef} form, suitable
+     * for comparing directly against a format reader's column min/max statistics. For multi-key
+     * TopN sorts, only the leading key ({@code keyConfig.getFirst()}) is decoded.
      * <p>
      * Returns {@code null} when nothing has been offered yet, or when the most-competitive row's
-     * key is itself {@code null} — in that case there is no usable byte bound, because every
+     * leading key is itself {@code null} — in that case there is no usable byte bound, because every
      * non-null value may still be competitive (under NULLS LAST) and we must not skip any range.
      * <p>
      * The returned {@link BytesRef} is an independent, read-only view over an immutable byte array
@@ -190,59 +194,133 @@ public class SharedMinCompetitive extends SideChannel {
      * across subsequent {@link #offer} calls from other threads (a new offer publishes a fresh array
      * and leaves earlier ones untouched), but must not mutate it: concurrent readers may view the
      * same backing bytes.
-     * <p>
-     * Only valid when this channel tracks exactly one key; a multi-key TopN does not expose a
-     * single comparable bound.
      */
     @Nullable
     public BytesRef minCompetitiveValue() {
-        assert keyConfig.size() == 1 : "minCompetitiveValue is only defined for single-key TopN, got " + keyConfig.size() + " keys";
-        KeyConfig config = keyConfig.get(0);
-        long gen;
-        byte[] copy;
-        synchronized (value) {
-            gen = generation;
-            DecodedBound cached = cachedBound;
-            if (cached != null && cached.generation == gen) {
-                // Hot path: the bound has not changed since we last decoded it. Hand back a fresh
-                // view over the cached, never-mutated bytes so concurrent readers stay independent.
-                return view(cached.value);
-            }
-            int length = value.length();
-            if (length == 0) {
-                // Nothing offered yet.
-                copy = null;
-            } else {
-                // Decoding munges the bytes in place (see TopNEncoder#decodeBytesRef), so work on a
-                // private copy and never touch the shared buffer that other operators keep updating.
-                copy = Arrays.copyOfRange(value.bytes(), 0, length);
-            }
+        assert keyConfig.isEmpty() == false : "minCompetitiveValue requires at least one sort key";
+        long gen = generation;
+        if (gen == 0L) {
+            return null;
         }
-        BytesRef decoded = decode(config, copy);
+        DecodedBound cached = cachedBound;
+        if (cached != null && cached.generation == gen) {
+            return view(cached.value);
+        }
+        EncodedSnapshot snapshot = snapshotIfDifferent(cached == null ? -1L : cached.generation, Integer.MAX_VALUE);
+        if (snapshot == null) {
+            DecodedBound current = cachedBound;
+            return current == null ? null : view(current.value);
+        }
+        BytesRef decoded = decodeBytesRef(keyConfig.getFirst(), snapshot.copy);
         // Publish the decoded bound for this generation. A benign race (two readers decoding the same
         // generation) just recomputes an identical value; the cached bytes are immutable once stored.
-        cachedBound = new DecodedBound(gen, decoded);
+        cachedBound = new DecodedBound(snapshot.generation, decoded);
         return view(decoded);
     }
 
+    /**
+     * Returns the leading sort key's competitive bound in the raw {@code long} domain expected by
+     * numeric format-reader thresholds ({@code LONG}, {@code INT}, {@code DOUBLE} via
+     * {@link NumericUtils#doubleToSortableLong}, and {@code BOOLEAN} as {@code 1L}/{@code 0L}).
+     * <p>
+     * Returns {@code null} when nothing has been offered yet, when the leading key is {@code null}
+     * or {@link Double#isNaN(double)}, or when the leading key's {@link ElementType} is not one of
+     * those fixed-width numeric types. Lock-free on the reader hot path while the generation holds.
+     */
     @Nullable
-    private static BytesRef decode(KeyConfig config, @Nullable byte[] copy) {
-        if (copy == null) {
+    public Long minCompetitiveLong() {
+        assert keyConfig.isEmpty() == false : "minCompetitiveLong requires at least one sort key";
+        long gen = generation;
+        if (gen == 0L) {
+            return null;
+        }
+        DecodedLong cached = cachedLongBound;
+        if (cached != null && cached.generation == gen) {
+            return cached.value;
+        }
+        EncodedSnapshot snapshot = snapshotIfDifferent(cached == null ? -1L : cached.generation, 1 + Long.BYTES);
+        if (snapshot == null) {
+            DecodedLong current = cachedLongBound;
+            return current == null ? null : current.value;
+        }
+        Long decoded = decodeLong(keyConfig.getFirst(), snapshot.copy);
+        cachedLongBound = new DecodedLong(snapshot.generation, decoded);
+        return decoded;
+    }
+
+    // Returns null when cachedGeneration already matches the current generation, otherwise copies
+    // up to maxBytes of the raw encoded bytes under the value monitor.
+    @Nullable
+    private EncodedSnapshot snapshotIfDifferent(long cachedGeneration, int maxBytes) {
+        synchronized (value) {
+            if (cachedGeneration == generation) {
+                return null;
+            }
+            int length = Math.min(value.length(), maxBytes);
+            // Decoding munges the bytes in place (see TopNEncoder#decode*), so work on a private
+            // copy and never touch the shared buffer that other operators keep updating.
+            byte[] copy = length == 0 ? null : Arrays.copyOfRange(value.bytes(), 0, length);
+            return new EncodedSnapshot(generation, copy);
+        }
+    }
+
+    private static boolean isNumericBoundType(ElementType elementType) {
+        return elementType == ElementType.LONG
+            || elementType == ElementType.INT
+            || elementType == ElementType.DOUBLE
+            || elementType == ElementType.BOOLEAN;
+    }
+
+    @Nullable
+    private static BytesRef nonNullLeadingKey(KeyConfig config, @Nullable byte[] copy) {
+        if (copy == null || copy.length == 0) {
             return null;
         }
         BytesRef encoded = new BytesRef(copy, 0, copy.length);
         // The first byte is the per-key marker written by the KeyExtractor: the "null" sentinel for
         // the configured nulls position, otherwise the "non-null" marker. A null most-competitive
-        // key yields no usable byte bound.
+        // leading key yields no usable bound.
         byte nullMarker = config.nullsFirst() ? SMALL_NULL : BIG_NULL;
         if (encoded.bytes[encoded.offset] == nullMarker) {
             return null;
         }
         encoded.offset += 1;
         encoded.length -= 1;
+        return encoded;
+    }
+
+    @Nullable
+    private static BytesRef decodeBytesRef(KeyConfig config, @Nullable byte[] copy) {
+        BytesRef encoded = nonNullLeadingKey(config, copy);
+        if (encoded == null) {
+            return null;
+        }
         BytesRef decoded = config.encoder().toSortable(config.asc()).decodeBytesRef(encoded, new BytesRef());
         // Compact to exact bytes so the cached array can be shared read-only across reader threads.
         return BytesRef.deepCopyOf(decoded);
+    }
+
+    @Nullable
+    private static Long decodeLong(KeyConfig config, @Nullable byte[] copy) {
+        ElementType elementType = config.elementType();
+        if (isNumericBoundType(elementType) == false) {
+            return null;
+        }
+        BytesRef encoded = nonNullLeadingKey(config, copy);
+        if (encoded == null) {
+            return null;
+        }
+        TopNEncoder sortable = config.encoder().toSortable(config.asc());
+        return switch (elementType) {
+            case LONG -> sortable.decodeLong(encoded);
+            case INT -> (long) sortable.decodeInt(encoded);
+            case DOUBLE -> {
+                double d = sortable.decodeDouble(encoded);
+                yield Double.isNaN(d) ? null : NumericUtils.doubleToSortableLong(d);
+            }
+            case BOOLEAN -> sortable.decodeBoolean(encoded) ? 1L : 0L;
+            default -> null;
+        };
     }
 
     @Nullable

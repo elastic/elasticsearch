@@ -16,6 +16,7 @@ import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.index.mapper.MappedFieldType;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.test.MockLog;
+import org.elasticsearch.test.TransportVersionUtils;
 import org.elasticsearch.test.junit.annotations.TestLogging;
 import org.elasticsearch.xpack.core.enrich.EnrichPolicy;
 import org.elasticsearch.xpack.esql.EsqlTestUtils;
@@ -51,7 +52,6 @@ import org.elasticsearch.xpack.esql.plan.physical.ExchangeSourceExec;
 import org.elasticsearch.xpack.esql.plan.physical.FetchExec;
 import org.elasticsearch.xpack.esql.plan.physical.FragmentExec;
 import org.elasticsearch.xpack.esql.plan.physical.HighlightExec;
-import org.elasticsearch.xpack.esql.plan.physical.LimitExec;
 import org.elasticsearch.xpack.esql.plan.physical.PhysicalPlan;
 import org.elasticsearch.xpack.esql.plan.physical.ProjectExec;
 import org.elasticsearch.xpack.esql.plan.physical.TopNExec;
@@ -76,6 +76,7 @@ import static org.hamcrest.Matchers.hasItem;
 import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.lessThanOrEqualTo;
+import static org.hamcrest.Matchers.not;
 import static org.hamcrest.Matchers.sameInstance;
 
 public class PlanFetchTests extends ESTestCase {
@@ -88,6 +89,9 @@ public class PlanFetchTests extends ESTestCase {
 
     private static final String BASIC =
         "FROM employees | WHERE salary > 1000 | SORT hire_date DESC | LIMIT 10 | KEEP first_name, emp_no, hire_date";
+
+    private static final String FORK =
+        "FROM employees | FORK (WHERE salary > 1000) (WHERE salary < 500) | SORT hire_date | LIMIT 10 | KEEP first_name";
 
     /**
      * The data nodes send the documents and the sort key, and the coordinator fetches the other columns for the
@@ -128,21 +132,15 @@ public class PlanFetchTests extends ESTestCase {
         assertThat(names(fetch.child().output()), equalTo(List.of("_doc", "hire_date")));
     }
 
-    /** Without a sort, only the documents cross the exchange. */
-    public void testLimit() {
-        FetchExec fetch = single(plan("FROM employees | LIMIT 10 | KEEP first_name, emp_no"), FetchExec.class);
-        LimitExec coordinatorCut = as(narrowed(fetch).child(), LimitExec.class);
-        assertThat(coordinatorCut.child(), instanceOf(ExchangeExec.class));
-        assertThat(names(coordinatorCut.output()), equalTo(List.of("_doc")));
-        assertThat(names(fetch.fetchedAttributes()), equalTo(List.of("emp_no", "first_name")));
-    }
-
-    /** The default LIMIT is a cut too: a plain FROM fetches the rows it returns after the coordinator picked them. */
-    public void testDefaultLimit() {
-        FetchExec fetch = single(plan("FROM employees | KEEP first_name"), FetchExec.class);
-        LimitExec coordinatorCut = as(narrowed(fetch).child(), LimitExec.class);
-        assertThat(names(coordinatorCut.output()), equalTo(List.of("_doc")));
-        assertThat(names(fetch.fetchedAttributes()), equalTo(List.of("first_name")));
+    /**
+     * A plain {@code LIMIT}, written or the default one, keeps the plan eager in every mode, also when it would defer
+     * {@code _source}: the coordinator drops few of the rows the data nodes load.
+     */
+    public void testAPlainLimitStaysEager() {
+        String query = "FROM employees METADATA _source | LIMIT 10 | KEEP first_name, _source";
+        assertEager(plan(query, ALWAYS));
+        assertEager(plan(query, AUTO));
+        assertEager(plan("FROM employees | KEEP first_name", ALWAYS));
         assertWarnings(DEFAULT_LIMIT_WARNING);
     }
 
@@ -323,13 +321,6 @@ public class PlanFetchTests extends ESTestCase {
         assertThat("the plan can use the fetch phase", plan(BASIC, ALWAYS).collect(FetchExec.class), hasSize(1));
     }
 
-    /** With {@code AUTO}, a {@code LIMIT} stays eager even when it defers {@code _source}: it drops few rows. */
-    public void testAutoKeepsALimitEager() {
-        String query = "FROM employees METADATA _source | LIMIT 10 | KEEP first_name, _source";
-        assertEager(plan(query, AUTO));
-        assertThat("the plan can use the fetch phase", plan(query, ALWAYS).collect(FetchExec.class), hasSize(1));
-    }
-
     /**
      * With {@code AUTO}, a relation with one shard stays eager. Its data node cuts the rows down to the global winners,
      * and node-level late materialization loads the deferred columns of those only.
@@ -358,6 +349,61 @@ public class PlanFetchTests extends ESTestCase {
         TopN cut = as(narrowed.child(), TopN.class);
         EsRelation relation = single(cut, EsRelation.class);
         assertThat(relation.output().getFirst(), equalTo(fetch.doc()));
+    }
+
+    /**
+     * The relation produces a {@code _doc} of its own and every projection keeps it, so it reaches the root of a plan
+     * whose commands pass the columns of their input on.
+     */
+    public void testEveryProjectionKeepsTheDocOfItsRelation() {
+        LogicalPlan eager = logicalPlan("FROM employees | EVAL x = salary + 1 | SORT x | LIMIT 10 | KEEP first_name, x", DISABLED);
+        LogicalPlan carried = PlanFetch.carryDocs(eager);
+        assertThat(names(carried.output()), equalTo(List.of("_doc", "first_name", "x")));
+        assertThat(single(carried, EsRelation.class).output().getFirst(), equalTo(carried.output().getFirst()));
+    }
+
+    /** An aggregation builds each row from several documents. Its output is its own, so it drops {@code _doc}. */
+    public void testAnAggregationDropsTheDoc() {
+        LogicalPlan carried = PlanFetch.carryDocs(logicalPlan("FROM employees | STATS m = MAX(salary) BY hire_date | LIMIT 10", DISABLED));
+        assertThat(names(carried.output()), equalTo(List.of("m", "hire_date")));
+        assertThat(names(single(carried, EsRelation.class).output()), hasItem("_doc"));
+    }
+
+    /**
+     * Each branch of a {@code FORK} reads a relation of its own, which produces a {@code _doc} of its own. The merge
+     * has an output of its own, so it drops them.
+     */
+    public void testEveryRelationProducesADocOfItsOwn() {
+        LogicalPlan carried = PlanFetch.carryDocs(logicalPlan(FORK, DISABLED));
+        List<Attribute> docs = carried.collect(EsRelation.class).stream().map(relation -> relation.output().getFirst()).toList();
+        assertThat(names(docs), equalTo(List.of("_doc", "_doc")));
+        assertThat(docs.getFirst().id(), not(equalTo(docs.getLast().id())));
+        assertThat(names(carried.output()), equalTo(List.of("first_name")));
+    }
+
+    /** A plan stays eager when no {@code _doc} reaches the cut, and the rule logs the command that drops it. */
+    @TestLogging(value = "org.elasticsearch.xpack.esql.optimizer.rules.logical.fetch.PlanFetch:DEBUG", reason = "asserts the DEBUG event")
+    public void testLogsTheCommandThatDropsTheDoc() {
+        MockLog.assertThatLogger(
+            () -> assertEager(plan("FROM employees | STATS m = MAX(salary) BY hire_date | SORT m | LIMIT 10")),
+            PlanFetch.class,
+            new MockLog.SeenEventExpectation(
+                "an aggregation",
+                PlanFetch.class.getCanonicalName(),
+                Level.DEBUG,
+                "fetch phase not planned: [Aggregate] drops [_doc] before the cut"
+            )
+        );
+        MockLog.assertThatLogger(
+            () -> assertEager(plan(FORK)),
+            PlanFetch.class,
+            new MockLog.SeenEventExpectation(
+                "a merge",
+                PlanFetch.class.getCanonicalName(),
+                Level.DEBUG,
+                "fetch phase not planned: [Fork] drops [_doc] before the cut"
+            )
+        );
     }
 
     /** A plan the rule declines is returned as it came in, so the query plans exactly as without the fetch phase. */
@@ -509,6 +555,71 @@ public class PlanFetchTests extends ESTestCase {
                 PlanFetch.class.getCanonicalName(),
                 Level.DEBUG,
                 "fetch phase not planned: the cut reads every column, or the others cannot be fetched"
+            )
+        );
+    }
+
+    /** Without the pragma, the mode of the cluster decides. */
+    public void testTheClusterModeDecidesWithoutThePragma() {
+        for (FetchPhaseMode clusterMode : List.of(FetchPhaseMode.DISABLED, FetchPhaseMode.AUTO, FetchPhaseMode.ALWAYS)) {
+            assertThat(PlanFetch.mode(clusterMode, null), equalTo(clusterMode));
+        }
+    }
+
+    /** The pragma forces the fetch on every plan that can use it, or turns it off, whatever the mode of the cluster. */
+    public void testThePragmaOverridesTheClusterMode() {
+        for (FetchPhaseMode clusterMode : List.of(FetchPhaseMode.DISABLED, FetchPhaseMode.AUTO, FetchPhaseMode.ALWAYS)) {
+            assertThat(PlanFetch.mode(clusterMode, true), equalTo(FetchPhaseMode.ALWAYS));
+            assertThat(PlanFetch.mode(clusterMode, false), equalTo(FetchPhaseMode.DISABLED));
+        }
+    }
+
+    /** The rule reads the pragma from the configuration of the query. */
+    public void testReadsThePragmaOfTheQuery() {
+        Configuration fetchPhase = configuration(Settings.builder().put(QueryPragmas.FETCH_PHASE.getKey(), true).build());
+        assertThat(plan(BASIC, DISABLED, fetchPhase, TransportVersion.current()).collect(FetchExec.class), hasSize(1));
+    }
+
+    /**
+     * A cluster with a node that can't read the fetch requests loads every column eagerly instead of failing, also when
+     * the query asks for the fetch phase. The rule logs why at debug level.
+     */
+    @TestLogging(value = "org.elasticsearch.xpack.esql.optimizer.rules.logical.fetch.PlanFetch:DEBUG", reason = "asserts the DEBUG event")
+    public void testAClusterWithAnOldNodeStaysEager() {
+        Configuration fetchPhase = configuration(Settings.builder().put(QueryPragmas.FETCH_PHASE.getKey(), true).build());
+        TransportVersion old = TransportVersionUtils.getPreviousVersion(PlanFetch.PLANNER_MINIMUM);
+        MockLog.assertThatLogger(
+            () -> assertEager(plan(BASIC, DISABLED, fetchPhase, old)),
+            PlanFetch.class,
+            new MockLog.SeenEventExpectation(
+                "an old node",
+                PlanFetch.class.getCanonicalName(),
+                Level.DEBUG,
+                "fetch phase not planned: a node of the cluster can't read fetch requests"
+            )
+        );
+        assertEager(plan(BASIC, ALWAYS, configuration(Settings.EMPTY), old));
+        assertThat(plan(BASIC, ALWAYS, configuration(Settings.EMPTY), PlanFetch.PLANNER_MINIMUM).collect(FetchExec.class), hasSize(1));
+    }
+
+    /**
+     * A query that reads a snapshot loads every column eagerly: the fetch phase reads reader contexts of its own.
+     */
+    @TestLogging(value = "org.elasticsearch.xpack.esql.optimizer.rules.logical.fetch.PlanFetch:DEBUG", reason = "asserts the DEBUG event")
+    public void testAQueryThatReadsASnapshotStaysEager() {
+        assumeTrue("needs the query snapshot", EsqlFlags.QUERY_SNAPSHOT_FEATURE_FLAG.isEnabled());
+        Map<String, IndexProperties> properties = Map.of("employees", new IndexProperties(IndexMode.STANDARD, 1));
+        TestAnalyzer employees = EsqlTestUtils.analyzer()
+            .addIndex(new EsIndex("employees", mapping(), properties, Map.of("", List.of("employees")), Map.of("", List.of("employees"))))
+            .minimumTransportVersion(TransportVersion.current());
+        MockLog.assertThatLogger(
+            () -> assertEager(plan(employees, "FROM employees | INLINE STATS m = MAX(emp_no) | SORT emp_no | LIMIT 10")),
+            PlanFetch.class,
+            new MockLog.SeenEventExpectation(
+                "a snapshot",
+                PlanFetch.class.getCanonicalName(),
+                Level.DEBUG,
+                "fetch phase not planned: the query reads a snapshot"
             )
         );
     }

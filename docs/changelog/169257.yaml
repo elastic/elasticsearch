@@ -1,0 +1,5 @@
+area: ES|QL
+issues: []
+pr: 169257
+summary: "ESQL:DS: Cache Parquet split-range stats beside the footer"
+type: enhancement

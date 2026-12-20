@@ -33,21 +33,59 @@ public class EsqlProfileSchemaIT extends AbstractEsqlIntegTestCase {
 
     public void testProfileResponseMatchesPublishedSchema() throws IOException {
         createTestIndex();
+        assertProfileMatchesSchema("FROM test | STATS total = SUM(v), count = COUNT(*) BY host | SORT total DESC | LIMIT 10", true);
+    }
 
-        EsqlQueryRequest request = syncEsqlQueryRequest(
-            "FROM test | STATS total = SUM(v), count = COUNT(*) BY host | SORT total DESC | LIMIT 10"
-        );
+    /** A query that reads no external source still reports the time and CPU of split discovery, with 0 where nothing was spent. */
+    public void testProfileOfQueryWithoutExternalSourceHasSplitDiscoveryTimes() throws IOException {
+        createTestIndex();
+        EsqlQueryRequest request = syncEsqlQueryRequest("FROM test | STATS c = COUNT(*)");
+        request.profile(true);
+        try (EsqlQueryResponse response = run(request)) {
+            Map<String, Object> renderedProfile = object(XContentTestUtils.convertToMap(response).get("profile"));
+            XContentTestUtils.assertLongValueEquals(renderedProfile.get("split_discovery_nanos"), 0L);
+            XContentTestUtils.assertLongValueEquals(renderedProfile.get("split_discovery_cpu_nanos"), 0L);
+            assertTrue(renderedProfile.containsKey("planning_cpu_nanos"));
+        }
+    }
+
+    /** A FORK over subqueries has merges, with a driver for each branch, and their exchanges. */
+    public void testForkProfileMatchesPublishedSchema() throws IOException {
+        createTestIndex();
+        assertProfileMatchesSchema("""
+            FROM (FROM test | WHERE v <= 3), (FROM (FROM test | WHERE v == 4), (FROM test | WHERE v == 5))
+            | FORK (WHERE v <= 2) (WHERE v > 2 AND v < 5) (WHERE v >= 5)
+            | KEEP _fork, v
+            | SORT _fork, v
+            """, false);
+    }
+
+    /** A query that runs in several phases labels its drivers and plans with them. */
+    public void testMultiPhaseProfileMatchesPublishedSchema() throws IOException {
+        createTestIndex();
+        assertProfileMatchesSchema("""
+            FROM test
+            | INLINE STATS c = COUNT(*) BY host
+            | WHERE v IN (FROM test | WHERE v < 5 | KEEP v)
+            | KEEP v, c
+            """, false);
+    }
+
+    private void assertProfileMatchesSchema(String query, boolean expectOperatorStatus) throws IOException {
+        EsqlQueryRequest request = syncEsqlQueryRequest(query);
         request.profile(true);
         try (EsqlQueryResponse response = run(request)) {
             assertFalse(response.profile().drivers().isEmpty());
             assertFalse(response.profile().plans().isEmpty());
-            assertTrue(
-                response.profile()
-                    .drivers()
-                    .stream()
-                    .flatMap(driver -> driver.operators().stream())
-                    .anyMatch(operator -> operator.status() != null)
-            );
+            if (expectOperatorStatus) {
+                assertTrue(
+                    response.profile()
+                        .drivers()
+                        .stream()
+                        .flatMap(driver -> driver.operators().stream())
+                        .anyMatch(operator -> operator.status() != null)
+                );
+            }
 
             Map<String, Object> renderedResponse = XContentTestUtils.convertToMap(response);
             Map<String, Object> renderedProfile = object(renderedResponse.get("profile"));

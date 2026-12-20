@@ -488,6 +488,18 @@ public class SearchExecutionContext extends QueryRewriteContext {
         return mapperService.isMetadataField(field);
     }
 
+    /**
+     * Whether {@code type} is a runtime field type of {@code field}, one the search request defines or the mapping defines in its
+     * {@code runtime} section. A runtime field is defined at the root, so it has no nested parent whatever its name suggests.
+     * The type is compared as well as the name because a request runtime field can share its name with a mapped field.
+     */
+    public boolean isRuntimeField(String field, @Nullable MappedFieldType type) {
+        if (type == null) {
+            return false;
+        }
+        return runtimeMappings.get(field) == type || (mappingLookup.isRuntimeField(field) && mappingLookup.getFieldType(field) == type);
+    }
+
     public boolean isMultiField(String field) {
         if (runtimeMappings.containsKey(field)) {
             return false;
@@ -656,12 +668,12 @@ public class SearchExecutionContext extends QueryRewriteContext {
     }
 
     // Package-private for testing.
-    void accountScriptFieldMemory(long bytes, String field, LeafReaderContext ctx) {
+    void accountScriptFieldMemory(LeafReaderContext ctx, long bytes, String label) {
         if (searcher instanceof ContextIndexSearcher contextIndexSearcher
             && ContextIndexSearcher.circuitBreakerOrNull(contextIndexSearcher) != null) {
-            contextIndexSearcher.chargeLeaf(ctx, bytes, "script_doc_values:" + field);
-        } else {
-            addCircuitBreakerMemory(bytes, "script_doc_values:" + field);
+            contextIndexSearcher.chargeLeaf(ctx, bytes, label);
+        } else if (bytes > 0) {
+            addCircuitBreakerMemory(bytes, label);
         }
     }
 

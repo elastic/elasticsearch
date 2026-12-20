@@ -20,9 +20,10 @@ import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.io.stream.PlanStreamInput;
 
 import java.io.IOException;
-import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
+
+import static org.elasticsearch.xpack.esql.expression.NamedExpressions.mergeOutputAttributes;
 
 public class LookupJoinExec extends BinaryExec implements EstimatesRowSize {
     public static final NamedWriteableRegistry.Entry ENTRY = new NamedWriteableRegistry.Entry(
@@ -41,7 +42,7 @@ public class LookupJoinExec extends BinaryExec implements EstimatesRowSize {
      */
     private final List<Attribute> addedFields;
     private final Expression joinOnConditions;
-    private List<Attribute> lazyOutput;
+    private volatile List<Attribute> lazyOutput;
 
     public LookupJoinExec(
         Source source,
@@ -107,13 +108,12 @@ public class LookupJoinExec extends BinaryExec implements EstimatesRowSize {
 
     @Override
     public List<Attribute> output() {
-        if (lazyOutput == null) {
-            lazyOutput = new ArrayList<>(left().output());
-            var addedFieldsNames = addedFields.stream().map(Attribute::name).toList();
-            lazyOutput.removeIf(a -> addedFieldsNames.contains(a.name()));
-            lazyOutput.addAll(addedFields);
+        List<Attribute> output = lazyOutput;
+        if (output == null) {
+            output = mergeOutputAttributes(addedFields, left().output());
+            lazyOutput = output;
         }
-        return lazyOutput;
+        return output;
     }
 
     @Override

@@ -49,6 +49,7 @@ public final class UnsupportedAttribute extends FieldAttribute implements Unreso
 
     private final boolean hasCustomMessage; // TODO remove me and just use message != null?
     private final String message;
+    private final boolean alwaysNull;
 
     private static String errorMessage(String name, UnsupportedEsField field) {
         return "Cannot use field [" + name + "] with unsupported type [" + String.join(",", field.getOriginalTypes()) + "]";
@@ -74,9 +75,29 @@ public final class UnsupportedAttribute extends FieldAttribute implements Unreso
         @Nullable String customMessage,
         @Nullable NameId id
     ) {
+        this(source, qualifier, name, field, customMessage, id, false);
+    }
+
+    public UnsupportedAttribute(
+        Source source,
+        @Nullable String qualifier,
+        String name,
+        UnsupportedEsField field,
+        @Nullable String customMessage,
+        @Nullable NameId id,
+        boolean alwaysNull
+    ) {
         super(source, null, qualifier, name, field, Nullability.TRUE, id, false);
         this.hasCustomMessage = customMessage != null;
         this.message = customMessage == null ? errorMessage(name(), field) : customMessage;
+        this.alwaysNull = alwaysNull;
+    }
+
+    /**
+     * A field of a type ES|QL does not support. Its values are never read, so it is {@link #isAlwaysNull() always null}.
+     */
+    public static UnsupportedAttribute ofUnsupportedType(Source source, String name, UnsupportedEsField field) {
+        return new UnsupportedAttribute(source, null, name, field, null, null, true);
     }
 
     private static UnsupportedAttribute innerReadFrom(StreamInput in) throws IOException {
@@ -123,17 +144,28 @@ public final class UnsupportedAttribute extends FieldAttribute implements Unreso
 
     @Override
     public FieldName fieldName() {
-        if (lazyFieldName == null) {
+        FieldName fieldName = lazyFieldName;
+        if (fieldName == null) {
             // The super fieldName uses parents to compute the path; this class ignores parents, so we need to rely on the name instead.
             // Using field().getName() would be wrong: for subfields like parent.subfield that would return only the last part, subfield.
-            lazyFieldName = new FieldName(name());
+            fieldName = new FieldName(name());
+            lazyFieldName = fieldName;
         }
-        return lazyFieldName;
+        return fieldName;
     }
 
     @Override
     protected NodeInfo<FieldAttribute> info() {
-        return NodeInfo.create(this, UnsupportedAttribute::new, qualifier(), name(), field(), hasCustomMessage ? message : null, id());
+        return NodeInfo.create(
+            this,
+            UnsupportedAttribute::new,
+            qualifier(),
+            name(),
+            field(),
+            hasCustomMessage ? message : null,
+            id(),
+            alwaysNull
+        );
     }
 
     @Override
@@ -146,7 +178,7 @@ public final class UnsupportedAttribute extends FieldAttribute implements Unreso
         NameId id,
         boolean synthetic
     ) {
-        return new UnsupportedAttribute(source, qualifier, name, field(), hasCustomMessage ? message : null, id);
+        return new UnsupportedAttribute(source, qualifier, name, field(), hasCustomMessage ? message : null, id, alwaysNull);
     }
 
     protected String label() {
@@ -171,15 +203,39 @@ public final class UnsupportedAttribute extends FieldAttribute implements Unreso
         return hasCustomMessage;
     }
 
+    /**
+     * Whether this column is {@code null} in every row, so it cannot tell rows apart. Only set where that is known: a field of a
+     * type ES|QL does not support, a column the {@code EQL} command cannot extract, and a merge whose inputs either have such a
+     * column or lack the column. Any other unsupported column, such as a type conflict between subqueries, may hold values, and
+     * is {@code false} by default. Only analysis on the coordinator reads it, so it is not serialized and a deserialized attribute is
+     * never marked.
+     */
+    public boolean isAlwaysNull() {
+        return alwaysNull;
+    }
+
+    /**
+     * This column with {@link #isAlwaysNull()} set to {@code alwaysNull}, or this instance when it is already set that way.
+     */
+    public UnsupportedAttribute withAlwaysNull(boolean alwaysNull) {
+        if (alwaysNull == this.alwaysNull) {
+            return this;
+        }
+        return new UnsupportedAttribute(source(), qualifier(), name(), field(), hasCustomMessage ? message : null, id(), alwaysNull);
+    }
+
     @Override
     protected int innerHashCode(boolean ignoreIds) {
-        return Objects.hash(super.innerHashCode(ignoreIds), hasCustomMessage, message);
+        return Objects.hash(super.innerHashCode(ignoreIds), hasCustomMessage, message, alwaysNull);
     }
 
     @Override
     protected boolean innerEquals(Object o, boolean ignoreIds) {
         var other = (UnsupportedAttribute) o;
-        return super.innerEquals(other, ignoreIds) && hasCustomMessage == other.hasCustomMessage && Objects.equals(message, other.message);
+        return super.innerEquals(other, ignoreIds)
+            && hasCustomMessage == other.hasCustomMessage
+            && Objects.equals(message, other.message)
+            && alwaysNull == other.alwaysNull;
     }
 
     /**

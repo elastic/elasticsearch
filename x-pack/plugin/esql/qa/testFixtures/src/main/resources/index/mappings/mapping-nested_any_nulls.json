@@ -1,0 +1,12 @@
+{
+    "properties": {
+        "id": { "type": "keyword" },
+        "items": {
+            "type": "nested",
+            "properties": {
+                "sku": { "type": "keyword" },
+                "qty": { "type": "long" }
+            }
+        }
+    }
+}

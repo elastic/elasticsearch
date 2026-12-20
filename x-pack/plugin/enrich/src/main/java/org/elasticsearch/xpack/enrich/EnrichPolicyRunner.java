@@ -377,25 +377,28 @@ public class EnrichPolicyRunner {
     private XContentBuilder createEnrichMapping(List<Map<String, Object>> sourceMappings) {
         Map<String, Map<String, Object>> fieldMappings = new HashMap<>();
         Map<String, Object> mappingForMatchField = mappingForMatchField(policy, sourceMappings);
-        MapperService mapperService = createMapperServiceForValidation(indicesService, enrichIndexName);
-        for (String enrichField : policy.getEnrichFields()) {
-            if (enrichField.equals(policy.getMatchField())) {
-                mappingForMatchField = new HashMap<>(mappingForMatchField);
-                mappingForMatchField.remove("doc_values"); // enable doc_values
-            } else {
-                var typeAndFormat = validateAndGetMappingTypeAndFormat(enrichField, policy, false, sourceMappings);
-                if (typeAndFormat != null) {
-                    Map<String, Object> mapping = Maps.newMapWithExpectedSize(3);
-                    mapping.put("type", typeAndFormat.type);
-                    if (typeAndFormat.format != null) {
-                        mapping.put("format", typeAndFormat.format);
+        try (MapperService mapperService = createMapperServiceForValidation(indicesService, enrichIndexName)) {
+            for (String enrichField : policy.getEnrichFields()) {
+                if (enrichField.equals(policy.getMatchField())) {
+                    mappingForMatchField = new HashMap<>(mappingForMatchField);
+                    mappingForMatchField.remove("doc_values"); // enable doc_values
+                } else {
+                    var typeAndFormat = validateAndGetMappingTypeAndFormat(enrichField, policy, false, sourceMappings);
+                    if (typeAndFormat != null) {
+                        Map<String, Object> mapping = Maps.newMapWithExpectedSize(3);
+                        mapping.put("type", typeAndFormat.type);
+                        if (typeAndFormat.format != null) {
+                            mapping.put("format", typeAndFormat.format);
+                        }
+                        if (isIndexableField(mapperService, enrichField, typeAndFormat.type, mapping)) {
+                            mapping.put("index", false);
+                        }
+                        fieldMappings.put(enrichField, mapping);
                     }
-                    if (isIndexableField(mapperService, enrichField, typeAndFormat.type, mapping)) {
-                        mapping.put("index", false);
-                    }
-                    fieldMappings.put(enrichField, mapping);
                 }
             }
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
         }
         fieldMappings.put(policy.getMatchField(), mappingForMatchField);
 
@@ -646,11 +649,11 @@ public class EnrichPolicyRunner {
                 enrichIndexName
             );
             if (logger.isDebugEnabled()) {
-                DefaultShardOperationFailedException[] shardFailures = indicesSegmentResponse.getShardFailures();
+                List<DefaultShardOperationFailedException> shardFailures = indicesSegmentResponse.getShardFailures();
                 int failureNumber = 1;
                 String logPrefix = "Policy [" + policyName + "]: Encountered shard failure [";
                 String logSuffix = " of "
-                    + shardFailures.length
+                    + shardFailures.size()
                     + "] while querying segments for enrich index ["
                     + enrichIndexName
                     + "]. Shard [";
@@ -665,10 +668,10 @@ public class EnrichPolicyRunner {
         }
         IndexSegments indexSegments = indicesSegmentResponse.getIndices().get(enrichIndexName);
         if (indexSegments == null) {
-            if (indicesSegmentResponse.getShardFailures().length == 0) {
+            if (indicesSegmentResponse.getShardFailures().isEmpty()) {
                 throw new ElasticsearchException("Could not locate segment information for newly created index [{}]", enrichIndexName);
             } else {
-                DefaultShardOperationFailedException shardFailure = indicesSegmentResponse.getShardFailures()[0];
+                DefaultShardOperationFailedException shardFailure = indicesSegmentResponse.getShardFailures().getFirst();
                 throw new ElasticsearchException(
                     "Could not obtain segment information for newly created index [{}]; shard info [{}][{}]",
                     shardFailure.getCause(),

@@ -26,7 +26,11 @@ final class EscfBoolColumn extends EscfColumn {
     private final FixedBitSet values;
 
     EscfBoolColumn(int docCount, FixedBitSet validity, FixedBitSet values) {
-        super(docCount, validity);
+        super(docCount, validity, SourceValueType.NONE);
+        // Unlike the builder's bitset, which stops at its last true, this one must span the whole column:
+        // bitSet() reads it unguarded. windowBitSet is the only producer today and always widens to count.
+        assert values == null || values.length() >= docCount
+            : "bool values bitset of " + values.length() + " bits does not cover " + docCount + " docs";
         this.values = values;
     }
 
@@ -48,6 +52,48 @@ final class EscfBoolColumn extends EscfColumn {
     private boolean bitSet(int row) {
         // values is null or covers [0, docCount), so no length guard is needed.
         return values != null && values.get(row);
+    }
+
+    @Override
+    public EscfColumnCursor cursor() {
+        return new BoolCursor(this);
+    }
+
+    /** The cursor of a BOOL column, which reads the value bit of the row it is on. */
+    private static final class BoolCursor extends EscfColumnCursor {
+
+        BoolCursor(EscfBoolColumn column) {
+            super(column);
+        }
+
+        private BoolCursor(BoolCursor other) {
+            super(other);
+        }
+
+        private EscfBoolColumn column() {
+            return (EscfBoolColumn) column;
+        }
+
+        @Override
+        public BoolCursor copy() {
+            return new BoolCursor(this);
+        }
+
+        @Override
+        byte typeByteForPresent() {
+            return booleanValue() ? SourceValueType.TRUE : SourceValueType.FALSE;
+        }
+
+        @Override
+        public boolean booleanValue() {
+            return column().bitSet(current());
+        }
+
+        // A boolean is one bit, which rounds to 0 bytes (SourceValueType.elemDataSize(TRUE/FALSE) == 0).
+        @Override
+        int sizeOfPresent() {
+            return 0;
+        }
     }
 
     // A boolean is one bit, which rounds to 0 bytes (SourceValueType.elemDataSize(TRUE/FALSE) == 0).

@@ -13,6 +13,9 @@ import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.common.util.BigArrays;
 import org.elasticsearch.common.util.BitArray;
 import org.elasticsearch.common.util.$Hash$Table;
+$if(runs)$
+import org.elasticsearch.compute.aggregation.GroupRuns;
+$endif$
 import org.elasticsearch.compute.aggregation.GroupingAggregatorFunction;
 import org.elasticsearch.compute.aggregation.SeenGroupIds;
 import org.elasticsearch.compute.data.BlockFactory;
@@ -69,6 +72,48 @@ $endif$
      */
     private boolean seenNull;
 
+$if(runs)$
+    /**
+     * Scratch for the runs of the page being added, reused for every page.
+     */
+    private GroupRuns runs;
+
+    /**
+     * How many pages took the runs path, so a profile can confirm that it paid off.
+     */
+    private long runPages;
+
+    /**
+     * How many pages looked for runs and gave up because their keys repeat too little, so a profile shows that the page
+     * was hashed row by row.
+     */
+    private long rowByRowPages;
+
+    /**
+     * How many rows the search for runs looked at, over all pages, so that a test can check that a page which cannot take
+     * the runs path stops being scanned early.
+     */
+    private long scannedRows;
+
+    /**
+     * The smallest average run length at which a page takes the runs path. Finding the runs costs a comparison per row and
+     * saves one hash probe per row that repeats the previous key, and the aggregators that cannot combine a run still pay
+     * to expand it, so it only pays when keys repeat several times in a row. Measured with {@code COUNT}, {@code AVG},
+     * {@code MIN}, {@code MAX} and filtered aggregations: at 2 the aggregators that expand runs lose up to 40% on keys whose
+     * runs average 2 to 3 rows, at 4 and above every measured shape stays within noise of the row by row path.
+     */
+    private static final int MIN_AVERAGE_RUN_LENGTH = 4;
+
+    /**
+     * How many rows are scanned before the average run length is first checked. A sparse start of a page must not decide
+     * for the whole page, but a page of unique keys should stop being scanned after a few hundred rows, about 3% of a
+     * default page. A page whose runs only start after the probe is hashed row by row too, which loses the speedup for
+     * that page and nothing else. The sweep that chose {@link #MIN_AVERAGE_RUN_LENGTH} found no difference between probes
+     * of 16, 64 and 256 rows.
+     */
+    private static final int PROBE_ROWS = 256;
+
+$endif$
 $if(BytesRef)$
     private static final int PREFETCH_BATCH = 128;
     private final PrefetchBarrier prefetchBarrier = new PrefetchBarrier();
@@ -113,6 +158,12 @@ $if(hasVector)$
             }
             return;
         }
+$if(runs)$
+        if (vector.getPositionCount() > 0) {
+            addRuns(vector, addInput);
+            return;
+        }
+$endif$
         try (IntVector groupIds = add(vector)) {
             addInput.add(0, groupIds);
         }
@@ -135,12 +186,26 @@ $if(BytesRef)$
             return blockFactory.newConstantIntVector(groupId, vector.getPositionCount());
         }
         // Going through the dictionary only pays off when it is small relative to the page. A Parquet
-        // page reuses the whole row-group dictionary, which can be far larger than the page. This is
-        // a cost choice only: neither path adds a key the page does not contain.
+        // page reuses the whole row-group dictionary, which can be far larger than the page; such a page
+        // can still repeat a few entries, so it hashes each of those once. These are cost choices only:
+        // no path adds a key the page does not contain.
         var ordinals = vector.asOrdinals();
-        if (ordinals != null && ordinals.isDense()) {
-            return addOrdinalsVector(ordinals);
+        if (ordinals != null) {
+            if (ordinals.isDense()) {
+                return addOrdinalsVector(ordinals);
+            }
+            IntVector groupIds = addRepeatedOrdinalsVector(ordinals);
+            if (groupIds != null) {
+                return groupIds;
+            }
         }
+        return addValues(vector);
+    }
+
+    /**
+     * Adds the vector values one by one, without looking for ordinals.
+     */
+    private IntVector addValues(BytesRefVector vector) {
         if (hash instanceof BytesRefSwissHash swiss && swiss.shouldPrefetch()) {
             return addWithPrefetch(vector, swiss);
         }
@@ -152,7 +217,7 @@ $if(long)$
         }
 $endif$
         int positions = vector.getPositionCount();
-        try (var builder = blockFactory.newIntVectorFixedBuilder(positions)) {
+        try (var builder = blockFactory.newIntVectorFixedBuilder(positions, true)) {
             for (int i = 0; i < positions; i++) {
 $if(double)$
                 long v = Double.doubleToLongBits(vector.getDouble(i));
@@ -168,11 +233,83 @@ $endif$
     }
 $endif$
 
+$if(runs)$
+    /**
+     * Path of {@link #add(Page, GroupingAggregatorFunction.AddInput)} for a vector page. Keys often arrive in runs of equal
+     * adjacent values: the primary {@code index.sort.field} of the shard, a time series, or just a dominant value. This
+     * finds the runs with a plain comparison per row, hashes one value per run and hands the runs to the aggregators once,
+     * so that none of them has to look for the same boundaries again. The result is the same as for the row by row path,
+     * only the cost differs.
+     * <p>
+     *     The search stops, and the page is hashed row by row, as soon as the completed runs average fewer than
+     *     {@link #MIN_AVERAGE_RUN_LENGTH} rows after at least {@link #PROBE_ROWS} rows, or as soon as the page cannot reach
+     *     that average any more even if every remaining row extended the open run. So a page of unique keys costs a few
+     *     hundred comparisons, and a short page with no repeated keys costs a fraction of a scan, not a whole one. The choice
+     *     is made for every page on its own.
+     * </p>
+     */
+    private void addRuns($Type$Vector vector, GroupingAggregatorFunction.AddInput addInput) {
+        if (runs == null) {
+            runs = new GroupRuns(blockFactory);
+        }
+        runs.reset();
+        int positions = vector.getPositionCount();
+        $type$ prev = vector.get$Type$(0);
+        for (int i = 1; i < positions; i++) {
+            $type$ v = vector.get$Type$(i);
+            if (v != prev) {
+                runs.appendRunEnd(i);
+                final int completedRuns = runs.runCount();
+                // The run that starts at i is open, so even if every remaining row extends it the page ends with at least one
+                // more run than the completed ones. If that already misses the minimum average the page cannot take the runs path.
+                final boolean cannotReachTheAverage = (long) (completedRuns + 1) * MIN_AVERAGE_RUN_LENGTH > positions;
+                final boolean sparseSoFar = i >= PROBE_ROWS && (long) completedRuns * MIN_AVERAGE_RUN_LENGTH > i;
+                if (cannotReachTheAverage || sparseSoFar) {
+                    scannedRows += i + 1;
+                    addRowByRow(vector, addInput);
+                    return;
+                }
+                prev = v;
+            }
+        }
+        runs.appendRunEnd(positions);
+        scannedRows += positions;
+        int runCount = runs.runCount();
+        if ((long) runCount * MIN_AVERAGE_RUN_LENGTH > positions) {
+            addRowByRow(vector, addInput);
+            return;
+        }
+        runPages++;
+        for (int run = 0; run < runCount; run++) {
+            runs.setGroupId(run, Math.toIntExact(hashOrdToGroupNullReserved(hash.add(vector.get$Type$(runs.start(run))))));
+        }
+        try {
+            addInput.addRuns(0, runs);
+        } finally {
+            runs.release();
+        }
+    }
+
+    /**
+     * How many rows the search for runs looked at, over all pages. Only for tests.
+     */
+    long scannedRows() {
+        return scannedRows;
+    }
+
+    private void addRowByRow($Type$Vector vector, GroupingAggregatorFunction.AddInput addInput) {
+        rowByRowPages++;
+        try (IntVector groupIds = add(vector)) {
+            addInput.add(0, groupIds);
+        }
+    }
+
+$endif$
 $if(BytesRef)$
     private IntVector addWithPrefetch(BytesRefVector vector, BytesRefSwissHash swiss) {
         int positions = vector.getPositionCount();
         int dummy = 0;
-        try (var builder = blockFactory.newIntVectorFixedBuilder(positions)) {
+        try (var builder = blockFactory.newIntVectorFixedBuilder(positions, true)) {
             for (int offset = 0; offset < positions; offset += PREFETCH_BATCH) {
                 int batchSize = Math.min(PREFETCH_BATCH, positions - offset);
                 for (int i = 0; i < batchSize; i++) {
@@ -200,7 +337,7 @@ $if(long)$
     private IntVector addWithPrefetch($Type$Vector vector, LongSwissHash swiss) {
         int positions = vector.getPositionCount();
         int dummy = 0;
-        try (var builder = blockFactory.newIntVectorFixedBuilder(positions)) {
+        try (var builder = blockFactory.newIntVectorFixedBuilder(positions, true)) {
             for (int offset = 0; offset < positions; offset += PREFETCH_BATCH) {
                 int batchSize = Math.min(PREFETCH_BATCH, positions - offset);
                 for (int i = 0; i < batchSize; i++) {
@@ -226,11 +363,17 @@ $endif$
      */
     IntBlock add($Type$Block block) {
 $if(BytesRef)$
-        // Same cost-only density gate as add(vector): walking a row-group dictionary once per page
-        // costs more than hashing the page's own values.
+        // Same cost-only choices as add(vector): walking a row-group dictionary once per page costs more
+        // than hashing the page's own values, unless the page repeats them.
         var ordinals = block.asOrdinals();
-        if (ordinals != null && ordinals.isDense()) {
-            return addOrdinalsBlock(ordinals);
+        if (ordinals != null) {
+            if (ordinals.isDense()) {
+                return addOrdinalsBlock(ordinals);
+            }
+            IntBlock groupIds = addRepeatedOrdinalsBlock(ordinals);
+            if (groupIds != null) {
+                return groupIds;
+            }
         }
 $endif$
         MultivalueDedupe.HashResult result = new MultivalueDedupe$Type$(block).hashAdd(blockFactory, hash);
@@ -268,11 +411,9 @@ $if(BytesRef)$
         BytesRefVector dictionary = inputBlock.getDictionaryVector();
         int positions = inputOrds.getPositionCount();
         boolean[] referenced = new boolean[dictionary.getPositionCount()];
-        for (int p = 0; p < positions; p++) {
-            referenced[inputOrds.getInt(p)] = true;
-        }
-        int[] groupIds = hashReferenced(dictionary, referenced);
-        try (var builder = blockFactory.newIntVectorFixedBuilder(positions)) {
+        int referencedCount = DictionaryOrdinals.markReferenced(inputOrds, referenced);
+        int[] groupIds = hashReferenced(dictionary, referenced, referencedCount);
+        try (var builder = blockFactory.newIntVectorFixedBuilder(positions, true)) {
             for (int p = 0; p < positions; p++) {
                 builder.appendInt(referencedGroupId(groupIds, inputOrds.getInt(p)));
             }
@@ -288,17 +429,11 @@ $if(BytesRef)$
         BytesRefVector dictionary = inputBlock.getDictionaryVector();
         try (
             IntBlock inputOrds = new MultivalueDedupeInt(inputBlock.getOrdinalsBlock()).dedupeToBlockAdaptive(blockFactory);
-            IntBlock.Builder builder = blockFactory.newIntBlockBuilder(inputOrds.getPositionCount())
+            IntBlock.Builder builder = blockFactory.newIntBlockBuilder(inputOrds.getPositionCount(), true)
         ) {
             boolean[] referenced = new boolean[dictionary.getPositionCount()];
-            for (int p = 0; p < inputOrds.getPositionCount(); p++) {
-                int firstIndex = inputOrds.getFirstValueIndex(p);
-                int end = firstIndex + inputOrds.getValueCount(p);
-                for (int i = firstIndex; i < end; i++) {
-                    referenced[inputOrds.getInt(i)] = true;
-                }
-            }
-            int[] groupIds = hashReferenced(dictionary, referenced);
+            int referencedCount = DictionaryOrdinals.markReferenced(inputOrds, referenced);
+            int[] groupIds = hashReferenced(dictionary, referenced, referencedCount);
             for (int p = 0; p < inputOrds.getPositionCount(); p++) {
                 int valueCount = inputOrds.getValueCount(p);
                 int firstIndex = inputOrds.getFirstValueIndex(p);
@@ -329,9 +464,9 @@ $if(BytesRef)$
      * slice, a Parquet row-group dictionary), and hashing all of it would turn values this page never contained
      * into groups.
      */
-    private int[] hashReferenced(BytesRefVector dictionary, boolean[] referenced) {
+    private int[] hashReferenced(BytesRefVector dictionary, boolean[] referenced, int referencedCount) {
         int[] groupIds = new int[referenced.length];
-        if (allReferenced(referenced)) {
+        if (referencedCount == referenced.length) {
             // Nothing to leave out, so hash the dictionary as a plain vector and keep its prefetching.
             try (IntVector dictionaryGroupIds = add(dictionary)) {
                 for (int ord = 0; ord < groupIds.length; ord++) {
@@ -340,11 +475,15 @@ $if(BytesRef)$
             }
             return groupIds;
         }
-        BytesRef scratch = new BytesRef();
-        for (int ord = 0; ord < groupIds.length; ord++) {
-            if (referenced[ord]) {
-                BytesRef v = dictionary.getBytesRef(ord, scratch);
-                groupIds[ord] = Math.toIntExact(hashOrdToGroupNullReserved(hash.add(v)));
+        try (
+            BytesRefVector values = DictionaryOrdinals.referencedValues(blockFactory, dictionary, referenced, referencedCount);
+            IntVector valueGroupIds = addValues(values)
+        ) {
+            int v = 0;
+            for (int ord = 0; ord < groupIds.length; ord++) {
+                if (referenced[ord]) {
+                    groupIds[ord] = valueGroupIds.getInt(v++);
+                }
             }
         }
         return groupIds;
@@ -360,13 +499,63 @@ $if(BytesRef)$
         return groupId;
     }
 
-    private static boolean allReferenced(boolean[] referenced) {
-        for (boolean r : referenced) {
-            if (r == false) {
-                return false;
-            }
+    /**
+     * Adds an ordinals vector that is not dense but repeats its values, hashing each distinct value once in
+     * first-seen order, which assigns the same group ids as hashing every position.
+     *
+     * @return the group ids, or {@code null} if the vector should be hashed value by value
+     */
+    private IntVector addRepeatedOrdinalsVector(OrdinalBytesRefVector inputBlock) {
+        DictionaryOrdinals.Distinct distinct = DictionaryOrdinals.distinct(inputBlock.getOrdinalsVector());
+        if (distinct == null) {
+            return null;
         }
-        return true;
+        try (
+            BytesRefVector values = distinct.values(blockFactory, inputBlock.getDictionaryVector());
+            IntVector groupIds = addValues(values)
+        ) {
+            return distinct.mapLocalIds(blockFactory, groupIds);
+        }
+    }
+
+    /**
+     * Adds an ordinals block that is not dense but repeats its values, like {@link #addRepeatedOrdinalsVector}.
+     * Nulls get group id 0.
+     *
+     * @return the group ids, or {@code null} if the block should be hashed value by value
+     */
+    private IntBlock addRepeatedOrdinalsBlock(OrdinalBytesRefBlock inputBlock) {
+        DictionaryOrdinals.Distinct distinct = DictionaryOrdinals.distinct(inputBlock.getOrdinalsBlock());
+        if (distinct == null) {
+            return null;
+        }
+        try (
+            BytesRefVector values = distinct.values(blockFactory, inputBlock.getDictionaryVector());
+            IntVector groupIds = addValues(values);
+            IntBlock inputOrds = new MultivalueDedupeInt(inputBlock.getOrdinalsBlock()).dedupeToBlockAdaptive(blockFactory);
+            IntBlock.Builder builder = blockFactory.newIntBlockBuilder(inputOrds.getPositionCount())
+        ) {
+            for (int p = 0; p < inputOrds.getPositionCount(); p++) {
+                int valueCount = inputOrds.getValueCount(p);
+                int firstIndex = inputOrds.getFirstValueIndex(p);
+                switch (valueCount) {
+                    case 0 -> {
+                        builder.appendInt(0);
+                        seenNull = true;
+                    }
+                    case 1 -> builder.appendInt(groupIds.getInt(distinct.localId(p, inputOrds.getInt(firstIndex))));
+                    default -> {
+                        int end = firstIndex + valueCount;
+                        builder.beginPositionEntry();
+                        for (int i = firstIndex; i < end; i++) {
+                            builder.appendInt(groupIds.getInt(distinct.localId(p, inputOrds.getInt(i))));
+                        }
+                        builder.endPositionEntry();
+                    }
+                }
+            }
+            return builder.build();
+        }
     }
 $endif$
 
@@ -588,6 +777,11 @@ $elseif(DoubleRange)$
         b.append(", size=").append(ByteSizeValue.ofBytes(hash.ramBytesUsed()));
 $endif$
         b.append(", seenNull=").append(seenNull);
+$if(runs)$
+        if (runPages + rowByRowPages > 0) {
+            b.append(", runPages=").append(runPages).append(", rowByRowPages=").append(rowByRowPages);
+        }
+$endif$
         return b.append('}').toString();
     }
 }

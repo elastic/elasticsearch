@@ -235,7 +235,10 @@ public final class ColumnarTsidCalculator {
         ObjectTupleCursor<BytesRef> cursor = col.bytesRefCursor(false);
         int r;
         while ((r = cursor.nextDoc()) != DocIdSetIterator.NO_MORE_DOCS) {
-            addUnionRow(col, r, cursor.value(), dc, pathGroup, accumulator, valueHash);
+            // addUnionRow rejects values that cannot be dimensions, which must not fail the rows that are being routed.
+            if (accumulator.includes(r)) {
+                addUnionRow(col, r, cursor.value(), dc, pathGroup, accumulator, valueHash);
+            }
         }
     }
 
@@ -261,7 +264,7 @@ public final class ColumnarTsidCalculator {
             if (elemType == SourceValueType.INT || elemType == SourceValueType.LONG) {
                 h1 = TsidBuilder.LONG_VALUE_TAG;
                 h2 = elemType == SourceValueType.INT ? ar.intValue() : ar.longValue();
-            } else if (elemType == SourceValueType.FLOAT || elemType == SourceValueType.DOUBLE) {
+            } else if (elemType == SourceValueType.FLOAT || elemType == SourceValueType.DOUBLE || elemType == SourceValueType.DOUBLE_TEXT) {
                 h1 = TsidBuilder.DOUBLE_VALUE_TAG;
                 h2 = Double.doubleToLongBits(elemType == SourceValueType.FLOAT ? ar.floatValue() : ar.doubleValue());
             } else if (elemType == SourceValueType.TRUE) {
@@ -313,7 +316,8 @@ public final class ColumnarTsidCalculator {
         } else if (typeByte == SourceValueType.FLOAT) {
             h1 = TsidBuilder.DOUBLE_VALUE_TAG;
             h2 = Double.doubleToLongBits(col.getFloatValue(row));
-        } else if (typeByte == SourceValueType.DOUBLE) {
+        } else if (typeByte == SourceValueType.DOUBLE || typeByte == SourceValueType.DOUBLE_TEXT) {
+            // A stored spelling does not change the dimension value: hash the double, as the routing side does.
             h1 = TsidBuilder.DOUBLE_VALUE_TAG;
             h2 = Double.doubleToLongBits(col.getDoubleValue(row));
         } else if (typeByte == SourceValueType.TRUE) {

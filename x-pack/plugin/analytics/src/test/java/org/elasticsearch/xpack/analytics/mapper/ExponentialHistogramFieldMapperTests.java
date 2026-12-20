@@ -30,6 +30,8 @@ import org.elasticsearch.exponentialhistogram.ExponentialHistogramTestUtils;
 import org.elasticsearch.exponentialhistogram.ExponentialHistogramUtils;
 import org.elasticsearch.exponentialhistogram.ReleasableExponentialHistogram;
 import org.elasticsearch.exponentialhistogram.ZeroBucket;
+import org.elasticsearch.index.IndexVersion;
+import org.elasticsearch.index.IndexVersions;
 import org.elasticsearch.index.fielddata.FormattedDocValues;
 import org.elasticsearch.index.mapper.DocumentMapper;
 import org.elasticsearch.index.mapper.DocumentParsingException;
@@ -40,11 +42,13 @@ import org.elasticsearch.index.mapper.MapperTestCase;
 import org.elasticsearch.index.mapper.ParsedDocument;
 import org.elasticsearch.index.mapper.SourceToParse;
 import org.elasticsearch.plugins.Plugin;
+import org.elasticsearch.test.index.IndexVersionUtils;
 import org.elasticsearch.xcontent.XContentBuilder;
 import org.elasticsearch.xcontent.XContentFactory;
 import org.elasticsearch.xcontent.XContentType;
 import org.elasticsearch.xpack.analytics.AnalyticsPlugin;
 import org.elasticsearch.xpack.analytics.aggregations.ExponentialHistogramAggregatorTestCase;
+import org.elasticsearch.xpack.core.exponentialhistogram.ExponentialHistogramEscfSchema;
 import org.elasticsearch.xpack.core.exponentialhistogram.fielddata.ExponentialHistogramValuesReader;
 import org.junit.AssumptionViolatedException;
 
@@ -522,6 +526,19 @@ public class ExponentialHistogramFieldMapperTests extends MapperTestCase {
         );
     }
 
+    /** What {@link ExponentialHistogramEscfSchema.Writer} writes is a histogram for this mapper, wherever it was written to. */
+    public void testParseWhatTheEscfSchemaWrites() throws Exception {
+        DocumentMapper mapper = createDocumentMapper(fieldMapping(this::minimalMapping));
+        ExponentialHistogramEscfSchema.Writer writer = new ExponentialHistogramEscfSchema.Writer();
+        for (int i = 0; i < 20; i++) {
+            ExponentialHistogram histogram = ExponentialHistogramTestUtils.randomHistogram();
+            for (SourceToParse source : sourcesOfWrittenObject("field", sink -> writer.write(sink, histogram))) {
+                ParsedDocument doc = mapper.parse(source);
+                assertNotNull(doc.rootDoc().getField("field"));
+            }
+        }
+    }
+
     public void testCannotBeUsedInMultifields() {
         Exception e = expectThrows(MapperParsingException.class, () -> createMapperService(fieldMapping(b -> {
             b.field("type", "keyword");
@@ -547,6 +564,51 @@ public class ExponentialHistogramFieldMapperTests extends MapperTestCase {
                     + " indexing multiple values for the same field in the same document"
             )
         );
+    }
+
+    /**
+     * Dotted sub-field names such as {@code zero.count} are not part of the exponential histogram format
+     * and must be rejected, regardless of whether the surrounding object has subobjects enabled.
+     */
+    public void testDottedSubFieldNameRejectedWithSubobjectsEnabled() throws Exception {
+        DocumentMapper mapper = createDocumentMapper(fieldMapping(this::minimalMapping));
+        SourceToParse source = source(b -> b.startObject("field").field("scale", 15).field("zero.count", 42).endObject());
+        Exception e = expectThrows(DocumentParsingException.class, () -> mapper.parse(source));
+        assertThat(e.getCause().getMessage(), containsString("unknown parameter [zero.count]"));
+    }
+
+    /**
+     * Counterpart of {@link #testDottedSubFieldNameRejectedWithSubobjectsEnabled()} with the field nested
+     * in an object with {@code subobjects: false}.
+     */
+    public void testDottedSubFieldNameRejectedWithSubobjectsDisabled() throws Exception {
+        DocumentMapper mapper = createDocumentMapper(mapping(b -> {
+            b.startObject("metrics");
+            b.field("type", "object");
+            b.field("subobjects", false);
+            b.startObject("properties");
+            b.startObject("field");
+            minimalMapping(b);
+            b.endObject();
+            b.endObject();
+            b.endObject();
+        }));
+        SourceToParse source = source(
+            b -> b.startObject("metrics").startObject("field").field("scale", 15).field("zero.count", 42).endObject().endObject()
+        );
+        Exception e = expectThrows(DocumentParsingException.class, () -> mapper.parse(source));
+        assertThat(e.getCause().getMessage(), containsString("unknown parameter [zero.count]"));
+    }
+
+    /**
+     * Indices created before {@link IndexVersions#EXPONENTIAL_HISTOGRAM_NO_DOT_EXPANSION} keep expanding dotted sub-field names,
+     * so {@code zero.count} is still accepted as {@code zero: {count: ...}} there.
+     */
+    public void testDottedSubFieldNameAcceptedOnOldIndices() throws Exception {
+        IndexVersion version = IndexVersionUtils.randomPreviousCompatibleWriteVersion(IndexVersions.EXPONENTIAL_HISTOGRAM_NO_DOT_EXPANSION);
+        DocumentMapper mapper = createDocumentMapper(version, fieldMapping(this::minimalMapping));
+        ParsedDocument doc = mapper.parse(source(b -> b.startObject("field").field("scale", 15).field("zero.count", 42).endObject()));
+        assertThat(docValueToParsedHistogram(doc, "field").zeroCount(), equalTo(42L));
     }
 
     @Override

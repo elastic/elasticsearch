@@ -57,18 +57,30 @@ public final class ShardBatchIndexer {
     }
 
     public static boolean isBatchIndexingSupported(BatchIndexingEnabled batchIndexingEnabled, ClusterService clusterService) {
-        return batchIndexingEnabled.isEnabled()
-            && clusterService.state().getMinTransportVersion().supports(BulkShardRequest.BULK_SHARD_ESCF_BATCH);
+        return batchIndexingEnabled.isEnabled() && clusterSupportsBatches(clusterService);
+    }
+
+    /**
+     * Whether every node of the cluster is new enough to receive a batch, whatever the {@code indices.batch_indexing} cluster
+     * setting says. A bulk that already holds pre-built batches needs only this: that setting decides whether batches get built,
+     * and a bulk that has them carries on if it is turned off meanwhile, since the shards read the rows of a batch on the
+     * sequential path as well.
+     */
+    public static boolean clusterSupportsBatches(ClusterService clusterService) {
+        return clusterService.state().getMinTransportVersion().supports(BulkShardRequest.BULK_SHARD_ESCF_BATCH);
     }
 
     /**
      * Checks whether the batch indexing path can be used for this request.
-     * Returns true if batch indexing is enabled, a source batch is present, synthetic source is active,
-     * the shard's index opted in via {@code index.batch_indexing}, and all operations are index/create
-     * (no deletes, no updates).
+     * Returns true if batch indexing is enabled, a source batch is present, the shard's index
+     * {@link IndexSettings#isBatchIndexingSupported() supports} batch indexing, and all operations are index/create
+     * (no deletes, no updates). The {@code index.batch_indexing} setting is not checked here: it only decides whether
+     * the coordinator converts XContent items into a batch, while pre-built batches take this path regardless.
+     * When the {@code indices.batch_indexing} cluster setting is off this returns false even for a request that carries a
+     * pre-built batch, which is then indexed one document at a time, each item reading its row of the batch in place.
      */
     public boolean canUseBatchIndexing(BulkShardRequest request, IndexSettings indexSettings) {
-        if (batchIndexingEnabled.isEnabled() == false || indexSettings.isBatchIndexingEnabled() == false) {
+        if (batchIndexingEnabled.isEnabled() == false || indexSettings.isBatchIndexingSupported() == false) {
             return false;
         }
         if (request.getBulkShardBatch() == null) {
@@ -154,7 +166,22 @@ public final class ShardBatchIndexer {
                     context.markBatchOperationAsExecuted(result);
                     context.markAsCompleted(context.getExecutionResult());
                 }
+                final Engine.IndexResult last = results.getLast();
+                if (last.isBatchAborted()) {
+                    failRemainingItems(primary, context, last.getFailure());
+                    return;
+                }
             }
+        }
+    }
+
+    /** Fails every item the context has not executed yet with {@code failure}, without attempting it. */
+    private static void failRemainingItems(IndexShard primary, BulkPrimaryExecutionContext context, Exception failure) {
+        while (context.hasMoreOperationsToExecute()) {
+            final DocWriteRequest<?> current = context.getCurrent();
+            context.setRequestToExecute(current);
+            context.markBatchOperationAsExecuted(Engine.IndexResult.batchAborted(failure, primary.getOperationPrimaryTerm(), current.id()));
+            context.markAsCompleted(context.getExecutionResult());
         }
     }
 
@@ -224,6 +251,7 @@ public final class ShardBatchIndexer {
                         }
                         location = TransportWriteAction.locationToSync(location, result.getTranslogLocation(), true);
                     }
+                    logger.trace("batch indexed [{}] operations on replica shard [{}]", results.size(), replica.shardId());
                 }
             }
 

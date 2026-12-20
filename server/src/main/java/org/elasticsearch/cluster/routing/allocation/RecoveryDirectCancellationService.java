@@ -26,6 +26,7 @@ import org.elasticsearch.cluster.node.DiscoveryNode;
 import org.elasticsearch.cluster.routing.RerouteService;
 import org.elasticsearch.cluster.routing.RoutingNode;
 import org.elasticsearch.cluster.routing.RoutingNodes;
+import org.elasticsearch.cluster.routing.ShardAllocationId;
 import org.elasticsearch.cluster.routing.ShardRouting;
 import org.elasticsearch.cluster.routing.allocation.allocator.DesiredBalance;
 import org.elasticsearch.cluster.routing.allocation.allocator.ShardAssignment;
@@ -54,6 +55,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.Executor;
 import java.util.concurrent.Semaphore;
+import java.util.stream.Collectors;
 
 /// Master-side service that proactively cancels shard recoveries that are no longer wanted.
 ///
@@ -200,7 +202,7 @@ public class RecoveryDirectCancellationService extends AbstractLifecycleComponen
         }
 
         final SnapshotsInProgress snapshotsInProgress = SnapshotsInProgress.get(event.state());
-        final boolean newMaster = event.previousState().nodes().isLocalNodeElectedMaster() == false;
+        final boolean newMaster = event.localNodeIsNewMaster();
         if (newMaster || snapshotsInProgress != SnapshotsInProgress.get(event.previousState()) || event.routingTableChanged()) {
             if (snapshotsInProgress.asStream().anyMatch(SnapshotsInProgress.Entry::hasShardsInWaitingState)) {
                 cancelRecoveriesBlockingSnapshots();
@@ -437,7 +439,12 @@ public class RecoveryDirectCancellationService extends AbstractLifecycleComponen
         if (deduplicatedRequests.isEmpty()) {
             return;
         }
-        logger.debug("sending direct cancellation requests {}", deduplicatedRequests);
+        logger.info(
+            "sending direct cancellation requests {}",
+            deduplicatedRequests.entrySet()
+                .stream()
+                .collect(Collectors.toMap(e -> e.getKey().getShortNodeDescription(), e -> e.getValue().cancellations()))
+        );
         for (var nodeRequest : deduplicatedRequests.entrySet()) {
             sendDirectCancelRecoveriesRequest(nodeRequest.getKey(), nodeRequest.getValue());
         }
@@ -535,7 +542,7 @@ public class RecoveryDirectCancellationService extends AbstractLifecycleComponen
 
     private void failShardsCancelledInQueue(DiscoveryNode node, CancelRecoveriesAction.Response response) {
         final var state = clusterService.state();
-        for (CancelRecoveriesAction.CancelledInQueue cancelled : response.cancelledInQueue()) {
+        for (ShardAllocationId cancelled : response.cancelledInQueue()) {
             final ShardId shardId = cancelled.shardId();
             final IndexMetadata indexMetadata = state.metadata().findIndex(shardId.getIndex()).orElse(null);
             if (indexMetadata == null) {

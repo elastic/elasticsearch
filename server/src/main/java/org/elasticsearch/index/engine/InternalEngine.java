@@ -57,6 +57,8 @@ import org.elasticsearch.cluster.service.ClusterApplierService;
 import org.elasticsearch.common.ReferenceDocs;
 import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.UUIDs;
+import org.elasticsearch.common.breaker.CircuitBreaker;
+import org.elasticsearch.common.breaker.NoopCircuitBreaker;
 import org.elasticsearch.common.lucene.LoggerInfoStream;
 import org.elasticsearch.common.lucene.Lucene;
 import org.elasticsearch.common.lucene.index.ElasticsearchDirectoryReader;
@@ -114,6 +116,7 @@ import org.elasticsearch.index.translog.TranslogConfig;
 import org.elasticsearch.index.translog.TranslogCorruptedException;
 import org.elasticsearch.index.translog.TranslogDeletionPolicy;
 import org.elasticsearch.index.translog.TranslogStats;
+import org.elasticsearch.indices.breaker.CircuitBreakerService;
 import org.elasticsearch.indices.recovery.RecoverySettings;
 import org.elasticsearch.search.fetch.StoredFieldsSpec;
 import org.elasticsearch.search.suggest.completion.CompletionStats;
@@ -256,6 +259,8 @@ public class InternalEngine extends Engine {
     protected static final String UNSAFE_VERSION_MAP_REFRESH_SOURCE = "unsafe_version_map";
 
     public static final String TOO_MANY_DOCS_MESSAGE_PREFIX = "Number of documents in the shard cannot exceed [";
+    // The message Lucene's IndexWriter uses for a term over IndexWriter.MAX_TERM_LENGTH
+    private static final String IMMENSE_TERM_MESSAGE_PREFIX = "Document contains at least one immense term in field=";
 
     @SuppressWarnings("this-escape")
     public InternalEngine(EngineConfig engineConfig) {
@@ -1240,7 +1245,7 @@ public class InternalEngine extends Engine {
             }
         }
 
-        return versionMap.getUnderLock(id);
+        return versionMap.getForWriteUnderLock(id);
     }
 
     private boolean canOptimizeAddDocument(Index index) {
@@ -1470,6 +1475,15 @@ public class InternalEngine extends Engine {
         }
     }
 
+    /**
+     * {@inheritDoc}
+     * <p>
+     * The batch is processed in sub-batches, runs of operations whose uid locks could be acquired together. Document
+     * failures become failed results (and no-ops once a sequence number was assigned). An exception thrown while a
+     * sub-batch is still being planned, before any sequence number was reserved for it, stops the batch and becomes the
+     * result of this and every later operation while the engine stays open; an exception thrown once the sequence
+     * numbers were reserved fails the engine. See {@link #processSubBatch}.
+     */
     @Override
     public List<IndexResult> indexBatch(EngineBatch engineBatch) throws IOException {
         final IndexOperationBatch indexBatch = engineBatch.batch();
@@ -1502,8 +1516,14 @@ public class InternalEngine extends Engine {
                     assert assertNoDuplicateUidsInSubBatch(indexBatch, idx, subBatchCount);
                     processSubBatch(idx, subBatchCount, engineBatch, allResults);
                 } catch (RuntimeException | IOException e) {
-                    failOnTragicEvent(idx, subBatchCount, indexBatch, e);
-                    throw e;
+                    if (engineSurvived(e) == false) {
+                        throw e;
+                    }
+                    // processSubBatch fails the engine for anything that escapes after its sequence numbers were reserved,
+                    // so the engine is only open here if the sub-batch failed while being planned and nothing was consumed
+                    // for it: stop the batch, the exception is the result of this and every later operation
+                    abortBatch(idx, indexBatch, allResults, e);
+                    break;
                 } finally {
                     for (Releasable lock : locks) {
                         lock.close();
@@ -1530,30 +1550,66 @@ public class InternalEngine extends Engine {
         return true;
     }
 
-    private void failOnTragicEvent(int startIdx, int count, IndexOperationBatch batch, Exception e) {
-        for (int i = 0; i < count; i++) {
-            final Index op = batch.toIndexOp(startIdx + i);
-            try {
-                if (e instanceof AlreadyClosedException == false && treatDocumentFailureAsTragicError(op)) {
-                    failEngine("index id[" + op.id() + "] origin[" + op.origin() + "] seq#[" + op.seqNo() + "]", e);
-                } else {
-                    maybeFailEngine("index id[" + op.id() + "] origin[" + op.origin() + "] seq#[" + op.seqNo() + "]", e);
-                }
-            } catch (Exception inner) {
-                e.addSuppressed(inner);
+    private void failOnTragicEvent(IndexOperationBatch subBatch, Exception e) {
+        try {
+            if (e instanceof AlreadyClosedException == false && treatDocumentFailureAsTragicError(subBatch.origin())) {
+                failEngine(describe(subBatch), e);
+            } else {
+                maybeFailEngine(describe(subBatch), e);
             }
-            if (isClosed.get()) {
-                return;
-            }
+        } catch (Exception inner) {
+            e.addSuppressed(inner);
+        }
+    }
+
+    private boolean engineSurvived(Exception e) {
+        return e instanceof AlreadyClosedException == false && failedEngine.get() == null && isClosed.get() == false;
+    }
+
+    private static String describe(IndexOperationBatch subBatch) {
+        final int last = subBatch.docCount() - 1;
+        return "index batch origin["
+            + subBatch.origin()
+            + "] ids["
+            + subBatch.id(0)
+            + ".."
+            + subBatch.id(last)
+            + "] seq#["
+            + subBatch.seqNo(0)
+            + ".."
+            + subBatch.seqNo(last)
+            + "]";
+    }
+
+    private void abortBatch(int firstIdx, IndexOperationBatch batch, IndexResult[] allResults, Exception e) {
+        logger.warn(
+            () -> format(
+                "stopping index batch origin[%s] at operation [%d] of [%d]; the remaining operations are failed",
+                batch.origin(),
+                firstIdx,
+                batch.docCount()
+            ),
+            e
+        );
+        final long took = relativeTimeInNanosSupplier.getAsLong() - batch.startTime();
+        for (int i = firstIdx; i < batch.docCount(); i++) {
+            assert allResults[i] == null : "operation [" + i + "] already has a result";
+            final IndexResult result = IndexResult.batchAborted(e, batch.primaryTerm(), batch.id(i));
+            result.setTook(took);
+            result.freeze();
+            allResults[i] = result;
         }
     }
 
     /**
-     * Returns true if any doc in this sub-batch requires Lucene update or stale-op semantics, which
+     * Returns true if any doc in this sub-batch requires Lucene update or stale-op semantics, or has nested children, which
      * the columnar {@code addBatch} path cannot express. The entire sub-batch must then fall back to
      * the row path.
      */
-    private static boolean requiresRowPath(IndexingStrategy[] plans, int subBatchSize) {
+    private static boolean requiresRowPath(MappedColumns colSlice, IndexingStrategy[] plans, int subBatchSize) {
+        if (colSlice.hasChildren()) {
+            return true;
+        }
         for (int i = 0; i < subBatchSize; i++) {
             final IndexingStrategy plan = plans[i];
             if (plan.useLuceneUpdateDocument || plan.addStaleOpToLucene) {
@@ -1574,12 +1630,13 @@ public class InternalEngine extends Engine {
     // n.b. the discerning eye will notice that this very much echoes the implementation of EscfColumn.windowValidity
     @Nullable
     private static FixedBitSet buildColumnBatchFilter(
+        MappedColumns colSlice,
         IndexingStrategy[] plans,
         IndexResult[] allResults,
         int subBatchIdx,
         int subBatchSize
     ) {
-        assert requiresRowPath(plans, subBatchSize) == false;
+        assert requiresRowPath(colSlice, plans, subBatchSize) == false;
         FixedBitSet filter = null; // assume we don't have to allocate by default
         for (int i = 0; i < subBatchSize; i++) {
             if (allResults[subBatchIdx + i] == null && plans[i].indexIntoLucene) {
@@ -1623,7 +1680,7 @@ public class InternalEngine extends Engine {
         } catch (Exception ex) {
             if (ex instanceof AlreadyClosedException == false
                 && indexWriter.getTragicException() == null
-                && treatDocumentFailureAsTragicError(subBatch.toIndexOp(0)) == false) {
+                && treatDocumentFailureAsTragicError(subBatch.origin()) == false) {
                 for (int i = 0; i < subBatchSize; i++) {
                     if (allResults[subBatchIdx + i] == null) {
                         allResults[subBatchIdx + i] = new IndexResult(
@@ -1650,12 +1707,13 @@ public class InternalEngine extends Engine {
         long[] assignedSeqNos,
         IndexResult[] allResults
     ) throws IOException {
-        final MappedColumns.RowCursor cursor = colSlice.rowCursor();
+        // A document with nested children is a block of Lucene documents, children first; Lucene indexes a block together.
+        final MappedColumns.BlockCursor blocks = colSlice.blockCursor();
 
         for (int i = 0; i < subBatchSize; i++) {
             // advance() must be called unconditionally to keep all column cursors correctly positioned,
             // even for documents that will not be written to Lucene.
-            cursor.advance();
+            final List<LuceneDocument> block = blocks.advance();
 
             final int originalIdx = subBatchIdx + i;
             if (allResults[originalIdx] != null) {
@@ -1668,7 +1726,7 @@ public class InternalEngine extends Engine {
             final Index op = subBatch.toIndexOp(i);
 
             if (plan.indexIntoLucene || plan.addStaleOpToLucene) {
-                allResults[originalIdx] = writeLuceneDocuments(op, plan, List.of(new LuceneDocument(cursor.fields())));
+                allResults[originalIdx] = writeLuceneDocuments(op, plan, block);
             } else {
                 allResults[originalIdx] = new IndexResult(
                     plan.versionForIndexing,
@@ -1689,52 +1747,60 @@ public class InternalEngine extends Engine {
             relativeTimeInNanosSupplier.getAsLong()
         );
         final boolean fromTranslog = subBatch.origin().isFromTranslog();
+        final Operation.Origin origin = subBatch.origin();
+        final long primaryTerm = subBatch.primaryTerm();
+        final MappedColumns colSlice = engineBatch.columns().slice(subBatchIdx, subBatchIdx + subBatchSize);
         final IndexingStrategy[] plans = new IndexingStrategy[subBatchSize];
         // Tracks assigned sequence numbers; set in the seqNo-assignment loop below.
         final long[] assignedSeqNos = new long[subBatchSize];
 
         // Indexing Plan
         int reservedDocs = 0;
-        // startTime is batch-uniform; advance the write-nanos marker once.
-        if (subBatch.startTime() - lastWriteNanos > 0) {
-            lastWriteNanos = subBatch.startTime();
-        }
-
-        final Operation.Origin origin = subBatch.origin();
-        final long primaryTerm = subBatch.primaryTerm();
-
-        // Validate incoming seqNos (asserts only; origin/primaryTerm are batch-uniform by construction)
-        for (int i = 0; i < subBatchSize; i++) {
-            assert assertIncomingSequenceNumber(origin, subBatch.seqNo(i));
-        }
-
         int opsWithPreflightErrors = 0;
-        if (origin == Operation.Origin.PRIMARY) {
-            // Primary: resolve all version IDs in a single Lucene reader acquisition, then plan.
-            final IndexingStrategy[] batchPlans = planPrimarySubBatch(subBatch, subBatchSize);
+        long firstPrimarySeqNo = -1;
+        try {
+            // startTime is batch-uniform; advance the write-nanos marker once.
+            if (subBatch.startTime() - lastWriteNanos > 0) {
+                lastWriteNanos = subBatch.startTime();
+            }
+
+            // Validate incoming seqNos (asserts only; origin/primaryTerm are batch-uniform by construction)
             for (int i = 0; i < subBatchSize; i++) {
-                plans[i] = batchPlans[i];
-                reservedDocs += plans[i].reservedDocs;
-                if (plans[i].earlyResultOnPreflightError.isPresent()) {
-                    opsWithPreflightErrors++;
+                assert assertIncomingSequenceNumber(origin, subBatch.seqNo(i));
+            }
+
+            if (origin == Operation.Origin.PRIMARY) {
+                // Primary: resolve all version IDs in a single Lucene reader acquisition, then plan.
+                final IndexingStrategy[] batchPlans = planPrimarySubBatch(subBatch, colSlice, subBatchSize);
+                for (int i = 0; i < subBatchSize; i++) {
+                    plans[i] = batchPlans[i];
+                    reservedDocs += plans[i].reservedDocs;
+                    if (plans[i].earlyResultOnPreflightError.isPresent()) {
+                        opsWithPreflightErrors++;
+                    }
+                }
+            } else {
+                for (int i = 0; i < subBatchSize; i++) {
+                    plans[i] = planIndexingAsNonPrimary(subBatch.toIndexOp(i));
+                    reservedDocs += plans[i].reservedDocs;
                 }
             }
-        } else {
-            for (int i = 0; i < subBatchSize; i++) {
-                plans[i] = planIndexingAsNonPrimary(subBatch.toIndexOp(i));
-                reservedDocs += plans[i].reservedDocs;
-            }
-        }
 
-        try {
             // Reserve all sequence numbers for primary ops atomically up front (before any Lucene
-            // writes). Skipped when every op is a preflight error.
-            long firstPrimarySeqNo = -1;
-            long seqNoToBeMarkedSeen = SequenceNumbers.NO_OPS_PERFORMED;
+            // writes). Skipped when every op is a preflight error. This is the point of no return for the sub-batch.
             final int seqNoCount = subBatchSize - opsWithPreflightErrors;
             if (origin == Operation.Origin.PRIMARY && seqNoCount > 0) {
                 firstPrimarySeqNo = doGenerateSeqNos(seqNoCount);
             }
+        } catch (RuntimeException | IOException e) {
+            // the same two classes as the catch in index(Index): they are what the engine classifies, an Error propagates untouched
+            failOnTragicEvent(subBatch, e);
+            throw e;
+        }
+
+        // Apply; the sequence numbers are reserved from here on
+        try {
+            long seqNoToBeMarkedSeen = SequenceNumbers.NO_OPS_PERFORMED;
             int batchSeqNoIdx = 0;
             for (int i = 0; i < subBatchSize; i++) {
                 final IndexingStrategy plan = plans[i];
@@ -1766,7 +1832,6 @@ public class InternalEngine extends Engine {
             }
 
             // Lucene
-            final MappedColumns colSlice = engineBatch.columns().slice(subBatchIdx, subBatchIdx + subBatchSize);
             colSlice.fillPrimaryTerm(primaryTerm);
             for (int i = 0; i < subBatchSize; i++) {
                 if (allResults[subBatchIdx + i] == null) {
@@ -1774,11 +1839,11 @@ public class InternalEngine extends Engine {
                     colSlice.setVersion(i, plans[i].versionForIndexing);
                 }
             }
-            if (requiresRowPath(plans, subBatchSize)) {
-                // Sub-batch contains a doc needing update or stale-op semantics; fall back to per-doc row path.
+            if (requiresRowPath(colSlice, plans, subBatchSize)) {
+                // Sub-batch contains a doc needing update or stale-op semantics, or with nested children; fall back to per-doc row path.
                 indexColumnRowSubBatch(colSlice, subBatch, plans, subBatchIdx, subBatchSize, assignedSeqNos, allResults);
             } else {
-                final FixedBitSet filter = buildColumnBatchFilter(plans, allResults, subBatchIdx, subBatchSize);
+                final FixedBitSet filter = buildColumnBatchFilter(colSlice, plans, allResults, subBatchIdx, subBatchSize);
                 if (filter != null && filter.cardinality() == 0) {
                     // Every doc is excluded (all have preflight errors or indexIntoLucene == false).
                     // No Lucene write is needed; set any remaining results directly.
@@ -1877,6 +1942,12 @@ public class InternalEngine extends Engine {
                 result.setTook((relativeTimeInNanosSupplier.getAsLong() - subBatch.startTime()) / subBatchSize);
                 result.freeze();
             }
+        } catch (RuntimeException | IOException e) {
+            failOnTragicEvent(subBatch, e);
+            if (engineSurvived(e)) {
+                failEngine(describe(subBatch) + " did not complete after its sequence numbers were reserved", e);
+            }
+            throw e;
         } finally {
             releaseInFlightDocs(reservedDocs);
         }
@@ -1888,7 +1959,7 @@ public class InternalEngine extends Engine {
      * versionMap lookups are performed per operation, but any operations that miss the versionMap are resolved in a
      * single {@link #performActionWithDirectoryReader} call, amortizing reader acquisition overhead across the batch.
      */
-    private IndexingStrategy[] planPrimarySubBatch(IndexOperationBatch subBatch, int count) {
+    private IndexingStrategy[] planPrimarySubBatch(IndexOperationBatch subBatch, MappedColumns colSlice, int count) {
         final VersionValue[] resolvedVersions = new VersionValue[count];
         final boolean[] optimizeAppendOnly = new boolean[count];
         final boolean[] needsLucene = new boolean[count];
@@ -1987,7 +2058,8 @@ public class InternalEngine extends Engine {
                 subBatch.toIndexOp(i),
                 resolvedVersions[i],
                 optimizeAppendOnly[i],
-                1,
+                // the document and its nested children, which count against the limit of documents of the shard
+                1 + colSlice.childCount(i),
                 enforceSafeAccessCalled
             );
         }
@@ -2212,10 +2284,12 @@ public class InternalEngine extends Engine {
      * However, we prefer to fail a request individually (instead of a shard) if we hit a document failure on the primary.
      */
     private static boolean treatDocumentFailureAsTragicError(Index index) {
+        return treatDocumentFailureAsTragicError(index.origin());
+    }
+
+    private static boolean treatDocumentFailureAsTragicError(Operation.Origin origin) {
         // TODO: can we enable this check for all origins except primary on the leader?
-        return index.origin() == Operation.Origin.REPLICA
-            || index.origin() == Operation.Origin.PEER_RECOVERY
-            || index.origin() == Operation.Origin.LOCAL_RESET;
+        return origin == Operation.Origin.REPLICA || origin == Operation.Origin.PEER_RECOVERY || origin == Operation.Origin.LOCAL_RESET;
     }
 
     /**
@@ -2354,7 +2428,7 @@ public class InternalEngine extends Engine {
     private boolean assertDocDoesNotExist(final Index index, final boolean allowDeleted) throws IOException {
         // NOTE this uses direct access to the version map since we are in the assertion code where we maintain a secondary
         // map in the version map such that we don't need to refresh if we are unsafe;
-        final VersionValue versionValue = versionMap.getVersionForAssert(index.uid());
+        final VersionValue versionValue = versionMap.getVersionForWriteForAssert(index.uid());
         if (versionValue != null) {
             if (versionValue.isDelete() == false || allowDeleted == false) {
                 throw new AssertionError("doc [" + index.id() + "] exists in version map (version " + versionValue + ")");
@@ -2500,6 +2574,16 @@ public class InternalEngine extends Engine {
         return failure instanceof IllegalArgumentException
             && failure.getMessage() != null
             && failure.getMessage().startsWith(TOO_MANY_DOCS_MESSAGE_PREFIX);
+    }
+
+    /**
+     * Lucene rejects a term over {@code IndexWriter.MAX_TERM_LENGTH} with a plain {@link IllegalArgumentException}, so it can only
+     * be recognised by its message. The client caused it, as it sent a value that cannot be indexed.
+     */
+    public static boolean isImmenseTermFailure(Throwable failure) {
+        return failure instanceof IllegalArgumentException
+            && failure.getMessage() != null
+            && failure.getMessage().startsWith(IMMENSE_TERM_MESSAGE_PREFIX);
     }
 
     private void releaseInFlightDocs(int numDocs) {
@@ -3133,9 +3217,11 @@ public class InternalEngine extends Engine {
                 listener.afterFlushWithLock(generation);
             } catch (FlushFailedEngineException ex) {
                 maybeFailEngine("flush", ex);
+                reportFlushFailure(ex);
                 listener.onFailure(ex);
                 return;
             } catch (Exception e) {
+                reportFlushFailure(e);
                 listener.onFailure(e);
                 return;
             } finally {
@@ -3629,6 +3715,14 @@ public class InternalEngine extends Engine {
         iwc.setMaxFullFlushMergeWaitMillis(-1);
         iwc.setSimilarity(engineConfig.getSimilarity());
         iwc.setRAMBufferSizeMB(engineConfig.getIndexingBufferSize().getMbFrac());
+        final IndexWriter.IndexReaderWarmer mergedSegmentWarmer = engineConfig.getMergedSegmentWarmer();
+        if (mergedSegmentWarmer != null) {
+            // Lucene silently skips the merged segment warmer unless reader pooling is enabled. It is on by default and also gets
+            // enabled by the first DirectoryReader.open(writer), so this is set explicitly only to keep the warmer working
+            // if that default or the settings above ever change.
+            iwc.setReaderPooling(true);
+            iwc.setMergedSegmentWarmer(mergedSegmentWarmer);
+        }
 
         Codec codec = engineConfig.getCodec();
         if (DiscoveryNode.isStateless(engineConfig.getIndexSettings().getNodeSettings())) {
@@ -3984,7 +4078,7 @@ public class InternalEngine extends Engine {
         // engine otherwise we might loose documents if the flush succeeds
         // and the translog recovery fails when we "commit" the translog on flush.
         if (pendingTranslogRecovery.get()) {
-            throw new IllegalStateException(shardId.toString() + " flushes are disabled - pending translog recovery");
+            throw new PendingTranslogRecoveryException(shardId.toString() + " flushes are disabled - pending translog recovery");
         }
     }
 
@@ -4111,6 +4205,25 @@ public class InternalEngine extends Engine {
         return TimeUnit.NANOSECONDS.toMillis(totalFlushTimeExcludingWaitingOnLock.sum());
     }
 
+    /**
+     * Counts a flush failure unless it is a pending translog recovery or an {@link AlreadyClosedException}. A flush that fails the
+     * index writer or translog itself surfaces the original exception, so an {@link AlreadyClosedException} means that something else
+     * closed them first: a clean close, or an engine failure that is reported where it happened.
+     */
+    private void reportFlushFailure(Exception e) {
+        try {
+            if (e instanceof AlreadyClosedException == false && e instanceof PendingTranslogRecoveryException == false) {
+                engineConfig.getFlushMetrics().onFailure(engineConfig.getIndexSettings().getMode(), e);
+            }
+        } catch (Exception inner) {
+            // must not stop the flush listener from completing
+            if (inner != e) {
+                inner.addSuppressed(e);
+            }
+            logger.warn("failed to report flush failure", inner);
+        }
+    }
+
     @Override
     public int countChanges(String source, long fromSeqNo, long toSeqNo) throws IOException {
         ensureOpen();
@@ -4127,6 +4240,11 @@ public class InternalEngine extends Engine {
         }
     }
 
+    private CircuitBreaker requestBreaker() {
+        final CircuitBreakerService service = engineConfig.getCircuitBreakerService();
+        return service == null ? NoopCircuitBreaker.INSTANCE : service.getBreaker(CircuitBreaker.REQUEST);
+    }
+
     @Override
     public Translog.Snapshot newChangesSnapshot(
         String source,
@@ -4135,7 +4253,8 @@ public class InternalEngine extends Engine {
         boolean requiredFullRange,
         boolean singleConsumer,
         boolean accessStats,
-        long maxChunkSize
+        long maxChunkSize,
+        long maxPreloadedSourceBytes
     ) throws IOException {
         if (enableRecoverySource == false) {
             throw new IllegalStateException(
@@ -4169,7 +4288,9 @@ public class InternalEngine extends Engine {
                     toSeqNo,
                     requiredFullRange,
                     singleConsumer,
-                    accessStats
+                    accessStats,
+                    maxPreloadedSourceBytes,
+                    requestBreaker()
                 );
             }
             searcher = null;
@@ -4347,7 +4468,7 @@ public class InternalEngine extends Engine {
         final long maxSeqNoOfUpdates = getMaxSeqNoOfUpdatesOrDeletes();
         // We treat a delete on the tombstones on replicas as a regular document, then use updateDocument (not addDocument).
         if (allowDeleted) {
-            final VersionValue versionValue = versionMap.getVersionForAssert(id);
+            final VersionValue versionValue = versionMap.getVersionForWriteForAssert(id);
             if (versionValue != null && versionValue.isDelete()) {
                 return true;
             }

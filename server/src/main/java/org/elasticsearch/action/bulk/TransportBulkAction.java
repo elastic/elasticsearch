@@ -99,9 +99,20 @@ public class TransportBulkAction extends TransportAbstractBulkAction {
     private static final Logger logger = LogManager.getLogger(TransportBulkAction.class);
     public static final String LAZY_ROLLOVER_ORIGIN = "lazy_rollover";
 
-    public static final Setting<Boolean> PAST_TSDB_INDEX_CREATION_ENABLED_SETTING = Setting.boolSetting(
+    /**
+     * Deprecated in favour of {@link #PAST_TSDB_INDEX_CREATION_ENABLED_SETTING}, which falls back to this setting when unset.
+     */
+    public static final Setting<Boolean> DEPRECATED_PAST_TSDB_INDEX_CREATION_ENABLED_SETTING = Setting.boolSetting(
         "data_stream.past_tsdb_index_creation_enabled",
         false,
+        Setting.Property.Dynamic,
+        Setting.Property.NodeScope,
+        Setting.Property.DeprecatedWarning
+    );
+
+    public static final Setting<Boolean> PAST_TSDB_INDEX_CREATION_ENABLED_SETTING = Setting.boolSetting(
+        "data_streams.past_tsdb_index_creation_enabled",
+        DEPRECATED_PAST_TSDB_INDEX_CREATION_ENABLED_SETTING,
         Setting.Property.Dynamic,
         Setting.Property.NodeScope
     );
@@ -110,6 +121,7 @@ public class TransportBulkAction extends TransportAbstractBulkAction {
     private final IndexNameExpressionResolver indexNameExpressionResolver;
     private final OriginSettingClient rolloverClient;
     private final FailureStoreMetrics failureStoreMetrics;
+    private final TimeSeriesRoutingMetrics timeSeriesRoutingMetrics;
     private final DataStreamFailureStoreSettings dataStreamFailureStoreSettings;
     private final TimeSeriesEligibleWriteWindowLocator timeSeriesEligibleWriteWindowLocator;
     private final DataStreamLifecycleSettings dataStreamLifecycleSettings;
@@ -130,6 +142,7 @@ public class TransportBulkAction extends TransportAbstractBulkAction {
         SystemIndices systemIndices,
         ProjectResolver projectResolver,
         FailureStoreMetrics failureStoreMetrics,
+        TimeSeriesRoutingMetrics timeSeriesRoutingMetrics,
         DataStreamFailureStoreSettings dataStreamFailureStoreSettings,
         FeatureService featureService,
         TimeSeriesEligibleWriteWindowLocator timeSeriesEligibleWriteWindowLocator,
@@ -149,6 +162,7 @@ public class TransportBulkAction extends TransportAbstractBulkAction {
             projectResolver,
             threadPool::relativeTimeInNanos,
             failureStoreMetrics,
+            timeSeriesRoutingMetrics,
             dataStreamFailureStoreSettings,
             featureService,
             timeSeriesEligibleWriteWindowLocator,
@@ -170,6 +184,7 @@ public class TransportBulkAction extends TransportAbstractBulkAction {
         ProjectResolver projectResolver,
         LongSupplier relativeTimeProvider,
         FailureStoreMetrics failureStoreMetrics,
+        TimeSeriesRoutingMetrics timeSeriesRoutingMetrics,
         DataStreamFailureStoreSettings dataStreamFailureStoreSettings,
         FeatureService featureService,
         TimeSeriesEligibleWriteWindowLocator timeSeriesEligibleWriteWindowLocator,
@@ -196,6 +211,7 @@ public class TransportBulkAction extends TransportAbstractBulkAction {
         this.indexNameExpressionResolver = indexNameExpressionResolver;
         this.rolloverClient = new OriginSettingClient(client, LAZY_ROLLOVER_ORIGIN);
         this.failureStoreMetrics = failureStoreMetrics;
+        this.timeSeriesRoutingMetrics = timeSeriesRoutingMetrics;
         this.timeSeriesEligibleWriteWindowLocator = timeSeriesEligibleWriteWindowLocator;
         this.dataStreamLifecycleSettings = dataStreamLifecycleSettings;
         this.pastTsdbIndexCreationEnabled = PAST_TSDB_INDEX_CREATION_ENABLED_SETTING.get(clusterService.getSettings());
@@ -277,14 +293,11 @@ public class TransportBulkAction extends TransportAbstractBulkAction {
         final ProjectMetadata project = projectResolver.getProjectMetadata(clusterService.state());
         final SortedMap<String, IndexAbstraction> indicesLookup = project.getIndicesLookup();
         final Function<Index, IndexMetadata> indexMetadataProvider = project::index;
-        final boolean validateSliceRouting = SliceIndexing.SLICE_FEATURE_FLAG.isEnabled();
 
         for (DocWriteRequest<?> request : bulkRequest.requests) {
             final String concreteName = IndexNameExpressionResolver.resolveDateMathExpression(request.index());
             final IndexAbstraction indexAbstraction = indicesLookup.get(concreteName);
-            if (validateSliceRouting) {
-                requireSliceRoutingWhenEnabled(request, indexAbstraction, indexMetadataProvider);
-            }
+            requireSliceRoutingWhenEnabled(request, indexAbstraction, indexMetadataProvider);
             if (request instanceof IndexRequest == false) {
                 continue;
             }
@@ -885,10 +898,12 @@ public class TransportBulkAction extends TransportAbstractBulkAction {
             startTimeNanos,
             listener,
             failureStoreMetrics,
+            timeSeriesRoutingMetrics,
             dataStreamFailureStoreSettings,
             clusterSupportsFailureStore,
             batchIndexingEnabled,
-            bytesRefRecycler
+            bytesRefRecycler,
+            indexingPressure
         ).run();
     }
 

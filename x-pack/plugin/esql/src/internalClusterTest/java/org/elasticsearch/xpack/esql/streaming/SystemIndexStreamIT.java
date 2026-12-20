@@ -35,6 +35,7 @@ import org.elasticsearch.cluster.metadata.ProjectId;
 import org.elasticsearch.cluster.service.ClusterService;
 import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.common.util.concurrent.RunOnce;
 import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.DocVector;
 import org.elasticsearch.compute.data.Page;
@@ -680,11 +681,17 @@ public class SystemIndexStreamIT extends AbstractEsqlIntegTestCase {
         // holds the write of the first attempt, after it read the metadata, and lets the later ones go
         PlainActionFuture<Runnable> heldWrite = new PlainActionFuture<>();
         AtomicInteger finalStatusWrites = new AtomicInteger();
+        AtomicBoolean cleanedUp = new AtomicBoolean();
         MetadataWrites.intercept = (write, proceed) -> {
             if (streamId.equals(write.id())
                 && StreamMetadata.Status.COMPLETE.name().equals(write.sourceAsMap().get(STREAM_STATUS))
                 && finalStatusWrites.incrementAndGet() == 1) {
-                heldWrite.onResponse(proceed);
+                Runnable once = new RunOnce(proceed);
+                heldWrite.onResponse(once);
+                // a write that gets here after the cleanup is not left parked
+                if (cleanedUp.get()) {
+                    once.run();
+                }
             } else {
                 proceed.run();
             }
@@ -706,6 +713,11 @@ public class SystemIndexStreamIT extends AbstractEsqlIntegTestCase {
             assertThat(ExceptionsHelper.unwrapCause(safeGet(firstAttempt)), instanceOf(DocumentMissingException.class));
         } finally {
             MetadataWrites.intercept = null;
+            // a test that fails above must not leave the write parked
+            cleanedUp.set(true);
+            if (heldWrite.isDone()) {
+                safeGet(heldWrite).run();
+            }
         }
 
         assertFalse(client().prepareGet(INDEX, streamId).setRouting(streamId).get(TEST_REQUEST_TIMEOUT).isExists());

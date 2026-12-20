@@ -73,14 +73,17 @@ import org.elasticsearch.xpack.esql.datasources.spi.ErrorPolicy;
 import org.elasticsearch.xpack.esql.datasources.spi.FileList;
 import org.elasticsearch.xpack.esql.datasources.spi.FilterPushdownSupport;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReadContext;
+import org.elasticsearch.xpack.esql.datasources.spi.FormatReader;
 import org.elasticsearch.xpack.esql.datasources.spi.SourceMetadata;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageObject;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
+import org.elasticsearch.xpack.esql.expression.function.scalar.ip.CIDRMatch;
 import org.elasticsearch.xpack.esql.expression.function.scalar.multivalue.MvContains;
 import org.elasticsearch.xpack.esql.expression.function.scalar.multivalue.MvGreater;
 import org.elasticsearch.xpack.esql.expression.function.scalar.multivalue.MvInRange;
 import org.elasticsearch.xpack.esql.expression.function.scalar.multivalue.MvIntersects;
 import org.elasticsearch.xpack.esql.expression.function.scalar.multivalue.MvLess;
+import org.elasticsearch.xpack.esql.expression.function.scalar.string.Concat;
 import org.elasticsearch.xpack.esql.expression.function.scalar.string.StartsWith;
 import org.elasticsearch.xpack.esql.expression.function.scalar.string.regex.WildcardLike;
 import org.elasticsearch.xpack.esql.expression.predicate.Range;
@@ -99,6 +102,7 @@ import org.elasticsearch.xpack.esql.optimizer.ExternalOptimizerContext;
 import org.elasticsearch.xpack.esql.optimizer.LocalPhysicalOptimizerContext;
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.PruneColumns;
 import org.elasticsearch.xpack.esql.optimizer.rules.physical.local.PushFiltersToSource;
+import org.elasticsearch.xpack.esql.parser.ParsingException;
 import org.elasticsearch.xpack.esql.plan.logical.ExternalRelation;
 import org.elasticsearch.xpack.esql.plan.logical.Filter;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
@@ -133,8 +137,10 @@ import java.util.function.IntFunction;
 import java.util.function.Predicate;
 import java.util.stream.IntStream;
 
+import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
+import static org.hamcrest.Matchers.greaterThanOrEqualTo;
 import static org.hamcrest.Matchers.hasItems;
 import static org.hamcrest.Matchers.lessThan;
 
@@ -2720,12 +2726,23 @@ public class TwoPhaseReaderTests extends ESTestCase {
         FormatReadContext context,
         @Nullable Consumer<CloseableIterator<Page>> beforeIterate
     ) throws IOException {
+        return readAllPagesWithContext(reader, obj, context, beforeIterate, Integer.MAX_VALUE);
+    }
+
+    /** Pulls at most {@code maxPages}, as a driver whose downstream {@code LIMIT} is met stops pulling. */
+    private List<Page> readAllPagesWithContext(
+        ParquetFormatReader reader,
+        StorageObject obj,
+        FormatReadContext context,
+        @Nullable Consumer<CloseableIterator<Page>> beforeIterate,
+        int maxPages
+    ) throws IOException {
         List<Page> pages = new ArrayList<>();
         try (CloseableIterator<Page> it = reader.read(obj, context)) {
             if (beforeIterate != null) {
                 beforeIterate.accept(it);
             }
-            while (it.hasNext()) {
+            while (pages.size() < maxPages && it.hasNext()) {
                 pages.add(it.next());
             }
             return pages;
@@ -4752,6 +4769,204 @@ public class TwoPhaseReaderTests extends ESTestCase {
         }
     }
 
+    private static final int SKIP_ROW_ROWS = 9_000;
+    private static final int SKIP_ROW_RG_ROWS = 3_000;
+
+    /** Rows whose declared-long {@code x} is unparseable: every 7th, plus the whole second batch of 500. */
+    private static boolean skipRowBadX(int row) {
+        return row % 7 == 0 || (row >= 500 && row < 1_000);
+    }
+
+    /** Every 3rd row, but none in the third row group, which the statistics then prune. */
+    private static boolean skipRowKeep(int row) {
+        return row % 3 == 0 && row < 2 * SKIP_ROW_RG_ROWS;
+    }
+
+    private static long skipRowBadXBefore(int end) {
+        return IntStream.range(0, end).filter(TwoPhaseReaderTests::skipRowBadX).count();
+    }
+
+    private byte[] buildSkipRowFixture() throws IOException {
+        MessageType schema = Types.buildMessage()
+            .required(PrimitiveType.PrimitiveTypeName.INT64)
+            .named("keep")
+            .required(PrimitiveType.PrimitiveTypeName.BINARY)
+            .as(LogicalTypeAnnotation.stringType())
+            .named("x")
+            .required(PrimitiveType.PrimitiveTypeName.BINARY)
+            .as(LogicalTypeAnnotation.stringType())
+            .named("label")
+            .named("skip_row_pushdown_schema");
+        return buildThreeRgStagedFixture(schema, SKIP_ROW_ROWS, SKIP_ROW_RG_ROWS, 500, null, i -> {
+            Group g = new SimpleGroupFactory(schema).newGroup();
+            g.add("keep", skipRowKeep(i) ? 1L : 0L);
+            g.add("x", skipRowBadX(i) ? "bad_" + i : String.valueOf(i));
+            g.add("label", "p".repeat(512) + "_" + i);
+            return g;
+        });
+    }
+
+    /**
+     * Reads the skip_row fixture with {@code keep == 1} pushed and {@code x} declared as long (it is a string in the
+     * file), returning the {@code x} values read. {@code x} is projection-only, so without the reclassification of
+     * fallible columns its failures would be reported over survivors, or not at all.
+     */
+    private List<Long> readSkipRowPushed(
+        byte[] data,
+        boolean nativeAsync,
+        ErrorPolicy policy,
+        int rowLimit,
+        AtomicReference<OptimizedParquetColumnIterator> iterRef
+    ) throws IOException {
+        return readSkipRowPushed(data, nativeAsync, policy, rowLimit, iterRef, Integer.MAX_VALUE);
+    }
+
+    private List<Long> readSkipRowPushed(
+        byte[] data,
+        boolean nativeAsync,
+        ErrorPolicy policy,
+        int rowLimit,
+        AtomicReference<OptimizedParquetColumnIterator> iterRef,
+        int maxPages
+    ) throws IOException {
+        ReferenceAttribute keepAttr = new ReferenceAttribute(Source.EMPTY, "keep", DataType.LONG);
+        List<Attribute> schemaAttrs = List.of(
+            keepAttr,
+            new ReferenceAttribute(Source.EMPTY, "x", DataType.LONG),
+            new ReferenceAttribute(Source.EMPTY, "label", DataType.KEYWORD)
+        );
+        ParquetFormatReader reader = (ParquetFormatReader) new ParquetFormatReader(blockFactory, true).withPushedFilter(
+            new ParquetPushedExpressions(List.of(new Equals(Source.EMPTY, keepAttr, longLiteral(1L), null)))
+        ).withDeclaredTypeColumns(Set.of("x"));
+        assertTrue(reader.dropsRowsUnderPushedFilter());
+        FormatReadContext context = FormatReadContext.builder()
+            .projectedColumns(List.of("keep", "x", "label"))
+            .readSchema(ExternalSchema.fieldsOf(schemaAttrs))
+            .batchSize(500)
+            .errorPolicy(policy)
+            .informationalWarningSink(msg -> {})
+            .rowLimit(rowLimit)
+            .build();
+        List<Page> pages = readAllPagesWithContext(
+            reader,
+            new CountingStorageObject(data, nativeAsync),
+            context,
+            it -> iterRef.set((OptimizedParquetColumnIterator) it),
+            maxPages
+        );
+        List<Long> xs = new ArrayList<>();
+        try {
+            for (Page page : pages) {
+                LongBlock x = page.getBlock(1);
+                for (int p = 0; p < page.getPositionCount(); p++) {
+                    assertFalse("a dropped row must not survive as a null cell", x.isNull(p));
+                    xs.add(x.getLong(x.getFirstValueIndex(p)));
+                }
+            }
+        } finally {
+            pages.forEach(Page::releaseBlocks);
+        }
+        return xs;
+    }
+
+    private static List<Long> expectedSkipRowX(int limit) {
+        List<Long> expected = new ArrayList<>();
+        for (int i = 0; i < SKIP_ROW_ROWS && expected.size() < limit; i++) {
+            if (skipRowKeep(i) && skipRowBadX(i) == false) {
+                expected.add((long) i);
+            }
+        }
+        return expected;
+    }
+
+    /**
+     * Under {@code skip_row} a pushed filter must return exactly the rows the unpushed read would: those that pass
+     * the filter and whose declared-type column parses. Single-phase late materialization and two-phase, with
+     * failures in the middle of a batch, a whole failed batch, and failures on rows the filter rejects anyway.
+     */
+    public void testSkipRowPushedFilterDropsFailedRows() throws Exception {
+        byte[] data = buildSkipRowFixture();
+        for (boolean nativeAsync : new boolean[] { false, true }) {
+            AtomicReference<OptimizedParquetColumnIterator> iterRef = new AtomicReference<>();
+            List<Long> xs = readSkipRowPushed(data, nativeAsync, ErrorPolicy.LENIENT, FormatReader.NO_LIMIT, iterRef);
+            assertEquals("nativeAsync=" + nativeAsync, expectedSkipRowX(Integer.MAX_VALUE), xs);
+            OptimizedParquetColumnIterator it = iterRef.get();
+            long twoPhaseRowGroups = it.twoPhaseRowGroupsWithPageSkipping() + it.twoPhaseRowGroupsFullProjectionFetch() + it
+                .twoPhaseRowGroupsAllFiltered();
+            assertEquals("two-phase only with native async storage", nativeAsync, twoPhaseRowGroups > 0);
+        }
+    }
+
+    /** A {@code LIMIT} counts surviving rows: bad rows must not eat into it, whatever phase 1 stopped on. */
+    public void testSkipRowPushedFilterLimitCountsSurvivors() throws Exception {
+        byte[] data = buildSkipRowFixture();
+        for (boolean nativeAsync : new boolean[] { false, true }) {
+            for (int limit : new int[] { 1, 50, 700 }) {
+                List<Long> xs = readSkipRowPushed(data, nativeAsync, ErrorPolicy.LENIENT, limit, new AtomicReference<>());
+                assertEquals("nativeAsync=" + nativeAsync + " limit=" + limit, expectedSkipRowX(limit), xs);
+            }
+        }
+    }
+
+    /**
+     * Every failed row the reader reaches is charged to {@code max_errors} once, including those the filter rejects
+     * too; the bad rows in the pruned third row group are never decoded, so never charged. The budget is exactly the
+     * bad-row count of the first two row groups, and one less trips it.
+     */
+    public void testSkipRowPushedFilterChargesDroppedRowsToBudget() throws Exception {
+        byte[] data = buildSkipRowFixture();
+        long bad = skipRowBadXBefore(2 * SKIP_ROW_RG_ROWS);
+        for (boolean nativeAsync : new boolean[] { false, true }) {
+            String what = "nativeAsync=" + nativeAsync;
+            List<Long> xs = readSkipRowPushed(
+                data,
+                nativeAsync,
+                new ErrorPolicy(bad, false),
+                FormatReader.NO_LIMIT,
+                new AtomicReference<>()
+            );
+            assertEquals(what, expectedSkipRowX(Integer.MAX_VALUE), xs);
+            ParsingException e = expectThrows(
+                ParsingException.class,
+                () -> readSkipRowPushed(data, nativeAsync, new ErrorPolicy(bad - 1, false), FormatReader.NO_LIMIT, new AtomicReference<>())
+            );
+            assertThat(what, e.getMessage(), containsString("dropped rows"));
+        }
+    }
+
+    /**
+     * Under {@code skip_row} a query {@code LIMIT} does not reach the reader ({@code sourceReaderRowLimit} is
+     * {@code NO_LIMIT}): the driver stops pulling pages once it is met, and only the bad rows decoded by then are
+     * charged. Single-phase decodes one batch per page; two-phase decodes phase 1 over the whole row group before its
+     * first page. So a {@code LIMIT 50} met by the first page is charged the first batch's bad rows, or the first row
+     * group's, never those of the rest of the file.
+     */
+    public void testSkipRowPushedFilterQueryLimitChargesDecodedRowsOnly() throws Exception {
+        byte[] data = buildSkipRowFixture();
+        ErrorPolicy firstBatch = new ErrorPolicy(skipRowBadXBefore(500), false);
+        ErrorPolicy firstRowGroup = new ErrorPolicy(skipRowBadXBefore(SKIP_ROW_RG_ROWS), false);
+        for (boolean nativeAsync : new boolean[] { false, true }) {
+            String what = "nativeAsync=" + nativeAsync;
+            ErrorPolicy enough = nativeAsync ? firstRowGroup : firstBatch;
+            List<Long> xs = readSkipRowPushed(data, nativeAsync, enough, FormatReader.NO_LIMIT, new AtomicReference<>(), 1);
+            assertThat(what, xs.size(), greaterThanOrEqualTo(50));
+            assertEquals(what, expectedSkipRowX(xs.size()), xs);
+            // The whole read needs more than the first row group's; two-phase's first page needs all of those.
+            assertSkipRowBudgetTrips(data, nativeAsync, firstRowGroup, Integer.MAX_VALUE);
+            if (nativeAsync) {
+                assertSkipRowBudgetTrips(data, true, firstBatch, 1);
+            }
+        }
+    }
+
+    private void assertSkipRowBudgetTrips(byte[] data, boolean nativeAsync, ErrorPolicy policy, int maxPages) {
+        ParsingException e = expectThrows(
+            ParsingException.class,
+            () -> readSkipRowPushed(data, nativeAsync, policy, FormatReader.NO_LIMIT, new AtomicReference<>(), maxPages)
+        );
+        assertThat("nativeAsync=" + nativeAsync, e.getMessage(), containsString("dropped rows"));
+    }
+
     private static Literal longLiteral(long value) {
         return new Literal(Source.EMPTY, value, DataType.LONG);
     }
@@ -4874,7 +5089,7 @@ public class TwoPhaseReaderTests extends ESTestCase {
             null,
             FoldContext.small(),
             null,
-            new ExternalOptimizerContext(registry)
+            new ExternalOptimizerContext(registry, false)
         );
         ExternalSourceExec sourceExec = new ExternalSourceExec(
             Source.EMPTY,
@@ -4918,6 +5133,104 @@ public class TwoPhaseReaderTests extends ESTestCase {
         } finally {
             asyncPages.forEach(Page::releaseBlocks);
         }
+    }
+
+    /**
+     * {@code code IN (10, 20, 30, 99)} over row groups whose dictionaries hold only 10, 20 and 30: statistics cannot
+     * prove a multi-value {@code IN}, the dictionaries read for pruning do, so those groups skip phase 1. The last
+     * group also holds 40 and is filtered as before. A nullable copy proves nothing, nor does a first group whose
+     * dictionary overflows into plain pages holding values outside the list. Rows match with the proof off.
+     */
+    public void testNonContiguousInCoveringTheDictionaryTriviallyPasses() throws Exception {
+        for (String shape : List.of("dictionary", "nullable", "mixed")) {
+            boolean nullable = shape.equals("nullable");
+            boolean mixed = shape.equals("mixed");
+            Types.MessageTypeBuilder builder = Types.buildMessage();
+            MessageType schema = (nullable
+                ? builder.optional(PrimitiveType.PrimitiveTypeName.INT32)
+                : builder.required(PrimitiveType.PrimitiveTypeName.INT32)).named("code")
+                .required(PrimitiveType.PrimitiveTypeName.BINARY)
+                .as(LogicalTypeAnnotation.stringType())
+                .named("payload")
+                .named("dictionary_all_match");
+            int rowsPerGroup = 256;
+            List<Integer> expectedCodes = new ArrayList<>();
+            List<String> expectedPayloads = new ArrayList<>();
+            byte[] data = buildDictionaryParquet(schema, 3 * rowsPerGroup, rowsPerGroup, i -> {
+                Group g = new SimpleGroupFactory(schema).newGroup();
+                String payload = "p".repeat(64) + "_" + i;
+                if (nullable && i % 50 == 0) {
+                    return g.append("payload", payload);
+                }
+                // mixed: two dictionary pages of 10/20/30, then distinct values that overflow the dictionary into plain
+                int code = mixed && i >= rowsPerGroup / 2 && i < rowsPerGroup ? 1000 + i
+                    : i < 2 * rowsPerGroup ? 10 * (1 + i % 3)
+                    : 10 * (1 + i % 4);
+                if (code == 10 || code == 20 || code == 30) {
+                    expectedCodes.add(code);
+                    expectedPayloads.add(payload);
+                }
+                return g.append("code", code).append("payload", payload);
+            });
+            assertEquals(List.of(256L, 256L, 256L), readRowGroupCounts(data));
+            assertEquals(mixed, chunkEncodings(data, "code").contains(Encoding.PLAIN));
+            ReferenceAttribute codeAttr = new ReferenceAttribute(Source.EMPTY, "code", DataType.INTEGER);
+            Expression filter = new In(
+                Source.EMPTY,
+                codeAttr,
+                List.of(
+                    new Literal(Source.EMPTY, 10, DataType.INTEGER),
+                    new Literal(Source.EMPTY, 20, DataType.INTEGER),
+                    new Literal(Source.EMPTY, 30, DataType.INTEGER),
+                    new Literal(Source.EMPTY, 99, DataType.INTEGER)
+                )
+            );
+            FormatReadContext ctx = FormatReadContext.builder().batchSize(512).projectedColumns(List.of("code", "payload")).build();
+            for (boolean proofOff : List.of(false, true)) {
+                DictionaryPruning.allMatchDisabledForTests.set(proofOff);
+                AtomicReference<OptimizedParquetColumnIterator> iter = new AtomicReference<>();
+                List<Page> pages;
+                try {
+                    pages = readAllPagesWithContext(
+                        new ParquetFormatReader(blockFactory, true).withPushedFilter(new ParquetPushedExpressions(List.of(filter))),
+                        new CountingStorageObject(data, true),
+                        ctx,
+                        it -> iter.set((OptimizedParquetColumnIterator) it)
+                    );
+                } finally {
+                    DictionaryPruning.allMatchDisabledForTests.remove();
+                }
+                try {
+                    String mode = shape + ", proofOff=" + proofOff;
+                    assertEquals(mode, nullable || proofOff ? 0L : mixed ? 1L : 2L, iter.get().rowGroupsWithTrivialFilter());
+                    assertEquals(mode, expectedCodes, intCodesInOrder(pages));
+                    assertEquals(mode, expectedPayloads, labelsInOrder(pages));
+                } finally {
+                    pages.forEach(Page::releaseBlocks);
+                }
+            }
+        }
+    }
+
+    /** Dictionary-encoded, {@code rowsPerGroup} rows per row group; small pages and dictionaries, to force plain fallback. */
+    private byte[] buildDictionaryParquet(MessageType schema, int rowCount, int rowsPerGroup, IntFunction<Group> rowFactory)
+        throws IOException {
+        ByteArrayOutputStream baos = new ByteArrayOutputStream();
+        try (
+            ParquetWriter<Group> writer = ExampleParquetWriter.builder(buildOutputFile(baos))
+                .withType(schema)
+                .withCompressionCodec(CompressionCodecName.UNCOMPRESSED)
+                .withRowGroupRowCountLimit(rowsPerGroup)
+                .withPageRowCountLimit(64)
+                .withDictionaryPageSize(64)
+                .withConf(new PlainParquetConfiguration())
+                .build()
+        ) {
+            for (int i = 0; i < rowCount; i++) {
+                writer.write(rowFactory.apply(i));
+            }
+        }
+        return baos.toByteArray();
     }
 
     public void testContiguousSignedIntInDoesNotTriviallyPassWhenNullsPresent() throws Exception {
@@ -6185,6 +6498,38 @@ public class TwoPhaseReaderTests extends ESTestCase {
                 }
             }
         }
+
+        // Explicit CIDR-only input index pin: verify known index 1 is scheduled after parent stage 0
+        // without relying on production columnNamesOf to discover CIDR's input column.
+        ReferenceAttribute parentKw = new ReferenceAttribute(Source.EMPTY, "p_kw", DataType.KEYWORD);
+        ReferenceAttribute cidrIp = new ReferenceAttribute(Source.EMPTY, "cidr_ip", DataType.IP);
+        List<DatasetField> pinnedFields = ExternalSchema.fieldsOf(List.of(parentKw, cidrIp));
+        Expression parentEq = new Equals(Source.EMPTY, parentKw, new Literal(Source.EMPTY, new BytesRef("keep"), DataType.KEYWORD), null);
+        Expression cidr = new CIDRMatch(
+            Source.EMPTY,
+            cidrIp,
+            List.of(new Literal(Source.EMPTY, new BytesRef("10.0.0.0/8"), DataType.KEYWORD))
+        );
+        for (boolean list : List.of(false, true)) {
+            ColumnInfo[] pinnedInfos = new ColumnInfo[] {
+                testColumnInfo("p_kw", DataType.KEYWORD, false, true),
+                testColumnInfo("cidr_ip", DataType.IP, list, true) };
+            for (Expression rootCidr : List.of(cidr, new Not(Source.EMPTY, cidr))) {
+                ParquetPushedExpressions pushed = new ParquetPushedExpressions(List.of(parentEq, rootCidr));
+                boolean[] isPred = OptimizedParquetColumnIterator.classifyPredicateColumns(pinnedFields, pinnedInfos, pushed);
+                assertTrue("CIDR input index 1 must be marked predicate column", isPred[1]);
+                List<OptimizedParquetColumnIterator.EvalStage> stages = OptimizedParquetColumnIterator.buildEvalStages(
+                    pinnedFields,
+                    pinnedInfos,
+                    isPred,
+                    pushed
+                );
+                assertEquals(2, stages.size());
+                assertArrayEquals(new int[] { 0 }, stages.get(0).newColumns());
+                assertArrayEquals(new int[] { 1 }, stages.get(1).newColumns());
+                assertEquals(List.of(rootCidr), stages.get(1).expressions());
+            }
+        }
     }
 
     /**
@@ -6326,7 +6671,25 @@ public class TwoPhaseReaderTests extends ESTestCase {
     }
 
     private Expression randomPushableConjunct(List<Attribute> attributes, boolean[] isListCol) {
-        int shape = randomIntBetween(0, 2);
+        int shape = randomIntBetween(0, 3);
+        if (shape == 3) {
+            List<Attribute> ipAttrs = new ArrayList<>();
+            for (Attribute attr : attributes) {
+                if (attr.dataType() == DataType.IP) {
+                    ipAttrs.add(attr);
+                }
+            }
+            if (ipAttrs.isEmpty() == false) {
+                Attribute ipAttr = ipAttrs.get(randomIntBetween(0, ipAttrs.size() - 1));
+                Expression cidr = new CIDRMatch(
+                    Source.EMPTY,
+                    ipAttr,
+                    List.of(new Literal(Source.EMPTY, new BytesRef("10.0.0.0/8"), DataType.KEYWORD))
+                );
+                return randomBoolean() ? cidr : new Not(Source.EMPTY, cidr);
+            }
+            shape = 0;
+        }
         if (shape == 0) return randomPushableLeaf(attributes, isListCol);
         if (shape == 1) return new And(Source.EMPTY, randomPushableLeaf(attributes, isListCol), randomPushableLeaf(attributes, isListCol));
         Expression left = randomBoolean()
@@ -6468,6 +6831,471 @@ public class TwoPhaseReaderTests extends ESTestCase {
             );
         }
         return stages;
+    }
+
+    /**
+     * Verifies {@code CIDR_MATCH} on a PLAIN-encoded string column declared as {@link DataType#IP}
+     * engages two-phase IO across 3 row groups, skips the 2 non-matching row groups, and reads fewer
+     * bytes than unpushed and single-phase scans.
+     */
+    public void testIpCidrMatchEngagesTwoPhaseAndSkipsAllFilteredRowGroups() throws Exception {
+        byte[] parquetData = buildThreeRowGroupPlainIpFixture();
+        ReferenceAttribute ipAttr = new ReferenceAttribute(Source.EMPTY, "src_ip", DataType.IP);
+        List<Attribute> schema = List.of(ipAttr, new ReferenceAttribute(Source.EMPTY, "label", DataType.KEYWORD));
+
+        CountingStorageObject unpushedObj = new CountingStorageObject(parquetData, true);
+        ParquetFormatReader unpushedReader = (ParquetFormatReader) new ParquetFormatReader(blockFactory, true).withDeclaredTypeColumns(
+            Set.of("src_ip")
+        );
+        List<IpLabel> allUnpushed;
+        List<Page> unpushedPages = readAllPages(unpushedReader, unpushedObj, schemaContext(schema, null, null), null, null);
+        try {
+            allUnpushed = collectAllIpLabelPairs(unpushedPages);
+        } finally {
+            unpushedPages.forEach(Page::releaseBlocks);
+        }
+        long unpushedBytes = unpushedObj.totalBytesRead.get();
+
+        Literal v4Range = new Literal(Source.EMPTY, new BytesRef("10.0.0.0/29"), DataType.KEYWORD);
+        Literal v6Range = new Literal(Source.EMPTY, new BytesRef("::1/128"), DataType.TEXT);
+        Expression filter = new CIDRMatch(Source.EMPTY, ipAttr, List.of(v4Range, v6Range));
+        List<Long> expectedIds = List.of(3_010L, 3_020L, 3_510L, 3_520L);
+        Set<Long> expectedIdSet = new HashSet<>(expectedIds);
+        List<IpLabel> expectedRows = allUnpushed.stream().filter(r -> expectedIdSet.contains(r.rowId())).toList();
+
+        ParquetFilterPushdownSupport support = new ParquetFilterPushdownSupport();
+        FilterPushdownSupport.PushdownResult pushResult = support.pushFilters(List.of(filter));
+        assertTrue(pushResult.hasPushedFilter());
+        assertEquals(List.of(filter), pushResult.remainder());
+
+        CountingStorageObject singlePhaseObj = new CountingStorageObject(parquetData, false);
+        ParquetFormatReader singleReader = (ParquetFormatReader) new ParquetFormatReader(blockFactory, true).withPushedFilter(
+            pushResult.pushedFilter()
+        ).withDeclaredTypeColumns(Set.of("src_ip"));
+        readAllPages(singleReader, singlePhaseObj, schemaContext(schema, null, null), null, null).forEach(Page::releaseBlocks);
+
+        CountingStorageObject pushedObj = new CountingStorageObject(parquetData, true);
+        ParquetFormatReader pushedReader = (ParquetFormatReader) new ParquetFormatReader(blockFactory, true).withPushedFilter(
+            pushResult.pushedFilter()
+        ).withDeclaredTypeColumns(Set.of("src_ip"));
+        long[] allFiltered = new long[1];
+        List<Page> pushedPages = readAllPages(pushedReader, pushedObj, schemaContext(schema, null, null), null, allFiltered);
+        try {
+            assertEquals("Expected 2 of 3 row groups skipped in Phase 1", 2L, allFiltered[0]);
+            assertThat(pushedObj.totalBytesRead.get(), lessThan(unpushedBytes));
+            assertThat(pushedObj.totalBytesRead.get(), lessThan(singlePhaseObj.totalBytesRead.get()));
+            List<IpLabel> actualRows = collectAllIpLabelPairs(pushedPages);
+            assertEquals(expectedRows, actualRows);
+            assertEquals(expectedIds, actualRows.stream().map(IpLabel::rowId).toList());
+        } finally {
+            pushedPages.forEach(Page::releaseBlocks);
+        }
+    }
+
+    private static MessageType compoundCidrSchema() {
+        return Types.buildMessage()
+            .required(PrimitiveType.PrimitiveTypeName.INT64)
+            .named("id")
+            .required(PrimitiveType.PrimitiveTypeName.BINARY)
+            .as(LogicalTypeAnnotation.stringType())
+            .named("a")
+            .required(PrimitiveType.PrimitiveTypeName.BINARY)
+            .as(LogicalTypeAnnotation.stringType())
+            .named("b")
+            .required(PrimitiveType.PrimitiveTypeName.BINARY)
+            .as(LogicalTypeAnnotation.stringType())
+            .named("col_cidr")
+            .required(PrimitiveType.PrimitiveTypeName.BINARY)
+            .as(LogicalTypeAnnotation.stringType())
+            .named("d")
+            .required(PrimitiveType.PrimitiveTypeName.BINARY)
+            .as(LogicalTypeAnnotation.stringType())
+            .named("label")
+            .named("compound_cidr_schema");
+    }
+
+    private static List<Attribute> compoundCidrReadSchema() {
+        return List.of(
+            new ReferenceAttribute(Source.EMPTY, "id", DataType.LONG),
+            new ReferenceAttribute(Source.EMPTY, "a", DataType.IP),
+            new ReferenceAttribute(Source.EMPTY, "b", DataType.IP),
+            new ReferenceAttribute(Source.EMPTY, "col_cidr", DataType.KEYWORD),
+            new ReferenceAttribute(Source.EMPTY, "d", DataType.IP),
+            new ReferenceAttribute(Source.EMPTY, "label", DataType.KEYWORD)
+        );
+    }
+
+    private static Expression compoundOrCidrFilter(Expression cidrArg) {
+        ReferenceAttribute aAttr = new ReferenceAttribute(Source.EMPTY, "a", DataType.IP);
+        ReferenceAttribute bAttr = new ReferenceAttribute(Source.EMPTY, "b", DataType.IP);
+        ReferenceAttribute dAttr = new ReferenceAttribute(Source.EMPTY, "d", DataType.IP);
+        return new Or(
+            Source.EMPTY,
+            new And(
+                Source.EMPTY,
+                new GreaterThan(Source.EMPTY, aAttr, new Literal(Source.EMPTY, StringUtils.parseIP("10.0.0.1"), DataType.IP), null),
+                new CIDRMatch(Source.EMPTY, bAttr, List.of(cidrArg))
+            ),
+            new LessThan(Source.EMPTY, dAttr, new Literal(Source.EMPTY, StringUtils.parseIP("10.0.0.3"), DataType.IP), null)
+        );
+    }
+
+    /** Compound {@code OR} with nested {@code CIDR_MATCH} keeps parent pruning and skips row groups in two-phase IO. */
+    public void testCompoundOrWithValidCidrMatchSkipsRowGroupsInTwoPhase() throws Exception {
+        MessageType schema = compoundCidrSchema();
+        byte[] data = buildParquetWithPageRows(schema, 9_000, 3_000, 500, i -> {
+            SimpleGroupFactory factory = new SimpleGroupFactory(schema);
+            Group g = factory.newGroup();
+            g.add("id", (long) i);
+            if (i == 3_010) {
+                g.append("a", "10.0.0.5").append("b", "10.0.0.7").append("col_cidr", "10.0.0.0/29").append("d", "10.0.0.9");
+            } else if (i == 3_020) {
+                g.append("a", "10.0.0.0").append("b", "10.0.0.9").append("col_cidr", "10.0.0.0/29").append("d", "10.0.0.1");
+            } else {
+                // Fails parent comparisons (a <= 10.0.0.1 and d >= 10.0.0.3) even though b matches CIDR
+                g.append("a", "10.0.0.0").append("b", "10.0.0.7").append("col_cidr", "10.0.0.0/29").append("d", "10.0.0.9");
+            }
+            g.add("label", repeat('z', 512) + "_" + i);
+            return g;
+        });
+
+        Expression filter = compoundOrCidrFilter(new Literal(Source.EMPTY, new BytesRef("10.0.0.0/29"), DataType.KEYWORD));
+        FilterPushdownSupport.PushdownResult pushResult = new ParquetFilterPushdownSupport().pushFilters(List.of(filter));
+        assertTrue(pushResult.hasPushedFilter());
+
+        ParquetFormatReader reader = (ParquetFormatReader) new ParquetFormatReader(blockFactory, true).withPushedFilter(
+            pushResult.pushedFilter()
+        ).withDeclaredTypeColumns(Set.of("a", "b", "d"));
+        long[] allFiltered = new long[1];
+        List<Page> pages = readAllPages(
+            reader,
+            new CountingStorageObject(data, true),
+            schemaContext(compoundCidrReadSchema(), null, null),
+            null,
+            allFiltered
+        );
+        try {
+            assertEquals("Expected 2 of 3 row groups skipped in Phase 1", 2L, allFiltered[0]);
+            assertEquals(Set.of(3_010L, 3_020L), collectIds(pages));
+        } finally {
+            pages.forEach(Page::releaseBlocks);
+        }
+    }
+
+    /**
+     * Regression guard (#3003 shape): both declined and valid {@code CIDR_MATCH} inside
+     * {@code (a > x AND CIDR_MATCH(b, ...)) OR d < y} must keep {@code b} out of the preliminary
+     * evaluation stage so a batch failing both comparisons with an invalid IP in {@code b} stays
+     * uncast under {@code STRICT}.
+     */
+    public void testCompoundOrWithNestedAndInvalidOrNonFoldableCidrMatchDoesNotThrow() throws Exception {
+        MessageType schema = compoundCidrSchema();
+        byte[] data = buildParquet(schema, 4, i -> {
+            SimpleGroupFactory factory = new SimpleGroupFactory(schema);
+            Group g = factory.newGroup();
+            g.add("id", (long) i);
+            if (i == 0) {
+                g.append("a", "10.0.0.5").append("b", "192.168.1.1").append("col_cidr", "192.168.0.0/16").append("d", "10.0.0.9");
+            } else if (i == 1) {
+                g.append("a", "10.0.0.0").append("b", "10.0.0.1").append("col_cidr", "192.168.0.0/16").append("d", "10.0.0.1");
+            } else {
+                // Batch 1 (rows 2..3): fails both OR arms with invalid IP in b; must stay uncast under STRICT
+                g.append("a", "10.0.0.0").append("b", "not-an-ip").append("col_cidr", "192.168.0.0/16").append("d", "10.0.0.9");
+            }
+            g.add("label", "r" + i);
+            return g;
+        });
+
+        ReferenceAttribute colCidrAttr = new ReferenceAttribute(Source.EMPTY, "col_cidr", DataType.KEYWORD);
+        Literal lit10 = new Literal(Source.EMPTY, new BytesRef("10.0.0.0"), DataType.KEYWORD);
+        Literal litMask = new Literal(Source.EMPTY, new BytesRef("/8"), DataType.KEYWORD);
+        for (Expression cidrArg : List.of(
+            colCidrAttr,
+            new Literal(Source.EMPTY, new BytesRef("::ffff:10.0.0.0/104"), DataType.KEYWORD),
+            new Concat(Source.EMPTY, lit10, List.of(litMask)),
+            new Literal(Source.EMPTY, new BytesRef("192.168.0.0/16"), DataType.KEYWORD)
+        )) {
+            Expression filter = compoundOrCidrFilter(cidrArg);
+            FilterPushdownSupport.PushdownResult pushResult = new ParquetFilterPushdownSupport().pushFilters(List.of(filter));
+            assertTrue(pushResult.hasPushedFilter());
+
+            for (boolean nativeAsync : List.of(false, true)) {
+                ParquetFormatReader reader = (ParquetFormatReader) new ParquetFormatReader(blockFactory, true).withPushedFilter(
+                    pushResult.pushedFilter()
+                ).withDeclaredTypeColumns(Set.of("a", "b", "d"));
+                List<Page> pages = readAllPages(
+                    reader,
+                    new CountingStorageObject(data, nativeAsync),
+                    FormatReadContext.builder()
+                        .batchSize(2)
+                        .readSchema(ExternalSchema.fieldsOf(compoundCidrReadSchema()))
+                        .errorPolicy(ErrorPolicy.STRICT)
+                        .build(),
+                    null,
+                    null
+                );
+                try {
+                    assertEquals(Set.of(0L, 1L), collectIds(pages));
+                } finally {
+                    pages.forEach(Page::releaseBlocks);
+                }
+            }
+        }
+    }
+
+    /**
+     * Regression guard (PR4a Round 2 P2): an earlier stage decoding {@code b} before a compound
+     * {@code OR} with two nested {@code CIDR_MATCH} arms must not drop matching rows, and root
+     * {@code CIDR_MATCH} / {@code NOT(CIDR_MATCH)} stages must follow rejecting IP cast stages.
+     */
+    public void testEqualityBeforeCompoundOrWithTwoCidrArmsDoesNotDropMatchingRow() throws Exception {
+        var builder = Types.buildMessage().required(PrimitiveType.PrimitiveTypeName.INT64).named("id");
+        for (String name : List.of("a", "b", "c", "d", "k", "j")) {
+            builder.required(PrimitiveType.PrimitiveTypeName.BINARY).as(LogicalTypeAnnotation.stringType()).named(name);
+        }
+        MessageType schema = builder.named("cidr_row_loss_schema");
+
+        String[][] rows = {
+            { "10.0.0.5", "10.0.0.2", "192.168.1.9", "10.0.0.9", "keep", "nope" },
+            { "10.0.0.0", "10.0.0.2", "192.168.1.9", "10.0.0.9", "keep", "nope" },
+            { "10.0.0.5", "10.0.0.2", "192.168.1.9", "10.0.0.9", "drop", "nope" } };
+        byte[] data = buildParquetWithoutDictionary(schema, rows.length, i -> {
+            SimpleGroupFactory factory = new SimpleGroupFactory(schema);
+            Group g = factory.newGroup();
+            g.add("id", (long) i);
+            String[] r = rows[i];
+            return g.append("a", r[0]).append("b", r[1]).append("c", r[2]).append("d", r[3]).append("k", r[4]).append("j", r[5]);
+        });
+
+        ReferenceAttribute idAttr = new ReferenceAttribute(Source.EMPTY, "id", DataType.LONG);
+        ReferenceAttribute aAttr = new ReferenceAttribute(Source.EMPTY, "a", DataType.IP);
+        ReferenceAttribute bAttr = new ReferenceAttribute(Source.EMPTY, "b", DataType.IP);
+        ReferenceAttribute cAttr = new ReferenceAttribute(Source.EMPTY, "c", DataType.IP);
+        ReferenceAttribute dAttr = new ReferenceAttribute(Source.EMPTY, "d", DataType.IP);
+        ReferenceAttribute kAttr = new ReferenceAttribute(Source.EMPTY, "k", DataType.KEYWORD);
+        ReferenceAttribute jAttr = new ReferenceAttribute(Source.EMPTY, "j", DataType.KEYWORD);
+        List<Attribute> readSchema = List.of(idAttr, aAttr, bAttr, cAttr, dAttr, kAttr, jAttr);
+
+        BytesRef ipB = StringUtils.parseIP("10.0.0.2");
+        Expression bCompound = new Or(
+            Source.EMPTY,
+            new And(
+                Source.EMPTY,
+                new Equals(Source.EMPTY, bAttr, new Literal(Source.EMPTY, ipB, DataType.IP), null),
+                new Equals(Source.EMPTY, kAttr, new Literal(Source.EMPTY, new BytesRef("keep"), DataType.KEYWORD), null)
+            ),
+            new Equals(Source.EMPTY, jAttr, new Literal(Source.EMPTY, new BytesRef("alt"), DataType.KEYWORD), null)
+        );
+        Expression bEq = new Equals(Source.EMPTY, bAttr, new Literal(Source.EMPTY, ipB, DataType.IP), null);
+        Expression leftArm = new And(
+            Source.EMPTY,
+            new GreaterThan(Source.EMPTY, aAttr, new Literal(Source.EMPTY, StringUtils.parseIP("10.0.0.1"), DataType.IP), null),
+            new CIDRMatch(Source.EMPTY, bAttr, List.of(new Literal(Source.EMPTY, new BytesRef("10.0.0.0/29"), DataType.KEYWORD)))
+        );
+        Expression rightArm = new And(
+            Source.EMPTY,
+            new LessThan(Source.EMPTY, dAttr, new Literal(Source.EMPTY, StringUtils.parseIP("10.0.0.3"), DataType.IP), null),
+            new CIDRMatch(Source.EMPTY, cAttr, List.of(new Literal(Source.EMPTY, new BytesRef("192.168.0.0/16"), DataType.KEYWORD)))
+        );
+        Expression compoundOr = new Or(Source.EMPTY, leftArm, rightArm);
+
+        for (Expression first : List.of(bCompound, bEq)) {
+            FilterPushdownSupport.PushdownResult pushResult = new ParquetFilterPushdownSupport().pushFilters(List.of(first, compoundOr));
+            assertTrue(pushResult.hasPushedFilter());
+            FormatReadContext ctx = FormatReadContext.builder()
+                .batchSize(16)
+                .readSchema(ExternalSchema.fieldsOf(readSchema))
+                .errorPolicy(ErrorPolicy.STRICT)
+                .build();
+            for (boolean nativeAsync : List.of(false, true)) {
+                ParquetFormatReader reader = (ParquetFormatReader) new ParquetFormatReader(blockFactory, true).withPushedFilter(
+                    pushResult.pushedFilter()
+                ).withDeclaredTypeColumns(Set.of("a", "b", "c", "d"));
+                List<Page> pages = readAllPages(reader, new CountingStorageObject(data, nativeAsync), ctx, null, null);
+                try {
+                    assertEquals(first == bEq ? Set.of(0L, 2L) : Set.of(0L), collectIds(pages));
+                } finally {
+                    pages.forEach(Page::releaseBlocks);
+                }
+            }
+        }
+
+        // Root CIDR stages follow existing rejecting IP cast stages under STRICT
+        MessageType stageSchema = Types.buildMessage()
+            .required(PrimitiveType.PrimitiveTypeName.INT64)
+            .named("id")
+            .required(PrimitiveType.PrimitiveTypeName.BINARY)
+            .as(LogicalTypeAnnotation.stringType())
+            .named("b")
+            .required(PrimitiveType.PrimitiveTypeName.BINARY)
+            .as(LogicalTypeAnnotation.stringType())
+            .named("c")
+            .named("cidr_stage_order_schema");
+        byte[] stageData = buildParquetWithoutDictionary(stageSchema, 4, i -> {
+            SimpleGroupFactory factory = new SimpleGroupFactory(stageSchema);
+            Group g = factory.newGroup();
+            g.add("id", (long) i);
+            return g.append("b", i < 2 ? "10.0.0.9" : "10.0.0.2").append("c", i < 2 ? "not-an-ip-" + i : "10.0.0.5");
+        });
+        Expression rootCidr = new CIDRMatch(
+            Source.EMPTY,
+            cAttr,
+            List.of(new Literal(Source.EMPTY, new BytesRef("10.0.0.0/8"), DataType.KEYWORD))
+        );
+        for (Expression cidrConjunct : List.of(rootCidr, new Not(Source.EMPTY, rootCidr))) {
+            FilterPushdownSupport.PushdownResult stagePush = new ParquetFilterPushdownSupport().pushFilters(List.of(cidrConjunct, bEq));
+            assertTrue(stagePush.hasPushedFilter());
+            FormatReadContext stageCtx = FormatReadContext.builder()
+                .batchSize(2)
+                .readSchema(ExternalSchema.fieldsOf(List.of(idAttr, bAttr, cAttr)))
+                .errorPolicy(ErrorPolicy.STRICT)
+                .build();
+            ParquetFormatReader stageReader = (ParquetFormatReader) new ParquetFormatReader(blockFactory, true).withPushedFilter(
+                stagePush.pushedFilter()
+            ).withDeclaredTypeColumns(Set.of("b", "c"));
+            List<Page> pages = readAllPages(stageReader, new CountingStorageObject(stageData, true), stageCtx, null, null);
+            try {
+                assertEquals(cidrConjunct == rootCidr ? Set.of(2L, 3L) : Set.of(), collectIds(pages));
+            } finally {
+                pages.forEach(Page::releaseBlocks);
+            }
+        }
+    }
+
+    /**
+     * {@code NOT CIDR_MATCH} exactness across DICT/PLAIN scalar IPs (including mapped IPv4,
+     * physical null, coercion null), MV {@code LIST<string>} drop, absent column, and non-16-byte fallback.
+     */
+    public void testIpNotCidrMatchExactnessNullsMvAndAbsentColumn() throws Exception {
+        MessageType scalarSchema = Types.buildMessage()
+            .required(PrimitiveType.PrimitiveTypeName.INT64)
+            .named("id")
+            .optional(PrimitiveType.PrimitiveTypeName.BINARY)
+            .as(LogicalTypeAnnotation.stringType())
+            .named("src_ip")
+            .named("not_cidr_scalar_schema");
+        String[] scalarIps = { "10.0.0.1", "::ffff:10.0.0.2", "192.168.1.1", "0:0:0:0:0:0:0:1", null, "AWS Internal" };
+        IntFunction<Group> scalarRowFactory = i -> {
+            SimpleGroupFactory factory = new SimpleGroupFactory(scalarSchema);
+            Group g = factory.newGroup();
+            g.add("id", (long) i);
+            if (scalarIps[i] != null) {
+                g.add("src_ip", scalarIps[i]);
+            }
+            return g;
+        };
+
+        ReferenceAttribute idAttr = new ReferenceAttribute(Source.EMPTY, "id", DataType.LONG);
+        ReferenceAttribute ipAttr = new ReferenceAttribute(Source.EMPTY, "src_ip", DataType.IP);
+        List<Attribute> readSchema = List.of(idAttr, ipAttr);
+        Expression cidrMatch = new CIDRMatch(
+            Source.EMPTY,
+            ipAttr,
+            List.of(new Literal(Source.EMPTY, new BytesRef("10.0.0.0/8"), DataType.KEYWORD))
+        );
+        Expression notCidr = new Not(Source.EMPTY, cidrMatch);
+        FilterPushdownSupport.PushdownResult pushResult = new ParquetFilterPushdownSupport().pushFilters(List.of(notCidr));
+        assertTrue(pushResult.hasPushedFilter());
+
+        for (boolean dict : List.of(true, false)) {
+            byte[] data = dict
+                ? buildParquet(scalarSchema, scalarIps.length, scalarRowFactory)
+                : buildParquetWithoutDictionary(scalarSchema, scalarIps.length, scalarRowFactory);
+            List<String> warnings = new ArrayList<>();
+            ParquetFormatReader reader = (ParquetFormatReader) new ParquetFormatReader(blockFactory, true).withPushedFilter(
+                pushResult.pushedFilter()
+            ).withDeclaredTypeColumns(Set.of("src_ip"));
+            List<Page> pages = readAllPages(
+                reader,
+                new CountingStorageObject(data, true),
+                schemaContext(readSchema, ErrorPolicy.PERMISSIVE, warnings::add),
+                null,
+                null
+            );
+            try {
+                assertEquals(Set.of(2L, 3L), collectIds(pages));
+                assertFalse(warnings.isEmpty());
+            } finally {
+                pages.forEach(Page::releaseBlocks);
+            }
+        }
+
+        // LIST<string> MV column: Phase 1 drops MV rows silently
+        Type listCol = Types.optionalList()
+            .optionalElement(PrimitiveType.PrimitiveTypeName.BINARY)
+            .as(LogicalTypeAnnotation.stringType())
+            .named("src_ip");
+        MessageType listSchema = new MessageType(
+            "not_cidr_list_schema",
+            Types.required(PrimitiveType.PrimitiveTypeName.INT64).named("id"),
+            listCol
+        );
+        byte[] listData = buildParquet(listSchema, 2, i -> {
+            SimpleGroupFactory factory = new SimpleGroupFactory(listSchema);
+            Group g = factory.newGroup();
+            g.add("id", (long) i);
+            Group list = g.addGroup("src_ip");
+            list.addGroup("list").append("element", Binary.fromString(i == 0 ? "10.0.0.1" : "192.168.1.2"));
+            list.addGroup("list").append("element", Binary.fromString(i == 0 ? "192.168.1.1" : "192.168.1.3"));
+            return g;
+        });
+        ParquetFormatReader mvReader = (ParquetFormatReader) new ParquetFormatReader(blockFactory, true).withPushedFilter(
+            pushResult.pushedFilter()
+        ).withDeclaredTypeColumns(Set.of("src_ip"));
+        List<Page> mvPages = readAllPages(
+            mvReader,
+            new CountingStorageObject(listData, true),
+            schemaContext(readSchema, null, null),
+            null,
+            null
+        );
+        try {
+            assertEquals(Set.of(), collectIds(mvPages));
+        } finally {
+            mvPages.forEach(Page::releaseBlocks);
+        }
+
+        // Absent real column yields zero survivors in either polarity; non-16-byte values fall back to null in either polarity
+        ParquetPushedExpressions cidrPushed = new ParquetPushedExpressions(List.of(cidrMatch));
+        ParquetPushedExpressions notCidrPushed = new ParquetPushedExpressions(List.of(notCidr));
+        for (ParquetPushedExpressions expr : List.of(cidrPushed, notCidrPushed)) {
+            try (var other = blockFactory.newConstantNullBlock(3)) {
+                WordMask absent = expr.evaluateFilter(Map.of("other", other), 3, new WordMask());
+                assertNotNull(absent);
+                assertTrue(absent.isEmpty());
+            }
+        }
+        try (var rawBuilder = blockFactory.newBytesRefBlockBuilder(2)) {
+            rawBuilder.appendBytesRef(new BytesRef("10.0.0.1"));
+            rawBuilder.appendBytesRef(new BytesRef("192.168.1.1"));
+            try (BytesRefBlock rawBlock = rawBuilder.build()) {
+                assertNull(cidrPushed.evaluateFilter(Map.of("src_ip", rawBlock), 2, new WordMask()));
+                assertNull(notCidrPushed.evaluateFilter(Map.of("src_ip", rawBlock), 2, new WordMask()));
+            }
+        }
+
+        // CIDR interval parsing is hoisted once per expression after the all-null short-circuit
+        ParquetPushedExpressions cachedPushed = new ParquetPushedExpressions(List.of(cidrMatch));
+        assertEquals(0, cachedPushed.cidrIntervalCacheSizeForTesting());
+        try (var allNull = blockFactory.newConstantNullBlock(3)) {
+            WordMask nullMask = cachedPushed.evaluateFilter(Map.of("src_ip", allNull), 3, new WordMask());
+            assertNotNull(nullMask);
+            assertTrue(nullMask.isEmpty());
+            assertEquals(0, cachedPushed.cidrIntervalCacheSizeForTesting());
+        }
+        for (int batch = 0; batch < 2; batch++) {
+            try (var ipBuilder = blockFactory.newBytesRefBlockBuilder(2)) {
+                ipBuilder.appendBytesRef(StringUtils.parseIP("10.0.0.1"));
+                ipBuilder.appendBytesRef(StringUtils.parseIP("192.168.1.1"));
+                try (BytesRefBlock ipBlock = ipBuilder.build()) {
+                    WordMask mask = cachedPushed.evaluateFilter(Map.of("src_ip", ipBlock), 2, new WordMask());
+                    assertNotNull(mask);
+                    assertEquals(1, mask.popCount());
+                    assertTrue(mask.get(0));
+                    assertEquals(1, cachedPushed.cidrIntervalCacheSizeForTesting());
+                }
+            }
+        }
     }
 
     private byte[] buildThreeRowGroupPlainIpFixture() throws IOException {

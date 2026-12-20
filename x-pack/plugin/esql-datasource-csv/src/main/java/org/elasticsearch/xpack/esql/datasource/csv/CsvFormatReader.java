@@ -87,6 +87,7 @@ import org.elasticsearch.xpack.esql.datasources.spi.StorageObject;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
 import org.elasticsearch.xpack.esql.datasources.spi.StripeColumnScope;
 import org.elasticsearch.xpack.esql.datasources.spi.StripeStatsSink;
+import org.elasticsearch.xpack.esql.datasources.spi.TextObjectCheck;
 import org.elasticsearch.xpack.esql.datasources.spi.WidenedColumn;
 import org.elasticsearch.xpack.esql.datasources.spi.WithinFileWideningWarnings;
 import org.elasticsearch.xpack.esql.type.EsqlDataTypeConverter;
@@ -1842,7 +1843,9 @@ public class CsvFormatReader implements SegmentableFormatReader {
         // past the pool threshold is dropped. A typed header, and a failed sample, abort.
         boolean drain = false;
         try {
-            CsvLogicalRecordReader recordReader = openLeadingRecords(stream);
+            // Before anything is taken for a header: an object that is not text is reported as such, not as bad data.
+            InputStream checked = requireText(stream, object, schemaSampleBytes);
+            CsvLogicalRecordReader recordReader = openLeadingRecords(checked);
             if (options.headerRow() == false) {
                 InferredSchema inferred = inferSchemaWithSyntheticNames(recordReader, sourceLocation, warningSink, widenedColumnSink);
                 drain = true;
@@ -2599,7 +2602,7 @@ public class CsvFormatReader implements SegmentableFormatReader {
         // CountingInputStream tracks decompressed-byte consumption for stream-only sources whose
         // length() throws UnsupportedOperationException. The byte count flows through {@link
         // ExternalStats} as sizeInBytes when the file lacks a publishable length.
-        CountingInputStream stream = new CountingInputStream(rawStream);
+        CountingInputStream stream = new CountingInputStream(checkedFirstSplit(rawStream, object, context));
         // Scope the byte-level cap wrap to the Jackson bulk path. Bracket-aware parsing relies on
         // CsvLogicalRecordReader.addBytes for a recoverable per-record cap; wrapping the underlying
         // stream would let the cap fire mid-{@link BufferedReader#fill}, leaving the reader at an
@@ -3077,6 +3080,47 @@ public class CsvFormatReader implements SegmentableFormatReader {
     }
 
     /**
+     * The first split owns the object's first bytes, so it is where a declared-mapping read, which never sampled the body,
+     * learns that the object is not text. Later splits can start inside a multi-byte sequence and are not checked.
+     * The stream is released here when the check fails.
+     */
+    private InputStream checkedFirstSplit(InputStream rawStream, StorageObject object, FormatReadContext context) throws IOException {
+        if (context.firstSplit() == false) {
+            return rawStream;
+        }
+        try {
+            return requireText(rawStream, object, TextObjectCheck.PROBE_BYTES);
+        } catch (IOException | RuntimeException e) {
+            abortRead(rawStream, e);
+            throw e;
+        }
+    }
+
+    /**
+     * Refuses an object whose leading bytes are not text, naming the object rather than the data. The configured delimiter,
+     * quote and escape characters are part of the text even when they are control characters, and a control delimiter is the
+     * Hive convention, whose nested collection and map separators are the control characters {@code \u0001} to
+     * {@code \u0008}.
+     */
+    private InputStream requireText(InputStream stream, StorageObject object, long maxProbeBytes) throws IOException {
+        return TextObjectCheck.require(
+            stream,
+            options.encoding(),
+            object.path(),
+            format.toUpperCase(Locale.ROOT),
+            maxProbeBytes,
+            allowedControls(),
+            true
+        );
+    }
+
+    private String allowedControls() {
+        String configured = new String(new char[] { options.delimiter(), options.quoteChar(), options.escapeChar() });
+        boolean hive = options.delimiter() >= 0x01 && options.delimiter() <= 0x08;
+        return hive ? configured + "\u0001\u0002\u0003\u0004\u0005\u0006\u0007\u0008" : configured;
+    }
+
+    /**
      * Releases a read's stream after it failed before the returned iterator took ownership of it.
      * Does not close the file-level {@link StorageObject}: a split parse error must not cancel
      * sibling GETs. The leaf decides drain vs drop on stream close.
@@ -3144,7 +3188,7 @@ public class CsvFormatReader implements SegmentableFormatReader {
         }
         InputStream stream = file.newStream();
         try (stream) {
-            CsvLogicalRecordReader leading = openLeadingRecords(stream);
+            CsvLogicalRecordReader leading = openLeadingRecords(requireText(stream, file, TextObjectCheck.PROBE_BYTES));
             List<String> columns = leadingColumns(leading);
             return columns.isEmpty() || leading.lastRecordTerminated() ? columns : List.of();
         }

@@ -8,7 +8,6 @@
 package org.elasticsearch.xpack.gpu;
 
 import org.elasticsearch.bootstrap.BootstrapContext;
-import org.elasticsearch.cluster.metadata.Metadata;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.gpu.GPUSupport;
 import org.elasticsearch.test.AbstractBootstrapCheckTestCase;
@@ -22,7 +21,7 @@ public class GPUPluginBootstrapCheckTests extends AbstractBootstrapCheckTestCase
             .put(GPUPlugin.VECTORS_INDEXING_USE_GPU_NODE_SETTING.getKey(), GPUPlugin.GpuMode.TRUE)
             .build();
 
-        BootstrapContext context = createTestContext(settings, Metadata.EMPTY_METADATA);
+        BootstrapContext context = createTestContext(settings);
         var check = new GPUPlugin.GpuModeBootstrapCheck(new TestBootstrapGPUSupport(false));
 
         var result = check.check(context);
@@ -38,7 +37,7 @@ public class GPUPluginBootstrapCheckTests extends AbstractBootstrapCheckTestCase
             .put(GPUPlugin.VECTORS_INDEXING_USE_GPU_NODE_SETTING.getKey(), GPUPlugin.GpuMode.TRUE)
             .build();
 
-        BootstrapContext context = createTestContext(settings, Metadata.EMPTY_METADATA);
+        BootstrapContext context = createTestContext(settings);
         var check = new GPUPlugin.GpuModeBootstrapCheck(new TestBootstrapGPUSupport(true));
 
         var result = check.check(context);
@@ -50,7 +49,7 @@ public class GPUPluginBootstrapCheckTests extends AbstractBootstrapCheckTestCase
             .put(GPUPlugin.VECTORS_INDEXING_USE_GPU_NODE_SETTING.getKey(), GPUPlugin.GpuMode.AUTO)
             .build();
 
-        BootstrapContext context = createTestContext(settings, Metadata.EMPTY_METADATA);
+        BootstrapContext context = createTestContext(settings);
         var check = new GPUPlugin.GpuModeBootstrapCheck(new TestBootstrapGPUSupport(false));
 
         var result = check.check(context);
@@ -62,7 +61,7 @@ public class GPUPluginBootstrapCheckTests extends AbstractBootstrapCheckTestCase
             .put(GPUPlugin.VECTORS_INDEXING_USE_GPU_NODE_SETTING.getKey(), GPUPlugin.GpuMode.FALSE)
             .build();
 
-        BootstrapContext context = createTestContext(settings, Metadata.EMPTY_METADATA);
+        BootstrapContext context = createTestContext(settings);
         var check = new GPUPlugin.GpuModeBootstrapCheck(new TestBootstrapGPUSupport(false));
 
         var result = check.check(context);
@@ -73,7 +72,7 @@ public class GPUPluginBootstrapCheckTests extends AbstractBootstrapCheckTestCase
         // Don't set the setting - use default (AUTO)
         Settings settings = Settings.EMPTY;
 
-        BootstrapContext context = createTestContext(settings, Metadata.EMPTY_METADATA);
+        BootstrapContext context = createTestContext(settings);
         var check = new GPUPlugin.GpuModeBootstrapCheck(new TestBootstrapGPUSupport(randomBoolean()));
 
         var result = check.check(context);

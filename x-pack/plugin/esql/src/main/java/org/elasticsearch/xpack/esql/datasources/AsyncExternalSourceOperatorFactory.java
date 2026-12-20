@@ -34,6 +34,7 @@ import org.elasticsearch.xpack.esql.core.expression.ExternalMetadataAttribute;
 import org.elasticsearch.xpack.esql.core.expression.VirtualAttribute;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.util.Holder;
+import org.elasticsearch.xpack.esql.datasources.cache.ExternalStats;
 import org.elasticsearch.xpack.esql.datasources.cache.StatsCapturingIterator;
 import org.elasticsearch.xpack.esql.datasources.spi.ColumnExtractor;
 import org.elasticsearch.xpack.esql.datasources.spi.ColumnExtractorAware;
@@ -92,6 +93,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 import java.util.function.Function;
+import java.util.function.Supplier;
 
 import static org.elasticsearch.xpack.esql.datasources.ExternalSourceDrainUtils.drainPagesAsync;
 
@@ -216,6 +218,11 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
     // at the last mile via PhysicalNames, so readers stay rename-agnostic. Empty when the dataset declares no rename.
     private final Map<String, String> renames;
     /**
+     * The columns the reader expands, such as {@code items}. See {@link FormatReader#withExpansion}. A file's read schema
+     * does not list a query column below one of them, such as {@code items.qty}. Empty when the reader expands nothing.
+     */
+    private final List<DatasetField> expandedColumns;
+    /**
      * Turns one file's coordinator-minted read schema into the identity of how that file is being read, bound to this
      * query's declared read spec by the caller. Applied per FILE at each producing seam, never to the schema a reader
      * receives: readers see physicalized, projection-merged schemas, so a value derived there would not match the one
@@ -230,6 +237,17 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
      */
     @Nullable
     private final List<DatasetField> unifiedReadSchema;
+    /**
+     * The token naming the source this factory reads, stamped on every statistics contribution (see
+     * {@link ExternalStats#SOURCE_IDENTITY_KEY}); {@code null} when unknown, which leaves contributions unstamped.
+     */
+    @Nullable
+    private final Supplier<String> statsProducer;
+    /**
+     * The version the listing reported for each file this factory opened, keyed as contributions are; empty when the
+     * path was opened under two versions, which then stamps none.
+     */
+    private final Map<String, String> listedVersions = new ConcurrentHashMap<>();
     private final ExternalSliceQueue sliceQueue;
     private final ErrorPolicy errorPolicy;
     private final int parsingParallelism;
@@ -359,8 +377,8 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
     private volatile String thresholdColumnName;
     /**
      * Pre-formatted dataset label set by the planner after factory construction, e.g.
-     * {@code "in dataset [tmax] from data source [noaa] (s3)"}. {@code null} for inline
-     * {@code EXTERNAL} and tests that do not wire it. Passed to each operator in
+     * {@code "in dataset [tmax] from data source [noaa] (s3)"}. {@code null} for a source read
+     * by path rather than as a dataset, and for tests that do not wire it. Passed to each operator in
      * {@link #get(DriverContext)} so classified failures carry the dataset context.
      */
     @Nullable
@@ -424,6 +442,7 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
         Set<String> partitionColumnNames,
         Map<String, Object> partitionValues,
         Map<String, String> renames,
+        List<DatasetField> expandedColumns,
         Function<List<DatasetField>, String> readConfigFingerprinter,
         @Nullable List<DatasetField> unifiedReadSchema,
         ExternalSliceQueue sliceQueue,
@@ -442,7 +461,8 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
         boolean deferredExtraction,
         boolean limitBehindPushedFilter,
         int filteredLimitRampStart,
-        ExternalSourceMetrics externalSourceMetrics
+        ExternalSourceMetrics externalSourceMetrics,
+        @Nullable Supplier<String> statsProducer
     ) {
         if (storageProvider == null) {
             throw new IllegalArgumentException("storageProvider cannot be null");
@@ -519,8 +539,10 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
         this.queryDataSchema = ExternalSchema.dataAttributesOf(attributes, this.partitionColumnNames);
         this.partitionValues = partitionValues != null ? partitionValues : Map.of();
         this.renames = renames == null ? Map.of() : renames;
+        this.expandedColumns = expandedColumns == null ? List.of() : expandedColumns;
         this.readConfigFingerprinter = readConfigFingerprinter == null ? schema -> "" : readConfigFingerprinter;
         this.unifiedReadSchema = unifiedReadSchema;
+        this.statsProducer = statsProducer;
         this.sliceQueue = sliceQueue;
         if (this.sliceQueue != null) {
             this.sliceQueue.setThresholdSkip(split -> {
@@ -607,10 +629,13 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
         private Set<String> partitionColumnNames;
         private Map<String, Object> partitionValues;
         private Map<String, String> renames = Map.of();
+        private List<DatasetField> expandedColumns = List.of();
         /** Turns one file's read schema into its read-configuration identity; see the factory field. */
         private Function<List<DatasetField>, String> readConfigFingerprinter = schema -> "";
         @Nullable
         private List<DatasetField> unifiedReadSchema;
+        @Nullable
+        private Supplier<String> statsProducer;
         private ExternalSliceQueue sliceQueue;
         private ErrorPolicy errorPolicy;
         private int parsingParallelism = 1;
@@ -694,6 +719,12 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
             return this;
         }
 
+        /** See the factory field. A query column below one of them stays in every file's projection. */
+        public Builder expandedColumns(List<DatasetField> expandedColumns) {
+            this.expandedColumns = expandedColumns == null ? List.of() : expandedColumns;
+            return this;
+        }
+
         /**
          * The read-configuration encoder, bound to this query's declared read spec by the caller. Applied per FILE with that
          * file's own coordinator-minted schema — never with the schema a reader receives, which is physicalized and
@@ -710,6 +741,12 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
          */
         public Builder unifiedReadSchema(@Nullable List<DatasetField> unifiedReadSchema) {
             this.unifiedReadSchema = unifiedReadSchema;
+            return this;
+        }
+
+        /** The token of the source this factory reads, for its statistics contributions; see the factory field. */
+        public Builder statsProducer(@Nullable Supplier<String> statsProducer) {
+            this.statsProducer = statsProducer;
             return this;
         }
 
@@ -884,6 +921,7 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
                 partitionColumnNames,
                 partitionValues,
                 renames,
+                expandedColumns,
                 readConfigFingerprinter,
                 unifiedReadSchema,
                 sliceQueue,
@@ -902,7 +940,8 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
                 deferredExtraction,
                 limitBehindPushedFilter,
                 filteredLimitRampStart,
-                externalSourceMetrics
+                externalSourceMetrics,
+                statsProducer
             );
         }
     }
@@ -1032,6 +1071,7 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
             ProducerMemory producerMemory = ProducerMemory.open(driverContext);
             long maxBufferBytes = (long) maxBufferSize * Operator.TARGET_PAGE_SIZE;
             AsyncExternalSourceBuffer buffer = new AsyncExternalSourceBuffer(maxBufferBytes);
+            buffer.statsProvenance(this::statsProvenance);
             liveBuffers.add(buffer);
             operatorHold = Releasables.releaseOnce(() -> {
                 if (buffer.readCancelled()) {
@@ -1042,7 +1082,7 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
                 Releasables.close(producerMemory, this::releaseOperator);
             });
             driverContext.addAsyncAction();
-            // Implements async STOP semantics for coordinator-only EXTERNAL plans: when the user fires
+            // Implements async STOP semantics for coordinator-only external-source plans: when the user fires
             // {@code POST /_query/async/{id}/stop}, the task's stop-hook list fans out to each driver's
             // {@link DriverContext}, which calls this hook. {@code buffer.stop()} is {@code finish(false)}
             // that also records the cut in the same transition, so the operator status reports it as partial
@@ -1073,6 +1113,9 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
             String scheme = path.scheme();
             String formatName = formatReader.formatName();
             if (sliceQueue != null) {
+                // Defer prefetch until driver ownership exists so pre-driver planning failures never
+                // leave an unclosed factory with an in-flight LIST or charged reservation.
+                sliceQueue.kickPrefetch();
                 startSliceQueueRead(buffer, driverContext, producerMemory, operatorReader, formatCounters);
             } else if (fileList != null && fileList.isResolved()) {
                 List<String> projectedColumns = dataProjectedColumns();
@@ -1519,16 +1562,42 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
      * every name in {@code queryProjection}, so the result equals {@code queryProjection} (modulo
      * order). When {@code perFileReadSchema} is null (no pin from the coordinator), the original
      * projection passes through unchanged.
+     * <p>
+     * A read that expands is different. The query's columns below a column to expand, such as {@code items.qty}, are kept
+     * even though the read schema does not list them. The reader fills them from the elements. The result then keeps the
+     * query's order, also when the query reads no column below one to expand.
+     *
+     * @param expandedColumns empty when the read expands nothing
+     * @param renames the declared renames, which give a query column's name in the file
      */
-    static List<String> perFileQueryProjection(List<String> queryProjection, @Nullable List<DatasetField> perFileReadSchema) {
+    static List<String> perFileQueryProjection(
+        List<String> queryProjection,
+        @Nullable List<DatasetField> perFileReadSchema,
+        List<DatasetField> expandedColumns,
+        Map<String, String> renames
+    ) {
         if (perFileReadSchema == null || perFileReadSchema.isEmpty() || queryProjection == null || queryProjection.isEmpty()) {
             return queryProjection;
         }
         Set<String> wanted = new HashSet<>(queryProjection);
         List<String> result = new ArrayList<>(Math.min(queryProjection.size(), perFileReadSchema.size()));
-        for (DatasetField attr : perFileReadSchema) {
-            if (wanted.contains(attr.name())) {
-                result.add(attr.name());
+        if (expandedColumns.isEmpty() == false) {
+            // Keep the query's order. Columns below a column to expand are not file columns, so the file's order cannot place
+            // them. A split with no column mapping takes the page as the reader returns it.
+            Set<String> inFile = new HashSet<>();
+            for (DatasetField attr : perFileReadSchema) {
+                inFile.add(attr.name());
+            }
+            for (String name : queryProjection) {
+                if (inFile.contains(name) || ExpandedColumns.isBelow(expandedColumns, name, renames)) {
+                    result.add(name);
+                }
+            }
+        } else {
+            for (DatasetField attr : perFileReadSchema) {
+                if (wanted.contains(attr.name())) {
+                    result.add(attr.name());
+                }
             }
         }
         // The synthetic deferred-extraction signal is never present in the file's read schema (it
@@ -1841,6 +1910,22 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
     }
 
     /**
+     * Checks {@link #noFurtherCandidates()} and closes any paged {@link ExternalSliceQueue}
+     * immediately so TopN dominance or satisfied LIMIT drops prefetches and refunds page leases
+     * without waiting for the last driver operator close. Must not be called while holding
+     * {@code sliceQueue}'s monitor or {@code this} monitor.
+     */
+    private boolean stopIfNoFurtherCandidates() {
+        if (noFurtherCandidates() == false) {
+            return false;
+        }
+        if (sliceQueue != null) {
+            sliceQueue.close();
+        }
+        return true;
+    }
+
+    /**
      * Row cap to hand a reader that is about to open a unit already gated by
      * {@link #noFurtherCandidates()}. Strict pushed LIMIT may prefetch-clip at
      * {@code remaining()}. Non-strict policies ({@code skip_row}) pass
@@ -1940,7 +2025,7 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
         }
         ActionListener<Void> started = ActionListener.runAfter(finishBuffer, this::onFilteredLimitProducerFinished);
         ParkedProducer candidate = new ParkedProducer(state, finishBuffer);
-        FilteredLimitReaderRamp.Submit submit = readerRamp.submit(candidate, noFurtherCandidates() || state.buffer.noMoreInputs());
+        FilteredLimitReaderRamp.Submit submit = readerRamp.submit(candidate, stopIfNoFurtherCandidates() || state.buffer.noMoreInputs());
         switch (submit) {
             case START -> {
                 try {
@@ -1980,7 +2065,7 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
      * accept no new hits start the rest at once.
      */
     private void maybeRampAfterUnit(ProducerState state) {
-        if (filteredLimitRamp() == false || noFurtherCandidates()) {
+        if (filteredLimitRamp() == false || stopIfNoFurtherCandidates()) {
             return;
         }
         // A pushed LIMIT is charged in deliverPage. An observed one is not until LimitOperator sees the page:
@@ -2349,7 +2434,7 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
                         }
                         SubscribableListener<Void> refill = state.refillSignal;
                         state.refillSignal = null;
-                        if (refill == null || noFurtherCandidates() || state.buffer.noMoreInputs()) {
+                        if (refill == null || stopIfNoFurtherCandidates() || state.buffer.noMoreInputs()) {
                             state.buffer.commitInFlightBytes();
                             snapshotFormatReaderStatus(state);
                             completeProducer(state, completionListener);
@@ -2572,7 +2657,7 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
             if (state.producerFinished.get()) {
                 return DrainResult.DONE;
             }
-            if (noFurtherCandidates()) {
+            if (stopIfNoFurtherCandidates()) {
                 return DrainResult.DONE;
             }
             if (buffer.noMoreInputs()) {
@@ -2618,7 +2703,7 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
                 pages.revokeOvershootOnPark();
                 return parkUntilReadyWithPage(space, page, state, completionListener);
             }
-            if (buffer.noMoreInputs() || noFurtherCandidates()) {
+            if (buffer.noMoreInputs() || stopIfNoFurtherCandidates()) {
                 page.releaseBlocks();
                 return DrainResult.DONE;
             }
@@ -2700,7 +2785,7 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
         state.buffer.waitForReadyOrFinished(signal).addListener(ActionListener.wrap(v -> {
             boolean consumed = false;
             try {
-                if (state.buffer.noMoreInputs() || noFurtherCandidates()) {
+                if (state.buffer.noMoreInputs() || stopIfNoFurtherCandidates()) {
                     consumed = true;
                     page.releaseBlocks();
                 } else {
@@ -2890,7 +2975,7 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
 
     private boolean advanceToNextUnitUnguarded(ProducerState state) throws IOException {
         while (true) {
-            if (noFurtherCandidates()) {
+            if (stopIfNoFurtherCandidates()) {
                 return false;
             }
             if (state.buffer.noMoreInputs()) {
@@ -2927,7 +3012,7 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
      * disagree. Always calling {@link ExternalSliceQueue#refill} here would skip the quiesce wait.
      */
     private void maybeStartRefill(ProducerState state) {
-        if (noFurtherCandidates() || state.buffer.noMoreInputs()) {
+        if (stopIfNoFurtherCandidates() || state.buffer.noMoreInputs()) {
             return;
         }
         ExternalSliceQueue.ListingState listing = state.queue.listingState();
@@ -2980,7 +3065,7 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
         class Arm implements ActionListener<Void> {
             @Override
             public void onResponse(Void ignored) {
-                if (state.buffer.noMoreInputs() || noFurtherCandidates()) {
+                if (state.buffer.noMoreInputs() || stopIfNoFurtherCandidates()) {
                     done.onResponse(null);
                     return;
                 }
@@ -3040,14 +3125,14 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
      */
     private boolean openNextSliceQueueLeaf(ProducerState state) throws IOException {
         if (batchReadCapable && state.leaves == null) {
-            if (noFurtherCandidates()) {
+            if (stopIfNoFurtherCandidates()) {
                 return false;
             }
             return openNextBatch(state);
         }
         ExternalSplit leaf;
         while (true) {
-            if (noFurtherCandidates()) {
+            if (stopIfNoFurtherCandidates()) {
                 return false;
             }
             if (state.leaves == null || state.leafIndex >= state.leaves.size()) {
@@ -3084,7 +3169,7 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
         // may include columns absent from this file; perFileQueryProjection narrows to the columns
         // actually present, and the adapter (SchemaAdaptingIterator) null-fills the rest.
         List<DatasetField> perFileReadSchema = fileSplit.readSchema();
-        List<String> perFileCols = perFileQueryProjection(cols, perFileReadSchema);
+        List<String> perFileCols = perFileQueryProjection(cols, perFileReadSchema, expandedColumns, renames);
 
         CloseableIterator<Page> pages = null;
         SharedErrorBudget splitBudget = SharedErrorBudget.forPolicy(errorPolicy, fileSplit.path().objectName());
@@ -3338,7 +3423,7 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
      * this method is currently never entered.
      */
     private boolean openNextBatch(ProducerState state) throws IOException {
-        if (noFurtherCandidates()) {
+        if (stopIfNoFurtherCandidates()) {
             return false;
         }
         int remaining = state.queue.remaining();
@@ -3453,10 +3538,10 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
                 SchemaReconciliation.FileSchemaInfo info = state.schemaInfo.get(filePath);
                 if (info != null) {
                     mapping = info.mapping();
-                    perFileReadSchema = info.fileSchema().attributes();
+                    perFileReadSchema = info.fileSchema().withUnsupported(queryDataSchema.unsupportedNames()).attributes();
                 }
             }
-            List<String> perFileCols = perFileQueryProjection(cols, perFileReadSchema);
+            List<String> perFileCols = perFileQueryProjection(cols, perFileReadSchema, expandedColumns, renames);
             if (mapping != null && queryDataSchema.isEmpty() == false) {
                 mapping = ColumnMapping.alignToQuery(queryDataSchema, perFileReadSchema, perFileCols);
             }
@@ -3563,11 +3648,31 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
      * (retries/errors/read_stall &le; requests) regardless of when the probe fires relative to this attach.
      */
     private void attachStorageMetrics(StorageObject obj) {
+        // Before any read, so this is the listed version and never a pin the read acquired.
+        String version = obj.version();
+        if (version != null) {
+            listedVersions.merge(obj.path().toString(), version, (prior, next) -> prior.equals(next) ? prior : "");
+        }
         try {
             obj.attachMetrics(externalSourceMetrics, obj.path().scheme());
         } catch (Exception e) {
             logger.trace(() -> "telemetry: attachMetrics failed for " + obj, e);
         }
+    }
+
+    /** The provenance keys a statistics contribution for {@code path} carries; empty when none is known. */
+    private Map<String, Object> statsProvenance(String path) {
+        String producer = statsProducer == null ? null : statsProducer.get();
+        String version = listedVersions.get(path);
+        if (version != null && version.isEmpty()) {
+            version = null;
+        }
+        if (producer == null) {
+            return version == null ? Map.of() : Map.of(ExternalStats.OBJECT_VERSION_KEY, version);
+        }
+        return version == null
+            ? Map.of(ExternalStats.SOURCE_IDENTITY_KEY, producer)
+            : Map.of(ExternalStats.SOURCE_IDENTITY_KEY, producer, ExternalStats.OBJECT_VERSION_KEY, version);
     }
 
     /**
@@ -3920,6 +4025,8 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
         });
         if (prev >= 0 && prev <= 1) {
             if (sliceQueue != null) {
+                // An Error escaping sliceQueue.close() skips closeDynamicThreshold()/onClose below;
+                // RuntimeException from abort hooks is absorbed by closeAbortBestEffort.
                 sliceQueue.close();
             }
             closeDynamicThreshold();

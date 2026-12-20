@@ -49,6 +49,7 @@ import org.elasticsearch.xpack.esql.expression.function.grouping.TBucket;
 import org.elasticsearch.xpack.esql.expression.function.grouping.TStep;
 import org.elasticsearch.xpack.esql.expression.function.grouping.TimeSeriesWithout;
 import org.elasticsearch.xpack.esql.expression.function.scalar.date.TRange;
+import org.elasticsearch.xpack.esql.expression.function.scalar.nested.AbstractNestedPredicate;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.arithmetic.Neg;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.Equals;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.EsqlBinaryComparison;
@@ -66,6 +67,7 @@ import org.elasticsearch.xpack.esql.plan.logical.Drop;
 import org.elasticsearch.xpack.esql.plan.logical.Enrich;
 import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
 import org.elasticsearch.xpack.esql.plan.logical.Eval;
+import org.elasticsearch.xpack.esql.plan.logical.ExternalRelation;
 import org.elasticsearch.xpack.esql.plan.logical.FillNull;
 import org.elasticsearch.xpack.esql.plan.logical.Filter;
 import org.elasticsearch.xpack.esql.plan.logical.Fork;
@@ -206,6 +208,7 @@ public class Verifier {
         checkHighlightAnalyzersAgree(plan, failures, context.minimumVersion());
         checkDenseVectorSupported(plan, failures, context.minimumVersion());
         checkFillNullFieldCount(plan, failures, context.flags().maxFillNullFields());
+        checkNestedAnyNotOverDataset(plan, failures);
 
         // collect plan checkers
         QueryPragmas pragmas = context.configuration() == null ? QueryPragmas.EMPTY : context.configuration().pragmas();
@@ -341,6 +344,25 @@ public class Verifier {
         if (metrics != null && failure.failures().stream().anyMatch(FillNullLimitFailure.class::isInstance)) {
             metrics.incFillNull(FillNullMetric.REJECTED);
         }
+    }
+
+    /**
+     * A dataset cannot run a bound {@code NESTED_ANY} yet. This is the only place that refuses it, so enabling it removes one
+     * check. A predicate over an index is not refused because a dataset sits elsewhere in the plan: only the rows the predicate
+     * reads count, not the right side of a subquery.
+     */
+    private static void checkNestedAnyNotOverDataset(LogicalPlan plan, Failures failures) {
+        plan.forEachDown(node -> {
+            if (AbstractNestedPredicate.usedBy(node)
+                && node.children()
+                    .stream()
+                    .anyMatch(child -> IndependentSubqueryJoin.anyMatchInMainScope(child, ExternalRelation.class::isInstance))) {
+                node.forEachExpression(
+                    AbstractNestedPredicate.class,
+                    predicate -> failures.add(fail(predicate, "NESTED_ANY is not supported over a dataset"))
+                );
+            }
+        });
     }
 
     /** Fails fast with a 4xx so older recipients never see the node and 5xx on deserialization. */

@@ -23,7 +23,8 @@ import java.util.Objects;
 /**
  * Attribute based on a reference to an expression.
  */
-public final class ReferenceAttribute extends TypedAttribute implements AnalyzedTextExpression {
+public sealed class ReferenceAttribute extends TypedAttribute implements AnalyzedTextExpression permits DatasetNestedAttribute,
+    IndexNestedAttribute {
     static final NamedWriteableRegistry.Entry ENTRY = new NamedWriteableRegistry.Entry(
         Attribute.class,
         "ReferenceAttribute",
@@ -197,5 +198,14 @@ public final class ReferenceAttribute extends TypedAttribute implements Analyzed
     @Override
     public boolean isMetric() {
         return false;
+    }
+
+    /**
+     * A copy of a collection column, or a column of a merge of such columns, no longer has the field that says so, and is a collection
+     * by its nested type. The nested columns, which carry their field, ask it instead.
+     */
+    @Override
+    public boolean isCollection() {
+        return dataType() == DataType.NESTED;
     }
 }

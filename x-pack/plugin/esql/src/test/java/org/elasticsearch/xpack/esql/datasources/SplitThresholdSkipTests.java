@@ -7,8 +7,13 @@
 
 package org.elasticsearch.xpack.esql.datasources;
 
+import org.apache.lucene.util.BytesRef;
+import org.elasticsearch.common.breaker.NoopCircuitBreaker;
 import org.elasticsearch.compute.data.ElementType;
+import org.elasticsearch.compute.operator.BreakingBytesRefBuilder;
+import org.elasticsearch.compute.operator.topn.SharedMinCompetitive;
 import org.elasticsearch.compute.operator.topn.SharedNumericThreshold;
+import org.elasticsearch.compute.operator.topn.TopNEncoder;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.esql.datasources.spi.DynamicThreshold;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalSplit;
@@ -344,5 +349,99 @@ public class SplitThresholdSkipTests extends ESTestCase {
         builder.addColumn(column, 0L, min, max, 8L);
         SplitStats stats = builder.build();
         return FileSplit.withSplitStats("test", StoragePath.of(path), 0, 1024, "parquet", Map.of(), Map.of(), null, stats);
+    }
+
+    public void testStringStatsGuardHandlesReplacementCharAndInteriorMalformedUtf8() {
+        // ASC: SplitStats decoded via toStringUsingUTF8 turns raw \xC0 into U+FFFD (> \u0800); must fail open.
+        SplitStats.Builder ascBuilder = new SplitStats.Builder().rowCount(10);
+        ascBuilder.addColumn("name", 0L, "\uFFFD", "\uFFFD", 8L);
+        ExternalSplit ascSplit = FileSplit.withSplitStats(
+            "test",
+            StoragePath.of("s3://b/a"),
+            0,
+            10,
+            "parquet",
+            Map.of(),
+            Map.of(),
+            null,
+            ascBuilder.build()
+        );
+        try (DynamicThreshold t = bytesThreshold("\u0800", true)) {
+            assertFalse(SplitThresholdSkip.dominated(ascSplit, t));
+        }
+
+        // DESC: Valid min/max strings with non-ASCII prefix (possible interior malformed UTF-8) must fail open.
+        SplitStats.Builder descBuilder = new SplitStats.Builder().rowCount(10);
+        descBuilder.addColumn("name", 0L, "b\u00E9", "b\u0100", 8L);
+        ExternalSplit descSplit = FileSplit.withSplitStats(
+            "test",
+            StoragePath.of("s3://b/b"),
+            0,
+            10,
+            "parquet",
+            Map.of(),
+            Map.of(),
+            null,
+            descBuilder.build()
+        );
+        try (DynamicThreshold t = bytesThreshold("b\u0101", false)) {
+            assertFalse(SplitThresholdSkip.dominated(descSplit, t));
+        }
+
+        // ASC: ASCII SplitStats still skip normally.
+        SplitStats.Builder asciiBuilder = new SplitStats.Builder().rowCount(10);
+        asciiBuilder.addColumn("name", 0L, "m", "z", 8L);
+        ExternalSplit asciiSplit = FileSplit.withSplitStats(
+            "test",
+            StoragePath.of("s3://b/c"),
+            0,
+            10,
+            "parquet",
+            Map.of(),
+            Map.of(),
+            null,
+            asciiBuilder.build()
+        );
+        try (DynamicThreshold t = bytesThreshold("a", true)) {
+            assertTrue(SplitThresholdSkip.dominated(asciiSplit, t));
+        }
+    }
+
+    public void testPartitionConstantExactPruningPreserved() {
+        // Partition values are already decoded keyword strings (never raw Parquet bytes): "é" < DESC "ê" must still skip.
+        ExternalSplit split = FileSplit.withSplitStats(
+            "test",
+            StoragePath.of("s3://b/p"),
+            0,
+            10,
+            "parquet",
+            Map.of(),
+            Map.of("name", "\u00E9"),
+            null,
+            null
+        );
+        try (DynamicThreshold desc = bytesThreshold("\u00EA", false)) {
+            assertTrue(SplitThresholdSkip.dominated(split, desc));
+        }
+        try (DynamicThreshold descTie = bytesThreshold("\u00E9", false)) {
+            assertFalse(SplitThresholdSkip.dominated(split, descTie));
+        }
+    }
+
+    private static DynamicThreshold bytesThreshold(String boundValue, boolean ascending) {
+        SharedMinCompetitive.KeyConfig keyConfig = new SharedMinCompetitive.KeyConfig(
+            ElementType.BYTES_REF,
+            TopNEncoder.UTF8,
+            ascending,
+            false
+        );
+        SharedMinCompetitive channel = new SharedMinCompetitive.Supplier(NoopCircuitBreaker.INSTANCE, List.of(keyConfig)).get();
+        TopNEncoder encoder = TopNEncoder.UTF8;
+        try (BreakingBytesRefBuilder builder = new BreakingBytesRefBuilder(NoopCircuitBreaker.INSTANCE, "bound")) {
+            builder.append((byte) 0x01);
+            encoder.toSortable(ascending).encodeBytesRef(new BytesRef(boundValue), builder);
+            channel.offer(builder.bytesRefView());
+        }
+        return new DynamicThreshold("name", ascending, false, channel);
     }
 }

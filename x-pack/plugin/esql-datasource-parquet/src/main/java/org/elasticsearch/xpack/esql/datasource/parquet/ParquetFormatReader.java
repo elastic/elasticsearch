@@ -2498,15 +2498,18 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
                         poisonedBounds.add(colName);
                         continue;
                     }
-                    Object minVal = normalizeStatValue(stats.genericGetMin(), pt);
-                    Object maxVal = normalizeStatValue(stats.genericGetMax(), pt);
+                    Object rawMin = stats.genericGetMin();
+                    Object rawMax = stats.genericGetMax();
+                    Object minVal = normalizeStatValue(rawMin, pt);
+                    Object maxVal = normalizeStatValue(rawMax, pt);
                     if (minVal == null || maxVal == null) {
                         poisonedTemporalStats.add(colName);
                     } else {
-                        // An inexact bound is a prefix (or an incremented prefix), not a value in the column.
-                        // Do not merge it: the true extremum may be more extreme, and the truncated bytes are
-                        // not a MIN/MAX answer.
-                        if (exactness.minInexact(rowGroupIndex, physicalColumn) || isUnservableMinBound(minVal, maxVal, pt)) {
+                        // An inexact or malformed UTF-8 bound cannot stand for the true decoded extremum:
+                        // do not merge it, or a sibling row group's bound could discard the replacement char.
+                        if (exactness.minInexact(rowGroupIndex, physicalColumn)
+                            || isMalformedUtf8Bound(rawMin, minVal, pt)
+                            || isUnservableMinBound(minVal, maxVal, pt)) {
                             poisonedMinBounds.add(colName);
                         } else {
                             mins.merge(colName, new Comparable[] { (Comparable) minVal }, (a, b) -> {
@@ -2518,7 +2521,9 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
                                 return a;
                             });
                         }
-                        if (exactness.maxInexact(rowGroupIndex, physicalColumn) || isUnservableMaxBound(minVal, maxVal, pt)) {
+                        if (exactness.maxInexact(rowGroupIndex, physicalColumn)
+                            || isMalformedUtf8Bound(rawMax, maxVal, pt)
+                            || isUnservableMaxBound(minVal, maxVal, pt)) {
                             poisonedMaxBounds.add(colName);
                         } else {
                             maxs.merge(colName, new Comparable[] { (Comparable) maxVal }, (a, b) -> {
@@ -3099,8 +3104,10 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
             // split pruning and MIN/MAX never see it; the null count above is unaffected.
             if (colStats.hasNonNullValue() && hasUsableBounds(colStats, col.getPrimitiveType())) {
                 PrimitiveType pt = col.getPrimitiveType();
-                Object minVal = normalizeStatValue(colStats.genericGetMin(), pt);
-                Object maxVal = normalizeStatValue(colStats.genericGetMax(), pt);
+                Object rawMin = colStats.genericGetMin();
+                Object rawMax = colStats.genericGetMax();
+                Object minVal = normalizeStatValue(rawMin, pt);
+                Object maxVal = normalizeStatValue(rawMax, pt);
                 if (minVal == null || maxVal == null) {
                     // Out-of-range timestamp[us] stat: the scan nulls those values out, so the physical
                     // min/max and null count disagree with the scan. Drop min/max and the (already-published)
@@ -3111,13 +3118,15 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
                 } else {
                     // A flagged bound is a skip bound, not a MIN/MAX answer. The marker carries no value:
                     // a node that ignores the servable bit would otherwise serve the truncated string.
+                    // Malformed UTF-8 Binary bounds are flagged here too so folding row groups into a
+                    // macro-split cannot discard U+FFFD behind a sibling row group's extremum.
                     // A floating bound that is merely unservable still omits the key, as before.
-                    if (exactness.minInexact(rowGroupIndex, physicalColumn)) {
+                    if (exactness.minInexact(rowGroupIndex, physicalColumn) || isMalformedUtf8Bound(rawMin, minVal, pt)) {
                         stats.put(SourceStatisticsSerializer.columnMinUnservableKey(colName), Boolean.TRUE);
                     } else if (isUnservableFloatingBound(minVal, pt) == false) {
                         stats.put(SourceStatisticsSerializer.columnMinKey(colName), minVal);
                     }
-                    if (exactness.maxInexact(rowGroupIndex, physicalColumn)) {
+                    if (exactness.maxInexact(rowGroupIndex, physicalColumn) || isMalformedUtf8Bound(rawMax, maxVal, pt)) {
                         stats.put(SourceStatisticsSerializer.columnMaxUnservableKey(colName), Boolean.TRUE);
                     } else if (isUnservableFloatingBound(maxVal, pt) == false) {
                         stats.put(SourceStatisticsSerializer.columnMaxKey(colName), maxVal);
@@ -3300,6 +3309,22 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
             return binary.toStringUsingUTF8();
         }
         return value;
+    }
+
+    /**
+     * Returns {@code true} when a raw {@link Binary} stat bound that {@link #normalizeStatValue}
+     * decoded via {@link Binary#toStringUsingUTF8()} is not well-formed UTF-8. Reuses
+     * {@code normalizedValue} (only {@code String} for UUID and UTF-8 string branches) to avoid
+     * re-decoding binary numeric stats such as {@code DECIMAL} or {@code FLOAT16}.
+     */
+    private static boolean isMalformedUtf8Bound(Object rawValue, Object normalizedValue, PrimitiveType primitiveType) {
+        if (normalizedValue instanceof String
+            && rawValue instanceof Binary binary
+            && (primitiveType.getLogicalTypeAnnotation() instanceof LogicalTypeAnnotation.UUIDLogicalTypeAnnotation) == false) {
+            byte[] bytes = binary.getBytes();
+            return Utf8Sanitizer.isWellFormed(bytes, 0, bytes.length) == false;
+        }
+        return false;
     }
 
     static List<SplitRange> coalesceRowGroupRanges(List<SplitRange> rowGroupRanges, long targetBytes) {

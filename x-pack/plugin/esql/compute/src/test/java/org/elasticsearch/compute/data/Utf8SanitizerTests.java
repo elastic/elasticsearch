@@ -495,4 +495,158 @@ public class Utf8SanitizerTests extends ESTestCase {
         }
         return out;
     }
+
+    public void testIsSafeForRawStatsPruningCases() {
+        // ASC: unsafe when thresholdBound[0..k] contains any byte >= 0xEF.
+        assertFalse(
+            Utf8Sanitizer.isSafeForRawStatsPruning(
+                new BytesRef(new byte[] { (byte) 0xFF }),
+                new BytesRef(new byte[] { (byte) 0xF0, (byte) 0x9F, (byte) 0x98, (byte) 0x80 }),
+                true
+            )
+        );
+        assertFalse(
+            Utf8Sanitizer.isSafeForRawStatsPruning(
+                new BytesRef(new byte[] { (byte) 0xF0, (byte) 0x9F }),
+                new BytesRef(new byte[] { (byte) 0xEF, (byte) 0xBF, (byte) 0xBD }),
+                true
+            )
+        );
+        assertFalse(
+            Utf8Sanitizer.isSafeForRawStatsPruning(
+                new BytesRef(new byte[] { (byte) 0xEF, (byte) 0xBF, (byte) 0xBE }),
+                new BytesRef(new byte[] { (byte) 0xEF, (byte) 0xBF, (byte) 0xBD }),
+                true
+            )
+        );
+        // ASC: safe for ASCII and valid non-ASCII prefixes strictly below 0xEF.
+        assertTrue(Utf8Sanitizer.isSafeForRawStatsPruning(new BytesRef("bob"), new BytesRef("alice"), true));
+        assertTrue(Utf8Sanitizer.isSafeForRawStatsPruning(new BytesRef("a"), new BytesRef(""), true));
+        assertTrue(
+            Utf8Sanitizer.isSafeForRawStatsPruning(
+                new BytesRef(new byte[] { 'c', 'a', 'f', (byte) 0xC3, (byte) 0xB0 }),
+                new BytesRef(new byte[] { 'c', 'a', 'f', (byte) 0xC3, (byte) 0xA9 }),
+                true
+            )
+        );
+        // ASC: thresholdBound is a strict prefix of statBound, all bytes < 0xEF.
+        assertTrue(
+            Utf8Sanitizer.isSafeForRawStatsPruning(
+                new BytesRef(new byte[] { (byte) 0xC3, (byte) 0xA9, 'x' }),
+                new BytesRef(new byte[] { (byte) 0xC3, (byte) 0xA9 }),
+                true
+            )
+        );
+
+        // DESC: unsafe when statBound[0..k-1] has any non-ASCII byte, or statBound[k] >= 0x80 with thresholdBound[k] <= 0xEF.
+        assertFalse(
+            Utf8Sanitizer.isSafeForRawStatsPruning(
+                new BytesRef(new byte[] { (byte) 0x80 }),
+                new BytesRef(new byte[] { (byte) 0xC2, (byte) 0x80 }),
+                false
+            )
+        );
+        assertFalse(
+            Utf8Sanitizer.isSafeForRawStatsPruning(
+                new BytesRef(new byte[] { 'b', (byte) 0xC4, (byte) 0x80 }),
+                new BytesRef(new byte[] { 'b', (byte) 0xC4, (byte) 0x81 }),
+                false
+            )
+        );
+        // DESC: safe when statBound[0..k] is ASCII, or statBound[0..k-1] is ASCII and thresholdBound[k] > 0xEF.
+        assertTrue(Utf8Sanitizer.isSafeForRawStatsPruning(new BytesRef("alice"), new BytesRef("bob"), false));
+        assertTrue(Utf8Sanitizer.isSafeForRawStatsPruning(new BytesRef("a"), new BytesRef(new byte[] { 'a', 0 }), false));
+        assertTrue(
+            Utf8Sanitizer.isSafeForRawStatsPruning(
+                new BytesRef(new byte[] { 'a', (byte) 0xC3, (byte) 0xA9 }),
+                new BytesRef(new byte[] { 'a', (byte) 0xF0, (byte) 0x9F, (byte) 0x98, (byte) 0x80 }),
+                false
+            )
+        );
+    }
+
+    public void testIsSafeForRawStatsPruningFuzz() {
+        int[] interesting = {
+            0x00,
+            0x01,
+            'a',
+            'z',
+            0x7F,
+            0x80,
+            0x8F,
+            0x9F,
+            0xA0,
+            0xBF,
+            0xC0,
+            0xC1,
+            0xC2,
+            0xC3,
+            0xDF,
+            0xE0,
+            0xED,
+            0xEE,
+            0xEF,
+            0xF0,
+            0xF4,
+            0xF5,
+            0xFE,
+            0xFF };
+        int iterations = 2_000;
+        for (int iter = 0; iter < iterations; iter++) {
+            int count = randomIntBetween(1, 16);
+            BytesRef[] raws = new BytesRef[count];
+            BytesRef[] sanitized = new BytesRef[count];
+            BytesRef rawMin = null;
+            BytesRef rawMax = null;
+            for (int i = 0; i < count; i++) {
+                byte[] b = randomEdgeBytes(interesting, randomIntBetween(0, 8));
+                raws[i] = new BytesRef(b);
+                sanitized[i] = Utf8Sanitizer.sanitize(raws[i]);
+                if (rawMin == null || raws[i].compareTo(rawMin) < 0) {
+                    rawMin = raws[i];
+                }
+                if (rawMax == null || raws[i].compareTo(rawMax) > 0) {
+                    rawMax = raws[i];
+                }
+            }
+            // Optionally loosen rawMin (truncate prefix) / rawMax (increment byte), mirroring Parquet truncated stats.
+            BytesRef statMin = rawMin;
+            if (rarely() && rawMin.length > 0) {
+                statMin = new BytesRef(rawMin.bytes, rawMin.offset, randomIntBetween(0, rawMin.length));
+            }
+            BytesRef statMax = rawMax;
+            if (rarely() && rawMax.length > 0) {
+                int len = randomIntBetween(1, rawMax.length);
+                byte[] up = Arrays.copyOfRange(rawMax.bytes, rawMax.offset, rawMax.offset + len);
+                if ((up[len - 1] & 0xFF) < 0xFF) {
+                    up[len - 1] = (byte) ((up[len - 1] & 0xFF) + 1);
+                    statMax = new BytesRef(up);
+                }
+            }
+            for (int t = 0; t < 8; t++) {
+                BytesRef bound = new BytesRef(randomEdgeBytes(interesting, randomIntBetween(0, 8)));
+                if (randomBoolean()) {
+                    bound = Utf8Sanitizer.sanitize(bound);
+                }
+                if (statMin.compareTo(bound) > 0 && Utf8Sanitizer.isSafeForRawStatsPruning(statMin, bound, true)) {
+                    for (BytesRef s : sanitized) {
+                        assertTrue("ASC false prune: statMin=" + statMin + " bound=" + bound + " sanitized=" + s, s.compareTo(bound) > 0);
+                    }
+                }
+                if (statMax.compareTo(bound) < 0 && Utf8Sanitizer.isSafeForRawStatsPruning(statMax, bound, false)) {
+                    for (BytesRef s : sanitized) {
+                        assertTrue("DESC false prune: statMax=" + statMax + " bound=" + bound + " sanitized=" + s, s.compareTo(bound) < 0);
+                    }
+                }
+            }
+        }
+    }
+
+    private byte[] randomEdgeBytes(int[] alphabet, int len) {
+        byte[] out = new byte[len];
+        for (int i = 0; i < len; i++) {
+            out[i] = randomBoolean() ? (byte) alphabet[randomIntBetween(0, alphabet.length - 1)] : (byte) randomIntBetween(0, 255);
+        }
+        return out;
+    }
 }

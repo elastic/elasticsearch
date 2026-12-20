@@ -9,6 +9,7 @@ package org.elasticsearch.xpack.esql.datasources.spi;
 
 import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.compute.data.ElementType;
+import org.elasticsearch.compute.data.Utf8Sanitizer;
 import org.elasticsearch.compute.operator.topn.SharedMinCompetitive;
 import org.elasticsearch.compute.operator.topn.SharedNumericThreshold;
 import org.elasticsearch.core.Nullable;
@@ -232,7 +233,10 @@ public final class DynamicThreshold implements Releasable {
         if (bound == null) {
             return false;
         }
-        return ascending ? rangeMin.compareTo(bound) > 0 : rangeMax.compareTo(bound) < 0;
+        if (ascending) {
+            return rangeMin.compareTo(bound) > 0 && Utf8Sanitizer.isSafeForRawStatsPruning(rangeMin, bound, true);
+        }
+        return rangeMax.compareTo(bound) < 0 && Utf8Sanitizer.isSafeForRawStatsPruning(rangeMax, bound, false);
     }
 
     public boolean dominates(BytesRef rangeMin, BytesRef rangeMax, long nullCount) {
@@ -249,7 +253,27 @@ public final class DynamicThreshold implements Releasable {
         if (bound == null) {
             return false;
         }
-        return ascending ? rangeMin.compareTo(bound) > 0 : rangeMax.compareTo(bound) < 0;
+        if (ascending) {
+            return rangeMin.compareTo(bound) > 0 && Utf8Sanitizer.isSafeForRawStatsPruning(rangeMin, bound, true);
+        }
+        return rangeMax.compareTo(bound) < 0 && Utf8Sanitizer.isSafeForRawStatsPruning(rangeMax, bound, false);
+    }
+
+    /**
+     * Whether an already-decoded, well-formed {@code BYTES_REF} constant (such as a partition
+     * value) is strictly dominated by the current competitive bound, without the raw-bytes UTF-8
+     * sanitization guard required for footer/page statistics.
+     */
+    public boolean dominatesExact(BytesRef value) {
+        requireBytes();
+        if (bytesChannel.noFurtherCandidates()) {
+            return true;
+        }
+        BytesRef bound = bytesChannel.minCompetitiveValue();
+        if (bound == null) {
+            return false;
+        }
+        return ascending ? value.compareTo(bound) > 0 : value.compareTo(bound) < 0;
     }
 
     public boolean dominatesNulls(long nullCount) {

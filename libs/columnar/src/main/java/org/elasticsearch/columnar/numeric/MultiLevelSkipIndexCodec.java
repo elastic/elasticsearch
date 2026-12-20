@@ -169,8 +169,8 @@ public final class MultiLevelSkipIndexCodec implements SkipIndexCodec {
 
     /**
      * Intervals on the block windows, decided once a window is over: a window holding at least half an interval's
-     * documents gives an interval per slice, sparser windows share a run until it holds that many, and full windows of
-     * one constant value share a run.
+     * documents gives an interval per slice, sparser windows share a run until it holds that many, and dense windows of
+     * one constant value that are full or hold that many share a run.
      */
     private static final class WindowWriter extends IntervalWriter {
         private final BlockWindows windows;
@@ -218,7 +218,9 @@ public final class MultiLevelSkipIndexCodec implements SkipIndexCodec {
                 return;
             }
             final SkipAccumulator whole = SkipAccumulator.merge(slices, 0, slices.size());
-            if (whole.docCount == windows.size() && whole.multiValued == false && whole.minValue == whole.maxValue) {
+            final boolean dense = whole.docCount == whole.maxDocID - whole.minDocID + 1
+                && (whole.docCount == windows.size() || whole.docCount >= INTERVAL_SIZE / 2);
+            if (dense && whole.multiValued == false && whole.minValue == whole.maxValue) {
                 if (run == null || constantRun == false || run.minValue != whole.minValue || run.maxDocID + 1 != whole.minDocID) {
                     closeRun();
                     run = whole;

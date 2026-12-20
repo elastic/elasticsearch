@@ -16,10 +16,12 @@ import org.apache.lucene.store.IOContext;
 import org.apache.lucene.store.IndexInput;
 import org.apache.lucene.store.IndexOutput;
 import org.elasticsearch.columnar.substrate.BlockWindows;
+import org.elasticsearch.core.CheckedConsumer;
 import org.elasticsearch.test.ESTestCase;
 
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
@@ -56,10 +58,29 @@ public class SkipIndexWindowTests extends ESTestCase {
             }
         }
 
+        withSkipper(values, windowSize, skipper -> assertIntervalsFollowWindows(skipper, doc -> values[doc] != null, maxDoc, windowSize));
+        withSkipper(values, windowSize, skipper -> assertBounds(skipper, values));
+    }
+
+    public void testADenseConstantColumnIsOneInterval() throws IOException {
+        final int windowSize = 1 << randomIntBetween(12, 16);
+        // Its last window is full, or holds at least half an interval.
+        final int maxDoc = between(1, 4) * windowSize - between(0, windowSize - MultiLevelSkipIndexCodec.INTERVAL_SIZE / 2);
+        final long[][] values = new long[maxDoc][];
+        Arrays.fill(values, new long[] { randomLong() });
+        withSkipper(values, windowSize, skipper -> {
+            skipper.advance(0);
+            assertEquals(0, skipper.minDocID(0));
+            assertEquals(maxDoc - 1, skipper.maxDocID(0));
+        });
+    }
+
+    /** Writes the skip index of {@code values} on windows of {@code windowSize} documents, and reads it back. */
+    private void withSkipper(long[][] values, int windowSize, CheckedConsumer<DocValuesSkipper, IOException> check) throws IOException {
         try (Directory dir = newDirectory()) {
             final SkipIndexCodec codec = SkipIndexCodec.forId(SkipIndexCodec.MULTI_LEVEL_ID);
             final SkipIndexCodec.Writer writer = codec.writer(BlockWindows.of(windowSize));
-            for (int doc = 0; doc < maxDoc; doc++) {
+            for (int doc = 0; doc < values.length; doc++) {
                 if (values[doc] != null) {
                     writer.startDoc(doc, values[doc].length);
                     for (long value : values[doc]) {
@@ -72,8 +93,7 @@ public class SkipIndexWindowTests extends ESTestCase {
                 meta = writer.finish(out);
             }
             try (IndexInput in = dir.openInput("skip", IOContext.DEFAULT)) {
-                assertIntervalsFollowWindows(codec.reader(meta, in), doc -> values[doc] != null, maxDoc, windowSize);
-                assertBounds(codec.reader(meta, in), values);
+                check.accept(codec.reader(meta, in));
             }
         }
     }

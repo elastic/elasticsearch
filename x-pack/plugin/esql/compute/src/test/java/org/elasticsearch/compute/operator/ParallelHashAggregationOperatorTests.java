@@ -7,6 +7,7 @@
 
 package org.elasticsearch.compute.operator;
 
+import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.action.support.PlainActionFuture;
 import org.elasticsearch.common.breaker.CircuitBreakingException;
 import org.elasticsearch.common.settings.Settings;
@@ -14,9 +15,14 @@ import org.elasticsearch.common.util.concurrent.EsExecutors;
 import org.elasticsearch.compute.aggregation.AggregatorMode;
 import org.elasticsearch.compute.aggregation.GroupingAggregator;
 import org.elasticsearch.compute.aggregation.SumIntAggregatorFunctionSupplier;
+import org.elasticsearch.compute.aggregation.ValuesLongAggregatorFunctionSupplier;
 import org.elasticsearch.compute.aggregation.blockhash.BlockHash;
+import org.elasticsearch.compute.aggregation.blockhash.PartitionedBlockHash;
 import org.elasticsearch.compute.data.Block;
 import org.elasticsearch.compute.data.BlockFactory;
+import org.elasticsearch.compute.data.BlockUtils;
+import org.elasticsearch.compute.data.BooleanBlock;
+import org.elasticsearch.compute.data.BytesRefBlock;
 import org.elasticsearch.compute.data.ElementType;
 import org.elasticsearch.compute.data.IntBlock;
 import org.elasticsearch.compute.data.LongBlock;
@@ -38,8 +44,10 @@ import org.junit.Before;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executor;
 import java.util.concurrent.atomic.AtomicLong;
@@ -72,6 +80,279 @@ public class ParallelHashAggregationOperatorTests extends ComputeTestCase {
         var driverContext = new DriverContext(blockFactory.bigArrays(), blockFactory, null);
         driverContexts.add(driverContext);
         return driverContext;
+    }
+
+    public void testLowCardinalityFinalValuesPromotesViaStateBytes() {
+        assumeTrue("partitioned block hashes are not supported on this platform", PartitionedBlockHash.supportPartitioning());
+        DriverContext ctx = driverContext();
+        BlockFactory bf = ctx.blockFactory();
+        int numKeys = 16; // Far below partitionKeysThreshold
+        int valuesPerKey = 1_000;
+        List<Page> pages = new ArrayList<>();
+        Map<Integer, Set<Long>> expected = new HashMap<>();
+        boolean handedOff = false;
+        try {
+            for (int round = 0; round < 2; round++) {
+                try (
+                    IntBlock.Builder keys = bf.newIntBlockBuilder(numKeys);
+                    LongBlock.Builder vals = bf.newLongBlockBuilder(numKeys * valuesPerKey)
+                ) {
+                    for (int k = 0; k < numKeys; k++) {
+                        keys.appendInt(k);
+                        vals.beginPositionEntry();
+                        Set<Long> set = expected.computeIfAbsent(k, ignored -> new HashSet<>());
+                        for (int i = 0; i < valuesPerKey; i++) {
+                            long v = round * 1_000L + i + k * 10_000L;
+                            vals.appendLong(v);
+                            set.add(v);
+                        }
+                        vals.endPositionEntry();
+                    }
+                    pages.add(new Page(keys.build(), vals.build()));
+                }
+            }
+
+            List<GroupingAggregator.Factory> aggs = List.of(new GroupingAggregator.Factory() {
+                @Override
+                public GroupingAggregator apply(DriverContext dc) {
+                    return new GroupingAggregator(
+                        new ValuesLongAggregatorFunctionSupplier().groupingAggregator(dc, List.of(1)),
+                        AggregatorMode.FINAL
+                    );
+                }
+
+                @Override
+                public String describe() {
+                    return "values_long_final";
+                }
+            });
+            var groupSpecs = List.of(new BlockHash.GroupSpec(0, ElementType.INT));
+            Function<DriverContext, BlockHash> hashSupplier = dc -> BlockHash.build(groupSpecs, dc.blockFactory(), 128, false);
+            // 1 MiB threshold -> FINAL state trigger is 128 KiB, while ValuesLong state (~576 KiB) stays below 1 MiB
+            // and IntBlockHash key bytes for 16 keys are < 1 KiB.
+            long threshold = 1024L * 1024L;
+            var parallelConfig = new HashAggregationOperator.ParallelConfig(
+                randomWorkerExecutor(),
+                4,
+                8,
+                HashAggregationOperator.DEFAULT_PARTITIONING_NUM_KEYS_THRESHOLD,
+                threshold
+            );
+
+            DriverContext promoteCtx = driverContext();
+            HashAggregationOperator op = new HashAggregationOperator(
+                AggregatorMode.FINAL,
+                aggs,
+                hashSupplier,
+                HashAggregationOperator.DEFAULT_PARTIAL_EMIT_KEYS_THRESHOLD,
+                HashAggregationOperator.DEFAULT_PARTIAL_EMIT_UNIQUENESS_THRESHOLD,
+                1024,
+                null,
+                promoteCtx,
+                parallelConfig,
+                false
+            );
+            Operator promoted = op;
+            handedOff = true;
+            int consumed = 0;
+            try {
+                for (Page p : pages) {
+                    consumed++;
+                    op.addInput(p);
+                }
+                long stateBytes = op.estimatedAggregatorStateBytesForPartitioning();
+                assertTrue("expected stateBytes >= threshold/8, got " + stateBytes, stateBytes >= threshold / 8);
+                assertTrue("expected stateBytes < threshold, got " + stateBytes, stateBytes < threshold);
+                assertFalse(
+                    "total bytes must stay below unscaled partitioningMemoryThreshold so the FINAL state trigger is exercised",
+                    op.partitioningThresholdReached()
+                );
+                promoted = op.tryPromote(promoteCtx);
+                assertTrue(
+                    "expected promotion to ParallelHashAggregationOperator, got " + promoted,
+                    promoted instanceof ParallelHashAggregationOperator
+                );
+                promoted.finish();
+                Map<Integer, Set<Long>> actual = new HashMap<>();
+                while (promoted.isFinished() == false) {
+                    Page out = promoted.getOutput();
+                    if (out == null) {
+                        if (promoted.isFinished()) {
+                            break;
+                        }
+                        try {
+                            Thread.sleep(1L);
+                        } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                            throw new RuntimeException(e);
+                        }
+                        continue;
+                    }
+                    try (out) {
+                        IntBlock keyBlock = out.getBlock(0);
+                        Block valBlock = out.getBlock(1);
+                        for (int r = 0; r < out.getPositionCount(); r++) {
+                            int k = keyBlock.getInt(r);
+                            Object v = BlockUtils.toJavaObject(valBlock, r);
+                            Set<Long> set = new HashSet<>();
+                            if (v instanceof List<?> list) {
+                                for (Object item : list) {
+                                    set.add((Long) item);
+                                }
+                            } else if (v != null) {
+                                set.add((Long) v);
+                            }
+                            actual.put(k, set);
+                        }
+                    }
+                }
+                assertEquals(expected, actual);
+            } finally {
+                if (promoted != op) {
+                    Releasables.close(promoted);
+                } else {
+                    Releasables.close(op);
+                }
+                if (consumed < pages.size()) {
+                    Releasables.close(pages.subList(consumed, pages.size()));
+                }
+            }
+        } finally {
+            if (handedOff == false) {
+                Releasables.close(pages);
+            }
+        }
+    }
+
+    public void testKeyOnlyFinalSumDoesNotPromoteBelowThreshold() {
+        assumeTrue("partitioned block hashes are not supported on this platform", PartitionedBlockHash.supportPartitioning());
+        long threshold = 1024L * 1024L;
+        int numKeys = 16;
+        int keyLen = 20 * 1024; // ~320 KiB total: strictly between threshold/8 (128 KiB) and threshold (1 MiB)
+        DriverContext ctx = driverContext();
+        BlockFactory bf = ctx.blockFactory();
+        var groupSpecs = List.of(new BlockHash.GroupSpec(0, ElementType.BYTES_REF));
+        Function<DriverContext, BlockHash> hashSupplier = dc -> BlockHash.build(groupSpecs, dc.blockFactory(), 128, false);
+        List<GroupingAggregator.Factory> aggs = List.of(new GroupingAggregator.Factory() {
+            @Override
+            public GroupingAggregator apply(DriverContext dc) {
+                return new GroupingAggregator(
+                    new SumIntAggregatorFunctionSupplier().groupingAggregator(dc, List.of(1, 2)),
+                    AggregatorMode.FINAL
+                );
+            }
+
+            @Override
+            public String describe() {
+                return "sum_int_final";
+            }
+        });
+        var parallelConfig = new HashAggregationOperator.ParallelConfig(
+            randomWorkerExecutor(),
+            4,
+            8,
+            HashAggregationOperator.DEFAULT_PARTITIONING_NUM_KEYS_THRESHOLD,
+            threshold
+        );
+        try (
+            HashAggregationOperator op = new HashAggregationOperator(
+                AggregatorMode.FINAL,
+                aggs,
+                hashSupplier,
+                HashAggregationOperator.DEFAULT_PARTIAL_EMIT_KEYS_THRESHOLD,
+                HashAggregationOperator.DEFAULT_PARTIAL_EMIT_UNIQUENESS_THRESHOLD,
+                1024,
+                null,
+                ctx,
+                parallelConfig,
+                false
+            )
+        ) {
+            try (
+                BytesRefBlock.Builder keys = bf.newBytesRefBlockBuilder(numKeys);
+                LongBlock.Builder sums = bf.newLongBlockBuilder(numKeys);
+                BooleanBlock.Builder seen = bf.newBooleanBlockBuilder(numKeys)
+            ) {
+                byte[] buf = new byte[keyLen];
+                for (int k = 0; k < numKeys; k++) {
+                    buf[0] = (byte) k;
+                    keys.appendBytesRef(new BytesRef(buf));
+                    sums.appendLong(k);
+                    seen.appendBoolean(true);
+                }
+                op.addInput(new Page(keys.build(), sums.build(), seen.build()));
+            }
+            long keyBytes = ((PartitionedBlockHash) op.blockHash).estimatedBytesForPartitioning();
+            assertEquals(0L, op.estimatedAggregatorStateBytesForPartitioning());
+            assertTrue("expected keyBytes >= threshold/8, got " + keyBytes, keyBytes >= threshold / 8);
+            assertTrue("expected keyBytes < threshold, got " + keyBytes, keyBytes < threshold);
+            assertSame(op, op.tryPromote(ctx));
+        }
+    }
+
+    public void testTinyFinalValuesDoesNotPromoteBelowScaledThreshold() {
+        assumeTrue("partitioned block hashes are not supported on this platform", PartitionedBlockHash.supportPartitioning());
+        long threshold = 1024L * 1024L;
+        int numKeys = 8;
+        int valuesPerKey = 4;
+        DriverContext ctx = driverContext();
+        BlockFactory bf = ctx.blockFactory();
+        var groupSpecs = List.of(new BlockHash.GroupSpec(0, ElementType.INT));
+        Function<DriverContext, BlockHash> hashSupplier = dc -> BlockHash.build(groupSpecs, dc.blockFactory(), 128, false);
+        List<GroupingAggregator.Factory> aggs = List.of(new GroupingAggregator.Factory() {
+            @Override
+            public GroupingAggregator apply(DriverContext dc) {
+                return new GroupingAggregator(
+                    new ValuesLongAggregatorFunctionSupplier().groupingAggregator(dc, List.of(1)),
+                    AggregatorMode.FINAL
+                );
+            }
+
+            @Override
+            public String describe() {
+                return "values_long_final";
+            }
+        });
+        var parallelConfig = new HashAggregationOperator.ParallelConfig(
+            randomWorkerExecutor(),
+            4,
+            8,
+            HashAggregationOperator.DEFAULT_PARTITIONING_NUM_KEYS_THRESHOLD,
+            threshold
+        );
+        try (
+            HashAggregationOperator op = new HashAggregationOperator(
+                AggregatorMode.FINAL,
+                aggs,
+                hashSupplier,
+                HashAggregationOperator.DEFAULT_PARTIAL_EMIT_KEYS_THRESHOLD,
+                HashAggregationOperator.DEFAULT_PARTIAL_EMIT_UNIQUENESS_THRESHOLD,
+                1024,
+                null,
+                ctx,
+                parallelConfig,
+                false
+            )
+        ) {
+            try (
+                IntBlock.Builder keys = bf.newIntBlockBuilder(numKeys);
+                LongBlock.Builder vals = bf.newLongBlockBuilder(numKeys * valuesPerKey)
+            ) {
+                for (int k = 0; k < numKeys; k++) {
+                    keys.appendInt(k);
+                    vals.beginPositionEntry();
+                    for (int i = 0; i < valuesPerKey; i++) {
+                        vals.appendLong(k * 100L + i);
+                    }
+                    vals.endPositionEntry();
+                }
+                op.addInput(new Page(keys.build(), vals.build()));
+            }
+            long stateBytes = op.estimatedAggregatorStateBytesForPartitioning();
+            assertTrue("expected stateBytes < threshold/8, got " + stateBytes, stateBytes < threshold / 8);
+            assertFalse(op.partitioningThresholdReached());
+            assertSame(op, op.tryPromote(ctx));
+        }
     }
 
     public void testSmall() {

@@ -492,7 +492,7 @@ public class HashAggregationOperator implements Operator {
     @Override
     public Operator tryPromote(DriverContext driverContext) {
         if (partitionedAggregationBlocks.isEmpty() == false
-            || (supportPartitioning && aggregatorMode.isOutputPartial() == false && partitioningThresholdReached())) {
+            || (supportPartitioning && aggregatorMode.isOutputPartial() == false && shouldPromoteToParallel())) {
             var parallelOp = new ParallelHashAggregationOperator(parallelConfig, this);
             Releasables.close(this);
             return parallelOp;
@@ -798,17 +798,36 @@ public class HashAggregationOperator implements Operator {
         return new GroupingAggregatorEvaluationContext(driverContext);
     }
 
+    private boolean shouldPromoteToParallel() {
+        return partitioningThresholdReached() || finalStatePromotionThresholdReached();
+    }
+
+    private boolean finalStatePromotionThresholdReached() {
+        if (aggregatorMode.isInputPartial() == false || aggregatorMode.isOutputPartial() || partitioningMemoryThreshold == Long.MAX_VALUE) {
+            return false;
+        }
+        return estimatedAggregatorStateBytesForPartitioning() >= Math.max(1L, partitioningMemoryThreshold / 8);
+    }
+
     boolean partitioningThresholdReached() {
         return blockHash.numKeys() >= partitioningRowThreshold || estimatedBytesForPartitioning() >= partitioningMemoryThreshold;
     }
 
     private long estimatedBytesForPartitioning() {
         if (blockHash instanceof PartitionedBlockHash partitioned) {
-            return partitioned.estimatedBytesForPartitioning();
+            return partitioned.estimatedBytesForPartitioning() + estimatedAggregatorStateBytesForPartitioning();
         } else {
             assert false : "expected a partitioned block hash; got " + blockHash;
             return -1;
         }
+    }
+
+    long estimatedAggregatorStateBytesForPartitioning() {
+        long bytes = 0;
+        for (GroupingAggregator aggregator : aggregators) {
+            bytes += aggregator.aggregatorFunction().estimatedStateBytesForPartitioning();
+        }
+        return bytes;
     }
 
     @Override

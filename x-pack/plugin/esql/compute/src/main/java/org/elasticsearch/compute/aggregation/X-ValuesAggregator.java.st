@@ -10,6 +10,7 @@ package org.elasticsearch.compute.aggregation;
 // begin generated imports
 import org.apache.lucene.util.BytesRef;
 import org.apache.lucene.util.RamUsageEstimator;
+import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.util.BigArrays;
 import org.elasticsearch.common.util.BitArray;
 import org.elasticsearch.common.util.BytesRefHash;
@@ -40,7 +41,7 @@ import org.elasticsearch.core.Releasables;
  * of this file.
  */
 @Aggregator({ @IntermediateState(name = "values", type = "$TYPE$_BLOCK") })
-@GroupingAggregator
+@GroupingAggregator(supportsPartitioning = true)
 class Values$Type$Aggregator {
     public static SingleState initSingle(BigArrays bigArrays) {
         return new SingleState(bigArrays);
@@ -134,6 +135,69 @@ $endif$
         GroupingAggregatorEvaluationContext ctx
     ) {
         return state.prepareForEmitting(ctx.blockFactory(), selected);
+    }
+
+    public static long estimatedStateBytesForPartitioning(GroupingState state) {
+        return state.estimatedStateBytesForPartitioning();
+    }
+
+    public static void combinePartition(
+        GroupingState state,
+        GroupingAggregatorFunction.PartitionedState source,
+        int partition,
+        boolean appendOnly,
+        int[] dstIds,
+        int length
+    ) {
+        if (length == 0) {
+            return;
+        }
+$if(long||double)$
+        ValuesPartitionedState.LongState partitioned = (ValuesPartitionedState.LongState) source;
+        int[] offsets = partitioned.offsets[partition];
+        long[] vals = partitioned.values[partition];
+        if (offsets == null || vals == null) {
+            return;
+        }
+        for (int i = 0; i < length; i++) {
+            int start = offsets[i];
+            int end = offsets[i + 1];
+            if (start == end) {
+                continue;
+            }
+            int dstId = dstIds[i];
+            for (int v = start; v < end; v++) {
+                state.addValue(dstId, $if(double)$Double.longBitsToDouble(vals[v])$else$vals[v]$endif$);
+            }
+        }
+$else$
+        ValuesPartitionedState.IntState partitioned = (ValuesPartitionedState.IntState) source;
+        int[] offsets = partitioned.offsets[partition];
+        int[] vals = partitioned.values[partition];
+        if (offsets == null || vals == null) {
+            return;
+        }
+$if(BytesRef)$
+        BytesRef scratch = new BytesRef();
+$endif$
+        for (int i = 0; i < length; i++) {
+            int start = offsets[i];
+            int end = offsets[i + 1];
+            if (start == end) {
+                continue;
+            }
+            int dstId = dstIds[i];
+            for (int v = start; v < end; v++) {
+$if(BytesRef)$
+                state.addValue(dstId, partitioned.sharedDict.get(vals[v], scratch));
+$elseif(float)$
+                state.addValue(dstId, Float.intBitsToFloat(vals[v]));
+$else$
+                state.addValue(dstId, vals[v]);
+$endif$
+            }
+        }
+$endif$
     }
 
     public static class SingleState implements AggregatorState {
@@ -443,6 +507,59 @@ $if(BytesRef)$
             }
         }
 $endif$
+
+        void ensureCapacity(int size) {
+            if (size > firstValues.size()) {
+                firstValues = blockFactory.bigArrays().grow(firstValues, size);
+            }
+        }
+
+        long estimatedStateBytesForPartitioning() {
+            long total = firstValues != null ? firstValues.ramBytesUsed() : 0L;
+            if (nextValues != null) {
+                total += nextValues.ramBytesUsed();
+            }
+$if(BytesRef)$
+            if (bytes != null) {
+                total += bytes.ramBytesUsed();
+            }
+$else$
+            if (seen != null) {
+                total += seen.ramBytesUsed();
+            }
+$endif$
+            return total;
+        }
+
+        GroupingAggregatorFunction.PartitionSplitter createPartitioningSplitter(CircuitBreaker breaker) {
+$if(long||double)$
+            return ValuesPartitionedState.newLongSplitter(
+                breaker,
+                nextValues,
+                maxGroupId,
+                g -> g <= maxGroupId && hasValue(g),
+                g -> $if(double)$Double.doubleToLongBits(firstValues.get(g))$else$firstValues.get(g)$endif$
+            );
+$elseif(BytesRef)$
+            return ValuesPartitionedState.newIntSplitter(
+                breaker,
+                nextValues,
+                Math.toIntExact(firstValues.size()) - 1,
+                bytes.getBytesRefs(),
+                g -> g < firstValues.size() && firstValues.get(g) > 0,
+                g -> firstValues.get(g) - 1
+            );
+$else$
+            return ValuesPartitionedState.newIntSplitter(
+                breaker,
+                nextValues,
+                maxGroupId,
+                null,
+                g -> g <= maxGroupId && hasValue(g),
+                g -> $if(float)$Float.floatToIntBits(firstValues.get(g))$else$firstValues.get(g)$endif$
+            );
+$endif$
+        }
 
         @Override
         public void close() {

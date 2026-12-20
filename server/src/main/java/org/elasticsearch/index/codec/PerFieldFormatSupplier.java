@@ -21,6 +21,7 @@ import org.elasticsearch.columnar.numeric.NumericPipeline;
 import org.elasticsearch.columnar.numeric.NumericPipelineTemplate;
 import org.elasticsearch.columnar.string.StringColumnOptions;
 import org.elasticsearch.columnar.substrate.ChunkBounds;
+import org.elasticsearch.columnar.substrate.ChunkCodec;
 import org.elasticsearch.common.util.BigArrays;
 import org.elasticsearch.common.util.FeatureFlag;
 import org.elasticsearch.core.Nullable;
@@ -548,18 +549,19 @@ public class PerFieldFormatSupplier {
             if (writesIdBloomFilters(field)) {
                 // Ids are read one at a time: a lookup decodes and compares the whole chunk its filter lets through.
                 final StringColumnOptions.Sizes sizes = options.sizes();
-                return options.withSizes(
-                    new StringColumnOptions.Sizes(
-                        sizes.valuesPerBlock(),
-                        ID_PLAIN_CHUNKS,
-                        sizes.escapeChunks(),
-                        sizes.packedOrdinalBlockSize(),
-                        sizes.compressedOrdinalBlockSize(),
-                        sizes.escapeRankBlockSize(),
-                        sizes.slotCountsBlockSize(),
-                        sizes.lengthBlockSize()
-                    )
-                );
+                return options.withChunkCodec(ChunkCodec.DELTA_ZSTD)
+                    .withSizes(
+                        new StringColumnOptions.Sizes(
+                            sizes.valuesPerBlock(),
+                            ID_PLAIN_CHUNKS,
+                            sizes.escapeChunks(),
+                            sizes.packedOrdinalBlockSize(),
+                            sizes.compressedOrdinalBlockSize(),
+                            sizes.escapeRankBlockSize(),
+                            sizes.slotCountsBlockSize(),
+                            sizes.lengthBlockSize()
+                        )
+                    );
             }
             if (mapperService.getIndexSettings().getMode() != IndexMode.VECTORDB_COLUMNAR) {
                 return options;

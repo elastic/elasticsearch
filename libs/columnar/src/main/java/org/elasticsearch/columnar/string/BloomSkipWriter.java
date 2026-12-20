@@ -152,8 +152,14 @@ final class BloomSkipWriter implements PlainSkipKind.Writer {
             }
             flush();
             flushGroup();
-            if (intervals != null && intervals.worthwhile(filtersLength + groupsLength + segment.filterBytes())) {
-                return intervals.finish(skipIndex);
+            if (intervals != null) {
+                final StringColumnMetadata.Plain.Skipper skipper = intervals.finishIfWorthwhile(
+                    filtersLength + groupsLength + segment.filterBytes(),
+                    skipIndex
+                );
+                if (skipper != null) {
+                    return skipper;
+                }
             }
             final IndexOutput groupsStaged = groupsOutput;
             groupsOutput = null;

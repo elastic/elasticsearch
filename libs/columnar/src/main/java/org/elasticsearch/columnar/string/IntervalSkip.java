@@ -21,12 +21,13 @@ import java.io.IOException;
  * none of whose intervals holds the term. It takes far less than a filter does, and it serves a column of runs only, so
  * the writer of {@link BloomSkip} builds both and keeps this one when it rules out well enough.
  *
- * <p>The region is a directory, a table of intervals, then their bounds. The directory has an entry for each chunk:
- * its first slot and its first document. The table has a row for each interval, in order of the lower bound: the entry
- * it bounds, the offset of its bounds, and the row with the highest upper bound among the rows up to and including
- * this one, which a search for the intervals that hold a term walks back by. A bound is stored as the length it shares
- * with the base, the first value of the column, then the bytes after. The base and two ints, its length and the
- * count of intervals, end the region.
+ * <p>The region is a directory, a table of block offsets, the blocks, then the base. The directory has an entry for each
+ * chunk: its first slot and its first document. The intervals are sorted by lower bound and cut into blocks of
+ * {@link #BLOCK_ROWS}. A block opens with its first lower bound and the highest upper bound up to its end, which a search
+ * for the intervals that hold a term walks back by. Each row after that is its lower bound against the one before, its
+ * entry against the one before and its upper bound against its own lower bound. A bound is the length it shares with
+ * the one it is against, then the bytes after; the first lower bound is against the base, the first value of the column.
+ * The base and two ints, its length and the count of intervals, end the region.
  */
 final class IntervalSkip implements PlainSkipKind {
 
@@ -38,8 +39,11 @@ final class IntervalSkip implements PlainSkipKind {
     /** The first slot and the first document of an entry. */
     static final int ENTRY_BYTES = Long.BYTES + Integer.BYTES;
 
-    /** The entry, the offset of the bounds and the row of the highest upper bound. */
-    static final int ROW_BYTES = 3 * Integer.BYTES;
+    /** The rows in a block of the table. */
+    static final int BLOCK_ROWS = 16;
+
+    /** The offset of a block. */
+    static final int BLOCK_BYTES = Integer.BYTES;
 
     /** The base length and the count of intervals, which end the region. */
     static final int TRAILER_BYTES = 2 * Integer.BYTES;

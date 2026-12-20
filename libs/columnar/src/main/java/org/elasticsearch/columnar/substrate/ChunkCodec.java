@@ -44,6 +44,27 @@ public enum ChunkCodec {
         public ChunkDecompressor newDecompressor() {
             return new ZstdChunkCodec.Decompressor();
         }
+    },
+
+    /**
+     * Chunks of equal-width values are stored as the differences between neighbours, then Zstd-compressed.
+     * Chunks of other values, or of values it does not shrink, are plain Zstd.
+     */
+    DELTA_ZSTD((byte) 2) {
+        @Override
+        public ChunkCompressor newCompressor() {
+            return new DeltaZstdChunkCodec.Compressor(0);
+        }
+
+        @Override
+        public ChunkCompressor newCompressor(int valueWidth) {
+            return new DeltaZstdChunkCodec.Compressor(valueWidth);
+        }
+
+        @Override
+        public ChunkDecompressor newDecompressor() {
+            return new DeltaZstdChunkCodec.Decompressor();
+        }
     };
 
     private final byte id;
@@ -64,6 +85,11 @@ public enum ChunkCodec {
 
     /** A compressor for one writer; not shared between them. */
     public abstract ChunkCompressor newCompressor();
+
+    /** A compressor for one writer whose values all have {@code valueWidth} bytes, or {@code -1} when they do not. */
+    public ChunkCompressor newCompressor(int valueWidth) {
+        return newCompressor();
+    }
 
     /** A decompressor for one reader; not shared between them. */
     public abstract ChunkDecompressor newDecompressor();

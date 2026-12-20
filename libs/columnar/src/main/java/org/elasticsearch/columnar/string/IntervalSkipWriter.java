@@ -9,59 +9,70 @@
 package org.elasticsearch.columnar.string;
 
 import org.apache.lucene.store.IndexOutput;
-import org.apache.lucene.util.ArrayUtil;
 import org.apache.lucene.util.BytesRef;
 import org.apache.lucene.util.BytesRefArray;
 import org.apache.lucene.util.BytesRefBuilder;
 import org.apache.lucene.util.BytesRefIterator;
 import org.apache.lucene.util.Counter;
-import org.apache.lucene.util.IntroSorter;
 
 import java.io.IOException;
 import java.util.Arrays;
 
 /**
  * Collects the intervals of {@link IntervalSkip} while {@link BloomSkipWriter} takes the slots, and writes them when they
- * serve the column better than its filters do. An entry is cut into at most {@link #INTERVALS_PER_ENTRY} intervals at
- * the widest gaps between its sorted values. The values stay in memory, so a column of more intervals than
- * {@link #MAX_INTERVALS} gives them up.
+ * serve the column better than its filters do. An entry is cut into at least {@link #INTERVALS_PER_ENTRY} intervals at
+ * the widest gaps between its sorted values, and into more where values stand out from their run. It cuts the entries
+ * two ways, a lean one and a robust one, and keeps the leanest that rules out well enough. The values of an entry are
+ * sorted and measured once for both. The intervals stay in memory, so a column of more than {@link #MAX_INTERVALS} gives
+ * them up.
  */
 final class IntervalSkipWriter {
 
+    /** A gap of {@code typical - LEAN_MARGIN} shared bytes or fewer cuts an entry: only values far from their run get an interval. */
+    static final int LEAN_MARGIN = 2;
+
+    /** As {@link #LEAN_MARGIN}, cutting at more gaps, so an entry holding a few values from elsewhere keeps its run's interval short. */
+    static final int ROBUST_MARGIN = 1;
+
+    /** The intervals an entry is cut into at least, where no value stands out. */
     static final int INTERVALS_PER_ENTRY = 4;
+
+    /** The most an entry is cut into, where values from elsewhere stand out. */
+    static final int MAX_INTERVALS_PER_ENTRY = 32;
 
     static final int MAX_INTERVALS = 1 << 19;
 
     /** The most entries that hold a value, besides the one that does, that a value of the column may fall in on average. */
     static final double MAX_EXTRA_ENTRIES = 2.0;
 
-    private static final int SAMPLES = 512;
+    static final int SAMPLES = 512;
+
+    private static final int[] MARGINS = { LEAN_MARGIN, ROBUST_MARGIN };
+    private static final int SHARED_BUCKETS = 256;
 
     private final BytesRefBuilder last = new BytesRefBuilder();
+    private final BytesRefBuilder previous = new BytesRefBuilder();
     private final BytesRefBuilder base = new BytesRefBuilder();
     private final BytesRefArray pending = new BytesRefArray(Counter.newCounter());
     private final BytesRefArray sorted = new BytesRefArray(Counter.newCounter());
-    private final BytesRefBuilder first = new BytesRefBuilder();
-    private final BytesRefBuilder second = new BytesRefBuilder();
-    private final long[] topScores = new long[INTERVALS_PER_ENTRY - 1];
-    private final int[] topGaps = new int[INTERVALS_PER_ENTRY - 1];
-    private byte[] arena = new byte[1 << 12];
-    private int arenaLength;
-    private int[] lowerOffsets = new int[64];
-    private int[] lowerLengths = new int[64];
-    private int[] upperOffsets = new int[64];
-    private int[] upperLengths = new int[64];
-    private int[] intervalEntries = new int[64];
-    private int intervals;
-    private long[] entrySlots = new long[64];
-    private int[] entryDocs = new int[64];
-    private int entries;
+    private final BytesRefBuilder low = new BytesRefBuilder();
+    private final BytesRefBuilder high = new BytesRefBuilder();
+    private final int[] histogram = new int[SHARED_BUCKETS];
+    private final int[] topGaps = new int[MAX_INTERVALS_PER_ENTRY - 1];
+    private final long[] topScores = new long[MAX_INTERVALS_PER_ENTRY - 1];
+    private final IntervalSet[] sets = new IntervalSet[MARGINS.length];
+    private long[] scores = new long[64];
+    private final int[] cutAt = new int[MAX_INTERVALS_PER_ENTRY - 1];
     private boolean hasBase;
+    private boolean ascending = true;
+    private boolean descending = true;
     private boolean disabled;
-    private int[] order;
-    private int[] highest;
-    private int[] encodedOffsets;
-    private long encodedLength;
+
+    IntervalSkipWriter() {
+        for (int i = 0; i < sets.length; i++) {
+            sets[i] = new IntervalSet(base);
+        }
+    }
 
     /** Takes the value the next {@link #addLast} adds to the entry. */
     void setLast(BytesRef value) {
@@ -73,9 +84,20 @@ final class IntervalSkipWriter {
     }
 
     void addLast() {
-        if (disabled == false) {
-            pending.append(last.get());
+        if (disabled) {
+            return;
         }
+        final BytesRef value = last.get();
+        if (pending.size() > 0) {
+            final int order = value.compareTo(previous.get());
+            if (order < 0) {
+                ascending = false;
+            } else if (order > 0) {
+                descending = false;
+            }
+        }
+        pending.append(value);
+        previous.copyBytes(value);
     }
 
     /** Closes the entry that starts at {@code slot}, held by {@code doc}, and cuts its values into intervals. */
@@ -83,70 +105,142 @@ final class IntervalSkipWriter {
         if (disabled) {
             return;
         }
-        entrySlots = ArrayUtil.grow(entrySlots, entries + 1);
-        entryDocs = ArrayUtil.grow(entryDocs, entries + 1);
-        entrySlots[entries] = slot;
-        entryDocs[entries] = doc;
-        cut(entries);
-        entries++;
+        final int[] entry = new int[sets.length];
+        for (int i = 0; i < sets.length; i++) {
+            entry[i] = sets[i].beginEntry(slot, doc);
+        }
+        cut(entry);
         pending.clear();
-        if (intervals > MAX_INTERVALS) {
-            disabled = true;
-            release();
+        ascending = true;
+        descending = true;
+        disabled = true;
+        for (IntervalSet set : sets) {
+            set.endEntry();
+            disabled &= set.disabled();
         }
     }
 
-    private void release() {
-        arena = new byte[0];
-        lowerOffsets = lowerLengths = upperOffsets = upperLengths = intervalEntries = new int[0];
-        entrySlots = new long[0];
-        entryDocs = new int[0];
+    private void cut(int[] entry) {
+        sortDistinct();
+        final int count = sorted.size();
+        if (count == 0) {
+            return;
+        }
+        final int gaps = count - 1;
+        int[] cuts = new int[sets.length];
+        int most = 0;
+        if (gaps > 0) {
+            measure(gaps);
+            for (int i = 0; i < sets.length; i++) {
+                cuts[i] = cutsFor(MARGINS[i], gaps);
+                most = Math.max(most, cuts[i]);
+            }
+            select(gaps, most);
+        }
+        for (int i = 0; i < sets.length; i++) {
+            if (sets[i].disabled()) {
+                continue;
+            }
+            final int taken = cuts[i];
+            System.arraycopy(topGaps, 0, cutAt, 0, taken);
+            Arrays.sort(cutAt, 0, taken);
+            int start = 0;
+            for (int k = 0; k < taken; k++) {
+                sets[i].addInterval(entry[i], sorted.get(low, start), sorted.get(high, cutAt[k]));
+                start = cutAt[k] + 1;
+            }
+            sets[i].addInterval(entry[i], sorted.get(low, start), sorted.get(high, count - 1));
+        }
     }
 
-    private void cut(int entry) {
+    /** Fills {@link #sorted} with the distinct values of the entry in order; values that arrive in order are not sorted. */
+    private void sortDistinct() {
         sorted.clear();
-        final BytesRefIterator values = pending.iterator(BytesRef::compareTo);
+        final int size = pending.size();
         try {
-            BytesRef previous = null;
+            if (ascending || descending) {
+                for (int i = 0; i < size; i++) {
+                    final BytesRef value = pending.get(low, ascending ? i : size - 1 - i);
+                    if (sorted.size() == 0 || value.equals(sorted.get(high, sorted.size() - 1)) == false) {
+                        sorted.append(value);
+                    }
+                }
+                return;
+            }
+            final BytesRefIterator values = pending.iterator(BytesRef::compareTo);
             for (BytesRef value = values.next(); value != null; value = values.next()) {
-                if (previous == null || previous.equals(value) == false) {
+                if (sorted.size() == 0 || value.equals(sorted.get(high, sorted.size() - 1)) == false) {
                     sorted.append(value);
-                    previous = sorted.get(first, sorted.size() - 1);
                 }
             }
         } catch (IOException e) {
             throw new IllegalStateException("values held in memory cannot fail to read", e);
         }
-        final int count = sorted.size();
-        if (count == 0) {
-            return;
+    }
+
+    /** Scores the gaps between the sorted values and counts how many bytes each shares. */
+    private void measure(int gaps) {
+        if (scores.length < gaps) {
+            scores = new long[Math.max(gaps, scores.length * 2)];
         }
-        // The widest gaps, kept as the pairs of a few that beat the rest.
-        int kept = 0;
-        for (int i = 0; i + 1 < count; i++) {
-            final long score = gap(sorted.get(first, i), sorted.get(second, i + 1));
-            if (kept < topScores.length) {
-                topScores[kept] = score;
-                topGaps[kept++] = i;
-            } else {
-                int weakest = 0;
-                for (int k = 1; k < kept; k++) {
-                    if (topScores[k] < topScores[weakest]) {
-                        weakest = k;
-                    }
-                }
-                if (score > topScores[weakest]) {
-                    topScores[weakest] = score;
-                    topGaps[weakest] = i;
-                }
+        Arrays.fill(histogram, 0);
+        BytesRefBuilder lowerSpare = low;
+        BytesRefBuilder upperSpare = high;
+        BytesRef lower = sorted.get(lowerSpare, 0);
+        for (int i = 0; i < gaps; i++) {
+            final BytesRef upper = sorted.get(upperSpare, i + 1);
+            scores[i] = gap(lower, upper);
+            histogram[Math.min(sharedOf(scores[i]), SHARED_BUCKETS - 1)]++;
+            // The next pair starts at the value just read, which the spare it sits in keeps until the one after.
+            lower = upper;
+            final BytesRefBuilder swap = lowerSpare;
+            lowerSpare = upperSpare;
+            upperSpare = swap;
+        }
+    }
+
+    /**
+     * How many cuts an entry takes. The values of a run share most of their bytes with the next one. A gap that shares
+     * clearly less is a value from elsewhere, which an interval of its own keeps from stretching the run's interval over
+     * the ids between.
+     */
+    private int cutsFor(int margin, int gaps) {
+        // The median of the bytes shared, counting from the most.
+        int seen = 0;
+        int typical = 0;
+        for (int shared = SHARED_BUCKETS - 1; shared >= 0; shared--) {
+            seen += histogram[shared];
+            if (seen > gaps / 2) {
+                typical = shared;
+                break;
             }
         }
-        Arrays.sort(topGaps, 0, kept);
-        int start = 0;
-        for (int k = 0; k <= kept; k++) {
-            final int end = k < kept ? topGaps[k] : count - 1;
-            addInterval(entry, sorted.get(first, start), sorted.get(second, end));
-            start = end + 1;
+        int wide = 0;
+        for (int shared = 0; shared < typical - margin; shared++) {
+            wide += histogram[shared];
+        }
+        return Math.min(gaps, Math.min(MAX_INTERVALS_PER_ENTRY - 1, Math.max(INTERVALS_PER_ENTRY - 1, wide)));
+    }
+
+    /** Keeps in {@link #topGaps} the {@code k} widest gaps, the widest first and the earlier one where two are as wide. */
+    private void select(int gaps, int k) {
+        int kept = 0;
+        for (int i = 0; i < gaps; i++) {
+            final long score = scores[i];
+            if (kept == k && score <= topScores[k - 1]) {
+                continue;
+            }
+            int at = Math.min(kept, k - 1);
+            while (at > 0 && topScores[at - 1] < score) {
+                topScores[at] = topScores[at - 1];
+                topGaps[at] = topGaps[at - 1];
+                at--;
+            }
+            topScores[at] = score;
+            topGaps[at] = i;
+            if (kept < k) {
+                kept++;
+            }
         }
     }
 
@@ -169,232 +263,24 @@ final class IntervalSkipWriter {
         return ((long) (Integer.MAX_VALUE - shared) << 17) | (step * 512L + next + 255);
     }
 
+    private static int sharedOf(long score) {
+        return (int) (Integer.MAX_VALUE - (score >>> 17));
+    }
+
     private static int byteAt(BytesRef value, int index) {
         return index < value.length ? value.bytes[value.offset + index] & 0xff : 0;
     }
 
-    private void addInterval(int entry, BytesRef lower, BytesRef upper) {
-        if (intervals == lowerOffsets.length) {
-            final int size = intervals + (intervals >> 1);
-            lowerOffsets = Arrays.copyOf(lowerOffsets, size);
-            lowerLengths = Arrays.copyOf(lowerLengths, size);
-            upperOffsets = Arrays.copyOf(upperOffsets, size);
-            upperLengths = Arrays.copyOf(upperLengths, size);
-            intervalEntries = Arrays.copyOf(intervalEntries, size);
-        }
-        arena = ArrayUtil.grow(arena, arenaLength + lower.length + upper.length);
-        System.arraycopy(lower.bytes, lower.offset, arena, arenaLength, lower.length);
-        lowerOffsets[intervals] = arenaLength;
-        lowerLengths[intervals] = lower.length;
-        arenaLength += lower.length;
-        System.arraycopy(upper.bytes, upper.offset, arena, arenaLength, upper.length);
-        upperOffsets[intervals] = arenaLength;
-        upperLengths[intervals] = upper.length;
-        arenaLength += upper.length;
-        intervalEntries[intervals++] = entry;
-    }
-
     /**
-     * Whether the intervals rule out well and take fewer bytes than {@code filterBytes}, the filters of the column. How well
-     * is the entries besides its own that a value of the column falls in, which is each one a chunk to read in vain.
+     * Writes the leanest intervals that rule out well and take fewer bytes than {@code filterBytes}, the filters of the
+     * column, and returns where they are; null where none do, and nothing was written.
      */
-    boolean worthwhile(long filterBytes) {
-        if (disabled || intervals == 0) {
-            return false;
-        }
-        prepare();
-        final long bytes = (long) entries * IntervalSkip.ENTRY_BYTES + (long) intervals * IntervalSkip.ROW_BYTES + encodedLength + base
-            .length() + IntervalSkip.TRAILER_BYTES;
-        if (bytes >= filterBytes) {
-            return false;
-        }
-        final int samples = Math.min(SAMPLES, intervals);
-        long extra = 0;
-        for (int s = 0; s < samples; s++) {
-            final int row = (int) ((long) s * intervals / samples);
-            final int interval = order[row];
-            extra += covering(arena, lowerOffsets[interval], lowerLengths[interval]) - 1;
-        }
-        return (double) extra / samples <= MAX_EXTRA_ENTRIES;
-    }
-
-    /** Orders the intervals by lower bound and works out how they are written. */
-    private void prepare() {
-        if (order != null) {
-            return;
-        }
-        final int[] rows = new int[intervals];
-        for (int i = 0; i < intervals; i++) {
-            rows[i] = i;
-        }
-        new IntroSorter() {
-            private int pivot;
-
-            @Override
-            protected void setPivot(int i) {
-                pivot = rows[i];
-            }
-
-            @Override
-            protected int comparePivot(int j) {
-                return compareLower(pivot, rows[j]);
-            }
-
-            @Override
-            protected void swap(int i, int j) {
-                final int tmp = rows[i];
-                rows[i] = rows[j];
-                rows[j] = tmp;
-            }
-
-            @Override
-            protected int compare(int i, int j) {
-                return compareLower(rows[i], rows[j]);
-            }
-        }.sort(0, intervals);
-        order = rows;
-        highest = new int[intervals];
-        encodedOffsets = new int[intervals];
-        int top = 0;
-        long offset = 0;
-        for (int row = 0; row < intervals; row++) {
-            final int interval = order[row];
-            if (row > 0 && compareBytes(upperOffsets[interval], upperLengths[interval], order[top]) > 0) {
-                top = row;
-            }
-            highest[row] = top;
-            encodedOffsets[row] = Math.toIntExact(offset);
-            offset += encodedLength(lowerOffsets[interval], lowerLengths[interval]);
-            offset += encodedLength(upperOffsets[interval], upperLengths[interval]);
-        }
-        encodedLength = offset;
-    }
-
-    private int compareLower(int a, int b) {
-        return Arrays.compareUnsigned(
-            arena,
-            lowerOffsets[a],
-            lowerOffsets[a] + lowerLengths[a],
-            arena,
-            lowerOffsets[b],
-            lowerOffsets[b] + lowerLengths[b]
-        );
-    }
-
-    /** Compares the bytes at {@code offset} with the upper bound of the interval at the row {@code top}. */
-    private int compareBytes(int offset, int length, int topInterval) {
-        return Arrays.compareUnsigned(
-            arena,
-            offset,
-            offset + length,
-            arena,
-            upperOffsets[topInterval],
-            upperOffsets[topInterval] + upperLengths[topInterval]
-        );
-    }
-
-    /** The intervals that hold the bytes at {@code offset}. */
-    private int covering(byte[] bytes, int offset, int length) {
-        int low = 0;
-        int high = intervals - 1;
-        int last = -1;
-        while (low <= high) {
-            final int middle = (low + high) >>> 1;
-            final int interval = order[middle];
-            if (Arrays.compareUnsigned(
-                arena,
-                lowerOffsets[interval],
-                lowerOffsets[interval] + lowerLengths[interval],
-                bytes,
-                offset,
-                offset + length
-            ) <= 0) {
-                last = middle;
-                low = middle + 1;
-            } else {
-                high = middle - 1;
+    StringColumnMetadata.Plain.Skipper finishIfWorthwhile(long filterBytes, IndexOutput skipIndex) throws IOException {
+        for (IntervalSet set : sets) {
+            if (set.worthwhile(filterBytes)) {
+                return set.finish(skipIndex);
             }
         }
-        int count = 0;
-        for (int row = last; row >= 0; row--) {
-            final int top = order[highest[row]];
-            if (Arrays.compareUnsigned(
-                arena,
-                upperOffsets[top],
-                upperOffsets[top] + upperLengths[top],
-                bytes,
-                offset,
-                offset + length
-            ) < 0) {
-                break;
-            }
-            final int interval = order[row];
-            if (Arrays.compareUnsigned(
-                arena,
-                upperOffsets[interval],
-                upperOffsets[interval] + upperLengths[interval],
-                bytes,
-                offset,
-                offset + length
-            ) >= 0) {
-                count++;
-            }
-        }
-        return count;
-    }
-
-    private int sharedWithBase(int offset, int length) {
-        final BytesRef baseValue = base.get();
-        final int common = Arrays.mismatch(
-            arena,
-            offset,
-            offset + length,
-            baseValue.bytes,
-            baseValue.offset,
-            baseValue.offset + baseValue.length
-        );
-        return common < 0 ? length : common;
-    }
-
-    private long encodedLength(int offset, int length) {
-        final int shared = sharedWithBase(offset, length);
-        return vintLength(shared) + vintLength(length - shared) + (length - shared);
-    }
-
-    private static int vintLength(int value) {
-        return value < 1 << 7 ? 1 : value < 1 << 14 ? 2 : value < 1 << 21 ? 3 : value < 1 << 28 ? 4 : 5;
-    }
-
-    /** Appends the region to {@code skipIndex}; call it only after {@link #worthwhile} said yes. */
-    StringColumnMetadata.Plain.Skipper finish(IndexOutput skipIndex) throws IOException {
-        prepare();
-        final long offset = skipIndex.getFilePointer();
-        for (int entry = 0; entry < entries; entry++) {
-            skipIndex.writeLong(entrySlots[entry]);
-            skipIndex.writeInt(entryDocs[entry]);
-        }
-        for (int row = 0; row < intervals; row++) {
-            skipIndex.writeInt(intervalEntries[order[row]]);
-            skipIndex.writeInt(encodedOffsets[row]);
-            skipIndex.writeInt(highest[row]);
-        }
-        for (int row = 0; row < intervals; row++) {
-            final int interval = order[row];
-            writeBound(skipIndex, lowerOffsets[interval], lowerLengths[interval]);
-            writeBound(skipIndex, upperOffsets[interval], upperLengths[interval]);
-        }
-        final BytesRef baseValue = base.get();
-        skipIndex.writeBytes(baseValue.bytes, baseValue.offset, baseValue.length);
-        skipIndex.writeInt(baseValue.length);
-        skipIndex.writeInt(intervals);
-        final long payload = (long) intervals * IntervalSkip.ROW_BYTES + encodedLength + baseValue.length + IntervalSkip.TRAILER_BYTES;
-        return new StringColumnMetadata.Plain.Skipper(IntervalSkip.ID, offset, entries, payload);
-    }
-
-    private void writeBound(IndexOutput out, int offset, int length) throws IOException {
-        final int shared = sharedWithBase(offset, length);
-        out.writeVInt(shared);
-        out.writeVInt(length - shared);
-        out.writeBytes(arena, offset + shared, length - shared);
+        return null;
     }
 }

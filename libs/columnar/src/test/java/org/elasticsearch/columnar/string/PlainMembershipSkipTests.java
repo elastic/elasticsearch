@@ -174,6 +174,34 @@ public class PlainMembershipSkipTests extends ColumnarStringTestCase {
         }
     }
 
+    public void testIntervalsSurviveValuesFromElsewhereInTheRuns() throws IOException {
+        final StringColumnOptions.Sizes sizes = PlainStringColumnSkipperTests.sizes(128, 4096, 1024);
+        final int docs = between(8000, 12000);
+        final BytesRef[][] docSlots = new BytesRef[docs][];
+        long counter = 9_000_000_000L;
+        for (int doc = 0; doc < docs; doc++) {
+            if (doc > 0 && randomInt(99) == 0) {
+                // A document that was updated: its id is one from far back in the column.
+                docSlots[doc] = docSlots[between(0, doc - 1)];
+            } else {
+                counter -= between(1, 4);
+                docSlots[doc] = new BytesRef[] { new BytesRef(String.format(Locale.ROOT, "id-%010d", counter)) };
+            }
+        }
+        final StringColumnOptions options = membership(sizes, 16).withMembershipSegmentFilter(true);
+        withColumn(docSlots, options, (metadata, reader) -> {
+            final StringColumnMetadata.Plain.Skipper skipper = ((StringColumnMetadata.Plain) metadata).skipper();
+            assertNotNull(skipper);
+            assertEquals(IntervalSkip.ID, skipper.kind());
+            for (int q = 0; q < 60; q++) {
+                final BytesRef term = randomBoolean()
+                    ? randomFrom(randomFrom(docSlots))
+                    : new BytesRef(String.format(Locale.ROOT, "id-%010d", 9_000_000_000L - between(0, 50_000)));
+                StringMatchOracle.assertMatches(docSlots, term::equals, () -> reader.matchTerm(term));
+            }
+        });
+    }
+
     public void testValuesInNoOrderKeepTheirFilters() throws IOException {
         final StringColumnOptions.Sizes sizes = PlainStringColumnSkipperTests.sizes(128, 4096, 1024);
         final BytesRef[][] docSlots = runsOfValues(6000);

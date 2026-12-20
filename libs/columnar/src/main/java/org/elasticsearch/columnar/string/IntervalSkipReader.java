@@ -30,10 +30,15 @@ final class IntervalSkipReader implements PlainSkipKind.Reader {
     private final int entryCount;
     private final long numValues;
     private final int intervalCount;
+    private final int blockCount;
     private final long tableBase;
     private final long boundsBase;
     private final long boundsLength;
-    private final byte[] base;
+    private final Bound base = new Bound();
+    private final Bound lower = new Bound();
+    private final Bound upper = new Bound();
+    private final Bound highest = new Bound();
+    private long position;
     private PlainSkipQuery candidatesQuery;
     private int[] candidates;
 
@@ -49,7 +54,8 @@ final class IntervalSkipReader implements PlainSkipKind.Reader {
         this.region = skipIndex.randomAccessSlice(skipper.dataOffset(), length);
         this.intervalCount = region.readInt(length - Integer.BYTES);
         final int baseLength = region.readInt(length - IntervalSkip.TRAILER_BYTES);
-        final long table = (long) intervalCount * IntervalSkip.ROW_BYTES;
+        this.blockCount = (int) (((long) intervalCount + IntervalSkip.BLOCK_ROWS - 1) / IntervalSkip.BLOCK_ROWS);
+        final long table = (long) blockCount * IntervalSkip.BLOCK_BYTES;
         final long bounds = length - IntervalSkip.TRAILER_BYTES - baseLength - directory - table;
         if (intervalCount < 0 || baseLength < 0 || bounds < 0) {
             throw corruptRegion(skipper, skipIndex);
@@ -57,9 +63,10 @@ final class IntervalSkipReader implements PlainSkipKind.Reader {
         this.tableBase = directory;
         this.boundsBase = directory + table;
         this.boundsLength = bounds;
-        this.base = new byte[baseLength];
+        base.ensure(baseLength);
+        base.length = baseLength;
         for (int i = 0; i < baseLength; i++) {
-            base[i] = region.readByte(boundsBase + bounds + i);
+            base.bytes[i] = region.readByte(boundsBase + bounds + i);
         }
     }
 
@@ -197,11 +204,13 @@ final class IntervalSkipReader implements PlainSkipKind.Reader {
     /** The entries whose intervals hold {@code term}. */
     private int[] entriesHolding(BytesRef term) throws IOException {
         int low = 0;
-        int high = intervalCount - 1;
+        int high = blockCount - 1;
         int last = -1;
         while (low <= high) {
             final int middle = (low + high) >>> 1;
-            if (compareBound(boundOffset(middle), term) <= 0) {
+            position = blockStart(middle);
+            readBound(lower, base);
+            if (lower.compareTo(term) <= 0) {
                 last = middle;
                 low = middle + 1;
             } else {
@@ -210,71 +219,66 @@ final class IntervalSkipReader implements PlainSkipKind.Reader {
         }
         int[] found = NONE;
         int count = 0;
-        for (int row = last; row >= 0; row--) {
-            final int top = region.readInt(rowPosition(row) + 2L * Integer.BYTES);
-            if (top < 0 || top > row) {
-                throw corrupt(0, "the row [" + row + "] has the highest upper bound at the row [" + top + "]");
-            }
-            final long topUpper = upperOffset(top);
-            if (compareBound(topUpper, term) < 0) {
+        for (int block = last; block >= 0; block--) {
+            position = blockStart(block);
+            readBound(lower, base);
+            readBound(highest, lower);
+            if (highest.compareTo(term) < 0) {
                 break;
             }
-            if (compareBound(upperOffset(row), term) >= 0) {
-                final int entry = region.readInt(rowPosition(row));
-                if (entry < 0 || entry >= entryCount) {
-                    throw corrupt(entry, "the interval at the row [" + row + "] bounds an entry outside [0, " + entryCount + ")");
+            final int rows = Math.min(IntervalSkip.BLOCK_ROWS, intervalCount - block * IntervalSkip.BLOCK_ROWS);
+            int entry = 0;
+            for (int row = 0; row < rows; row++) {
+                if (row == 0) {
+                    entry = readVInt();
+                } else {
+                    readBound(lower, lower);
+                    if (lower.compareTo(term) > 0) {
+                        break;
+                    }
+                    final int zigzag = readVInt();
+                    entry += (zigzag >>> 1) ^ -(zigzag & 1);
                 }
-                found = ArrayUtil.grow(found, count + 1);
-                found[count++] = entry;
+                readBound(upper, lower);
+                if (upper.compareTo(term) >= 0) {
+                    if (entry < 0 || entry >= entryCount) {
+                        throw corrupt(entry, "an interval bounds an entry outside [0, " + entryCount + ")");
+                    }
+                    found = ArrayUtil.grow(found, count + 1);
+                    found[count++] = entry;
+                }
             }
         }
         return Arrays.copyOf(found, count);
     }
 
-    private long rowPosition(int row) {
-        return tableBase + (long) row * IntervalSkip.ROW_BYTES;
-    }
-
-    /** Where the lower bound of the interval at {@code row} is. */
-    private long boundOffset(int row) throws IOException {
-        final int offset = region.readInt(rowPosition(row) + Integer.BYTES);
+    /** Where the block starts. */
+    private long blockStart(int block) throws IOException {
+        final int offset = region.readInt(tableBase + (long) block * IntervalSkip.BLOCK_BYTES);
         if (offset < 0 || offset >= boundsLength) {
-            throw corrupt(0, "the bounds of the row [" + row + "] are at [" + offset + "] of [" + boundsLength + "]");
+            throw corrupt(0, "the block [" + block + "] is at [" + offset + "] of [" + boundsLength + "]");
         }
         return boundsBase + offset;
     }
 
-    /** Where the upper bound of the interval at {@code row} is, after its lower one. */
-    private long upperOffset(int row) throws IOException {
-        long position = boundOffset(row);
-        final int shared = readVInt(position);
-        position += vintLength(shared);
-        final int suffix = readVInt(position);
-        return position + vintLength(suffix) + suffix;
-    }
-
-    /** The sign of the bound at {@code position} against {@code term}, comparing the bytes as unsigned. */
-    private int compareBound(long position, BytesRef term) throws IOException {
-        final int shared = readVInt(position);
-        position += vintLength(shared);
-        final int suffix = readVInt(position);
-        position += vintLength(suffix);
-        if (shared < 0 || shared > base.length || suffix < 0 || position + suffix > boundsBase + boundsLength) {
+    /** Reads the bound at {@link #position} into {@code into}, which is against {@code reference}; {@code into} may be it. */
+    private void readBound(Bound into, Bound reference) throws IOException {
+        final int shared = readVInt();
+        final int suffix = readVInt();
+        if (shared < 0 || shared > reference.length || suffix < 0 || position + suffix > boundsBase + boundsLength) {
             throw corrupt(0, "a bound of [" + shared + "] shared bytes and [" + suffix + "] more is outside the region");
         }
-        final int length = shared + suffix;
-        final int common = Math.min(length, term.length);
-        for (int i = 0; i < common; i++) {
-            final int bound = (i < shared ? base[i] : region.readByte(position + i - shared)) & 0xff;
-            final int other = term.bytes[term.offset + i] & 0xff;
-            if (bound != other) {
-                return bound < other ? -1 : 1;
-            }
+        into.ensure(shared + suffix);
+        if (into != reference) {
+            System.arraycopy(reference.bytes, 0, into.bytes, 0, shared);
         }
-        return Integer.compare(length, term.length);
+        for (int i = 0; i < suffix; i++) {
+            into.bytes[shared + i] = region.readByte(position++);
+        }
+        into.length = shared + suffix;
     }
 
-    private int readVInt(long position) throws IOException {
+    private int readVInt() throws IOException {
         int value = 0;
         for (int shift = 0; shift < 35; shift += 7) {
             final byte b = region.readByte(position++);
@@ -286,8 +290,22 @@ final class IntervalSkipReader implements PlainSkipKind.Reader {
         throw corrupt(0, "a variable length int is too long");
     }
 
-    private static int vintLength(int value) {
-        return value < 1 << 7 ? 1 : value < 1 << 14 ? 2 : value < 1 << 21 ? 3 : value < 1 << 28 ? 4 : 5;
+    /** Bytes of a bound, read from the region. */
+    private static final class Bound {
+        byte[] bytes = new byte[32];
+        int length;
+
+        /** Makes room for {@code size} bytes, keeping what is held. */
+        void ensure(int size) {
+            if (bytes.length < size) {
+                bytes = Arrays.copyOf(bytes, ArrayUtil.oversize(size, Byte.BYTES));
+            }
+        }
+
+        /** The sign of these bytes against {@code term}, comparing as unsigned. */
+        int compareTo(BytesRef term) {
+            return Arrays.compareUnsigned(bytes, 0, length, term.bytes, term.offset, term.offset + term.length);
+        }
     }
 
     private void checkEntry(int entry) throws CorruptIndexException {

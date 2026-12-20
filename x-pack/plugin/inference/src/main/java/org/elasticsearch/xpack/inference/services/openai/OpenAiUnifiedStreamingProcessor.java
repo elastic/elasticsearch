@@ -10,7 +10,9 @@ package org.elasticsearch.xpack.inference.services.openai;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.elasticsearch.common.xcontent.LoggingDeprecationHandler;
+import org.elasticsearch.xcontent.AbstractObjectParser;
 import org.elasticsearch.xcontent.ConstructingObjectParser;
+import org.elasticsearch.xcontent.ObjectParser;
 import org.elasticsearch.xcontent.ParseField;
 import org.elasticsearch.xcontent.XContentParser;
 import org.elasticsearch.xcontent.XContentParserConfiguration;
@@ -185,11 +187,16 @@ public class OpenAiUnifiedStreamingProcessor extends DelegatingProcessor<
             static {
                 PARSER.declareStringOrNull(ConstructingObjectParser.optionalConstructorArg(), new ParseField(CONTENT_FIELD));
                 PARSER.declareStringOrNull(ConstructingObjectParser.optionalConstructorArg(), new ParseField(REFUSAL_FIELD));
-                PARSER.declareString(ConstructingObjectParser.optionalConstructorArg(), new ParseField(ROLE_FIELD));
-                PARSER.declareObjectArray(
+                PARSER.declareStringOrNull(ConstructingObjectParser.optionalConstructorArg(), new ParseField(ROLE_FIELD));
+                // ConstructingObjectParser on 8.19 does not override declareObjectArrayOrNull, so AbstractObjectParser's
+                // wrapper lambda breaks optionalConstructorArg() identity matching. Use declareField directly instead.
+                PARSER.declareField(
                     ConstructingObjectParser.optionalConstructorArg(),
-                    (p, c) -> ChatCompletionChunkParser.ToolCallParser.parse(p),
-                    new ParseField(TOOL_CALLS_FIELD)
+                    (p, c) -> p.currentToken() == XContentParser.Token.VALUE_NULL
+                        ? null
+                        : AbstractObjectParser.parseArray(p, c, (parser, ctx) -> ChatCompletionChunkParser.ToolCallParser.parse(parser)),
+                    new ParseField(TOOL_CALLS_FIELD),
+                    ObjectParser.ValueType.OBJECT_ARRAY_OR_NULL
                 );
             }
 
@@ -215,13 +222,14 @@ public class OpenAiUnifiedStreamingProcessor extends DelegatingProcessor<
 
             static {
                 PARSER.declareInt(ConstructingObjectParser.constructorArg(), new ParseField(INDEX_FIELD));
-                PARSER.declareString(ConstructingObjectParser.optionalConstructorArg(), new ParseField(ID_FIELD));
-                PARSER.declareObject(
+                PARSER.declareStringOrNull(ConstructingObjectParser.optionalConstructorArg(), new ParseField(ID_FIELD));
+                PARSER.declareObjectOrNull(
                     ConstructingObjectParser.optionalConstructorArg(),
                     (p, c) -> ChatCompletionChunkParser.FunctionParser.parse(p),
+                    null,
                     new ParseField(FUNCTION_FIELD)
                 );
-                PARSER.declareString(ConstructingObjectParser.optionalConstructorArg(), new ParseField(TYPE_FIELD));
+                PARSER.declareStringOrNull(ConstructingObjectParser.optionalConstructorArg(), new ParseField(TYPE_FIELD));
             }
 
             public static StreamingUnifiedChatCompletionResults.ChatCompletionChunk.Choice.Delta.ToolCall parse(XContentParser parser)
@@ -243,7 +251,7 @@ public class OpenAiUnifiedStreamingProcessor extends DelegatingProcessor<
                 );
 
             static {
-                PARSER.declareString(ConstructingObjectParser.optionalConstructorArg(), new ParseField(ARGUMENTS_FIELD));
+                PARSER.declareStringOrNull(ConstructingObjectParser.optionalConstructorArg(), new ParseField(ARGUMENTS_FIELD));
                 PARSER.declareStringOrNull(ConstructingObjectParser.optionalConstructorArg(), new ParseField(NAME_FIELD));
             }
 

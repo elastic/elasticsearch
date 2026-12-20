@@ -48,6 +48,7 @@ import javax.net.ssl.SSLEngine;
 import javax.net.ssl.SSLException;
 import javax.net.ssl.X509ExtendedKeyManager;
 
+import static org.hamcrest.Matchers.anyOf;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.instanceOf;
@@ -189,17 +190,21 @@ public class CommandLineHttpClientTests extends ESTestCase {
             } else {
                 assertThat(thrown, instanceOf(SSLException.class));
             }
-            // SunJSSE formats notAfter with Date.toString(), which uses the JVM default zone, so the
-            // calendar year is not stable (Jan 1 2021 GMT is still 2020 in US zones). BouncyCastle on a
+            // Before JDK 28, SunJSSE formats notAfter with Date.toString(), which uses the JVM default
+            // zone, so the calendar year is not stable (Jan 1 2021 GMT is still 2020 in US zones). From
+            // JDK 28 it formats notAfter as a UTC Instant ("2021-01-01T00:00:00Z"). BouncyCastle on a
             // FIPS JVM reports the certificate's ASN.1 time instead
             // ("certificate expired on 20210101000000GMT+00:00"). Match this leaf's notAfter either way
             // to distinguish it from the fixture CA, which is also expired.
             Throwable cause = ExceptionsHelper.unwrap(thrown, CertificateExpiredException.class);
             assertThat(exceptionChain(thrown), cause, instanceOf(CertificateExpiredException.class));
-            final String expectedExpiry = inFipsJvm()
-                ? "certificate expired on 20210101000000GMT+00:00"
-                : leafCertificate.getNotAfter().toString();
-            assertThat(cause.getMessage(), containsString(expectedExpiry));
+            final Date notAfter = leafCertificate.getNotAfter();
+            assertThat(
+                cause.getMessage(),
+                inFipsJvm()
+                    ? containsString("certificate expired on 20210101000000GMT+00:00")
+                    : anyOf(containsString(notAfter.toString()), containsString(notAfter.toInstant().toString()))
+            );
         }
     }
 

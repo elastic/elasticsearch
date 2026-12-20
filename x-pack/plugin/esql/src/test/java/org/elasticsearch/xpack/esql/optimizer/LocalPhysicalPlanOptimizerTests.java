@@ -10,6 +10,7 @@ package org.elasticsearch.xpack.esql.optimizer;
 import com.carrotsearch.randomizedtesting.annotations.ParametersFactory;
 
 import org.apache.lucene.search.IndexSearcher;
+import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.common.network.NetworkAddress;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.unit.Fuzziness;
@@ -31,6 +32,7 @@ import org.elasticsearch.test.VersionUtils;
 import org.elasticsearch.xpack.core.enrich.EnrichPolicy;
 import org.elasticsearch.xpack.esql.EsqlTestUtils;
 import org.elasticsearch.xpack.esql.EsqlTestUtils.TestSearchStats;
+import org.elasticsearch.xpack.esql.SerializationTestUtils;
 import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
 import org.elasticsearch.xpack.esql.analysis.Analyzer;
 import org.elasticsearch.xpack.esql.analysis.AnalyzerContext;
@@ -40,6 +42,7 @@ import org.elasticsearch.xpack.esql.core.expression.Alias;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.Expressions;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
+import org.elasticsearch.xpack.esql.core.expression.FoldContext;
 import org.elasticsearch.xpack.esql.core.expression.Literal;
 import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
 import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
@@ -85,6 +88,8 @@ import org.elasticsearch.xpack.esql.plan.physical.PhysicalPlan;
 import org.elasticsearch.xpack.esql.plan.physical.ProjectExec;
 import org.elasticsearch.xpack.esql.plan.physical.TopNExec;
 import org.elasticsearch.xpack.esql.planner.FilterTests;
+import org.elasticsearch.xpack.esql.planner.PlannerUtils;
+import org.elasticsearch.xpack.esql.plugin.EsqlFlags;
 import org.elasticsearch.xpack.esql.plugin.QueryPragmas;
 import org.elasticsearch.xpack.esql.querydsl.query.SingleValueQuery;
 import org.elasticsearch.xpack.esql.rule.Rule;
@@ -127,6 +132,7 @@ import static org.elasticsearch.xpack.esql.core.querydsl.query.Query.unscore;
 import static org.elasticsearch.xpack.esql.core.type.DataType.DATE_NANOS;
 import static org.elasticsearch.xpack.esql.plan.physical.EsStatsQueryExec.StatsType;
 import static org.hamcrest.Matchers.contains;
+import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.instanceOf;
@@ -234,6 +240,94 @@ public class LocalPhysicalPlanOptimizerTests extends MapperServiceTestCase {
             new AnalyzerContext(config, new EsqlFunctionRegistry(), indexResolution, new EnrichResolution(), defaultInferenceResolution()),
             new Verifier(new Metrics(new EsqlFunctionRegistry()), new XPackLicenseState(() -> 0L))
         );
+    }
+
+    /**
+     * A mapping without fields gives the relation the {@code <no-fields>} placeholder. No field loader produces it,
+     * so the data node evaluates it as null instead of failing the plan verification.
+     */
+    public void testNoFieldsPlaceholderIsNullOnDataNode() {
+        var planner = noFieldsPlanner();
+        for (String query : List.of("FROM empty", "FROM empty | LIMIT 5", "FROM empty | WHERE true")) {
+            assertNoFieldsEvaluatedAsNull(query, planner.plan(query));
+        }
+    }
+
+    /**
+     * The data node reads a deserialized fragment whose {@code <no-fields>} attribute has a new name id.
+     */
+    public void testNoFieldsPlaceholderIsNullOnDataNodeAfterSerialization() {
+        var planner = noFieldsPlanner();
+        for (String query : List.of("FROM empty", "FROM empty | LIMIT 5", "FROM empty | WHERE true")) {
+            assertNoFieldsEvaluatedAsNull(query, localPlanAfterSerialization(planner, query));
+        }
+    }
+
+    /**
+     * A stats or a lookup join over a mapping without fields: the data node plan builds, before and after serialization,
+     * and loads no field.
+     */
+    public void testNoFieldsUnderStatsAndLookupJoin() {
+        var planner = noFieldsPlanner();
+        for (String query : List.of(
+            "FROM empty | STATS c = count(*)",
+            "FROM empty | STATS c = count(*) BY b = 1",
+            "FROM empty | EVAL language_code = 1 | LOOKUP JOIN languages_lookup ON language_code"
+        )) {
+            for (PhysicalPlan plan : List.of(planner.plan(query), localPlanAfterSerialization(planner, query))) {
+                assertThat(query + "\n" + plan, plan.collect(FieldExtractExec.class::isInstance), empty());
+            }
+        }
+    }
+
+    /**
+     * Plans {@code query} for the data node as it runs there: from a serialized fragment, which gives every attribute a new name id.
+     */
+    private PhysicalPlan localPlanAfterSerialization(TestPlannerOptimizer planner, String query) {
+        PhysicalPlan dataNodePlan = PlannerUtils.breakPlanBetweenCoordinatorAndDataNode(planner.distributedPlan(query), config).v2();
+        PhysicalPlan deserialized = SerializationTestUtils.serializeDeserialize(
+            dataNodePlan,
+            StreamOutput::writeNamedWriteable,
+            in -> in.readNamedWriteable(PhysicalPlan.class),
+            config
+        );
+        var localLogical = new LocalLogicalPlanOptimizer(
+            new LocalLogicalOptimizerContext(config, FoldContext.small(), EsqlTestUtils.TEST_SEARCH_STATS)
+        );
+        var localPhysical = new LocalPhysicalPlanOptimizer(
+            new LocalPhysicalOptimizerContext(new EsqlFlags(true), config, FoldContext.small(), EsqlTestUtils.TEST_SEARCH_STATS)
+        );
+        return PlannerUtils.localPlan(deserialized, localLogical, localPhysical);
+    }
+
+    private TestPlannerOptimizer noFieldsPlanner() {
+        var empty = new EsIndex("empty", Map.of(), Map.of("empty", IndexMode.STANDARD));
+        var analyzer = new Analyzer(
+            new AnalyzerContext(
+                config,
+                new EsqlFunctionRegistry(),
+                IndexResolution.valid(empty),
+                defaultLookupResolution(),
+                new EnrichResolution(),
+                emptyInferenceResolution()
+            ),
+            new Verifier(new Metrics(new EsqlFunctionRegistry()), new XPackLicenseState(() -> 0L))
+        );
+        return new TestPlannerOptimizer(config, analyzer);
+    }
+
+    private static void assertNoFieldsEvaluatedAsNull(String query, PhysicalPlan plan) {
+        List<Alias> nullAliases = new ArrayList<>();
+        plan.forEachDown(EvalExec.class, eval -> {
+            for (Alias alias : eval.fields()) {
+                if (Analyzer.NO_FIELDS_NAME.equals(alias.name())) {
+                    nullAliases.add(alias);
+                }
+            }
+        });
+        assertThat(query + "\n" + plan, nullAliases, hasSize(1));
+        assertThat(as(nullAliases.get(0).child(), Literal.class).value(), nullValue());
+        assertThat(plan.collect(FieldExtractExec.class::isInstance), empty());
     }
 
     /**

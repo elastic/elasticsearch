@@ -30,17 +30,6 @@ stack: ga 9.5.9
 ES|QL:
 * Upgrade parquet-hadoop-bundle to 1.18.2 [#169700](https://github.com/elastic/elasticsearch/pull/169700)
 
-Machine Learning:
-* Add EuroBERT and Jina v5 ops to graph validation allowlist [#3015](https://github.com/elastic/ml-cpp/pull/3015)
-* Better error handling regarding quantiles state documents [#2894](https://github.com/elastic/ml-cpp/pull/2894)
-* Better handling of invalid JSON state documents [#2895](https://github.com/elastic/ml-cpp/pull/2895)
-* Better messaging regarding OOM process termination [#2841](https://github.com/elastic/ml-cpp/pull/2841)
-* Downgrade log severity for a batch of recoverable errors [#2889](https://github.com/elastic/ml-cpp/pull/2889)
-* Harden pytorch_inference with TorchScript model graph validation [#3008](https://github.com/elastic/ml-cpp/pull/3008) (issue: [#2890](https://github.com/elastic/ml-cpp/issues/2890))
-* Improve adherence to memory limits for the bucket gatherer [#2848](https://github.com/elastic/ml-cpp/pull/2848)
-* Report the actual memory usage of the autodetect process [#2846](https://github.com/elastic/ml-cpp/pull/2846)
-* Update the PyTorch library to version 2.7.1 [#2863](https://github.com/elastic/ml-cpp/pull/2863)
-
 SQL:
 * Upgrade JLine to 3.30.17 in the CLI [#167318](https://github.com/elastic/elasticsearch/pull/167318)
 
@@ -78,18 +67,8 @@ Infra/Logging:
 * Stop deprecation indexing from hanging node close [#164880](https://github.com/elastic/elasticsearch/pull/164880)
 
 Machine Learning:
-* Detect level changes which coincide with detecting new seasonality [#3209](https://github.com/elastic/ml-cpp/pull/3209) (issue: [#2730](https://github.com/elastic/ml-cpp/issues/2730))
-* Fail closed on incomplete `TorchScript` pre-load state-hook scan [#3149](https://github.com/elastic/ml-cpp/pull/3149)
-* Fail gracefully when restoring a categorizer with an out-of-range token ID [#3143](https://github.com/elastic/ml-cpp/pull/3143)
-* Fix flaky CIoManagerTest/testFileIoGood test [#3017](https://github.com/elastic/ml-cpp/pull/3017)
-* Fix flaky concurrent LFU cache count invariant under lock timeouts [#3090](https://github.com/elastic/ml-cpp/pull/3090)
 * Fix out of bounds write in CQuantileSketch::reduceWithSuppliedCosts [#3330](https://github.com/elastic/ml-cpp/pull/3330)
 * Keep writing anomaly detection result input fields that are under `event.*` [#170540](https://github.com/elastic/elasticsearch/pull/170540) (issue: [#170539](https://github.com/elastic/elasticsearch/issues/170539))
-* Learn a linear trend at long bucket spans [#3210](https://github.com/elastic/ml-cpp/pull/3210) (issue: [#2740](https://github.com/elastic/ml-cpp/issues/2740))
-* Mark ML controller non-dumpable before accepting commands [#3081](https://github.com/elastic/ml-cpp/pull/3081)
-* Reject TorchScript custom state hooks before load and forbid inductor::_reinterpret_tensor [#3078](https://github.com/elastic/ml-cpp/pull/3078)
-* Reject non-native ABIs in ML seccomp filter (socketcall/getuid collision) [#3080](https://github.com/elastic/ml-cpp/pull/3080)
-* Stabilize uncertain trend forecasts [#3189](https://github.com/elastic/ml-cpp/pull/3189) (issue: [#2772](https://github.com/elastic/ml-cpp/issues/2772))
 
 Mapping:
 * Fix intervals prefix on `index_prefixes` fields: count chars, not bytes, expand prefixes longer than `max_chars` up to the max clause count instead of 128, and match prefixes shorter than `min_chars` correctly [#169503](https://github.com/elastic/elasticsearch/pull/169503) (issues: [#169376](https://github.com/elastic/elasticsearch/issues/169376), [#169498](https://github.com/elastic/elasticsearch/issues/169498))

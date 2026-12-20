@@ -419,10 +419,6 @@ public class SystemIndexStreamIT extends AbstractEsqlIntegTestCase {
         assertThat(statusOnEachCopy(streamId), contains(StreamMetadata.Status.COMPLETE, StreamMetadata.Status.COMPLETE));
     }
 
-    /**
-     * An update that lost its connection is sent again, and the primary may have the final status by then while the write to the
-     * replica is still on its way. The second attempt must not be answered as a no-op, which waits for no replica.
-     */
     public void testOnFinishedWaitsForTheReplicaWhenTheFinalStatusIsSentAgain() throws Exception {
         internalCluster().ensureAtLeastNumDataNodes(2);
         // sends the update of the final status and drops its response, as a lost connection does, and keeps the second attempt

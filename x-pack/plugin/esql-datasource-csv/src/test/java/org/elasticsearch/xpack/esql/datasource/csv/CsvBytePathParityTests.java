@@ -479,6 +479,47 @@ public class CsvBytePathParityTests extends ESTestCase {
         );
     }
 
+    public void testQuotedScanParity() throws IOException {
+        List<DatasetField> schema = List.of(
+            col("skip1", DataType.KEYWORD),
+            col("kw", DataType.KEYWORD),
+            col("num", DataType.LONG),
+            col("ts", DataType.DATETIME),
+            col("skip2", DataType.KEYWORD)
+        );
+        String csv = "\"unprojected clean long title привет мир\",\"clean_slice\",42,\"2026-12-19T12:34:56Z\",\"tail\"\n"
+            + "\"unproj \"\"dbl\"\"\",\"has \"\"quote\"\"\",7,\"2026-01-02T03:04:05Z\",\"esc\\\"🚀\"\n"
+            + "\"unproj\\😀esc\",\"\\😀\",11,\"2026-04-05T06:07:08Z\",\"ok\"\n"
+            + "\"\",\"\",0,\"2026-02-03T04:05:06Z\",\"NA\"\n"
+            + "\"unproj_ok\",\"NA\",9,\"2026-03-04T05:06:07Z\",\"done\"\n";
+        Map<String, Object> opts = Map.of("mode", "quoted", "escape", "\\", "null_value", "NA");
+        assertParity(opts, schema, List.of("kw", "num", "ts"), csv, true, true, 0, ErrorPolicy.STRICT, 64 * 1024);
+        assertParity(opts, schema, List.of("num", "ts"), csv, true, true, 0, ErrorPolicy.STRICT, 64 * 1024);
+        // Tight max_field_size forces decodeQuotedBody fallback on unprojected field (!bytesBoundCap).
+        assertParity(
+            Map.of("mode", "quoted", "escape", "\\", "max_field_size", 10),
+            schema,
+            List.of("num"),
+            csv,
+            true,
+            true,
+            0,
+            skipRow(),
+            64 * 1024
+        );
+
+        // Pin direct scanQuotedBody vs decodeQuotedBody parity for escape+emoji, trailing escape, and inactive escaping.
+        assertScanQuotedParity("abcdefgh\\😀tail\"", true);
+        assertScanQuotedParity("\\😀\"", true);
+        assertScanQuotedParity("abcdefgh\\", true);
+        assertScanQuotedParity("abc\\", true);
+        assertScanQuotedParity("abcdefgh\\", false);
+        assertScanQuotedParity("a\\\"", false);
+        assertScanQuotedParity("a\\\"", true);
+        assertScanQuotedParity("clean_long_utf8_привет_😀\"", false);
+        assertScanQuotedParity("has \"\"doubled\"\"\"", false);
+    }
+
     public void testMultibyteUnclosedQuoteExcerptParity() throws IOException {
         // Multibyte prefix before unclosed quote longer than ErrorExcerpts.MAX_EXCERPT_CHARS (256 UTF-16 chars)
         // so CsvErrorMessages.summarizeAround truncates using the UTF-16 fault offset (60 Cyrillic chars + ',' = 61).
@@ -502,6 +543,31 @@ public class CsvBytePathParityTests extends ESTestCase {
             "expected exact total length in: " + byteErr.getMessage(),
             byteErr.getMessage().contains("offset 61 of " + unclosedLine.length() + " chars")
         );
+    }
+
+    private static void assertScanQuotedParity(String body, boolean escapeAware) {
+        byte[] src = body.getBytes(StandardCharsets.UTF_8);
+        byte quote = '"';
+        byte esc = '\\';
+        long quoteB = CsvSwar.broadcast(quote);
+        long escB = CsvSwar.broadcast(esc);
+        long sr = CsvTokenizerKernel.scanQuotedBody(src, 0, src.length, quote, esc, escapeAware, quoteB, escB);
+        BytesRef out = new BytesRef(new byte[src.length]);
+        long dr = CsvTokenizerKernel.decodeQuotedBody(src, 0, src.length, quote, esc, escapeAware, out);
+        if (dr == CsvTokenizerKernel.UNCLOSED_QUOTED_FIELD) {
+            assertEquals("unclosed mismatch for " + body + " ea=" + escapeAware, CsvTokenizerKernel.UNCLOSED_QUOTED_FIELD, sr);
+            return;
+        }
+        assertNotEquals("unexpected unclosed for " + body + " ea=" + escapeAware, CsvTokenizerKernel.UNCLOSED_QUOTED_FIELD, sr);
+        assertEquals(
+            "endPos mismatch for " + body + " ea=" + escapeAware,
+            CsvTokenizerKernel.quotedBodyEndPos(dr),
+            CsvTokenizerKernel.quotedBodyEndPos(sr)
+        );
+        if ((sr & CsvTokenizerKernel.QUOTED_DIRTY) == 0) {
+            int cleanLen = CsvTokenizerKernel.quotedBodyEndPos(sr) - 1;
+            assertEquals("clean slice mismatch for " + body + " ea=" + escapeAware, out, new BytesRef(src, 0, cleanLen));
+        }
     }
 
     private record StripeFragment(long ordinal, long start, long end, boolean atStart, boolean atEnd, boolean eof, long rows) {}

@@ -29,6 +29,9 @@ final class CsvByteRecordReader {
     private final byte quoteByte;
     private final byte delimByte;
     private final byte escapeByte;
+    private final long quoteB;
+    private final long delimB;
+    private final long escB;
     private final int maxRecordBytes;
     private final boolean quoteAware;
     private final boolean escapeAware;
@@ -63,6 +66,9 @@ final class CsvByteRecordReader {
         this.quoteByte = (byte) quoteChar;
         this.delimByte = (byte) delimiter;
         this.escapeByte = (byte) escapeChar;
+        this.quoteB = CsvSwar.broadcast(this.quoteByte);
+        this.delimB = CsvSwar.broadcast(this.delimByte);
+        this.escB = CsvSwar.broadcast(this.escapeByte);
         this.maxRecordBytes = maxRecordBytes;
         this.quoteAware = quoteAware;
         this.escapeAware = escapeAware;
@@ -171,9 +177,13 @@ final class CsvByteRecordReader {
         final byte quote = quoteByte;
         final byte delim = delimByte;
         final byte esc = escapeByte;
+        final long qB = quoteB;
+        final long dB = delimB;
+        final long eB = escB;
         final boolean qa = quoteAware;
         final boolean ea = escapeAware;
         final int cap = maxRecordBytes;
+        final int hardEnd = (cap >= end - start) ? end : start + cap;
 
         boolean inQuotes = false;
         boolean fieldHasNonWhitespace = false;
@@ -182,6 +192,24 @@ final class CsvByteRecordReader {
         boolean simple = true;
 
         while (i < end) {
+            if (i <= hardEnd - Long.BYTES) {
+                if (inQuotes) {
+                    int n = CsvSwar.skipQuoted(data, i, hardEnd, qB, eB);
+                    if (n != i) {
+                        i = n;
+                        continue;
+                    }
+                } else if (fieldClosedQuote == false) {
+                    long r = CsvSwar.skipPlain(data, i, hardEnd, dB, qB, eB);
+                    int n = (int) r;
+                    if (n != i) {
+                        delims += (int) (r >>> 32);
+                        fieldHasNonWhitespace = data[n - 1] != delim;
+                        i = n;
+                        continue;
+                    }
+                }
+            }
             byte b = data[i];
             if (inQuotes) {
                 failIfLineBreak(b);

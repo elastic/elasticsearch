@@ -51,13 +51,20 @@ public class SharedMinCompetitive extends SideChannel {
         }
     }
 
-    private final BreakingBytesRefBuilder value;
+    private final Object lock = new Object();
+    private final CircuitBreaker breaker;
     private final List<KeyConfig> keyConfig;
 
     /**
-     * Bumped under the {@link #value} monitor on every accepted {@link #offer}. Volatile so
-     * {@link #minCompetitiveValue()} can confirm its cached decoded bound is current without
-     * acquiring a lock on the reader hot path.
+     * Immutable snapshot of the current full encoded competitive bound, or {@code null} if none
+     * has been published yet. Replaced with a fresh breaker-accounted array on every accepted
+     * {@link #offer}; never mutated in place, so observers can read it lock-free.
+     */
+    private volatile byte[] publishedBound;
+
+    /**
+     * Bumped under {@link #lock} on every accepted {@link #offer}, after {@link #publishedBound}
+     * is assigned. Volatile so observers can confirm their view is current without locking.
      */
     private volatile long generation;
     private volatile DecodedBound cachedBound;
@@ -78,7 +85,7 @@ public class SharedMinCompetitive extends SideChannel {
 
     private SharedMinCompetitive(CircuitBreaker breaker, List<KeyConfig> keyConfig, Supplier supplier) {
         super(supplier);
-        this.value = new BreakingBytesRefBuilder(breaker, "min_competitive");
+        this.breaker = breaker;
         this.keyConfig = keyConfig;
     }
 
@@ -88,19 +95,46 @@ public class SharedMinCompetitive extends SideChannel {
 
     /**
      * Offer an update to the min competitive value.
-     * @param minCompetitive if it is accepted then the bytes are copied
+     * @param minCompetitive if it is accepted then the bytes are copied into an immutable array
      * @return whether the update was accepted. {@code false} here means the minimum
      *         value in the local top n is greater than or equal to the minimum
      *         competitive value already recorded
      */
     public boolean offer(BytesRef minCompetitive) {
-        synchronized (value) {
-            if (value.length() > 0 && value.bytesRefView().compareTo(minCompetitive) <= 0) {
+        synchronized (lock) {
+            byte[] current = publishedBound;
+            if (current != null
+                && current.length > 0
+                && Arrays.compareUnsigned(
+                    current,
+                    0,
+                    current.length,
+                    minCompetitive.bytes,
+                    minCompetitive.offset,
+                    minCompetitive.offset + minCompetitive.length
+                ) <= 0) {
                 return false;
             }
-            value.clear();
-            value.append(minCompetitive);
-            generation++;
+            int newLen = minCompetitive.length;
+            int oldLen = current == null ? 0 : current.length;
+            if (newLen > 0) {
+                breaker.addEstimateBytesAndMaybeBreak(newLen, "min_competitive");
+            }
+            boolean installed = false;
+            try {
+                byte[] next = new byte[newLen];
+                System.arraycopy(minCompetitive.bytes, minCompetitive.offset, next, 0, newLen);
+                publishedBound = next;
+                generation++;
+                installed = true;
+            } finally {
+                if (installed == false && newLen > 0) {
+                    breaker.addWithoutBreaking(-newLen);
+                }
+            }
+            if (oldLen > 0) {
+                breaker.addWithoutBreaking(-oldLen);
+            }
             return true;
         }
     }
@@ -126,18 +160,53 @@ public class SharedMinCompetitive extends SideChannel {
     }
 
     /**
+     * Counts trailing rows in {@code rows} (at index {@code >= minKeep}) whose full encoded sort
+     * key is strictly worse than the current published competitive bound. Reads the immutable
+     * {@link #publishedBound} reference lock-free with zero allocation, checks the last row as an
+     * O(1) fast path, and binary-searches the sorted suffix in O(log K) otherwise. {@code rows}
+     * must be sorted best-first in unsigned bytewise key order matching {@link #offer(BytesRef)}.
+     *
+     * @return number of strictly worse trailing rows, or {@code 0} if no bound has been published
+     *         yet or all rows in {@code [minKeep, rows.size())} are competitive (including ties)
+     */
+    int countStrictlyWorseTrailing(List<TopNRow> rows, int minKeep) {
+        byte[] bound = publishedBound;
+        if (bound == null || bound.length == 0) {
+            return 0;
+        }
+        int hi = rows.size() - 1;
+        if (hi < minKeep || compareKeys(rows.get(hi), bound) <= 0) {
+            return 0;
+        }
+        int lo = minKeep;
+        while (lo < hi) {
+            int mid = (lo + hi) >>> 1;
+            if (compareKeys(rows.get(mid), bound) > 0) {
+                hi = mid;
+            } else {
+                lo = mid + 1;
+            }
+        }
+        return rows.size() - lo;
+    }
+
+    private static int compareKeys(TopNRow row, byte[] bound) {
+        BytesRef key = row.keys.bytesRefView();
+        return Arrays.compareUnsigned(key.bytes, key.offset, key.offset + key.length, bound, 0, bound.length);
+    }
+
+    /**
      * Returns a deep copy of the raw encoded competitive bound, or {@code null} if no bound has
      * been published yet. Intended for tests that need to compare encoded bytes directly without
      * going through the decoder (which is not always defined for all encoders).
      */
     @Nullable
     BytesRef rawBound() {
-        synchronized (value) {
-            if (value.length() == 0) {
-                return null;
-            }
-            return BytesRef.deepCopyOf(value.bytesRefView());
+        byte[] current = publishedBound;
+        if (current == null || current.length == 0) {
+            return null;
         }
+        return BytesRef.deepCopyOf(new BytesRef(current));
     }
 
     /**
@@ -147,14 +216,13 @@ public class SharedMinCompetitive extends SideChannel {
      */
     @Nullable
     public Page get(BlockFactory blockFactory) {
+        byte[] current = publishedBound;
+        if (current == null || current.length == 0) {
+            // Not assigned anything yet
+            return null;
+        }
         try (BreakingBytesRefBuilder copy = new BreakingBytesRefBuilder(blockFactory.breaker(), "min_competitive_copy")) {
-            synchronized (value) {
-                if (value.bytesRefView().length == 0) {
-                    // Not assigned anything yet
-                    return null;
-                }
-                copy.append(value.bytesRefView());
-            }
+            copy.append(current, 0, current.length);
             ResultBuilder[] builders = new ResultBuilder[keyConfig.size()];
             BytesRef shallow = copy.bytesRefView();
             try {
@@ -252,14 +320,15 @@ public class SharedMinCompetitive extends SideChannel {
     // up to maxBytes of the raw encoded bytes under the value monitor.
     @Nullable
     private EncodedSnapshot snapshotIfDifferent(long cachedGeneration, int maxBytes) {
-        synchronized (value) {
+        synchronized (lock) {
             if (cachedGeneration == generation) {
                 return null;
             }
-            int length = Math.min(value.length(), maxBytes);
+            byte[] current = publishedBound;
+            int length = current == null ? 0 : Math.min(current.length, maxBytes);
             // Decoding munges the bytes in place (see TopNEncoder#decode*), so work on a private
-            // copy and never touch the shared buffer that other operators keep updating.
-            byte[] copy = length == 0 ? null : Arrays.copyOfRange(value.bytes(), 0, length);
+            // copy and never touch the immutable array that other callers view read-only.
+            byte[] copy = length == 0 ? null : Arrays.copyOfRange(current, 0, length);
             return new EncodedSnapshot(generation, copy);
         }
     }
@@ -330,6 +399,12 @@ public class SharedMinCompetitive extends SideChannel {
 
     @Override
     protected void closeSideChannel() {
-        value.close();
+        synchronized (lock) {
+            byte[] current = publishedBound;
+            if (current != null && current.length > 0) {
+                breaker.addWithoutBreaking(-current.length);
+            }
+            publishedBound = null;
+        }
     }
 }

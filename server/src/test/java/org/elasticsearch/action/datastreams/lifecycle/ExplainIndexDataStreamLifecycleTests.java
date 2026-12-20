@@ -446,7 +446,79 @@ public class ExplainIndexDataStreamLifecycleTests extends AbstractWireSerializin
 
     @Override
     protected ExplainIndexDataStreamLifecycle mutateInstance(ExplainIndexDataStreamLifecycle instance) throws IOException {
-        return randomManagedIndexDataStreamLifecycleExplanation();
+        if (instance.isManagedByLifecycle() == false) {
+            return switch (between(0, 2)) {
+                case 0 -> ExplainIndexDataStreamLifecycle.unmanagedIndexResponse(
+                    randomValueOtherThan(instance.getIndex(), () -> randomAlphaOfLengthBetween(10, 30)),
+                    instance.getUnmanagedReason()
+                );
+                case 1 -> ExplainIndexDataStreamLifecycle.unmanagedIndexResponse(
+                    instance.getIndex(),
+                    randomValueOtherThan(instance.getUnmanagedReason(), () -> randomBoolean() ? randomAlphaOfLengthBetween(10, 50) : null)
+                );
+                case 2 -> ExplainIndexDataStreamLifecycle.managedIndexResponse(
+                    instance.getIndex(),
+                    false,
+                    null,
+                    null,
+                    null,
+                    null,
+                    null,
+                    null,
+                    false,
+                    null
+                );
+                default -> throw new AssertionError("unreachable");
+            };
+        }
+
+        String index = instance.getIndex();
+        Long indexCreationDate = instance.getIndexCreationDate();
+        Long rolloverDate = instance.getRolloverDate();
+        DataStreamLifecycle lifecycle = instance.getLifecycle();
+        ErrorEntry error = instance.getError();
+        FrozenTransitionStatus frozenTransitionStatus = instance.getFrozenTransitionStatus();
+        boolean minimumLifecycleEnabled = instance.isMinimumLifecycleEnabled();
+        Long tailMergeDate = instance.getTailMergeDate();
+
+        switch (between(0, 8)) {
+            case 0 -> index = randomValueOtherThan(index, () -> randomAlphaOfLengthBetween(10, 30));
+            case 1 -> {
+                return ExplainIndexDataStreamLifecycle.unmanagedIndexResponse(index, null);
+            }
+            case 2 -> indexCreationDate = randomValueOtherThan(indexCreationDate, () -> randomNonNegativeLong());
+            case 3 -> rolloverDate = randomValueOtherThan(rolloverDate, () -> randomNonNegativeLong());
+            case 4 -> lifecycle = lifecycle == null ? DataStreamLifecycle.DEFAULT_DATA_LIFECYCLE : null;
+            case 5 -> error = randomValueOtherThan(
+                error,
+                () -> new ErrorEntry(
+                    randomNonNegativeLong(),
+                    randomAlphaOfLengthBetween(5, 20),
+                    randomNonNegativeLong(),
+                    randomIntBetween(0, 30)
+                )
+            );
+            case 6 -> frozenTransitionStatus = randomValueOtherThan(
+                frozenTransitionStatus,
+                () -> randomFrom(FrozenTransitionStatus.values())
+            );
+            case 7 -> minimumLifecycleEnabled = !minimumLifecycleEnabled;
+            case 8 -> tailMergeDate = randomValueOtherThan(tailMergeDate, () -> randomNonNegativeLong());
+            default -> throw new AssertionError("unreachable");
+        }
+
+        return ExplainIndexDataStreamLifecycle.managedIndexResponse(
+            index,
+            false,
+            indexCreationDate,
+            rolloverDate,
+            null,
+            lifecycle,
+            error,
+            frozenTransitionStatus,
+            minimumLifecycleEnabled,
+            tailMergeDate
+        );
     }
 
     private static ExplainIndexDataStreamLifecycle randomManagedIndexDataStreamLifecycleExplanation() {

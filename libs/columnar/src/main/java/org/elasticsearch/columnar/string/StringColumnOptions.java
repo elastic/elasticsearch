@@ -312,6 +312,21 @@ public record StringColumnOptions(
         );
     }
 
+    /** These options with the chunks compressed by {@code codec}, for a field whose values suit it. */
+    public StringColumnOptions withChunkCodec(ChunkCodec codec) {
+        return new StringColumnOptions(
+            dictionary,
+            summary,
+            codec,
+            sizes,
+            singleValued,
+            enableSkipIndex,
+            enablePlainSkipIndex,
+            membershipBitsPerValue,
+            membershipSegmentFilter
+        );
+    }
+
     /** These options with different sizes, for a field whose shape is not what the defaults were measured on. */
     public StringColumnOptions withSizes(Sizes other) {
         return new StringColumnOptions(

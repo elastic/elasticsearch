@@ -66,9 +66,21 @@ public final class ChunkedBytesWriter {
     private boolean closedInWindow = false;
 
     public ChunkedBytesWriter(ChunkCodec codec, ChunkBounds bounds, BlockWindows windows, IndexOutput data, IndexOutput navigation) {
+        this(codec, -1, bounds, windows, data, navigation);
+    }
+
+    /** As above, for values that all have {@code valueWidth} bytes, or {@code -1} when they do not. */
+    public ChunkedBytesWriter(
+        ChunkCodec codec,
+        int valueWidth,
+        ChunkBounds bounds,
+        BlockWindows windows,
+        IndexOutput data,
+        IndexOutput navigation
+    ) {
         this.codec = codec;
         this.windows = windows;
-        this.compressor = codec.newCompressor();
+        this.compressor = codec.newCompressor(valueWidth);
         this.bounds = bounds;
         this.data = data;
         this.dataOffset = data.getFilePointer();

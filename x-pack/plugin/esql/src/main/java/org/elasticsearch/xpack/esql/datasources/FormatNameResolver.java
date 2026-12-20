@@ -296,6 +296,56 @@ public final class FormatNameResolver {
         return false;
     }
 
+    /**
+     * Checks every comma-separated segment's full glob syntax and filename brace alternatives for an implied format
+     * that conflicts with {@code datasetFormat}. Returns {@code false} when a segment cannot be parsed or fully
+     * expanded for static checking (for example nested or oversized brace groups, invalid character classes, or
+     * unparseable paths), so callers that would skip listing must fall back to the normal listing path.
+     */
+    static boolean rejectConflictingResourceFormats(String resource, String datasetFormat, FormatReaderRegistry registry) {
+        if (resource == null || resource.isEmpty() || registry == null) {
+            return true;
+        }
+        for (String segment : resourceSegments(resource)) {
+            if (isStaticallyValidSegmentGlob(segment) == false) {
+                return false;
+            }
+            String objectName = objectNameOfSegment(segment);
+            if (objectName.isEmpty()) {
+                continue;
+            }
+            for (String candidate : GlobExpander.expandBracesKeepingWildcards(objectName)) {
+                if (candidate.indexOf('{') >= 0 || candidate.indexOf('}') >= 0) {
+                    return false;
+                }
+                String message = conflictingFormatMessage(candidate, datasetFormat, registry);
+                if (message != null) {
+                    throw new IllegalArgumentException(message);
+                }
+            }
+        }
+        return true;
+    }
+
+    private static boolean isStaticallyValidSegmentGlob(String segment) {
+        StoragePath sp;
+        try {
+            sp = StoragePath.of(segment);
+        } catch (IllegalArgumentException e) {
+            return false;
+        }
+        String path = sp.path();
+        if (path == null || path.isEmpty()) {
+            return true;
+        }
+        try {
+            GlobExpander.compileGlobMatcher(path);
+            return true;
+        } catch (IllegalArgumentException e) {
+            return false;
+        }
+    }
+
     public static void rejectConflictingObjectFormat(StoragePath path, String datasetFormat, FormatReaderRegistry registry) {
         String message = conflictingFormatMessage(path, datasetFormat, registry);
         if (message != null) {
@@ -308,8 +358,12 @@ public final class FormatNameResolver {
         if (path == null || registry == null) {
             return null;
         }
-        String objectName = path.objectName();
-        if (objectName == null || objectName.isEmpty()) {
+        return conflictingFormatMessage(path.objectName(), datasetFormat, registry);
+    }
+
+    @Nullable
+    private static String conflictingFormatMessage(@Nullable String objectName, String datasetFormat, FormatReaderRegistry registry) {
+        if (registry == null || objectName == null || objectName.isEmpty()) {
             return null;
         }
         try {

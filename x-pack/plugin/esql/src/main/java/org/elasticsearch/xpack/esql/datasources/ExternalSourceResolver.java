@@ -1669,6 +1669,17 @@ public class ExternalSourceResolver {
             // Strict declaration is the whole schema for every file, so inference is skipped — listing plus,
             // for columnar formats, one anchor footer read. The non-strict overlay is applied by the caller.
             if (strict) {
+                if (demand.isSchemaDiscovery()
+                    && fileConfig.get(PartitionConfig.CONFIG_PARTITION_TYPES) == null
+                    && PartitionConfig.fromConfig(fileConfig).strategy() == PartitionConfig.Strategy.NONE
+                    && FormatNameResolver.rejectConflictingResourceFormats(path, datasetFormat, dataSourceModule.formatReaderRegistry())) {
+                    try {
+                        resolveStrictWithoutListing(path, hints, fileConfig, declaredMapping, datasetFormat, listener);
+                    } finally {
+                        StorageProviderCache.closeLease(provider);
+                    }
+                    return;
+                }
                 resolveStrictMultiFileAsync(
                     path,
                     storagePath,
@@ -2451,6 +2462,11 @@ public class ExternalSourceResolver {
         }
         if (FileOrderConfig.forListing(config).equals(FileOrderConfig.DEFAULT) == false) {
             return ListingExtents.UNBOUNDED;
+        }
+        if (demand.isSchemaDiscovery()
+            && schemaResolution == FormatReader.SchemaResolution.FIRST_FILE_WINS
+            && PartitionConfig.fromConfig(config).strategy() == PartitionConfig.Strategy.NONE) {
+            return new ListingExtents(1);
         }
         int sampleSize = PartitionConfig.sampleSize(config);
         return new ListingExtents(sampleSize);
@@ -5648,6 +5664,43 @@ public class ExternalSourceResolver {
             demand,
             listingListener
         );
+    }
+
+    /**
+     * Completes a strict schema-discovery resolution without listing storage when {@code partition_detection} is
+     * {@code none} (no {@code partition_types} configured), so both the declared schema and the empty partition
+     * set are statically known.
+     * <p>
+     * Static validation and notices still run ({@link DeclaredSchemaResolver#checkDeclaredWidth},
+     * {@link FormatNameResolver#rejectConflictingResourceFormats}, and {@link #emitPartitionSpecNotices}). Because
+     * remote listing is skipped, these schema-only queries waive remote empty-glob ({@code no files matched})
+     * errors, per-listed-file format conflict checks, and remote listing reachability checks beyond provider
+     * construction. Stats are marked partial so the zero file count is never treated as an authoritative count.
+     */
+    private void resolveStrictWithoutListing(
+        String path,
+        @Nullable List<PartitionFilterHintExtractor.PartitionFilterHint> hints,
+        Map<String, Object> fileConfig,
+        DatasetMapping declaredMapping,
+        String sourceType,
+        ActionListener<ExternalSourceResolution.ResolvedSource> listener
+    ) {
+        try {
+            emitPartitionSpecNotices(FileList.EMPTY, hints, fileConfig, declaredMapping);
+            DeclaredSchemaResolver.checkDeclaredWidth(declaredMapping, schemaMaxFields(fileConfig));
+            List<DatasetField> logicalSchema = DeclaredSchemaResolver.declaredAttributes(declaredMapping);
+            rejectDeclaredMappingViolations(PartitionMetadata.EMPTY, declaredMapping);
+            ExternalSourceMetadata extMetadata = wrapAsExternalSourceMetadata(
+                new SimpleSourceMetadata(logicalSchema, sourceType, path),
+                fileConfig,
+                declaredReadSpecOf(declaredMapping)
+            );
+            extMetadata = enrichWithFileCount(extMetadata, 0);
+            extMetadata = markStatsAsPartial(extMetadata);
+            listener.onResponse(new ExternalSourceResolution.ResolvedSource(extMetadata, FileList.EMPTY, Map.of()));
+        } catch (Exception e) {
+            listener.onFailure(e);
+        }
     }
 
     /**

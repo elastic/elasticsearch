@@ -7,6 +7,7 @@
 
 package org.elasticsearch.xpack.esql.streaming;
 
+import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.ResourceNotFoundException;
 import org.elasticsearch.TransportVersion;
 import org.elasticsearch.action.ActionListener;
@@ -43,6 +44,7 @@ import org.elasticsearch.core.CheckedRunnable;
 import org.elasticsearch.core.Releasable;
 import org.elasticsearch.core.Releasables;
 import org.elasticsearch.core.TimeValue;
+import org.elasticsearch.index.engine.DocumentMissingException;
 import org.elasticsearch.index.seqno.SequenceNumbers;
 import org.elasticsearch.indices.breaker.CircuitBreakerService;
 import org.elasticsearch.plugins.ActionPlugin;
@@ -632,6 +634,79 @@ public class SystemIndexStreamIT extends AbstractEsqlIntegTestCase {
         }
         // newWriter fails the test if the writer reports a failure
         safeAwait(finished);
+
+        assertFalse(client().prepareGet(INDEX, streamId).setRouting(streamId).get(TEST_REQUEST_TIMEOUT).isExists());
+        expectThrows(ResourceNotFoundException.class, equalTo(streamId), () -> readMetadata(streamId));
+    }
+
+    public void testALateFinalStatusDoesNotRecreateDeletedMetadata() throws Exception {
+        // sends the update of the final status and keeps a second attempt, as a lost connection leads to. The writer gets the
+        // response of the second attempt, and the test the failure of the first one.
+        AtomicReference<Runnable> sendAgain = new AtomicReference<>();
+        PlainActionFuture<Exception> firstAttempt = new PlainActionFuture<>();
+        Client sendingTwice = new FilterClient(client()) {
+            @Override
+            protected <Request extends ActionRequest, Response extends ActionResponse> void doExecute(
+                ActionType<Response> action,
+                Request request,
+                ActionListener<Response> listener
+            ) {
+                if (request instanceof UpdateRequest && sendAgain.compareAndSet(null, () -> super.doExecute(action, request, listener))) {
+                    super.doExecute(
+                        action,
+                        request,
+                        ActionListener.wrap(
+                            response -> firstAttempt.onFailure(new IllegalStateException("the late attempt stored the final status")),
+                            firstAttempt::onResponse
+                        )
+                    );
+                } else {
+                    super.doExecute(action, request, listener);
+                }
+            }
+        };
+        var writer = newWriter(
+            sendingTwice,
+            TransportVersion.current(),
+            failure -> { throw new AssertionError("unexpected failure", failure); }
+        );
+        TaskId taskId = new TaskId(randomIdentifier(), randomNonNegativeLong());
+        Instant expiration = Instant.ofEpochMilli(System.currentTimeMillis()).plusSeconds(randomIntBetween(30, 3600));
+        ZoneId zoneId = randomZone();
+        String streamId = writer.createStarted(StreamId.newStreamId(taskId), expiration, zoneId, List.of(), Map.of(), List.of());
+        StreamMetadata started = StreamMetadata.started(streamId, taskId, expiration, zoneId, List.of(), Map.of(), List.of());
+        assertMetadata(streamId, started);
+
+        // holds the write of the first attempt, after it read the metadata, and lets the later ones go
+        PlainActionFuture<Runnable> heldWrite = new PlainActionFuture<>();
+        AtomicInteger finalStatusWrites = new AtomicInteger();
+        MetadataWrites.intercept = (write, proceed) -> {
+            if (streamId.equals(write.id())
+                && StreamMetadata.Status.COMPLETE.name().equals(write.sourceAsMap().get(STREAM_STATUS))
+                && finalStatusWrites.incrementAndGet() == 1) {
+                heldWrite.onResponse(proceed);
+            } else {
+                proceed.run();
+            }
+        };
+        try {
+            writer.markComplete(false, 10);
+            Runnable releaseTheFirstWrite = safeGet(heldWrite);
+
+            sendAgain.get().run();
+            safeAwait((ActionListener<Void> l) -> writer.onFinished(l));
+            assertThat(readMetadata(streamId), equalTo(started.complete(false, 10, 0, 0)));
+
+            assertThat(
+                client().prepareDelete(INDEX, streamId).setRouting(streamId).get(TEST_REQUEST_TIMEOUT).getResult(),
+                equalTo(DocWriteResponse.Result.DELETED)
+            );
+
+            releaseTheFirstWrite.run();
+            assertThat(ExceptionsHelper.unwrapCause(safeGet(firstAttempt)), instanceOf(DocumentMissingException.class));
+        } finally {
+            MetadataWrites.intercept = null;
+        }
 
         assertFalse(client().prepareGet(INDEX, streamId).setRouting(streamId).get(TEST_REQUEST_TIMEOUT).isExists());
         expectThrows(ResourceNotFoundException.class, equalTo(streamId), () -> readMetadata(streamId));

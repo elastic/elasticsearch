@@ -15,6 +15,7 @@ import org.elasticsearch.common.util.concurrent.ThrottledIterator;
 import org.elasticsearch.compute.operator.SuppressedFailures;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Releasable;
+import org.elasticsearch.core.Releasables;
 import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
 import org.elasticsearch.tasks.TaskCancelledException;
@@ -52,6 +53,7 @@ import java.time.format.DateTimeParseException;
 import java.util.ArrayList;
 import java.util.BitSet;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -231,6 +233,8 @@ public final class GlobExpander {
         private final WalkDiagnostics walkDiagnostics;
         @Nullable
         private final AtomicInteger sharedListedCount;
+        @Nullable
+        private final List<StorageEntry> walkValidationEntries;
 
         final List<StorageEntry> matched = new ArrayList<>();
         final List<StorageEntry> valueExcluded = new ArrayList<>();
@@ -300,6 +304,44 @@ public final class GlobExpander {
             int discoveredCapPrior,
             @Nullable AtomicInteger sharedListedCount
         ) {
+            this(
+                prefixStr,
+                matcher,
+                nameFilter,
+                valueFilter,
+                fileHints,
+                postFilter,
+                memory,
+                cancelled,
+                maxListedObjects,
+                maxDiscoveredFiles,
+                walkDiagnostics,
+                listedSoFar,
+                keptSoFar,
+                discoveredCapPrior,
+                sharedListedCount,
+                null
+            );
+        }
+
+        ListingDrain(
+            String prefixStr,
+            GlobMatcher matcher,
+            ExclusionConfig.NameFilter nameFilter,
+            PartitionValueFilter valueFilter,
+            FileMetadataFilter fileHints,
+            FolderPostFilter postFilter,
+            PlanningMemory memory,
+            BooleanSupplier cancelled,
+            int maxListedObjects,
+            int maxDiscoveredFiles,
+            @Nullable WalkDiagnostics walkDiagnostics,
+            int listedSoFar,
+            int keptSoFar,
+            int discoveredCapPrior,
+            @Nullable AtomicInteger sharedListedCount,
+            @Nullable List<StorageEntry> walkValidationEntries
+        ) {
             this.prefixStr = prefixStr;
             this.matcher = matcher;
             this.nameFilter = nameFilter;
@@ -314,6 +356,7 @@ public final class GlobExpander {
             this.midStream = listedSoFar > 0;
             this.walkDiagnostics = walkDiagnostics;
             this.sharedListedCount = sharedListedCount;
+            this.walkValidationEntries = walkValidationEntries;
             this.listed = listedSoFar;
             this.keptPrior = keptSoFar;
         }
@@ -354,6 +397,9 @@ public final class GlobExpander {
             }
             reserved = reserveRetained(memory, matched.size() + valueExcluded.size(), reserved, false);
             throwIfCancelled(cancelled);
+            if (walkValidationEntries != null) {
+                walkValidationEntries.add(entry);
+            }
             if (valueFilter.excludes(entry)) {
                 valueExcludedAt.set(matched.size() + valueExcluded.size());
                 valueExcluded.add(entry);
@@ -447,12 +493,146 @@ public final class GlobExpander {
         int discoveredCapPrior,
         @Nullable AtomicInteger sharedListedCount
     ) {
+        return filterListingEntries(
+            entries,
+            nextToken,
+            prefix,
+            glob,
+            hints,
+            partitionConfig,
+            nameFilter,
+            memory,
+            cancelled,
+            maxListedObjects,
+            maxDiscoveredFiles,
+            listedSoFar,
+            keptSoFar,
+            discoveredCapPrior,
+            sharedListedCount,
+            null
+        );
+    }
+
+    /** Result of filtering one post-walk survivor page, including pre-filter entries for partition validation. */
+    public record WalkFilterResult(FilteredListing filtered, List<StorageEntry> validationEntries) {}
+
+    /**
+     * Same as {@link #filterListingEntries(List, String, StoragePath, String, List, PartitionConfig,
+     * ExclusionConfig.NameFilter, PlanningMemory, BooleanSupplier, int, int, long, long, int, AtomicInteger)}
+     * with an optional {@link FolderRangePredicate} applied to each page entry (used by post-walk survivor
+     * paging so boundary ranges match the eager walk).
+     */
+    public static FilteredListing filterListingEntries(
+        List<StorageEntry> entries,
+        @Nullable String nextToken,
+        StoragePath prefix,
+        String glob,
+        @Nullable List<PartitionFilterHint> hints,
+        PartitionConfig partitionConfig,
+        ExclusionConfig.NameFilter nameFilter,
+        PlanningMemory memory,
+        BooleanSupplier cancelled,
+        int maxListedObjects,
+        int maxDiscoveredFiles,
+        long listedSoFar,
+        long keptSoFar,
+        int discoveredCapPrior,
+        @Nullable AtomicInteger sharedListedCount,
+        @Nullable FolderRangePredicate folderRange
+    ) {
+        return filterListingEntriesImpl(
+            entries,
+            nextToken,
+            prefix,
+            glob,
+            hints,
+            partitionConfig,
+            nameFilter,
+            memory,
+            cancelled,
+            maxListedObjects,
+            maxDiscoveredFiles,
+            listedSoFar,
+            keptSoFar,
+            discoveredCapPrior,
+            sharedListedCount,
+            folderRange,
+            null
+        );
+    }
+
+    /**
+     * Filters one post-walk survivor page. When {@code collectValidation} is {@code true}, retains every
+     * glob-matching, name-filter-kept entry before value-hint, file-metadata, or folder post-filters drop
+     * anything, so {@link #validateWalkPage} cannot miss drift hidden behind an excluded entry.
+     */
+    public static WalkFilterResult filterListingEntriesForWalk(
+        List<StorageEntry> entries,
+        @Nullable String nextToken,
+        StoragePath prefix,
+        String glob,
+        @Nullable List<PartitionFilterHint> hints,
+        PartitionConfig partitionConfig,
+        ExclusionConfig.NameFilter nameFilter,
+        PlanningMemory memory,
+        BooleanSupplier cancelled,
+        int maxListedObjects,
+        int maxDiscoveredFiles,
+        long listedSoFar,
+        long keptSoFar,
+        int discoveredCapPrior,
+        @Nullable AtomicInteger sharedListedCount,
+        @Nullable FolderRangePredicate folderRange,
+        boolean collectValidation
+    ) {
+        List<StorageEntry> validationEntries = collectValidation ? new ArrayList<>() : null;
+        FilteredListing filtered = filterListingEntriesImpl(
+            entries,
+            nextToken,
+            prefix,
+            glob,
+            hints,
+            partitionConfig,
+            nameFilter,
+            memory,
+            cancelled,
+            maxListedObjects,
+            maxDiscoveredFiles,
+            listedSoFar,
+            keptSoFar,
+            discoveredCapPrior,
+            sharedListedCount,
+            folderRange,
+            validationEntries
+        );
+        return new WalkFilterResult(filtered, validationEntries != null ? validationEntries : List.of());
+    }
+
+    private static FilteredListing filterListingEntriesImpl(
+        List<StorageEntry> entries,
+        @Nullable String nextToken,
+        StoragePath prefix,
+        String glob,
+        @Nullable List<PartitionFilterHint> hints,
+        PartitionConfig partitionConfig,
+        ExclusionConfig.NameFilter nameFilter,
+        PlanningMemory memory,
+        BooleanSupplier cancelled,
+        int maxListedObjects,
+        int maxDiscoveredFiles,
+        long listedSoFar,
+        long keptSoFar,
+        int discoveredCapPrior,
+        @Nullable AtomicInteger sharedListedCount,
+        @Nullable FolderRangePredicate folderRange,
+        @Nullable List<StorageEntry> walkValidationEntries
+    ) {
         FolderPostFilter postFilter = FolderPostFilter.forGlob(glob, hints, partitionConfig);
         ListingDrain drain = new ListingDrain(
             prefix.toString(),
             new GlobMatcher(glob),
             nameFilter,
-            PartitionValueFilter.forGlob(glob, hints, partitionConfig, null),
+            PartitionValueFilter.forGlob(glob, hints, partitionConfig, folderRange),
             FileMetadataFilter.resolve(hints),
             postFilter,
             memory,
@@ -463,7 +643,8 @@ public final class GlobExpander {
             Math.toIntExact(listedSoFar),
             Math.toIntExact(keptSoFar),
             discoveredCapPrior,
-            sharedListedCount
+            sharedListedCount,
+            walkValidationEntries
         );
         for (StorageEntry entry : entries) {
             drain.accept(entry);
@@ -477,6 +658,138 @@ public final class GlobExpander {
         }
         int reportedListed = sharedListedCount != null ? sharedListedCount.get() : drain.listed;
         return new FilteredListing(kept, reportedListed, drain.keptFiles(), nextToken, List.of());
+    }
+
+    public record WalkSurvivors(
+        List<StoragePath> survivingDirs,
+        Set<String> prunedColumns,
+        Map<String, DataType> columnFullTypes,
+        List<StoragePath> prunedDirs,
+        int probedDirIndex,
+        @Nullable StorageProvider.ListingPage probedPage,
+        @Nullable Releasable probedReservation,
+        int secondProbedDirIndex,
+        @Nullable StorageProvider.ListingPage secondProbedPage,
+        @Nullable Releasable secondProbedReservation,
+        int listedObjects,
+        @Nullable WalkLayout templateLayout,
+        boolean flattenFallback
+    ) implements Releasable {
+        private static final WalkSurvivors FLATTEN_FALLBACK = new WalkSurvivors(
+            List.of(),
+            Set.of(),
+            Map.of(),
+            List.of(),
+            -1,
+            null,
+            null,
+            -1,
+            null,
+            null,
+            0,
+            null,
+            true
+        );
+
+        /** Signals that the walk decided flattening is cheaper than finishing, so callers should list flat directly. */
+        public static WalkSurvivors flatten() {
+            return FLATTEN_FALLBACK;
+        }
+
+        @Override
+        public void close() {
+            Releasables.close(probedReservation, secondProbedReservation);
+        }
+    }
+
+    /**
+     * Walks the tree under {@code prefix} and stops after the finish cost check without draining surviving
+     * directories. Returns {@link WalkSurvivors#flatten()} when the finish cost check chooses flattening
+     * over finishing, or {@code null} when the walk withdraws, finds no surviving directories, collects files
+     * directly at walked levels, or encounters a store without {@code listObjectsPage}.
+     */
+    @Nullable
+    public static WalkSurvivors discoverSurvivors(
+        StorageProvider provider,
+        StoragePath prefix,
+        String glob,
+        ExclusionConfig.NameFilter nameFilter,
+        @Nullable List<PartitionFilterHint> hints,
+        PartitionConfig partitionConfig,
+        @Nullable FolderRangePredicate folderRange,
+        int maxListedObjects,
+        int maxDiscoveredFiles,
+        BooleanSupplier cancelled,
+        PlanningMemory probeMemory,
+        boolean allowSecondProbe
+    ) throws IOException {
+        return PartitionPruningWalk.discoverSurvivors(
+            provider,
+            prefix,
+            new GlobMatcher(glob),
+            nameFilter,
+            partitionPruningHints(hints),
+            maxDiscoveredFiles,
+            glob,
+            folderRange,
+            fileKeepPredicate(hints),
+            maxListedObjects,
+            PartitionPruningWalk.DEFAULT_MAX_DIRECTORY_LISTINGS,
+            cancelled,
+            walkPathTemplate(partitionConfig),
+            partitionConfig.declaredTypes(),
+            Integer.MAX_VALUE,
+            null,
+            probeMemory,
+            allowSecondProbe
+        );
+    }
+
+    /**
+     * Async counterpart of {@link #discoverSurvivors}. Runs BFS levels and retroactive peeks concurrently on
+     * {@code executor}, then runs the bounded finish probe on the executor thread without draining surviving
+     * directories.
+     */
+    public static void discoverSurvivorsAsync(
+        StorageProvider provider,
+        StoragePath prefix,
+        String glob,
+        ExclusionConfig.NameFilter nameFilter,
+        @Nullable List<PartitionFilterHint> hints,
+        PartitionConfig partitionConfig,
+        @Nullable FolderRangePredicate folderRange,
+        int maxListedObjects,
+        int maxDiscoveredFiles,
+        BooleanSupplier cancelled,
+        PlanningMemory probeMemory,
+        boolean allowSecondProbe,
+        int concurrency,
+        Executor executor,
+        ActionListener<WalkSurvivors> listener
+    ) {
+        PartitionPruningWalk.discoverSurvivorsAsync(
+            provider,
+            prefix,
+            new GlobMatcher(glob),
+            nameFilter,
+            partitionPruningHints(hints),
+            maxDiscoveredFiles,
+            glob,
+            folderRange,
+            fileKeepPredicate(hints),
+            maxListedObjects,
+            PartitionPruningWalk.DEFAULT_MAX_DIRECTORY_LISTINGS,
+            cancelled,
+            concurrency,
+            executor,
+            listener,
+            walkPathTemplate(partitionConfig),
+            partitionConfig.declaredTypes(),
+            Integer.MAX_VALUE,
+            null,
+            probeMemory,
+            allowSecondProbe
+        );
     }
 
     /**
@@ -716,6 +1029,92 @@ public final class GlobExpander {
             maxDirectoryListings
         );
         return compactIfResolved(expanded, patternPrefixOf(normalizedPath, path, storagePath));
+    }
+
+    /**
+     * Flat-lists and compacts a pattern without running {@link PartitionPruningWalk}. Used after a post-walk
+     * finish cost check selects flattening, so the fallback does not repeat directory-listing calls.
+     */
+    public static FileList expandFlatAndCompact(
+        String path,
+        StorageProvider provider,
+        @Nullable List<PartitionFilterHint> hints,
+        @Nullable Map<String, Object> config,
+        StoragePath storagePath,
+        int maxDiscoveredFiles,
+        int maxGlobExpansion,
+        int maxListedObjects,
+        ListingExtents extents,
+        PlanningMemory memory,
+        BooleanSupplier cancelled,
+        @Nullable FolderRangePredicate folderRange
+    ) throws IOException {
+        String normalizedPath = normalizeFolders(path, config);
+        PartitionConfig partitionConfig = PartitionConfig.fromConfig(config);
+        ExclusionConfig.NameFilter nameFilter = ExclusionConfig.fromConfig(config).compile();
+        FileOrderConfig fileOrder = FileOrderConfig.fromConfig(config);
+        FileList expanded = doExpandGlob(
+            normalizedPath,
+            provider,
+            hints,
+            partitionConfig,
+            maxDiscoveredFiles,
+            maxGlobExpansion,
+            maxListedObjects,
+            nameFilter,
+            fileOrder,
+            extents,
+            memory,
+            cancelled,
+            true,
+            folderRange,
+            PartitionPruningWalk.DEFAULT_MAX_DIRECTORY_LISTINGS,
+            null,
+            true,
+            null
+        );
+        return compactIfResolved(expanded, patternPrefixOf(normalizedPath, path, storagePath));
+    }
+
+    /**
+     * Async counterpart of {@link #expandFlatAndCompact}. Runs the flat listing off the calling thread on
+     * {@code executor} without repeating {@link PartitionPruningWalk}.
+     */
+    public static void expandFlatAndCompactAsync(
+        String path,
+        StorageProvider provider,
+        @Nullable List<PartitionFilterHint> hints,
+        @Nullable Map<String, Object> config,
+        StoragePath storagePath,
+        int maxDiscoveredFiles,
+        int maxGlobExpansion,
+        int maxListedObjects,
+        ListingExtents extents,
+        PlanningMemory memory,
+        BooleanSupplier cancelled,
+        @Nullable FolderRangePredicate folderRange,
+        Executor executor,
+        ActionListener<FileList> listener
+    ) {
+        executor.execute(
+            () -> ActionListener.completeWith(
+                listener,
+                () -> expandFlatAndCompact(
+                    path,
+                    provider,
+                    hints,
+                    config,
+                    storagePath,
+                    maxDiscoveredFiles,
+                    maxGlobExpansion,
+                    maxListedObjects,
+                    extents,
+                    memory,
+                    cancelled,
+                    folderRange
+                )
+            )
+        );
     }
 
     /**
@@ -4033,7 +4432,7 @@ public final class GlobExpander {
         return wouldWalk(null, glob, hints, partitionConfig, folderRange);
     }
 
-    static boolean wouldWalk(
+    public static boolean wouldWalk(
         @Nullable StoragePath prefix,
         String glob,
         @Nullable List<PartitionFilterHint> hints,
@@ -4060,7 +4459,7 @@ public final class GlobExpander {
     }
 
     @Nullable
-    private static String walkPathTemplate(PartitionConfig partitionConfig) {
+    public static String walkPathTemplate(PartitionConfig partitionConfig) {
         return partitionConfig != null && PartitionConfig.Strategy.TEMPLATE == partitionConfig.strategy()
             ? partitionConfig.pathTemplate()
             : null;
@@ -4158,6 +4557,192 @@ public final class GlobExpander {
      * re-listing. Passes only on the pruned columns; non-pruned column types are verified by
      * {@link #walkTypesConsistent}.
      */
+    /**
+     * Up-front shadow-widening check before emitting page 1 of a post-walk survivor scan. Rejects when the
+     * walk's full column types (including shadow values from pruned subtrees) differ from the query's
+     * established partition schema.
+     */
+    public static boolean validateWalkSchema(
+        Set<String> prunedColumns,
+        Map<String, DataType> columnFullTypes,
+        @Nullable PartitionMetadata partitionInfo
+    ) {
+        if (prunedColumns.isEmpty() || partitionInfo == null) {
+            return true;
+        }
+        return typesConsistent(columnFullTypes, partitionInfo.partitionColumns(), false);
+    }
+
+    /**
+     * Proves pruned partition columns on one pre-filter survivor page and returns mergeable per-column
+     * {@link HivePartitionDetector.TypeEvidence} for ordered-delivery validation. Returns {@code null} when a
+     * stray file breaks partition detection on this page. Declared columns are skipped because their type is
+     * fixed by configuration.
+     */
+    /**
+     * Per-page or accumulated walk validation evidence: raw partition type summaries plus optional Hive
+     * key-presence shape ({@code null} for template layouts, whose keys are fixed by the template).
+     */
+    public static final class WalkPageEvidence {
+        private final Map<String, HivePartitionDetector.TypeEvidence> types;
+        @Nullable
+        private HivePartitionDetector.KeyShape hiveShape;
+
+        public WalkPageEvidence(Map<String, HivePartitionDetector.TypeEvidence> types, @Nullable HivePartitionDetector.KeyShape hiveShape) {
+            this.types = types;
+            this.hiveShape = hiveShape;
+        }
+
+        public static WalkPageEvidence empty() {
+            return new WalkPageEvidence(new HashMap<>(), null);
+        }
+
+        public void merge(WalkPageEvidence other) {
+            for (Map.Entry<String, HivePartitionDetector.TypeEvidence> e : other.types.entrySet()) {
+                types.computeIfAbsent(e.getKey(), ignored -> new HivePartitionDetector.TypeEvidence()).merge(e.getValue());
+            }
+            if (other.hiveShape != null) {
+                if (hiveShape == null) {
+                    hiveShape = new HivePartitionDetector.KeyShape();
+                }
+                hiveShape.merge(other.hiveShape);
+            }
+        }
+
+        public boolean isEmpty() {
+            return types.isEmpty() && hiveShape == null;
+        }
+
+        public Map<String, HivePartitionDetector.TypeEvidence> types() {
+            return types;
+        }
+
+        @Nullable
+        public HivePartitionDetector.KeyShape hiveShape() {
+            return hiveShape;
+        }
+    }
+
+    /**
+     * Collects per-page {@link WalkPageEvidence} (raw partition type evidence and, for Hive layouts,
+     * the key-presence shape) after confirming the page still proves every pruned column. Returns
+     * {@code null} when a stray file or inconsistent shape breaks detection on this page.
+     * Declared columns are skipped for type evidence because their type is fixed by configuration,
+     * while their keys are still tracked in the Hive shape.
+     */
+    @Nullable
+    public static WalkPageEvidence collectWalkPageEvidence(
+        List<StorageEntry> validationEntries,
+        PartitionConfig partitionConfig,
+        Set<String> prunedColumns
+    ) {
+        if (prunedColumns.isEmpty() || validationEntries.isEmpty()) {
+            return WalkPageEvidence.empty();
+        }
+        PartitionMetadata detected = detectPartitions(validationEntries, partitionConfig, ignored -> {});
+        if (walkPruningProven(prunedColumns, detected) == false) {
+            return null;
+        }
+        Map<String, DataType> declaredTypes = partitionConfig.declaredTypes();
+        String template = partitionConfig.strategy() == PartitionConfig.Strategy.TEMPLATE ? partitionConfig.pathTemplate() : null;
+        HivePartitionDetector.KeyShape hiveShape = null;
+        if (template == null) {
+            hiveShape = new HivePartitionDetector.KeyShape();
+            LinkedHashMap<String, String> scratch = new LinkedHashMap<>();
+            for (StorageEntry entry : validationEntries) {
+                if (hiveShape.observe(entry.path(), scratch) == false) {
+                    return null;
+                }
+            }
+            if (hiveShape.isConsistent() == false) {
+                return null;
+            }
+        }
+        Map<String, HivePartitionDetector.TypeEvidence> evidence = Maps.newHashMapWithExpectedSize(detected.partitionColumns().size());
+        for (String col : detected.partitionColumns().keySet()) {
+            if (declaredTypes.containsKey(col)) {
+                continue;
+            }
+            HivePartitionDetector.TypeEvidence colEvidence = new HivePartitionDetector.TypeEvidence();
+            for (StorageEntry entry : validationEntries) {
+                FoundValue found = template != null
+                    ? templatePartitionValue(entry.path(), col, template)
+                    : hivePartitionValue(entry.path(), col);
+                if (found != null) {
+                    colEvidence.observe(found.value());
+                }
+            }
+            evidence.put(col, colEvidence);
+        }
+        return new WalkPageEvidence(evidence, hiveShape);
+    }
+
+    /**
+     * Merges one ordered page's {@link WalkPageEvidence} into {@code accumulated}, fails closed if the
+     * merged Hive key shape becomes inconsistent, and verifies that every column present in
+     * {@code columnFullTypes} can still converge to its walk type — or equals it strictly when
+     * {@code isOrderedEof} is {@code true}.
+     */
+    public static boolean mergeAndValidateWalkEvidence(
+        @Nullable WalkPageEvidence pageEvidence,
+        WalkPageEvidence accumulated,
+        Map<String, DataType> columnFullTypes,
+        boolean isOrderedEof
+    ) {
+        if (pageEvidence != null) {
+            accumulated.merge(pageEvidence);
+        }
+        if (accumulated.hiveShape != null && accumulated.hiveShape.isConsistent() == false) {
+            return false;
+        }
+        if (accumulated.types.isEmpty()) {
+            return true;
+        }
+        for (Map.Entry<String, HivePartitionDetector.TypeEvidence> e : accumulated.types.entrySet()) {
+            DataType fullType = columnFullTypes.get(e.getKey());
+            if (fullType == null) {
+                continue;
+            }
+            if (isOrderedEof ? e.getValue().inferType() != fullType : e.getValue().canConvergeTo(fullType) == false) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /**
+     * Checks that one page emitted by a post-walk survivor coordinator still proves every pruned partition
+     * column and matches the walk's inferred full types using {@link WalkPageEvidence}.
+     */
+    public static boolean validateWalkPage(
+        List<StorageEntry> validationEntries,
+        PartitionConfig partitionConfig,
+        Set<String> prunedColumns,
+        Map<String, DataType> columnFullTypes
+    ) {
+        if (prunedColumns.isEmpty() || validationEntries.isEmpty()) {
+            return true;
+        }
+        WalkPageEvidence evidence = collectWalkPageEvidence(validationEntries, partitionConfig, prunedColumns);
+        if (evidence == null) {
+            return false;
+        }
+        return mergeAndValidateWalkEvidence(evidence, WalkPageEvidence.empty(), columnFullTypes, true);
+    }
+
+    private static boolean typesConsistent(Map<String, DataType> fullTypes, Map<String, DataType> observedTypes, boolean allowNarrower) {
+        for (Map.Entry<String, DataType> e : observedTypes.entrySet()) {
+            DataType fullType = fullTypes.get(e.getKey());
+            if (fullType == null || fullType == e.getValue()) {
+                continue;
+            }
+            if (allowNarrower == false || shouldWidenWithWalk(e.getValue(), fullType) == false) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     private static boolean walkPruningProven(Set<String> prunedColumns, @Nullable PartitionMetadata metadata) {
         if (prunedColumns.isEmpty()) {
             return true;
@@ -4185,14 +4770,7 @@ public final class GlobExpander {
         if (metadata == null || walk.prunedColumns().isEmpty()) {
             return true;
         }
-        Map<String, DataType> fullTypes = walk.columnFullTypes();
-        for (Map.Entry<String, DataType> e : metadata.partitionColumns().entrySet()) {
-            DataType fullType = fullTypes.get(e.getKey());
-            if (fullType != null && fullType != e.getValue()) {
-                return false;
-            }
-        }
-        return true;
+        return typesConsistent(walk.columnFullTypes(), metadata.partitionColumns(), false);
     }
 
     /**
@@ -5940,6 +6518,16 @@ public final class GlobExpander {
      * Requested {@code _file.*} hints with LIKE automata compiled once for the listing. A pattern that
      * cannot be compiled is undecidable and keeps every file, matching {@link PartitionValueMatcher}.
      */
+    /**
+     * Returns a predicate matching {@code _file.*} hints in {@code hints}, or {@code null} when no file-metadata
+     * hint is present.
+     */
+    @Nullable
+    public static Predicate<StorageEntry> fileKeepPredicate(@Nullable List<PartitionFilterHint> hints) {
+        FileMetadataFilter filter = FileMetadataFilter.resolve(hints);
+        return filter.isEmpty() ? null : filter::matches;
+    }
+
     private static final class FileMetadataFilter {
         static final FileMetadataFilter NONE = new FileMetadataFilter(List.of(), null);
 

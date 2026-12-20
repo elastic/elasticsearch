@@ -40,7 +40,13 @@ public abstract class EscfColumn implements SliceableColumn {
      */
     final FixedBitSet validity;
 
-    EscfColumn(int docCount, FixedBitSet validity) {
+    /**
+     * The {@link SourceValueType} of every present row when the column's kind fixes it, or {@link SourceValueType#NONE} when the
+     * type differs from row to row (BOOL, UNION). Lets {@link EscfColumnCursor#typeByte()} answer without a virtual call.
+     */
+    final byte constantTypeByte;
+
+    EscfColumn(int docCount, FixedBitSet validity, byte constantTypeByte) {
         if (docCount >= DocIdSetIterator.NO_MORE_DOCS) {
             throw new IllegalArgumentException(
                 "docCount " + docCount + " must be less than DocIdSetIterator.NO_MORE_DOCS (" + DocIdSetIterator.NO_MORE_DOCS + ")"
@@ -49,6 +55,7 @@ public abstract class EscfColumn implements SliceableColumn {
         assert validity == null || validity.length() == docCount : "validity length " + validity.length() + " != docCount " + docCount;
         this.docCount = docCount;
         this.validity = validity;
+        this.constantTypeByte = constantTypeByte;
     }
 
     /** The column kind (see {@link EscfColumnKind}). */
@@ -109,6 +116,9 @@ public abstract class EscfColumn implements SliceableColumn {
     public final int docCount() {
         return docCount;
     }
+
+    /** A forward-only cursor over this column's rows, positioned before the first one. */
+    public abstract EscfColumnCursor cursor();
 
     /** A forward-only iterator over this column's present (non-absent) doc ids. */
     public final PresentDocIterator presentDocs() {
@@ -256,7 +266,8 @@ public abstract class EscfColumn implements SliceableColumn {
     /**
      * Returns the string value at {@code row}. The column kind must be {@link EscfColumnKind#STRING} or
      * {@link EscfColumnKind#DOUBLE}; a DOUBLE column answers with the value's stored spelling when it has one and
-     * with its canonical {@code Double.toString} rendering otherwise.
+     * with its canonical {@code Double.toString} rendering otherwise. A union answers the same way for a row that is a
+     * double: with the spelling of a {@link org.elasticsearch.sourcebatch.SourceValueType#DOUBLE_TEXT} row.
      */
     public Text getStringValue(int row) {
         throw notA("string");

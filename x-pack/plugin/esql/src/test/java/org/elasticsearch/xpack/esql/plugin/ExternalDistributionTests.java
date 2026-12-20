@@ -9,16 +9,20 @@ package org.elasticsearch.xpack.esql.plugin;
 
 import org.elasticsearch.Build;
 import org.elasticsearch.TransportVersion;
+import org.elasticsearch.action.support.PlainActionFuture;
 import org.elasticsearch.cluster.metadata.ProjectId;
 import org.elasticsearch.cluster.node.DiscoveryNode;
 import org.elasticsearch.cluster.node.DiscoveryNodeUtils;
 import org.elasticsearch.cluster.node.DiscoveryNodes;
 import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.common.util.concurrent.EsExecutors;
 import org.elasticsearch.compute.aggregation.AggregatorMode;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.operator.CloseableIterator;
 import org.elasticsearch.compute.operator.topn.TopNOperator.InputOrdering;
+import org.elasticsearch.core.Assertions;
 import org.elasticsearch.core.Nullable;
+import org.elasticsearch.core.Releasable;
 import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.index.query.QueryBuilders;
 import org.elasticsearch.test.ESTestCase;
@@ -33,13 +37,20 @@ import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.EsField;
 import org.elasticsearch.xpack.esql.datasources.CoalescedSplit;
+import org.elasticsearch.xpack.esql.datasources.DynamicSplitSourceRef;
 import org.elasticsearch.xpack.esql.datasources.ExternalSchema;
 import org.elasticsearch.xpack.esql.datasources.FileSplit;
+import org.elasticsearch.xpack.esql.datasources.FileSplitProvider;
 import org.elasticsearch.xpack.esql.datasources.FormatReaderRegistry;
 import org.elasticsearch.xpack.esql.datasources.ListingContinuation;
 import org.elasticsearch.xpack.esql.datasources.PartitionMetadata;
 import org.elasticsearch.xpack.esql.datasources.SourceStatisticsSerializer;
 import org.elasticsearch.xpack.esql.datasources.SplitCoalescer;
+import org.elasticsearch.xpack.esql.datasources.SplitDiscoveryPhase;
+import org.elasticsearch.xpack.esql.datasources.StorageEntry;
+import org.elasticsearch.xpack.esql.datasources.StorageIterator;
+import org.elasticsearch.xpack.esql.datasources.StorageProviderRegistry;
+import org.elasticsearch.xpack.esql.datasources.glob.GlobExpander;
 import org.elasticsearch.xpack.esql.datasources.spi.AggregatePushdownSupport;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalSplit;
 import org.elasticsearch.xpack.esql.datasources.spi.FileList;
@@ -51,12 +62,17 @@ import org.elasticsearch.xpack.esql.datasources.spi.RowPositionStrategy;
 import org.elasticsearch.xpack.esql.datasources.spi.SimpleSourceMetadata;
 import org.elasticsearch.xpack.esql.datasources.spi.SourceMetadata;
 import org.elasticsearch.xpack.esql.datasources.spi.SplitDiscoveryContext;
+import org.elasticsearch.xpack.esql.datasources.spi.SplitDiscoveryResult;
+import org.elasticsearch.xpack.esql.datasources.spi.StorageChildren;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageObject;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
+import org.elasticsearch.xpack.esql.datasources.spi.StorageProvider;
+import org.elasticsearch.xpack.esql.datasources.spi.StorageProviderFactory;
 import org.elasticsearch.xpack.esql.expression.Order;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.Count;
 import org.elasticsearch.xpack.esql.expression.function.scalar.math.Abs;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.GreaterThan;
+import org.elasticsearch.xpack.esql.plan.ResolvedSettings;
 import org.elasticsearch.xpack.esql.plan.logical.Aggregate;
 import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
 import org.elasticsearch.xpack.esql.plan.logical.Eval;
@@ -74,6 +90,7 @@ import org.elasticsearch.xpack.esql.plan.physical.ExchangeSinkExec;
 import org.elasticsearch.xpack.esql.plan.physical.ExternalSourceExec;
 import org.elasticsearch.xpack.esql.plan.physical.FilterExec;
 import org.elasticsearch.xpack.esql.plan.physical.FragmentExec;
+import org.elasticsearch.xpack.esql.plan.physical.HashJoinExec;
 import org.elasticsearch.xpack.esql.plan.physical.LimitByExec;
 import org.elasticsearch.xpack.esql.plan.physical.LimitExec;
 import org.elasticsearch.xpack.esql.plan.physical.LocalSourceExec;
@@ -83,15 +100,22 @@ import org.elasticsearch.xpack.esql.plan.physical.TopNExec;
 import org.elasticsearch.xpack.esql.planner.PlannerSettings;
 import org.elasticsearch.xpack.esql.planner.PlannerUtils;
 import org.elasticsearch.xpack.esql.planner.mapper.Mapper;
+import org.elasticsearch.xpack.esql.session.Configuration;
 import org.elasticsearch.xpack.esql.session.Versioned;
 import org.elasticsearch.xpack.esql.stats.SearchStats;
 
+import java.io.IOException;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.IntSupplier;
+import java.util.function.UnaryOperator;
 
 import static org.elasticsearch.cluster.node.DiscoveryNodeRole.INDEX_ROLE;
 import static org.elasticsearch.cluster.node.DiscoveryNodeRole.SEARCH_ROLE;
@@ -337,23 +361,454 @@ public class ExternalDistributionTests extends ESTestCase {
         // The pragma is snapshot-only; a release build must stay eager even when the setting is present.
         boolean snapshot = Build.current().isSnapshot();
 
-        assertEquals("pinned reducing plan pages", snapshot, ComputeService.requestPagedListing(stats, pagedPinned, multi, local, null));
+        assertEquals(
+            "pinned reducing plan pages",
+            snapshot,
+            ComputeService.requestPagedListing(stats, pagedPinned, multi, local, null, TransportVersion.current())
+        );
         assertEquals(
             "single-node reducing plan pages",
             snapshot,
-            ComputeService.requestPagedListing(stats, pagedAdaptive, single, local, null)
+            ComputeService.requestPagedListing(stats, pagedAdaptive, single, local, null, TransportVersion.current())
         );
         assertEquals(
             "index-only reducing plan pages",
             snapshot,
-            ComputeService.requestPagedListing(stats, pagedAdaptive, indexOnly, index, null)
+            ComputeService.requestPagedListing(stats, pagedAdaptive, indexOnly, index, null, TransportVersion.current())
         );
-        assertFalse("remote workers stay eager", ComputeService.requestPagedListing(stats, pagedAdaptive, multi, local, null));
-        assertFalse("pragma off stays eager", ComputeService.requestPagedListing(stats, QueryPragmas.EMPTY, single, local, null));
-        assertFalse("round_robin stays eager", ComputeService.requestPagedListing(stats, pagedRoundRobin, single, local, null));
+        PhysicalPlan distributedStats = new AggregateExec(
+            SRC,
+            new ExchangeExec(SRC, new FragmentExec(new Aggregate(SRC, createExternalRelation(), List.of(), List.of()))),
+            List.of(),
+            List.of(),
+            AggregatorMode.FINAL,
+            List.of(),
+            null
+        );
+        assertEquals(
+            "multi-node broker-capable STATS pages when TransportVersion supports split broker",
+            snapshot,
+            ComputeService.requestPagedListing(
+                distributedStats,
+                pagedAdaptive,
+                multi,
+                local,
+                null,
+                DynamicSplitSourceRef.ESQL_EXTERNAL_SPLIT_BROKER
+            )
+        );
+        assertFalse(
+            "multi-node mixed version below ESQL_EXTERNAL_SPLIT_BROKER stays eager",
+            ComputeService.requestPagedListing(distributedStats, pagedAdaptive, multi, local, null, TransportVersion.minimumCompatible())
+        );
+        assertFalse(
+            "pragma off stays eager",
+            ComputeService.requestPagedListing(stats, QueryPragmas.EMPTY, single, local, null, TransportVersion.current())
+        );
+        assertFalse(
+            "round_robin stays eager",
+            ComputeService.requestPagedListing(stats, pagedRoundRobin, single, local, null, TransportVersion.current())
+        );
         assertFalse("2-arg STATS stays eager without a local node", ComputeService.requestPagedListing(stats, pagedAdaptive));
         assertTrue("LIMIT-only still pages without the reducer pragma", ComputeService.requestPagedListing(limitPlan, QueryPragmas.EMPTY));
-        assertTrue("LIMIT-only still pages when pinned", ComputeService.requestPagedListing(limitPlan, pagedPinned, multi, local, null));
+        assertTrue(
+            "LIMIT-only still pages when pinned",
+            ComputeService.requestPagedListing(limitPlan, pagedPinned, multi, local, null, TransportVersion.current())
+        );
+    }
+
+    public void testMultiNodePagedReducerGateTable() {
+        DiscoveryNode local = DiscoveryNodeUtils.builder("search-1").roles(Set.of(SEARCH_ROLE)).build();
+        DiscoveryNode remote = DiscoveryNodeUtils.builder("search-2").roles(Set.of(SEARCH_ROLE)).build();
+        DiscoveryNodes multi = DiscoveryNodes.builder().add(local).add(remote).build();
+        QueryPragmas pagedAdaptive = pagedReducers(null);
+        boolean snapshot = Build.current().isSnapshot();
+
+        PhysicalPlan stats = new AggregateExec(
+            SRC,
+            new ExchangeExec(SRC, new FragmentExec(new Aggregate(SRC, createExternalRelation(), List.of(), List.of()))),
+            List.of(),
+            List.of(),
+            AggregatorMode.FINAL,
+            List.of(),
+            null
+        );
+        PhysicalPlan limitBy = new LimitByExec(
+            SRC,
+            new ExchangeExec(
+                SRC,
+                new FragmentExec(new LimitBy(SRC, new Literal(SRC, 5, DataType.INTEGER), createExternalRelation(), List.of()))
+            ),
+            new Literal(SRC, 5, DataType.INTEGER),
+            List.of(),
+            null
+        );
+        PhysicalPlan topN = new TopNExec(
+            SRC,
+            new ExchangeExec(
+                SRC,
+                new FragmentExec(new TopN(SRC, createExternalRelation(), List.of(), new Literal(SRC, 5, DataType.INTEGER), false))
+            ),
+            List.of(),
+            new Literal(SRC, 5, DataType.INTEGER),
+            null
+        );
+        PhysicalPlan twoSources = new AggregateExec(
+            SRC,
+            new HashJoinExec(
+                SRC,
+                new ExchangeExec(SRC, createExternalSourceExec()),
+                createExternalSourceExec(),
+                List.of(),
+                List.of(),
+                List.of(),
+                false
+            ),
+            List.of(),
+            List.of(),
+            AggregatorMode.FINAL,
+            List.of(),
+            null
+        );
+
+        assertEquals(
+            snapshot,
+            ComputeService.multiNodePagedReducer(stats, pagedAdaptive, multi, local, null, DynamicSplitSourceRef.ESQL_EXTERNAL_SPLIT_BROKER)
+        );
+        assertEquals(
+            snapshot,
+            ComputeService.multiNodePagedReducer(
+                limitBy,
+                pagedAdaptive,
+                multi,
+                local,
+                null,
+                DynamicSplitSourceRef.ESQL_EXTERNAL_SPLIT_BROKER
+            )
+        );
+        assertFalse(
+            "TopN stays eager on multi-node",
+            ComputeService.multiNodePagedReducer(topN, pagedAdaptive, multi, local, null, DynamicSplitSourceRef.ESQL_EXTERNAL_SPLIT_BROKER)
+        );
+        assertFalse(
+            "multi-source stays eager",
+            ComputeService.multiNodePagedReducer(
+                twoSources,
+                pagedAdaptive,
+                multi,
+                local,
+                null,
+                DynamicSplitSourceRef.ESQL_EXTERNAL_SPLIT_BROKER
+            )
+        );
+        assertFalse(
+            "mixed version stays eager",
+            ComputeService.multiNodePagedReducer(stats, pagedAdaptive, multi, local, null, TransportVersion.minimumCompatible())
+        );
+    }
+
+    public void testShouldAwaitExternalWorkerSkipsNonEligiblePagedPlans() {
+        DiscoveryNode local = DiscoveryNodeUtils.builder("index-1").roles(Set.of(INDEX_ROLE)).build();
+        DiscoveryNode joining = DiscoveryNodeUtils.builder("search-2").roles(Set.of(SEARCH_ROLE)).build();
+        DiscoveryNodes cluster = DiscoveryNodes.builder().add(local).add(joining).build();
+        UnaryOperator<DiscoveryNodes> allJoiningReady = nodes -> DiscoveryNodes.builder().add(local).build();
+        QueryPragmas pagedAdaptive = pagedReducers(null);
+        TransportVersion minVer = DynamicSplitSourceRef.ESQL_EXTERNAL_SPLIT_BROKER;
+
+        PhysicalPlan statsWithCont = statsPlanWithContinuation();
+        boolean statsWithContPaged = ComputeService.multiNodePagedReducer(statsWithCont, pagedAdaptive, cluster, local, null, minVer);
+        assertEquals(Build.current().isSnapshot(), statsWithContPaged);
+        var statsCollected = new ComputeService.CollectedSplits(statsWithCont, List.of(), minVer);
+        assertEquals(
+            "eligible multi-node paged STATS with continuation waits for joining worker even with 0 page-1 splits",
+            Build.current().isSnapshot(),
+            ComputeService.shouldAwaitExternalWorker(
+                statsCollected,
+                pagedAdaptive,
+                cluster,
+                local,
+                null,
+                allJoiningReady,
+                statsWithContPaged
+            )
+        );
+
+        PhysicalPlan statsWithoutCont = statsPlan(null);
+        var emptyStatsCollected = new ComputeService.CollectedSplits(statsWithoutCont, List.of(), minVer);
+        assertFalse(
+            "0-split grouped STATS without continuation collapses locally even when multiNodePaged=true",
+            ComputeService.shouldAwaitExternalWorker(emptyStatsCollected, pagedAdaptive, cluster, local, null, allJoiningReady, true)
+        );
+
+        PhysicalPlan limitWithCont = new LimitExec(
+            SRC,
+            createExternalSourceExec().withListingContinuation(listingContinuation()),
+            new Literal(SRC, 10, DataType.INTEGER),
+            null
+        );
+        boolean limitPaged = ComputeService.multiNodePagedReducer(limitWithCont, pagedAdaptive, cluster, local, null, minVer);
+        assertFalse(limitPaged);
+        var limitCollected = new ComputeService.CollectedSplits(limitWithCont, List.of(), minVer);
+        assertFalse(
+            "paged LIMIT stays coordinator-local without awaiting joining workers",
+            ComputeService.shouldAwaitExternalWorker(limitCollected, pagedAdaptive, cluster, local, null, allJoiningReady, limitPaged)
+        );
+
+        PhysicalPlan topN = new ExchangeExec(
+            SRC,
+            new TopNExec(SRC, createExternalSourceExec(), List.of(), new Literal(SRC, 5, DataType.INTEGER), null)
+        );
+        boolean topNPaged = ComputeService.multiNodePagedReducer(topN, pagedAdaptive, cluster, local, null, minVer);
+        assertFalse(topNPaged);
+        var topNEmpty = new ComputeService.CollectedSplits(topN, List.of(), minVer);
+        assertFalse(
+            "non-eligible 0-split TopN must not await joining workers",
+            ComputeService.shouldAwaitExternalWorker(topNEmpty, pagedAdaptive, cluster, local, null, allJoiningReady, topNPaged)
+        );
+    }
+
+    public void testSpeculativeContinuationDeclinedForBrokerDispatchWhenWorkerJoins() throws Exception {
+        DiscoveryNode local = DiscoveryNodeUtils.builder("index-1").roles(Set.of(INDEX_ROLE)).build();
+        DiscoveryNode remote = DiscoveryNodeUtils.builder("search-2").roles(Set.of(SEARCH_ROLE)).build();
+        DiscoveryNodes singleNode = DiscoveryNodes.builder().add(local).build();
+        DiscoveryNodes twoNodes = DiscoveryNodes.builder().add(local).add(remote).build();
+        QueryPragmas pagedAdaptive = pagedReducers(null);
+        TransportVersion minVer = DynamicSplitSourceRef.ESQL_EXTERNAL_SPLIT_BROKER;
+        Configuration config = new Configuration(
+            Instant.EPOCH,
+            Locale.ROOT,
+            "test",
+            "test",
+            pagedAdaptive,
+            1000,
+            1000,
+            null,
+            false,
+            Map.of(),
+            0L,
+            false,
+            1000,
+            1000,
+            ResolvedSettings.EMPTY,
+            Map.of()
+        );
+        String recursivePattern = "s3://bucket/logs/" + "**/*.csv";
+        StorageEntry d0File = new StorageEntry(StoragePath.of("s3://bucket/logs/d0/f0.csv"), 10, Instant.EPOCH);
+        StorageEntry d1File = new StorageEntry(StoragePath.of("s3://bucket/logs/d1/f1.csv"), 10, Instant.EPOCH);
+        StorageProvider provider = new StorageProvider() {
+            @Override
+            public StorageChildren listChildren(StoragePath prefix, int limit) {
+                String p = prefix.toString();
+                if (p.endsWith("/logs") || p.endsWith("/logs/")) {
+                    return new StorageChildren(
+                        List.of(),
+                        List.of(StoragePath.of("s3://bucket/logs/d0"), StoragePath.of("s3://bucket/logs/d1"))
+                    );
+                }
+                return new StorageChildren(List.of(p.contains("/d0") ? d0File : d1File), List.of());
+            }
+
+            @Override
+            public StorageIterator listObjects(StoragePath prefix, boolean recursive) {
+                throw new UnsupportedOperationException();
+            }
+
+            @Override
+            public StorageIterator listObjects(StoragePath directory, String namePrefix, boolean recursive) {
+                throw new UnsupportedOperationException();
+            }
+
+            @Override
+            public ListingPage listObjectsPage(StoragePath prefix, @Nullable String namePrefix, boolean recursive, @Nullable String token) {
+                return new ListingPage(List.of(prefix.toString().contains("/d0") ? d0File : d1File), null);
+            }
+
+            @Override
+            public StorageObject newObject(StoragePath path) {
+                throw new UnsupportedOperationException();
+            }
+
+            @Override
+            public StorageObject newObject(StoragePath path, long length) {
+                throw new UnsupportedOperationException();
+            }
+
+            @Override
+            public StorageObject newObject(StoragePath path, long length, Instant lastModified) {
+                throw new UnsupportedOperationException();
+            }
+
+            @Override
+            public StorageObject newObject(StoragePath path, long length, @Nullable Instant lastModified, @Nullable String version) {
+                throw new UnsupportedOperationException();
+            }
+
+            @Override
+            public StorageEntry objectMetadata(StoragePath path) throws IOException {
+                throw new IOException("unused");
+            }
+
+            @Override
+            public boolean exists(StoragePath path) {
+                return true;
+            }
+
+            @Override
+            public List<String> supportedSchemes() {
+                return List.of("s3");
+            }
+
+            @Override
+            public boolean supportsStableMetadata() {
+                return true;
+            }
+
+            @Override
+            public boolean listsInKeyOrder() {
+                return true;
+            }
+
+            @Override
+            public boolean supportsDurableContinuation() {
+                return true;
+            }
+
+            @Override
+            public void close() {}
+        };
+
+        try (StorageProviderRegistry registry = new StorageProviderRegistry(Settings.EMPTY)) {
+            registry.registerFactory("s3", StorageProviderFactory.noConfigKeys(() -> provider));
+            FileSplitProvider fsp = new FileSplitProvider(64 * 1024 * 1024L, null, registry, null, Settings.EMPTY);
+            PhysicalPlan baseStats = statsPlan(null);
+
+            // Discovery starts with only 1 node ready: multiNodePagedReducer is false -> speculative look-ahead enabled.
+            boolean allowSpeculative1Node = ComputeService.multiNodePagedReducer(
+                baseStats,
+                pagedAdaptive,
+                singleNode,
+                local,
+                null,
+                minVer
+            ) == false;
+            assertTrue(allowSpeculative1Node);
+            SplitDiscoveryContext specCtx = new SplitDiscoveryContext(
+                new SimpleSourceMetadata(List.of(), "csv", recursivePattern),
+                GlobExpander.truncatedFileListOf(List.of(d0File), recursivePattern),
+                Map.of(),
+                Map.of("format", "csv", "schema_resolution", "first_file_wins"),
+                PartitionMetadata.EMPTY,
+                List.of(),
+                ExternalSchema.EMPTY
+            ).withPagedListing(true).withReducingScan(true).withSpeculativeLookAhead(allowSpeculative1Node);
+            PlainActionFuture<SplitDiscoveryResult> specFuture = new PlainActionFuture<>();
+            fsp.discoverSplitsAsync(specCtx, EsExecutors.DIRECT_EXECUTOR_SERVICE, specFuture);
+            SplitDiscoveryResult specResult = specFuture.actionGet(10, TimeUnit.SECONDS);
+            assertNotNull(specResult.resume());
+            assertTrue(specResult.resume().hasFanOut());
+            assertTrue(FileSplitProvider.hasSpeculativeLookAhead(specResult.resume().fanOut()));
+
+            ListingContinuation specCont = new ListingContinuation(
+                specCtx,
+                specResult.resume(),
+                null,
+                specResult.planningReservation(),
+                true
+            );
+            PhysicalPlan specPlan = statsPlan(specCont);
+            try {
+                // Topology transition: a 2nd worker joins before post-discovery placement.
+                assertTrue(ComputeService.hasSpeculativeContinuation(specPlan));
+                assertFalse(
+                    "speculative continuation must keep multiNodePagedReducer false after 2nd worker joins",
+                    ComputeService.multiNodePagedReducer(specPlan, pagedAdaptive, twoNodes, local, null, minVer)
+                );
+                ComputeService.ExternalDistributionResult declined = ComputeService.applyExternalDistributionStrategy(
+                    new ComputeService.CollectedSplits(specPlan, specResult.splits(), minVer),
+                    config,
+                    SiblingPlacement.SINGLE,
+                    true,
+                    local.getId(),
+                    List.of(local, remote),
+                    twoNodes
+                );
+                assertEquals(
+                    "speculative continuation must stay on coordinator even after 2nd worker joins",
+                    Set.of(local.getId()),
+                    declined.distributionPlan().nodeAssignments().keySet()
+                );
+
+                ExchangeSinkExec dataNodePlan = new ExchangeSinkExec(
+                    SRC,
+                    List.of(),
+                    false,
+                    createExternalSourceExec().withListingContinuation(specCont)
+                );
+                expectThrows(
+                    IllegalStateException.class,
+                    () -> ComputeService.setupSplitBroker(
+                        "sess-spec",
+                        local.getId(),
+                        dataNodePlan,
+                        new ExternalDistributionPlan(Map.of(local.getId(), specResult.splits(), remote.getId(), List.of()), true),
+                        2,
+                        2,
+                        () -> false,
+                        null,
+                        new ExternalSplitBrokerRegistry(),
+                        new AtomicReference<>()
+                    )
+                );
+            } finally {
+                SplitDiscoveryPhase.closeContinuation(specCont);
+            }
+
+            // Contrast: discovery starting on a 2-node cluster disables speculative look-ahead pre-LIST and accepts broker dispatch.
+            boolean allowSpeculative2Node = ComputeService.multiNodePagedReducer(
+                baseStats,
+                pagedAdaptive,
+                twoNodes,
+                local,
+                null,
+                minVer
+            ) == false;
+            assertEquals(Build.current().isSnapshot() == false, allowSpeculative2Node);
+            SplitDiscoveryContext nonSpecCtx = specCtx.withSpeculativeLookAhead(allowSpeculative2Node);
+            PlainActionFuture<SplitDiscoveryResult> nonSpecFuture = new PlainActionFuture<>();
+            fsp.discoverSplitsAsync(nonSpecCtx, EsExecutors.DIRECT_EXECUTOR_SERVICE, nonSpecFuture);
+            SplitDiscoveryResult nonSpecResult = nonSpecFuture.actionGet(10, TimeUnit.SECONDS);
+            assertNotNull(nonSpecResult.resume());
+            assertTrue(nonSpecResult.resume().hasFanOut());
+
+            ListingContinuation nonSpecCont = new ListingContinuation(
+                nonSpecCtx,
+                nonSpecResult.resume(),
+                null,
+                nonSpecResult.planningReservation(),
+                true
+            );
+            PhysicalPlan nonSpecPlan = statsPlan(nonSpecCont);
+            try {
+                if (Build.current().isSnapshot()) {
+                    assertFalse(FileSplitProvider.hasSpeculativeLookAhead(nonSpecResult.resume().fanOut()));
+                    assertFalse(ComputeService.hasSpeculativeContinuation(nonSpecPlan));
+                    assertTrue(ComputeService.multiNodePagedReducer(nonSpecPlan, pagedAdaptive, twoNodes, local, null, minVer));
+                    ComputeService.ExternalDistributionResult accepted = ComputeService.applyExternalDistributionStrategy(
+                        new ComputeService.CollectedSplits(nonSpecPlan, nonSpecResult.splits(), minVer),
+                        config,
+                        SiblingPlacement.SINGLE,
+                        true,
+                        local.getId(),
+                        List.of(local, remote),
+                        twoNodes
+                    );
+                    assertTrue("non-speculative continuation must be accepted for broker dispatch", accepted.isDistributed());
+                    assertEquals(Set.of(local.getId(), remote.getId()), accepted.distributionPlan().nodeAssignments().keySet());
+                }
+            } finally {
+                SplitDiscoveryPhase.closeContinuation(nonSpecCont);
+            }
+        }
     }
 
     public void testCoordinatorOnlyScanPredicate() {
@@ -410,13 +865,122 @@ public class ExternalDistributionTests extends ESTestCase {
         PhysicalPlan with = createExternalSourceExec().withListingContinuation(listingContinuation());
         PhysicalPlan flagged = createExternalSourceExec().withPagedListing(true);
         PhysicalPlan without = createExternalSourceExec();
-        assertTrue(ComputeService.isExternalSourceCompute(fileSplits(1), without));
-        assertTrue(ComputeService.isExternalSourceCompute(List.of(), with));
+        DynamicSplitSourceRef dynamicRef = new DynamicSplitSourceRef("session", "coord-0", 2);
+        assertTrue(ComputeService.isExternalSourceCompute(fileSplits(1), without, null));
+        assertTrue(ComputeService.isExternalSourceCompute(List.of(), with, null));
         assertTrue(
             "serialized flag without continuation still routes to external compute",
-            ComputeService.isExternalSourceCompute(List.of(), flagged)
+            ComputeService.isExternalSourceCompute(List.of(), flagged, null)
         );
-        assertFalse(ComputeService.isExternalSourceCompute(List.of(), without));
+        assertTrue(
+            "dynamic split source ref routes empty-split worker to external compute",
+            ComputeService.isExternalSourceCompute(List.of(), without, dynamicRef)
+        );
+        assertFalse(ComputeService.isExternalSourceCompute(List.of(), without, null));
+    }
+
+    public void testWithoutPagedListingClearsExecAndFragmentRelation() {
+        ExternalSourceExec exec = createExternalSourceExec().withListingContinuation(listingContinuation());
+        PhysicalPlan clearedExec = ComputeService.withoutPagedListing(exec);
+        assertFalse(ComputeService.hasPagedListing(clearedExec));
+        assertFalse(ComputeService.hasListingContinuation(clearedExec));
+
+        FragmentExec fragment = new FragmentExec(createExternalRelation().withListingContinuation(listingContinuation()));
+        PhysicalPlan clearedFragment = ComputeService.withoutPagedListing(fragment);
+        assertFalse(ComputeService.hasPagedListing(clearedFragment));
+        assertFalse(ComputeService.hasListingContinuation(clearedFragment));
+    }
+
+    public void testSetupSplitBrokerFailureAndCleanupIndependent() {
+        AtomicInteger page1Closes = new AtomicInteger();
+        AtomicInteger fanOutCloses = new AtomicInteger();
+        SplitDiscoveryContext seed = new SplitDiscoveryContext(
+            new SimpleSourceMetadata(List.of(), "csv", "s3://bucket/*.csv"),
+            FileList.EMPTY,
+            Map.of(),
+            PartitionMetadata.EMPTY,
+            List.of()
+        ).withPagedListing(true);
+        ListingContinuation continuation = new ListingContinuation(
+            seed,
+            new ListingResume("tok-1", 0, 0, 0, fanOutCloses::incrementAndGet),
+            null,
+            page1Closes::incrementAndGet,
+            true
+        );
+        ExchangeSinkExec dataNodePlan = new ExchangeSinkExec(
+            SRC,
+            List.of(),
+            false,
+            createExternalSourceExec().withListingContinuation(continuation)
+        );
+        ExternalDistributionPlan distPlan = new ExternalDistributionPlan(Map.of("n1", fileSplits(1), "n2", fileSplits(1)), true);
+        ExternalSplitBrokerRegistry registry = new ExternalSplitBrokerRegistry();
+        AtomicReference<ExternalSplitBroker> existingRef = new AtomicReference<>();
+
+        ComputeService.SplitBrokerSetup firstSetup = ComputeService.setupSplitBroker(
+            "sess-1",
+            "coord-0",
+            dataNodePlan,
+            distPlan,
+            2,
+            2,
+            () -> false,
+            null,
+            registry,
+            existingRef
+        );
+        assertEquals("sess-1", firstSetup.splitSourceRef().sessionId());
+        assertNotNull("broker setup must hand first-page reservation to dispatch", firstSetup.firstPageReservation());
+        assertEquals("broker setup must retain page-1 reservation until dispatch handoff", 0, page1Closes.get());
+        assertEquals("continuation fanOut stays open while broker is active", 0, fanOutCloses.get());
+        firstSetup.firstPageReservation().close();
+        assertEquals(1, page1Closes.get());
+
+        // Duplicate registration throws and must close the newly created queue + page-1 reservation without evicting existing broker.
+        AtomicInteger dupPage1Closes = new AtomicInteger();
+        AtomicInteger dupFanOutCloses = new AtomicInteger();
+        ExchangeSinkExec dupPlan = new ExchangeSinkExec(
+            SRC,
+            List.of(),
+            false,
+            createExternalSourceExec().withListingContinuation(
+                new ListingContinuation(
+                    seed,
+                    new ListingResume("tok-2", 0, 0, 0, dupFanOutCloses::incrementAndGet),
+                    null,
+                    dupPage1Closes::incrementAndGet,
+                    true
+                )
+            )
+        );
+        AtomicReference<ExternalSplitBroker> dupRef = new AtomicReference<>();
+        Throwable dupError = expectThrows(
+            Throwable.class,
+            () -> ComputeService.setupSplitBroker("sess-1", "coord-0", dupPlan, distPlan, 2, 2, () -> false, null, registry, dupRef)
+        );
+        assertTrue(
+            "expected duplicate broker failure, got " + dupError,
+            Assertions.ENABLED ? dupError instanceof AssertionError : dupError instanceof IllegalStateException
+        );
+        ComputeService.closeSplitBrokerSafely("sess-1", registry, dupRef.get());
+        assertEquals("duplicate setup failure must close page-1 reservation", 1, dupPage1Closes.get());
+        assertEquals("duplicate setup failure must close continuation fanOut", 1, dupFanOutCloses.get());
+        assertEquals("existing continuation fanOut must stay open", 0, fanOutCloses.get());
+
+        // Cleanup closes broker and removes it from registry even when removeExchangeSource throws.
+        AtomicInteger trackedCloses = new AtomicInteger();
+        AtomicReference<Releasable> trackedCpu = new AtomicReference<>(trackedCloses::incrementAndGet);
+        AtomicInteger teardownPage1Closes = new AtomicInteger();
+        AtomicReference<Releasable> teardownPage1Ref = new AtomicReference<>(teardownPage1Closes::incrementAndGet);
+        expectThrows(RuntimeException.class, () -> ComputeService.cleanupExternalDistribution("sess-1", () -> {
+            throw new RuntimeException("boom");
+        }, trackedCpu, registry, existingRef.get(), teardownPage1Ref));
+        assertEquals(1, trackedCloses.get());
+        assertEquals(1, teardownPage1Closes.get());
+        assertNull(teardownPage1Ref.get());
+        assertEquals(1, fanOutCloses.get());
+        assertFalse(registry.remove("sess-1", existingRef.get()));
     }
 
     public void testRequireListingContinuationAfterLocalPlanFailsClosed() {

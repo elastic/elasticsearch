@@ -2469,6 +2469,290 @@ public class ExternalSliceQueueTests extends ESTestCase {
         assertEquals(0, seen.getSuppressed().length);
     }
 
+    public void testHoldDispatchedPageCountsAgainstStrictThreePageResidency() {
+        ExternalSliceQueue queue = new ExternalSliceQueue(List.of(), continuation("tok-2"), 3, 0);
+        queue.enableStrictResidency();
+        AtomicInteger page1Closes = new AtomicInteger();
+        Releasable page1Hold = queue.holdDispatchedPage(
+            List.of(fileSplit("s3://bucket/page-1-a.csv"), fileSplit("s3://bucket/page-1-b.csv")),
+            page1Closes::incrementAndGet
+        );
+        assertNotNull(page1Hold);
+        assertEquals(1, queue.activePageCount());
+        assertEquals(2, queue.residentFiles());
+
+        AtomicInteger nextPage = new AtomicInteger(2);
+        AtomicInteger prefetchLeases = new AtomicInteger();
+        AtomicInteger planLeases = new AtomicInteger();
+        queue.setRefill((cont, cancelled, listener) -> {
+            int p = nextPage.getAndIncrement();
+            listener.onResponse(twoFilePage(p, p < 4 ? "tok-" + (p + 1) : null, planLeases));
+        });
+        setPrefetch(queue, (cont, cancelled, listener) -> {
+            int p = nextPage.getAndIncrement();
+            listener.onResponse(twoFilePrefetch(p, p < 4 ? "tok-" + (p + 1) : null, cont.resume(), prefetchLeases));
+        });
+        queue.setPlanPage((page, cont, cancelled, listener) -> {
+            int p = Integer.parseInt(page.files().path(0).toString().replaceAll(".*page-(\\d+)-.*", "$1"));
+            Releasable res = page.listingReservation();
+            if (res != null) {
+                res.close();
+            }
+            listener.onResponse(twoFilePage(p, page.resume() == null ? null : page.resume().token(), planLeases));
+        });
+
+        // Page 2 is prefetched on kick (page 1 dispatch-held + page 2 prefetched = 2 resident pages).
+        queue.kickPrefetch();
+        assertEquals(1, queue.activePageCount());
+        assertTrue(queue.hasPrefetchedPage());
+
+        // First worker pull triggers planning page 2 and prefetching page 3 (1 held + 1 planned + 1 prefetched = 3).
+        assertNull(failureOf(queue.refill(() -> false)));
+        assertEquals(2, queue.activePageCount());
+        assertEquals(4, queue.residentFiles());
+        assertTrue(queue.hasPrefetchedPage());
+
+        // Low-water pull while page 1 is still dispatch-held must NOT promote page 3 or prefetch page 4.
+        List<ExternalSplit> firstFromPage2 = queue.nextSplitsForBroker(1);
+        assertEquals(1, firstFromPage2.size());
+        assertEquals(2, queue.activePageCount());
+        assertEquals(3, queue.residentFiles());
+        assertTrue("page 3 must stay prefetched while page 1 is dispatch-held", queue.hasPrefetchedPage());
+        assertEquals("page 4 must not be fetched while 3 pages are resident", 4, nextPage.get());
+
+        // Releasing page 1 frees its active slot and residentFiles immediately.
+        page1Hold.close();
+        assertEquals(1, page1Closes.get());
+        assertEquals(1, queue.activePageCount());
+        assertEquals(1, queue.residentFiles());
+
+        // Draining the rest of page 2 and page 3 completes cleanly with zero leaked leases.
+        List<ExternalSplit> rest = new ArrayList<>();
+        while (true) {
+            ExternalSliceQueue.ListingState state = queue.listingState();
+            if (state.remaining() == 0) {
+                if (state.needsRefill() == false) {
+                    break;
+                }
+                assertNull(failureOf(queue.refill(() -> false)));
+            } else {
+                rest.addAll(queue.nextSplitsForBroker(1));
+            }
+        }
+        assertEquals(6, firstFromPage2.size() + rest.size());
+        assertEquals(0, queue.activePageCount());
+        assertEquals(0, queue.residentFiles());
+        assertEquals(0, prefetchLeases.get());
+        assertEquals(0, planLeases.get());
+        queue.close();
+
+        // Empty dispatched list releases its reservation immediately; queue.close() releases a held page idempotently.
+        AtomicInteger emptyCloses = new AtomicInteger();
+        assertNull(queue.holdDispatchedPage(List.of(), emptyCloses::incrementAndGet));
+        assertEquals(1, emptyCloses.get());
+
+        ExternalSliceQueue closeQueue = new ExternalSliceQueue(List.of(), continuation("tok-2"), 2, 0);
+        AtomicInteger closeHeld = new AtomicInteger();
+        Releasable heldOnClose = closeQueue.holdDispatchedPage(List.of(fileSplit("s3://bucket/p1.csv")), closeHeld::incrementAndGet);
+        assertNotNull(heldOnClose);
+        assertEquals(1, closeQueue.activePageCount());
+        assertEquals(1, closeQueue.residentFiles());
+        closeQueue.close();
+        assertEquals(1, closeHeld.get());
+        assertEquals(0, closeQueue.activePageCount());
+        assertEquals(0, closeQueue.residentFiles());
+        heldOnClose.close();
+        assertEquals(1, closeHeld.get());
+    }
+
+    /**
+     * Reproduces Libra 4979167283: two 3-file pages with {@code max_discovered_files = 4}. When
+     * {@code pending} is empty while page 1 is still dispatch-held ({@code residentFiles == 3}),
+     * pulling page 2 defers without tripping {@code max_discovered_files}, parks the pull until page
+     * 1 is released, and wakes the pull on release so page 2 plans and drains cleanly.
+     */
+    public void testHoldDispatchedPageDefersPage2WhenCapExceededAndWakesOnRelease() throws Exception {
+        // Subcase A: direct refill hits residentFiles (3) + page2 (3) > cap (4) -> defers into prefetched & parks pull.
+        ExternalSliceQueue queue = new ExternalSliceQueue(List.of(), continuation("tok-2"), 3, 0);
+        queue.enableStrictResidency();
+        queue.setMaxDiscoveredFiles(() -> 4);
+        AtomicInteger page1Releases = new AtomicInteger();
+        Releasable page1Hold = queue.holdDispatchedPage(
+            List.of(fileSplit("s3://bucket/page-1-a.csv"), fileSplit("s3://bucket/page-1-b.csv"), fileSplit("s3://bucket/page-1-c.csv")),
+            page1Releases::incrementAndGet
+        );
+        assertNotNull(page1Hold);
+        assertEquals(3, queue.residentFiles());
+
+        AtomicInteger refillCalls = new AtomicInteger();
+        AtomicInteger listedLeases = new AtomicInteger();
+        AtomicInteger planLeases = new AtomicInteger();
+        AtomicInteger planCalls = new AtomicInteger();
+        queue.setRefill((cont, cancelled, listener) -> {
+            if (refillCalls.incrementAndGet() > 1) {
+                throw new AssertionError("page 2 must not be re-listed after deferral");
+            }
+            listedLeases.incrementAndGet();
+            FileList files = GlobExpander.truncatedFileListOf(
+                List.of(
+                    new StorageEntry(StoragePath.of("s3://bucket/page-2-a.csv"), 10, Instant.EPOCH),
+                    new StorageEntry(StoragePath.of("s3://bucket/page-2-b.csv"), 10, Instant.EPOCH),
+                    new StorageEntry(StoragePath.of("s3://bucket/page-2-c.csv"), 10, Instant.EPOCH)
+                ),
+                "s3://bucket/*.csv"
+            );
+            FileSplitProvider.ListedPage listed = new FileSplitProvider.ListedPage(files, null, List.of(), listedLeases::decrementAndGet);
+            assertTrue("3 held + 3 listed > cap 4 must defer even when pending is empty", queue.deferListedPageIfCapExceeded(cont, listed));
+            listener.onResponse(null);
+        });
+        queue.setPlanPage((page, cont, cancelled, listener) -> {
+            planCalls.incrementAndGet();
+            int total = queue.residentFiles() + page.files().fileCount();
+            if (total > 4) {
+                listener.onFailure(new DiscoveredFilesLimitException(total, 4, true));
+                return;
+            }
+            Releasable res = page.listingReservation();
+            if (res != null) {
+                res.close();
+            }
+            planLeases.incrementAndGet();
+            List<ExternalSplit> page2Splits = List.of(
+                fileSplit("s3://bucket/page-2-a.csv"),
+                fileSplit("s3://bucket/page-2-b.csv"),
+                fileSplit("s3://bucket/page-2-c.csv")
+            );
+            listener.onResponse(
+                new SplitDiscoveryResult(page2Splits, 3, false, 0L, null, null, List.of()).withPlanningReservation(
+                    planLeases::decrementAndGet
+                )
+            );
+        });
+
+        SubscribableListener<Void> pull1 = queue.refill(() -> false);
+        assertFalse("pull must stay parked while page 1 is dispatch-held", pull1.isDone());
+        assertTrue(queue.hasPrefetchedPage());
+        assertFalse(queue.isRefillInFlight());
+        assertEquals(0, planCalls.get());
+
+        // A second pull shares the deferred waiter without spinning or re-listing.
+        SubscribableListener<Void> pull2 = queue.refill(() -> false);
+        assertSame(pull1, pull2);
+        assertFalse(pull2.isDone());
+        assertEquals(1, refillCalls.get());
+
+        // Releasing page 1 refunds its residency first and wakes the parked pull.
+        page1Hold.close();
+        assertEquals(1, page1Releases.get());
+        assertEquals(0, queue.residentFiles());
+        assertTrue("releasing held page 1 must wake parked pull", pull1.isDone());
+        assertNull(failureOf(pull1));
+
+        // Woken pull re-enters refill -> plans deferred page 2 within cap without re-listing.
+        assertNull(failureOf(queue.refill(() -> false)));
+        assertEquals(1, refillCalls.get());
+        assertEquals(1, planCalls.get());
+        assertFalse(queue.hasPrefetchedPage());
+        assertEquals(0, listedLeases.get());
+        assertEquals(3, queue.residentFiles());
+        assertEquals(3, queue.nextSplitsForBroker(3).size());
+        assertEquals(0, queue.residentFiles());
+        assertEquals(0, planLeases.get());
+        assertFalse(queue.needsRefill());
+        queue.close();
+
+        // Subcase B: page 2 already prefetched (lowWater > 0) while page 1 (3 files) is held with cap 4;
+        // and close() cleanly wakes a parked waiter.
+        ExternalSliceQueue prefetchedQueue = new ExternalSliceQueue(List.of(), continuation("tok-2"), 1, 0);
+        prefetchedQueue.enableStrictResidency();
+        prefetchedQueue.setMaxDiscoveredFiles(() -> 4);
+        AtomicInteger p1HeldReleases = new AtomicInteger();
+        Releasable p1Hold = prefetchedQueue.holdDispatchedPage(
+            List.of(fileSplit("s3://bucket/page-1-a.csv"), fileSplit("s3://bucket/page-1-b.csv"), fileSplit("s3://bucket/page-1-c.csv")),
+            p1HeldReleases::incrementAndGet
+        );
+        AtomicInteger prefetchedLeases = new AtomicInteger();
+        setPrefetch(prefetchedQueue, (cont, cancelled, listener) -> {
+            prefetchedLeases.incrementAndGet();
+            FileList files = GlobExpander.truncatedFileListOf(
+                List.of(
+                    new StorageEntry(StoragePath.of("s3://bucket/page-2-a.csv"), 10, Instant.EPOCH),
+                    new StorageEntry(StoragePath.of("s3://bucket/page-2-b.csv"), 10, Instant.EPOCH),
+                    new StorageEntry(StoragePath.of("s3://bucket/page-2-c.csv"), 10, Instant.EPOCH)
+                ),
+                "s3://bucket/*.csv"
+            );
+            listener.onResponse(
+                new ExternalSliceQueue.PrefetchedPage(files, null, List.of(), cont.resume(), prefetchedLeases::decrementAndGet)
+            );
+        });
+        AtomicInteger bPlanCalls = new AtomicInteger();
+        prefetchedQueue.setPlanPage((page, cont, cancelled, listener) -> {
+            bPlanCalls.incrementAndGet();
+            Releasable res = page.listingReservation();
+            if (res != null) {
+                res.close();
+            }
+            listener.onResponse(
+                new SplitDiscoveryResult(
+                    List.of(
+                        fileSplit("s3://bucket/page-2-a.csv"),
+                        fileSplit("s3://bucket/page-2-b.csv"),
+                        fileSplit("s3://bucket/page-2-c.csv")
+                    ),
+                    3,
+                    false,
+                    0L,
+                    null,
+                    null,
+                    List.of()
+                )
+            );
+        });
+        prefetchedQueue.kickPrefetch();
+        assertTrue(prefetchedQueue.hasPrefetchedPage());
+
+        SubscribableListener<Void> parkedPrefetch = prefetchedQueue.refill(() -> false);
+        assertFalse(parkedPrefetch.isDone());
+        assertEquals(0, bPlanCalls.get());
+
+        p1Hold.close();
+        assertEquals(1, p1HeldReleases.get());
+        assertTrue(parkedPrefetch.isDone());
+        assertNull(failureOf(prefetchedQueue.refill(() -> false)));
+        assertEquals(1, bPlanCalls.get());
+        assertEquals(3, prefetchedQueue.nextSplitsForBroker(3).size());
+        assertEquals(0, prefetchedLeases.get());
+        prefetchedQueue.close();
+
+        // Subcase C: queue.close() wakes a parked deferred waiter without throwing.
+        ExternalSliceQueue closeParkedQueue = new ExternalSliceQueue(List.of(), continuation("tok-2"), 3, 0);
+        closeParkedQueue.enableStrictResidency();
+        closeParkedQueue.setMaxDiscoveredFiles(() -> 4);
+        Releasable heldForClose = closeParkedQueue.holdDispatchedPage(
+            List.of(fileSplit("s3://bucket/page-1-a.csv"), fileSplit("s3://bucket/page-1-b.csv"), fileSplit("s3://bucket/page-1-c.csv")),
+            () -> {}
+        );
+        assertNotNull(heldForClose);
+        setPrefetch(closeParkedQueue, (cont, cancelled, listener) -> {
+            FileList files = GlobExpander.truncatedFileListOf(
+                List.of(
+                    new StorageEntry(StoragePath.of("s3://bucket/page-2-a.csv"), 10, Instant.EPOCH),
+                    new StorageEntry(StoragePath.of("s3://bucket/page-2-b.csv"), 10, Instant.EPOCH),
+                    new StorageEntry(StoragePath.of("s3://bucket/page-2-c.csv"), 10, Instant.EPOCH)
+                ),
+                "s3://bucket/*.csv"
+            );
+            listener.onResponse(new ExternalSliceQueue.PrefetchedPage(files, null, List.of(), cont.resume(), null));
+        });
+        closeParkedQueue.kickPrefetch();
+        SubscribableListener<Void> closeWaiter = closeParkedQueue.refill(() -> false);
+        assertFalse(closeWaiter.isDone());
+        closeParkedQueue.close();
+        assertTrue(closeWaiter.isDone());
+        assertNull(failureOf(closeWaiter));
+    }
+
     private static PagedStatsFoldSpec countMinMaxSpec(String colName, boolean implicitNulls) {
         FieldAttribute valAttr = new FieldAttribute(
             Source.EMPTY,

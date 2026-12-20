@@ -43,6 +43,10 @@ final class ExternalSplitBroker implements Releasable {
         this.queryCancelled = Objects.requireNonNull(queryCancelled);
     }
 
+    ExternalSliceQueue queue() {
+        return queue;
+    }
+
     /**
      * Computes a tapered batch size: requests up to {@code maxSplits}, shrinking to
      * {@code ceilDiv(remaining, workerCount)} as the tail drains so one worker does not hoard

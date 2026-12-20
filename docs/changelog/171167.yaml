@@ -1,0 +1,5 @@
+pr: 171167
+summary: Fix unsafely_omit_request_body_checksums version cutoffs (9.5.7 / 9.6.0)
+area: "Snapshot and restore"
+type: docs
+issues: []

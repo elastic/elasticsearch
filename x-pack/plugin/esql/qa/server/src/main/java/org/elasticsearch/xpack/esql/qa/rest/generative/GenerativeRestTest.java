@@ -153,12 +153,7 @@ public abstract class GenerativeRestTest extends ESRestTestCase implements Query
             // CHANGE_POINT + STATS + INLINE STATS causes the physical plan optimizer to lose the
             // $$field$converted_to$type reference that ExternalSourceResolver introduces when merging
             // schemas across heterogeneous sources (external parquet dataset + ES index).
-            ".*Plan \\[AggregateExec\\[.*optimized incorrectly due to missing references.*\\$\\$.*\\$converted_to\\$.*",
-            // GenerativeIT randomizes esql.query.settings.wildcards_match_datasets. With it off, a wildcard such as
-            // "parque*" matches no dataset, and the generator cannot know that. A LOOKUP JOIN after a FROM that matches
-            // nothing then reports "Unknown index" for its lookup index, although that index exists: the lookup index is
-            // not resolved when the source resolved to nothing.
-            "Unknown index \\[[^\\]]*_lookup\\]"
+            ".*Plan \\[AggregateExec\\[.*optimized incorrectly due to missing references.*\\$\\$.*\\$converted_to\\$.*"
         ),
         GenerativeFeature.EQL,
         Set.of(
@@ -686,7 +681,8 @@ public abstract class GenerativeRestTest extends ESRestTestCase implements Query
         ctx -> isForkAttributesInSubplansBug(ctx.normalizedErrorMessage, ctx.query),
         ctx -> isEvalInlineStatsProjectBug(ctx.normalizedErrorMessage, ctx.query),
         ctx -> isRangeWithinNullRangeBug(ctx.normalizedErrorMessage, ctx.query),
-        ctx -> isUnionAllUnresolvedKeepWildcardBug(ctx.normalizedErrorMessage, ctx.query), };
+        ctx -> isUnionAllUnresolvedKeepWildcardBug(ctx.normalizedErrorMessage, ctx.query),
+        ctx -> isWildcardMatchesNoParquetDatasetLookupJoinBug(ctx.normalizedErrorMessage, ctx.query), };
 
     /**
      * Returns extra error-message regex patterns the {@link #enabledFeatures()} are allowed to surface. Aggregated
@@ -1694,6 +1690,37 @@ public abstract class GenerativeRestTest extends ESRestTestCase implements Query
             && LOOKUP_JOIN_COMMAND_PATTERN.matcher(query).find()
             && MV_EXPAND_COMMAND_PATTERN.matcher(query).find()
             && ABSENT_TO_STRING_PATTERN.matcher(query).find();
+    }
+
+    private static final Pattern UNKNOWN_LOOKUP_INDEX_PATTERN = Pattern.compile("Unknown index \\[[^\\]]*_lookup\\]");
+    private static final Pattern FROM_CLAUSE_PATTERN = Pattern.compile("(?i)\\bfrom\\s+([^|]+?)\\s*(?:\\||$)");
+    // Matches only a wildcard whose literal prefix could never resolve to a real index or dataset other than one of
+    // the "parquet_*" external datasets PARQUET_DATASET registers. The closest real names, "partial_*", diverge at
+    // the 4th character ("part" vs "parq"), so a prefix of "parq" or longer is unambiguous.
+    private static final Pattern DATASET_ONLY_WILDCARD_PATTERN = Pattern.compile("(?i)^parq[a-z0-9_]*\\*$");
+
+    /**
+     * {@code GenerativeIT} randomizes {@code esql.query.settings.wildcards_match_datasets}. With it off, a wildcard
+     * whose only possible matches are the {@code parquet_*} external datasets resolves to no index at all, which the
+     * generator cannot predict. A {@code LOOKUP JOIN} after such a source then reports {@code Unknown index} for its
+     * lookup index, although that index exists: the lookup index is only resolved once the source resolved to
+     * something. Scoped to every top-level {@code FROM} source being such a wildcard, so a genuine
+     * {@code Unknown index} from a {@code LOOKUP JOIN} after an ordinary index source still fails the test.
+     */
+    static boolean isWildcardMatchesNoParquetDatasetLookupJoinBug(String errorMessage, String query) {
+        if (errorMessage == null || query == null || UNKNOWN_LOOKUP_INDEX_PATTERN.matcher(errorMessage).find() == false) {
+            return false;
+        }
+        Matcher fromClause = FROM_CLAUSE_PATTERN.matcher(query);
+        if (fromClause.find() == false) {
+            return false;
+        }
+        for (String source : fromClause.group(1).split(",")) {
+            if (DATASET_ONLY_WILDCARD_PATTERN.matcher(source.trim()).find() == false) {
+                return false;
+            }
+        }
+        return true;
     }
 
     private static final Pattern OPTIMIZED_INCORRECTLY_AGGREGATE_EXEC_PATTERN = Pattern.compile(

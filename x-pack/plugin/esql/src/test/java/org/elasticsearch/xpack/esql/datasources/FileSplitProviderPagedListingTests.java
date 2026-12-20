@@ -8667,4 +8667,178 @@ public class FileSplitProviderPagedListingTests extends ESTestCase {
             false
         ).withPagedListing(true);
     }
+
+    /**
+     * Cold sample at depth 2 ({@code logs/2024/f*.csv}) followed by a Phase-2 page containing a deeper
+     * path ({@code logs/2024/01/15/g.csv}): {@code year} must read {@code null} (never {@code 15}) and
+     * emit the distinct template-depth warning without falsely reporting a type mismatch.
+     */
+    public void testTemplateDepthMismatchBeyondSampleReadsNullWithDistinctWarning() throws Exception {
+        String pattern = "s3://bucket/logs/" + "**/*.csv";
+        List<StorageEntry> files = List.of(
+            entry("s3://bucket/logs/2024/f0.csv"),
+            entry("s3://bucket/logs/2024/f1.csv"),
+            entry("s3://bucket/logs/2024/z/15/g.csv")
+        );
+        List<StorageEntry> sampleFiles = files.subList(0, 2);
+        List<Map<String, Object>> configs = List.of(
+            Map.of(PartitionConfig.CONFIG_PARTITIONING_DETECTION, "template", PartitionConfig.CONFIG_PARTITIONING_PATH, "{year}"),
+            Map.of(
+                PartitionConfig.CONFIG_PARTITIONING_DETECTION,
+                "template",
+                PartitionConfig.CONFIG_PARTITIONING_PATH,
+                "{year}",
+                PartitionConfig.CONFIG_PARTITION_TYPES,
+                "year:integer"
+            ),
+            Map.of(PartitionConfig.CONFIG_PARTITIONING_DETECTION, "auto", PartitionConfig.CONFIG_PARTITIONING_PATH, "{year}")
+        );
+        for (Map<String, Object> config : configs) {
+            PartitionConfig parsed = PartitionConfig.fromConfig(config);
+            PartitionMetadata sampleMeta = parsed.strategy() == PartitionConfig.Strategy.AUTO
+                ? new AutoPartitionDetector(parsed).detect(sampleFiles, w -> {})
+                : new TemplatePartitionDetector("{year}", parsed.declaredTypes()).detect(sampleFiles, w -> {});
+            assertEquals(2, sampleMeta.templateDepth());
+            FileList sample = GlobExpander.truncatedFileListOf(sampleFiles, pattern, sampleMeta);
+
+            ListingWalkHarness harness = new ListingWalkHarness(files, 2);
+            try (StorageProviderRegistry registry = registry(harness)) {
+                FileSplitProvider provider = provider(registry);
+                SplitDiscoveryContext ctx = new SplitDiscoveryContext(
+                    new SimpleSourceMetadata(List.of(), "csv", pattern),
+                    sample,
+                    Map.of(),
+                    config,
+                    sampleMeta,
+                    List.of(),
+                    ExternalSchema.EMPTY,
+                    null,
+                    SegmentableFormatReader.DEFAULT_MAX_RECORD_BYTES,
+                    () -> false,
+                    DeclaredReadSpec.NONE,
+                    Set.of(),
+                    null,
+                    FormatReader.NO_LIMIT,
+                    null,
+                    1,
+                    TransportVersion.current(),
+                    true
+                ).withPagedListing(true);
+
+                SplitDiscoveryResult page1 = provider.discoverSplits(ctx);
+                assertEquals(2, page1.splits().size());
+                assertTrue("page 1 conforms to depth 2: " + page1.warnings(), page1.warnings().isEmpty());
+                for (ExternalSplit raw : page1.splits()) {
+                    assertEquals(2024, ((FileSplit) raw).partitionValues().get("year"));
+                }
+                assertNotNull(page1.resume());
+
+                SplitDiscoveryResult page2 = provider.discoverSplits(ctx.withResume(page1.resume()));
+                assertEquals(1, page2.splits().size());
+                FileSplit deep = (FileSplit) page2.splits().get(0);
+                assertEquals("s3://bucket/logs/2024/z/15/g.csv", deep.path().toString());
+                assertNull("deep file must read null, never day=15", deep.partitionValues().get("year"));
+                assertNull(page2.resume());
+                assertTrue(
+                    "must emit template-depth warning: " + page2.warnings(),
+                    page2.warnings()
+                        .stream()
+                        .anyMatch(
+                            w -> w.contains("sampled folder depth (2)")
+                                && w.contains("partition_path")
+                                && w.contains("logs/2024/z/15/g.csv")
+                        )
+                );
+                assertFalse(
+                    "must not conflate sampled folder depth with template length: " + page2.warnings(),
+                    page2.warnings().stream().anyMatch(w -> w.contains("binds the last"))
+                );
+                assertFalse(
+                    "must not claim every row reads null: " + page2.warnings(),
+                    page2.warnings().stream().anyMatch(w -> w.contains("every row reads null"))
+                );
+                assertFalse(
+                    "must not misreport depth mismatch as type mismatch: " + page2.warnings(),
+                    page2.warnings().stream().anyMatch(w -> w.contains("do not fit the type"))
+                );
+            }
+        }
+    }
+
+    /**
+     * Paged Phase 2 under {@code AUTO} after a depth-2 template sample: conflicting Hive
+     * {@code year=1999} folders at both matching and mismatched depths must bind exclusively
+     * through the template (yielding {@code null}, never {@code 1999}).
+     */
+    public void testPagedAutoTemplateIgnoresConflictingHiveKeys() throws Exception {
+        String pattern = "s3://bucket/logs/" + "**/*.csv";
+        List<StorageEntry> files = List.of(
+            entry("s3://bucket/logs/2024/f0.csv"),
+            entry("s3://bucket/logs/2024/f1.csv"),
+            entry("s3://bucket/logs/year=1999/01/c.csv"),
+            entry("s3://bucket/logs/year=1999/b.csv")
+        );
+        List<StorageEntry> sampleFiles = files.subList(0, 2);
+        Map<String, Object> config = Map.of(
+            PartitionConfig.CONFIG_PARTITIONING_DETECTION,
+            "auto",
+            PartitionConfig.CONFIG_PARTITIONING_PATH,
+            "{year}"
+        );
+        PartitionMetadata sampleMeta = new AutoPartitionDetector(PartitionConfig.fromConfig(config)).detect(sampleFiles, w -> {});
+        assertEquals(2, sampleMeta.templateDepth());
+        FileList sample = GlobExpander.truncatedFileListOf(sampleFiles, pattern, sampleMeta);
+
+        ListingWalkHarness harness = new ListingWalkHarness(files, 2);
+        try (StorageProviderRegistry registry = registry(harness)) {
+            FileSplitProvider provider = provider(registry);
+            SplitDiscoveryContext ctx = new SplitDiscoveryContext(
+                new SimpleSourceMetadata(List.of(), "csv", pattern),
+                sample,
+                Map.of(),
+                config,
+                sampleMeta,
+                List.of(),
+                ExternalSchema.EMPTY,
+                null,
+                SegmentableFormatReader.DEFAULT_MAX_RECORD_BYTES,
+                () -> false,
+                DeclaredReadSpec.NONE,
+                Set.of(),
+                null,
+                FormatReader.NO_LIMIT,
+                null,
+                1,
+                TransportVersion.current(),
+                true
+            ).withPagedListing(true);
+
+            SplitDiscoveryResult page1 = provider.discoverSplits(ctx);
+            assertEquals(2, page1.splits().size());
+            assertTrue(page1.warnings().isEmpty());
+            for (ExternalSplit raw : page1.splits()) {
+                assertEquals(2024, ((FileSplit) raw).partitionValues().get("year"));
+            }
+            assertNotNull(page1.resume());
+
+            SplitDiscoveryResult page2 = provider.discoverSplits(ctx.withResume(page1.resume()));
+            assertEquals(2, page2.splits().size());
+            assertNull(page2.resume());
+            for (ExternalSplit raw : page2.splits()) {
+                FileSplit split = (FileSplit) raw;
+                assertNull(
+                    "conflicting Hive key must not bypass template provenance for " + split.path(),
+                    split.partitionValues().get("year")
+                );
+            }
+            assertTrue(
+                "must emit sampled folder depth warning: " + page2.warnings(),
+                page2.warnings().stream().anyMatch(w -> w.contains("sampled folder depth (2)") && w.contains("logs/year=1999/01/c.csv"))
+            );
+            assertFalse(
+                "must not claim every row reads null: " + page2.warnings(),
+                page2.warnings().stream().anyMatch(w -> w.contains("every row reads null"))
+            );
+        }
+    }
 }

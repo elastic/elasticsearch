@@ -8,6 +8,7 @@
 package org.elasticsearch.xpack.esql.streaming;
 
 import org.elasticsearch.action.index.IndexRequest;
+import org.elasticsearch.action.update.UpdateRequest;
 import org.elasticsearch.common.Strings;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.rest.RestStatus;
@@ -47,6 +48,8 @@ import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescr
 final class StreamMetadataDocument {
 
     private static final int METADATA_PAGE_SEQ = -1;
+
+    static final int UPDATE_RETRIES_ON_CONFLICT = 5;
 
     private StreamMetadataDocument() {}
 
@@ -158,4 +161,19 @@ final class StreamMetadataDocument {
         parser.nextToken();
         return parser;
     }
+
+    /**
+     * A partial update of the metadata of a stream that changes its expiration only, so that it cannot overwrite what another write stored
+     * in the other fields. Its response has the metadata as it is stored with the update, see {@link #fromSource}. This is similar to
+     * {@code AsyncTaskIndexService.updateExpirationTime}.
+     */
+    static UpdateRequest expirationUpdateRequest(String streamId, Instant expiration) {
+        return new UpdateRequest().index(INDEX)
+            .id(streamId)
+            .routing(streamId)
+            .doc(Map.of(STREAM_EXPIRATION_TIME_FIELD, expiration.toEpochMilli()))
+            .retryOnConflict(UPDATE_RETRIES_ON_CONFLICT)
+            .fetchSource(true);
+    }
+
 }

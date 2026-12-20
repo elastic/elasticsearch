@@ -11,17 +11,16 @@ import org.elasticsearch.ElasticsearchStatusException;
 import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.ResourceNotFoundException;
 import org.elasticsearch.action.ActionListener;
+import org.elasticsearch.action.DocWriteResponse;
 import org.elasticsearch.action.bulk.BulkItemResponse;
 import org.elasticsearch.action.bulk.BulkRequest;
 import org.elasticsearch.action.delete.DeleteRequest;
-import org.elasticsearch.action.index.IndexRequest;
 import org.elasticsearch.action.support.SubscribableListener;
 import org.elasticsearch.client.internal.Client;
 import org.elasticsearch.index.IndexNotFoundException;
-import org.elasticsearch.index.engine.VersionConflictEngineException;
+import org.elasticsearch.index.engine.DocumentMissingException;
 import org.elasticsearch.rest.RestStatus;
 
-import java.io.IOException;
 import java.time.Instant;
 import java.util.Objects;
 import java.util.function.LongSupplier;
@@ -30,25 +29,21 @@ import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescr
 import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.pageId;
 
 /**
- * Deletes a stored ES|QL stream from the system index of {@link EsqlStreamResultsIndexDescriptor}: its metadata document and one
- * document per page, all routed by the stream id.
- * <p>
- * Only the metadata knows the expiration and the number of pages of a stream, so it is deleted last:
+ * Deletes a stored ES|QL stream from the system index of {@link EsqlStreamResultsIndexDescriptor}, in three steps:
  * <ol>
- *     <li>Tombstone: the expiration is set to the epoch, so that readers no longer find the stream while its pages go.</li>
- *     <li>Pages, in bulks. The delete stops at the first bulk that fails: the pages are on one shard, so the next bulk would most likely
- *     fail too.</li>
- *     <li>Metadata, once every page is gone.</li>
+ *     <li>Tombstone: the expiration of the metadata is set to the epoch, so readers no longer find the stream.</li>
+ *     <li>Delete the pages, in bulks, stopping at the first bulk that fails.</li>
+ *     <li>Delete the metadata, once every page is gone.</li>
  * </ol>
- * A stream that has expired, by its time or by an earlier tombstone, is not found by readers and is not deleted here. A reaper of
- * expired streams removes what is left of it, such as the pages that remain after a delete that failed after the tombstone.
+ * A delete that fails after the tombstone leaves an expired stream, and another delete does not finish it.
+ * <p>
+ * TODO: nothing removes expired streams yet. Until a reaper of expired streams does, what such a delete leaves behind stays in the
+ * index, as do the pages and the metadata of a running stream that was deleted with force.
  */
 public class SystemIndexStreamDeleter {
 
-    /** The most pages one bulk deletes. */
+    /** The most pages one bulk deletes. TODO make this configurable through cluster settings */
     static final int DELETE_BATCH_SIZE = 1000;
-    /** The most times a delete reads the stream, see {@link #deleteStream}. */
-    static final int MAX_DELETE_ATTEMPTS = 5;
     private final Client storeClient;
     private final SystemIndexStreamReader reader;
     private final int deleteBatchSize;
@@ -74,53 +69,32 @@ public class SystemIndexStreamDeleter {
     }
 
     /**
-     * The listener gets {@code true} if the stream was found and is now gone for readers, and {@code false} if it was not stored or had
-     * expired, in which case nothing is deleted. It fails if the stream could not be read or tombstoned, in which case nothing was deleted,
-     * or if a page or the metadata could not be deleted, in which case the stream stays tombstoned.
+     * The listener gets {@code true} if the stream is now gone for readers, and {@code false} if it was not stored or had already
+     * expired. It fails if a step failed: before the tombstone nothing is deleted, after it the stream stays tombstoned.
      * <p>
-     * A {@link StreamMetadata.Status#RUNNING} stream that has not expired is rejected with {@link RestStatus#CONFLICT} unless
-     * {@code force} is set. Its writer may still add pages, and its final status would bring the metadata back, so {@code force} is for a
-     * stream stuck in {@code RUNNING} whose writer is gone: the caller makes sure of that.
-     * <p>
-     * Such a stream has no number of pages, and its pages are not refreshed, so they cannot be found. It is only tombstoned, and its pages
-     * and metadata stay for a reaper of expired streams.
+     * A {@link StreamMetadata.Status#RUNNING} stream is rejected with {@link RestStatus#CONFLICT} unless {@code forceDelete} is set.
+     * Force is for a stream whose writer is gone, which the caller makes sure of: the final status of a live writer would bring the
+     * stream back. A running stream has no number of pages, so it is only tombstoned: its pages and metadata stay.
      *
-     * @param metadata    the stream as last read: its id and status.
      * @param forceDelete whether to delete the stream even if it is {@link StreamMetadata.Status#RUNNING}.
      */
-    public void delete(StreamMetadata metadata, boolean forceDelete, ActionListener<Boolean> listener) {
-        boolean rejectedAsRunning = forceDelete == false && metadata.status() == StreamMetadata.Status.RUNNING;
-        deleteStream(metadata.streamId(), rejectedAsRunning, MAX_DELETE_ATTEMPTS, listener);
+    public void delete(String streamId, boolean forceDelete, ActionListener<Boolean> listener) {
+        // the read comes first: it has the expiration and the status as stored, and an update of a stream that is not stored would
+        // create a missing index
+        SubscribableListener.<StreamMetadata>newForked(stored -> readStored(streamId, stored)).<Boolean>andThen((deleted, stored) -> {
+            // a reader treats a stream as expired when its expiration is before the time of the read
+            if (stored == null || stored.expiration().toEpochMilli() < currentTimeMillis.getAsLong()) {
+                deleted.onResponse(false);
+            } else if (forceDelete == false && stored.status() == StreamMetadata.Status.RUNNING) {
+                deleted.onFailure(new ElasticsearchStatusException("stream [{}] is still running", RestStatus.CONFLICT, streamId));
+            } else {
+                deleteStored(streamId, deleted);
+            }
+        }).addListener(listener);
     }
 
-    /**
-     * The tombstone is conditional on the version that was read. A conflict means that another write came in between, so the delete
-     * reads again and finds the stream expired or gone. After {@code attemptsLeft} reads the conflict is passed on, so that the delete
-     * always ends.
-     */
-    private void deleteStream(String streamId, boolean rejectedAsRunning, int attemptsLeft, ActionListener<Boolean> listener) {
-        SubscribableListener.<SystemIndexStreamReader.StoredStream>newForked(stored -> readStored(streamId, stored))
-            .<Boolean>andThen((deleted, stored) -> {
-                // a reader treats a stream as expired when its expiration is before the time of the read
-                if (stored == null || stored.metadata().expiration().toEpochMilli() < currentTimeMillis.getAsLong()) {
-                    deleted.onResponse(false);
-                } else if (rejectedAsRunning) {
-                    deleted.onFailure(new ElasticsearchStatusException("stream [{}] is still running", RestStatus.CONFLICT, streamId));
-                } else {
-                    deleteStored(stored, deleted);
-                }
-            })
-            .addListener(listener.delegateResponse((l, e) -> {
-                if (attemptsLeft > 1 && ExceptionsHelper.unwrapCause(e) instanceof VersionConflictEngineException) {
-                    deleteStream(streamId, rejectedAsRunning, attemptsLeft - 1, l);
-                } else {
-                    l.onFailure(e);
-                }
-            }));
-    }
-
-    private void readStored(String streamId, ActionListener<SystemIndexStreamReader.StoredStream> listener) {
-        reader.getStoredStream(streamId, listener.delegateResponse((l, e) -> {
+    private void readStored(String streamId, ActionListener<StreamMetadata> listener) {
+        reader.getStreamMetadata(streamId, listener.delegateResponse((l, e) -> {
             // the reader says "not found" for a missing index, a missing document and an id that names a page
             if (ExceptionsHelper.unwrapCause(e) instanceof ResourceNotFoundException) {
                 l.onResponse(null);
@@ -130,29 +104,47 @@ public class SystemIndexStreamDeleter {
         }));
     }
 
-    private void deleteStored(SystemIndexStreamReader.StoredStream stored, ActionListener<Boolean> listener) {
-        StreamMetadata metadata = stored.metadata();
-        SubscribableListener<Void> tombstoned = SubscribableListener.newForked(l -> tombstone(stored, l));
-        StreamMetadata.StreamCompletionInfo completion = metadata.completionInfo();
-        if (completion == null) {
-            tombstoned.<Boolean>andThen(l -> l.onResponse(true)).addListener(listener);
-        } else {
-            tombstoned.<Void>andThen(pagesDeleted -> deletePages(metadata.streamId(), 0, completion.pages(), pagesDeleted))
-                .<Boolean>andThen(metadataDeleted -> deleteMetadata(metadata.streamId(), metadataDeleted))
-                .addListener(listener);
-        }
+    /**
+     * Deletes the pages by the metadata the tombstone returns, not the one read before: it has the number of pages even if the final
+     * status was stored in between.
+     */
+    private void deleteStored(String streamId, ActionListener<Boolean> listener) {
+        SubscribableListener.<StreamMetadata>newForked(l -> tombstone(streamId, l)).<Boolean>andThen((deleted, tombstoned) -> {
+            if (tombstoned == null) {
+                deleted.onResponse(false);
+                return;
+            }
+            StreamMetadata.StreamCompletionInfo completion = tombstoned.completionInfo();
+            if (completion == null) {
+                deleted.onResponse(true);
+            } else {
+                SubscribableListener.<Void>newForked(pagesDeleted -> deletePages(streamId, 0, completion.pages(), pagesDeleted))
+                    .<Boolean>andThen(metadataDeleted -> deleteMetadata(streamId, metadataDeleted))
+                    .addListener(deleted);
+            }
+        }).addListener(listener);
     }
 
     /**
-     * Sets the expiration of the stream to the epoch, which is before the time of any read: a reader finds the stream expired whatever its
-     * clock says, also one that took the time of its read before the tombstone. The write is conditional on the version that was read, so
-     * that it cannot overwrite what another write stored in between, such as the final status of the stream.
+     * Sets the expiration to the epoch, so that a reader finds the stream expired whatever its clock says. This is a partial update: it
+     * cannot overwrite what another write stored in the other fields, such as the final status.
+     * <p>
+     * The listener gets the metadata as stored with the tombstone, or {@code null} if another delete got there first.
      */
-    private void tombstone(SystemIndexStreamReader.StoredStream stored, ActionListener<Void> listener) throws IOException {
-        IndexRequest request = StreamMetadataDocument.indexRequest(stored.metadata().withExpiration(Instant.EPOCH))
-            .setIfSeqNo(stored.seqNo())
-            .setIfPrimaryTerm(stored.primaryTerm());
-        storeClient.index(request, listener.delegateFailureAndWrap((l, response) -> l.onResponse(null)));
+    private void tombstone(String streamId, ActionListener<StreamMetadata> listener) {
+        storeClient.update(StreamMetadataDocument.expirationUpdateRequest(streamId, Instant.EPOCH), ActionListener.wrap(response -> {
+            if (response.getResult() == DocWriteResponse.Result.NOOP) {
+                listener.onResponse(null);
+            } else {
+                listener.onResponse(StreamMetadataDocument.fromSource(response.getGetResult().sourceAsMap()));
+            }
+        }, e -> {
+            if (ExceptionsHelper.unwrapCause(e) instanceof DocumentMissingException) {
+                listener.onResponse(null);
+            } else {
+                listener.onFailure(e);
+            }
+        }));
     }
 
     private void deleteMetadata(String streamId, ActionListener<Boolean> listener) {
@@ -184,8 +176,8 @@ public class SystemIndexStreamDeleter {
     }
 
     /**
-     * Deletes these pages in one bulk. A page that is not there is {@code NOT_FOUND}, which is no failure. If the bulk or any page failed,
-     * it fails with the status of the first failure, so that for example a rejection is a 429 and not a 500.
+     * Deletes these pages in one bulk. A page that is already gone is no failure. A failure has the status of its first cause, so that a
+     * rejection is a 429 and not a 500.
      */
     private void deleteBatch(String streamId, long[] seqs, ActionListener<Void> listener) {
         BulkRequest bulk = new BulkRequest();

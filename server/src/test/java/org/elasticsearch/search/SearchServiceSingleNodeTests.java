@@ -3742,6 +3742,54 @@ public class SearchServiceSingleNodeTests extends ESSingleNodeTestCase {
         assertThat(breaker.getUsed(), equalTo(usedBeforeSearch));
     }
 
+    /**
+     * A result served from the shard request cache must release its aggregation context like an executed one does, and not
+     * keep it, with the searcher and reader behind it, until the result is released.
+     */
+    public void testRequestCacheHitReleasesAggregationContext() throws Exception {
+        createIndex("index");
+        prepareIndex("index").setId("1").setSource("field", "value").setRefreshPolicy(IMMEDIATE).get();
+
+        SearchService service = getInstanceFromNode(SearchService.class);
+        CircuitBreaker breaker = getInstanceFromNode(CircuitBreakerService.class).getBreaker(CircuitBreaker.REQUEST);
+        IndexShard indexShard = getInstanceFromNode(IndicesService.class).indexServiceSafe(resolveIndex("index")).getShard(0);
+
+        SearchRequest searchRequest = new SearchRequest().allowPartialSearchResults(true).requestCache(true);
+        searchRequest.source(new SearchSourceBuilder().size(0).aggregation(AggregationBuilders.terms("terms").field("field.keyword")));
+        // More than one shard in the search, like the batched query phase sends, so the query phase returns a plain query result
+        // and does not fetch in the same round trip.
+        ShardSearchRequest request = new ShardSearchRequest(
+            OriginalIndices.NONE,
+            searchRequest,
+            indexShard.shardId(),
+            0,
+            2,
+            AliasFilter.EMPTY,
+            1.0f,
+            -1,
+            null
+        );
+
+        long usedBeforeSearch = breaker.getUsed();
+        // The first search executes the query phase and fills the cache, the second one is served from the cache.
+        for (long expectedHits = 0; expectedHits <= 1; expectedHits++) {
+            PlainActionFuture<Long> future = new PlainActionFuture<>();
+            service.executeQueryPhase(
+                request,
+                new SearchShardTask(123L, "", "", "", null, emptyMap()),
+                // The aggregation context preallocates bytes on the request breaker, so a context the result still holds shows
+                // up as breaker usage.
+                future.delegateFailure((l, r) -> l.onResponse(breaker.getUsed()))
+            );
+            assertThat(
+                "breaker usage while the result is held, cache hit [" + (expectedHits == 1) + "]",
+                future.get(),
+                equalTo(usedBeforeSearch)
+            );
+            assertThat(indexShard.requestCache().stats().getHitCount(), equalTo(expectedHits));
+        }
+    }
+
     public void testWaitOnRefreshFailsWithRefreshesDisabled() {
         createIndex("index", Settings.builder().put("index.refresh_interval", "-1").build());
         final SearchService service = getInstanceFromNode(SearchService.class);

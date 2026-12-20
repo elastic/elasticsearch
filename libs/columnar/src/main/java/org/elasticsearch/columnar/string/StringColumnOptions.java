@@ -30,6 +30,8 @@ import org.elasticsearch.columnar.substrate.ChunkCodec;
  *                     each interval of documents, which a range query uses to skip intervals
  * @param enablePlainSkipIndex whether a plain column writes the bounds of the values each compressed chunk owns,
  *                     which a query uses to skip chunks
+ * @param membershipSegmentFilter whether a column with chunk filters also writes one filter of all its values, which a term query
+ *                     asks first so that a column without the term costs one probe, not one for each chunk
  * @param membershipBitsPerValue bits a plain column spends per value on a Bloom filter of each compressed chunk, which a
  *                     term query uses to skip chunks that cannot hold the term; zero writes none. A column with a bounds
  *                     skip index does not write one, as a column has one skip region
@@ -42,8 +44,23 @@ public record StringColumnOptions(
     boolean singleValued,
     boolean enableSkipIndex,
     boolean enablePlainSkipIndex,
-    int membershipBitsPerValue
+    int membershipBitsPerValue,
+    boolean membershipSegmentFilter
 ) {
+
+    /** Options with no segment-wide membership filter. */
+    public StringColumnOptions(
+        DictionaryPolicy dictionary,
+        SummaryPolicy summary,
+        ChunkCodec chunkCodec,
+        Sizes sizes,
+        boolean singleValued,
+        boolean enableSkipIndex,
+        boolean enablePlainSkipIndex,
+        int membershipBitsPerValue
+    ) {
+        this(dictionary, summary, chunkCodec, sizes, singleValued, enableSkipIndex, enablePlainSkipIndex, membershipBitsPerValue, false);
+    }
 
     /** Options with no membership filter. */
     public StringColumnOptions(
@@ -55,7 +72,7 @@ public record StringColumnOptions(
         boolean enableSkipIndex,
         boolean enablePlainSkipIndex
     ) {
-        this(dictionary, summary, chunkCodec, sizes, singleValued, enableSkipIndex, enablePlainSkipIndex, 0);
+        this(dictionary, summary, chunkCodec, sizes, singleValued, enableSkipIndex, enablePlainSkipIndex, 0, false);
     }
 
     /**
@@ -290,7 +307,8 @@ public record StringColumnOptions(
             singleValued,
             enableSkipIndex,
             enablePlainSkipIndex,
-            membershipBitsPerValue
+            membershipBitsPerValue,
+            membershipSegmentFilter
         );
     }
 
@@ -304,7 +322,8 @@ public record StringColumnOptions(
             singleValued,
             enableSkipIndex,
             enablePlainSkipIndex,
-            membershipBitsPerValue
+            membershipBitsPerValue,
+            membershipSegmentFilter
         );
     }
 
@@ -318,7 +337,8 @@ public record StringColumnOptions(
             singleValued,
             enableSkipIndex,
             enablePlainSkipIndex,
-            membershipBitsPerValue
+            membershipBitsPerValue,
+            membershipSegmentFilter
         );
     }
 
@@ -332,7 +352,8 @@ public record StringColumnOptions(
             singleValued,
             false,
             enablePlainSkipIndex,
-            membershipBitsPerValue
+            membershipBitsPerValue,
+            membershipSegmentFilter
         );
     }
 
@@ -345,7 +366,8 @@ public record StringColumnOptions(
             singleValued,
             enableSkipIndex,
             enablePlainSkipIndex,
-            membershipBitsPerValue
+            membershipBitsPerValue,
+            membershipSegmentFilter
         );
     }
 
@@ -359,7 +381,23 @@ public record StringColumnOptions(
             singleValued,
             enableSkipIndex,
             enablePlainSkipIndex,
-            membershipBitsPerValue
+            membershipBitsPerValue,
+            membershipSegmentFilter
+        );
+    }
+
+    /** These options for a field whose plain column also writes one filter of all its values, in front of those of its chunks. */
+    public StringColumnOptions withMembershipSegmentFilter(boolean membershipSegmentFilter) {
+        return new StringColumnOptions(
+            dictionary,
+            summary,
+            chunkCodec,
+            sizes,
+            singleValued,
+            enableSkipIndex,
+            enablePlainSkipIndex,
+            membershipBitsPerValue,
+            membershipSegmentFilter
         );
     }
 }

@@ -80,8 +80,14 @@ public record FormatVersion(int version) {
      */
     public static final FormatVersion VERSION_MEMBERSHIP_FILTER = new FormatVersion(4);
 
+    /**
+     * A plain column's filters may end with one filter of all its values, which a reader asks first. Its skip region is then of
+     * kind 4, which a reader of {@link #VERSION_MEMBERSHIP_FILTER} metadata does not know.
+     */
+    public static final FormatVersion VERSION_MEMBERSHIP_SEGMENT_FILTER = new FormatVersion(5);
+
     /** The layout a new segment is written in. */
-    public static final FormatVersion CURRENT = VERSION_MEMBERSHIP_FILTER;
+    public static final FormatVersion CURRENT = VERSION_MEMBERSHIP_SEGMENT_FILTER;
 
     public FormatVersion {
         if (version < 0) {

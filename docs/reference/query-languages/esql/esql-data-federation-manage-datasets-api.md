@@ -70,6 +70,24 @@ curl -X PUT "${ELASTICSEARCH_URL}/_query/dataset/access_logs" \
 
 ::::
 
+For paths that encode partitions positionally instead of using Hive `key=value` directories, set `partition_detection` to `template` with a [`partition_path`](esql-data-federation-patterns.md#define-partition-paths) template and one `*` segment per placeholder:
+
+```console
+PUT /_query/dataset/daily_logs
+{
+  "data_source": "prod_s3_logs",
+  "resource": "s3://logs-bucket/daily/*/*/*/*.parquet",
+  "description": "Daily partitioned logs",
+  "settings": {
+    "partition_detection": "template",
+    "partition_path": "{year}/{month}/{day}",
+    "partition_types": "year:integer, month:integer, day:integer"
+  }
+}
+```
+
+For more layout examples, refer to [common partition path templates](esql-data-federation-patterns.md#common-partition-path-templates).
+
 ### Setting validation
 ```{applies_to}
 stack: preview 9.6+

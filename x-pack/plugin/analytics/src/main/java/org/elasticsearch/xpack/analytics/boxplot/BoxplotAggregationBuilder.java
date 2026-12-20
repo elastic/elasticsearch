@@ -128,6 +128,13 @@ public class BoxplotAggregationBuilder extends ValuesSourceAggregationBuilder.Me
         return compression;
     }
 
+    /**
+     * Get the execution hint for TDigest.
+     */
+    public TDigestExecutionHint executionHint() {
+        return executionHint;
+    }
+
     @Override
     protected BoxplotAggregatorFactory innerBuild(
         AggregationContext context,

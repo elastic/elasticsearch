@@ -304,6 +304,8 @@ public class SystemIndexStreamWriter {
             l -> client.update(
                 new UpdateRequest(INDEX, finalMetadata.streamId()).routing(finalMetadata.streamId())
                     .retryOnConflict(FINAL_STATUS_RETRIES_ON_CONFLICT)
+                    // an update that is sent again must wait for the replica and refresh too, and a no-op does neither
+                    .detectNoop(false)
                     .doc(StreamMetadataDocument.finalStatusUpdate(finalMetadata))
                     .setRefreshPolicy(WriteRequest.RefreshPolicy.IMMEDIATE),
                 l.map(response -> response)

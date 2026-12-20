@@ -72,6 +72,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 
 import static org.elasticsearch.xpack.esql.plugin.TransportReadStreamPagesActionRequestTests.DEFAULT_MAX_BATCH_BYTES;
@@ -418,6 +419,53 @@ public class SystemIndexStreamIT extends AbstractEsqlIntegTestCase {
         assertThat(statusOnEachCopy(streamId), contains(StreamMetadata.Status.COMPLETE, StreamMetadata.Status.COMPLETE));
     }
 
+    /**
+     * An update that lost its connection is sent again, and the primary may have the final status by then while the write to the
+     * replica is still on its way. The second attempt must not be answered as a no-op, which waits for no replica.
+     */
+    public void testOnFinishedWaitsForTheReplicaWhenTheFinalStatusIsSentAgain() throws Exception {
+        internalCluster().ensureAtLeastNumDataNodes(2);
+        // sends the update of the final status and drops its response, as a lost connection does, and keeps the second attempt
+        AtomicReference<Runnable> sendAgain = new AtomicReference<>();
+        Client losingTheFirstResponse = new FilterClient(client()) {
+            @Override
+            protected <Request extends ActionRequest, Response extends ActionResponse> void doExecute(
+                ActionType<Response> action,
+                Request request,
+                ActionListener<Response> listener
+            ) {
+                if (request instanceof UpdateRequest && sendAgain.compareAndSet(null, () -> super.doExecute(action, request, listener))) {
+                    super.doExecute(action, request, ActionListener.noop());
+                } else {
+                    super.doExecute(action, request, listener);
+                }
+            }
+        };
+        var writer = newWriter(losingTheFirstResponse, TransportVersion.current(), failure -> {
+            throw new AssertionError("unexpected failure", failure);
+        });
+        TaskId taskId = new TaskId(randomIdentifier(), randomNonNegativeLong());
+        Instant expiration = Instant.ofEpochMilli(System.currentTimeMillis()).plusSeconds(randomIntBetween(30, 3600));
+        ZoneId zoneId = randomZone();
+        String streamId = writer.createStarted(StreamId.newStreamId(taskId), expiration, zoneId, List.of(), Map.of(), List.of());
+        assertMetadata(streamId, StreamMetadata.started(streamId, taskId, expiration, zoneId, List.of(), Map.of(), List.of()));
+        // wait for both copies, so the hold below takes the final status and not the started metadata
+        assertBusy(() -> assertThat(statusOnEachCopy(streamId), contains(StreamMetadata.Status.RUNNING, StreamMetadata.Status.RUNNING)));
+
+        HeldWrites held = holdTheNextReplicaWriteToTheStreamIndex();
+        var finished = new SubscribableListener<Void>();
+        writer.onFinished(finished);
+        try {
+            writer.markComplete(false, 10);
+            assertBusy(() -> { assertThat("the replica write of the first attempt is held", held.size(), equalTo(1)); });
+            sendAgain.get().run();
+            safeAwait(finished);
+            assertThat(statusOnEachCopy(streamId), contains(StreamMetadata.Status.COMPLETE, StreamMetadata.Status.COMPLETE));
+        } finally {
+            held.release();
+        }
+    }
+
     public void testOnFinishedWaitsForBulksInFlightAfterAFailedRow() throws Exception {
         PlainActionFuture<Exception> failure = new PlainActionFuture<>();
         // counts the updates of the final status, which are sent after markComplete returns: reading the status right after it
@@ -651,7 +699,11 @@ public class SystemIndexStreamIT extends AbstractEsqlIntegTestCase {
             }
         };
         List<Exception> failures = Collections.synchronizedList(new ArrayList<>());
-        var writer = newWriter(holdingTheBulk, TransportVersion.current(), failures::add);
+        PlainActionFuture<Exception> reported = new PlainActionFuture<>();
+        var writer = newWriter(holdingTheBulk, TransportVersion.current(), e -> {
+            failures.add(e);
+            reported.onResponse(e);
+        });
         writer.createStarted(
             StreamId.newStreamId(new TaskId(randomIdentifier(), randomNonNegativeLong())),
             Instant.ofEpochMilli(System.currentTimeMillis()).plusSeconds(randomIntBetween(30, 3600)),
@@ -670,6 +722,7 @@ public class SystemIndexStreamIT extends AbstractEsqlIntegTestCase {
         failTheBulk.run();
         Exception failure = safeAwaitFailure(Void.class, finished::addListener);
         assertThat(failure.getMessage(), equalTo("simulated"));
+        assertThat(safeGet(reported), equalTo(failure));
         assertThat("the failure is reported once", failures, contains(failure));
         assertThat("a failed writer sends no final status", finalStatusUpdates.get(), equalTo(0));
     }

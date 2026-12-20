@@ -111,6 +111,7 @@ public class KnnEvalHnswIT extends ESIntegTestCase {
               "baseline": { "exact": true }, "allow_exact_baseline": true, "knn_settings": [{ "num_candidates": 4 }] }""");
         assertThat(supplied.getFailures(), anEmptyMap());
         assertEquals(2L, supplied.getBaselineVectorOps());
+        assertEquals(1L, supplied.getResults().getFirst().includedQueries());
         assertEquals(1.0, supplied.getResults().getFirst().recall(), 0.0);
 
         String sampled = """

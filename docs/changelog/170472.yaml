@@ -1,6 +1,5 @@
-pr: 170472
-summary: Fix handling of `_source` with no detectable xcontent format in ES|QL responses
 area: ES|QL
+issues: []
+pr: 170472
+summary: Read an undetectable `_source` as null
 type: bug
-issues:
- - 170462

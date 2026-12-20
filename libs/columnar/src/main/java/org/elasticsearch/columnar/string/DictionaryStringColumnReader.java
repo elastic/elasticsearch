@@ -167,6 +167,11 @@ public final class DictionaryStringColumnReader extends StringColumnReader {
     }
 
     @Override
+    public long bytesToCharge() {
+        return dictionary.bytesToCharge() + ordinals.bytesToCharge() + (escapes == null ? 0 : escapes.bytesToCharge());
+    }
+
+    @Override
     public int dictionarySize() {
         return dictionarySize;
     }

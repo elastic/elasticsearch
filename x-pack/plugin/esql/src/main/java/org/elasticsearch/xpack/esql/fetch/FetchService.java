@@ -12,6 +12,7 @@ import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.ActionListenerResponseHandler;
 import org.elasticsearch.action.OriginalIndices;
 import org.elasticsearch.action.search.SearchRequest;
+import org.elasticsearch.action.search.SearchType;
 import org.elasticsearch.action.support.ChannelActionListener;
 import org.elasticsearch.cluster.metadata.IndexNameExpressionResolver;
 import org.elasticsearch.cluster.node.DiscoveryNode;
@@ -47,13 +48,16 @@ import org.elasticsearch.core.Releasable;
 import org.elasticsearch.core.Releasables;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.index.search.stats.ShardSearchStats;
+import org.elasticsearch.index.seqno.SequenceNumbers;
 import org.elasticsearch.index.shard.IndexShard;
 import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
+import org.elasticsearch.search.SearchContextMissingException;
 import org.elasticsearch.search.SearchService;
 import org.elasticsearch.search.internal.AliasFilter;
 import org.elasticsearch.search.internal.ReaderContext;
 import org.elasticsearch.search.internal.SearchContext;
+import org.elasticsearch.search.internal.ShardSearchContextId;
 import org.elasticsearch.search.internal.ShardSearchRequest;
 import org.elasticsearch.search.scheduling.QueryLoad;
 import org.elasticsearch.search.scheduling.QueryScheduler;
@@ -97,6 +101,9 @@ import java.util.stream.IntStream;
  * <p>
  * For each shard of a request it finds the reader context the query phase kept open and builds a search context on it,
  * on the thread that received the request, so the searcher applies the document and field level security of that request.
+ * A query that reads a snapshot keeps no contexts of its own: the documents name the snapshot's readers. A node that no
+ * longer holds such a reader reopens it, as the query phase does. It frees a reader it reopened under a new id after the
+ * request, and keeps one that relocated here under the snapshot's id for the next reads.
  * Then it cuts the documents into slices of a {@link FetchSliceQueue}, and at most {@code task_concurrency} drivers take
  * the slices as they go, like the drivers of the query phase take theirs. So the node loads its shards, and the segments
  * of one shard, in parallel. Without the pragma, the processors of this node set that number. A request starts no more
@@ -434,7 +441,18 @@ public final class FetchService {
 
         private DefaultShardContext openShard(int position, FetchRequest.ShardDocs shard, Set<String> unmappedFieldNames)
             throws IOException {
-            ReaderContext readerContext = searchService.findReaderContext(shard.contextId(), request, shard.shardId());
+            ReaderContext readerContext;
+            try {
+                readerContext = searchService.findReaderContext(shard.contextId(), request, shard.shardId());
+            } catch (SearchContextMissingException e) {
+                // A reader this node no longer holds, like a reader of the query's snapshot on a copy that relocated, which the
+                // query phase read by reopening it. A retryable id carries the id of its segments, and a reader reopened on the
+                // same segments holds the same documents under the same doc ids. Any other reader may hold other documents.
+                if (shard.contextId().isRetryable() == false) {
+                    throw e;
+                }
+                readerContext = searchService.createOrGetReaderContext(reopenRequest(shard), task);
+            }
             ShardSearchRequest shardRequest = new ShardSearchRequest(
                 shard.shardId(),
                 request.configuration().absoluteStartedTimeInMillis(),
@@ -442,12 +460,25 @@ public final class FetchService {
                 request.clusterAlias(),
                 SplitShardCountSummary.UNSET
             );
-            SearchContext searchContext = searchService.createSearchContext(
-                readerContext,
-                shardRequest,
-                SearchService.NO_TIMEOUT,
-                searchService.queryPart(task)
-            );
+            // A context under the id the documents name stays: it is the one the query phase read, or a copy that relocated
+            // here, which another request may have opened and the next reads find again. A context under a new id is one this
+            // request opened and no one else knows, so it is freed here.
+            ShardSearchContextId openedId = readerContext.id();
+            Releasable freeOpened = openedId.equals(shard.contextId()) ? () -> {} : () -> searchService.freeReaderContext(openedId);
+            SearchContext searchContext;
+            try {
+                searchContext = searchService.createSearchContext(
+                    readerContext,
+                    shardRequest,
+                    SearchService.NO_TIMEOUT,
+                    searchService.queryPart(task)
+                );
+            } catch (Exception e) {
+                freeOpened.close();
+                throw e;
+            }
+            // once the request and the pages dropped their references, after the response
+            searchContext.addReleasable(freeOpened);
             boolean success = false;
             try {
                 // reads the fields as the query phase did, a name under a flattened field included
@@ -468,6 +499,36 @@ public final class FetchService {
                     searchContext.close();
                 }
             }
+        }
+
+        /**
+         * The request that reopens the reader of {@code shard} on the segments its id names, with the default keep-alive
+         * of this node, see {@link SearchService#createOrGetReaderContext}.
+         */
+        private ShardSearchRequest reopenRequest(FetchRequest.ShardDocs shard) {
+            return new ShardSearchRequest(
+                OriginalIndices.NONE,
+                shard.shardId(),
+                -1,
+                -1,
+                SearchType.QUERY_THEN_FETCH,
+                null,
+                null,
+                AliasFilter.EMPTY,
+                1.0f,
+                true,
+                null,
+                request.configuration().absoluteStartedTimeInMillis(),
+                request.clusterAlias(),
+                shard.contextId(),
+                null,
+                SequenceNumbers.UNASSIGNED_SEQ_NO,
+                SearchService.NO_TIMEOUT,
+                false,
+                SplitShardCountSummary.UNSET,
+                null,
+                true
+            );
         }
 
         /**

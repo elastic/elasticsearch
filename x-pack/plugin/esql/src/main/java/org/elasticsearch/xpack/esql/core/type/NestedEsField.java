@@ -10,20 +10,24 @@ package org.elasticsearch.xpack.esql.core.type;
 import org.elasticsearch.core.Nullable;
 
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.Map;
 import java.util.Objects;
 import java.util.SortedMap;
 import java.util.TreeMap;
 
 /**
- * The field of the parent of an index's nested objects, which holds the fields of one nested object. They are kept apart from
- * the properties, which are the fields of the parent documents that are named under the parent.
+ * The field of the parent of an index's nested objects, of the {@link DataType#NESTED} type, which holds the fields of one nested
+ * object. They are kept apart from the properties, which are the fields of the parent documents that are named under the parent.
  * <p>
  * It is written as the {@link EsField} it extends: a plan read back from the wire has that field, without the nested fields.
  */
 public final class NestedEsField extends EsField implements ChildTypes {
     private final Map<String, EsField> nestedFields;
-    private volatile SortedMap<String, EsField> lazyChildFields;
+    private volatile ChildFields lazyChildFields;
+
+    /** The child fields by their path, and for each path the path of what holds the field, {@code null} for the nested object. */
+    private record ChildFields(SortedMap<String, EsField> fields, Map<String, String> parents) {}
 
     public NestedEsField(EsField field, Map<String, EsField> nestedFields) {
         super(
@@ -36,6 +40,8 @@ public final class NestedEsField extends EsField implements ChildTypes {
             field.isPassthrough(),
             field.isStaticallySingleValued()
         );
+        assert field.getDataType() == DataType.NESTED
+            : "the parent of nested objects has the nested type, not [" + field.getDataType() + "]";
         this.nestedFields = nestedFields;
     }
 
@@ -51,16 +57,32 @@ public final class NestedEsField extends EsField implements ChildTypes {
      * properties are not walked.
      */
     public SortedMap<String, EsField> childFields() {
-        SortedMap<String, EsField> childFields = lazyChildFields;
+        return collectChildFields().fields();
+    }
+
+    /**
+     * The path of what holds the child field at {@code path}, below one nested object: {@code dims} for {@code dims.w}, and
+     * {@code null} for a field of the nested object itself or for a path that is no child field. It is what the walk of the
+     * mapping gave, and is not read out of the path, as a name can hold a dot.
+     */
+    @Nullable
+    public String childParent(String path) {
+        return collectChildFields().parents().get(path);
+    }
+
+    private ChildFields collectChildFields() {
+        ChildFields childFields = lazyChildFields;
         if (childFields == null) {
             SortedMap<String, EsField> fields = new TreeMap<>();
-            forEachMappedField(
-                null,
-                nestedFields,
-                field -> field instanceof NestedEsField == false,
-                (parent, name, field) -> fields.put(name, field)
+            Map<String, String> parents = new HashMap<>();
+            forEachMappedField(null, nestedFields, field -> field instanceof NestedEsField == false, (parent, name, field) -> {
+                fields.put(name, field);
+                parents.put(name, parent);
+            });
+            lazyChildFields = childFields = new ChildFields(
+                Collections.unmodifiableSortedMap(fields),
+                Collections.unmodifiableMap(parents)
             );
-            lazyChildFields = childFields = Collections.unmodifiableSortedMap(fields);
         }
         return childFields;
     }
@@ -75,11 +97,6 @@ public final class NestedEsField extends EsField implements ChildTypes {
     @Override
     public EsField withProperties(Map<String, EsField> newProperties) {
         return new NestedEsField(super.withProperties(newProperties), nestedFields);
-    }
-
-    @Override
-    public EsField withDataType(DataType esDataType) {
-        return esDataType == getDataType() ? this : new NestedEsField(super.withDataType(esDataType), nestedFields);
     }
 
     @Override

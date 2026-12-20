@@ -155,6 +155,7 @@ public class ObservableSharedBlobCacheWarmingService extends SharedBlobCacheWarm
         WarmingRatioProvider warmingRatioProvider,
         @Nullable Map<BccBlob, WarmTarget> endTargetsToWarm,
         Runnable onShardOpenReady,
+        SubscribableListener<Map<String, Object>> warmDurationAttributes,
         ActionListener<Void> fullWarmingListener
     ) {
         final var gate = searchWarmingCompletionGate.get();
@@ -177,6 +178,7 @@ public class ObservableSharedBlobCacheWarmingService extends SharedBlobCacheWarm
             warmingRatioProvider,
             endTargetsToWarm,
             onShardOpenReady,
+            warmDurationAttributes,
             wrapWarmingListener(Type.SEARCH, commit, effectiveListener)
         );
         var callback = warmCacheReturnedCallback;
@@ -236,6 +238,7 @@ public class ObservableSharedBlobCacheWarmingService extends SharedBlobCacheWarm
                 warmingRatioProvider,
                 endTargetsToWarm,
                 () -> {},
+                SubscribableListener.newSucceeded(Map.of()),
                 searchRecoveryWarmingListener(
                     new SearchRecoveryTimeout(TimeValue.timeValueMinutes(1), TimeoutContext.RESHARD_SPLIT_TARGET),
                     clusterStateSupplier,

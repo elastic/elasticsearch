@@ -75,6 +75,10 @@ final class PlainValueDecoder {
     }
 
     void readBooleans(boolean[] values, int offset, int count) {
+        // Bits are read by position, which a short buffer would answer with an index error and not an underflow.
+        if ((boolBitOffset + count + 7) / 8 > buffer.remaining()) {
+            throw new BufferUnderflowException();
+        }
         int basePos = buffer.position();
         for (int i = 0; i < count; i++) {
             int absoluteBit = boolBitOffset + i;

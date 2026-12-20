@@ -16,6 +16,8 @@ import software.amazon.awssdk.http.SdkHttpClient;
 import software.amazon.awssdk.http.apache.ApacheHttpClient;
 import software.amazon.awssdk.utils.AttributeMap;
 
+import org.elasticsearch.xpack.esql.datasources.StorageRetryCancellation;
+
 import java.io.IOException;
 import java.time.Duration;
 import java.util.Set;
@@ -60,7 +62,7 @@ final class AbortRegisteringHttpClient implements SdkHttpClient {
         return new ExecutableHttpRequest() {
             @Override
             public HttpExecuteResponse call() throws IOException {
-                if (S3StorageObject.httpAbortClosed()) {
+                if (S3StorageObject.httpAbortClosed() || StorageRetryCancellation.isCancelled()) {
                     inner.abort();
                     throw AbortedException.create("read cancelled");
                 }
@@ -72,7 +74,8 @@ final class AbortRegisteringHttpClient implements SdkHttpClient {
                 if (executes != null) {
                     executes.add(this);
                 }
-                if (S3StorageObject.httpAbortClosed()) {
+                StorageRetryCancellation.registerCancel(this::abort);
+                if (S3StorageObject.httpAbortClosed() || StorageRetryCancellation.isCancelled()) {
                     inner.abort();
                     throw AbortedException.create("read cancelled");
                 }

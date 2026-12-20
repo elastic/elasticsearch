@@ -676,6 +676,42 @@ public final class SplitDiscoveryPhase {
         Executor executor,
         ActionListener<Result> listener
     ) {
+        resolveExternalSplitsWithStatsAsync(
+            plan,
+            sourceFactories,
+            maxRecordBytes,
+            isCancelled,
+            seedFilters,
+            seedRowLimit,
+            listingMemory,
+            taskConcurrency,
+            minTransportVersion,
+            filteredLimit,
+            pagedListing,
+            reducingScan,
+            true,
+            executor,
+            listener
+        );
+    }
+
+    public static void resolveExternalSplitsWithStatsAsync(
+        PhysicalPlan plan,
+        Map<String, ExternalSourceFactory> sourceFactories,
+        int maxRecordBytes,
+        BooleanSupplier isCancelled,
+        List<Expression> seedFilters,
+        int seedRowLimit,
+        PlanningMemory listingMemory,
+        int taskConcurrency,
+        TransportVersion minTransportVersion,
+        boolean filteredLimit,
+        boolean pagedListing,
+        boolean reducingScan,
+        boolean allowSpeculativeLookAhead,
+        Executor executor,
+        ActionListener<Result> listener
+    ) {
         ActionListener.run(listener, l -> {
             ScanStats stats = new ScanStats();
             ExternalPlanningIo planningIo = ExternalPlanningIo.current();
@@ -693,7 +729,8 @@ public final class SplitDiscoveryPhase {
                     minTransportVersion,
                     filteredLimit,
                     pagedListing,
-                    reducingScan
+                    reducingScan,
+                    allowSpeculativeLookAhead
                 ),
                 wrapPlanningIo(executor, planningIo),
                 l.map(
@@ -742,7 +779,8 @@ public final class SplitDiscoveryPhase {
         TransportVersion minTransportVersion,
         boolean filteredLimit,
         boolean pagedListing,
-        boolean reducingScan
+        boolean reducingScan,
+        boolean allowSpeculativeLookAhead
     ) {
         Traversal(
             Map<String, ExternalSourceFactory> sourceFactories,
@@ -764,7 +802,8 @@ public final class SplitDiscoveryPhase {
                 minTransportVersion,
                 filteredLimit,
                 false,
-                false
+                false,
+                true
             );
         }
     }
@@ -1011,7 +1050,8 @@ public final class SplitDiscoveryPhase {
             null,
             traversal.pagedListing(),
             traversal.reducingScan(),
-            boundPruningConditions(exec.pruningConditions(), exec.output())
+            boundPruningConditions(exec.pruningConditions(), exec.output()),
+            traversal.allowSpeculativeLookAhead()
         );
     }
 
@@ -1193,7 +1233,7 @@ public final class SplitDiscoveryPhase {
         }
         Map<NameId, Attribute> attrsById = HashMap.newHashMap(output.size());
         for (Attribute attr : output) {
-            if (attr.getClass() == ReferenceAttribute.class || attr.getClass() == FieldAttribute.class) {
+            if (attr instanceof ReferenceAttribute || attr.getClass() == FieldAttribute.class) {
                 attrsById.put(attr.id(), attr);
             }
         }

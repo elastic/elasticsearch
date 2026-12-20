@@ -16,6 +16,7 @@ import com.fasterxml.jackson.core.JsonToken;
 import com.fasterxml.jackson.core.exc.InputCoercionException;
 import com.fasterxml.jackson.core.exc.StreamConstraintsException;
 import com.fasterxml.jackson.core.io.JsonEOFException;
+import com.fasterxml.jackson.core.io.SerializedString;
 
 import org.apache.lucene.document.InetAddressPoint;
 import org.apache.lucene.util.BytesRef;
@@ -104,6 +105,16 @@ public class NdJsonPageDecoder implements Closeable {
      * this multiplier gives wider projections extra space without scaling with dynamic JSON keys.
      */
     static final int IDENTITY_CACHE_FANOUT_MULT = 4;
+
+    /**
+     * Maximum number of field slots recorded in a {@code BlockDecoder}'s ordered-slot template.
+     * Objects wider than this disable prediction so dynamic-key inputs stay bounded.
+     */
+    static final int MAX_ORDERED_SLOTS = 256;
+
+    static final byte ORDERED_UNLEARNED = 0;
+    static final byte ORDERED_LEARNED = 1;
+    static final byte ORDERED_DISABLED = 2;
 
     private InputStream input;
     /**
@@ -1351,27 +1362,36 @@ public class NdJsonPageDecoder implements Closeable {
 
             int startLine = beginRecord();
             seenDepth = 0;
+            boolean recordAccepted = false;
             try {
-                decoder.decodeObject(parser, ArrayEntry.NONE);
-                requireSingleLineRecord(startLine);
-            } catch (JsonParseException | StreamConstraintsException e) {
-                onNdjsonLineParseError(e, totalRowCount, "decodeObject");
-            }
+                try {
+                    decoder.decodeObject(parser, ArrayEntry.NONE);
+                    requireSingleLineRecord(startLine);
+                } catch (JsonParseException | StreamConstraintsException e) {
+                    onNdjsonLineParseError(e, totalRowCount, "decodeObject");
+                }
 
-            if (capEnforced) {
-                // span runs from just after the record's opening '{' (startSliceOffset was captured after
-                // nextToken consumed START_OBJECT) through its closing '}', so it omits both the opening brace
-                // and the line terminator — a couple of bytes under the splitter's terminator-inclusive count.
-                // That can only make the decoder slightly more permissive at very small caps, never stricter, so
-                // it never spuriously rejects a record a coordinator chunk already accepted. The record was fully
-                // decoded before this check (the buffer is already bounded — byte-array segments are <= 16 MiB and
-                // Jackson's StreamReadConstraints bound a single streamed token), which trades a fail-fast
-                // pre-scan for the single-pass decode that issue 965 requires.
-                long span = parserSliceByteOffset() - startSliceOffset;
-                if (span > maxRecordBytes) {
-                    // Keep the failed row out of the emitted-rows counter (the finally adds totalRowCount).
-                    totalRowCount--;
-                    throw recordTooLarge();
+                if (capEnforced) {
+                    // span runs from just after the record's opening '{' (startSliceOffset was captured after
+                    // nextToken consumed START_OBJECT) through its closing '}', so it omits both the opening brace
+                    // and the line terminator — a couple of bytes under the splitter's terminator-inclusive count.
+                    // That can only make the decoder slightly more permissive at very small caps, never stricter, so
+                    // it never spuriously rejects a record a coordinator chunk already accepted. The record was fully
+                    // decoded before this check (the buffer is already bounded — byte-array segments are <= 16 MiB and
+                    // Jackson's StreamReadConstraints bound a single streamed token), which trades a fail-fast
+                    // pre-scan for the single-pass decode that issue 965 requires.
+                    long span = parserSliceByteOffset() - startSliceOffset;
+                    if (span > maxRecordBytes) {
+                        // Keep the failed row out of the emitted-rows counter (the finally adds totalRowCount).
+                        totalRowCount--;
+                        throw recordTooLarge();
+                    }
+                }
+                commitPendingOrderedUpdates();
+                recordAccepted = true;
+            } finally {
+                if (recordAccepted == false) {
+                    discardPendingOrderedUpdates();
                 }
             }
 
@@ -1443,6 +1463,7 @@ public class NdJsonPageDecoder implements Closeable {
             long startSliceOffset = trackOffset ? parserSliceByteOffset() : 0L;
             long recordOffset = trackOffset ? recordFileOffset(startSliceOffset) : 0L;
 
+            boolean recordAccepted = false;
             try {
                 // One record's worth, not one page's worth: these scratch builders hold exactly the row being
                 // decoded and are built-and-released before the next one. Sizing them at batchSize would zero a
@@ -1522,7 +1543,12 @@ public class NdJsonPageDecoder implements Closeable {
                     }
                 }
                 appendDecodedScratchRow(blockBuilders, rowScratch);
+                commitPendingOrderedUpdates();
+                recordAccepted = true;
             } finally {
+                if (recordAccepted == false) {
+                    discardPendingOrderedUpdates();
+                }
                 Releasables.close(rowScratch);
             }
 
@@ -2116,6 +2142,52 @@ public class NdJsonPageDecoder implements Closeable {
 
     private long hashMapFallbacks = 0L;
 
+    long orderedSlotFallbacks() {
+        return orderedSlotFallbacks;
+    }
+
+    private long orderedSlotFallbacks = 0L;
+
+    int rootOrderedSlotCount() {
+        return decoder.orderedCount;
+    }
+
+    byte rootOrderedState() {
+        return decoder.orderedState;
+    }
+
+    @Nullable
+    private List<BlockDecoder> pendingOrderedUpdates;
+
+    private void stageOrderedUpdate(BlockDecoder node) {
+        if (pendingOrderedUpdates == null) {
+            pendingOrderedUpdates = new ArrayList<>();
+        }
+        pendingOrderedUpdates.add(node);
+    }
+
+    private void commitPendingOrderedUpdates() {
+        List<BlockDecoder> pending = pendingOrderedUpdates;
+        if (pending == null || pending.isEmpty()) {
+            return;
+        }
+        for (int i = 0; i < pending.size(); i++) {
+            pending.get(i).commitStagedOrdered();
+        }
+        pending.clear();
+    }
+
+    private void discardPendingOrderedUpdates() {
+        List<BlockDecoder> pending = pendingOrderedUpdates;
+        if (pending == null || pending.isEmpty()) {
+            return;
+        }
+        for (int i = 0; i < pending.size(); i++) {
+            pending.get(i).discardStagedOrdered();
+        }
+        pending.clear();
+    }
+
     /**
      * Size of the root {@code BlockDecoder}'s identity cache, or {@code 0} when the cache has
      * not been allocated (no JSON object decoded yet, or the root decoder has {@code null}
@@ -2186,6 +2258,20 @@ public class NdJsonPageDecoder implements Closeable {
          */
         @Nullable
         IdentityHashMap<String, BlockDecoder> identityCache;
+        private byte orderedState = ORDERED_UNLEARNED;
+        @Nullable
+        private SerializedString[] orderedSerialized;
+        @Nullable
+        private String[] orderedNames;
+        @Nullable
+        private BlockDecoder[] orderedDecoders;
+        private int orderedCount;
+        // Staged ordered-slot transition for the in-flight record; published only after record acceptance.
+        private boolean orderedStagedDisable;
+        @Nullable
+        private List<String> stagedLearnNames;
+        @Nullable
+        private List<BlockDecoder> stagedLearnDecoders;
         /**
          * A value of the JSON array filling this column's open entry failed under {@code null_field} and was dropped
          * from it (see {@link #coercionFailure}). Lets {@link #endPositionEntry} tell an entry that every value
@@ -2273,15 +2359,111 @@ public class NdJsonPageDecoder implements Closeable {
             // enclosing array, beginPositionEntry recursed into those children, so each of them has both its own
             // entry and its children's open.
             ArrayEntry childEntry = entry == ArrayEntry.NONE ? ArrayEntry.NONE : ArrayEntry.BOTH;
-            ObjectSeenSet seen = pushSeen();
-            String fieldName;
+            if (orderedState == ORDERED_LEARNED) {
+                decodeObjectPredicted(parser, childEntry);
+                return;
+            }
+            decodeObjectSlow(parser, childEntry, 0, null, false);
+        }
+
+        private void decodeObjectPredicted(JsonParser parser, ArrayEntry childEntry) throws IOException {
+            int count = orderedCount;
+            SerializedString[] serialized = orderedSerialized;
+            BlockDecoder[] decoders = orderedDecoders;
+            int matched = 0;
             boolean poisoned = false;
+            while (matched < count && parser.nextFieldName(serialized[matched])) {
+                BlockDecoder childDecoder = decoders[matched];
+                parser.nextToken();
+                if (childDecoder == unprojected || poisoned) {
+                    // Unknown/unprojected field: advance to its value then skip (no decode).
+                    // Also used to drain remaining fields after a child poisoned this position.
+                    skipValueCheckingDuplicates(parser);
+                } else {
+                    try {
+                        childDecoder.decodeValue(parser, childEntry);
+                    } catch (PoisonedPositionException e) {
+                        poisoned = true;
+                        assert parser.currentToken() == null || parser.currentToken().isStructStart() == false
+                            : "PoisonedPositionException left parser at composite token: " + parser.currentToken();
+                    }
+                }
+                matched++;
+            }
+            String firstFallbackName;
+            if (matched == count) {
+                firstFallbackName = parser.nextFieldName();
+                if (firstFallbackName == null) {
+                    if (poisoned) {
+                        throw PoisonedPositionException.INSTANCE;
+                    }
+                    return;
+                }
+            } else {
+                JsonToken tok = parser.currentToken();
+                if (tok == JsonToken.END_OBJECT) {
+                    if (poisoned) {
+                        throw PoisonedPositionException.INSTANCE;
+                    }
+                    return;
+                }
+                if (tok != JsonToken.FIELD_NAME) {
+                    throw new NdJsonParseException(parser, "Expected field name, got " + tok);
+                }
+                firstFallbackName = parser.currentName();
+            }
+            orderedSlotFallbacks++;
+            decodeObjectSlow(parser, childEntry, matched, firstFallbackName, poisoned);
+        }
+
+        private void decodeObjectSlow(
+            JsonParser parser,
+            ArrayEntry childEntry,
+            int matchedPrefix,
+            @Nullable String firstFieldName,
+            boolean initialPoisoned
+        ) throws IOException {
+            ObjectSeenSet seen = pushSeen();
+            boolean poisoned = initialPoisoned;
+            boolean learn = orderedState == ORDERED_UNLEARNED
+                && children != null
+                && stagedLearnNames == null
+                && orderedStagedDisable == false;
+            List<String> learnNames = null;
+            List<BlockDecoder> learnDecoders = null;
             try {
-                while ((fieldName = parser.nextFieldName()) != null) {
+                if (matchedPrefix > 0) {
+                    // orderedNames[0..matchedPrefix-1] were captured from a duplicate-free object,
+                    // so seeding them preserves duplicate rejection across the remainder of this object.
+                    String[] names = orderedNames;
+                    for (int i = 0; i < matchedPrefix; i++) {
+                        seen.add(names[i]);
+                    }
+                }
+                String fieldName = firstFieldName;
+                boolean haveFirst = firstFieldName != null;
+                while (haveFirst || (fieldName = parser.nextFieldName()) != null) {
+                    haveFirst = false;
                     if (seen.add(fieldName) == false) {
                         throw new JsonParseException(parser, "Duplicate field '" + fieldName + "'");
                     }
                     var childDecoder = lookupChild(fieldName);
+                    if (learn) {
+                        if (learnNames == null) {
+                            learnNames = new ArrayList<>();
+                            learnDecoders = new ArrayList<>();
+                        }
+                        if (learnNames.size() < MAX_ORDERED_SLOTS) {
+                            learnNames.add(fieldName);
+                            learnDecoders.add(childDecoder);
+                        } else {
+                            orderedStagedDisable = true;
+                            stageOrderedUpdate(this);
+                            learn = false;
+                            learnNames = null;
+                            learnDecoders = null;
+                        }
+                    }
                     parser.nextToken();
                     if (childDecoder == unprojected || poisoned) {
                         // Unknown/unprojected field: advance to its value then skip (no decode).
@@ -2304,10 +2486,62 @@ public class NdJsonPageDecoder implements Closeable {
             } finally {
                 popSeen();
             }
+            if (learn && poisoned == false && learnNames != null) {
+                stagedLearnNames = learnNames;
+                stagedLearnDecoders = learnDecoders;
+                stageOrderedUpdate(this);
+            }
             // Parser is now at END_OBJECT. Re-throw so the enclosing array handler can cancel the position.
             if (poisoned) {
                 throw PoisonedPositionException.INSTANCE;
             }
+        }
+
+        void commitStagedOrdered() {
+            if (orderedStagedDisable) {
+                orderedStagedDisable = false;
+                stagedLearnNames = null;
+                stagedLearnDecoders = null;
+                orderedState = ORDERED_DISABLED;
+                return;
+            }
+            List<String> learnNames = stagedLearnNames;
+            List<BlockDecoder> learnDecoders = stagedLearnDecoders;
+            stagedLearnNames = null;
+            stagedLearnDecoders = null;
+            if (learnNames == null || learnNames.isEmpty() || orderedState != ORDERED_UNLEARNED) {
+                return;
+            }
+            int count = learnNames.size();
+            SerializedString[] serialized = new SerializedString[count];
+            String[] names = new String[count];
+            BlockDecoder[] decoders = new BlockDecoder[count];
+            for (int i = 0; i < count; i++) {
+                String name = learnNames.get(i);
+                SerializedString s = new SerializedString(name);
+                try {
+                    // Eagerly validate UTF-8 encoding: invalid raw bytes (e.g. F4 90 80 80) can decode
+                    // to an unpaired surrogate that throws lazily inside nextFieldName(SerializableString).
+                    s.asQuotedUTF8();
+                } catch (IllegalArgumentException e) {
+                    orderedState = ORDERED_DISABLED;
+                    return;
+                }
+                serialized[i] = s;
+                names[i] = name;
+                decoders[i] = learnDecoders.get(i);
+            }
+            this.orderedSerialized = serialized;
+            this.orderedNames = names;
+            this.orderedDecoders = decoders;
+            this.orderedCount = count;
+            this.orderedState = ORDERED_LEARNED;
+        }
+
+        void discardStagedOrdered() {
+            orderedStagedDisable = false;
+            stagedLearnNames = null;
+            stagedLearnDecoders = null;
         }
 
         /**

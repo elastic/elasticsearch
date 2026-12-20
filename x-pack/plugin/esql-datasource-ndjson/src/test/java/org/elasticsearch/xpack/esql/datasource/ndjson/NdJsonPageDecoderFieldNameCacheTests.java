@@ -7,15 +7,22 @@
 
 package org.elasticsearch.xpack.esql.datasource.ndjson;
 
+import com.fasterxml.jackson.core.JsonParseException;
+
+import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.common.breaker.NoopCircuitBreaker;
+import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.common.util.BigArrays;
 import org.elasticsearch.compute.data.BlockFactory;
+import org.elasticsearch.compute.data.BooleanBlock;
+import org.elasticsearch.compute.data.BytesRefBlock;
 import org.elasticsearch.compute.data.IntBlock;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.ErrorPolicy;
+import org.elasticsearch.xpack.esql.parser.ParsingException;
 import org.hamcrest.Matchers;
 import org.junit.Before;
 
@@ -356,6 +363,629 @@ public class NdJsonPageDecoderFieldNameCacheTests extends ESTestCase {
             }
             int bound = Math.max(NdJsonPageDecoder.IDENTITY_CACHE_MIN_CAP, 2 * NdJsonPageDecoder.IDENTITY_CACHE_FANOUT_MULT);
             assertThat(decoder.rootIdentityCacheSize(), Matchers.lessThanOrEqualTo(bound));
+        }
+    }
+
+    public void testOrderedSlotsConsistentOrderFastPath() throws IOException {
+        byte[] ndjson = fixture();
+        try (
+            NdJsonPageDecoder decoder = new NdJsonPageDecoder(
+                ndjson,
+                0,
+                ndjson.length,
+                null,
+                SCHEMA,
+                List.of("id", "name", "age", "active"),
+                8,
+                blockFactory,
+                ErrorPolicy.STRICT,
+                "test",
+                new NdJsonReaderCounters()
+            )
+        ) {
+            int row = 0;
+            BytesRef scratch = new BytesRef();
+            Page page;
+            while ((page = decoder.decodePage()) != null) {
+                try {
+                    IntBlock id = page.getBlock(0);
+                    BytesRefBlock name = page.getBlock(1);
+                    IntBlock age = page.getBlock(2);
+                    BooleanBlock active = page.getBlock(3);
+                    for (int p = 0; p < page.getPositionCount(); p++, row++) {
+                        assertEquals(row, id.getInt(id.getFirstValueIndex(p)));
+                        assertEquals("name-" + row, name.getBytesRef(name.getFirstValueIndex(p), scratch).utf8ToString());
+                        assertEquals(20 + row, age.getInt(age.getFirstValueIndex(p)));
+                        assertEquals(row % 2 == 0, active.getBoolean(active.getFirstValueIndex(p)));
+                    }
+                } finally {
+                    page.releaseBlocks();
+                }
+            }
+            assertEquals(ROWS, row);
+            assertEquals(NdJsonPageDecoder.ORDERED_LEARNED, decoder.rootOrderedState());
+            assertEquals(COLUMNS, decoder.rootOrderedSlotCount());
+            assertEquals(0L, decoder.orderedSlotFallbacks());
+            assertEquals(COLUMNS, decoder.hashMapFallbacks());
+        }
+    }
+
+    public void testOrderedSlotsShuffledAndMidStreamOrderChange() throws IOException {
+        String ndjson = """
+            {"id":0,"name":"a","age":20,"active":true}
+            {"id":1,"name":"b","age":21,"active":false}
+            {"active":true,"age":22,"name":"c","id":2}
+            {"name":"d","id":3,"active":false,"age":23}
+            {"id":4,"name":"e","age":24,"active":true}
+            """;
+        byte[] bytes = ndjson.getBytes(StandardCharsets.UTF_8);
+        try (
+            NdJsonPageDecoder decoder = new NdJsonPageDecoder(
+                bytes,
+                0,
+                bytes.length,
+                null,
+                SCHEMA,
+                List.of("id", "name", "age", "active"),
+                16,
+                blockFactory,
+                ErrorPolicy.STRICT,
+                "test",
+                new NdJsonReaderCounters()
+            )
+        ) {
+            Page page = decoder.decodePage();
+            assertNotNull(page);
+            try {
+                assertEquals(5, page.getPositionCount());
+                IntBlock id = page.getBlock(0);
+                BytesRefBlock name = page.getBlock(1);
+                IntBlock age = page.getBlock(2);
+                BooleanBlock active = page.getBlock(3);
+                BytesRef scratch = new BytesRef();
+                String[] names = { "a", "b", "c", "d", "e" };
+                for (int r = 0; r < 5; r++) {
+                    assertEquals(r, id.getInt(id.getFirstValueIndex(r)));
+                    assertEquals(names[r], name.getBytesRef(name.getFirstValueIndex(r), scratch).utf8ToString());
+                    assertEquals(20 + r, age.getInt(age.getFirstValueIndex(r)));
+                    assertEquals(r % 2 == 0, active.getBoolean(active.getFirstValueIndex(r)));
+                }
+            } finally {
+                page.releaseBlocks();
+            }
+            assertEquals(NdJsonPageDecoder.ORDERED_LEARNED, decoder.rootOrderedState());
+            assertEquals(2L, decoder.orderedSlotFallbacks());
+        }
+    }
+
+    public void testOrderedSlotsMissingAndExtraFields() throws IOException {
+        String ndjson = """
+            {"id":0,"name":"a","age":20,"active":true}
+            {"id":1,"name":"b"}
+            {"id":2,"age":22,"active":true}
+            {"name":"d","age":23,"active":false}
+            {"id":4,"name":"e","age":24,"active":true,"extra":"ignored","nested_extra":{"x":1}}
+            {}
+            """;
+        byte[] bytes = ndjson.getBytes(StandardCharsets.UTF_8);
+        try (
+            NdJsonPageDecoder decoder = new NdJsonPageDecoder(
+                bytes,
+                0,
+                bytes.length,
+                null,
+                SCHEMA,
+                List.of("id", "name", "age", "active"),
+                16,
+                blockFactory,
+                ErrorPolicy.STRICT,
+                "test",
+                new NdJsonReaderCounters()
+            )
+        ) {
+            Page page = decoder.decodePage();
+            assertNotNull(page);
+            try {
+                assertEquals(6, page.getPositionCount());
+                IntBlock id = page.getBlock(0);
+                BytesRefBlock name = page.getBlock(1);
+                IntBlock age = page.getBlock(2);
+                BooleanBlock active = page.getBlock(3);
+                BytesRef scratch = new BytesRef();
+
+                assertEquals(0, id.getInt(id.getFirstValueIndex(0)));
+                assertEquals(1, id.getInt(id.getFirstValueIndex(1)));
+                assertEquals("b", name.getBytesRef(name.getFirstValueIndex(1), scratch).utf8ToString());
+                assertTrue(age.isNull(1));
+                assertTrue(active.isNull(1));
+
+                assertEquals(2, id.getInt(id.getFirstValueIndex(2)));
+                assertTrue(name.isNull(2));
+                assertEquals(22, age.getInt(age.getFirstValueIndex(2)));
+
+                assertTrue(id.isNull(3));
+                assertEquals("d", name.getBytesRef(name.getFirstValueIndex(3), scratch).utf8ToString());
+                assertEquals(23, age.getInt(age.getFirstValueIndex(3)));
+
+                assertEquals(4, id.getInt(id.getFirstValueIndex(4)));
+                assertEquals("e", name.getBytesRef(name.getFirstValueIndex(4), scratch).utf8ToString());
+                assertEquals(24, age.getInt(age.getFirstValueIndex(4)));
+                assertTrue(active.getBoolean(active.getFirstValueIndex(4)));
+
+                assertTrue(id.isNull(5));
+                assertTrue(name.isNull(5));
+                assertTrue(age.isNull(5));
+                assertTrue(active.isNull(5));
+            } finally {
+                page.releaseBlocks();
+            }
+            // Row 1 (missing trailing) and row 5 (empty object) end at END_OBJECT without fallback;
+            // rows 2, 3, and 4 hit fallback cleanly.
+            assertEquals(3L, decoder.orderedSlotFallbacks());
+        }
+    }
+
+    public void testOrderedSlotsEscapedFieldNames() throws IOException {
+        List<DatasetField> schema = List.of(
+            NdJsonSchemaInferrer.attribute("id", DataType.INTEGER, false),
+            NdJsonSchemaInferrer.attribute("a", DataType.KEYWORD, false),
+            NdJsonSchemaInferrer.attribute("q\"k", DataType.INTEGER, false)
+        );
+        String ndjson = """
+            {"id":0,"a":"zero","q\\"k":10}
+            {"id":1,"\\u0061":"one","q\\"k":11}
+            {"\\u0069d":2,"a":"two","q\\"k":12}
+            {"id":3,"q\\"k":13,"\\u0061":"three"}
+            """;
+        byte[] bytes = ndjson.getBytes(StandardCharsets.UTF_8);
+        try (
+            NdJsonPageDecoder decoder = new NdJsonPageDecoder(
+                bytes,
+                0,
+                bytes.length,
+                null,
+                schema,
+                List.of("id", "a", "q\"k"),
+                16,
+                blockFactory,
+                ErrorPolicy.STRICT,
+                "test",
+                new NdJsonReaderCounters()
+            )
+        ) {
+            Page page = decoder.decodePage();
+            assertNotNull(page);
+            try {
+                assertEquals(4, page.getPositionCount());
+                IntBlock id = page.getBlock(0);
+                BytesRefBlock a = page.getBlock(1);
+                IntBlock qk = page.getBlock(2);
+                BytesRef scratch = new BytesRef();
+                String[] expectedA = { "zero", "one", "two", "three" };
+                for (int r = 0; r < 4; r++) {
+                    assertEquals(r, id.getInt(id.getFirstValueIndex(r)));
+                    assertEquals(expectedA[r], a.getBytesRef(a.getFirstValueIndex(r), scratch).utf8ToString());
+                    assertEquals(10 + r, qk.getInt(qk.getFirstValueIndex(r)));
+                }
+            } finally {
+                page.releaseBlocks();
+            }
+            // Jackson's nextFieldName(SerializableString) matches unescaped names via its slow path when
+            // they sit in the predicted slot (rows 1 and 2); only row 3 (reordered) triggers fallback.
+            assertEquals(1L, decoder.orderedSlotFallbacks());
+        }
+    }
+
+    public void testOrderedSlotsDuplicateKeysRejectedAfterFastPrefix() throws IOException {
+        List<String> inputs = List.of(
+            "{\"id\":0,\"name\":\"a\",\"age\":20,\"active\":true}\n{\"id\":1,\"name\":\"b\",\"id\":2}\n",
+            "{\"id\":0,\"extra\":1,\"age\":20}\n{\"id\":1,\"extra\":2,\"extra\":3}\n",
+            "{\"id\":0,\"age\":20,\"extra\":{\"x\":1}}\n{\"id\":1,\"age\":21,\"extra\":{\"x\":1,\"x\":2}}\n",
+            "{\"id\":0,\"name\":\"a\",\"id\":1}\n"
+        );
+        for (String ndjson : inputs) {
+            byte[] bytes = ndjson.getBytes(StandardCharsets.UTF_8);
+            try (
+                NdJsonPageDecoder decoder = new NdJsonPageDecoder(
+                    bytes,
+                    0,
+                    bytes.length,
+                    null,
+                    SCHEMA,
+                    List.of("id", "name", "age", "active"),
+                    16,
+                    blockFactory,
+                    ErrorPolicy.STRICT,
+                    "test",
+                    new NdJsonReaderCounters()
+                )
+            ) {
+                ParsingException ex = expectThrows(ParsingException.class, decoder::decodePage);
+                assertThat(ex.getCause(), Matchers.instanceOf(JsonParseException.class));
+                assertThat(ex.getCause().getMessage(), Matchers.containsString("Duplicate field"));
+            }
+        }
+    }
+
+    public void testOrderedSlotsNestedObjectsAndDottedKeys() throws IOException {
+        List<DatasetField> schema = List.of(
+            NdJsonSchemaInferrer.attribute("user.id", DataType.INTEGER, false),
+            NdJsonSchemaInferrer.attribute("user.name", DataType.KEYWORD, false),
+            NdJsonSchemaInferrer.attribute("other", DataType.KEYWORD, false)
+        );
+        String ndjson = """
+            {"user":{"id":0,"name":"u0"},"other":"o0"}
+            {"user":{"id":1,"name":"u1"},"other":"o1"}
+            {"user":{"name":"u2","id":2},"other":"o2"}
+            {"user.id":3,"user.name":"u3","other":"o3"}
+            """;
+        byte[] bytes = ndjson.getBytes(StandardCharsets.UTF_8);
+        try (
+            NdJsonPageDecoder decoder = new NdJsonPageDecoder(
+                bytes,
+                0,
+                bytes.length,
+                null,
+                schema,
+                List.of("user.id", "user.name", "other"),
+                16,
+                blockFactory,
+                ErrorPolicy.STRICT,
+                "test",
+                new NdJsonReaderCounters()
+            )
+        ) {
+            Page page = decoder.decodePage();
+            assertNotNull(page);
+            try {
+                assertEquals(4, page.getPositionCount());
+                IntBlock id = page.getBlock(0);
+                BytesRefBlock name = page.getBlock(1);
+                BytesRefBlock other = page.getBlock(2);
+                BytesRef scratch = new BytesRef();
+                for (int r = 0; r < 4; r++) {
+                    assertEquals(r, id.getInt(id.getFirstValueIndex(r)));
+                    assertEquals("u" + r, name.getBytesRef(name.getFirstValueIndex(r), scratch).utf8ToString());
+                    assertEquals("o" + r, other.getBytesRef(other.getFirstValueIndex(r), scratch).utf8ToString());
+                }
+            } finally {
+                page.releaseBlocks();
+            }
+            assertEquals(NdJsonPageDecoder.ORDERED_LEARNED, decoder.rootOrderedState());
+            assertEquals(2L, decoder.orderedSlotFallbacks());
+        }
+    }
+
+    public void testOrderedSlotsMalformedAndLenientRows() throws IOException {
+        String ndjson = """
+            {"id":0,"name":"a","age":20,"active":true}
+            {"id":"not-an-int","name":"bad","age":21,"active":false}
+            {"id":2,"name":"c","age":22,"active":true}
+            {not json
+            {"id":4,"name":"e","age":24,"active":true}
+            """;
+        byte[] bytes = ndjson.getBytes(StandardCharsets.UTF_8);
+        NdJsonReaderCounters counters = new NdJsonReaderCounters();
+        try (
+            NdJsonPageDecoder decoder = new NdJsonPageDecoder(
+                bytes,
+                0,
+                bytes.length,
+                null,
+                SCHEMA,
+                List.of("id", "name", "age", "active"),
+                16,
+                blockFactory,
+                ErrorPolicy.LENIENT,
+                "test",
+                counters
+            )
+        ) {
+            Page page = decoder.decodePage();
+            assertNotNull(page);
+            try {
+                assertEquals(3, page.getPositionCount());
+                IntBlock id = page.getBlock(0);
+                assertEquals(0, id.getInt(id.getFirstValueIndex(0)));
+                assertEquals(2, id.getInt(id.getFirstValueIndex(1)));
+                assertEquals(4, id.getInt(id.getFirstValueIndex(2)));
+            } finally {
+                page.releaseBlocks();
+            }
+            assertEquals(NdJsonPageDecoder.ORDERED_LEARNED, decoder.rootOrderedState());
+            assertEquals(0L, decoder.orderedSlotFallbacks());
+            assertWarnings(
+                "Some rows in [test] cannot be read; skipping them",
+                "row [2], column [id]: cannot read [not-an-int] as [integer]",
+                "row [4]: malformed JSON"
+            );
+        }
+
+        try (
+            NdJsonPageDecoder strict = new NdJsonPageDecoder(
+                bytes,
+                0,
+                bytes.length,
+                null,
+                SCHEMA,
+                List.of("id", "name", "age", "active"),
+                16,
+                blockFactory,
+                ErrorPolicy.STRICT,
+                "test",
+                new NdJsonReaderCounters()
+            )
+        ) {
+            expectThrows(ParsingException.class, strict::decodePage);
+        }
+    }
+
+    public void testOrderedSlotsDisabledPastMaxSlots() throws IOException {
+        byte[] ndjson = dynamicKeyFixture(2, NdJsonPageDecoder.MAX_ORDERED_SLOTS + 1);
+        List<DatasetField> schema = List.of(NdJsonSchemaInferrer.attribute("id", DataType.INTEGER, false));
+        try (
+            NdJsonPageDecoder decoder = new NdJsonPageDecoder(
+                ndjson,
+                0,
+                ndjson.length,
+                null,
+                schema,
+                List.of("id"),
+                8,
+                blockFactory,
+                ErrorPolicy.STRICT,
+                "test",
+                new NdJsonReaderCounters()
+            )
+        ) {
+            Page page = decoder.decodePage();
+            assertNotNull(page);
+            try {
+                assertEquals(2, page.getPositionCount());
+                IntBlock id = page.getBlock(0);
+                assertEquals(0, id.getInt(id.getFirstValueIndex(0)));
+                assertEquals(1, id.getInt(id.getFirstValueIndex(1)));
+            } finally {
+                page.releaseBlocks();
+            }
+            assertEquals(NdJsonPageDecoder.ORDERED_DISABLED, decoder.rootOrderedState());
+            assertEquals(0, decoder.rootOrderedSlotCount());
+        }
+    }
+
+    public void testOrderedSlotsInvalidUtf8FieldNameDoesNotPublishTemplate() throws IOException {
+        byte[] prefix = "{\"id\":0,\"".getBytes(StandardCharsets.UTF_8);
+        byte[] invalidKey = new byte[] { (byte) 0xF4, (byte) 0x90, (byte) 0x80, (byte) 0x80 };
+        byte[] suffix = "\":1}\n{\"id\":1,\"name\":\"ok\"}\n".getBytes(StandardCharsets.UTF_8);
+        byte[] bytes = new byte[prefix.length + invalidKey.length + suffix.length];
+        System.arraycopy(prefix, 0, bytes, 0, prefix.length);
+        System.arraycopy(invalidKey, 0, bytes, prefix.length, invalidKey.length);
+        System.arraycopy(suffix, 0, bytes, prefix.length + invalidKey.length, suffix.length);
+        try (
+            NdJsonPageDecoder decoder = new NdJsonPageDecoder(
+                bytes,
+                0,
+                bytes.length,
+                null,
+                SCHEMA,
+                List.of("id", "name"),
+                8,
+                blockFactory,
+                ErrorPolicy.STRICT,
+                "test",
+                new NdJsonReaderCounters()
+            )
+        ) {
+            Page page = decoder.decodePage();
+            assertNotNull(page);
+            try {
+                assertEquals(2, page.getPositionCount());
+                IntBlock id = page.getBlock(0);
+                BytesRefBlock name = page.getBlock(1);
+                BytesRef scratch = new BytesRef();
+                assertEquals(0, id.getInt(id.getFirstValueIndex(0)));
+                assertTrue(name.isNull(0));
+                assertEquals(1, id.getInt(id.getFirstValueIndex(1)));
+                assertEquals("ok", name.getBytesRef(name.getFirstValueIndex(1), scratch).utf8ToString());
+            } finally {
+                page.releaseBlocks();
+            }
+            assertEquals(NdJsonPageDecoder.ORDERED_DISABLED, decoder.rootOrderedState());
+            assertEquals(0, decoder.rootOrderedSlotCount());
+        }
+    }
+
+    public void testOrderedSlotsStagingDiscardsRejectedFirstRows() throws IOException {
+        // (a) Malformed tail on row 1 (framing error) discards staged template; row 2 teaches [id, age].
+        byte[] malformedTail = """
+            {"id":0,"name":"a"} garbage
+            {"id":1,"age":21}
+            {"id":2,"age":22}
+            """.getBytes(StandardCharsets.UTF_8);
+        try (
+            NdJsonPageDecoder decoder = new NdJsonPageDecoder(
+                malformedTail,
+                0,
+                malformedTail.length,
+                null,
+                SCHEMA,
+                List.of("id", "name", "age"),
+                8,
+                blockFactory,
+                ErrorPolicy.LENIENT,
+                "test",
+                new NdJsonReaderCounters()
+            )
+        ) {
+            Page page = decoder.decodePage();
+            assertNotNull(page);
+            try {
+                assertEquals(2, page.getPositionCount());
+                IntBlock id = page.getBlock(0);
+                assertEquals(1, id.getInt(id.getFirstValueIndex(0)));
+                assertEquals(2, id.getInt(id.getFirstValueIndex(1)));
+            } finally {
+                page.releaseBlocks();
+            }
+            assertEquals(NdJsonPageDecoder.ORDERED_LEARNED, decoder.rootOrderedState());
+            assertEquals(2, decoder.rootOrderedSlotCount());
+            assertEquals(0L, decoder.orderedSlotFallbacks());
+            assertWarnings("Some rows in [test] cannot be read; skipping them", "row [1]: mis-framed record");
+        }
+
+        // (b) SKIP_ROW scalar coercion failure on row 1 discards staged template; row 2 teaches [id, age].
+        byte[] skipRow = """
+            {"id":"bad","name":"a","age":20}
+            {"id":1,"age":21}
+            {"id":2,"age":22}
+            """.getBytes(StandardCharsets.UTF_8);
+        try (
+            NdJsonPageDecoder decoder = new NdJsonPageDecoder(
+                skipRow,
+                0,
+                skipRow.length,
+                null,
+                SCHEMA,
+                List.of("id", "name", "age"),
+                8,
+                blockFactory,
+                ErrorPolicy.LENIENT,
+                "test",
+                new NdJsonReaderCounters()
+            )
+        ) {
+            Page page = decoder.decodePage();
+            assertNotNull(page);
+            try {
+                assertEquals(2, page.getPositionCount());
+            } finally {
+                page.releaseBlocks();
+            }
+            assertEquals(NdJsonPageDecoder.ORDERED_LEARNED, decoder.rootOrderedState());
+            assertEquals(2, decoder.rootOrderedSlotCount());
+            assertEquals(0L, decoder.orderedSlotFallbacks());
+            assertWarnings("Some rows in [test] cannot be read; skipping them", "row [1], column [id]: cannot read [bad] as [integer]");
+        }
+
+        // (c) Oversized row 1 discards staged template; row 2 teaches [id, age].
+        int cap = 24;
+        byte[] oversized = ("{\"id\":0,\"name\":\"" + "x".repeat(cap) + "\"}\n" + "{\"id\":1,\"age\":21}\n" + "{\"id\":2,\"age\":22}\n")
+            .getBytes(StandardCharsets.UTF_8);
+        try (
+            NdJsonPageDecoder decoder = new NdJsonPageDecoder(
+                oversized,
+                0,
+                oversized.length,
+                null,
+                SCHEMA,
+                List.of("id", "name", "age"),
+                8,
+                blockFactory,
+                ErrorPolicy.LENIENT,
+                "test",
+                new NdJsonReaderCounters()
+            )
+        ) {
+            decoder.setMaxRecordBytes(cap);
+            Page page = decoder.decodePage();
+            assertNotNull(page);
+            try {
+                assertEquals(2, page.getPositionCount());
+            } finally {
+                page.releaseBlocks();
+            }
+            assertEquals(NdJsonPageDecoder.ORDERED_LEARNED, decoder.rootOrderedState());
+            assertEquals(2, decoder.rootOrderedSlotCount());
+            assertEquals(0L, decoder.orderedSlotFallbacks());
+            assertWarnings(
+                "Some rows in [test] cannot be read; skipping them",
+                "record exceeds [" + ByteSizeValue.ofBytes(cap) + "]; skipped"
+            );
+        }
+
+        // (d) Wide (>256 keys) rejected row 1 with duplicate tail must NOT disable prediction.
+        StringBuilder wideDup = new StringBuilder("{\"id\":0");
+        for (int i = 0; i <= NdJsonPageDecoder.MAX_ORDERED_SLOTS; i++) {
+            wideDup.append(",\"dyn_").append(i).append("\":").append(i);
+        }
+        wideDup.append(",\"dyn_0\":999}\n{\"id\":1,\"age\":21}\n{\"id\":2,\"age\":22}\n");
+        byte[] wideDupBytes = wideDup.toString().getBytes(StandardCharsets.UTF_8);
+        try (
+            NdJsonPageDecoder decoder = new NdJsonPageDecoder(
+                wideDupBytes,
+                0,
+                wideDupBytes.length,
+                null,
+                SCHEMA,
+                List.of("id", "age"),
+                8,
+                blockFactory,
+                ErrorPolicy.LENIENT,
+                "test",
+                new NdJsonReaderCounters()
+            )
+        ) {
+            Page page = decoder.decodePage();
+            assertNotNull(page);
+            try {
+                assertEquals(2, page.getPositionCount());
+            } finally {
+                page.releaseBlocks();
+            }
+            assertEquals(NdJsonPageDecoder.ORDERED_LEARNED, decoder.rootOrderedState());
+            assertEquals(2, decoder.rootOrderedSlotCount());
+            assertEquals(0L, decoder.orderedSlotFallbacks());
+            assertWarnings("Some rows in [test] cannot be read; skipping them", "row [1]: duplicate field name");
+        }
+
+        // (e) Nested array of objects: element 1 succeeds, element 2 fails SKIP_ROW -> staged template discarded.
+        List<DatasetField> nestedSchema = List.of(
+            NdJsonSchemaInferrer.attribute("items.a", DataType.INTEGER, false),
+            NdJsonSchemaInferrer.attribute("items.b", DataType.INTEGER, false),
+            NdJsonSchemaInferrer.attribute("id", DataType.INTEGER, false)
+        );
+        byte[] nestedSkip = """
+            {"items":[{"a":1,"b":2},{"a":"bad","b":4}],"id":0}
+            {"items":[{"b":10,"a":20}],"id":1}
+            {"items":[{"b":30,"a":40}],"id":2}
+            """.getBytes(StandardCharsets.UTF_8);
+        try (
+            NdJsonPageDecoder decoder = new NdJsonPageDecoder(
+                nestedSkip,
+                0,
+                nestedSkip.length,
+                null,
+                nestedSchema,
+                List.of("items.a", "items.b", "id"),
+                8,
+                blockFactory,
+                ErrorPolicy.LENIENT,
+                "test",
+                new NdJsonReaderCounters()
+            )
+        ) {
+            Page page = decoder.decodePage();
+            assertNotNull(page);
+            try {
+                assertEquals(2, page.getPositionCount());
+                IntBlock a = page.getBlock(0);
+                IntBlock b = page.getBlock(1);
+                IntBlock id = page.getBlock(2);
+                assertEquals(20, a.getInt(a.getFirstValueIndex(0)));
+                assertEquals(10, b.getInt(b.getFirstValueIndex(0)));
+                assertEquals(1, id.getInt(id.getFirstValueIndex(0)));
+                assertEquals(40, a.getInt(a.getFirstValueIndex(1)));
+                assertEquals(30, b.getInt(b.getFirstValueIndex(1)));
+                assertEquals(2, id.getInt(id.getFirstValueIndex(1)));
+            } finally {
+                page.releaseBlocks();
+            }
+            assertEquals(NdJsonPageDecoder.ORDERED_LEARNED, decoder.rootOrderedState());
+            assertEquals(0L, decoder.orderedSlotFallbacks());
+            assertWarnings(
+                "Some rows in [test] cannot be read; skipping them",
+                "row [1], column [items.a]: cannot read [bad] as [integer]"
+            );
         }
     }
 

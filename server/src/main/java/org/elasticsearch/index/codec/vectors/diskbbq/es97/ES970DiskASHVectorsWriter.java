@@ -21,6 +21,7 @@ import org.apache.lucene.index.FloatVectorValues;
 import org.apache.lucene.index.KnnVectorValues;
 import org.apache.lucene.index.MergeState;
 import org.apache.lucene.index.OrdinalMap;
+import org.apache.lucene.index.SegmentInfo;
 import org.apache.lucene.index.SegmentWriteState;
 import org.apache.lucene.index.SortedDocValues;
 import org.apache.lucene.index.VectorEncoding;
@@ -30,6 +31,7 @@ import org.apache.lucene.store.IndexInput;
 import org.apache.lucene.store.IndexOutput;
 import org.apache.lucene.util.IORunnable;
 import org.elasticsearch.common.breaker.CircuitBreaker;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.SuppressForbidden;
 import org.elasticsearch.core.WelfordVariance;
 import org.elasticsearch.index.codec.vectors.ash.AshPostingsListWriter;
@@ -219,7 +221,8 @@ public class ES970DiskASHVectorsWriter extends IVFVectorsWriter<FlatCentroidInde
             ivfSegmentConfig,
             quantizerExec,
             projectionSource,
-            ivfSegmentConfig.ashConfig().flushTrainingFactor()
+            ivfSegmentConfig.ashConfig().flushTrainingFactor(),
+            null
         );
     }
 
@@ -247,7 +250,8 @@ public class ES970DiskASHVectorsWriter extends IVFVectorsWriter<FlatCentroidInde
             ivfSegmentConfig,
             quantizerExec,
             projectionSource,
-            ivfSegmentConfig.ashConfig().trainingFactor()
+            ivfSegmentConfig.ashConfig().trainingFactor(),
+            mergeState.segmentInfo
         );
     }
 
@@ -387,7 +391,8 @@ public class ES970DiskASHVectorsWriter extends IVFVectorsWriter<FlatCentroidInde
         IvfSegmentConfig segmentConfig,
         TaskExecutor quantizerExec,
         AshPostingsListWriter.ProjectionSource projectionSource,
-        int trainingFactor
+        int trainingFactor,
+        @Nullable SegmentInfo mergedSegment
     ) throws IOException {
         if (vectorValues instanceof FloatVectorValues == false) {
             throw new IllegalStateException("ASH requires float vectors, got: " + vectorValues.getClass().getSimpleName());
@@ -410,7 +415,8 @@ public class ES970DiskASHVectorsWriter extends IVFVectorsWriter<FlatCentroidInde
             skipDocIds,
             projectionSource,
             trainingFactor,
-            segmentBuildBreaker
+            segmentBuildBreaker,
+            mergedSegment
         );
         pendingAshMatrix = ashWriter.getAshProjectionMatrix();
         updateSharedProjection(fieldInfo, projectionSource, pendingAshMatrix);

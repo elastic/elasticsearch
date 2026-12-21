@@ -74,6 +74,7 @@ import org.elasticsearch.xpack.esql.datasources.ExternalSourceSettings;
 import org.elasticsearch.xpack.esql.datasources.FormatNameResolver;
 import org.elasticsearch.xpack.esql.datasources.SourceStatisticsSerializer;
 import org.elasticsearch.xpack.esql.datasources.SplitStats;
+import org.elasticsearch.xpack.esql.datasources.StorageRetryCancellation;
 import org.elasticsearch.xpack.esql.datasources.cache.ExternalSourceCacheSettings;
 import org.elasticsearch.xpack.esql.datasources.cache.FooterByteCache;
 import org.elasticsearch.xpack.esql.datasources.cache.ParsedFooterCache;
@@ -1823,12 +1824,14 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
         }
 
         parsedFooters.getOrLoadAsync(cacheKey, executor, flight -> {
-            byte[] cached = footerBytes.get(cacheKey);
+            // The byte cache can wait for another reader's in-flight load, even when overwriting an entry.
+            FooterByteCache.Key byteCacheKey = StorageRetryCancellation.isSpeculativeRead() ? null : cacheKey;
+            byte[] cached = byteCacheKey == null ? null : footerBytes.get(byteCacheKey);
             if (cached != null) {
                 completeFromAvailableTail(object, length, cacheKey, cached, TailSource.FOOTER_CACHE, executor, flight);
                 return;
             }
-            prefetchAndParseFooterAsync(object, length, cacheKey, executor, flight);
+            prefetchAndParseFooterAsync(object, length, byteCacheKey, executor, flight);
         }, listener);
     }
 

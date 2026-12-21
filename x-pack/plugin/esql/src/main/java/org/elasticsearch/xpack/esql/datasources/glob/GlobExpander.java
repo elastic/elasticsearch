@@ -219,18 +219,41 @@ public final class GlobExpander {
         return truncated ? truncatedFileListOf(entries, pattern, values) : fileListOf(entries, pattern, values);
     }
 
+    /** The per-entry filters of a {@link ListingDrain}, also used alone by {@link #observeFirstKept}. */
+    record EntryFilter(
+        String prefixStr,
+        GlobMatcher matcher,
+        ExclusionConfig.NameFilter nameFilter,
+        PartitionValueFilter valueFilter,
+        FileMetadataFilter fileHints,
+        FolderPostFilter postFilter
+    ) {
+        /** The path the filters see, or {@code null} for a directory placeholder or a key the glob does not match. */
+        @Nullable
+        String globMatch(StorageEntry entry) {
+            String entryPath = entry.path().toString();
+            String relativePath = entryPath.startsWith(prefixStr) ? entryPath.substring(prefixStr.length()) : entry.path().objectName();
+            return relativePath.isEmpty() || relativePath.endsWith("/") || matcher.matches(relativePath) == false ? null : relativePath;
+        }
+
+        /** Whether {@link ListingDrain#accept} would count {@code entry} in its kept files; retains and charges nothing. */
+        boolean keeps(StorageEntry entry) {
+            String relativePath = globMatch(entry);
+            return relativePath != null
+                && nameFilter.excludedBy(relativePath) == null
+                && valueFilter.excludes(entry) == false
+                && (fileHints.isEmpty() || fileHints.matches(entry))
+                && postFilter.dropsAlone(entry) == false;
+        }
+    }
+
     /**
      * Per-entry drain used by the eager iterator and by one-page listing. Placeholder skip, glob match,
      * name filter, value filter, {@code postFilter.dropsAlone}, reservation, and caps live here so the
      * two paths cannot disagree. The file-set bound stays with the caller, checked before {@code hasNext()}.
      */
     static final class ListingDrain {
-        private final String prefixStr;
-        private final GlobMatcher matcher;
-        private final ExclusionConfig.NameFilter nameFilter;
-        private final PartitionValueFilter valueFilter;
-        private final FileMetadataFilter fileHints;
-        private final FolderPostFilter postFilter;
+        private final EntryFilter filter;
         private final PlanningMemory memory;
         private final BooleanSupplier cancelled;
         private final int maxListedObjects;
@@ -311,12 +334,7 @@ public final class GlobExpander {
             int discoveredCapPrior,
             @Nullable AtomicInteger sharedListedCount
         ) {
-            this.prefixStr = prefixStr;
-            this.matcher = matcher;
-            this.nameFilter = nameFilter;
-            this.valueFilter = valueFilter;
-            this.fileHints = fileHints;
-            this.postFilter = postFilter;
+            this.filter = new EntryFilter(prefixStr, matcher, nameFilter, valueFilter, fileHints, postFilter);
             this.memory = memory;
             this.cancelled = cancelled;
             this.maxListedObjects = maxListedObjects;
@@ -337,24 +355,16 @@ public final class GlobExpander {
             return capPrior + matched.size() - postFilterDropped;
         }
 
+        /** Keep the decision in sync with {@link EntryFilter#keeps}, which restates it without the bookkeeping. */
         void accept(StorageEntry entry) {
             listed++;
             int countForLimit = sharedListedCount != null ? sharedListedCount.incrementAndGet() : listed;
             checkListedObjectsLimit(countForLimit, maxListedObjects, walkDiagnostics, midStream);
-            String entryPath = entry.path().toString();
-            String relativePath;
-            if (entryPath.startsWith(prefixStr)) {
-                relativePath = entryPath.substring(prefixStr.length());
-            } else {
-                relativePath = entry.path().objectName();
-            }
-            if (relativePath.isEmpty() || relativePath.endsWith("/")) {
+            String relativePath = filter.globMatch(entry);
+            if (relativePath == null) {
                 return;
             }
-            if (matcher.matches(relativePath) == false) {
-                return;
-            }
-            String excludedBy = nameFilter.excludedBy(relativePath);
+            String excludedBy = filter.nameFilter().excludedBy(relativePath);
             if (excludedBy != null) {
                 excludedCount++;
                 if (excludedExample == null) {
@@ -365,15 +375,15 @@ public final class GlobExpander {
             }
             reserved = reserveRetained(memory, matched.size() + valueExcluded.size(), reserved, false);
             throwIfCancelled(cancelled);
-            if (valueFilter.excludes(entry)) {
+            if (filter.valueFilter().excludes(entry)) {
                 valueExcludedAt.set(matched.size() + valueExcluded.size());
                 valueExcluded.add(entry);
                 return;
             }
             globKeptCount++;
-            if (fileHints.isEmpty() || fileHints.matches(entry)) {
+            if (filter.fileHints().isEmpty() || filter.fileHints().matches(entry)) {
                 matched.add(entry);
-                if (postFilter.dropsAlone(entry)) {
+                if (filter.postFilter().dropsAlone(entry)) {
                     postFilterDropped++;
                 } else {
                     checkDiscoveredFilesLimit(discoveredForCap(), maxDiscoveredFiles, walkDiagnostics, midStream);
@@ -488,6 +498,124 @@ public final class GlobExpander {
         }
         int reportedListed = sharedListedCount != null ? sharedListedCount.get() : drain.listed;
         return new FilteredListing(kept, reportedListed, drain.keptFiles(), nextToken, List.of());
+    }
+
+    /**
+     * Wraps {@code provider} so that the first file a flat drain of {@code path} keeps is handed to {@code onFirstKept}
+     * as soon as it is listed, before the listing completes: a caller can start work on the file the listing will most
+     * likely put first (e.g. a schema anchor) while the rest of the listing runs. Only the first prefix LIST is watched,
+     * and only up to its first kept file. It mirrors {@link #doExpandGlob}'s filters, so the guess is the listing's
+     * first file unless {@link #finishListing} reorders (put-back, closed range, typed post-filter) or the order is not
+     * the provider's: callers must still check the guess against the listing. Shapes listed other than by one prefix
+     * LIST (comma lists, walks, fan-outs, key probes) return {@code provider} itself.
+     */
+    public static StorageProvider observeFirstKept(
+        StorageProvider provider,
+        String path,
+        @Nullable List<PartitionFilterHint> hints,
+        @Nullable Map<String, Object> config,
+        @Nullable FolderRangePredicate folderRange,
+        Consumer<StorageEntry> onFirstKept
+    ) {
+        String pattern = normalizeFolders(path, config);
+        if (isTopLevelCommaList(pattern)) {
+            return provider;
+        }
+        ExclusionConfig.NameFilter nameFilter = ExclusionConfig.fromConfig(config).compile();
+        pattern = nameFilter.hasFormatFilter() ? normalizeFolderResources(pattern) : pattern;
+        PartitionConfig partitionConfig = PartitionConfig.fromConfig(config);
+        StoragePath storagePath = StoragePath.of(effectivePattern(pattern, hints, partitionConfig));
+        if (storagePath.isPattern() == false) {
+            return provider;
+        }
+        StoragePath prefix = storagePath.patternPrefix();
+        String glob = storagePath.globPart();
+        if (wouldWalkOrFanOut(prefix, glob, hints, partitionConfig, folderRange)) {
+            return provider;
+        }
+        EntryFilter probe = new EntryFilter(
+            prefix.toString(),
+            new GlobMatcher(glob),
+            nameFilter,
+            PartitionValueFilter.forGlob(glob, hints, partitionConfig, folderRange),
+            FileMetadataFilter.resolve(hints),
+            FolderPostFilter.forGlob(glob, hints, partitionConfig)
+        );
+        return new FirstKeptObserver(provider, prefix, probe, onFirstKept);
+    }
+
+    /** Feeds the first listing of {@code prefix} to {@code probe} until it keeps a file; does not own {@code inner}. */
+    private static final class FirstKeptObserver extends DelegatingStorageProvider {
+        private final StorageProvider inner;
+        private final StoragePath prefix;
+        private final EntryFilter probe;
+        private final Consumer<StorageEntry> onFirstKept;
+        private final AtomicBoolean armed = new AtomicBoolean(true);
+
+        FirstKeptObserver(StorageProvider inner, StoragePath prefix, EntryFilter probe, Consumer<StorageEntry> onFirstKept) {
+            this.inner = inner;
+            this.prefix = prefix;
+            this.probe = probe;
+            this.onFirstKept = onFirstKept;
+        }
+
+        @Override
+        protected StorageProvider delegate() {
+            return inner;
+        }
+
+        @Override
+        public StorageIterator listObjects(StoragePath dir, boolean recursive) throws IOException {
+            return observe(dir, inner.listObjects(dir, recursive));
+        }
+
+        @Override
+        public StorageIterator listObjects(StoragePath dir, String namePrefix, boolean recursive) throws IOException {
+            return observe(dir, inner.listObjects(dir, namePrefix, recursive));
+        }
+
+        /** Watches the first listing of the probed prefix only, so re-lists and concurrent lists are never fed to the probe. */
+        private StorageIterator observe(StoragePath dir, StorageIterator listing) {
+            if (dir.equals(prefix) == false || armed.compareAndSet(true, false) == false) {
+                return listing;
+            }
+            return new StorageIterator() {
+                private boolean fired;
+
+                @Override
+                public boolean hasNext() {
+                    return listing.hasNext();
+                }
+
+                @Override
+                public StorageEntry next() {
+                    StorageEntry entry = listing.next();
+                    if (fired == false) {
+                        try {
+                            if (probe.keeps(entry)) {
+                                fired = true;
+                                onFirstKept.accept(entry);
+                            }
+                        } catch (Exception e) {
+                            // Only a guess: a failing probe or callback must not fail the listing it watches.
+                            fired = true;
+                            logger.debug("first-kept probe of [{}] failed", ExternalFailures.redactHttpUrl(prefix.toString()), e);
+                        }
+                    }
+                    return entry;
+                }
+
+                @Override
+                public void close() throws IOException {
+                    listing.close();
+                }
+            };
+        }
+
+        @Override
+        public void close() {
+            // The caller owns the inner provider (a leased one is returned, not closed).
+        }
     }
 
     /**

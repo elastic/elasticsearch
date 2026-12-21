@@ -1736,3 +1736,42 @@ ROW n = COALESCE(null), nk = null::keyword, ni = null::integer, nd = null::doubl
 mul:integer|div:unsigned_long|mod:unsigned_long|neg:null|to_string:keyword|to_integer:integer|to_ip:ip|sqrt:double|round:null|copy_sign:null|scalb:double|greatest:null|mv_median:null|mv_mad:null|mv_percentile:null|extract_null:long|diff_null:integer|v_cosine:double|st_x:double|format_null:keyword|parse_null:date|st_geohash:geohash|diff_unit:integer|extract_part:long|parse_format:date|split:keyword|hash:keyword|mv_sort:integer|repeat:keyword|mv_slice:integer|st_buffer:geo_shape|format_format:keyword
 null       |null             |null             |null    |null             |null              |null     |null       |null      |null          |null        |null         |null          |null      |null              |null             |null             |null            |null        |null               |null          |null                |null             |null             |null              |null         |null        |null           |null          |null            |null               |null
 ;
+
+isNotNullInEvalOnKeyword
+// The keyword fields are only checked for presence, so they load without their values
+FROM employees
+| EVAL has_jobs = job_positions IS NOT NULL, has_gender = gender IS NOT NULL
+| SORT emp_no
+| KEEP emp_no, has_jobs, has_gender
+| LIMIT 12
+;
+
+emp_no:integer|has_jobs:boolean|has_gender:boolean
+10001         |true            |true
+10002         |true            |true
+10003         |false           |true
+10004         |true            |true
+10005         |false           |true
+10006         |true            |true
+10007         |false           |true
+10008         |true            |true
+10009         |true            |true
+10010         |true            |false
+10011         |true            |false
+10012         |true            |false
+;
+
+isNotNullInCaseFeedingStats
+// job_positions is a multivalued keyword with nulls, is_rehired a multivalued boolean with nulls
+FROM employees
+| EVAL jobs = CASE(job_positions IS NOT NULL, "some", "none"), rehired = CASE(is_rehired IS NOT NULL, "known", "unknown")
+| STATS c = COUNT(*) BY jobs, rehired
+| SORT jobs, rehired
+;
+
+c:long|jobs:keyword|rehired:keyword
+10    |none        |known
+1     |none        |unknown
+74    |some        |known
+15    |some        |unknown
+;

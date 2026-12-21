@@ -16,6 +16,7 @@ import org.elasticsearch.core.Nullable;
 import java.util.Objects;
 import java.util.concurrent.Flow;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Supplier;
 
 /**
  * Connects the {@link PageStreamPublisher} of a stream action to an {@link EsqlStreamListener}.
@@ -24,14 +25,14 @@ import java.util.concurrent.atomic.AtomicBoolean;
  * <p>
  * The listener gets either {@link EsqlStreamListener#onStart} or the pre-start {@link EsqlStreamListener#onError}, never both.
  * <pre>{@code
- * action                      publisher / subscriber                   EsqlStreamListener
- * start(header, publisher) -> subscribe -> onSubscribe              -> onStart(header, subscription)
- *                             <- subscription.request(n)            <- (listener asks for pages)
- * Producer.addPage         -> onNext                                -> onNext(page)
- * completeWithFooter       -> onComplete                            -> onComplete(footer)
- * failStream (after start) -> onError                               -> onError(footer, e)
- * failBeforeStart          -> (no publisher)                        -> onError(footer, e), then ActionListener.onFailure
- *                             <- subscription.cancel() / fail(e)    <- (listener stops or fails the stream)
+ * action                             publisher / subscriber                   EsqlStreamListener
+ * start(header, stats, publisher) -> subscribe -> onSubscribe              -> onStart(header, subscription)
+ *                                    <- subscription.request(n)            <- (listener asks for pages)
+ * Producer.addPage                -> onNext                                -> onNext(stats.get(), page)
+ * completeWithFooter              -> onComplete                            -> onComplete(footer)
+ * failStream (after start)        -> onError                               -> onError(footer, e)
+ * failBeforeStart                 -> (no publisher)                        -> onError(footer, e), then ActionListener.onFailure
+ *                                    <- subscription.cancel() / fail(e)    <- (listener stops or fails the stream)
  * }</pre>
  */
 public final class StreamListenerSubscriber implements Flow.Subscriber<Page> {
@@ -39,6 +40,7 @@ public final class StreamListenerSubscriber implements Flow.Subscriber<Page> {
     private final EsqlStreamListener listener;
     private final AtomicBoolean startedOrFailed = new AtomicBoolean();
     private volatile StreamHeader header;
+    private volatile Supplier<StreamedQueryStats> stats;
     private volatile PageStreamPublisher publisher;
 
     public StreamListenerSubscriber(EsqlStreamListener listener) {
@@ -49,10 +51,11 @@ public final class StreamListenerSubscriber implements Flow.Subscriber<Page> {
      * Starts the stream. The listener gets {@code header} in {@link EsqlStreamListener#onStart}, then the pages of {@code publisher}.
      * The action calls this at most once, and never after {@link #failBeforeStart}.
      */
-    public void start(StreamHeader header, PageStreamPublisher publisher) {
+    public void start(StreamHeader header, Supplier<StreamedQueryStats> stats, PageStreamPublisher publisher) {
         boolean first = startedOrFailed.compareAndSet(false, true);
         assert first : "the stream must start only once and only if it did not fail before start";
         this.header = header;
+        this.stats = Objects.requireNonNull(stats);
         this.publisher = publisher;
         publisher.subscribe(this);
     }
@@ -101,7 +104,7 @@ public final class StreamListenerSubscriber implements Flow.Subscriber<Page> {
 
     @Override
     public void onNext(Page page) {
-        listener.onNext(page);
+        listener.onNext(stats.get(), page);
     }
 
     @Override

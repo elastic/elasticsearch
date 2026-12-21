@@ -15,6 +15,7 @@ import org.elasticsearch.transport.RemoteClusterAware;
 import org.elasticsearch.xpack.esql.VerificationException;
 import org.elasticsearch.xpack.esql.analysis.Analyzer;
 import org.elasticsearch.xpack.esql.common.Failure;
+import org.elasticsearch.xpack.esql.core.expression.Alias;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
@@ -46,6 +47,7 @@ import org.elasticsearch.xpack.esql.plan.logical.Keep;
 import org.elasticsearch.xpack.esql.plan.logical.Limit;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.OrderBy;
+import org.elasticsearch.xpack.esql.plan.logical.Rename;
 import org.elasticsearch.xpack.esql.plan.logical.TimeSeriesAggregate;
 import org.elasticsearch.xpack.esql.plan.logical.UnaryPlan;
 import org.elasticsearch.xpack.esql.plan.logical.local.EmptyLocalSupplier;
@@ -83,6 +85,12 @@ public final class ExemplarsRewriter {
      */
     private static final String TRACE_ID_FIELD = "trace_id";
     private static final String SPAN_ID_FIELD = "span_id";
+    /**
+     * The column holding the full document of an exemplar. It is not named {@code _source}, as that is the name of a metadata field:
+     * an exemplars query returns documents that the query does not name an index for, so their source is a regular column of its
+     * output, that the commands and clients consuming the output handle like the other columns.
+     */
+    public static final String EXEMPLAR_SOURCE_COLUMN = "exemplar_source";
 
     private ExemplarsRewriter() {}
 
@@ -181,6 +189,11 @@ public final class ExemplarsRewriter {
         Expression filter = aggregationFilters.isEmpty() ? Literal.FALSE : Predicates.combineOr(aggregationFilters);
         exemplars = new Filter(source, exemplars, filter);
         exemplars = new Keep(source, exemplars, exemplarProjections(source, timeseries));
+        exemplars = new Rename(
+            source,
+            exemplars,
+            List.of(new Alias(source, EXEMPLAR_SOURCE_COLUMN, new UnresolvedAttribute(source, SourceFieldMapper.NAME)))
+        );
         if (settings.limit() == null && unlimitedResults) {
             // With no limit every matching exemplar is returned, so there is nothing for the order to decide, and a SORT would only
             // add a full blocking sort that nothing bounds when results are unlimited.
@@ -199,8 +212,8 @@ public final class ExemplarsRewriter {
     /**
      * The columns an exemplars query returns, in output order: the exemplar's timestamp, the metric it belongs to, its observed
      * value and the trace and span it was recorded in, then the dimensions identifying its series when {@code timeseries} is requested,
-     * and finally its full document. The named columns are left unresolved so that analysis binds them against the exemplar data
-     * streams, or nullifies the ones none of them maps.
+     * and finally its full document, which {@link #exemplarsQuery} renames to {@link #EXEMPLAR_SOURCE_COLUMN}. The named columns
+     * are left unresolved so that analysis binds them against the exemplar data streams, or nullifies the ones none of them maps.
      */
     private static List<NamedExpression> exemplarProjections(Source source, @Nullable TimeSeriesMetadataAttribute timeseries) {
         List<NamedExpression> projections = new ArrayList<>(7);

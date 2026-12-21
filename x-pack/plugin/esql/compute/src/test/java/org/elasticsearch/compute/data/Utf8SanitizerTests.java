@@ -261,12 +261,14 @@ public class Utf8SanitizerTests extends ESTestCase {
         if (Runtime.version().feature() < 22) {
             assertFalse("native UTF-8 validation must stay disabled on JDK < 22", SimdJsonUtf8Validator.isSupported());
             assertFalse("Utf8Sanitizer must use scalar fallback on JDK < 22", Utf8Sanitizer.isUsingSimdJson());
-        } else if (SimdJsonSupport.isSupported()) {
-            assertTrue("expected native simdjson UTF-8 validator when SimdJsonSupport is available", SimdJsonUtf8Validator.isSupported());
+        } else if (SimdJsonUtf8Validator.isSupported()) {
             assertTrue("expected Utf8Sanitizer to dispatch to native simdjson", Utf8Sanitizer.isUsingSimdJson());
             String impl = SimdJsonUtf8Validator.activeImplementation();
             assertNotEquals("unavailable", impl);
+            assertNotEquals("unsupported", impl);
             assertNotEquals("best_supported_detector", impl);
+        } else if (SimdJsonSupport.isSupported()) {
+            assertFalse("Utf8Sanitizer must use scalar fallback when only stage 1 is available", Utf8Sanitizer.isUsingSimdJson());
         }
 
         // Multi-chunk (> 256 KiB) parity between dispatch path and explicit scalar fallback.

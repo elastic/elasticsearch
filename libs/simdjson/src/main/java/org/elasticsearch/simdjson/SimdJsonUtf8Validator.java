@@ -33,30 +33,38 @@ public final class SimdJsonUtf8Validator {
     /** Maximum slice validated per {@code @Critical} call (~20 us worst-case on non-ASCII). */
     static final int MAX_CRITICAL_CHUNK_BYTES = 256 * 1024;
 
-    private static final SimdJsonUtf8Library LIB = tryLoad();
+    private static final SimdJsonUtf8Library LIB;
+    private static final String ACTIVE_IMPL;
+
+    static {
+        SimdJsonUtf8Library loaded = null;
+        String impl = "unavailable";
+        if (Runtime.version().feature() >= 22 && Booleans.parseBoolean(System.getProperty(ENABLE_SIMD_JSON_LIBRARY), true)) {
+            try {
+                SimdJsonUtf8Library candidate = LibraryProvider.lookupLibrary(SimdJsonUtf8Library.class);
+                // Initialize simdjson's backend outside @Critical calls and reject "unsupported"
+                // (e.g. when SIMDJSON_FORCE_IMPLEMENTATION names an absent backend).
+                String candidateImpl = candidate.activeImplementation();
+                if (candidateImpl != null && "unsupported".equals(candidateImpl) == false) {
+                    loaded = candidate;
+                    impl = candidateImpl;
+                }
+            } catch (UnsatisfiedLinkError | ExceptionInInitializerError | NoClassDefFoundError | Exception e) {
+                // Degrade cleanly to the scalar Java path.
+            }
+        }
+        LIB = loaded;
+        ACTIVE_IMPL = impl;
+    }
 
     private SimdJsonUtf8Validator() {}
-
-    private static SimdJsonUtf8Library tryLoad() {
-        if (Runtime.version().feature() < 22) {
-            return null;
-        }
-        if (Booleans.parseBoolean(System.getProperty(ENABLE_SIMD_JSON_LIBRARY), true) == false) {
-            return null;
-        }
-        try {
-            return LibraryProvider.lookupLibrary(SimdJsonUtf8Library.class);
-        } catch (UnsatisfiedLinkError | ExceptionInInitializerError | NoClassDefFoundError | Exception e) {
-            return null;
-        }
-    }
 
     public static boolean isSupported() {
         return LIB != null;
     }
 
     public static String activeImplementation() {
-        return LIB != null ? LIB.activeImplementation() : "unavailable";
+        return ACTIVE_IMPL;
     }
 
     public static boolean isWellFormed(byte[] bytes, int off, int len) {

@@ -45,9 +45,7 @@ import static org.elasticsearch.xpack.stateless.cache.SharedBlobCacheWarmingServ
 /// the metrics, can be read and tested without the warming machinery.
 final class SearchRecoveryWarmingWaitService {
 
-    // Deliberately the logger of SharedBlobCacheWarmingService, which logged these lines before this class was extracted, so that the log
-    // category, and any logger level that was set for it, stay the same.
-    private static final Logger logger = LogManager.getLogger(SharedBlobCacheWarmingService.class);
+    private static final Logger logger = LogManager.getLogger(SearchRecoveryWarmingWaitService.class);
 
     static final String SEARCH_RECOVERY_WARM_DURATION_METRIC = "es.blob_cache_warming.search_recovery.warm_duration.histogram";
     static final String SEARCH_RECOVERY_TIMEOUT_CONTEXT_ATTRIBUTE_KEY = "es_search_recovery_timeout_context";
@@ -61,11 +59,11 @@ final class SearchRecoveryWarmingWaitService {
         + SEARCH_RECOVERY_SHARD_SIZE_ATTRIBUTE_KEY
         + "] shard data set size bucket";
 
-    private final ThreadPool threadPool;
-    private final SearchRecoveryTimeoutCalculationService searchRecoveryTimeoutCalculationService;
     private final long nodeStartRelativeMillis;
-    private final DoubleHistogram searchRecoveryWarmDurationMetric;
-    private final DoubleHistogram searchRecoveryWaitDurationMetric;
+    private final ThreadPool threadPool;
+    private final SearchRecoveryTimeoutCalculationService timeoutCalculationService;
+    private final DoubleHistogram warmDurationMetric;
+    private final DoubleHistogram waitDurationMetric;
 
     /// Shards whose search recovery is currently blocked waiting for warming (see [#startRecoveryWait]), with the way to end that wait,
     /// which closing the shard ([#onShardClosing]) or a request to cancel its recovery ([#onRecoveryCancellationRequested]) uses.
@@ -76,22 +74,22 @@ final class SearchRecoveryWarmingWaitService {
     SearchRecoveryWarmingWaitService(
         ThreadPool threadPool,
         MeterRegistry meterRegistry,
-        SearchRecoveryTimeoutCalculationService searchRecoveryTimeoutCalculationService
+        SearchRecoveryTimeoutCalculationService timeoutCalculationService
     ) {
         this.threadPool = threadPool;
-        this.searchRecoveryTimeoutCalculationService = searchRecoveryTimeoutCalculationService;
+        this.timeoutCalculationService = timeoutCalculationService;
         // JvmInfo reports the JVM start as absolute time, while uptimes are measured on the relative clock, which has an arbitrary origin
         final long jvmAgeMillis = Math.max(0L, threadPool.absoluteTimeInMillis() - JvmInfo.jvmInfo().getStartTime());
         this.nodeStartRelativeMillis = threadPool.relativeTimeInMillis() - jvmAgeMillis;
         // these use a "double" histogram with the "second" time unit (rather than a "long" histogram with a "millisecond" time unit),
         // because the default bucket limits set by the APM agent for histograms are very low (max is 131072)
-        this.searchRecoveryWarmDurationMetric = meterRegistry.registerDoubleHistogram(
+        this.warmDurationMetric = meterRegistry.registerDoubleHistogram(
             SEARCH_RECOVERY_WARM_DURATION_METRIC,
             "Time taken for blob cache warming to complete during search shard recovery, broken down by "
                 + SEARCH_RECOVERY_METRIC_ATTRIBUTES_DESCRIPTION,
             "s"
         );
-        this.searchRecoveryWaitDurationMetric = meterRegistry.registerDoubleHistogram(
+        this.waitDurationMetric = meterRegistry.registerDoubleHistogram(
             SEARCH_RECOVERY_WAIT_DURATION_METRIC,
             "Time search shard recovery waited for blob cache warming before resuming, broken down by "
                 + SEARCH_RECOVERY_METRIC_ATTRIBUTES_DESCRIPTION,
@@ -275,20 +273,20 @@ final class SearchRecoveryWarmingWaitService {
         return new SearchRecoveryMetricAttributes(SearchRecoveryWaitOutcome.NO_WAIT, timeoutContext, shardSizeBucket).toMap();
     }
 
-    /// Records [#searchRecoveryWaitDurationMetric] for a search recovery that did not wait for warming, so its wait lasted no time.
+    /// Records [#waitDurationMetric] for a search recovery that did not wait for warming, so its wait lasted no time.
     void recordNoWait(Map<String, Object> metricAttributes) {
-        searchRecoveryWaitDurationMetric.record(0.0, metricAttributes);
+        waitDurationMetric.record(0.0, metricAttributes);
     }
 
     /// Wraps `listener` (the one passed to [SharedBlobCacheWarmingService#warmSearchCacheAndTimeIt]) so that
-    /// [#searchRecoveryWarmDurationMetric] records how long warming took, measured from this call (warming starts right after it),
+    /// [#warmDurationMetric] records how long warming took, measured from this call (warming starts right after it),
     /// irrespective of whether recovery itself resumed earlier due to a timeout. Recording waits for `attrs`, because the timeout
     /// may still win the recovery wait after warming completed.
     ActionListener<Void> recordWarmDurationOnCompletion(SubscribableListener<Map<String, Object>> attrs, ActionListener<Void> listener) {
         final long startedMillis = threadPool.relativeTimeInMillis();
         return ActionListener.runBefore(listener, () -> {
             final double durationSeconds = (threadPool.relativeTimeInMillis() - startedMillis) / 1000.0;
-            attrs.andThenAccept(attributes -> searchRecoveryWarmDurationMetric.record(durationSeconds, attributes));
+            attrs.andThenAccept(attributes -> warmDurationMetric.record(durationSeconds, attributes));
         });
     }
 
@@ -354,7 +352,7 @@ final class SearchRecoveryWarmingWaitService {
             }
             try {
                 final var elapsed = TimeValue.timeValueMillis(threadPool.relativeTimeInMillis() - startedMillis);
-                final var extendedPlan = searchRecoveryTimeoutCalculationService.extendedTimeout(
+                final var extendedPlan = timeoutCalculationService.extendedTimeout(
                     clusterStateSupplier.get(),
                     shard,
                     bytesToWarm,
@@ -372,9 +370,7 @@ final class SearchRecoveryWarmingWaitService {
                 // offline warming should not fail the recovery, so ignore the exception
                 logger.warn("Search shard recovery offline warming failed.", e);
             }
-            recoveryWait.onResponse(
-                waitResult(extended ? SearchRecoveryWaitOutcome.TIMEOUT : SearchRecoveryWaitOutcome.TIMEOUT_NOT_EXTENDED, null)
-            );
+            recoveryWait.onResponse(waitResult(SearchRecoveryWaitOutcome.timeout(extended), null));
         }
 
         private SearchRecoveryWaitResult waitResult(SearchRecoveryWaitOutcome outcome, @Nullable Exception warmingFailure) {
@@ -400,9 +396,9 @@ final class SearchRecoveryWarmingWaitService {
         }
     }
 
-    /// Records [#searchRecoveryWaitDurationMetric] for a wait that started at `startedMillis`.
+    /// Records [#waitDurationMetric] for a wait that started at `startedMillis`.
     private void recordSearchRecoveryWaitDuration(long startedMillis, SearchRecoveryMetricAttributes metricAttributes) {
-        searchRecoveryWaitDurationMetric.record((threadPool.relativeTimeInMillis() - startedMillis) / 1000.0, metricAttributes.toMap());
+        waitDurationMetric.record((threadPool.relativeTimeInMillis() - startedMillis) / 1000.0, metricAttributes.toMap());
     }
 
     private static final long SHARD_SIZE_100MIB = ByteSizeUnit.MB.toBytes(100);
@@ -425,7 +421,7 @@ final class SearchRecoveryWarmingWaitService {
         }
     }
 
-    /// Shared by [#searchRecoveryWaitDurationMetric] and [#searchRecoveryWarmDurationMetric] so that both histograms of a search shard
+    /// Shared by [#waitDurationMetric] and [#warmDurationMetric] so that both histograms of a search shard
     /// recovery break down the same way.
     private record SearchRecoveryMetricAttributes(
         SearchRecoveryWaitOutcome outcome,

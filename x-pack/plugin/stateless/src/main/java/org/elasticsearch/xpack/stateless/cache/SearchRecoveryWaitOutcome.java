@@ -38,6 +38,10 @@ public enum SearchRecoveryWaitOutcome {
         return this == TIMEOUT || this == TIMEOUT_NOT_EXTENDED;
     }
 
+    public static SearchRecoveryWaitOutcome timeout(boolean extended) {
+        return extended ? TIMEOUT : TIMEOUT_NOT_EXTENDED;
+    }
+
     /// The outcome that the shard's state dictates for the wait of its search recovery on warming: [#SHARD_CLOSED] if it is
     /// closed, else [#RECOVERY_CANCELLED] if cancelling its recovery was requested, else `null`. Checked when the wait is
     /// registered and by its timeout task, because the hooks run only after the shard changed and can miss a wait.

@@ -95,6 +95,7 @@ import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.not;
 import static org.hamcrest.Matchers.nullValue;
+import static org.hamcrest.Matchers.startsWith;
 
 /**
  * Unit tests for analysis of external datasets reached via {@code FROM <dataset>}. All such analyzer tests belong
@@ -1566,6 +1567,52 @@ public class AnalyzerExternalTests extends ESTestCase {
             UnsupportedAttribute merged = as(plan.output().get(0), UnsupportedAttribute.class);
             assertThat(merged.unresolvedMessage(), containsString("Column [answers] has conflicting data types in subqueries"));
         }
+    }
+
+    /**
+     * Where a union has a list of structs beside an unsupported column of its name, the merged column is an unsupported one, so
+     * every query reads it as it does where a node does not know the nested type.
+     */
+    public void testUnionOfAListOfStructsAndAnUnsupportedColumnIsAsWithoutTheNestedType() {
+        assumeTrue("requires dataset-in-FROM support", EsqlCapabilities.Cap.DATASET_IN_FROM_COMMAND.isEnabled());
+        for (DatasetField other : List.of(
+            DatasetField.list("answers", true, DatasetField.value("e", LONG, true)),
+            TAGS.withName("answers")
+        )) {
+            for (String tail : List.of(
+                "",
+                "| KEEP id",
+                "| DROP answers",
+                "| WHERE answers IS NULL",
+                "| SORT answers",
+                "| MV_EXPAND answers",
+                "| RENAME answers AS a",
+                "| EVAL x = answers",
+                "| STATS c = COUNT(*) BY answers"
+            )) {
+                String query = "FROM sales " + tail;
+                assertThat(query, unionOutcome(true, other, query), equalTo(unionOutcome(false, other, query)));
+            }
+            assertThat(unionOutcome(true, other, "FROM sales | WHERE answers IS NULL"), startsWith("output "));
+        }
+    }
+
+    /** The output of {@code query} over a union of {@link #ANSWERS} and {@code other}, or the error it fails with. */
+    private String unionOutcome(boolean nestedType, DatasetField other, String query) {
+        Map<ExternalSourceSpec, ExternalSourceResolution.ResolvedSource> sources = new HashMap<>();
+        List<LogicalPlan> reads = List.of(
+            datasetRead(sources, "sales", List.of(ANSWERS), List.of()),
+            datasetRead(sources, "returns", List.of(other), List.of())
+        );
+        TestAnalyzer analyzer = nestedType ? analyzer().minimumTransportVersion(NESTED_TYPE) : withoutTheNestedType(analyzer());
+        LogicalPlan plan = TEST_PARSER.parseQuery(query)
+            .transformUp(UnresolvedRelation.class, r -> new UnionAll(r.source(), reads, List.of()));
+        try {
+            plan = analyzer.externalSourceResolution(new ExternalSourceResolution(sources)).buildAnalyzer().analyze(plan);
+        } catch (VerificationException e) {
+            return "error " + e.getMessage();
+        }
+        return "output " + plan.output().stream().map(a -> a.name() + ":" + a.getClass().getSimpleName() + ":" + a.dataType()).toList();
     }
 
     private static final DatasetField ANSWERS = DatasetField.list(

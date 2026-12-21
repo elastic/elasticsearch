@@ -6830,6 +6830,11 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
             if (t1.isDate() && t2.isDate()) {
                 return DATE_NANOS;
             }
+            // A nested column holds no value, so beside an unsupported one the column is unsupported, as in
+            // MergePlan#outputUnsupportedAttributeNames
+            if ((t1 == UNSUPPORTED || t1 == DataType.NESTED) && (t2 == UNSUPPORTED || t2 == DataType.NESTED)) {
+                return UNSUPPORTED;
+            }
             return null;
         }
 

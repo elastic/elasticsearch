@@ -9,18 +9,28 @@ package org.elasticsearch.xpack.esql.action;
 
 import org.elasticsearch.action.ActionFuture;
 import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.common.util.CollectionUtils;
+import org.elasticsearch.common.util.concurrent.AbstractRunnable;
 import org.elasticsearch.compute.operator.DriverStatus;
 import org.elasticsearch.compute.operator.DriverTaskRunner;
+import org.elasticsearch.plugins.Plugin;
+import org.elasticsearch.tasks.Task;
 import org.elasticsearch.tasks.TaskInfo;
 import org.elasticsearch.test.ESIntegTestCase;
+import org.elasticsearch.test.transport.MockTransportService;
 import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.threadpool.ThreadPoolStats;
+import org.elasticsearch.transport.TransportService;
+import org.elasticsearch.xpack.esql.plugin.ComputeService;
 import org.elasticsearch.xpack.esql.plugin.EsqlPlugin;
 import org.elasticsearch.xpack.esql.plugin.QueryPragmas;
 
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.List;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.getValuesList;
 import static org.elasticsearch.xpack.esql.action.EsqlQueryRequest.syncEsqlQueryRequest;
@@ -42,20 +52,58 @@ public class ComputeExecutorIT extends AbstractPausableIntegTestCase {
             .build();
     }
 
+    @Override
+    protected Collection<Class<? extends Plugin>> nodePlugins() {
+        return CollectionUtils.appendToCopy(super.nodePlugins(), MockTransportService.TestPlugin.class);
+    }
+
     public void testWokenDriverRunsBeforeQueuedDrivers() throws Exception {
         scriptPermits.drainPermits();
         scriptWaits.drainPermits();
+        // the coordinator and data drivers of a query start independently; hold the data driver of the first query
+        // until its coordinator driver has parked, or the coordinator would queue behind the data driver
+        CountDownLatch coordinatorParked = new CountDownLatch(1);
+        AtomicBoolean dataDriverHeld = new AtomicBoolean();
+        var transportService = (MockTransportService) internalCluster().getInstance(TransportService.class);
+        ThreadPool threadPool = transportService.getThreadPool();
+        transportService.addRequestHandlingBehavior(DriverTaskRunner.ACTION_NAME, (handler, request, channel, task) -> {
+            Task parent = transportService.getTaskManager().getTask(task.getParentTaskId().getId());
+            if (parent != null && parent.getAction().equals(ComputeService.DATA_ACTION_NAME) && dataDriverHeld.compareAndSet(false, true)) {
+                threadPool.generic().execute(new AbstractRunnable() {
+                    @Override
+                    public void onFailure(Exception e) {
+                        throw new AssertionError(e);
+                    }
+
+                    @Override
+                    protected void doRun() throws Exception {
+                        safeAwait(coordinatorParked);
+                        handler.messageReceived(request, channel, task);
+                    }
+                });
+            } else {
+                handler.messageReceived(request, channel, task);
+            }
+        });
         // the data driver of the first query parks on the only worker thread at its first doc
         String firstQuery = "from test | keep pause_me";
         ActionFuture<EsqlQueryResponse> first = runQuery(firstQuery);
+        assertBusy(() -> {
+            DriverStatus status = coordinatorDriverStatus(firstQuery);
+            assertThat(status == null ? null : status.status(), equalTo(DriverStatus.Status.ASYNC));
+        });
+        coordinatorParked.countDown();
         assertTrue(scriptWaits.tryAcquire(30, TimeUnit.SECONDS));
+        assertTrue(dataDriverHeld.get());
         // the coordinator and data drivers of the other queries can only queue behind it
         int others = between(2, 5);
         List<ActionFuture<EsqlQueryResponse>> rest = new ArrayList<>();
         for (int i = 0; i < others; i++) {
             rest.add(runQuery("from test | stats sum(pause_me)"));
         }
-        assertBusy(() -> assertThat(esqlWorkerQueue(), equalTo(2 * others)));
+        assertBusy(
+            () -> assertThat("first coordinator " + describe(coordinatorDriverStatus(firstQuery)), esqlWorkerQueue(), equalTo(2 * others))
+        );
         // the first page reaches the coordinator, whose driver is woken while the thread is still busy
         scriptPermits.release(pageSize());
         assertBusy(() -> assertThat(esqlWorkerQueue(), equalTo(2 * others + 1)));
@@ -98,6 +146,10 @@ public class ComputeExecutorIT extends AbstractPausableIntegTestCase {
             }
         }
         return null;
+    }
+
+    private static String describe(DriverStatus status) {
+        return status == null ? "null" : status.status() + " iterations=" + status.iterations();
     }
 
     private int esqlWorkerQueue() {

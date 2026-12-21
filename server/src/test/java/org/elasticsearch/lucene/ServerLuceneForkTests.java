@@ -53,6 +53,7 @@ public class ServerLuceneForkTests extends ESTestCase {
             0,
             0,
             "Remove SizedSource, getSizedSource and Disjunction#groupByWidth, IntervalBuilder#analyzeTextWithWidth, "
+                + "Combine#combineByPieceWidth, PiecesByWidth and UnexpandedIntervalsSource, "
                 + "DisjunctionWidthGroupingTests, and the width tests in IntervalBuilderTests and IntervalQueryBuilderTests. "
                 + "Only once Lucene also stops grouping where it can change matches (filters, and combinations with a "
                 + "variable-width or repeated sub-source), otherwise keep getUngroupedSource and the rules in "

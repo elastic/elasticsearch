@@ -1,0 +1,6 @@
+area: Mapping
+issues:
+ - 164863
+pr: 171083
+summary: Fix case-insensitive match of an empty string on `flattened` field keys
+type: bug

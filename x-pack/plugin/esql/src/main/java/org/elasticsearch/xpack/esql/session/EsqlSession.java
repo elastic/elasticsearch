@@ -2594,7 +2594,9 @@ public class EsqlSession {
                 configuration,
                 executionInfo,
                 trackedUnmappedFieldIndices,
-                configuration.flattenedKeys() ? FieldNameUtils.namedFields(parsed, result.parentPaths()) : null,
+                configuration.flattenedKeys()
+                    ? new IndexResolver.NamedFields(FieldNameUtils.namedFields(parsed), result.parentPaths())
+                    : null,
                 result,
                 requestFilter,
                 queryTimeFilters,

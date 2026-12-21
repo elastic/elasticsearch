@@ -664,7 +664,7 @@ setup:
           query: 'FROM ne_flattened | NESTED_EXPAND items | KEEP items.qty, other.attrs.size | LIMIT 10'
 
 ---
-"A copy that a later assignment replaces adds no key column to a wildcard":
+"An expansion through a copy of a collection has no keys of its flattened children":
   - requires:
       test_runner_features: [capabilities]
       capabilities:
@@ -675,14 +675,12 @@ setup:
       reason: "flattened keys are behind a feature flag"
   - do:
       indices.create:
-        index: ne_replaced_copy
+        index: ne_copied_keys
         body:
           settings:
             number_of_shards: 1
           mappings:
             properties:
-              tags:
-                type: flattened
               items:
                 type: nested
                 properties:
@@ -699,36 +697,30 @@ setup:
       bulk:
         refresh: true
         body:
-          - { "index": { "_index": "ne_replaced_copy", "_id": "a" } }
-          - { "tags": { "attrs": { "size": "S" } }, "items": [ { "qty": 1, "attrs": { "size": "M" } } ], "other": [ { "attrs": { "size": "L" } } ] }
-  # o.attrs.size reads other.attrs.size. Without the replaced copy of items, the expansion of items has no items.attrs.size.
+          - { "index": { "_index": "ne_copied_keys", "_id": "a" } }
+          - { "items": [ { "qty": 1, "attrs": { "size": "M" } } ], "other": [ { "attrs": { "size": "L" } } ] }
+  # The query names items.attrs.size, so it is a key of items, but it reads an EVAL column: the expansion of the copy has no such key
   - do:
       esql.query:
         body:
-          query: 'FROM ne_replaced_copy | EVAL o = other | WHERE NESTED_ANY(o, o.attrs.size == "L") | NESTED_EXPAND items | KEEP items.* | LIMIT 10'
-  - length: { columns: 2 }
-  - match: { columns.0.name: items.attrs }
-  - match: { columns.1.name: items.qty }
+          query: 'FROM ne_copied_keys | EVAL saved = items | EVAL items.attrs.size = "x" | WHERE items.attrs.size == "x" | EVAL saved.attrs.size = "sentinel" | NESTED_EXPAND saved | KEEP saved.qty, saved.attrs.size | LIMIT 10'
+  - match: { values.0: [1, "sentinel"] }
+  # Reading a key through a copy comes with the scope of a name (#171053): until then it is unknown, whatever the order
   - do:
+      catch: /Unknown column \[o\.attrs\.size\]/
       esql.query:
         body:
-          query: 'FROM ne_replaced_copy | EVAL o = items | EVAL o = other | WHERE NESTED_ANY(o, o.attrs.size == "L") | NESTED_EXPAND items | KEEP items.* | LIMIT 10'
-  - length: { columns: 2 }
-  - match: { columns.0.name: items.attrs }
-  - match: { columns.1.name: items.qty }
-  # Nor does a replaced copy of a flattened field make a column of its key
+          query: 'FROM ne_copied_keys | EVAL saved = items | EVAL items = other | EVAL o = items | WHERE NESTED_ANY(o, o.attrs.size == "L") | EVAL saved.attrs.size = "sentinel" | NESTED_EXPAND saved | KEEP saved.qty, saved.attrs.size | LIMIT 10'
   - do:
+      catch: /Unknown column \[a\.b\.attrs\.size\]/
       esql.query:
         body:
-          query: 'FROM ne_replaced_copy | EVAL o = other | WHERE NESTED_ANY(o, o.attrs.size == "L") | KEEP tags* | LIMIT 10'
-  - length: { columns: 1 }
-  - match: { columns.0.name: tags }
+          query: 'FROM ne_copied_keys | EVAL a.b = other, a = items | WHERE NESTED_ANY(a.b, a.b.attrs.size == "L") | KEEP a.b | LIMIT 10'
   - do:
+      catch: /Unknown column \[a\.b\.attrs\.size\]/
       esql.query:
         body:
-          query: 'FROM ne_replaced_copy | EVAL o = tags | EVAL o = other | WHERE NESTED_ANY(o, o.attrs.size == "L") | KEEP tags* | LIMIT 10'
-  - length: { columns: 1 }
-  - match: { columns.0.name: tags }
+          query: 'FROM ne_copied_keys | EVAL a = items, a.b = other | WHERE NESTED_ANY(a.b, a.b.attrs.size == "L") | KEEP a.b | LIMIT 10'
 
 ---
 "A column of the query named _doc does not replace the document NESTED_EXPAND reads":
@@ -2369,82 +2361,6 @@ setup:
       esql.query:
         body:
           query: 'FROM nested_expand | EVAL o = items | NESTED_EXPAND o | WHERE o IS NOT NULL'
-
----
-"A key of a flattened field under a renamed or copied collection resolves inside the expansion":
-  - requires:
-      test_runner_features: [capabilities, allowed_warnings_regex]
-      capabilities:
-        - method: POST
-          path: /_query
-          parameters: []
-          capabilities: [flattened_keys, fn_nested_any, nested_collection_column, nested_collection_reference]
-      reason: "flattened keys are behind a feature flag, and a nested collection column is not known to older nodes"
-  - do:
-      indices.create:
-        index: ne_flattened_alias
-        body:
-          settings:
-            number_of_shards: 1
-          mappings:
-            properties:
-              items:
-                type: nested
-                properties:
-                  qty:
-                    type: long
-                  attrs:
-                    type: flattened
-  - do:
-      bulk:
-        refresh: true
-        body:
-          - { "index": { "_index": "ne_flattened_alias", "_id": "a" } }
-          - { "items": [ { "qty": 1, "attrs": { "color": "red" } }, { "qty": 2, "attrs": { "color": "blue" } } ] }
-  - do:
-      esql.query:
-        body:
-          query: 'FROM ne_flattened_alias | RENAME items AS i | NESTED_EXPAND i | KEEP i.qty, i.attrs.color | SORT i.qty | LIMIT 10'
-  - match: { columns.1.name: i.attrs.color }
-  - match: { columns.1.type: keyword }
-  - length: { values: 2 }
-  - match: { values.0: [1, "red"] }
-  - match: { values.1: [2, "blue"] }
-  - do:
-      esql.query:
-        body:
-          query: 'FROM ne_flattened_alias | EVAL o = items | NESTED_EXPAND o | KEEP o.qty, o.attrs.color | SORT o.qty | LIMIT 10'
-  - length: { values: 2 }
-  - match: { values.0: [1, "red"] }
-  - match: { values.1: [2, "blue"] }
-  - do:
-      esql.query:
-        body:
-          query: 'FROM ne_flattened_alias | RENAME items AS i | EVAL j = i | NESTED_EXPAND j | KEEP j.attrs.color | SORT j.attrs.color | LIMIT 10'
-  - length: { values: 2 }
-  - match: { values.0: ["blue"] }
-  - match: { values.1: ["red"] }
-  - do:
-      allowed_warnings_regex:
-        - "No limit defined, adding default limit of \\[.*\\]"
-      esql.query:
-        body:
-          query: 'FROM ne_flattened_alias | RENAME items AS i | WHERE NESTED_ANY(i.attrs.color == "red" AND i.qty == 1) | STATS c = COUNT(*)'
-  - match: { values.0: [1] }
-  - do:
-      allowed_warnings_regex:
-        - "No limit defined, adding default limit of \\[.*\\]"
-      esql.query:
-        body:
-          query: 'FROM ne_flattened_alias | RENAME items AS i | WHERE NESTED_ANY(i.attrs.color == "red" AND i.qty == 2) | STATS c = COUNT(*)'
-  - match: { values.0: [0] }
-  - do:
-      allowed_warnings_regex:
-        - "No limit defined, adding default limit of \\[.*\\]"
-      esql.query:
-        body:
-          query: 'FROM ne_flattened_alias | EVAL items.attrs = 100 | WHERE NESTED_ANY(items, items.attrs.color == "red") | STATS c = COUNT(*)'
-  - match: { values.0: [1] }
 
 ---
 "A nested collection is a column that EVAL can name and NESTED_EXPAND can read":

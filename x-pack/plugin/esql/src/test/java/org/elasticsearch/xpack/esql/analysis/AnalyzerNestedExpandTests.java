@@ -175,10 +175,23 @@ public class AnalyzerNestedExpandTests extends AnalyzerTestCase {
         assertThat(names(relations.getFirst().output()), everyItem(not(containsString("converted_to"))));
     }
 
+    /** A child that conflicts across indices and that another index maps as an object keeps both its conflict and its children. */
     public void testCastOfAConflictingChildThatAnotherIndexMapsAsAnObject() {
-        LogicalPlan plan = nestedAnalyzer().statement("FROM ne_types_object | NESTED_EXPAND items | EVAL x = TO_LONG(items.v) | KEEP x");
-        assertThat(plan.output().getFirst().dataType(), equalTo(DataType.LONG));
+        LogicalPlan plan = nestedAnalyzer().statement(
+            "FROM ne_types_object | NESTED_EXPAND items | EVAL x = TO_LONG(items.v) | KEEP x, items.v.label"
+        );
+        assertThat(names(plan.output()), equalTo(List.of("x", "items.v.label")));
+        assertThat(plan.output().get(0).dataType(), equalTo(DataType.LONG));
+        assertThat(plan.output().get(1).dataType(), equalTo(DataType.KEYWORD));
         assertThat(names(expand(plan).expanded()), hasItem("$$items.v$converted_to$long"));
+    }
+
+    /** NESTED_ANY reads the same children of the collection as NESTED_EXPAND. */
+    public void testNestedPredicateOverAConflictingChildThatAnotherIndexMapsAsAnObject() {
+        LogicalPlan plan = nestedAnalyzer().statement(
+            "FROM ne_types_object | WHERE NESTED_ANY(items, TO_LONG(items.v) > 0 AND items.v.label == \"a\") | KEEP id"
+        );
+        assertThat(names(plan.output()), equalTo(List.of("id")));
     }
 
     public void testSameCastOfConflictingChildIsGeneratedOnce() {

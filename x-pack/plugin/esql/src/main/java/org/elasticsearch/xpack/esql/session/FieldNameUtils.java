@@ -71,9 +71,7 @@ import org.elasticsearch.xpack.esql.plan.logical.join.LookupJoin;
 import org.elasticsearch.xpack.esql.plan.logical.join.MarkJoin;
 import org.elasticsearch.xpack.esql.session.EsqlSession.PreAnalysisResult;
 
-import java.util.ArrayDeque;
 import java.util.ArrayList;
-import java.util.Deque;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
@@ -98,182 +96,13 @@ public class FieldNameUtils {
     private static final String HIGHLIGHT_MATCH_PHRASE = "match_phrase";
 
     /**
-     * The names the query uses as fields, which a {@code flattened} field may hold as keys, with the names it reads under a collection
-     * through a copy of it.
+     * The names the query uses as fields, which a {@code flattened} field may hold as keys.
      */
-    public static IndexResolver.NamedFields namedFields(LogicalPlan parsed, Set<String> parentPaths) {
+    public static Set<String> namedFields(LogicalPlan parsed) {
         Set<String> names = new HashSet<>();
         parsed.forEachExpressionDown(UnresolvedAttribute.class, ua -> names.add(ua.name()));
-        Set<String> behindCopies = new HashSet<>();
-        if (hasNestedCommand(parsed)) {
-            addNamesReadBehindCopies(parsed, Set.of(), Set.of(), behindCopies);
-            behindCopies.removeAll(names);
-        }
-        return new IndexResolver.NamedFields(names, parentPaths, behindCopies);
+        return names;
     }
-
-    private static boolean hasNestedCommand(LogicalPlan parsed) {
-        if (parsed.anyMatch(NestedExpand.class::isInstance)) {
-            return true;
-        }
-        Holder<Boolean> nestedAny = new Holder<>(false);
-        parsed.forEachExpressionDown(
-            UnresolvedFunction.class,
-            function -> nestedAny.set(nestedAny.get() || function.name().equalsIgnoreCase("nested_any"))
-        );
-        return nestedAny.get();
-    }
-
-    /**
-     * A key of a {@code flattened} field below a collection that an EVAL or a RENAME made a column of is named by the column, not by
-     * the collection: {@code RENAME items AS i | NESTED_EXPAND i | KEEP i.attrs.color}. Index resolution reads the names as the
-     * mapping spells them, and makes each such name a key of the collection's private schema. An expansion of the collection has a
-     * column for each of its keys, so a key the query does not read would be in the output of {@code KEEP items.*}.
-     * <p>
-     * So this follows a name only through the copy in force where the query reads it. It walks from the last command to the first:
-     * {@code readAfter} holds the names the commands after {@code plan} read, and {@code fromCollectionsAfter} those they read as
-     * fields of a collection, through {@code NESTED_ANY} or after {@code NESTED_EXPAND}. An assignment of {@code plan} replaces the
-     * names under the column it defines by the same names under its source, so each assignment rewrites a name once. A field of a
-     * collection stays one where an assignment defines a column under the collection, as the analyzer reads the field there.
-     */
-    private static void addNamesReadBehindCopies(
-        LogicalPlan plan,
-        Set<String> readAfter,
-        Set<CollectionRead> fromCollectionsAfter,
-        Set<String> names
-    ) {
-        Set<String> read = new HashSet<>(readAfter);
-        Set<CollectionRead> fromCollections = new HashSet<>(fromCollectionsAfter);
-        if (plan instanceof NestedExpand expand && expand.bound() == false && expand.target() != null) {
-            String collection = expand.target().name();
-            read.removeIf(name -> name.startsWith(collection + ".") && readFromCollection(collection, name, fromCollections, names));
-        }
-        List<Alias> assignments = plan instanceof Eval eval ? eval.fields() : plan instanceof Rename rename ? rename.renamings() : null;
-        if (assignments == null) {
-            plan.forEachExpression(expression -> addReads(expression, read, fromCollections, names));
-        } else {
-            // The assignments of one command apply in order, so the last one that defines a name is the one in force after it.
-            for (Alias assignment : assignments.reversed()) {
-                String column = assignment.name();
-                String source = assignment.child() instanceof UnresolvedAttribute attribute ? attribute.name() : null;
-                Set<String> under = new HashSet<>();
-                read.removeIf(name -> {
-                    if (name.startsWith(column + ".")) {
-                        under.add(name.substring(column.length()));
-                    }
-                    return name.equals(column) || name.startsWith(column + ".");
-                });
-                if (source != null) {
-                    for (String suffix : under) {
-                        read.add(source + suffix);
-                    }
-                }
-                Set<CollectionRead> copied = new HashSet<>();
-                fromCollections.removeIf(field -> {
-                    boolean defined = field.collection().equals(column) || field.collection().startsWith(column + ".");
-                    if (defined && source != null) {
-                        copied.add(new CollectionRead(source + field.collection().substring(column.length()), field.suffix()));
-                    }
-                    return defined;
-                });
-                for (CollectionRead field : copied) {
-                    fromCollections.add(field);
-                    names.add(field.name());
-                }
-                addReads(assignment.child(), read, fromCollections, names);
-            }
-        }
-        for (LogicalPlan child : plan.children()) {
-            addNamesReadBehindCopies(child, read, fromCollections, names);
-        }
-    }
-
-    /**
-     * Adds the names {@code expression} reads. Inside {@code NESTED_ANY} a name is also a field of the collection argument if it is
-     * under it, and otherwise of the collection its longest leading part that is a collection column is, which is not known yet, so
-     * of each of its leading parts.
-     */
-    private static void addReads(Expression expression, Set<String> read, Set<CollectionRead> fromCollections, Set<String> names) {
-        expression.forEachDown(UnresolvedAttribute.class, attribute -> read.add(attribute.name()));
-        expression.forEachDown(UnresolvedFunction.class, function -> {
-            if (function.name().equalsIgnoreCase("nested_any") == false) {
-                return;
-            }
-            String argument = function.children().size() > 1 && function.children().getFirst() instanceof UnresolvedAttribute a
-                ? a.name()
-                : null;
-            function.children().getLast().forEachDown(UnresolvedAttribute.class, attribute -> {
-                String name = attribute.name();
-                if (argument != null && name.startsWith(argument + ".")) {
-                    readFromCollection(argument, name, fromCollections, names);
-                    return;
-                }
-                for (int dot = name.indexOf('.'); dot > 0; dot = name.indexOf('.', dot + 1)) {
-                    readFromCollection(name.substring(0, dot), name, fromCollections, names);
-                }
-            });
-        });
-    }
-
-    private static boolean readFromCollection(String collection, String name, Set<CollectionRead> fromCollections, Set<String> names) {
-        fromCollections.add(new CollectionRead(collection, name.substring(collection.length())));
-        names.add(name);
-        return true;
-    }
-
-    /** The field {@code suffix} of the collection a column called {@code collection} is, where the query reads it. */
-    private record CollectionRead(String collection, String suffix) {
-        String name() {
-            return collection + suffix;
-        }
-    }
-
-    /**
-     * Each name under a column that an EVAL or a RENAME made a copy of a collection, under the name it copies: field caps is asked
-     * for those, as an expansion or a {@code NESTED_ANY} of the copy reads them.
-     * <p>
-     * This does not resolve names: it does not ask where a copy is in force, or whether another column hides it. It may return a
-     * name the query does not read, but it never misses one. Asking field caps for a name the query does not read changes no column:
-     * field caps returns no keys, and the analyzer makes a column only of a field the query reads or of one a wildcard matches, which
-     * field caps is asked for anyway.
-     */
-    private static Set<String> namesBehindEveryCopy(LogicalPlan parsed, Set<String> names) {
-        Set<Copy> copies = new HashSet<>();
-        parsed.forEachDown(plan -> {
-            List<Alias> assignments = plan instanceof Eval eval ? eval.fields()
-                : plan instanceof Rename rename ? rename.renamings()
-                : List.of();
-            for (Alias assignment : assignments) {
-                if (assignment.child() instanceof UnresolvedAttribute source) {
-                    copies.add(new Copy(assignment.name(), source.name()));
-                }
-            }
-        });
-        Set<String> behind = new HashSet<>();
-        if (copies.isEmpty()) {
-            return behind;
-        }
-        // Each copy is followed once from each name, so that EVAL a = a.b ends and a name adds at most one name per copy
-        for (String name : names) {
-            Set<Copy> followed = new HashSet<>();
-            Deque<String> pending = new ArrayDeque<>(List.of(name));
-            while (pending.isEmpty() == false) {
-                String next = pending.pop();
-                for (Copy copy : copies) {
-                    if (next.startsWith(copy.column() + ".") && followed.add(copy)) {
-                        String copied = copy.source() + next.substring(copy.column().length());
-                        behind.add(copied);
-                        pending.push(copied);
-                    }
-                }
-            }
-        }
-        behind.removeAll(names);
-        return behind;
-    }
-
-    /** An EVAL or a RENAME that makes {@code column} a copy of the column {@code source}. */
-    private record Copy(String column, String source) {}
 
     public static PreAnalysisResult resolveFieldNames(LogicalPlan parsed, boolean hasEnriches, boolean includePrefixFields) {
         return addNestedExpand(parsed, collectFieldNames(parsed, hasEnriches, includePrefixFields));
@@ -283,39 +112,35 @@ public class FieldNameUtils {
      * A {@code NESTED_EXPAND} needs the nested field's mapping, which field caps otherwise drops. The result's
      * {@link PreAnalysisResult#nestedScope()} tells the resolution of the main source to keep those fields in a private schema
      * instead of turning them into ordinary columns.
-     * <p>
-     * An expansion reads every field of its collection, so the name it expands and all the names under it are asked for. Where
-     * that name is a copy that an EVAL or a RENAME made, the collection it copies is a name the query reads, which is asked for with
-     * the names under it like any other. A {@code NESTED_ANY} reads only the fields it names, which are asked for with the objects
-     * that hold them, also under the name a copied collection has in the mapping.
      */
     private static PreAnalysisResult addNestedExpand(LogicalPlan parsed, PreAnalysisResult result) {
         Set<String> collections = new HashSet<>();
         parsed.forEachDown(NestedExpand.class, expand -> {
             if (expand.bound() == false && expand.target() != null) {
+                // TODO: When collection aliases/references are supported, resolve their owning
+                // source and mapped path here; the target name may be an alias in the query.
                 collections.add(expand.target().name());
             }
         });
-        // The names NESTED_ANY reads are fields of the nested objects even where an EVAL assigns a column of the same name
-        Set<String> children = new HashSet<>();
+        // NESTED_ANY names child fields the same way. The marker keeps them in the private schema instead of dropping them.
         parsed.forEachExpressionDown(UnresolvedFunction.class, function -> {
-            if (function.name().equalsIgnoreCase("nested_any")) {
-                function.forEachDown(UnresolvedAttribute.class, attribute -> children.add(attribute.name()));
+            if (function.name().equalsIgnoreCase("nested_any") == false) {
+                return;
             }
+            function.forEachDown(UnresolvedAttribute.class, attribute -> {
+                String name = attribute.name();
+                int dot = name.indexOf('.');
+                collections.add(dot < 0 ? name : name.substring(0, dot));
+            });
         });
-        if (collections.isEmpty() && children.isEmpty()) {
+        if (collections.isEmpty()) {
             return result;
         }
         if (result.fieldNames().contains(WILDCARD)) {
             return new PreAnalysisResult(result.fieldNames(), result.parentPaths(), true, result.wildcardJoinIndices());
         }
         Set<String> fieldNames = new HashSet<>(result.fieldNames());
-        children.addAll(namesBehindEveryCopy(parsed, children));
-        for (String name : children) {
-            fieldNames.add(name);
-            fieldNames.add(name + ".*");
-        }
-        for (String name : List.copyOf(fieldNames)) {
+        for (String name : result.fieldNames()) {
             fieldNames.addAll(parentPrefixes(name));
         }
         for (String collection : collections) {

@@ -64,7 +64,7 @@ public class IndexResolverKeysTests extends ESTestCase {
      */
     public void testAParentPathThatHoldsNoKeysIsNotAField() {
         FieldCapabilitiesIndexResponse index = index("ranges", field("f", "ip_range"), field("f.raw", "keyword"));
-        Map<String, EsField> mapping = resolve(new IndexResolver.NamedFields(Set.of("f.raw"), Set.of("f"), Set.of()), index);
+        Map<String, EsField> mapping = resolve(new IndexResolver.NamedFields(Set.of("f.raw"), Set.of("f")), index);
         assertThat(mapping.get("f").getDataType(), equalTo(DataType.OBJECT));
         assertThat(mapping.get("f").getProperties().get("raw").getDataType(), equalTo(DataType.KEYWORD));
     }
@@ -72,7 +72,7 @@ public class IndexResolverKeysTests extends ESTestCase {
     /** An object returned only as a parent path still holds the names below it, so it stays, as a passthrough object does. */
     public void testAParentPathThatIsAnObjectStays() {
         Map<String, EsField> mapping = resolve(
-            new IndexResolver.NamedFields(Set.of("metrics.cpu"), Set.of("metrics"), Set.of()),
+            new IndexResolver.NamedFields(Set.of("metrics.cpu"), Set.of("metrics")),
             index("tsdb", field("metrics", "object"), field("metrics.cpu", "double"))
         );
         assertThat(mapping.get("metrics").getDataType(), equalTo(DataType.OBJECT));
@@ -81,7 +81,7 @@ public class IndexResolverKeysTests extends ESTestCase {
 
     public void testAParentPathThatHoldsKeysIsAField() {
         Map<String, EsField> mapping = resolve(
-            new IndexResolver.NamedFields(Set.of("attrs.bar"), Set.of("attrs"), Set.of()),
+            new IndexResolver.NamedFields(Set.of("attrs.bar"), Set.of("attrs")),
             index("flat", field("attrs", "flattened"))
         );
         assertThat(mapping.get("attrs").getDataType(), equalTo(DataType.FLATTENED));
@@ -89,7 +89,7 @@ public class IndexResolverKeysTests extends ESTestCase {
     }
 
     private static Map<String, EsField> resolve(TransportVersion minimumVersion, FieldCapabilitiesIndexResponse... indices) {
-        return resolve(minimumVersion, new IndexResolver.NamedFields(Set.of("attrs.bar"), Set.of(), Set.of()), indices);
+        return resolve(minimumVersion, new IndexResolver.NamedFields(Set.of("attrs.bar"), Set.of()), indices);
     }
 
     private static Map<String, EsField> resolve(IndexResolver.NamedFields namedFields, FieldCapabilitiesIndexResponse... indices) {

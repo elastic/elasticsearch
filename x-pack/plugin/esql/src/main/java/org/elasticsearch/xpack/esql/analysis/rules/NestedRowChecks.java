@@ -44,6 +44,12 @@ public final class NestedRowChecks {
             : null;
     }
 
+    /** Whether {@code collection}, a collection of the rows of {@code input}, is a copy an EVAL or a RENAME made of the index's column. */
+    public static boolean isACopy(LogicalPlan input, IndexNestedAttribute collection) {
+        Attribute parent = mappedParent(input, collection);
+        return parent != null && parent.id().equals(collection.id()) == false;
+    }
+
     /**
      * Whether {@code column} is a collection of a LOOKUP JOIN index: the mapped parent of one, also where it was read without the
      * nested type, or a copy of it. That index's documents are not the rows of {@code input}.

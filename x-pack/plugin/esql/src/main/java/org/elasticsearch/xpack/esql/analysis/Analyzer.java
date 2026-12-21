@@ -2061,6 +2061,7 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
             Map<String, FieldAttribute> runtimeParents = scope == null
                 ? Map.of()
                 : runtimeFieldsOfTheParent(childrenOutput, scope, expand.child());
+            boolean copy = NestedRowChecks.isACopy(expand.child(), collection);
             for (Map.Entry<String, List<EsField>> child : collection.childFields().entrySet()) {
                 EsField field = child.getValue().getFirst();
                 // A collection inside the collection is not expanded
@@ -2068,6 +2069,10 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                     continue;
                 }
                 String relative = child.getKey();
+                // A key of a flattened child is there because the query names it, which may be a column other than this copy
+                if (copy && isAKey(collection.field(), relative)) {
+                    continue;
+                }
                 String childName = name + "." + relative;
                 String parentName = childName.substring(0, childName.lastIndexOf('.'));
                 FieldAttribute expandedChild = FieldAttribute.ofMappedField(expand.source(), parentName, childName, field, false);
@@ -2089,6 +2094,12 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                 expanded.add(new UnsupportedAttribute(expand.source(), childName, new UnsupportedEsField(childName, types), message));
             }
             return new NestedExpand(expand.source(), expand.child(), null, path, expanded, paths);
+        }
+
+        /** Whether the child {@code relative} of {@code collection} is a key of a {@code flattened} child. */
+        private static boolean isAKey(NestedEsField collection, String relative) {
+            String parent = collection.childParent(relative);
+            return parent != null && collection.childType(parent) == DataType.FLATTENED;
         }
 
         /**

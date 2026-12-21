@@ -373,28 +373,10 @@ public class IndexResolverNestedScopeTests extends ESTestCase {
             new IndexFieldCapabilitiesBuilder("items.attrs.color", "keyword").isRuntimeField(true).build()
         );
         FieldCapabilitiesIndexResponse flattened = index("flattened", field("items", "nested"), field("items.attrs", "flattened"));
-        IndexResolver.NamedFields named = new IndexResolver.NamedFields(Set.of("items.attrs.color"), Set.of(), Set.of());
+        IndexResolver.NamedFields named = new IndexResolver.NamedFields(Set.of("items.attrs.color"), Set.of());
         Map<String, EsField> mapping = resolve(named, true, runtime, flattened);
         assertThat(nestedLeaf(mapping, "items", "attrs").getProperties(), anEmptyMap());
         assertThat(ordinary(mapping, "items", "attrs").getProperties().get("color").getDataType(), equalTo(DataType.KEYWORD));
-    }
-
-    /**
-     * A name behind a copy may not be read at all, as another copy may be in force where the query reads it. It is a key of a
-     * collection, which the analyzer reads only by resolving a name to that collection, but not a column, which would be in the
-     * output of every wildcard that matches it.
-     */
-    public void testANameBehindACopyIsAKeyOfACollectionButNotAColumn() {
-        FieldCapabilitiesIndexResponse index = index(
-            "flattened",
-            field("attrs", "flattened"),
-            field("items", "nested"),
-            field("items.attrs", "flattened")
-        );
-        IndexResolver.NamedFields named = new IndexResolver.NamedFields(Set.of(), Set.of(), Set.of("attrs.color", "items.attrs.color"));
-        Map<String, EsField> mapping = resolve(named, true, index);
-        assertThat(mapping.get("attrs").getProperties(), anEmptyMap());
-        assertThat(nestedLeaf(mapping, "items", "attrs").getProperties().get("color").getDataType(), equalTo(DataType.KEYWORD));
     }
 
     /** The parent of a nested object is a column only in a build that knows the nested type. */

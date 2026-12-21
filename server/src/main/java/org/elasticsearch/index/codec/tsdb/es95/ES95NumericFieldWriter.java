@@ -10,6 +10,7 @@
 package org.elasticsearch.index.codec.tsdb.es95;
 
 import org.apache.lucene.index.FieldInfo;
+import org.apache.lucene.store.IndexOutput;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.index.codec.tsdb.AbstractTSDBDocValuesConsumer;
 import org.elasticsearch.index.codec.tsdb.DocValueFieldCountStats;
@@ -80,7 +81,17 @@ final class ES95NumericFieldWriter implements NumericFieldWriter {
             AbstractTSDBDocValuesConsumer.NO_MAX_ORD,
             docValueCountConsumer,
             sortedFieldObserver,
-            (buffer, data) -> numericFieldEncoder.encodeBlock(buffer, blockSize, data),
+            new TSDBDocValuesBlockWriter.BlockEncoder() {
+                @Override
+                public void encode(final long[] buffer, final IndexOutput data) throws IOException {
+                    numericFieldEncoder.encodeBlock(buffer, blockSize, data);
+                }
+
+                @Override
+                public void encodeLast(final long[] buffer, int count, final IndexOutput data) throws IOException {
+                    numericFieldEncoder.encodeLastBlock(buffer, count, blockSize, data);
+                }
+            },
             () -> FieldDescriptor.write(ctx.meta(), numericFieldEncoder.descriptor()),
             blockSize
         );

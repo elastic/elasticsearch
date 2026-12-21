@@ -9,6 +9,7 @@
 
 package org.elasticsearch.index.codec.tsdb.es95;
 
+import org.apache.lucene.store.ByteBuffersDataOutput;
 import org.apache.lucene.store.IndexOutput;
 import org.elasticsearch.index.codec.tsdb.NumericFieldWriter;
 import org.elasticsearch.index.codec.tsdb.pipeline.PipelineDescriptor;
@@ -56,7 +57,59 @@ final class ES95NumericFieldEncoder implements NumericFieldWriter.Encoder {
         blockEncoder.encode(values, blockSize, data);
     }
 
+    /**
+     * Encodes the last block of a field, of which only the first {@code count} values are real. The reader never
+     * returns the values past {@code count}, so they can hold anything. Filling them with zeros, as the shared
+     * writer does for other formats, widens the block's range whenever the real values are far from zero: a
+     * partial {@code @timestamp} block packs at 32 bits per value instead of 0.
+     *
+     * <p>This tries each {@link TailPadding} and writes whichever encodes smallest. Zero padding is one of the
+     * candidates, so the block is never larger than before. Encoding the block several times may update
+     * per-block caches in the pipeline stages (e.g. ALP's exponent cache); that is harmless because no block of
+     * this field follows the last one.
+     */
+    void encodeLastBlock(final long[] values, int count, int blockSize, final IndexOutput data) throws IOException {
+        assert count >= 1 && count <= blockSize : "count [" + count + "] must be in [1, " + blockSize + "]";
+        final long[] padded = new long[blockSize];
+        final ByteBuffersDataOutput candidate = new ByteBuffersDataOutput();
+        byte[] best = null;
+        for (TailPadding padding : TailPadding.values()) {
+            System.arraycopy(values, 0, padded, 0, count);
+            padding.fill(padded, count);
+            candidate.reset();
+            blockEncoder.encode(padded, blockSize, candidate);
+            if (best == null || candidate.size() < best.length) {
+                best = candidate.toArrayCopy();
+            }
+        }
+        data.writeBytes(best, best.length);
+    }
+
     PipelineDescriptor descriptor() {
         return descriptor;
+    }
+
+    /** Ways to fill the unused slots of a field's last block. */
+    enum TailPadding {
+        /** Zeros: what every format wrote before. */
+        ZERO,
+        /** Repeat the last real value: best for gauges, whose range it leaves unchanged. */
+        REPEAT_LAST,
+        /** Continue the last step: best for timestamps and counters, where a constant-stride run stays constant-stride. */
+        CONTINUE_STEP;
+
+        void fill(final long[] block, int count) {
+            final long last = block[count - 1];
+            final long step = count >= 2 ? last - block[count - 2] : 0;
+            for (int i = count; i < block.length; i++) {
+                // NOTE: CONTINUE_STEP may overflow and wrap; the padded values are never read back, so any
+                // long is valid, and a wrapped block simply loses the size comparison.
+                block[i] = switch (this) {
+                    case ZERO -> 0L;
+                    case REPEAT_LAST -> last;
+                    case CONTINUE_STEP -> last + step * (i - count + 1);
+                };
+            }
+        }
     }
 }

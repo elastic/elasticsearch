@@ -38,6 +38,17 @@ public final class TSDBDocValuesBlockWriter {
     @FunctionalInterface
     public interface BlockEncoder {
         void encode(long[] buffer, IndexOutput data) throws IOException;
+
+        /**
+         * Encodes the last block of a field, of which only the first {@code count} values are real. The
+         * reader never returns the values past {@code count}, so an encoder may fill them with whatever
+         * encodes smallest. The default fills them with zeros, which is the layout every format wrote
+         * before this hook existed.
+         */
+        default void encodeLast(long[] buffer, int count, IndexOutput data) throws IOException {
+            Arrays.fill(buffer, count, buffer.length, 0L);
+            encode(buffer, data);
+        }
     }
 
     /**
@@ -263,8 +274,7 @@ public final class TSDBDocValuesBlockWriter {
                     }
                     if (bufferSize > 0) {
                         indexWriter.add(data.getFilePointer() - valuesDataOffset);
-                        Arrays.fill(buffer, bufferSize, blockSize, 0L);
-                        blockEncoder.encode(buffer, data);
+                        blockEncoder.encodeLast(buffer, bufferSize, data);
                     }
                 }
 

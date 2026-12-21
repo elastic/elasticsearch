@@ -1,0 +1,4 @@
+id:keyword,attrs,items
+1,{"host":"p1"\,"zone":"north"},[{"sku":"a"\,"qty":1\,"attrs":{"host":"h-a"\,"zone":"east"}},{"sku":"b"\,"qty":2\,"attrs":{"host":"h-b"}}]
+2,{"host":"p2"},
+3,,[{"sku":"c"\,"qty":5\,"attrs":{"host":"h-c"\,"zone":"west"}}]

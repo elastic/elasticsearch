@@ -203,6 +203,7 @@ public class CsvTestsDataLoader {
         new TestDataset("nested_orders", "mapping-nested_orders.json", "nested_orders.csv"),
         new TestDataset("nested_notes", "mapping-nested_notes.json", "nested_notes.csv"),
         new TestDataset("nested_any_nulls", "mapping-nested_any_nulls.json", "nested_any_nulls.csv"),
+        new TestDataset("nested_flattened", "mapping-nested_flattened.json", "nested_flattened.csv"),
         new TestDataset("mv_expand_mapped", "mapping-mv_expand_mapped.json", "mv_expand_mapped.csv"),
         new TestDataset("mv_expand_unmapped", "mapping-mv_expand_unmapped.json", "mv_expand_unmapped.csv"),
         new TestDataset("change_point_mapped", "mapping-change_point_mapped.json", "change_point_mapped.csv"),

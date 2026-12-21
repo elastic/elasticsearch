@@ -19,6 +19,7 @@ import org.elasticsearch.xpack.esql.core.expression.AnyNullIsNull;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.Expressions;
+import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.MetadataAttribute;
 import org.elasticsearch.xpack.esql.core.expression.NameId;
 import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
@@ -457,6 +458,7 @@ public abstract class MergePlan extends LogicalPlan implements PostAnalysisPlanV
         List<Attribute> output = new ArrayList<>();
         Set<String> names = new HashSet<>();
         Set<String> nestedAsUnsupported = nestedMergedAsUnsupported(subplans);
+        Map<String, Attribute> typeConflicts = firstTypeConflicts(subplans, nestedAsUnsupported);
         // these are attribute names we know should have an UNSUPPORTED data type in the merge output
         Set<String> unsupportedAttributesNames = outputUnsupportedAttributeNames(subplans, nestedAsUnsupported);
         Set<String> notAlwaysNullNames = namesNotAlwaysNullInSomeBranch(subplans);
@@ -470,19 +472,11 @@ public abstract class MergePlan extends LogicalPlan implements PostAnalysisPlanV
                 if (type == DataType.UNSUPPORTED && unsupportedAttributesNames.contains(attr.name()) == false) {
                     continue;
                 }
-                // A merged nested column is one a query can read, whichever branch's column stands for it
-                if (type == DataType.UNSUPPORTED
-                    && nestedAsUnsupported.contains(attr.name())
-                    && (attr.getClass() != ReferenceAttribute.class || attr.dataType() != DataType.UNSUPPORTED)) {
-                    attr = new ReferenceAttribute(
-                        attr.source(),
-                        attr.qualifier(),
-                        attr.name(),
-                        DataType.UNSUPPORTED,
-                        attr.nullable(),
-                        attr.id(),
-                        attr.synthetic()
-                    );
+                // A merged nested column is one a query can read, whichever branch's column stands for it, unless a branch's
+                // column has types that conflict across indices: that one stands for it, so that reading it still asks for a cast
+                if (type == DataType.UNSUPPORTED && nestedAsUnsupported.contains(attr.name())) {
+                    Attribute conflict = typeConflicts.get(attr.name());
+                    attr = conflict != null ? conflict : readableUnsupported(attr);
                 }
 
                 // Keep union-type cast synthetics ($$field$converted_to$type): a conversion above the merge still references them. Drop
@@ -560,6 +554,34 @@ public abstract class MergePlan extends LogicalPlan implements PostAnalysisPlanV
             }
         });
         return names;
+    }
+
+    /** The first branch column of each of {@code names} whose types conflict across indices. */
+    private static Map<String, Attribute> firstTypeConflicts(List<LogicalPlan> subplans, Set<String> names) {
+        Map<String, Attribute> conflicts = new HashMap<>();
+        for (LogicalPlan subplan : subplans) {
+            for (Attribute attr : subplan.output()) {
+                if (names.contains(attr.name()) && attr instanceof FieldAttribute fa && fa.hasTypeConflicts()) {
+                    conflicts.putIfAbsent(attr.name(), attr);
+                }
+            }
+        }
+        return conflicts;
+    }
+
+    private static Attribute readableUnsupported(Attribute attr) {
+        if (attr.getClass() == ReferenceAttribute.class && attr.dataType() == DataType.UNSUPPORTED) {
+            return attr;
+        }
+        return new ReferenceAttribute(
+            attr.source(),
+            attr.qualifier(),
+            attr.name(),
+            DataType.UNSUPPORTED,
+            attr.nullable(),
+            attr.id(),
+            attr.synthetic()
+        );
     }
 
     private static DataType mergeType(Attribute attr, Set<String> nestedAsUnsupported) {

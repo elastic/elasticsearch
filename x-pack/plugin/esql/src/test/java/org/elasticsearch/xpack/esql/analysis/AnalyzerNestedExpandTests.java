@@ -311,6 +311,50 @@ public class AnalyzerNestedExpandTests extends AnalyzerTestCase {
     }
 
     /**
+     * A nested field beside a field whose types conflict across indices keeps the conflict, whichever comes first: the merged column
+     * is the field's, so it reports the indices' types and reading it asks for a cast, as without the nested field. Beside an inner
+     * union whose branches conflict, reading the column fails too.
+     */
+    public void testUnionOfANestedFieldAndAConflictingColumnKeepsTheConflict() {
+        TestAnalyzer analyzer = nestedAnalyzer().addIndex(
+            "ne_mixed",
+            resolution(
+                "ne_mixed",
+                index("ne_mixed_long", IndexMode.STANDARD, field("items", "long")),
+                index("ne_mixed_keyword", IndexMode.STANDARD, field("items", "keyword"))
+            )
+        )
+            .addIndex("ne_long", resolution("ne_long", index("ne_long", IndexMode.STANDARD, field("items", "long"))))
+            .addIndex("ne_keyword", resolution("ne_keyword", index("ne_keyword", IndexMode.STANDARD, field("items", "keyword"))));
+        String alone = "FROM ne_mixed | KEEP items";
+        Attribute conflict = analyzer.query(alone).output().getFirst();
+        for (boolean nestedFirst : new boolean[] { true, false }) {
+            String query = union(nestedFirst, "(FROM ne_mixed | KEEP items)");
+            Attribute items = analyzer.query(query).output().getFirst();
+            assertThat(query, items.getClass(), equalTo(conflict.getClass()));
+            assertThat(query, ((FieldAttribute) items).field(), equalTo(((FieldAttribute) conflict).field()));
+            assertThat(query, readError(analyzer, query), equalTo(readError(analyzer, alone)));
+
+            String innerUnion = union(nestedFirst, "(FROM (FROM ne_long | KEEP items), (FROM ne_keyword | KEEP items) | LIMIT 10)");
+            assertThat(
+                innerUnion,
+                readError(analyzer, innerUnion),
+                containsString("Column [items] has conflicting data types in subqueries")
+            );
+        }
+    }
+
+    private static String union(boolean nestedFirst, String conflicting) {
+        String nested = "(FROM ne | KEEP items)";
+        return "FROM " + (nestedFirst ? nested + ", " + conflicting : conflicting + ", " + nested) + " | KEEP items";
+    }
+
+    /** The error of reading {@code items} after {@code query}, without the positions, which differ between queries. */
+    private static String readError(TestAnalyzer analyzer, String query) {
+        return analyzer.error(query + " | WHERE items IS NULL", containsString("[items]")).replaceAll("\\d+:\\d+", "");
+    }
+
+    /**
      * A nested field beside a value of its name is a column of conflicting types, between the value and an unsupported column, as the
      * nested field holds no value; so no cast to the value's type is suggested. A branch without the column takes the value's type.
      */

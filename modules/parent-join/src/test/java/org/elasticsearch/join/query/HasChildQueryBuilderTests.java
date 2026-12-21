@@ -21,6 +21,7 @@ import org.apache.lucene.search.BooleanQuery;
 import org.apache.lucene.search.IndexSearcher;
 import org.apache.lucene.search.MatchNoDocsQuery;
 import org.apache.lucene.search.Query;
+import org.apache.lucene.search.QueryVisitor;
 import org.apache.lucene.search.TermInSetQuery;
 import org.apache.lucene.search.TermQuery;
 import org.apache.lucene.search.join.ScoreMode;
@@ -38,10 +39,12 @@ import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.breaker.CircuitBreakingException;
 import org.elasticsearch.common.compress.CompressedXContent;
 import org.elasticsearch.common.lucene.index.ElasticsearchDirectoryReader;
+import org.elasticsearch.common.lucene.search.Queries;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.core.CheckedConsumer;
 import org.elasticsearch.index.IndexVersion;
 import org.elasticsearch.index.mapper.IdFieldMapper;
+import org.elasticsearch.index.mapper.MappedFieldType;
 import org.elasticsearch.index.mapper.MapperService;
 import org.elasticsearch.index.mapper.Uid;
 import org.elasticsearch.index.query.IdsQueryBuilder;
@@ -56,6 +59,7 @@ import org.elasticsearch.index.query.WrapperQueryBuilder;
 import org.elasticsearch.index.shard.ShardId;
 import org.elasticsearch.index.similarity.SimilarityService;
 import org.elasticsearch.join.ParentJoinPlugin;
+import org.elasticsearch.join.mapper.Joiner;
 import org.elasticsearch.join.query.HasChildQueryBuilder.LateParsingQuery;
 import org.elasticsearch.plugins.Plugin;
 import org.elasticsearch.search.sort.FieldSortBuilder;
@@ -422,6 +426,73 @@ public class HasChildQueryBuilderTests extends AbstractQueryTestCase<HasChildQue
                 assertRewriteChargesJoin(searcher, hasChildQuery(CHILD_DOC, some, scoreMode), HasChildQueryBuilder.BREAKER_LABEL, false);
             }
         });
+    }
+
+    public void testRewriteDoesNotChargeSearchesOfInnerQueryRewrite() throws IOException {
+        int parents = randomIntBetween(4097, 20_000);
+        withParentsAndChildren(parents, searcher -> {
+            CircuitBreaker breaker = createCircuitBreakerService("100mb");
+            SearchExecutionContext context = new SearchExecutionContext(createSearchExecutionContext(searcher), breaker);
+            Joiner joiner = Joiner.getJoiner(context);
+            String joinField = joiner.parentJoinField(CHILD_DOC);
+            // matches a single child, so the join keeps a single block, but searches every document while it rewrites
+            Query inner = new SearchingOnRewriteQuery(
+                new TermQuery(new Term(IdFieldMapper.NAME, Uid.encodeId("c" + randomIntBetween(1, parents - 1))))
+            );
+            Query query = new LateParsingQuery(
+                joiner.parentFilter(CHILD_DOC, context),
+                Queries.filtered(inner, joiner.filter(CHILD_DOC, context)),
+                HasChildQueryBuilder.DEFAULT_MIN_CHILDREN,
+                HasChildQueryBuilder.DEFAULT_MAX_CHILDREN,
+                joinField,
+                randomValueOtherThan(ScoreMode.None, () -> randomFrom(ScoreMode.values())),
+                context.getForField(context.getFieldType(joinField), MappedFieldType.FielddataOperation.SEARCH),
+                context.getSearchSimilarity(),
+                bytes -> context.addCircuitBreakerMemory(bytes, HasChildQueryBuilder.BREAKER_LABEL)
+            );
+            Query join = searcher.rewrite(query);
+            assertThat(breaker.getUsed(), equalTo(joinArrayBytes(join)));
+            context.releaseQueryConstructionMemory();
+            assertThat(breaker.getUsed(), equalTo(0L));
+        });
+    }
+
+    /**
+     * Runs a search while it rewrites, as a vector rescore does, without needing vectors in the test index. It searches every
+     * document, so that every block is reached, and then rewrites to {@code query}.
+     */
+    private static final class SearchingOnRewriteQuery extends Query {
+        private final Query query;
+
+        SearchingOnRewriteQuery(Query query) {
+            this.query = query;
+        }
+
+        @Override
+        public Query rewrite(IndexSearcher searcher) throws IOException {
+            searcher.search(Queries.ALL_DOCS_INSTANCE, searcher.getIndexReader().maxDoc());
+            return query;
+        }
+
+        @Override
+        public String toString(String field) {
+            return "searching_on_rewrite(" + query.toString(field) + ")";
+        }
+
+        @Override
+        public void visit(QueryVisitor visitor) {
+            query.visit(visitor.getSubVisitor(BooleanClause.Occur.MUST, this));
+        }
+
+        @Override
+        public boolean equals(Object o) {
+            return sameClassAs(o) && query.equals(((SearchingOnRewriteQuery) o).query);
+        }
+
+        @Override
+        public int hashCode() {
+            return 31 * classHash() + query.hashCode();
+        }
     }
 
     static void assertRewriteChargesJoin(IndexSearcher searcher, QueryBuilder queryBuilder, String label, boolean exact)

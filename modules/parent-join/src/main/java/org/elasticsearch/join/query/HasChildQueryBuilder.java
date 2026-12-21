@@ -451,12 +451,13 @@ public class HasChildQueryBuilder extends LeafQueryBuilder<HasChildQueryBuilder>
                 }
                 IndexOrdinalsFieldData indexParentChildFieldData = fieldDataJoin.loadGlobal((DirectoryReader) reader);
                 OrdinalMap ordinalMap = indexParentChildFieldData.getOrdinalMap();
-                IndexSearcher indexSearcher = chargingSearcher(reader, ordinalMap, joinValueCount(reader, ordinalMap));
-                indexSearcher.setQueryCache(null);
-                indexSearcher.setSimilarity(similarity);
+                IndexSearcher indexSearcher = configure(chargingSearcher(reader, ordinalMap, joinValueCount(reader, ordinalMap)));
+                // rewritten on a plain searcher, so that a search the inner query runs to rewrite itself, such as the oversampled search
+                // of a vector rescore, is not charged as join blocks. The join's own rewrite then returns it unchanged.
+                Query rewrittenInnerQuery = configure(new IndexSearcher(reader)).rewrite(innerQuery);
                 join = JoinUtil.createJoinQuery(
                     joinField,
-                    innerQuery,
+                    rewrittenInnerQuery,
                     toQuery,
                     indexSearcher,
                     scoreMode,
@@ -478,6 +479,12 @@ public class HasChildQueryBuilder extends LeafQueryBuilder<HasChildQueryBuilder>
                     "can't load global ordinals for reader of type: " + searcher.getClass() + " must be a DirectoryReader"
                 );
             }
+        }
+
+        private IndexSearcher configure(IndexSearcher indexSearcher) {
+            indexSearcher.setQueryCache(null);
+            indexSearcher.setSimilarity(similarity);
+            return indexSearcher;
         }
 
         /**

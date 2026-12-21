@@ -1550,7 +1550,7 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
         if (dynamicThreshold.elementType() == ElementType.BYTES_REF) {
             BytesRef min = bytesRefFromStats(statistics.genericGetMin());
             BytesRef max = bytesRefFromStats(statistics.genericGetMax());
-            return min != null && max != null && dynamicThreshold.dominates(min, max, statistics.getNumNulls());
+            return min != null && max != null && dynamicThreshold.dominatesUtf8Sanitized(min, max, statistics.getNumNulls());
         }
         Long rawMin = rawValueFromStats(statistics.genericGetMin());
         Long rawMax = rawValueFromStats(statistics.genericGetMax());
@@ -1620,7 +1620,7 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
             if (isBytesRef) {
                 BytesRef min = bytesRefFromPageIndex(minValues.get(page));
                 BytesRef max = bytesRefFromPageIndex(maxValues.get(page));
-                dominated = min != null && max != null && threshold.dominates(min, max, nullCount);
+                dominated = min != null && max != null && threshold.dominatesUtf8Sanitized(min, max, nullCount);
             } else {
                 Long rawMin = rawValueDecoder.apply(minValues.get(page));
                 Long rawMax = rawValueDecoder.apply(maxValues.get(page));

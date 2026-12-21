@@ -514,6 +514,155 @@ public class OptimizedParquetDynamicThresholdTests extends ESTestCase {
         assertTrue(nlRanges.overlaps(20, 30));
     }
 
+    public void testStringPageIndexUtf8SanitizationBoundsAndInteriorValues() {
+        PrimitiveType ptype = REQUIRED_STRING_SCHEMA.getType("name").asPrimitiveType();
+        OffsetIndex oi = ParquetMetadataConverter.fromParquetOffsetIndex(
+            new org.apache.parquet.format.OffsetIndex(
+                List.of(new PageLocation(0L, 10, 0L), new PageLocation(10L, 10, 10L), new PageLocation(20L, 10, 20L))
+            )
+        );
+
+        // ASC non-ASCII threshold "😀" (F0 9F 98 80):
+        // - page 0: raw malformed [0xFF]..[0xFF] (repairs to U+FFFD = EF BF BD < F0)
+        // - page 1: valid "😀a" .. "🙿" (F0 9F 98 80 61 .. F0 9F 99 BF), which encloses malformed F0 9F 98 FF -> U+FFFD < F0
+        // - page 2: pure-ASCII "a".."b"
+        ColumnIndex ascCi = ParquetMetadataConverter.fromParquetColumnIndex(
+            ptype,
+            new org.apache.parquet.format.ColumnIndex(
+                List.of(Boolean.FALSE, Boolean.FALSE, Boolean.FALSE),
+                List.of(ByteBuffer.wrap(new byte[] { (byte) 0xFF }), utf8Buf("\uD83D\uDE00a"), utf8Buf("a")),
+                List.of(ByteBuffer.wrap(new byte[] { (byte) 0xFF }), utf8Buf("\uD83D\uDE7F"), utf8Buf("b")),
+                BoundaryOrder.UNORDERED
+            )
+        );
+        RowRanges ascRanges = OptimizedParquetColumnIterator.thresholdRowRanges(
+            bytesRefThreshold("\uD83D\uDE00", true, false),
+            true,
+            ascCi,
+            oi,
+            30L,
+            null
+        );
+        assertEquals("non-ASCII ASC threshold must fail open for malformed bounds and interiors", 30L, ascRanges.selectedRowCount());
+
+        // DESC non-ASCII threshold "\uE100" (EE 84 80):
+        // - page 0: raw malformed [0x80]..[0x80] (repairs to U+FFFD = EF BF BD > EE)
+        // - page 1: valid "\uCFFF" (EC BF BF) .. "\uE000" (EE 80 80), enclosing surrogate ED A0 80 -> U+FFFD > EE 84 80
+        // - page 2: pure-ASCII "a".."z" (fails open because threshold byte 0 is non-ASCII)
+        ColumnIndex descCi = ParquetMetadataConverter.fromParquetColumnIndex(
+            ptype,
+            new org.apache.parquet.format.ColumnIndex(
+                List.of(Boolean.FALSE, Boolean.FALSE, Boolean.FALSE),
+                List.of(ByteBuffer.wrap(new byte[] { (byte) 0x80 }), utf8Buf("\uCFFF"), utf8Buf("a")),
+                List.of(ByteBuffer.wrap(new byte[] { (byte) 0x80 }), utf8Buf("\uE000"), utf8Buf("z")),
+                BoundaryOrder.UNORDERED
+            )
+        );
+        RowRanges descRanges = OptimizedParquetColumnIterator.thresholdRowRanges(
+            bytesRefThreshold("\uE100", false, false),
+            true,
+            descCi,
+            oi,
+            30L,
+            null
+        );
+        assertEquals("non-ASCII DESC threshold must fail open for malformed bounds and interiors", 30L, descRanges.selectedRowCount());
+
+        // Pure-ASCII discriminating prefixes STILL prune soundly in both directions (including strict prefix & raw 0xFF).
+        ColumnIndex asciiCi = ParquetMetadataConverter.fromParquetColumnIndex(
+            ptype,
+            new org.apache.parquet.format.ColumnIndex(
+                List.of(Boolean.FALSE, Boolean.FALSE, Boolean.FALSE),
+                List.of(utf8Buf(""), utf8Buf("ab"), ByteBuffer.wrap(new byte[] { (byte) 0xFF })),
+                List.of(utf8Buf("ab"), utf8Buf("az"), ByteBuffer.wrap(new byte[] { (byte) 0xFF })),
+                BoundaryOrder.UNORDERED
+            )
+        );
+        // ASC strict prefix "a": prunes "ab".."az" and [0xFF]..[0xFF], keeps "".."ab".
+        RowRanges ascPrefix = OptimizedParquetColumnIterator.thresholdRowRanges(
+            bytesRefThreshold("a", true, false),
+            true,
+            asciiCi,
+            oi,
+            30L,
+            null
+        );
+        assertEquals(10L, ascPrefix.selectedRowCount());
+        assertTrue(ascPrefix.overlaps(0, 10));
+        assertFalse(ascPrefix.overlaps(10, 30));
+
+        // DESC threshold "abc": prunes "".."ab" (max is pure-ASCII strict prefix of threshold), keeps pages 1 and 2.
+        RowRanges descPrefix = OptimizedParquetColumnIterator.thresholdRowRanges(
+            bytesRefThreshold("abc", false, false),
+            true,
+            asciiCi,
+            oi,
+            30L,
+            null
+        );
+        assertEquals(20L, descPrefix.selectedRowCount());
+        assertFalse(descPrefix.overlaps(0, 10));
+        assertTrue(descPrefix.overlaps(10, 30));
+
+        // ASC empty threshold "" prunes "ab".."az" and [0xFF]..[0xFF].
+        RowRanges ascEmpty = OptimizedParquetColumnIterator.thresholdRowRanges(
+            bytesRefThreshold("", true, false),
+            true,
+            asciiCi,
+            oi,
+            30L,
+            null
+        );
+        assertEquals(10L, ascEmpty.selectedRowCount());
+        assertTrue(ascEmpty.overlaps(0, 10));
+    }
+
+    public void testStringPageIndexRealParquetMalformedInteriorRowSurvives() throws Exception {
+        byte[] ascInterior = { (byte) 0xF0, (byte) 0x9F, (byte) 0x98, (byte) 0xFF };
+        byte[] ascMin = "\uD83D\uDE00a".getBytes(StandardCharsets.UTF_8);
+        byte[] ascMax = "\uD83D\uDE7F".getBytes(StandardCharsets.UTF_8);
+        byte[] ascData = writeRawBinaryParquet(REQUIRED_STRING_SCHEMA, 64L * 1024 * 1024, 64, 100, List.of(ascMin, ascInterior, ascMax));
+        List<String> ascRows = readNamesWithThreshold(ascData, bytesRefThreshold("\uD83D\uDE00", true, false));
+        assertTrue("ASC repaired U+FFFD interior row must survive page pruning: " + ascRows, ascRows.contains("\uFFFD\uFFFD"));
+
+        byte[] descMin = "\uCFFF".getBytes(StandardCharsets.UTF_8);
+        byte[] descInterior = { (byte) 0xED, (byte) 0xA0, (byte) 0x80 };
+        byte[] descMax = "\uE000".getBytes(StandardCharsets.UTF_8);
+        byte[] descData = writeRawBinaryParquet(
+            REQUIRED_STRING_SCHEMA,
+            64L * 1024 * 1024,
+            64,
+            100,
+            List.of(descMin, descInterior, descMax)
+        );
+        List<String> descRows = readNamesWithThreshold(descData, bytesRefThreshold("\uE100", false, false));
+        assertTrue("DESC repaired U+FFFD interior row must survive page pruning: " + descRows, descRows.contains("\uFFFD\uFFFD\uFFFD"));
+    }
+
+    private byte[] writeRawBinaryParquet(MessageType schema, long rowGroupSize, int pageSize, int pageRowCountLimit, List<byte[]> values)
+        throws IOException {
+        ByteArrayOutputStream outputStream = new ByteArrayOutputStream();
+        SimpleGroupFactory factory = new SimpleGroupFactory(schema);
+        try (
+            ParquetWriter<Group> writer = ExampleParquetWriter.builder(output(outputStream))
+                .withConf(new PlainParquetConfiguration())
+                .withCodecFactory(new PlainCompressionCodecFactory())
+                .withType(schema)
+                .withRowGroupSize(rowGroupSize)
+                .withPageSize(pageSize)
+                .withPageRowCountLimit(pageRowCountLimit)
+                .withCompressionCodec(CompressionCodecName.UNCOMPRESSED)
+                .build()
+        ) {
+            for (byte[] value : values) {
+                Group group = factory.newGroup();
+                group.add("name", Binary.fromConstantByteArray(value));
+                writer.write(group);
+            }
+        }
+        return outputStream.toByteArray();
+    }
+
     public void testNonStringBinaryPageIndexNeverSkipped() throws Exception {
         for (MessageType schema : List.of(UNANNOTATED_BINARY_SCHEMA, JSON_BINARY_SCHEMA)) {
             byte[] data = writeStringParquet(schema, 64L * 1024 * 1024, 64, 1_000, OptimizedParquetDynamicThresholdTests::key);

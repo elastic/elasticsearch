@@ -71,6 +71,14 @@ Two rules to keep: the byte bound is what sizes the compression unit, so the rat
 value width; and nothing the writer holds grows with the column — one chunk is buffered, and the chunk
 index streams into the navigation as chunks are cut.
 
+## Block windows
+
+A segment's documents are split into block windows (`BlockWindows`, a power of two, set on the format).
+Every per-column structure written in document order lines up on them: chunks, value blocks and skip
+entries start where a window starts, so bulk reads, and the compute engine and caches above them, can
+work, skip and cache one window at a time and touch only that window's data. A new structure keeps to it too. It is a writer-side rule: readers do
+not depend on it, and a structure that cannot follow it exactly only makes a window cost more to read.
+
 ## Encoders
 
 A block is encoded by a `NumericPipeline`: adaptive `BlockTransform`s (delta, offset, GCD — reversible

@@ -38,6 +38,11 @@ abstract class AbstractFixed64Column extends EscfColumn {
         this.data = ReleasableBytesReference.unwrap(data);
     }
 
+    @Override
+    final BytesReference payload() {
+        return data;
+    }
+
     /**
      * Returns a new dense {@link DenseLongValuesCursor} positioned before the first row of this
      * column's window. The column must be fully present ({@link #validity} {@code == null}); call
@@ -90,16 +95,16 @@ abstract class AbstractFixed64Column extends EscfColumn {
     /** The cursor of a fixed-64 column, which decodes the raw 8-byte slot of the row it is on. */
     abstract static class Fixed64Cursor extends EscfColumnCursor {
 
+        private final BytesReferenceCursor data;
+
         Fixed64Cursor(AbstractFixed64Column column) {
             super(column);
+            this.data = column.dataCursor();
         }
 
         Fixed64Cursor(Fixed64Cursor other) {
             super(other);
-        }
-
-        private AbstractFixed64Column column() {
-            return (AbstractFixed64Column) column;
+            this.data = other.data.copy();
         }
 
         @Override
@@ -107,7 +112,7 @@ abstract class AbstractFixed64Column extends EscfColumn {
 
         /** The raw little-endian 8-byte slot of the current row. */
         final long rawLong() {
-            return column().data.getLongLE(current() * 8);
+            return data.getLongLE(current() * 8);
         }
 
         @Override

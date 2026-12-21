@@ -295,6 +295,7 @@ public class ParallelTopNOperator implements Operator, Accountable {
             // Worker LCs are released in close() after mergeTarget.close() drains surviving rows.
             for (var worker : workers) {
                 if (worker.topN.inputQueue != null) {
+                    worker.topN.flushPendingGlobalKeys();
                     worker.topN.inputQueue.popAllInto(mergeTarget.inputQueue);
                 }
             }

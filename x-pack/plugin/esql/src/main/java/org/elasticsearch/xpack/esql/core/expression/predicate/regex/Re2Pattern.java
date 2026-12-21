@@ -38,6 +38,7 @@ public class Re2Pattern extends AbstractStringPattern {
      * as a shard builds the automaton of a {@code regexp} query. Nothing stays reserved once it returns; the caller
      * accounts the automaton it gets.
      */
+    @Override
     public Automaton createAutomaton(boolean ignoreCase, CircuitBreaker circuitBreaker, String label) {
         Automaton nfa = new Re2RegExp(regex, flags(ignoreCase)).toAutomaton(circuitBreaker, label);
         long held = nfa.ramBytesUsed();

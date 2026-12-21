@@ -24,7 +24,7 @@ bin/elasticsearch-node repurpose|unsafe-bootstrap|detach-cluster|override-versio
 
 This tool has a number of modes:
 
-* `elasticsearch-node repurpose` {applies_to}`stack: deprecated 9.7+` can be used to delete unwanted data from a node if it used to be a [data node](docs-content://deploy-manage/distributed-architecture/clusters-nodes-shards/node-roles.md#data-node-role) or a [master-eligible node](docs-content://deploy-manage/distributed-architecture/clusters-nodes-shards/node-roles.md#master-node-role) but has been repurposed not to have one or other of these roles.
+* `elasticsearch-node repurpose` can be used to delete unwanted data from a node if it used to be a [data node](docs-content://deploy-manage/distributed-architecture/clusters-nodes-shards/node-roles.md#data-node-role) or a [master-eligible node](docs-content://deploy-manage/distributed-architecture/clusters-nodes-shards/node-roles.md#master-node-role) but has been repurposed not to have one or other of these roles.
 * `elasticsearch-node remove-settings` can be used to remove persistent settings from the cluster state in case where it contains incompatible settings that prevent the cluster from forming.
 * `elasticsearch-node remove-index-settings` can be used to remove index settings from the cluster state in case where it contains incompatible index settings that prevent the cluster from forming.
 * `elasticsearch-node remove-customs` can be used to remove custom metadata from the cluster state in case where it contains broken metadata that prevents the cluster state from being loaded.
@@ -47,11 +47,7 @@ bin/elasticsearch-node ...
 
 ### Changing the role of a node [node-tool-repurpose]
 
-{applies_to}`stack: deprecated 9.7+`
-
-In {{es}} 9.7 and later this tool is deprecated and does nothing, because nodes no longer refuse to start if they hold shard data or index metadata that does not match their roles. You can change a node's `node.roles` without first cleaning up its data path, and the tool will be removed in a future major version. The rest of this section applies to {{es}} 9.6 and earlier.
-
-There may be situations where you want to repurpose a node without following the [proper repurposing processes](docs-content://deploy-manage/distributed-architecture/clusters-nodes-shards/node-roles.md#change-node-role). The `elasticsearch-node repurpose` tool allows you to delete any excess on-disk data and start a node after repurposing it.
+There may be situations where you want to repurpose a node without following the [proper repurposing processes](docs-content://deploy-manage/distributed-architecture/clusters-nodes-shards/node-roles.md#change-node-role). The `elasticsearch-node repurpose` tool allows you to delete any excess on-disk data and start a node after repurposing it. {applies_to}`stack: ga 9.7+` Nodes start up even if they hold shard data or index metadata that does not match their roles, so the tool is only needed to reclaim the disk space used by that data. {{es}} does not remove this data from a node without the `data` role if the index is later deleted, but it does remove it once the node restarts with the `data` role.
 
 The intended use is:
 
@@ -210,8 +206,8 @@ The message `Node was successfully detached from the cluster` does not mean that
 
 ## Parameters [node-tool-parameters]
 
-`repurpose` {applies_to}`stack: deprecated 9.7+`
-:   Delete excess data when a node’s roles are changed. In 9.7 and later this does nothing.
+`repurpose`
+:   Delete excess data when a node’s roles are changed.
 
 `unsafe-bootstrap`
 :   Specifies to unsafely bootstrap this node as a new one-node cluster.
@@ -243,8 +239,6 @@ The message `Node was successfully detached from the cluster` does not mean that
 
 ### Repurposing a node as a dedicated master node [_repurposing_a_node_as_a_dedicated_master_node]
 
-{applies_to}`stack: deprecated 9.7+`
-
 In this example, a former data node is repurposed as a dedicated master node. First update the node’s settings to `node.roles: [ "master" ]` in its `elasticsearch.yml` config file. Then run the `elasticsearch-node repurpose` command to find and remove excess shard data:
 
 ```txt
@@ -262,8 +256,6 @@ Node successfully repurposed to master and no-data.
 
 
 ### Repurposing a node as a coordinating-only node [_repurposing_a_node_as_a_coordinating_only_node]
-
-{applies_to}`stack: deprecated 9.7+`
 
 In this example, a node that previously held data is repurposed as a coordinating-only node. First update the node’s settings to `node.roles: []` in its `elasticsearch.yml` config file. Then run the `elasticsearch-node repurpose` command to find and remove excess shard data and index metadata:
 

@@ -42,9 +42,8 @@ public final class SearchRecoveryWarmingWaitService {
 
     private static final Logger logger = LogManager.getLogger(SearchRecoveryWarmingWaitService.class);
 
-    public static final String SEARCH_RECOVERY_WAIT_DURATION_METRIC =
-        "es.blob_cache_warming.search_recovery.wait_for_resume_duration.histogram";
-    static final String SEARCH_RECOVERY_WARM_DURATION_METRIC = "es.blob_cache_warming.search_recovery.warm_duration.histogram";
+    public static final String DURATION_METRIC = "es.blob_cache_warming.search_recovery.wait_for_resume_duration.histogram";
+    static final String WARM_DURATION_METRIC = "es.blob_cache_warming.search_recovery.warm_duration.histogram";
     static final String SEARCH_RECOVERY_LOG_FIELD_PREFIX = "elasticsearch.search_recovery.";
 
     private final long nodeStartRelativeMillis;
@@ -72,15 +71,15 @@ public final class SearchRecoveryWarmingWaitService {
         // these use a "double" histogram with the "second" time unit (rather than a "long" histogram with a "millisecond" time unit),
         // because the default bucket limits set by the APM agent for histograms are very low (max is 131072)
         this.warmDurationMetric = meterRegistry.registerDoubleHistogram(
-            SEARCH_RECOVERY_WARM_DURATION_METRIC,
+            WARM_DURATION_METRIC,
             "Time taken for blob cache warming to complete during search shard recovery, broken down by "
-                + SearchRecoveryMetricAttributes.SEARCH_RECOVERY_METRIC_ATTRIBUTES_DESCRIPTION,
+                + SearchRecoveryMetricAttributes.METRIC_ATTRIBUTES_DESCRIPTION,
             "s"
         );
         this.waitDurationMetric = meterRegistry.registerDoubleHistogram(
-            SEARCH_RECOVERY_WAIT_DURATION_METRIC,
+            DURATION_METRIC,
             "Time search shard recovery waited for blob cache warming before resuming, broken down by "
-                + SearchRecoveryMetricAttributes.SEARCH_RECOVERY_METRIC_ATTRIBUTES_DESCRIPTION,
+                + SearchRecoveryMetricAttributes.METRIC_ATTRIBUTES_DESCRIPTION,
             "s"
         );
     }

@@ -314,7 +314,7 @@ public class SearchShardRecoveryWarmingTests extends ESTestCase {
         }
         {
             List<Measurement> measurements = meterRegistry.getRecorder()
-                .getMeasurements(InstrumentType.DOUBLE_HISTOGRAM, SearchRecoveryWarmingWaitService.SEARCH_RECOVERY_WAIT_DURATION_METRIC);
+                .getMeasurements(InstrumentType.DOUBLE_HISTOGRAM, SearchRecoveryWarmingWaitService.DURATION_METRIC);
             assertThat(measurements, hasSize(1));
             Measurement measurement = measurements.getFirst();
             assertThat(measurement.getDouble(), equalTo(0.0D));
@@ -322,7 +322,7 @@ public class SearchShardRecoveryWarmingTests extends ESTestCase {
         }
         Measurement warm = assertSingleDurationMeasurementAtLeast(
             meterRegistry,
-            SearchRecoveryWarmingWaitService.SEARCH_RECOVERY_WARM_DURATION_METRIC,
+            SearchRecoveryWarmingWaitService.WARM_DURATION_METRIC,
             warmDurationMillis
         );
         assertSearchRecoveryAttributes(warm, SearchRecoveryWaitOutcome.NO_WAIT, TimeoutContext.SKIP, "<=10GiB");
@@ -385,7 +385,7 @@ public class SearchShardRecoveryWarmingTests extends ESTestCase {
         }
         Measurement wait = assertSingleDurationMeasurementAtLeast(
             meterRegistry,
-            SearchRecoveryWarmingWaitService.SEARCH_RECOVERY_WAIT_DURATION_METRIC,
+            SearchRecoveryWarmingWaitService.DURATION_METRIC,
             warmDurationMillis
         );
         assertSearchRecoveryAttributes(
@@ -396,7 +396,7 @@ public class SearchShardRecoveryWarmingTests extends ESTestCase {
         );
         Measurement warm = assertSingleDurationMeasurementAtLeast(
             meterRegistry,
-            SearchRecoveryWarmingWaitService.SEARCH_RECOVERY_WARM_DURATION_METRIC,
+            SearchRecoveryWarmingWaitService.WARM_DURATION_METRIC,
             warmDurationMillis
         );
         assertSearchRecoveryAttributes(
@@ -457,7 +457,7 @@ public class SearchShardRecoveryWarmingTests extends ESTestCase {
         }
         {
             List<Measurement> measurements = meterRegistry.getRecorder()
-                .getMeasurements(InstrumentType.DOUBLE_HISTOGRAM, SearchRecoveryWarmingWaitService.SEARCH_RECOVERY_WAIT_DURATION_METRIC);
+                .getMeasurements(InstrumentType.DOUBLE_HISTOGRAM, SearchRecoveryWarmingWaitService.DURATION_METRIC);
             assertThat(measurements, hasSize(1));
             Measurement measurement = measurements.getFirst();
             assertThat(measurement.getDouble(), equalTo(0.0D));
@@ -465,7 +465,7 @@ public class SearchShardRecoveryWarmingTests extends ESTestCase {
         }
         Measurement warm = assertSingleDurationMeasurementAtLeast(
             meterRegistry,
-            SearchRecoveryWarmingWaitService.SEARCH_RECOVERY_WARM_DURATION_METRIC,
+            SearchRecoveryWarmingWaitService.WARM_DURATION_METRIC,
             warmDurationMillis
         );
         assertSearchRecoveryAttributes(warm, SearchRecoveryWaitOutcome.NO_WAIT, TimeoutContext.SKIP, "<=100MiB");
@@ -522,7 +522,7 @@ public class SearchShardRecoveryWarmingTests extends ESTestCase {
         }
         Measurement warm = assertSingleDurationMeasurementAtLeast(
             meterRegistry,
-            SearchRecoveryWarmingWaitService.SEARCH_RECOVERY_WARM_DURATION_METRIC,
+            SearchRecoveryWarmingWaitService.WARM_DURATION_METRIC,
             waitMillis
         );
         assertSearchRecoveryAttributes(
@@ -533,7 +533,7 @@ public class SearchShardRecoveryWarmingTests extends ESTestCase {
         );
         Measurement wait = assertSingleDurationMeasurementAtLeast(
             meterRegistry,
-            SearchRecoveryWarmingWaitService.SEARCH_RECOVERY_WAIT_DURATION_METRIC,
+            SearchRecoveryWarmingWaitService.DURATION_METRIC,
             waitMillis
         );
         assertSearchRecoveryAttributes(
@@ -643,7 +643,7 @@ public class SearchShardRecoveryWarmingTests extends ESTestCase {
             safeGet(resume);
         }
         final List<Measurement> warm = meterRegistry.getRecorder()
-            .getMeasurements(InstrumentType.DOUBLE_HISTOGRAM, SearchRecoveryWarmingWaitService.SEARCH_RECOVERY_WARM_DURATION_METRIC);
+            .getMeasurements(InstrumentType.DOUBLE_HISTOGRAM, SearchRecoveryWarmingWaitService.WARM_DURATION_METRIC);
         assertThat(warm, hasSize(1));
         // measured when warming finished, before the timeout advanced the simulated time
         assertThat(warm.getFirst().getDouble(), equalTo(0.0D));
@@ -655,7 +655,7 @@ public class SearchShardRecoveryWarmingTests extends ESTestCase {
         );
         Measurement wait = assertSingleDurationMeasurementAtLeast(
             meterRegistry,
-            SearchRecoveryWarmingWaitService.SEARCH_RECOVERY_WAIT_DURATION_METRIC,
+            SearchRecoveryWarmingWaitService.DURATION_METRIC,
             waitMillis
         );
         assertSearchRecoveryAttributes(
@@ -871,7 +871,7 @@ public class SearchShardRecoveryWarmingTests extends ESTestCase {
             assertThat("the timeout was not extended: no new timeout task was scheduled", threadPool.drainTask(), nullValue());
         }
         List<Measurement> measurements = meterRegistry.getRecorder()
-            .getMeasurements(InstrumentType.DOUBLE_HISTOGRAM, SearchRecoveryWarmingWaitService.SEARCH_RECOVERY_WAIT_DURATION_METRIC);
+            .getMeasurements(InstrumentType.DOUBLE_HISTOGRAM, SearchRecoveryWarmingWaitService.DURATION_METRIC);
         assertThat(measurements, hasSize(1));
         assertSearchRecoveryAttributes(
             measurements.getFirst(),
@@ -911,7 +911,7 @@ public class SearchShardRecoveryWarmingTests extends ESTestCase {
             warmingListener.onResponse(null);
         }
         List<Measurement> measurements = meterRegistry.getRecorder()
-            .getMeasurements(InstrumentType.DOUBLE_HISTOGRAM, SearchRecoveryWarmingWaitService.SEARCH_RECOVERY_WAIT_DURATION_METRIC);
+            .getMeasurements(InstrumentType.DOUBLE_HISTOGRAM, SearchRecoveryWarmingWaitService.DURATION_METRIC);
         assertThat(measurements, hasSize(1));
         assertSearchRecoveryAttributes(
             measurements.getFirst(),
@@ -944,7 +944,7 @@ public class SearchShardRecoveryWarmingTests extends ESTestCase {
             threadPool.scheduledCommand.get().run();
         }
         List<Measurement> measurements = meterRegistry.getRecorder()
-            .getMeasurements(InstrumentType.DOUBLE_HISTOGRAM, SearchRecoveryWarmingWaitService.SEARCH_RECOVERY_WAIT_DURATION_METRIC);
+            .getMeasurements(InstrumentType.DOUBLE_HISTOGRAM, SearchRecoveryWarmingWaitService.DURATION_METRIC);
         assertThat(measurements, hasSize(1));
         assertSearchRecoveryAttributes(
             measurements.getFirst(),
@@ -1015,7 +1015,7 @@ public class SearchShardRecoveryWarmingTests extends ESTestCase {
             threadPool.scheduledCommand.get().run();
         }
         final List<Measurement> measurements = meterRegistry.getRecorder()
-            .getMeasurements(InstrumentType.DOUBLE_HISTOGRAM, SearchRecoveryWarmingWaitService.SEARCH_RECOVERY_WAIT_DURATION_METRIC);
+            .getMeasurements(InstrumentType.DOUBLE_HISTOGRAM, SearchRecoveryWarmingWaitService.DURATION_METRIC);
         assertThat(measurements, hasSize(1));
         assertSearchRecoveryAttributes(
             measurements.getFirst(),
@@ -1096,7 +1096,7 @@ public class SearchShardRecoveryWarmingTests extends ESTestCase {
             threadPool.scheduledCommand.get().run();
         }
         final List<Measurement> measurements = meterRegistry.getRecorder()
-            .getMeasurements(InstrumentType.DOUBLE_HISTOGRAM, SearchRecoveryWarmingWaitService.SEARCH_RECOVERY_WAIT_DURATION_METRIC);
+            .getMeasurements(InstrumentType.DOUBLE_HISTOGRAM, SearchRecoveryWarmingWaitService.DURATION_METRIC);
         assertThat(measurements, hasSize(1));
         assertSearchRecoveryAttributes(
             measurements.getFirst(),
@@ -1231,7 +1231,7 @@ public class SearchShardRecoveryWarmingTests extends ESTestCase {
             assertSame(failure, thrown);
         }
         List<Measurement> measurements = meterRegistry.getRecorder()
-            .getMeasurements(InstrumentType.DOUBLE_HISTOGRAM, SearchRecoveryWarmingWaitService.SEARCH_RECOVERY_WAIT_DURATION_METRIC);
+            .getMeasurements(InstrumentType.DOUBLE_HISTOGRAM, SearchRecoveryWarmingWaitService.DURATION_METRIC);
         assertThat(measurements, hasSize(1));
         assertSearchRecoveryAttributes(
             measurements.getFirst(),
@@ -1841,7 +1841,7 @@ public class SearchShardRecoveryWarmingTests extends ESTestCase {
         final TimeoutContext expectedTimeoutContext
     ) {
         final var measurements = meterRegistry.getRecorder()
-            .getMeasurements(InstrumentType.DOUBLE_HISTOGRAM, SearchRecoveryWarmingWaitService.SEARCH_RECOVERY_WAIT_DURATION_METRIC);
+            .getMeasurements(InstrumentType.DOUBLE_HISTOGRAM, SearchRecoveryWarmingWaitService.DURATION_METRIC);
         assertThat(measurements, hasSize(1));
         assertSearchRecoveryAttributes(measurements.getFirst(), expectedOutcome, expectedTimeoutContext, "<=100MiB");
     }
@@ -1940,7 +1940,7 @@ public class SearchShardRecoveryWarmingTests extends ESTestCase {
             );
         }
         final List<Measurement> measurements = meterRegistry.getRecorder()
-            .getMeasurements(InstrumentType.DOUBLE_HISTOGRAM, SearchRecoveryWarmingWaitService.SEARCH_RECOVERY_WAIT_DURATION_METRIC);
+            .getMeasurements(InstrumentType.DOUBLE_HISTOGRAM, SearchRecoveryWarmingWaitService.DURATION_METRIC);
         assertThat(measurements, hasSize(1));
         assertThat(measurements.getFirst().getDouble(), equalTo(0.5D));
         assertSearchRecoveryAttributes(measurements.getFirst(), SearchRecoveryWaitOutcome.TIMEOUT, extension.timeoutContext(), "<=100MiB");
@@ -2001,7 +2001,7 @@ public class SearchShardRecoveryWarmingTests extends ESTestCase {
             safeGet(resume);
         }
         final List<Measurement> measurements = meterRegistry.getRecorder()
-            .getMeasurements(InstrumentType.DOUBLE_HISTOGRAM, SearchRecoveryWarmingWaitService.SEARCH_RECOVERY_WAIT_DURATION_METRIC);
+            .getMeasurements(InstrumentType.DOUBLE_HISTOGRAM, SearchRecoveryWarmingWaitService.DURATION_METRIC);
         assertThat(measurements, hasSize(1));
         assertSearchRecoveryAttributes(
             measurements.getFirst(),
@@ -2654,14 +2654,14 @@ public class SearchShardRecoveryWarmingTests extends ESTestCase {
 
         void assertSingleWaitOutcome(SearchRecoveryWaitOutcome expected, TimeoutContext expectedTimeoutContext) {
             List<Measurement> measurements = meterRegistry.getRecorder()
-                .getMeasurements(InstrumentType.DOUBLE_HISTOGRAM, SearchRecoveryWarmingWaitService.SEARCH_RECOVERY_WAIT_DURATION_METRIC);
+                .getMeasurements(InstrumentType.DOUBLE_HISTOGRAM, SearchRecoveryWarmingWaitService.DURATION_METRIC);
             assertThat(measurements, hasSize(1));
             assertSearchRecoveryAttributes(measurements.getFirst(), expected, expectedTimeoutContext, "<=100MiB");
         }
 
         List<Measurement> warmDurations() {
             return meterRegistry.getRecorder()
-                .getMeasurements(InstrumentType.DOUBLE_HISTOGRAM, SearchRecoveryWarmingWaitService.SEARCH_RECOVERY_WARM_DURATION_METRIC);
+                .getMeasurements(InstrumentType.DOUBLE_HISTOGRAM, SearchRecoveryWarmingWaitService.WARM_DURATION_METRIC);
         }
 
         void assertSingleWarmDurationOutcome(SearchRecoveryWaitOutcome expected) {
@@ -2715,11 +2715,11 @@ public class SearchShardRecoveryWarmingTests extends ESTestCase {
             measurement.attributes(),
             equalTo(
                 Map.of(
-                    SearchRecoveryWaitOutcome.SEARCH_RECOVERY_WAIT_OUTCOME_ATTRIBUTE_KEY,
+                    SearchRecoveryMetricAttributes.OUTCOME_ATTRIBUTE_KEY,
                     outcome.name(),
-                    SearchRecoveryMetricAttributes.SEARCH_RECOVERY_TIMEOUT_CONTEXT_ATTRIBUTE_KEY,
+                    SearchRecoveryMetricAttributes.TIMEOUT_CONTEXT_ATTRIBUTE_KEY,
                     timeoutContext.name(),
-                    SearchRecoveryMetricAttributes.SEARCH_RECOVERY_SHARD_SIZE_ATTRIBUTE_KEY,
+                    SearchRecoveryMetricAttributes.SHARD_SIZE_ATTRIBUTE_KEY,
                     shardSizeBucket
                 )
             )

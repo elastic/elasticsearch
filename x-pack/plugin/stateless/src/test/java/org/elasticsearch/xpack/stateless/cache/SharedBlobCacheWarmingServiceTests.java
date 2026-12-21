@@ -1827,10 +1827,7 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
                 final var warmDuration = searchRecoveryWarmDurations(meterRegistry).getFirst();
                 assertThat(
                     warmDuration.attributes(),
-                    hasEntry(
-                        SearchRecoveryWaitOutcome.SEARCH_RECOVERY_WAIT_OUTCOME_ATTRIBUTE_KEY,
-                        SearchRecoveryWaitOutcome.RECOVERY_CANCELLED.name()
-                    )
+                    hasEntry(SearchRecoveryMetricAttributes.OUTCOME_ATTRIBUTE_KEY, SearchRecoveryWaitOutcome.RECOVERY_CANCELLED.name())
                 );
                 assertThat("regions queued after the cancellation were fetched", reads, equalTo(List.of(bccBlob.blobName() + "@0")));
             } finally {
@@ -3807,7 +3804,7 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
     /// The search recovery warm durations recorded so far, one per recovery whose warming has finished
     private static List<Measurement> searchRecoveryWarmDurations(RecordingMeterRegistry meterRegistry) {
         return meterRegistry.getRecorder()
-            .getMeasurements(InstrumentType.DOUBLE_HISTOGRAM, SearchRecoveryWarmingWaitService.SEARCH_RECOVERY_WARM_DURATION_METRIC);
+            .getMeasurements(InstrumentType.DOUBLE_HISTOGRAM, SearchRecoveryWarmingWaitService.WARM_DURATION_METRIC);
     }
 
     public void testMergeWarmingRecordsDurationMetric() throws Exception {

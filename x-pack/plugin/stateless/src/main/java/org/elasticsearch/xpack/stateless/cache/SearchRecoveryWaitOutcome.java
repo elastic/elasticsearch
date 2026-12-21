@@ -12,7 +12,7 @@ import org.elasticsearch.index.shard.IndexShard;
 import org.elasticsearch.index.shard.IndexShardState;
 
 /// Why [SharedBlobCacheWarmingService#warmCacheForSearchShardRecovery] stopped waiting and resumed recovery, recorded as an attribute
-/// on [SearchRecoveryWarmingWaitService#SEARCH_RECOVERY_WAIT_DURATION_METRIC].
+/// on [SearchRecoveryWarmingWaitService#DURATION_METRIC].
 public enum SearchRecoveryWaitOutcome {
     /** {@link SearchRecoveryTimeout#awaitWarming()} was {@code false}: recovery never waited, warming ran fire-and-forget. */
     NO_WAIT,
@@ -30,8 +30,6 @@ public enum SearchRecoveryWaitOutcome {
     RECOVERY_CANCELLED,
     /** Warming completed before the deadline timeout elapsed, and then recovery started immediately. */
     WARMING_COMPLETE;
-
-    public static final String SEARCH_RECOVERY_WAIT_OUTCOME_ATTRIBUTE_KEY = "es_search_recovery_wait_outcome";
 
     /** @return whether the wait ended because a timeout elapsed, whether or not it had been extended */
     public boolean isTimeout() {

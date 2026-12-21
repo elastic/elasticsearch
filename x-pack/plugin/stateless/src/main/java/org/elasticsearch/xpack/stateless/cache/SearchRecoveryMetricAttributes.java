@@ -12,25 +12,24 @@ import org.elasticsearch.xpack.stateless.cache.SearchRecoveryTimeout.TimeoutCont
 
 import java.util.Map;
 
-import static org.elasticsearch.xpack.stateless.cache.SearchRecoveryWaitOutcome.SEARCH_RECOVERY_WAIT_OUTCOME_ATTRIBUTE_KEY;
-
 /// The attributes that break down the histograms of a search shard recovery,
-/// [SearchRecoveryWarmingWaitService#SEARCH_RECOVERY_WAIT_DURATION_METRIC] and
-/// [SearchRecoveryWarmingWaitService#SEARCH_RECOVERY_WARM_DURATION_METRIC], kept together so that both break down the same way.
+/// [SearchRecoveryWarmingWaitService#DURATION_METRIC] and
+/// [SearchRecoveryWarmingWaitService#WARM_DURATION_METRIC], kept together so that both break down the same way.
 ///
 /// @param outcome why the recovery stopped waiting for warming, or [SearchRecoveryWaitOutcome#NO_WAIT] if it never waited
 /// @param timeoutContext what the recovery's wait timeout was based on
 /// @param shardSizeBucket the bucket of the shard's data set size, see [#shardSizeBucket]
-record SearchRecoveryMetricAttributes(SearchRecoveryWaitOutcome outcome, TimeoutContext timeoutContext, String shardSizeBucket) {
+public record SearchRecoveryMetricAttributes(SearchRecoveryWaitOutcome outcome, TimeoutContext timeoutContext, String shardSizeBucket) {
 
-    static final String SEARCH_RECOVERY_TIMEOUT_CONTEXT_ATTRIBUTE_KEY = "es_search_recovery_timeout_context";
-    static final String SEARCH_RECOVERY_SHARD_SIZE_ATTRIBUTE_KEY = "es_shard_size";
-    static final String SEARCH_RECOVERY_METRIC_ATTRIBUTES_DESCRIPTION = "the ["
-        + SEARCH_RECOVERY_WAIT_OUTCOME_ATTRIBUTE_KEY
+    public static final String OUTCOME_ATTRIBUTE_KEY = "es_search_recovery_wait_outcome";
+    static final String TIMEOUT_CONTEXT_ATTRIBUTE_KEY = "es_search_recovery_timeout_context";
+    static final String SHARD_SIZE_ATTRIBUTE_KEY = "es_shard_size";
+    static final String METRIC_ATTRIBUTES_DESCRIPTION = "the ["
+        + OUTCOME_ATTRIBUTE_KEY
         + "] wait outcome, the ["
-        + SEARCH_RECOVERY_TIMEOUT_CONTEXT_ATTRIBUTE_KEY
+        + TIMEOUT_CONTEXT_ATTRIBUTE_KEY
         + "] timeout context and the ["
-        + SEARCH_RECOVERY_SHARD_SIZE_ATTRIBUTE_KEY
+        + SHARD_SIZE_ATTRIBUTE_KEY
         + "] shard data set size bucket";
 
     private static final long SHARD_SIZE_100MIB = ByteSizeUnit.MB.toBytes(100);
@@ -62,11 +61,11 @@ record SearchRecoveryMetricAttributes(SearchRecoveryWaitOutcome outcome, Timeout
 
     Map<String, Object> toMap() {
         return Map.of(
-            SEARCH_RECOVERY_WAIT_OUTCOME_ATTRIBUTE_KEY,
+            OUTCOME_ATTRIBUTE_KEY,
             outcome.name(),
-            SEARCH_RECOVERY_TIMEOUT_CONTEXT_ATTRIBUTE_KEY,
+            TIMEOUT_CONTEXT_ATTRIBUTE_KEY,
             timeoutContext.name(),
-            SEARCH_RECOVERY_SHARD_SIZE_ATTRIBUTE_KEY,
+            SHARD_SIZE_ATTRIBUTE_KEY,
             shardSizeBucket
         );
     }

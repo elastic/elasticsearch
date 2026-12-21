@@ -1199,7 +1199,7 @@ public class SharedBlobCacheWarmingService {
 
     /**
      * Completes {@code resumeRecoveryListener} when warming finishes, or when the timeout budget is exhausted (whichever comes first).
-     * Records {@link SearchRecoveryWarmingWaitService#SEARCH_RECOVERY_WAIT_DURATION_METRIC} with the {@link SearchRecoveryWaitOutcome}
+     * Records {@link SearchRecoveryWarmingWaitService#DURATION_METRIC} with the {@link SearchRecoveryWaitOutcome}
      * that ended the wait: warming completing ({@link SearchRecoveryWaitOutcome#WARMING_COMPLETE}), the timeout elapsing
      * ({@link SearchRecoveryWaitOutcome#TIMEOUT_NOT_EXTENDED}, or {@link SearchRecoveryWaitOutcome#TIMEOUT} if the wait was extended
      * first), or the shard being closed or its recovery cancelled. Whichever happens first wins. A warming failure that beats the

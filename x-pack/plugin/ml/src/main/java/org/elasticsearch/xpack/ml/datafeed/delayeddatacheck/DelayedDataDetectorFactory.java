@@ -7,6 +7,7 @@
 package org.elasticsearch.xpack.ml.datafeed.delayeddatacheck;
 
 import org.elasticsearch.client.internal.Client;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.xcontent.NamedXContentRegistry;
 import org.elasticsearch.xpack.core.ml.datafeed.DatafeedConfig;
@@ -112,14 +113,21 @@ public class DelayedDataDetectorFactory {
 
         private final long missingDocumentCount;
         private final Bucket bucket;
+        @Nullable
+        private final Long observedDelayMs;
 
         public static BucketWithMissingData fromMissingAndBucket(long missingDocumentCount, Bucket bucket) {
-            return new BucketWithMissingData(missingDocumentCount, bucket);
+            return new BucketWithMissingData(missingDocumentCount, bucket, null);
         }
 
-        private BucketWithMissingData(long missingDocumentCount, Bucket bucket) {
+        public static BucketWithMissingData fromMissingAndBucket(long missingDocumentCount, Bucket bucket, @Nullable Long observedDelayMs) {
+            return new BucketWithMissingData(missingDocumentCount, bucket, observedDelayMs);
+        }
+
+        private BucketWithMissingData(long missingDocumentCount, Bucket bucket, @Nullable Long observedDelayMs) {
             this.missingDocumentCount = missingDocumentCount;
             this.bucket = bucket;
+            this.observedDelayMs = observedDelayMs;
         }
 
         public long getTimeStamp() {
@@ -134,6 +142,15 @@ public class DelayedDataDetectorFactory {
             return missingDocumentCount;
         }
 
+        /**
+         * Returns the time from the bucket end to the check that last saw its event count rise,
+         * or {@code null} when no check since the detector started saw that rise.
+         */
+        @Nullable
+        public Long getObservedDelayMs() {
+            return observedDelayMs;
+        }
+
         @Override
         public boolean equals(Object other) {
             if (other == this) {
@@ -146,12 +163,14 @@ public class DelayedDataDetectorFactory {
 
             BucketWithMissingData that = (BucketWithMissingData) other;
 
-            return Objects.equals(that.bucket, bucket) && Objects.equals(that.missingDocumentCount, missingDocumentCount);
+            return Objects.equals(that.bucket, bucket)
+                && Objects.equals(that.missingDocumentCount, missingDocumentCount)
+                && Objects.equals(that.observedDelayMs, observedDelayMs);
         }
 
         @Override
         public int hashCode() {
-            return Objects.hash(bucket, missingDocumentCount);
+            return Objects.hash(bucket, missingDocumentCount, observedDelayMs);
         }
     }
 

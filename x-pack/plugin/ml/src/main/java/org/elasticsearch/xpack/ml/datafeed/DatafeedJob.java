@@ -15,7 +15,6 @@ import org.elasticsearch.action.fieldcaps.FieldCapabilitiesResponse;
 import org.elasticsearch.client.internal.Client;
 import org.elasticsearch.common.io.Streams;
 import org.elasticsearch.common.util.concurrent.ThreadContext;
-import org.elasticsearch.common.xcontent.XContentElasticsearchExtension;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.core.Tuple;
@@ -38,6 +37,8 @@ import org.elasticsearch.xpack.core.security.user.InternalUsers;
 import org.elasticsearch.xpack.ml.annotations.AnnotationPersister;
 import org.elasticsearch.xpack.ml.datafeed.delayeddatacheck.DelayedDataDetector;
 import org.elasticsearch.xpack.ml.datafeed.delayeddatacheck.DelayedDataDetectorFactory.BucketWithMissingData;
+import org.elasticsearch.xpack.ml.datafeed.delayeddatacheck.QueryDelayRecommender;
+import org.elasticsearch.xpack.ml.datafeed.delayeddatacheck.QueryDelayRecommender.Recommendation;
 import org.elasticsearch.xpack.ml.datafeed.extractor.DataExtractor;
 import org.elasticsearch.xpack.ml.datafeed.extractor.DataExtractorFactory;
 import org.elasticsearch.xpack.ml.datafeed.extractor.DataExtractorUtils;
@@ -110,6 +111,7 @@ class DatafeedJob {
     // Re-audit persistent truncation at most once per day so operators are reminded without flooding the audit log.
     private volatile long lastIncompleteChunkAuditMs = NO_INCOMPLETE_CHUNK_AUDIT;
     private volatile long consecutiveDelayedDataBuckets;
+    private final QueryDelayRecommender queryDelayRecommender = new QueryDelayRecommender();
     private volatile SearchInterval searchInterval;
     @Nullable
     private volatile DataExtractor activeDataExtractor;
@@ -404,11 +406,13 @@ class DatafeedJob {
                 // Get the end of the last bucket and make it milliseconds
                 Date endTime = new Date((lastBucket.getEpoch() + lastBucket.getBucketSpan()) * 1000);
 
-                String msg = Messages.getMessage(
-                    Messages.JOB_AUDIT_DATAFEED_MISSING_DATA,
-                    totalRecordsMissing,
-                    XContentElasticsearchExtension.DEFAULT_FORMATTER.format(lastBucket.getTimestamp().toInstant())
+                Recommendation recommendation = QueryDelayRecommender.recommend(
+                    missingDataBuckets,
+                    queryDelayMs,
+                    delayedDataDetector.getWindow(),
+                    delayedDataCheckInterval()
                 );
+                String msg = QueryDelayRecommender.message(totalRecordsMissing, recommendation, queryDelayMs);
 
                 Annotation annotation = createDelayedDataAnnotation(missingDataBuckets.get(0).getBucket().getTimestamp(), endTime, msg);
 
@@ -435,11 +439,13 @@ class DatafeedJob {
                 } else {
                     consecutiveDelayedDataBuckets = 0;
                 }
-                // to prevent audit log spam on many consecutive buckets missing data, we should throttle writing the messages
-                if (shouldWriteDelayedDataAudit()) {
+                // to prevent audit log spam on many consecutive buckets missing data, we should throttle writing the messages,
+                // but a higher recommended query_delay is always written
+                if (shouldWriteDelayedDataAudit() || queryDelayRecommender.isStepUp(recommendation, lastDataCheckTimeMs)) {
                     // Creating a warning in addition to updating/creating our annotation. This allows the issue to be plainly visible
                     // in the job list page.
                     auditor.warning(jobId, msg);
+                    queryDelayRecommender.warned(recommendation, lastDataCheckTimeMs);
                 }
 
                 if (lastDataCheckAnnotationWithId == null) {
@@ -498,7 +504,11 @@ class DatafeedJob {
      * probably not even be noticeable at such a large timescale.
      */
     private boolean checkForMissingDataTriggered() {
-        return this.currentTimeSupplier.get() > this.lastDataCheckTimeMs + Math.min(delayedDataCheckFreq, delayedDataDetector.getWindow());
+        return this.currentTimeSupplier.get() > this.lastDataCheckTimeMs + delayedDataCheckInterval();
+    }
+
+    private long delayedDataCheckInterval() {
+        return Math.min(delayedDataCheckFreq, delayedDataDetector.getWindow());
     }
 
     /**

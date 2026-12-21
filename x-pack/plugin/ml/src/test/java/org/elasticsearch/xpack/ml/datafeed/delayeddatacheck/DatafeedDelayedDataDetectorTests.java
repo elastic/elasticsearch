@@ -22,13 +22,18 @@ import org.elasticsearch.xpack.ml.datafeed.delayeddatacheck.DelayedDataDetectorF
 import org.junit.After;
 import org.junit.Before;
 
+import java.util.ArrayList;
 import java.util.Date;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.Supplier;
 
 import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.nullValue;
 
 public class DatafeedDelayedDataDetectorTests extends ESTestCase {
 
@@ -65,7 +70,8 @@ public class DatafeedDelayedDataDetectorTests extends ESTestCase {
             WINDOW_MS,
             "job",
             clientRespondingWith(List.of(unchanged, withMissing, dataRemoved)),
-            (start, end) -> currentCounts
+            (start, end) -> currentCounts,
+            () -> LATEST_FINALIZED_BUCKET_MS
         );
 
         List<BucketWithMissingData> missing = detector.detectMissingData(LATEST_FINALIZED_BUCKET_MS);
@@ -81,10 +87,100 @@ public class DatafeedDelayedDataDetectorTests extends ESTestCase {
             clientRespondingWith(List.of()),
             (start, end) -> {
                 throw new AssertionError("events must not be counted when the window is empty");
-            }
+            },
+            () -> LATEST_FINALIZED_BUCKET_MS
         );
 
         assertThat(detector.detectMissingData(LATEST_FINALIZED_BUCKET_MS + 3 * BUCKET_SPAN_MS / 4), empty());
+    }
+
+    public void testSingleLossShouldGiveAStableDelayAcrossLaterChecks() {
+        Bucket bucket = newBucket(LATEST_FINALIZED_BUCKET_MS - 2 * BUCKET_SPAN_MS, 3L);
+        long bucketEnd = bucket.getTimestamp().getTime() + BUCKET_SPAN_MS;
+        Map<Long, Long> counts = new HashMap<>(Map.of(bucket.getTimestamp().getTime(), 3L));
+        AtomicLong now = new AtomicLong(LATEST_FINALIZED_BUCKET_MS + BUCKET_SPAN_MS);
+        DatafeedDelayedDataDetector detector = detector(() -> List.of(bucket), counts, now);
+
+        assertThat(detector.detectMissingData(LATEST_FINALIZED_BUCKET_MS), empty());
+
+        counts.put(bucket.getTimestamp().getTime(), 7L);
+        now.set(LATEST_FINALIZED_BUCKET_MS + 5 * BUCKET_SPAN_MS);
+        long riseSeenAt = now.get();
+        assertThat(
+            detector.detectMissingData(LATEST_FINALIZED_BUCKET_MS),
+            equalTo(List.of(BucketWithMissingData.fromMissingAndBucket(4L, bucket, riseSeenAt - bucketEnd)))
+        );
+
+        now.set(LATEST_FINALIZED_BUCKET_MS + 9 * BUCKET_SPAN_MS);
+        assertThat(
+            detector.detectMissingData(LATEST_FINALIZED_BUCKET_MS),
+            equalTo(List.of(BucketWithMissingData.fromMissingAndBucket(4L, bucket, riseSeenAt - bucketEnd)))
+        );
+    }
+
+    public void testCountRisingTwiceShouldUseTheLaterRise() {
+        Bucket bucket = newBucket(LATEST_FINALIZED_BUCKET_MS - 2 * BUCKET_SPAN_MS, 3L);
+        long bucketEnd = bucket.getTimestamp().getTime() + BUCKET_SPAN_MS;
+        Map<Long, Long> counts = new HashMap<>(Map.of(bucket.getTimestamp().getTime(), 3L));
+        AtomicLong now = new AtomicLong(LATEST_FINALIZED_BUCKET_MS + BUCKET_SPAN_MS);
+        DatafeedDelayedDataDetector detector = detector(() -> List.of(bucket), counts, now);
+        detector.detectMissingData(LATEST_FINALIZED_BUCKET_MS);
+
+        counts.put(bucket.getTimestamp().getTime(), 5L);
+        now.set(LATEST_FINALIZED_BUCKET_MS + 3 * BUCKET_SPAN_MS);
+        detector.detectMissingData(LATEST_FINALIZED_BUCKET_MS);
+
+        counts.put(bucket.getTimestamp().getTime(), 8L);
+        now.set(LATEST_FINALIZED_BUCKET_MS + 6 * BUCKET_SPAN_MS);
+        long laterRiseSeenAt = now.get();
+        assertThat(
+            detector.detectMissingData(LATEST_FINALIZED_BUCKET_MS),
+            equalTo(List.of(BucketWithMissingData.fromMissingAndBucket(5L, bucket, laterRiseSeenAt - bucketEnd)))
+        );
+    }
+
+    public void testBucketsMissingDataOnTheFirstReadShouldHaveNoDelay() {
+        Bucket bucket = newBucket(LATEST_FINALIZED_BUCKET_MS - 2 * BUCKET_SPAN_MS, 3L);
+        Map<Long, Long> counts = new HashMap<>(Map.of(bucket.getTimestamp().getTime(), 7L));
+        AtomicLong now = new AtomicLong(LATEST_FINALIZED_BUCKET_MS + BUCKET_SPAN_MS);
+        DatafeedDelayedDataDetector detector = detector(() -> List.of(bucket), counts, now);
+
+        List<BucketWithMissingData> firstRead = detector.detectMissingData(LATEST_FINALIZED_BUCKET_MS);
+        now.set(LATEST_FINALIZED_BUCKET_MS + 5 * BUCKET_SPAN_MS);
+        List<BucketWithMissingData> secondRead = detector.detectMissingData(LATEST_FINALIZED_BUCKET_MS);
+
+        assertThat(firstRead, equalTo(List.of(BucketWithMissingData.fromMissingAndBucket(4L, bucket))));
+        assertThat(secondRead.get(0).getObservedDelayMs(), nullValue());
+        assertThat(secondRead.get(0).getMissingDocumentCount(), equalTo(4L));
+    }
+
+    public void testBucketFirstReadAfterTheFirstCheckShouldUseThatRead() {
+        Bucket older = newBucket(LATEST_FINALIZED_BUCKET_MS - 3 * BUCKET_SPAN_MS, 3L);
+        Bucket newer = newBucket(LATEST_FINALIZED_BUCKET_MS - BUCKET_SPAN_MS, 2L);
+        long newerEnd = newer.getTimestamp().getTime() + BUCKET_SPAN_MS;
+        Map<Long, Long> counts = new HashMap<>(Map.of(older.getTimestamp().getTime(), 3L, newer.getTimestamp().getTime(), 6L));
+        AtomicLong now = new AtomicLong(LATEST_FINALIZED_BUCKET_MS);
+        List<Bucket> finalized = new ArrayList<>(List.of(older));
+        DatafeedDelayedDataDetector detector = detector(() -> List.copyOf(finalized), counts, now);
+        detector.detectMissingData(LATEST_FINALIZED_BUCKET_MS);
+
+        finalized.add(newer);
+        now.set(LATEST_FINALIZED_BUCKET_MS + 4 * BUCKET_SPAN_MS);
+        assertThat(
+            detector.detectMissingData(LATEST_FINALIZED_BUCKET_MS),
+            equalTo(List.of(BucketWithMissingData.fromMissingAndBucket(4L, newer, now.get() - newerEnd)))
+        );
+    }
+
+    private DatafeedDelayedDataDetector detector(Supplier<List<Bucket>> finalizedBuckets, Map<Long, Long> counts, AtomicLong now) {
+        return new DatafeedDelayedDataDetector(
+            BUCKET_SPAN_MS,
+            WINDOW_MS,
+            "job",
+            clientRespondingWith(finalizedBuckets),
+            (start, end) -> Map.copyOf(counts),
+            now::get
+        );
     }
 
     private static Bucket newBucket(long epochMs, long eventCount) {
@@ -97,6 +193,10 @@ public class DatafeedDelayedDataDetectorTests extends ESTestCase {
      * A client that returns the given finalized buckets for the job.
      */
     private Client clientRespondingWith(List<Bucket> finalizedBuckets) {
+        return clientRespondingWith(() -> finalizedBuckets);
+    }
+
+    private Client clientRespondingWith(Supplier<List<Bucket>> finalizedBucketsSupplier) {
         return new NoOpClient(threadPool) {
             @Override
             @SuppressWarnings("unchecked")
@@ -106,6 +206,7 @@ public class DatafeedDelayedDataDetectorTests extends ESTestCase {
                 ActionListener<Response> listener
             ) {
                 if (action == GetBucketsAction.INSTANCE) {
+                    List<Bucket> finalizedBuckets = finalizedBucketsSupplier.get();
                     listener.onResponse(
                         (Response) new GetBucketsAction.Response(
                             new QueryPage<>(finalizedBuckets, finalizedBuckets.size(), Bucket.RESULTS_FIELD)

@@ -292,9 +292,12 @@ public final class Messages {
         "Datafeed auto-stopped after {0} consecutive real-time extraction failures. Last error: {1}. "
             + "Job remains open. Fix the source problem, then start the datafeed. "
             + "To change the threshold, set max_consecutive_extraction_failures on the datafeed (-1 resets it to the default).";
-    public static final String JOB_AUDIT_DATAFEED_MISSING_DATA =
-        "Datafeed has missed {0} documents due to ingest latency, latest bucket with missing data is [{1}]."
-            + " Consider increasing query_delay and investigate the cause of high latency in your ingestion process.";
+    // Keep the "Datafeed has missed {0} " prefix: the Kibana jobs health alert reads the count from the annotation text.
+    public static final String JOB_AUDIT_DATAFEED_MISSING_DATA = "Datafeed has missed {0} documents due to ingest latency."
+        + " Set query_delay to at least [{1}] (currently [{2}]) or find the cause of the delay.";
+    public static final String JOB_AUDIT_DATAFEED_MISSING_DATA_NO_RECOMMENDATION =
+        "Datafeed has missed {0} documents due to ingest latency. Find the cause of the delay or increase query_delay (currently [{1}]).";
+    public static final String JOB_AUDIT_DATAFEED_MISSING_DATA_INCREASE_CHECK_WINDOW = "Increase check_window to measure longer delays.";
     public static final String JOB_AUDIT_DATAFEED_RECOVERED = "Datafeed has recovered data extraction and analysis";
     public static final String JOB_AUDIT_DATAFEED_SKIPPED_EMPTY_GAP = "Datafeed skipped {0} empty bucket spans of {1} from {2} to {3}."
         + " The job has no results for this period."

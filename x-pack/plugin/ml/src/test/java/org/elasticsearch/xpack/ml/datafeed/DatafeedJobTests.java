@@ -27,7 +27,6 @@ import org.elasticsearch.common.bytes.BytesArray;
 import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.concurrent.ThreadContext;
-import org.elasticsearch.common.xcontent.XContentElasticsearchExtension;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.index.shard.ShardId;
 import org.elasticsearch.rest.RestStatus;
@@ -427,11 +426,9 @@ public class DatafeedJobTests extends ESTestCase {
         when(dataExtractorFactory.newExtractor(anyLong(), anyLong())).thenReturn(dataExtractor);
         datafeedJob.runRealtime();
 
-        String msg = Messages.getMessage(
-            Messages.JOB_AUDIT_DATAFEED_MISSING_DATA,
-            10,
-            XContentElasticsearchExtension.DEFAULT_FORMATTER.format(Instant.ofEpochMilli(2000))
-        );
+        String msg = "Datafeed has missed 10 documents due to ingest latency. "
+            + "Find the cause of the delay or increase query_delay (currently [1s]).";
+        verify(auditor).warning(jobId, msg);
 
         long annotationCreateTime = currentTime;
         {  // What we expect the created annotation to be indexed as
@@ -478,11 +475,8 @@ public class DatafeedJobTests extends ESTestCase {
         when(dataExtractorFactory.newExtractor(anyLong(), anyLong())).thenReturn(dataExtractor);
         datafeedJob.runRealtime();
 
-        msg = Messages.getMessage(
-            Messages.JOB_AUDIT_DATAFEED_MISSING_DATA,
-            15,
-            XContentElasticsearchExtension.DEFAULT_FORMATTER.format(Instant.ofEpochMilli(6000))
-        );
+        msg = "Datafeed has missed 15 documents due to ingest latency. "
+            + "Find the cause of the delay or increase query_delay (currently [1s]).";
 
         long annotationUpdateTime = currentTime;
         {  // What we expect the updated annotation to be indexed as
@@ -524,6 +518,72 @@ public class DatafeedJobTests extends ESTestCase {
 
         // We should not get 3 index requests for the annotations
         verify(client, atMost(2)).index(any());
+    }
+
+    public void testRealtimeRunShouldWarnAgainWhenTheRecommendedQueryDelayStepsUp() throws Exception {
+        flushJobResponse = new FlushJobAction.Response(true, Instant.ofEpochMilli(2000));
+        when(flushJobFuture.actionGet()).thenReturn(flushJobResponse);
+        when(client.execute(same(FlushJobAction.INSTANCE), flushJobRequests.capture())).thenReturn(flushJobFuture);
+        Bucket bucket = mock(Bucket.class);
+        when(bucket.getTimestamp()).thenReturn(new Date(2000));
+        when(bucket.getEpoch()).thenReturn(2L);
+        when(bucket.getBucketSpan()).thenReturn(4L);
+        currentTime = DELAYED_DATA_FREQ_HALF;
+        DatafeedJob datafeedJob = createDatafeedJob(100, 1000, 1000, -1, false, DELAYED_DATA_FREQ);
+
+        // The first three checks are written by the consecutive bucket throttle
+        for (int missing = 1; missing <= 3; missing++) {
+            runDelayedDataCheck(datafeedJob, bucket, missing, MINUTE_MS * 4);
+        }
+        // The fourth check is throttled, a value in the same step is not written
+        runDelayedDataCheck(datafeedJob, bucket, 4, MINUTE_MS * 5);
+        // The fifth check steps the value up from 5m to 10m, so it is written
+        runDelayedDataCheck(datafeedJob, bucket, 5, MINUTE_MS * 6);
+        // The sixth check drops the value, so it is not written
+        runDelayedDataCheck(datafeedJob, bucket, 6, MINUTE_MS * 2);
+
+        String expectedPrefix = "Datafeed has missed ";
+        verify(auditor).warning(
+            jobId,
+            expectedPrefix
+                + "3 documents due to ingest latency. "
+                + "Set query_delay to at least [5m] (currently [1s]) or find the cause of the delay."
+        );
+        verify(auditor, never()).warning(
+            jobId,
+            expectedPrefix
+                + "4 documents due to ingest latency. "
+                + "Set query_delay to at least [5m] (currently [1s]) or find the cause of the delay."
+        );
+        verify(auditor).warning(
+            jobId,
+            expectedPrefix
+                + "5 documents due to ingest latency. "
+                + "Set query_delay to at least [10m] (currently [1s]) or find the cause of the delay."
+        );
+        verify(auditor, never()).warning(
+            jobId,
+            expectedPrefix
+                + "6 documents due to ingest latency. "
+                + "Set query_delay to at least [2m] (currently [1s]) or find the cause of the delay."
+        );
+    }
+
+    private void runDelayedDataCheck(DatafeedJob datafeedJob, Bucket bucket, long missing, long observedDelayMs) throws Exception {
+        when(delayedDataDetector.detectMissingData(2000)).thenReturn(
+            List.of(BucketWithMissingData.fromMissingAndBucket(missing, bucket, observedDelayMs))
+        );
+        currentTime = currentTime + DELAYED_DATA_WINDOW + 1;
+        when(dataExtractor.hasNext()).thenReturn(true).thenReturn(false);
+        when(dataExtractor.next()).thenReturn(
+            new DataExtractor.DataResult(
+                new SearchInterval(1000L, 2000L),
+                Optional.of(new ByteArrayInputStream("content".getBytes(StandardCharsets.UTF_8))),
+                List.of()
+            )
+        );
+        when(dataExtractorFactory.newExtractor(anyLong(), anyLong())).thenReturn(dataExtractor);
+        datafeedJob.runRealtime();
     }
 
     public void testEmptyDataCountGivenlookback() {

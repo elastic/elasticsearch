@@ -14,17 +14,23 @@ import org.elasticsearch.xpack.core.ml.job.results.Bucket;
 import org.elasticsearch.xpack.core.ml.utils.Intervals;
 import org.elasticsearch.xpack.ml.datafeed.delayeddatacheck.DelayedDataDetectorFactory.BucketWithMissingData;
 
+import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
-import java.util.stream.Collectors;
+import java.util.function.LongSupplier;
 
 import static org.elasticsearch.xpack.core.ClientHelper.ML_ORIGIN;
 
 /**
  * Compares the job's finalized bucket event counts over a given window with the counts that a {@link BucketEventCounter}
  * reports for the datafeed source now, to determine if any data is missing.
+ * <p>
+ * The detector keeps, in memory only, the last count read for each bucket and the time of the read that last saw the count rise.
+ * The first check after a start reads the whole window to build this history. A bucket that already misses data at that first
+ * read has no rise time, because the rise could have happened at any time before.
  */
 public class DatafeedDelayedDataDetector implements DelayedDataDetector {
 
@@ -33,13 +39,37 @@ public class DatafeedDelayedDataDetector implements DelayedDataDetector {
     private final String jobId;
     private final Client client;
     private final BucketEventCounter bucketEventCounter;
+    private final LongSupplier currentTimeMillis;
+    // Bucket start in epoch milliseconds to the read history of that bucket. Only the datafeed job thread runs the check.
+    private final Map<Long, BucketReadHistory> history = new HashMap<>();
+    private boolean firstCheckDone;
+
+    /**
+     * The read history of one bucket.
+     * @param lastCount the event count at the last read
+     * @param lastReadTimeMs the time of the last read
+     * @param riseTimeMs the time of the read that last saw the count rise, or {@code null} if no read saw a rise
+     */
+    record BucketReadHistory(long lastCount, long lastReadTimeMs, Long riseTimeMs) {}
 
     DatafeedDelayedDataDetector(long bucketSpan, long window, String jobId, Client client, BucketEventCounter bucketEventCounter) {
+        this(bucketSpan, window, jobId, client, bucketEventCounter, System::currentTimeMillis);
+    }
+
+    DatafeedDelayedDataDetector(
+        long bucketSpan,
+        long window,
+        String jobId,
+        Client client,
+        BucketEventCounter bucketEventCounter,
+        LongSupplier currentTimeMillis
+    ) {
         this.bucketSpan = bucketSpan;
         this.window = window;
         this.jobId = jobId;
         this.client = client;
         this.bucketEventCounter = Objects.requireNonNull(bucketEventCounter);
+        this.currentTimeMillis = Objects.requireNonNull(currentTimeMillis);
     }
 
     // visible for testing
@@ -49,7 +79,8 @@ public class DatafeedDelayedDataDetector implements DelayedDataDetector {
 
     /**
      * Returns finalized buckets in {@code [latestFinalizedBucketMs - window, latestFinalizedBucketMs)} whose current event count
-     * exceeds their finalized event count. Blocks; run it on an appropriate thread pool.
+     * exceeds their finalized event count. Each result carries the delay from the bucket end to the read that last saw its count
+     * rise, if known. Blocks; run it on an appropriate thread pool.
      */
     @Override
     public List<BucketWithMissingData> detectMissingData(long latestFinalizedBucketMs) {
@@ -62,12 +93,40 @@ public class DatafeedDelayedDataDetector implements DelayedDataDetector {
 
         List<Bucket> finalizedBuckets = checkBucketEvents(start, end);
         Map<Long, Long> currentCounts = bucketEventCounter.currentBucketEventCounts(start, end);
-        return finalizedBuckets.stream()
+        long readTimeMs = currentTimeMillis.getAsLong();
+        history.keySet().removeIf(bucketStartMs -> bucketStartMs < start);
+
+        List<BucketWithMissingData> missingData = new ArrayList<>();
+        for (Bucket bucket : finalizedBuckets) {
+            long missing = calculateMissing(currentCounts, bucket);
+            BucketReadHistory read = updateHistory(bucket, currentCounts, missing, readTimeMs);
             // We only care about the situation when data is added to the indices
             // Older data could have been removed from the indices, and should not be considered "missing data"
-            .filter(bucket -> calculateMissing(currentCounts, bucket) > 0)
-            .map(bucket -> BucketWithMissingData.fromMissingAndBucket(calculateMissing(currentCounts, bucket), bucket))
-            .collect(Collectors.toList());
+            if (missing > 0) {
+                long bucketEndMs = bucket.getEpoch() * 1000 + bucketSpan;
+                Long observedDelayMs = read.riseTimeMs() == null ? null : read.riseTimeMs() - bucketEndMs;
+                missingData.add(BucketWithMissingData.fromMissingAndBucket(missing, bucket, observedDelayMs));
+            }
+        }
+        firstCheckDone = true;
+        return missingData;
+    }
+
+    private BucketReadHistory updateHistory(Bucket bucket, Map<Long, Long> currentCounts, long missing, long readTimeMs) {
+        long bucketStartMs = bucket.getEpoch() * 1000;
+        long count = currentCounts.getOrDefault(bucketStartMs, 0L);
+        BucketReadHistory previous = history.get(bucketStartMs);
+        Long riseTimeMs;
+        if (previous == null) {
+            // The datafeed read this bucket with its finalized count. A bucket that is new since the last check and has more events
+            // now got them before this read. At the first check the rise time is unknown.
+            riseTimeMs = firstCheckDone && missing > 0 ? readTimeMs : null;
+        } else {
+            riseTimeMs = count > previous.lastCount() ? Long.valueOf(readTimeMs) : previous.riseTimeMs();
+        }
+        BucketReadHistory read = new BucketReadHistory(count, readTimeMs, riseTimeMs);
+        history.put(bucketStartMs, read);
+        return read;
     }
 
     @Override

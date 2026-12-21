@@ -1254,19 +1254,39 @@ public class S3StorageProvider implements StorageProvider {
         return null;
     }
 
-    private static final Pattern AWS_REGION_IN_HOST = Pattern.compile(
-        "(?:^|[.-])((?:us-gov|us|eu|ap|sa|ca|me|af|il|mx|cn)-[a-z]+-\\d+)(?:[.-]|$)"
-    );
+    private static final String AWS_REGION_REGEX = "(?:us-gov|us|eu|ap|sa|ca|me|af|il|mx|cn)-[a-z]+-\\d+";
+    private static final Pattern AWS_REGION_LABEL = Pattern.compile(AWS_REGION_REGEX);
+    private static final Pattern AWS_REGION_IN_S3_LABEL = Pattern.compile("(?:^|-)(" + AWS_REGION_REGEX + ")(?:$|-)");
 
-    /** The AWS region named in an AWS S3 endpoint host, such as {@code cn-north-1}, or {@code null} when there is none. */
+    /**
+     * The AWS region named in an AWS S3 endpoint host, such as {@code cn-north-1}, or {@code null} when there is none. Only the
+     * service part of the host is read, from the last {@code s3} or {@code s3-*} label onward: a bucket name in a
+     * virtual-hosted endpoint (such as {@code logs-cn-north-1.s3.us-east-1.amazonaws.com}) must not be taken for the region.
+     */
     @Nullable
     static String regionFromAwsEndpoint(@Nullable String endpoint) {
         String host = endpoint == null ? null : awsS3Host(endpoint);
         if (host == null) {
             return null;
         }
-        var matcher = AWS_REGION_IN_HOST.matcher(host);
-        return matcher.find() ? matcher.group(1) : null;
+        String[] labels = host.split("\\.");
+        int service = -1;
+        for (int i = 0; i < labels.length; i++) {
+            if (labels[i].equals("s3") || labels[i].startsWith("s3-")) {
+                service = i;
+            }
+        }
+        // Legacy "s3-us-west-2" and "s3-fips-us-gov-west-1" carry the region inside the service label itself.
+        var inService = AWS_REGION_IN_S3_LABEL.matcher(labels[service]);
+        if (inService.find()) {
+            return inService.group(1);
+        }
+        for (int i = service + 1; i < labels.length; i++) {
+            if (AWS_REGION_LABEL.matcher(labels[i]).matches()) {
+                return labels[i];
+            }
+        }
+        return null;
     }
 
     static StsClient buildStsClient(

@@ -341,6 +341,10 @@ public class S3StorageProviderFailureTests extends ESTestCase {
         assertEquals("us-gov-west-1", S3StorageProvider.regionFromAwsEndpoint("https://s3-fips.dualstack.us-gov-west-1.amazonaws.com"));
         assertEquals("eu-west-1", S3StorageProvider.regionFromAwsEndpoint("https://bucket.vpce-0123-abcd.s3.eu-west-1.vpce.amazonaws.com"));
         assertEquals("us-west-2", S3StorageProvider.regionFromAwsEndpoint("https://s3-us-west-2.amazonaws.com"));
+        // A region-shaped bucket name must not be taken for the endpoint's region.
+        assertEquals("us-east-1", S3StorageProvider.regionFromAwsEndpoint("https://logs-cn-north-1.s3.us-east-1.amazonaws.com"));
+        assertEquals("eu-west-1", S3StorageProvider.regionFromAwsEndpoint("https://logs-cn-north-1.s3-eu-west-1.amazonaws.com"));
+        assertNull("global endpoint names no region", S3StorageProvider.regionFromAwsEndpoint("https://logs-cn-north-1.s3.amazonaws.com"));
         assertNull("global endpoint names no region", S3StorageProvider.regionFromAwsEndpoint("https://s3.amazonaws.com"));
         assertNull("not an S3 host", S3StorageProvider.regionFromAwsEndpoint("http://ec2-198-51-100-1.compute-1.amazonaws.com:9000"));
         assertNull("not an AWS host", S3StorageProvider.regionFromAwsEndpoint("https://s3.eu-west-1.example.com"));

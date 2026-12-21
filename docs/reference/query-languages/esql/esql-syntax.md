@@ -134,7 +134,10 @@ Triple-quoted strings are raw: backslashes are not interpreted as escapes, so `\
 
 {applies_to}`stack: ga 9.7+` {applies_to}`serverless: ga` They can span several lines, and the line breaks become part of the string. This is convenient for multi-line patterns, scripts or prompts.
 
-
+```esql
+ROW pattern = """first line
+second line"""
+```
 
 #### Numerical literals [esql-numeric-literals]
 

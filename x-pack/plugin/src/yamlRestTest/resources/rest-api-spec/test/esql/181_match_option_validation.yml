@@ -1,0 +1,65 @@
+---
+setup:
+  - requires:
+      capabilities:
+        - method: POST
+          path: /_query
+          parameters: [ method, path, parameters, capabilities ]
+          capabilities: [ fn_match_runtime_options ]
+      reason: "Runtime MATCH accepts options"
+      test_runner_features: [ capabilities, allowed_warnings_regex ]
+  - do:
+      indices.create:
+        index: logs
+        body:
+          mappings:
+            properties:
+              content:
+                type: text
+  - do:
+      bulk:
+        index: logs
+        refresh: true
+        body:
+          - { "index": { } }
+          - { "content": "a brown fox" }
+
+---
+# fuzzy_rewrite does nothing without fuzziness, so this runtime match takes the token-stream path.
+"bad fuzzy_rewrite fails on a runtime text expression":
+  - do:
+      catch: bad_request
+      allowed_warnings_regex:
+        - "No limit defined, adding default limit of \\[.*\\]"
+      esql.query:
+        body:
+          query: 'FROM logs | WHERE match(to_text(concat(content, " x")), "fox", {"fuzzy_rewrite": "constant_scor"})'
+
+  - match: { status: 400 }
+  - match: { error.reason: "/.*Failed.to.parse.rewrite_method.\\[constant_scor\\].*/" }
+
+---
+# With fuzziness the runtime match takes the Lucene-query path.
+"bad fuzzy_rewrite with fuzziness fails on a runtime text expression":
+  - do:
+      catch: bad_request
+      allowed_warnings_regex:
+        - "No limit defined, adding default limit of \\[.*\\]"
+      esql.query:
+        body:
+          query: 'FROM logs | WHERE match(to_text(concat(content, " x")), "fox", {"fuzziness": 1, "fuzzy_rewrite": "constant_scor"})'
+
+  - match: { status: 400 }
+  - match: { error.reason: "/.*Failed.to.parse.rewrite_method.\\[constant_scor\\].*/" }
+
+---
+"good fuzzy_rewrite still works on a runtime text expression":
+  - do:
+      allowed_warnings_regex:
+        - "No limit defined, adding default limit of \\[.*\\]"
+      esql.query:
+        body:
+          query: 'FROM logs | WHERE match(to_text(concat(content, " x")), "fox", {"fuzzy_rewrite": "constant_score"}) | KEEP content'
+
+  - length: { values: 1 }
+  - match: { values.0.0: "a brown fox" }

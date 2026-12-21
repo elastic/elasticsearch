@@ -22,9 +22,6 @@ import org.elasticsearch.xcontent.Text;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
-import java.lang.foreign.MemorySegment;
-import java.lang.foreign.ValueLayout;
-import java.nio.ByteOrder;
 import java.util.function.IntConsumer;
 
 /**
@@ -38,8 +35,6 @@ import java.util.function.IntConsumer;
  * between the two layouts.
  */
 final class EscfFloatColumn extends EscfColumn {
-
-    private static final ValueLayout.OfFloat LE_FLOAT = ValueLayout.JAVA_FLOAT_UNALIGNED.withOrder(ByteOrder.LITTLE_ENDIAN);
 
     private final BytesReference data;
 
@@ -112,6 +107,11 @@ final class EscfFloatColumn extends EscfColumn {
             return data.getIntLE(current() * Float.BYTES);
         }
 
+        /** Reads the values of the {@code dst.length} rows from the current one on, staying on the current row. */
+        void readFloats(float[] dst) {
+            data.readFloatsLE(current() * Float.BYTES, dst);
+        }
+
         @Override
         public float floatValue() {
             return Float.intBitsToFloat(rawBits());
@@ -131,48 +131,6 @@ final class EscfFloatColumn extends EscfColumn {
         @Override
         int sizeOfPresent() {
             return Float.BYTES;
-        }
-    }
-
-    /**
-     * Reads the values of rows {@code [from, from + dst.length)} into {@code dst}, chunk by chunk rather than one random access
-     * per row. A chunk need not hold whole slots, since a column parsed from serialized bytes starts wherever its payload does.
-     * This is the shard's per-vector read, so it keeps its own loop rather than going through {@link #forEachRawBits}.
-     */
-    void readFloats(int from, float[] dst) {
-        int i = 0;
-        // the bytes of a slot that straddles two chunks, gathered little-endian
-        int partialBits = 0;
-        int partialBytes = 0;
-        try {
-            BytesRefIterator chunks = data.slice(from * Float.BYTES, dst.length * Float.BYTES).iterator();
-            BytesRef chunk;
-            while ((chunk = chunks.next()) != null) {
-                int off = chunk.offset;
-                final int end = chunk.offset + chunk.length;
-                while (partialBytes > 0 && off < end) {
-                    partialBits |= (chunk.bytes[off++] & 0xFF) << (8 * partialBytes);
-                    if (++partialBytes == Float.BYTES) {
-                        dst[i++] = Float.intBitsToFloat(partialBits);
-                        partialBits = 0;
-                        partialBytes = 0;
-                    }
-                }
-                // the whole slots of the chunk in one bulk copy, a plain memory copy on little-endian machines
-                final int whole = (end - off) / Float.BYTES;
-                MemorySegment.copy(MemorySegment.ofArray(chunk.bytes), LE_FLOAT, off, dst, i, whole);
-                i += whole;
-                off += whole * Float.BYTES;
-                while (off < end) {
-                    partialBits |= (chunk.bytes[off++] & 0xFF) << (8 * partialBytes);
-                    partialBytes++;
-                }
-            }
-        } catch (IOException e) {
-            throw new UncheckedIOException(e);
-        }
-        if (i != dst.length || partialBytes != 0) {
-            throw new IllegalStateException("read [" + i + "] floats but expected [" + dst.length + "]");
         }
     }
 

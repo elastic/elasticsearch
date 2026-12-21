@@ -81,6 +81,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
 import java.util.function.Predicate;
+import java.util.function.Supplier;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
@@ -684,8 +685,11 @@ public final class NodeEnvironment implements Closeable {
             }
 
             @Override
-            public void setDetails(String details) {
-                shardLock.setDetails(details);
+            public void setDetails(Supplier<String> details) {
+                // once this instance is closed the shared lock may be held by another instance, whose details must not be overwritten
+                if (isClosed() == false) {
+                    shardLock.setDetails(details);
+                }
             }
         };
     }
@@ -745,12 +749,12 @@ public final class NodeEnvironment implements Closeable {
         private final Semaphore mutex = new Semaphore(1);
         private int waitCount = 1; // guarded by shardLocks
         private final ShardId shardId;
-        private volatile Tuple<Long, String> lockDetails;
+        private volatile Tuple<Long, Supplier<String>> lockDetails;
 
         InternalShardLock(final ShardId shardId, final String details) {
             this.shardId = shardId;
             mutex.acquireUninterruptibly();
-            lockDetails = Tuple.tuple(System.nanoTime(), details);
+            lockDetails = Tuple.tuple(System.nanoTime(), () -> details);
         }
 
         private void release() {
@@ -781,9 +785,9 @@ public final class NodeEnvironment implements Closeable {
         void acquire(long timeoutInMillis, final String details) throws ShardLockObtainFailedException {
             try {
                 if (mutex.tryAcquire(timeoutInMillis, TimeUnit.MILLISECONDS)) {
-                    setDetails(details);
+                    setDetails(() -> details);
                 } else {
-                    final Tuple<Long, String> lockDetails = this.lockDetails; // single volatile read
+                    final Tuple<Long, Supplier<String>> lockDetails = this.lockDetails; // single volatile read
                     final var stateAge = TimeValue.timeValueNanos(System.nanoTime() - lockDetails.v1());
                     final var message = format(
                         """
@@ -791,7 +795,7 @@ public final class NodeEnvironment implements Closeable {
                             this shard lock is still held by a different instance of the shard and has been in state [%s] for [%s/%dms]""",
                         details,
                         timeoutInMillis,
-                        lockDetails.v2(),
+                        lockDetails.v2().get(),
                         stateAge,
                         stateAge.millis()
                     );
@@ -804,7 +808,7 @@ public final class NodeEnvironment implements Closeable {
             }
         }
 
-        public void setDetails(String details) {
+        public void setDetails(Supplier<String> details) {
             lockDetails = Tuple.tuple(System.nanoTime(), details);
         }
     }

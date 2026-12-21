@@ -36,7 +36,7 @@ public class BytesReferenceCursorTests extends ESTestCase {
         int position = 0;
         for (int i = 0; i < 200; i++) {
             position = rarely() ? randomIntBetween(0, ref.length() - 8) : Math.min(position + randomIntBetween(0, 9), ref.length() - 8);
-            switch (randomIntBetween(0, 2)) {
+            switch (randomIntBetween(0, 3)) {
                 case 0 -> assertThat(cursor.getIntLE(position), equalTo(ref.getIntLE(position)));
                 case 1 -> assertThat(cursor.getLongLE(position), equalTo(ref.getLongLE(position)));
                 case 2 -> {
@@ -45,6 +45,14 @@ public class BytesReferenceCursorTests extends ESTestCase {
                     final BytesRef read = cursor.bytesRef(position, count, scratch);
                     assertThat(read, sameInstance(scratch));
                     assertThat(read, equalTo(ref.slice(position, count).toBytesRef()));
+                }
+                case 3 -> {
+                    final float[] floats = new float[randomIntBetween(0, (ref.length() - position) / Float.BYTES)];
+                    cursor.readFloatsLE(position, floats);
+                    for (int f = 0; f < floats.length; f++) {
+                        final int bits = ref.getIntLE(position + f * Float.BYTES);
+                        assertThat("float " + f, Float.floatToRawIntBits(floats[f]), equalTo(bits));
+                    }
                 }
                 default -> throw new AssertionError();
             }

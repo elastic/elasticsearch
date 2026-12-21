@@ -8056,7 +8056,10 @@ public class CsvFormatReader implements SegmentableFormatReader {
             final byte quoteByte = (byte) options.quoteChar();
             final int quoteInt = quoteByte & 0xFF;
             final byte escByte = (byte) options.escapeChar();
+            final long quoteB = CsvSwar.broadcast(quoteByte);
+            final long escB = CsvSwar.broadcast(escByte);
             final boolean escapeAware = options.escaping();
+            final boolean bytesBoundCap = (to - from) <= maxFieldChars;
             final int stopAfter = directStopAfterFieldIndex;
             final int knownTotal = directKnownTotalFields;
 
@@ -8075,19 +8078,53 @@ public class CsvFormatReader implements SegmentableFormatReader {
                 int next;
                 boolean lastField;
                 if (p < to && (buf[p] & 0xFF) == quoteInt) {
-                    BytesRef value = projected ? resetQuotedByteRef(bufIdx) : null;
-                    long qr = CsvTokenizerKernel.decodeQuotedBody(buf, p + 1, to, quoteByte, escByte, escapeAware, value);
-                    if (qr == CsvTokenizerKernel.UNCLOSED_QUOTED_FIELD) {
-                        throw MalformedRowException.unclosedQuotedField(
-                            directRawLine(),
-                            CsvTokenizerKernel.countUtf16Chars(buf, from, p, -1)
-                        );
+                    int cleanLen = -1;
+                    BytesRef value = null;
+                    int r;
+                    if (projected || bytesBoundCap) {
+                        long sr = CsvTokenizerKernel.scanQuotedBody(buf, p + 1, to, quoteByte, escByte, escapeAware, quoteB, escB);
+                        if (sr == CsvTokenizerKernel.UNCLOSED_QUOTED_FIELD) {
+                            throw MalformedRowException.unclosedQuotedField(
+                                directRawLine(),
+                                CsvTokenizerKernel.countUtf16Chars(buf, from, p, -1)
+                            );
+                        }
+                        int endPos = CsvTokenizerKernel.quotedBodyEndPos(sr);
+                        if (projected == false) {
+                            r = endPos;
+                        } else if ((sr & CsvTokenizerKernel.QUOTED_DIRTY) == 0) {
+                            int start = p + 1;
+                            cleanLen = endPos - 1 - start;
+                            if (cleanLen > maxFieldChars) {
+                                int charLen = CsvTokenizerKernel.countUtf16Chars(buf, start, start + cleanLen, maxFieldChars);
+                                if (charLen > maxFieldChars) {
+                                    return rejectFieldTooLarge(charLen);
+                                }
+                            }
+                            r = endPos;
+                        } else {
+                            value = resetQuotedByteRef(bufIdx);
+                            long qr = CsvTokenizerKernel.decodeQuotedBody(buf, p + 1, to, quoteByte, escByte, escapeAware, value);
+                            int decodedLen = CsvTokenizerKernel.quotedBodyDecodedLen(qr);
+                            if (decodedLen > maxFieldChars) {
+                                return rejectFieldTooLarge(decodedLen);
+                            }
+                            r = CsvTokenizerKernel.quotedBodyEndPos(qr);
+                        }
+                    } else {
+                        long qr = CsvTokenizerKernel.decodeQuotedBody(buf, p + 1, to, quoteByte, escByte, escapeAware, null);
+                        if (qr == CsvTokenizerKernel.UNCLOSED_QUOTED_FIELD) {
+                            throw MalformedRowException.unclosedQuotedField(
+                                directRawLine(),
+                                CsvTokenizerKernel.countUtf16Chars(buf, from, p, -1)
+                            );
+                        }
+                        int decodedLen = CsvTokenizerKernel.quotedBodyDecodedLen(qr);
+                        if (decodedLen > maxFieldChars) {
+                            return rejectFieldTooLarge(decodedLen);
+                        }
+                        r = CsvTokenizerKernel.quotedBodyEndPos(qr);
                     }
-                    int decodedLen = CsvTokenizerKernel.quotedBodyDecodedLen(qr);
-                    if (decodedLen > maxFieldChars) {
-                        return rejectFieldTooLarge(decodedLen);
-                    }
-                    int r = CsvTokenizerKernel.quotedBodyEndPos(qr);
                     while (r < to && (buf[r] & 0xFF) <= ' ' && (buf[r] & 0xFF) != delimInt) {
                         r++;
                     }
@@ -8096,7 +8133,26 @@ public class CsvFormatReader implements SegmentableFormatReader {
                         return false;
                     }
                     if (projected) {
-                        if (value.length == 0) {
+                        if (cleanLen >= 0) {
+                            int start = p + 1;
+                            if (cleanLen == 0) {
+                                stagePresentEmptyValue(bufIdx, dt);
+                            } else if (dt == DataType.KEYWORD || dt == DataType.TEXT) {
+                                if (hasCustomNullValue
+                                    && cleanLen == nullValueUtf8.length
+                                    && regionEqualsBytes(buf, start, nullValueUtf8)) {
+                                    stageNullValue(bufIdx);
+                                } else {
+                                    stageRefValue(bufIdx, byteSliceRef(bufIdx, buf, start, cleanLen));
+                                }
+                            } else if (emitConvertedStageField(
+                                new String(buf, start, cleanLen, StandardCharsets.UTF_8),
+                                bufIdx,
+                                dt
+                            ) == false) {
+                                return false;
+                            }
+                        } else if (value.length == 0) {
                             stagePresentEmptyValue(bufIdx, dt);
                         } else if (dt == DataType.KEYWORD || dt == DataType.TEXT) {
                             if (hasCustomNullValue

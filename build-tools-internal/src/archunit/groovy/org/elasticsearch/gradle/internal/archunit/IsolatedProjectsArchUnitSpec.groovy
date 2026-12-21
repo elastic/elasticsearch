@@ -60,18 +60,7 @@ class IsolatedProjectsArchUnitSpec extends AbstractArchUnitSpec {
 
     private static final Set<String> KNOWN_EVALUATION_DEPENDS_ON = [] as Set
 
-    private static final Set<String> KNOWN_GET_BUILD_DIR = [
-        "org.elasticsearch.gradle.internal.ElasticsearchJavaPlugin",
-        "org.elasticsearch.gradle.internal.ElasticsearchTestBasePlugin",
-        "org.elasticsearch.gradle.internal.InternalDistributionArchiveCheckPlugin",
-        "org.elasticsearch.gradle.internal.InternalDistributionArchiveSetupPlugin",
-        "org.elasticsearch.gradle.internal.InternalDistributionBwcSetupPlugin",
-        "org.elasticsearch.gradle.internal.precommit.CheckstylePrecommitPlugin",
-        "org.elasticsearch.gradle.internal.precommit.ThirdPartyAuditPrecommitPlugin",
-        "org.elasticsearch.gradle.internal.precommit.ValidateRestSpecPlugin",
-        "org.elasticsearch.gradle.internal.release.ReleaseToolsPlugin",
-        "org.elasticsearch.gradle.internal.test.TestWithDependenciesPlugin",
-    ] as Set
+    private static final Set<String> KNOWN_GET_BUILD_DIR = [] as Set
 
     private static final Set<String> KNOWN_GET_PARENT = [
         "org.elasticsearch.gradle.internal.InternalDistributionArchiveCheckPlugin",

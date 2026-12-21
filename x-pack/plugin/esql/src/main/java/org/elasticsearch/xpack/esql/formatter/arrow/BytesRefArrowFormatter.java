@@ -338,12 +338,7 @@ class BytesRefArrowFormatter extends BlockArrowFormatter {
                             if (bytes.length == 0) {
                                 builder.appendNull();
                             } else {
-                                BytesRef converted = valueConverter.apply(bytes, scratch);
-                                if (converted == null) {
-                                    builder.appendNull();
-                                } else {
-                                    builder.appendBytesRef(converted);
-                                }
+                                builder.appendBytesRef(valueConverter.apply(bytes, scratch));
                             }
                         } else {
                             convertAndAppend(builder, block, start, scratch);
@@ -375,15 +370,11 @@ class BytesRefArrowFormatter extends BlockArrowFormatter {
                 if (bytes.length == 0) {
                     continue;
                 }
-                BytesRef converted = valueConverter.apply(bytes, scratch);
-                if (converted == null) {
-                    continue;
-                }
                 if (opened == false) {
                     builder.beginPositionEntry();
                     opened = true;
                 }
-                builder.appendBytesRef(converted);
+                builder.appendBytesRef(valueConverter.apply(bytes, scratch));
             }
             if (opened) {
                 builder.endPositionEntry();
@@ -406,11 +397,7 @@ class BytesRefArrowFormatter extends BlockArrowFormatter {
             if (bytes.length != 0) {
                 bytes = valueConverter.apply(bytes, scratch);
             }
-            if (bytes == null) {
-                builder.appendNull();
-            } else {
-                builder.appendBytesRef(bytes);
-            }
+            builder.appendBytesRef(bytes);
         }
     }
 

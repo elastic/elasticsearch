@@ -9,7 +9,6 @@ package org.elasticsearch.xpack.esql.action;
 
 import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.common.bytes.BytesArray;
-import org.elasticsearch.common.compress.NotXContentException;
 import org.elasticsearch.common.xcontent.XContentHelper;
 import org.elasticsearch.compute.data.AggregateMetricDoubleBlock;
 import org.elasticsearch.compute.data.Block;
@@ -270,13 +269,7 @@ public abstract class PositionToXContent {
                     if (sourceType == null) {
                         // Not recognisable as xcontent, e.g. a compressed _source. Leave it to the general-purpose parser
                         // factory.
-                        try {
-                            return copyStructure(builder, bytes);
-                        } catch (NotXContentException e) {
-                            // Neither: e.g. YAML stored without its leading "---". An exception here would reach the response after
-                            // it has started, and the client would get neither a result nor an error, so this is a null.
-                            return builder.nullValue();
-                        }
+                        return copyStructure(builder, bytes);
                     }
                     /*
                      * _source is already serialised, so copy its bytes into the response instead of parsing and

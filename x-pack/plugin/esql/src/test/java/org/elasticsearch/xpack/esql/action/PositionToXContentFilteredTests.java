@@ -36,15 +36,8 @@ public class PositionToXContentFilteredTests extends ESTestCase {
 
     private static final ZoneId ZONE = ZoneId.of("UTC");
 
-    /**
-     * Bytes that are detected as JSON but are not a document, so that a {@code _source} value from them is parsed, and fails. Bytes of
-     * no detectable format are a null instead (see {@link #testASourceOfNoDetectableFormatIsNull}).
-     */
-    private static final BytesRef BROKEN_JSON = new BytesRef("{{{{");
-
     private static PositionToXContent unrenderable(DataType type) {
-        BytesRef bytes = type == DataType.SOURCE ? BROKEN_JSON : NOT_A_DOCUMENT;
-        Block block = TestBlockFactory.getNonBreakingInstance().newConstantBytesRefBlockWith(bytes, 1);
+        Block block = TestBlockFactory.getNonBreakingInstance().newConstantBytesRefBlockWith(NOT_A_DOCUMENT, 1);
         return PositionToXContent.positionToXContent(new ColumnInfoImpl("c", type, null), block, ZONE, new BytesRef());
     }
 
@@ -65,39 +58,16 @@ public class PositionToXContentFilteredTests extends ESTestCase {
         assertThat(valuesOf(unrenderable(DataType.FLATTENED), Set.of(), Set.of("values")), equalTo("{\"columns\":[\"c\"]}"));
     }
 
-    /**
-     * A {@code _source} of no detectable format, e.g. YAML stored without its leading {@code ---}, is a null. If it threw, it would
-     * do so while the response is written, after it has started, and the client would get neither a result nor an error.
-     */
-    public void testASourceOfNoDetectableFormatIsNull() throws IOException {
-        BytesRef yamlWithoutMarker = new BytesRef("a: 1\nb:\n  - x\n");
-        Block block = TestBlockFactory.getNonBreakingInstance().newConstantBytesRefBlockWith(yamlWithoutMarker, 1);
-        PositionToXContent value = PositionToXContent.positionToXContent(
-            new ColumnInfoImpl("c", DataType.SOURCE, null),
-            block,
-            ZONE,
-            new BytesRef()
-        );
-        assertThat(valuesOf(value, Set.of(), Set.of()), equalTo("{\"columns\":[\"c\"],\"values\":[[null]]}"));
-    }
-
     public void testASourceValueThatTheFilterDropsIsNotRendered() throws IOException {
         assertThat(valuesOf(unrenderable(DataType.SOURCE), Set.of("columns"), Set.of()), equalTo("{\"columns\":[\"c\"]}"));
         assertThat(valuesOf(unrenderable(DataType.SOURCE), Set.of(), Set.of("values")), equalTo("{\"columns\":[\"c\"]}"));
     }
 
-    /** The control: the same value, with no filter that drops it, is rendered, and so fails, except for SOURCE (see below). */
-    public void testTheSameValueIsRenderedWhenTheFilterKeepsIt() throws IOException {
+    /** The control: the same value, with no filter that drops it, is rendered, and so fails. */
+    public void testTheSameValueIsRenderedWhenTheFilterKeepsIt() {
         for (DataType type : new DataType[] { DataType.FLATTENED, DataType.SOURCE }) {
             PositionToXContent value = unrenderable(type);
-            if (type == DataType.SOURCE) {
-                // Unfiltered, BROKEN_JSON is sniffed as JSON and copied raw via rawValue, without being parsed or validated, so it
-                // renders instead of failing. Asserting its exact output here makes a later change that returns null or throws
-                // instead visible.
-                assertThat(valuesOf(value, Set.of(), Set.of()), equalTo("{\"columns\":[\"c\"],\"values\":[[{{{{]]}"));
-            } else {
-                expectThrows(Exception.class, () -> valuesOf(value, Set.of(), Set.of()));
-            }
+            expectThrows(Exception.class, () -> valuesOf(value, Set.of(), Set.of()));
             expectThrows(Exception.class, () -> valuesOf(value, Set.of("values"), Set.of()));
             expectThrows(Exception.class, () -> valuesOf(value, Set.of("columns", "values"), Set.of()));
         }

@@ -1,5 +1,11 @@
 area: Cluster Coordination
+deprecation:
+  area: Cluster Coordination
+  details: Please describe the details of this change for the release notes. You can
+    use asciidoc.
+  impact: Please describe the impact of this change to users
+  title: Drop startup checks for stray data
 issues: []
 pr: 171339
 summary: Drop startup checks for stray data
-type: enhancement
+type: deprecation

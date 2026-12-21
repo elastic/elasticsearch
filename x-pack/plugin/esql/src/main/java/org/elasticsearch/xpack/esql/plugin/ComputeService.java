@@ -30,7 +30,6 @@ import org.elasticsearch.cluster.node.DiscoveryNodes;
 import org.elasticsearch.cluster.project.ProjectResolver;
 import org.elasticsearch.cluster.service.ClusterService;
 import org.elasticsearch.common.logging.HeaderWarning;
-import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.common.util.BigArrays;
 import org.elasticsearch.common.util.Maps;
 import org.elasticsearch.common.util.concurrent.EsExecutors;
@@ -164,6 +163,7 @@ import org.elasticsearch.xpack.esql.planner.SubPlan;
 import org.elasticsearch.xpack.esql.session.Configuration;
 import org.elasticsearch.xpack.esql.session.EsqlCCSUtils;
 import org.elasticsearch.xpack.esql.session.Result;
+import org.elasticsearch.xpack.esql.session.SubPlanResultLimit;
 import org.elasticsearch.xpack.esql.stats.SearchContextStats;
 import org.elasticsearch.xpack.esql.stats.SearchStats;
 
@@ -1899,8 +1899,8 @@ public class ComputeService {
     /**
      * Executes {@code physicalPlan} and collects its result pages on the coordinator.
      *
-     * @param maxResultSize limit on the collected result pages, or {@code null} for no limit. The execution fails as soon as the
-     *                      pages exceed it, see {@link BoundedPageCollector}.
+     * @param resultLimit limit on the collected result pages, or {@code null} for no limit. The execution fails as soon as the
+     *                    pages exceed it, see {@link BoundedPageCollector}.
      */
     public void execute(
         String sessionId,
@@ -1911,7 +1911,7 @@ public class ComputeService {
         FoldContext foldContext,
         EsqlExecutionInfo execInfo,
         PlanTimeProfile planTimeProfile,
-        @Nullable ByteSizeValue maxResultSize,
+        @Nullable SubPlanResultLimit resultLimit,
         ActionListener<Result> listener
     ) {
         assert ThreadPool.assertCurrentThreadPool(
@@ -1961,7 +1961,7 @@ public class ComputeService {
                     planTimeProfile,
                     warnIndexCoordinatorOnce,
                     SiblingPlacement.SINGLE,
-                    maxResultSize
+                    resultLimit
                 );
                 case SubPlan.Merge merge -> new SubPlansExecutor(
                     this,
@@ -1976,7 +1976,7 @@ public class ComputeService {
                     warnIndexCoordinatorOnce,
                     planTimeProfile,
                     merge,
-                    maxResultSize,
+                    resultLimit,
                     dispatchListener
                 ).executePlan();
             }
@@ -2019,8 +2019,8 @@ public class ComputeService {
      * Runs one producer after split discovery, placing it with {@code placement} so sibling
      * UNION leaves rotate and hop instead of stacking on the coordinator.
      *
-     * @param maxResultSize limit on the result pages collected when {@code exchangeSinkSupplier} is {@code null}, or
-     *                      {@code null} for no limit, see {@link BoundedPageCollector}
+     * @param resultLimit limit on the result pages collected when {@code exchangeSinkSupplier} is {@code null}, or
+     *                    {@code null} for no limit, see {@link BoundedPageCollector}
      */
     public void executePlan(
         String sessionId,
@@ -2037,7 +2037,7 @@ public class ComputeService {
         PlanTimeProfile planTimeProfile,
         Runnable warnIndexCoordinatorOnce,
         SiblingPlacement placement,
-        @Nullable ByteSizeValue maxResultSize
+        @Nullable SubPlanResultLimit resultLimit
     ) {
         final long splitDiscoveryStart = System.nanoTime();
         ExternalPlanningReservation reservation = execInfo == null ? null : execInfo.externalPlanning();
@@ -2084,7 +2084,7 @@ public class ComputeService {
                     warnIndexCoordinatorOnce,
                     splitDiscoveryStart + waitedNanos,
                     placement,
-                    maxResultSize,
+                    resultLimit,
                     multiNodePaged
                 ),
                 ActionListener.wrap(ignored -> {}, e -> {
@@ -2249,7 +2249,7 @@ public class ComputeService {
         Runnable warnIndexCoordinatorOnce,
         long splitDiscoveryStart,
         SiblingPlacement placement,
-        @Nullable ByteSizeValue maxResultSize,
+        @Nullable SubPlanResultLimit resultLimit,
         boolean multiNodePaged
     ) {
         final ExternalDistributionResult distributionResult;
@@ -2274,7 +2274,7 @@ public class ComputeService {
             return;
         }
         final PhysicalPlan resolvedPlan = distributionResult.plan();
-        final BoundedPageCollector pageCollector = new BoundedPageCollector(maxResultSize);
+        final BoundedPageCollector pageCollector = new BoundedPageCollector(resultLimit);
         final List<Page> collectedPages = pageCollector.pages();
         listener = listener.delegateResponse((l, e) -> {
             collectedPages.forEach(p -> Releasables.closeExpectNoException(p::releaseBlocks));

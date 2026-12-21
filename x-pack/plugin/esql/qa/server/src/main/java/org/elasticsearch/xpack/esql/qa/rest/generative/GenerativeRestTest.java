@@ -202,7 +202,7 @@ public abstract class GenerativeRestTest extends ESRestTestCase implements Query
         "(?:(?:\\[(?:KQL|QSTR|MATCH|MATCH_PHRASE|KNN)] function)|(?:\\[:\\] operator)) cannot be used after DEDUP",
         // Full-text functions mixed with lookup-side fields via OR cannot be pushed before LOOKUP JOIN _coordinator:
         "cannot be used in a WHERE clause that references both data-side and lookup-side fields after LOOKUP JOIN _coordinator:",
-        "sub-plan execution results too large",  // INLINE STATS limitations
+        "The intermediate results for \\[.*\\] do not fit in memory",
         // this comes from mapping-all-types.json and it gets occasionally picked up by full text functions
         "Inference endpoint not found \\[foo_inference_id\\]",
         // full-text functions are not allowed to match on fields that come from lookup indices

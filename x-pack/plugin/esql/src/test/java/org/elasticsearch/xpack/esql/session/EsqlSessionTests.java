@@ -27,6 +27,7 @@ import org.elasticsearch.cluster.service.ClusterService;
 import org.elasticsearch.common.settings.ClusterSettings;
 import org.elasticsearch.common.settings.Setting;
 import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.common.util.concurrent.EsExecutors;
 import org.elasticsearch.compute.data.BlockFactoryProvider;
 import org.elasticsearch.compute.data.BlockUtils;
@@ -180,6 +181,7 @@ import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.is;
 import static org.hamcrest.Matchers.not;
 import static org.hamcrest.Matchers.sameInstance;
+import static org.hamcrest.Matchers.startsWith;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
 
@@ -2014,6 +2016,38 @@ public class EsqlSessionTests extends ESTestCase {
 
         assertThat(executionInfo.datasets(), containsInAnyOrder("sales", "returns", "clicks"));
         assertThat(executionInfo.dataSources(), containsInAnyOrder("s3_main", "gcs_web"));
+    }
+
+    public void testOversizedCopiedResultIdentifiesTheJoin() {
+        var factory = TestBlockFactory.getNonBreakingInstance();
+        var origin = new Source(2, 2, "INNER JOIN (FROM other | KEEP id) ON id");
+        var limit = new SubPlanResultLimit(ByteSizeValue.ofKb(1), origin);
+        try (
+            Page first = new Page(factory.newConstantIntBlockWith(1, 1000));
+            Page second = new Page(factory.newConstantIntBlockWith(2, 1000))
+        ) {
+            assertTrue(first.ramBytesUsedByBlocks() + second.ramBytesUsedByBlocks() < limit.maxSize().getBytes());
+            var result = new Result(
+                List.of(getFieldAttribute("id", DataType.INTEGER)),
+                List.of(first, second),
+                null,
+                TEST_CFG,
+                DriverCompletionInfo.EMPTY,
+                null,
+                null
+            );
+            var e = expectThrows(
+                IllegalArgumentException.class,
+                () -> EsqlSession.resultToPlan(new Source(2, 27, "KEEP id"), result, factory, limit, true)
+            );
+            assertThat(
+                e.getMessage(),
+                startsWith(
+                    "line 2:3: The intermediate results for [INNER JOIN (FROM other | KEEP id) ON id] do not fit in memory. They require ["
+                )
+            );
+            assertThat(e.getMessage(), containsString("[esql.intermediate_local_relation_max_size] limits them to [1kb]"));
+        }
     }
 
     /**

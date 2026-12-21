@@ -1443,9 +1443,14 @@ public final class ParallelParsingCoordinator {
             }
         }
 
+        /**
+         * Aborts through the stream's storage object rather than closing it: this is a cancel, and a layer that treats the two apart
+         * (the node's byte cache reads nothing more for a cancelled stream) must be told so.
+         */
         private void abortRegistered(InputStream inner) throws IOException {
-            if (liveStreams.remove(inner) != null) {
-                inner.close();
+            StorageObject owner = liveStreams.remove(inner);
+            if (owner != null) {
+                owner.abortStream(inner);
             }
         }
 

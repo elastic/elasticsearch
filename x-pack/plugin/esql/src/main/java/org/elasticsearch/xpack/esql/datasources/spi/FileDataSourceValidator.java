@@ -13,6 +13,7 @@ import org.elasticsearch.common.logging.DeprecationCategory;
 import org.elasticsearch.common.logging.DeprecationLogger;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.xpack.esql.datasources.DataSourceInventoryVocabulary;
+import org.elasticsearch.xpack.esql.datasources.DatasetByteCache;
 import org.elasticsearch.xpack.esql.datasources.ExternalSourceResolver;
 import org.elasticsearch.xpack.esql.datasources.FileSplitProvider;
 import org.elasticsearch.xpack.esql.datasources.FormatNameResolver;
@@ -167,6 +168,26 @@ public class FileDataSourceValidator implements DataSourceValidator {
      * as it did before the key became format-scoped. Production always wires a resolver (see {@code EsqlPlugin}).
      */
     private static final Set<String> DATASET_FIELDS_WITHOUT_FORMAT;
+
+    /**
+     * Dataset setting that asks for the dataset's reads to go through the node's disk cache, when the node has one. Whether to cache
+     * is a property of the data, not of the connection that reaches it, so it belongs to the dataset; no query option can turn it on.
+     */
+    public static final String CACHE_SETTING = "cache";
+
+    /**
+     * The key under which planning carries a dataset's {@link #CACHE_SETTING} to the storage layer. A framework key: the parser strips
+     * keys starting with {@code _} from a query's options, so a query cannot turn the cache on, and flattening the storage
+     * configuration keeps it.
+     */
+    public static final String CACHE_CONFIG_KEY = "_byte_cache";
+
+    /** Whether the configuration planning passed on for a dataset asks for the cache. */
+    public static boolean cacheRequested(Map<String, ?> config) {
+        Object value = config == null ? null : config.get(CACHE_CONFIG_KEY);
+        return Boolean.TRUE.equals(value) || (value instanceof String s && "true".equals(s.trim().toLowerCase(Locale.ROOT)));
+    }
+
     static {
         Set<String> fields = new HashSet<>(COORDINATOR_DATASET_KEYS);
         fields.add(SCHEMA_SAMPLE_SIZE);
@@ -542,6 +563,38 @@ public class FileDataSourceValidator implements DataSourceValidator {
         return config != null ? config.toStoredSettings() : Map.of();
     }
 
+    private Boolean parseCacheSetting(Object value) {
+        return parseCacheSetting(value, DatasetByteCache.FEATURE_FLAG.isEnabled(), supportedSchemes, type);
+    }
+
+    /** The {@code cache} setting's value; refused with {@code featureFlag} off, as a setting no dataset knows. */
+    static Boolean parseCacheSetting(Object value, boolean featureFlag, Set<String> supportedSchemes, String type) {
+        if (featureFlag == false) {
+            throw new ValidationException().addValidationError("unknown setting [" + CACHE_SETTING + "]");
+        }
+        if (supportedSchemes.contains("file")) {
+            throw new ValidationException().addValidationError(
+                "setting ["
+                    + CACHE_SETTING
+                    + "] is not supported by datasets of data sources of type ["
+                    + type
+                    + "]: their files are on local disk"
+            );
+        }
+        if (value instanceof Boolean b) {
+            return b;
+        }
+        if (value instanceof String s) {
+            String normalized = s.trim().toLowerCase(Locale.ROOT);
+            if (normalized.equals("true") || normalized.equals("false")) {
+                return normalized.equals("true");
+            }
+        }
+        throw new ValidationException().addValidationError(
+            "setting [" + CACHE_SETTING + "] must be [true] or [false], but was [" + value + "]"
+        );
+    }
+
     private void warnDeprecatedDatasourceKeys(Map<String, Object> settings) {
         for (Map.Entry<String, String> entry : deprecatedDatasourceKeys.entrySet()) {
             if (settings.containsKey(entry.getKey())) {
@@ -568,6 +621,18 @@ public class FileDataSourceValidator implements DataSourceValidator {
 
         if (datasetSettings == null) {
             datasetSettings = Map.of();
+        }
+
+        // The cache choice is the dataset's own setting whatever the format, so it is taken out before the per-format checks.
+        Boolean cache = null;
+        if (datasetSettings.containsKey(CACHE_SETTING)) {
+            try {
+                cache = parseCacheSetting(datasetSettings.get(CACHE_SETTING));
+            } catch (ValidationException e) {
+                errors.addValidationErrors(e.validationErrors());
+            }
+            datasetSettings = new HashMap<>(datasetSettings);
+            datasetSettings.remove(CACHE_SETTING);
         }
 
         Map<String, Object> settings = datasetSettings;
@@ -745,6 +810,9 @@ public class FileDataSourceValidator implements DataSourceValidator {
         }
 
         errors.throwIfValidationErrorsExist();
+        if (cache != null) {
+            result.put(CACHE_SETTING, cache);
+        }
         // New PUTs that omit schema_resolution store the cluster default (first_file_wins) so GET
         // and a later no-op PUT of that same body see the same map. Re-PUT of a legacy document that
         // still omits the key is a full replace and also stores first_file_wins. Cluster-state

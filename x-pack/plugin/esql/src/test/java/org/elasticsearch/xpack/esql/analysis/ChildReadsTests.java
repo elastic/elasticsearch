@@ -182,6 +182,24 @@ public class ChildReadsTests extends ESTestCase {
     }
 
     /**
+     * A name that is written before its map is in scope is unmapped, in one {@code EVAL} like in a chain of them: the map that a
+     * later field or command defines does not answer it.
+     */
+    public void testANameBeforeItsMapIsInScopeIsUnmappedInOneEvalLikeInAChain() {
+        for (String eval : List.of("EVAL h = m.host, m = attrs", "EVAL h = m.host | EVAL m = attrs")) {
+            flat().error("FROM flat | " + eval, containsString("Unknown column [m.host]"));
+            for (String mode : UNMAPPED_MODES) {
+                String query = "SET unmapped_fields=\"" + mode + "\"; FROM flat | " + eval + " | KEEP h, m";
+                LogicalPlan plan = flat().statement(query);
+                assertThat(query, reads(plan), empty());
+                assertThat(query, relationFields(plan, "flat"), hasItem("m.host"));
+                assertThat(query, Expressions.names(plan.output()), contains("h", "m"));
+                assertThat(query, plan.output().get(1).dataType(), equalTo(DataType.FLATTENED));
+            }
+        }
+    }
+
+    /**
      * A field of an {@code EVAL} that is not resolved yet is in the scope of the fields after it all the same, under its name: it
      * hides the map of that name, and it is the column of that name.
      * <ol>

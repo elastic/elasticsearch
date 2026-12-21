@@ -20,6 +20,7 @@ import org.elasticsearch.xpack.esql.plan.logical.Keep;
 import org.elasticsearch.xpack.esql.plan.logical.Limit;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.OrderBy;
+import org.elasticsearch.xpack.esql.plan.logical.Rename;
 import org.elasticsearch.xpack.esql.plan.logical.local.EmptyLocalSupplier;
 import org.elasticsearch.xpack.esql.plan.logical.local.LocalRelation;
 
@@ -148,7 +149,8 @@ public class ExemplarsRewriterTests extends ESTestCase {
     public void testUnlimitedResultsWithoutLimitDoesNotSort() {
         LogicalPlan plan = exemplarsQuery(new ExemplarsSettings(true, null, false), true);
 
-        assertThat(plan, instanceOf(Keep.class));
+        assertThat(plan, instanceOf(Rename.class));
+        assertThat(((Rename) plan).child(), instanceOf(Keep.class));
         assertThat(plan.collect(OrderBy.class), empty());
     }
 

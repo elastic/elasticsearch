@@ -90,6 +90,7 @@ import org.elasticsearch.xpack.stateless.action.NewCommitNotificationRequest;
 import org.elasticsearch.xpack.stateless.action.TransportGetVirtualBatchedCompoundCommitChunkAction;
 import org.elasticsearch.xpack.stateless.action.TransportNewCommitNotificationAction;
 import org.elasticsearch.xpack.stateless.cache.SearchRecoveryTimeout.TimeoutContext;
+import org.elasticsearch.xpack.stateless.cache.SharedBlobCacheWarmingService.AbstractWarmer.WarmSearchBlobByteRangeTask;
 import org.elasticsearch.xpack.stateless.cache.SharedBlobCacheWarmingService.Type;
 import org.elasticsearch.xpack.stateless.commits.BccBlob;
 import org.elasticsearch.xpack.stateless.commits.HollowShardsService;
@@ -1547,7 +1548,7 @@ public class SharedBlobCacheWarmingServiceIT extends AbstractStatelessPluginInte
         safeAwait(warmCacheReturnedLatch);
         assertTrue(
             "expect at least one offline byte-range warming task to have been enqueued, got " + capturedTasks,
-            capturedTasks.stream().anyMatch(task -> task instanceof SharedBlobCacheWarmingService.AbstractWarmer.WarmBlobByteRangeTask)
+            capturedTasks.stream().anyMatch(task -> task instanceof WarmSearchBlobByteRangeTask)
         );
 
         final var shardId = new ShardId(resolveIndex(indexName), 0);
@@ -1911,7 +1912,7 @@ public class SharedBlobCacheWarmingServiceIT extends AbstractStatelessPluginInte
         safeAwait(warmCacheReturnedLatch);
         assertTrue(
             "expect at least one offline byte-range warming task to have been enqueued, got " + capturedTasks,
-            capturedTasks.stream().anyMatch(task -> task instanceof SharedBlobCacheWarmingService.AbstractWarmer.WarmBlobByteRangeTask)
+            capturedTasks.stream().anyMatch(task -> task instanceof WarmSearchBlobByteRangeTask)
         );
 
         final var searchShard = findSearchShard(indexName);

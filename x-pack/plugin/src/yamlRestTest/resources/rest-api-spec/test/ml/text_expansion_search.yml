@@ -13,6 +13,8 @@ setup:
             properties:
               source_text:
                 type: keyword
+              analyzed_text:
+                type: text
               ml.tokens:
                 type: rank_features
 
@@ -345,3 +347,31 @@ setup:
                 model_id: text_expansion_model
                 model_text: "octopus comforter smells"
                 pruning_config: { }
+
+---
+"Test text-expansion without pruning config rejects a text field":
+  # https://github.com/elastic/elasticsearch/issues/116046
+  - requires:
+      cluster_features: [ "gte_v8.14.0" ]
+      reason: "validation for invalid field type introduced in 8.14.0"
+
+  - do:
+      headers:
+        Authorization: "Basic eF9wYWNrX3Jlc3RfdXNlcjp4LXBhY2stdGVzdC1wYXNzd29yZA==" # run as x_pack_rest_user, i.e. the test setup superuser
+      index:
+        index: index-with-rank-features
+        id: text-field-doc
+        refresh: true
+        body:
+          analyzed_text: "octopus comforter smells"
+
+  - do:
+      catch: /\[text\] is not an appropriate field type for this query/
+      search:
+        index: index-with-rank-features
+        body:
+          query:
+            text_expansion:
+              analyzed_text:
+                model_id: text_expansion_model
+                model_text: "octopus comforter smells"

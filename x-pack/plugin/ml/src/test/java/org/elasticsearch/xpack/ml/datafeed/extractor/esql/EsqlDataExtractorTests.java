@@ -40,6 +40,7 @@ import org.elasticsearch.xpack.core.esql.action.EsqlQueryRequestBuilder.EsqlQuer
 import org.elasticsearch.xpack.core.esql.action.EsqlQueryRequestBuilder.ExecutionMetadata;
 import org.elasticsearch.xpack.core.esql.action.EsqlQueryResponse;
 import org.elasticsearch.xpack.core.esql.action.EsqlResponse;
+import org.elasticsearch.xpack.core.esql.action.EsqlStreamResponseListener;
 import org.elasticsearch.xpack.core.esql.action.internal.SharedSecrets;
 import org.elasticsearch.xpack.core.ml.datafeed.SearchInterval;
 import org.elasticsearch.xpack.ml.datafeed.DatafeedTimingStatsReporter;
@@ -1086,6 +1087,11 @@ public class EsqlDataExtractorTests extends ESTestCase {
         @Override
         public EsqlQueryRequestBuilder<EsqlQueryRequest, EsqlQueryResponse> params(List<EsqlQueryParam> params) {
             return this;
+        }
+
+        @Override
+        public void executeStream(EsqlStreamResponseListener streamListener, ActionListener<Void> listener) {
+            throw new UnsupportedOperationException();
         }
     }
 

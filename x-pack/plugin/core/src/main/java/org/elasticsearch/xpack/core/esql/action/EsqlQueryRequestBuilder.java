@@ -7,6 +7,7 @@
 
 package org.elasticsearch.xpack.core.esql.action;
 
+import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.ActionRequestBuilder;
 import org.elasticsearch.action.ActionType;
 import org.elasticsearch.client.internal.ElasticsearchClient;
@@ -54,6 +55,8 @@ public abstract class EsqlQueryRequestBuilder<Request extends EsqlQueryRequest, 
     public abstract EsqlQueryRequestBuilder<Request, Response> executionMetadata(ExecutionMetadata mode);
 
     public abstract EsqlQueryRequestBuilder<Request, Response> params(List<EsqlQueryParam> params);
+
+    public abstract void executeStream(EsqlStreamResponseListener streamListener, ActionListener<Void> listener);
 
     /** What to request for the per-cluster metadata that {@link EsqlResponse#clusters()} returns. */
     public enum ExecutionMetadata {

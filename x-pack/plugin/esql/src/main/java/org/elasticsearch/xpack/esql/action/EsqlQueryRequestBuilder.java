@@ -7,9 +7,11 @@
 
 package org.elasticsearch.xpack.esql.action;
 
+import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.client.internal.ElasticsearchClient;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.index.query.QueryBuilder;
+import org.elasticsearch.xpack.core.esql.action.EsqlStreamResponseListener;
 import org.elasticsearch.xpack.core.esql.action.internal.SharedSecrets;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.parser.ParserUtils;
@@ -118,6 +120,15 @@ public class EsqlQueryRequestBuilder extends org.elasticsearch.xpack.core.esql.a
         }
         request.params(new QueryParams(queryParams));
         return this;
+    }
+
+    @Override
+    public void executeStream(EsqlStreamResponseListener streamListener, ActionListener<Void> listener) {
+        client.execute(
+            EsqlStreamQueryAction.INSTANCE,
+            new EsqlStreamQueryRequest(request, new EsqlStreamListenerAdapter(streamListener), false),
+            listener.map(ignored -> null)
+        );
     }
 
     static { // plumb access from x-pack core

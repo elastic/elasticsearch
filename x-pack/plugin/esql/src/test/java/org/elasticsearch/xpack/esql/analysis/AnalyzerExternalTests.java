@@ -1576,35 +1576,38 @@ public class AnalyzerExternalTests extends ESTestCase {
      * Where a union has a list of structs beside a column of another type and of its name, the list merges as the unsupported column
      * it is where a node does not know the nested type, so every query reads the merged column as it does there: in the same place,
      * of the same type and, where the types conflict, with the same original types. The other column is a dataset's list of values,
-     * map or value, or an index's field of an unsupported type, in either order.
+     * map or value, or an index's field of an unsupported type, in either order. The list is read directly, or as a column of a merge:
+     * after a {@code FORK}, or of a union with a dataset without it that a {@code LIMIT} keeps apart.
      */
     public void testUnionOfAListOfStructsAndAnotherColumnIsAsWithoutTheNestedType() {
         assumeTrue("requires dataset-in-FROM support", EsqlCapabilities.Cap.DATASET_IN_FROM_COMMAND.isEnabled());
         for (String other : List.of("list", "map", "value", "index")) {
             for (boolean listFirst : new boolean[] { true, false }) {
-                for (String tail : List.of(
-                    "",
-                    "| KEEP id",
-                    "| DROP answers",
-                    "| WHERE answers IS NULL",
-                    "| SORT answers",
-                    "| MV_EXPAND answers",
-                    "| RENAME answers AS a",
-                    "| EVAL x = answers",
-                    "| STATS c = COUNT(*) BY answers",
-                    "| DEDUP"
-                )) {
-                    String query = "FROM sales " + tail;
-                    assertThat(
-                        other + " list first [" + listFirst + "] " + query,
-                        unionOutcome(true, other, listFirst, query),
-                        equalTo(unionOutcome(false, other, listFirst, query))
-                    );
+                for (String merged : List.of("", "fork", "union")) {
+                    for (String tail : List.of(
+                        "",
+                        "| KEEP id",
+                        "| DROP answers",
+                        "| WHERE answers IS NULL",
+                        "| SORT answers",
+                        "| MV_EXPAND answers",
+                        "| RENAME answers AS a",
+                        "| EVAL x = answers",
+                        "| STATS c = COUNT(*) BY answers",
+                        "| DEDUP"
+                    )) {
+                        String query = "FROM sales " + tail;
+                        assertThat(
+                            other + " list first [" + listFirst + "] merged [" + merged + "] " + query,
+                            unionOutcome(true, other, listFirst, merged, query),
+                            equalTo(unionOutcome(false, other, listFirst, merged, query))
+                        );
+                    }
                 }
             }
         }
         assertThat(
-            unionOutcome(true, "map", true, "FROM sales | WHERE answers IS NULL"),
+            unionOutcome(true, "map", true, "", "FROM sales | WHERE answers IS NULL"),
             equalTo("output [id:ReferenceAttribute:LONG, answers:ReferenceAttribute:UNSUPPORTED, m:ReferenceAttribute:LONG]")
         );
     }
@@ -1612,12 +1615,24 @@ public class AnalyzerExternalTests extends ESTestCase {
     /**
      * The output of {@code query} over a union of {@link #ANSWERS}, between {@code id} and {@code m}, and the {@code answers} of
      * {@code other}: a dataset's list of values, map or value, or the field of an unsupported type of the index {@code network}. Or
-     * the error it fails with.
+     * the error it fails with. The list is read directly, after a {@code FORK} if {@code merged} is {@code fork}, or in a union with a
+     * dataset without it, under a {@code LIMIT}, if it is {@code union}.
      */
-    private String unionOutcome(boolean nestedType, String other, boolean listFirst, String query) {
+    private String unionOutcome(boolean nestedType, String other, boolean listFirst, String merged, String query) {
         Map<ExternalSourceSpec, ExternalSourceResolution.ResolvedSource> sources = new HashMap<>();
         DatasetField id = DatasetField.value("id", LONG, true);
-        LogicalPlan lists = datasetRead(sources, "sales", List.of(id, ANSWERS, DatasetField.value("m", LONG, true)), List.of());
+        LogicalPlan read = datasetRead(sources, "sales", List.of(id, ANSWERS, DatasetField.value("m", LONG, true)), List.of());
+        LogicalPlan lists = switch (merged) {
+            case "" -> read;
+            case "fork" -> TEST_PARSER.parseQuery("FROM sales | FORK (WHERE true) (WHERE true) | DROP _fork")
+                .transformUp(UnresolvedRelation.class, r -> read);
+            case "union" -> {
+                LogicalPlan ids = datasetRead(sources, "ids", List.of(id), List.of());
+                yield TEST_PARSER.parseQuery("FROM sales | LIMIT 1000")
+                    .transformUp(UnresolvedRelation.class, r -> new UnionAll(r.source(), List.of(read, ids), List.of()));
+            }
+            default -> throw new IllegalArgumentException("unknown merge [" + merged + "]");
+        };
         LogicalPlan otherRead = switch (other) {
             case "list" -> datasetRead(
                 sources,

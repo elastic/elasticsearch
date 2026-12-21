@@ -9,9 +9,9 @@ package org.elasticsearch.xpack.esql.plan.logical;
 
 import org.elasticsearch.xpack.esql.core.expression.Alias;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
-import org.elasticsearch.xpack.esql.core.expression.DatasetNestedAttribute;
 import org.elasticsearch.xpack.esql.core.expression.Expressions;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
+import org.elasticsearch.xpack.esql.core.expression.IndexNestedAttribute;
 import org.elasticsearch.xpack.esql.core.expression.Literal;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
@@ -127,19 +127,25 @@ public final class MergeBranchAlignment {
     }
 
     /**
-     * Whether the dataset's lists of structs among {@code columns}, the columns of one name of every branch, merge as the unsupported
-     * columns they were before they had the {@link DataType#NESTED nested} type. They do beside a column of another type, so that a
-     * union reads them as it did; beside nested columns only, such as an index's nested field or the nulls filling a branch without
-     * the column, they are nested columns.
+     * Whether the lists of structs among {@code columns}, the columns of one name of every branch, merge as the unsupported columns
+     * they were before they had the {@link DataType#NESTED nested} type. They do beside a column of another type, so that a union
+     * reads them as it did; beside nested columns only, such as an index's nested field or the nulls filling a branch without the
+     * column, they are nested columns.
      */
     public static boolean listsOfStructsMergeAsUnsupported(Collection<Attribute> columns) {
         return columns.stream().anyMatch(MergeBranchAlignment::isListOfStructs)
             && columns.stream().anyMatch(column -> column.dataType() != DataType.NESTED);
     }
 
-    /** Whether {@code column} is a dataset's list of structs, of the {@link DataType#NESTED nested} type. */
+    /**
+     * Whether {@code column} is a {@link DataType#NESTED nested} column other than an index's nested field or a copy of one: a dataset's
+     * list of structs, or a column of a merge, which no longer tells which of the two it holds. An index's nested field was nested
+     * before lists of structs were, so it merges as it did.
+     */
     public static boolean isListOfStructs(Attribute column) {
-        return column instanceof DatasetNestedAttribute && column.dataType() == DataType.NESTED;
+        return column.dataType() == DataType.NESTED
+            && column instanceof FieldAttribute == false
+            && column instanceof IndexNestedAttribute == false;
     }
 
     /**

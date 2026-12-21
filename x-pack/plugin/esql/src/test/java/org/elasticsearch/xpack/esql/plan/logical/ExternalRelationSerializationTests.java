@@ -13,6 +13,7 @@ import org.elasticsearch.common.io.stream.NamedWriteableAwareStreamInput;
 import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.test.TransportVersionUtils;
 import org.elasticsearch.xpack.esql.SerializationTestUtils.TestNameIdMapper;
+import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
 import org.elasticsearch.xpack.esql.analysis.Analyzer;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.ExternalMetadataAttribute;
@@ -315,6 +316,7 @@ public class ExternalRelationSerializationTests extends AbstractLogicalPlanSeria
      * the type the source gives it, which is what a reader reads.
      */
     public void testNestedListColumnReadsBackNestedWithItsSourceTypeInTheSchema() throws IOException {
+        assumeTrue("NESTED_EXPAND needs the nested feature flag", EsqlCapabilities.Cap.NESTED_EXPAND.isEnabled());
         DatasetField items = DatasetField.list(
             "items",
             true,

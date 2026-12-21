@@ -365,6 +365,11 @@ public abstract class IntoGenerativeRestRunner extends GenerativeRestTest {
             // A double column with enough values in a row is dynamically mapped as a dense_vector, which quantizes what it
             // stores, so it is compared by presence only
             String type = backIndex[i] >= 0 && backSchema.get(backIndex[i]).type().equals("dense_vector") ? "dense_vector" : column.type();
+            if (isBelowAnObject(column, written)) {
+                // Two columns of the query, and one field of the document: a flattened column [a] with a key [b] is written as the
+                // object [a], so its value for [b] is in the field [a.b], together with the value of a column named [a.b]
+                type = "flattened";
+            }
             compareSchema.add(new Column(column.name(), compareType(type), column.originalTypes()));
             // A value that is written as an object comes back as its fields, and not under the name of the column
             if (backIndex[i] < 0 && PRESENCE_ONLY_TYPES.contains(column.type().toLowerCase(Locale.ROOT)) == false) {
@@ -458,6 +463,16 @@ public abstract class IntoGenerativeRestRunner extends GenerativeRestTest {
             return "keyword";
         }
         return lower;
+    }
+
+    /** Whether {@code column} is named like a field of another written column, whose values are written as objects. */
+    private static boolean isBelowAnObject(Column column, List<Column> written) {
+        for (Column other : written) {
+            if (column.name().startsWith(other.name() + ".") && PRESENCE_ONLY_TYPES.contains(other.type().toLowerCase(Locale.ROOT))) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private static boolean isOrIsBelow(String name, Set<String> columns) {

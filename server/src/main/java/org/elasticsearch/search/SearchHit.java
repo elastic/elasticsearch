@@ -483,7 +483,9 @@ public final class SearchHit implements Writeable, ToXContentObject, RefCounted 
             if (sourceType == null) {
                 // Genuinely undetectable: preserve the original failure, rather than the NullPointerException that
                 // convertToJson's own, non-source-aware detection would otherwise throw.
-                throw new NotXContentException("Compressor detection can only be called on some xcontent bytes or compressed xcontent bytes");
+                throw new NotXContentException(
+                    "Compressor detection can only be called on some xcontent bytes or compressed xcontent bytes"
+                );
             }
             return XContentHelper.convertToJson(bytes, false, sourceType);
         } catch (IOException e) {

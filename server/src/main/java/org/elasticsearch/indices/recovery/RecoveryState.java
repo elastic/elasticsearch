@@ -182,11 +182,10 @@ public class RecoveryState implements ToXContentFragment, Writeable {
     private RecoveryState(StreamInput in) throws IOException {
         timer = new Timer(in);
         stage = Stage.fromId(in.readByte());
-        // discard legacy local retries
-        if (in.getTransportVersion().supports(RECOVERY_LOCAL_RETRY_COUNT_REMOVED_TRANSPORT_VERSION)) {
-            // do nothing; the peer no longer sends this field
-        } else if (in.getTransportVersion().supports(RECOVERY_LOCAL_RETRY_COUNT_TRANSPORT_VERSION)) {
-            in.readVInt(); // local recovery retries are no longer tracked; discard
+        // the field existed on the wire only between these two versions; local recovery retries are no longer tracked, so discard it
+        if (in.getTransportVersion().supports(RECOVERY_LOCAL_RETRY_COUNT_TRANSPORT_VERSION)
+            && in.getTransportVersion().supports(RECOVERY_LOCAL_RETRY_COUNT_REMOVED_TRANSPORT_VERSION) == false) {
+            in.readVInt();
         }
         shardId = new ShardId(in);
         recoverySource = RecoverySource.readFrom(in);
@@ -212,10 +211,10 @@ public class RecoveryState implements ToXContentFragment, Writeable {
         } else {
             out.writeByte(stageToWrite.id());
         }
-        if (out.getTransportVersion().supports(RECOVERY_LOCAL_RETRY_COUNT_REMOVED_TRANSPORT_VERSION)) {
-            // do nothing; the peer no longer expects this field
-        } else if (out.getTransportVersion().supports(RECOVERY_LOCAL_RETRY_COUNT_TRANSPORT_VERSION)) {
-            out.writeVInt(0); // local recovery retries are no longer tracked
+        // the field existed on the wire only between these two versions; local recovery retries are no longer tracked, so send nothing
+        if (out.getTransportVersion().supports(RECOVERY_LOCAL_RETRY_COUNT_TRANSPORT_VERSION)
+            && out.getTransportVersion().supports(RECOVERY_LOCAL_RETRY_COUNT_REMOVED_TRANSPORT_VERSION) == false) {
+            out.writeVInt(0);
         }
         shardId.writeTo(out);
         recoverySource.writeTo(out);

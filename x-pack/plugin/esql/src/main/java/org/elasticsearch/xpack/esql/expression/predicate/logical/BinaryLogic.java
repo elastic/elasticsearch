@@ -127,7 +127,23 @@ public abstract class BinaryLogic extends BinaryOperator<Boolean, Boolean, Boole
 
     @Override
     public ExpressionEvaluator.Factory toScorer(ToScorer toScorer) {
-        return context -> new BinaryLogicScorer(context, toScorer.toScorer(left()).get(context), toScorer.toScorer(right()).get(context));
+        // Map the sides once for all drivers. Mapping a full-text function analyzes or compiles its query, and the
+        // factory of a pushed-down one caches the query it builds for each shard.
+        ExpressionEvaluator.Factory leftScorer = toScorer.toScorer(left());
+        ExpressionEvaluator.Factory rightScorer = toScorer.toScorer(right());
+        return context -> {
+            ExpressionEvaluator left = leftScorer.get(context);
+            boolean success = false;
+            try {
+                BinaryLogicScorer scorer = new BinaryLogicScorer(context, left, rightScorer.get(context));
+                success = true;
+                return scorer;
+            } finally {
+                if (success == false) {
+                    Releasables.closeExpectNoException(left);
+                }
+            }
+        };
     }
 
     @Override

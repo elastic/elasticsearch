@@ -2096,10 +2096,15 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
             return new NestedExpand(expand.source(), expand.child(), null, path, expanded, paths);
         }
 
-        /** Whether the child {@code relative} of {@code collection} is a key of a {@code flattened} child. */
+        /** Whether the child {@code relative} of {@code collection} is under a {@code flattened} child, as a key of it is. */
         private static boolean isAKey(NestedEsField collection, String relative) {
-            String parent = collection.childParent(relative);
-            return parent != null && collection.childType(parent) == DataType.FLATTENED;
+            for (int dot = relative.indexOf('.'); dot > 0; dot = relative.indexOf('.', dot + 1)) {
+                NestedScopeField ancestor = collection.scopeOf(relative.substring(0, dot));
+                if (ancestor != null && ancestor.getDataType() == DataType.FLATTENED) {
+                    return true;
+                }
+            }
+            return false;
         }
 
         /**

@@ -413,11 +413,6 @@ tests:
   - :x-pack:plugin:security:test
   method: testThrottleHandlersOmittedWhenDisabled
   issue: https://github.com/elastic/elasticsearch/issues/170172
-- class: org.elasticsearch.xpack.stateless.cache.reader.CacheBlobReaderTests
-  tasks:
-  - :x-pack:plugin:stateless:test
-  method: testTransportBlobReaderChunkSettingByReadingOneChunk
-  issue: https://github.com/elastic/elasticsearch/issues/170497
 - class: org.elasticsearch.xpack.deprecation.logging.DeprecationIndexingComponentTests
   tasks:
   - :x-pack:plugin:deprecation:test

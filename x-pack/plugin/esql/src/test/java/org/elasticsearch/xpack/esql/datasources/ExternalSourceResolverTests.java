@@ -14755,4 +14755,316 @@ public class ExternalSourceResolverTests extends ESTestCase {
         assertNotEquals("datasetAggregateKey must produce different keys for different _datasource.endpoint values", keyA, keyB);
     }
 
+    public void testStrictDeclaredNonePartitionSchemaDiscoverySkipsListingAndReads() throws Exception {
+        Map<String, Object> config = new HashMap<>(configFor(FormatReader.SchemaResolution.FIRST_FILE_WINS));
+        config.put("format", "parquet");
+        config.put(PartitionConfig.CONFIG_PARTITIONING_DETECTION, "none");
+        DatasetMapping mapping = new DatasetMapping(
+            new DatasetMapping.Mappings(
+                DatasetMapping.Dynamic.FALSE,
+                Map.of("id", new DatasetFieldMapping("integer", null), "name", new DatasetFieldMapping("keyword", null))
+            )
+        );
+        List<StorageEntry> listing = List.of(entry("s3://bucket/data/a.parquet", 100), entry("s3://bucket/data/b.parquet", 200));
+        Map<String, List<DatasetField>> schemas = Map.of(
+            "s3://bucket/data/a.parquet",
+            List.of(attr("id", DataType.INTEGER), attr("name", DataType.KEYWORD))
+        );
+        AtomicInteger metadataReads = new AtomicInteger();
+        try (ExternalSourceCacheService cacheService = new ExternalSourceCacheService(cacheEnabledSettings())) {
+            CountingStorageProvider provider = new CountingStorageProvider(Map.of(PREFIX, listing), schemas);
+            ExternalSourceResolver resolver = buildStatsResolver(
+                provider,
+                new ThreeFileStats(schemas, Map.of()),
+                metadataReads,
+                cacheService
+            );
+            PlainActionFuture<ExternalSourceResolution> future = new PlainActionFuture<>();
+            resolvePaths(resolver, List.of(GLOB), Map.of(GLOB, config), null, Map.of(GLOB, mapping), Set.of(), Set.of(GLOB), future);
+            ExternalSourceResolution.ResolvedSource resolved = soleResolvedSource(future.actionGet(), GLOB);
+            assertEquals("zero listings for strict declared schema with no partitions", 0, provider.listCallCount.get());
+            assertEquals("zero footer reads for strict declared schema discovery", 0, metadataReads.get());
+            assertEquals(FileList.EMPTY, resolved.fileList());
+            assertEquals(
+                "stats must be marked partial when listing is skipped",
+                Boolean.TRUE,
+                resolved.metadata().sourceMetadata().get(SourceStatisticsSerializer.STATS_PARTIAL)
+            );
+            assertEquals(Set.of("id", "name"), fieldNamesOf(resolved.metadata()));
+        }
+    }
+
+    public void testStrictDeclaredTypedTemplateStillLists() throws Exception {
+        String glob = "s3://bucket/data/*/*/*.parquet";
+        Map<String, Object> config = new HashMap<>(configFor(FormatReader.SchemaResolution.FIRST_FILE_WINS));
+        config.put("format", "parquet");
+        config.put(PartitionConfig.CONFIG_PARTITIONING_DETECTION, "template");
+        config.put(PartitionConfig.CONFIG_PARTITIONING_PATH, "{year}/{month}");
+        config.put(PartitionConfig.CONFIG_PARTITION_TYPES, "year:integer,month:keyword");
+        DatasetMapping mapping = new DatasetMapping(
+            new DatasetMapping.Mappings(DatasetMapping.Dynamic.FALSE, Map.of("id", new DatasetFieldMapping("integer", null)))
+        );
+        List<StorageEntry> listing = List.of(entry("s3://bucket/data/2025/01/a.parquet", 100));
+        Map<String, List<DatasetField>> schemas = Map.of("s3://bucket/data/2025/01/a.parquet", List.of(attr("id", DataType.INTEGER)));
+        try (ExternalSourceCacheService cacheService = new ExternalSourceCacheService(cacheEnabledSettings())) {
+            CountingStorageProvider provider = new CountingStorageProvider(Map.of(PREFIX, listing), schemas);
+            ExternalSourceResolver resolver = buildStatsResolver(provider, new ThreeFileStats(schemas, Map.of()), null, cacheService);
+            PlainActionFuture<ExternalSourceResolution> future = new PlainActionFuture<>();
+            resolvePaths(resolver, List.of(glob), Map.of(glob, config), null, Map.of(glob, mapping), Set.of(), Set.of(glob), future);
+            ExternalSourceResolution.ResolvedSource resolved = soleResolvedSource(future.actionGet(), glob);
+            assertTrue("typed template must still list to verify partition layout", provider.listCallCount.get() > 0);
+            assertEquals(Set.of("id", "year", "month"), fieldNamesOf(resolved.metadata()));
+        }
+    }
+
+    public void testStrictDeclaredNonePartitionFormatConflictStillFails() throws Exception {
+        Map<String, Object> config = new HashMap<>(configFor(FormatReader.SchemaResolution.FIRST_FILE_WINS));
+        config.put("format", "parquet");
+        config.put(PartitionConfig.CONFIG_PARTITIONING_DETECTION, "none");
+        DatasetMapping mapping = new DatasetMapping(
+            new DatasetMapping.Mappings(DatasetMapping.Dynamic.FALSE, Map.of("id", new DatasetFieldMapping("integer", null)))
+        );
+        for (String resource : List.of(
+            "s3://bucket/data/*.csv",
+            "s3://bucket/data/a.csv,s3://bucket/data/b.parquet",
+            "s3://bucket/data/*.{csv,tsv}"
+        )) {
+            try (ExternalSourceCacheService cacheService = new ExternalSourceCacheService(cacheEnabledSettings())) {
+                CountingStorageProvider provider = new CountingStorageProvider(Map.of(), Map.of());
+                StubFormatReaderWithStats formatReader = new StubFormatReaderWithStats(Map.of(), Map.of(), null);
+                ExternalSourceResolver resolver = buildResolver(
+                    provider,
+                    Set.of(FormatSpec.of("parquet", ".parquet"), FormatSpec.of("csv", ".csv"), FormatSpec.of("tsv", ".tsv")),
+                    Map.of(
+                        "parquet",
+                        (s, bf) -> formatReader,
+                        "csv",
+                        (s, bf) -> new CsvFormatReader(bf, "csv", List.of(".csv")),
+                        "tsv",
+                        (s, bf) -> new CsvFormatReader(bf, "tsv", List.of(".tsv"))
+                    ),
+                    cacheService,
+                    Settings.EMPTY
+                );
+                PlainActionFuture<ExternalSourceResolution> future = new PlainActionFuture<>();
+                resolvePaths(
+                    resolver,
+                    List.of(resource),
+                    Map.of(resource, config),
+                    null,
+                    Map.of(resource, mapping),
+                    Set.of(),
+                    Set.of(resource),
+                    future
+                );
+                IllegalArgumentException ex = assertThrows(
+                    "expected format conflict for " + resource,
+                    IllegalArgumentException.class,
+                    future::actionGet
+                );
+                assertEquals("format conflict must still reject without listing for " + resource, 0, provider.listCallCount.get());
+                assertTrue("expected format conflict message, got: " + ex.getMessage(), ex.getMessage().contains("csv"));
+            }
+        }
+    }
+
+    public void testStrictDeclaredNonePartitionMixedBraceAlternationFallsBackToListing() throws Exception {
+        Map<String, Object> config = new HashMap<>(configFor(FormatReader.SchemaResolution.FIRST_FILE_WINS));
+        config.put("format", "parquet");
+        config.put(PartitionConfig.CONFIG_PARTITIONING_DETECTION, "none");
+        DatasetMapping mapping = new DatasetMapping(
+            new DatasetMapping.Mappings(DatasetMapping.Dynamic.FALSE, Map.of("id", new DatasetFieldMapping("integer", null)))
+        );
+        List<StorageEntry> parquetOnly = List.of(entry("s3://bucket/data/a.parquet", 100));
+        for (String resource : List.of("s3://bucket/data/*.{parquet,csv}", "s3://bucket/data/*.{csv,parquet}")) {
+            try (ExternalSourceCacheService cacheService = new ExternalSourceCacheService(cacheEnabledSettings())) {
+                CountingStorageProvider provider = new CountingStorageProvider(Map.of("s3://bucket/data/", parquetOnly), Map.of());
+                StubFormatReaderWithStats formatReader = new StubFormatReaderWithStats(Map.of(), Map.of(), null);
+                ExternalSourceResolver resolver = buildResolver(
+                    provider,
+                    Set.of(FormatSpec.of("parquet", ".parquet"), FormatSpec.of("csv", ".csv")),
+                    Map.of("parquet", (s, bf) -> formatReader, "csv", (s, bf) -> new CsvFormatReader(bf, "csv", List.of(".csv"))),
+                    cacheService,
+                    Settings.EMPTY
+                );
+                PlainActionFuture<ExternalSourceResolution> future = new PlainActionFuture<>();
+                resolvePaths(
+                    resolver,
+                    List.of(resource),
+                    Map.of(resource, config),
+                    null,
+                    Map.of(resource, mapping),
+                    Set.of(),
+                    Set.of(resource),
+                    future
+                );
+                ExternalSourceResolution.ResolvedSource resolved = soleResolvedSource(future.actionGet(), resource);
+                assertTrue("mixed wildcard alternation must fall back to listing for " + resource, provider.listCallCount.get() > 0);
+                assertEquals(Set.of("id"), fieldNamesOf(resolved.metadata()));
+            }
+        }
+    }
+
+    public void testStrictDeclaredNonePartitionOversizedCartesianBraceDeclinesZeroListing() {
+        FormatReaderRegistry registry = new FormatReaderRegistry(new DecompressionCodecRegistry());
+        registry.registerLazy("parquet", (s, bf) -> new StubFormatReader(Map.of()), Settings.EMPTY, blockFactory);
+        registry.registerExtension(".parquet", "parquet");
+        assertFalse(
+            "oversized Cartesian brace expansion must decline zero-listing without exhausting heap",
+            FormatNameResolver.rejectConflictingResourceFormats(
+                "s3://bucket/data/*{1..1024}{1..1024}{1..1024}.parquet",
+                "parquet",
+                registry
+            )
+        );
+    }
+
+    public void testStrictDeclaredNonePartitionUnexpandedBraceFallsBackToListing() throws Exception {
+        Map<String, Object> config = new HashMap<>(configFor(FormatReader.SchemaResolution.FIRST_FILE_WINS));
+        config.put("format", "parquet");
+        config.put(PartitionConfig.CONFIG_PARTITIONING_DETECTION, "none");
+        DatasetMapping mapping = new DatasetMapping(
+            new DatasetMapping.Mappings(DatasetMapping.Dynamic.FALSE, Map.of("id", new DatasetFieldMapping("integer", null)))
+        );
+        for (String resource : List.of("s3://bucket/data/{a{b,c},d}.parquet", "s3://bucket/data/{a{b,c},d}/*.parquet")) {
+            try (ExternalSourceCacheService cacheService = new ExternalSourceCacheService(cacheEnabledSettings())) {
+                CountingStorageProvider provider = new CountingStorageProvider(Map.of(), Map.of());
+                ExternalSourceResolver resolver = buildStatsResolver(provider, new ThreeFileStats(Map.of(), Map.of()), null, cacheService);
+                PlainActionFuture<ExternalSourceResolution> future = new PlainActionFuture<>();
+                resolvePaths(
+                    resolver,
+                    List.of(resource),
+                    Map.of(resource, config),
+                    null,
+                    Map.of(resource, mapping),
+                    Set.of(),
+                    Set.of(resource),
+                    future
+                );
+                // Unexpanded nested brace (filename or directory) declines zero-listing and hits GlobMatcher.
+                IllegalArgumentException ex = assertThrows(
+                    "expected nested brace rejection for " + resource,
+                    IllegalArgumentException.class,
+                    future::actionGet
+                );
+                assertTrue(
+                    "expected nested brace rejection for " + resource + ", got: " + ex.getMessage(),
+                    ex.getMessage().contains("nested brace")
+                );
+            }
+        }
+        // HTTP(S) paths strip query strings/fragments in StoragePath.of, so nested directory braces decline
+        // zero-listing while normal query-string URLs remain valid.
+        FormatReaderRegistry registry = new FormatReaderRegistry(new DecompressionCodecRegistry());
+        registry.registerLazy("parquet", (s, bf) -> new StubFormatReader(Map.of()), Settings.EMPTY, blockFactory);
+        registry.registerExtension(".parquet", "parquet");
+        assertFalse(
+            "https nested directory brace must decline zero-listing",
+            FormatNameResolver.rejectConflictingResourceFormats(
+                "https://example.com/data/{a{b,c},d}/*.parquet?token=1",
+                "parquet",
+                registry
+            )
+        );
+        assertTrue(
+            "https URL with query string must remain statically valid",
+            FormatNameResolver.rejectConflictingResourceFormats("https://example.com/data/a.parquet?token=1&sig=abc", "parquet", registry)
+        );
+    }
+
+    public void testStrictDeclaredNonePartitionEmitsUnusablePartitionSpecNotice() throws Exception {
+        Map<String, Object> config = new HashMap<>(configFor(FormatReader.SchemaResolution.FIRST_FILE_WINS));
+        config.put("format", "parquet");
+        config.put(PartitionConfig.CONFIG_PARTITIONING_DETECTION, "none");
+        config.put(PartitionSpec.CONFIG_PARTITION_SPEC, "not-a-valid-spec");
+        DatasetMapping mapping = new DatasetMapping(
+            new DatasetMapping.Mappings(DatasetMapping.Dynamic.FALSE, Map.of("id", new DatasetFieldMapping("integer", null)))
+        );
+        try (ExternalSourceCacheService cacheService = new ExternalSourceCacheService(cacheEnabledSettings())) {
+            CountingStorageProvider provider = new CountingStorageProvider(Map.of(), Map.of());
+            ExternalSourceResolver resolver = buildStatsResolver(provider, new ThreeFileStats(Map.of(), Map.of()), null, cacheService);
+            PlainActionFuture<ExternalSourceResolution> future = new PlainActionFuture<>();
+            resolvePaths(resolver, List.of(GLOB), Map.of(GLOB, config), null, Map.of(GLOB, mapping), Set.of(), Set.of(GLOB), future);
+            ExternalSourceResolution resolution = future.actionGet();
+            assertEquals(0, provider.listCallCount.get());
+            assertTrue(
+                "expected partition_spec notice, got: " + resolution.warnings(),
+                resolution.warnings().stream().anyMatch(w -> w.contains(PartitionSpec.CONFIG_PARTITION_SPEC))
+            );
+        }
+    }
+
+    public void testStrictDeclaredNonePartitionWidthLimitStillFails() throws Exception {
+        Map<String, Object> config = new HashMap<>(configFor(FormatReader.SchemaResolution.FIRST_FILE_WINS));
+        config.put("format", "parquet");
+        config.put(PartitionConfig.CONFIG_PARTITIONING_DETECTION, "none");
+        config.put("schema_max_fields", 1);
+        DatasetMapping mapping = new DatasetMapping(
+            new DatasetMapping.Mappings(
+                DatasetMapping.Dynamic.FALSE,
+                Map.of("a", new DatasetFieldMapping("integer", null), "b", new DatasetFieldMapping("integer", null))
+            )
+        );
+        try (ExternalSourceCacheService cacheService = new ExternalSourceCacheService(cacheEnabledSettings())) {
+            CountingStorageProvider provider = new CountingStorageProvider(Map.of(), Map.of());
+            ExternalSourceResolver resolver = buildStatsResolver(provider, new ThreeFileStats(Map.of(), Map.of()), null, cacheService);
+            PlainActionFuture<ExternalSourceResolution> future = new PlainActionFuture<>();
+            resolvePaths(resolver, List.of(GLOB), Map.of(GLOB, config), null, Map.of(GLOB, mapping), Set.of(), Set.of(GLOB), future);
+            assertThrows(Exception.class, future::actionGet);
+            assertEquals(0, provider.listCallCount.get());
+        }
+    }
+
+    public void testNonStrictDeclaredNonePartitionSchemaDiscoveryStillLists() throws Exception {
+        Map<String, Object> config = new HashMap<>(configFor(FormatReader.SchemaResolution.FIRST_FILE_WINS));
+        config.put("format", "parquet");
+        config.put(PartitionConfig.CONFIG_PARTITIONING_DETECTION, "none");
+        DatasetMapping mapping = new DatasetMapping(
+            new DatasetMapping.Mappings(DatasetMapping.Dynamic.TRUE, Map.of("id", new DatasetFieldMapping("integer", null)))
+        );
+        List<StorageEntry> listing = List.of(entry("s3://bucket/data/a.parquet", 100));
+        Map<String, List<DatasetField>> schemas = Map.of(
+            "s3://bucket/data/a.parquet",
+            List.of(attr("id", DataType.INTEGER), attr("extra", DataType.KEYWORD))
+        );
+        try (ExternalSourceCacheService cacheService = new ExternalSourceCacheService(cacheEnabledSettings())) {
+            CountingStorageProvider provider = new CountingStorageProvider(Map.of(PREFIX, listing), schemas);
+            ExternalSourceResolver resolver = buildStatsResolver(provider, new ThreeFileStats(schemas, Map.of()), null, cacheService);
+            PlainActionFuture<ExternalSourceResolution> future = new PlainActionFuture<>();
+            resolvePaths(resolver, List.of(GLOB), Map.of(GLOB, config), null, Map.of(GLOB, mapping), Set.of(), Set.of(GLOB), future);
+            ExternalSourceResolution.ResolvedSource resolved = soleResolvedSource(future.actionGet(), GLOB);
+            assertTrue("non-strict mapping must still list to infer undeclared columns", provider.listCallCount.get() > 0);
+            assertEquals(Set.of("id", "extra"), fieldNamesOf(resolved.metadata()));
+        }
+    }
+
+    public void testInferredFfwNonePartitionSchemaDiscoveryListsSingleFile() throws Exception {
+        List<StorageEntry> listing = new ArrayList<>();
+        Map<String, List<DatasetField>> schemas = new HashMap<>();
+        for (int i = 0; i < 20; i++) {
+            String path = String.format(Locale.ROOT, "s3://bucket/data/part-%06d.parquet", i);
+            listing.add(entry(path, 100));
+            schemas.put(path, List.of(attr("x", DataType.INTEGER)));
+        }
+        Map<String, Object> config = new HashMap<>(configFor(FormatReader.SchemaResolution.FIRST_FILE_WINS));
+        config.put(PartitionConfig.CONFIG_PARTITIONING_DETECTION, "none");
+        try (ExternalSourceCacheService cacheService = new ExternalSourceCacheService(cacheEnabledSettings())) {
+            CountingStorageProvider provider = new CountingStorageProvider(Map.of(PREFIX, listing), schemas);
+            ExternalSourceResolver resolver = buildStatsResolver(provider, new ThreeFileStats(schemas, Map.of()), null, cacheService);
+            PlainActionFuture<ExternalSourceResolution> future = new PlainActionFuture<>();
+            resolvePaths(resolver, List.of(GLOB), Map.of(GLOB, config), null, null, Set.of(), Set.of(GLOB), future);
+            ExternalSourceResolution.ResolvedSource resolved = soleResolvedSource(future.actionGet(), GLOB);
+            assertEquals("inferred FFW with partition_detection: none bounds to 1 file", 1, resolved.fileList().fileCount());
+            assertTrue(resolved.fileList().isTruncated());
+        }
+    }
+
+    private static Set<String> fieldNamesOf(ExternalSourceMetadata metadata) {
+        Set<String> names = new HashSet<>();
+        for (DatasetField field : metadata.schema()) {
+            names.add(field.name());
+        }
+        return names;
+    }
+
 }

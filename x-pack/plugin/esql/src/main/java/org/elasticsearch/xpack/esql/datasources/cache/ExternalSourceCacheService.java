@@ -21,12 +21,14 @@ import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
 import org.elasticsearch.xpack.esql.action.PlanningCpuTracker;
 import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.datasources.BudgetedStorageProvider;
 import org.elasticsearch.xpack.esql.datasources.ColumnStatTypeSupport;
 import org.elasticsearch.xpack.esql.datasources.SourceStatisticsSerializer;
 import org.elasticsearch.xpack.esql.datasources.StorageEntry;
 import org.elasticsearch.xpack.esql.datasources.cache.SourceStatsContribution.Provenance;
 import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalFailures;
+import org.elasticsearch.xpack.esql.datasources.spi.ExternalPlanningIo;
 import org.elasticsearch.xpack.esql.datasources.spi.FileList;
 import org.elasticsearch.xpack.esql.datasources.spi.SourceStatistics;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
@@ -276,7 +278,7 @@ public class ExternalSourceCacheService implements Closeable {
         this.listingInFlightCache = new InFlightCache<>(
             listingStore,
             k -> listingPartitionOf(datasetId(k)),
-            PlanningCpuTracker::inheritMeteredCpu,
+            ExternalSourceCacheService::inheritFollowerContext,
             key -> {},
             () -> enabled,
             v -> v instanceof CompleteListingEntry complete && isListingExpired(complete) == false,
@@ -300,6 +302,26 @@ public class ExternalSourceCacheService implements Closeable {
             FILE_METADATA_CACHE_MAX_ENTRIES,
             listingTtl
         );
+    }
+
+    private static <T> ActionListener<T> inheritFollowerContext(ActionListener<T> listener) {
+        ExternalPlanningIo callerIo = ExternalPlanningIo.current();
+        ActionListener<T> wrapped = BudgetedStorageProvider.inheritGate(PlanningCpuTracker.inheritMeteredCpu(listener));
+        return new ActionListener<>() {
+            @Override
+            public void onResponse(T response) {
+                try (Releasable ignoredIo = ExternalPlanningIo.activate(callerIo)) {
+                    wrapped.onResponse(response);
+                }
+            }
+
+            @Override
+            public void onFailure(Exception e) {
+                try (Releasable ignoredIo = ExternalPlanningIo.activate(callerIo)) {
+                    wrapped.onFailure(e);
+                }
+            }
+        };
     }
 
     /**
@@ -690,8 +712,10 @@ public class ExternalSourceCacheService implements Closeable {
         return entry.estimatedBytes() <= listingStore.maxEntryBytes() && listingInFlightCache.offerIfIdle(key, entry, expectedGeneration);
     }
 
-    /** Returns {@code key}'s cached listing if completed and unexpired, or {@code null} without stats or waiting on its sampled future;
-     * a concurrent {@code Cache.put} replacing a sync load in the same segment still holds that segment's write lock. */
+    /**
+     * Returns {@code key}'s cached listing if completed and unexpired, or {@code null} without stats or waiting on its sampled future;
+     * a concurrent {@code Cache.put} replacing a sync load in the same segment still holds that segment's write lock.
+     */
     @Nullable
     public FileList getListingIfPresent(ListingCacheKey key) {
         if (enabled == false) {

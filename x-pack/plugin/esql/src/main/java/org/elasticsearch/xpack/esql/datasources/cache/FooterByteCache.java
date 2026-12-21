@@ -222,7 +222,7 @@ public class FooterByteCache {
      */
     public byte[] getOrLoad(Key key, CacheLoader<Key, byte[]> loader) throws ExecutionException {
         byte[] result = cache.computeIfAbsent(key, loader);
-        if (result.length == 0 || result.length > maxEntryBytes) {
+        if (result.length == 0 || result.length > maxEntryBytes || result.length > maxWeightBytes) {
             cache.invalidate(key);
         }
         return result;
@@ -241,7 +241,7 @@ public class FooterByteCache {
      * a file. Entries larger than {@link #maxEntryBytes()} are silently skipped.
      */
     public void put(Key key, byte[] bytes) {
-        if (bytes.length > 0 && bytes.length <= maxEntryBytes) {
+        if (bytes.length > 0 && bytes.length <= maxEntryBytes && bytes.length <= maxWeightBytes) {
             cache.put(key, bytes);
         }
     }

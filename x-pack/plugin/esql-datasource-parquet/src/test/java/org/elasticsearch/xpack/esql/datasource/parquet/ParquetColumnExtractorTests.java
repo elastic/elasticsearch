@@ -28,8 +28,10 @@ import org.apache.parquet.schema.MessageType;
 import org.apache.parquet.schema.MessageTypeParser;
 import org.apache.parquet.schema.PrimitiveType;
 import org.apache.parquet.schema.Types;
+import org.elasticsearch.ElasticsearchTimeoutException;
 import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.action.ActionListener;
+import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.breaker.CircuitBreakingException;
 import org.elasticsearch.common.breaker.NoopCircuitBreaker;
 import org.elasticsearch.common.breaker.TrackingCircuitBreaker;
@@ -2468,6 +2470,241 @@ public class ParquetColumnExtractorTests extends ESTestCase {
         );
     }
 
+    public void testPageFilteredExtractFallsBackOnPreloadBreakerOrTimeoutButPropagatesCancel() throws IOException {
+        MessageType schema = Types.buildMessage().required(PrimitiveType.PrimitiveTypeName.INT64).named("v").named("preload_fallback");
+        int rows = 4000;
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        SimpleGroupFactory factory = new SimpleGroupFactory(schema);
+        try (
+            ParquetWriter<Group> writer = ExampleParquetWriter.builder(inMemoryOutputFile(out))
+                .withConf(new PlainParquetConfiguration())
+                .withCodecFactory(new PlainCompressionCodecFactory())
+                .withType(schema)
+                .withCompressionCodec(CompressionCodecName.UNCOMPRESSED)
+                .withDictionaryEncoding(false)
+                .withRowGroupSize(64 * 1024 * 1024L)
+                .withPageRowCountLimit(500)
+                .build()
+        ) {
+            for (int i = 0; i < rows; i++) {
+                Group g = factory.newGroup();
+                g.append("v", i * 11L);
+                writer.write(g);
+            }
+        }
+        byte[] data = out.toByteArray();
+        ParquetMetadata footer = loadFooter(new TrackingStorageObject(data));
+        ColumnChunkMetaData col = footer.getBlocks().get(0).getColumns().get(0);
+        var oiRef = col.getOffsetIndexReference();
+        assertNotNull(oiRef);
+
+        // Case 1: CircuitBreakingException during OffsetIndex preload releases watermark hold and falls back to whole-chunk read.
+        TrackingStorageObject breakerSo = new TrackingStorageObject(data);
+        ParquetIoWatermark breakerWatermark = new ParquetIoWatermark(1024 * 1024L);
+        AtomicBoolean failPreloadBreaker = new AtomicBoolean(true);
+        TrackingCircuitBreaker breaker = new TrackingCircuitBreaker() {
+            @Override
+            public void addEstimateBytesAndMaybeBreak(long bytes, String label) throws CircuitBreakingException {
+                if (failPreloadBreaker.compareAndSet(true, false)) {
+                    throw new CircuitBreakingException("simulated preload breaker refusal", bytes, 0L, CircuitBreaker.Durability.TRANSIENT);
+                }
+                super.addEstimateBytesAndMaybeBreak(bytes, label);
+            }
+        };
+        BlockFactory breakerFactory = BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(breaker).build();
+        assertNull(
+            PreloadedRowGroupMetadata.preloadOffsetIndexes(footer, Set.of(0), Set.of("v"), breakerSo, breaker, breakerWatermark, null)
+        );
+        assertEquals("watermark hold must be released on breaker refusal", 0L, breakerWatermark.used());
+        failPreloadBreaker.set(true);
+        breakerSo.reads.clear();
+        ParquetFormatReader breakerReader = new ParquetFormatReader(breakerFactory).withIoWatermark(breakerWatermark);
+        try (ColumnExtractor extractor = new ParquetColumnExtractor(breakerSo, breakerReader, footer, ErrorPolicy.PERMISSIVE)) {
+            try (LongBlock block = (LongBlock) extractor.extract("v", new long[] { 0, rows - 1 }, breakerFactory)) {
+                assertEquals(0L, block.getLong(0));
+                assertEquals((rows - 1L) * 11L, block.getLong(1));
+            }
+        }
+        assertEquals(0L, breakerWatermark.used());
+        assertEquals(
+            "breaker refusal on preload must fall back to whole-chunk read",
+            col.getTotalSize(),
+            sumOverlappingBytes(breakerSo.reads, col.getStartingPos(), col.getStartingPos() + col.getTotalSize())
+        );
+
+        // Case 2: ElasticsearchTimeoutException during OffsetIndex preload releases hold and falls back to whole-chunk read.
+        TrackingStorageObject timeoutSo = new TrackingStorageObject(data) {
+            @Override
+            public void readBytesAsync(
+                long position,
+                long length,
+                DirectBufferFactory bufferFactory,
+                Executor executor,
+                ActionListener<DirectReadBuffer> listener
+            ) {
+                if (overlaps(position, position + length, oiRef.getOffset(), oiRef.getOffset() + oiRef.getLength())) {
+                    listener.onFailure(new ElasticsearchTimeoutException("simulated preload timeout"));
+                    return;
+                }
+                super.readBytesAsync(position, length, bufferFactory, executor, listener);
+            }
+        };
+        ParquetIoWatermark timeoutWatermark = new ParquetIoWatermark(1024 * 1024L);
+        TrackingCircuitBreaker timeoutBreaker = new TrackingCircuitBreaker();
+        BlockFactory timeoutFactory = BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(timeoutBreaker).build();
+        ParquetFormatReader timeoutReader = new ParquetFormatReader(timeoutFactory).withIoWatermark(timeoutWatermark);
+        try (ColumnExtractor extractor = new ParquetColumnExtractor(timeoutSo, timeoutReader, footer, ErrorPolicy.PERMISSIVE)) {
+            try (LongBlock block = (LongBlock) extractor.extract("v", new long[] { 0, rows - 1 }, timeoutFactory)) {
+                assertEquals(0L, block.getLong(0));
+                assertEquals((rows - 1L) * 11L, block.getLong(1));
+            }
+        }
+        assertEquals(0L, timeoutWatermark.used());
+        assertEquals(
+            "timeout on preload must fall back to whole-chunk read",
+            col.getTotalSize(),
+            sumOverlappingBytes(timeoutSo.reads, col.getStartingPos(), col.getStartingPos() + col.getTotalSize())
+        );
+
+        // Case 3: Timeout observed while query is cancelled must propagate cancellation/timeout without fallback.
+        AtomicInteger cancelChunkReads = new AtomicInteger(0);
+        AtomicBoolean cancelled = new AtomicBoolean(false);
+        TrackingStorageObject cancelSo = new TrackingStorageObject(data) {
+            @Override
+            public void readBytesAsync(
+                long position,
+                long length,
+                DirectBufferFactory bufferFactory,
+                Executor executor,
+                ActionListener<DirectReadBuffer> listener
+            ) {
+                if (overlaps(position, position + length, oiRef.getOffset(), oiRef.getOffset() + oiRef.getLength())) {
+                    cancelled.set(true);
+                    listener.onFailure(new ElasticsearchTimeoutException("timed out after cancel"));
+                    return;
+                }
+                cancelChunkReads.incrementAndGet();
+                super.readBytesAsync(position, length, bufferFactory, executor, listener);
+            }
+        };
+        ParquetIoWatermark cancelWatermark = new ParquetIoWatermark(1024 * 1024L);
+        TrackingCircuitBreaker cancelBreaker = new TrackingCircuitBreaker();
+        BlockFactory cancelFactory = BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(cancelBreaker).build();
+        ParquetFormatReader cancelReader = new ParquetFormatReader(cancelFactory).withIoWatermark(cancelWatermark);
+        try (ColumnExtractor extractor = new ParquetColumnExtractor(cancelSo, cancelReader, footer, ErrorPolicy.PERMISSIVE)) {
+            StorageRetryCancellation.runWithCancellation(cancelled::get, () -> {
+                Exception e = expectThrows(Exception.class, () -> extractor.extract("v", new long[] { 0, rows - 1 }, cancelFactory));
+                assertTrue(
+                    "expected TaskCancelledException or ElasticsearchTimeoutException, got " + e,
+                    e instanceof TaskCancelledException || e instanceof ElasticsearchTimeoutException
+                );
+            });
+        }
+        assertEquals("cancelled timeout must not fall back to chunk read", 0, cancelChunkReads.get());
+        assertEquals(0L, cancelWatermark.used());
+
+        // Case 3b: Breaker refusal that triggers right as cancellation activates must propagate rather than falling back.
+        AtomicBoolean cancelledAtBreaker = new AtomicBoolean(false);
+        TrackingCircuitBreaker cancelledBreaker = new TrackingCircuitBreaker() {
+            @Override
+            public void addEstimateBytesAndMaybeBreak(long bytes, String label) throws CircuitBreakingException {
+                cancelledAtBreaker.set(true);
+                throw new CircuitBreakingException("refused after cancel", bytes, 0L, CircuitBreaker.Durability.TRANSIENT);
+            }
+        };
+        ParquetIoWatermark cancelledBreakerWatermark = new ParquetIoWatermark(1024 * 1024L);
+        StorageRetryCancellation.runWithCancellation(
+            cancelledAtBreaker::get,
+            () -> expectThrows(
+                TaskCancelledException.class,
+                () -> PreloadedRowGroupMetadata.preloadOffsetIndexes(
+                    footer,
+                    Set.of(0),
+                    Set.of("v"),
+                    breakerSo,
+                    cancelledBreaker,
+                    cancelledBreakerWatermark,
+                    null
+                )
+            )
+        );
+        assertEquals(0L, cancelledBreakerWatermark.used());
+    }
+
+    public void testPageFilteredExtractRejectsIncompleteMultiPageOffsetIndex() throws IOException {
+        MessageType schema = Types.buildMessage().required(PrimitiveType.PrimitiveTypeName.INT64).named("v").named("truncated_oi");
+        int rows = 4000;
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        SimpleGroupFactory factory = new SimpleGroupFactory(schema);
+        try (
+            ParquetWriter<Group> writer = ExampleParquetWriter.builder(inMemoryOutputFile(out))
+                .withConf(new PlainParquetConfiguration())
+                .withCodecFactory(new PlainCompressionCodecFactory())
+                .withType(schema)
+                .withCompressionCodec(CompressionCodecName.UNCOMPRESSED)
+                .withDictionaryEncoding(false)
+                .withRowGroupSize(64 * 1024 * 1024L)
+                .withPageRowCountLimit(500)
+                .build()
+        ) {
+            for (int i = 0; i < rows; i++) {
+                Group g = factory.newGroup();
+                g.append("v", i * 13L);
+                writer.write(g);
+            }
+        }
+        byte[] data = out.toByteArray();
+        ParquetMetadata baseFooter = loadFooter(new TrackingStorageObject(data));
+        BlockMetaData rg0 = baseFooter.getBlocks().get(0);
+        ColumnChunkMetaData col = rg0.getColumns().get(0);
+        OffsetIndex fullOi = readOffsetIndexForTest(data, col);
+        assertTrue("fixture must span multiple data pages", fullOi.getPageCount() >= 2);
+
+        // Truncate the OffsetIndex to only its original first PageLocation: starts at row 0 and
+        // matches firstDataPageOffset, but ends strictly before chunkEnd.
+        var truncatedThrift = new org.apache.parquet.format.OffsetIndex(
+            List.of(new org.apache.parquet.format.PageLocation(fullOi.getOffset(0), fullOi.getCompressedPageSize(0), 0L))
+        );
+        OffsetIndex truncatedOi = org.apache.parquet.format.converter.ParquetMetadataConverter.fromParquetOffsetIndex(truncatedThrift);
+        byte[] truncatedBytes = serializeOffsetIndex(truncatedThrift);
+        byte[] patched = new byte[data.length + truncatedBytes.length];
+        System.arraycopy(data, 0, patched, 0, data.length);
+        System.arraycopy(truncatedBytes, 0, patched, data.length, truncatedBytes.length);
+
+        assertTrue(PreloadedRowGroupMetadata.isValidOffsetIndex(fullOi, col, rg0.getRowCount(), data.length));
+        assertFalse(PreloadedRowGroupMetadata.isValidOffsetIndex(truncatedOi, col, rg0.getRowCount(), patched.length));
+
+        BlockMetaData copy = new BlockMetaData();
+        copy.setRowCount(rg0.getRowCount());
+        copy.setTotalByteSize(rg0.getTotalByteSize());
+        copy.setPath(rg0.getPath());
+        copy.setOrdinal(rg0.getOrdinal());
+        copy.setRowIndexOffset(rg0.getRowIndexOffset());
+        copy.addColumn(
+            cloneColumnChunkWithOffsetIndex(
+                col,
+                new org.apache.parquet.internal.hadoop.metadata.IndexReference(data.length, truncatedBytes.length)
+            )
+        );
+        ParquetMetadata patchedFooter = new ParquetMetadata(baseFooter.getFileMetaData(), List.of(copy));
+
+        TrackingStorageObject so = new TrackingStorageObject(patched);
+        ParquetFormatReader reader = new ParquetFormatReader(blockFactory);
+        long[] positions = { 0, rows - 1 };
+        try (ColumnExtractor extractor = new ParquetColumnExtractor(so, reader, patchedFooter, ErrorPolicy.PERMISSIVE)) {
+            try (LongBlock block = (LongBlock) extractor.extract("v", positions, blockFactory)) {
+                assertEquals(positions.length, block.getPositionCount());
+                assertEquals(0L, block.getLong(0));
+                assertEquals((rows - 1L) * 13L, block.getLong(1));
+            }
+        }
+        assertEquals(
+            "incomplete OffsetIndex must fall back to whole-chunk read",
+            col.getTotalSize(),
+            sumOverlappingBytes(so.reads, col.getStartingPos(), col.getStartingPos() + col.getTotalSize())
+        );
+    }
+
     private static byte[] serializeOffsetIndex(org.apache.parquet.format.OffsetIndex oi) throws IOException {
         ByteArrayOutputStream baos = new ByteArrayOutputStream();
         Util.writeOffsetIndex(oi, baos);
@@ -2966,7 +3203,7 @@ public class ParquetColumnExtractorTests extends ESTestCase {
      * position. The {@code newStream()} (no-arg, full-file) call is also recorded so the test
      * can detect a "scan the whole file" regression even if it sneaks in via that path.
      */
-    private static final class TrackingStorageObject extends AbstractTestStorageObject {
+    private static class TrackingStorageObject extends AbstractTestStorageObject {
         private final byte[] data;
         private final String version;
         final List<long[]> reads = new ArrayList<>();

@@ -23,7 +23,6 @@ import org.elasticsearch.ElasticsearchTimeoutException;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.support.PlainActionFuture;
 import org.elasticsearch.common.breaker.CircuitBreaker;
-import org.elasticsearch.common.breaker.CircuitBreakingException;
 import org.elasticsearch.common.util.concurrent.FutureUtils;
 import org.elasticsearch.compute.data.UninitializedArrays;
 import org.elasticsearch.core.Nullable;
@@ -179,7 +178,7 @@ final class PreloadedRowGroupMetadata implements Releasable {
      * non-empty page list, starts at row 0, strictly increasing {@code firstRowIndex} values
      * below {@code rowGroupRowCount}, page 0 aligned with {@code col.getFirstDataPageOffset()},
      * and positive non-overlapping page offsets/compressed sizes contained within the column
-     * chunk (and file length when positive).
+     * chunk (and file length when positive) with the final page ending at the column chunk end.
      */
     static boolean isValidOffsetIndex(@Nullable OffsetIndex oi, ColumnChunkMetaData col, long rowGroupRowCount, long fileLength) {
         if (oi == null || OptimizedParquetColumnIterator.isValidOffsetIndex(oi, rowGroupRowCount) == false) {
@@ -212,7 +211,7 @@ final class PreloadedRowGroupMetadata implements Releasable {
             }
             prevEnd = pageEnd;
         }
-        return true;
+        return prevEnd == chunkEnd;
     }
 
     /**
@@ -350,7 +349,7 @@ final class PreloadedRowGroupMetadata implements Releasable {
                 hold
             );
             fetched = awaitCoalescedCancellable(started, QueryAdmission.DEFAULT_ACQUIRE_TIMEOUT_MS);
-        } catch (ElasticsearchTimeoutException | CircuitBreakingException | TaskCancelledException e) {
+        } catch (TaskCancelledException | CancellationException e) {
             if (hold != null) {
                 hold.drop();
             }
@@ -359,7 +358,10 @@ final class PreloadedRowGroupMetadata implements Releasable {
             if (hold != null) {
                 hold.drop();
             }
-            if (Thread.currentThread().isInterrupted()) {
+            if (Thread.currentThread().isInterrupted() || StorageRetryCancellation.isCancelled()) {
+                throw e;
+            }
+            if (e instanceof ElasticsearchTimeoutException && InlineCompletionDrain.draining()) {
                 throw e;
             }
             logger.debug("Deferred OffsetIndex preload failed, falling back to whole-chunk extraction: {}", e.getMessage());

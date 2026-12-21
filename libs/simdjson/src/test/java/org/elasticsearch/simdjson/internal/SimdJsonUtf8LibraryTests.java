@@ -55,6 +55,10 @@ public class SimdJsonUtf8LibraryTests extends ESTestCase {
     @Before
     public void initLibrary() {
         assumeTrue(
+            "Native simdjson UTF-8 validation requires JDK 22+ (got JDK " + Runtime.version().feature() + ")",
+            Runtime.version().feature() >= 22
+        );
+        assumeTrue(
             "Native simdjson UTF-8 validation not supported on [" + Platform.current() + "]",
             LibraryProvider.isAvailableOnCurrentPlatform(SimdJsonUtf8Library.class)
         );

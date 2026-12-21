@@ -1,4 +1,6 @@
 setup:
+  - requires:
+      test_runner_features: [ allowed_warnings, warnings ]
   - skip:
       features: warnings
 
@@ -22,6 +24,8 @@ setup:
               number_of_replicas: 0
 
   - do:
+      allowed_warnings:
+        - "Search Applications are deprecated and will be removed in a future release."
       search_application.put:
         name: test-search-application-1
         body:
@@ -38,6 +42,8 @@ setup:
                 type: string
 
   - do:
+      allowed_warnings:
+        - "Search Applications are deprecated and will be removed in a future release."
       warnings:
         - "Using default search application template which is subject to change. We recommend storing a template to avoid breaking changes."
       search_application.put:
@@ -48,11 +54,17 @@ setup:
 
 ---
 teardown:
+  - requires:
+      test_runner_features: [ allowed_warnings ]
   - do:
+      allowed_warnings:
+        - "Search Applications are deprecated and will be removed in a future release."
       search_application.delete:
         name: test-search-application-1
         ignore: 404
   - do:
+      allowed_warnings:
+        - "Search Applications are deprecated and will be removed in a future release."
       search_application.delete:
         name: test-search-application-2
         ignore: 404
@@ -60,6 +72,8 @@ teardown:
 ---
 "Get Search Application with template":
   - do:
+      warnings:
+        - "Search Applications are deprecated and will be removed in a future release."
       search_application.get:
         name: test-search-application-1
 
@@ -96,6 +110,8 @@ teardown:
       features: warnings
 
   - do:
+      allowed_warnings:
+        - "Search Applications are deprecated and will be removed in a future release."
       warnings:
         - "Using default search application template which is subject to change. We recommend storing a template to avoid breaking changes."
       search_application.get:
@@ -121,6 +137,8 @@ teardown:
 ---
 "Get Search Application - Resource does not exist":
   - do:
+      allowed_warnings:
+        - "Search Applications are deprecated and will be removed in a future release."
       catch: "missing"
       search_application.get:
         name: test-nonexistent-search-application
@@ -131,6 +149,8 @@ teardown:
       features: headers
 
   - do:
+      allowed_warnings:
+        - "Search Applications are deprecated and will be removed in a future release."
       catch: unauthorized
       headers: { Authorization: "Basic ZW50c2VhcmNoLXVucHJpdmlsZWdlZDplbnRzZWFyY2gtdW5wcml2aWxlZ2VkLXVzZXI=" }  # unprivileged
       search_application.get:

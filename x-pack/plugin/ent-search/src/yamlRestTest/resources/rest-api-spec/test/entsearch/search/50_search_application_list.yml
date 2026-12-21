@@ -1,4 +1,6 @@
 setup:
+  - requires:
+      test_runner_features: [ allowed_warnings, warnings ]
   - do:
       indices.create:
         index: test-index1
@@ -18,6 +20,8 @@ setup:
               number_of_replicas: 0
 
   - do:
+      allowed_warnings:
+        - "Search Applications are deprecated and will be removed in a future release."
       search_application.put:
         name: test-search-application-1
         body:
@@ -31,6 +35,8 @@ setup:
                     query: "{{query_string}}"
 
   - do:
+      allowed_warnings:
+        - "Search Applications are deprecated and will be removed in a future release."
       search_application.put:
         name: test-search-application-2
         body:
@@ -44,6 +50,8 @@ setup:
                     query: "{{query_string}}"
 
   - do:
+      allowed_warnings:
+        - "Search Applications are deprecated and will be removed in a future release."
       search_application.put:
         name: another-test-search-application
         body:
@@ -58,17 +66,25 @@ setup:
 
 ---
 teardown:
+  - requires:
+      test_runner_features: [ allowed_warnings ]
   - do:
+      allowed_warnings:
+        - "Search Applications are deprecated and will be removed in a future release."
       search_application.delete:
         name: test-search-application-1
         ignore: 404
 
   - do:
+      allowed_warnings:
+        - "Search Applications are deprecated and will be removed in a future release."
       search_application.delete:
         name: test-search-application-2
         ignore: 404
 
   - do:
+      allowed_warnings:
+        - "Search Applications are deprecated and will be removed in a future release."
       search_application.delete:
         name: another-test-search-application
         ignore: 404
@@ -76,6 +92,8 @@ teardown:
 ---
 "List Search Applications":
   - do:
+      warnings:
+        - "Search Applications are deprecated and will be removed in a future release."
       search_application.list: { }
   - set: { results.0.updated_at_millis: updatedAtMillis0 }
   - set: { results.1.updated_at_millis: updatedAtMillis1 }
@@ -102,6 +120,8 @@ teardown:
 ---
 "Pagination - From":
   - do:
+      allowed_warnings:
+        - "Search Applications are deprecated and will be removed in a future release."
       search_application.list:
         from: 1
   - set: { results.0.updated_at_millis: updatedAtMillis0 }
@@ -122,6 +142,8 @@ teardown:
 ---
 "Pagination - Size":
   - do:
+      allowed_warnings:
+        - "Search Applications are deprecated and will be removed in a future release."
       search_application.list:
         size: 2
   - set: { results.0.updated_at_millis: updatedAtMillis0 }
@@ -143,6 +165,8 @@ teardown:
 ---
 "Query":
   - do:
+      allowed_warnings:
+        - "Search Applications are deprecated and will be removed in a future release."
       search_application.list:
         q: "test-search-application-*"
   - set: { results.0.updated_at_millis: updatedAtMillis0 }
@@ -163,6 +187,8 @@ teardown:
 ---
 "Empty query results":
   - do:
+      allowed_warnings:
+        - "Search Applications are deprecated and will be removed in a future release."
       search_application.list:
         q: "non-existing-query"
 
@@ -175,6 +201,8 @@ teardown:
       features: headers
 
   - do:
+      allowed_warnings:
+        - "Search Applications are deprecated and will be removed in a future release."
       catch: unauthorized
       headers: { Authorization: "Basic ZW50c2VhcmNoLXVucHJpdmlsZWdlZDplbnRzZWFyY2gtdW5wcml2aWxlZ2VkLXVzZXI=" }  # unprivileged
       search_application.list:

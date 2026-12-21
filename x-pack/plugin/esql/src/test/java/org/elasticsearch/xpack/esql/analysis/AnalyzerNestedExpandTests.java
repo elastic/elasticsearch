@@ -83,6 +83,8 @@ import static org.hamcrest.Matchers.startsWith;
  *     <li>{@code ne_types}: two indices that disagree on the type of {@code v} and {@code items.v} ({@code integer} and
  *     {@code keyword}), and of {@code n} and {@code items.n} ({@code short} and {@code integer}); {@code items.small} is a
  *     {@code short} in both.</li>
+ *     <li>{@code ne_types_object}: the indices of {@code ne_types}, and a third that maps {@code items.v} as an object with a
+ *     {@code keyword} {@code label}.</li>
  * </ul>
  */
 public class AnalyzerNestedExpandTests extends AnalyzerTestCase {
@@ -171,6 +173,12 @@ public class AnalyzerNestedExpandTests extends AnalyzerTestCase {
         plan.forEachDown(EsRelation.class, relations::add);
         assertThat(relations, hasSize(1));
         assertThat(names(relations.getFirst().output()), everyItem(not(containsString("converted_to"))));
+    }
+
+    public void testCastOfAConflictingChildThatAnotherIndexMapsAsAnObject() {
+        LogicalPlan plan = nestedAnalyzer().statement("FROM ne_types_object | NESTED_EXPAND items | EVAL x = TO_LONG(items.v) | KEEP x");
+        assertThat(plan.output().getFirst().dataType(), equalTo(DataType.LONG));
+        assertThat(names(expand(plan).expanded()), hasItem("$$items.v$converted_to$long"));
     }
 
     public void testSameCastOfConflictingChildIsGeneratedOnce() {
@@ -702,6 +710,22 @@ public class AnalyzerNestedExpandTests extends AnalyzerTestCase {
             .addIndex(
                 "ne_types",
                 resolution("ne_types", typesIndex("ne_types_a", "integer", "short"), typesIndex("ne_types_b", "keyword", "integer"))
+            )
+            .addIndex(
+                "ne_types_object",
+                resolution(
+                    "ne_types_object",
+                    typesIndex("ne_types_a", "integer", "short"),
+                    typesIndex("ne_types_b", "keyword", "integer"),
+                    index(
+                        "ne_types_c",
+                        IndexMode.STANDARD,
+                        field("id", "keyword"),
+                        field("items", "nested"),
+                        field("items.v", "object"),
+                        field("items.v.label", "keyword")
+                    )
+                )
             )
             .addIndex(
                 "ne_rt",

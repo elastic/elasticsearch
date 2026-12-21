@@ -50,6 +50,7 @@ import static org.elasticsearch.xpack.esql.session.IndexResolver.INDEX_METADATA_
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.hasItem;
 import static org.hamcrest.Matchers.is;
+import static org.hamcrest.Matchers.lessThanOrEqualTo;
 import static org.hamcrest.Matchers.not;
 
 public class FieldNameUtilsTests extends ESTestCase {
@@ -163,54 +164,134 @@ public class FieldNameUtilsTests extends ESTestCase {
 
     public void testNamedFieldsIncludeTheNamesBehindARenamedCollection() {
         assumeTrue("NESTED_EXPAND required", EsqlCapabilities.Cap.NESTED_EXPAND.isEnabled());
-        assertThat(namedFields("from test | rename items as i | nested_expand i | keep i.attrs.color"), hasItem("items.attrs.color"));
+        assertThat(namesBehindCopies("from test | rename items as i | nested_expand i | keep i.attrs.color"), hasItem("items.attrs.color"));
     }
 
     public void testNamedFieldsIncludeTheNamesBehindACopiedCollection() {
         assumeTrue("NESTED_EXPAND required", EsqlCapabilities.Cap.NESTED_EXPAND.isEnabled());
-        assertThat(namedFields("from test | eval o = items | nested_expand o | keep o.attrs.color"), hasItem("items.attrs.color"));
+        assertThat(namesBehindCopies("from test | eval o = items | nested_expand o | keep o.attrs.color"), hasItem("items.attrs.color"));
+    }
+
+    /** A name behind a copy is kept apart from the names the query uses, which may become columns of their own. */
+    public void testNamesBehindCopiesAreNotNamesTheQueryUses() {
+        assumeTrue("NESTED_EXPAND required", EsqlCapabilities.Cap.NESTED_EXPAND.isEnabled());
+        IndexResolver.NamedFields named = namedFields("from test | eval o = items | nested_expand o | keep o.attrs.color");
+        assertThat(named.namesBehindCopies(), hasItem("items.attrs.color"));
+        assertThat(named.names(), not(hasItem("items.attrs.color")));
+    }
+
+    /** Only a nested command reads a field of a collection, so a name an ordinary command reads through a copy is not followed. */
+    public void testNamedFieldsDoNotFollowACopyThatNoNestedCommandReads() {
+        assumeTrue("NESTED_EXPAND required", EsqlCapabilities.Cap.NESTED_EXPAND.isEnabled());
+        assertThat(namesBehindCopies("from test | eval o = attrs | nested_expand items | keep o.color"), not(hasItem("attrs.color")));
+    }
+
+    /**
+     * Field caps is asked for the names behind every copy, each followed once from a name, so a name adds at most one per copy
+     * however the copies chain. Following every chain instead would take 2^20 steps here.
+     */
+    public void testFieldCapsNamesBehindCopiesAreAtMostOnePerCopy() {
+        StringBuilder query = new StringBuilder("from test");
+        int copies = 20;
+        for (int i = 0; i < copies; i++) {
+            query.append(" | eval a").append(i).append(" = a").append(i + 1).append(", a").append(i).append(" = b").append(i + 1);
+            query.append(" | eval b").append(i).append(" = a").append(i + 1).append(", b").append(i).append(" = b").append(i + 1);
+        }
+        query.append(" | where nested_any(a0, a0.x > 1) | keep id");
+        Set<String> fieldNames = FieldNameUtils.resolveFieldNames(
+            InSubqueryResolver.resolve(TEST_PARSER.parseQuery(query.toString())),
+            false,
+            false
+        ).fieldNames();
+        assertThat(fieldNames.stream().filter(name -> name.endsWith(".x")).count(), lessThanOrEqualTo(4L * copies + 1));
     }
 
     public void testNamedFieldsIncludeTheNamesBehindAChainOfAliases() {
         assumeTrue("NESTED_EXPAND required", EsqlCapabilities.Cap.NESTED_EXPAND.isEnabled());
         assertThat(
-            namedFields("from test | rename items as i | eval j = i | nested_expand j | keep j.attrs.color"),
+            namesBehindCopies("from test | rename items as i | eval j = i | nested_expand j | keep j.attrs.color"),
             hasItem("items.attrs.color")
         );
     }
 
     public void testNamedFieldsIncludeTheNamesBehindACollectionOfNestedAny() {
         assertThat(
-            namedFields("from test | rename items as i | where nested_any(i.attrs.color == \"red\") | keep id"),
+            namesBehindCopies("from test | rename items as i | where nested_any(i.attrs.color == \"red\") | keep id"),
             hasItem("items.attrs.color")
         );
     }
 
     public void testNamedFieldsOfAQueryWithoutANestedCommandAreTheNamesItUses() {
-        assertThat(namedFields("from test | eval o = attrs | keep o.color"), not(hasItem("attrs.color")));
+        assertThat(namesBehindCopies("from test | eval o = attrs | keep o.color"), not(hasItem("attrs.color")));
     }
 
     public void testNamedFieldsOfAnAliasCycleTerminate() {
         assumeTrue("NESTED_EXPAND required", EsqlCapabilities.Cap.NESTED_EXPAND.isEnabled());
-        assertThat(namedFields("from test | eval a = b, b = a | nested_expand a | keep a.attrs.color"), hasItem("b.attrs.color"));
+        assertThat(namesBehindCopies("from test | eval a = b, b = a | nested_expand a | keep a.attrs.color"), hasItem("b.attrs.color"));
+    }
+
+    public void testNamedFieldsOfASelfReferencingCopyTerminate() {
+        assumeTrue("NESTED_EXPAND required", EsqlCapabilities.Cap.NESTED_EXPAND.isEnabled());
+        assertThat(namesBehindCopies("from test | eval a = a.b | nested_expand a | keep a.c"), hasItem("a.b.c"));
     }
 
     public void testNamedFieldsDoNotFollowAnAliasDefinedAfterTheRead() {
-        assertThat(namedFields("from orders | where nested_any(items.qty > 1) | eval items = attrs"), not(hasItem("attrs.qty")));
+        assertThat(namesBehindCopies("from orders | where nested_any(items.qty > 1) | eval items = attrs"), not(hasItem("attrs.qty")));
     }
 
+    /** A key the query does not read would be a column of an expansion of its collection, so only the copy in force is followed. */
     public void testNamedFieldsFollowOnlyTheAssignmentInForceAtTheRead() {
         assumeTrue("NESTED_EXPAND required", EsqlCapabilities.Cap.NESTED_EXPAND.isEnabled());
-        Set<String> names = namedFields("from test | eval o = items | eval o = attrs | nested_expand o | keep o.color");
-        assertThat(names, hasItem("attrs.color"));
-        assertThat(names, not(hasItem("items.color")));
+        for (String query : List.of(
+            "from test | eval o = items | eval o = attrs | nested_expand o | keep o.color",
+            "from test | eval o = items, o = attrs | nested_expand o | keep o.color",
+            "from test | eval o = items | eval o = attrs | where nested_any(o, o.color == \"x\") | nested_expand items | keep items.*"
+        )) {
+            Set<String> names = namesBehindCopies(query);
+            assertThat(query, names, hasItem("attrs.color"));
+            assertThat(query, names, not(hasItem("items.color")));
+        }
     }
 
-    public void testNamedFieldsOfAnAssignmentReplacedInTheSameEvalAreNotFollowed() {
+    /** A column under the collection that an assignment defines after the expansion is what the query reads, not a field. */
+    public void testNamedFieldsDoNotFollowANameThatAnAssignmentAfterTheExpansionDefines() {
         assumeTrue("NESTED_EXPAND required", EsqlCapabilities.Cap.NESTED_EXPAND.isEnabled());
-        Set<String> names = namedFields("from test | eval o = items, o = attrs | nested_expand o | keep o.color");
-        assertThat(names, hasItem("attrs.color"));
-        assertThat(names, not(hasItem("items.color")));
+        assertThat(
+            namesBehindCopies("from test | rename items as i | nested_expand i | eval i.attrs.color = 1 | keep i.attrs.color"),
+            not(hasItem("items.attrs.color"))
+        );
+    }
+
+    /** Field caps is asked for the names behind every copy, which changes no column, so a copy the walk misses is still found. */
+    public void testFieldCapsIsAskedForTheNamesBehindEveryCopy() {
+        for (String query : List.of(
+            "from test | eval o = items | eval o = attrs | where nested_any(o, o.color == \"x\") | keep id",
+            "from test | eval o = items, o = attrs | where nested_any(o, o.color == \"x\") | keep id"
+        )) {
+            Set<String> fieldNames = FieldNameUtils.resolveFieldNames(
+                InSubqueryResolver.resolve(TEST_PARSER.parseQuery(query)),
+                false,
+                false
+            ).fieldNames();
+            assertThat(query, fieldNames, hasItem("attrs.color"));
+            assertThat(query, fieldNames, hasItem("items.color"));
+        }
+    }
+
+    /** Inside NESTED_ANY a name under the collection is its field, also where an assignment defines a column of that name. */
+    public void testNestedPredicateAsksForAFieldThatADottedAssignmentOverlaps() {
+        for (String query : List.of(
+            "from test | eval o = items, o.attrs.color = \"x\" | where nested_any(o, o.attrs.color == \"red\") | keep id",
+            "from test | eval o = items | eval o.attrs.color = \"x\" | where nested_any(o, o.attrs.color == \"red\") | keep id",
+            "from test | rename items as o | eval o.attrs = 1 | where nested_any(o, o.attrs.color == \"red\") | keep id"
+        )) {
+            assertThat(query, namesBehindCopies(query), hasItem("items.attrs.color"));
+            assertThat(
+                query,
+                FieldNameUtils.resolveFieldNames(InSubqueryResolver.resolve(TEST_PARSER.parseQuery(query)), false, false).fieldNames(),
+                hasItem("items.attrs.color")
+            );
+        }
     }
 
     public void testAliasWithoutANestedCommandDoesNotAskForTheNestedScope() {
@@ -5107,8 +5188,12 @@ public class FieldNameUtilsTests extends ESTestCase {
         assertThat("Parent paths are requested", preAnalysisResult.fieldNames().containsAll(expected), equalTo(true));
     }
 
-    private static Set<String> namedFields(String query) {
-        return FieldNameUtils.namedFields(InSubqueryResolver.resolve(TEST_PARSER.parseQuery(query)));
+    private static IndexResolver.NamedFields namedFields(String query) {
+        return FieldNameUtils.namedFields(InSubqueryResolver.resolve(TEST_PARSER.parseQuery(query)), Set.of());
+    }
+
+    private static Set<String> namesBehindCopies(String query) {
+        return namedFields(query).namesBehindCopies();
     }
 
     private boolean nestedScope(String query) {

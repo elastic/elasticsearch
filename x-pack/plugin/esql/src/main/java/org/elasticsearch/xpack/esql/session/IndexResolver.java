@@ -479,9 +479,10 @@ public class IndexResolver {
 
     /**
      * The names the query uses, which may be keys, and their parent paths that field caps is asked for only to find the fields that
-     * hold those keys.
+     * hold those keys. {@code namesBehindCopies} are the names under a collection that a column the query names may copy: they are
+     * keys only in the collection's private schema, and never ordinary columns, as the query may not read them.
      */
-    public record NamedFields(Set<String> names, Set<String> parentPaths) {}
+    public record NamedFields(Set<String> names, Set<String> parentPaths, Set<String> namesBehindCopies) {}
 
     /**
      * Information for resolving a field.
@@ -587,14 +588,28 @@ public class IndexResolver {
          * it is the {@code keyword} key of that name. Empty unless every node reads keys.
          */
         Set<String> keyNames() {
-            if (namedFields == null || flattenedDataTypeEnabled == false || minTransportVersion == null) {
+            return namedFields == null ? Set.of() : keyNames(namedFields.names());
+        }
+
+        /** As {@link #keyNames()}, with the names under the collections that the query's columns may copy. */
+        Set<String> nestedKeyNames() {
+            if (namedFields == null) {
                 return Set.of();
+            }
+            Set<String> keys = keyNames(namedFields.names());
+            keys.addAll(keyNames(namedFields.namesBehindCopies()));
+            return keys;
+        }
+
+        private Set<String> keyNames(Set<String> names) {
+            Set<String> keys = new HashSet<>();
+            if (flattenedDataTypeEnabled == false || minTransportVersion == null) {
+                return keys;
             }
             if (minTransportVersion.supports(Configuration.ESQL_FLATTENED_KEYS) == false) {
-                return Set.of();
+                return keys;
             }
-            Set<String> keys = new HashSet<>();
-            for (String name : namedFields.names()) {
+            for (String name : names) {
                 if (name.indexOf('.') > 0 && isLeaf(name) == false) {
                     keys.add(name);
                 }
@@ -725,7 +740,7 @@ public class IndexResolver {
                     indexDedupCache,
                     true
                 ),
-                fieldsInfo.keyNames(),
+                fieldsInfo.nestedKeyNames(),
                 (name, fields) -> {
                     IndexFieldCapabilities root = flattenedRoot(fields, name);
                     return root != null && NestedScopeField.inNestedScope(root, fields) ? key(name, root) : null;

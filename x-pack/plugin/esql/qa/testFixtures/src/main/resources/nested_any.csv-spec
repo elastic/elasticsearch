@@ -642,6 +642,67 @@ a
 d
 ;
 
+matchOnATextChildThroughARenamedCollection
+required_capability: fn_nested_any_full_text
+required_capability: nested_collection_reference
+
+FROM nested_notes
+| RENAME items AS i
+| WHERE NESTED_ANY(i, MATCH(i.note, "hello"))
+| KEEP id
+| SORT id
+;
+
+id:keyword
+a
+b
+;
+
+matchPhraseOnATextChildThroughACopiedCollection
+required_capability: fn_nested_any_full_text
+required_capability: nested_collection_reference
+
+FROM nested_notes
+| EVAL i = items
+| WHERE NESTED_ANY(i, MATCH_PHRASE(i.note, "hello world"))
+| KEEP id
+| SORT id
+;
+
+id:keyword
+a
+;
+
+matchOperatorOnATextChildThroughARenamedCollection
+required_capability: fn_nested_any_full_text
+required_capability: nested_collection_reference
+
+FROM nested_notes
+| RENAME items AS i
+| WHERE NESTED_ANY(i, i.note : "hello" AND i.tag == "x1")
+| KEEP id
+| SORT id
+;
+
+id:keyword
+a
+;
+
+comparisonThroughACollectionCopiedUnderTheNameOfAField
+required_capability: nested_collection_reference
+
+FROM nested_notes
+| EVAL rank = items
+| WHERE NESTED_ANY(rank, rank.tag == "x1" AND rank.qty > 0)
+| KEEP id
+| SORT id
+;
+
+id:keyword
+a
+d
+;
+
 notMatchOnAChildKeepsTheParentsWithAnotherChild
 required_capability: fn_nested_any_full_text
 

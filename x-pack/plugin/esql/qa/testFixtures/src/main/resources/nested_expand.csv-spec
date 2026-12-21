@@ -482,6 +482,59 @@ id:keyword | items.note:text
 a          | hello world
 ;
 
+matchOnTextChildOfARenamedCollection
+required_capability: nested_expand
+required_capability: nested_expand_child_search
+required_capability: nested_collection_reference
+
+FROM nested_notes
+| RENAME items AS i
+| NESTED_EXPAND i
+| WHERE MATCH(i.note, "hello")
+| KEEP id, i.note
+| SORT id, i.note
+;
+
+id:keyword | i.note:text
+a          | hello world
+b          | say Hello there
+;
+
+colonOnTextChildOfACopiedCollection
+required_capability: nested_expand
+required_capability: nested_expand_child_search
+required_capability: nested_collection_reference
+
+FROM nested_notes
+| EVAL i = items
+| NESTED_EXPAND i
+| WHERE i.note : "hello"
+| KEEP id, i.note
+| SORT id, i.note
+;
+
+id:keyword | i.note:text
+a          | hello world
+b          | say Hello there
+;
+
+matchPhraseAndComparisonOnChildrenOfACollectionCopiedUnderTheNameOfAField
+required_capability: nested_expand
+required_capability: nested_expand_child_search
+required_capability: nested_collection_reference
+
+FROM nested_notes
+| EVAL rank = items
+| NESTED_EXPAND rank
+| WHERE MATCH_PHRASE(rank.note, "hello world") AND rank.tag == "x1"
+| KEEP id, rank.note
+| SORT id
+;
+
+id:keyword | rank.note:text
+a          | hello world
+;
+
 matchOnKeywordChild
 required_capability: nested_expand
 required_capability: nested_expand_child_search

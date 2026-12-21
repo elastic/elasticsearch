@@ -392,7 +392,10 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
     /** What the predicate loads from each child, and what its body reads in place of the attribute that named it. */
     private record Inputs(List<Attribute> channels, List<String> relativePaths, Map<NameId, Attribute> replacement) {}
 
-    /** Each field is loaded from the nested documents by its path below the nested object. */
+    /**
+     * Each field is loaded from the nested documents by its path below the nested object. A channel is named by the field's name in
+     * the index, whatever the query calls the collection: a search or a pushed comparison of it queries the field by that name.
+     */
     private static Inputs inputs(NestedAny nested, Reads reads, Schema schema) {
         List<Attribute> channels = new ArrayList<>();
         List<String> relativePaths = new ArrayList<>();
@@ -407,9 +410,9 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
                 ? field
                 : new FieldAttribute(
                     attribute.source(),
-                    attribute.name().substring(0, attribute.name().lastIndexOf('.')),
+                    read.name().substring(0, read.name().lastIndexOf('.')),
                     null,
-                    attribute.name(),
+                    read.name(),
                     scope.leaf()
                 );
             channels.add(child);

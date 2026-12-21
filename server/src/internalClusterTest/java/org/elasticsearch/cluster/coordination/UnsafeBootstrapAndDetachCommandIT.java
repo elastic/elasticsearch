@@ -36,6 +36,8 @@ import static org.elasticsearch.indices.recovery.RecoverySettings.INDICES_RECOVE
 import static org.elasticsearch.test.NodeRoles.nonMasterNode;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.lessThan;
+import static org.hamcrest.Matchers.not;
 import static org.hamcrest.Matchers.notNullValue;
 
 @ESIntegTestCase.ClusterScope(scope = ESIntegTestCase.Scope.TEST, numDataNodes = 0, autoManageMasterNodes = false)
@@ -97,6 +99,52 @@ public class UnsafeBootstrapAndDetachCommandIT extends ESIntegTestCase {
             Settings.builder().put(nonMasterNode(internalCluster().getDefaultSettings())).build()
         );
         expectThrows(() -> unsafeBootstrap(environment), UnsafeBootstrapMasterCommand.NOT_MASTER_NODE_MSG);
+    }
+
+    public void testBootstrapStaleStateFromMasterIneligibleNode() throws Exception {
+        internalCluster().setBootstrapMasterNodeIndex(2);
+        internalCluster().startMasterOnlyNodes(3);
+        // a master-ineligible node persists a voting configuration containing only the stale-state marker
+        final String extraNode = internalCluster().startDataOnlyNode();
+        ensureStableCluster(4);
+        final Settings dataPathSettings = internalCluster().dataPathSettings(extraNode);
+        internalCluster().stopNode(extraNode);
+
+        // restart-as-master-eligible is simulated by the default (master-eligible) settings
+        final Environment environment = TestEnvironment.newEnvironment(
+            Settings.builder().put(internalCluster().getDefaultSettings()).put(dataPathSettings).build()
+        );
+
+        // declining the first (stale state) confirmation aborts before the usual one is shown
+        final MockTerminal abortedTerminal = MockTerminal.create();
+        abortedTerminal.addTextInput("n");
+        final UnsafeBootstrapMasterCommand abortedCommand = new UnsafeBootstrapMasterCommand();
+        expectThrows(
+            () -> abortedCommand.execute(
+                abortedTerminal,
+                abortedCommand.getParser().parse(),
+                environment,
+                new ProcessInfo(Map.of(), Map.of(), createTempDir())
+            ),
+            ElasticsearchNodeCommand.ABORTED_BY_USER_MSG
+        );
+        assertThat(abortedTerminal.getOutput(), containsString(UnsafeBootstrapMasterCommand.STALE_STATE_CONFIRMATION_MSG));
+        assertThat(abortedTerminal.getOutput(), not(containsString(UnsafeBootstrapMasterCommand.CONFIRMATION_MSG)));
+
+        // accepting both confirmations shows them in order and completes
+        final MockTerminal terminal = MockTerminal.create();
+        terminal.addTextInput("y");
+        terminal.addTextInput("y");
+        final UnsafeBootstrapMasterCommand command = new UnsafeBootstrapMasterCommand();
+        command.execute(terminal, command.getParser().parse(), environment, new ProcessInfo(Map.of(), Map.of(), createTempDir()));
+        final String output = terminal.getOutput();
+        assertThat(output, containsString(UnsafeBootstrapMasterCommand.STALE_STATE_CONFIRMATION_MSG));
+        assertThat(output, containsString(UnsafeBootstrapMasterCommand.CONFIRMATION_MSG));
+        assertThat(
+            output.indexOf(UnsafeBootstrapMasterCommand.STALE_STATE_CONFIRMATION_MSG),
+            lessThan(output.indexOf(UnsafeBootstrapMasterCommand.CONFIRMATION_MSG))
+        );
+        assertThat(output, containsString(UnsafeBootstrapMasterCommand.MASTER_NODE_BOOTSTRAPPED_MSG));
     }
 
     public void testBootstrapNoDataFolder() {

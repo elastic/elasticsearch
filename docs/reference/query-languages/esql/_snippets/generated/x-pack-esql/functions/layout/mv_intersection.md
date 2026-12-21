@@ -6,9 +6,13 @@
 ## Syntax
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/functions/mv_intersection.svg
-:alt: Embedded
+:alt: Syntax diagram for the MV_INTERSECTION function
 :class: text-center
 :::
+
+```esql
+MV_INTERSECTION(field1, field2)
+```
 
 
 :::{include} ../parameters/mv_intersection.md

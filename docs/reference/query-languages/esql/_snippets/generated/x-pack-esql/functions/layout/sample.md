@@ -6,9 +6,13 @@
 ## Syntax
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/functions/sample.svg
-:alt: Embedded
+:alt: Syntax diagram for the SAMPLE function
 :class: text-center
 :::
+
+```esql
+SAMPLE(field, limit)
+```
 
 
 :::{include} ../parameters/sample.md

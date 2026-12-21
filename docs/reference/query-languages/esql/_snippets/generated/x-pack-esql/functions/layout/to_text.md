@@ -6,9 +6,13 @@
 ## Syntax
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/functions/to_text.svg
-:alt: Embedded
+:alt: Syntax diagram for the TO_TEXT function
 :class: text-center
 :::
+
+```esql
+TO_TEXT(field[, options])
+```
 
 
 :::{include} ../parameters/to_text.md

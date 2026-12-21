@@ -6,9 +6,13 @@
 ## Syntax
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/functions/cos.svg
-:alt: Embedded
+:alt: Syntax diagram for the COS function
 :class: text-center
 :::
+
+```esql
+COS(angle)
+```
 
 
 :::{include} ../parameters/cos.md

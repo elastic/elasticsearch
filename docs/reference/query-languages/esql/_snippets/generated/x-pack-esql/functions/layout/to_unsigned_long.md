@@ -6,9 +6,13 @@
 ## Syntax
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/functions/to_unsigned_long.svg
-:alt: Embedded
+:alt: Syntax diagram for the TO_UNSIGNED_LONG function
 :class: text-center
 :::
+
+```esql
+TO_UNSIGNED_LONG(field)
+```
 
 
 :::{include} ../parameters/to_unsigned_long.md

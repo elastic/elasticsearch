@@ -6,9 +6,13 @@
 ## Syntax
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/functions/range_contains.svg
-:alt: Embedded
+:alt: Syntax diagram for the RANGE_CONTAINS function
 :class: text-center
 :::
+
+```esql
+RANGE_CONTAINS(left, right)
+```
 
 
 :::{include} ../parameters/range_contains.md

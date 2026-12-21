@@ -6,9 +6,13 @@
 ## Syntax
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/functions/count.svg
-:alt: Embedded
+:alt: Syntax diagram for the COUNT function
 :class: text-center
 :::
+
+```esql
+COUNT([field[, bucket]])
+```
 
 
 :::{include} ../parameters/count.md

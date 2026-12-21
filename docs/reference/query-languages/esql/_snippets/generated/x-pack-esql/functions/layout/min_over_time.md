@@ -6,9 +6,13 @@
 ## Syntax
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/functions/min_over_time.svg
-:alt: Embedded
+:alt: Syntax diagram for the MIN_OVER_TIME function
 :class: text-center
 :::
+
+```esql
+MIN_OVER_TIME(field[, window])
+```
 
 
 :::{include} ../parameters/min_over_time.md

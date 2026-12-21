@@ -6,9 +6,13 @@
 ## Syntax
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/functions/to_boolean.svg
-:alt: Embedded
+:alt: Syntax diagram for the TO_BOOLEAN function
 :class: text-center
 :::
+
+```esql
+TO_BOOLEAN(field)
+```
 
 
 :::{include} ../parameters/to_boolean.md

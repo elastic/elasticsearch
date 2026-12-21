@@ -6,9 +6,13 @@
 ## Syntax
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/functions/to_upper.svg
-:alt: Embedded
+:alt: Syntax diagram for the TO_UPPER function
 :class: text-center
 :::
+
+```esql
+TO_UPPER(str)
+```
 
 
 :::{include} ../parameters/to_upper.md

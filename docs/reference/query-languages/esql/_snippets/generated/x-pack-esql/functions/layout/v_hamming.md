@@ -6,9 +6,13 @@
 ## Syntax
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/functions/v_hamming.svg
-:alt: Embedded
+:alt: Syntax diagram for the V_HAMMING function
 :class: text-center
 :::
+
+```esql
+V_HAMMING(left, right)
+```
 
 
 :::{include} ../parameters/v_hamming.md

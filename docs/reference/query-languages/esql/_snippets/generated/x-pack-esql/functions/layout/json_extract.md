@@ -6,9 +6,13 @@
 ## Syntax
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/functions/json_extract.svg
-:alt: Embedded
+:alt: Syntax diagram for the JSON_EXTRACT function
 :class: text-center
 :::
+
+```esql
+JSON_EXTRACT(string, path)
+```
 
 
 :::{include} ../parameters/json_extract.md

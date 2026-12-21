@@ -6,9 +6,13 @@
 ## Syntax
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/functions/qstr.svg
-:alt: Embedded
+:alt: Syntax diagram for the QSTR function
 :class: text-center
 :::
+
+```esql
+QSTR(query[, options])
+```
 
 
 :::{include} ../parameters/qstr.md

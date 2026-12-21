@@ -6,9 +6,13 @@
 ## Syntax
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/functions/to_geoshape.svg
-:alt: Embedded
+:alt: Syntax diagram for the TO_GEOSHAPE function
 :class: text-center
 :::
+
+```esql
+TO_GEOSHAPE(field)
+```
 
 
 :::{include} ../parameters/to_geoshape.md

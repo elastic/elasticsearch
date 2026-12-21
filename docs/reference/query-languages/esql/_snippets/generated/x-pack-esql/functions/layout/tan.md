@@ -6,9 +6,13 @@
 ## Syntax
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/functions/tan.svg
-:alt: Embedded
+:alt: Syntax diagram for the TAN function
 :class: text-center
 :::
+
+```esql
+TAN(angle)
+```
 
 
 :::{include} ../parameters/tan.md

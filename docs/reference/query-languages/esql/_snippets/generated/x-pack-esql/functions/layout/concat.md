@@ -6,9 +6,13 @@
 ## Syntax
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/functions/concat.svg
-:alt: Embedded
+:alt: Syntax diagram for the CONCAT function
 :class: text-center
 :::
+
+```esql
+CONCAT(string1, string2, ...)
+```
 
 
 :::{include} ../parameters/concat.md

@@ -6,9 +6,13 @@
 ## Syntax
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/functions/date_extract.svg
-:alt: Embedded
+:alt: Syntax diagram for the DATE_EXTRACT function
 :class: text-center
 :::
+
+```esql
+DATE_EXTRACT(datePart, date)
+```
 
 
 :::{include} ../parameters/date_extract.md

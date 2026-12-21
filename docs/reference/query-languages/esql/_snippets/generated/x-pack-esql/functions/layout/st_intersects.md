@@ -6,9 +6,13 @@
 ## Syntax
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/functions/st_intersects.svg
-:alt: Embedded
+:alt: Syntax diagram for the ST_INTERSECTS function
 :class: text-center
 :::
+
+```esql
+ST_INTERSECTS(geomA, geomB)
+```
 
 
 :::{include} ../parameters/st_intersects.md

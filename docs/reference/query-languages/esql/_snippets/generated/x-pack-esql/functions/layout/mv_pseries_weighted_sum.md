@@ -6,9 +6,13 @@
 ## Syntax
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/functions/mv_pseries_weighted_sum.svg
-:alt: Embedded
+:alt: Syntax diagram for the MV_PSERIES_WEIGHTED_SUM function
 :class: text-center
 :::
+
+```esql
+MV_PSERIES_WEIGHTED_SUM(number, p)
+```
 
 
 :::{include} ../parameters/mv_pseries_weighted_sum.md

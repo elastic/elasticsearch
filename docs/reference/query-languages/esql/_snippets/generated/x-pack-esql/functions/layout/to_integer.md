@@ -6,9 +6,13 @@
 ## Syntax
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/functions/to_integer.svg
-:alt: Embedded
+:alt: Syntax diagram for the TO_INTEGER function
 :class: text-center
 :::
+
+```esql
+TO_INTEGER(field[, base])
+```
 
 
 :::{include} ../parameters/to_integer.md

@@ -6,9 +6,13 @@
 ## Syntax
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/functions/mv_append.svg
-:alt: Embedded
+:alt: Syntax diagram for the MV_APPEND function
 :class: text-center
 :::
+
+```esql
+MV_APPEND(field1, field2)
+```
 
 
 :::{include} ../parameters/mv_append.md

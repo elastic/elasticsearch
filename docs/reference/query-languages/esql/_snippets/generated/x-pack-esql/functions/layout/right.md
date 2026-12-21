@@ -6,9 +6,13 @@
 ## Syntax
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/functions/right.svg
-:alt: Embedded
+:alt: Syntax diagram for the RIGHT function
 :class: text-center
 :::
+
+```esql
+RIGHT(string, length)
+```
 
 
 :::{include} ../parameters/right.md

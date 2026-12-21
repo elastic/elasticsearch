@@ -6,9 +6,13 @@
 ## Syntax
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/functions/atanh.svg
-:alt: Embedded
+:alt: Syntax diagram for the ATANH function
 :class: text-center
 :::
+
+```esql
+ATANH(number)
+```
 
 
 :::{include} ../parameters/atanh.md

@@ -5,9 +5,13 @@ serverless: ga
 ```
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/operators/add.svg
-:alt: Embedded
+:alt: Syntax diagram for the Add operator
 :class: text-center
 :::
+
+```esql
+lhs + rhs
+```
 
 Add two numbers together. If either field is [multivalued](/reference/query-languages/esql/esql-multivalued-fields.md) then the result is `null`.
 

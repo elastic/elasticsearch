@@ -6,9 +6,13 @@
 ## Syntax
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/functions/percentile.svg
-:alt: Embedded
+:alt: Syntax diagram for the PERCENTILE function
 :class: text-center
 :::
+
+```esql
+PERCENTILE(number, percentile)
+```
 
 
 :::{include} ../parameters/percentile.md

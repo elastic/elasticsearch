@@ -6,9 +6,13 @@
 ## Syntax
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/functions/kql.svg
-:alt: Embedded
+:alt: Syntax diagram for the KQL function
 :class: text-center
 :::
+
+```esql
+KQL(query[, options])
+```
 
 
 :::{include} ../parameters/kql.md

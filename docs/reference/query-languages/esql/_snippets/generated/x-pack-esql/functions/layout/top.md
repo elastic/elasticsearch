@@ -6,9 +6,13 @@
 ## Syntax
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/functions/top.svg
-:alt: Embedded
+:alt: Syntax diagram for the TOP function
 :class: text-center
 :::
+
+```esql
+TOP(field, limit[, order[, outputField]])
+```
 
 
 :::{include} ../parameters/top.md

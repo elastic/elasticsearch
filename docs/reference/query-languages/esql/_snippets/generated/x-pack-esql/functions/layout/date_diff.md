@@ -6,9 +6,13 @@
 ## Syntax
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/functions/date_diff.svg
-:alt: Embedded
+:alt: Syntax diagram for the DATE_DIFF function
 :class: text-center
 :::
+
+```esql
+DATE_DIFF(unit, startTimestamp, endTimestamp)
+```
 
 
 :::{include} ../parameters/date_diff.md

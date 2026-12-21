@@ -6,9 +6,13 @@
 ## Syntax
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/functions/score.svg
-:alt: Embedded
+:alt: Syntax diagram for the SCORE function
 :class: text-center
 :::
+
+```esql
+SCORE(query)
+```
 
 
 :::{include} ../parameters/score.md

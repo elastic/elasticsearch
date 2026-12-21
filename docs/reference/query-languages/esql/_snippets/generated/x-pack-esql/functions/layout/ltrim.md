@@ -6,9 +6,13 @@
 ## Syntax
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/functions/ltrim.svg
-:alt: Embedded
+:alt: Syntax diagram for the LTRIM function
 :class: text-center
 :::
+
+```esql
+LTRIM(string)
+```
 
 
 :::{include} ../parameters/ltrim.md

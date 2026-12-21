@@ -6,9 +6,13 @@
 ## Syntax
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/functions/st_geometrytype.svg
-:alt: Embedded
+:alt: Syntax diagram for the ST_GEOMETRYTYPE function
 :class: text-center
 :::
+
+```esql
+ST_GEOMETRYTYPE(geometry)
+```
 
 
 :::{include} ../parameters/st_geometrytype.md

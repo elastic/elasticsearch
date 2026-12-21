@@ -6,9 +6,13 @@
 ## Syntax
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/functions/std_dev.svg
-:alt: Embedded
+:alt: Syntax diagram for the STD_DEV function
 :class: text-center
 :::
+
+```esql
+STD_DEV(number)
+```
 
 
 :::{include} ../parameters/std_dev.md

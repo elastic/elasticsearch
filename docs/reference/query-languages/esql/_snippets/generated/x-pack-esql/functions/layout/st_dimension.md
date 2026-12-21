@@ -6,9 +6,13 @@
 ## Syntax
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/functions/st_dimension.svg
-:alt: Embedded
+:alt: Syntax diagram for the ST_DIMENSION function
 :class: text-center
 :::
+
+```esql
+ST_DIMENSION(geometry)
+```
 
 
 :::{include} ../parameters/st_dimension.md

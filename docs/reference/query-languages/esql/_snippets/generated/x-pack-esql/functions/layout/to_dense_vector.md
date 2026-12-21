@@ -6,9 +6,13 @@
 ## Syntax
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/functions/to_dense_vector.svg
-:alt: Embedded
+:alt: Syntax diagram for the TO_DENSE_VECTOR function
 :class: text-center
 :::
+
+```esql
+TO_DENSE_VECTOR(field)
+```
 
 
 :::{include} ../parameters/to_dense_vector.md

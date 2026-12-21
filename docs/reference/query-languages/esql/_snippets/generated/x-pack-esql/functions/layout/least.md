@@ -6,9 +6,13 @@
 ## Syntax
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/functions/least.svg
-:alt: Embedded
+:alt: Syntax diagram for the LEAST function
 :class: text-center
 :::
+
+```esql
+LEAST(first[, rest, ...])
+```
 
 
 :::{include} ../parameters/least.md

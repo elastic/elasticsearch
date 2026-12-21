@@ -6,9 +6,13 @@
 ## Syntax
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/functions/delta.svg
-:alt: Embedded
+:alt: Syntax diagram for the DELTA function
 :class: text-center
 :::
+
+```esql
+DELTA(field[, window])
+```
 
 
 :::{include} ../parameters/delta.md

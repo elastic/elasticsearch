@@ -6,9 +6,13 @@
 ## Syntax
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/functions/median.svg
-:alt: Embedded
+:alt: Syntax diagram for the MEDIAN function
 :class: text-center
 :::
+
+```esql
+MEDIAN(number)
+```
 
 
 :::{include} ../parameters/median.md

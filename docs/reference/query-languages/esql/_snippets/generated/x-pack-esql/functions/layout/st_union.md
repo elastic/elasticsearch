@@ -6,9 +6,13 @@
 ## Syntax
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/functions/st_union.svg
-:alt: Embedded
+:alt: Syntax diagram for the ST_UNION function
 :class: text-center
 :::
+
+```esql
+ST_UNION(geomA[, geomB])
+```
 
 
 :::{include} ../parameters/st_union.md

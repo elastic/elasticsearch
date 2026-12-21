@@ -6,9 +6,13 @@
 ## Syntax
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/functions/weighted_avg.svg
-:alt: Embedded
+:alt: Syntax diagram for the WEIGHTED_AVG function
 :class: text-center
 :::
+
+```esql
+WEIGHTED_AVG(number, weight)
+```
 
 
 :::{include} ../parameters/weighted_avg.md

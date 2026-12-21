@@ -6,9 +6,13 @@
 ## Syntax
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/functions/sqrt.svg
-:alt: Embedded
+:alt: Syntax diagram for the SQRT function
 :class: text-center
 :::
+
+```esql
+SQRT(number)
+```
 
 
 :::{include} ../parameters/sqrt.md

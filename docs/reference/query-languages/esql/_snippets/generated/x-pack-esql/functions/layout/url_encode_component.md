@@ -6,9 +6,13 @@
 ## Syntax
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/functions/url_encode_component.svg
-:alt: Embedded
+:alt: Syntax diagram for the URL_ENCODE_COMPONENT function
 :class: text-center
 :::
+
+```esql
+URL_ENCODE_COMPONENT(string)
+```
 
 
 :::{include} ../parameters/url_encode_component.md

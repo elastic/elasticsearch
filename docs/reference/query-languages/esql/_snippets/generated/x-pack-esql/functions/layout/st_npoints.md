@@ -6,9 +6,13 @@
 ## Syntax
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/functions/st_npoints.svg
-:alt: Embedded
+:alt: Syntax diagram for the ST_NPOINTS function
 :class: text-center
 :::
+
+```esql
+ST_NPOINTS(geometry)
+```
 
 
 :::{include} ../parameters/st_npoints.md

@@ -6,9 +6,13 @@
 ## Syntax
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/functions/percentile_over_time.svg
-:alt: Embedded
+:alt: Syntax diagram for the PERCENTILE_OVER_TIME function
 :class: text-center
 :::
+
+```esql
+PERCENTILE_OVER_TIME(field, percentile)
+```
 
 
 :::{include} ../parameters/percentile_over_time.md

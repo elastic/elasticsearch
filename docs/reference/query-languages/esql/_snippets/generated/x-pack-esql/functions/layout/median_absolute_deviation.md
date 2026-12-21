@@ -6,9 +6,13 @@
 ## Syntax
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/functions/median_absolute_deviation.svg
-:alt: Embedded
+:alt: Syntax diagram for the MEDIAN_ABSOLUTE_DEVIATION function
 :class: text-center
 :::
+
+```esql
+MEDIAN_ABSOLUTE_DEVIATION(number)
+```
 
 
 :::{include} ../parameters/median_absolute_deviation.md

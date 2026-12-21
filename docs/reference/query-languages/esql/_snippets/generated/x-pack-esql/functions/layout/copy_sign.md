@@ -6,9 +6,13 @@
 ## Syntax
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/functions/copy_sign.svg
-:alt: Embedded
+:alt: Syntax diagram for the COPY_SIGN function
 :class: text-center
 :::
+
+```esql
+COPY_SIGN(magnitude, sign)
+```
 
 
 :::{include} ../parameters/copy_sign.md

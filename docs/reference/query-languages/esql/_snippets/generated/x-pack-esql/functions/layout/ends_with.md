@@ -6,9 +6,13 @@
 ## Syntax
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/functions/ends_with.svg
-:alt: Embedded
+:alt: Syntax diagram for the ENDS_WITH function
 :class: text-center
 :::
+
+```esql
+ENDS_WITH(str, suffix)
+```
 
 
 :::{include} ../parameters/ends_with.md

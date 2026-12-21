@@ -6,9 +6,13 @@
 ## Syntax
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/functions/to_gauge.svg
-:alt: Embedded
+:alt: Syntax diagram for the TO_GAUGE function
 :class: text-center
 :::
+
+```esql
+TO_GAUGE(field)
+```
 
 
 :::{include} ../parameters/to_gauge.md

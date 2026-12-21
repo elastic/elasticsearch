@@ -6,9 +6,13 @@
 ## Syntax
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/functions/sum_over_time.svg
-:alt: Embedded
+:alt: Syntax diagram for the SUM_OVER_TIME function
 :class: text-center
 :::
+
+```esql
+SUM_OVER_TIME(field[, window])
+```
 
 
 :::{include} ../parameters/sum_over_time.md

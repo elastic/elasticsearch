@@ -20,14 +20,14 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
 
-final class EsqlStreamListenerAdapter implements EsqlStreamListener {
+public final class EsqlStreamListenerAdapter implements EsqlStreamListener {
 
     private final EsqlStreamResponseListener delegate;
     private volatile boolean started;
     private volatile List<DataType> dataTypes;
     private volatile ZoneId zoneId;
 
-    EsqlStreamListenerAdapter(EsqlStreamResponseListener delegate) {
+    public EsqlStreamListenerAdapter(EsqlStreamResponseListener delegate) {
         this.delegate = Objects.requireNonNull(delegate);
     }
 

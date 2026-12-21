@@ -7,11 +7,9 @@
 
 package org.elasticsearch.xpack.esql.action;
 
-import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.client.internal.ElasticsearchClient;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.index.query.QueryBuilder;
-import org.elasticsearch.xpack.core.esql.action.EsqlStreamResponseListener;
 import org.elasticsearch.xpack.core.esql.action.internal.SharedSecrets;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.parser.ParserUtils;
@@ -106,6 +104,11 @@ public class EsqlQueryRequestBuilder extends org.elasticsearch.xpack.core.esql.a
 
     @Override
     public EsqlQueryRequestBuilder params(List<EsqlQueryParam> params) {
+        request.params(toQueryParams(params));
+        return this;
+    }
+
+    public static QueryParams toQueryParams(List<EsqlQueryParam> params) {
         List<QueryParam> queryParams = new ArrayList<>(params.size());
         for (EsqlQueryParam param : params) {
             ParserUtils.ParamClassification classification = switch (param.classification()) {
@@ -118,17 +121,7 @@ public class EsqlQueryRequestBuilder extends org.elasticsearch.xpack.core.esql.a
                 : DataType.NULL;
             queryParams.add(new QueryParam(param.name(), param.value(), dataType, classification));
         }
-        request.params(new QueryParams(queryParams));
-        return this;
-    }
-
-    @Override
-    public void executeStream(EsqlStreamResponseListener streamListener, ActionListener<Void> listener) {
-        client.execute(
-            EsqlStreamQueryAction.INSTANCE,
-            new EsqlStreamQueryRequest(request, new EsqlStreamListenerAdapter(streamListener), false, true),
-            listener.map(ignored -> null)
-        );
+        return new QueryParams(queryParams);
     }
 
     static { // plumb access from x-pack core

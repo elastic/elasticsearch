@@ -15,7 +15,7 @@ import java.util.List;
  * Receives the result of a streamed ES|QL query, page by page. It lets plugins that cannot depend on ES|QL read a stream.
  * <p>
  * A failure before the stream starts is not sent to this listener. Only the {@code ActionListener} of
- * {@link EsqlQueryRequestBuilder#executeStream} gets it.
+ * {@link EsqlStreamInternalQueryAction} gets it.
  * <p>
  * After {@link #onStarted}, the stream ends with exactly one call to {@link #onComplete} or {@link #onFailure}.
  * After {@link Stream#cancel()}, the stream makes no more calls to this listener.

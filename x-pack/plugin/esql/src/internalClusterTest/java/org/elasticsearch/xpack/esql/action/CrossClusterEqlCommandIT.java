@@ -20,6 +20,7 @@ import org.elasticsearch.action.search.TransportSearchShardsAction;
 import org.elasticsearch.action.support.WriteRequest;
 import org.elasticsearch.client.internal.Client;
 import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.compute.operator.OperatorStatus;
 import org.elasticsearch.index.query.TermQueryBuilder;
 import org.elasticsearch.plugins.Plugin;
 import org.elasticsearch.rest.RestStatus;
@@ -29,6 +30,7 @@ import org.elasticsearch.transport.TransportService;
 import org.elasticsearch.xpack.eql.plugin.EqlPlugin;
 import org.elasticsearch.xpack.esql.VerificationException;
 import org.elasticsearch.xpack.esql.action.EsqlExecutionInfo.Cluster;
+import org.elasticsearch.xpack.esql.eql.EqlSourceOperatorStatus;
 import org.elasticsearch.xpack.esql.plugin.QueryPragmas;
 
 import java.io.IOException;
@@ -108,6 +110,24 @@ public class CrossClusterEqlCommandIT extends AbstractCrossClusterTestCase {
             String qualified = REMOTE_CLUSTER_1 + ":eql_events";
             assertThat(rows.get(0).get(0).toString(), equalTo(qualified));
             assertThat(rows.get(1).get(0).toString(), equalTo(qualified));
+        }
+    }
+
+    public void testProfileShowsThatEqlResolvesTheFieldCapsOfARemotePattern() throws Exception {
+        setupRemoteEvents();
+        String query = "EQL " + REMOTE_CLUSTER_1 + ":eql_events \"process where true\" WITH {\"size\": 5}";
+        try (EsqlQueryResponse resp = runQuery(EsqlQueryRequest.syncEsqlQueryRequest(query).profile(true))) {
+            List<EqlSourceOperatorStatus> statuses = resp.profile()
+                .drivers()
+                .stream()
+                .flatMap(driver -> driver.operators().stream())
+                .map(OperatorStatus::status)
+                .filter(EqlSourceOperatorStatus.class::isInstance)
+                .map(EqlSourceOperatorStatus.class::cast)
+                .toList();
+            assertThat(statuses, hasSize(1));
+            assertThat(statuses.getFirst().indices(), equalTo(List.of(REMOTE_CLUSTER_1 + ":eql_events")));
+            assertFalse(statuses.getFirst().fieldCapsReused());
         }
     }
 

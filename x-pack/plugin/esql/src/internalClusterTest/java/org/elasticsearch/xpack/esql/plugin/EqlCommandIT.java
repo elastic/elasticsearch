@@ -16,6 +16,7 @@ import org.elasticsearch.action.support.WriteRequest;
 import org.elasticsearch.cluster.node.DiscoveryNode;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.concurrent.ThreadContext;
+import org.elasticsearch.compute.operator.OperatorStatus;
 import org.elasticsearch.index.query.BoolQueryBuilder;
 import org.elasticsearch.index.query.ExistsQueryBuilder;
 import org.elasticsearch.index.query.MatchAllQueryBuilder;
@@ -37,6 +38,7 @@ import org.elasticsearch.xpack.esql.action.EsqlExecutionInfo;
 import org.elasticsearch.xpack.esql.action.EsqlQueryAction;
 import org.elasticsearch.xpack.esql.action.EsqlQueryRequest;
 import org.elasticsearch.xpack.esql.action.EsqlQueryResponse;
+import org.elasticsearch.xpack.esql.eql.EqlSourceOperatorStatus;
 import org.junit.Before;
 
 import java.util.ArrayList;
@@ -60,7 +62,6 @@ import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.everyItem;
-import static org.hamcrest.Matchers.hasItem;
 import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.not;
@@ -206,16 +207,35 @@ public class EqlCommandIT extends AbstractEsqlIntegTestCase {
         }
     }
 
-    public void testProfileNamesTheEqlSourceOperator() {
+    public void testProfileShowsTheEqlSourceOperator() {
         String query = "EQL " + INDEX + " \"sequence by process.pid [process where true] [network where true]\" | KEEP process.name";
         try (EsqlQueryResponse resp = run(syncEsqlQueryRequest(query).profile(true))) {
-            List<String> operators = resp.profile()
+            List<OperatorStatus> eqlSources = resp.profile()
                 .drivers()
                 .stream()
                 .flatMap(driver -> driver.operators().stream())
-                .map(operator -> operator.operator())
+                .filter(operator -> operator.operator().equals("EqlSourceOperator[mode=SEQUENCE, indices=" + INDEX + "]"))
                 .toList();
-            assertThat(operators, hasItem("EqlSourceOperator[mode=SEQUENCE, indices=" + INDEX + "]"));
+            assertThat(eqlSources, hasSize(1));
+            OperatorStatus eqlSource = eqlSources.getFirst();
+            EqlSourceOperatorStatus status = (EqlSourceOperatorStatus) eqlSource.status();
+            assertThat(status.mode(), equalTo("sequence"));
+            assertThat(status.indices(), equalTo(List.of(INDEX)));
+            assertThat(status.size(), equalTo(10));
+            assertTrue(status.fieldCapsReused());
+            assertThat(status.search().matches(), equalTo(1L));
+            assertFalse(status.search().timedOut());
+            assertThat(status.search().shardFailures(), equalTo(0));
+            assertThat(status.pagesEmitted(), equalTo(1));
+            assertThat(status.rowsEmitted(), equalTo(2L));
+            long rowsOfTheOtherOperators = resp.profile()
+                .drivers()
+                .stream()
+                .flatMap(driver -> driver.operators().stream())
+                .filter(operator -> operator != eqlSource)
+                .mapToLong(OperatorStatus::rowsEmitted)
+                .sum();
+            assertThat(resp.rowsEmitted(), equalTo(rowsOfTheOtherOperators + 2));
         }
     }
 

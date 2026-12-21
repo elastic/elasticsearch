@@ -420,6 +420,10 @@ public class EqlSearchRequest extends UntypedActionRequest implements IndicesReq
         return caps;
     }
 
+    public boolean hasPreResolvedFieldCaps() {
+        return preResolvedFieldCaps != null;
+    }
+
     public EqlSearchRequest externalPointInTime(ExternalPointInTime externalPointInTime) {
         this.externalPointInTime = externalPointInTime;
         return this;

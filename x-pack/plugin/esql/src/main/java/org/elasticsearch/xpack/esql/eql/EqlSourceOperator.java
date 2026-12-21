@@ -140,6 +140,14 @@ public class EqlSourceOperator extends SourceOperator {
     private final boolean accumulateShardCounts;
     private final EsqlExecutionInfo executionInfo;
     private final String description;
+    private final List<String> indices;
+    private final int size;
+    private final boolean fieldCapsReused;
+
+    private volatile EqlSourceOperatorStatus.Search search;
+    private volatile long processNanos;
+    private volatile int pagesEmitted;
+    private volatile long rowsEmitted;
 
     private boolean requested;
     private boolean emitted;
@@ -175,6 +183,9 @@ public class EqlSourceOperator extends SourceOperator {
         this.accumulateShardCounts = accumulateShardCounts;
         this.executionInfo = executionInfo;
         this.description = description;
+        this.indices = request == null ? List.of() : List.of(request.indices());
+        this.size = request == null ? 0 : request.size();
+        this.fieldCapsReused = request != null && request.hasPreResolvedFieldCaps();
     }
 
     private void ensureRequested() {
@@ -200,9 +211,17 @@ public class EqlSourceOperator extends SourceOperator {
                 // This callback runs on the EQL response thread, outside the driver run loop, so the blocks must come from
                 // the root factory: the driver's local breaker may only be touched by the driver thread.
                 // isPartial() only flags a still-running async response; a completed one reports lost shards in shardFailures().
+                search = new EqlSourceOperatorStatus.Search(
+                    matches(response),
+                    response.took(),
+                    response.isTimeout(),
+                    response.shardFailures().size()
+                );
                 recordPartialResults(response);
                 recordClusterResults(response);
+                long start = System.nanoTime();
                 Page built = EqlPageConverter.toPage(response, mode, schema, driverContext.blockFactory().parent());
+                processNanos = System.nanoTime() - start;
                 boolean lostRows;
                 synchronized (this) {
                     if (closed) {
@@ -260,7 +279,16 @@ public class EqlSourceOperator extends SourceOperator {
         Page result = page;
         page = null;
         emitted = true;
+        if (result != null) {
+            pagesEmitted++;
+            rowsEmitted += result.getPositionCount();
+        }
         return result;
+    }
+
+    private long matches(EqlSearchResponse response) {
+        List<?> found = mode == EqlRelation.Mode.EVENT ? response.hits().events() : response.hits().sequences();
+        return found == null ? 0 : found.size();
     }
 
     private Exception located(Exception e) {
@@ -578,9 +606,28 @@ public class EqlSourceOperator extends SourceOperator {
         return description;
     }
 
+    @Override
+    public EqlSourceOperatorStatus status() {
+        return new EqlSourceOperatorStatus(
+            EqlSourceOperatorStatus.modeName(mode),
+            indices,
+            size,
+            fieldCapsReused,
+            search,
+            processNanos,
+            pagesEmitted,
+            rowsEmitted
+        );
+    }
+
     private static String describe(EqlRelation.Mode mode, @Nullable EqlSearchRequest request) {
         String indices = request == null ? "" : String.join(",", request.indices());
         return "EqlSourceOperator[mode=" + mode + ", indices=" + indices + "]";
+    }
+
+    @Override
+    public boolean finalStatusAfterAsyncActions() {
+        return true;
     }
 
     @Override

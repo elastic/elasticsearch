@@ -40,6 +40,7 @@ import org.elasticsearch.xpack.esql.datasources.ExternalFieldExtractOperator;
 import org.elasticsearch.xpack.esql.enrich.EnrichLookupOperator;
 import org.elasticsearch.xpack.esql.enrich.LookupFromIndexOperator;
 import org.elasticsearch.xpack.esql.enrich.StreamingLookupFromIndexOperator;
+import org.elasticsearch.xpack.esql.eql.EqlSourceOperatorStatus;
 import org.elasticsearch.xpack.esql.fetch.FetchOperator;
 
 import java.util.List;
@@ -85,7 +86,8 @@ public final class EsqlProfileSchemaRegistry {
             variant(MetricsInfoOperator.Status.ENTRY, MetricsInfoOperator.Status.PROFILE_SCHEMA),
             variant(TsInfoOperator.Status.ENTRY, TsInfoOperator.Status.PROFILE_SCHEMA),
             variant(LinearScoreEvalOperator.Status.ENTRY, LinearScoreEvalOperator.Status.PROFILE_SCHEMA),
-            variant(MMROperator.Status.ENTRY, MMROperator.Status.PROFILE_SCHEMA)
+            variant(MMROperator.Status.ENTRY, MMROperator.Status.PROFILE_SCHEMA),
+            variant(EqlSourceOperatorStatus.ENTRY, EqlSourceOperatorStatus.PROFILE_SCHEMA)
         );
     }
 

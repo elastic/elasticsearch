@@ -707,6 +707,76 @@
       ],
       "additionalProperties" : false
     },
+    "OperatorStatus_eql_source" : {
+      "type" : "object",
+      "properties" : {
+        "mode" : {
+          "enum" : [
+            "event",
+            "sequence",
+            "sample"
+          ]
+        },
+        "indices" : {
+          "type" : "array",
+          "items" : {
+            "type" : "string"
+          }
+        },
+        "size" : {
+          "type" : "integer"
+        },
+        "field_caps_reused" : {
+          "type" : "boolean"
+        },
+        "search" : {
+          "type" : "object",
+          "properties" : {
+            "matches" : {
+              "type" : "integer"
+            },
+            "took_millis" : {
+              "type" : "integer"
+            },
+            "timed_out" : {
+              "type" : "boolean"
+            },
+            "shard_failures" : {
+              "type" : "integer"
+            }
+          },
+          "required" : [
+            "matches",
+            "took_millis",
+            "timed_out",
+            "shard_failures"
+          ],
+          "additionalProperties" : false
+        },
+        "process_nanos" : {
+          "type" : "integer"
+        },
+        "process_time" : {
+          "type" : "string"
+        },
+        "pages_emitted" : {
+          "type" : "integer"
+        },
+        "rows_emitted" : {
+          "type" : "integer"
+        }
+      },
+      "required" : [
+        "mode",
+        "indices",
+        "size",
+        "field_caps_reused",
+        "process_nanos",
+        "pages_emitted",
+        "rows_emitted"
+      ],
+      "additionalProperties" : false
+    },
     "OperatorStatus_exchange_sink" : {
       "type" : "object",
       "properties" : {
@@ -1751,6 +1821,9 @@
                 },
                 {
                   "$ref" : "#/definitions/OperatorStatus_enrich_query_source"
+                },
+                {
+                  "$ref" : "#/definitions/OperatorStatus_eql_source"
                 },
                 {
                   "$ref" : "#/definitions/OperatorStatus_exchange_sink"

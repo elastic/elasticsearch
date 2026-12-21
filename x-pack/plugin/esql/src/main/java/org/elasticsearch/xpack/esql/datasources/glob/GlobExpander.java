@@ -208,18 +208,41 @@ public final class GlobExpander {
         return truncated ? truncatedFileListOf(entries, pattern, values) : fileListOf(entries, pattern, values);
     }
 
+    /** The per-entry filters of a {@link ListingDrain}, also used alone by {@link #observeFirstKept}. */
+    record EntryFilter(
+        String prefixStr,
+        GlobMatcher matcher,
+        ExclusionConfig.NameFilter nameFilter,
+        PartitionValueFilter valueFilter,
+        FileMetadataFilter fileHints,
+        FolderPostFilter postFilter
+    ) {
+        /** The path the filters see, or {@code null} for a directory placeholder or a key the glob does not match. */
+        @Nullable
+        String globMatch(StorageEntry entry) {
+            String entryPath = entry.path().toString();
+            String relativePath = entryPath.startsWith(prefixStr) ? entryPath.substring(prefixStr.length()) : entry.path().objectName();
+            return relativePath.isEmpty() || relativePath.endsWith("/") || matcher.matches(relativePath) == false ? null : relativePath;
+        }
+
+        /** Whether {@link ListingDrain#accept} would count {@code entry} in its kept files; retains and charges nothing. */
+        boolean keeps(StorageEntry entry) {
+            String relativePath = globMatch(entry);
+            return relativePath != null
+                && nameFilter.excludedBy(relativePath) == null
+                && valueFilter.excludes(entry) == false
+                && (fileHints.isEmpty() || fileHints.matches(entry))
+                && postFilter.dropsAlone(entry) == false;
+        }
+    }
+
     /**
      * Per-entry drain used by the eager iterator and by one-page listing. Placeholder skip, glob match,
      * name filter, value filter, {@code postFilter.dropsAlone}, reservation, and caps live here so the
      * two paths cannot disagree. The file-set bound stays with the caller, checked before {@code hasNext()}.
      */
     static final class ListingDrain {
-        private final String prefixStr;
-        private final GlobMatcher matcher;
-        private final ExclusionConfig.NameFilter nameFilter;
-        private final PartitionValueFilter valueFilter;
-        private final FileMetadataFilter fileHints;
-        private final FolderPostFilter postFilter;
+        private final EntryFilter filter;
         private final PlanningMemory memory;
         private final BooleanSupplier cancelled;
         private final int maxListedObjects;
@@ -300,12 +323,7 @@ public final class GlobExpander {
             int discoveredCapPrior,
             @Nullable AtomicInteger sharedListedCount
         ) {
-            this.prefixStr = prefixStr;
-            this.matcher = matcher;
-            this.nameFilter = nameFilter;
-            this.valueFilter = valueFilter;
-            this.fileHints = fileHints;
-            this.postFilter = postFilter;
+            this.filter = new EntryFilter(prefixStr, matcher, nameFilter, valueFilter, fileHints, postFilter);
             this.memory = memory;
             this.cancelled = cancelled;
             this.maxListedObjects = maxListedObjects;
@@ -326,24 +344,16 @@ public final class GlobExpander {
             return capPrior + matched.size() - postFilterDropped;
         }
 
+        /** Keep the decision in sync with {@link EntryFilter#keeps}, which restates it without the bookkeeping. */
         void accept(StorageEntry entry) {
             listed++;
             int countForLimit = sharedListedCount != null ? sharedListedCount.incrementAndGet() : listed;
             checkListedObjectsLimit(countForLimit, maxListedObjects, walkDiagnostics, midStream);
-            String entryPath = entry.path().toString();
-            String relativePath;
-            if (entryPath.startsWith(prefixStr)) {
-                relativePath = entryPath.substring(prefixStr.length());
-            } else {
-                relativePath = entry.path().objectName();
-            }
-            if (relativePath.isEmpty() || relativePath.endsWith("/")) {
+            String relativePath = filter.globMatch(entry);
+            if (relativePath == null) {
                 return;
             }
-            if (matcher.matches(relativePath) == false) {
-                return;
-            }
-            String excludedBy = nameFilter.excludedBy(relativePath);
+            String excludedBy = filter.nameFilter().excludedBy(relativePath);
             if (excludedBy != null) {
                 excludedCount++;
                 if (excludedExample == null) {
@@ -354,15 +364,15 @@ public final class GlobExpander {
             }
             reserved = reserveRetained(memory, matched.size() + valueExcluded.size(), reserved, false);
             throwIfCancelled(cancelled);
-            if (valueFilter.excludes(entry)) {
+            if (filter.valueFilter().excludes(entry)) {
                 valueExcludedAt.set(matched.size() + valueExcluded.size());
                 valueExcluded.add(entry);
                 return;
             }
             globKeptCount++;
-            if (fileHints.isEmpty() || fileHints.matches(entry)) {
+            if (filter.fileHints().isEmpty() || filter.fileHints().matches(entry)) {
                 matched.add(entry);
-                if (postFilter.dropsAlone(entry)) {
+                if (filter.postFilter().dropsAlone(entry)) {
                     postFilterDropped++;
                 } else {
                     checkDiscoveredFilesLimit(discoveredForCap(), maxDiscoveredFiles, walkDiagnostics, midStream);
@@ -477,6 +487,124 @@ public final class GlobExpander {
         }
         int reportedListed = sharedListedCount != null ? sharedListedCount.get() : drain.listed;
         return new FilteredListing(kept, reportedListed, drain.keptFiles(), nextToken, List.of());
+    }
+
+    /**
+     * Wraps {@code provider} so that the first file a flat drain of {@code path} keeps is handed to {@code onFirstKept}
+     * as soon as it is listed, before the listing completes: a caller can start work on the file the listing will most
+     * likely put first (e.g. a schema anchor) while the rest of the listing runs. Only the first prefix LIST is watched,
+     * and only up to its first kept file. It mirrors {@link #doExpandGlob}'s filters, so the guess is the listing's
+     * first file unless {@link #finishListing} reorders (put-back, closed range, typed post-filter) or the order is not
+     * the provider's: callers must still check the guess against the listing. Shapes listed other than by one prefix
+     * LIST (comma lists, walks, fan-outs, key probes) return {@code provider} itself.
+     */
+    public static StorageProvider observeFirstKept(
+        StorageProvider provider,
+        String path,
+        @Nullable List<PartitionFilterHint> hints,
+        @Nullable Map<String, Object> config,
+        @Nullable FolderRangePredicate folderRange,
+        Consumer<StorageEntry> onFirstKept
+    ) {
+        String pattern = normalizeFolders(path, config);
+        if (isTopLevelCommaList(pattern)) {
+            return provider;
+        }
+        ExclusionConfig.NameFilter nameFilter = ExclusionConfig.fromConfig(config).compile();
+        pattern = nameFilter.hasFormatFilter() ? normalizeFolderResources(pattern) : pattern;
+        PartitionConfig partitionConfig = PartitionConfig.fromConfig(config);
+        StoragePath storagePath = StoragePath.of(effectivePattern(pattern, hints, partitionConfig));
+        if (storagePath.isPattern() == false) {
+            return provider;
+        }
+        StoragePath prefix = storagePath.patternPrefix();
+        String glob = storagePath.globPart();
+        if (wouldWalkOrFanOut(prefix, glob, hints, partitionConfig, folderRange)) {
+            return provider;
+        }
+        EntryFilter probe = new EntryFilter(
+            prefix.toString(),
+            new GlobMatcher(glob),
+            nameFilter,
+            PartitionValueFilter.forGlob(glob, hints, partitionConfig, folderRange),
+            FileMetadataFilter.resolve(hints),
+            FolderPostFilter.forGlob(glob, hints, partitionConfig)
+        );
+        return new FirstKeptObserver(provider, prefix, probe, onFirstKept);
+    }
+
+    /** Feeds the first listing of {@code prefix} to {@code probe} until it keeps a file; does not own {@code inner}. */
+    private static final class FirstKeptObserver extends DelegatingStorageProvider {
+        private final StorageProvider inner;
+        private final StoragePath prefix;
+        private final EntryFilter probe;
+        private final Consumer<StorageEntry> onFirstKept;
+        private final AtomicBoolean armed = new AtomicBoolean(true);
+
+        FirstKeptObserver(StorageProvider inner, StoragePath prefix, EntryFilter probe, Consumer<StorageEntry> onFirstKept) {
+            this.inner = inner;
+            this.prefix = prefix;
+            this.probe = probe;
+            this.onFirstKept = onFirstKept;
+        }
+
+        @Override
+        protected StorageProvider delegate() {
+            return inner;
+        }
+
+        @Override
+        public StorageIterator listObjects(StoragePath dir, boolean recursive) throws IOException {
+            return observe(dir, inner.listObjects(dir, recursive));
+        }
+
+        @Override
+        public StorageIterator listObjects(StoragePath dir, String namePrefix, boolean recursive) throws IOException {
+            return observe(dir, inner.listObjects(dir, namePrefix, recursive));
+        }
+
+        /** Watches the first listing of the probed prefix only, so re-lists and concurrent lists are never fed to the probe. */
+        private StorageIterator observe(StoragePath dir, StorageIterator listing) {
+            if (dir.equals(prefix) == false || armed.compareAndSet(true, false) == false) {
+                return listing;
+            }
+            return new StorageIterator() {
+                private boolean fired;
+
+                @Override
+                public boolean hasNext() {
+                    return listing.hasNext();
+                }
+
+                @Override
+                public StorageEntry next() {
+                    StorageEntry entry = listing.next();
+                    if (fired == false) {
+                        try {
+                            if (probe.keeps(entry)) {
+                                fired = true;
+                                onFirstKept.accept(entry);
+                            }
+                        } catch (Exception e) {
+                            // Only a guess: a failing probe or callback must not fail the listing it watches.
+                            fired = true;
+                            logger.debug("first-kept probe of [{}] failed", ExternalFailures.redactHttpUrl(prefix.toString()), e);
+                        }
+                    }
+                    return entry;
+                }
+
+                @Override
+                public void close() throws IOException {
+                    listing.close();
+                }
+            };
+        }
+
+        @Override
+        public void close() {
+            // The caller owns the inner provider (a leased one is returned, not closed).
+        }
     }
 
     /**
@@ -1485,18 +1613,25 @@ public final class GlobExpander {
         int prefixDirCount = nonEmptySegmentCount(datasetPrefix.path());
         int lastPlaceholder = -1;
         int lastAny = -1;
+        int lastPrefixSplice = -1;
         for (int d = 0; d < n; d++) {
-            if (origRaw[origDirs.get(d)].equals(effRaw[effDirs.get(d)]) == false) {
-                lastAny = d;
-                int globLevel = d - prefixDirCount;
-                if (layout == null || globLevel < 0) {
-                    lastPlaceholder = d;
-                } else if (globLevel < layout.depth() && layout.level(globLevel).isPlaceholder()) {
-                    lastPlaceholder = d;
+            String origSlot = origRaw[origDirs.get(d)];
+            String effSlot = effRaw[effDirs.get(d)];
+            if (origSlot.equals(effSlot) == false) {
+                if (effSlot.endsWith("*")) {
+                    lastPrefixSplice = d;
+                } else {
+                    lastAny = d;
+                    int globLevel = d - prefixDirCount;
+                    if (layout == null || globLevel < 0) {
+                        lastPlaceholder = d;
+                    } else if (globLevel < layout.depth() && layout.level(globLevel).isPlaceholder()) {
+                        lastPlaceholder = d;
+                    }
                 }
             }
         }
-        int splice = lastPlaceholder >= 0 ? lastPlaceholder : lastAny;
+        int splice = lastPlaceholder >= 0 ? lastPlaceholder : (lastAny >= 0 ? lastAny : lastPrefixSplice);
         if (splice < 0) {
             return null;
         }
@@ -1573,8 +1708,17 @@ public final class GlobExpander {
         }
         int offset = dirs.size() - segments.size();
         for (int t = 0; t < segments.size(); t++) {
-            if (segments.get(t) instanceof TemplateSegment.Literal(String value) && value.equals(dirs.get(offset + t)) == false) {
-                return false;
+            switch (segments.get(t)) {
+                case TemplateSegment.Literal(String value) -> {
+                    if (value.equals(dirs.get(offset + t)) == false) {
+                        return false;
+                    }
+                }
+                case TemplateSegment.Placeholder ignored -> {
+                }
+                case TemplateSegment.Composite ignored -> {
+                    // Composite mismatches bind null partition values and still remain valid files and schema anchors.
+                }
             }
         }
         return true;
@@ -1591,10 +1735,9 @@ public final class GlobExpander {
             case HIVE -> HivePartitionDetector.of(config.declaredTypes());
             case TEMPLATE -> {
                 String template = config.pathTemplate();
-                // A template that names no columns cannot build a detector: parseTemplateColumns matches a segment
-                // in full, so `year={year}` contributes none, and TemplatePartitionDetector's constructor rejects
-                // that. Falling back to Hive is what such a dataset resolved to before the setting reached the read
-                // path, so a stored one keeps its columns instead of failing every query.
+                // A template that names no columns (whole-segment or composite) cannot build a detector:
+                // TemplatePartitionDetector's constructor rejects empty column lists. Falling back to Hive
+                // preserves columns for stored legacy templates that named no placeholders.
                 if (template == null || TemplatePartitionDetector.parseTemplateColumns(template).isEmpty()) {
                     yield HivePartitionDetector.of(config.declaredTypes());
                 }
@@ -3912,7 +4055,7 @@ public final class GlobExpander {
         if (changed == false) {
             return detected;
         }
-        return new PartitionMetadata(overlayed, Map.of());
+        return detected.retyped(overlayed);
     }
 
     /**
@@ -4008,6 +4151,111 @@ public final class GlobExpander {
     /** Whether a prefix LIST must recurse to satisfy {@code glob}. */
     public static boolean needsRecursiveListing(String glob) {
         return new GlobMatcher(glob).needsRecursion();
+    }
+
+    /**
+     * Returns {@code true} when {@code path} is a single non-folder resource whose parsed
+     * {@link StoragePath} and {@link GlobMatcher} prove all of the following:
+     * <ul>
+     *     <li>Zero {@code **} globstar segments.</li>
+     *     <li>Every directory segment before the filename is provably non-empty (rejects bare
+     *         {@code *}, {@code {a,}}, and empty {@code //} segments).</li>
+     *     <li>Total directory segment count is at least {@code templateSegments.size()}.</li>
+     *     <li>Every {@link TemplatePartitionDetector.TemplateSegment.Literal} in the right-aligned
+     *         template matches an exact fixed literal directory segment of the same value.</li>
+     * </ul>
+     */
+    public static boolean matchesFixedNonEmptyTemplate(
+        @Nullable String path,
+        List<TemplatePartitionDetector.TemplateSegment> templateSegments
+    ) {
+        if (path == null
+            || path.isEmpty()
+            || templateSegments == null
+            || templateSegments.isEmpty()
+            || isCommaSeparatedList(path)
+            || isFolderResource(path)) {
+            return false;
+        }
+        StoragePath sp;
+        try {
+            sp = StoragePath.of(path);
+        } catch (IllegalArgumentException e) {
+            return false;
+        }
+        if (sp.path().endsWith("/")) {
+            return false;
+        }
+        List<GlobMatcher.DirectorySegment> dirs = new ArrayList<>();
+        if (sp.isPattern()) {
+            if (addNonEmptyLiteralDirs(sp.patternPrefix().path(), true, dirs) == false) {
+                return false;
+            }
+            List<GlobMatcher.DirectorySegment> globDirs;
+            try {
+                globDirs = new GlobMatcher(sp.globPart()).fixedNonEmptyDirectorySegments();
+            } catch (IllegalArgumentException e) {
+                return false;
+            }
+            if (globDirs == null) {
+                return false;
+            }
+            dirs.addAll(globDirs);
+        } else {
+            String full = sp.path();
+            int lastSlash = full.lastIndexOf('/');
+            if (lastSlash >= 0 && addNonEmptyLiteralDirs(full.substring(0, lastSlash + 1), true, dirs) == false) {
+                return false;
+            }
+        }
+        if (dirs.size() < templateSegments.size()) {
+            return false;
+        }
+        int start = dirs.size() - templateSegments.size();
+        for (int i = 0; i < templateSegments.size(); i++) {
+            switch (templateSegments.get(i)) {
+                case TemplatePartitionDetector.TemplateSegment.Literal(String value) -> {
+                    if (value.equals(dirs.get(start + i).literal()) == false) {
+                        return false;
+                    }
+                }
+                case TemplatePartitionDetector.TemplateSegment.Placeholder ignored -> {
+                }
+                case TemplatePartitionDetector.TemplateSegment.Composite ignored -> {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    private static boolean addNonEmptyLiteralDirs(
+        String dirPath,
+        boolean allowLeadingAndTrailingSlash,
+        List<GlobMatcher.DirectorySegment> out
+    ) {
+        if (dirPath.isEmpty()) {
+            return true;
+        }
+        String trimmed = dirPath;
+        if (allowLeadingAndTrailingSlash) {
+            if (trimmed.startsWith("/")) {
+                trimmed = trimmed.substring(1);
+            }
+            if (trimmed.endsWith("/")) {
+                trimmed = trimmed.substring(0, trimmed.length() - 1);
+            }
+        }
+        if (trimmed.isEmpty()) {
+            return true;
+        }
+        for (String seg : trimmed.split("/", -1)) {
+            if (seg.isEmpty()) {
+                return false;
+            }
+            out.add(new GlobMatcher.DirectorySegment(seg));
+        }
+        return true;
     }
 
     /**
@@ -4138,15 +4386,16 @@ public final class GlobExpander {
 
     /**
      * Whether the resolved strategy licenses matching {@code key=value} folders during the listing walk: {@code HIVE}
-     * always; {@code AUTO} only without a usable template (then it is Hive-or-nothing — with one, detection could
-     * resolve to template columns the walk knows nothing about). {@code TEMPLATE} walks by position when the glob
-     * has fixed depth ({@link #walkableTemplate}); {@code NONE} has no partition columns. TEMPLATE still
-     * value-filters a flat listing when the walk withdraws.
+     * always; {@code AUTO} when there is no legacy whole-segment template (that is, {@code pathTemplate} is
+     * {@code null}, has a {@code Composite} segment, or names no columns — {@code AutoPartitionDetector} only
+     * delegates to {@code TEMPLATE} for legacy whole-segment templates). {@code TEMPLATE} walks by position when
+     * the glob has fixed depth ({@link #walkableTemplate}); {@code NONE} has no partition columns. {@code TEMPLATE}
+     * still value-filters a flat listing when the walk withdraws.
      */
     private static boolean walkableStrategy(PartitionConfig config) {
         return switch (config.strategy()) {
             case HIVE -> true;
-            case AUTO -> config.pathTemplate() == null || TemplatePartitionDetector.parseTemplateColumns(config.pathTemplate()).isEmpty();
+            case AUTO -> TemplatePartitionDetector.isAutoUsableTemplate(config.pathTemplate()) == false;
             case TEMPLATE, NONE -> false;
         };
     }
@@ -5061,41 +5310,49 @@ public final class GlobExpander {
             return List.of(name);
         }
         List<String> out = new ArrayList<>();
-        expandBracesKeepingWildcards(name, out);
-        // Incomplete expansion of a huge group would look like a unique format. Fall back to the
-        // original spelling so inference treats it as unreadable rather than silently picking a subset.
-        if (out.size() > MAX_BRACE_ALTERNATIVES) {
+        if (expandBracesKeepingWildcards(name, out) == false) {
+            // Incomplete expansion of a huge group would look like a unique format. Fall back to the
+            // original spelling so inference treats it as unreadable rather than silently picking a subset.
             return List.of(name);
         }
         return out;
     }
 
-    private static void expandBracesKeepingWildcards(String name, List<String> out) {
+    private static boolean expandBracesKeepingWildcards(String name, List<String> out) {
+        if (out.size() >= MAX_BRACE_ALTERNATIVES) {
+            return false;
+        }
         int open = name.indexOf('{');
         if (open < 0) {
             out.add(name);
-            return;
+            return true;
         }
         int close = name.indexOf('}', open + 1);
         if (close < 0) {
             out.add(name);
-            return;
+            return true;
         }
         String body = name.substring(open + 1, close);
         if (body.indexOf('{') >= 0) {
             out.add(name);
-            return;
+            return true;
         }
         String[] spellings = BraceExpander.expandBraceContent(body, MAX_BRACE_ALTERNATIVES);
         if (spellings == null) {
             out.add(name);
-            return;
+            return true;
+        }
+        if ((long) out.size() + spellings.length > MAX_BRACE_ALTERNATIVES) {
+            return false;
         }
         String prefix = name.substring(0, open);
         String suffix = name.substring(close + 1);
         for (String spelling : spellings) {
-            expandBracesKeepingWildcards(prefix + spelling + suffix, out);
+            if (expandBracesKeepingWildcards(prefix + spelling + suffix, out) == false) {
+                return false;
+            }
         }
+        return true;
     }
 
     private static void addSegment(List<String> segments, String segment) {
@@ -5183,6 +5440,7 @@ public final class GlobExpander {
             }
             // An identity bind and a filter on the virtual column prune differently once a declared double rounds.
             sb.append(hint.identityBind() ? '1' : '0');
+            sb.append(hint.specProjected() ? '1' : '0');
             encoded.add(sb.toString());
         }
         Collections.sort(encoded);
@@ -5327,6 +5585,22 @@ public final class GlobExpander {
                         changed = true;
                     }
                 }
+                case TemplateSegment.Composite composite -> {
+                    String mandatoryPrefix = composite.mandatoryLiteralPrefix();
+                    if ("*".equals(globSlot)) {
+                        // Only splice dt=* when the rewrite hints constrain a column in this Composite segment
+                        // (proving it cannot be null). An unrelated filter such as WHERE region == 'us' must
+                        // keep * so null-bound folders like us/_temporary/ remain visible.
+                        if (mandatoryPrefix.isEmpty() == false
+                            && StoragePath.containsGlobMetacharacter(mandatoryPrefix) == false
+                            && anyColumnConstrained(composite, rewritableHints)) {
+                            raw[rawIdx] = mandatoryPrefix + "*";
+                            changed = true;
+                        }
+                    } else if ((mandatoryPrefix + "*").equals(globSlot) == false && composite.matchesRaw(globSlot) == false) {
+                        return null;
+                    }
+                }
             }
         }
 
@@ -5337,9 +5611,22 @@ public final class GlobExpander {
         return pattern.substring(0, pattern.length() - path.length()) + newPath;
     }
 
+    private static boolean anyColumnConstrained(TemplateSegment.Composite composite, Map<String, PartitionFilterHint> rewritableHints) {
+        for (String col : composite.distinctSurfacedNames()) {
+            PartitionFilterHint hint = rewritableHints.get(col);
+            if (hint != null
+                && hint.specProjected() == false
+                && hint.operator().canRewriteGlob()
+                && hint.values().stream().anyMatch(v -> v != null)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     private static boolean hasPlaceholder(List<TemplateSegment> segments) {
         for (TemplateSegment segment : segments) {
-            if (segment instanceof TemplateSegment.Placeholder) {
+            if (segment instanceof TemplateSegment.Placeholder || segment instanceof TemplateSegment.Composite) {
                 return true;
             }
         }
@@ -5350,7 +5637,11 @@ public final class GlobExpander {
         Map<String, PartitionFilterHint> byColumn = Maps.newHashMapWithExpectedSize(hints.size());
         for (PartitionFilterHint hint : hints) {
             if (hint.operator().canRewriteGlob()) {
-                byColumn.putIfAbsent(hint.columnName(), hint);
+                byColumn.merge(
+                    hint.columnName(),
+                    hint,
+                    (existing, candidate) -> existing.specProjected() && candidate.specProjected() == false ? candidate : existing
+                );
             }
         }
         return byColumn;
@@ -5837,6 +6128,7 @@ public final class GlobExpander {
         return null;
     }
 
+    // Listing-time pruning has no sample depth; safe because no IS_NULL hint exists (must become depth-aware if one is added).
     @Nullable
     private static FoundValue templatePartitionValue(StoragePath path, String column, String template) {
         String value = TemplatePartitionDetector.columnValue(path.path(), column, template);

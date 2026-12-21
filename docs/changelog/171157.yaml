@@ -1,0 +1,5 @@
+area: ES|QL
+issues: []
+pr: 171157
+summary: Avoid copying Parquet page bytes for fallback decoders
+type: enhancement

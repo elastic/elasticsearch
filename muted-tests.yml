@@ -304,11 +304,6 @@ tests:
   - :x-pack:plugin:stateless:internalClusterTest
   method: testShardFilesNotDeletedOnStateNotRecoveredDedicatedMaster
   issue: https://github.com/elastic/elasticsearch/issues/164248
-- class: org.elasticsearch.xpack.esql.heap_attack.HeapAttackSubqueryIT
-  tasks:
-  - :test:external-modules:test-esql-heap-attack:javaRestTest
-  method: testGiantTextFieldInSubqueryIntermediateResultsWithSort
-  issue: https://github.com/elastic/elasticsearch/issues/164383
 - class: org.elasticsearch.xpack.esql.qa.mixed.MixedClusterEsqlCurrentCoordinatorSpecK8sTimeseriesIncreaseIT
   tasks:
   - :x-pack:plugin:esql:qa:server:mixed-cluster:v9.6.0#csvSpecTestsCurrentCoordinator
@@ -516,10 +511,9 @@ tests:
 - class: org.elasticsearch.index.mapper.coveringarray.SourceRoundTripCoveringArrayTests
   method: "testSourceRoundTrip {*source_mode=synthetic,type=text,*subobject_dynamic=true,*field.on_failure=ignore,*index.on_failure=fail*}"
   issue: https://github.com/elastic/elasticsearch/issues/167980
-# No issue on the entry below: the batch path for long fields stored as ColumNAR columns is tracked separately.
 - class: org.elasticsearch.index.mapper.coveringarray.BatchPathParityCoveringArrayTests
   method: "testBatchPathParitySingle {*type=long,*index.binary_numeric_doc_values=true*}"
-  issue: ""
+  issue: https://github.com/elastic/elasticsearch/issues/170939
 - class: org.elasticsearch.xpack.slm.SnapshotLifecycleRestIT
   tasks:
   - :x-pack:plugin:slm:javaRestTest
@@ -590,3 +584,13 @@ tests:
   - :modules:reindex-management:internalClusterTest
   method: testListReindexShowsOriginalIdentityAfterRelocation
   issue: https://github.com/elastic/elasticsearch/issues/171199
+- class: org.elasticsearch.search.basic.SearchWithRandomIOExceptionsIT
+  tasks:
+  - :server:internalClusterTest
+  method: testRandomDirectoryIOExceptions
+  issue: https://github.com/elastic/elasticsearch/issues/171247
+- class: org.elasticsearch.xpack.esql.action.IntoTypesIT
+  tasks:
+  - :x-pack:plugin:esql:internalClusterTest
+  method: testEveryTypeIsWrittenTwiceToADynamicDestination
+  issue: https://github.com/elastic/elasticsearch/issues/171285

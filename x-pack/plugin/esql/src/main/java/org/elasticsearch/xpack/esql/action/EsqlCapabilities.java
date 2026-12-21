@@ -616,6 +616,12 @@ public class EsqlCapabilities {
         FLATTENED_KEYS(EsqlPlugin.FLATTENED_KEYS_FEATURE_FLAG),
 
         /**
+         * A name under a {@code flattened} column that is not a column is read from the value of the most specific such column in
+         * scope, also after a {@code RENAME}, a {@code LOOKUP JOIN}, an {@code ENRICH} or a {@code STATS}.
+         */
+        FLATTENED_KEY_READS(EsqlPlugin.FLATTENED_KEYS_FEATURE_FLAG),
+
+        /**
          * The root of a {@code flattened} field has no value that {@code ignore_above} left out, as a {@code keyword} field.
          */
         FLATTENED_ROOT_DROPS_IGNORED_VALUES,
@@ -1481,6 +1487,12 @@ public class EsqlCapabilities {
          * Support for the {@code exemplars} query setting.
          */
         EXEMPLARS_SETTING_RELEASE,
+
+        /**
+         * An exemplars query returns the document of an exemplar in the {@code exemplar_source} column, and no longer in
+         * {@code _source}.
+         */
+        EXEMPLARS_EXEMPLAR_SOURCE_COLUMN,
 
         /**
          * Are the {@code documents_found} and {@code values_loaded} fields available
@@ -5251,6 +5263,12 @@ public class EsqlCapabilities {
          * Follows {@link EsqlPlugin#NESTED_FEATURE_FLAG}. Later nested capabilities follow this one.
          */
         NESTED_EXPAND(EsqlPlugin.NESTED_FEATURE_FLAG),
+
+        /**
+         * The parent of a nested object is a column of an internal nested type in a query that uses {@code NESTED_EXPAND} or
+         * {@code NESTED_ANY}. Reading it as a value is an error, and the result shows it as an unsupported column of nulls.
+         */
+        NESTED_COLLECTION_COLUMN(NESTED_EXPAND.isEnabled()),
 
         /**
          * A full-text function over a child of {@code NESTED_EXPAND} searches, and scores, the child documents with the mapping of the

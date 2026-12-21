@@ -412,6 +412,8 @@ public abstract class ESIntegTestCase extends ESTestCase {
     private static RestClient restClient = null;
 
     private static final Map<Class<?>, TestCluster> clusters = new IdentityHashMap<>();
+    // Retry failed closes at suite teardown, not while setting up the next test.
+    private static final List<TestCluster> clustersPendingClose = new ArrayList<>();
 
     private static ESIntegTestCase INSTANCE = null; // see @SuiteScope
     private static Long SUITE_SEED = null;
@@ -582,7 +584,7 @@ public abstract class ESIntegTestCase extends ESTestCase {
 
     private TestCluster buildAndPutCluster(Scope currentClusterScope, long seed) throws Exception {
         final Class<?> clazz = this.getClass();
-        closeClusters(currentClusterScope == Scope.SUITE ? clazz : null);
+        closeClusters(currentClusterScope == Scope.SUITE ? clazz : null, false);
         TestCluster testCluster = switch (currentClusterScope) {
             case SUITE -> clusters.containsKey(clazz) ? clusters.get(clazz) : buildWithPrivateContext(currentClusterScope, seed);
             case TEST -> buildTestCluster(currentClusterScope, seed);
@@ -591,7 +593,7 @@ public abstract class ESIntegTestCase extends ESTestCase {
         return testCluster;
     }
 
-    private static void closeClusters(@Nullable Class<?> suiteToKeep) throws Exception {
+    private static void closeClusters(@Nullable Class<?> suiteToKeep, boolean suiteFinished) throws Exception {
         try (RestClient clientToClose = restClient) {
             restClient = null;
             List<Closeable> toClose = new ArrayList<>(clusters.size());
@@ -600,53 +602,61 @@ public abstract class ESIntegTestCase extends ESTestCase {
                 if (suite != suiteToKeep) {
                     TestCluster cluster = entry.getValue();
                     toClose.add(() -> {
-                        cluster.close();
-                        clusters.remove(suite);
+                        boolean closed = false;
+                        try {
+                            cluster.close();
+                            closed = true;
+                        } finally {
+                            clusters.remove(suite);
+                            if (closed == false && suiteFinished == false) {
+                                clustersPendingClose.add(cluster);
+                            }
+                        }
                     });
                 }
             }
+            if (suiteFinished) {
+                clustersPendingClose.forEach(cluster -> toClose.add(new CloseableTestClusterWrapper(cluster)));
+            }
             CloseableTestClusterWrapper.closeAll(toClose);
         }
-        assertBusy(() -> {
-            int numChannels = RestCancellableNodeClient.getNumChannels();
-            assertEquals(
-                numChannels
-                    + " channels still being tracked in "
-                    + RestCancellableNodeClient.class.getSimpleName()
-                    + " while there should be none",
-                0,
-                numChannels
-            );
-        });
+        // A pending cluster may still own channels; check for leaks after retrying its shutdown.
+        if (suiteFinished || clustersPendingClose.isEmpty()) {
+            assertBusy(() -> {
+                int numChannels = RestCancellableNodeClient.getNumChannels();
+                assertEquals(
+                    numChannels
+                        + " channels still being tracked in "
+                        + RestCancellableNodeClient.class.getSimpleName()
+                        + " while there should be none",
+                    0,
+                    numChannels
+                );
+            });
+        }
     }
 
-    private void afterInternal(boolean afterClass) throws Exception {
-        final Scope currentClusterScope = getCurrentClusterScope();
-        try (AutoCloseable cleanup = currentClusterScope == Scope.TEST ? () -> closeClusters(null) : null) {
-            if (isInternalCluster()) {
-                internalCluster().clearDisruptionScheme();
-            }
-            if (cluster() != null && cluster().size() > 0) {
-                if (currentClusterScope != Scope.TEST) {
-                    Metadata metadata = clusterAdmin().prepareState(TEST_REQUEST_TIMEOUT).get().getState().getMetadata();
+    private void afterInternal() throws Exception {
+        if (isInternalCluster()) {
+            internalCluster().clearDisruptionScheme();
+        }
+        if (cluster() != null && cluster().size() > 0) {
+            if (getCurrentClusterScope() != Scope.TEST) {
+                Metadata metadata = clusterAdmin().prepareState(TEST_REQUEST_TIMEOUT).get().getState().getMetadata();
 
-                    final Set<String> persistentKeys = new HashSet<>(metadata.persistentSettings().keySet());
-                    assertThat("test leaves persistent cluster metadata behind", persistentKeys, empty());
+                final Set<String> persistentKeys = new HashSet<>(metadata.persistentSettings().keySet());
+                assertThat("test leaves persistent cluster metadata behind", persistentKeys, empty());
 
-                    final Set<String> transientKeys = new HashSet<>(metadata.transientSettings().keySet());
-                    assertThat("test leaves transient cluster metadata behind", transientKeys, empty());
-                }
-                ensureClusterSizeConsistency();
-                ensureClusterStateConsistency();
-                ensureClusterStateCanBeReadByNodeTool();
-                ensureClusterInfoServiceRunning();
-                beforeIndexDeletion();
-                cluster().wipe(excludeTemplates()); // wipe after to make sure we fail in the test that didn't ack the delete
-                cluster().assertAfterTest();
-                if (afterClass || currentClusterScope == Scope.TEST) {
-                    cluster().close();
-                }
+                final Set<String> transientKeys = new HashSet<>(metadata.transientSettings().keySet());
+                assertThat("test leaves transient cluster metadata behind", transientKeys, empty());
             }
+            ensureClusterSizeConsistency();
+            ensureClusterStateConsistency();
+            ensureClusterStateCanBeReadByNodeTool();
+            ensureClusterInfoServiceRunning();
+            beforeIndexDeletion();
+            cluster().wipe(excludeTemplates()); // wipe after to make sure we fail in the test that didn't ack the delete
+            cluster().assertAfterTest();
         }
     }
 
@@ -3079,16 +3089,21 @@ public abstract class ESIntegTestCase extends ESTestCase {
 
     @After
     public final void cleanUpCluster() throws Exception {
-        // Deleting indices is going to clear search contexts implicitly so we
-        // need to check that there are no more in-flight search contexts before
-        // we remove indices
-        if (isInternalCluster()) {
-            internalCluster().setBootstrapMasterNodeIndex(InternalTestCluster.BOOTSTRAP_MASTER_NODE_INDEX_AUTO);
+        final boolean runLifecycle = runTestScopeLifecycle();
+        try (AutoCloseable cleanup = runLifecycle && getCurrentClusterScope() == Scope.TEST ? () -> closeClusters(null, false) : null) {
+            // Deleting indices is going to clear search contexts implicitly so we
+            // need to check that there are no more in-flight search contexts before
+            // we remove indices
+            if (isInternalCluster()) {
+                internalCluster().setBootstrapMasterNodeIndex(InternalTestCluster.BOOTSTRAP_MASTER_NODE_INDEX_AUTO);
+            }
+            super.ensureAllSearchContextsReleased();
+            if (runLifecycle) {
+                printTestMessage("cleaning up after");
+                afterInternal();
+            }
         }
-        super.ensureAllSearchContextsReleased();
-        if (runTestScopeLifecycle()) {
-            printTestMessage("cleaning up after");
-            afterInternal(false);
+        if (runLifecycle) {
             printTestMessage("cleaned up after");
         }
     }
@@ -3113,19 +3128,19 @@ public abstract class ESIntegTestCase extends ESTestCase {
     public static void afterClass() throws Exception {
         try {
             if (runTestScopeLifecycle()) {
-                closeClusters(null);
+                closeClusters(null, true);
             } else {
-                try (AutoCloseable cleanup = () -> closeClusters(null)) {
+                try (AutoCloseable cleanup = () -> closeClusters(null, true)) {
                     INSTANCE.printTestMessage("cleaning up after");
-                    INSTANCE.afterInternal(true);
+                    INSTANCE.afterInternal();
                 }
                 MockBigArrays.ensureAllArraysAreReleased();
                 MockPageCacheRecycler.ensureAllPagesAreReleased();
                 checkStaticState();
             }
         } finally {
-            // Retry failed closes within this suite, but never carry a failed cluster into the next suite.
             clusters.clear();
+            clustersPendingClose.clear();
             SUITE_SEED = null;
             currentCluster = null;
             INSTANCE = null;

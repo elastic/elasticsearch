@@ -11,6 +11,7 @@ package org.elasticsearch.entitlement.bootstrap;
 
 import org.elasticsearch.action.support.ActiveShardCount;
 import org.elasticsearch.common.component.AbstractLifecycleComponent;
+import org.elasticsearch.common.io.FileSystemUtils;
 import org.elasticsearch.common.network.NetworkModule;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.core.IOUtils;
@@ -39,6 +40,7 @@ import java.util.function.Function;
 import static org.elasticsearch.discovery.DiscoveryModule.DISCOVERY_TYPE_SETTING;
 import static org.elasticsearch.entitlement.runtime.policy.PathLookup.BaseDir.DATA;
 import static org.elasticsearch.entitlement.runtime.policy.PathLookup.BaseDir.SHARED_REPO;
+import static org.elasticsearch.entitlement.runtime.policy.PathLookup.BaseDir.TEMP;
 import static org.elasticsearch.env.Environment.PATH_DATA_SETTING;
 import static org.elasticsearch.env.Environment.PATH_HOME_SETTING;
 import static org.elasticsearch.env.Environment.PATH_REPO_SETTING;
@@ -47,6 +49,34 @@ import static org.hamcrest.Matchers.containsString;
 
 /** Verifies the path grants used by real test nodes throughout shutdown and cleanup. */
 public class TestEntitlementsRuleTests extends ESTestCase {
+    public void testClosingHandleInvalidatesCachedPermissions() throws IOException {
+        assumeTrue("requires test entitlements", TestEntitlementBootstrap.isEnabledForTests());
+        // The server always has access to TEMP, so place these repositories outside it.
+        Path tempDir = TestEntitlementBootstrap.testPathLookup().getBaseDirPaths(TEMP).findFirst().orElseThrow();
+        Path repoRoot = Files.createTempDirectory(tempDir.getParent(), "entitlement-repo-");
+        Path unique = repoRoot.resolve("unique");
+        Path shared = repoRoot.resolve("shared");
+        try {
+            Files.createDirectory(unique);
+            Files.createDirectory(shared);
+            assertFalse(FileSystemUtils.exists(unique));
+            assertFalse(FileSystemUtils.exists(shared));
+            Settings.Builder settings = Settings.builder().put(PATH_HOME_SETTING.getKey(), createTempDir());
+            try (var other = TEST_ENTITLEMENTS.addEntitledNodePaths(settings.put(PATH_REPO_SETTING.getKey(), shared).build(), null)) {
+                settings.putList(PATH_REPO_SETTING.getKey(), unique.toString(), shared.toString());
+                try (var handle = TEST_ENTITLEMENTS.addEntitledNodePaths(settings.build(), null)) {
+                    assertTrue(FileSystemUtils.exists(unique));
+                    assertTrue(FileSystemUtils.exists(shared));
+                }
+                assertFalse(FileSystemUtils.exists(unique));
+                assertTrue(FileSystemUtils.exists(shared));
+            }
+            assertFalse(FileSystemUtils.exists(shared));
+        } finally {
+            IOUtils.close(() -> Files.deleteIfExists(unique), () -> Files.deleteIfExists(shared), () -> Files.delete(repoRoot));
+        }
+    }
+
     public void testClosingHandleAfterResetDoesNotRemoveNewGrant() throws IOException {
         assumeTrue("requires test entitlements", TestEntitlementBootstrap.isEnabledForTests());
         Path repo = createTempDir();

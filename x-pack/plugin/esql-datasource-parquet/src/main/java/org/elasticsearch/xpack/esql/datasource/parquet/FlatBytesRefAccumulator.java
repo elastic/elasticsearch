@@ -70,7 +70,13 @@ final class FlatBytesRefAccumulator {
         return bytes;
     }
 
-    private long maxPayloadBytes() {
+    /**
+     * Maximum total payload bytes allowed in this accumulator after reserving the offsets array. May be negative
+     * when {@code maxBytes} is smaller than the offsets array, so {@link #fits(long)} and {@link #build} reject
+     * even zero-payload batches; callers needing a non-negative budget should check {@link #fits(long)} first or
+     * use {@link #remainingPayloadBytes()}.
+     */
+    long maxPayloadBytes() {
         return maxBytes - (maxValues + 1L) * Integer.BYTES;
     }
 
@@ -94,6 +100,11 @@ final class FlatBytesRefAccumulator {
     void growTail(int copiedBytes, int minExtra) {
         int liveBytes = Math.addExact(length, copiedBytes);
         ensureCapacity(liveBytes, Math.addExact(liveBytes, minExtra), true);
+    }
+
+    /** Remaining payload bytes that still fit after the committed bytes. */
+    long remainingPayloadBytes() {
+        return Math.max(0L, maxPayloadBytes() - length);
     }
 
     /**

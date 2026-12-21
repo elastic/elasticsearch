@@ -335,6 +335,39 @@ class CsvTokenizerKernel {
         return chars;
     }
 
+    static final long QUOTED_DIRTY = 1L << 32;
+
+    /**
+     * Scans a quoted field body in validated UTF-8 bytes {@code src[from, to)} without decoding,
+     * stopping at the first closing quote. Returns {@code QUOTED_DIRTY | endPos} when {@code ""} or
+     * an escape was seen, {@code endPos} when clean, or {@link #UNCLOSED_QUOTED_FIELD} if unclosed.
+     */
+    static long scanQuotedBody(byte[] src, int from, int to, byte quote, byte esc, boolean escapeAware, long quoteB, long escB) {
+        int q = from;
+        long dirty = 0;
+        while (true) {
+            q = CsvSwar.skipQuoted(src, q, to, quoteB, escB);
+            if (q >= to) {
+                return UNCLOSED_QUOTED_FIELD;
+            }
+            byte b = src[q];
+            if (b == quote) {
+                if (q + 1 < to && src[q + 1] == quote) {
+                    dirty = QUOTED_DIRTY;
+                    q += 2;
+                    continue;
+                }
+                return dirty | (q + 1);
+            }
+            if (escapeAware && b == esc) {
+                dirty = QUOTED_DIRTY;
+                q += 2;
+                continue;
+            }
+            q++;
+        }
+    }
+
     /**
      * Validated UTF-8 {@code byte[]} overload of {@link #decodeQuotedBody}. Decoded bytes are
      * written into {@code out} when non-null (resizing {@code out.bytes} as needed); the packed

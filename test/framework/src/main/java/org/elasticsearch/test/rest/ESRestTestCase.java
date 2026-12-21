@@ -31,9 +31,11 @@ import org.apache.logging.log4j.Logger;
 import org.elasticsearch.Build;
 import org.elasticsearch.TransportVersion;
 import org.elasticsearch.Version;
+import org.elasticsearch.action.admin.cluster.node.stats.TransportNodesStatsAction;
 import org.elasticsearch.action.admin.cluster.node.tasks.list.TransportListTasksAction;
 import org.elasticsearch.action.admin.cluster.repositories.put.PutRepositoryRequest;
 import org.elasticsearch.action.admin.indices.create.CreateIndexResponse;
+import org.elasticsearch.action.admin.indices.stats.IndicesStatsAction;
 import org.elasticsearch.action.fieldcaps.FieldCapabilitiesResponse;
 import org.elasticsearch.action.fieldcaps.FieldCapsUtils;
 import org.elasticsearch.action.support.broadcast.BaseBroadcastResponse;
@@ -151,6 +153,7 @@ import static org.elasticsearch.cluster.ClusterState.VERSION_INTRODUCING_TRANSPO
 import static org.elasticsearch.cluster.coordination.FollowersChecker.FOLLOWER_CHECK_ACTION_NAME;
 import static org.elasticsearch.cluster.coordination.LeaderChecker.LEADER_CHECK_ACTION_NAME;
 import static org.elasticsearch.core.Strings.format;
+import static org.elasticsearch.repositories.blobstore.BlobStoreRepository.READONLY_SETTING_KEY;
 import static org.elasticsearch.test.MapMatcher.assertMap;
 import static org.elasticsearch.test.MapMatcher.matchesMap;
 import static org.elasticsearch.test.rest.TestFeatureService.ALL_FEATURES;
@@ -816,7 +819,7 @@ public abstract class ESRestTestCase extends ESTestCase {
      * {@link ESTestCase#assertBusy(CheckedRunnable)} to give a chance to any outstanding tasks to complete. The specified filter is used
      * to filter out outstanding tasks that are expected to be there. In addition to the expected tasks that are defined by the filter we
      * expect the list task to be there since it is created by the call, the health node task, and the index balance metrics task which are
-     * always running in the background.
+     * always running in the background, as well as the periodic node and indices stats requests (e.g. from the cluster info service).
      *
      * @param restClient the admin client
      * @param taskFilter  predicate used to filter tasks that are expected to be there
@@ -848,6 +851,8 @@ public abstract class ESRestTestCase extends ESTestCase {
                                 || taskName.startsWith(IndexBalanceMetricsTaskExecutor.TASK_NAME)
                                 || taskName.startsWith(LEADER_CHECK_ACTION_NAME)
                                 || taskName.startsWith(FOLLOWER_CHECK_ACTION_NAME)
+                                || taskName.startsWith(TransportNodesStatsAction.TYPE.name())
+                                || taskName.startsWith(IndicesStatsAction.NAME)
                                 || taskFilter.test(taskName)) {
                                 continue;
                             }
@@ -1519,15 +1524,17 @@ public abstract class ESRestTestCase extends ESTestCase {
     }
 
     /**
-     * Wipe fs snapshots we created one by one and all repositories so that the next test can create the repositories fresh and they'll
-     * start empty.
+     * Wipe snapshots from writable fs repositories and unregister repositories so that the next test can create fresh repositories.
      */
     protected void wipeSnapshots() throws IOException {
-        for (Map.Entry<String, ?> repo : entityAsMap(cleanupClient().performRequest(new Request("GET", "/_snapshot/_all"))).entrySet()) {
-            String repoName = repo.getKey();
-            Map<?, ?> repoSpec = (Map<?, ?>) repo.getValue();
-            String repoType = (String) repoSpec.get("type");
-            if (false == preserveSnapshotsUponCompletion() && repoType.equals("fs")) {
+        final var response = ObjectPath.createFromResponse(cleanupClient().performRequest(new Request("GET", "/_snapshot/_all")));
+        for (String repoName : response.evaluateMapKeys("")) {
+            if (preserveSnapshotsUponCompletion() == false
+                && "fs".equals(response.evaluateExact(repoName, "type"))
+                && Booleans.parseBoolean(
+                    Objects.toString(response.evaluateExact(repoName, "settings", READONLY_SETTING_KEY), null),
+                    false
+                ) == false) {
                 // All other repo types we really don't have a chance of being able to iterate properly, sadly.
                 cleanupClient().performRequest(new Request("DELETE", "/_snapshot/" + repoName + "/*"));
             }

@@ -27,6 +27,7 @@ import org.elasticsearch.xpack.esql.capabilities.PostOptimizationPlanVerificatio
 import org.elasticsearch.xpack.esql.capabilities.PostOptimizationVerificationAware;
 import org.elasticsearch.xpack.esql.capabilities.RewriteableAware;
 import org.elasticsearch.xpack.esql.capabilities.TranslationAware;
+import org.elasticsearch.xpack.esql.common.Failure;
 import org.elasticsearch.xpack.esql.common.Failures;
 import org.elasticsearch.xpack.esql.core.expression.Alias;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
@@ -49,12 +50,14 @@ import org.elasticsearch.xpack.esql.evaluator.mapper.EvaluatorMapper;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.AggregateFunction;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.FilteredExpression;
 import org.elasticsearch.xpack.esql.expression.function.scalar.convert.AbstractConvertFunction;
-import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedPredicate;
+import org.elasticsearch.xpack.esql.expression.function.scalar.nested.AbstractNestedPredicate;
+import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedChildSearchVerifier;
 import org.elasticsearch.xpack.esql.expression.predicate.logical.BinaryLogic;
 import org.elasticsearch.xpack.esql.expression.predicate.logical.Not;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.EsqlBinaryComparison;
 import org.elasticsearch.xpack.esql.optimizer.rules.physical.local.LucenePushdownPredicates;
 import org.elasticsearch.xpack.esql.plan.logical.Aggregate;
+import org.elasticsearch.xpack.esql.plan.logical.ChangePoint;
 import org.elasticsearch.xpack.esql.plan.logical.Dedup;
 import org.elasticsearch.xpack.esql.plan.logical.Enrich;
 import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
@@ -300,7 +303,7 @@ public abstract class FullTextFunction extends Function
             });
             // The body of a NESTED_ANY searches the child documents of the parents it reads, wherever it is.
             plan.forEachExpression(
-                NestedPredicate.class,
+                AbstractNestedPredicate.class,
                 predicate -> predicate.body().forEachDown(FullTextFunction.class, scoredFTFs::add)
             );
             failFullTextFunctionsOutside(plan, failures, scoredFTFs);
@@ -343,7 +346,7 @@ public abstract class FullTextFunction extends Function
         }
         // A NESTED_ANY body searches the child documents of each row the predicate reads, so where a search of the index may
         // run, and what may wrap it, only constrains the searches outside it.
-        Expression outsideNestedAny = condition.transformDown(NestedPredicate.class, predicate -> Literal.TRUE);
+        Expression outsideNestedAny = condition.transformDown(AbstractNestedPredicate.class, predicate -> Literal.TRUE);
         // If the full text functions are used in WHERE command, defer the check to full text function's children commands to
         // post optimization plan verification, after the candidate predicates are pushed down into subqueries,
         // as the predicate can be pushed down into subqueries.
@@ -380,7 +383,10 @@ public abstract class FullTextFunction extends Function
                 FullTextFunction.class,
                 lp -> readsLuceneDocuments(lp, inlineStatsAggregates)
                     && (lp instanceof MvExpand == false)
-                    && (lp instanceof Highlight == false),
+                    && (lp instanceof Highlight == false)
+                    // A filter right above CHANGE_POINT must name it. The TopN of its surrogate plan below it would be reported as
+                    // SORT and LIMIT, which the user did not write.
+                    && (lp instanceof ChangePoint == false),
                 m -> "[" + m.functionName() + "] " + m.functionType(),
                 failures
             );
@@ -729,17 +735,12 @@ public abstract class FullTextFunction extends Function
             }
             // A Lucene query runs on the document each row was read from, which is the parent of an expanded child. The field is
             // resolved through renames, which the optimizer removes, turning a search of the alias into one of the child.
-            if (isExpandedNestedChild(plan, fieldAttribute)) {
-                failures.add(
-                    fail(
-                        field,
-                        "Full-text matching on expanded nested fields is not supported yet: [{}] {} cannot operate on [{}]",
-                        function.functionName(),
-                        function.functionType(),
-                        field.sourceText()
-                    )
-                );
-                return;
+            if (NestedExpand.isExpandedChild(plan, fieldAttribute)) {
+                Failure failure = NestedChildSearchVerifier.failure(plan, function, field);
+                if (failure != null) {
+                    failures.add(failure);
+                    return;
+                }
             }
             // Fields from the right-hand side of a LOOKUP JOIN are not in the main index. A Lucene query on them
             // runs against the main index shards and silently matches nothing.
@@ -787,14 +788,14 @@ public abstract class FullTextFunction extends Function
         return subqueryColumns.stream().anyMatch(subqueryColumn -> subqueryColumn.id().equals(column.id())) ? join : null;
     }
 
-    private static boolean isExpandedNestedChild(LogicalPlan plan, FieldAttribute field) {
-        Holder<Boolean> expanded = new Holder<>(false);
-        plan.forEachDown(NestedExpand.class, expand -> {
-            if (expand.expanded().stream().anyMatch(child -> child.id().equals(field.id()))) {
-                expanded.set(true);
-            }
-        });
-        return expanded.get();
+    final void verifyExpandedChildReachable(LogicalPlan plan, Expression field, Failures failures) {
+        if (plan instanceof Filter == false || isRuntimeSearch() || isInCurrentNode(plan, this) == false) {
+            return;
+        }
+        FieldAttribute child = resolveSearchedColumn(plan, field).field();
+        if (child != null) {
+            NestedChildSearchVerifier.verifyReachable(plan, this, field, child, failures);
+        }
     }
 
     /**
@@ -1028,7 +1029,7 @@ public abstract class FullTextFunction extends Function
      * {@code NESTED_ANY} add nothing.
      */
     public static boolean containsScoringSearch(Expression expression) {
-        if (expression instanceof NestedPredicate) {
+        if (expression instanceof AbstractNestedPredicate) {
             return false;
         }
         if (expression instanceof FullTextFunction ftf && ftf.contributesToScore()) {
@@ -1043,7 +1044,7 @@ public abstract class FullTextFunction extends Function
     }
 
     private IndexedByShardId<ShardConfig> toShardConfigs(IndexedByShardId<? extends EsPhysicalOperationProviders.ShardContext> contexts) {
-        return contexts.map(sc -> new ShardConfig(sc.toQuery(evaluatorQueryBuilder()), sc.searcher()));
+        return contexts.map(sc -> new ShardConfig(sc.toEvaluatorQuery(evaluatorQueryBuilder()), sc.searcher()));
     }
 
     // TODO: this should likely be replaced by calls to FieldAttribute#fieldName; the UnionTypeEsField case looks

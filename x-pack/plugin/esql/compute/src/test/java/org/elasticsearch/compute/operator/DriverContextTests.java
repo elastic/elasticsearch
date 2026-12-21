@@ -202,6 +202,45 @@ public class DriverContextTests extends ESTestCase {
     }
 
     /**
+     * CPU time measured on another node is added as is: it is not read from a clock, so it is counted once whether or not
+     * a measurement of this driver is open on the thread, and it does not touch the time the driver held a thread.
+     */
+    public void testAddRemoteCpuNanos() {
+        FakeCpuClock clock = new FakeCpuClock();
+        DriverContext driverContext = driverContext(clock);
+        driverContext.addRemoteCpuNanos(100);
+        assertThat(driverContext.cpuNanos(), equalTo(100L));
+        driverContext.meteredCpu(() -> {
+            clock.burn(7);
+            driverContext.addRemoteCpuNanos(30);
+            clock.burn(3);
+        });
+        assertThat(driverContext.cpuNanos(), equalTo(140L));
+        // nothing to add, or nothing measurable: no change
+        driverContext.addRemoteCpuNanos(0);
+        driverContext.addRemoteCpuNanos(-5);
+        assertThat(driverContext.cpuNanos(), equalTo(140L));
+        driverContext.finish();
+        Releasables.closeExpectNoException(driverContext.getSnapshot());
+    }
+
+    /**
+     * Remote CPU added before the last async action is removed is in the total when the driver publishes its final status.
+     */
+    public void testRemoteCpuNanosAddedBeforeRemoveAsyncActionIsInTheFinalStatus() {
+        FakeCpuClock clock = new FakeCpuClock();
+        DriverContext driverContext = driverContext(clock);
+        driverContext.addAsyncAction();
+        driverContext.finish();
+        long[] cpuNanosAtCompletion = new long[1];
+        driverContext.waitForAsyncActions(ActionListener.running(() -> cpuNanosAtCompletion[0] = driverContext.cpuNanos()));
+        driverContext.addRemoteCpuNanos(42);
+        driverContext.removeAsyncAction();
+        assertThat(cpuNanosAtCompletion[0], equalTo(42L));
+        Releasables.closeExpectNoException(driverContext.getSnapshot());
+    }
+
+    /**
      * Removing the last async action completes {@link DriverContext#waitForAsyncActions}, which is where the driver
      * publishes its final status. The CPU time measured on the removing thread up to that point must already be in the
      * total; only what runs after the removal can be missed.

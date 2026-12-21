@@ -40,10 +40,54 @@ public class KnnRuntimeTests extends ESTestCase {
         assertScore(VectorSimilarityMetric.MAX_INNER_PRODUCT, new float[] { 3.0f, 4.0f }, new float[] { 2.0f, 1.0f }, 2.0f, 22.0);
     }
 
+    /** The same rows and thresholds as {@link #testRuntimeFilterForEveryMetric}: a row that the filter does not match scores zero. */
+    public void testRuntimeScoreBelowTheSimilarityThresholdIsZero() {
+        assertScoreWithThreshold(VectorSimilarityMetric.COSINE, new float[] { 1.0f, 0.0f }, new float[] { 1.0f, 0.0f }, 1.0f, true);
+        assertScoreWithThreshold(VectorSimilarityMetric.COSINE, new float[] { 0.0f, 1.0f }, new float[] { 1.0f, 0.0f }, 0.5f, false);
+
+        assertScoreWithThreshold(VectorSimilarityMetric.DOT_PRODUCT, new float[] { 1.0f, 0.0f }, new float[] { 1.0f, 0.0f }, 1.0f, true);
+        assertScoreWithThreshold(VectorSimilarityMetric.DOT_PRODUCT, new float[] { 0.0f, 1.0f }, new float[] { 1.0f, 0.0f }, 0.5f, false);
+
+        assertScoreWithThreshold(VectorSimilarityMetric.L2_NORM, new float[] { 3.0f, 4.0f }, new float[] { 0.0f, 0.0f }, 5.0f, true);
+        assertScoreWithThreshold(VectorSimilarityMetric.L2_NORM, new float[] { 6.0f, 0.0f }, new float[] { 0.0f, 0.0f }, 5.0f, false);
+
+        assertScoreWithThreshold(
+            VectorSimilarityMetric.MAX_INNER_PRODUCT,
+            new float[] { 2.0f, 0.0f },
+            new float[] { 1.0f, 0.0f },
+            2.0f,
+            true
+        );
+        assertScoreWithThreshold(
+            VectorSimilarityMetric.MAX_INNER_PRODUCT,
+            new float[] { 1.0f, 0.0f },
+            new float[] { 1.0f, 0.0f },
+            2.0f,
+            false
+        );
+    }
+
+    /**
+     * A row is only at least as similar as a threshold that is NaN if the comparison says so, and it does not: the filter matches
+     * no row, so every row scores zero. Comparing with "is below the threshold" is false for NaN too, and would leave the score of
+     * the row. A similarity that is NaN compares the same way, but the tests cannot build one from vectors, because Lucene asserts
+     * on them. The metrics that normalize with plain arithmetic are used, because the normalization of the others is Lucene's.
+     */
+    public void testRuntimeScoreIsZeroWhenTheThresholdIsNaN() {
+        assertScoreWithThreshold(VectorSimilarityMetric.L2_NORM, new float[] { 3.0f, 4.0f }, new float[] { 0.0f, 0.0f }, Float.NaN, false);
+        assertScoreWithThreshold(
+            VectorSimilarityMetric.MAX_INNER_PRODUCT,
+            new float[] { 2.0f, 0.0f },
+            new float[] { 1.0f, 0.0f },
+            Float.NaN,
+            false
+        );
+    }
+
     public void testRuntimeScoreHandlesNullAndDimensionMismatch() {
         try (FloatBlock fieldBlock = vectorBlock((float[]) null)) {
             assertThat(
-                Knn.runtimeScore(0, fieldBlock, new float[] { 1.0f, 0.0f }, VectorSimilarityMetric.COSINE, 1.0f, new float[2]),
+                Knn.runtimeScore(0, fieldBlock, new float[] { 1.0f, 0.0f }, VectorSimilarityMetric.COSINE, null, 1.0f, new float[2]),
                 closeTo(0.0, 0.0)
             );
         }
@@ -51,7 +95,7 @@ public class KnnRuntimeTests extends ESTestCase {
         try (FloatBlock fieldBlock = vectorBlock(new float[] { 1.0f })) {
             IllegalArgumentException error = expectThrows(
                 IllegalArgumentException.class,
-                () -> Knn.runtimeScore(0, fieldBlock, new float[] { 1.0f, 0.0f }, VectorSimilarityMetric.COSINE, 1.0f, new float[2])
+                () -> Knn.runtimeScore(0, fieldBlock, new float[] { 1.0f, 0.0f }, VectorSimilarityMetric.COSINE, null, 1.0f, new float[2])
             );
             assertThat(error.getMessage(), containsString("dense_vector dimensions do not match"));
         }
@@ -163,8 +207,30 @@ public class KnnRuntimeTests extends ESTestCase {
     ) {
         try (FloatBlock fieldBlock = vectorBlock(new float[] { 99.0f }, fieldVector)) {
             assertThat(
-                Knn.runtimeScore(1, fieldBlock, queryVector, metric, boost, new float[queryVector.length]),
+                Knn.runtimeScore(1, fieldBlock, queryVector, metric, null, boost, new float[queryVector.length]),
                 closeTo(expectedScore, 1e-6)
+            );
+        }
+    }
+
+    /**
+     * The score with a threshold is the score without one for a row that the filter matches, and zero for a row that it does
+     * not match. The row that the filter does not match would otherwise score above zero.
+     */
+    private static void assertScoreWithThreshold(
+        VectorSimilarityMetric metric,
+        float[] fieldVector,
+        float[] queryVector,
+        float threshold,
+        boolean matches
+    ) {
+        try (FloatBlock fieldBlock = vectorBlock(new float[] { 99.0f }, fieldVector)) {
+            assertEquals("the filter", matches, filterMatches(metric, fieldBlock, queryVector, threshold));
+            double withoutThreshold = Knn.runtimeScore(1, fieldBlock, queryVector, metric, null, 2.0f, new float[queryVector.length]);
+            assertTrue("a row below the threshold must score above zero without it", matches || withoutThreshold > 0.0);
+            assertThat(
+                Knn.runtimeScore(1, fieldBlock, queryVector, metric, threshold, 2.0f, new float[queryVector.length]),
+                closeTo(matches ? withoutThreshold : 0.0, 1e-6)
             );
         }
     }
@@ -177,15 +243,16 @@ public class KnnRuntimeTests extends ESTestCase {
         boolean expected
     ) {
         try (FloatBlock fieldBlock = vectorBlock(new float[] { 99.0f }, fieldVector)) {
-            if (metric == VectorSimilarityMetric.DOT_PRODUCT) {
-                assertEquals(
-                    expected,
-                    Knn.runtimeFilterForDotProduct(1, fieldBlock, queryVector, threshold, new float[queryVector.length])
-                );
-            } else {
-                assertEquals(expected, Knn.runtimeFilter(1, fieldBlock, queryVector, metric, threshold, new float[queryVector.length]));
-            }
+            assertEquals(expected, filterMatches(metric, fieldBlock, queryVector, threshold));
         }
+    }
+
+    /** Whether the filter evaluator of the metric matches the vector at the second position of {@code fieldBlock}. */
+    private static boolean filterMatches(VectorSimilarityMetric metric, FloatBlock fieldBlock, float[] queryVector, float threshold) {
+        if (metric == VectorSimilarityMetric.DOT_PRODUCT) {
+            return Knn.runtimeFilterForDotProduct(1, fieldBlock, queryVector, threshold, new float[queryVector.length]);
+        }
+        return Knn.runtimeFilter(1, fieldBlock, queryVector, metric, threshold, new float[queryVector.length]);
     }
 
     private static FloatBlock vectorBlock(float[]... vectors) {

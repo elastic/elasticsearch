@@ -110,6 +110,8 @@ dependencies {
   testImplementation(testArtifact(project(xpackModule('diskbbq'))))
   testImplementation project(path: xpackModule('enrich'))
   testImplementation project(path: xpackModule('spatial'))
+  // IntoColumnarBatchPathTests maps a histogram field
+  testImplementation project(path: xpackModule('analytics'))
   testImplementation project(path: xpackModule('inference'))
   testImplementation project(path: xpackModule('kql'))
   testImplementation project(path: xpackModule('mapper-unsigned-long'))
@@ -311,6 +313,8 @@ tasks.named("internalClusterTest").configure {
   systemProperty 'es.esql_stream_results_stored_feature_flag_enabled', 'true'
   // Nested is off in release builds unless its feature flag is on, and the nested ITs need it.
   systemProperty 'es.esql_nested_feature_flag_enabled', 'true'
+  // Query snapshot is off in release builds unless its feature flag is on, and the snapshot ITs need it.
+  systemProperty 'es.esql_query_snapshot_feature_flag_enabled', 'true'
   // Route the absolute docs path through nonInputProperties so it is not part of the build cache key
   // (an absolute path makes the key non-relocatable across CI checkouts). The directory contents are
   // declared separately below as a relative input so real doc changes still invalidate the cache.

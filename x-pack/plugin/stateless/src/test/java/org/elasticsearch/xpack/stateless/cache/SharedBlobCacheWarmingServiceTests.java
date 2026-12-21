@@ -1098,7 +1098,7 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
     }
 
     /**
-     * Verifies that {@link SharedBlobCacheWarmingService.AbstractWarmer.WarmBlobByteRangeTask} ensures fair interleaving of
+     * Verifies that {@link SharedBlobCacheWarmingService.AbstractWarmer.WarmSearchBlobByteRangeTask} ensures fair interleaving of
      * page reads across concurrently warmed files, both with and without warming the early regions first.
      * <p>
      * Without warming the early regions first, the per-file {@link org.elasticsearch.common.util.concurrent.ThrottledTaskRunner}
@@ -1122,7 +1122,7 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
         // but CopyOnWriteArrayList avoids any visibility concern with the assertion thread).
         final List<String> readOrder = Collections.synchronizedList(new ArrayList<>());
 
-        // Each outer WarmBlobByteRangeTask counts down once after its fetchRange() call returns, i.e. after it has
+        // Each outer WarmSearchBlobByteRangeTask counts down once after its fetchRange() call returns, i.e. after it has
         // submitted the first page of its file to the central queue. readBlob() awaits this latch before returning
         // so that B's first task is guaranteed to be in the central queue before A's first read completes.
         final CountDownLatch outerTasksDone = new CountDownLatch(2);
@@ -3172,7 +3172,7 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
         }
     }
 
-    public void testWarmBlobByteRangeTaskMetrics() throws Exception {
+    public void testWarmSearchBlobByteRangeTaskMetrics() throws Exception {
         final long primaryTerm = randomLongBetween(1, 42);
         final long regionSizeInBytes = SharedBytes.PAGE_SIZE;
         final long cacheSizeBytes = ByteSizeValue.ofMb(9).getBytes();

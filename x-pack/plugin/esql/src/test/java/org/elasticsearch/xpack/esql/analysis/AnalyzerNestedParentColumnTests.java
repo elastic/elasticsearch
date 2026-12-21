@@ -839,4 +839,56 @@ public class AnalyzerNestedParentColumnTests extends AnalyzerTestCase {
         assertThat(found, hasSize(1));
         return found.getFirst();
     }
+
+    public void testAForkBranchValueOfTheNameOfAnotherBranchCollectionIsATypeConflict() {
+        for (String mode : List.of("", "SET unmapped_fields=\"nullify\"; ")) {
+            nestedAnalyzer().statementError(
+                mode + "FROM ne | FORK (EVAL o = items) (EVAL o = 1) | KEEP id, o",
+                containsString("Column [o] has conflicting data types in FORK branches: [NESTED] and [INTEGER]")
+            );
+        }
+    }
+
+    public void testAForkOfTwoCollectionBranchesStillExpandsAfterTheFork() {
+        LogicalPlan plan = nestedAnalyzer().statement(
+            "FROM ne | FORK (WHERE id == \"1\") (WHERE id == \"2\") | NESTED_EXPAND items | KEEP id"
+        );
+        assertThat(plan.output().stream().map(Attribute::name).toList(), not(hasItem("items")));
+    }
+
+    public void testAnAliasOfAMergedCollectionColumnIsAColumnOfNullsInTheResult() {
+        for (String mode : MODES) {
+            for (String query : List.of(
+                "FROM ne | FORK (WHERE id == \"1\") (WHERE id == \"2\") | EVAL copy = items | KEEP id, copy",
+                "FROM (FROM ne), (FROM ne) | EVAL copy = items | KEEP id, copy",
+                "FROM ne | FORK (WHERE id == \"1\") (WHERE id == \"2\") | EVAL a = items | EVAL b = a | KEEP id, b",
+                "FROM ne | FORK (WHERE id == \"1\") (WHERE id == \"2\") | RENAME items AS copy | KEEP id, copy"
+            )) {
+                LogicalPlan plan = nestedAnalyzer().statement(mode + query);
+                assertThat(mode + query, names(plan).getFirst(), equalTo("id"));
+                assertThat(mode + query, columnsOfNulls(plan), equalTo(names(plan).subList(1, 2)));
+            }
+        }
+    }
+
+    public void testAnAliasOfAMergedCollectionColumnIsNotAValue() {
+        for (String source : List.of("FROM ne | FORK (WHERE id == \"1\") (WHERE id == \"2\")", "FROM (FROM ne), (FROM ne)")) {
+            nestedAnalyzer().error(source + " | EVAL copy = items | WHERE copy IS NOT NULL | KEEP id", containsString(COLUMN_ERROR));
+            nestedAnalyzer().error(source + " | EVAL copy = items | EVAL s = copy IS NULL", containsString(COLUMN_ERROR));
+        }
+    }
+
+    public void testKeepOfTheMappedParentBeforeAMergeStillExpandsAfterIt() {
+        for (String mode : MODES) {
+            for (String query : List.of(
+                "FROM ne | KEEP id, items | FORK (WHERE id == \"1\") (WHERE id == \"2\") | NESTED_EXPAND items | KEEP id",
+                "FROM (FROM ne | KEEP id, items), (FROM ne | KEEP id, items) | NESTED_EXPAND items | KEEP id",
+                "FROM (FROM ne | KEEP id, items), (FROM ne) | WHERE NESTED_ANY(items, items.qty > 1) | KEEP id"
+            )) {
+                LogicalPlan plan = nestedAnalyzer().statement(mode + query);
+                assertThat(mode + query, names(plan), equalTo(List.of("id")));
+            }
+        }
+    }
+
 }

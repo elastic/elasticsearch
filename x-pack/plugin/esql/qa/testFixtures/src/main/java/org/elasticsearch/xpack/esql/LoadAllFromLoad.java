@@ -52,7 +52,8 @@ public final class LoadAllFromLoad {
         "nested_expand.keptCollectionColumnBesideAWildcardWhenUnmappedFieldsAreLoaded",
         "nested_expand.droppedCollectionColumnWhenUnmappedFieldsAreLoaded",
         "nested_expand.copyOfTheParentExpandsWhenUnmappedFieldsAreLoaded",
-        "nested_expand.expandAfterKeepingTheMappedParentWhenUnmappedFieldsAreLoaded"
+        "nested_expand.expandAfterKeepingTheMappedParentWhenUnmappedFieldsAreLoaded",
+        "nested_expand.parentColumnReachesAnExpansionAfterAForkWhenUnmappedFieldsAreLoaded"
     );
 
     public static final String UNMAPPED_FIELDS_COLUMN = "_unmapped_fields";

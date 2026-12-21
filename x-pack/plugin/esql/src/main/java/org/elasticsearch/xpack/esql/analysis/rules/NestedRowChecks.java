@@ -37,8 +37,10 @@ public final class NestedRowChecks {
     /**
      * The index collection that {@code column}, a column of {@code input}, is, if its nested documents are those of the rows of
      * {@code input}, or {@code null}. The column says everything about the collection, see {@link NestedEsField#scope}. This only
-     * asks where its rows come from: an index that {@code input} reads on its own rows. A merge's branches read their own nested
-     * documents, and an expansion below already turned the collection into rows of its nested documents.
+     * asks where its rows come from: an index that {@code input} reads on its own rows. A column that a merge outputs keeps the field
+     * of its first branch that has one, so it is found in that branch: a command bound to it above the merge then reads each branch's
+     * own collection there, see {@link ReadNestedInBranches}. A collection that an expansion below already turned into rows of its
+     * nested documents is not found.
      */
     @Nullable
     public static IndexNestedAttribute collectionOfTheRows(LogicalPlan input, Attribute column) {
@@ -79,8 +81,7 @@ public final class NestedRowChecks {
             }
             return null;
         }
-        if (plan instanceof MergePlan
-            || (plan instanceof NestedExpand expand && expand.bound() && expand.path().equals(collection.fieldPath()))) {
+        if (plan instanceof NestedExpand expand && expand.bound() && expand.path().equals(collection.fieldPath())) {
             return null;
         }
         for (LogicalPlan child : IndependentSubqueryJoin.mainScopeChildren(plan)) {
@@ -139,6 +140,22 @@ public final class NestedRowChecks {
         }
         List<LogicalPlan> inputs = plan instanceof Join join ? List.of(join.left()) : plan.children();
         return inputs.stream().anyMatch(input -> anyMatchAlongRows(input, predicate));
+    }
+
+    /**
+     * The merge whose branches the rows of the plan come from, a {@code FORK} or a subquery, or {@code null} when they come from an
+     * index without one. The merged rows have no child documents of their own: those of each branch's rows are in that branch.
+     */
+    @Nullable
+    public static MergePlan mergeBelow(LogicalPlan input) {
+        LogicalPlan plan = input;
+        while (plan instanceof EsRelation == false && plan.children().isEmpty() == false) {
+            if (plan instanceof MergePlan merge) {
+                return merge;
+            }
+            plan = plan instanceof Join join ? join.left() : plan.children().getFirst();
+        }
+        return null;
     }
 
     private static boolean containsAttribute(LogicalPlan plan, NameId id) {

@@ -13,6 +13,7 @@ import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.TransportVersion;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.ActionRunnable;
+import org.elasticsearch.action.support.RefCountingListener;
 import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.breaker.CircuitBreakingException;
 import org.elasticsearch.common.settings.Settings;
@@ -320,25 +321,31 @@ public class FileSplitProvider implements SplitProvider {
         return Math.min(survivorCount, Math.max(1, context.taskConcurrency()));
     }
 
+    // Bound speculative work in both dimensions: a wide listing and a file with many row groups.
+    static final int MAX_TAIL_CACHE_FILES = 64;
+    static final int MAX_TAIL_CACHE_RANGES = 16;
+
     /**
-     * A survivor past the {@link #filteredLimitPlanWave} is not opened. A footer already in the parsed-footer cache
-     * still prunes it: the file is dropped when no range can match, or narrowed to its one range that can. Anything
-     * else stays one whole-file split, so the tail never has more splits than files; the reader still prunes row
-     * groups with the pushed filter.
+     * Past the wave, only already-derived ranges within the tail budget can prune a file or narrow it to one
+     * range. Anything else stays one whole-file split; the reader can still prune with the pushed filter.
      */
     private PlanResult pastWavePlanResult(
         SurvivorBatch batch,
         int slot,
+        int waveLimit,
         @Nullable StorageProvider hoistedProvider,
         @Nullable FormatReader reader
     ) {
+        throwIfCancelled(batch.context());
         ResolvedFile file = resolveSurvivor(batch, slot);
-        if (reader instanceof RangeAwareFormatReader && batch.statsFilter().isEmpty() == false) {
-            throwIfCancelled(batch.context());
-            List<SplitRange> cached = cachedSplitRanges(batch, slot, hoistedProvider);
-            if (cached != null && planResultFromCachedRanges(file, cached) instanceof PlanResult.Splits all) {
-                List<ExternalSplit> kept = dropStatsMisses(all.splits(), batch.statsFilter());
-                if (kept.size() < all.splits().size() && kept.size() <= 1) {
+        if (slot - waveLimit < MAX_TAIL_CACHE_FILES && reader instanceof RangeAwareFormatReader && batch.statsFilter().isEmpty() == false) {
+            List<SplitRange> cached = cachedSplitRanges(batch, slot, hoistedProvider, MAX_TAIL_CACHE_RANGES);
+            if (cached != null && cached.isEmpty() == false) {
+                return classifyCachedTail(file, cached, batch.statsFilter());
+            }
+            if (cached != null && zeroRows(file.statistics())) {
+                var kept = dropStatsMisses(planResultFromCachedRanges(file, cached).splits(), batch.statsFilter());
+                if (kept.isEmpty()) {
                     return new PlanResult.Splits(kept);
                 }
             }
@@ -346,7 +353,39 @@ public class FileSplitProvider implements SplitProvider {
         return wholeFilePlanResult(file);
     }
 
-    private PlanResult wholeFilePlanResult(ResolvedFile file) {
+    private PlanResult classifyCachedTail(ResolvedFile file, List<SplitRange> ranges, List<Expression> statsFilter) {
+        FormatReader reader = resolveConfiguredReader(file.filePath(), file.config());
+        boolean implicitNulls = reader != null && implicitNullsFor(reader);
+        var coercionSupport = DeclaredTypeCoercions.coercionSupport(reader);
+        Expression rewritten = rewriteStatsFilter(statsFilter);
+        SplitRange kept = null;
+        for (SplitRange range : ranges) {
+            Map<String, Object> normalized = normalizeRangeStats(
+                range,
+                file.readSchema(),
+                file.reconciledTypes(),
+                file.declaredReadSpec(),
+                file.inferredFileTypes(),
+                file.foldedSourceMetadata(),
+                implicitNulls,
+                file.unknownNativeTypes(),
+                coercionSupport
+            );
+            SplitStats stats = cachedCompactRangeStats(range, normalized);
+            if (stats == null) {
+                stats = org.elasticsearch.xpack.esql.datasources.SplitStats.of(normalized);
+            }
+            if (isStatsMiss(rewritten, stats) == false) {
+                if (kept != null || ranges.size() == 1) {
+                    return wholeFilePlanResult(file);
+                }
+                kept = range;
+            }
+        }
+        return kept == null ? new PlanResult.Splits(List.of()) : planResultFromCachedRanges(file, List.of(kept));
+    }
+
+    private PlanResult.Splits wholeFilePlanResult(ResolvedFile file) {
         return new PlanResult.Splits(
             List.of(
                 wholeFileSplit(
@@ -3675,7 +3714,7 @@ public class FileSplitProvider implements SplitProvider {
                         long cpuStart = ThreadCpuTimer.currentNanos();
                         try {
                             if (slot >= planWave) {
-                                return pastWavePlanResult(batch, slot, hoistedProvider, reader);
+                                return pastWavePlanResult(batch, slot, planWave, hoistedProvider, reader);
                             }
                             if (budget.satisfied()) {
                                 return new PlanResult.Splits(List.of());
@@ -3700,7 +3739,7 @@ public class FileSplitProvider implements SplitProvider {
                     }
                     runRecordingDiscoveryCpu(() -> {
                         for (int slot = planWave; slot < survivorCount; slot++) {
-                            sequential.add(pastWavePlanResult(batch, slot, hoistedProvider, reader));
+                            sequential.add(pastWavePlanResult(batch, slot, planWave, hoistedProvider, reader));
                         }
                     });
                     planResults = sequential;
@@ -5112,15 +5151,12 @@ public class FileSplitProvider implements SplitProvider {
                     if (isCancelled.getAsBoolean()) {
                         throw new TaskCancelledException(RecordBoundaryProbe.CANCELLED_MESSAGE);
                     }
-                    List<SplitRange> cached = cachedSplitRanges(batch, i, hoistedProvider);
+                    List<SplitRange> cached = cachedSplitRanges(batch, i, hoistedProvider, Integer.MAX_VALUE);
                     if (cached != null) {
                         slots[i] = dropStatsMisses(planResultFromCachedRanges(resolveSurvivor(batch, i), cached), batch.statsFilter());
                     } else {
                         missSlots[missCount[0]++] = i;
                     }
-                }
-                for (int i = waveLimit; i < n; i++) {
-                    slots[i] = pastWavePlanResult(batch, i, hoistedProvider, reader);
                 }
             });
             // Cached ranges cost nothing to plan, so they count towards the demand before any file is opened.
@@ -5130,79 +5166,105 @@ public class FileSplitProvider implements SplitProvider {
                     budget.account(slots[i]);
                 }
             }
-            int misses = missCount[0];
-            if (misses == 0) {
-                listener.onResponse(List.of(slots));
-                return;
-            }
-            int[] missed = Arrays.copyOf(missSlots, misses);
-            int gatherConcurrency = planningDiscoveryConcurrency(batch, missed, hoistedProvider);
-            planningGatherConcurrency = gatherConcurrency;
-            gatherAsync(slotList(misses), (Integer ordinal, ActionListener<PlanResult> itemListener) -> {
-                if (isCancelled.getAsBoolean()) {
-                    itemListener.onFailure(new TaskCancelledException(RecordBoundaryProbe.CANCELLED_MESSAGE));
-                    return;
-                }
-                // The rows already planned cover what the query asked for, so this file is not opened and produces
-                // no splits. Work already in flight finishes, which is why the overshoot is one gather window rather
-                // than the rest of the dataset.
-                if (budget.satisfied()) {
-                    itemListener.onResponse(new PlanResult.Splits(List.of()));
-                    return;
-                }
-                FileTask task = openFileTask(batch, missed[ordinal]);
-                // Release the shell before the throttle permit is returned, and only once if execute
-                // both runs the item and then surfaces an exception.
-                AtomicBoolean notified = new AtomicBoolean();
-                ActionListener<PlanResult> released = new ActionListener<>() {
-                    private void finish(Runnable notify) {
-                        if (notified.compareAndSet(false, true) == false) {
-                            return;
+            try (var waveAndTail = new RefCountingListener(listener.map(ignored -> List.of(slots)))) {
+                if (missCount[0] > 0) {
+                    int[] missed = Arrays.copyOf(missSlots, missCount[0]);
+                    ActionListener<List<PlanResult>> wave = waveAndTail.acquire().map(missResults -> {
+                        for (int j = 0; j < missResults.size(); j++) {
+                            slots[missed[j]] = missResults.get(j);
                         }
-                        releaseFileTask();
-                        notify.run();
-                    }
-
-                    @Override
-                    public void onResponse(PlanResult result) {
-                        PlanResult pruned = dropStatsMisses(result, batch.statsFilter());
-                        budget.account(pruned);
-                        finish(() -> itemListener.onResponse(pruned));
-                    }
-
-                    @Override
-                    public void onFailure(Exception e) {
-                        finish(() -> itemListener.onFailure(e));
-                    }
-                };
-                try {
-                    if (isCancelled.getAsBoolean()) {
-                        released.onFailure(new TaskCancelledException(RecordBoundaryProbe.CANCELLED_MESSAGE));
-                        return;
-                    }
-                    fanOut.execute(
-                        () -> processFileForSplitsAsync(
-                            task,
-                            hoistedProvider,
-                            strideBytes,
-                            isCancelled,
-                            fanOut,
-                            batch.context().rowLimit(),
-                            released
-                        )
+                        return null;
+                    });
+                    ActionListener.run(
+                        wave,
+                        l -> gatherFooterMisses(batch, hoistedProvider, strideBytes, isCancelled, fanOut, budget, missed, l)
                     );
-                } catch (Exception e) {
-                    released.onFailure(e);
                 }
-            }, gatherConcurrency, fanOut, ActionListener.wrap(missResults -> {
-                for (int j = 0; j < missResults.size(); j++) {
-                    slots[missed[j]] = missResults.get(j);
-                }
-                listener.onResponse(List.of(slots));
-            }, listener::onFailure));
+                // Start the first wave before scanning the tail. Each writes disjoint slots and records its
+                // work before the join publishes the results and releases the shared provider.
+                ActionListener.completeWith(waveAndTail.acquire(), () -> {
+                    runRecordingDiscoveryCpu(() -> {
+                        for (int i = waveLimit; i < n; i++) {
+                            slots[i] = pastWavePlanResult(batch, i, waveLimit, hoistedProvider, reader);
+                        }
+                    });
+                    return null;
+                });
+            }
         } catch (Exception e) {
             listener.onFailure(e);
         }
+    }
+
+    private void gatherFooterMisses(
+        SurvivorBatch batch,
+        @Nullable StorageProvider hoistedProvider,
+        long strideBytes,
+        BooleanSupplier isCancelled,
+        Executor fanOut,
+        RowBudget budget,
+        int[] missed,
+        ActionListener<List<PlanResult>> listener
+    ) {
+        int gatherConcurrency = planningDiscoveryConcurrency(batch, missed, hoistedProvider);
+        planningGatherConcurrency = gatherConcurrency;
+        gatherAsync(slotList(missed.length), (Integer ordinal, ActionListener<PlanResult> itemListener) -> {
+            if (isCancelled.getAsBoolean()) {
+                itemListener.onFailure(new TaskCancelledException(RecordBoundaryProbe.CANCELLED_MESSAGE));
+                return;
+            }
+            // The rows already planned cover what the query asked for, so this file is not opened and produces
+            // no splits. Work already in flight finishes, which is why the overshoot is one gather window rather
+            // than the rest of the dataset.
+            if (budget.satisfied()) {
+                itemListener.onResponse(new PlanResult.Splits(List.of()));
+                return;
+            }
+            FileTask task = openFileTask(batch, missed[ordinal]);
+            // Release the shell before the throttle permit is returned, and only once if execute
+            // both runs the item and then surfaces an exception.
+            AtomicBoolean notified = new AtomicBoolean();
+            ActionListener<PlanResult> released = new ActionListener<>() {
+                private void finish(Runnable notify) {
+                    if (notified.compareAndSet(false, true) == false) {
+                        return;
+                    }
+                    releaseFileTask();
+                    notify.run();
+                }
+
+                @Override
+                public void onResponse(PlanResult result) {
+                    PlanResult pruned = dropStatsMisses(result, batch.statsFilter());
+                    budget.account(pruned);
+                    finish(() -> itemListener.onResponse(pruned));
+                }
+
+                @Override
+                public void onFailure(Exception e) {
+                    finish(() -> itemListener.onFailure(e));
+                }
+            };
+            try {
+                if (isCancelled.getAsBoolean()) {
+                    released.onFailure(new TaskCancelledException(RecordBoundaryProbe.CANCELLED_MESSAGE));
+                    return;
+                }
+                fanOut.execute(
+                    () -> processFileForSplitsAsync(
+                        task,
+                        hoistedProvider,
+                        strideBytes,
+                        isCancelled,
+                        fanOut,
+                        batch.context().rowLimit(),
+                        released
+                    )
+                );
+            } catch (Exception e) {
+                released.onFailure(e);
+            }
+        }, gatherConcurrency, fanOut, listener);
     }
 
     /**
@@ -5215,14 +5277,17 @@ public class FileSplitProvider implements SplitProvider {
         long length,
         @Nullable String version,
         Map<String, Object> config,
-        @Nullable StorageProvider hoistedProvider
+        @Nullable StorageProvider hoistedProvider,
+        int maxRanges
     ) {
         try {
             FormatReader reader = resolveConfiguredReader(path, config);
             if (reader instanceof RangeAwareFormatReader rangeReader) {
                 StorageProvider provider = resolveProvider(path, config, hoistedProvider);
                 StorageObject object = newObject(provider, path, length, 0L, version);
-                return rangeReader.cachedSplitRanges(object);
+                return maxRanges == Integer.MAX_VALUE
+                    ? rangeReader.cachedSplitRanges(object)
+                    : rangeReader.peekSplitRanges(object, maxRanges);
             }
             return null;
         } catch (Exception e) {
@@ -5236,7 +5301,7 @@ public class FileSplitProvider implements SplitProvider {
 
     /** {@link #peekCachedSplitRanges} for a survivor slot: no object-store I/O, null on a miss. */
     @Nullable
-    private List<SplitRange> cachedSplitRanges(SurvivorBatch batch, int slot, @Nullable StorageProvider hoistedProvider) {
+    private List<SplitRange> cachedSplitRanges(SurvivorBatch batch, int slot, @Nullable StorageProvider hoistedProvider, int maxRanges) {
         FileList fileList = batch.context().fileList();
         int fileIndex = batch.fileIndices()[slot];
         return peekCachedSplitRanges(
@@ -5244,11 +5309,12 @@ public class FileSplitProvider implements SplitProvider {
             fileList.size(fileIndex),
             fileList.version(fileIndex),
             batch.context().config(),
-            hoistedProvider
+            hoistedProvider,
+            maxRanges
         );
     }
 
-    private PlanResult planResultFromCachedRanges(ResolvedFile file, List<SplitRange> ranges) {
+    private PlanResult.Splits planResultFromCachedRanges(ResolvedFile file, List<SplitRange> ranges) {
         if (ranges.isEmpty()) {
             // A parsed footer with no row groups. A harvest that says 0 rows has to stay on the split;
             // the whole-file fallback carries no count, so a partition aggregate would scan the file.
@@ -5276,19 +5342,7 @@ public class FileSplitProvider implements SplitProvider {
                     )
                 );
             }
-            return new PlanResult.Splits(
-                List.of(
-                    wholeFileSplit(
-                        file.filePath(),
-                        file.fileLength(),
-                        file.format(),
-                        file.config(),
-                        file.partitionValues(),
-                        file.columnMapping(),
-                        file.readSchema()
-                    )
-                )
-            );
+            return wholeFilePlanResult(file);
         }
         FormatReader reader = resolveConfiguredReader(file.filePath(), file.config());
         List<ExternalSplit> splits = new ArrayList<>(ranges.size());
@@ -7024,25 +7078,19 @@ public class FileSplitProvider implements SplitProvider {
         splitConfig.put(FILE_LENGTH_KEY, Long.toString(fileLength));
 
         for (SplitRange range : ranges) {
-            Map<String, Object> rawStats = range.statistics().isEmpty() ? null : range.statistics();
-            // A cold first_file_wins sibling has no types captured at resolution. The footer split discovery just
-            // read states this file's own types, which is what its stats are in, so interpret them like a warm
-            // sibling's. Other paths keep their captured (or deliberately absent) types.
-            Map<String, DataType> fileTypes = unknownNativeTypes ? range.fileColumnTypes() : inferredFileTypes;
-            Map<String, Object> normalized = normalizeSplitStats(
-                rawStats,
+            Map<String, Object> normalized = normalizeRangeStats(
+                range,
                 readSchema,
                 reconciledTypes,
                 declaredReadSpec,
-                fileTypes,
+                inferredFileTypes,
                 foldedSourceMetadata,
                 implicitNulls,
-                unknownNativeTypes && fileTypes == null,
+                unknownNativeTypes,
                 coercionSupport
             );
-            // The cached SplitStats was built from the raw footer map. Reuse it only when normalization
-            // returned that same map. FileSplit stores the compact class, so the SPI value is cast here.
-            if (normalized == rawStats && range.splitStats() instanceof org.elasticsearch.xpack.esql.datasources.SplitStats compact) {
+            var compact = cachedCompactRangeStats(range, normalized);
+            if (compact != null) {
                 splits.add(
                     FileSplit.withSplitStats(
                         "file",
@@ -7074,6 +7122,44 @@ public class FileSplitProvider implements SplitProvider {
                 )
             );
         }
+    }
+
+    @Nullable
+    private static Map<String, Object> normalizeRangeStats(
+        SplitRange range,
+        @Nullable List<DatasetField> readSchema,
+        @Nullable Map<String, DataType> reconciledTypes,
+        DeclaredReadSpec declaredReadSpec,
+        @Nullable Map<String, DataType> inferredFileTypes,
+        @Nullable Map<String, Object> foldedSourceMetadata,
+        boolean implicitNulls,
+        boolean unknownNativeTypes,
+        BiPredicate<DataType, DataType> coercionSupport
+    ) {
+        // A cold first_file_wins sibling has no types captured at resolution. Interpret its stats in the
+        // file's own types from the footer; other paths keep their captured (or deliberately absent) types.
+        Map<String, DataType> fileTypes = unknownNativeTypes ? range.fileColumnTypes() : inferredFileTypes;
+        return normalizeSplitStats(
+            range.statistics().isEmpty() ? null : range.statistics(),
+            readSchema,
+            reconciledTypes,
+            declaredReadSpec,
+            fileTypes,
+            foldedSourceMetadata,
+            implicitNulls,
+            unknownNativeTypes && fileTypes == null,
+            coercionSupport
+        );
+    }
+
+    @Nullable
+    private static org.elasticsearch.xpack.esql.datasources.SplitStats cachedCompactRangeStats(
+        SplitRange range,
+        @Nullable Map<String, Object> normalized
+    ) {
+        // Reuse the compact stats only when normalization left the raw footer stats unchanged.
+        return normalized == (range.statistics().isEmpty() ? null : range.statistics())
+            && range.splitStats() instanceof org.elasticsearch.xpack.esql.datasources.SplitStats compact ? compact : null;
     }
 
     /**
@@ -7912,16 +7998,11 @@ public class FileSplitProvider implements SplitProvider {
         if (statsFilter.isEmpty() || splits.isEmpty()) {
             return splits;
         }
-        Expression rewritten = PushdownLiteralConversion.rewrite(
-            statsFilter.size() == 1 ? statsFilter.getFirst() : Predicates.combineAnd(statsFilter)
-        );
+        Expression rewritten = rewriteStatsFilter(statsFilter);
         List<ExternalSplit> kept = null;
         for (int i = 0; i < splits.size(); i++) {
             ExternalSplit split = splits.get(i);
-            SplitStats stats = split.splitStats();
-            boolean miss = stats != null
-                && SplitFilterClassifier.classifyRewritten(rewritten, stats, true) == SplitFilterClassifier.SplitMatch.MISS;
-            if (miss) {
+            if (isStatsMiss(rewritten, split.splitStats())) {
                 if (kept == null) {
                     kept = new ArrayList<>(splits.subList(0, i));
                 }
@@ -7930,6 +8011,14 @@ public class FileSplitProvider implements SplitProvider {
             }
         }
         return kept == null ? splits : kept;
+    }
+
+    private static Expression rewriteStatsFilter(List<Expression> statsFilter) {
+        return PushdownLiteralConversion.rewrite(statsFilter.size() == 1 ? statsFilter.getFirst() : Predicates.combineAnd(statsFilter));
+    }
+
+    private static boolean isStatsMiss(Expression rewritten, @Nullable SplitStats stats) {
+        return stats != null && SplitFilterClassifier.classifyRewritten(rewritten, stats, true) == SplitFilterClassifier.SplitMatch.MISS;
     }
 
     /** Whether the operand is a literal that is not null, which is what makes a missing column answer false. */

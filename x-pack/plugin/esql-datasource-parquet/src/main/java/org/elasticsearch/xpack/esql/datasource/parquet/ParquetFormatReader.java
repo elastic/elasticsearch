@@ -2882,6 +2882,21 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
         return loadSplitRanges(object, parsed);
     }
 
+    @Override
+    public List<SplitRange> peekSplitRanges(StorageObject object, int maxRanges) {
+        final FooterByteCache.Key key;
+        try {
+            key = FooterByteCache.Key.keyFor(object);
+        } catch (IOException e) {
+            return null;
+        }
+        CachedSplitRanges cached = key == null ? null : splitRanges.get(key);
+        if (cached == null || cached.ranges.size() > maxRanges || cached.schemaMaxFields != schemaMaxFields) {
+            return null;
+        }
+        return stampTypes(cached.ranges, cached.fileColumnTypes);
+    }
+
     /**
      * Async split-range discovery via {@link #loadFooterAsync}: {@link #parsedFooters} hit is
      * CPU-only on {@code executor} (no GET). A miss uses {@code readBytesAsync} → parse rather than

@@ -133,6 +133,7 @@ import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
@@ -161,6 +162,7 @@ import java.util.function.Supplier;
 
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.TEST_CFG;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.datasetColumn;
+import static org.hamcrest.Matchers.containsInAnyOrder;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
@@ -9661,6 +9663,32 @@ public class FileSplitProviderTests extends ESTestCase {
         assertEquals("one tail peek, after the async wave's", mode == Discovery.ASYNC ? TAIL_WAVE + 1 : 1, cacheHits.get());
     }
 
+    public void testAsyncFilteredLimitStartsWaveBeforeBoundedTailPeeks() throws Exception {
+        int cacheFiles = FileSplitProvider.MAX_TAIL_CACHE_FILES;
+        int maxRanges = FileSplitProvider.MAX_TAIL_CACHE_RANGES;
+        AtomicInteger gets = new AtomicInteger();
+        AtomicInteger cacheHits = new AtomicInteger();
+        RangeAwareFormatReader reader = countingCachedRangeReader(name -> {
+            if (name.matches("data-[01]\\.parquet")) {
+                return false;
+            }
+            assertEquals("first-wave reads precede tail peeks", TAIL_WAVE, gets.get());
+            return true;
+        },
+            name -> Collections.nCopies(
+                name.equals("data-2.parquet") ? maxRanges + 1 : 1,
+                new SplitRange(0, 2000, harvestStats("id", 0, 10))
+            ),
+            gets,
+            cacheHits
+        );
+        var filter = new GreaterThanOrEqual(SRC, fieldAttr("id"), intLiteral(100), null);
+        var ctx = contextWithFilteredLimit(rangeAwareContext(TAIL_WAVE + cacheFiles + 1, List.of(filter)), TAIL_WAVE);
+        var result = discoverAsync(rangeAwareProvider(reader, EsExecutors.DIRECT_EXECUTOR_SERVICE), ctx);
+        assertEquals(cacheFiles, cacheHits.get());
+        assertThat(splitStarts(result), containsInAnyOrder("data-2.parquet@0", "data-" + (TAIL_WAVE + cacheFiles) + ".parquet@0"));
+    }
+
     /**
      * {@link #TAIL_FILES} files under a filtered LIMIT with a wave of {@link #TAIL_WAVE} and {@code id >= minId}. File
      * {@code i} holds three ranges, at offsets 0, 700 and 1400, with ids {@code [100i, 100i + 32]},
@@ -10300,6 +10328,12 @@ public class FileSplitProviderTests extends ESTestCase {
                 }
                 cacheHits.incrementAndGet();
                 return rangesByName.apply(object.path().objectName());
+            }
+
+            @Override
+            public List<SplitRange> peekSplitRanges(StorageObject object, int maxRanges) {
+                List<SplitRange> ranges = cachedSplitRanges(object);
+                return ranges != null && ranges.size() <= maxRanges ? ranges : null;
             }
 
             @Override

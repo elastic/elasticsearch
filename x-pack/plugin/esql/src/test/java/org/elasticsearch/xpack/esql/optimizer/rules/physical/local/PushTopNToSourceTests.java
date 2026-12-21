@@ -58,6 +58,7 @@ import static org.elasticsearch.xpack.esql.core.type.DataType.DOUBLE;
 import static org.elasticsearch.xpack.esql.core.type.DataType.GEO_POINT;
 import static org.elasticsearch.xpack.esql.core.type.DataType.INTEGER;
 import static org.elasticsearch.xpack.esql.core.type.DataType.KEYWORD;
+import static org.elasticsearch.xpack.esql.core.type.DataType.TEXT;
 import static org.elasticsearch.xpack.esql.optimizer.rules.physical.local.PushTopNToSourceTests.TestPhysicalPlanBuilder.from;
 import static org.elasticsearch.xpack.esql.plan.physical.AbstractPhysicalPlanSerializationTests.randomEstimatedRowSize;
 import static org.elasticsearch.xpack.esql.plugin.QueryPragmas.MAX_KEYWORD_SORT_FIELDS;
@@ -287,6 +288,58 @@ public class PushTopNToSourceTests extends ESTestCase {
         );
         assertThat(findEsQueryExec(result).keepSortTies(), is(true));
         assertNoPushdownSort(query.asTimeSeries(), "for time series index mode");
+    }
+
+    public void testPartiallyPushableSortWithoutEval() {
+        // FROM index | SORT integer, text, field | LIMIT 10
+        var query = from("index").sort("integer").sort("text").sort("field").limit(10);
+        // 'text' has no keyword subfield, so Lucene can't sort on it. Only the leading 'integer' is pushed, with the limit,
+        // the source keeps the documents that tie on it, and the TopN stays to sort by all three keys.
+        var topNExec = query.build();
+        var result = pushTopNToSource(topNExec);
+        assertPushdownSort(result, List.of(query.orders.get(0)), null, List.of(TopNExec.class, EsQueryExec.class));
+        assertThat(as(result, TopNExec.class).order(), is(topNExec.order()));
+        var source = findEsQueryExec(result);
+        assertThat(source.keepSortTies(), is(true));
+        assertThat(source.limit(), is(topNExec.limit()));
+        // The TopN is still in the plan, so the rule sees it again. It has nothing more to push.
+        assertThat(pushTopNToSource(as(result, TopNExec.class)), sameInstance(result));
+        assertNoPushdownSort(query.asTimeSeries(), "for time series index mode");
+    }
+
+    public void testNonPushableFirstSortWithoutEval() {
+        // FROM index | SORT text, integer | LIMIT 10
+        var query = from("index").sort("text").sort("integer").limit(10);
+        assertNoPushdownSort(query, "when the first sort key is not pushable");
+    }
+
+    public void testPartiallyPushableSortWithoutEvalAndScore() {
+        // FROM index METADATA _score | SORT integer, text | LIMIT 10
+        var query = from("index").metadata("_score", DOUBLE, false).sort("integer").sort("text").limit(10);
+        // The source can't keep the documents that tie on 'integer' while it also collects their scores
+        assertNoPushdownSort(query, "when only some sort keys are pushable and the source loads the score");
+
+        // FROM index METADATA _score | SORT integer, _score, text | LIMIT 10
+        query = from("index").metadata("_score", DOUBLE, false).sort("integer").scoreSort().sort("text").limit(10);
+        assertNoPushdownSort(query, "when only some sort keys are pushable and the score is among the keys");
+    }
+
+    public void testPartiallyPushableSortWithoutEvalAboveKeywordLimit() {
+        // FROM index | SORT kw0, kw1, ..., kw10, text | LIMIT 10
+        var builder = from("index");
+        for (int i = 0; i < 11; i++) {
+            builder.sort("kw" + i);
+        }
+        builder.sort("text").limit(10);
+        assertNoPushdownSort(builder, "when the pushable sort keys have more than 10 keyword fields");
+
+        // FROM index | SORT kw0, kw1, ..., kw10, integer | LIMIT 10
+        builder = from("index");
+        for (int i = 0; i < 11; i++) {
+            builder.sort("kw" + i);
+        }
+        builder.sort("integer").limit(10);
+        assertNoPushdownSort(builder, "when every sort key is pushable but more than 10 are keyword fields");
     }
 
     public void testSortGeoPointField() {
@@ -737,6 +790,8 @@ public class PushTopNToSourceTests extends ESTestCase {
             addFieldAttribute(fields, "double", DOUBLE);
             addFieldAttribute(fields, "keyword", KEYWORD);
             addFieldAttribute(fields, "location", GEO_POINT);
+            // A text field with no keyword subfield, which Lucene can not sort on
+            addFieldAttribute(fields, "text", TEXT);
             for (int i = 0; i < 20; i++) {
                 addFieldAttribute(fields, "kw" + i, KEYWORD);
             }

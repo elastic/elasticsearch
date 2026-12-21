@@ -432,3 +432,58 @@ emp_no:integer | gender:keyword
 10018          | null
 10017          | null
 ;
+
+
+compoundSortWithPushablePrefixBeforeTextField
+// 'scalerank' is pushable and 'name' is not, as it is a text field with no keyword subfield. 63 airports tie on the lowest
+// scalerank, so the full sort picks the six of them with the lowest name, whichever ones Lucene's own top six on
+// 'scalerank' holds.
+FROM airports
+| SORT scalerank ASC, name ASC
+| LIMIT 6
+| KEEP abbrev, name, scalerank
+;
+
+abbrev:keyword | name:text                                    | scalerank:integer
+ANC            | Anchorage Int'l                              | 2
+ARN            | Arlanda                                      | 2
+SCL            | Arturo Merino Benitez Int'l                  | 2
+IST            | Atatürk Hava Limani                          | 2
+AKL            | Auckland Int'l                               | 2
+BWI            | Baltimore-Washington Int'l Thurgood Marshall | 2
+;
+
+
+compoundSortWithPushablePrefixBeforeTextFieldFiltered
+// As above with a filter. Two airports in India have scalerank 2 and five tie on 4, across the limit, so the two of
+// those five with the highest name are needed.
+FROM airports
+| WHERE country == "India"
+| SORT scalerank ASC, name DESC
+| LIMIT 4
+| KEEP abbrev, name, scalerank
+;
+
+abbrev:keyword | name:text                      | scalerank:integer
+DEL            | Indira Gandhi Int'l            | 2
+BOM            | Chhatrapati Shivaji Int'l      | 2
+STV            | Surat                          | 4
+AMD            | Sardar Vallabhbhai Patel Int'l | 4
+;
+
+
+compoundSortWithPushableKeywordPrefixBeforeTextField
+// A keyword prefix, descending, with the text field after it and a third key that is pushable but comes too late.
+// The three spaceports come first, then the two small airports tie across the limit.
+FROM airports
+| SORT type DESC, name ASC, scalerank ASC
+| LIMIT 4
+| KEEP abbrev, name, type
+;
+
+abbrev:keyword | name:text               | type:keyword
+BAIK           | Baikonur Cosmodrome     | spaceport
+CSG            | Centre Spatial Guyanais | spaceport
+KSC            | Kennedy Space Center    | spaceport
+OPQS           | Dhamial                 | small
+;

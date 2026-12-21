@@ -403,9 +403,10 @@ final class ColumnIndexRowRangesComputer implements FilterPredicate.Visitor<RowR
         // Resolve the file-level primitive type from the captured MessageType so decodeValue can
         // pick the right reader (FLOAT vs DOUBLE) and reject non-native DOUBLE backings (DECIMAL,
         // Float16) instead of misreading the raw bytes. Lookup by exact ColumnPath segments keeps
-        // a literal top-level "a.b" column distinct from a nested "a"."b" column. When the column
-        // is absent (e.g. legacy metadata built without a schema, or a path not in the file), we
-        // fall back to keeping all rows so FilterExec rechecks per-row.
+        // nested leaves (including fields whose names contain dots) and colliding literal "a.b" vs
+        // nested "a"."b" columns distinct. When the column is absent (e.g. legacy metadata built
+        // without a schema, or a path not in the file), we fall back to keeping all rows so
+        // FilterExec rechecks per-row.
         MessageType schema = metadata.schema();
         String[] pathSegments = columnPath.toArray();
         if (schema.containsPath(pathSegments) == false) {

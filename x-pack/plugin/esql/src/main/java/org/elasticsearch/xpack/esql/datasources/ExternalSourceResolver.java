@@ -230,6 +230,12 @@ public class ExternalSourceResolver {
      */
     private volatile PlanningCpuTracker planningCpu = PlanningCpuTracker.UNMETERED;
     /**
+     * When {@code true}, non-cancellation listing failures on a leader flight are translated to
+     * {@link org.elasticsearch.tasks.TaskCancelledException} so waiting query followers transparently retry.
+     * Production queries leave this {@code false}; background warming sets it {@code true}.
+     */
+    private volatile boolean leaderFailureAsCancellation;
+    /**
      * Test hook. Invoked after each reconcile-gather private-list charge, while that run is still open.
      * Production leaves this null.
      */
@@ -404,6 +410,15 @@ public class ExternalSourceResolver {
      */
     public void planningCpu(PlanningCpuTracker tracker) {
         this.planningCpu = Objects.requireNonNull(tracker);
+    }
+
+    /**
+     * Controls whether non-cancellation listing failures on a leader flight are translated to
+     * {@link org.elasticsearch.tasks.TaskCancelledException} so waiting query followers retry as leader.
+     * Production queries leave this {@code false}; background warming callers set {@code true}.
+     */
+    public void leaderFailureAsCancellation(boolean leaderFailureAsCancellation) {
+        this.leaderFailureAsCancellation = leaderFailureAsCancellation;
     }
 
     /**
@@ -2454,12 +2469,19 @@ public class ExternalSourceResolver {
         Map<String, DataType> declaredTypes = partitionConfig.declaredTypes();
         Set<String> seenPlaceholders = new HashSet<>();
         for (TemplatePartitionDetector.TemplateSegment segment : segments) {
-            if (segment instanceof TemplatePartitionDetector.TemplateSegment.Placeholder(String name)) {
-                String surfaced = ReservedPartitionNames.surface(name);
-                if (seenPlaceholders.add(surfaced) == false) {
-                    return false;
+            switch (segment) {
+                case TemplatePartitionDetector.TemplateSegment.Literal ignored -> {
                 }
-                if (declaredTypes.containsKey(surfaced) == false) {
+                case TemplatePartitionDetector.TemplateSegment.Placeholder(String name) -> {
+                    String surfaced = ReservedPartitionNames.surface(name);
+                    if (seenPlaceholders.add(surfaced) == false) {
+                        return false;
+                    }
+                    if (declaredTypes.containsKey(surfaced) == false) {
+                        return false;
+                    }
+                }
+                case TemplatePartitionDetector.TemplateSegment.Composite ignored -> {
                     return false;
                 }
             }
@@ -2743,7 +2765,8 @@ public class ExternalSourceResolver {
             usedListings::add,
             extents,
             listener,
-            folderRange
+            folderRange,
+            leaderFailureAsCancellation
         );
     }
 

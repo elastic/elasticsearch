@@ -41,6 +41,9 @@ import org.elasticsearch.test.ESTestCase;
 
 import java.io.IOException;
 
+import static org.elasticsearch.index.codec.vectors.VectorTestUtils.randomByteVector;
+import static org.elasticsearch.index.codec.vectors.VectorTestUtils.randomFloatVector;
+import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.greaterThanOrEqualTo;
 
@@ -78,8 +81,8 @@ public class PostingListBoundsTests extends ESTestCase {
                 if (i % docsPerVector == 0) {
                     doc.add(
                         byteVectors
-                            ? new KnnByteVectorField(FIELD, randomBytes(dims), similarity)
-                            : new KnnFloatVectorField(FIELD, randomVector(dims), similarity)
+                            ? new KnnByteVectorField(FIELD, randomByteVector(dims), similarity)
+                            : new KnnFloatVectorField(FIELD, randomFloatVector(dims), similarity)
                     );
                 }
                 writer.addDocument(doc);
@@ -123,8 +126,8 @@ public class PostingListBoundsTests extends ESTestCase {
         boolean isByte = fieldInfo.getVectorEncoding() == VectorEncoding.BYTE;
         KnnVectorValues values = isByte ? reader.getByteVectorValues(FIELD) : reader.getFloatVectorValues(FIELD);
         IVFVectorsReader.QueryTarget target = isByte
-            ? new IVFVectorsReader.QueryTarget.ByteQuery(randomBytes(dims), QueryTransformCache.NONE)
-            : new IVFVectorsReader.QueryTarget.FloatQuery(randomVector(dims), QueryTransformCache.NONE);
+            ? new IVFVectorsReader.QueryTarget.ByteQuery(randomByteVector(dims), QueryTransformCache.NONE)
+            : new IVFVectorsReader.QueryTarget.FloatQuery(randomFloatVector(dims), QueryTransformCache.NONE);
         CentroidIterator lists = reader.getCentroidIterator(
             fieldInfo,
             entry.numCentroids,
@@ -151,7 +154,7 @@ public class PostingListBoundsTests extends ESTestCase {
             assertThat("list of [" + list.length() + "] bytes", entries, greaterThanOrEqualTo(bounds.fewestEntries(list.length())));
             listed++;
         }
-        assertEquals(entry.numCentroids, listed);
+        assertThat(listed, equalTo(entry.numCentroids));
         return listed;
     }
 
@@ -180,19 +183,5 @@ public class PostingListBoundsTests extends ESTestCase {
             case 6 -> new ES920DiskBBQVectorsFormat(vectorsPerCluster, centroidsPerParent);
             default -> throw new AssertionError();
         };
-    }
-
-    private static float[] randomVector(int dims) {
-        float[] vector = new float[dims];
-        for (int i = 0; i < dims; i++) {
-            vector[i] = randomFloat();
-        }
-        return vector;
-    }
-
-    private static byte[] randomBytes(int dims) {
-        byte[] vector = new byte[dims];
-        random().nextBytes(vector);
-        return vector;
     }
 }

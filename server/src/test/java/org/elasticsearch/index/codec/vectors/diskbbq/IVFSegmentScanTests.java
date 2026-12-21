@@ -25,6 +25,7 @@ import org.elasticsearch.index.codec.vectors.diskbbq.IVFVectorsReader.PostingVis
 import org.elasticsearch.test.ESTestCase;
 
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -33,11 +34,16 @@ import java.util.List;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
-import java.util.concurrent.Future;
-import java.util.concurrent.TimeUnit;
 import java.util.function.Supplier;
+
+import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.everyItem;
+import static org.hamcrest.Matchers.hasItem;
+import static org.hamcrest.Matchers.hasSize;
+import static org.hamcrest.Matchers.in;
+import static org.hamcrest.Matchers.is;
+import static org.hamcrest.Matchers.lessThan;
+import static org.hamcrest.Matchers.not;
 
 /**
  * The parts of a scan, with visitors standing in for a format's: the scan only asks a visitor for a list's size and to visit
@@ -63,8 +69,8 @@ public class IVFSegmentScanTests extends ESTestCase {
         plan(scan, new SegmentSearchPlan(iteratorOf(), budget, listed * ENTRIES_PER_LIST, 1f, null), lists(listed), events);
         runInTurn(scan, parts, () -> new ListsOfTenEntries(events), events, 1);
 
-        assertEquals(firstLists(Math.min(parts, listed)), listsIn(events, "first prefetch"));
-        assertEquals(firstLists(taken), listsIn(events, "visit"));
+        assertThat(listsIn(events, "first prefetch"), equalTo(firstLists(Math.min(parts, listed))));
+        assertThat(listsIn(events, "visit"), equalTo(firstLists(taken)));
         Set<Long> expectedPrefetched = new HashSet<>();
         for (long list = parts; list < Math.min(taken + parts, listed); list++) {
             expectedPrefetched.add(list);
@@ -72,12 +78,12 @@ public class IVFSegmentScanTests extends ESTestCase {
         if (taken < listed) {
             expectedPrefetched.add((long) taken); // by the last part, going on alone
         }
-        assertEquals(parts + " parts, " + taken + " lists taken of " + listed, expectedPrefetched, listsIn(events, "prefetch"));
+        assertThat(parts + " parts, " + taken + " lists taken of " + listed, listsIn(events, "prefetch"), equalTo(expectedPrefetched));
         for (int list = 0; list + parts < listed && list < taken; list++) {
-            int prefetched = events.indexOf("prefetch " + (list + parts));
-            assertTrue(
+            assertThat(
                 "list [" + (list + parts) + "] is asked for before list [" + list + "] is read",
-                prefetched < events.indexOf("read " + list)
+                events.indexOf("prefetch " + (list + parts)),
+                lessThan(events.indexOf("read " + list))
             );
         }
     }
@@ -92,7 +98,7 @@ public class IVFSegmentScanTests extends ESTestCase {
         for (int k : new int[] { 5, 25 }) {
             Set<Long> alone = aloneVisits(all, k);
             // on until 50 docs are scored; or on until full after 13 lists, then until 65 docs are scored
-            assertEquals(k == 5 ? 25 : 33, alone.size());
+            assertThat(alone, hasSize(k == 5 ? 25 : 33));
 
             int listed = randomIntBetween(10, 40);
             int parts = randomIntBetween(2, 4);
@@ -100,7 +106,7 @@ public class IVFSegmentScanTests extends ESTestCase {
             plan(scan, filteredPlan(Arrays.copyOfRange(all, listed, all.length)), Arrays.copyOf(all, listed), new ArrayList<>());
             Set<Long> inParts = new HashSet<>();
             runInTurn(scan, parts, () -> new FilteredListsOfTwoHits(inParts, null), new ArrayList<>(), k);
-            assertEquals("k " + k + ", " + listed + " lists planned", alone, inParts);
+            assertThat("k " + k + ", " + listed + " lists planned", inParts, equalTo(alone));
         }
     }
 
@@ -116,23 +122,17 @@ public class IVFSegmentScanTests extends ESTestCase {
         plan(scan, filteredPlan(Arrays.copyOfRange(all, 35, all.length)), Arrays.copyOf(all, 35), new ArrayList<>());
         Set<Long> inParts = ConcurrentHashMap.newKeySet();
         CountDownLatch twoPastTheBudget = new CountDownLatch(2);
-        ExecutorService threads = Executors.newFixedThreadPool(parts);
         try (Directory dir = new ByteBuffersDirectory(); IndexInput postingLists = postingLists(dir)) {
-            List<Future<?>> searches = new ArrayList<>();
-            for (int part = 0; part < parts; part++) {
-                searches.add(threads.submit(() -> {
+            runInParallel(parts, part -> {
+                try {
                     scan.search(new FilteredListsOfTwoHits(inParts, twoPastTheBudget), postingLists.clone(), collector(1));
-                    return null;
-                }));
-            }
-            for (Future<?> search : searches) {
-                search.get(30, TimeUnit.SECONDS);
-            }
-        } finally {
-            terminate(threads);
+                } catch (IOException e) {
+                    throw new UncheckedIOException(e);
+                }
+            });
         }
-        assertTrue(inParts.containsAll(alone));
-        assertEquals(firstLists(inParts.size()), inParts);
+        assertThat(alone, everyItem(in(inParts)));
+        assertThat(inParts, equalTo(firstLists(inParts.size())));
     }
 
     /** The lists a filtered search visits on its own, with a collector of k hits. */
@@ -250,7 +250,7 @@ public class IVFSegmentScanTests extends ESTestCase {
 
         @Override
         public int visit(KnnCollector collector) {
-            assertFalse("list [" + list + "] visited twice", events.contains("visit " + list));
+            assertThat("list [" + list + "] visited twice", events, not(hasItem("visit " + list)));
             events.add("visit " + list);
             for (int i = 0; i < ENTRIES_PER_LIST; i++) {
                 collector.collect((int) list * ENTRIES_PER_LIST + i, 1f / (list * ENTRIES_PER_LIST + i + 1));
@@ -278,22 +278,14 @@ public class IVFSegmentScanTests extends ESTestCase {
 
         @Override
         public int visit(KnnCollector collector) {
-            assertTrue("list [" + list + "] visited twice", visited.add(list));
+            assertThat("list [" + list + "] visited twice", visited.add(list), is(true));
             if (pastTheBudget != null && list >= 10) {
                 pastTheBudget.countDown();
-                await(pastTheBudget);
+                safeAwait(pastTheBudget);
             }
             collector.collect((int) list * 2, 1f / (list * 2 + 1));
             collector.collect((int) list * 2 + 1, 1f / (list * 2 + 2));
             return 2;
-        }
-    }
-
-    private static void await(CountDownLatch latch) {
-        try {
-            assertTrue(latch.await(30, TimeUnit.SECONDS));
-        } catch (InterruptedException e) {
-            throw new AssertionError(e);
         }
     }
 }

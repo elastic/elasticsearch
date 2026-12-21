@@ -241,7 +241,7 @@ public class ContextIndexSearcherTests extends ESTestCase {
                     maxSlices,
                     1
                 );
-                assertEquals("the searcher's maximum", maxSlices, ContextIndexSearcher.maximumParallelTasks(withExecutor));
+                assertThat("the searcher's maximum", ContextIndexSearcher.maximumParallelTasks(withExecutor), equalTo(maxSlices));
                 ContextIndexSearcher withoutExecutor = new ContextIndexSearcher(
                     directoryReader,
                     IndexSearcher.getDefaultSimilarity(),
@@ -249,9 +249,9 @@ public class ContextIndexSearcherTests extends ESTestCase {
                     IndexSearcher.getDefaultQueryCachingPolicy(),
                     randomBoolean()
                 );
-                assertEquals("no executor", 1, ContextIndexSearcher.maximumParallelTasks(withoutExecutor));
+                assertThat("no executor", ContextIndexSearcher.maximumParallelTasks(withoutExecutor), equalTo(1));
                 IndexSearcher plain = new IndexSearcher(directoryReader, Runnable::run);
-                assertEquals("not a ContextIndexSearcher", 1, ContextIndexSearcher.maximumParallelTasks(plain));
+                assertThat("not a ContextIndexSearcher", ContextIndexSearcher.maximumParallelTasks(plain), equalTo(1));
             }
         }
     }

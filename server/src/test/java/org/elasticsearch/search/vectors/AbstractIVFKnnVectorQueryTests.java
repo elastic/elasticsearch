@@ -19,6 +19,9 @@ import java.util.Collections;
 import java.util.Comparator;
 import java.util.List;
 
+import static org.hamcrest.Matchers.arrayWithSize;
+import static org.hamcrest.Matchers.equalTo;
+
 public class AbstractIVFKnnVectorQueryTests extends ESTestCase {
 
     /** Every doc appears once with its best score, shifted by the doc base, whatever the input order of its copies. */
@@ -37,13 +40,13 @@ public class AbstractIVFKnnVectorQueryTests extends ESTestCase {
 
         ScoreDoc[] sorted = out.scoreDocs.clone();
         Arrays.sort(sorted, Comparator.comparingInt(sd -> sd.doc));
-        assertEquals(3, sorted.length);
-        assertEquals(101, sorted[0].doc);
-        assertEquals(0.2f, sorted[0].score, 0f);
-        assertEquals(103, sorted[1].doc);
-        assertEquals(0.8f, sorted[1].score, 0f);
-        assertEquals(107, sorted[2].doc);
-        assertEquals(0.9f, sorted[2].score, 0f);
-        assertEquals(in.totalHits, out.totalHits);
+        assertThat(sorted, arrayWithSize(3));
+        assertThat(sorted[0].doc, equalTo(101));
+        assertThat(sorted[0].score, equalTo(0.2f));
+        assertThat(sorted[1].doc, equalTo(103));
+        assertThat(sorted[1].score, equalTo(0.8f));
+        assertThat(sorted[2].doc, equalTo(107));
+        assertThat(sorted[2].score, equalTo(0.9f));
+        assertThat(out.totalHits, equalTo(in.totalHits));
     }
 }

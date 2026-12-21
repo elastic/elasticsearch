@@ -58,6 +58,10 @@ import java.util.concurrent.Executors;
 import java.util.function.Supplier;
 
 import static org.apache.lucene.index.VectorSimilarityFunction.DOT_PRODUCT;
+import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.hasSize;
+import static org.hamcrest.Matchers.is;
+import static org.hamcrest.Matchers.lessThan;
 
 public class IVFParallelScanTests extends ESTestCase {
 
@@ -96,15 +100,15 @@ public class IVFParallelScanTests extends ESTestCase {
         assertParts(new long[] { 5, 1 }, 8, 5, 1);
         long min = MIN_VECTORS_TO_SCORE_PER_PART;
         boolean[] splittable = { true };
-        assertArrayEquals(new int[] { 1 }, IVFParallelScan.partsPerLeaf(new long[] { 2 * min - 1 }, splittable, 8, min));
-        assertArrayEquals(new int[] { 2 }, IVFParallelScan.partsPerLeaf(new long[] { 2 * min }, splittable, 8, min));
-        assertArrayEquals(new int[] { 2 }, IVFParallelScan.partsPerLeaf(new long[] { 3 * min - 1 }, splittable, 8, min));
+        assertThat(IVFParallelScan.partsPerLeaf(new long[] { 2 * min - 1 }, splittable, 8, min), equalTo(new int[] { 1 }));
+        assertThat(IVFParallelScan.partsPerLeaf(new long[] { 2 * min }, splittable, 8, min), equalTo(new int[] { 2 }));
+        assertThat(IVFParallelScan.partsPerLeaf(new long[] { 3 * min - 1 }, splittable, 8, min), equalTo(new int[] { 2 }));
         // a leaf on its own holds all of the shard's scoring: ten parts of 10% each, whatever the number of vectors
-        assertArrayEquals(new int[] { 10 }, IVFParallelScan.partsPerLeaf(new long[] { 138_579 }, splittable, 16, min));
+        assertThat(IVFParallelScan.partsPerLeaf(new long[] { 138_579 }, splittable, 16, min), equalTo(new int[] { 10 }));
         // a leaf that cannot be split is searched whole, and leaves the others their share
-        assertArrayEquals(
-            new int[] { 1, 4 },
-            IVFParallelScan.partsPerLeaf(new long[] { 4 * min, 4 * min }, new boolean[] { false, true }, 8, min)
+        assertThat(
+            IVFParallelScan.partsPerLeaf(new long[] { 4 * min, 4 * min }, new boolean[] { false, true }, 8, min),
+            equalTo(new int[] { 1, 4 })
         );
     }
 
@@ -132,7 +136,7 @@ public class IVFParallelScanTests extends ESTestCase {
                 for (int q = 0; q < 30; q++) { // see assertParallelScanAtLeastMatchesPerLeaf
                     searchWith(reader, randomBoolean(), query(randomVector(dims), 10, null, randomFrom(0f, 0.05f, 0.5f)));
                 }
-                assertTrue(splitsALeaf(reader, query(randomVector(dims), 10, null, 0.3f)));
+                assertThat(splitsALeaf(reader, query(randomVector(dims), 10, null, 0.3f)), is(true));
                 for (int q = 0; q < 10; q++) {
                     int k = randomIntBetween(1, 50);
                     float visitRatio = randomFrom(0f, 0.05f, 0.3f, 0.5f);
@@ -160,9 +164,9 @@ public class IVFParallelScanTests extends ESTestCase {
                 // posting lists are per slice: a small search of slice 0 visits few of its vectors
                 AbstractIVFKnnVectorQuery smallSearch = oneSliceQuery(bytes, nested, dims, 10, null, 0.05f, slice0);
                 searchWith(reader, false, smallSearch);
-                assertTrue(smallSearch.totalVectorOps() + " visited", smallSearch.totalVectorOps() < vectorsPerSlice[0][0] / 2);
+                assertThat("vectors visited", smallSearch.totalVectorOps(), lessThan((long) vectorsPerSlice[0][0] / 2));
                 // and a big one splits the first leaf
-                assertTrue(splitsALeaf(reader, oneSliceQuery(bytes, nested, dims, 10, null, 0.5f, slice0)));
+                assertThat(splitsALeaf(reader, oneSliceQuery(bytes, nested, dims, 10, null, 0.5f, slice0)), is(true));
 
                 for (int q = 0; q < 50; q++) {
                     BytesRef slice = new BytesRef("slice" + (randomBoolean() ? 0 : randomIntBetween(1, 2)));
@@ -361,7 +365,7 @@ public class IVFParallelScanTests extends ESTestCase {
             Hits perLeaf = hits(reader, false, query);
             Hits parallel = hits(reader, true, query);
             if (parallel.atLeastAsGoodAs(perLeaf) || perLeaf.equals(hits(reader, false, query))) {
-                assertTrue(parallel + " is worse than " + perLeaf, parallel.atLeastAsGoodAs(perLeaf));
+                assertThat(parallel + " is worse than " + perLeaf, parallel.atLeastAsGoodAs(perLeaf), is(true));
                 return;
             }
         }
@@ -391,7 +395,7 @@ public class IVFParallelScanTests extends ESTestCase {
             scores.add(hit.score);
         }
         // a doc's SOAR copies are in two posting lists, which the parts of a leaf may both visit
-        assertEquals("a doc is a hit once, parallel scan " + parallelScan + ": " + docs, docs.size(), Set.copyOf(docs).size());
+        assertThat("a doc is a hit once, parallel scan " + parallelScan + ": " + docs, Set.copyOf(docs), hasSize(docs.size()));
         return new Hits(query.totalVectorOps(), docs, scores);
     }
 
@@ -400,9 +404,9 @@ public class IVFParallelScanTests extends ESTestCase {
         long[] estimatedVectorsToScore = Arrays.stream(vectorsToScoreInParts).map(parts -> parts * MIN_VECTORS_TO_SCORE_PER_PART).toArray();
         boolean[] splittable = new boolean[estimatedVectorsToScore.length];
         Arrays.fill(splittable, true);
-        assertArrayEquals(
-            expected,
-            IVFParallelScan.partsPerLeaf(estimatedVectorsToScore, splittable, maxParallelTasks, MIN_VECTORS_TO_SCORE_PER_PART)
+        assertThat(
+            IVFParallelScan.partsPerLeaf(estimatedVectorsToScore, splittable, maxParallelTasks, MIN_VECTORS_TO_SCORE_PER_PART),
+            equalTo(expected)
         );
     }
 

@@ -19,10 +19,12 @@ import org.junit.Before;
 import java.util.Collection;
 import java.util.List;
 
+import static org.elasticsearch.index.codec.vectors.VectorTestUtils.randomFloatVector;
 import static org.elasticsearch.license.DiskBBQLicensingIT.enableLicensing;
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertAcked;
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertNoFailures;
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertResponse;
+import static org.hamcrest.Matchers.arrayWithSize;
 
 /**
  * DiskBBQ's parallel scan in a node, set up so that the segment searched can be split: it holds many posting lists, and parts may
@@ -68,7 +70,7 @@ public class DiskBBQParallelScanIT extends ESIntegTestCase {
             }"""));
         BulkRequestBuilder bulk = client().prepareBulk();
         for (int i = 0; i < 2_000; i++) {
-            bulk.add(prepareIndex("index").setSource("vector", randomVector()));
+            bulk.add(prepareIndex("index").setSource("vector", randomFloatVector(DIMS)));
         }
         assertNoFailures(bulk.get());
         assertNoFailures(indicesAdmin().prepareForceMerge("index").setMaxNumSegments(1).get());
@@ -77,19 +79,11 @@ public class DiskBBQParallelScanIT extends ESIntegTestCase {
         for (int q = 0; q < 10; q++) {
             int k = randomIntBetween(1, 50);
             Float visitPercentage = randomBoolean() ? null : randomFrom(5f, 50f);
-            KnnSearchBuilder knn = new KnnSearchBuilder("vector", randomVector(), k, 2 * k, visitPercentage, null, null);
+            KnnSearchBuilder knn = new KnnSearchBuilder("vector", randomFloatVector(DIMS), k, 2 * k, visitPercentage, null, null);
             assertResponse(prepareSearch("index").setKnnSearch(List.of(knn)).setSize(k), response -> {
                 assertNoFailures(response);
-                assertEquals(k, response.getHits().getHits().length);
+                assertThat(response.getHits().getHits(), arrayWithSize(k));
             });
         }
-    }
-
-    private static float[] randomVector() {
-        float[] vector = new float[DIMS];
-        for (int i = 0; i < DIMS; i++) {
-            vector[i] = randomFloat();
-        }
-        return vector;
     }
 }

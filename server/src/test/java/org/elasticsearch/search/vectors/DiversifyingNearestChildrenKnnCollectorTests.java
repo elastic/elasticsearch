@@ -14,6 +14,9 @@ import org.apache.lucene.util.FixedBitSet;
 import org.elasticsearch.index.codec.vectors.cluster.NeighborQueue;
 import org.elasticsearch.test.ESTestCase;
 
+import static org.hamcrest.Matchers.arrayWithSize;
+import static org.hamcrest.Matchers.equalTo;
+
 public class DiversifyingNearestChildrenKnnCollectorTests extends ESTestCase {
 
     public void testMinCompetitiveScoreIgnoresPartialQueue() {
@@ -51,8 +54,8 @@ public class DiversifyingNearestChildrenKnnCollectorTests extends ESTestCase {
             collector.collect(lowerFirst ? 1 : 3, 0.7f);
             collector.collect(lowerFirst ? 3 : 1, 0.7f);
             TopDocs topDocs = collector.topDocs();
-            assertEquals(1, topDocs.scoreDocs.length);
-            assertEquals(1, topDocs.scoreDocs[0].doc);
+            assertThat(topDocs.scoreDocs, arrayWithSize(1));
+            assertThat(topDocs.scoreDocs[0].doc, equalTo(1));
         }
     }
 }

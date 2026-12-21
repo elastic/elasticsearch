@@ -497,6 +497,7 @@ public class EsqlFunctionRegistry {
                 Contains.DEFINITION,
                 EndsWith.DEFINITION,
                 FieldExtract.DEFINITION,
+                FieldExtractFlattened.DEFINITION,
                 Hash.DEFINITION,
                 JsonExtract.DEFINITION,
                 JsonString.DEFINITION,
@@ -702,8 +703,7 @@ public class EsqlFunctionRegistry {
                 // TSTEP is new enough that we only want to expose it on snapshot builds for now.
                 TStep.DEFINITION,
                 // dense vector functions
-                Magnitude.DEFINITION,
-                FieldExtractFlattened.DEFINITION } };
+                Magnitude.DEFINITION } };
     }
 
     public EsqlFunctionRegistry snapshotRegistry() {

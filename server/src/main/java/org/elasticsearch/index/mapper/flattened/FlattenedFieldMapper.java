@@ -183,6 +183,20 @@ public final class FlattenedFieldMapper extends FieldMapper implements PassThrou
 
     public static final String CONTENT_TYPE = "flattened";
 
+    /**
+     * Asserts that the top-level keys of the given flattened JSON object appear in ascending lexicographic (byte) order.
+     * <p>
+     * Flattened fields are persisted with their dotted keys sorted, so consumers that stream the stored JSON can rely on
+     * keys that share a common prefix being contiguous and can therefore group them in a single pass (for example
+     * {@code FIELD_EXTRACT_FLATTENED}). This method exists to make that invariant explicit and to catch regressions that
+     * would silently break such consumers.
+     * <p>
+     * It is intended to be used inside an {@code assert} statement: it always returns {@code true} and instead throws an
+     * {@link AssertionError} when the invariant is violated, so it has no effect when assertions are disabled.
+     *
+     * @return {@code true} always, so the call can be wrapped in an {@code assert}
+     * @throws AssertionError if two consecutive top-level keys are out of order
+     */
     public static boolean assertSortedKeys(BytesRef json) {
         try (
             XContentParser parser = XContentType.JSON.xContent()
@@ -206,8 +220,8 @@ public final class FlattenedFieldMapper extends FieldMapper implements PassThrou
                     parser.skipChildren();
                 }
             }
-        } catch (java.io.IOException e) {
-            throw new java.io.UncheckedIOException(e);
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
         }
         return true;
     }

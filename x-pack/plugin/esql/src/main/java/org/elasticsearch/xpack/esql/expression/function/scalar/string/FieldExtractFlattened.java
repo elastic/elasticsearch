@@ -75,8 +75,14 @@ public class FieldExtractFlattened extends EsqlScalarFunction implements Optiona
         returnType = "flattened",
         preview = true,
         appliesTo = { @FunctionAppliesTo(lifeCycle = FunctionAppliesToLifecycle.PREVIEW, version = "9.7.0") },
-        briefSummary = "Extracts sub-fields from a flattened field, grouped into multiple flattened objects.",
-        description = "Extracts sub-fields from a flattened field, grouped into multiple flattened objects.",
+        briefSummary = "Extracts the entries nested under a path within a `flattened` field, grouped by their first "
+            + "sub-segment into one `flattened` object per group.",
+        description = "Given a `flattened` field and a `path`, returns the entries stored below `path`, grouped by their "
+            + "first segment under `path`. For keys of the form `path.<group>.<key>`, each distinct `<group>` produces one "
+            + "`flattened` object whose fields are the remaining sub-keys (`<key>`) and their values. The group segment is "
+            + "removed from the keys; set `injected_key` to retain the group name, which is then stored as a field under that "
+            + "key. Keys that sit directly under `path` with no further sub-key are ignored. The result is multivalued when "
+            + "more than one group matches, and `null` when none do.",
         examples = @Example(file = "field_extract_flattened", tag = "field_extract_flattened_example")
     )
     public FieldExtractFlattened(

@@ -111,10 +111,63 @@ public class PendingReplicationActionsTests extends ESTestCase {
         assertThat(safeAwaitFailure(Void.class, future::addListener), instanceOf(PendingReplicationActions.PrimaryClosedException.class));
     }
 
+    /**
+     * Assert an action is cancelled with a primary closed exception when the close lands between the lookup of its allocation id and the
+     * re-check that follows adding it.
+     */
+    public void testActionAddedWhileCloseRacesIsCancelledWithPrimaryClosed() {
+        final String allocationId = trackAllocationIdAmongOthers();
+        final SubscribableListener<Void> future = new SubscribableListener<>();
+        final TestAction action = new TestAction(future);
+        action.runOnFirstHash(pendingReplication::close);
+        pendingReplication.addPendingAction(allocationId, action);
+        assertThat(safeAwaitFailure(Void.class, future::addListener), instanceOf(PendingReplicationActions.PrimaryClosedException.class));
+    }
+
+    /**
+     * Assert an action is cancelled with an index shard closed exception, not a primary closed one, when its replica leaves the group
+     * between the lookup of its allocation id and the re-check that follows adding it.
+     */
+    public void testActionAddedWhileReplicaLeavesGroupIsCancelledWithIndexShardClosed() {
+        final String allocationId = trackAllocationIdAmongOthers();
+        final SubscribableListener<Void> future = new SubscribableListener<>();
+        final TestAction action = new TestAction(future);
+        action.runOnFirstHash(() -> pendingReplication.acceptNewTrackedAllocationIds(Set.of()));
+        pendingReplication.addPendingAction(allocationId, action);
+        assertThat(safeAwaitFailure(Void.class, future::addListener), instanceOf(IndexShardClosedException.class));
+    }
+
+    private String trackAllocationIdAmongOthers() {
+        final Set<String> allocationIds = Set.copyOf(randomList(1, 5, UUIDs::randomBase64UUID));
+        pendingReplication.acceptNewTrackedAllocationIds(allocationIds);
+        return randomFrom(allocationIds);
+    }
+
     private class TestAction extends RetryableAction<Void> {
 
         private final boolean succeed;
         private final Exception retryable = new Exception();
+        private Runnable beforeFirstHash;
+
+        /** Runs the hook once, when this action is first hashed, which a concurrent set does while adding it. */
+        private void runOnFirstHash(Runnable hook) {
+            beforeFirstHash = hook;
+        }
+
+        @Override
+        public boolean equals(Object o) {
+            return this == o;
+        }
+
+        @Override
+        public int hashCode() {
+            if (beforeFirstHash != null) {
+                final Runnable hook = beforeFirstHash;
+                beforeFirstHash = null;
+                hook.run();
+            }
+            return super.hashCode();
+        }
 
         private TestAction(ActionListener<Void> listener) {
             this(listener, true);

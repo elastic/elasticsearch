@@ -166,7 +166,7 @@ public class CacheBlobReaderTests extends ESTestCase {
         ) throws IOException {
             super(environmentSupplier, nodeEnvironmentSupplier, xContentRegistry, primaryTerm);
 
-            var commits = generateIndexCommits(randomIntBetween(1, 3), randomBoolean());
+            var commits = generateIndexCommitsWithoutCommitOnClose(randomIntBetween(1, 3), randomBoolean());
             virtualBatchedCompoundCommit = new VirtualBatchedCompoundCommit(
                 shardId,
                 indexingStore.directory(),
@@ -183,7 +183,7 @@ public class CacheBlobReaderTests extends ESTestCase {
             appendCommitsToVbcc(commits, useInternalFilesReplicatedContent);
 
             while (virtualBatchedCompoundCommit.getTotalSizeInBytes() < minimumVbccSize) {
-                var moreCommits = generateIndexCommits(randomIntBetween(1, 30), false);
+                var moreCommits = generateIndexCommitsWithoutCommitOnClose(randomIntBetween(1, 30), false);
                 appendCommitsToVbcc(moreCommits, useInternalFilesReplicatedContent);
             }
         }

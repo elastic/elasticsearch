@@ -31,6 +31,7 @@ import java.io.IOException;
 import java.io.PrintWriter;
 import java.io.StringWriter;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 
@@ -792,6 +793,164 @@ public class NdJsonPageDecoderFieldNameCacheTests extends ESTestCase {
             }
             assertEquals(NdJsonPageDecoder.ORDERED_DISABLED, decoder.rootOrderedState());
             assertEquals(0, decoder.rootOrderedSlotCount());
+        }
+    }
+
+    /** Long quoted field names (both raw ASCII and escaped UTF-8) disable ordered prediction and fall back cleanly. */
+    public void testOrderedTemplateCapLongQuotedFieldNameFallsBack() throws IOException {
+        // (a) Long ASCII key exceeds MAX_ORDERED_TEMPLATE_BYTES during learning.
+        String longKey = "k".repeat(25_000);
+        String asciiNdjson = "{\"id\":0,\"" + longKey + "\":1,\"name\":\"a\"}\n{\"id\":1,\"name\":\"b\"}\n";
+        byte[] asciiBytes = asciiNdjson.getBytes(StandardCharsets.UTF_8);
+        try (
+            NdJsonPageDecoder decoder = new NdJsonPageDecoder(
+                asciiBytes,
+                0,
+                asciiBytes.length,
+                null,
+                SCHEMA,
+                List.of("id", "name"),
+                8,
+                blockFactory,
+                ErrorPolicy.STRICT,
+                "test",
+                new NdJsonReaderCounters()
+            )
+        ) {
+            Page page = decoder.decodePage();
+            assertNotNull(page);
+            try {
+                assertEquals(2, page.getPositionCount());
+                IntBlock id = page.getBlock(0);
+                BytesRefBlock name = page.getBlock(1);
+                BytesRef scratch = new BytesRef();
+                assertEquals(0, id.getInt(id.getFirstValueIndex(0)));
+                assertEquals("a", name.getBytesRef(name.getFirstValueIndex(0), scratch).utf8ToString());
+                assertEquals(1, id.getInt(id.getFirstValueIndex(1)));
+                assertEquals("b", name.getBytesRef(name.getFirstValueIndex(1), scratch).utf8ToString());
+            } finally {
+                page.releaseBlocks();
+            }
+            assertEquals(NdJsonPageDecoder.ORDERED_DISABLED, decoder.rootOrderedState());
+            assertEquals(0, decoder.rootOrderedSlotCount());
+            assertEquals(0L, decoder.orderedTemplateBytes());
+        }
+
+        // (b) Control-character key passes pre-commit lower bound (12k chars), then exceeds cap once JSON-quoted (72k UTF-8 bytes).
+        String escapedKey = "\\u0001".repeat(12_000);
+        String escapedNdjson = "{\"id\":0,\"" + escapedKey + "\":1,\"name\":\"x\"}\n{\"id\":1,\"name\":\"y\"}\n";
+        byte[] escapedBytes = escapedNdjson.getBytes(StandardCharsets.UTF_8);
+        try (
+            NdJsonPageDecoder decoder = new NdJsonPageDecoder(
+                escapedBytes,
+                0,
+                escapedBytes.length,
+                null,
+                SCHEMA,
+                List.of("id", "name"),
+                8,
+                blockFactory,
+                ErrorPolicy.STRICT,
+                "test",
+                new NdJsonReaderCounters()
+            )
+        ) {
+            Page page = decoder.decodePage();
+            assertNotNull(page);
+            try {
+                assertEquals(2, page.getPositionCount());
+                IntBlock id = page.getBlock(0);
+                BytesRefBlock name = page.getBlock(1);
+                BytesRef scratch = new BytesRef();
+                assertEquals(0, id.getInt(id.getFirstValueIndex(0)));
+                assertEquals("x", name.getBytesRef(name.getFirstValueIndex(0), scratch).utf8ToString());
+                assertEquals(1, id.getInt(id.getFirstValueIndex(1)));
+                assertEquals("y", name.getBytesRef(name.getFirstValueIndex(1), scratch).utf8ToString());
+            } finally {
+                page.releaseBlocks();
+            }
+            assertEquals(NdJsonPageDecoder.ORDERED_DISABLED, decoder.rootOrderedState());
+            assertEquals(0, decoder.rootOrderedSlotCount());
+            assertEquals(0L, decoder.orderedTemplateBytes());
+        }
+    }
+
+    /** Nested branches sharing a decoder stay bounded by {@link NdJsonPageDecoder#MAX_ORDERED_TEMPLATE_BYTES}. */
+    public void testOrderedTemplateCapBoundsNestedBranches() throws IOException {
+        int branches = 5;
+        List<DatasetField> schema = new ArrayList<>();
+        List<String> projected = new ArrayList<>();
+        schema.add(NdJsonSchemaInferrer.attribute("id", DataType.INTEGER, false));
+        projected.add("id");
+        for (int b = 0; b < branches; b++) {
+            String col = "b" + b + ".v";
+            schema.add(NdJsonSchemaInferrer.attribute(col, DataType.INTEGER, false));
+            projected.add(col);
+        }
+
+        // Each branch has a distinct 6,000-char unprojected key (~18 KiB template each), so 5 branches exceed 64 KiB total.
+        String[] branchKeys = new String[branches];
+        for (int b = 0; b < branches; b++) {
+            branchKeys[b] = "p" + b + "_" + "x".repeat(6_000);
+        }
+        StringBuilder sb = new StringBuilder();
+        for (int r = 0; r < 3; r++) {
+            sb.append("{\"id\":").append(r);
+            for (int b = 0; b < branches; b++) {
+                sb.append(",\"b").append(b).append("\":{\"v\":").append(r * 10 + b).append(",\"").append(branchKeys[b]).append("\":1}");
+            }
+            sb.append("}\n");
+        }
+        byte[] bytes = sb.toString().getBytes(StandardCharsets.UTF_8);
+
+        try (
+            NdJsonPageDecoder decoder = new NdJsonPageDecoder(
+                bytes,
+                0,
+                bytes.length,
+                null,
+                schema,
+                projected,
+                8,
+                blockFactory,
+                ErrorPolicy.STRICT,
+                "test",
+                new NdJsonReaderCounters()
+            )
+        ) {
+            Page page = decoder.decodePage();
+            assertNotNull(page);
+            try {
+                assertEquals(3, page.getPositionCount());
+                IntBlock id = page.getBlock(0);
+                for (int r = 0; r < 3; r++) {
+                    assertEquals(r, id.getInt(id.getFirstValueIndex(r)));
+                    for (int b = 0; b < branches; b++) {
+                        IntBlock col = page.getBlock(1 + b);
+                        assertEquals(r * 10 + b, col.getInt(col.getFirstValueIndex(r)));
+                    }
+                }
+            } finally {
+                page.releaseBlocks();
+            }
+            long used = decoder.orderedTemplateBytes();
+            assertTrue("expected used > 0, got " + used, used > 0L);
+            assertTrue(
+                "expected used <= " + NdJsonPageDecoder.MAX_ORDERED_TEMPLATE_BYTES + ", got " + used,
+                used <= NdJsonPageDecoder.MAX_ORDERED_TEMPLATE_BYTES
+            );
+            int learned = 0;
+            int disabled = 0;
+            for (int b = 0; b < branches; b++) {
+                byte state = decoder.orderedStateForPath("b" + b);
+                if (state == NdJsonPageDecoder.ORDERED_LEARNED) {
+                    learned++;
+                } else if (state == NdJsonPageDecoder.ORDERED_DISABLED) {
+                    disabled++;
+                }
+            }
+            assertTrue("expected at least one nested branch learned, got " + learned, learned > 0);
+            assertTrue("expected at least one nested branch disabled past budget, got " + disabled, disabled > 0);
         }
     }
 

@@ -112,6 +112,16 @@ public class NdJsonPageDecoder implements Closeable {
      */
     static final int MAX_ORDERED_SLOTS = 256;
 
+    /**
+     * Maximum total estimated bytes retained by ordered-slot templates across all
+     * {@code BlockDecoder} nodes in a single {@code NdJsonPageDecoder}. Once exhausted,
+     * remaining nodes stay on the slow path so long quoted field names and nested branches
+     * cannot grow template memory without bound.
+     */
+    static final long MAX_ORDERED_TEMPLATE_BYTES = 64L * 1024L;
+    private static final long ORDERED_TEMPLATE_BASE_BYTES = 64L;
+    private static final long ORDERED_TEMPLATE_SLOT_OVERHEAD_BYTES = 64L;
+
     static final byte ORDERED_UNLEARNED = 0;
     static final byte ORDERED_LEARNED = 1;
     static final byte ORDERED_DISABLED = 2;
@@ -2148,12 +2158,32 @@ public class NdJsonPageDecoder implements Closeable {
 
     private long orderedSlotFallbacks = 0L;
 
+    private long orderedTemplateBytes = 0L;
+
+    long orderedTemplateBytes() {
+        return orderedTemplateBytes;
+    }
+
     int rootOrderedSlotCount() {
         return decoder.orderedCount;
     }
 
     byte rootOrderedState() {
         return decoder.orderedState;
+    }
+
+    byte orderedStateForPath(String... path) {
+        BlockDecoder node = decoder;
+        for (String segment : path) {
+            if (node.children == null) {
+                return -1;
+            }
+            node = node.children.get(segment);
+            if (node == null) {
+                return -1;
+            }
+        }
+        return node.orderedState;
     }
 
     @Nullable
@@ -2428,9 +2458,12 @@ public class NdJsonPageDecoder implements Closeable {
             boolean learn = orderedState == ORDERED_UNLEARNED
                 && children != null
                 && stagedLearnNames == null
-                && orderedStagedDisable == false;
+                && orderedStagedDisable == false
+                && orderedTemplateBytes < MAX_ORDERED_TEMPLATE_BYTES;
             List<String> learnNames = null;
             List<BlockDecoder> learnDecoders = null;
+            long learnRemainingBytes = MAX_ORDERED_TEMPLATE_BYTES - orderedTemplateBytes;
+            long learnEstimateBytes = ORDERED_TEMPLATE_BASE_BYTES;
             try {
                 if (matchedPrefix > 0) {
                     // orderedNames[0..matchedPrefix-1] were captured from a duplicate-free object,
@@ -2449,13 +2482,18 @@ public class NdJsonPageDecoder implements Closeable {
                     }
                     var childDecoder = lookupChild(fieldName);
                     if (learn) {
+                        long slotEstimate = ORDERED_TEMPLATE_SLOT_OVERHEAD_BYTES + (long) fieldName.length() * Character.BYTES + fieldName
+                            .length() + 2L;
                         if (learnNames == null) {
                             learnNames = new ArrayList<>();
                             learnDecoders = new ArrayList<>();
                         }
-                        if (learnNames.size() < MAX_ORDERED_SLOTS) {
+                        if (learnNames.size() < MAX_ORDERED_SLOTS
+                            && learnEstimateBytes <= learnRemainingBytes
+                            && slotEstimate <= learnRemainingBytes - learnEstimateBytes) {
                             learnNames.add(fieldName);
                             learnDecoders.add(childDecoder);
+                            learnEstimateBytes += slotEstimate;
                         } else {
                             orderedStagedDisable = true;
                             stageOrderedUpdate(this);
@@ -2512,6 +2550,12 @@ public class NdJsonPageDecoder implements Closeable {
             if (learnNames == null || learnNames.isEmpty() || orderedState != ORDERED_UNLEARNED) {
                 return;
             }
+            long remaining = MAX_ORDERED_TEMPLATE_BYTES - orderedTemplateBytes;
+            long templateBytes = ORDERED_TEMPLATE_BASE_BYTES;
+            if (templateBytes > remaining) {
+                orderedState = ORDERED_DISABLED;
+                return;
+            }
             int count = learnNames.size();
             SerializedString[] serialized = new SerializedString[count];
             String[] names = new String[count];
@@ -2519,14 +2563,21 @@ public class NdJsonPageDecoder implements Closeable {
             for (int i = 0; i < count; i++) {
                 String name = learnNames.get(i);
                 SerializedString s = new SerializedString(name);
+                byte[] quotedUtf8;
                 try {
                     // Eagerly validate UTF-8 encoding: invalid raw bytes (e.g. F4 90 80 80) can decode
                     // to an unpaired surrogate that throws lazily inside nextFieldName(SerializableString).
-                    s.asQuotedUTF8();
+                    quotedUtf8 = s.asQuotedUTF8();
                 } catch (IllegalArgumentException e) {
                     orderedState = ORDERED_DISABLED;
                     return;
                 }
+                long slotBytes = ORDERED_TEMPLATE_SLOT_OVERHEAD_BYTES + quotedUtf8.length + (long) name.length() * Character.BYTES;
+                if (slotBytes > remaining - templateBytes) {
+                    orderedState = ORDERED_DISABLED;
+                    return;
+                }
+                templateBytes += slotBytes;
                 serialized[i] = s;
                 names[i] = name;
                 decoders[i] = learnDecoders.get(i);
@@ -2536,6 +2587,7 @@ public class NdJsonPageDecoder implements Closeable {
             this.orderedDecoders = decoders;
             this.orderedCount = count;
             this.orderedState = ORDERED_LEARNED;
+            orderedTemplateBytes += templateBytes;
         }
 
         void discardStagedOrdered() {

@@ -678,7 +678,7 @@ If configured, a node can open a TCP port when the node is in a ready state. A n
 
 To enable the readiness TCP port, use the `readiness.port` setting. The readiness service will bind to all host addresses.
 
-If the node leaves the cluster, or the Shutdown API is used to mark the node for shutdown, the readiness port is immediately closed.
+If the node leaves the cluster, or the Shutdown API (used indirectly by {{ech}}, {{ece}}, and {{eck}}) is used to mark the node for shutdown, the readiness port is immediately closed.
 
 A successful connection to the readiness TCP port signals that the {{es}} node is ready. When a client connects to the readiness port, the server simply terminates the socket connection. No data is sent back to the client. If a client cannot connect to the readiness port, the node is not ready.
 

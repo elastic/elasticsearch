@@ -710,6 +710,33 @@ setup:
         body:
           query: 'FROM ne_copied_keys | EVAL saved = items | EVAL items.attrs.geo.size = "x" | WHERE items.attrs.geo.size == "x" | EVAL saved.attrs.geo.size = "sentinel" | NESTED_EXPAND saved | KEEP saved.qty, saved.attrs.geo.size | LIMIT 10'
   - match: { values.0: [1, "sentinel"] }
+  # Where another index maps the flattened field as a keyword, the field is a conflict, and its keys are still none of the copy's
+  - do:
+      indices.create:
+        index: ne_conflicted_keys
+        body:
+          settings:
+            number_of_shards: 1
+          mappings:
+            properties:
+              items:
+                type: nested
+                properties:
+                  qty:
+                    type: long
+                  attrs:
+                    type: keyword
+  - do:
+      bulk:
+        refresh: true
+        body:
+          - { "index": { "_index": "ne_conflicted_keys", "_id": "b" } }
+          - { "items": [ { "qty": 2, "attrs": "plain" } ] }
+  - do:
+      esql.query:
+        body:
+          query: 'FROM ne_copied_keys, ne_conflicted_keys | EVAL saved = items | EVAL items.attrs.size = "x" | WHERE items.attrs.size == "x" | EVAL saved.attrs.size = "sentinel" | NESTED_EXPAND saved | KEEP saved.qty, saved.attrs.size | SORT saved.qty | LIMIT 10'
+  - match: { values: [[1, "sentinel"], [2, "sentinel"]] }
   # Reading a key through a copy comes with the scope of a name (#171053): until then it is unknown, whatever the order
   - do:
       catch: /Unknown column \[o\.attrs\.size\]/

@@ -2070,7 +2070,7 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                 }
                 String relative = child.getKey();
                 // A key of a flattened child is there because the query names it, which may be a column other than this copy
-                if (copy && isAKey(collection.field(), relative)) {
+                if (copy && isUnderFlattenedField(collection.field(), relative)) {
                     continue;
                 }
                 String childName = name + "." + relative;
@@ -2096,11 +2096,16 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
             return new NestedExpand(expand.source(), expand.child(), null, path, expanded, paths);
         }
 
-        /** Whether the child {@code relative} of {@code collection} is under a {@code flattened} child, as a key of it is. */
-        private static boolean isAKey(NestedEsField collection, String relative) {
+        /**
+         * Whether the child {@code relative} of {@code collection} is under a child that is {@code flattened}, in any index, as a key
+         * of it is.
+         */
+        private static boolean isUnderFlattenedField(NestedEsField collection, String relative) {
             for (int dot = relative.indexOf('.'); dot > 0; dot = relative.indexOf('.', dot + 1)) {
                 NestedScopeField ancestor = collection.scopeOf(relative.substring(0, dot));
-                if (ancestor != null && ancestor.getDataType() == DataType.FLATTENED) {
+                if (ancestor != null
+                    && (ancestor.getDataType() == DataType.FLATTENED
+                        || (ancestor.leaf() instanceof TypeConflictedField conflict && conflict.types().contains(DataType.FLATTENED)))) {
                     return true;
                 }
             }

@@ -107,8 +107,8 @@ public class BytesReferenceCursorTests extends ESTestCase {
 
     /** A reference backed by a single array is read straight from it. */
     public void testSingleArray() {
-        final byte[] array = randomByteArrayOfLength(between(8, 64));
         final int offset = between(0, 4);
+        final byte[] array = randomByteArrayOfLength(offset + between(8, 64));
         final BytesReference ref = new BytesArray(array, offset, array.length - offset);
         final BytesReferenceCursor cursor = BytesReferenceCursor.Pages.of(ref).cursor();
         final int position = between(0, ref.length() - Long.BYTES);

@@ -905,8 +905,8 @@ public class AzureBlobStore implements BlobStore {
     }
 
     /**
-<<<<<<< HEAD
-=======
+    <<<<<<< HEAD
+    =======
      * Gives the attempts to upload the same content, each of which starts reading again from the position the stream had when it was
      * wrapped, exclusive access to that one stream. Attempts are numbered as they arrive and only the latest one to have arrived rewinds
      * the stream and reads from it, whatever the order in which the waiting attempts get the lock. Starting an attempt waits for a read
@@ -967,7 +967,7 @@ public class AzureBlobStore implements BlobStore {
     }
 
     /**
->>>>>>> f746655f3a59 (Isolate Azure upload retries on a shared stream (#170987))
+    >>>>>>> f746655f3a59 (Isolate Azure upload retries on a shared stream (#170987))
      * Wraps an {@link InputStream} to assert that it is read only by a single thread at a time and to add log traces.
      */
     private static InputStream wrapInputStream(final String blobName, final InputStream delegate, final MultiPart multipart) {

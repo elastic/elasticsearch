@@ -1,7 +1,7 @@
 {
   "inference.stream_completion": {
     "documentation": {
-      "url": "https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-inference-stream-inference",
+      "url": "https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-inference-stream-completion",
       "description": "Perform streaming inference"
     },
     "stability": "stable",

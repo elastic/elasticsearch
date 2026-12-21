@@ -1,7 +1,7 @@
 {
   "esql.delete_dataset": {
     "documentation": {
-      "url": "https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-esql-dataset-delete",
+      "url": "https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-esql-delete-dataset",
       "description": "Delete one or more ES|QL datasets."
     },
     "stability": "experimental",

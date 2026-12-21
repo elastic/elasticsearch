@@ -413,16 +413,6 @@ tests:
   - :x-pack:plugin:security:test
   method: testThrottleHandlersOmittedWhenDisabled
   issue: https://github.com/elastic/elasticsearch/issues/170172
-- class: org.elasticsearch.ingest.iplocation.IngestGeoIpDownloaderIT
-  tasks:
-  - :modules:ingest-ip-location:internalClusterTest
-  method: testExpiredDatabases
-  issue: https://github.com/elastic/elasticsearch/issues/170269
-- class: org.elasticsearch.ingest.iplocation.IngestGeoIpDownloaderIT
-  tasks:
-  - :modules:ingest-ip-location:internalClusterTest
-  method: testGeoIpDatabasesDownloadNoGeoipProcessors
-  issue: https://github.com/elastic/elasticsearch/issues/170271
 - class: org.elasticsearch.xpack.stateless.cache.reader.CacheBlobReaderTests
   tasks:
   - :x-pack:plugin:stateless:test

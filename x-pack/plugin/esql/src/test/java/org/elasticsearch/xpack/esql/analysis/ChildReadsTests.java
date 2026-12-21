@@ -30,6 +30,7 @@ import org.elasticsearch.xpack.esql.plan.logical.Aggregate;
 import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.join.Join;
+import org.elasticsearch.xpack.esql.session.Configuration;
 
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
@@ -657,23 +658,31 @@ public class ChildReadsTests extends ESTestCase {
         }
     }
 
-    public void testNoChildrenWithoutTheSetting() {
-        analyzer().addIndex(flatIndex())
-            .minimumTransportVersion(TransportVersion.current())
-            .error("FROM flat | WHERE attrs.host == \"x\"", containsString("Unknown column [attrs.host]"));
+    /**
+     * A child is only read when the {@link Configuration} has flattened keys enabled, which a query has behind the feature flag.
+     */
+    public void testNoChildrenWithoutFlattenedKeys() {
+        withoutFlattenedKeys().error("FROM flat | WHERE attrs.host == \"x\"", containsString("Unknown column [attrs.host]"));
     }
 
     /**
-     * Without the setting a name under a map is unmapped like any other name.
+     * Without flattened keys enabled, a name under a map is unmapped like any other name.
      */
-    public void testANameUnderAMapIsUnmappedWithoutTheSetting() {
+    public void testANameUnderAMapIsUnmappedWithoutFlattenedKeys() {
         for (String mode : List.of("nullify", "load")) {
-            LogicalPlan plan = analyzer().addIndex(flatIndex())
-                .minimumTransportVersion(TransportVersion.current())
-                .statement("SET unmapped_fields=\"" + mode + "\"; FROM flat | RENAME attrs AS a | KEEP a.host");
+            LogicalPlan plan = withoutFlattenedKeys().statement(
+                "SET unmapped_fields=\"" + mode + "\"; FROM flat | RENAME attrs AS a | KEEP a.host"
+            );
             assertThat(mode, Expressions.names(plan.output()), contains("a.host"));
             assertThat(mode, reads(plan), empty());
         }
+    }
+
+    /** The version supports child reads, so that only the configuration decides. */
+    private static TestAnalyzer withoutFlattenedKeys() {
+        return analyzer().configuration(EsqlTestUtils.TEST_CFG.withFlattenedKeys(false))
+            .minimumTransportVersion(TransportVersion.current())
+            .addIndex(flatIndex());
     }
 
     private static TestAnalyzer flat() {

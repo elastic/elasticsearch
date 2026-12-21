@@ -170,9 +170,7 @@ final class CsvByteRecordReader {
         if (failOnLineSpan && (b == '\n' || b == '\r')) {
             throw ExternalFailures.rowError(
                 new CsvLogicalRecordReader.LineSpanningRecordException(),
-                "A quoted field or an escaped line break spans several lines, "
-                    + "but [multiline_fields] is not [true], so files are read and split on the assumption that no value does. Set "
-                    + "[multiline_fields] to [true] to read such values"
+                CsvLogicalRecordReader.LINE_SPANNING_RECORD_MESSAGE
             );
         }
     }

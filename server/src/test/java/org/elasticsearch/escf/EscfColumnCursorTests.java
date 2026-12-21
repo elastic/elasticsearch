@@ -12,6 +12,8 @@ package org.elasticsearch.escf;
 import org.apache.lucene.util.BytesRef;
 import org.apache.lucene.util.FixedBitSet;
 import org.elasticsearch.common.bytes.BytesArray;
+import org.elasticsearch.common.bytes.BytesReference;
+import org.elasticsearch.common.bytes.CompositeBytesReference;
 import org.elasticsearch.common.recycler.Recycler;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.MockPageCacheRecycler;
@@ -274,6 +276,34 @@ public class EscfColumnCursorTests extends ESTestCase {
         assertEquals(SourceValueType.ABSENT, copy.typeByte());
     }
 
+    public void testUnionCursorReadsStoredSpellings() {
+        try (EscfColumnBuilder b = new EscfColumnBuilder(EscfColumnBuilder.CollisionPolicy.MERGE)) {
+            b.hintUnion();
+            b.addDouble(1.5, utf8("1.50"));
+            b.addDouble(2.0);
+            b.addString(utf8("x"));
+            final EscfColumn column = EscfColumn.from(b.finish(3));
+            assertEquals(EscfColumnKind.UNION, column.kind());
+
+            final EscfColumnCursor cursor = column.cursor();
+            assertTrue(cursor.next());
+            assertEquals(SourceValueType.DOUBLE_TEXT, cursor.typeByte());
+            assertEquals(1.5, cursor.doubleValue(), 0.0);
+            assertEquals("1.50", cursor.stringValue().string());
+            assertEquals(Long.BYTES, cursor.sizeInBytes());
+
+            assertTrue(cursor.next());
+            assertEquals(SourceValueType.DOUBLE, cursor.typeByte());
+            assertEquals(2.0, cursor.doubleValue(), 0.0);
+            assertEquals("2.0", cursor.stringValue().string());
+            assertEquals(Long.BYTES, cursor.sizeInBytes());
+
+            assertTrue(cursor.next());
+            assertEquals(SourceValueType.STRING, cursor.typeByte());
+            assertEquals("x", cursor.stringValue().string());
+        }
+    }
+
     /** A row's array reads the same any number of times, and a copy of the cursor reads it again without moving the cursor. */
     public void testArrayRowReadsAgain() {
         final EscfColumnBuilder b = new EscfColumnBuilder(EscfColumnBuilder.CollisionPolicy.SPLIT);
@@ -399,8 +429,9 @@ public class EscfColumnCursorTests extends ESTestCase {
     }
 
     /**
-     * The columns of {@code batch}, the element columns of its arrays, a random window of each, and a BINARY column, which JSON
-     * documents do not make.
+     * The columns of {@code batch}, the element columns of its arrays, a random window of each, columns built row by row, and a
+     * copy of each whose payload is cut into pages of a few bytes, so values span pages, along with a random window of that copy,
+     * which starts in the middle of its payload's pages.
      */
     private static List<EscfColumn> columnsToCheck(EscfBatch batch) {
         final List<EscfColumn> columns = new ArrayList<>();
@@ -414,7 +445,48 @@ public class EscfColumnCursorTests extends ESTestCase {
             columns.add((EscfColumn) column.slice(from, between(0, column.docCount() - from)));
         }
         columns.addAll(builtColumns());
+        final int count = columns.size();
+        for (int i = 0; i < count; i++) {
+            final EscfColumn inSmallPages = EscfColumn.from(inSmallPages(columns.get(i).columnData()));
+            columns.add(inSmallPages);
+            final int from = between(0, inSmallPages.docCount());
+            columns.add((EscfColumn) inSmallPages.slice(from, between(0, inSmallPages.docCount() - from)));
+        }
         return columns;
+    }
+
+    /**
+     * {@code data} with every payload, its children's included, cut into pages of a few bytes: 1 to 7, so values span pages, but
+     * whole values for LONG and DOUBLE columns, which require pages of whole values for their {@code longCursor()}.
+     */
+    private static EscfColumnData inSmallPages(EscfColumnData data) {
+        return data == null
+            ? null
+            : new EscfColumnData(
+                data.kind(),
+                data.docCount(),
+                data.validity(),
+                data.values(),
+                data.typeVector(),
+                data.offsets(),
+                data.data() == null ? null : inSmallPages(data.data(), switch (data.kind()) {
+                    case EscfColumnKind.LONG, EscfColumnKind.DOUBLE -> Long.BYTES;
+                    case EscfColumnKind.FLOAT, EscfColumnKind.STRING, EscfColumnKind.BINARY, EscfColumnKind.UNION -> 1;
+                    default -> throw new AssertionError("no payload in " + EscfColumnKind.name(data.kind()) + " columns");
+                }),
+                inSmallPages(data.child()),
+                inSmallPages(data.lexicalForms())
+            );
+    }
+
+    private static BytesReference inSmallPages(BytesReference bytes, int valueLength) {
+        final List<BytesReference> pages = new ArrayList<>();
+        for (int from = 0; from < bytes.length();) {
+            final int length = Math.min(valueLength == 1 ? between(1, 7) : valueLength * between(1, 3), bytes.length() - from);
+            pages.add(new BytesArray(BytesRef.deepCopyOf(bytes.slice(from, length).toBytesRef())));
+            from += length;
+        }
+        return CompositeBytesReference.of(pages.toArray(new BytesReference[0]));
     }
 
     /**
@@ -737,6 +809,7 @@ public class EscfColumnCursorTests extends ESTestCase {
                 .append(union ? "" : r.floatValue())
                 .append(' ')
                 .append(attempt(r::stringValue));
+            case SourceValueType.DOUBLE_TEXT -> out.append(' ').append(r.doubleValue()).append(' ').append(r.stringValue());
             case SourceValueType.STRING -> out.append(' ')
                 .append(r.stringValue())
                 .append(' ')

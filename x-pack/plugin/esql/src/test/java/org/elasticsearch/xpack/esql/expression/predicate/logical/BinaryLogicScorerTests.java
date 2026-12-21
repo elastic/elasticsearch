@@ -51,6 +51,10 @@ public class BinaryLogicScorerTests extends AbstractRuntimeSearchEvaluatorTests 
         EvaluatorMapper.ToEvaluator toEvaluator = new EvaluatorMapper.ToEvaluator() {
             @Override
             public ExpressionEvaluator.Factory apply(Expression expression) {
+                if (expression == logic) {
+                    // The scorer of a conjunction also asks for whether the conjunction is true, which is not a side
+                    return ALWAYS_TRUE;
+                }
                 sidesMapped.incrementAndGet();
                 return delegate.apply(expression);
             }
@@ -93,6 +97,21 @@ public class BinaryLogicScorerTests extends AbstractRuntimeSearchEvaluatorTests 
         }
         assertEquals(2, sidesMapped.get());
     }
+
+    private static final ExpressionEvaluator.Factory ALWAYS_TRUE = context -> new ExpressionEvaluator() {
+        @Override
+        public Block eval(Page page) {
+            return context.blockFactory().newConstantBooleanBlockWith(true, page.getPositionCount());
+        }
+
+        @Override
+        public long baseRamBytesUsed() {
+            return 0;
+        }
+
+        @Override
+        public void close() {}
+    };
 
     private static Match runtimeMatch(String query, MapExpression options) {
         ReferenceAttribute field = new ReferenceAttribute(Source.EMPTY, "field", DataType.TEXT);

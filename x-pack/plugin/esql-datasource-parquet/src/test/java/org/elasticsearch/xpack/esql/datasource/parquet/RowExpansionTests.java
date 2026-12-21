@@ -31,13 +31,13 @@ public class RowExpansionTests extends ListReadTestCase {
             1,
             leaf -> leaf.getPath()[leaf.getPath().length - 1].equals("x") ? pagesSaying(2) : pagesSaying(3)
         );
-        ListExpansionException e = expectThrows(ListExpansionException.class, () -> expansion().startRowGroup(rowGroup, 0, 100));
+        ListExpansionException e = expectThrows(ListExpansionException.class, () -> expansion().startRowGroup(rowGroup, 0, 100, true));
         assertEquals(PREFIX + "[items.y] has [3] entries in the row group after row [100] where [items.x] has [2]", e.getMessage());
     }
 
     /** Asking whether rows are left: the pages end before the entries the column says it has. */
     public void testOwesRowsReportsADamagedList() {
-        try (RowEmitter.Rows rows = expansion().startRowGroup(rowGroup(1, leaf -> pagesSaying(2)), 0, 100)) {
+        try (RowEmitter.Rows rows = expansion().startRowGroup(rowGroup(1, leaf -> pagesSaying(2)), 0, 100, true)) {
             ListExpansionException e = expectThrows(ListExpansionException.class, rows::owesRows);
             assertEquals(
                 PREFIX + "the pages of [items.x] end before the [2] entries it has in the row group after row [100]",
@@ -49,7 +49,7 @@ public class RowExpansionTests extends ListReadTestCase {
     /** Starting a batch: the list has more rows than the row group. */
     public void testNextBatchReportsADamagedList() {
         Function<ColumnDescriptor, PageReader> pages = leaf -> pages(page(reps(0, 0), defs(VALUE, VALUE), 1));
-        try (RowEmitter.Rows rows = expansion().startRowGroup(rowGroup(1, pages), 0, 100)) {
+        try (RowEmitter.Rows rows = expansion().startRowGroup(rowGroup(1, pages), 0, 100, true)) {
             ListExpansionException e = expectThrows(ListExpansionException.class, () -> rows.nextBatch(16, 1));
             assertEquals(PREFIX + "[items.x] has more than the [1] rows of the row group after row [100]", e.getMessage());
         }
@@ -60,7 +60,7 @@ public class RowExpansionTests extends ListReadTestCase {
             DatasetField.value("items.x", DataType.LONG, true),
             DatasetField.value("items.y", DataType.LONG, true)
         );
-        return new RowExpansion(plan(), columns, FILE, blockFactory, null, null);
+        return new RowExpansion(plan(), columns, FILE, blockFactory, false, null, null);
     }
 
     private static PageReadStore rowGroup(long rows, Function<ColumnDescriptor, PageReader> pages) {

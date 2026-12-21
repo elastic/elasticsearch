@@ -7,6 +7,8 @@
 
 package org.elasticsearch.xpack.esql.datasources.glob;
 
+import org.elasticsearch.core.Releasable;
+
 /**
  * Reserves coordinator heap a query is about to hold while planning, against whatever budget the caller named.
  * <p>
@@ -17,9 +19,10 @@ package org.elasticsearch.xpack.esql.datasources.glob;
  * rather than after the list exists. Everything sized from a completed listing reserves once, from that count,
  * before the structures are built.
  * <p>
- * Implementations throw {@code CircuitBreakingException} to refuse. Reserving is one-way: what is reserved is
- * released by whatever owns the reservation, never by the caller, which does not know when what it allocated
- * stops being referenced.
+ * Implementations throw {@code CircuitBreakingException} to refuse. Query-lifetime listing and eager phase-2
+ * charges stay until the owner closes the reservation. Page-scoped planning uses {@link #reservePage}: the
+ * returned {@link Releasable} refunds those bytes when the page's last split is claimed, or when the queue
+ * is closed or dropped, so a streamed STATS holds about one or two pages rather than the whole listing.
  */
 @FunctionalInterface
 public interface PlanningMemory {
@@ -33,4 +36,16 @@ public interface PlanningMemory {
      * @throws org.elasticsearch.common.breaker.CircuitBreakingException when the budget cannot afford them
      */
     void reserve(long bytes);
+
+    /**
+     * Reserves {@code bytes} for one listing page of split shells. Closing the returned handle refunds
+     * those bytes. The default implementation charges via {@link #reserve} and refunds nothing, which
+     * is what {@link #NONE} and query-lifetime owners need.
+     *
+     * @throws org.elasticsearch.common.breaker.CircuitBreakingException when the budget cannot afford them
+     */
+    default Releasable reservePage(long bytes) {
+        reserve(bytes);
+        return () -> {};
+    }
 }

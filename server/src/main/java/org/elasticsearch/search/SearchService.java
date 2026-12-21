@@ -140,9 +140,11 @@ import org.elasticsearch.search.rank.feature.RankFeatureResult;
 import org.elasticsearch.search.rank.feature.RankFeatureShardPhase;
 import org.elasticsearch.search.rank.feature.RankFeatureShardRequest;
 import org.elasticsearch.search.rescore.RescorerBuilder;
+import org.elasticsearch.search.scheduling.FailedSearchLoadHeader;
 import org.elasticsearch.search.scheduling.QueryLoad;
 import org.elasticsearch.search.scheduling.QueryScheduler;
 import org.elasticsearch.search.scheduling.SearchLoadMetrics;
+import org.elasticsearch.search.scheduling.SearchMemoryMetrics;
 import org.elasticsearch.search.searchafter.SearchAfterBuilder;
 import org.elasticsearch.search.slice.SliceBuilder;
 import org.elasticsearch.search.sort.FieldSortBuilder;
@@ -312,6 +314,32 @@ public class SearchService extends AbstractLifecycleComponent implements IndexEv
         "search.max_open_scroll_context",
         500,
         0,
+        Property.Dynamic,
+        Property.NodeScope
+    );
+
+    /**
+     * Most queries this node coordinates at once. A query it only serves as a data node does not count.
+     * {@code -1} does not limit them.
+     */
+    public static final Setting<Integer> MAX_IN_FLIGHT_QUERIES = Setting.intSetting(
+        "search.max_in_flight_queries",
+        -1,
+        -1,
+        Property.Dynamic,
+        Property.NodeScope
+    );
+
+    /**
+     * Percentage of the heap available to this node that memory charged through query circuit breakers may reach.
+     * Bytes charged straight to the node request breaker are not counted. A multi-search does that for the aggregation
+     * bytes it keeps after each child search returns. {@code -1} does not limit them.
+     */
+    public static final Setting<Double> MAX_IN_FLIGHT_QUERY_MEMORY = Setting.doubleSetting(
+        "search.max_in_flight_query_memory",
+        -1,
+        -1,
+        100,
         Property.Dynamic,
         Property.NodeScope
     );
@@ -534,7 +562,12 @@ public class SearchService extends AbstractLifecycleComponent implements IndexEv
         this.bigArrays = bigArrays;
         this.fetchPhase = fetchPhase;
         this.circuitBreaker = circuitBreakerService.getBreaker(CircuitBreaker.REQUEST);
-        this.queryScheduler = new QueryScheduler(System::nanoTime, circuitBreaker);
+        this.queryScheduler = new QueryScheduler(
+            System::nanoTime,
+            circuitBreaker,
+            (command, delay) -> threadPool.schedule(command, delay, threadPool.generic()),
+            taskId -> taskManager.getTask(taskId) != null
+        );
         // a query is tracked on this node at most until the tasks that run it here are removed
         this.closeQueryParts = queryScheduler.removedTaskListener();
         this.multiBucketConsumerService = new MultiBucketConsumerService(clusterService, settings, circuitBreaker);
@@ -566,6 +599,10 @@ public class SearchService extends AbstractLifecycleComponent implements IndexEv
 
         maxOpenScrollContext = MAX_OPEN_SCROLL_CONTEXT.get(settings);
         clusterService.getClusterSettings().addSettingsUpdateConsumer(MAX_OPEN_SCROLL_CONTEXT, this::setMaxOpenScrollContext);
+        queryScheduler.setMaxInFlightQueries(MAX_IN_FLIGHT_QUERIES.get(settings));
+        clusterService.getClusterSettings().addSettingsUpdateConsumer(MAX_IN_FLIGHT_QUERIES, queryScheduler::setMaxInFlightQueries);
+        queryScheduler.setMaxQueryMemoryPercent(MAX_IN_FLIGHT_QUERY_MEMORY.get(settings));
+        clusterService.getClusterSettings().addSettingsUpdateConsumer(MAX_IN_FLIGHT_QUERY_MEMORY, queryScheduler::setMaxQueryMemoryPercent);
 
         lowLevelCancellation = LOW_LEVEL_CANCELLATION_SETTING.get(settings);
         clusterService.getClusterSettings().addSettingsUpdateConsumer(LOW_LEVEL_CANCELLATION_SETTING, this::setLowLevelCancellation);
@@ -882,6 +919,7 @@ public class SearchService extends AbstractLifecycleComponent implements IndexEv
     protected void doStop() {
         taskManager.unregisterCancelledChildRequestListener(freeOnCancelledRequest);
         taskManager.unregisterRemovedTaskListener(closeQueryParts);
+        queryScheduler.close();
         for (final ReaderContext context : activeReaders.values()) {
             freeReaderContext(context.id(), "search service stopping");
         }
@@ -1035,6 +1073,19 @@ public class SearchService extends AbstractLifecycleComponent implements IndexEv
     }
 
     public void executeQueryPhase(ShardSearchRequest request, CancellableTask task, ActionListener<SearchPhaseResult> listener) {
+        executeQueryPhase(request, task, listener, this::writeFailedLoad);
+    }
+
+    /**
+     * Runs the query phase of {@code request}. If it fails, the search load it was charged so far goes to {@code failedLoad}, on
+     * the thread that then fails {@code listener}, as the failure cannot carry it.
+     */
+    public void executeQueryPhase(
+        ShardSearchRequest request,
+        CancellableTask task,
+        ActionListener<SearchPhaseResult> listener,
+        Consumer<SearchLoadMetrics> failedLoad
+    ) {
         assert request.canReturnNullResponseIfMatchNoDocs() == false || request.numberOfShards() > 1
             : "empty responses require more than one shard";
         final IndexShard shard = getShard(request);
@@ -1070,7 +1121,7 @@ public class SearchService extends AbstractLifecycleComponent implements IndexEv
                 }
                 // TODO: i think it makes sense to always do a canMatch here and
                 // return an empty response (not null response) in case canMatch is false?
-                executeQueryPhaseAsync(shard, orig, task, l);
+                executeQueryPhaseAsync(shard, orig, task, l, failedLoad);
             })
         );
     }
@@ -1079,7 +1130,8 @@ public class SearchService extends AbstractLifecycleComponent implements IndexEv
         IndexShard shard,
         ShardSearchRequest request,
         CancellableTask task,
-        ActionListener<SearchPhaseResult> listener
+        ActionListener<SearchPhaseResult> listener,
+        Consumer<SearchLoadMetrics> failedLoad
     ) {
         // wrapFailureListener requires readerContext and markAsUsed, but those are created inside the supplier
         // lambda below. The ActionListener.wrap callbacks are constructed (before the supplier runs) and must
@@ -1092,7 +1144,10 @@ public class SearchService extends AbstractLifecycleComponent implements IndexEv
             final Releasable markAsUsed = readerContext.markAsUsed(getKeepAlive(request));
             completionListenerRef.set(wrapFailureListener(listener, readerContext, markAsUsed));
             return executeQueryPhase(request, task, readerContext);
-        }, ActionListener.wrap(result -> completionListenerRef.get().onResponse(result), e -> completionListenerRef.get().onFailure(e)));
+        },
+            ActionListener.wrap(result -> completionListenerRef.get().onResponse(result), e -> completionListenerRef.get().onFailure(e)),
+            failedLoad
+        );
     }
 
     private <T extends RefCounted> void ensureAfterSeqNoRefreshed(
@@ -1102,12 +1157,23 @@ public class SearchService extends AbstractLifecycleComponent implements IndexEv
         CheckedSupplier<T, Exception> executable,
         ActionListener<T> listener
     ) {
+        ensureAfterSeqNoRefreshed(shard, request, task, executable, listener, this::writeFailedLoad);
+    }
+
+    private <T extends RefCounted> void ensureAfterSeqNoRefreshed(
+        IndexShard shard,
+        ShardSearchRequest request,
+        Task task,
+        CheckedSupplier<T, Exception> executable,
+        ActionListener<T> listener,
+        Consumer<SearchLoadMetrics> failedLoad
+    ) {
         final long waitForCheckpoint = request.waitForCheckpoint();
         final Executor executor = getExecutor(shard);
         final AtomicBoolean isDone = new AtomicBoolean(false);
         try {
             if (waitForCheckpoint <= UNASSIGNED_SEQ_NO) {
-                runAsync(shard, task, executable, listener);
+                runAsync(shard, task, executable, listener, failedLoad);
                 // we successfully submitted the async task to the search pool so let's prewarm the shard
                 if (isExecutorQueuedBeyondPrewarmingFactor(executor, prewarmingMaxPoolFactorThreshold) == false) {
                     onlinePrewarmingService.prewarm(shard);
@@ -1177,7 +1243,7 @@ public class SearchService extends AbstractLifecycleComponent implements IndexEv
                 private void searchReady() {
                     if (isDone.compareAndSet(false, true)) {
                         cancelTimeout();
-                        runAsync(shard, task, executable, listener);
+                        runAsync(shard, task, executable, listener, failedLoad);
                         // we successfully submitted the async task to the search pool so let's prewarm the shard
                         if (isExecutorQueuedBeyondPrewarmingFactor(executor, prewarmingMaxPoolFactorThreshold) == false) {
                             onlinePrewarmingService.prewarm(shard);
@@ -1260,12 +1326,54 @@ public class SearchService extends AbstractLifecycleComponent implements IndexEv
         CheckedSupplier<T, Exception> executable,
         ActionListener<T> listener
     ) {
+        runAsync(shard, task, executable, listener, this::writeFailedLoad);
+    }
+
+    /**
+     * As {@link #runAsync(IndexShard, Task, CheckedSupplier, ActionListener)}, and if the phase fails, gives the load it was
+     * charged so far to {@code failedLoad} before failing {@code listener}.
+     */
+    private <T extends RefCounted> void runAsync(
+        IndexShard shard,
+        Task task,
+        CheckedSupplier<T, Exception> executable,
+        ActionListener<T> listener,
+        Consumer<SearchLoadMetrics> failedLoad
+    ) {
         QueryLoad load = new QueryLoad();
-        TaskLoadAttribution.Target searchLoad = load.charging(shard.shardSearchStats().searchLoadTarget());
+        QueryLoad.Charging searchLoad = load.charging(shard.shardSearchStats().searchLoadTarget());
+        listener = listener.delegateResponse((l, e) -> {
+            reportFailedLoad(load, searchLoad, failedLoad);
+            l.onFailure(e);
+        });
         shardExecutor(shard, task, load).execute(ActionRunnable.supplyAndDecRef(listener, () -> {
             TaskLoadAttribution.attribute(searchLoad);
             return executable.get();
         }));
+    }
+
+    /**
+     * Gives the load of a phase that failed to {@code failedLoad}, after charging the running task so far. The pool charges the
+     * rest of the task when it completes, after the failure is sent.
+     */
+    /**
+     * Sends the load of a phase that failed back with the failure, see {@link FailedSearchLoadHeader}.
+     */
+    private void writeFailedLoad(SearchLoadMetrics load) {
+        FailedSearchLoadHeader.write(threadPool.getThreadContext(), load);
+    }
+
+    private static void reportFailedLoad(QueryLoad load, QueryLoad.Charging searchLoad, Consumer<SearchLoadMetrics> failedLoad) {
+        try {
+            TaskLoadAttribution.chargeSoFar(searchLoad, System.nanoTime());
+            SearchLoadMetrics snapshot = load.snapshot();
+            if (snapshot.equals(SearchLoadMetrics.EMPTY) == false) {
+                failedLoad.accept(snapshot);
+            }
+        } catch (Exception e) {
+            assert false : e;
+            logger.debug("failed to report the load of a failed search phase", e);
+        }
     }
 
     /**
@@ -1355,19 +1463,24 @@ public class SearchService extends AbstractLifecycleComponent implements IndexEv
     }
 
     private static void setDirectoryMetrics(SearchPhaseResult result, Supplier<DirectoryMetrics> metricsDelta, SearchContext context) {
-        result.setDirectoryMetrics(chargeAndAddSearchLoad(metricsDelta.get().merge(context.getWorkerThreadsMetrics()), context));
+        result.setDirectoryMetrics(chargeAndAddQueryMetrics(metricsDelta.get().merge(context.getWorkerThreadsMetrics()), context));
     }
 
     private static void setFetchDirectoryMetrics(SearchPhaseResult result, SearchContext context) {
         result.setDirectoryMetrics(
-            chargeAndAddSearchLoad(context.getFetchThreadsMetrics().merge(context.getWorkerThreadsMetrics()), context)
+            chargeAndAddQueryMetrics(context.getFetchThreadsMetrics().merge(context.getWorkerThreadsMetrics()), context)
         );
     }
 
     /**
-     * Adds the load of the phase to its result, after charging the running task so far.
+     * Adds the load of the phase to its result, after charging the running task so far, and the peak memory of the query
+     * on this node.
      */
-    private static DirectoryMetrics chargeAndAddSearchLoad(DirectoryMetrics metrics, SearchContext context) {
+    private static DirectoryMetrics chargeAndAddQueryMetrics(DirectoryMetrics metrics, SearchContext context) {
+        QueryScheduler.QueryPart queryPart = context.queryPart();
+        if (queryPart != null) {
+            metrics = metrics.merge(SearchMemoryMetrics.directoryMetricsOf(queryPart));
+        }
         QueryLoad.Charging searchLoad = context.searchLoad();
         if (searchLoad == null) {
             return metrics;
@@ -2168,6 +2281,8 @@ public class SearchService extends AbstractLifecycleComponent implements IndexEv
             context.searchLoad(searchLoad);
         }
 
+        context.queryPart(part);
+
         // Release the memory used for query construction once the search context is closed, before its part.
         context.addReleasable(context.getSearchExecutionContext()::releaseQueryConstructionMemory);
         context.addReleasable(part);
@@ -2393,6 +2508,26 @@ public class SearchService extends AbstractLifecycleComponent implements IndexEv
         }
         context.relocate();
         return true;
+    }
+
+    /**
+     * Renews a point in time reader as a search on it does, and rejects a reader that isn't on {@code shardId} the same way.
+     * Scroll readers are left alone, since this doesn't check their owner.
+     *
+     * @return whether it was renewed, which it isn't if it's gone or relocating
+     */
+    public boolean renewPointInTimeReader(ShardId shardId, ShardSearchContextId contextId, TimeValue keepAlive) {
+        checkKeepAliveLimit(keepAlive.millis());
+        if (activeReaders.get(contextId) instanceof PitReaderContext reader) {
+            ensureReaderContextMatchesShard(contextId, reader, shardId);
+            try (Releasable ignored = reader.markAsUsed(keepAlive.millis())) {
+                return reader.isRelocating() == false;
+            } catch (SearchContextMissingException e) {
+                // freed since the lookup
+                return false;
+            }
+        }
+        return false;
     }
 
     private boolean freeReaderContext(ShardSearchContextId contextId, String reason) {
@@ -3388,11 +3523,43 @@ public class SearchService extends AbstractLifecycleComponent implements IndexEv
     }
 
     /**
-     * Opens the coordination part of the query that {@code task} coordinates. It closes at the latest when {@code task}
-     * is removed.
+     * Opens the coordination part of the query that {@code task} coordinates. Coordinating actions open it at the
+     * start of the request, so the query is tracked through rewrite and can-match. It closes when the action
+     * listener completes, and at the latest when {@code task} is removed.
+     * <p>
+     * A query with no tracked ancestor on this node is rejected when this node already coordinates
+     * {@link #MAX_IN_FLIGHT_QUERIES}, or when memory charged through the query circuit breakers already holds
+     * {@link #MAX_IN_FLIGHT_QUERY_MEMORY} of the heap available to this node. Both default to no limit. A query under a
+     * tracked ancestor skips that check and is still counted, so the count can pass the limit.
      */
     public QueryScheduler.QueryPart coordinate(Task task) {
-        return queryScheduler.part(new TaskId(clusterService.localNode().getId(), task.getId()), task.getId());
+        String localNodeId = clusterService.localNode().getId();
+        TaskId queryId = new TaskId(localNodeId, task.getId());
+        if (hasTrackedLocalAncestor(task)) {
+            return queryScheduler.coordinate(queryId, task.getId());
+        }
+        return queryScheduler.admit(queryId, task);
+    }
+
+    /**
+     * Whether a local ancestor of {@code task} is already a query tracked on this node. Ancestors coordinated on
+     * another node do not count: their searches are new queries here.
+     */
+    private boolean hasTrackedLocalAncestor(Task task) {
+        String localNodeId = clusterService.localNode().getId();
+        TaskId parentId = task.getParentTaskId();
+        Set<Long> seen = new HashSet<>();
+        while (parentId.isSet() && localNodeId.equals(parentId.getNodeId()) && seen.add(parentId.getId())) {
+            if (queryScheduler.tracks(new TaskId(localNodeId, parentId.getId()))) {
+                return true;
+            }
+            Task parent = taskManager.getTask(parentId.getId());
+            if (parent == null) {
+                return false;
+            }
+            parentId = parent.getParentTaskId();
+        }
+        return false;
     }
 
     /**

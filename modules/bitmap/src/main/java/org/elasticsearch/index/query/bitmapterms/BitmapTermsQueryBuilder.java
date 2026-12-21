@@ -10,20 +10,28 @@
 package org.elasticsearch.index.query.bitmapterms;
 
 import org.apache.lucene.search.Query;
+import org.apache.lucene.util.SetOnce;
 import org.elasticsearch.TransportVersion;
 import org.elasticsearch.common.ParsingException;
 import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.index.mapper.MappedFieldType;
 import org.elasticsearch.index.mapper.NumberFieldMapper;
+import org.elasticsearch.index.query.DocumentLookupQueryBuilder;
 import org.elasticsearch.index.query.LeafQueryBuilder;
+import org.elasticsearch.index.query.MatchNoneQueryBuilder;
+import org.elasticsearch.index.query.QueryBuilder;
+import org.elasticsearch.index.query.QueryRewriteContext;
 import org.elasticsearch.index.query.SearchExecutionContext;
+import org.elasticsearch.indices.TermsLookup;
+import org.elasticsearch.transport.RemoteClusterAware;
 import org.elasticsearch.xcontent.XContentBuilder;
 import org.elasticsearch.xcontent.XContentParser;
 
 import java.io.IOException;
 import java.util.Base64;
 import java.util.Objects;
+import java.util.Optional;
 
 /**
  * A query that matches documents whose numeric field value is present in a RoaringBitmap,
@@ -49,52 +57,152 @@ import java.util.Objects;
  *   }
  * }
  * }</pre>
+ * Instead of an inline {@code value}, the bitmap can be read from a {@code binary} field of a document in another index with a
+ * {@code lookup}, as for the {@code terms} query:
+ * <pre>{@code
+ * {
+ *   "bitmap_terms": {
+ *     "field": "my_long_field",
+ *     "lookup": { "index": "saved-sets", "id": "set-1", "path": "members" }
+ *   }
+ * }
+ * }</pre>
+ * The lookup is resolved while the query is rewritten on the coordinating node (see {@link BitmapLookupFetch}), which replaces it
+ * with the base64 string read from the document, so data nodes only ever receive the inline form.
  */
-public class BitmapTermsQueryBuilder extends LeafQueryBuilder<BitmapTermsQueryBuilder> {
+public class BitmapTermsQueryBuilder extends LeafQueryBuilder<BitmapTermsQueryBuilder> implements DocumentLookupQueryBuilder {
 
     public static final String NAME = "bitmap_terms";
 
     static final TransportVersion BITMAP_TERMS_QUERY_ADDED = TransportVersion.fromName("bitmap_terms_query_added");
+    static final TransportVersion BITMAP_TERMS_LOOKUP = TransportVersion.fromName("bitmap_terms_lookup");
+
+    static final String VALUE_FIELD = "value";
+    static final String LOOKUP_FIELD = "lookup";
 
     private final String fieldName;
+    /** The base64-encoded bitmap, given inline. {@code null} while the bitmap is given by {@link #lookup}. */
     private final String value;
+    /** Where to read the bitmap from. {@code null} when the bitmap is given inline, or once the fetch has been registered. */
+    private final TermsLookup lookup;
+    /**
+     * A lookup whose fetch has been registered and has not been applied yet. This state is transient: it exists only on the
+     * coordinating node during rewrite and is never serialized.
+     */
+    private final PendingLookup pending;
 
     public BitmapTermsQueryBuilder(String fieldName, String value) {
+        this(fieldName, requireValue(value), null, null);
+    }
+
+    /**
+     * Creates a query that reads its bitmap from the {@code binary} field {@link TermsLookup#path()} of the document
+     * {@link TermsLookup#id()} in {@link TermsLookup#index()}.
+     */
+    public BitmapTermsQueryBuilder(String fieldName, TermsLookup lookup) {
+        this(fieldName, null, requireLookup(lookup), null);
+    }
+
+    private BitmapTermsQueryBuilder(String fieldName, PendingLookup pending) {
+        this(fieldName, null, null, Objects.requireNonNull(pending));
+    }
+
+    private BitmapTermsQueryBuilder(String fieldName, String value, TermsLookup lookup, PendingLookup pending) {
         if (fieldName == null || fieldName.isBlank()) {
             throw new IllegalArgumentException("[bitmap_terms] field name cannot be null or empty");
         }
+        assert (value != null ? 1 : 0) + (lookup != null ? 1 : 0) + (pending != null ? 1 : 0) == 1
+            : "exactly one of value, lookup and pending must be set";
+        this.fieldName = fieldName;
+        this.value = value;
+        this.lookup = lookup;
+        this.pending = pending;
+    }
+
+    private static String requireValue(String value) {
         if (value == null) {
             throw new IllegalArgumentException("[bitmap_terms] value cannot be null");
         }
-        this.fieldName = fieldName;
-        this.value = value;
+        return value;
+    }
+
+    private static TermsLookup requireLookup(TermsLookup lookup) {
+        if (lookup == null) {
+            throw new IllegalArgumentException("[bitmap_terms] lookup cannot be null");
+        }
+        return lookup;
     }
 
     public BitmapTermsQueryBuilder(StreamInput in) throws IOException {
         super(in);
         this.fieldName = in.readString();
-        this.value = in.readString();
+        if (in.getTransportVersion().supports(BITMAP_TERMS_LOOKUP)) {
+            this.value = in.readOptionalString();
+            this.lookup = in.readOptionalWriteable(TermsLookup::new);
+        } else {
+            this.value = in.readString();
+            this.lookup = null;
+        }
+        this.pending = null;
     }
 
     @Override
     protected void doWriteTo(StreamOutput out) throws IOException {
+        if (pending != null) {
+            throw new IllegalStateException("supplier must be null, can't serialize suppliers, missing a rewriteAndFetch?");
+        }
         out.writeString(fieldName);
-        out.writeString(value);
+        if (out.getTransportVersion().supports(BITMAP_TERMS_LOOKUP)) {
+            out.writeOptionalString(value);
+            out.writeOptionalWriteable(lookup);
+        } else {
+            if (lookup != null) {
+                // getMinimalSupportedVersion keeps an unresolved lookup away from such nodes; this guards against a missed check
+                throw new IllegalArgumentException(
+                    "[bitmap_terms] query with a [lookup] can't be sent to a node on transport version ["
+                        + out.getTransportVersion().toReleaseVersion()
+                        + "]"
+                );
+            }
+            out.writeString(value);
+        }
     }
 
     public String fieldName() {
         return fieldName;
     }
 
+    /**
+     * The base64-encoded bitmap, or {@code null} if this query reads its bitmap with a {@link #lookup()}.
+     */
     public String value() {
         return value;
+    }
+
+    /**
+     * Where this query reads its bitmap from, or {@code null} if the bitmap is given inline as a {@link #value()}.
+     */
+    public TermsLookup lookup() {
+        return lookup;
+    }
+
+    @Override
+    public boolean usesDocumentLookup() {
+        return lookup != null || pending != null;
     }
 
     @Override
     protected void doXContent(XContentBuilder builder, Params params) throws IOException {
         builder.startObject(NAME);
         builder.field("field", fieldName);
-        builder.field("value", value);
+        if (value != null) {
+            builder.field(VALUE_FIELD, value);
+        } else if (lookup != null) {
+            builder.startObject(LOOKUP_FIELD);
+            lookup.toXContent(builder, params);
+            builder.endObject();
+        }
+        // a pending fetch has no value to print yet
         printBoostAndQueryName(builder);
         builder.endObject();
     }
@@ -102,6 +210,7 @@ public class BitmapTermsQueryBuilder extends LeafQueryBuilder<BitmapTermsQueryBu
     public static BitmapTermsQueryBuilder fromXContent(XContentParser parser) throws IOException {
         String fieldName = null;
         String value = null;
+        TermsLookup lookup = null;
         float boost = DEFAULT_BOOST;
         String queryName = null;
 
@@ -110,10 +219,12 @@ public class BitmapTermsQueryBuilder extends LeafQueryBuilder<BitmapTermsQueryBu
         while ((token = parser.nextToken()) != XContentParser.Token.END_OBJECT) {
             if (token == XContentParser.Token.FIELD_NAME) {
                 currentFieldName = parser.currentName();
+            } else if (token == XContentParser.Token.START_OBJECT && LOOKUP_FIELD.equals(currentFieldName)) {
+                lookup = TermsLookup.parseTermsLookup(parser, NAME);
             } else if (token.isValue()) {
                 if ("field".equals(currentFieldName)) {
                     fieldName = parser.text();
-                } else if ("value".equals(currentFieldName)) {
+                } else if (VALUE_FIELD.equals(currentFieldName)) {
                     value = parser.text();
                 } else if (BOOST_FIELD.match(currentFieldName, parser.getDeprecationHandler())) {
                     boost = parser.floatValue();
@@ -135,10 +246,22 @@ public class BitmapTermsQueryBuilder extends LeafQueryBuilder<BitmapTermsQueryBu
         if (fieldName == null) {
             throw new ParsingException(parser.getTokenLocation(), "[" + NAME + "] requires a [field]");
         }
-        if (value == null) {
-            throw new ParsingException(parser.getTokenLocation(), "[" + NAME + "] requires a [value]");
+        if (value != null && lookup != null) {
+            throw new ParsingException(
+                parser.getTokenLocation(),
+                "[" + NAME + "] requires either a [" + VALUE_FIELD + "] or a [" + LOOKUP_FIELD + "], but not both"
+            );
         }
-        return new BitmapTermsQueryBuilder(fieldName, value).boost(boost).queryName(queryName);
+        if (value == null && lookup == null) {
+            throw new ParsingException(
+                parser.getTokenLocation(),
+                "[" + NAME + "] requires either a [" + VALUE_FIELD + "] or a [" + LOOKUP_FIELD + "]"
+            );
+        }
+        BitmapTermsQueryBuilder builder = value != null
+            ? new BitmapTermsQueryBuilder(fieldName, value)
+            : new BitmapTermsQueryBuilder(fieldName, lookup);
+        return builder.boost(boost).queryName(queryName);
     }
 
     @Override
@@ -147,8 +270,69 @@ public class BitmapTermsQueryBuilder extends LeafQueryBuilder<BitmapTermsQueryBu
     }
 
     @Override
+    protected QueryBuilder doRewrite(QueryRewriteContext queryRewriteContext) throws IOException {
+        if (pending != null) {
+            Optional<String> fetched = pending.fetched.get();
+            if (fetched == null) {
+                return this; // the fetch has not completed yet
+            }
+            return resolved(fetched);
+        }
+        if (lookup != null) {
+            if (RemoteClusterAware.isRemoteIndexName(lookup.index())) {
+                throw new IllegalArgumentException(
+                    "[" + NAME + "] lookup does not support remote indices, but got [" + lookup.index() + "]"
+                );
+            }
+            // shared by the whole request, whatever rewrite round its lookups are fetched in
+            BitmapLookups lookups = queryRewriteContext.getOrCreateSharedState(BitmapLookups.class, BitmapLookups::new);
+            // Every clause sends its own copy of the bitmap to the shards, so each one is charged, even when it shares the fetch.
+            Optional<String> fetchedBefore = lookups.fetched(lookup);
+            if (fetchedBefore != null) {
+                // fetched in an earlier round, such as for a retriever before the aggregations: use the same bitmap
+                fetchedBefore.ifPresent(lookups::charge);
+                return resolved(fetchedBefore);
+            }
+            PendingLookup newPending = new PendingLookup();
+            queryRewriteContext.registerUniqueAsyncAction(new BitmapLookupFetch(lookup, lookups), fetched -> {
+                fetched.ifPresent(lookups::charge);
+                newPending.fetched.set(fetched);
+            });
+            return new BitmapTermsQueryBuilder(fieldName, newPending);
+        }
+        return super.doRewrite(queryRewriteContext);
+    }
+
+    /** The query once its lookup has been fetched: the inline form, as if the request had carried the value. */
+    private QueryBuilder resolved(Optional<String> fetched) {
+        if (fetched.isEmpty()) {
+            return new MatchNoneQueryBuilder(
+                "The \"" + getName() + "\" query was rewritten to a \"match_none\" query because its lookup found no bitmap."
+            );
+        }
+        // boost and name are inherited
+        return new BitmapTermsQueryBuilder(fieldName, fetched.get());
+    }
+
+    @Override
+    protected QueryBuilder doIndexMetadataRewrite(QueryRewriteContext context) {
+        if (context.getFieldType(fieldName) == null) {
+            return new MatchNoneQueryBuilder("The \"" + getName() + "\" query is against a field that does not exist");
+        }
+        return this;
+    }
+
+    @Override
     protected Query doToQuery(SearchExecutionContext context) throws IOException {
+        if (lookup != null || pending != null) {
+            throw new UnsupportedOperationException("query must be rewritten first");
+        }
         MappedFieldType fieldType = context.getFieldType(fieldName);
+        if (fieldType == null) {
+            throw new IllegalStateException(
+                "[bitmap_terms] query on unmapped field [" + fieldName + "] must be rewritten before it is converted to a Lucene query."
+            );
+        }
         if (!(fieldType instanceof NumberFieldMapper.NumberFieldType numberFieldType)
             || (numberFieldType.numberType() != NumberFieldMapper.NumberType.INTEGER
                 && numberFieldType.numberType() != NumberFieldMapper.NumberType.LONG)
@@ -173,9 +357,9 @@ public class BitmapTermsQueryBuilder extends LeafQueryBuilder<BitmapTermsQueryBu
         // The two queries differ only in which index structure they merge against; the field's width
         // is carried by the BitmapValues.
         if (numberFieldType.isIndexedWithTerms()) {
-            return new BitmapTermsQuery(fieldName, values);
+            return new BitmapTermsQuery(numberFieldType.name(), values);
         }
-        return new BitmapBKDQuery(fieldName, values);
+        return new BitmapBKDQuery(numberFieldType.name(), values);
     }
 
     private static IntBitmap integerValues(byte[] bitmapBytes) {
@@ -213,16 +397,28 @@ public class BitmapTermsQueryBuilder extends LeafQueryBuilder<BitmapTermsQueryBu
 
     @Override
     protected int doHashCode() {
-        return Objects.hash(fieldName, value);
+        return Objects.hash(fieldName, value, lookup, pending);
     }
 
     @Override
     protected boolean doEquals(BitmapTermsQueryBuilder other) {
-        return Objects.equals(fieldName, other.fieldName) && Objects.equals(value, other.value);
+        return Objects.equals(fieldName, other.fieldName)
+            && Objects.equals(value, other.value)
+            && Objects.equals(lookup, other.lookup)
+            && Objects.equals(pending, other.pending);
+    }
+
+    /**
+     * The result a clause waits for once it has registered its fetch. Compared by identity, so a pending clause equals only itself.
+     */
+    private static final class PendingLookup {
+        /** The fetched bitmap, empty if the document or its value is missing. */
+        private final SetOnce<Optional<String>> fetched = new SetOnce<>();
     }
 
     @Override
     public TransportVersion getMinimalSupportedVersion() {
-        return BITMAP_TERMS_QUERY_ADDED;
+        // A lookup is resolved into the inline form on the coordinating node, so only an unresolved lookup needs the newer version.
+        return lookup != null ? BITMAP_TERMS_LOOKUP : BITMAP_TERMS_QUERY_ADDED;
     }
 }

@@ -243,7 +243,7 @@ public abstract class SimdJsonTestCase extends ESTestCase {
         }
 
         @Override
-        public void arrayElemDouble(double value, boolean fitsFloat) {
+        public void arrayElemDouble(double value, boolean fitsFloat, byte[] srcBuf, int srcOff, int srcLen) {
             events.add("arrayElemDouble(" + value + ",fitsFloat=" + fitsFloat + ")");
         }
 

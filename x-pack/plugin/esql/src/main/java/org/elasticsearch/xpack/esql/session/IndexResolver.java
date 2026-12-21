@@ -79,9 +79,13 @@ import java.util.function.Consumer;
 import static org.elasticsearch.xpack.esql.core.type.DataType.DATETIME;
 import static org.elasticsearch.xpack.esql.core.type.DataType.FLATTENED;
 import static org.elasticsearch.xpack.esql.core.type.DataType.KEYWORD;
+import static org.elasticsearch.xpack.esql.core.type.DataType.NESTED;
 import static org.elasticsearch.xpack.esql.core.type.DataType.OBJECT;
 import static org.elasticsearch.xpack.esql.core.type.DataType.TEXT;
 import static org.elasticsearch.xpack.esql.core.type.DataType.UNSUPPORTED;
+import static org.elasticsearch.xpack.esql.session.IndexNestedFields.dropNestedParentsOfNamesMappedOtherwise;
+import static org.elasticsearch.xpack.esql.session.IndexNestedFields.giveCollectionsTheirChildren;
+import static org.elasticsearch.xpack.esql.session.IndexNestedFields.isTopLevelNested;
 
 public class IndexResolver {
 
@@ -676,7 +680,11 @@ public class IndexResolver {
                     isAlias = true;
                     fields.put(parent, obj);
                 } else if (firstUnsupportedParent == null && obj instanceof UnsupportedEsField unsupportedParent) {
-                    firstUnsupportedParent = unsupportedParent;
+                    // Fields under a nested parent the nodes cannot use yet are fields of the parent documents, such as runtime
+                    // fields, and keep their own type: the fields of the nested documents are only in the private nested schema
+                    if (unsupportedParent.isCollection() == false) {
+                        firstUnsupportedParent = unsupportedParent;
+                    }
                 }
                 fields = obj.getProperties();
                 name = name.substring(nextDot + 1);
@@ -728,6 +736,7 @@ public class IndexResolver {
             if (rootFields.containsKey(NestedScopeField.NAMESPACE)) {
                 throw new VerificationException("field [{}] conflicts with the nested scope", NestedScopeField.NAMESPACE);
             }
+            giveCollectionsTheirChildren(rootFields, nestedNamespace.getProperties());
             rootFields.put(NestedScopeField.NAMESPACE, nestedNamespace);
         }
 
@@ -766,7 +775,7 @@ public class IndexResolver {
         return IndexResolution.valid(index, indexProperties.keySet(), failures);
     }
 
-    private record IndexFieldCapabilitiesWithSourceHash(List<IndexFieldCapabilities> fieldCapabilities, String indexMappingHash) {}
+    record IndexFieldCapabilitiesWithSourceHash(List<IndexFieldCapabilities> fieldCapabilities, String indexMappingHash) {}
 
     private record CollectedFieldCaps(
         Map<String, IndexFieldCapabilitiesWithSourceHash> fieldsCaps,
@@ -789,6 +798,7 @@ public class IndexResolver {
         Map<String, Integer> indexMappingHashToDuplicateCount = new HashMap<>();
         Map<String, IndexFieldCapabilitiesWithSourceHash> fieldsCaps = new HashMap<>();
         Map<String, Set<String>> fieldToMappedIndices = trackUnmappedFieldIndices ? new HashMap<>() : null;
+        Set<String> namesUnderNested = new HashSet<>();
 
         for (FieldCapabilitiesIndexResponse response : fieldCapsResponse.getIndexResponses()) {
             boolean isNew = indexMappingHashToDuplicateCount.compute(response.getIndexMappingHash(), (k, v) -> v == null ? 1 : v + 1) <= 1;
@@ -798,8 +808,12 @@ public class IndexResolver {
                     // ESQL builds the metadata fields if they are asked for without using the resolution.
                     continue;
                 }
-                // Nested fields are visible only through the private scope attached above, never as ordinary columns.
-                if (nestedScope && NestedScopeField.inNestedScope(fc, response.get())) {
+                // What is under a nested object is visible only through the private scope attached below. The nested object itself is
+                // an ordinary field, of the nested type, unless it is itself under a nested object.
+                if (nestedScope && isTopLevelNested(fc, response.get()) == false && NestedScopeField.inNestedScope(fc, response.get())) {
+                    if (isNew) {
+                        namesUnderNested.add(fc.name());
+                    }
                     continue;
                 }
                 if (isNew) {
@@ -829,6 +843,10 @@ public class IndexResolver {
                     fieldToMappedIndices.computeIfAbsent(name, k -> new HashSet<>()).add(indexName);
                 }
             }
+        }
+
+        if (nestedScope) {
+            dropNestedParentsOfNamesMappedOtherwise(fieldsCaps, namesUnderNested);
         }
 
         if (objectsAreNotLeaves) {
@@ -863,6 +881,11 @@ public class IndexResolver {
     private static boolean isTypeSupported(DataType type, FieldsInfo fieldsInfo) {
         if (type == FLATTENED && fieldsInfo.flattenedDataTypeEnabled() == false) {
             return false;
+        }
+        if (type == NESTED) {
+            // Only a query with a command that reads nested objects asks for them.
+            return fieldsInfo.nestedScope()
+                && type.supportedVersion().supportedOn(fieldsInfo.minTransportVersion(), fieldsInfo.currentBuildIsSnapshot());
         }
         if (type.supportedVersion().supportedOn(fieldsInfo.minTransportVersion(), fieldsInfo.currentBuildIsSnapshot())) {
             return true;
@@ -915,7 +938,9 @@ public class IndexResolver {
                 }
             }
             for (IndexFieldCapabilities fc : rest) {
-                if (type != EsqlDataTypeRegistry.INSTANCE.fromEs(fc.type(), fc.metricType())) {
+                // A nested parent that the nodes cannot use yet is unsupported in every mapping, not a conflict between them.
+                boolean unsupportedNestedParent = type == UNSUPPORTED && isNested(first) && isNested(fc);
+                if (type != EsqlDataTypeRegistry.INSTANCE.fromEs(fc.type(), fc.metricType()) && unsupportedNestedParent == false) {
                     return conflictingTypes(name, fullName, fieldsInfo, indexDedupCache, timeSeriesFieldType, inNestedScope);
                 }
             }
@@ -1058,6 +1083,8 @@ public class IndexResolver {
             // OBJECT fields are containers for subfields, not leaf fields that get queried directly.
             // Wrapping them would break downstream code that doesn't expect OBJECT as a data type in InvalidMappedField.
             case OBJECT -> field;
+            // A nested collection column holds no value that could be loaded from _source.
+            case NESTED -> field;
             case KEYWORD -> new PotentiallyUnmappedKeywordEsField(name);
             default -> {
                 if (field instanceof TypeConflictedField) {
@@ -1136,9 +1163,12 @@ public class IndexResolver {
         return null;
     }
 
-    /** Whether the field holds the names below it: an object, a passthrough object included, or a field that holds them as keys. */
+    /**
+     * Whether the field holds the names below it: an object, a passthrough object included, a nested object, or a field that holds
+     * them as keys.
+     */
     private static boolean holdsNamesBelow(IndexFieldCapabilities fc) {
-        return isObject(fc) || holdsKeys(fc);
+        return isObject(fc) || isNested(fc) || holdsKeys(fc);
     }
 
     /** Whether the field holds the names below it as keys, as a {@code flattened} field does. */
@@ -1163,6 +1193,7 @@ public class IndexResolver {
             TextFieldMapper.Defaults.POSITION_INCREMENT_GAP,
             false,
             // A flattened key can hold many values, so there is no single-value guarantee.
+            false,
             false
         );
     }
@@ -1176,7 +1207,7 @@ public class IndexResolver {
         return ObjectMapper.CONTENT_TYPE.equals(fc.type());
     }
 
-    private static boolean isNested(IndexFieldCapabilities fc) {
+    static boolean isNested(IndexFieldCapabilities fc) {
         return "nested".equals(fc.type());
     }
 

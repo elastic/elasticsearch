@@ -258,7 +258,13 @@ class PromqlExpressionBuilder extends PromqlIdentifierBuilder {
         };
 
         Duration d = switch (o) {
-            case Duration duration -> duration;
+            case Duration duration -> {
+                // a range or resolution must be longer than zero; an offset may be zero, as in Prometheus
+                if (positive && duration.isPositive() == false) {
+                    throw new ParsingException(source(ctx), "Invalid time duration [{}], zero value specified", source(ctx).text());
+                }
+                yield duration;
+            }
             // A number is a duration in seconds - a float literal, or a duration literal spelled with units, which the
             // expression grammar already reads as its number of seconds; truncated to the millisecond, like Prometheus.
             case Number num -> {
@@ -468,11 +474,9 @@ class PromqlExpressionBuilder extends PromqlIdentifierBuilder {
         return param.value().toString();
     }
 
+    /** A duration literal such as {@code 5m}; zero is valid here, as an offset, and rejected where a range needs more. */
     private static Duration parseTimeValue(Source source, String text) {
         Duration duration = PromqlParserUtils.parseDuration(source, text);
-        if (duration.isZero()) {
-            throw new ParsingException(source, "Invalid time duration [{}], zero value specified", text);
-        }
         validateDurationRange(source, duration);
         return duration;
     }

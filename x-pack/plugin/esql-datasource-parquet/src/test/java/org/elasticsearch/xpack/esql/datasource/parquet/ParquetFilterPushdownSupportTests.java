@@ -8,6 +8,14 @@
 package org.elasticsearch.xpack.esql.datasource.parquet;
 
 import org.apache.lucene.util.BytesRef;
+import org.apache.parquet.filter2.predicate.FilterApi;
+import org.apache.parquet.filter2.predicate.FilterPredicate;
+import org.apache.parquet.filter2.predicate.Operators;
+import org.apache.parquet.io.api.Binary;
+import org.apache.parquet.schema.LogicalTypeAnnotation;
+import org.apache.parquet.schema.MessageType;
+import org.apache.parquet.schema.PrimitiveType;
+import org.apache.parquet.schema.Types;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
@@ -16,13 +24,16 @@ import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.expression.predicate.regex.WildcardPattern;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.core.util.StringUtils;
 import org.elasticsearch.xpack.esql.datasources.pushdown.PushdownLiteralConversion;
 import org.elasticsearch.xpack.esql.datasources.spi.FilterPushdownSupport;
+import org.elasticsearch.xpack.esql.expression.function.scalar.ip.CIDRMatch;
 import org.elasticsearch.xpack.esql.expression.function.scalar.multivalue.MvContains;
 import org.elasticsearch.xpack.esql.expression.function.scalar.multivalue.MvGreater;
 import org.elasticsearch.xpack.esql.expression.function.scalar.multivalue.MvInRange;
 import org.elasticsearch.xpack.esql.expression.function.scalar.multivalue.MvIntersects;
 import org.elasticsearch.xpack.esql.expression.function.scalar.multivalue.MvLess;
+import org.elasticsearch.xpack.esql.expression.function.scalar.string.Concat;
 import org.elasticsearch.xpack.esql.expression.function.scalar.string.Contains;
 import org.elasticsearch.xpack.esql.expression.function.scalar.string.EndsWith;
 import org.elasticsearch.xpack.esql.expression.function.scalar.string.StartsWith;
@@ -44,6 +55,7 @@ import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.Not
 
 import java.time.ZoneOffset;
 import java.util.List;
+import java.util.Set;
 
 import static org.hamcrest.Matchers.instanceOf;
 
@@ -61,7 +73,7 @@ public class ParquetFilterPushdownSupportTests extends ESTestCase {
 
         assertTrue(result.hasPushedFilter());
         assertThat(result.pushedFilter(), instanceOf(ParquetPushedExpressions.class));
-        assertEquals(1, result.remainder().size());
+        assertTrue(result.remainder().isEmpty());
     }
 
     public void testEqualsLongPushed() {
@@ -71,7 +83,7 @@ public class ParquetFilterPushdownSupportTests extends ESTestCase {
         FilterPushdownSupport.PushdownResult result = support.pushFilters(List.of(filter));
 
         assertTrue(result.hasPushedFilter());
-        assertEquals(1, result.remainder().size());
+        assertTrue(result.remainder().isEmpty());
     }
 
     public void testEqualsDoublePushed() {
@@ -119,7 +131,7 @@ public class ParquetFilterPushdownSupportTests extends ESTestCase {
         FilterPushdownSupport.PushdownResult result = support.pushFilters(List.of(filter));
 
         assertTrue(result.hasPushedFilter());
-        assertEquals(1, result.remainder().size());
+        assertTrue(result.remainder().isEmpty());
     }
 
     public void testNotEqualsLongPushed() {
@@ -275,7 +287,7 @@ public class ParquetFilterPushdownSupportTests extends ESTestCase {
         FilterPushdownSupport.PushdownResult result = support.pushFilters(List.of(filter));
 
         assertTrue(result.hasPushedFilter());
-        assertEquals(1, result.remainder().size());
+        assertTrue(result.remainder().isEmpty());
     }
 
     public void testLessThanPushed() {
@@ -314,7 +326,7 @@ public class ParquetFilterPushdownSupportTests extends ESTestCase {
         FilterPushdownSupport.PushdownResult result = support.pushFilters(List.of(filter));
 
         assertTrue(result.hasPushedFilter());
-        assertEquals(1, result.remainder().size());
+        assertTrue(result.remainder().isEmpty());
     }
 
     public void testInListIntegerPushed() {
@@ -338,7 +350,7 @@ public class ParquetFilterPushdownSupportTests extends ESTestCase {
         FilterPushdownSupport.PushdownResult result = support.pushFilters(List.of(filter));
 
         assertTrue(result.hasPushedFilter());
-        assertEquals(1, result.remainder().size());
+        assertTrue(result.remainder().isEmpty());
     }
 
     public void testAndPartialPushdown() {
@@ -402,7 +414,7 @@ public class ParquetFilterPushdownSupportTests extends ESTestCase {
         FilterPushdownSupport.PushdownResult result = support.pushFilters(List.of(filter));
 
         assertTrue(result.hasPushedFilter());
-        assertEquals(1, result.remainder().size());
+        assertTrue(result.remainder().isEmpty());
     }
 
     public void testNotWithUnsupportedInnerNotPushed() {
@@ -425,7 +437,7 @@ public class ParquetFilterPushdownSupportTests extends ESTestCase {
 
         assertTrue(result.hasPushedFilter());
         assertThat(result.pushedFilter(), instanceOf(ParquetPushedExpressions.class));
-        assertEquals(1, result.remainder().size());
+        assertTrue(result.remainder().isEmpty());
     }
 
     public void testDatetimeRangePushed() {
@@ -475,7 +487,7 @@ public class ParquetFilterPushdownSupportTests extends ESTestCase {
         FilterPushdownSupport.PushdownResult result = support.pushFilters(List.of(filter));
 
         assertTrue(result.hasPushedFilter());
-        assertEquals(1, result.remainder().size());
+        assertTrue(result.remainder().isEmpty());
     }
 
     public void testDatetimeOrIntegerBothPushed() {
@@ -500,11 +512,13 @@ public class ParquetFilterPushdownSupportTests extends ESTestCase {
         Expression eq = new Equals(Source.EMPTY, name, keywordLit("alice"), null);
         Expression gt = new GreaterThan(Source.EMPTY, salary, longLit(50000L), null);
         Expression tsFilter = new Equals(Source.EMPTY, ts, datetimeLit(1234567890L), null);
+        Expression range = new Range(Source.EMPTY, salary, longLit(0L), true, longLit(100000L), true, ZoneOffset.UTC);
 
-        FilterPushdownSupport.PushdownResult result = support.pushFilters(List.of(eq, gt, tsFilter));
+        FilterPushdownSupport.PushdownResult result = support.pushFilters(List.of(eq, gt, tsFilter, range));
 
         assertTrue(result.hasPushedFilter());
-        assertEquals(3, result.remainder().size());
+        assertEquals(4, result.pushedExpressions().size());
+        assertEquals(List.of(range), result.remainder());
     }
 
     public void testMultiplePredicatesCombined() {
@@ -517,7 +531,7 @@ public class ParquetFilterPushdownSupportTests extends ESTestCase {
         FilterPushdownSupport.PushdownResult result = support.pushFilters(List.of(eq, gt));
 
         assertTrue(result.hasPushedFilter());
-        assertEquals(2, result.remainder().size());
+        assertTrue(result.remainder().isEmpty());
     }
 
     public void testNoTranslatableExpressions() {
@@ -534,9 +548,11 @@ public class ParquetFilterPushdownSupportTests extends ESTestCase {
 
     public void testCanPushReturnsRecheckForSupported() {
         Attribute col = attr("salary", DataType.INTEGER);
-        Expression filter = new Equals(Source.EMPTY, col, intLit(50000), null);
+        Expression eq = new Equals(Source.EMPTY, col, intLit(50000), null);
+        Expression range = new Range(Source.EMPTY, col, intLit(0), true, intLit(50000), true, ZoneOffset.UTC);
 
-        assertEquals(FilterPushdownSupport.Pushability.RECHECK, support.canPush(filter));
+        assertEquals(FilterPushdownSupport.Pushability.YES, support.canPush(eq));
+        assertEquals(FilterPushdownSupport.Pushability.RECHECK, support.canPush(range));
     }
 
     public void testCanPushReturnsNoForUnsupported() {
@@ -687,7 +703,14 @@ public class ParquetFilterPushdownSupportTests extends ESTestCase {
         FilterPushdownSupport.PushdownResult result = support.pushFilters(List.of(filter));
 
         assertTrue(result.hasPushedFilter());
-        assertEquals(1, result.remainder().size());
+        assertEquals(FilterPushdownSupport.Pushability.YES, support.canPush(filter));
+        assertTrue(result.remainder().isEmpty());
+
+        Attribute status = attr("status", DataType.UNSIGNED_LONG);
+        Expression ulEq = new Equals(Source.EMPTY, status, new Literal(Source.EMPTY, 200L, DataType.UNSIGNED_LONG), null);
+        FilterPushdownSupport.PushdownResult recheckResult = support.pushFilters(List.of(new And(Source.EMPTY, sw, ulEq)));
+        assertTrue(recheckResult.hasPushedFilter());
+        assertEquals(1, recheckResult.remainder().size());
     }
 
     public void testStartsWithInOr() {
@@ -757,62 +780,50 @@ public class ParquetFilterPushdownSupportTests extends ESTestCase {
     public void testWildcardLikeCombinedWithEqualsKeepsEqualsInRemainder() {
         Attribute url = attr("url", DataType.KEYWORD);
         Attribute searchPhrase = attr("searchPhrase", DataType.KEYWORD);
+        Attribute status = attr("status", DataType.UNSIGNED_LONG);
         Expression like = new WildcardLike(Source.EMPTY, url, new WildcardPattern("*google*"));
         Expression neq = new NotEquals(Source.EMPTY, searchPhrase, keywordLit(""), null);
-        // A single AND conjunct with one YES (LIKE) and one RECHECK (!=) leaf — pushed as a
-        // whole because the RECHECK leaf forces the safer side to win for the combined expr.
-        Expression filter = new And(Source.EMPTY, like, neq);
+        // Both LIKE and != on KEYWORD are YES, so And(like, neq) pushes as YES with empty remainder.
+        Expression yesAnd = new And(Source.EMPTY, like, neq);
+        FilterPushdownSupport.PushdownResult yesResult = support.pushFilters(List.of(yesAnd));
+        assertTrue(yesResult.hasPushedFilter());
+        assertTrue(yesResult.remainder().isEmpty());
 
-        FilterPushdownSupport.PushdownResult result = support.pushFilters(List.of(filter));
-
-        assertTrue(result.hasPushedFilter());
-        // Mixed AND keeps the conjunct in remainder so FilterExec re-applies the != per-row.
-        // Promoting it to YES would silently drop the != bit semantics (the bitmask path's
-        // Not handling for binary comparisons does not encode TVL).
-        assertEquals(1, result.remainder().size());
+        // A single AND conjunct with one YES (LIKE) and one RECHECK (UNSIGNED_LONG ==) leaf stays RECHECK.
+        Expression ulEq = new Equals(Source.EMPTY, status, new Literal(Source.EMPTY, 200L, DataType.UNSIGNED_LONG), null);
+        Expression mixedAnd = new And(Source.EMPTY, like, ulEq);
+        FilterPushdownSupport.PushdownResult mixedResult = support.pushFilters(List.of(mixedAnd));
+        assertTrue(mixedResult.hasPushedFilter());
+        assertEquals(1, mixedResult.remainder().size());
     }
 
     /**
      * Regression test for the trivially-passes shortcut leak (companion of
      * {@code OptimizedFilteredReaderTests.testPushedExpressionsLikeWithStatsTrivialEqDoesNotLeak}).
      *
-     * <p>The realistic input that {@code PushFiltersToSource} produces from a query like
-     * {@code WHERE url LIKE "*google*" AND status = 200} is the decomposed
-     * {@code [LIKE, status = 200]} list, NOT a single AND-wrapped expression (see
-     * {@link #testWildcardLikeCombinedWithEqualsKeepsEqualsInRemainder} for the AND-wrapped
-     * shape, which behaves differently because mixed-AND pushability falls back to RECHECK).
-     *
-     * <p>This shape is the one that triggered the trivially-passes shortcut leak: LIKE pushes
-     * as YES (no FilterExec safety net) and is silently absent from the parquet
-     * {@link org.apache.parquet.filter2.predicate.FilterPredicate} translation; status = 200
-     * pushes as RECHECK and IS in the FilterPredicate; for any row group whose stats prove
-     * status = 200 the shortcut would bypass late-mat entirely, leaking rows that don't match
-     * the LIKE. This test asserts the planner-side classification that the integration test
-     * relies on (LIKE → YES → not in remainder; status = 200 → RECHECK → in remainder).
-     *
-     * <p>DO NOT change this assertion without auditing every path that consumes
-     * {@code ParquetPushedExpressions} — the trivially-passes shortcut in
-     * {@code OptimizedParquetColumnIterator} relies on {@code hasYesConjunctOutsideFilterPredicate}
-     * being able to detect this exact split.
+     * <p>Exercises decomposed {@code [YES, RECHECK]} conjuncts handed to {@code pushFilters}:
+     * {@code LIKE} pushes as {@code YES} (dropped from {@code FilterExec}), while a {@code RECHECK}
+     * conjunct ({@code status} as {@code UNSIGNED_LONG} or {@code Range}) remains in
+     * {@code FilterExec}. For any row group whose stats prove the {@code RECHECK} predicate, the
+     * shortcut in {@code OptimizedParquetColumnIterator} must still run late-mat for the
+     * {@code YES} conjunct because nothing else will.
      */
     public void testWildcardLikeAsSeparateConjunctWithEqualsRecheckedOnly() {
         Attribute url = attr("url", DataType.KEYWORD);
         Attribute status = attr("status", DataType.LONG);
+        Attribute statusUl = attr("status_ul", DataType.UNSIGNED_LONG);
         Expression like = new WildcardLike(Source.EMPTY, url, new WildcardPattern("*google*"));
         Expression statusEq = new Equals(Source.EMPTY, status, longLit(200L), null);
+        Expression statusUlEq = new Equals(Source.EMPTY, statusUl, new Literal(Source.EMPTY, 200L, DataType.UNSIGNED_LONG), null);
 
         // splitAnd in PushFiltersToSource hands us the decomposed conjuncts independently.
-        FilterPushdownSupport.PushdownResult result = support.pushFilters(List.of(like, statusEq));
+        FilterPushdownSupport.PushdownResult result = support.pushFilters(List.of(like, statusEq, statusUlEq));
 
         assertTrue(result.hasPushedFilter());
         assertEquals(FilterPushdownSupport.Pushability.YES, support.canPush(like));
-        assertEquals(FilterPushdownSupport.Pushability.RECHECK, support.canPush(statusEq));
-        // The remainder must contain ONLY status = 200 — the LIKE has been dropped from
-        // FilterExec because it pushes as YES. The trivially-passes guard in the reader has to
-        // keep that promise: late-mat MUST run for the LIKE because nothing else will.
-        assertEquals("LIKE must be dropped from remainder; only status = 200 RECHECK remains", 1, result.remainder().size());
-        assertTrue("remainder must be the status = 200 conjunct", result.remainder().contains(statusEq));
-        assertFalse("remainder must not contain the LIKE conjunct", result.remainder().contains(like));
+        assertEquals(FilterPushdownSupport.Pushability.YES, support.canPush(statusEq));
+        assertEquals(FilterPushdownSupport.Pushability.RECHECK, support.canPush(statusUlEq));
+        assertEquals("Only RECHECK conjunct remains in remainder", List.of(statusUlEq), result.remainder());
     }
 
     public void testWildcardLikeAndWildcardLikePushedAsYes() {
@@ -937,17 +948,17 @@ public class ParquetFilterPushdownSupportTests extends ESTestCase {
 
     public void testContainsAndEqualsAsSeparateConjuncts() {
         Attribute url = attr("url", DataType.KEYWORD);
-        Attribute status = attr("status", DataType.LONG);
+        Attribute status = attr("status", DataType.UNSIGNED_LONG);
         Expression c = new Contains(Source.EMPTY, url, keywordLit("google"));
-        Expression statusEq = new Equals(Source.EMPTY, status, longLit(200L), null);
+        Expression statusEq = new Equals(Source.EMPTY, status, new Literal(Source.EMPTY, 200L, DataType.UNSIGNED_LONG), null);
 
         FilterPushdownSupport.PushdownResult result = support.pushFilters(List.of(c, statusEq));
 
         assertTrue(result.hasPushedFilter());
         assertEquals(FilterPushdownSupport.Pushability.YES, support.canPush(c));
         assertEquals(FilterPushdownSupport.Pushability.RECHECK, support.canPush(statusEq));
-        assertEquals("Contains must be dropped from remainder; only status = 200 RECHECK remains", 1, result.remainder().size());
-        assertTrue("remainder must be the status = 200 conjunct", result.remainder().contains(statusEq));
+        assertEquals("Contains must be dropped from remainder; only RECHECK remains", 1, result.remainder().size());
+        assertTrue("remainder must be the RECHECK conjunct", result.remainder().contains(statusEq));
         assertFalse("remainder must not contain the Contains conjunct", result.remainder().contains(c));
     }
 
@@ -1023,17 +1034,17 @@ public class ParquetFilterPushdownSupportTests extends ESTestCase {
 
     public void testEndsWithAndEqualsAsSeparateConjuncts() {
         Attribute path = attr("path", DataType.KEYWORD);
-        Attribute status = attr("status", DataType.LONG);
+        Attribute status = attr("status", DataType.UNSIGNED_LONG);
         Expression ew = new EndsWith(Source.EMPTY, path, keywordLit(".log"));
-        Expression statusEq = new Equals(Source.EMPTY, status, longLit(200L), null);
+        Expression statusEq = new Equals(Source.EMPTY, status, new Literal(Source.EMPTY, 200L, DataType.UNSIGNED_LONG), null);
 
         FilterPushdownSupport.PushdownResult result = support.pushFilters(List.of(ew, statusEq));
 
         assertTrue(result.hasPushedFilter());
         assertEquals(FilterPushdownSupport.Pushability.YES, support.canPush(ew));
         assertEquals(FilterPushdownSupport.Pushability.RECHECK, support.canPush(statusEq));
-        assertEquals("EndsWith must be dropped from remainder; only status = 200 RECHECK remains", 1, result.remainder().size());
-        assertTrue("remainder must be the status = 200 conjunct", result.remainder().contains(statusEq));
+        assertEquals("EndsWith must be dropped from remainder; only RECHECK remains", 1, result.remainder().size());
+        assertTrue("remainder must be the RECHECK conjunct", result.remainder().contains(statusEq));
         assertFalse("remainder must not contain the EndsWith conjunct", result.remainder().contains(ew));
     }
 
@@ -1096,34 +1107,36 @@ public class ParquetFilterPushdownSupportTests extends ESTestCase {
         assertEquals(FilterPushdownSupport.Pushability.RECHECK, support.canPush(and));
     }
 
-    public void testMixedDateComparisonConvertsToRecheck() {
+    public void testMixedDateComparisonConvertsToYes() {
         Attribute nanos = attr("ts", DataType.DATE_NANOS);
         assertEquals(
-            FilterPushdownSupport.Pushability.RECHECK,
+            FilterPushdownSupport.Pushability.YES,
             support.canPush(new Equals(Source.EMPTY, nanos, datetimeLit(1_700_000_000_000L), null))
         );
         assertEquals(
-            FilterPushdownSupport.Pushability.RECHECK,
+            FilterPushdownSupport.Pushability.YES,
             support.canPush(new Equals(Source.EMPTY, attr("ts", DataType.DATETIME), dateNanosLit(1_700_000_000_000_000_000L), null))
         );
     }
 
-    public void testMixedDateInConvertsToRecheck() {
+    public void testMixedDateInConvertsToYes() {
         Attribute nanos = attr("ts", DataType.DATE_NANOS);
         Expression filter = new In(Source.EMPTY, nanos, List.of(datetimeLit(1_000L), datetimeLit(2_000L)));
-        assertEquals(FilterPushdownSupport.Pushability.RECHECK, support.canPush(filter));
+        assertEquals(FilterPushdownSupport.Pushability.YES, support.canPush(filter));
         Expression reverse = new In(
             Source.EMPTY,
             attr("ts", DataType.DATETIME),
             List.of(dateNanosLit(1_000_000_000L), dateNanosLit(2_000_000_000L))
         );
-        assertEquals(FilterPushdownSupport.Pushability.RECHECK, support.canPush(reverse));
+        assertEquals(FilterPushdownSupport.Pushability.YES, support.canPush(reverse));
     }
 
-    public void testMixedDateRangeConvertsToRecheck() {
+    public void testMixedDateRangeConvertsToYes() {
         Attribute nanos = attr("ts", DataType.DATE_NANOS);
         Expression filter = new Range(Source.EMPTY, nanos, datetimeLit(1_000L), true, datetimeLit(2_000L), true, ZoneOffset.UTC);
-        assertEquals(FilterPushdownSupport.Pushability.RECHECK, support.canPush(filter));
+        // Mixed-bound Range rewrites to And(>=, <=) of column-typed scalar comparisons -> YES.
+        assertEquals(FilterPushdownSupport.Pushability.YES, support.canPush(filter));
+        assertEquals(FilterPushdownSupport.Pushability.RECHECK, support.canPush(new Not(Source.EMPTY, filter)));
         Attribute date = attr("ts", DataType.DATETIME);
         Expression reverse = new Range(
             Source.EMPTY,
@@ -1134,31 +1147,30 @@ public class ParquetFilterPushdownSupportTests extends ESTestCase {
             true,
             ZoneOffset.UTC
         );
-        assertEquals(FilterPushdownSupport.Pushability.RECHECK, support.canPush(reverse));
+        assertEquals(FilterPushdownSupport.Pushability.YES, support.canPush(reverse));
     }
 
-    public void testMixedNumericComparisonInAndRangeConvertsToRecheck() {
+    public void testMixedNumericComparisonInAndRangeConvertToYes() {
         Attribute id = attr("id", DataType.INTEGER);
-        assertEquals(FilterPushdownSupport.Pushability.RECHECK, support.canPush(new LessThan(Source.EMPTY, id, doubleLit(5.5), null)));
-        // IN (5.5) alone is a domain contradiction (i < MIN) — still pushable as RECHECK.
-        assertEquals(FilterPushdownSupport.Pushability.RECHECK, support.canPush(new In(Source.EMPTY, id, List.of(doubleLit(5.5)))));
-        assertEquals(
-            FilterPushdownSupport.Pushability.RECHECK,
-            support.canPush(new Range(Source.EMPTY, id, intLit(0), true, doubleLit(5.5), true, ZoneOffset.UTC))
-        );
+        assertEquals(FilterPushdownSupport.Pushability.YES, support.canPush(new LessThan(Source.EMPTY, id, doubleLit(5.5), null)));
+        // IN (5.5) alone is a domain contradiction (i < MIN) — TVL-exact as YES.
+        assertEquals(FilterPushdownSupport.Pushability.YES, support.canPush(new In(Source.EMPTY, id, List.of(doubleLit(5.5)))));
+        Expression mixedRange = new Range(Source.EMPTY, id, intLit(0), true, doubleLit(5.5), true, ZoneOffset.UTC);
+        assertEquals(FilterPushdownSupport.Pushability.YES, support.canPush(mixedRange));
+        assertEquals(FilterPushdownSupport.Pushability.RECHECK, support.canPush(new Not(Source.EMPTY, mixedRange)));
     }
 
-    public void testMatchingTemporalAndNumericStillRecheck() {
+    public void testMatchingTemporalAndNumericPushability() {
         assertEquals(
-            FilterPushdownSupport.Pushability.RECHECK,
+            FilterPushdownSupport.Pushability.YES,
             support.canPush(new Equals(Source.EMPTY, attr("ts", DataType.DATETIME), datetimeLit(1_700_000_000_000L), null))
         );
         assertEquals(
-            FilterPushdownSupport.Pushability.RECHECK,
+            FilterPushdownSupport.Pushability.YES,
             support.canPush(new Equals(Source.EMPTY, attr("ts", DataType.DATE_NANOS), dateNanosLit(1_700_000_000_000_000_000L), null))
         );
         assertEquals(
-            FilterPushdownSupport.Pushability.RECHECK,
+            FilterPushdownSupport.Pushability.YES,
             support.canPush(new Equals(Source.EMPTY, attr("id", DataType.INTEGER), intLit(42), null))
         );
         assertEquals(FilterPushdownSupport.Pushability.RECHECK, support.canPush(new IsNull(Source.EMPTY, attr("ts", DataType.DATE_NANOS))));
@@ -1212,20 +1224,30 @@ public class ParquetFilterPushdownSupportTests extends ESTestCase {
     public void testMixedRecheckRemainderKeepsOriginalExpression() {
         Attribute id = attr("id", DataType.INTEGER);
         Expression mixed = new LessThan(Source.EMPTY, id, doubleLit(5.5), null);
-        FilterPushdownSupport.PushdownResult result = support.pushFilters(List.of(mixed));
-        assertTrue(result.hasPushedFilter());
-        assertTrue("RECHECK remainder must keep the original mixed predicate", result.remainder().contains(mixed));
-        assertThat(result.pushedExpressions().getFirst(), instanceOf(LessThanOrEqual.class));
+        FilterPushdownSupport.PushdownResult yesResult = support.pushFilters(List.of(mixed));
+        assertTrue(yesResult.hasPushedFilter());
+        assertTrue("YES mixed comparison drops FilterExec remainder", yesResult.remainder().isEmpty());
+        assertThat(yesResult.pushedExpressions().getFirst(), instanceOf(LessThanOrEqual.class));
+
+        // Not(mixedRange) rewrites to Not(And(>=, <=)), which stays RECHECK and keeps the original expression.
+        Expression notMixedRange = new Not(
+            Source.EMPTY,
+            new Range(Source.EMPTY, id, intLit(0), true, doubleLit(5.5), true, ZoneOffset.UTC)
+        );
+        FilterPushdownSupport.PushdownResult recheckResult = support.pushFilters(List.of(notMixedRange));
+        assertTrue(recheckResult.hasPushedFilter());
+        assertTrue("RECHECK remainder must keep the original mixed predicate", recheckResult.remainder().contains(notMixedRange));
+        assertThat(recheckResult.pushedExpressions().getFirst(), instanceOf(Not.class));
     }
 
     /**
-     * Pins the pushability contract {@code PushStatsToExternalSource.hasScanOnlyPushedPredicates}
-     * relies on: after {@link FilterPushdownSupport#pushFilters}, comparison / {@code IN} /
-     * {@code Range} (including mixed rewritten bounds) are
-     * {@link FilterPushdownSupport.Pushability#RECHECK} with a non-empty remainder, while
-     * {@link WildcardLike} is {@link FilterPushdownSupport.Pushability#YES} with an empty remainder.
-     * The fold-rule unit tests use a stub that mirrors this; this method ties that stub to the real
-     * reader.
+     * Pins the pushability contract {@code PushStatsToExternalSource.resolveExtraYesPushedPredicates}
+     * relies on: after {@link FilterPushdownSupport#pushFilters}, scalar comparison / null-free
+     * {@code IN} (including mixed rewritten bounds) and {@link WildcardLike} are
+     * {@link FilterPushdownSupport.Pushability#YES} with an empty remainder and rewritten pushed
+     * expressions, while {@code Range} and {@code Not(mixedRange)} are
+     * {@link FilterPushdownSupport.Pushability#RECHECK} with the original in remainder and covered
+     * by {@code rewrite(remainder)}.
      */
     public void testPushFiltersOutputMatchesStatsFoldGateAssumptions() {
         Attribute id = attr("id", DataType.INTEGER);
@@ -1233,16 +1255,31 @@ public class ParquetFilterPushdownSupportTests extends ESTestCase {
 
         Expression comparison = new GreaterThan(Source.EMPTY, id, intLit(20), null);
         Expression in = new In(Source.EMPTY, id, List.of(intLit(1), intLit(2)));
-        Expression range = new Range(Source.EMPTY, id, intLit(0), true, intLit(10), true, ZoneOffset.UTC);
         Expression mixed = new LessThan(Source.EMPTY, id, doubleLit(5.5), null);
         Expression like = new WildcardLike(Source.EMPTY, name, new WildcardPattern("A*"));
+        Expression range = new Range(Source.EMPTY, id, intLit(0), true, intLit(10), true, ZoneOffset.UTC);
+        Expression notMixedRange = new Not(
+            Source.EMPTY,
+            new Range(Source.EMPTY, id, intLit(0), true, doubleLit(5.5), true, ZoneOffset.UTC)
+        );
 
-        for (Expression filter : List.of(comparison, in, range, mixed)) {
+        for (Expression filter : List.of(comparison, in, mixed, like)) {
+            FilterPushdownSupport.PushdownResult result = support.pushFilters(List.of(filter));
+            assertTrue(filter + " should push", result.hasPushedFilter());
+            assertTrue(filter + " YES must drop FilterExec remainder", result.remainder().isEmpty());
+            for (Expression pushed : result.pushedExpressions()) {
+                assertEquals(FilterPushdownSupport.Pushability.YES, support.canPush(pushed));
+            }
+        }
+        assertEquals(
+            List.of(new LessThanOrEqual(Source.EMPTY, id, intLit(5), null)),
+            support.pushFilters(List.of(mixed)).pushedExpressions()
+        );
+
+        for (Expression filter : List.of(range, notMixedRange)) {
             FilterPushdownSupport.PushdownResult result = support.pushFilters(List.of(filter));
             assertTrue(filter + " should push", result.hasPushedFilter());
             assertEquals(filter + " RECHECK must keep the original predicate in FilterExec", List.of(filter), result.remainder());
-            // Mirror PushStatsToExternalSource.hasScanOnlyPushedPredicates coverage: every pushed
-            // expression must appear in splitAnd(rewrite(FilterExec remainder)).
             List<Expression> coveredByRemainder = Predicates.splitAnd(
                 PushdownLiteralConversion.rewrite(Predicates.combineAnd(result.remainder()))
             );
@@ -1262,13 +1299,6 @@ public class ParquetFilterPushdownSupportTests extends ESTestCase {
                 );
             }
         }
-
-        FilterPushdownSupport.PushdownResult likeResult = support.pushFilters(List.of(like));
-        assertTrue(likeResult.hasPushedFilter());
-        assertTrue("YES LIKE must drop FilterExec remainder", likeResult.remainder().isEmpty());
-        for (Expression pushed : likeResult.pushedExpressions()) {
-            assertEquals(FilterPushdownSupport.Pushability.YES, support.canPush(pushed));
-        }
     }
 
     public void testColumnColumnDateAndIntegerStillPushesInteger() {
@@ -1282,7 +1312,7 @@ public class ParquetFilterPushdownSupportTests extends ESTestCase {
         assertTrue(result.pushedExpressions().contains(intEq));
         assertFalse(result.pushedExpressions().contains(colCol));
         assertTrue(result.remainder().contains(colCol));
-        assertTrue(result.remainder().contains(intEq));
+        assertFalse(result.remainder().contains(intEq));
     }
 
     // --- multivalue comparison functions ---
@@ -1390,6 +1420,359 @@ public class ParquetFilterPushdownSupportTests extends ESTestCase {
         );
     }
 
+    // --- IP pushdown (late materialization RECHECK; Range / mv_in_range declined) ---
+
+    public void testIpPredicatesPushedAsRecheckAndRangesDeclined() {
+        Attribute ipCol = attr("src_ip", DataType.IP);
+        Attribute kwCol = attr("tag", DataType.KEYWORD);
+        Literal ip1 = ipLit("10.0.0.1");
+        Literal ip2 = ipLit("10.0.0.2");
+
+        List<Expression> recheckExprs = List.of(
+            new Equals(Source.EMPTY, ipCol, ip1, null),
+            new NotEquals(Source.EMPTY, ipCol, ip1, null),
+            new In(Source.EMPTY, ipCol, List.of(ip1, ip2)),
+            new GreaterThan(Source.EMPTY, ipCol, ip1, null),
+            new LessThanOrEqual(Source.EMPTY, ipCol, ip2, null),
+            new IsNull(Source.EMPTY, ipCol),
+            new IsNotNull(Source.EMPTY, ipCol),
+            new Or(Source.EMPTY, new Equals(Source.EMPTY, ipCol, ip1, null), new Equals(Source.EMPTY, kwCol, keywordLit("a"), null)),
+            new Not(Source.EMPTY, new Equals(Source.EMPTY, ipCol, ip1, null)),
+            new Not(Source.EMPTY, new In(Source.EMPTY, ipCol, List.of(ip1, ip2))),
+            new MvContains(Source.EMPTY, ipCol, ip1),
+            new MvIntersects(
+                Source.EMPTY,
+                ipCol,
+                new Literal(Source.EMPTY, List.of(StringUtils.parseIP("10.0.0.1"), StringUtils.parseIP("10.0.0.2")), DataType.IP)
+            ),
+            new MvGreater(Source.EMPTY, ipCol, ip1),
+            new MvLess(Source.EMPTY, ipCol, ip2)
+        );
+        for (Expression expr : recheckExprs) {
+            assertEquals("Expected RECHECK for " + expr, FilterPushdownSupport.Pushability.RECHECK, support.canPush(expr));
+            assertFalse(
+                "IP predicates must not be YES (FilterExec must stay): " + expr,
+                ParquetFilterPushdownSupport.isFullyEvaluable(expr)
+            );
+            FilterPushdownSupport.PushdownResult result = support.pushFilters(List.of(expr));
+            assertTrue("Expected pushed filter for " + expr, result.hasPushedFilter());
+            assertEquals("Expected remainder for RECHECK: " + expr, List.of(expr), result.remainder());
+        }
+
+        // Range / mv_in_range on IP are declined until evaluateRange supports BytesRefBlock.
+        Expression ipRange = new Range(Source.EMPTY, ipCol, ip1, true, ip2, true, ZoneOffset.UTC);
+        Expression ipMvInRange = new MvInRange(Source.EMPTY, ipCol, ip1, ip2);
+        assertEquals(FilterPushdownSupport.Pushability.NO, support.canPush(ipRange));
+        assertEquals(FilterPushdownSupport.Pushability.NO, support.canPush(ipMvInRange));
+        assertFalse(support.pushFilters(List.of(ipRange)).hasPushedFilter());
+        assertFalse(support.pushFilters(List.of(ipMvInRange)).hasPushedFilter());
+    }
+
+    /**
+     * Dictionary-pruning and permanent {@code IS NULL} guard: {@code DataType.IP} value
+     * predicates translate to {@link IpIntervalSetPredicate}-backed {@link Operators.UserDefined}
+     * filters, whereas {@code ip IS NULL} must permanently remain {@code null} because unparseable
+     * strings become nulls after decoding while physical {@code null_count} is 0.
+     */
+    public void testIpToFilterPredicateIsNullBaseline() {
+        MessageType schema = Types.buildMessage()
+            .optional(PrimitiveType.PrimitiveTypeName.BINARY)
+            .as(LogicalTypeAnnotation.stringType())
+            .named("src_ip")
+            .named("test_schema");
+        Attribute ipCol = attr("src_ip", DataType.IP);
+
+        assertTrue(
+            "translates ip == to UserDefined IpIntervalSetPredicate",
+            new ParquetPushedExpressions(List.of(new Equals(Source.EMPTY, ipCol, ipLit("10.0.0.1"), null))).toFilterPredicate(
+                schema
+            ) instanceof Operators.UserDefined<?, ?>
+        );
+        // Permanent guard: IS NULL must never translate to a Parquet FilterPredicate on string-backed ip.
+        assertNull(
+            "ip IS NULL must never translate to FilterPredicate (coercion failure produces logical nulls)",
+            new ParquetPushedExpressions(List.of(new IsNull(Source.EMPTY, ipCol))).toFilterPredicate(schema)
+        );
+    }
+
+    public void testCompoundOrWithNestedAndColumnValuedInTranslatesSafely() {
+        MessageType schema = Types.buildMessage()
+            .optional(PrimitiveType.PrimitiveTypeName.BINARY)
+            .as(LogicalTypeAnnotation.stringType())
+            .named("a")
+            .optional(PrimitiveType.PrimitiveTypeName.BINARY)
+            .as(LogicalTypeAnnotation.stringType())
+            .named("b")
+            .optional(PrimitiveType.PrimitiveTypeName.BINARY)
+            .as(LogicalTypeAnnotation.stringType())
+            .named("c")
+            .optional(PrimitiveType.PrimitiveTypeName.BINARY)
+            .as(LogicalTypeAnnotation.stringType())
+            .named("d")
+            .named("compound_in_schema");
+
+        // KEYWORD: IN declines without throwing, nested AND keeps gt(a), OR translates to or(gt(a), lt(d)).
+        Attribute kwA = attr("a", DataType.KEYWORD);
+        Attribute kwB = attr("b", DataType.KEYWORD);
+        Attribute kwC = attr("c", DataType.KEYWORD);
+        Attribute kwD = attr("d", DataType.KEYWORD);
+        Expression kwOr = new Or(
+            Source.EMPTY,
+            new And(
+                Source.EMPTY,
+                new GreaterThan(Source.EMPTY, kwA, keywordLit("10.0.0.1"), null),
+                new In(Source.EMPTY, kwB, List.of(keywordLit("10.0.0.2"), kwC))
+            ),
+            new LessThan(Source.EMPTY, kwD, keywordLit("10.0.0.3"), null)
+        );
+        FilterPushdownSupport.PushdownResult kwResult = support.pushFilters(List.of(kwOr));
+        assertTrue(kwResult.hasPushedFilter());
+        FilterPredicate expected = FilterApi.or(
+            FilterApi.gt(FilterApi.binaryColumn("a"), Binary.fromString("10.0.0.1")),
+            FilterApi.lt(FilterApi.binaryColumn("d"), Binary.fromString("10.0.0.3"))
+        );
+        assertEquals(expected, ((ParquetPushedExpressions) kwResult.pushedFilter()).toFilterPredicate(schema));
+
+        // IP: IN declines without throwing, nested AND keeps gt(a), OR translates to or(UserDefined(a), UserDefined(d)).
+        Attribute ipA = attr("a", DataType.IP);
+        Attribute ipB = attr("b", DataType.IP);
+        Attribute ipC = attr("c", DataType.IP);
+        Attribute ipD = attr("d", DataType.IP);
+        Expression ipOr = new Or(
+            Source.EMPTY,
+            new And(
+                Source.EMPTY,
+                new GreaterThan(Source.EMPTY, ipA, ipLit("10.0.0.1"), null),
+                new In(Source.EMPTY, ipB, List.of(ipLit("10.0.0.2"), ipC))
+            ),
+            new LessThan(Source.EMPTY, ipD, ipLit("10.0.0.3"), null)
+        );
+        FilterPushdownSupport.PushdownResult ipResult = support.pushFilters(List.of(ipOr));
+        assertTrue(ipResult.hasPushedFilter());
+        FilterPredicate ipFp = ((ParquetPushedExpressions) ipResult.pushedFilter()).toFilterPredicate(schema);
+        assertTrue("Expected Operators.Or, got " + ipFp, ipFp instanceof Operators.Or);
+        Operators.Or orNode = (Operators.Or) ipFp;
+        assertTrue(orNode.getLeft() instanceof Operators.UserDefined<?, ?>);
+        assertTrue(orNode.getRight() instanceof Operators.UserDefined<?, ?>);
+    }
+
+    // --- CIDR_MATCH pushdown (PR4a: late materialization RECHECK) ---
+
+    public void testCidrMatchPushedAsRecheck() {
+        Attribute ipCol = attr("src_ip", DataType.IP);
+        Attribute ipCol2 = attr("dst_ip", DataType.IP);
+        Attribute kwCol = attr("tag", DataType.KEYWORD);
+        Literal v4Cidr = keywordLit("10.0.0.0/8");
+        Literal v4Subnet = keywordLit("10.0.0.0/24");
+        Literal v6Cidr = keywordLit("2001:db8::/32");
+        Literal singleIp = keywordLit("10.0.0.7");
+        Literal textCidr = new Literal(Source.EMPTY, new BytesRef("10.0.0.0/8"), DataType.TEXT);
+
+        List<Expression> rootCidrExprs = List.of(
+            new CIDRMatch(Source.EMPTY, ipCol, List.of(v4Cidr)),
+            new CIDRMatch(Source.EMPTY, ipCol, List.of(v4Subnet, v6Cidr)),
+            new CIDRMatch(Source.EMPTY, ipCol, List.of(singleIp)),
+            new CIDRMatch(Source.EMPTY, ipCol, List.of(textCidr)),
+            new Not(Source.EMPTY, new CIDRMatch(Source.EMPTY, ipCol, List.of(v4Cidr)))
+        );
+        for (Expression expr : rootCidrExprs) {
+            assertEquals("Expected RECHECK for " + expr, FilterPushdownSupport.Pushability.RECHECK, support.canPush(expr));
+            assertFalse("CIDR_MATCH must stay RECHECK (not YES): " + expr, ParquetFilterPushdownSupport.isFullyEvaluable(expr));
+            assertFalse("Root CIDR must not qualify as pre-IP: " + expr, ParquetFilterPushdownSupport.canConvertWithoutIp(expr));
+            FilterPushdownSupport.PushdownResult result = support.pushFilters(List.of(expr));
+            assertTrue("Expected pushed filter for " + expr, result.hasPushedFilter());
+            assertEquals("Expected remainder for RECHECK: " + expr, List.of(expr), result.remainder());
+            assertEquals(Set.of("src_ip"), ((ParquetPushedExpressions) result.pushedFilter()).predicateColumnNames());
+        }
+
+        // Nested CIDR_MATCH inside compounds keeps parent recursive admission without pulling the CIDR
+        // column into Phase 1 late materialization, while predicateColumnNames() tracks it for
+        // FilterPredicate dictionary preloading.
+        Expression compoundOr = new Or(
+            Source.EMPTY,
+            new And(
+                Source.EMPTY,
+                new Equals(Source.EMPTY, ipCol, keywordLit("10.0.0.1"), null),
+                new CIDRMatch(Source.EMPTY, ipCol2, List.of(v4Cidr))
+            ),
+            new Equals(Source.EMPTY, kwCol, keywordLit("a"), null)
+        );
+        assertEquals(FilterPushdownSupport.Pushability.RECHECK, support.canPush(compoundOr));
+        FilterPushdownSupport.PushdownResult compoundResult = support.pushFilters(List.of(compoundOr));
+        assertTrue(compoundResult.hasPushedFilter());
+        ParquetPushedExpressions compoundPushed = (ParquetPushedExpressions) compoundResult.pushedFilter();
+        assertEquals(Set.of("src_ip", "tag", "dst_ip"), compoundPushed.predicateColumnNames());
+        assertEquals(Set.of("src_ip", "tag"), compoundPushed.lateMaterializationColumnNames());
+    }
+
+    public void testCidrMatchDeclineGuards() {
+        Attribute ipCol = attr("src_ip", DataType.IP);
+        Attribute kwCol = attr("tag", DataType.KEYWORD);
+        List<Expression> declined = List.of(
+            new CIDRMatch(Source.EMPTY, ipCol, List.of(keywordLit("::ffff:10.0.0.0/104"))),
+            new CIDRMatch(Source.EMPTY, ipCol, List.of(keywordLit("10.0.0.1/33"))),
+            new CIDRMatch(Source.EMPTY, ipCol, List.of(keywordLit("not-a-cidr"))),
+            new CIDRMatch(Source.EMPTY, ipCol, List.of(keywordLit(""))),
+            new CIDRMatch(Source.EMPTY, ipCol, List.of(new Literal(Source.EMPTY, null, DataType.KEYWORD))),
+            new CIDRMatch(Source.EMPTY, ipCol, List.of(keywordLit("10.0.0.0/8"), keywordLit("not-a-cidr"))),
+            new CIDRMatch(Source.EMPTY, ipCol, List.of(new Literal(Source.EMPTY, List.of(new BytesRef("10.0.0.0/8")), DataType.KEYWORD))),
+            new CIDRMatch(Source.EMPTY, ipCol, List.of(new Concat(Source.EMPTY, keywordLit("10.0.0.0"), List.of(keywordLit("/8"))))),
+            new CIDRMatch(Source.EMPTY, ipCol, List.of(attr("cidr_col", DataType.KEYWORD))),
+            new CIDRMatch(Source.EMPTY, virtualAttr("_file.name", DataType.IP), List.of(keywordLit("10.0.0.0/8"))),
+            new CIDRMatch(Source.EMPTY, attr("kw", DataType.KEYWORD), List.of(keywordLit("10.0.0.0/8"))),
+            new Or(
+                Source.EMPTY,
+                new CIDRMatch(Source.EMPTY, ipCol, List.of(keywordLit("10.0.0.0/8"))),
+                new Equals(Source.EMPTY, kwCol, keywordLit("a"), null)
+            ),
+            new Not(Source.EMPTY, new Not(Source.EMPTY, new CIDRMatch(Source.EMPTY, ipCol, List.of(keywordLit("10.0.0.0/8")))))
+        );
+        for (Expression expr : declined) {
+            assertEquals("Expected NO for " + expr, FilterPushdownSupport.Pushability.NO, support.canPush(expr));
+            assertFalse("Expected no push for " + expr, support.pushFilters(List.of(expr)).hasPushedFilter());
+        }
+    }
+
+    public void testScalarYesAndRecheckBoundaryMatrix() {
+        List<Expression> yesExprs = List.of(
+            new Equals(Source.EMPTY, attr("i", DataType.INTEGER), intLit(7), null),
+            new NotEquals(Source.EMPTY, attr("i", DataType.INTEGER), intLit(7), null),
+            new LessThan(Source.EMPTY, attr("i", DataType.INTEGER), intLit(7), null),
+            new LessThanOrEqual(Source.EMPTY, attr("i", DataType.INTEGER), intLit(7), null),
+            new GreaterThan(Source.EMPTY, attr("i", DataType.INTEGER), intLit(7), null),
+            new GreaterThanOrEqual(Source.EMPTY, attr("i", DataType.INTEGER), intLit(7), null),
+            new In(Source.EMPTY, attr("i", DataType.INTEGER), List.of(intLit(1), intLit(2))),
+            new Equals(Source.EMPTY, attr("l", DataType.LONG), longLit(7L), null),
+            new LessThan(Source.EMPTY, attr("l", DataType.LONG), longLit(7L), null),
+            new In(Source.EMPTY, attr("l", DataType.LONG), List.of(longLit(1L), longLit(2L))),
+            new Equals(Source.EMPTY, attr("d", DataType.DOUBLE), doubleLit(1.5), null),
+            new GreaterThanOrEqual(Source.EMPTY, attr("d", DataType.DOUBLE), doubleLit(-0.0), null),
+            new In(Source.EMPTY, attr("d", DataType.DOUBLE), List.of(doubleLit(1.5), doubleLit(2.5))),
+            new Equals(Source.EMPTY, attr("k", DataType.KEYWORD), keywordLit("a"), null),
+            new LessThan(Source.EMPTY, attr("k", DataType.KEYWORD), keywordLit("z"), null),
+            new In(Source.EMPTY, attr("k", DataType.KEYWORD), List.of(keywordLit("a"), keywordLit("b"))),
+            new Equals(Source.EMPTY, attr("b", DataType.BOOLEAN), boolLit(true), null),
+            new NotEquals(Source.EMPTY, attr("b", DataType.BOOLEAN), boolLit(false), null),
+            new In(Source.EMPTY, attr("b", DataType.BOOLEAN), List.of(boolLit(true))),
+            new Equals(Source.EMPTY, attr("dt", DataType.DATETIME), datetimeLit(1_000L), null),
+            new GreaterThan(Source.EMPTY, attr("dt", DataType.DATETIME), datetimeLit(1_000L), null),
+            new In(Source.EMPTY, attr("dt", DataType.DATETIME), List.of(datetimeLit(1_000L), datetimeLit(2_000L))),
+            new Equals(Source.EMPTY, attr("dn", DataType.DATE_NANOS), dateNanosLit(1_000_000L), null),
+            new LessThanOrEqual(Source.EMPTY, attr("dn", DataType.DATE_NANOS), dateNanosLit(1_000_000L), null),
+            new In(Source.EMPTY, attr("dn", DataType.DATE_NANOS), List.of(dateNanosLit(1_000_000L)))
+        );
+        for (Expression expr : yesExprs) {
+            assertEquals("Expected YES for " + expr, FilterPushdownSupport.Pushability.YES, support.canPush(expr));
+            Expression negated = new Not(Source.EMPTY, expr);
+            assertEquals("Expected YES for " + negated, FilterPushdownSupport.Pushability.YES, support.canPush(negated));
+            FilterPushdownSupport.PushdownResult res = support.pushFilters(List.of(expr, negated));
+            assertTrue(res.hasPushedFilter());
+            assertTrue("Expected empty remainder for YES pair " + expr, res.remainder().isEmpty());
+        }
+
+        // Mixed LIKE + scalar + Not(scalar) under AND is YES.
+        Expression andYes = new And(
+            Source.EMPTY,
+            new WildcardLike(Source.EMPTY, attr("k", DataType.KEYWORD), new WildcardPattern("*x*")),
+            new Not(Source.EMPTY, new In(Source.EMPTY, attr("i", DataType.INTEGER), List.of(intLit(1), intLit(2))))
+        );
+        assertEquals(FilterPushdownSupport.Pushability.YES, support.canPush(andYes));
+        assertTrue(support.pushFilters(List.of(andYes)).remainder().isEmpty());
+
+        // Non-promoted / boundary shapes must stay RECHECK.
+        Expression nullBearingIn = new In(
+            Source.EMPTY,
+            attr("i", DataType.INTEGER),
+            List.of(intLit(1), new Literal(Source.EMPTY, null, DataType.INTEGER))
+        );
+        // Non-Literal foldable in In: exactness gate rejects non-Literal items before canConvert/isIn.
+        Expression nonLiteralFoldableIn = new In(
+            Source.EMPTY,
+            attr("k", DataType.KEYWORD),
+            List.of(new Concat(Source.EMPTY, keywordLit("a"), List.of(keywordLit("b"))))
+        );
+        assertFalse(ParquetFilterPushdownSupport.isExactScalarPredicate(nonLiteralFoldableIn));
+        Expression scalarEq = new Equals(Source.EMPTY, attr("i", DataType.INTEGER), intLit(1), null);
+        Expression scalarEq2 = new Equals(Source.EMPTY, attr("l", DataType.LONG), longLit(2L), null);
+        Expression geoEq = new Equals(
+            Source.EMPTY,
+            attr("geo", DataType.GEO_POINT),
+            new Literal(Source.EMPTY, new BytesRef("p"), DataType.GEO_POINT),
+            null
+        );
+        List<Expression> recheckExprs = List.of(
+            nullBearingIn,
+            new Not(Source.EMPTY, nullBearingIn),
+            new Equals(Source.EMPTY, attr("ul", DataType.UNSIGNED_LONG), new Literal(Source.EMPTY, 1L, DataType.UNSIGNED_LONG), null),
+            new In(Source.EMPTY, attr("ul", DataType.UNSIGNED_LONG), List.of(new Literal(Source.EMPTY, 1L, DataType.UNSIGNED_LONG))),
+            new Equals(Source.EMPTY, attr("ip", DataType.IP), ipLit("10.0.0.1"), null),
+            new In(Source.EMPTY, attr("ip", DataType.IP), List.of(ipLit("10.0.0.1"))),
+            new Range(Source.EMPTY, attr("i", DataType.INTEGER), intLit(1), true, intLit(5), true, ZoneOffset.UTC),
+            new Not(Source.EMPTY, new Range(Source.EMPTY, attr("i", DataType.INTEGER), intLit(1), true, intLit(5), true, ZoneOffset.UTC)),
+            new IsNull(Source.EMPTY, attr("i", DataType.INTEGER)),
+            new IsNotNull(Source.EMPTY, attr("i", DataType.INTEGER)),
+            new Or(Source.EMPTY, scalarEq, scalarEq2),
+            new Not(Source.EMPTY, new And(Source.EMPTY, scalarEq, scalarEq2)),
+            new Not(Source.EMPTY, new Or(Source.EMPTY, scalarEq, scalarEq2)),
+            new Not(Source.EMPTY, new Not(Source.EMPTY, scalarEq)),
+            new And(Source.EMPTY, scalarEq, geoEq),
+            new And(Source.EMPTY, scalarEq, nullBearingIn)
+        );
+        for (Expression expr : recheckExprs) {
+            assertEquals("Expected RECHECK for " + expr, FilterPushdownSupport.Pushability.RECHECK, support.canPush(expr));
+            FilterPushdownSupport.PushdownResult res = support.pushFilters(List.of(expr));
+            assertEquals("RECHECK must retain original expression for " + expr, List.of(expr), res.remainder());
+        }
+
+        // Unsafe mixed-numeric IN expressions must be declined before pruning so In's common-type
+        // DOUBLE domain (-0.0 != +0.0 and |l| >= 2^53 double rounding) runs in FilterExec.
+        Expression intNegZeroIn = new In(Source.EMPTY, attr("i", DataType.INTEGER), List.of(doubleLit(-0.0d), doubleLit(2.0d)));
+        Expression longPrecisionIn = new In(Source.EMPTY, attr("l", DataType.LONG), List.of(longLit(9007199254740992L), doubleLit(0.5d)));
+        for (Expression unsafeIn : List.of(
+            intNegZeroIn,
+            new Not(Source.EMPTY, intNegZeroIn),
+            longPrecisionIn,
+            new Not(Source.EMPTY, longPrecisionIn)
+        )) {
+            assertEquals("Expected NO for unsafe mixed IN " + unsafeIn, FilterPushdownSupport.Pushability.NO, support.canPush(unsafeIn));
+            FilterPushdownSupport.PushdownResult res = support.pushFilters(List.of(unsafeIn));
+            assertFalse("Unsafe mixed IN must not push: " + unsafeIn, res.hasPushedFilter());
+            assertEquals(List.of(unsafeIn), res.remainder());
+        }
+
+        // Nested pushability helper preserves LIKE-only YES contract.
+        Expression like = new WildcardLike(Source.EMPTY, attr("k", DataType.KEYWORD), new WildcardPattern("a*"));
+        assertEquals(FilterPushdownSupport.Pushability.YES, ParquetFilterPushdownSupport.canPushForNested(like));
+        assertEquals(FilterPushdownSupport.Pushability.RECHECK, ParquetFilterPushdownSupport.canPushForNested(scalarEq));
+    }
+
+    public void testMultivaluedColumnsExcludedFromYesPromotion() {
+        Attribute id = attr("id", DataType.LONG);
+        Attribute tags = attr("tags", DataType.KEYWORD);
+        Expression flatEq = new Equals(Source.EMPTY, id, longLit(1L), null);
+        Expression mvEq = new Equals(Source.EMPTY, tags, keywordLit("x"), null);
+        Expression mvNotEq = new Not(Source.EMPTY, mvEq);
+        Expression mvIn = new In(Source.EMPTY, tags, List.of(keywordLit("x"), keywordLit("y")));
+        Expression mvLike = new WildcardLike(Source.EMPTY, tags, new WildcardPattern("x*"));
+        Expression mvNotLike = new Not(Source.EMPTY, mvLike);
+        Expression mvStartsWith = new StartsWith(Source.EMPTY, tags, keywordLit("x"));
+        Expression mixedAnd = new And(Source.EMPTY, flatEq, mvEq);
+
+        FilterPushdownSupport mvSupport = new ParquetFilterPushdownSupport().withMultivaluedColumns(Set.of("tags"));
+        assertEquals(FilterPushdownSupport.Pushability.YES, mvSupport.canPush(flatEq));
+        for (Expression expr : List.of(mvEq, mvNotEq, mvIn, mvLike, mvNotLike, mvStartsWith, mixedAnd)) {
+            assertEquals(
+                "Expected RECHECK for MV column predicate " + expr,
+                FilterPushdownSupport.Pushability.RECHECK,
+                mvSupport.canPush(expr)
+            );
+        }
+
+        FilterPushdownSupport.PushdownResult res = mvSupport.pushFilters(List.of(flatEq, mvEq, mvLike));
+        assertTrue(res.hasPushedFilter());
+        assertEquals(List.of(mvEq, mvLike), res.remainder());
+    }
+
     // --- helpers ---
 
     private static Attribute attr(String name, DataType type) {
@@ -1426,5 +1809,9 @@ public class ParquetFilterPushdownSupportTests extends ESTestCase {
 
     private static Literal dateNanosLit(long nanos) {
         return new Literal(Source.EMPTY, nanos, DataType.DATE_NANOS);
+    }
+
+    private static Literal ipLit(String ip) {
+        return new Literal(Source.EMPTY, StringUtils.parseIP(ip), DataType.IP);
     }
 }

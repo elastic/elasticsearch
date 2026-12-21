@@ -250,12 +250,14 @@ public abstract class AbstractLookupService<R extends AbstractLookupService.Requ
     /**
      * Build the response.
      *
+     * @param cpuNanos thread CPU time the lookup driver used
      * @param warnings warnings accumulated into the lookup {@link DriverContext}
      */
     protected abstract LookupResponse createLookupResponse(
         List<Page> resultPages,
         BlockFactory blockFactory,
         long bytesRead,
+        long cpuNanos,
         Collection<String> warnings
     );
 
@@ -267,9 +269,10 @@ public abstract class AbstractLookupService<R extends AbstractLookupService.Requ
         ActionListener<LookupResponse> listener,
         List<Page> pages,
         long bytesRead,
+        long cpuNanos,
         Collection<String> warnings
     ) {
-        ActionListener.respondAndRelease(listener, createLookupResponse(pages, blockFactory, bytesRead, warnings));
+        ActionListener.respondAndRelease(listener, createLookupResponse(pages, blockFactory, bytesRead, cpuNanos, warnings));
     }
 
     /**
@@ -451,7 +454,7 @@ public abstract class AbstractLookupService<R extends AbstractLookupService.Requ
                 List<Page> nullResponse = mergePages
                     ? List.of(createNullResponse(request.inputPage.getPositionCount(), request.extractFields))
                     : List.of();
-                respondWithPages(listener, nullResponse, 0L, List.of());
+                respondWithPages(listener, nullResponse, 0L, 0L, List.of());
                 return;
             }
         }
@@ -592,13 +595,14 @@ public abstract class AbstractLookupService<R extends AbstractLookupService.Requ
                         List.of(driver),
                         0L,
                         new QueryLoad(),
+                        0L,
                         false
                     );
                     List<Page> out = collectedPages;
                     if (mergePages && out.isEmpty()) {
                         out = List.of(createNullResponse(request.inputPage.getPositionCount(), request.extractFields));
                     }
-                    respondWithPages(listener, out, completionInfo.bytesRead(), completionInfo.warnings());
+                    respondWithPages(listener, out, completionInfo.bytesRead(), completionInfo.cpuNanos(), completionInfo.warnings());
                 }
 
                 @Override
@@ -910,6 +914,12 @@ public abstract class AbstractLookupService<R extends AbstractLookupService.Requ
         protected abstract List<Page> takePages();
 
         public abstract long bytesRead();
+
+        /**
+         * Thread CPU time the lookup driver used, wherever it ran: never wall time. 0 when the lookup node is too old
+         * to report it.
+         */
+        public abstract long cpuNanos();
 
         /**
          * Warnings accumulated by the lookup {@link DriverContext} to be replayed

@@ -9,10 +9,13 @@
 
 package org.elasticsearch.action.search;
 
+import org.elasticsearch.index.store.DirectoryMetrics;
+import org.elasticsearch.search.scheduling.SearchLoadMetrics;
 import org.elasticsearch.tasks.CancellableTask;
 import org.elasticsearch.tasks.TaskId;
 
 import java.util.Map;
+import java.util.function.Consumer;
 import java.util.function.Supplier;
 
 /**
@@ -23,6 +26,8 @@ public class SearchTask extends CancellableTask {
     private final Supplier<String> descriptionSupplier;
     private SearchProgressListener progressListener = SearchProgressListener.NOOP;
     private Supplier<SearchResponseMerger> searchResponseMergerSupplier;  // used for CCS minimize_roundtrips=true
+    private volatile Supplier<DirectoryMetrics> directoryMetricsSoFar = () -> DirectoryMetrics.EMPTY;
+    private volatile Consumer<SearchLoadMetrics> failedShardLoad = load -> {};
 
     public SearchTask(
         long id,
@@ -69,6 +74,40 @@ public class SearchTask extends CancellableTask {
      */
     public void setSearchResponseMergerSupplier(Supplier<SearchResponseMerger> supplier) {
         this.searchResponseMergerSupplier = supplier;
+    }
+
+    /**
+     * The metrics the shards reported so far, for a search that fails without a response.
+     */
+    public final DirectoryMetrics directoryMetricsSoFar() {
+        return directoryMetricsSoFar.get();
+    }
+
+    final void setDirectoryMetricsSoFar(Supplier<DirectoryMetrics> directoryMetricsSoFar) {
+        this.directoryMetricsSoFar = directoryMetricsSoFar;
+    }
+
+    /**
+     * Adds the load of shards that failed, which their failures cannot carry.
+     */
+    public final void addFailedShardLoad(SearchLoadMetrics load) {
+        if (load.equals(SearchLoadMetrics.EMPTY) == false) {
+            failedShardLoad.accept(load);
+        }
+    }
+
+    final void setFailedShardLoad(Consumer<SearchLoadMetrics> failedShardLoad) {
+        this.failedShardLoad = failedShardLoad;
+    }
+
+    /**
+     * Whether the caller cancelled the search, rather than the search itself after a shard failure when partial results are not
+     * allowed.
+     */
+    public boolean isCancelledByCaller() {
+        String reason = getReasonCancelled();
+        return isCancelled()
+            && (reason == null || reason.contains(AbstractSearchAsyncAction.INTERNAL_PARTIAL_RESULTS_CANCEL_REASON) == false);
     }
 
     /**

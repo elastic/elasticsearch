@@ -48,6 +48,7 @@ import org.elasticsearch.search.internal.AliasFilter;
 import org.elasticsearch.search.internal.SearchContext;
 import org.elasticsearch.search.internal.ShardSearchContextId;
 import org.elasticsearch.search.internal.ShardSearchRequest;
+import org.elasticsearch.search.scheduling.SearchLoadMetrics;
 import org.elasticsearch.snapshots.ShardRestoringException;
 import org.elasticsearch.transport.Transport;
 
@@ -184,6 +185,8 @@ public abstract class AbstractSearchAsyncAction<Result extends SearchPhaseResult
         this.executor = executor;
         this.request = request;
         this.task = task;
+        task.setDirectoryMetricsSoFar(mergedDirectoryMetrics::get);
+        task.setFailedShardLoad(this::addFailedShardLoad);
         this.listener = ActionListener.runBefore(listener, () -> doneFuture.onResponse(null));
         this.nodeIdToConnection = nodeIdToConnection;
         this.concreteIndexBoosts = concreteIndexBoosts;
@@ -651,6 +654,12 @@ public abstract class AbstractSearchAsyncAction<Result extends SearchPhaseResult
         DirectoryMetrics.accumulate(mergedDirectoryMetrics, metrics);
     }
 
+    private void addFailedShardLoad(SearchLoadMetrics load) {
+        DirectoryMetrics.Builder builder = new DirectoryMetrics.Builder();
+        builder.add(SearchLoadMetrics.NAME, load);
+        accumulateDirectoryMetrics(builder.build());
+    }
+
     // package private for testing
     DirectoryMetrics getMergedDirectoryMetrics() {
         return mergedDirectoryMetrics.get();
@@ -947,7 +956,7 @@ public abstract class AbstractSearchAsyncAction<Result extends SearchPhaseResult
     /**
      * Releases the search context of a shard result once the search has failed.
      */
-    private void releaseSearchContext(SearchPhaseResult entry, @Nullable Exception failure) {
+    void releaseSearchContext(SearchPhaseResult entry, @Nullable Exception failure) {
         // Do not release search contexts that are part of the point in time
         if (entry.getContextId() != null && isPartOfPointInTime(entry.getContextId()) == false) {
             try {

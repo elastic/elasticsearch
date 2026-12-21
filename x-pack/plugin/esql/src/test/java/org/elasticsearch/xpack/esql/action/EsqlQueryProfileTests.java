@@ -60,7 +60,10 @@ public class EsqlQueryProfileTests extends AbstractWireSerializingTestCase<EsqlQ
             randomNonNegativeLong(),
             randomIntBetween(0, 1000),
             randomNonNegativeLong(),
-            randomNonNegativeLong()
+            randomNonNegativeLong(),
+            randomBoolean() ? null : randomFrom(EsqlQueryProfile.ExternalListingMode.values()),
+            randomIntBetween(0, 100),
+            randomIntBetween(0, 100)
         );
     }
 
@@ -91,7 +94,10 @@ public class EsqlQueryProfileTests extends AbstractWireSerializingTestCase<EsqlQ
         long externalResolutionRequests = instance.externalResolutionRequests();
         int splitDiscoveryProbes = instance.splitDiscoveryProbes();
         long planningCpu = instance.planningCpuNanos();
-        switch (randomIntBetween(0, 24)) {
+        EsqlQueryProfile.ExternalListingMode externalListingMode = instance.externalListingMode();
+        int externalListingRefillPages = instance.externalListingRefillPages();
+        int externalListingEmptyWaits = instance.externalListingEmptyWaits();
+        switch (randomIntBetween(0, 27)) {
             case 0 -> query = randomValueOtherThan(query, EsqlQueryProfileTests::randomTimeSpan);
             case 1 -> planning = randomValueOtherThan(planning, EsqlQueryProfileTests::randomTimeSpan);
             case 2 -> parsing = randomValueOtherThan(parsing, EsqlQueryProfileTests::randomTimeSpan);
@@ -117,6 +123,12 @@ public class EsqlQueryProfileTests extends AbstractWireSerializingTestCase<EsqlQ
             case 22 -> splitDiscoveryProbes = randomValueOtherThan(splitDiscoveryProbes, () -> randomIntBetween(0, 1000));
             case 23 -> planningCpu = randomValueOtherThan(planningCpu, ESTestCase::randomNonNegativeLong);
             case 24 -> bytesScanned = randomValueOtherThan(bytesScanned, ESTestCase::randomNonNegativeLong);
+            case 25 -> externalListingMode = randomValueOtherThan(
+                externalListingMode,
+                () -> randomBoolean() ? null : randomFrom(EsqlQueryProfile.ExternalListingMode.values())
+            );
+            case 26 -> externalListingRefillPages = randomValueOtherThan(externalListingRefillPages, () -> randomIntBetween(0, 100));
+            case 27 -> externalListingEmptyWaits = randomValueOtherThan(externalListingEmptyWaits, () -> randomIntBetween(0, 100));
         }
         return new EsqlQueryProfile(
             query,
@@ -143,7 +155,10 @@ public class EsqlQueryProfileTests extends AbstractWireSerializingTestCase<EsqlQ
             externalResolutionRequests,
             splitDiscoveryProbes,
             planningCpu,
-            bytesScanned
+            bytesScanned,
+            externalListingMode,
+            externalListingRefillPages,
+            externalListingEmptyWaits
         );
     }
 
@@ -154,6 +169,38 @@ public class EsqlQueryProfileTests extends AbstractWireSerializingTestCase<EsqlQ
         assertEquals(12L, profile.planningCpuNanos());
         assertThat(toJson(profile), containsString("\"planning_cpu_nanos\":12"));
         assertThat(toJson(new EsqlQueryProfile()), containsString("\"planning_cpu_nanos\":0"));
+    }
+
+    /**
+     * Like {@code planning_cpu_nanos}, the CPU is one of the four billed CPU components, and its wall time is what it is compared
+     * with: a zero must be told from an absent field.
+     */
+    public void testSplitDiscoveryTimesAreAlwaysEmitted() throws IOException {
+        // a query that reads no external source, or whose split discovery costs nothing (e.g. Parquet answered from the footer)
+        EsqlQueryProfile none = new EsqlQueryProfile();
+        assertEquals(0L, none.splitDiscoveryCpuNanos());
+        assertEquals(0L, none.splitDiscoveryNanos());
+        String zeros = toJson(none);
+        assertThat(zeros, containsString("\"split_discovery_cpu_nanos\":0"));
+        assertThat(zeros, containsString("\"split_discovery_nanos\":0"));
+
+        EsqlQueryProfile withTimes = new EsqlQueryProfile();
+        withTimes.addSplitDiscoveryCpuNanos(12L);
+        withTimes.addSplitDiscoveryNanos(34L);
+        String json = toJson(withTimes);
+        assertThat(json, containsString("\"split_discovery_cpu_nanos\":12"));
+        assertThat(json, containsString("\"split_discovery_nanos\":34"));
+    }
+
+    /** A coordinator that gets the profile of an older node reads 0 for the field, and writes the 0. */
+    public void testSplitDiscoveryCpuNanosNotSentToOlderNodesIsEmittedAsZero() throws IOException {
+        EsqlQueryProfile profile = createTestInstance();
+        TransportVersion older = TransportVersionUtils.randomVersionNotSupporting(
+            TransportVersion.fromName("esql_split_discovery_cpu_nanos")
+        );
+        EsqlQueryProfile copy = copyInstance(profile, older);
+        assertEquals(0L, copy.splitDiscoveryCpuNanos());
+        assertThat(toJson(copy), containsString("\"split_discovery_cpu_nanos\":0"));
     }
 
     public void testPlanningCpuNanosNotSentToOlderNodes() throws IOException {
@@ -313,6 +360,125 @@ public class EsqlQueryProfileTests extends AbstractWireSerializingTestCase<EsqlQ
         EsqlQueryProfile withProbes = new EsqlQueryProfile();
         withProbes.addSplitDiscoveryProbes(16);
         assertThat(toJson(withProbes), containsString("\"split_discovery_probes\":16"));
+    }
+
+    public void testPagedListingProfileOmittedWhenAbsentAndFollowsMaxMode() throws IOException {
+        EsqlQueryProfile empty = new EsqlQueryProfile();
+        String emptyJson = toJson(empty);
+        assertThat(emptyJson, not(containsString(EsqlQueryProfile.EXTERNAL_LISTING_MODE)));
+        assertThat(emptyJson, not(containsString(EsqlQueryProfile.EXTERNAL_LISTING_REFILL_PAGES)));
+        assertThat(emptyJson, not(containsString(EsqlQueryProfile.EXTERNAL_LISTING_EMPTY_WAITS)));
+
+        EsqlQueryProfile profile = new EsqlQueryProfile();
+        profile.recordExternalListingMode(EsqlQueryProfile.ExternalListingMode.PAGED_LOCAL);
+        profile.recordExternalListingMode(EsqlQueryProfile.ExternalListingMode.EAGER);
+        assertEquals(EsqlQueryProfile.ExternalListingMode.PAGED_LOCAL, profile.externalListingMode());
+        profile.recordExternalListingMode(EsqlQueryProfile.ExternalListingMode.PAGED_BROKER);
+        profile.recordExternalListingMode(EsqlQueryProfile.ExternalListingMode.PAGED_LOCAL);
+        assertEquals(EsqlQueryProfile.ExternalListingMode.PAGED_BROKER, profile.externalListingMode());
+        profile.addExternalListingRefillPages(3);
+        profile.addExternalListingEmptyWaits(2);
+
+        String json = toJson(profile);
+        assertThat(json, containsString("\"external_listing_mode\":\"paged_broker\""));
+        assertThat(json, containsString("\"external_listing_refill_pages\":3"));
+        assertThat(json, containsString("\"external_listing_empty_waits\":2"));
+
+        TransportVersion version = TransportVersion.fromName("esql_paged_listing_profile");
+        TransportVersion older = TransportVersionUtils.randomVersionNotSupporting(version);
+        EsqlQueryProfile olderCopy = copyInstance(profile, older);
+        assertNull(olderCopy.externalListingMode());
+        assertEquals(0, olderCopy.externalListingRefillPages());
+        assertEquals(0, olderCopy.externalListingEmptyWaits());
+        String olderJson = toJson(olderCopy);
+        assertThat(olderJson, not(containsString(EsqlQueryProfile.EXTERNAL_LISTING_MODE)));
+        assertThat(olderJson, not(containsString(EsqlQueryProfile.EXTERNAL_LISTING_REFILL_PAGES)));
+        assertThat(olderJson, not(containsString(EsqlQueryProfile.EXTERNAL_LISTING_EMPTY_WAITS)));
+
+        TransportVersion newer = TransportVersionUtils.randomVersionSupporting(version);
+        EsqlQueryProfile newerCopy = copyInstance(profile, newer);
+        assertEquals(EsqlQueryProfile.ExternalListingMode.PAGED_BROKER, newerCopy.externalListingMode());
+        assertEquals(3, newerCopy.externalListingRefillPages());
+        assertEquals(2, newerCopy.externalListingEmptyWaits());
+    }
+
+    public void testFoldCompletionExternalStatsFoldsRefillsWithoutDoubleCountingPageOne() {
+        ExternalPlanningReservation reservation = new ExternalPlanningReservation(NoopCircuitBreaker.INSTANCE);
+        try (var ignored = ExternalPlanningIo.activate(reservation.planningIo())) {
+            ExternalPlanningIo.addMetadataGet(100);
+        }
+        EsqlQueryProfile profile = new EsqlQueryProfile();
+        profile.addExternalScanStats(2, 3, 500L);
+        profile.foldPlanningIo(reservation);
+        assertEquals(100L, profile.externalPlanningBytesRead());
+        assertEquals(1L, profile.externalPlanningRequests());
+
+        try (var ignored = ExternalPlanningIo.activate(reservation.planningIo())) {
+            ExternalPlanningIo.addMetadataGet(40);
+        }
+        reservation.planningIo().addRefillScanStats(4, 6, 1200L);
+        reservation.planningIo().incRefillPages();
+        reservation.planningIo().incRefillPages();
+        reservation.planningIo().incRefillEmptyWaits();
+
+        profile.foldCompletionExternalStats(reservation);
+        assertEquals(6, profile.filesScanned());
+        assertEquals(9, profile.splitsScanned());
+        assertEquals(1700L, profile.bytesPlanned());
+        assertEquals(140L, profile.externalPlanningBytesRead());
+        assertEquals(2L, profile.externalPlanningRequests());
+        assertEquals(2, profile.externalListingRefillPages());
+        assertEquals(1, profile.externalListingEmptyWaits());
+
+        profile.foldCompletionExternalStats(reservation);
+        assertEquals(6, profile.filesScanned());
+        assertEquals(9, profile.splitsScanned());
+        assertEquals(1700L, profile.bytesPlanned());
+        assertEquals(140L, profile.externalPlanningBytesRead());
+        assertEquals(2L, profile.externalPlanningRequests());
+        assertEquals(2, profile.externalListingRefillPages());
+        assertEquals(1, profile.externalListingEmptyWaits());
+
+        profile.foldCompletionExternalStats(null);
+        assertEquals(6, profile.filesScanned());
+    }
+
+    public void testExternalScanStatsSaturatesAcrossPageOneAndRefills() throws IOException {
+        ExternalPlanningReservation reservation = new ExternalPlanningReservation(NoopCircuitBreaker.INSTANCE);
+        EsqlQueryProfile profile = new EsqlQueryProfile();
+        profile.addExternalScanStats(Integer.MAX_VALUE - 2, Integer.MAX_VALUE - 3, 500L);
+        reservation.planningIo().addRefillScanStats(10, 10, 200L);
+
+        profile.foldCompletionExternalStats(reservation);
+        assertEquals(Integer.MAX_VALUE, profile.filesScanned());
+        assertEquals(Integer.MAX_VALUE, profile.splitsScanned());
+        assertEquals(700L, profile.bytesPlanned());
+        String json = toJson(profile);
+        assertThat(json, containsString("\"files_scanned\":" + Integer.MAX_VALUE));
+        assertThat(json, containsString("\"splits_scanned\":" + Integer.MAX_VALUE));
+    }
+
+    public void testExternalBytesPlannedAndPlanningIoSaturateWithoutWrapping() throws IOException {
+        ExternalPlanningReservation reservation = new ExternalPlanningReservation(NoopCircuitBreaker.INSTANCE);
+        EsqlQueryProfile profile = new EsqlQueryProfile();
+        profile.addExternalScanStats(1, 1, 0L);
+        profile.addExternalPlanningIo(Long.MAX_VALUE, 1L);
+        reservation.planningIo().addRefillScanStats(1, 1, Long.MAX_VALUE);
+        reservation.planningIo().addRefillScanStats(1, 1, Long.MAX_VALUE);
+        reservation.planningIo().addRefillScanStats(1, 1, 2L);
+        try (var ignored = ExternalPlanningIo.activate(reservation.planningIo())) {
+            ExternalPlanningIo.addMetadataGet(Long.MAX_VALUE);
+            ExternalPlanningIo.addMetadataGet(2L);
+        }
+
+        profile.foldCompletionExternalStats(reservation);
+        assertEquals(4, profile.filesScanned());
+        assertEquals(4, profile.splitsScanned());
+        assertEquals(Long.MAX_VALUE, profile.bytesPlanned());
+        assertEquals(Long.MAX_VALUE, profile.externalPlanningBytesRead());
+        String json = toJson(profile);
+        assertThat(json, containsString("\"bytes_planned\":" + Long.MAX_VALUE));
+        assertThat(json, containsString("\"planning_bytes_read\":" + Long.MAX_VALUE));
     }
 
     private static String toJson(EsqlQueryProfile profile) throws IOException {

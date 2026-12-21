@@ -13,8 +13,6 @@ import org.elasticsearch.index.SliceIndexing;
 import org.elasticsearch.test.ESTestCase;
 import org.junit.Before;
 
-import static org.hamcrest.Matchers.containsString;
-
 public class ReindexMetadataTests extends ESTestCase {
     private static final String INDEX = "myIndex";
     private static final String ID = "myId";
@@ -77,7 +75,6 @@ public class ReindexMetadataTests extends ESTestCase {
     }
 
     public void testRouting() {
-        assumeTrue("slice indexing feature flag must be enabled", SliceIndexing.SLICE_FEATURE_FLAG.isEnabled());
         assertFalse(metadata.routingChanged());
 
         metadata.put("_routing", ROUTING);
@@ -103,8 +100,6 @@ public class ReindexMetadataTests extends ESTestCase {
     }
 
     public void testRoutingAndSliceAliasMapStateStayConsistent() {
-        assumeTrue("slice indexing feature flag must be enabled", SliceIndexing.SLICE_FEATURE_FLAG.isEnabled());
-
         metadata.put("_routing", "routing1");
         assertTrue(metadata.containsKey("_routing"));
         assertTrue(metadata.containsKey(SliceIndexing.FIELD_NAME));
@@ -129,7 +124,6 @@ public class ReindexMetadataTests extends ESTestCase {
     }
 
     public void testSliceAlias() {
-        assumeTrue("slice indexing feature flag must be enabled", SliceIndexing.SLICE_FEATURE_FLAG.isEnabled());
         assertFalse(metadata.routingChanged());
 
         metadata.put(SliceIndexing.FIELD_NAME, ROUTING);
@@ -147,8 +141,6 @@ public class ReindexMetadataTests extends ESTestCase {
     }
 
     public void testRoutingProvenanceTracksSliceAliasUsage() {
-        assumeTrue("slice indexing feature flag must be enabled", SliceIndexing.SLICE_FEATURE_FLAG.isEnabled());
-
         metadata.put(SliceIndexing.FIELD_NAME, "slice2");
         assertTrue(metadata.routingChanged());
         assertTrue(metadata.isRoutingFromSlice());
@@ -162,8 +154,6 @@ public class ReindexMetadataTests extends ESTestCase {
      * The request's slice provenance is the baseline, so an untouched script is never a change, whichever way the request is routed.
      */
     public void testRoutingChangedWithSliceStartsFromTheRequest() {
-        assumeTrue("slice indexing feature flag must be enabled", SliceIndexing.SLICE_FEATURE_FLAG.isEnabled());
-
         assertFalse(metadata.routingChangedWithSlice());
         assertFalse(metadata.isRoutingFromSlice());
 
@@ -173,8 +163,6 @@ public class ReindexMetadataTests extends ESTestCase {
     }
 
     public void testRoutingChangedWithSliceTracksProvenanceOnlyChanges() {
-        assumeTrue("slice indexing feature flag must be enabled", SliceIndexing.SLICE_FEATURE_FLAG.isEnabled());
-
         metadata.put(SliceIndexing.FIELD_NAME, ROUTING);
         assertFalse(metadata.routingChanged());
         assertTrue(metadata.isRoutingFromSlice());
@@ -192,15 +180,12 @@ public class ReindexMetadataTests extends ESTestCase {
     }
 
     public void testRoutingChangedWithSliceTracksRoutingValueChanges() {
-        assumeTrue("slice indexing feature flag must be enabled", SliceIndexing.SLICE_FEATURE_FLAG.isEnabled());
-
         metadata.put("_routing", "routing2");
         assertTrue(metadata.routingChanged());
         assertTrue(metadata.routingChangedWithSlice());
     }
 
     public void testRoutingChangedWithSliceTracksRemovingNullRouting() {
-        assumeTrue("slice indexing feature flag must be enabled", SliceIndexing.SLICE_FEATURE_FLAG.isEnabled());
         metadata = new ReindexMetadata(INDEX, ID, VERSION, null, true, OP, TIMESTAMP);
 
         assertFalse(metadata.routingChangedWithSlice());
@@ -213,7 +198,6 @@ public class ReindexMetadataTests extends ESTestCase {
      * Writing null through either alias clears the routing, so neither leaves the slice provenance set on a value that is gone.
      */
     public void testNullSliceClearsProvenanceLikeNullRouting() {
-        assumeTrue("slice indexing feature flag must be enabled", SliceIndexing.SLICE_FEATURE_FLAG.isEnabled());
         for (String key : new String[] { "_routing", SliceIndexing.FIELD_NAME }) {
             // a copied source slice
             metadata = new ReindexMetadata(INDEX, ID, VERSION, ROUTING, true, OP, TIMESTAMP);
@@ -236,7 +220,6 @@ public class ReindexMetadataTests extends ESTestCase {
      * slice-routed, even if the request was prepared with a different slice.
      */
     public void testSameValueSliceWriteIsNotAChangeOnSliceRoutedRequest() {
-        assumeTrue("slice indexing feature flag must be enabled", SliceIndexing.SLICE_FEATURE_FLAG.isEnabled());
         metadata = new ReindexMetadata(INDEX, ID, VERSION, ROUTING, true, OP, TIMESTAMP);
         metadata.put(SliceIndexing.FIELD_NAME, ROUTING);
         assertFalse(metadata.routingChanged());
@@ -253,20 +236,8 @@ public class ReindexMetadataTests extends ESTestCase {
         assertFalse(metadata.routingChanged());
         assertFalse(metadata.routingChangedWithSlice());
 
-        if (SliceIndexing.SLICE_FEATURE_FLAG.isEnabled()) {
-            expectThrows(IllegalArgumentException.class, () -> metadata.put(SliceIndexing.FIELD_NAME, 5));
-            assertFalse(metadata.routingChangedWithSlice());
-        }
-    }
-
-    public void testSliceUnavailableWhenFeatureFlagDisabled() {
-        assumeFalse("slice indexing feature flag must be disabled", SliceIndexing.SLICE_FEATURE_FLAG.isEnabled());
-        assertFalse(metadata.isAvailable(SliceIndexing.FIELD_NAME));
-        assertFalse(metadata.keySet().contains(SliceIndexing.FIELD_NAME));
-        assertNull(metadata.get(SliceIndexing.FIELD_NAME));
-
-        IllegalArgumentException e = expectThrows(IllegalArgumentException.class, () -> metadata.put(SliceIndexing.FIELD_NAME, "slice1"));
-        assertThat(e.getMessage(), containsString(SliceIndexing.FIELD_NAME + " cannot be updated"));
+        expectThrows(IllegalArgumentException.class, () -> metadata.put(SliceIndexing.FIELD_NAME, 5));
+        assertFalse(metadata.routingChangedWithSlice());
     }
 
     public void testVersion() {

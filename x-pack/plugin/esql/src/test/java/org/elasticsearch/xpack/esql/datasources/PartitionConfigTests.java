@@ -8,12 +8,17 @@
 package org.elasticsearch.xpack.esql.datasources;
 
 import org.elasticsearch.test.ESTestCase;
+import org.elasticsearch.xpack.esql.core.type.DataType;
 
+import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 import static org.elasticsearch.xpack.esql.datasources.PartitionConfig.CONFIG_PARTITIONING_DETECTION;
 import static org.elasticsearch.xpack.esql.datasources.PartitionConfig.CONFIG_PARTITIONING_PATH;
+import static org.elasticsearch.xpack.esql.datasources.PartitionConfig.CONFIG_PARTITION_TYPES;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.not;
 
@@ -181,26 +186,26 @@ public class PartitionConfigTests extends ESTestCase {
     public void testValidateRejectsPlaceholderlessTemplate() {
         IllegalArgumentException e = expectThrows(
             IllegalArgumentException.class,
-            () -> PartitionConfig.validate(Map.of(CONFIG_PARTITIONING_DETECTION, "template", CONFIG_PARTITIONING_PATH, "year={year}"))
+            () -> PartitionConfig.validate(Map.of(CONFIG_PARTITIONING_DETECTION, "template", CONFIG_PARTITIONING_PATH, "year/month"))
         );
         assertThat(e.getMessage(), containsString(CONFIG_PARTITIONING_PATH));
-        assertThat(e.getMessage(), containsString("year={year}"));
-        assertThat(e.getMessage(), containsString("{name}"));
+        assertThat(e.getMessage(), containsString("year/month"));
+        assertThat(e.getMessage(), containsString("{year}/{month}"));
         assertThat(e.getMessage(), containsString(CONFIG_PARTITIONING_DETECTION));
     }
 
     public void testValidateRejectsPlaceholderlessPathUnderAuto() {
         expectThrows(
             IllegalArgumentException.class,
-            () -> PartitionConfig.validate(Map.of(CONFIG_PARTITIONING_DETECTION, "auto", CONFIG_PARTITIONING_PATH, "year={year}"))
+            () -> PartitionConfig.validate(Map.of(CONFIG_PARTITIONING_DETECTION, "auto", CONFIG_PARTITIONING_PATH, "year/month"))
         );
-        expectThrows(IllegalArgumentException.class, () -> PartitionConfig.validate(Map.of(CONFIG_PARTITIONING_PATH, "year={year}")));
+        expectThrows(IllegalArgumentException.class, () -> PartitionConfig.validate(Map.of(CONFIG_PARTITIONING_PATH, "year/month")));
     }
 
     public void testValidateHiveContradictionBeatsPlaceholderlessPath() {
         IllegalArgumentException e = expectThrows(
             IllegalArgumentException.class,
-            () -> PartitionConfig.validate(Map.of(CONFIG_PARTITIONING_DETECTION, "hive", CONFIG_PARTITIONING_PATH, "year={year}"))
+            () -> PartitionConfig.validate(Map.of(CONFIG_PARTITIONING_DETECTION, "hive", CONFIG_PARTITIONING_PATH, "year/month"))
         );
         assertThat(e.getMessage(), containsString("never reads a path template"));
     }
@@ -208,7 +213,7 @@ public class PartitionConfigTests extends ESTestCase {
     public void testValidateNoneContradictionBeatsPlaceholderlessPath() {
         IllegalArgumentException e = expectThrows(
             IllegalArgumentException.class,
-            () -> PartitionConfig.validate(Map.of(CONFIG_PARTITIONING_DETECTION, "none", CONFIG_PARTITIONING_PATH, "year={year}"))
+            () -> PartitionConfig.validate(Map.of(CONFIG_PARTITIONING_DETECTION, "none", CONFIG_PARTITIONING_PATH, "year/month"))
         );
         assertThat(e.getMessage(), containsString("would be ignored"));
     }
@@ -216,10 +221,10 @@ public class PartitionConfigTests extends ESTestCase {
     /** A stored placeholderless path must still resolve; validate is registration-only. */
     public void testFromConfigAcceptsStoredPlaceholderlessTemplate() {
         PartitionConfig stored = PartitionConfig.fromConfig(
-            Map.of(CONFIG_PARTITIONING_DETECTION, "template", CONFIG_PARTITIONING_PATH, "year={year}")
+            Map.of(CONFIG_PARTITIONING_DETECTION, "template", CONFIG_PARTITIONING_PATH, "year/month")
         );
         assertEquals(PartitionConfig.Strategy.TEMPLATE, stored.strategy());
-        assertEquals("year={year}", stored.pathTemplate());
+        assertEquals("year/month", stored.pathTemplate());
     }
 
     public void testValidateRejectsGlobShapedLiteral() {
@@ -246,18 +251,80 @@ public class PartitionConfigTests extends ESTestCase {
         );
     }
 
-    public void testValidateRejectsEmbeddedPlaceholderAsHiveNotGlob() {
-        IllegalArgumentException e = expectThrows(
+    public void testValidateAcceptsCompositeUnderTemplateAndRejectsUnderAuto() {
+        for (String template : List.of(
+            "dt={year}-{month}-{day}",
+            "{year}/month={month}",
+            "y={year}/m={month}/d={day}/h={hour}/m={minute}",
+            "{year}{month}{day}{hour}{minute}"
+        )) {
+            PartitionConfig.validate(Map.of(CONFIG_PARTITIONING_DETECTION, "template", CONFIG_PARTITIONING_PATH, template));
+            IllegalArgumentException autoErr = expectThrows(
+                IllegalArgumentException.class,
+                () -> PartitionConfig.validate(Map.of(CONFIG_PARTITIONING_DETECTION, "auto", CONFIG_PARTITIONING_PATH, template))
+            );
+            assertThat(autoErr.getMessage(), containsString("set [partition_detection] to [template]"));
+            expectThrows(IllegalArgumentException.class, () -> PartitionConfig.validate(Map.of(CONFIG_PARTITIONING_PATH, template)));
+        }
+    }
+
+    public void testValidateRejectsInvalidCompositeTemplates() {
+        // >8 placeholders in one composite segment
+        IllegalArgumentException overCap = expectThrows(
             IllegalArgumentException.class,
             () -> PartitionConfig.validate(
-                Map.of(CONFIG_PARTITIONING_DETECTION, "template", CONFIG_PARTITIONING_PATH, "{year}/month={month}")
+                Map.of(CONFIG_PARTITIONING_DETECTION, "template", CONFIG_PARTITIONING_PATH, "{a}-{b}-{c}-{d}-{e}-{f}-{g}-{h}-{i}")
             )
         );
-        assertThat(e.getMessage(), containsString("month={month}"));
-        assertThat(e.getMessage(), containsString("{name}"));
-        assertThat(e.getMessage(), containsString(CONFIG_PARTITIONING_DETECTION));
-        assertThat(e.getMessage(), containsString("hive"));
-        assertThat(e.getMessage(), not(containsString("glob-shaped")));
+        assertThat(overCap.getMessage(), containsString("maximum is [8]"));
+
+        // Adjacent non-temporal placeholders
+        IllegalArgumentException adj = expectThrows(
+            IllegalArgumentException.class,
+            () -> PartitionConfig.validate(Map.of(CONFIG_PARTITIONING_DETECTION, "template", CONFIG_PARTITIONING_PATH, "{region}{zone}"))
+        );
+        assertThat(adj.getMessage(), containsString("fixed-width temporal names"));
+
+        // Unbalanced braces
+        for (String bad : List.of("dt={year", "dt=year}", "dt={}")) {
+            expectThrows(
+                IllegalArgumentException.class,
+                () -> PartitionConfig.validate(Map.of(CONFIG_PARTITIONING_DETECTION, "template", CONFIG_PARTITIONING_PATH, bad))
+            );
+        }
+
+        // Glob metacharacter inside composite literal
+        IllegalArgumentException globInComposite = expectThrows(
+            IllegalArgumentException.class,
+            () -> PartitionConfig.validate(
+                Map.of(CONFIG_PARTITIONING_DETECTION, "template", CONFIG_PARTITIONING_PATH, "dt=*-{year}-{month}")
+            )
+        );
+        assertThat(globInComposite.getMessage(), containsString("glob-shaped"));
+
+        // Cross-segment and intra-segment duplicate names
+        for (String dup : List.of("{year}/dt={year}-{month}", "{year}-{year}")) {
+            IllegalArgumentException dupErr = expectThrows(
+                IllegalArgumentException.class,
+                () -> PartitionConfig.validate(Map.of(CONFIG_PARTITIONING_DETECTION, "template", CONFIG_PARTITIONING_PATH, dup))
+            );
+            assertThat(dupErr.getMessage(), containsString("more than once"));
+        }
+    }
+
+    public void testValidateChecksDeclaredTypesAgainstCompositeColumns() {
+        Map<String, Object> composite = Map.of(
+            CONFIG_PARTITIONING_DETECTION,
+            "template",
+            CONFIG_PARTITIONING_PATH,
+            "dt={year}-{month}-{day}"
+        );
+        PartitionConfig.validate(withTypes(composite, "year:integer, month:integer, day:integer"));
+        IllegalArgumentException badType = expectThrows(
+            IllegalArgumentException.class,
+            () -> PartitionConfig.validate(withTypes(composite, "hour:integer"))
+        );
+        assertThat(badType.getMessage(), containsString("declares [hour], which is not a column"));
     }
 
     public void testValidateRejectsDuplicatePlaceholder() {
@@ -295,6 +362,116 @@ public class PartitionConfigTests extends ESTestCase {
         );
         assertEquals(PartitionConfig.Strategy.TEMPLATE, stored.strategy());
         assertEquals("{year}/junk/{year}", stored.pathTemplate());
+    }
+
+    public void testDeclaredTypesParse() {
+        PartitionConfig config = PartitionConfig.fromConfig(
+            Map.of(CONFIG_PARTITION_TYPES, " aws-account-id:keyword, year : Integer ,a:b:long")
+        );
+        assertEquals(Map.of("aws-account-id", DataType.KEYWORD, "year", DataType.INTEGER, "a:b", DataType.LONG), config.declaredTypes());
+        assertEquals(Map.of(), PartitionConfig.DEFAULT.declaredTypes());
+    }
+
+    /** A reserved key is declared under either spelling and keyed as the column surfaces. */
+    public void testDeclaredTypesKeyReservedNamesAsSurfaced() {
+        for (String name : List.of("_index", "_partition._index")) {
+            PartitionConfig config = PartitionConfig.fromConfig(Map.of(CONFIG_PARTITION_TYPES, name + ":keyword"));
+            assertEquals(Map.of("_partition._index", DataType.KEYWORD), config.declaredTypes());
+        }
+    }
+
+    public void testValidateRejectsUnusableDeclaredTypes() {
+        Map<Object, String> bad = Map.of(
+            "year",
+            "must be [name:type]",
+            ":keyword",
+            "must be [name:type]",
+            "year:date",
+            "with a type among [keyword, integer, long, double, boolean]",
+            "year:int",
+            "must be [name:type]",
+            // Held sign-flip encoded, which a partition_spec hint on the same key is not: pruning would drop matches.
+            "year:unsigned_long",
+            "with a type among",
+            "year:integer,year:long",
+            "declares [year] more than once",
+            " , ",
+            "declares no column",
+            Map.of("year", "integer"),
+            "must be a string"
+        );
+        for (Map.Entry<Object, String> e : bad.entrySet()) {
+            Map<String, Object> config = Map.of(CONFIG_PARTITION_TYPES, e.getKey());
+            assertThat(
+                expectThrows(IllegalArgumentException.class, () -> PartitionConfig.validate(config)).getMessage(),
+                containsString(e.getValue())
+            );
+            // The read path never throws on a stored value: it declares nothing and says why.
+            assertEquals(Map.of(), PartitionConfig.fromConfig(config).declaredTypes());
+            List<String> notices = new ArrayList<>();
+            PartitionConfig.emitTypesNotices(config, Set.of("year"), notices::add);
+            assertThat(notices.toString(), containsString(e.getValue()));
+        }
+    }
+
+    public void testValidateRejectsDeclaredTypesWithoutDetection() {
+        IllegalArgumentException e = expectThrows(
+            IllegalArgumentException.class,
+            () -> PartitionConfig.validate(Map.of(CONFIG_PARTITIONING_DETECTION, "none", CONFIG_PARTITION_TYPES, "year:integer"))
+        );
+        assertThat(e.getMessage(), containsString("partition detection is disabled"));
+    }
+
+    public void testValidateChecksDeclaredTypesAgainstTemplateColumns() {
+        Map<String, Object> template = Map.of(CONFIG_PARTITIONING_DETECTION, "template", CONFIG_PARTITIONING_PATH, "{_index}/{year}");
+        PartitionConfig.validate(withTypes(template, "year:keyword, _index:keyword"));
+        IllegalArgumentException e = expectThrows(
+            IllegalArgumentException.class,
+            () -> PartitionConfig.validate(withTypes(template, "month:keyword"))
+        );
+        assertThat(e.getMessage(), containsString("declares [month], which is not a column of [partition_path]"));
+        // AUTO detects hive first, whose keys only the paths know.
+        PartitionConfig.validate(withTypes(Map.of(CONFIG_PARTITIONING_PATH, "{year}"), "month:keyword"));
+    }
+
+    public void testNoticeForDeclaredNameThatIsNotAPartitionColumn() {
+        Map<String, Object> config = Map.of(CONFIG_PARTITION_TYPES, "year:integer, acount:keyword");
+        List<String> notices = new ArrayList<>();
+        PartitionConfig.emitTypesNotices(config, Set.of("year", "account"), notices::add);
+        assertEquals(List.of("[partition_types] declares [acount], which is not a partition column; ignored"), notices);
+        // Nothing was listed, so nothing is known about the columns.
+        PartitionConfig.emitTypesNotices(config, null, WarningSinks.FAILING);
+        PartitionConfig.emitTypesNotices(Map.of(), Set.of(), WarningSinks.FAILING);
+    }
+
+    /** Hive keys are known only from the listing, so a name that was not detected fails the query instead of inferring. */
+    public void testExplicitHiveDeclaredNameThatIsNotDetectedFailsTheQuery() {
+        Map<String, Object> config = Map.of(
+            CONFIG_PARTITIONING_DETECTION,
+            "hive",
+            CONFIG_PARTITION_TYPES,
+            "year:integer, yaer:keyword, moth:integer"
+        );
+        IllegalArgumentException e = expectThrows(
+            IllegalArgumentException.class,
+            () -> PartitionConfig.emitTypesNotices(config, Set.of("year"), WarningSinks.FAILING)
+        );
+        assertThat(e.getMessage(), containsString("[yaer]"));
+        assertThat(e.getMessage(), containsString("[moth]"));
+        assertThat(e.getMessage(), not(containsString("[year]")));
+        // A detected name, and a listing that saw nothing, do not fail.
+        PartitionConfig.emitTypesNotices(
+            Map.of(CONFIG_PARTITIONING_DETECTION, "hive", CONFIG_PARTITION_TYPES, "year:integer"),
+            Set.of("year"),
+            WarningSinks.FAILING
+        );
+        PartitionConfig.emitTypesNotices(config, null, WarningSinks.FAILING);
+    }
+
+    private static Map<String, Object> withTypes(Map<String, Object> config, String types) {
+        Map<String, Object> withTypes = new HashMap<>(config);
+        withTypes.put(CONFIG_PARTITION_TYPES, types);
+        return withTypes;
     }
 
     public void testSampleSizeDefaultsWhenAbsent() {

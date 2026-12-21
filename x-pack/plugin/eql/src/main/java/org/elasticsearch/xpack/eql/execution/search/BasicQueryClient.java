@@ -18,6 +18,9 @@ import org.elasticsearch.action.search.ShardSearchFailure;
 import org.elasticsearch.action.support.IndicesOptions;
 import org.elasticsearch.client.internal.Client;
 import org.elasticsearch.cluster.metadata.Metadata;
+import org.elasticsearch.core.Nullable;
+import org.elasticsearch.core.Releasable;
+import org.elasticsearch.core.Releasables;
 import org.elasticsearch.index.query.IdsQueryBuilder;
 import org.elasticsearch.index.store.DirectoryMetrics;
 import org.elasticsearch.search.SearchHit;
@@ -44,6 +47,7 @@ import static org.elasticsearch.index.query.QueryBuilders.idsQuery;
 import static org.elasticsearch.xpack.eql.execution.search.RuntimeUtils.multiSearchLogListener;
 import static org.elasticsearch.xpack.eql.execution.search.RuntimeUtils.prepareRequest;
 import static org.elasticsearch.xpack.eql.execution.search.RuntimeUtils.searchLogListener;
+import static org.elasticsearch.xpack.eql.util.SearchHitUtils.addShardFailures;
 
 public class BasicQueryClient implements QueryClient {
 
@@ -56,6 +60,8 @@ public class BasicQueryClient implements QueryClient {
     final String[] indices;
     final List<FieldAndFormat> fetchFields;
     private final boolean allowPartialSearchResults;
+    private final Map<String, ShardSearchFailure> fetchedShardFailures = new HashMap<>();
+    private Releasable fetchCharge;
 
     public BasicQueryClient(EqlSession eqlSession) {
         this.directoryMetricsConsumer = eqlSession::accumulateDirectoryMetrics;
@@ -131,12 +137,17 @@ public class BasicQueryClient implements QueryClient {
                     clustersConsumer.accept(item.getResponse().getClusters());
                 }
             }
+            onMultiSearchResponse(search, response);
             delegate.onResponse(response);
         }));
     }
 
+    // runs before a failed item, or a shard failure when partial results are not allowed, fails the multi-search
+    protected void onMultiSearchResponse(MultiSearchRequest request, MultiSearchResponse response) {}
+
     @Override
     public void fetchHits(Iterable<List<HitReference>> refs, ActionListener<List<List<SearchHit>>> listener) {
+        assert usesExternalPointInTime() == false : "the documents of an external point in time are referenced, not fetched";
         int innerListSize = 0;
 
         Map<String, IdsQueryBuilder> queries = new HashMap<>();
@@ -173,8 +184,8 @@ public class BasicQueryClient implements QueryClient {
         for (Map.Entry<String, IdsQueryBuilder> entry : queries.entrySet()) {
             IdsQueryBuilder idQuery = entry.getValue();
             SearchSourceBuilder builder = SearchSourceBuilder.searchSource()
-                // make sure to fetch the whole source
-                .fetchSource(FetchSourceContext.FETCH_SOURCE)
+                // make sure to fetch the whole source, unless the caller reads none
+                .fetchSource(FetchSourceContext.of(cfg.fetchSource()))
                 .trackTotalHits(false)
                 .trackScores(false)
                 .query(idQuery)
@@ -201,9 +212,11 @@ public class BasicQueryClient implements QueryClient {
                         delegate.onFailure(item.getFailure());
                         return;
                     }
+                    SearchResponse response = item.getResponse();
+                    addShardFailures(fetchedShardFailures, searchFailures(response));
                     // otherwise proceed
                     // for each doc, find its reference and its position inside the matrix
-                    for (SearchHit doc : item.getResponse().getHits()) {
+                    for (SearchHit doc : response.getHits()) {
                         HitReference docRef = new HitReference(doc);
                         List<Integer> positions = referenceToPosition.get(docRef);
                         for (int pos : positions) {
@@ -222,12 +235,39 @@ public class BasicQueryClient implements QueryClient {
                         }
                     }
                 }
+                if (cfg.keepFetchCharge()) {
+                    assert fetchCharge == null : "the hits were already fetched";
+                    MultiSearchResponse.Item[] items = r.getResponses();
+                    Releasable[] charges = new Releasable[items.length];
+                    for (int i = 0; i < items.length; i++) {
+                        charges[i] = items[i].getResponse().transferCoordinatorFetchCharge();
+                    }
+                    fetchCharge = Releasables.wrap(charges);
+                }
                 delegate.onResponse(seq);
             } catch (RuntimeException e) {
                 releaseMatrixHits(seq);
                 throw e;
             }
         }));
+    }
+
+    @Override
+    @Nullable
+    public Releasable takeFetchCharge() {
+        Releasable charge = fetchCharge;
+        fetchCharge = null;
+        return charge;
+    }
+
+    @Override
+    public void close(ActionListener<Boolean> listener) {
+        releaseFetchCharge();
+        listener.onResponse(false);
+    }
+
+    final void releaseFetchCharge() {
+        Releasables.closeExpectNoException(takeFetchCharge());
     }
 
     @Override
@@ -238,6 +278,11 @@ public class BasicQueryClient implements QueryClient {
             multiSearchBuilder.add(request);
         }
         search(multiSearchBuilder.request(), allowPartialSearchResults, listener);
+    }
+
+    @Override
+    public List<ShardSearchFailure> fetchedShardFailures() {
+        return List.copyOf(fetchedShardFailures.values());
     }
 
     @Override

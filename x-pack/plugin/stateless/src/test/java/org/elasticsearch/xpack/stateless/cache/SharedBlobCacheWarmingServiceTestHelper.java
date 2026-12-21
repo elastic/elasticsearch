@@ -16,6 +16,7 @@ import org.elasticsearch.core.Nullable;
 import org.elasticsearch.index.shard.IndexShard;
 import org.elasticsearch.telemetry.TelemetryProvider;
 import org.elasticsearch.threadpool.ThreadPool;
+import org.elasticsearch.xpack.stateless.cache.SharedBlobCacheWarmingService.AbstractWarmer.WarmSearchBlobByteRangeTask;
 import org.elasticsearch.xpack.stateless.cache.SharedBlobCacheWarmingService.WarmTarget;
 import org.elasticsearch.xpack.stateless.commits.BccBlob;
 import org.elasticsearch.xpack.stateless.commits.StatelessCompoundCommit;
@@ -24,6 +25,7 @@ import org.elasticsearch.xpack.stateless.lucene.BlobStoreCacheDirectory;
 import java.util.Map;
 
 import static org.elasticsearch.test.NodeRoles.onlyRole;
+import static org.elasticsearch.xpack.stateless.cache.SharedBlobCacheWarmingService.NO_RECOVERY_WAIT_TO_CANCEL;
 
 /**
  * Test helper for {@link SharedBlobCacheWarmingService}.
@@ -60,7 +62,7 @@ public final class SharedBlobCacheWarmingServiceTestHelper {
         ) {
             @Override
             protected void scheduleWarmingTask(AbstractWarmingTask task) {
-                if (task instanceof AbstractWarmer.WarmBlobByteRangeTask warmTask) {
+                if (task instanceof WarmSearchBlobByteRangeTask warmTask) {
                     warmTasksForBCCs.put(
                         warmTask.bccBlob.blobName(),
                         new WarmTaskInfo(warmTask.bccBlob.blobName(), warmTask.byteRangeToWarm)
@@ -72,19 +74,25 @@ public final class SharedBlobCacheWarmingServiceTestHelper {
     }
 
     /**
-     * Calls the protected {@link SharedBlobCacheWarmingService#warmCache} with a listener.
+     * Calls the protected {@link SharedBlobCacheWarmingService#warmSearchCacheOffline} with a listener.
      */
-    public static void warmCache(
+    public static void warmSearchCacheOffline(
         SharedBlobCacheWarmingService warmingService,
-        WarmingRatioProvider warmingRatioProvider,
-        SharedBlobCacheWarmingService.Type type,
         IndexShard indexShard,
         StatelessCompoundCommit commit,
         BlobStoreCacheDirectory directory,
+        WarmingRatioProvider warmingRatioProvider,
         @Nullable Map<BccBlob, WarmTarget> endTargetsToWarm,
-        boolean preWarmForIdLookup,
         ActionListener<Void> listener
     ) {
-        warmingService.warmCache(type, indexShard, commit, directory, warmingRatioProvider, endTargetsToWarm, preWarmForIdLookup, listener);
+        warmingService.warmSearchCacheOffline(
+            indexShard,
+            commit,
+            directory,
+            warmingRatioProvider,
+            endTargetsToWarm,
+            NO_RECOVERY_WAIT_TO_CANCEL,
+            listener
+        );
     }
 }

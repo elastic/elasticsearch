@@ -16,7 +16,6 @@ import org.elasticsearch.action.search.TransportOpenPointInTimeAction;
 import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.core.TimeValue;
-import org.elasticsearch.index.SliceIndexing;
 import org.elasticsearch.index.query.QueryBuilders;
 import org.elasticsearch.plugins.Plugin;
 import org.elasticsearch.search.builder.PointInTimeBuilder;
@@ -46,7 +45,6 @@ public class RRFRetrieverSliceIT extends ESIntegTestCase {
      * gave the slice on the request, not in the point in time.
      */
     public void testSliceOfTheRequestOverACallerOpenedPointInTime() {
-        assumeTrue("slice indexing feature flag must be enabled", SliceIndexing.SLICE_FEATURE_FLAG.isEnabled());
         String index = "rrf-slice-pit";
         assertAcked(
             prepareCreate(index).setSettings(
@@ -76,7 +74,8 @@ public class RRFRetrieverSliceIT extends ESIntegTestCase {
                         60
                     )
                 );
-            SearchRequestBuilder search = prepareSearch().setSource(source);
+            // The test client sets a random preference and only clears it in setPointInTime, which a point in time in the source skips.
+            SearchRequestBuilder search = prepareSearch().setPreference(null).setSource(source);
             search.request().searchSlice("tenant-a");
             assertResponse(search, response -> {
                 assertHitCount(response, 1);

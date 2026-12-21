@@ -19,7 +19,6 @@ import org.elasticsearch.xpack.esql.expression.function.aggregate.Absent;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.AbsentOverTime;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.AggregateFunction;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.AvgOverTime;
-import org.elasticsearch.xpack.esql.expression.function.aggregate.AvgSerializationTests;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.Changes;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.CountDistinct;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.CountDistinctOverTime;
@@ -40,6 +39,7 @@ import org.elasticsearch.xpack.esql.expression.function.aggregate.Idelta;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.Increase;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.Irate;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.Last;
+import org.elasticsearch.xpack.esql.expression.function.aggregate.LastDocId;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.LastOverTime;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.Latest;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.LegacyIrate;
@@ -63,7 +63,6 @@ import org.elasticsearch.xpack.esql.expression.function.aggregate.SpatialCentroi
 import org.elasticsearch.xpack.esql.expression.function.aggregate.SpatialExtent;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.StddevOverTime;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.SumOverTime;
-import org.elasticsearch.xpack.esql.expression.function.aggregate.SumSerializationTests;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.TimeSeriesAggregateFunction;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.ToPartial;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.Top;
@@ -71,8 +70,10 @@ import org.elasticsearch.xpack.esql.expression.function.aggregate.UnaryAggregate
 import org.elasticsearch.xpack.esql.expression.function.aggregate.Values;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.VarianceOverTime;
 import org.elasticsearch.xpack.esql.into.IntoOptions;
+import org.elasticsearch.xpack.esql.plan.logical.AbstractNestedExpand;
 import org.elasticsearch.xpack.esql.plan.logical.BinaryPlan;
 import org.elasticsearch.xpack.esql.plan.logical.CompoundOutputEval;
+import org.elasticsearch.xpack.esql.plan.logical.DatasetNestedExpand;
 import org.elasticsearch.xpack.esql.plan.logical.Dedup;
 import org.elasticsearch.xpack.esql.plan.logical.Describe;
 import org.elasticsearch.xpack.esql.plan.logical.Drop;
@@ -91,17 +92,14 @@ import org.elasticsearch.xpack.esql.plan.logical.Lookup;
 import org.elasticsearch.xpack.esql.plan.logical.MergePlan;
 import org.elasticsearch.xpack.esql.plan.logical.MetricsInfo;
 import org.elasticsearch.xpack.esql.plan.logical.NestedExpand;
-import org.elasticsearch.xpack.esql.plan.logical.PackDims;
 import org.elasticsearch.xpack.esql.plan.logical.ParameterizedQuery;
 import org.elasticsearch.xpack.esql.plan.logical.Rename;
 import org.elasticsearch.xpack.esql.plan.logical.Row;
 import org.elasticsearch.xpack.esql.plan.logical.SparklineGenerateEmptyBuckets;
-import org.elasticsearch.xpack.esql.plan.logical.TimeSeriesAggregate;
 import org.elasticsearch.xpack.esql.plan.logical.TimeSeriesCollapse;
 import org.elasticsearch.xpack.esql.plan.logical.TopNPreFilter;
 import org.elasticsearch.xpack.esql.plan.logical.TsInfo;
 import org.elasticsearch.xpack.esql.plan.logical.UnaryPlan;
-import org.elasticsearch.xpack.esql.plan.logical.UnpackDims;
 import org.elasticsearch.xpack.esql.plan.logical.fuse.Fuse;
 import org.elasticsearch.xpack.esql.plan.logical.fuse.FuseScoreEval;
 import org.elasticsearch.xpack.esql.plan.logical.inference.InferencePlan;
@@ -110,7 +108,9 @@ import org.elasticsearch.xpack.esql.plan.logical.join.AntiJoin;
 import org.elasticsearch.xpack.esql.plan.logical.join.HashJoin;
 import org.elasticsearch.xpack.esql.plan.logical.join.LookupJoin;
 import org.elasticsearch.xpack.esql.plan.logical.join.MarkJoin;
+import org.elasticsearch.xpack.esql.plan.logical.join.PendingSubPlan;
 import org.elasticsearch.xpack.esql.plan.logical.join.SemiJoin;
+import org.elasticsearch.xpack.esql.plan.logical.join.SubPlanHolder;
 import org.elasticsearch.xpack.esql.plan.logical.join.SubqueryJoin;
 import org.elasticsearch.xpack.esql.plan.logical.local.ResolvingProject;
 import org.elasticsearch.xpack.esql.plan.logical.promql.AbsentFunction;
@@ -167,11 +167,6 @@ import static org.hamcrest.Matchers.equalTo;
 public class ApproximationSupportTests extends ESTestCase {
 
     private static final Set<Class<? extends LogicalPlan>> UNSUPPORTED_COMMANDS = Set.of(
-        // Timeseries indices are not supported yet.
-        // They require chained stats commands.
-        TimeSeriesAggregate.class,
-        TimeSeriesCollapse.class,
-
         // HIGHLIGHT is not supported;
         Highlight.class,
 
@@ -198,6 +193,7 @@ public class ApproximationSupportTests extends ESTestCase {
         ScalarFunction.class,
         SortFunction.class,
         SortByLabelFunction.class,
+        TimeSeriesCollapse.class,
         ValueTransformationFunction.class,
         VectorBinarySet.class,
         VectorBinaryArithmetic.class,
@@ -210,8 +206,9 @@ public class ApproximationSupportTests extends ESTestCase {
         Fuse.class,
         FuseScoreEval.class,
 
-        // NESTED_EXPAND is snapshot-only and its expanded columns have no confidence-interval buckets yet.
+        // NESTED_EXPAND is behind a feature flag and its expanded columns have no confidence-interval buckets yet.
         NestedExpand.class,
+        DatasetNestedExpand.class,
 
         // These source commands makes no sense for approximation.
         Explain.class,
@@ -232,6 +229,7 @@ public class ApproximationSupportTests extends ESTestCase {
         CompoundOutputEval.class,
         AbstractInSubqueryJoin.class,
         MergePlan.class,
+        AbstractNestedExpand.class,
 
         // INTO writes rows; approximating what it writes makes no sense.
         Into.class,
@@ -255,10 +253,12 @@ public class ApproximationSupportTests extends ESTestCase {
         SparklineGenerateEmptyBuckets.class,
         SubqueryJoin.class,
 
+        // These stand for a sub-plan only while the session runs the query in phases, after the query was verified.
+        PendingSubPlan.class,
+        SubPlanHolder.class,
+
         // internals
         Fetch.class,
-        PackDims.class,
-        UnpackDims.class,
         TopNPreFilter.class
     );
 
@@ -278,6 +278,7 @@ public class ApproximationSupportTests extends ESTestCase {
         // - https://en.wikipedia.org/wiki/Extreme_value_theory
         // - https://en.wikipedia.org/wiki/Generalized_extreme_value_distribution
         FirstDocId.class,
+        LastDocId.class,
         First.class,
         Last.class,
         Earliest.class,
@@ -309,8 +310,6 @@ public class ApproximationSupportTests extends ESTestCase {
         UnaryAggregateFunction.class,
 
         // These aggs don't occur in a correct query.
-        SumSerializationTests.OldSum.class,
-        AvgSerializationTests.OldAvg.class,
         ToPartial.class,
         FromPartial.class,
 
@@ -366,6 +365,11 @@ public class ApproximationSupportTests extends ESTestCase {
                     scan(entry, pkg + "." + entry.getFileName().toString(), classes);
                 } else if (entry.getFileName().toString().endsWith(".class")) {
                     String className = pkg + "." + entry.getFileName().toString().replace(".class", "");
+                    int dollarIdx = className.indexOf('$');
+                    if (dollarIdx >= 0 && className.substring(0, dollarIdx).endsWith("Tests")) {
+                        // Test-only nested stubs (e.g. *Tests$FakePlan) are not production plans/aggs.
+                        continue;
+                    }
                     classes.add(Class.forName(className));
                 }
             }

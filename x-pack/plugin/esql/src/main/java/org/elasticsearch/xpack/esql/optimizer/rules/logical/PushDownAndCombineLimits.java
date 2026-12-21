@@ -56,18 +56,10 @@ public final class PushDownAndCombineLimits extends OptimizerRules.Parameterized
     public LogicalPlan rule(Limit limit, LogicalOptimizerContext ctx) {
         if (limit.child() instanceof Limit childLimit) {
             Limit combined = combineLimits(limit, childLimit, ctx.foldCtx());
-            // push it below an inference command now, before PushDownInferencePlan moves the command below a SORT
-            if (combined.child() instanceof InferencePlan<?> inference) {
-                return inference.replaceChild(combined.replaceChild(inference.child()));
-            }
-            return combined;
+            // push it towards an inference command now, before PushDownInferencePlan moves the command below a SORT
+            return reachesInferencePlan(combined.child()) ? rule(combined, ctx) : combined;
         } else if (limit.child() instanceof UnaryPlan unary) {
-            if (unary instanceof Eval
-                || unary instanceof Project
-                || unary instanceof RegexExtract
-                || unary instanceof CompoundOutputEval<?>
-                || unary instanceof InferencePlan<?>
-                || unary instanceof Highlight) {
+            if (canPushThrough(unary)) {
                 if (false == local && unary instanceof Eval && evalAliasNeedsData((Eval) unary)) {
                     // do not push down the limit through an eval that needs data (e.g. a score function) during initial planning
                     return limit;
@@ -194,6 +186,25 @@ public final class PushDownAndCombineLimits extends OptimizerRules.Parameterized
      * Returns {@code true} if any child expression requires access to document-specific values, such as the {@link Score} function.
      * This is used to prevent pushing down limits past operations that need to evaluate expressions using document data.
      */
+    private static boolean canPushThrough(UnaryPlan unary) {
+        return unary instanceof Eval
+            || unary instanceof Project
+            || unary instanceof RegexExtract
+            || unary instanceof CompoundOutputEval<?>
+            || unary instanceof InferencePlan<?>
+            || unary instanceof Highlight;
+    }
+
+    private static boolean reachesInferencePlan(LogicalPlan plan) {
+        while (plan instanceof UnaryPlan unary && canPushThrough(unary)) {
+            if (unary instanceof InferencePlan<?>) {
+                return true;
+            }
+            plan = unary.child();
+        }
+        return false;
+    }
+
     private boolean evalAliasNeedsData(Eval eval) {
         Holder<Boolean> needsData = new Holder<>(false);
         eval.forEachExpression(expr -> {

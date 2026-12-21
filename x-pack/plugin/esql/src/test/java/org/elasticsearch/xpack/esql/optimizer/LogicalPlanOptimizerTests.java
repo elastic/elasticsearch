@@ -10134,6 +10134,22 @@ public class LogicalPlanOptimizerTests extends AbstractLogicalPlanOptimizerTests
         assertThat(as(topN.limit(), Literal.class).value(), equalTo(10));
     }
 
+    public void testDecisionLimitAfterSortAndKeepBoundsTheRequests() {
+        assumeTrue("DECISION command required", EsqlCapabilities.Cap.DECISION_COMMAND.isEnabled());
+        var query = """
+            from types
+            | sort keyword
+            | decision p = predicate("P?") on text with { "inference_id" : "decision-inference-id" }
+            | eval q = p * 2
+            | keep keyword, q
+            | limit 10
+            """;
+
+        var decision = as(planDecision(query).collect(Decision.class).getFirst(), Decision.class);
+        var topN = as(decision.child(), TopN.class);
+        assertThat(as(topN.limit(), Literal.class).value(), equalTo(10));
+    }
+
     private LogicalPlan planDecision(String query) {
         return logicalOptimizerWithLatestVersion.optimize(typesAnalyzer().minimumTransportVersion(TransportVersion.current()).query(query));
     }

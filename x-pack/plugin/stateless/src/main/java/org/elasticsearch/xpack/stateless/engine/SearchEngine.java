@@ -1311,6 +1311,11 @@ public class SearchEngine extends Engine {
         }
     }
 
+    // visible for testing
+    boolean isReshardWarmingEnabled() {
+        return reshardWarmingEnabled.get();
+    }
+
     /**
      * Schedules warming of the current reader's resharding unowned-document bitsets when this shard is in an active split.
      */

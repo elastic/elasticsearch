@@ -97,6 +97,7 @@ import org.elasticsearch.xpack.stateless.commits.StatelessCommitService;
 import org.elasticsearch.xpack.stateless.engine.HollowIndexEngine;
 import org.elasticsearch.xpack.stateless.engine.IndexEngine;
 import org.elasticsearch.xpack.stateless.engine.SearchEngine;
+import org.elasticsearch.xpack.stateless.engine.SearchEngineTestUtils;
 import org.elasticsearch.xpack.stateless.lucene.BlobStoreCacheDirectory;
 import org.elasticsearch.xpack.stateless.lucene.BlobStoreCacheDirectoryMetrics;
 import org.elasticsearch.xpack.stateless.lucene.FileCacheKey;
@@ -1694,12 +1695,20 @@ public class SharedBlobCacheWarmingServiceIT extends AbstractStatelessPluginInte
             });
             assertThat(targetShard.state(), equalTo(IndexShardState.RECOVERING));
             assertFalse("searchReadyGate must still be closed before offline warming finishes", searchReady.isDone());
+            assertFalse(
+                "reshard warming must stay disabled during offline warming",
+                SearchEngineTestUtils.isReshardWarmingEnabled(targetEngine)
+            );
 
             // Release offline warming and verify cutover completes cleanly: normal search sees all docs and, for relocation,
             // the relocated PIT still sees only the original commit from before relocation.
             warmingServiceOnTargetNode.releaseSearchWarmingCompletion();
             ensureGreen(indexName);
             safeGet(searchReady);
+            assertTrue(
+                "reshard warming must be enabled once recovery completes",
+                SearchEngineTestUtils.isReshardWarmingEnabled(targetEngine)
+            );
             assertHitCount(
                 client(targetSearchNode).prepareSearch(indexName).setPreference("_local").setSize(0),
                 initialDocs + docsDuringWarming

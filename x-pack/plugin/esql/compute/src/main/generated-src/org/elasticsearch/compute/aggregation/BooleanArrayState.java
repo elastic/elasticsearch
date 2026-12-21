@@ -123,6 +123,10 @@ final class BooleanArrayState extends AbstractArrayState implements GroupingAggr
         }
     }
 
+    int capacity() {
+        return capacity;
+    }
+
     void ensureCapacity(int minSize) {
         if (minSize > capacity) {
             grow(minSize);

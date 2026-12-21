@@ -129,6 +129,7 @@ import org.elasticsearch.xpack.esql.plan.logical.Filter;
 import org.elasticsearch.xpack.esql.plan.logical.Limit;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.Project;
+import org.elasticsearch.xpack.esql.plan.logical.Row;
 import org.elasticsearch.xpack.esql.plan.logical.UnionAll;
 import org.elasticsearch.xpack.esql.plan.logical.UnresolvedEqlRelation;
 import org.elasticsearch.xpack.esql.plan.logical.UnresolvedExternalRelation;
@@ -139,6 +140,8 @@ import org.elasticsearch.xpack.esql.plan.logical.join.JoinTypes;
 import org.elasticsearch.xpack.esql.plan.logical.join.SemiJoin;
 import org.elasticsearch.xpack.esql.plan.logical.join.StubRelation;
 import org.elasticsearch.xpack.esql.plan.logical.join.SubPlanHolder;
+import org.elasticsearch.xpack.esql.plan.logical.local.EmptyLocalSupplier;
+import org.elasticsearch.xpack.esql.plan.logical.local.LocalRelation;
 import org.elasticsearch.xpack.esql.planner.PlannerSettings;
 import org.elasticsearch.xpack.esql.planner.PlannerUtils;
 import org.elasticsearch.xpack.esql.planner.mapper.Mapper;
@@ -659,6 +662,18 @@ public class EsqlSessionTests extends ESTestCase {
         {
             // main-query join over a union of a remote index and a ROW: both local and remote cluster are in scope
             var plan = TEST_PARSER.parseQuery("FROM remote:index, (ROW key=1) | LOOKUP JOIN lookup ON key");
+            var resolution = createIndexResolution("remote:index");
+            assertThat(
+                EsqlSession.computeLookupJoinIndexScope(plan, "lookup", resolution),
+                equalTo(Set.of(RemoteClusterAware.LOCAL_CLUSTER_GROUP_KEY, "remote"))
+            );
+        }
+        {
+            // a source function's rows, built on the coordinator while planning, beside a remote index: both clusters are in
+            // scope, exactly as for the ROW the relation stands in for here
+            var plan = TEST_PARSER.parseQuery("FROM remote:index, (ROW key=1) | LOOKUP JOIN lookup ON key")
+                .transformUp(Row.class, row -> new LocalRelation(row.source(), row.output(), EmptyLocalSupplier.EMPTY));
+            assertFalse(plan.anyMatch(Row.class::isInstance));
             var resolution = createIndexResolution("remote:index");
             assertThat(
                 EsqlSession.computeLookupJoinIndexScope(plan, "lookup", resolution),
@@ -2313,6 +2328,7 @@ public class EsqlSessionTests extends ESTestCase {
                 EsqlSession session = new EsqlSession(
                     "test-session",
                     TransportVersion.current(),
+                    null,
                     null,
                     null,
                     null,

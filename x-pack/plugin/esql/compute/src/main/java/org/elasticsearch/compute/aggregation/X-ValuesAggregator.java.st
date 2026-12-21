@@ -340,7 +340,13 @@ $else$
             } else if (hasValue(groupId) == false) {
                 firstValues.set(groupId, v);
                 trackGroupId(groupId);
+$if(double)$
+            } else if (Double.doubleToLongBits(firstValues.get(groupId)) != Double.doubleToLongBits(v)) {
+$elseif(float)$
+            } else if (Float.floatToIntBits(firstValues.get(groupId)) != Float.floatToIntBits(v)) {
+$else$
             } else if (firstValues.get(groupId) != v) {
+$endif$
                 nextValues.add(groupId, v);
             }
 $endif$

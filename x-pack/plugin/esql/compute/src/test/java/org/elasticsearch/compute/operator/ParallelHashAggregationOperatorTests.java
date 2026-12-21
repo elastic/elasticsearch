@@ -15,6 +15,7 @@ import org.elasticsearch.common.util.concurrent.EsExecutors;
 import org.elasticsearch.compute.aggregation.AggregatorMode;
 import org.elasticsearch.compute.aggregation.GroupingAggregator;
 import org.elasticsearch.compute.aggregation.SumIntAggregatorFunctionSupplier;
+import org.elasticsearch.compute.aggregation.ValuesBytesRefAggregatorFunctionSupplier;
 import org.elasticsearch.compute.aggregation.ValuesLongAggregatorFunctionSupplier;
 import org.elasticsearch.compute.aggregation.blockhash.BlockHash;
 import org.elasticsearch.compute.aggregation.blockhash.PartitionedBlockHash;
@@ -27,6 +28,7 @@ import org.elasticsearch.compute.data.ElementType;
 import org.elasticsearch.compute.data.IntBlock;
 import org.elasticsearch.compute.data.LongBlock;
 import org.elasticsearch.compute.data.Page;
+import org.elasticsearch.compute.data.PartitionedAggregationBlock;
 import org.elasticsearch.compute.test.CannedSourceOperator;
 import org.elasticsearch.compute.test.ComputeTestCase;
 import org.elasticsearch.compute.test.FakeCpuClock;
@@ -87,7 +89,7 @@ public class ParallelHashAggregationOperatorTests extends ComputeTestCase {
         DriverContext ctx = driverContext();
         BlockFactory bf = ctx.blockFactory();
         int numKeys = 16; // Far below partitionKeysThreshold
-        int valuesPerKey = 1_000;
+        int valuesPerKey = 500;
         List<Page> pages = new ArrayList<>();
         Map<Integer, Set<Long>> expected = new HashMap<>();
         boolean handedOff = false;
@@ -128,8 +130,8 @@ public class ParallelHashAggregationOperatorTests extends ComputeTestCase {
             });
             var groupSpecs = List.of(new BlockHash.GroupSpec(0, ElementType.INT));
             Function<DriverContext, BlockHash> hashSupplier = dc -> BlockHash.build(groupSpecs, dc.blockFactory(), 128, false);
-            // 1 MiB threshold -> FINAL state trigger is 128 KiB, while ValuesLong state (~576 KiB) stays below 1 MiB
-            // and IntBlockHash key bytes for 16 keys are < 1 KiB.
+            // 1 MiB threshold -> FINAL state trigger is 128 KiB, while ValuesLong state (~736 KiB incl. keyPages)
+            // stays below 1 MiB and IntBlockHash key bytes for 16 keys are < 1 KiB.
             long threshold = 1024L * 1024L;
             var parallelConfig = new HashAggregationOperator.ParallelConfig(
                 randomWorkerExecutor(),
@@ -907,6 +909,198 @@ public class ParallelHashAggregationOperatorTests extends ComputeTestCase {
             if (success == false) {
                 Releasables.close(blocks);
             }
+        }
+    }
+
+    public void testBytesRefPromotionClosesOriginBeforeWorkersConsume() {
+        assumeTrue("partitioned block hashes are not supported on this platform", PartitionedBlockHash.supportPartitioning());
+        for (boolean cancelAfterPromote : new boolean[] { false, true }) {
+            DriverContext ctx = driverContext();
+            BlockFactory bf = ctx.blockFactory();
+            int numKeys = 32;
+            int valuesPerKey = 256;
+            Map<Integer, Set<String>> expected = new HashMap<>();
+            List<GroupingAggregator.Factory> aggs = List.of(new GroupingAggregator.Factory() {
+                @Override
+                public GroupingAggregator apply(DriverContext dc) {
+                    return new GroupingAggregator(
+                        new ValuesBytesRefAggregatorFunctionSupplier().groupingAggregator(dc, List.of(1)),
+                        AggregatorMode.FINAL
+                    );
+                }
+
+                @Override
+                public String describe() {
+                    return "values_bytes_final";
+                }
+            });
+            var groupSpecs = List.of(new BlockHash.GroupSpec(0, ElementType.INT));
+            Function<DriverContext, BlockHash> hashSupplier = dc -> BlockHash.build(groupSpecs, dc.blockFactory(), 128, false);
+            var parallelConfig = new HashAggregationOperator.ParallelConfig(randomWorkerExecutor(), 4, 8, 1, Long.MAX_VALUE);
+            HashAggregationOperator op = new HashAggregationOperator(
+                AggregatorMode.FINAL,
+                aggs,
+                hashSupplier,
+                HashAggregationOperator.DEFAULT_PARTIAL_EMIT_KEYS_THRESHOLD,
+                HashAggregationOperator.DEFAULT_PARTIAL_EMIT_UNIQUENESS_THRESHOLD,
+                1024,
+                null,
+                ctx,
+                parallelConfig,
+                false
+            );
+            Operator promoted = op;
+            try {
+                try (
+                    IntBlock.Builder keys = bf.newIntBlockBuilder(numKeys);
+                    BytesRefBlock.Builder vals = bf.newBytesRefBlockBuilder(numKeys * valuesPerKey)
+                ) {
+                    for (int k = 0; k < numKeys; k++) {
+                        keys.appendInt(k);
+                        vals.beginPositionEntry();
+                        Set<String> set = expected.computeIfAbsent(k, ignored -> new HashSet<>());
+                        for (int i = 0; i < valuesPerKey; i++) {
+                            String v = "g" + k + "-v" + i + "-payload";
+                            vals.appendBytesRef(new BytesRef(v));
+                            set.add(v);
+                        }
+                        vals.endPositionEntry();
+                    }
+                    op.addInput(new Page(keys.build(), vals.build()));
+                }
+                // tryPromote closes the originating HashAggregationOperator (and its BytesRefHash)
+                // before any worker consumes the partitioned BytesRef states.
+                promoted = op.tryPromote(ctx);
+                assertTrue(
+                    "expected promotion to ParallelHashAggregationOperator, got " + promoted,
+                    promoted instanceof ParallelHashAggregationOperator
+                );
+                if (cancelAfterPromote) {
+                    Releasables.close(promoted);
+                    promoted = null;
+                    continue;
+                }
+                promoted.finish();
+                Map<Integer, Set<String>> actual = new HashMap<>();
+                while (promoted.isFinished() == false) {
+                    Page out = promoted.getOutput();
+                    if (out == null) {
+                        if (promoted.isFinished()) {
+                            break;
+                        }
+                        try {
+                            Thread.sleep(1L);
+                        } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                            throw new RuntimeException(e);
+                        }
+                        continue;
+                    }
+                    try (out) {
+                        IntBlock keyBlock = out.getBlock(0);
+                        Block valBlock = out.getBlock(1);
+                        for (int r = 0; r < out.getPositionCount(); r++) {
+                            int k = keyBlock.getInt(r);
+                            Object v = BlockUtils.toJavaObject(valBlock, r);
+                            Set<String> set = new HashSet<>();
+                            if (v instanceof List<?> list) {
+                                for (Object item : list) {
+                                    set.add(item instanceof BytesRef br ? br.utf8ToString() : item.toString());
+                                }
+                            } else if (v instanceof BytesRef br) {
+                                set.add(br.utf8ToString());
+                            } else if (v != null) {
+                                set.add(v.toString());
+                            }
+                            actual.put(k, set);
+                        }
+                    }
+                }
+                assertEquals(expected, actual);
+            } finally {
+                if (promoted != null) {
+                    Releasables.close(promoted);
+                }
+            }
+            assertEquals("breaker bytes must return to 0 (cancel=" + cancelAfterPromote + ")", 0L, ctx.breaker().getUsed());
+        }
+    }
+
+    public void testSingleGroupInitialPartitionedOutputStaysUnpartitioned() {
+        assumeTrue("partitioned block hashes are not supported on this platform", PartitionedBlockHash.supportPartitioning());
+        DriverContext ctx = driverContext();
+        BlockFactory bf = ctx.blockFactory();
+        long threshold = 1024L * 1024L;
+        int valuesPerPage = 16_384;
+        var groupSpecs = List.of(new BlockHash.GroupSpec(0, ElementType.INT));
+        Function<DriverContext, BlockHash> hashSupplier = dc -> BlockHash.build(groupSpecs, dc.blockFactory(), 128, false);
+        List<GroupingAggregator.Factory> aggs = List.of(new GroupingAggregator.Factory() {
+            @Override
+            public GroupingAggregator apply(DriverContext dc) {
+                return new GroupingAggregator(
+                    new ValuesLongAggregatorFunctionSupplier().groupingAggregator(dc, List.of(1)),
+                    AggregatorMode.INITIAL
+                );
+            }
+
+            @Override
+            public String describe() {
+                return "values_long_initial";
+            }
+        });
+        var parallelConfig = new HashAggregationOperator.ParallelConfig(
+            randomWorkerExecutor(),
+            4,
+            8,
+            HashAggregationOperator.DEFAULT_PARTITIONING_NUM_KEYS_THRESHOLD,
+            threshold
+        );
+        try (
+            HashAggregationOperator op = new HashAggregationOperator(
+                AggregatorMode.INITIAL,
+                aggs,
+                hashSupplier,
+                1,
+                0.0,
+                1024,
+                null,
+                ctx,
+                parallelConfig,
+                true
+            )
+        ) {
+            int round = 0;
+            while (op.partitioningThresholdReached() == false) {
+                try (IntBlock.Builder keys = bf.newIntBlockBuilder(1); LongBlock.Builder vals = bf.newLongBlockBuilder(valuesPerPage)) {
+                    keys.appendInt(0);
+                    vals.beginPositionEntry();
+                    for (int i = 0; i < valuesPerPage; i++) {
+                        vals.appendLong(round * (long) valuesPerPage + i);
+                    }
+                    vals.endPositionEntry();
+                    op.addInput(new Page(keys.build(), vals.build()));
+                }
+                assertNull("single group must not periodically emit partitioned output", op.getOutput());
+                round++;
+            }
+            assertEquals(1, op.blockHash.numKeys());
+            op.finish();
+            int pages = 0;
+            while (op.isFinished() == false) {
+                Page out = op.getOutput();
+                if (out == null) {
+                    continue;
+                }
+                try (out) {
+                    pages++;
+                    assertNotNull(out.getBlock(0));
+                    assertFalse(
+                        "single group INITIAL output must not be partitioned",
+                        out.getBlock(0) instanceof PartitionedAggregationBlock
+                    );
+                }
+            }
+            assertTrue(pages > 0);
         }
     }
 

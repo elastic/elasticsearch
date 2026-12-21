@@ -454,6 +454,140 @@ public class ValuesPartitioningTests extends ComputeTestCase {
         }
     }
 
+    public void testDoubleAndFloatSignedZeroMergeOrderIndependent() {
+        DriverContext ctx = driverContext();
+        CircuitBreaker breaker = trackingBreaker(64L * 1024 * 1024);
+        int numGroups = 1;
+        int[] partitions = { 0 };
+
+        // Double: merging [-0.0] before [1.0, -0.0, +0.0] must keep -0.0, +0.0, and 1.0.
+        try (
+            var gen0 = ValuesDoubleAggregator.initGrouping(ctx);
+            var gen1 = ValuesDoubleAggregator.initGrouping(ctx);
+            var merged = new ValuesDoubleGroupingAggregatorFunction(List.of(0), ctx)
+        ) {
+            gen0.addValue(0, -0.0d);
+            gen1.addValue(0, 1.0d);
+            gen1.addValue(0, -0.0d);
+            gen1.addValue(0, +0.0d);
+            PartitionedState s0 = splitState(breaker, gen0.createPartitioningSplitter(breaker), numGroups, partitions);
+            PartitionedState s1 = splitState(breaker, gen1.createPartitioningSplitter(breaker), numGroups, partitions);
+            mergeAllPartitions(breaker, merged, numGroups, partitions, s0, s1);
+            assertEquals(0L, breaker.getUsed());
+            Set<Long> actualBits = new HashSet<>();
+            for (Object v : readGroups(ctx, merged, numGroups).get(0)) {
+                actualBits.add(Double.doubleToRawLongBits((Double) v));
+            }
+            assertEquals(
+                Set.of(Double.doubleToRawLongBits(-0.0d), Double.doubleToRawLongBits(+0.0d), Double.doubleToRawLongBits(1.0d)),
+                actualBits
+            );
+        }
+
+        // Float: merging [-0.0f] before [1.0f, -0.0f, +0.0f] must keep -0.0f, +0.0f, and 1.0f.
+        try (
+            var gen0 = ValuesFloatAggregator.initGrouping(ctx);
+            var gen1 = ValuesFloatAggregator.initGrouping(ctx);
+            var merged = new ValuesFloatGroupingAggregatorFunction(List.of(0), ctx)
+        ) {
+            gen0.addValue(0, -0.0f);
+            gen1.addValue(0, 1.0f);
+            gen1.addValue(0, -0.0f);
+            gen1.addValue(0, +0.0f);
+            PartitionedState s0 = splitState(breaker, gen0.createPartitioningSplitter(breaker), numGroups, partitions);
+            PartitionedState s1 = splitState(breaker, gen1.createPartitioningSplitter(breaker), numGroups, partitions);
+            mergeAllPartitions(breaker, merged, numGroups, partitions, s0, s1);
+            assertEquals(0L, breaker.getUsed());
+            Set<Integer> actualBits = new HashSet<>();
+            for (Object v : readGroups(ctx, merged, numGroups).get(0)) {
+                actualBits.add(Float.floatToRawIntBits((Float) v));
+            }
+            assertEquals(Set.of(Float.floatToRawIntBits(-0.0f), Float.floatToRawIntBits(+0.0f), Float.floatToRawIntBits(1.0f)), actualBits);
+        }
+    }
+
+    public void testIntAndLongSplitExceedsWriteBatchWithEmptyAndMultivaluedGroups() {
+        DriverContext ctx = driverContext();
+        CircuitBreaker breaker = trackingBreaker(64L * 1024 * 1024);
+        int numGroups = PARTITION_WRITE_BATCH + 10;
+        int[] partitions = new int[numGroups]; // All groups routed to partition 0 -> crosses PARTITION_WRITE_BATCH boundary.
+        int b = PARTITION_WRITE_BATCH;
+
+        // Int round-trip
+        Map<Integer, Set<Object>> expectedInt = new HashMap<>();
+        try (
+            var gen0 = ValuesIntAggregator.initGrouping(ctx);
+            var gen1 = ValuesIntAggregator.initGrouping(ctx);
+            var merged = new ValuesIntGroupingAggregatorFunction(List.of(0), ctx)
+        ) {
+            for (int g = 0; g < numGroups; g++) {
+                Set<Object> exp = new HashSet<>();
+                expectedInt.put(g, exp);
+                if (g % 11 == 0 || g == b) {
+                    continue; // Empty group including exactly at batch boundary
+                }
+                if (g == b - 1 || g == b + 1 || g % 7 == 0) {
+                    int v1 = g * 10 + 1;
+                    int v2 = g * 10 + 2;
+                    int v3 = g * 10 + 3;
+                    gen0.addValue(g, v1);
+                    gen0.addValue(g, v2);
+                    gen1.addValue(g, v2);
+                    gen1.addValue(g, v3);
+                    exp.add(v1);
+                    exp.add(v2);
+                    exp.add(v3);
+                } else {
+                    int v = g * 3;
+                    gen0.addValue(g, v);
+                    exp.add(v);
+                }
+            }
+            PartitionedState s0 = splitState(breaker, gen0.createPartitioningSplitter(breaker), numGroups, partitions);
+            PartitionedState s1 = splitState(breaker, gen1.createPartitioningSplitter(breaker), numGroups, partitions);
+            mergeAllPartitions(breaker, merged, numGroups, partitions, s0, s1);
+            assertEquals(0L, breaker.getUsed());
+            assertEquals(expectedInt, readGroups(ctx, merged, numGroups));
+        }
+
+        // Long round-trip
+        Map<Integer, Set<Object>> expectedLong = new HashMap<>();
+        try (
+            var gen0 = ValuesLongAggregator.initGrouping(ctx);
+            var gen1 = ValuesLongAggregator.initGrouping(ctx);
+            var merged = new ValuesLongGroupingAggregatorFunction(List.of(0), ctx)
+        ) {
+            for (int g = 0; g < numGroups; g++) {
+                Set<Object> exp = new HashSet<>();
+                expectedLong.put(g, exp);
+                if (g % 13 == 0 || g == b) {
+                    continue; // Empty group including exactly at batch boundary
+                }
+                if (g == b - 1 || g == b + 1 || g % 5 == 0) {
+                    long v1 = g * 100L + 1L;
+                    long v2 = g * 100L + 2L;
+                    long v3 = Long.MIN_VALUE + g;
+                    gen0.addValue(g, v1);
+                    gen0.addValue(g, v2);
+                    gen1.addValue(g, v2);
+                    gen1.addValue(g, v3);
+                    exp.add(v1);
+                    exp.add(v2);
+                    exp.add(v3);
+                } else {
+                    long v = g * 7L;
+                    gen1.addValue(g, v);
+                    exp.add(v);
+                }
+            }
+            PartitionedState s0 = splitState(breaker, gen0.createPartitioningSplitter(breaker), numGroups, partitions);
+            PartitionedState s1 = splitState(breaker, gen1.createPartitioningSplitter(breaker), numGroups, partitions);
+            mergeAllPartitions(breaker, merged, numGroups, partitions, s0, s1);
+            assertEquals(0L, breaker.getUsed());
+            assertEquals(expectedLong, readGroups(ctx, merged, numGroups));
+        }
+    }
+
     private DriverContext driverContext() {
         var bigArrays = new MockBigArrays(PageCacheRecycler.NON_RECYCLING_INSTANCE, ByteSizeValue.ofMb(64)).withCircuitBreaking();
         return new DriverContext(bigArrays, blockFactory(), null);

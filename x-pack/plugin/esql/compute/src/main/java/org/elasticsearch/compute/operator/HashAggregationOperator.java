@@ -723,6 +723,10 @@ public class HashAggregationOperator implements Operator {
         if (emittedPartitionedOutput) {
             return true;
         }
+        // A single group cannot benefit from parallel fan-out; keep it unpartitioned.
+        if (blockHash.numKeys() <= 1) {
+            return false;
+        }
         // Partition when the current batch reaches the threshold.
         if (partitioningThresholdReached()) {
             return true;
@@ -785,7 +789,7 @@ public class HashAggregationOperator implements Operator {
         }
         final int numKeys = blockHash.numKeys();
         if (partitionedPartialOutput) {
-            return partitioningThresholdReached();
+            return numKeys > 1 && partitioningThresholdReached();
         } else {
             if (numKeys < partialEmitKeysThreshold) {
                 return false;

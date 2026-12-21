@@ -503,19 +503,14 @@ public class ChildReadsTests extends ESTestCase {
     }
 
     /**
-     * An {@code INLINE STATS} has a grouping with a name of its own a second time, in its aggregates. Both have to read the child
-     * from the input, also when the grouping has the name of the map.
-     * <p>
-     * TODO: the copy in the aggregates is resolved against the groupings instead, where the name of the map is the grouping and no
-     * map, so it reads no child and stays unresolved. This is the case for any grouping that has the name of a column it reads and
-     * another type. Once the copy is the grouping, each of these has two reads of {@code host} from the map.
+     * An {@code INLINE STATS} has a grouping with a name of its own a second time, in its aggregates. Both read the child from the
+     * input, also when the grouping has the name of the map.
      */
     public void testInlineStatsGroupingWithTheNameOfTheMap() {
         for (String groupings : List.of("a = a.host", "a = id, h = a.host", "h = TO_UPPER(a.host), a = id")) {
             LogicalPlan plan = flat().query("FROM flat | RENAME attrs AS a | INLINE STATS c = COUNT(*) BY " + groupings);
             List<ChildRead> reads = reads(plan);
-            // TODO: should be 2
-            assertThat(groupings, reads, hasSize(1));
+            assertThat(groupings, reads, hasSize(2));
             for (ChildRead read : reads) {
                 assertThat(groupings, mapOf(read).dataType(), equalTo(DataType.FLATTENED));
                 assertThat(groupings, read.path(), equalTo("host"));
@@ -526,6 +521,25 @@ public class ChildReadsTests extends ESTestCase {
             "FROM flat | RENAME attrs AS a | INLINE STATS v = VALUES(a.host) BY a = id",
             containsString("Unknown column [a.host]")
         );
+    }
+
+    /**
+     * The copy of a grouping that an {@code INLINE STATS} has in its aggregates is the grouping also for {@code unmapped_fields}: the
+     * name in it is a child of the map of the input, and neither nullified nor loaded, although the grouping has the name of the map.
+     */
+    public void testInlineStatsGroupingWithTheNameOfTheMapUnderUnmappedFields() {
+        for (String mode : UNMAPPED_MODES) {
+            LogicalPlan plan = flat().statement(
+                "SET unmapped_fields=\"" + mode + "\"; FROM flat | INLINE STATS c = MAX(attrs) BY attrs = attrs.host"
+            );
+            List<ChildRead> reads = reads(plan);
+            assertThat(mode, reads, hasSize(2));
+            for (ChildRead read : reads) {
+                assertThat(mode, mapOf(read).dataType(), equalTo(DataType.FLATTENED));
+                assertThat(mode, read.path(), equalTo("host"));
+            }
+            assertThat(mode, relationFields(plan, "flat"), not(hasItem("attrs.host")));
+        }
     }
 
     public void testTheMostSpecificMapAnswers() {

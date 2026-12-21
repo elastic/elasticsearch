@@ -138,6 +138,14 @@ setup:
 
 ---
 "LOOKUP JOIN on a mapping without fields":
+  - requires:
+      capabilities:
+        - method: POST
+          path: /_query
+          parameters: [ ]
+          capabilities: [ drop_no_fields_with_other_columns ]
+      reason: "<no-fields> is dropped when other columns are present"
+
   - do:
       allowed_warnings_regex:
         - "No limit defined, adding default limit of \\[.*\\]"

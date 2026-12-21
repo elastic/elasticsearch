@@ -9,6 +9,7 @@
 
 package org.elasticsearch.node;
 
+import org.elasticsearch.action.search.OnlinePrewarmingService;
 import org.elasticsearch.client.internal.Client;
 import org.elasticsearch.cluster.metadata.DataStreamLifecycleSettings;
 import org.elasticsearch.cluster.metadata.IndexNameExpressionResolver;
@@ -75,5 +76,6 @@ public record PluginServiceInstances(
     PersistentTaskLifecycleManager taskLifecycleManager,
     DataStreamLifecycleErrorStore dlmErrorStore,
     IpLocationService ipLocationService,
-    UsageService usageService
+    UsageService usageService,
+    OnlinePrewarmingService onlinePrewarmingService
 ) implements Plugin.PluginServices {}

@@ -316,7 +316,9 @@ public class EscfEncoderTests extends ESTestCase {
         List<BytesReference> sources = new ArrayList<>(docs);
         for (String token : tokens) {
             String array = "[" + randomFloatingPointToken() + "," + randomFloatingPointToken() + "]";
-            sources.add(new BytesArray("{\"d\":" + token + ",\"a\":" + array + "}"));
+            String objects = "[{\"k\":" + randomFloatingPointToken() + "}]";
+            String mixed = "[" + randomFloatingPointToken() + ",\"x\"]";
+            sources.add(new BytesArray("{\"d\":" + token + ",\"a\":" + array + ",\"o\":" + objects + ",\"m\":" + mixed + "}"));
         }
         for (boolean allowSimd : new boolean[] { true, false }) {
             try (EscfBatch batch = encode(sources, allowSimd)) {

@@ -88,8 +88,11 @@ final class ConfigDatabases implements Closeable {
             } else {
                 logger.info("database file removed [{}], closing database...", file);
                 DatabaseReaderLazyLoader existing = configDatabases.remove(databaseFileName);
-                assert existing != null;
-                existing.shutdown();
+                // FileWatcher can replay a file-deleted notification for a file it already
+                // reported deleted, so a second removal attempt finding nothing is expected.
+                if (existing != null) {
+                    existing.shutdown();
+                }
             }
         } catch (Exception e) {
             logger.error(() -> "failed to update database [" + databaseFileName + "]", e);

@@ -75,8 +75,9 @@ final class CsvByteRecordReader {
     }
 
     /**
-     * Returns {@code true} iff {@code options} use UTF-8 and single-byte ASCII structural
-     * characters so scanning can run directly on validated UTF-8 bytes.
+     * Returns {@code true} iff {@code options} use UTF-8, single-byte ASCII structural
+     * characters, and a losslessly UTF-8-encodable {@code null_value} (no unpaired UTF-16
+     * surrogates) so scanning and null matching can run directly on validated UTF-8 bytes.
      */
     static boolean isEligible(CsvFormatOptions options) {
         if (StandardCharsets.UTF_8.equals(options.encoding()) == false) {
@@ -95,6 +96,23 @@ final class CsvByteRecordReader {
         for (int i = 0; i < comment.length(); i++) {
             if (comment.charAt(i) >= 0x80) {
                 return false;
+            }
+        }
+        String nullValue = options.nullValue();
+        if (nullValue != null && isLosslesslyUtf8Encodable(nullValue) == false) {
+            return false;
+        }
+        return true;
+    }
+
+    private static boolean isLosslesslyUtf8Encodable(String s) {
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (Character.isSurrogate(c)) {
+                if (Character.isHighSurrogate(c) == false || i + 1 >= s.length() || Character.isLowSurrogate(s.charAt(i + 1)) == false) {
+                    return false;
+                }
+                i++;
             }
         }
         return true;

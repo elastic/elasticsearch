@@ -90,6 +90,7 @@ import org.elasticsearch.xpack.stateless.action.NewCommitNotificationRequest;
 import org.elasticsearch.xpack.stateless.action.TransportGetVirtualBatchedCompoundCommitChunkAction;
 import org.elasticsearch.xpack.stateless.action.TransportNewCommitNotificationAction;
 import org.elasticsearch.xpack.stateless.cache.SearchRecoveryTimeout.TimeoutContext;
+import org.elasticsearch.xpack.stateless.cache.SharedBlobCacheWarmingService.AbstractWarmer.WarmSearchBlobByteRangeTask;
 import org.elasticsearch.xpack.stateless.cache.SharedBlobCacheWarmingService.Type;
 import org.elasticsearch.xpack.stateless.commits.BccBlob;
 import org.elasticsearch.xpack.stateless.commits.HollowShardsService;
@@ -1547,7 +1548,7 @@ public class SharedBlobCacheWarmingServiceIT extends AbstractStatelessPluginInte
         safeAwait(warmCacheReturnedLatch);
         assertTrue(
             "expect at least one offline byte-range warming task to have been enqueued, got " + capturedTasks,
-            capturedTasks.stream().anyMatch(task -> task instanceof SharedBlobCacheWarmingService.AbstractWarmer.WarmBlobByteRangeTask)
+            capturedTasks.stream().anyMatch(task -> task instanceof WarmSearchBlobByteRangeTask)
         );
 
         final var shardId = new ShardId(resolveIndex(indexName), 0);
@@ -1575,17 +1576,18 @@ public class SharedBlobCacheWarmingServiceIT extends AbstractStatelessPluginInte
             )
         ).get();
 
-        // The requested cancellation does not complete the recovery itself: it is stuck waiting for warming. Releasing the warming
-        // tasks lets them see the cancellation and skip their work, and then the recovery has to notice the cancellation, instead of
-        // going on to start the shard with a partially warmed cache.
-        warmingService.setScheduleWarmingTaskInterceptor(null);
-        warmingService.setAwaitWarmingForSearchRecovery(false);
-        for (var task : capturedTasks) {
-            task.onResponse(() -> {});
+        // The requested cancellation ends the recovery's wait on warming at once, so the recovery has to notice the cancellation and
+        // fail even though none of the held back warming tasks has run: it is not left waiting for warming to complete or time out.
+        try {
+            safeAwait(shardFailureReceived);
+            assertThat(searchShard.state(), equalTo(IndexShardState.CLOSED));
+        } finally {
+            warmingService.setScheduleWarmingTaskInterceptor(null);
+            warmingService.setAwaitWarmingForSearchRecovery(false);
+            for (var task : capturedTasks) {
+                task.onResponse(() -> {});
+            }
         }
-
-        safeAwait(shardFailureReceived);
-        assertThat(searchShard.state(), equalTo(IndexShardState.CLOSED));
     }
 
     public void testEarlyEngineOpenDuringRelocationProcessesCommitNotificationsAndRefreshWhileOfflineWarmingBlocked() throws Exception {
@@ -1910,7 +1912,7 @@ public class SharedBlobCacheWarmingServiceIT extends AbstractStatelessPluginInte
         safeAwait(warmCacheReturnedLatch);
         assertTrue(
             "expect at least one offline byte-range warming task to have been enqueued, got " + capturedTasks,
-            capturedTasks.stream().anyMatch(task -> task instanceof SharedBlobCacheWarmingService.AbstractWarmer.WarmBlobByteRangeTask)
+            capturedTasks.stream().anyMatch(task -> task instanceof WarmSearchBlobByteRangeTask)
         );
 
         final var searchShard = findSearchShard(indexName);

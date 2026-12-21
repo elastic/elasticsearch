@@ -397,16 +397,19 @@ public final class GlobExpander {
             }
             reserved = reserveRetained(memory, matched.size() + valueExcluded.size(), reserved, false);
             throwIfCancelled(cancelled);
-            if (walkValidationEntries != null) {
-                walkValidationEntries.add(entry);
-            }
             if (valueFilter.excludes(entry)) {
+                if (walkValidationEntries != null && (fileHints.isEmpty() || fileHints.matches(entry))) {
+                    walkValidationEntries.add(entry);
+                }
                 valueExcludedAt.set(matched.size() + valueExcluded.size());
                 valueExcluded.add(entry);
                 return;
             }
             globKeptCount++;
             if (fileHints.isEmpty() || fileHints.matches(entry)) {
+                if (walkValidationEntries != null) {
+                    walkValidationEntries.add(entry);
+                }
                 matched.add(entry);
                 if (postFilter.dropsAlone(entry)) {
                     postFilterDropped++;
@@ -585,6 +588,48 @@ public final class GlobExpander {
         @Nullable FolderRangePredicate folderRange,
         boolean collectValidation
     ) {
+        return filterListingEntriesForWalk(
+            entries,
+            nextToken,
+            prefix,
+            glob,
+            hints,
+            partitionConfig,
+            nameFilter,
+            memory,
+            cancelled,
+            maxListedObjects,
+            maxDiscoveredFiles,
+            listedSoFar,
+            keptSoFar,
+            discoveredCapPrior,
+            sharedListedCount,
+            folderRange,
+            collectValidation,
+            Map.of()
+        );
+    }
+
+    public static WalkFilterResult filterListingEntriesForWalk(
+        List<StorageEntry> entries,
+        @Nullable String nextToken,
+        StoragePath prefix,
+        String glob,
+        @Nullable List<PartitionFilterHint> hints,
+        PartitionConfig partitionConfig,
+        ExclusionConfig.NameFilter nameFilter,
+        PlanningMemory memory,
+        BooleanSupplier cancelled,
+        int maxListedObjects,
+        int maxDiscoveredFiles,
+        long listedSoFar,
+        long keptSoFar,
+        int discoveredCapPrior,
+        @Nullable AtomicInteger sharedListedCount,
+        @Nullable FolderRangePredicate folderRange,
+        boolean collectValidation,
+        Map<String, DataType> walkColumnFullTypes
+    ) {
         List<StorageEntry> validationEntries = collectValidation ? new ArrayList<>() : null;
         FilteredListing filtered = filterListingEntriesImpl(
             entries,
@@ -603,7 +648,8 @@ public final class GlobExpander {
             discoveredCapPrior,
             sharedListedCount,
             folderRange,
-            validationEntries
+            validationEntries,
+            walkColumnFullTypes
         );
         return new WalkFilterResult(filtered, validationEntries != null ? validationEntries : List.of());
     }
@@ -627,12 +673,59 @@ public final class GlobExpander {
         @Nullable FolderRangePredicate folderRange,
         @Nullable List<StorageEntry> walkValidationEntries
     ) {
-        FolderPostFilter postFilter = FolderPostFilter.forGlob(glob, hints, partitionConfig);
+        return filterListingEntriesImpl(
+            entries,
+            nextToken,
+            prefix,
+            glob,
+            hints,
+            partitionConfig,
+            nameFilter,
+            memory,
+            cancelled,
+            maxListedObjects,
+            maxDiscoveredFiles,
+            listedSoFar,
+            keptSoFar,
+            discoveredCapPrior,
+            sharedListedCount,
+            folderRange,
+            walkValidationEntries,
+            Map.of()
+        );
+    }
+
+    private static FilteredListing filterListingEntriesImpl(
+        List<StorageEntry> entries,
+        @Nullable String nextToken,
+        StoragePath prefix,
+        String glob,
+        @Nullable List<PartitionFilterHint> hints,
+        PartitionConfig partitionConfig,
+        ExclusionConfig.NameFilter nameFilter,
+        PlanningMemory memory,
+        BooleanSupplier cancelled,
+        int maxListedObjects,
+        int maxDiscoveredFiles,
+        long listedSoFar,
+        long keptSoFar,
+        int discoveredCapPrior,
+        @Nullable AtomicInteger sharedListedCount,
+        @Nullable FolderRangePredicate folderRange,
+        @Nullable List<StorageEntry> walkValidationEntries,
+        Map<String, DataType> walkColumnFullTypes
+    ) {
+        // Keep partitionConfig untouched so folderPostFilterHints retains user-declared/identityBind safeguards;
+        // pass merged walk+declared types only to value/post-filter evaluation.
+        Map<String, DataType> filterTypes = walkColumnFullTypes.isEmpty()
+            ? partitionConfig.declaredTypes()
+            : mergeDeclaredOverWalkTypes(partitionConfig.declaredTypes(), walkColumnFullTypes);
+        FolderPostFilter postFilter = FolderPostFilter.forGlob(glob, hints, partitionConfig, filterTypes);
         ListingDrain drain = new ListingDrain(
             prefix.toString(),
             new GlobMatcher(glob),
             nameFilter,
-            PartitionValueFilter.forGlob(glob, hints, partitionConfig, folderRange),
+            PartitionValueFilter.forGlob(glob, hints, partitionConfig, folderRange, filterTypes),
             FileMetadataFilter.resolve(hints),
             postFilter,
             memory,
@@ -696,6 +789,28 @@ public final class GlobExpander {
             return FLATTEN_FALLBACK;
         }
 
+        /** Captures a completed or declined walk outcome so callers can finish eager fallback without re-walking. */
+        public static final class WalkFallback {
+            private final AtomicReference<WalkDiagnostics> diagnostics = new AtomicReference<>();
+            private final AtomicReference<PartitionPruningWalk.WalkResult> completed = new AtomicReference<>();
+
+            public boolean isComputed() {
+                WalkDiagnostics diag = diagnostics.get();
+                return completed.get() != null
+                    || (diag != null && diag.stopReason() != WalkDiagnostics.StopReason.LIST_CHILDREN_UNSUPPORTED);
+            }
+
+            @Nullable
+            WalkDiagnostics diagnostics() {
+                return diagnostics.get();
+            }
+
+            @Nullable
+            PartitionPruningWalk.WalkResult completed() {
+                return completed.get();
+            }
+        }
+
         @Override
         public void close() {
             Releasables.close(probedReservation, secondProbedReservation);
@@ -723,6 +838,39 @@ public final class GlobExpander {
         PlanningMemory probeMemory,
         boolean allowSecondProbe
     ) throws IOException {
+        return discoverSurvivors(
+            provider,
+            prefix,
+            glob,
+            nameFilter,
+            hints,
+            partitionConfig,
+            folderRange,
+            maxListedObjects,
+            maxDiscoveredFiles,
+            cancelled,
+            probeMemory,
+            allowSecondProbe,
+            null
+        );
+    }
+
+    @Nullable
+    public static WalkSurvivors discoverSurvivors(
+        StorageProvider provider,
+        StoragePath prefix,
+        String glob,
+        ExclusionConfig.NameFilter nameFilter,
+        @Nullable List<PartitionFilterHint> hints,
+        PartitionConfig partitionConfig,
+        @Nullable FolderRangePredicate folderRange,
+        int maxListedObjects,
+        int maxDiscoveredFiles,
+        BooleanSupplier cancelled,
+        PlanningMemory probeMemory,
+        boolean allowSecondProbe,
+        @Nullable WalkSurvivors.WalkFallback fallbackOut
+    ) throws IOException {
         return PartitionPruningWalk.discoverSurvivors(
             provider,
             prefix,
@@ -739,7 +887,8 @@ public final class GlobExpander {
             walkPathTemplate(partitionConfig),
             partitionConfig.declaredTypes(),
             Integer.MAX_VALUE,
-            null,
+            fallbackOut != null ? fallbackOut.diagnostics : null,
+            fallbackOut != null ? fallbackOut.completed : null,
             probeMemory,
             allowSecondProbe
         );
@@ -767,6 +916,44 @@ public final class GlobExpander {
         Executor executor,
         ActionListener<WalkSurvivors> listener
     ) {
+        discoverSurvivorsAsync(
+            provider,
+            prefix,
+            glob,
+            nameFilter,
+            hints,
+            partitionConfig,
+            folderRange,
+            maxListedObjects,
+            maxDiscoveredFiles,
+            cancelled,
+            probeMemory,
+            allowSecondProbe,
+            concurrency,
+            executor,
+            null,
+            listener
+        );
+    }
+
+    public static void discoverSurvivorsAsync(
+        StorageProvider provider,
+        StoragePath prefix,
+        String glob,
+        ExclusionConfig.NameFilter nameFilter,
+        @Nullable List<PartitionFilterHint> hints,
+        PartitionConfig partitionConfig,
+        @Nullable FolderRangePredicate folderRange,
+        int maxListedObjects,
+        int maxDiscoveredFiles,
+        BooleanSupplier cancelled,
+        PlanningMemory probeMemory,
+        boolean allowSecondProbe,
+        int concurrency,
+        Executor executor,
+        @Nullable WalkSurvivors.WalkFallback fallbackOut,
+        ActionListener<WalkSurvivors> listener
+    ) {
         PartitionPruningWalk.discoverSurvivorsAsync(
             provider,
             prefix,
@@ -786,7 +973,8 @@ public final class GlobExpander {
             walkPathTemplate(partitionConfig),
             partitionConfig.declaredTypes(),
             Integer.MAX_VALUE,
-            null,
+            fallbackOut != null ? fallbackOut.diagnostics : null,
+            fallbackOut != null ? fallbackOut.completed : null,
             probeMemory,
             allowSecondProbe
         );
@@ -1074,6 +1262,94 @@ public final class GlobExpander {
             null
         );
         return compactIfResolved(expanded, patternPrefixOf(normalizedPath, path, storagePath));
+    }
+
+    /**
+     * Finishes eager expansion by reusing a precomputed {@link WalkSurvivors.WalkFallback} from a completed
+     * or declined survivor discovery walk without repeating the directory walk.
+     */
+    public static FileList finishWalkFallback(
+        String path,
+        StorageProvider provider,
+        @Nullable List<PartitionFilterHint> hints,
+        @Nullable Map<String, Object> config,
+        StoragePath storagePath,
+        int maxDiscoveredFiles,
+        int maxGlobExpansion,
+        int maxListedObjects,
+        ListingExtents extents,
+        PlanningMemory memory,
+        BooleanSupplier cancelled,
+        @Nullable FolderRangePredicate folderRange,
+        WalkSurvivors.WalkFallback fallback
+    ) throws IOException {
+        String normalizedPath = normalizeFolders(path, config);
+        PartitionConfig partitionConfig = PartitionConfig.fromConfig(config);
+        ExclusionConfig.NameFilter nameFilter = ExclusionConfig.fromConfig(config).compile();
+        FileOrderConfig fileOrder = FileOrderConfig.fromConfig(config);
+        FileList expanded = doExpandGlob(
+            normalizedPath,
+            provider,
+            hints,
+            partitionConfig,
+            maxDiscoveredFiles,
+            maxGlobExpansion,
+            maxListedObjects,
+            nameFilter,
+            fileOrder,
+            extents,
+            memory,
+            cancelled,
+            true,
+            folderRange,
+            PartitionPruningWalk.DEFAULT_MAX_DIRECTORY_LISTINGS,
+            fallback.completed(),
+            true,
+            fallback.diagnostics()
+        );
+        return compactIfResolved(expanded, patternPrefixOf(normalizedPath, path, storagePath));
+    }
+
+    /**
+     * Async counterpart of {@link #finishWalkFallback}.
+     */
+    public static void finishWalkFallbackAsync(
+        String path,
+        StorageProvider provider,
+        @Nullable List<PartitionFilterHint> hints,
+        @Nullable Map<String, Object> config,
+        StoragePath storagePath,
+        int maxDiscoveredFiles,
+        int maxGlobExpansion,
+        int maxListedObjects,
+        ListingExtents extents,
+        PlanningMemory memory,
+        BooleanSupplier cancelled,
+        @Nullable FolderRangePredicate folderRange,
+        WalkSurvivors.WalkFallback fallback,
+        Executor executor,
+        ActionListener<FileList> listener
+    ) {
+        executor.execute(
+            () -> ActionListener.completeWith(
+                listener,
+                () -> finishWalkFallback(
+                    path,
+                    provider,
+                    hints,
+                    config,
+                    storagePath,
+                    maxDiscoveredFiles,
+                    maxGlobExpansion,
+                    maxListedObjects,
+                    extents,
+                    memory,
+                    cancelled,
+                    folderRange,
+                    fallback
+                )
+            )
+        );
     }
 
     /**
@@ -4683,7 +4959,14 @@ public final class GlobExpander {
         }
 
         public void merge(WalkPageEvidence other) {
+            merge(other, null);
+        }
+
+        public void merge(WalkPageEvidence other, @Nullable Map<String, DataType> trackedColumns) {
             for (Map.Entry<String, HivePartitionDetector.TypeEvidence> e : other.types.entrySet()) {
+                if (trackedColumns != null && trackedColumns.containsKey(e.getKey()) == false) {
+                    continue;
+                }
                 types.computeIfAbsent(e.getKey(), ignored -> new HivePartitionDetector.TypeEvidence()).merge(e.getValue());
             }
             if (other.hiveShape != null) {
@@ -4776,7 +5059,7 @@ public final class GlobExpander {
         boolean isOrderedEof
     ) {
         if (pageEvidence != null) {
-            accumulated.merge(pageEvidence);
+            accumulated.merge(pageEvidence, columnFullTypes);
         }
         if (accumulated.hiveShape != null && accumulated.hiveShape.isConsistent() == false) {
             return false;
@@ -6352,6 +6635,15 @@ public final class GlobExpander {
      * this glob's strategy cannot value-filter. A missing segment and an undecidable comparison keep the file; the
      * Hive NULL partition is never an exclusion.
      */
+    private static Map<String, DataType> mergeDeclaredOverWalkTypes(
+        Map<String, DataType> declaredTypes,
+        Map<String, DataType> walkColumnFullTypes
+    ) {
+        Map<String, DataType> merged = new HashMap<>(walkColumnFullTypes);
+        merged.putAll(declaredTypes);
+        return merged;
+    }
+
     private record PartitionValueFilter(
         boolean hive,
         @Nullable String template,
@@ -6366,6 +6658,16 @@ public final class GlobExpander {
             @Nullable List<PartitionFilterHint> hints,
             PartitionConfig config,
             @Nullable FolderRangePredicate folderRange
+        ) {
+            return forGlob(glob, hints, config, folderRange, config.declaredTypes());
+        }
+
+        static PartitionValueFilter forGlob(
+            String glob,
+            @Nullable List<PartitionFilterHint> hints,
+            PartitionConfig config,
+            @Nullable FolderRangePredicate folderRange,
+            Map<String, DataType> filterTypes
         ) {
             boolean hiveAnyColumn = walkableStrategy(config) && hiveValueFilterGlob(glob);
             boolean template = hiveAnyColumn == false && templateValueFilter(config);
@@ -6397,7 +6699,7 @@ public final class GlobExpander {
                 matchHiveFolders ? null : config.pathTemplate(),
                 grouped,
                 folderRange,
-                config.declaredTypes()
+                filterTypes
             );
         }
 
@@ -6467,6 +6769,15 @@ public final class GlobExpander {
         static final FolderPostFilter NONE = new FolderPostFilter(true, null, Map.of(), Map.of());
 
         static FolderPostFilter forGlob(@Nullable String glob, @Nullable List<PartitionFilterHint> hints, PartitionConfig config) {
+            return forGlob(glob, hints, config, config.declaredTypes());
+        }
+
+        static FolderPostFilter forGlob(
+            @Nullable String glob,
+            @Nullable List<PartitionFilterHint> hints,
+            PartitionConfig config,
+            Map<String, DataType> filterTypes
+        ) {
             List<PartitionFilterHint> filterHints = folderPostFilterHints(hints, config, glob);
             if (filterHints.isEmpty()) {
                 return NONE;
@@ -6476,7 +6787,7 @@ public final class GlobExpander {
                 grouped.computeIfAbsent(hint.columnName(), k -> new ArrayList<>()).add(hint);
             }
             boolean hive = walkableStrategy(config);
-            return new FolderPostFilter(hive, hive ? null : config.pathTemplate(), grouped, config.declaredTypes());
+            return new FolderPostFilter(hive, hive ? null : config.pathTemplate(), grouped, filterTypes);
         }
 
         /** Whether the file is excluded when its folder values are typed on their own; only such a file can be dropped. */

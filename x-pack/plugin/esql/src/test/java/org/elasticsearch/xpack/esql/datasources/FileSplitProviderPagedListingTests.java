@@ -2104,7 +2104,7 @@ public class FileSplitProviderPagedListingTests extends ESTestCase {
         return files;
     }
 
-    private static StorageProviderRegistry registry(ListingWalkHarness harness, Settings settings) {
+    private static StorageProviderRegistry registry(StorageProvider harness, Settings settings) {
         StorageProviderRegistry registry = new StorageProviderRegistry(settings);
         registry.registerFactory("s3", StorageProviderFactory.noConfigKeys(() -> harness));
         return registry;
@@ -9238,31 +9238,39 @@ public class FileSplitProviderPagedListingTests extends ESTestCase {
     }
 
     public void testPostWalkLimitNeverProbesSecondSurvivor() throws Exception {
-        // Each survivor has 1 file with pageSize=1000 (k=1 < MIN_FINISH_SAMPLE): sequential LIMIT must only probe slot 0.
-        List<StorageEntry> files = List.of(
-            entry("s3://bucket/logs/year=2024/drop.csv"),
-            entry("s3://bucket/logs/year=2025/a.csv"),
-            entry("s3://bucket/logs/year=2026/b.csv"),
-            entry("s3://bucket/logs/year=2027/c.csv")
-        );
+        // Wide pruned prefix keeps floorPrefix=true so non-reducing LIMIT stays paged with 1 file per survivor,
+        // listing only survivor 0 once and never probing later survivors.
+        List<StorageEntry> files = new ArrayList<>();
+        for (int y = 1825; y < 2025; y++) {
+            files.add(entry("s3://bucket/logs/year=" + y + "/drop.csv"));
+        }
+        files.add(entry("s3://bucket/logs/year=2025/a.csv"));
+        files.add(entry("s3://bucket/logs/year=2026/b.csv"));
+        files.add(entry("s3://bucket/logs/year=2027/c.csv"));
         RecordingPageHarness harness = new RecordingPageHarness(new ListingWalkHarness(files, 1000));
         ExecutorService io = Executors.newFixedThreadPool(2);
         try (StorageProviderRegistry registry = registry(harness)) {
             FileSplitProvider provider = provider(registry);
             String pattern = "s3://bucket/logs/" + "**/*.csv";
             SourceMetadata meta = new SimpleSourceMetadata(List.of(), "csv", pattern);
-            FileList sample = GlobExpander.truncatedFileListOf(List.of(files.get(1)), pattern);
+            FileList sample = GlobExpander.truncatedFileListOf(List.of(files.get(200)), pattern);
             PartitionMetadata schema = hiveYearSchema();
             SplitDiscoveryContext ctx = new SplitDiscoveryContext(meta, sample, FFW, schema, List.of(intGte("year", 2025)))
                 .withPagedListing(true);
             PlainActionFuture<SplitDiscoveryResult> future = new PlainActionFuture<>();
             provider.discoverSplitsAsync(ctx, io, future);
             SplitDiscoveryResult result = future.actionGet(10, TimeUnit.SECONDS);
-            assertEquals(3, result.splits().size());
+            assertNotNull("wide pruned prefix must stay paged instead of eager flatten", result.resume());
+            assertEquals(1, result.splits().size());
+            assertEquals(1L, harness.listedPageDirs().stream().filter(d -> d.path().contains("year=2025")).count());
             assertTrue(
                 "sequential LIMIT must never speculatively probe later survivors, got " + harness.listedPageDirs(),
                 harness.listedPageDirs().stream().noneMatch(d -> d.path().contains("year=2026") || d.path().contains("year=2027"))
             );
+            Releasables.close(result.planningReservation());
+            if (result.resume().fanOut() instanceof Releasable releasable) {
+                Releasables.close(releasable);
+            }
         } finally {
             terminate(io);
         }
@@ -10286,5 +10294,355 @@ public class FileSplitProviderPagedListingTests extends ESTestCase {
             assertEquals(allFiles.size(), warm.splits().size());
             assertEquals(3, harness.listObjectPages());
         });
+    }
+
+    public void testPostWalkFilterUsesWalkTypesOverDeclaredTypes() {
+        // Declared type is LONG, but validated walk inferred DOUBLE (due to 1.5 elsewhere).
+        // Under DOUBLE, 9007199254740993 equals 9007199254740992; under LONG they differ.
+        StorageEntry odd = entry("s3://bucket/logs/code=9007199254740993/a.csv");
+        Map<String, Object> config = Map.of(
+            "schema_resolution",
+            "first_file_wins",
+            "partition_detection",
+            "hive",
+            "partition_types",
+            "code:long"
+        );
+        PartitionConfig partitionConfig = PartitionConfig.fromConfig(config);
+        List<PartitionFilterHintExtractor.PartitionFilterHint> hints = List.of(
+            new PartitionFilterHintExtractor.PartitionFilterHint(
+                "code",
+                PartitionFilterHintExtractor.Operator.EQUALS,
+                List.of(9007199254740992.0)
+            )
+        );
+        GlobExpander.WalkFilterResult withWalkTypes = GlobExpander.filterListingEntriesForWalk(
+            List.of(odd),
+            null,
+            StoragePath.of("s3://bucket/logs/" + "**/*.csv").patternPrefix(),
+            "**/*.csv",
+            hints,
+            partitionConfig,
+            ExclusionConfig.fromConfig(config).compile(),
+            PlanningMemory.NONE,
+            () -> false,
+            Integer.MAX_VALUE,
+            Integer.MAX_VALUE,
+            0L,
+            0L,
+            0,
+            new AtomicInteger(),
+            null,
+            true,
+            Map.of("code", DataType.DOUBLE)
+        );
+        assertEquals(
+            "walk-validated DOUBLE type must keep 9007199254740993 matching 9007199254740992.0",
+            1,
+            withWalkTypes.filtered().kept().size()
+        );
+    }
+
+    public void testTryShedSpeculativeForDemandShedsPrePrimedPage() throws Exception {
+        StorageEntry f0 = entry("s3://bucket/logs/year=2025/a.csv");
+        StorageEntry f1 = entry("s3://bucket/logs/year=2026/b.csv");
+        RecordingPageHarness harness = new RecordingPageHarness(new ListingWalkHarness(List.of(f0, f1), 10));
+        AtomicBoolean reservationClosed = new AtomicBoolean();
+        Releasable prePrimedRes = () -> reservationClosed.set(true);
+        try (StorageProviderRegistry registry = registry(harness)) {
+            FileSplitProvider provider = provider(registry);
+            String pattern = "s3://bucket/logs/" + "**/*.csv";
+            StoragePath prefix = StoragePath.of("s3://bucket/logs/");
+            List<GlobExpander.Slot> slots = List.of(
+                new GlobExpander.Slot.Folder(StoragePath.of("s3://bucket/logs/year=2025/"), ""),
+                new GlobExpander.Slot.Folder(StoragePath.of("s3://bucket/logs/year=2026/"), "")
+            );
+            FileSplitProvider.SlotListingCoordinator coordinator = new FileSplitProvider.SlotListingCoordinator(
+                provider,
+                pattern,
+                prefix,
+                "**/*.csv",
+                true,
+                FFW,
+                hiveYearSchema(),
+                List.of(),
+                PartitionConfig.fromConfig(FFW),
+                ExclusionConfig.fromConfig(FFW).compile(),
+                slots,
+                () -> {},
+                new AtomicInteger(),
+                1,
+                false,
+                null,
+                Set.of("year"),
+                Map.of("year", DataType.INTEGER),
+                true
+            );
+            coordinator.primeSlotPage(1, new StorageProvider.ListingPage(List.of(f1), null), prePrimedRes);
+            assertEquals(FileSplitProvider.SlotListingCoordinator.ShedResult.SHED_NOW, coordinator.tryShedSpeculativeForDemand(null));
+            assertTrue("prePrimedReservation must be released when shed", reservationClosed.get());
+
+            SplitDiscoveryContext ctx = new SplitDiscoveryContext(
+                new SimpleSourceMetadata(List.of(), "csv", pattern),
+                FileList.EMPTY,
+                FFW,
+                hiveYearSchema(),
+                List.of()
+            ).withPagedListing(true);
+            PlainActionFuture<FileSplitProvider.ListedPage> p0 = new PlainActionFuture<>();
+            coordinator.nextPage(0, null, ctx, Runnable::run, null, null, p0);
+            FileSplitProvider.ListedPage page0 = p0.actionGet(10, TimeUnit.SECONDS);
+            assertEquals(1, page0.files().fileCount());
+            ListingResume next = page0.nextResume();
+            assertNotNull(next);
+            page0.releaseFiles();
+
+            PlainActionFuture<FileSplitProvider.ListedPage> p1 = new PlainActionFuture<>();
+            coordinator.nextPage(next.slotIndex(), next.token(), ctx, Runnable::run, null, null, p1);
+            FileSplitProvider.ListedPage page1 = p1.actionGet(10, TimeUnit.SECONDS);
+            assertEquals(1, page1.files().fileCount());
+            assertEquals(1L, harness.listedPageDirs().stream().filter(d -> d.path().contains("year=2026")).count());
+            page1.releaseFiles();
+            Releasables.close(coordinator);
+        }
+    }
+
+    public void testPostWalkNoMatchReusesWalkResultSyncAndAsync() throws Exception {
+        List<StorageEntry> files = List.of(entry("s3://bucket/logs/year=2024/a.csv"), entry("s3://bucket/logs/year=2025/b.csv"));
+        String pattern = "s3://bucket/logs/" + "**/*.csv";
+        SourceMetadata meta = new SimpleSourceMetadata(List.of(), "csv", pattern);
+        FileList sample = GlobExpander.truncatedFileListOf(List.of(files.get(0)), pattern);
+        PartitionMetadata schema = hiveYearSchema();
+        SplitDiscoveryContext ctx = new SplitDiscoveryContext(meta, sample, FFW, schema, List.of(yearEquals(2099))).withPagedListing(true);
+
+        // Sync path must walk root prefix only once.
+        RecordingPageHarness syncHarness = new RecordingPageHarness(new ListingWalkHarness(files, 10));
+        try (StorageProviderRegistry registry = registry(syncHarness)) {
+            SplitDiscoveryResult result = provider(registry).discoverSplits(ctx);
+            assertNull(result.resume());
+            assertTrue(result.splits().isEmpty());
+            assertEquals("sync no-match must not re-walk", 1, syncHarness.listChildrenCalls());
+        }
+
+        // Async path must walk root prefix only once.
+        RecordingPageHarness asyncHarness = new RecordingPageHarness(new ListingWalkHarness(files, 10));
+        ExecutorService io = Executors.newFixedThreadPool(2);
+        try (StorageProviderRegistry registry = registry(asyncHarness)) {
+            PlainActionFuture<SplitDiscoveryResult> future = new PlainActionFuture<>();
+            provider(registry).discoverSplitsAsync(ctx, io, future);
+            SplitDiscoveryResult result = future.actionGet(10, TimeUnit.SECONDS);
+            assertNull(result.resume());
+            assertTrue(result.splits().isEmpty());
+            assertEquals("async no-match must not re-walk", 1, asyncHarness.listChildrenCalls());
+        } finally {
+            terminate(io);
+        }
+    }
+
+    public void testPostWalkFlattenFallbackUsesBoundedExtentsAndRetriesUnbounded() throws Exception {
+        // Sparse layout triggers flattenFallback (20 subdirs, 1 file each, pageSize=10).
+        List<StorageEntry> files = new ArrayList<>();
+        files.add(entry("s3://bucket/logs/year=2024/part=0/drop.parquet"));
+        for (int p = 0; p < 20; p++) {
+            files.add(entry("s3://bucket/logs/year=2025/part=" + p + "/f.parquet"));
+        }
+        String pattern = "s3://bucket/logs/" + "**/*.parquet";
+        SourceMetadata meta = new SimpleSourceMetadata(List.of(), "parquet", pattern);
+        FileList sample = GlobExpander.truncatedFileListOf(List.of(files.get(1)), pattern);
+        PartitionMetadata schema = new PartitionMetadata(Map.of("year", DataType.INTEGER, "part", DataType.INTEGER), Map.of());
+        Settings settings = Settings.builder().put(ExternalSourceSettings.FIRST_ATTEMPT_LISTING_FILES.getKey(), 3).build();
+        ExecutorService io = Executors.newFixedThreadPool(2);
+        try {
+            for (boolean async : new boolean[] { false, true }) {
+                // Case 1: 3-file bounded prefix (1 pruned year=2024 + 2 year=2025) covers rowLimit=10 (5 rows/file)
+                // -> stops short, 1 listObjects call, 2 splits.
+                AtomicInteger coveredLists = new AtomicInteger();
+                AtomicInteger coveredOpened = new AtomicInteger();
+                ListingWalkHarness baseCovered = new ListingWalkHarness(files, 10);
+                StorageProvider coveredHarness = new DelegatingStorageProvider() {
+                    @Override
+                    protected StorageProvider delegate() {
+                        return baseCovered;
+                    }
+
+                    @Override
+                    public void close() throws IOException {
+                        baseCovered.close();
+                    }
+
+                    @Override
+                    public StorageIterator listObjects(StoragePath prefix, boolean recursive) throws IOException {
+                        coveredLists.incrementAndGet();
+                        return baseCovered.listObjects(prefix, recursive);
+                    }
+
+                    @Override
+                    public StorageIterator listObjects(StoragePath prefix, String namePrefix, boolean recursive) throws IOException {
+                        coveredLists.incrementAndGet();
+                        return baseCovered.listObjects(prefix, namePrefix, recursive);
+                    }
+
+                    @Override
+                    public ListingPage listObjectsPage(StoragePath dir, String namePrefix, boolean recursive, @Nullable String token)
+                        throws IOException {
+                        coveredLists.incrementAndGet();
+                        return baseCovered.listObjectsPage(dir, namePrefix, recursive, token);
+                    }
+                };
+                try (
+                    ExternalSourceCacheService cache = new ExternalSourceCacheService(Settings.EMPTY);
+                    StorageProviderRegistry reg = registry(coveredHarness, settings)
+                ) {
+                    FileSplitProvider fsp = rangeLimitProvider(reg, cache, settings, "parquet", ".parquet", coveredOpened, 5L);
+                    SplitDiscoveryContext ctx = new SplitDiscoveryContext(
+                        meta,
+                        sample,
+                        Map.of(),
+                        FFW,
+                        schema,
+                        List.of(yearEquals(2025), intGte("part", 0)),
+                        ExternalSchema.EMPTY,
+                        null,
+                        SegmentableFormatReader.DEFAULT_MAX_RECORD_BYTES,
+                        () -> false,
+                        DeclaredReadSpec.NONE,
+                        Set.of(),
+                        null,
+                        10,
+                        null,
+                        1,
+                        TransportVersion.current(),
+                        false
+                    ).withPagedListing(true);
+                    SplitDiscoveryResult res = async ? discoverAsync(fsp, ctx, io) : fsp.discoverSplits(ctx);
+                    assertNull(res.resume());
+                    // 1 cost probe page + 1 bounded flat list (no unbounded retry).
+                    assertEquals("bounded prefix covering demand must not retry unbounded (async=" + async + ")", 2, coveredLists.get());
+                    assertTrue(
+                        "bounded prefix covering demand must stop within 3 files (async=" + async + "), got " + res.splits().size(),
+                        res.splits().size() >= 2 && res.splits().size() <= 3
+                    );
+                    Releasables.close(res.planningReservation());
+                }
+
+                // Case 2: 3-file bounded prefix (2 matching files * 1 row = 2 < rowLimit=10) -> retries once with UNBOUNDED.
+                AtomicInteger retryLists = new AtomicInteger();
+                AtomicInteger retryOpened = new AtomicInteger();
+                ListingWalkHarness baseRetry = new ListingWalkHarness(files, 10);
+                StorageProvider retryHarness = new DelegatingStorageProvider() {
+                    @Override
+                    protected StorageProvider delegate() {
+                        return baseRetry;
+                    }
+
+                    @Override
+                    public void close() throws IOException {
+                        baseRetry.close();
+                    }
+
+                    @Override
+                    public StorageIterator listObjects(StoragePath prefix, boolean recursive) throws IOException {
+                        retryLists.incrementAndGet();
+                        return baseRetry.listObjects(prefix, recursive);
+                    }
+
+                    @Override
+                    public StorageIterator listObjects(StoragePath prefix, String namePrefix, boolean recursive) throws IOException {
+                        retryLists.incrementAndGet();
+                        return baseRetry.listObjects(prefix, namePrefix, recursive);
+                    }
+
+                    @Override
+                    public ListingPage listObjectsPage(StoragePath dir, String namePrefix, boolean recursive, @Nullable String token)
+                        throws IOException {
+                        retryLists.incrementAndGet();
+                        return baseRetry.listObjectsPage(dir, namePrefix, recursive, token);
+                    }
+                };
+                try (
+                    ExternalSourceCacheService cache = new ExternalSourceCacheService(Settings.EMPTY);
+                    StorageProviderRegistry reg = registry(retryHarness, settings)
+                ) {
+                    FileSplitProvider fsp = rangeLimitProvider(reg, cache, settings, "parquet", ".parquet", retryOpened, 1L);
+                    SplitDiscoveryContext ctx = new SplitDiscoveryContext(
+                        meta,
+                        sample,
+                        Map.of(),
+                        FFW,
+                        schema,
+                        List.of(yearEquals(2025), intGte("part", 0)),
+                        ExternalSchema.EMPTY,
+                        null,
+                        SegmentableFormatReader.DEFAULT_MAX_RECORD_BYTES,
+                        () -> false,
+                        DeclaredReadSpec.NONE,
+                        Set.of(),
+                        null,
+                        10,
+                        null,
+                        1,
+                        TransportVersion.current(),
+                        false
+                    ).withPagedListing(true);
+                    SplitDiscoveryResult res = async ? discoverAsync(fsp, ctx, io) : fsp.discoverSplits(ctx);
+                    assertNull(res.resume());
+                    if (async) {
+                        assertTrue(
+                            "short uncovered bounded prefix must retry unbounded to cover demand, got " + res.splits().size(),
+                            res.splits().size() >= 10
+                        );
+                    } else {
+                        assertEquals("short uncovered bounded prefix must retry unbounded to cover demand", 10, res.splits().size());
+                    }
+                    assertTrue(
+                        "short uncovered bounded prefix must retry listing (async=" + async + "), got " + retryLists.get(),
+                        retryLists.get() >= 3
+                    );
+                    Releasables.close(res.planningReservation());
+                }
+            }
+        } finally {
+            terminate(io);
+        }
+    }
+
+    public void testWalkFilterExcludesFileRejectsFromValidationEntries() {
+        StorageEntry kept = entry("s3://bucket/logs/year=2025/month=1/keep.csv");
+        StorageEntry fileRejected = entry("s3://bucket/logs/year=2025/month=abc/skip.csv");
+        StorageEntry partRejected = entry("s3://bucket/logs/year=2024/month=xyz/keep.csv");
+        PartitionConfig partitionConfig = PartitionConfig.fromConfig(FFW);
+        List<PartitionFilterHintExtractor.PartitionFilterHint> hints = List.of(
+            new PartitionFilterHintExtractor.PartitionFilterHint("year", PartitionFilterHintExtractor.Operator.EQUALS, List.of(2025)),
+            new PartitionFilterHintExtractor.PartitionFilterHint(
+                "_file.name",
+                PartitionFilterHintExtractor.Operator.EQUALS,
+                List.of("keep.csv")
+            )
+        );
+        GlobExpander.WalkFilterResult walkFiltered = GlobExpander.filterListingEntriesForWalk(
+            List.of(kept, fileRejected, partRejected),
+            null,
+            StoragePath.of("s3://bucket/logs/" + "**/*.csv").patternPrefix(),
+            "**/*.csv",
+            hints,
+            partitionConfig,
+            ExclusionConfig.fromConfig(FFW).compile(),
+            PlanningMemory.NONE,
+            () -> false,
+            Integer.MAX_VALUE,
+            Integer.MAX_VALUE,
+            0L,
+            0L,
+            0,
+            new AtomicInteger(),
+            null,
+            true
+        );
+        assertEquals(List.of(kept), walkFiltered.filtered().kept());
+        assertEquals(
+            "_file.* reject must be excluded while partition-value reject stays in validationEntries",
+            List.of(kept, partRejected),
+            walkFiltered.validationEntries()
+        );
     }
 }

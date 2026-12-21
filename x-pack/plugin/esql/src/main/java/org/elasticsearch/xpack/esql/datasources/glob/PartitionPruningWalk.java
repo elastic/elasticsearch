@@ -291,6 +291,51 @@ final class PartitionPruningWalk {
         PlanningMemory probeMemory,
         boolean allowSecondProbe
     ) throws IOException {
+        return discoverSurvivors(
+            provider,
+            prefix,
+            matcher,
+            nameFilter,
+            hints,
+            maxDiscoveredFiles,
+            glob,
+            folderRange,
+            fileKeep,
+            maxListedObjects,
+            maxDirectoryListings,
+            cancelled,
+            pathTemplate,
+            declaredTypes,
+            maxFiles,
+            diagnosticsOut,
+            null,
+            probeMemory,
+            allowSecondProbe
+        );
+    }
+
+    @Nullable
+    static GlobExpander.WalkSurvivors discoverSurvivors(
+        StorageProvider provider,
+        StoragePath prefix,
+        GlobMatcher matcher,
+        ExclusionConfig.NameFilter nameFilter,
+        List<PartitionFilterHint> hints,
+        int maxDiscoveredFiles,
+        String glob,
+        @Nullable FolderRangePredicate folderRange,
+        @Nullable Predicate<StorageEntry> fileKeep,
+        int maxListedObjects,
+        int maxDirectoryListings,
+        BooleanSupplier cancelled,
+        @Nullable String pathTemplate,
+        Map<String, DataType> declaredTypes,
+        int maxFiles,
+        @Nullable AtomicReference<WalkDiagnostics> diagnosticsOut,
+        @Nullable AtomicReference<WalkResult> completedOut,
+        PlanningMemory probeMemory,
+        boolean allowSecondProbe
+    ) throws IOException {
         WalkSession session = new WalkSession(
             provider,
             prefix,
@@ -309,7 +354,7 @@ final class PartitionPruningWalk {
             maxFiles,
             diagnosticsOut
         );
-        return session.runDiscoverSequential(probeMemory, allowSecondProbe);
+        return session.runDiscoverSequential(probeMemory, allowSecondProbe, completedOut);
     }
 
     /**
@@ -340,6 +385,56 @@ final class PartitionPruningWalk {
         PlanningMemory probeMemory,
         boolean allowSecondProbe
     ) {
+        discoverSurvivorsAsync(
+            provider,
+            prefix,
+            matcher,
+            nameFilter,
+            hints,
+            maxDiscoveredFiles,
+            glob,
+            folderRange,
+            fileKeep,
+            maxListedObjects,
+            maxDirectoryListings,
+            cancelled,
+            concurrency,
+            executor,
+            listener,
+            pathTemplate,
+            declaredTypes,
+            maxFiles,
+            diagnosticsOut,
+            null,
+            probeMemory,
+            allowSecondProbe
+        );
+    }
+
+    static void discoverSurvivorsAsync(
+        StorageProvider provider,
+        StoragePath prefix,
+        GlobMatcher matcher,
+        ExclusionConfig.NameFilter nameFilter,
+        List<PartitionFilterHint> hints,
+        int maxDiscoveredFiles,
+        String glob,
+        @Nullable FolderRangePredicate folderRange,
+        @Nullable Predicate<StorageEntry> fileKeep,
+        int maxListedObjects,
+        int maxDirectoryListings,
+        BooleanSupplier cancelled,
+        int concurrency,
+        Executor executor,
+        ActionListener<GlobExpander.WalkSurvivors> listener,
+        @Nullable String pathTemplate,
+        Map<String, DataType> declaredTypes,
+        int maxFiles,
+        @Nullable AtomicReference<WalkDiagnostics> diagnosticsOut,
+        @Nullable AtomicReference<WalkResult> completedOut,
+        PlanningMemory probeMemory,
+        boolean allowSecondProbe
+    ) {
         ActionListener<GlobExpander.WalkSurvivors> once = ActionListener.notifyOnce(listener);
         if (concurrency <= 1 || executor == EsExecutors.DIRECT_EXECUTOR_SERVICE) {
             ActionListener.completeWith(
@@ -361,6 +456,7 @@ final class PartitionPruningWalk {
                     declaredTypes,
                     maxFiles,
                     diagnosticsOut,
+                    completedOut,
                     probeMemory,
                     allowSecondProbe
                 )
@@ -391,7 +487,7 @@ final class PartitionPruningWalk {
             once.onFailure(e);
             return;
         }
-        session.runDiscoverAsync(Math.max(1, concurrency), executor, probeMemory, allowSecondProbe, once);
+        session.runDiscoverAsync(Math.max(1, concurrency), executor, probeMemory, allowSecondProbe, completedOut, once);
     }
 
     /**
@@ -1935,6 +2031,8 @@ final class PartitionPruningWalk {
         private PlanningMemory probeMemory = PlanningMemory.NONE;
         private boolean allowSecondProbe = true;
         @Nullable
+        private AtomicReference<WalkResult> completedOut;
+        @Nullable
         private ActionListener<GlobExpander.WalkSurvivors> discoveryListener;
         private int walkLevel;
         private List<StoragePath> dirs;
@@ -2071,12 +2169,20 @@ final class PartitionPruningWalk {
         }
 
         @Nullable
-        GlobExpander.WalkSurvivors runDiscoverSequential(PlanningMemory probeMemory, boolean allowSecondProbe) throws IOException {
+        GlobExpander.WalkSurvivors runDiscoverSequential(
+            PlanningMemory probeMemory,
+            boolean allowSecondProbe,
+            @Nullable AtomicReference<WalkResult> completedOut
+        ) throws IOException {
             this.deferFinish = true;
             this.probeMemory = probeMemory;
             this.allowSecondProbe = allowSecondProbe;
-            runSequential();
+            this.completedOut = completedOut;
+            WalkResult done = runSequential();
             if (finishPending == false) {
+                if (completedOut != null) {
+                    completedOut.set(done);
+                }
                 return null;
             }
             return buildSurvivorDiscovery(finishListingsSpent >= 0 ? finishListingsSpent : listings.get());
@@ -2087,8 +2193,10 @@ final class PartitionPruningWalk {
             Executor executor,
             PlanningMemory probeMemory,
             boolean allowSecondProbe,
+            @Nullable AtomicReference<WalkResult> completedOut,
             ActionListener<GlobExpander.WalkSurvivors> listener
         ) {
+            this.completedOut = completedOut;
             if (declineWalk) {
                 publish(WalkDiagnostics.StopReason.DECLINED_LAYOUT);
                 listener.onResponse(null);
@@ -2100,7 +2208,10 @@ final class PartitionPruningWalk {
             this.discoveryListener = listener;
             advanceAsync(concurrency, executor, new ActionListener<>() {
                 @Override
-                public void onResponse(WalkResult ignored) {
+                public void onResponse(WalkResult done) {
+                    if (completedOut != null) {
+                        completedOut.set(done);
+                    }
                     listener.onResponse(null);
                 }
 
@@ -2125,6 +2236,10 @@ final class PartitionPruningWalk {
                 return GlobExpander.WalkSurvivors.flatten();
             }
             if (dirs.isEmpty()) {
+                publish(WalkDiagnostics.StopReason.FINISHED);
+                if (completedOut != null) {
+                    completedOut.set(collector.result(prunedColumns, inferColumnTypes(seenValues, declaredTypes), prunedDirs));
+                }
                 return null;
             }
             if (dirs.size() == 1) {
@@ -2147,11 +2262,27 @@ final class PartitionPruningWalk {
             }
             boolean templateFrontier = templateLayout != null;
             // Measure the first shaped dir so junk dirs like _temporary in slot 0 cannot understate k
-            // and trigger flattening. For sequential LIMIT (allowSecondProbe == false), we deliberately
-            // discard that probe page when measure != 0 rather than holding its memory across earlier
-            // slots; this trades one bounded extra listObjectsPage request for that dir (only when
-            // slot 0 is non-shaped) to preserve probe accuracy without changing slot-0 memory lifetime.
+            // and trigger flattening. For sequential LIMIT (allowSecondProbe == false), defer the cost
+            // probe when slot 0 is non-shaped so we never LIST a later survivor before demand reaches it.
             int measure = templateFrontier ? 0 : indexOfFirstShapedDir(dirs);
+            if (allowSecondProbe == false && measure != 0) {
+                publish(WalkDiagnostics.StopReason.FINISHED);
+                return new GlobExpander.WalkSurvivors(
+                    List.copyOf(dirs),
+                    Set.copyOf(prunedColumns),
+                    inferColumnTypes(seenValues, declaredTypes),
+                    List.copyOf(prunedDirs),
+                    -1,
+                    null,
+                    null,
+                    -1,
+                    null,
+                    null,
+                    collector.listed,
+                    templateLayout,
+                    false
+                );
+            }
             rethrowIfCancelled(cancelled);
             Releasable firstRes = null;
             Releasable secondRes = null;
@@ -2184,7 +2315,7 @@ final class PartitionPruningWalk {
                         }
                         secondRes = reserveProbePage(secondPage);
                         rethrowIfCancelled(cancelled);
-                        floorPrefix = secondPage.entries().size() >= MIN_FINISH_SAMPLE;
+                        floorPrefix = secondPage.nextToken() != null || secondPage.entries().size() >= MIN_FINISH_SAMPLE;
                     }
                 }
                 double pageGap = computePageGap(dirs.size(), k, estimatedPrefixWidth, finishMode, floorPrefix);

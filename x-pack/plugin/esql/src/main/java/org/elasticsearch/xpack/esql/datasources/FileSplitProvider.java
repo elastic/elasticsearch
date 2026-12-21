@@ -2783,6 +2783,14 @@ public class FileSplitProvider implements SplitProvider {
                         s.readyToken = null;
                         s.breakerPaused = true;
                     }
+                    if (i > nextEmitSlot && s.prePrimedPage != null) {
+                        shedAnyBuffered = true;
+                        s.prePrimedPage = null;
+                        if (s.prePrimedReservation != null) {
+                            toClose.add(s.prePrimedReservation);
+                            s.prePrimedReservation = null;
+                        }
+                    }
                 }
                 if (shedAnyBuffered == false && (onDrained == null || (speculativeInFlightCount == 0 && pendingSpeculativeRefunds == 0))) {
                     return ShedResult.NONE;
@@ -2962,7 +2970,8 @@ public class FileSplitProvider implements SplitProvider {
                     keptPrior,
                     sharedListedCount,
                     folderRange,
-                    validateWalk
+                    validateWalk,
+                    walkColumnFullTypes
                 );
                 GlobExpander.FilteredListing filtered = walkFiltered.filtered();
                 boolean hasMoreInSlot = filtered.nextToken() != null;
@@ -4192,6 +4201,7 @@ public class FileSplitProvider implements SplitProvider {
         QueryListing listing = openQueryListing(handedContext, ListingExtents.UNBOUNDED, true);
         boolean reducing = isReducingPagedScan(handedContext);
         GlobExpander.WalkSurvivors discovery;
+        GlobExpander.WalkSurvivors.WalkFallback fallback = new GlobExpander.WalkSurvivors.WalkFallback();
         boolean providerClosed = false;
         try {
             PartitionConfig partitionConfig = PartitionConfig.fromConfig(listing.config());
@@ -4207,11 +4217,21 @@ public class FileSplitProvider implements SplitProvider {
                 listingService.maxDiscoveredFiles(),
                 handedContext.isCancelled(),
                 scanMemory(handedContext),
-                reducing
+                reducing,
+                fallback
             );
             if (discovery != null && discovery.flattenFallback()) {
                 try {
-                    return discoverFlatAfterWalkSync(handedContext, listing);
+                    return discoverAfterWalkSync(handedContext, listing, null);
+                } finally {
+                    StorageProviderCache.closeLease(listing.provider());
+                    providerClosed = true;
+                }
+            }
+            if ((discovery == null || discovery.survivingDirs().isEmpty()) && fallback.isComputed()) {
+                Releasables.close(discovery);
+                try {
+                    return discoverAfterWalkSync(handedContext, listing, fallback);
                 } finally {
                     StorageProviderCache.closeLease(listing.provider());
                     providerClosed = true;
@@ -4242,44 +4262,112 @@ public class FileSplitProvider implements SplitProvider {
         }
     }
 
-    private SplitDiscoveryResult discoverFlatAfterWalkSync(SplitDiscoveryContext handedContext, QueryListing listing) throws Exception {
-        FileList flat = GlobExpander.expandFlatAndCompact(
-            listing.pattern(),
-            listing.provider(),
-            listing.narrowing(),
-            listing.config(),
-            listing.storagePath(),
-            listingService.maxDiscoveredFiles(),
-            listingService.maxGlobExpansion(),
-            listingService.maxListedObjects(),
-            ListingExtents.UNBOUNDED,
-            scanMemory(handedContext),
-            handedContext.isCancelled(),
-            listing.folderRange()
-        );
-        SplitDiscoveryContext flatCtx = reboundOverListed(handedContext.withPagedListing(false), flat);
-        PlainActionFuture<Attempt> future = new PlainActionFuture<>();
-        planSplitsAsync(flatCtx, EsExecutors.DIRECT_EXECUTOR_SERVICE, future);
-        return future.actionGet().result();
-    }
-
-    private void discoverFlatAfterWalkAsync(
+    private SplitDiscoveryResult discoverAfterWalkSync(
         SplitDiscoveryContext handedContext,
         QueryListing listing,
+        @Nullable GlobExpander.WalkSurvivors.WalkFallback fallback
+    ) throws Exception {
+        ListingExtents extents = listingExtentsForTheDemand(handedContext);
+        FileList listed = fallback != null
+            ? GlobExpander.finishWalkFallback(
+                listing.pattern(),
+                listing.provider(),
+                listing.narrowing(),
+                listing.config(),
+                listing.storagePath(),
+                listingService.maxDiscoveredFiles(),
+                listingService.maxGlobExpansion(),
+                listingService.maxListedObjects(),
+                extents,
+                scanMemory(handedContext),
+                handedContext.isCancelled(),
+                listing.folderRange(),
+                fallback
+            )
+            : GlobExpander.expandFlatAndCompact(
+                listing.pattern(),
+                listing.provider(),
+                listing.narrowing(),
+                listing.config(),
+                listing.storagePath(),
+                listingService.maxDiscoveredFiles(),
+                listingService.maxGlobExpansion(),
+                listingService.maxListedObjects(),
+                extents,
+                scanMemory(handedContext),
+                handedContext.isCancelled(),
+                listing.folderRange()
+            );
+        SplitDiscoveryContext eagerCtx = reboundOverListed(handedContext.withPagedListing(false), listed);
+        PlainActionFuture<Attempt> future = new PlainActionFuture<>();
+        planSplitsAsync(eagerCtx, EsExecutors.DIRECT_EXECUTOR_SERVICE, future);
+        Attempt attempt = future.actionGet();
+        if (attempt.listingStoppedShort() == false || attempt.coveredTheDemand()) {
+            return attempt.result();
+        }
+        throwIfCancelled(handedContext);
+        LOGGER.debug(
+            () -> Strings.format(
+                "a prefix of [%s] did not cover the query's demand of %d rows; listing the whole dataset",
+                handedContext.metadata() == null ? "?" : handedContext.metadata().location(),
+                handedContext.rowLimit()
+            )
+        );
+        return discoverSplitsOver(handedContext.withPagedListing(false), ListingExtents.UNBOUNDED, false).result();
+    }
+
+    private void discoverAfterWalkAsync(
+        SplitDiscoveryContext handedContext,
+        QueryListing listing,
+        @Nullable GlobExpander.WalkSurvivors.WalkFallback fallback,
         Executor walkExecutor,
         Executor requestedExecutor,
         ActionListener<SplitDiscoveryResult> listener
     ) {
+        ListingExtents extents = listingExtentsForTheDemand(handedContext);
         ActionListener<FileList> completing = ActionListener.notifyOnce(new ActionListener<>() {
             @Override
-            public void onResponse(FileList flat) {
+            public void onResponse(FileList listed) {
                 StorageProviderCache.closeLease(listing.provider());
                 try {
-                    SplitDiscoveryContext flatCtx = reboundOverListed(handedContext.withPagedListing(false), flat);
-                    planSplitsAsync(flatCtx, requestedExecutor, new ActionListener<>() {
+                    SplitDiscoveryContext eagerCtx = reboundOverListed(handedContext.withPagedListing(false), listed);
+                    planSplitsAsync(eagerCtx, requestedExecutor, new ActionListener<>() {
                         @Override
                         public void onResponse(Attempt attempt) {
-                            listener.onResponse(attempt.result());
+                            if (attempt.listingStoppedShort() == false || attempt.coveredTheDemand()) {
+                                listener.onResponse(attempt.result());
+                                return;
+                            }
+                            try {
+                                throwIfCancelled(handedContext);
+                            } catch (Exception e) {
+                                handlePagedFailureAsync(handedContext, requestedExecutor, e, listener);
+                                return;
+                            }
+                            LOGGER.debug(
+                                () -> Strings.format(
+                                    "a prefix of [%s] did not cover the query's demand of %d rows; listing the whole dataset",
+                                    handedContext.metadata() == null ? "?" : handedContext.metadata().location(),
+                                    handedContext.rowLimit()
+                                )
+                            );
+                            attemptAsync(
+                                handedContext.withPagedListing(false),
+                                ListingExtents.UNBOUNDED,
+                                false,
+                                requestedExecutor,
+                                new ActionListener<>() {
+                                    @Override
+                                    public void onResponse(Attempt unbounded) {
+                                        listener.onResponse(unbounded.result());
+                                    }
+
+                                    @Override
+                                    public void onFailure(Exception e) {
+                                        handlePagedFailureAsync(handedContext, requestedExecutor, e, listener);
+                                    }
+                                }
+                            );
                         }
 
                         @Override
@@ -4299,22 +4387,42 @@ public class FileSplitProvider implements SplitProvider {
             }
         });
         try {
-            GlobExpander.expandFlatAndCompactAsync(
-                listing.pattern(),
-                listing.provider(),
-                listing.narrowing(),
-                listing.config(),
-                listing.storagePath(),
-                listingService.maxDiscoveredFiles(),
-                listingService.maxGlobExpansion(),
-                listingService.maxListedObjects(),
-                ListingExtents.UNBOUNDED,
-                scanMemory(handedContext),
-                handedContext.isCancelled(),
-                listing.folderRange(),
-                walkExecutor,
-                completing
-            );
+            if (fallback != null) {
+                GlobExpander.finishWalkFallbackAsync(
+                    listing.pattern(),
+                    listing.provider(),
+                    listing.narrowing(),
+                    listing.config(),
+                    listing.storagePath(),
+                    listingService.maxDiscoveredFiles(),
+                    listingService.maxGlobExpansion(),
+                    listingService.maxListedObjects(),
+                    extents,
+                    scanMemory(handedContext),
+                    handedContext.isCancelled(),
+                    listing.folderRange(),
+                    fallback,
+                    walkExecutor,
+                    completing
+                );
+            } else {
+                GlobExpander.expandFlatAndCompactAsync(
+                    listing.pattern(),
+                    listing.provider(),
+                    listing.narrowing(),
+                    listing.config(),
+                    listing.storagePath(),
+                    listingService.maxDiscoveredFiles(),
+                    listingService.maxGlobExpansion(),
+                    listingService.maxListedObjects(),
+                    extents,
+                    scanMemory(handedContext),
+                    handedContext.isCancelled(),
+                    listing.folderRange(),
+                    walkExecutor,
+                    completing
+                );
+            }
         } catch (Exception e) {
             completing.onFailure(e);
         }
@@ -4337,6 +4445,7 @@ public class FileSplitProvider implements SplitProvider {
         PartitionConfig partitionConfig = PartitionConfig.fromConfig(listing.config());
         boolean reducing = isReducingPagedScan(handedContext);
         int walkConcurrency = reducing ? splitDiscoveryConcurrency() : 1;
+        GlobExpander.WalkSurvivors.WalkFallback fallback = new GlobExpander.WalkSurvivors.WalkFallback();
         Executor walkExecutor = ExternalIoExecutors.preserving(
             ExternalIoExecutors.restoring(discoveryFanOutExecutor(requestedExecutor), restorable, handedContext.isCancelled()),
             command -> {
@@ -4361,16 +4470,21 @@ public class FileSplitProvider implements SplitProvider {
                 reducing,
                 walkConcurrency,
                 walkExecutor,
+                fallback,
                 new ActionListener<>() {
                     @Override
                     public void onResponse(GlobExpander.WalkSurvivors discovery) {
                         if (discovery != null && discovery.flattenFallback()) {
-                            discoverFlatAfterWalkAsync(handedContext, listing, walkExecutor, requestedExecutor, listener);
+                            discoverAfterWalkAsync(handedContext, listing, null, walkExecutor, requestedExecutor, listener);
                             return;
                         }
-                        StorageProviderCache.closeLease(listing.provider());
                         if (discovery == null || discovery.survivingDirs().isEmpty()) {
                             Releasables.close(discovery);
+                            if (fallback.isComputed()) {
+                                discoverAfterWalkAsync(handedContext, listing, fallback, walkExecutor, requestedExecutor, listener);
+                                return;
+                            }
+                            StorageProviderCache.closeLease(listing.provider());
                             handlePagedFailureAsync(
                                 handedContext,
                                 requestedExecutor,
@@ -4379,6 +4493,7 @@ public class FileSplitProvider implements SplitProvider {
                             );
                             return;
                         }
+                        StorageProviderCache.closeLease(listing.provider());
                         if (handedContext.isCancelled().getAsBoolean()) {
                             Releasables.close(discovery);
                             listener.onFailure(new TaskCancelledException("listing cancelled"));

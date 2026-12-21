@@ -1,8 +1,3 @@
-```yaml {applies_to}
-stack: ga 9.7+
-serverless: ga
-```
-
 The `DESCRIBE` command returns one row for each column of its input, with what the column is and where it comes from.
 
 ## Syntax

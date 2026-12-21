@@ -27,7 +27,7 @@ import java.util.function.Supplier;
 
 /**
  * Sends the fetch requests of one {@link org.elasticsearch.xpack.esql.plan.physical.FetchExec} from the coordinator of its
- * query to the nodes of its cluster, and tells the tracker of the execution which reader contexts can go.
+ * query to the nodes of its cluster, and tells the execution which reader contexts can go, see {@link QueryFetchContexts}.
  * <p>
  * Each request is a child of the query's task, so cancelling the query cancels it. It carries the index expressions of the
  * query with the indices options of its data node requests. Security resolves them to what the user may read now, and the
@@ -159,6 +159,13 @@ public final class QueryFetchClient {
             }
         }
         return freed;
+    }
+
+    /**
+     * Whether each request asks its node to free the contexts it reads for the last time.
+     */
+    boolean freeAfterFetch() {
+        return scope.fetchContexts().freeAfterFetch();
     }
 
     /**

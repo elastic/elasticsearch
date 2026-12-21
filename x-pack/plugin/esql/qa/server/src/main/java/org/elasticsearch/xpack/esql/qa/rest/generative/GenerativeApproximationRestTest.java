@@ -13,7 +13,6 @@ import org.elasticsearch.xpack.esql.CsvTestUtils;
 import org.elasticsearch.xpack.esql.qa.rest.EsqlSpecTestCase;
 import org.junit.AssumptionViolatedException;
 
-import java.io.IOException;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
@@ -48,6 +47,43 @@ public abstract class GenerativeApproximationRestTest extends EsqlSpecTestCase {
         super(fileName, groupName, testName, lineNumber, testCase, instructions);
     }
 
+    /**
+     * Keeps the test cases that are eligible for query approximation. Hides {@link EsqlSpecTestCase#readScriptSpec(String)}.
+     */
+    protected static List<Object[]> readScriptSpec(String specFile) throws Exception {
+        if (APPROXIMATION_V7.isEnabled() == false) {
+            return List.of();
+        }
+        return readScriptSpec(specFile, GenerativeApproximationRestTest::isApproximationCandidate);
+    }
+
+    private static boolean isApproximationCandidate(CsvSpecReader.CsvTestCase testCase) {
+        // Approximation is only supported for queries containing STATS.
+        if (testCase.query.toLowerCase(Locale.ROOT).contains("stats") == false) {
+            return false;
+        }
+        // Tests of approximation itself run as they are.
+        if (testCase.requiredCapabilities.contains(APPROXIMATION_V7.capabilityName())
+            || testCase.requiredCapabilitiesLocalCluster.contains(APPROXIMATION_V7.capabilityName())) {
+            return false;
+        }
+        // Approximation casts integer SUM to double, preventing long overflow.
+        if (testCase.requiredCapabilities.contains(FIX_SUM_AGG_LONG_OVERFLOW.capabilityName())) {
+            return false;
+        }
+        // Subqueries in approximation require the inline stats capability.
+        if (testCase.requiredCapabilities.contains(SUBQUERY_IN_FROM_COMMAND.capabilityName())
+            && APPROXIMATION_INLINE_STATS_V2.isEnabled() == false) {
+            return false;
+        }
+        // DESCRIBE lists the approximation columns as rows, see approximation.csv-spec.
+        if (DESCRIBE.matcher(testCase.query).find()) {
+            return false;
+        }
+        // Dataset-backed specs need a registered dataset, which these clusters don't provision; the external-source suites cover them.
+        return testCase.datasetSources.isEmpty();
+    }
+
     @Override
     protected void doTest() throws Throwable {
         // The query from the test may not be supported for query approximation.
@@ -55,9 +91,6 @@ public abstract class GenerativeApproximationRestTest extends EsqlSpecTestCase {
         // For simplicity, we just allow all warnings here.
         testCase.allowAllWarnings();
 
-        // Dataset-backed specs (FROM <dataset>) need a registered dataset, which this cluster does not
-        // provision; skip them here (they are covered by the external-source suites).
-        assumeFalse("dataset-backed spec; covered by the external-source suites", testCase.datasetSources.isEmpty() == false);
         String query = testCase.query;
 
         // Sample a huge number of rows, so that exact results are computed.
@@ -146,29 +179,5 @@ public abstract class GenerativeApproximationRestTest extends EsqlSpecTestCase {
         }
 
         super.assertResults(expected, actualColumns, actualValues, logger);
-    }
-
-    @Override
-    protected void shouldSkipTest(String testName) throws IOException {
-        super.shouldSkipTest(testName);
-        assumeFalse(
-            "No approximation tests",
-            testCase.requiredCapabilities.contains(APPROXIMATION_V7.capabilityName())
-                || testCase.requiredCapabilitiesLocalCluster.contains(APPROXIMATION_V7.capabilityName())
-        );
-        assumeFalse(
-            "Approximation casts integer SUM to double, preventing long overflow",
-            testCase.requiredCapabilities.contains(FIX_SUM_AGG_LONG_OVERFLOW.capabilityName())
-        );
-        assumeFalse(
-            "Subqueries in approximation require inline stats capability",
-            testCase.requiredCapabilities.contains(SUBQUERY_IN_FROM_COMMAND.capabilityName())
-                && APPROXIMATION_INLINE_STATS_V2.isEnabled() == false
-        );
-        assumeTrue("Test must contain STATS to be included in approximation tests", testCase.query.toLowerCase().contains("stats"));
-        assumeFalse(
-            "DESCRIBE lists the approximation columns as rows, see approximation.csv-spec",
-            DESCRIBE.matcher(testCase.query).find()
-        );
     }
 }

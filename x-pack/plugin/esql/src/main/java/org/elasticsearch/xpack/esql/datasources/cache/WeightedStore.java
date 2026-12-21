@@ -133,6 +133,10 @@ final class WeightedStore<K, V> {
         return budgetBytes;
     }
 
+    long weightBytes() {
+        return cache.weight();
+    }
+
     long maxEntryBytes() {
         return maxEntryBytes;
     }

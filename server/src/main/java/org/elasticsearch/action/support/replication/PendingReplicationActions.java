@@ -42,7 +42,9 @@ public class PendingReplicationActions implements Consumer<ReplicationGroup>, Re
         Set<RetryableAction<?>> ongoingActionsOnNode = onGoingReplicationActions.get(allocationId);
         if (ongoingActionsOnNode != null) {
             ongoingActionsOnNode.add(replicationAction);
-            if (onGoingReplicationActions.containsKey(allocationId) == false) {
+            // close() can snapshot the actions before this add and clear the map after the re-check, so also check primaryClosed.
+            // Cancelling twice is harmless.
+            if (primaryClosed || onGoingReplicationActions.containsKey(allocationId) == false) {
                 replicationAction.cancel(untrackedReplicaFailure());
             }
         } else {

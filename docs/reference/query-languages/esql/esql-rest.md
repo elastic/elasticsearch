@@ -111,17 +111,19 @@ Query results only, without metadata. Useful for quick and manual data previews.
 | `txt` | `text/plain` | CLI-like representation |
 | `md` | `text/markdown` | Markdown/GitHub-flavored pipe table |
 
-::::{tip}
+#### Change the CSV delimiter [esql-rest-csv-delimiter]
+
 The `csv` format accepts a formatting URL query attribute, `delimiter`, which indicates which character should be used to separate the CSV values. It defaults to comma (`,`) and cannot take any of the following values: double quote (`"`), carriage-return (`\r`) and new-line (`\n`). The tab (`\t`) can also not be used. Use the `tsv` format instead.
-::::
 
-::::{note}
-The `tsv` format keeps each row on a single line by escaping special characters in values: a tab is written as `\t`, a newline as `\n`, and a backslash as `\\`. For example, a value containing a real tab is written as `x\ty`, while a value containing a backslash followed by `t` is written as `x\\ty`. Reverse these escapes to recover the original values.
-::::
+#### Read escaped values in TSV output [esql-rest-tsv-escaping]
 
-::::{tip}
+The `tsv` format keeps each row on a single line by escaping special characters in values: a tab is written as `\t` and a newline as `\n`.
+
+{applies_to}`stack: ga 9.7+` {applies_to}`serverless: ga` A backslash is written as `\\`. For example, a value containing a real tab is written as `x\ty`, while a value containing a backslash followed by `t` is written as `x\\ty`. Reverse these escapes to recover the original values.
+
+#### Include or omit the header row [esql-rest-header-row]
+
 The `md` format always includes a header row. Requesting `header=absent` (for example, via `Accept: text/markdown; header=absent`) returns a `400` error, unlike `csv`, `tsv`, and `txt`, which support both `header=present` and `header=absent`.
-::::
 
 ### Binary formats
 

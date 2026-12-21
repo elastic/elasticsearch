@@ -620,6 +620,7 @@ tasks.register("validateBuildGradleScripts", ValidateBuildGradleScriptsTask).con
       'x-pack/plugin/esql-datasource-ndjson/build.gradle',
       'x-pack/plugin/esql-datasource-orc/build.gradle',
       'x-pack/plugin/esql-datasource-parquet/build.gradle',
+      'x-pack/plugin/esql-datasource-parquet-rs/build.gradle',
       'x-pack/plugin/esql/compute/build.gradle',
       'x-pack/plugin/esql/qa/build.gradle',
       'x-pack/plugin/esql/qa/server/build.gradle',

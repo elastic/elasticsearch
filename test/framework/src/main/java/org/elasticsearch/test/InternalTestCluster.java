@@ -995,6 +995,12 @@ public final class InternalTestCluster extends TestCluster {
         Set<MockNode> detachedNodes = new HashSet<>(nodesPendingShutdown);
         nodes.values().forEach(nodeAndClient -> detachedNodes.remove(nodeAndClient.node));
         detachedNodes.forEach(node -> nodesToClose.add(() -> closeNode(node)));
+        nodesToClose.add(() -> {
+            if (nodesPendingShutdown.isEmpty()) {
+                IOUtils.close(entitledNodePaths);
+                entitledNodePaths.clear();
+            }
+        });
 
         // Suppress connection failures between nodes as they close one at a time.
         Logger nodeConnectionLogger = LogManager.getLogger(NodeConnectionsService.class);
@@ -1002,8 +1008,6 @@ public final class InternalTestCluster extends TestCluster {
         Loggers.setLevel(nodeConnectionLogger, Level.ERROR);
         try {
             CloseableTestClusterWrapper.closeAll(nodesToClose);
-            IOUtils.close(entitledNodePaths);
-            entitledNodePaths.clear();
         } finally {
             nodes = Collections.emptyNavigableMap();
             Loggers.setLevel(nodeConnectionLogger, initialLogLevel);
@@ -1026,12 +1030,29 @@ public final class InternalTestCluster extends TestCluster {
 
     private void closeNode(MockNode node) throws IOException {
         assert Thread.holdsLock(this);
-        node.close();
+        try {
+            node.close();
+        } catch (IOException | RuntimeException closeFailure) {
+            // Node.close collects component exceptions even when it completes the shutdown sequence.
+            if (node.isClosed()) {
+                try {
+                    awaitNodeShutdown(node);
+                } catch (RuntimeException | AssertionError awaitFailure) {
+                    closeFailure.addSuppressed(awaitFailure);
+                }
+            }
+            throw closeFailure;
+        }
+        awaitNodeShutdown(node);
+    }
+
+    private void awaitNodeShutdown(MockNode node) {
         try {
             if (node.awaitClose(10, TimeUnit.SECONDS) == false) {
                 throw new AssertionError("Node didn't close within 10 seconds.");
             }
         } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
             throw new AssertionError("Interruption while waiting for the node to close", e);
         }
         nodesPendingShutdown.remove(node);

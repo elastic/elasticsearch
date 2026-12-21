@@ -64,6 +64,7 @@ import org.elasticsearch.transport.TransportService;
 import org.elasticsearch.transport.TransportSettings;
 
 import java.io.Closeable;
+import java.io.IOException;
 import java.nio.file.Path;
 import java.util.Collection;
 import java.util.Collections;
@@ -309,6 +310,8 @@ public class MockNode extends Node {
 
     // handle for temporarily entitled node paths for this node; these will be removed on close.
     private final Closeable entitledNodePaths;
+    // An assertion can stop the component close loop after the node lifecycle was marked closed.
+    private boolean closeAborted;
 
     public MockNode(final Settings settings, final Collection<Class<? extends Plugin>> classpathPlugins) {
         this(settings, classpathPlugins, true, () -> {});
@@ -361,8 +364,21 @@ public class MockNode extends Node {
     }
 
     @Override
+    public synchronized void close() throws IOException {
+        try {
+            super.close();
+        } catch (AssertionError e) {
+            closeAborted |= isClosed();
+            throw e;
+        }
+    }
+
+    @Override
     public synchronized boolean awaitClose(long timeout, TimeUnit timeUnit) throws InterruptedException {
         if (super.awaitClose(timeout, timeUnit)) {
+            if (closeAborted) {
+                throw new IllegalStateException("Node shutdown was aborted before all components could close");
+            }
             IOUtils.closeWhileHandlingException(entitledNodePaths);
             return true;
         }

@@ -16,6 +16,7 @@ import org.elasticsearch.core.IOUtils;
 import org.elasticsearch.entitlement.runtime.policy.PathLookup.BaseDir;
 import org.elasticsearch.indices.IndicesService;
 import org.elasticsearch.node.MockNode;
+import org.elasticsearch.plugins.Plugin;
 import org.elasticsearch.test.CloseableTestClusterWrapper;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.test.InternalTestCluster;
@@ -23,8 +24,10 @@ import org.elasticsearch.test.MockHttpTransport;
 import org.elasticsearch.test.NodeConfigurationSource;
 import org.elasticsearch.threadpool.ThreadPool;
 
+import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Phaser;
@@ -145,11 +148,39 @@ public class TestEntitlementsRuleTests extends ESTestCase {
         assertFalse(hasGrant(DATA, data));
     }
 
+    public void testClusterReleasesGrantsWhenPluginCloseFailsButNodeStops() throws Exception {
+        assumeTrue("requires test entitlements", TestEntitlementBootstrap.isEnabledForTests());
+        Path repo = createTempDir();
+        var cluster = newCluster(List.of(FailOnClosePlugin.class));
+        try (var ignored = new CloseableTestClusterWrapper(cluster)) {
+            cluster.beforeTest(random());
+            cluster.startNode(nodeSettings().put(PATH_REPO_SETTING.getKey(), repo));
+            assertTrue(hasGrant(SHARED_REPO, repo));
+            IOException failure = expectThrows(IOException.class, cluster::close);
+            assertEquals("simulated plugin close failure", failure.getMessage());
+            assertFalse(hasGrant(SHARED_REPO, repo));
+        }
+    }
+
+    /** Simulates a plugin failure that Node.close reports after closing the other components. */
+    public static class FailOnClosePlugin extends Plugin {
+        @Override
+        public void close() throws IOException {
+            throw new IOException("simulated plugin close failure");
+        }
+    }
+
     private static Settings.Builder nodeSettings() {
         return Settings.builder().put(NetworkModule.TRANSPORT_TYPE_KEY, getTestTransportType());
     }
 
     private InternalTestCluster newCluster() {
+        return newCluster(List.of());
+    }
+
+    private InternalTestCluster newCluster(List<Class<? extends Plugin>> extraPlugins) {
+        List<Class<? extends Plugin>> plugins = new ArrayList<>(List.of(getTestTransportPlugin(), MockHttpTransport.TestPlugin.class));
+        plugins.addAll(extraPlugins);
         return new InternalTestCluster(
             randomLong(),
             createTempDir(),
@@ -161,7 +192,7 @@ public class TestEntitlementsRuleTests extends ESTestCase {
             NodeConfigurationSource.EMPTY,
             0,
             "test",
-            List.of(getTestTransportPlugin(), MockHttpTransport.TestPlugin.class),
+            plugins,
             Function.identity(),
             TEST_ENTITLEMENTS::addEntitledNodePaths
         );

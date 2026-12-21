@@ -764,12 +764,14 @@ public class Cache<K, V> {
     }
 
     /**
-     * The weight of the entries in the cache.
+     * The weight of the entries in the cache. Callers that already hold {@code lruLock} (for example,
+     * removal listeners running during eviction) observe the live weight; other callers observe the
+     * last published weight snapshot without acquiring {@code lruLock}.
      *
      * @return the weight of the entries in the cache
      */
     public long weight() {
-        return publishedWeight;
+        return lruLock.isHeldByCurrentThread() ? weight : publishedWeight;
     }
 
     /**

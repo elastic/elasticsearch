@@ -1650,4 +1650,32 @@ public class CacheTests extends ESTestCase {
         assertNull(writerFailure.get());
         assertEquals(150L, cache.weight());
     }
+
+    public void testWeightInsideRemovalListenerDuringTtlExpiryReturnsLiveWeight() {
+        AtomicLong now = new AtomicLong();
+        List<Long> observedWeights = new ArrayList<>();
+        Cache<String, Long> cache = new Cache<>() {
+            @Override
+            protected long now() {
+                return now.get();
+            }
+        };
+        cache.setMaximumWeight(100);
+        cache.setExpireAfterWriteNanos(10);
+        cache.setWeigher((k, v) -> v);
+        cache.setRemovalListener(notification -> observedWeights.add(cache.weight()));
+
+        now.set(0);
+        cache.put("a", 60L);
+        cache.put("b", 40L);
+        assertEquals(100L, cache.weight());
+
+        // Expire both entries at maximumWeight; each removal listener invocation runs under lruLock
+        // after unlink decrements live weight, so it must observe post-removal weights rather than 100.
+        now.set(11);
+        cache.refresh();
+
+        assertEquals(List.of(40L, 0L), observedWeights);
+        assertEquals(0L, cache.weight());
+    }
 }

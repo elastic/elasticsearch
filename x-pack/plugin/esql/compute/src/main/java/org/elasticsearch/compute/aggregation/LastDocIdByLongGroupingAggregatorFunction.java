@@ -281,7 +281,6 @@ public final class LastDocIdByLongGroupingAggregatorFunction implements Grouping
             for (RefCounted ref : contextRefs.values()) {
                 ref.decRef();
             }
-            contextRefs.clear();
         });
     }
 

@@ -98,6 +98,64 @@ public class LongLongSwissHashPartitionTests extends PartitionedHashTestCase {
         assertThat(breaker.getUsed(), equalTo(0L));
     }
 
+    public void testAppendOnlyKeys() {
+        var recycler = new LongLongSwissHashTests.TestRecycler();
+        BigArrays bigArrays = new MockBigArrays(PageCacheRecycler.NON_RECYCLING_INSTANCE, ByteSizeValue.ofMb(100)).withCircuitBreaking();
+        CircuitBreaker breaker = bigArrays.breakerService().getBreaker(CircuitBreaker.REQUEST);
+        final int partitionSize = randomIntBetween(128, 10 * 1024);
+        var expectedHash = new LongLongSwissHash(recycler, breaker, randomIntBetween(1, 4096));
+        SumAgg expectedAgg = new SumAgg(breaker);
+        var appended = new LongLongAppendOnlyKeys(breaker);
+        SumAgg appendedAgg = new SumAgg(breaker);
+        var combinedHash = new LongLongSwissHash(recycler, breaker, randomIntBetween(1, 4096));
+        SumAgg combinedAgg = new SumAgg(breaker);
+        PartitionedHashTable appendedTable = new PartitionedHashTable() {
+            @Override
+            public PartitionedHashKeys splitPartition(CircuitBreaker breaker, PartitionSplitter partitionSplitter) {
+                return appended.splitPartition(breaker, partitionSplitter);
+            }
+
+            @Override
+            public boolean combinePartition(PartitionedHashKeys keys, int partitionIndex, int[] resultIds) {
+                throw new UnsupportedOperationException();
+            }
+        };
+        List<PartitionedKeyAndAggs> gens = new ArrayList<>();
+        try {
+            int numBlocks = between(1, 200);
+            for (int i = 0; i < numBlocks; i++) {
+                final int positions = between(1, 2048);
+                final boolean duplicates = randomBoolean();
+                final long[] keys1 = new long[positions];
+                final long[] keys2 = new long[positions];
+                final int[] values = new int[positions];
+                for (int v = 0; v < positions; v++) {
+                    keys1[v] = duplicates ? randomLongBetween(-100, 100) : randomLong();
+                    keys2[v] = duplicates ? randomLongBetween(-100, 100) : randomLong();
+                    values[v] = randomIntBetween(-1000, 1000);
+                }
+                addInput(expectedHash, expectedAgg, keys1, keys2, values);
+                appended.ensureCapacity(positions);
+                appendedAgg.ensureCapacity(appended.size() + positions);
+                for (int v = 0; v < positions; v++) {
+                    appendedAgg.add(appended.size(), values[v]);
+                    appended.append(keys1[v], keys2[v]);
+                }
+                if (appended.size() >= partitionSize || i == numBlocks - 1) {
+                    gens.add(partition(breaker, appendedTable, appended.size(), appendedAgg));
+                    appended.clear();
+                    appendedAgg.clear();
+                }
+            }
+            var expected = emit(expectedHash, expectedAgg);
+            assertThat(combinePartitions(breaker, combinedHash, combinedAgg, gens), equalTo(expected));
+        } finally {
+            Releasables.close(expectedHash, combinedHash, expectedAgg, appendedAgg, combinedAgg, appended);
+            gens.forEach(g -> g.release(breaker));
+        }
+        assertThat(breaker.getUsed(), equalTo(0L));
+    }
+
     Set<KeyAndSum> combinePartitions(CircuitBreaker breaker, LongLongSwissHash hash, SumAgg agg, List<PartitionedKeyAndAggs> gens) {
         int[] mergedIds = null;
         Set<KeyAndSum> results = new HashSet<>();

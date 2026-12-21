@@ -239,13 +239,13 @@ final class LongArrayState extends AbstractArrayState implements GroupingAggrega
         return RamUsageEstimator.alignObjectSize((long) RamUsageEstimator.NUM_BYTES_ARRAY_HEADER + length);
     }
 
-    private static final class LongPartitionedState implements GroupingAggregatorFunction.PartitionedState {
+    static final class LongPartitionedState implements GroupingAggregatorFunction.PartitionedState {
         private static final long BASE_RAM_USAGE = RamUsageEstimator.shallowSizeOf(LongPartitionedState.class);
         private static final String LABEL = "LongArrayState#partition";
 
         private final long baseBytes;
-        private final long[][] values;
-        private final boolean[][] seen;
+        final long[][] values;
+        final boolean[][] seen;
 
         private LongPartitionedState(CircuitBreaker breaker, int partitionSize, boolean trackSeen) {
             baseBytes = BASE_RAM_USAGE + bytesUsedByPagesArray(NUM_PARTITIONS) + (trackSeen ? bytesUsedByPagesArray(NUM_PARTITIONS) : 0);
@@ -388,6 +388,33 @@ final class LongArrayState extends AbstractArrayState implements GroupingAggrega
     boolean[] partitionSeen(GroupingAggregatorFunction.PartitionedState source, int partition) {
         final boolean[][] seen = ((LongPartitionedState) source).seen;
         return seen == null ? null : seen[partition];
+    }
+
+    /**
+     * The values of a partition from an {@link IntArrayState.IntAppendOnlyState}, or {@code null} if it holds longs.
+     */
+    int[] intPartitionValues(GroupingAggregatorFunction.PartitionedState source, int partition) {
+        if (source instanceof IntArrayState.IntPartitionedState ints) {
+            assert ints.seen == null : "int partitions come from append-only states, where every group has a value";
+            return ints.values[partition];
+        }
+        return null;
+    }
+
+    void appendPartition(int[] src, int firstId, int length) {
+        final int end = firstId + length;
+        assert end <= capacity : end + " > " + capacity;
+        for (int id = firstId, i = 0; id < end;) {
+            final long[] page = pages[id >>> PAGE_SHIFT];
+            final int indexInPage = id & PAGE_MASK;
+            final int copyLength = Math.min(PAGE_SIZE - indexInPage, end - id);
+            for (int j = 0; j < copyLength; j++) {
+                page[indexInPage + j] = src[i + j];
+            }
+            id += copyLength;
+            i += copyLength;
+        }
+        trackGroupIds(firstId, end);
     }
 
     void appendPartition(long[] src, int firstId, int length) {

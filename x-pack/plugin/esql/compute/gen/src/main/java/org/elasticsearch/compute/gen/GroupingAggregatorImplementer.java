@@ -89,6 +89,7 @@ public class GroupingAggregatorImplementer {
     private static final List<ClassName> GROUP_IDS_CLASSES = List.of(INT_ARRAY_BLOCK, INT_BIG_ARRAY_BLOCK, INT_VECTOR);
     private static final ClassName PARTITIONED_STATE = GROUPING_AGGREGATOR_FUNCTION.nestedClass("PartitionedState");
     private static final ClassName PARTITION_SPLITTER = GROUPING_AGGREGATOR_FUNCTION.nestedClass("PartitionSplitter");
+    private static final ClassName APPEND_ONLY_STATE = GROUPING_AGGREGATOR_FUNCTION.nestedClass("AppendOnlyState");
 
     private final TypeElement declarationType;
     private final List<TypeMirror> warnExceptions;
@@ -112,6 +113,7 @@ public class GroupingAggregatorImplementer {
     private final boolean processNulls;
     private final boolean supportsPartitioning;
     private final boolean hasCombinePartition;
+    private final boolean hasAppendOnlyState;
     /**
      * True when partition values are {@code BytesRefSequence} and must be merged via
      * {@code combineIntermediate} rather than {@code combine}. This applies when the state
@@ -197,6 +199,12 @@ public class GroupingAggregatorImplementer {
                 requireType(ArrayTypeName.of(TypeName.INT)),
                 requireType(TypeName.INT)
             )
+        ) != null;
+        this.hasAppendOnlyState = optionalStaticMethod(
+            declarationType,
+            requireType(APPEND_ONLY_STATE),
+            requireName("appendOnlyState"),
+            requireArgs(requireType(LIST_INTEGER), requireType(DRIVER_CONTEXT))
         ) != null;
         this.useIntermediateForPartitions = supportsPartitioning
             && aggState.declaredType().isPrimitive() == false
@@ -318,6 +326,16 @@ public class GroupingAggregatorImplementer {
             builder.addMethod(supportPartitioning());
             builder.addMethod(createPartitioningSplitter());
             builder.addMethod(combinePartition());
+        }
+        if (hasAppendOnlyState) {
+            builder.addMethod(
+                MethodSpec.methodBuilder("newAppendOnlyState")
+                    .addAnnotation(Override.class)
+                    .addModifiers(Modifier.PUBLIC)
+                    .returns(APPEND_ONLY_STATE)
+                    .addStatement("return $T.appendOnlyState(channels, driverContext)", declarationType)
+                    .build()
+            );
         }
         builder.addMethod(toStringMethod());
         builder.addMethod(close());

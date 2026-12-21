@@ -419,26 +419,12 @@ public final class SumIntGroupingAggregatorFunction implements GroupingAggregato
   @Override
   public void combinePartition(GroupingAggregatorFunction.PartitionedState source, int partition,
       boolean appendOnly, int[] dstIds, int length) {
-    if (length == 0) {
-      return;
-    }
-    long[] values = state.partitionValues(source, partition);
-    boolean[] seen = state.partitionSeen(source, partition);
-    if (seen == null) {
-      if (appendOnly) {
-        state.appendPartition(values, dstIds[0], length);
-      } else {
-        for (int i = 0; i < length; i++) {
-          SumIntAggregator.combine(state, dstIds[i], values[i]);
-        }
-      }
-      return;
-    }
-    for (int i = 0; i < length; i++) {
-      if (seen[i]) {
-        SumIntAggregator.combine(state, dstIds[i], values[i]);
-      }
-    }
+    SumIntAggregator.combinePartition(state, source, partition, appendOnly, dstIds, length);
+  }
+
+  @Override
+  public GroupingAggregatorFunction.AppendOnlyState newAppendOnlyState() {
+    return SumIntAggregator.appendOnlyState(channels, driverContext);
   }
 
   @Override

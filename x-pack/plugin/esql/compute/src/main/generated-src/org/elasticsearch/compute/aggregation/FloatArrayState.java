@@ -229,13 +229,13 @@ final class FloatArrayState extends AbstractArrayState implements GroupingAggreg
         return RamUsageEstimator.alignObjectSize((long) RamUsageEstimator.NUM_BYTES_ARRAY_HEADER + length);
     }
 
-    private static final class FloatPartitionedState implements GroupingAggregatorFunction.PartitionedState {
+    static final class FloatPartitionedState implements GroupingAggregatorFunction.PartitionedState {
         private static final long BASE_RAM_USAGE = RamUsageEstimator.shallowSizeOf(FloatPartitionedState.class);
         private static final String LABEL = "FloatArrayState#partition";
 
         private final long baseBytes;
-        private final float[][] values;
-        private final boolean[][] seen;
+        final float[][] values;
+        final boolean[][] seen;
 
         private FloatPartitionedState(CircuitBreaker breaker, int partitionSize, boolean trackSeen) {
             baseBytes = BASE_RAM_USAGE + bytesUsedByPagesArray(NUM_PARTITIONS) + (trackSeen ? bytesUsedByPagesArray(NUM_PARTITIONS) : 0);

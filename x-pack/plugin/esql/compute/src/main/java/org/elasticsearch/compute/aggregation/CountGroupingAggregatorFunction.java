@@ -637,6 +637,23 @@ public class CountGroupingAggregatorFunction implements GroupingAggregatorFuncti
         }
     }
 
+    static final class AllOnePartitionState implements PartitionedState {
+        static final PartitionedState INSTANCE = new AllOnePartitionState();
+
+        private AllOnePartitionState() {}
+
+        @Override
+        public boolean hasAllValues(int partition) {
+            return true;
+        }
+
+        @Override
+        public void releasePartition(CircuitBreaker breaker, int partition) {}
+
+        @Override
+        public void releaseAll(CircuitBreaker breaker) {}
+    }
+
     final class CountPartitionSplitter implements PartitionSplitter {
         private static final String LABEL = "CountGroupingAggregatorFunction#partition";
         private final CircuitBreaker breaker;
@@ -732,8 +749,54 @@ public class CountGroupingAggregatorFunction implements GroupingAggregatorFuncti
     }
 
     @Override
+    public AppendOnlyState newAppendOnlyState() {
+        final boolean countAll = this.countAll;
+        final int channel = blockIndex();
+        return new AppendOnlyState() {
+            @Override
+            public boolean canAppend(Page page) {
+                return countAll || page.getBlock(channel).asVector() != null;
+            }
+
+            @Override
+            public void append(Page page) {}
+
+            @Override
+            public PartitionSplitter createPartitioningSplitter(CircuitBreaker breaker) {
+                return new PartitionSplitter() {
+
+                    @Override
+                    public void split(int firstId, short[] shiftedIds, int batchSize, int[] batchPartitionCounts, int[] partitionOffsets) {}
+
+                    @Override
+                    public PartitionedState finish() {
+                        return AllOnePartitionState.INSTANCE;
+                    }
+
+                    @Override
+                    public void release(CircuitBreaker breaker) {
+
+                    }
+                };
+            }
+
+            @Override
+            public void clear() {}
+
+            @Override
+            public void close() {}
+        };
+    }
+
+    @Override
     public void combinePartition(PartitionedState source, int partition, boolean appendOnly, int[] dstIds, int length) {
         if (length == 0) {
+            return;
+        }
+        if (source instanceof AllOnePartitionState) {
+            for (int i = 0; i < length; i++) {
+                accumulateCount(dstIds[i], 1);
+            }
             return;
         }
         final CountPartitionedState state = (CountPartitionedState) source;

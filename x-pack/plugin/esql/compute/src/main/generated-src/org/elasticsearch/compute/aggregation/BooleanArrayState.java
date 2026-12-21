@@ -236,13 +236,13 @@ final class BooleanArrayState extends AbstractArrayState implements GroupingAggr
         return RamUsageEstimator.alignObjectSize((long) RamUsageEstimator.NUM_BYTES_ARRAY_HEADER + length);
     }
 
-    private static final class BooleanPartitionedState implements GroupingAggregatorFunction.PartitionedState {
+    static final class BooleanPartitionedState implements GroupingAggregatorFunction.PartitionedState {
         private static final long BASE_RAM_USAGE = RamUsageEstimator.shallowSizeOf(BooleanPartitionedState.class);
         private static final String LABEL = "BooleanArrayState#partition";
 
         private final long baseBytes;
-        private final boolean[][] values;
-        private final boolean[][] seen;
+        final boolean[][] values;
+        final boolean[][] seen;
 
         private BooleanPartitionedState(CircuitBreaker breaker, int partitionSize, boolean trackSeen) {
             baseBytes = BASE_RAM_USAGE + bytesUsedByPagesArray(NUM_PARTITIONS) + (trackSeen ? bytesUsedByPagesArray(NUM_PARTITIONS) : 0);

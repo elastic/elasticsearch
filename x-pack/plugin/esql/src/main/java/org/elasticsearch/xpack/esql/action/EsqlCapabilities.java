@@ -4709,6 +4709,14 @@ public class EsqlCapabilities {
         FILLNULL_REPORTS_UNSUPPORTED_COLUMNS(FILLNULL.isEnabled()),
 
         /**
+         * {@code FILLNULL DEFAULT} only advises "provide an explicit value" for a column a value could still fill ({@code datetime},
+         * {@code date_nanos}, {@code ip}, {@code version}). A column no value can fill - an unsupported or {@code null}-typed column,
+         * a spatial type, a range, a histogram, a counter or {@code aggregate_metric_double} - is reported in a separate warning
+         * without that advice. See <a href="https://github.com/elastic/elasticsearch/issues/170261">#170261</a>.
+         */
+        FILLNULL_DEFAULT_ADVICE_ONLY_WHEN_FILLABLE(FILLNULL.isEnabled()),
+
+        /**
          * {@link org.elasticsearch.xpack.esql.session.IndexResolver} applies {@code -nested} on the
          * field-caps request, so the coordinator never plans nested subfields. Shard extraction
          * and {@code SearchContextStats} treat those fields as absent (constant nulls) instead of

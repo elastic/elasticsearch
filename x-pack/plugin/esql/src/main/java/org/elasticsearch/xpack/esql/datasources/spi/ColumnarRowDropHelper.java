@@ -289,6 +289,11 @@ public final class ColumnarRowDropHelper {
         return blocks;
     }
 
+    /** The positions {@link #filterBlocks} keeps, ascending, for a caller that has to drop the same rows elsewhere. */
+    public int[] survivorPositions() {
+        return buildSurvivorPositions(batchSize - failedCount);
+    }
+
     /**
      * Builds the sorted survivor-position array: indices in [0, {@link #batchSize}) where
      * {@code failed[i]} is false, in ascending order.

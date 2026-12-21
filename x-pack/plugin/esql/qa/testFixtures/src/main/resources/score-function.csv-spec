@@ -69,17 +69,20 @@ scoreMatchWithFilterConjunction
 required_capability: score_function
 required_capability: match_function
 required_capability: routing_function_update
+required_capability: fix_score_and_or_false_side
 
 FROM books
-| WHERE match(title, "Return") AND match(author, "Tolkien")
+| WHERE match(title, "Rings") AND match(author, "Tolkien")
 | EVAL s1 = score(match(title, "Rings") and ratings > 4.6)
 | KEEP book_no, title, s1
 | SORT book_no
 | LIMIT 5;
 
-book_no:keyword | title:text                                                       | s1:double
-2714            | Return of the King Being the Third Part of The Lord of the Rings | 1.7047617435455322
-7350            | Return of the Shadow                                             | 0.0
+book_no:keyword | title:text                                                                                  | s1:double
+2675            | The Lord of the Rings - Boxed Set                                                           | 0.0
+2714            | Return of the King Being the Third Part of The Lord of the Rings                            | 0.0
+4023            | A Tolkien Compass: Including J. R. R. Tolkien's Guide to the Names in The Lord of the Rings | 1.4636166095733643
+7140            | The Lord of the Rings Poster Collection: Six Paintings by Alan Lee (No. 1)                  | 1.3600037097930908
 ;
 
 scoreMatchWithDisjunction
@@ -277,4 +280,193 @@ FROM books METADATA _score
 
 c:long
 22
+;
+
+scoreDisjunctionFalseBranchPushable
+required_capability: metadata_score
+required_capability: match_function
+required_capability: routing_function_update
+
+FROM books METADATA _score
+| WHERE ((match(title, "Rings") AND year > 2000) OR match(title, "Tolkien")) AND book_no == "4023"
+| KEEP book_no, _score;
+
+book_no:keyword | _score:double
+4023            | 1.4636166095733643
+;
+
+scoreDisjunctionFalseBranchNonPushable
+required_capability: metadata_score
+required_capability: match_function
+required_capability: routing_function_update
+required_capability: fix_score_and_or_false_side
+
+FROM books METADATA _score
+| WHERE ((match(title, "Rings") AND LENGTH(title) < 60) OR match(title, "Tolkien")) AND book_no == "4023"
+| KEEP book_no, _score;
+
+book_no:keyword | _score:double
+4023            | 1.4636166095733643
+;
+
+scoreDisjunctionFalseBranchScoreFunction
+required_capability: score_function
+required_capability: match_function
+required_capability: routing_function_update
+required_capability: fix_score_and_or_false_side
+
+FROM books
+| WHERE book_no == "4023"
+| EVAL s = score((match(title, "Rings") AND year > 2000) OR match(title, "Tolkien"))
+| KEEP book_no, s;
+
+book_no:keyword | s:double
+4023            | 1.4636166095733643
+;
+
+scoreDisjunctionFalseBranchRuntime
+required_capability: metadata_score
+required_capability: match_function
+required_capability: fn_match_runtime_filter
+required_capability: routing_function_update
+required_capability: fix_score_and_or_false_side
+
+FROM books METADATA _score
+| EVAL content = to_text(concat(title, ""))
+| WHERE ((match(content, "Rings") AND year > 2000) OR match(content, "Tolkien")) AND book_no == "4023"
+| KEEP book_no, _score;
+
+book_no:keyword | _score:double
+4023            | 1.0
+;
+
+scoreDisjunctionTrueBranchesBothAdd
+required_capability: metadata_score
+required_capability: match_function
+required_capability: routing_function_update
+
+FROM books METADATA _score
+| WHERE ((match(title, "Rings") AND LENGTH(title) < 200) OR match(title, "Tolkien")) AND book_no == "4023"
+| KEEP book_no, _score;
+
+book_no:keyword | _score:double
+4023            | 2.9272332191467285
+;
+
+scoreConjunctionFalse
+required_capability: score_function
+required_capability: match_function
+required_capability: routing_function_update
+required_capability: fix_score_and_or_false_side
+
+FROM books
+| WHERE book_no == "4023"
+| EVAL s = score(match(title, "Rings") AND year > 2000)
+| KEEP book_no, s;
+
+book_no:keyword | s:double
+4023            | 0.0
+;
+
+scoreConjunctionBothSearchesTrue
+required_capability: score_function
+required_capability: match_function
+required_capability: routing_function_update
+
+FROM books
+| WHERE book_no == "4023"
+| EVAL s = score(match(title, "Rings") AND match(title, "Tolkien"))
+| KEEP book_no, s;
+
+book_no:keyword | s:double
+4023            | 2.9272332191467285
+;
+
+scoreConjunctionTrueWithFilter
+required_capability: score_function
+required_capability: match_function
+required_capability: routing_function_update
+
+FROM books
+| WHERE book_no == "4023"
+| EVAL s = score(match(title, "Rings") AND year < 2000)
+| KEEP book_no, s;
+
+book_no:keyword | s:double
+4023            | 1.4636166095733643
+;
+
+scoreConjunctionFalseNonPushable
+required_capability: score_function
+required_capability: match_function
+required_capability: routing_function_update
+required_capability: fix_score_and_or_false_side
+
+FROM books
+| WHERE book_no == "4023"
+| EVAL s = score(match(title, "Rings") AND LENGTH(title) > 200)
+| KEEP book_no, s;
+
+book_no:keyword | s:double
+4023            | 0.0
+;
+
+scoreConjunctionFalseRuntime
+required_capability: score_function
+required_capability: match_function
+required_capability: fn_match_runtime_filter
+required_capability: routing_function_update
+required_capability: fix_score_and_or_false_side
+
+FROM books
+| WHERE book_no == "4023"
+| EVAL content = to_text(concat(title, ""))
+| EVAL s = score(match(content, "Rings") AND year > 2000)
+| KEEP book_no, s;
+
+book_no:keyword | s:double
+4023            | 0.0
+;
+
+scoreConjunctionFalseInsideDisjunctionOfNonSearch
+required_capability: score_function
+required_capability: match_function
+required_capability: routing_function_update
+required_capability: fix_score_and_or_false_side
+
+FROM books
+| WHERE book_no == "4023"
+| EVAL s = score((match(title, "Rings") AND year > 2000) OR year < 2000)
+| KEEP book_no, s;
+
+book_no:keyword | s:double
+4023            | 0.0
+;
+
+scoreConjunctionWithoutSearch
+required_capability: score_function
+required_capability: match_function
+required_capability: routing_function_update
+
+FROM books
+| WHERE book_no == "4023"
+| EVAL s = score(year > 1950 AND ratings > 4.5)
+| KEEP book_no, s;
+
+book_no:keyword | s:double
+4023            | 0.0
+;
+
+scoreDisjunctionWithConjunctionWithoutSearch
+required_capability: score_function
+required_capability: match_function
+required_capability: routing_function_update
+
+FROM books
+| WHERE book_no == "4023"
+| EVAL s = score(match(title, "Rings") OR (year > 1950 AND ratings > 4.5))
+| KEEP book_no, s;
+
+book_no:keyword | s:double
+4023            | 1.4636166095733643
 ;

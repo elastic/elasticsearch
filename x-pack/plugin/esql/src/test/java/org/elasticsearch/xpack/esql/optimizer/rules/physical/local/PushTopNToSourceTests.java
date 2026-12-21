@@ -328,9 +328,10 @@ public class PushTopNToSourceTests extends ESTestCase {
     }
 
     /**
-     * A sort on a metadata attribute that is not {@code _score} must keep the whole sort in the compute engine. If it were
-     * pushed as a score sort, Lucene would truncate each shard to the limit by relevance, and a document that belongs in the
-     * result could be dropped when the attribute varies per document, as {@code _ignored} does.
+     * A sort on a metadata attribute that is not {@code _score} must stay in the compute engine. If it were pushed as a
+     * score sort, Lucene would truncate each shard to the limit by relevance, and a document that belongs in the result
+     * could be dropped when the attribute varies per document, as {@code _ignored} does. The sort keys before it can still
+     * be pushed, as long as the source keeps the documents that tie on them and the TopN stays to sort by all the keys.
      */
     public void testSortGeoDistanceFunctionAndSearchableMetadataIsNotPushed() {
         // FROM index METADATA _ignored | EVAL distance = ST_DISTANCE(location, POINT(1 2)) | SORT distance, _ignored | LIMIT 10
@@ -339,7 +340,15 @@ public class PushTopNToSourceTests extends ESTestCase {
             .sort("distance", Order.OrderDirection.ASC)
             .metadataSort("_ignored")
             .limit(10);
-        assertNoPushdownSort(query, "when a sort key is a metadata attribute that is not _score");
+        // Only the distance is pushed: the source has that one sort and nothing for '_ignored'
+        var result = pushTopNToSource(query.build());
+        assertPushdownSort(
+            result,
+            List.of(query.orders.get(0)),
+            Map.of("distance", "location"),
+            List.of(TopNExec.class, EvalExec.class, EsQueryExec.class)
+        );
+        assertThat(findEsQueryExec(result).keepSortTies(), is(true));
     }
 
     public void testSortGeoDistanceFunctionInverted() {

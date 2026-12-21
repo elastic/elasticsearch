@@ -218,21 +218,6 @@ public class ThreadPoolMergeSchedulerTests extends ESTestCase {
         }
         assertThat(threadPoolMergeScheduler.getRunningMergeTasks().size(), is(mergeExecutorThreadCount));
         assertThat(threadPoolMergeScheduler.getBackloggedMergeTasks().size(), is(mergeCount - mergeExecutorThreadCount));
-        // merges that are already aborted are never backlogged, even though all the merge threads are busy
-        int abortedMergeCount = randomIntBetween(1, 5);
-        for (int i = 0; i < abortedMergeCount; i++) {
-            MergeSource mergeSource = mock(MergeSource.class);
-            OneMerge oneMerge = mockSizeTrackingMerge();
-            when(oneMerge.getStoreMergeInfo()).thenReturn(getNewMergeInfo(randomLongBetween(1L, 10L)));
-            when(oneMerge.getMergeProgress()).thenReturn(new MergePolicy.OneMergeProgress());
-            when(oneMerge.isAborted()).thenReturn(true);
-            Schedule schedule = threadPoolMergeScheduler.schedule(
-                threadPoolMergeScheduler.newMergeTask(mergeSource, oneMerge, randomFrom(MergeTrigger.values()))
-            );
-            assertThat(schedule, is(Schedule.ABORT));
-        }
-        assertThat(threadPoolMergeScheduler.getRunningMergeTasks().size(), is(mergeExecutorThreadCount));
-        assertThat(threadPoolMergeScheduler.getBackloggedMergeTasks().size(), is(mergeCount - mergeExecutorThreadCount));
 
         // verify no metrics are recorded as no merges have been queued or executed through the merge scheduler
         verifyNoInteractions(mergeMetrics);

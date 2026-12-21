@@ -273,12 +273,6 @@ public class ThreadPoolMergeExecutorService implements Closeable {
 
     boolean submitMergeTask(MergeTask mergeTask) {
         assert mergeTask.hasStartedRunning() == false;
-        if (mergeTask.isMergeAborted()) {
-            // a merge that's already aborted (e.g. by the IndexWriter when closing) is not enqueued, because it would only wait for
-            // a merge thread to become available to do the cheap work of aborting it, so it is aborted here, on the calling thread
-            mergeTask.abort();
-            return false;
-        }
         // first enqueue the runnable that runs exactly one merge task (the smallest it can find)
         if (enqueueMergeTaskExecution() == false) {
             // if the thread pool cannot run the merge, just abort it

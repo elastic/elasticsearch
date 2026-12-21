@@ -131,6 +131,34 @@ public class ThreadPoolMergeExecutorServiceTests extends ESTestCase {
         assertTrue(threadPoolMergeExecutorService.allDone());
     }
 
+    /**
+     * A merge task whose merge is already flagged as aborted when it's submitted is aborted on the submitting thread,
+     * without being enqueued and without using a merge thread.
+     */
+    public void testNewMergeTaskIsAbortedWhenMergeIsAlreadyAborted() throws IOException {
+        try (TestThreadPool testThreadPool = new TestThreadPool("test", Settings.EMPTY)) {
+            nodeEnvironment = newNodeEnvironment(Settings.EMPTY);
+            ThreadPoolMergeExecutorService threadPoolMergeExecutorService = getThreadPoolMergeExecutorService(
+                testThreadPool,
+                Settings.EMPTY,
+                nodeEnvironment
+            );
+            ThreadPoolExecutor threadPoolExecutor = (ThreadPoolExecutor) testThreadPool.executor(ThreadPool.Names.MERGE);
+            MergeTask mergeTask = mock(MergeTask.class);
+            when(mergeTask.supportsIOThrottling()).thenReturn(randomBoolean());
+            when(mergeTask.isMergeAborted()).thenReturn(true);
+            assertFalse(threadPoolMergeExecutorService.submitMergeTask(mergeTask));
+            // the abort has already happened when the submit call returns
+            verify(mergeTask, times(1)).abort();
+            verify(mergeTask, times(0)).schedule();
+            verify(mergeTask, times(0)).run();
+            // nothing is enqueued, neither the merge task nor a runnable on the merge thread pool
+            assertThat(threadPoolMergeExecutorService.getMergeTasksQueueLength(), is(0));
+            assertThat(threadPoolExecutor.getTaskCount(), is(0L));
+            assertTrue(threadPoolMergeExecutorService.allDone());
+        }
+    }
+
     public void testEnqueuedAndBackloggedMergesAreStillExecutedWhenThreadPoolIsShutdown() throws Exception {
         int mergeExecutorThreadCount = randomIntBetween(1, 5);
         // more merges than threads so that some are enqueued

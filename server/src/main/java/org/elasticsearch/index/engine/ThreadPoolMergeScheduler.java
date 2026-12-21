@@ -336,6 +336,10 @@ public class ThreadPoolMergeScheduler extends MergeScheduler implements Elastics
                 message(String.format(Locale.ROOT, "skipping merge task %s", mergeTask));
             }
             return Schedule.ABORT;
+        } else if (mergeTask.isMergeAborted()) {
+            // never backlog a merge that's already been aborted (e.g. by the IndexWriter when closing), irrespective of how many
+            // merges are currently running, because aborting it is cheap and something might be waiting for it to be done
+            return Schedule.ABORT;
         } else if (runningMergeTasks.size() < getMaxThreadCount()) {
             boolean added = runningMergeTasks.put(mergeTask.onGoingMerge.getMerge(), mergeTask) == null;
             assert added : "starting merge task [" + mergeTask + "] registered as already running";
@@ -579,6 +583,14 @@ public class ThreadPoolMergeScheduler extends MergeScheduler implements Elastics
 
         public boolean supportsIOThrottling() {
             return supportsIOThrottling;
+        }
+
+        /**
+         * Returns {@code true} if the merge of this task has been flagged as aborted, e.g. by the {@code IndexWriter} when it's closing.
+         * The merge task itself must still be {@link #abort() aborted} (or {@link #run() run}), for the merge to be done.
+         */
+        boolean isMergeAborted() {
+            return onGoingMerge.getMerge().isAborted();
         }
 
         public void setIORateLimit(long ioRateLimitBytesPerSec) {

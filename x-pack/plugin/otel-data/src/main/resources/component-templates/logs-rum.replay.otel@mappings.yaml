@@ -9,22 +9,6 @@ template:
     # Unmapped fields are mapped either way to keep them in synthetic _source.
     dynamic: true
     properties:
-      # Columnar modes don't index keyword fields by default, so index the ones replay
-      # lookups filter on.
-      event_name:
-        type: keyword
-        index: true
-      attributes.session.id:
-        type: keyword
-        ignore_above: 1024
-        index: true
-      resource.attributes.service.name:
-        type: keyword
-        index: true
-      resource.attributes.telemetry.sdk.language:
-        type: keyword
-        ignore_above: 1024
-        index: true
       # Replay payloads are read back through the message alias but never searched.
       body.text:
         type: text

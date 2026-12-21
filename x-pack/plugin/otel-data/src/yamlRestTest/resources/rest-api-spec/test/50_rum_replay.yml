@@ -37,10 +37,15 @@ teardown:
       indices.get_mapping:
         index: $backing_index
   - match: { .$backing_index.mappings.dynamic: "true" }
-  - match: { .$backing_index.mappings.properties.event_name.index: true }
-  - match: { .$backing_index.mappings.properties.attributes\.session\.id.index: true }
-  - match: { .$backing_index.mappings.properties.resource\.attributes\.service\.name.index: true }
-  - match: { .$backing_index.mappings.properties.resource\.attributes\.telemetry\.sdk\.language.index: true }
+  # Filter fields rely on the index sort and doc values, so none of them is indexed.
+  - match: { .$backing_index.mappings.properties.event_name.type: keyword }
+  - is_false: .$backing_index.mappings.properties.event_name.index
+  - match: { .$backing_index.mappings.properties.attributes\.session\.id.type: keyword }
+  - is_false: .$backing_index.mappings.properties.attributes\.session\.id.index
+  - match: { .$backing_index.mappings.properties.resource\.attributes\.service\.name.type: keyword }
+  - is_false: .$backing_index.mappings.properties.resource\.attributes\.service\.name.index
+  - match: { .$backing_index.mappings.properties.resource\.attributes\.telemetry\.sdk\.language.type: keyword }
+  - is_false: .$backing_index.mappings.properties.resource\.attributes\.telemetry\.sdk\.language.index
   - match: { .$backing_index.mappings.properties.body\.text.type: text }
   - match: { .$backing_index.mappings.properties.body\.text.index: false }
 

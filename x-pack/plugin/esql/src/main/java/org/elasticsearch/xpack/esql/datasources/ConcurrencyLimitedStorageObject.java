@@ -81,7 +81,7 @@ class ConcurrencyLimitedStorageObject implements StorageObject, ResumeBypassingS
      * {@code esql_external_io}.
      */
     private void acquireForStream() {
-        if (StoragePermitBarge.active()) {
+        if (StoragePermitBarge.active() && StorageRetryCancellation.isSpeculativeRead() == false) {
             limiter.acquireBargeChecked();
         } else {
             limiter.acquireChecked();
@@ -211,7 +211,7 @@ class ConcurrencyLimitedStorageObject implements StorageObject, ResumeBypassingS
         ActionListener<DirectReadBuffer> listener,
         boolean barge
     ) {
-        if (barge) {
+        if (barge && StorageRetryCancellation.isSpeculativeRead() == false) {
             return startReadBytesAsyncBarge(position, length, factory, executor, listener);
         }
         StorageIoAffinity.Scope scope = StorageIoAffinity.current();

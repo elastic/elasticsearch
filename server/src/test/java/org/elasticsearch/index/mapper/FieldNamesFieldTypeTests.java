@@ -11,12 +11,14 @@ package org.elasticsearch.index.mapper;
 import org.apache.lucene.index.Term;
 import org.apache.lucene.search.Query;
 import org.apache.lucene.search.TermQuery;
+import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.IndexVersion;
 import org.elasticsearch.index.query.SearchExecutionContext;
 import org.elasticsearch.index.query.SearchExecutionContextHelper;
+import org.elasticsearch.rest.RestStatus;
 import org.elasticsearch.test.ESTestCase;
 
 public class FieldNamesFieldTypeTests extends ESTestCase {
@@ -38,5 +40,12 @@ public class FieldNamesFieldTypeTests extends ESTestCase {
         FieldNamesFieldMapper.FieldNamesFieldType unsearchable = FieldNamesFieldMapper.FieldNamesFieldType.get(false);
         IllegalStateException e = expectThrows(IllegalStateException.class, () -> unsearchable.termQuery("field_name", null));
         assertEquals("Cannot run [exists] queries if the [_field_names] field is disabled", e.getMessage());
+    }
+
+    public void testExistsQueryIsBadRequest() {
+        FieldNamesFieldMapper.FieldNamesFieldType fieldNamesFieldType = FieldNamesFieldMapper.FieldNamesFieldType.get(true);
+        IllegalArgumentException e = expectThrows(IllegalArgumentException.class, () -> fieldNamesFieldType.existsQuery(null));
+        assertEquals("Cannot run exists query on _field_names", e.getMessage());
+        assertEquals(RestStatus.BAD_REQUEST, ExceptionsHelper.status(e));
     }
 }

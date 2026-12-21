@@ -823,9 +823,17 @@ public class EscfColumnCursorTests extends ESTestCase {
                 .append(' ')
                 .append(attempt(r::stringValue));
             case SourceValueType.FIXED_ARRAY, SourceValueType.UNION_ARRAY -> {
-                final int count = describe(r.arrayValue(), out);
-                out.append(" floats=")
-                    .append(Arrays.toString(r.numericArrayAsFloats(count)))
+                final StringBuilder elements = new StringBuilder();
+                final int count = describe(r.arrayValue(), elements);
+                final String floats = Arrays.toString(r.numericArrayAsFloats(count));
+                // the row reads the same again after its elements were read, one by one and in bulk
+                final StringBuilder again = new StringBuilder();
+                describe(r.arrayValue(), again);
+                assertEquals(elements.toString(), again.toString());
+                assertEquals(floats, Arrays.toString(r.numericArrayAsFloats(count)));
+                out.append(elements)
+                    .append(" floats=")
+                    .append(floats)
                     .append(' ')
                     .append(Arrays.toString(r.numericArrayAsFloats(count + 1)));
             }

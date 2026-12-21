@@ -314,9 +314,17 @@ public class FileSplitProviderTests extends ESTestCase {
         );
         assertEquals(
             List.of(
-                new PartitionFilterHintExtractor.PartitionFilterHint("year", PartitionFilterHintExtractor.Operator.IN, List.of(2024)),
-                new PartitionFilterHintExtractor.PartitionFilterHint("month", PartitionFilterHintExtractor.Operator.IN, List.of(6)),
-                new PartitionFilterHintExtractor.PartitionFilterHint("day", PartitionFilterHintExtractor.Operator.IN, List.of(15))
+                PartitionFilterHintExtractor.PartitionFilterHint.specProjected(
+                    "year",
+                    PartitionFilterHintExtractor.Operator.IN,
+                    List.of(2024)
+                ),
+                PartitionFilterHintExtractor.PartitionFilterHint.specProjected(
+                    "month",
+                    PartitionFilterHintExtractor.Operator.IN,
+                    List.of(6)
+                ),
+                PartitionFilterHintExtractor.PartitionFilterHint.specProjected("day", PartitionFilterHintExtractor.Operator.IN, List.of(15))
             ),
             hints
         );
@@ -349,9 +357,21 @@ public class FileSplitProviderTests extends ESTestCase {
         );
         assertEquals(
             List.of(
-                new PartitionFilterHintExtractor.PartitionFilterHint("year", PartitionFilterHintExtractor.Operator.IN, List.of(2024)),
-                new PartitionFilterHintExtractor.PartitionFilterHint("month", PartitionFilterHintExtractor.Operator.IN, List.of(6)),
-                new PartitionFilterHintExtractor.PartitionFilterHint("day", PartitionFilterHintExtractor.Operator.IN, List.of(15, 16))
+                PartitionFilterHintExtractor.PartitionFilterHint.specProjected(
+                    "year",
+                    PartitionFilterHintExtractor.Operator.IN,
+                    List.of(2024)
+                ),
+                PartitionFilterHintExtractor.PartitionFilterHint.specProjected(
+                    "month",
+                    PartitionFilterHintExtractor.Operator.IN,
+                    List.of(6)
+                ),
+                PartitionFilterHintExtractor.PartitionFilterHint.specProjected(
+                    "day",
+                    PartitionFilterHintExtractor.Operator.IN,
+                    List.of(15, 16)
+                )
             ),
             hints
         );

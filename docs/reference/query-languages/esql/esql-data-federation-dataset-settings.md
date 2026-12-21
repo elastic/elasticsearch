@@ -81,6 +81,8 @@ $$$partition-path$$$
 
     Each placeholder labels one path segment. For example, `{year}/{month}` extracts `year` and `month` columns from a two-level path. The default `partition_detection` of `auto` reads Hive directory names first and uses the template for other paths. For placeholder syntax, refer to [define partition paths](esql-data-federation-patterns.md#define-partition-paths). For ready-to-use examples, refer to [common partition path templates](esql-data-federation-patterns.md#common-partition-path-templates).
 
+    {applies_to}`stack: preview 9.7+` {applies_to}`serverless: preview` When `partition_detection` is `template`, a segment can also combine literal text and placeholders, such as `dt={year}-{month}-{day}`. For the rules and upgrade behavior, refer to [composite path segments](esql-data-federation-patterns.md#composite-path-segments).
+
 $$$partition-spec$$$
 
 `partition_spec` {applies_to}`stack: preview 9.6+` {applies_to}`serverless: preview`

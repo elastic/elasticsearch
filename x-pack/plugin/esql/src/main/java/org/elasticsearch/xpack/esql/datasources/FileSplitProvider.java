@@ -21,6 +21,7 @@ import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.common.util.Maps;
 import org.elasticsearch.common.util.concurrent.AbstractRunnable;
 import org.elasticsearch.common.util.concurrent.EsExecutors;
+import org.elasticsearch.common.util.concurrent.RunOnce;
 import org.elasticsearch.common.util.concurrent.ThreadContext;
 import org.elasticsearch.common.util.concurrent.ThrottledIterator;
 import org.elasticsearch.common.util.set.Sets;
@@ -5167,7 +5168,15 @@ public class FileSplitProvider implements SplitProvider {
                 }
             }
             try (var waveAndTail = new RefCountingListener(listener.map(ignored -> List.of(slots)))) {
+                var tail = waveLimit == n ? null : ActionRunnable.run(waveAndTail.acquire(), () -> runRecordingDiscoveryCpu(() -> {
+                    for (int i = waveLimit; i < n; i++) {
+                        slots[i] = pastWavePlanResult(batch, i, waveLimit, hoistedProvider, reader);
+                    }
+                }));
                 if (missCount[0] > 0) {
+                    // Let a wave task dispatch its read before queuing the tail, even on a single I/O worker.
+                    // Wave completion also starts the tail if no task was dispatched (e.g. the budget was met).
+                    Runnable startTail = tail == null ? () -> {} : new RunOnce(() -> fanOut.execute(tail));
                     int[] missed = Arrays.copyOf(missSlots, missCount[0]);
                     ActionListener<List<PlanResult>> wave = waveAndTail.acquire().map(missResults -> {
                         for (int j = 0; j < missResults.size(); j++) {
@@ -5176,20 +5185,12 @@ public class FileSplitProvider implements SplitProvider {
                         return null;
                     });
                     ActionListener.run(
-                        wave,
-                        l -> gatherFooterMisses(batch, hoistedProvider, strideBytes, isCancelled, fanOut, budget, missed, l)
+                        ActionListener.runAfter(wave, startTail),
+                        l -> gatherFooterMisses(batch, hoistedProvider, strideBytes, isCancelled, fanOut, budget, missed, startTail, l)
                     );
+                } else if (tail != null) {
+                    tail.run();
                 }
-                // Start the first wave before scanning the tail. Each writes disjoint slots and records its
-                // work before the join publishes the results and releases the shared provider.
-                ActionListener.completeWith(waveAndTail.acquire(), () -> {
-                    runRecordingDiscoveryCpu(() -> {
-                        for (int i = waveLimit; i < n; i++) {
-                            slots[i] = pastWavePlanResult(batch, i, waveLimit, hoistedProvider, reader);
-                        }
-                    });
-                    return null;
-                });
             }
         } catch (Exception e) {
             listener.onFailure(e);
@@ -5204,6 +5205,7 @@ public class FileSplitProvider implements SplitProvider {
         Executor fanOut,
         RowBudget budget,
         int[] missed,
+        Runnable afterDispatch,
         ActionListener<List<PlanResult>> listener
     ) {
         int gatherConcurrency = planningDiscoveryConcurrency(batch, missed, hoistedProvider);
@@ -5250,17 +5252,21 @@ public class FileSplitProvider implements SplitProvider {
                     released.onFailure(new TaskCancelledException(RecordBoundaryProbe.CANCELLED_MESSAGE));
                     return;
                 }
-                fanOut.execute(
-                    () -> processFileForSplitsAsync(
-                        task,
-                        hoistedProvider,
-                        strideBytes,
-                        isCancelled,
-                        fanOut,
-                        batch.context().rowLimit(),
-                        released
-                    )
-                );
+                fanOut.execute(() -> {
+                    try {
+                        processFileForSplitsAsync(
+                            task,
+                            hoistedProvider,
+                            strideBytes,
+                            isCancelled,
+                            fanOut,
+                            batch.context().rowLimit(),
+                            released
+                        );
+                    } finally {
+                        afterDispatch.run();
+                    }
+                });
             } catch (Exception e) {
                 released.onFailure(e);
             }

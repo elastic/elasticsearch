@@ -9688,11 +9688,12 @@ public class FileSplitProviderTests extends ESTestCase {
         int maxRanges = FileSplitProvider.MAX_TAIL_CACHE_RANGES;
         AtomicInteger gets = new AtomicInteger();
         AtomicInteger cacheHits = new AtomicInteger();
+        AtomicInteger getsBeforeFirstTailPeek = new AtomicInteger(-1);
         RangeAwareFormatReader reader = countingCachedRangeReader(name -> {
             if (name.matches("data-[01]\\.parquet")) {
                 return false;
             }
-            assertEquals("first-wave reads precede tail peeks", TAIL_WAVE, gets.get());
+            getsBeforeFirstTailPeek.compareAndSet(-1, gets.get());
             return true;
         },
             name -> Collections.nCopies(
@@ -9704,7 +9705,16 @@ public class FileSplitProviderTests extends ESTestCase {
         );
         var filter = new GreaterThanOrEqual(SRC, fieldAttr("id"), intLiteral(100), null);
         var ctx = contextWithFilteredLimit(rangeAwareContext(TAIL_WAVE + cacheFiles + 1, List.of(filter)), TAIL_WAVE);
-        var result = discoverAsync(rangeAwareProvider(reader, EsExecutors.DIRECT_EXECUTOR_SERVICE), ctx);
+        PlainActionFuture<SplitDiscoveryResult> future = new PlainActionFuture<>();
+        ExecutorService io = Executors.newSingleThreadExecutor();
+        SplitDiscoveryResult result;
+        try {
+            rangeAwareProvider(reader, io).discoverSplitsAsync(ctx, io, future);
+            result = future.actionGet(30, TimeUnit.SECONDS);
+        } finally {
+            io.shutdown();
+        }
+        assertTrue("first-wave reads must start before the tail is peeked", getsBeforeFirstTailPeek.get() > 0);
         assertEquals(cacheFiles, cacheHits.get());
         assertThat(splitStarts(result), containsInAnyOrder("data-2.parquet@0", "data-" + (TAIL_WAVE + cacheFiles) + ".parquet@0"));
     }

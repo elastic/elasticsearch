@@ -9,6 +9,7 @@ package org.elasticsearch.xpack.esql.plan.logical;
 
 import org.elasticsearch.xpack.esql.core.expression.Alias;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
+import org.elasticsearch.xpack.esql.core.expression.DatasetNestedAttribute;
 import org.elasticsearch.xpack.esql.core.expression.Expressions;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.Literal;
@@ -17,6 +18,7 @@ import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.TypeConflictedField;
 
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -122,6 +124,22 @@ public final class MergeBranchAlignment {
     private static DataType nullFillType(Attribute column) {
         DataType type = alignmentDataType(column);
         return type == UNSUPPORTED ? KEYWORD : type;
+    }
+
+    /**
+     * Whether the dataset's lists of structs among {@code columns}, the columns of one name of every branch, merge as the unsupported
+     * columns they were before they had the {@link DataType#NESTED nested} type. They do beside a column of another type, so that a
+     * union reads them as it did; beside nested columns only, such as an index's nested field or the nulls filling a branch without
+     * the column, they are nested columns.
+     */
+    public static boolean listsOfStructsMergeAsUnsupported(Collection<Attribute> columns) {
+        return columns.stream().anyMatch(MergeBranchAlignment::isListOfStructs)
+            && columns.stream().anyMatch(column -> column.dataType() != DataType.NESTED);
+    }
+
+    /** Whether {@code column} is a dataset's list of structs, of the {@link DataType#NESTED nested} type. */
+    public static boolean isListOfStructs(Attribute column) {
+        return column instanceof DatasetNestedAttribute && column.dataType() == DataType.NESTED;
     }
 
     /**

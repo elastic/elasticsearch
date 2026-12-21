@@ -286,6 +286,20 @@ public class AnalyzerNestedExpandTests extends AnalyzerTestCase {
         );
     }
 
+    /** A nested field beside a field of an unsupported type and of its name is a column of conflicting types, whichever comes first. */
+    public void testUnionOfANestedFieldAndAnUnsupportedFieldConflicts() {
+        TestAnalyzer analyzer = nestedAnalyzer().addIndex(
+            "ne_range",
+            resolution("ne_range", index("ne_range", IndexMode.STANDARD, field("items", "ip_range")))
+        );
+        for (String query : List.of(
+            "FROM ne, (FROM ne_range | KEEP items) | KEEP items | WHERE items IS NULL",
+            "FROM ne_range, (FROM ne | KEEP items) | KEEP items | WHERE items IS NULL"
+        )) {
+            analyzer.error(query, containsString("Column [items] has conflicting data types in subqueries"));
+        }
+    }
+
     public void testMatchOnKeywordExpandedChildIsAccepted() {
         nestedAnalyzer().query("FROM ne | NESTED_EXPAND items | WHERE MATCH(items.sku, \"a\") | KEEP id");
     }

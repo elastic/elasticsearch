@@ -1544,7 +1544,8 @@ public class AnalyzerExternalTests extends ESTestCase {
             plan.forEachDown(ExternalRelation.class, leaves::add);
             assertThat(leaves, hasSize(2));
             assertSame(ANSWERS, ((DatasetNestedAttribute) leaves.get(0).output().get(0)).field());
-            assertThat(leaves.get(0).output().get(0).dataType(), equalTo(nestedType ? DataType.NESTED : UNSUPPORTED));
+            boolean nested = nestedType && EsqlCapabilities.Cap.NESTED_EXPAND.isEnabled();
+            assertThat(leaves.get(0).output().get(0).dataType(), equalTo(nested ? DataType.NESTED : UNSUPPORTED));
             assertSame(otherAnswers, ((DatasetNestedAttribute) leaves.get(1).output().get(0)).field());
 
             Attribute merged = plan.output().get(0);
@@ -1572,13 +1573,14 @@ public class AnalyzerExternalTests extends ESTestCase {
     }
 
     /**
-     * Where a union has a list of structs beside an unsupported column of its name, the merged column is an unsupported one, in the
-     * place the list has, so every query reads it as it does where a node does not know the nested type. The other column is a
-     * dataset's list of values or map, or an index's field of an unsupported type, in either order.
+     * Where a union has a list of structs beside a column of another type and of its name, the list merges as the unsupported column
+     * it is where a node does not know the nested type, so every query reads the merged column as it does there: in the same place,
+     * of the same type and, where the types conflict, with the same original types. The other column is a dataset's list of values,
+     * map or value, or an index's field of an unsupported type, in either order.
      */
-    public void testUnionOfAListOfStructsAndAnUnsupportedColumnIsAsWithoutTheNestedType() {
+    public void testUnionOfAListOfStructsAndAnotherColumnIsAsWithoutTheNestedType() {
         assumeTrue("requires dataset-in-FROM support", EsqlCapabilities.Cap.DATASET_IN_FROM_COMMAND.isEnabled());
-        for (String other : List.of("list", "map", "index")) {
+        for (String other : List.of("list", "map", "value", "index")) {
             for (boolean listFirst : new boolean[] { true, false }) {
                 for (String tail : List.of(
                     "",
@@ -1609,8 +1611,8 @@ public class AnalyzerExternalTests extends ESTestCase {
 
     /**
      * The output of {@code query} over a union of {@link #ANSWERS}, between {@code id} and {@code m}, and the {@code answers} of
-     * {@code other}: a dataset's list of values or map, or the field of an unsupported type of the index {@code network}. Or the
-     * error it fails with.
+     * {@code other}: a dataset's list of values, map or value, or the field of an unsupported type of the index {@code network}. Or
+     * the error it fails with.
      */
     private String unionOutcome(boolean nestedType, String other, boolean listFirst, String query) {
         Map<ExternalSourceSpec, ExternalSourceResolution.ResolvedSource> sources = new HashMap<>();
@@ -1624,6 +1626,7 @@ public class AnalyzerExternalTests extends ESTestCase {
                 List.of()
             );
             case "map" -> datasetRead(sources, "returns", List.of(id, TAGS.withName("answers")), List.of());
+            case "value" -> datasetRead(sources, "returns", List.of(id, DatasetField.value("answers", LONG, true)), List.of());
             case "index" -> TEST_PARSER.parseQuery("FROM network");
             default -> throw new IllegalArgumentException("unknown branch [" + other + "]");
         };
@@ -1645,7 +1648,10 @@ public class AnalyzerExternalTests extends ESTestCase {
         } catch (VerificationException e) {
             return "error " + e.getMessage();
         }
-        return "output " + plan.output().stream().map(a -> a.name() + ":" + a.getClass().getSimpleName() + ":" + a.dataType()).toList();
+        return "output " + plan.output().stream().map(a -> {
+            String column = a.name() + ":" + a.getClass().getSimpleName() + ":" + a.dataType();
+            return a instanceof UnsupportedAttribute ua ? column + ua.originalTypes() : column;
+        }).toList();
     }
 
     private static final DatasetField ANSWERS = DatasetField.list(

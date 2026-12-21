@@ -50,6 +50,8 @@ public class ExternalParquetColumnKindMatrixIT extends AbstractExternalDataSourc
     private static final int ROWS_PER_FILE = 6;
     /** The type of a list of structs: the result shows it as an unsupported column of nulls, and nothing reads it as a value. */
     private static final String NESTED = "nested";
+    /** Without the nested type, a list of structs is an unsupported column like any other. */
+    private static final String LIST_OF_STRUCTS_TYPE = EsqlCapabilities.Cap.NESTED_EXPAND.isEnabled() ? NESTED : "unsupported";
 
     /** How a file holds {@code x}, and the type a query sees when every file holds it so. */
     private enum Column {
@@ -60,7 +62,10 @@ public class ExternalParquetColumnKindMatrixIT extends AbstractExternalDataSourc
         STRING("optional binary %s (STRING);", "keyword"),
         BSON("optional binary %s (BSON);", "unsupported"),
         LIST_OF_VALUES("optional group %s (LIST) { repeated group list { optional int64 element; } }", "long"),
-        LIST_OF_STRUCTS("optional group %s (LIST) { repeated group list { optional group element { optional int64 v; } } }", NESTED),
+        LIST_OF_STRUCTS(
+            "optional group %s (LIST) { repeated group list { optional group element { optional int64 v; } } }",
+            LIST_OF_STRUCTS_TYPE
+        ),
         MAP("optional group %s (MAP) { repeated group key_value { required binary key (STRING); optional int64 value; } }", "unsupported");
 
         private final String schema;

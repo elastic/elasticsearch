@@ -6809,13 +6809,29 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
             int columnCount = outputs.get(0).size();
             List<DataType> commonTypes = new ArrayList<>(columnCount);
             for (int i = 0; i < columnCount; i++) {
-                DataType type = MergeBranchAlignment.alignmentDataType(outputs.get(0).get(i));
-                for (List<Attribute> out : outputs) {
-                    type = commonType(type, MergeBranchAlignment.alignmentDataType(out.get(i)));
+                List<Attribute> column = column(i, outputs);
+                boolean listsAsUnsupported = MergeBranchAlignment.listsOfStructsMergeAsUnsupported(column);
+                DataType type = mergeType(column.get(0), listsAsUnsupported);
+                for (Attribute attr : column) {
+                    type = commonType(type, mergeType(attr, listsAsUnsupported));
                 }
                 commonTypes.add(type);
             }
             return commonTypes;
+        }
+
+        private static List<Attribute> column(int columnIndex, List<List<Attribute>> outputs) {
+            return outputs.stream().map(out -> out.get(columnIndex)).toList();
+        }
+
+        /**
+         * A dataset's list of structs merges as the unsupported column it was, see
+         * {@link MergeBranchAlignment#listsOfStructsMergeAsUnsupported}.
+         */
+        private static DataType mergeType(Attribute attr, boolean listsAsUnsupported) {
+            return listsAsUnsupported && MergeBranchAlignment.isListOfStructs(attr)
+                ? UNSUPPORTED
+                : MergeBranchAlignment.alignmentDataType(attr);
         }
 
         private static DataType commonType(DataType t1, DataType t2) {
@@ -6829,11 +6845,6 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
             }
             if (t1.isDate() && t2.isDate()) {
                 return DATE_NANOS;
-            }
-            // A nested column holds no value, so beside an unsupported one the column is unsupported, as in
-            // MergePlan#outputUnsupportedAttributeNames
-            if ((t1 == UNSUPPORTED || t1 == DataType.NESTED) && (t2 == UNSUPPORTED || t2 == DataType.NESTED)) {
-                return UNSUPPORTED;
             }
             return null;
         }
@@ -6917,10 +6928,13 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
 
         private static List<String> collectIncompatibleTypes(int columnIndex, List<List<Attribute>> outputs) {
             List<String> dataTypes = new ArrayList<>();
-            for (List<Attribute> out : outputs) {
-                Attribute attr = out.get(columnIndex);
+            List<Attribute> column = column(columnIndex, outputs);
+            boolean listsAsUnsupported = MergeBranchAlignment.listsOfStructsMergeAsUnsupported(column);
+            for (Attribute attr : column) {
                 if (attr instanceof FieldAttribute fa && fa.field() instanceof TypeConflictedField tcf) {
                     dataTypes.addAll(tcf.types().stream().map(DataType::typeName).toList());
+                } else if (listsAsUnsupported && MergeBranchAlignment.isListOfStructs(attr)) {
+                    dataTypes.add(UNSUPPORTED.typeName());
                 } else {
                     dataTypes.add(attr.dataType().typeName());
                 }

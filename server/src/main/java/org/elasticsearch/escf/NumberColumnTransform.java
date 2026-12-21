@@ -208,7 +208,10 @@ public final class NumberColumnTransform {
         switch (rowType) {
             case SourceValueType.LONG -> builder.setLong(doc, longToSortable(source.getLongValue(doc), type));
             case SourceValueType.INT -> builder.setLong(doc, longToSortable(source.getIntValue(doc), type));
-            case SourceValueType.DOUBLE -> builder.setLong(doc, doubleToSortable(source, doc, source.getDoubleValue(doc), type, coerce));
+            case SourceValueType.DOUBLE, SourceValueType.DOUBLE_TEXT -> builder.setLong(
+                doc,
+                doubleToSortable(source, doc, source.getDoubleValue(doc), type, coerce)
+            );
             // The row path widens a float to a double, as the implicit conversion does here.
             case SourceValueType.FLOAT -> builder.setLong(doc, doubleToSortable(source, doc, source.getFloatValue(doc), type, coerce));
             case SourceValueType.STRING -> {
@@ -257,8 +260,8 @@ public final class NumberColumnTransform {
     }
 
     /**
-     * The sortable long for the double {@code d} of {@code doc}, as {@link #fromDouble} computes it for a whole column. A union row
-     * carries no spelling, so a float midpoint, which the row path parses from the client's text, is left to the row path.
+     * The sortable long for the double {@code d} of {@code doc}, as {@link #fromDouble} computes it for a whole column. A union row's
+     * spelling is not read here, so a float midpoint, which the row path parses from the client's text, is left to the row path.
      */
     private static long doubleToSortable(EscfColumn source, int doc, double d, NumberFieldMapper.NumberType type, boolean coerce) {
         return switch (type) {

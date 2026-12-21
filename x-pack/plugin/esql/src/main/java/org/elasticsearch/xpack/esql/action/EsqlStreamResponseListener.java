@@ -14,6 +14,7 @@ import org.elasticsearch.TransportVersion;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.ActionResponse;
 import org.elasticsearch.action.bulk.EscfBulkService;
+import org.elasticsearch.action.support.SubscribableListener;
 import org.elasticsearch.client.internal.Client;
 import org.elasticsearch.cluster.metadata.ProjectId;
 import org.elasticsearch.common.breaker.CircuitBreaker;
@@ -457,6 +458,11 @@ public class EsqlStreamResponseListener implements ActionListener<ActionResponse
                 header.originHeaders(),
                 List.of()
             );
+            // A delete of the stream waits on this, as the stream task ends before its writer. A failed writer writes nothing more,
+            // so its failure completes this too.
+            SubscribableListener<Void> writerCompletion = new SubscribableListener<>();
+            writer.onFinished(ActionListener.running(() -> writerCompletion.onResponse(null)));
+            header.onWriterCreated().accept(writerCompletion);
         }
         subscribed = true;
         requestNextPage();

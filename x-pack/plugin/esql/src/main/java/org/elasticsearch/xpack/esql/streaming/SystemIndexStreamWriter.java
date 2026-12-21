@@ -17,6 +17,7 @@ import org.elasticsearch.action.bulk.BulkResponse;
 import org.elasticsearch.action.bulk.EscfBulkService;
 import org.elasticsearch.action.bulk.EscfBulkWriter;
 import org.elasticsearch.action.index.IndexRequest;
+import org.elasticsearch.action.support.SubscribableListener;
 import org.elasticsearch.client.internal.Client;
 import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.bytes.BytesReference;
@@ -87,6 +88,7 @@ public class SystemIndexStreamWriter {
     private final Consumer<Exception> onFailure;
     private final AtomicBoolean failureReported = new AtomicBoolean();
     private final List<Runnable> waiting = new ArrayList<>();
+    private final SubscribableListener<Void> finished = new SubscribableListener<>();
 
     private volatile StreamMetadata started;
     private boolean terminated;
@@ -192,6 +194,15 @@ public class SystemIndexStreamWriter {
         terminate(() -> started.canceled(tookMillis, storedPages, finishedRows));
     }
 
+    /**
+     * Completes the listener once this writer writes nothing more: when the bulk with the final status is acknowledged, so every copy,
+     * primary and replica, has it, or with the failure when the writer fails, once the bulks it sent before have settled. A writer that
+     * is never terminated and does not fail never completes it.
+     */
+    public void onFinished(ActionListener<Void> listener) {
+        finished.addListener(listener);
+    }
+
     public void onCapacity(Runnable runnable) {
         synchronized (this) {
             if (producer.hasCapacity() == false) {
@@ -210,8 +221,22 @@ public class SystemIndexStreamWriter {
     private void reportFailure() {
         Exception failure = writer.failure();
         if (failure != null && failureReported.compareAndSet(false, true)) {
+            finishAfterFailure();
             onFailure.accept(failure);
         }
+    }
+
+    private void finishAfterFailure() {
+        // A failed writer writes nothing more, but a bulk it sent before may still be in flight: finished completes once the bulk
+        // writer is done. A terminated writer has asked for that already.
+        synchronized (this) {
+            if (terminated) {
+                return;
+            }
+            terminated = true;
+            producer.close();
+        }
+        writer.finish(finished);
     }
 
     private void runWaiting(boolean force) {
@@ -237,7 +262,10 @@ public class SystemIndexStreamWriter {
             producer.add(new MetadataRow(finalStatus.get()), true);
             producer.close();
         }
-        writer.finish(ActionListener.runAfter(ActionListener.wrap(ignored -> {}, e -> reportFailure()), () -> runWaiting(true)));
+        writer.finish(ActionListener.runAfter(ActionListener.wrap(ignored -> finished.onResponse(null), e -> {
+            reportFailure();
+            finished.onFailure(e);
+        }), () -> runWaiting(true)));
     }
 
     private Exception failure(BulkResponse response) {
@@ -265,7 +293,8 @@ public class SystemIndexStreamWriter {
         }
 
         @Override
-        public void append(EscfBatchBuilder builder) {
+        public void append(EscfBulkWriter.Batch batch) {
+            EscfBatchBuilder builder = batch.byRow();
             String streamId = metadata.streamId();
             EscfRowBuffer row = builder.beginRow();
             stringField(row, STREAM_ID_FIELD, streamId);
@@ -349,7 +378,8 @@ public class SystemIndexStreamWriter {
         }
 
         @Override
-        public void append(EscfBatchBuilder builder) {
+        public void append(EscfBulkWriter.Batch batch) {
+            EscfBatchBuilder builder = batch.byRow();
             byte[] streamIdBytes = streamId.getBytes(StandardCharsets.UTF_8);
             EscfRowBuffer row = builder.beginRow();
             row.stringField(STREAM_ID_FIELD, streamIdBytes, 0, streamIdBytes.length);

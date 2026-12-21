@@ -136,6 +136,7 @@ import org.elasticsearch.search.vectors.VectorData;
 import org.elasticsearch.search.vectors.VectorSimilarityQuery;
 import org.elasticsearch.simdvec.ESVectorUtil;
 import org.elasticsearch.sourcebatch.ArrayReader;
+import org.elasticsearch.sourcebatch.FloatNarrowing;
 import org.elasticsearch.sourcebatch.SourceValueType;
 import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.xcontent.ToXContentObject;
@@ -2306,7 +2307,13 @@ public class DenseVectorFieldMapper extends FieldMapper {
                     if (isAsh) {
                         if (IvfSegmentConfig.AshConfig.isValidBitsPerDim(quantizeBits) == false) {
                             throw new IllegalArgumentException(
-                                "'bits' must be 1, 2, 3, 4 for ASH quantization, got: " + quantizeBits + " for field [" + fieldName + "]"
+                                "'bits' must be one of "
+                                    + IvfSegmentConfig.AshConfig.supportedBitsPerDim()
+                                    + " for ASH quantization, got: "
+                                    + quantizeBits
+                                    + " for field ["
+                                    + fieldName
+                                    + "]"
                             );
                         }
                     } else {
@@ -3511,7 +3518,7 @@ public class DenseVectorFieldMapper extends FieldMapper {
          */
         public AshConfigResolver ashConfigResolver() {
             assert usesAshFormat();
-            return AshConfigResolver.dimsDerived(bits, IvfSegmentConfig.AshConfig.DEFAULT_QUERY_BITS_PER_DIM);
+            return AshConfigResolver.dimsDerived(bits);
         }
 
         public QuantizationType getQuantizationType() {
@@ -4373,18 +4380,13 @@ public class DenseVectorFieldMapper extends FieldMapper {
 
         @Override
         public boolean supportsBlockLoaderConfig(BlockLoaderFunctionConfig config, FieldExtractPreference preference) {
-            if (dims == null) {
-                // No data has been indexed yet
-                return true;
-            }
-
-            if (indexed) {
-                return switch (config.function()) {
-                    case V_COSINE, V_DOT_PRODUCT, V_HAMMING, V_L1NORM, V_L2NORM -> true;
-                    default -> false;
-                };
-            }
-            return false;
+            boolean similarity = switch (config.function()) {
+                case V_COSINE, V_DOT_PRODUCT, V_HAMMING, V_L1NORM, V_L2NORM -> true;
+                default -> false;
+            };
+            // With no data indexed yet, blockLoader returns all nulls. That is right for a similarity,
+            // but not for other functions such as IS_NOT_NULL, which must be false.
+            return similarity && (dims == null || indexed);
         }
 
     }
@@ -4760,11 +4762,17 @@ public class DenseVectorFieldMapper extends FieldMapper {
      * and keeps them as {@code FLOAT} elements, or, while some node in the cluster cannot read 4-byte float elements, as
      * {@code DOUBLE} elements that hold such a float exactly, so narrowing them is exact. A vector the coordinating node did not
      * know as one, such as one mapped dynamically by this very bulk, has its elements parsed as doubles: narrowing those rounds
-     * twice, which on the rare doubles that are float midpoints may give a float one ulp off the row path's.
+     * twice, which on the rare doubles that are float midpoints may give a float one ulp off the row path's. An element stored with
+     * the way it was written ({@code DOUBLE_TEXT}) is rounded from that text there instead, as the row path rounds it (see
+     * {@link FloatNarrowing}).
      */
     private float vectorElementValue(ArrayReader array) {
         return switch (array.type()) {
             case SourceValueType.DOUBLE -> (float) array.doubleValue();
+            case SourceValueType.DOUBLE_TEXT -> {
+                final double d = array.doubleValue();
+                yield FloatNarrowing.isFloatMidpoint(d) ? Float.parseFloat(array.textValue().string()) : (float) d;
+            }
             case SourceValueType.FLOAT -> array.floatValue();
             case SourceValueType.LONG -> (float) array.longValue();
             case SourceValueType.INT -> (float) array.intValue();

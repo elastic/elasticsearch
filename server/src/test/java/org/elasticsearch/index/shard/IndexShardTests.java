@@ -17,8 +17,11 @@ import org.apache.lucene.index.IndexFormatTooOldException;
 import org.apache.lucene.index.IndexReader;
 import org.apache.lucene.index.IndexWriter;
 import org.apache.lucene.index.IndexableField;
+import org.apache.lucene.index.LogByteSizeMergePolicy;
+import org.apache.lucene.index.MergePolicy;
 import org.apache.lucene.index.SegmentInfos;
 import org.apache.lucene.index.Term;
+import org.apache.lucene.index.TieredMergePolicy;
 import org.apache.lucene.search.ReferenceManager;
 import org.apache.lucene.search.TermQuery;
 import org.apache.lucene.search.TopDocs;
@@ -85,6 +88,7 @@ import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.index.IndexModule;
 import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.IndexVersion;
+import org.elasticsearch.index.IndexVersions;
 import org.elasticsearch.index.codec.CodecService;
 import org.elasticsearch.index.engine.CommitStats;
 import org.elasticsearch.index.engine.DocIdSeqNoAndSource;
@@ -123,6 +127,8 @@ import org.elasticsearch.index.seqno.RetentionLeaseSyncer;
 import org.elasticsearch.index.seqno.RetentionLeases;
 import org.elasticsearch.index.seqno.SeqNoStats;
 import org.elasticsearch.index.seqno.SequenceNumbers;
+import org.elasticsearch.index.store.ReleaseCountingShardCodecState;
+import org.elasticsearch.index.store.ShardCodecStateDirectory;
 import org.elasticsearch.index.store.Store;
 import org.elasticsearch.index.store.StoreStats;
 import org.elasticsearch.index.store.StoreUtils;
@@ -137,6 +143,7 @@ import org.elasticsearch.indices.recovery.FailureStrategy;
 import org.elasticsearch.indices.recovery.RecoveryCancelledException;
 import org.elasticsearch.indices.recovery.RecoveryFailedException;
 import org.elasticsearch.indices.recovery.RecoveryListener;
+import org.elasticsearch.indices.recovery.RecoverySettings;
 import org.elasticsearch.indices.recovery.RecoveryState;
 import org.elasticsearch.indices.recovery.RecoveryTarget;
 import org.elasticsearch.plugins.internal.XContentMeteringParserDecorator;
@@ -151,6 +158,7 @@ import org.elasticsearch.test.CorruptionUtils;
 import org.elasticsearch.test.DummyShardLock;
 import org.elasticsearch.test.FieldMaskingReader;
 import org.elasticsearch.test.MockLog;
+import org.elasticsearch.test.index.IndexVersionUtils;
 import org.elasticsearch.test.junit.annotations.TestLogging;
 import org.elasticsearch.test.store.MockFSDirectoryFactory;
 import org.elasticsearch.threadpool.ThreadPool;
@@ -391,6 +399,53 @@ public class IndexShardTests extends IndexShardTestCase {
         Settings settings = indexSettings(IndexVersion.current(), 1, 1).build();
         return IndexMetadata.builder("test").putMapping("""
             { "properties": { "foo":  { "type": "text"}}}""").settings(settings).primaryTerm(0, 1).build();
+    }
+
+    public void testDefaultMergePolicyIsTimeBasedOnlyForDataStreams() throws IOException {
+        String noTimestamp = """
+            { "properties": { "foo": { "type": "text" } } }""";
+        String timestamp = """
+            { "properties": { "@timestamp": { "type": "date" } } }""";
+        String dataStreamTimestamp = """
+            {
+              "_data_stream_timestamp": { "enabled": true },
+              "properties": { "@timestamp": { "type": "date" } }
+            }""";
+
+        IndexVersion newVersion = IndexVersionUtils.randomVersionOnOrAfter(IndexVersions.TIME_BASED_MERGE_POLICY_REQUIRES_DATA_STREAM);
+        assertDefaultMergePolicy(newVersion, noTimestamp, TieredMergePolicy.class, false);
+        assertDefaultMergePolicy(newVersion, timestamp, TieredMergePolicy.class, true);
+        assertDefaultMergePolicy(newVersion, dataStreamTimestamp, LogByteSizeMergePolicy.class, true);
+
+        // Existing indices keep their current policy.
+        IndexVersion oldVersion = IndexVersionUtils.randomPreviousCompatibleWriteVersion(
+            IndexVersions.TIME_BASED_MERGE_POLICY_REQUIRES_DATA_STREAM
+        );
+        assertDefaultMergePolicy(oldVersion, noTimestamp, TieredMergePolicy.class, false);
+        assertDefaultMergePolicy(oldVersion, timestamp, LogByteSizeMergePolicy.class, true);
+        assertDefaultMergePolicy(oldVersion, dataStreamTimestamp, LogByteSizeMergePolicy.class, true);
+    }
+
+    private void assertDefaultMergePolicy(
+        IndexVersion version,
+        String mapping,
+        Class<? extends MergePolicy> expectedPolicy,
+        boolean expectLeafSorter
+    ) throws IOException {
+        IndexMetadata metadata = IndexMetadata.builder("test")
+            .putMapping(mapping)
+            .settings(indexSettings(version, 1, 0))
+            .primaryTerm(0, 1)
+            .build();
+        IndexShard shard = newShard(new ShardId(metadata.getIndex(), 0), true, "n1", metadata, null);
+        try {
+            recoverShardFromStore(shard);
+            EngineConfig config = getEngine(shard).config();
+            assertThat(config.getMergePolicy(), instanceOf(expectedPolicy));
+            assertEquals(expectLeafSorter, config.getLeafSorter() != null);
+        } finally {
+            closeShards(shard);
+        }
     }
 
     public void testShardStateMetaHashCodeEquals() {
@@ -2176,7 +2231,8 @@ public class IndexShardTests extends IndexShardTestCase {
                 false,
                 randomBoolean(),
                 randomBoolean(),
-                randomLongBetween(1, ByteSizeValue.ofMb(32).getBytes())
+                randomLongBetween(1, ByteSizeValue.ofMb(32).getBytes()),
+                RecoverySettings.DEFAULT_MAX_PRELOADED_SOURCE_SIZE.getBytes()
             ).close();
         }
         assertThat(shard.getShardFieldStats(), sameInstance(stats));
@@ -2209,7 +2265,8 @@ public class IndexShardTests extends IndexShardTestCase {
                 false,
                 randomBoolean(),
                 randomBoolean(),
-                randomLongBetween(1, ByteSizeValue.ofMb(32).getBytes())
+                randomLongBetween(1, ByteSizeValue.ofMb(32).getBytes()),
+                RecoverySettings.DEFAULT_MAX_PRELOADED_SOURCE_SIZE.getBytes()
             ).close();
         }
         stats = shard.getShardFieldStats();
@@ -5405,6 +5462,11 @@ public class IndexShardTests extends IndexShardTestCase {
             }
         }
         assertEquals(4, segments.size());
+        ReleaseCountingShardCodecState codecState = ShardCodecStateDirectory.getOrCreate(
+            shard.store().directory(),
+            ReleaseCountingShardCodecState.class,
+            ReleaseCountingShardCodecState::new
+        );
 
         shard.flushOnIdle(0);
         assertFalse(shard.isActive());
@@ -5416,6 +5478,7 @@ public class IndexShardTests extends IndexShardTestCase {
                 assertTrue(segment.committed);
                 assertTrue(segment.search);
             }
+            assertThat("released once idle", codecState.released(), equalTo(1));
         });
         closeShards(shard);
     }

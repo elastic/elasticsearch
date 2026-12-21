@@ -42,7 +42,9 @@ import org.elasticsearch.common.TriFunction;
 import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.bytes.CompositeBytesReference;
 import org.elasticsearch.common.bytes.ReleasableBytesReference;
+import org.elasticsearch.common.io.stream.BytesStreamOutput;
 import org.elasticsearch.common.io.stream.RecyclerBytesStreamOutput;
+import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.common.util.MockBigArrays;
@@ -53,6 +55,7 @@ import org.elasticsearch.compute.data.AggregateMetricDoubleBlockBuilder;
 import org.elasticsearch.compute.data.AggregateMetricDoubleBlockBuilder.AggregateMetricDoubleLiteral;
 import org.elasticsearch.compute.data.Block;
 import org.elasticsearch.compute.data.BlockFactory;
+import org.elasticsearch.compute.data.BlockStreamInput;
 import org.elasticsearch.compute.data.BooleanBlock;
 import org.elasticsearch.compute.data.BooleanVector;
 import org.elasticsearch.compute.data.BytesRefBlock;
@@ -60,6 +63,7 @@ import org.elasticsearch.compute.data.BytesRefVector;
 import org.elasticsearch.compute.data.DoubleBlock;
 import org.elasticsearch.compute.data.DoubleRangeBlock;
 import org.elasticsearch.compute.data.DoubleRangeBlockBuilder.DoubleRange;
+import org.elasticsearch.compute.data.ExponentialHistogramArrayBlock;
 import org.elasticsearch.compute.data.ExponentialHistogramBlock;
 import org.elasticsearch.compute.data.ExponentialHistogramScratch;
 import org.elasticsearch.compute.data.FloatBlock;
@@ -69,6 +73,7 @@ import org.elasticsearch.compute.data.LongRangeBlock;
 import org.elasticsearch.compute.data.LongRangeBlockBuilder.LongRange;
 import org.elasticsearch.compute.data.OrdinalBytesRefBlock;
 import org.elasticsearch.compute.data.Page;
+import org.elasticsearch.compute.data.TDigestArrayBlock;
 import org.elasticsearch.compute.data.TDigestBlock;
 import org.elasticsearch.compute.data.TDigestHolder;
 import org.elasticsearch.core.Releasable;
@@ -969,6 +974,353 @@ public class ArrowResponseTests extends ESTestCase {
         }
     }
 
+    public void testTDigestSubBlockAndValueIndexes() throws IOException {
+        TDigestBlock mixed;
+        try (TDigestBlock.Builder builder = blockFactory.newTDigestBlockBuilder(3)) {
+            TDigestHolder holder = new TDigestHolder();
+            holder.reset(EncodedTDigest.encodeCentroids(List.of(1.5, 4.5), List.of(2L, 3L)), 1.0, 5.0, 16.5, 5);
+            builder.appendTDigest(holder);
+            holder.reset(new BytesRef(), Double.NaN, Double.NaN, Double.NaN, 0);
+            builder.appendTDigest(holder);
+            builder.appendNull();
+            mixed = builder.build();
+        }
+        // Single-valued TDigestArrayBlock with firstValueIndexes set (mayHaveMultivaluedFields() == true, doesHaveMultivaluedFields() ==
+        // false)
+        TDigestBlock withValueIndexes;
+        try (
+            BytesRefBlock.Builder digests = blockFactory.newBytesRefBlockBuilder(2);
+            DoubleBlock.Builder minima = blockFactory.newDoubleBlockBuilder(2);
+            DoubleBlock.Builder maxima = blockFactory.newDoubleBlockBuilder(2);
+            DoubleBlock.Builder sums = blockFactory.newDoubleBlockBuilder(2);
+            LongBlock.Builder counts = blockFactory.newLongBlockBuilder(2)
+        ) {
+            digests.appendBytesRef(EncodedTDigest.encodeCentroids(List.of(2.0), List.of(4L)));
+            minima.appendDouble(2.0);
+            maxima.appendDouble(2.0);
+            sums.appendDouble(8.0);
+            counts.appendLong(4L);
+
+            digests.appendNull();
+            minima.appendNull();
+            maxima.appendNull();
+            sums.appendNull();
+            counts.appendNull();
+
+            int[] firstValueIndexes = new int[] { 0, 1, 2 };
+            blockFactory.preAdjustBreakerForInt(firstValueIndexes.length);
+            withValueIndexes = new TDigestArrayBlock(
+                digests.build(),
+                minima.build(),
+                maxima.build(),
+                sums.build(),
+                counts.build(),
+                2,
+                firstValueIndexes
+            );
+        }
+        assertTrue(withValueIndexes.mayHaveMultivaluedFields());
+        assertFalse(withValueIndexes.doesHaveMultivaluedFields());
+
+        Block allNull = blockFactory.newConstantNullBlock(2);
+        TestColumn column = TestColumn.create("digest", DataType.TDIGEST, false);
+        try (
+            TestCase testCase = new TestCase(
+                List.of(column),
+                List.of(
+                    new TestPage(List.of(TestBlock.create(column, mixed))),
+                    new TestPage(List.of(TestBlock.create(column, withValueIndexes))),
+                    new TestPage(List.of(TestBlock.create(column, allNull)))
+                )
+            );
+            VectorSchemaRoot root = toArrowVectors(testCase)
+        ) {
+            compareEsqlAndArrow(testCase, root);
+            StructVector vector = (StructVector) root.getVector("digest");
+            assertEquals(7, vector.getValueCount());
+            assertFalse(vector.isNull(0));
+            assertEquals(1.0, ((Float8Vector) vector.getChild("min")).get(0), 0.0);
+            assertEquals(5.0, ((Float8Vector) vector.getChild("max")).get(0), 0.0);
+            assertEquals(16.5, ((Float8Vector) vector.getChild("sum")).get(0), 0.0);
+            assertEquals(List.of(1.5, 4.5), ((ListVector) vector.getChild("centroids")).getObject(0));
+            assertEquals(List.of(2L, 3L), ((ListVector) vector.getChild("counts")).getObject(0));
+            // Empty digest: valid struct, null min/max/sum, empty lists
+            assertFalse(vector.isNull(1));
+            assertTrue(((Float8Vector) vector.getChild("min")).isNull(1));
+            assertTrue(((Float8Vector) vector.getChild("max")).isNull(1));
+            assertTrue(((Float8Vector) vector.getChild("sum")).isNull(1));
+            assertEquals(List.of(), ((ListVector) vector.getChild("centroids")).getObject(1));
+            assertEquals(List.of(), ((ListVector) vector.getChild("counts")).getObject(1));
+            // Null digest
+            assertTrue(vector.isNull(2));
+            // Single-valued with firstValueIndexes
+            assertFalse(vector.isNull(3));
+            assertEquals(2.0, ((Float8Vector) vector.getChild("min")).get(3), 0.0);
+            assertEquals(8.0, ((Float8Vector) vector.getChild("sum")).get(3), 0.0);
+            assertTrue(vector.isNull(4));
+            // ConstantNullBlock page
+            assertTrue(vector.isNull(5));
+            assertTrue(vector.isNull(6));
+        }
+    }
+
+    public void testExponentialHistogramSingleValuedSubBlocks() throws IOException {
+        ExponentialHistogramBlock mixed;
+        try (ExponentialHistogramBlock.Builder builder = blockFactory.newExponentialHistogramBlockBuilder(3)) {
+            // Row 0: non-empty histogram
+            try (
+                var nonEmpty = ExponentialHistogram.builder(0, ExponentialHistogramCircuitBreaker.noop())
+                    .zeroBucket(ZeroBucket.create(0.0, 1))
+                    .setPositiveBucket(0, 2)
+                    .build()
+            ) {
+                builder.append(nonEmpty);
+            }
+            // Row 1: empty histogram (valid struct, null sum/min/max)
+            builder.append(ExponentialHistogram.empty());
+            // Row 2: null position
+            builder.appendNull();
+            mixed = builder.build();
+        }
+        assertFalse(mixed.mayHaveMultivaluedFields());
+
+        // Single-valued ExponentialHistogramArrayBlock with firstValueIndexes set (mayHaveMultivaluedFields() == true,
+        // doesHaveMultivaluedFields() == false).
+        ExponentialHistogramBlock withValueIndexes = withFirstValueIndexes(mixed);
+        assertTrue(withValueIndexes.mayHaveMultivaluedFields());
+        assertFalse(withValueIndexes.doesHaveMultivaluedFields());
+
+        // Non-list mode (asList == false): mixed block + all-null ConstantNullBlock page go through AsFloat64.
+        Block allNull = blockFactory.newConstantNullBlock(2);
+        TestColumn singleColumn = TestColumn.create("exponential", DataType.EXPONENTIAL_HISTOGRAM, false);
+        try (
+            TestCase testCase = new TestCase(
+                List.of(singleColumn),
+                List.of(
+                    new TestPage(List.of(TestBlock.create(singleColumn, mixed))),
+                    new TestPage(List.of(TestBlock.create(singleColumn, allNull)))
+                )
+            );
+            VectorSchemaRoot root = toArrowVectors(testCase)
+        ) {
+            compareEsqlAndArrow(testCase, root);
+            StructVector vector = (StructVector) root.getVector("exponential");
+            assertEquals(5, vector.getValueCount());
+            assertEquals(3, vector.getNullCount());
+            assertFalse(vector.isNull(0));
+            assertFalse(vector.isNull(1));
+            assertTrue(vector.isNull(2));
+            assertTrue(vector.isNull(3));
+            assertTrue(vector.isNull(4));
+            // Only row 0 is non-empty; row 1 is empty and rows 2..4 are null -> 4 nulls in sum/min/max
+            for (String childName : List.of("sum", "min", "max")) {
+                Float8Vector child = (Float8Vector) vector.getChild(childName);
+                assertEquals(4, child.getNullCount());
+                assertFalse(child.isNull(0));
+                assertTrue(child.isNull(1));
+                assertTrue(child.isNull(2));
+                assertTrue(child.isNull(3));
+                assertTrue(child.isNull(4));
+            }
+        }
+
+        // Because ExponentialHistogramArrowFormatter inherits BlockArrowFormatter#isMultivalued (mayHaveMultivaluedFields),
+        // ArrowResponse encodes withValueIndexes in list mode. Verify both that end-to-end path and direct asList == false conversion.
+        TestColumn listColumn = TestColumn.create("exponential", DataType.EXPONENTIAL_HISTOGRAM, true);
+        try (
+            TestCase testCase = new TestCase(
+                List.of(listColumn),
+                List.of(new TestPage(List.of(TestBlock.create(listColumn, withValueIndexes))))
+            );
+            VectorSchemaRoot root = toArrowVectors(testCase)
+        ) {
+            compareEsqlAndArrow(testCase, root);
+            ListVector list = (ListVector) root.getVector("exponential");
+            assertListLayout(list, 0, 1, 2, 2);
+            StructVector struct = (StructVector) list.getDataVector();
+            for (String childName : List.of("sum", "min", "max")) {
+                Float8Vector child = (Float8Vector) struct.getChild(childName);
+                assertEquals(1, child.getNullCount());
+                assertFalse(child.isNull(0));
+                assertTrue(child.isNull(1));
+            }
+
+            try (ArrowResponseState state = new ArrowResponseState()) {
+                var formatter = new ExponentialHistogramArrowFormatter(state, DataType.EXPONENTIAL_HISTOGRAM);
+                List<ArrowFieldNode> nodes = new ArrayList<>();
+                List<ArrowBuf> bufs = new ArrayList<>();
+                List<BlockArrowFormatter.BufWriter> bufWriters = new ArrayList<>();
+                List<Releasable> releasables = new ArrayList<>();
+                try {
+                    formatter.convert(withValueIndexes, false, nodes, bufs, bufWriters, releasables);
+                    assertEquals(bufs.size(), bufWriters.size());
+                    // nodes: [0]=struct, [1]=scale, [2]=sum, [3]=min, [4]=max
+                    assertEquals(3, nodes.get(0).getLength());
+                    assertEquals(1, nodes.get(0).getNullCount());
+                    for (int i = 2; i <= 4; i++) {
+                        assertEquals(3, nodes.get(i).getLength());
+                        assertEquals(2, nodes.get(i).getNullCount());
+                    }
+                    for (int i = 0; i < bufWriters.size(); i++) {
+                        try (RecyclerBytesStreamOutput out = new RecyclerBytesStreamOutput(bigArrays.bytesRefRecycler())) {
+                            assertEquals(bufs.get(i).readableBytes(), bufWriters.get(i).write(out));
+                        }
+                    }
+                } finally {
+                    Releasables.close(releasables);
+                }
+            }
+        }
+    }
+
+    public void testExponentialHistogramSubBlockNullCounts() throws IOException {
+        ExponentialHistogramBlock mvBlock;
+        try (ExponentialHistogramBlock.Builder builder = blockFactory.newExponentialHistogramBlockBuilder(5)) {
+            // Row 0: 1 non-empty + 1 empty histogram
+            builder.beginPositionEntry();
+            try (
+                var nonEmpty = ExponentialHistogram.builder(0, ExponentialHistogramCircuitBreaker.noop())
+                    .zeroBucket(ZeroBucket.create(0.0, 1))
+                    .setPositiveBucket(0, 2)
+                    .build()
+            ) {
+                builder.append(nonEmpty);
+            }
+            builder.append(ExponentialHistogram.empty());
+            builder.endPositionEntry();
+            // Row 1: null position
+            builder.appendNull();
+            // Row 2: 1 empty histogram
+            builder.append(ExponentialHistogram.empty());
+            // Row 3: another null position (pins down subBlock.nullValuesCount() - parentBlock.nullValuesCount())
+            builder.appendNull();
+            // Row 4: 1 non-empty histogram
+            try (
+                var nonEmpty = ExponentialHistogram.builder(0, ExponentialHistogramCircuitBreaker.noop())
+                    .zeroBucket(ZeroBucket.create(0.0, 2))
+                    .setPositiveBucket(1, 3)
+                    .build()
+            ) {
+                builder.append(nonEmpty);
+            }
+            mvBlock = builder.build();
+        }
+        assertEquals(2, mvBlock.nullValuesCount());
+        assertEquals(4, mvBlock.getSumBlock().nullValuesCount());
+
+        Block allNull = blockFactory.newConstantNullBlock(2);
+        TestColumn column = TestColumn.create("exponential", DataType.EXPONENTIAL_HISTOGRAM, true);
+        try (
+            TestCase testCase = new TestCase(
+                List.of(column),
+                List.of(new TestPage(List.of(TestBlock.create(column, mvBlock))), new TestPage(List.of(TestBlock.create(column, allNull))))
+            );
+            VectorSchemaRoot root = toArrowVectors(testCase)
+        ) {
+            compareEsqlAndArrow(testCase, root);
+            ListVector list = (ListVector) root.getVector("exponential");
+            assertEquals(7, list.getValueCount());
+            assertEquals(4, list.getNullCount());
+            StructVector struct = (StructVector) list.getDataVector();
+            assertEquals(4, struct.getValueCount());
+            // Out of 4 histogram items, 2 are empty -> sum/min/max each have nullCount == 2 (4 sub-block nulls - 2 null parents)
+            for (String childName : List.of("sum", "min", "max")) {
+                Float8Vector child = (Float8Vector) struct.getChild(childName);
+                assertEquals(2, child.getNullCount());
+                assertFalse(child.isNull(0));
+                assertTrue(child.isNull(1));
+                assertTrue(child.isNull(2));
+                assertFalse(child.isNull(3));
+            }
+        }
+    }
+
+    public void testHistogramSubBlockPositionCountMismatchThrows() throws IOException {
+        TDigestBlock mvDigest;
+        try (
+            BytesRefBlock.Builder digests = blockFactory.newBytesRefBlockBuilder(2);
+            DoubleBlock.Builder minima = blockFactory.newDoubleBlockBuilder(2);
+            DoubleBlock.Builder maxima = blockFactory.newDoubleBlockBuilder(2);
+            DoubleBlock.Builder sums = blockFactory.newDoubleBlockBuilder(2);
+            LongBlock.Builder counts = blockFactory.newLongBlockBuilder(2)
+        ) {
+            for (int i = 0; i < 2; i++) {
+                digests.appendBytesRef(EncodedTDigest.encodeCentroids(List.of(1.0), List.of(1L)));
+                minima.appendDouble(1.0);
+                maxima.appendDouble(1.0);
+                sums.appendDouble(1.0);
+                counts.appendLong(1L);
+            }
+            int[] firstValueIndexes = new int[] { 0, 2 };
+            blockFactory.preAdjustBreakerForInt(firstValueIndexes.length);
+            mvDigest = new TDigestArrayBlock(
+                digests.build(),
+                minima.build(),
+                maxima.build(),
+                sums.build(),
+                counts.build(),
+                1,
+                firstValueIndexes
+            );
+        }
+
+        ExponentialHistogramBlock mvHisto;
+        try (ExponentialHistogramBlock.Builder builder = blockFactory.newExponentialHistogramBlockBuilder(1)) {
+            builder.beginPositionEntry();
+            builder.append(ExponentialHistogram.empty());
+            builder.append(ExponentialHistogram.empty());
+            builder.endPositionEntry();
+            mvHisto = builder.build();
+        }
+
+        try (mvDigest; mvHisto; ArrowResponseState state = new ArrowResponseState()) {
+            List<Releasable> releasables = new ArrayList<>();
+            try {
+                var tdigestFormatter = new TDigestArrowFormatter(state, DataType.TDIGEST);
+                IllegalStateException e = expectThrows(
+                    IllegalStateException.class,
+                    () -> tdigestFormatter.convert(mvDigest, false, new ArrayList<>(), new ArrayList<>(), new ArrayList<>(), releasables)
+                );
+                assertEquals("Expected tdigest sub-block with [1] positions, got [2]", e.getMessage());
+            } finally {
+                Releasables.close(releasables);
+            }
+
+            releasables.clear();
+            try {
+                var expFormatter = new ExponentialHistogramArrowFormatter(state, DataType.EXPONENTIAL_HISTOGRAM);
+                IllegalStateException e = expectThrows(
+                    IllegalStateException.class,
+                    () -> expFormatter.convert(mvHisto, false, new ArrayList<>(), new ArrayList<>(), new ArrayList<>(), releasables)
+                );
+                assertEquals("Expected exponential histogram sub-block with [1] positions, got [2]", e.getMessage());
+            } finally {
+                Releasables.close(releasables);
+            }
+        }
+    }
+
+    private ExponentialHistogramBlock withFirstValueIndexes(ExponentialHistogramBlock singleValued) throws IOException {
+        assertFalse(singleValued.mayHaveMultivaluedFields());
+        BytesStreamOutput raw = new BytesStreamOutput();
+        singleValued.writeTo(raw);
+        BytesStreamOutput patched = new BytesStreamOutput();
+        try (StreamInput in = raw.bytes().streamInput()) {
+            int positions = in.readVInt();
+            assertFalse(in.readBoolean());
+            patched.writeVInt(positions);
+            patched.writeBoolean(true);
+            patched.writeVInt(0);
+            for (int i = 0; i < positions; i++) {
+                patched.writeVInt(1);
+            }
+            patched.writeBytes(in.readAllBytes());
+        }
+        try (BlockStreamInput in = new BlockStreamInput(patched.bytes().streamInput(), blockFactory)) {
+            return ExponentialHistogramArrayBlock.readFrom(in);
+        }
+    }
+
     public void testTsidBinaryOutput() throws IOException {
         BytesRef tsid = (BytesRef) EsqlTestUtils.randomLiteral(DataType.TSID_DATA_TYPE).value();
         int padding = randomIntBetween(1, 8);
@@ -1616,7 +1968,7 @@ public class ArrowResponseTests extends ESTestCase {
     }
 
     public void testTransformedColumnsWithRecycledPages() throws IOException {
-        int positions = PageCacheRecycler.INT_PAGE_SIZE;
+        int positions = (PageCacheRecycler.INT_PAGE_SIZE / 2) / Integer.BYTES;
         List<TestColumn> columns = Stream.of(DataType.IP, DataType.VERSION, DataType.SOURCE, DataType.FLATTENED)
             .map(type -> TestColumn.create("col-" + type.outputType(), type))
             .toList();

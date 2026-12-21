@@ -930,7 +930,7 @@ public class IndicesClusterStateServicePendingAllocationStateTests extends Abstr
     }
 
     public void testLockWaitGivesUpAfterTimeout() {
-        // A zero timeout means the very first retry iteration already exceeds it
+        // A zero timeout means that any failed attempt after the first, once the virtual clock has moved on, exceeds it
         indicesClusterStateService.close();
         indicesClusterStateService = createService(TimeValue.ZERO);
         indicesClusterStateService.start();
@@ -942,8 +942,10 @@ public class IndicesClusterStateServicePendingAllocationStateTests extends Abstr
         applyState(initial);
         assertNull(indicesService.getShardOrNull(shardRouting.shardId()));
         assertTrue(deterministicTaskQueue.hasDeferredTasks());
+        assertFalse("no time has passed, so the timeout is not exceeded by the first failure", isFailureReported(shardRouting));
 
-        // Runs the scheduled retry, advancing the virtual clock to its scheduled time in the process.
+        // The lock is still held when the scheduled retry runs, advancing the virtual clock to its scheduled time in the process.
+        indicesService.failNextCreateShard = new ShardLockObtainFailedException(shardRouting.shardId(), "test lock held");
         deterministicTaskQueue.runAllTasksInTimeOrder();
 
         assertTrue(isFailureReported(shardRouting));

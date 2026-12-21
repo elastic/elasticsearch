@@ -15,6 +15,7 @@ import org.apache.lucene.store.Directory;
 import org.apache.lucene.store.IOContext;
 import org.apache.lucene.store.IndexInput;
 import org.apache.lucene.store.IndexOutput;
+import org.apache.lucene.util.ArrayUtil;
 import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.columnar.FormatVersion;
 import org.elasticsearch.test.ESTestCase;
@@ -458,7 +459,7 @@ public class ChunkedBytesTests extends ESTestCase {
             IndexOutput out = dir.createOutput("chunks.bin", IOContext.DEFAULT);
             IndexOutput nav = dir.createOutput("chunks.nav", IOContext.DEFAULT)
         ) {
-            final ChunkedBytesWriter writer = new ChunkedBytesWriter(codec, ChunkCodec.DEFAULT_COMPRESSION_LEVEL, bounds, out, nav);
+            final ChunkedBytesWriter writer = new ChunkedBytesWriter(codec, bounds, BlockWindows.NONE, out, nav);
             for (int i = 0; i < values.size(); i++) {
                 if (i % perGroup == 0) {
                     // A group is what this stream addresses, so a chunk may only end between two of them.
@@ -783,6 +784,66 @@ public class ChunkedBytesTests extends ESTestCase {
                 }
             }
         }
+    }
+
+    /** A stream that holds no bytes reserves nothing. */
+    public void testBytesToChargeOfAnEmptyStream() throws IOException {
+        for (ChunkCodec codec : codecs()) {
+            assertEquals(0L, bytesToCharge(codec, 1024, List.of()));
+            assertEquals(0L, bytesToCharge(codec, 1024, List.of(new byte[0], new byte[0])));
+        }
+    }
+
+    /** Stored as it is and in one chunk, the whole stream is read into a buffer. */
+    public void testBytesToChargeOfOneIdentityChunkIsTheStream() throws IOException {
+        final List<byte[]> values = List.of(randomByteArrayOfLength(between(1, 400)), randomByteArrayOfLength(between(1, 400)));
+        final long length = values.stream().mapToLong(v -> v.length).sum();
+        assertEquals(allocated(length), bytesToCharge(ChunkCodec.IDENTITY, 1 << 20, values));
+    }
+
+    /**
+     * Stored as it is and in several chunks, only the buffer that puts a span back together is
+     * read into.
+     */
+    public void testBytesToChargeOfSeveralIdentityChunksIsTheSpanBuffer() throws IOException {
+        final List<byte[]> small = List.of(randomByteArrayOfLength(3000), randomByteArrayOfLength(3000));
+        assertEquals(allocated(6000), bytesToCharge(ChunkCodec.IDENTITY, 1024, small));
+
+        final List<byte[]> large = List.of(randomByteArrayOfLength(700_000), randomByteArrayOfLength(700_000));
+        assertEquals(allocated(ChunkedBytesReader.RETAINED_SPAN_BYTES), bytesToCharge(ChunkCodec.IDENTITY, 512 * 1024, large));
+    }
+
+    /** Compressed, a read holds the largest decoded chunk as well as the span buffer. */
+    public void testBytesToChargeOfCompressedChunksAddsTheLargestChunk() throws IOException {
+        final int target = 1024;
+        final List<byte[]> several = List.of(randomByteArrayOfLength(3000), randomByteArrayOfLength(3000));
+        assertEquals(allocated(target) + allocated(6000), bytesToCharge(ChunkCodec.ZSTD, target, several));
+
+        final List<byte[]> one = List.of(randomByteArrayOfLength(300));
+        assertEquals(allocated(300) + allocated(300), bytesToCharge(ChunkCodec.ZSTD, target, one));
+
+        final List<byte[]> large = List.of(randomByteArrayOfLength(700_000), randomByteArrayOfLength(700_000));
+        assertEquals(
+            allocated(512 * 1024) + allocated(ChunkedBytesReader.RETAINED_SPAN_BYTES),
+            bytesToCharge(ChunkCodec.ZSTD, 512 * 1024, large)
+        );
+    }
+
+    private long bytesToCharge(ChunkCodec codec, int target, List<byte[]> values) throws IOException {
+        try (Directory dir = newDirectory()) {
+            final ChunkIndexMetadata index = writeStream(dir, codec, target, values, new long[values.size() + 1]);
+            try (
+                IndexInput in = dir.openInput("chunks.bin", IOContext.DEFAULT);
+                IndexInput nav = dir.openInput("chunks.nav", IOContext.DEFAULT)
+            ) {
+                return index.open(new ColumnInputs(in, null, null, nav)).bytesToCharge();
+            }
+        }
+    }
+
+    /** What a buffer grown to hold {@code bytes} is allocated at, which is a little over them. */
+    private static long allocated(long bytes) {
+        return ArrayUtil.oversize((int) bytes, Byte.BYTES);
     }
 
     /**

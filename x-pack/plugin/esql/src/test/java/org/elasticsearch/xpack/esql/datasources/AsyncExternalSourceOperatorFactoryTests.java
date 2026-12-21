@@ -5844,7 +5844,7 @@ public class AsyncExternalSourceOperatorFactoryTests extends ESTestCase {
             datasetColumn("age", DataType.INTEGER, true)
         );
         List<String> queryProjection = List.of("name", "age", "city");
-        List<String> result = AsyncExternalSourceOperatorFactory.perFileQueryProjection(queryProjection, fileSchema);
+        List<String> result = AsyncExternalSourceOperatorFactory.perFileQueryProjection(queryProjection, fileSchema, List.of(), Map.of());
         assertEquals(List.of("name", "age"), result);
     }
 
@@ -5860,7 +5860,7 @@ public class AsyncExternalSourceOperatorFactoryTests extends ESTestCase {
             datasetColumn("city", DataType.KEYWORD, true)
         );
         List<String> queryProjection = List.of("name", "city");
-        List<String> result = AsyncExternalSourceOperatorFactory.perFileQueryProjection(queryProjection, fileSchema);
+        List<String> result = AsyncExternalSourceOperatorFactory.perFileQueryProjection(queryProjection, fileSchema, List.of(), Map.of());
         assertEquals(List.of("name", "city"), result);
     }
 
@@ -5870,7 +5870,7 @@ public class AsyncExternalSourceOperatorFactoryTests extends ESTestCase {
      */
     public void testPerFileQueryProjectionPassesThroughWhenReadSchemaNull() {
         List<String> queryProjection = List.of("a", "b", "c");
-        assertSame(queryProjection, AsyncExternalSourceOperatorFactory.perFileQueryProjection(queryProjection, null));
+        assertSame(queryProjection, AsyncExternalSourceOperatorFactory.perFileQueryProjection(queryProjection, null, List.of(), Map.of()));
     }
 
     /**
@@ -5884,7 +5884,7 @@ public class AsyncExternalSourceOperatorFactoryTests extends ESTestCase {
             datasetColumn("city", DataType.KEYWORD, true)
         );
         List<String> queryProjection = List.of("name", "age", "city");
-        List<String> result = AsyncExternalSourceOperatorFactory.perFileQueryProjection(queryProjection, fileSchema);
+        List<String> result = AsyncExternalSourceOperatorFactory.perFileQueryProjection(queryProjection, fileSchema, List.of(), Map.of());
         assertEquals(List.of("name", "age", "city"), result);
     }
 

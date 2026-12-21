@@ -17,12 +17,14 @@ import org.apache.lucene.index.IndexableField;
 import org.apache.lucene.store.Directory;
 import org.apache.lucene.tests.index.RandomIndexWriter;
 import org.apache.lucene.util.BytesRef;
+import org.apache.lucene.util.Constants;
 import org.elasticsearch.action.support.replication.ClusterStateCreationUtils;
 import org.elasticsearch.cluster.metadata.IndexNameExpressionResolver;
 import org.elasticsearch.cluster.node.DiscoveryNode;
 import org.elasticsearch.cluster.node.DiscoveryNodeUtils;
 import org.elasticsearch.cluster.project.TestProjectResolvers;
 import org.elasticsearch.cluster.service.ClusterService;
+import org.elasticsearch.common.collect.Iterators;
 import org.elasticsearch.common.settings.ClusterSettings;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.unit.ByteSizeValue;
@@ -37,8 +39,11 @@ import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.operator.DriverContext;
 import org.elasticsearch.compute.operator.Operator;
 import org.elasticsearch.compute.operator.SourceOperator;
+import org.elasticsearch.compute.operator.ThreadCpuTimer;
 import org.elasticsearch.compute.test.AsyncOperatorTestCase;
+import org.elasticsearch.compute.test.CannedSourceOperator;
 import org.elasticsearch.compute.test.NoOpReleasable;
+import org.elasticsearch.compute.test.TestDriverRunner;
 import org.elasticsearch.compute.test.operator.blocksource.SequenceLongBlockSourceOperator;
 import org.elasticsearch.compute.test.operator.blocksource.TupleLongLongBlockSourceOperator;
 import org.elasticsearch.core.IOUtils;
@@ -97,9 +102,11 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Random;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.stream.LongStream;
 
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.greaterThanOrEqualTo;
 import static org.hamcrest.Matchers.matchesPattern;
 import static org.mockito.Mockito.mock;
@@ -358,6 +365,30 @@ public class LookupFromIndexOperatorTests extends AsyncOperatorTestCase {
             String pattern = "^\\w*\\[[\\s\\S]*\\]$";
             assertThat(description, matchesPattern(pattern));
         }
+    }
+
+    /**
+     * The thread CPU time of the lookup driver is billed to the driver of the operator. The context records what the
+     * operator adds, because the CPU time of the real lookup driver cannot be set to a known value. It is thread CPU time
+     * the lookup driver really used, so it is positive.
+     */
+    public void testBillsTheCpuOfTheLookupDriver() {
+        assumeFalse("Windows has bad CPU counters, skip", Constants.WINDOWS);
+        assumeTrue("needs thread CPU time", ThreadCpuTimer.currentNanos() >= 0);
+        BlockFactory blockFactory = blockFactory();
+        AtomicLong remoteCpuNanos = new AtomicLong();
+        DriverContext context = new DriverContext(blockFactory.bigArrays(), blockFactory, null) {
+            @Override
+            public void addRemoteCpuNanos(long cpuNanos) {
+                remoteCpuNanos.addAndGet(cpuNanos);
+                super.addRemoteCpuNanos(cpuNanos);
+            }
+        };
+        List<Page> input = CannedSourceOperator.collectPages(simpleInput(blockFactory, between(1, 100)));
+        List<Page> results = new TestDriverRunner().builder(context).input(input).run(simple().get(context));
+        Releasables.closeExpectNoException(Releasables.wrap(Iterators.map(results.iterator(), page -> page::releaseBlocks)));
+        assertThat(remoteCpuNanos.get(), greaterThan(0L));
+        assertThat("the driver reports it in its CPU time", context.cpuNanos(), greaterThanOrEqualTo(remoteCpuNanos.get()));
     }
 
     @Override

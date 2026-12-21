@@ -2335,6 +2335,7 @@ required_capability: optional_fields_load_all_single_source_column
 required_capability: optional_fields_load_all_subqueries
 required_capability: subquery_in_from_command
 required_capability: optional_fields_warn_non_loadable_punk_combined
+skip_columnar: the dataset sets dynamic:false, which strict columnar ignores, so its unmapped fields become mapped
 SET unmapped_fields="LOAD_ALL"\;
 FROM (FROM k8s-downsampled METADATA _index | WHERE cluster == "qa" AND pod == "three" AND @timestamp == "2024-05-09T23:30:00.000Z"),
      (FROM k8s_unmapped METADATA _index | WHERE cluster == "qa" AND pod == "three" | SORT @timestamp | LIMIT 1)
@@ -2354,6 +2355,7 @@ required_capability: optional_fields_load_all_single_source_column
 required_capability: optional_fields_load_all_subqueries
 required_capability: subquery_in_from_command
 required_capability: optional_fields_warn_non_loadable_punk_combined
+skip_columnar: the dataset sets dynamic:false, which strict columnar ignores, so its unmapped fields become mapped
 SET unmapped_fields="LOAD_ALL"\;
 FROM (FROM k8s-downsampled METADATA _index | WHERE cluster == "qa" AND pod == "three" AND @timestamp == "2024-05-09T23:30:00.000Z"),
      (FROM k8s_unmapped METADATA _index | WHERE cluster == "qa" AND pod == "three" | SORT @timestamp | LIMIT 1)
@@ -2418,6 +2420,7 @@ required_capability: optional_fields_load_all_single_source_column
 required_capability: optional_fields_load_all_subqueries
 required_capability: subquery_in_from_command
 required_capability: optional_fields_warn_non_loadable_punk_combined
+skip_columnar: the dataset sets dynamic:false, which strict columnar ignores, so its unmapped fields become mapped
 SET unmapped_fields="LOAD_ALL"\;
 FROM (FROM k8s-downsampled | KEEP network.eth0.tx), (FROM k8s_unmapped)
 | KEEP cluster
@@ -2609,6 +2612,7 @@ required_capability: optional_fields_load_all_single_source_column
 required_capability: optional_fields_load_all_subqueries
 required_capability: subquery_in_from_command
 required_capability: optional_fields_warn_non_loadable_punk_combined
+skip_columnar: the dataset sets dynamic:false, which strict columnar ignores, so its unmapped fields become mapped
 SET unmapped_fields="LOAD_ALL"\;
 FROM (FROM k8s-downsampled), (FROM k8s_nonexistent | KEEP network.eth0.tx, *)
 | KEEP *eth0.tx

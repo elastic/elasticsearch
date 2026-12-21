@@ -55,6 +55,11 @@ public final class PlainStringColumnReader extends StringColumnReader {
         this.numValues = column.values() == null ? 0 : column.values().numValues();
     }
 
+    @Override
+    public long bytesToCharge() {
+        return values == null ? 0 : values.bytesToCharge();
+    }
+
     /**
      * The ranks the ends of a match can lie in, from the chunks the region does not rule out. The chunks it keeps are
      * one run, the first holds the lower end or sits just before it, and the last holds the upper end.
@@ -78,37 +83,42 @@ public final class PlainStringColumnReader extends StringColumnReader {
         );
     }
 
-    private ColumnIterator presenceWithin(PlainSkipQuery query) throws IOException {
+    /** The reader of the skip region, or null for a column that has none. */
+    private PlainSkipKind.Reader skipReader() throws IOException {
+        return skipper == null ? null : PlainSkipKind.forId(skipper.kind()).newReader(skipper, numValues, skipIndex);
+    }
+
+    /** Whether the skip region proves that no value matches, which spares a window over the column. */
+    private static boolean rulesOut(PlainSkipKind.Reader bounds, PlainSkipQuery query) throws IOException {
+        return bounds != null && bounds.nextCandidate(0, query) >= bounds.entryCount();
+    }
+
+    private ColumnIterator presenceWithin(PlainSkipKind.Reader bounds, PlainSkipQuery query) throws IOException {
         final ColumnIterator presence = iterator();
-        if (skipper == null) {
+        if (bounds == null || bounds.mayExclude(query) == false) {
             return presence;
         }
-        return new PlainRangePresence(
-            presence,
-            PlainSkipKind.forId(skipper.kind()).newReader(skipper, numValues, skipIndex),
-            query,
-            new PlainRangePresence.Slots() {
-                @Override
-                public long firstAddress(int rank) throws IOException {
-                    return firstValueAddress(rank);
-                }
-
-                @Override
-                public long count(int rank) throws IOException {
-                    return valueCount(rank);
-                }
-
-                @Override
-                public boolean oneSlotADocument() {
-                    return hasValueAddresses() == false;
-                }
-
-                @Override
-                public boolean everySlotHoldsAValue() {
-                    return hasNullSlots == false;
-                }
+        return new PlainRangePresence(presence, bounds, query, new PlainRangePresence.Slots() {
+            @Override
+            public long firstAddress(int rank) throws IOException {
+                return firstValueAddress(rank);
             }
-        );
+
+            @Override
+            public long count(int rank) throws IOException {
+                return valueCount(rank);
+            }
+
+            @Override
+            public boolean oneSlotADocument() {
+                return hasValueAddresses() == false;
+            }
+
+            @Override
+            public boolean everySlotHoldsAValue() {
+                return hasNullSlots == false;
+            }
+        });
     }
 
     /** See {@link PlainValues.Reader#prefetch}. */
@@ -123,6 +133,18 @@ public final class PlainStringColumnReader extends StringColumnReader {
     @Override
     public int byteLengthAt(long valueAddress) throws IOException {
         return values.length(valueAddress);
+    }
+
+    /** Reads a page's lengths a block of stored lengths at a time; see {@link PlainValues.Reader#lengthsAt}. */
+    @Override
+    protected void byteLengthsOfPageRanks(int count, int[] counts, int[] lengths) throws IOException {
+        assert pageable() : "a rank is a value address only in a pageable column";
+        for (int i = 0; i < count; i++) {
+            counts[i] = pageRanks[i] == ColumnIterator.NO_RANK ? 0 : 1;
+        }
+        if (values != null) {
+            values.lengthsAt(pageRanks, count, lengths);
+        }
     }
 
     /** Whether the slot at {@code valueAddress} is null, which its stored length says. */
@@ -218,9 +240,12 @@ public final class PlainStringColumnReader extends StringColumnReader {
     protected DocIdSetIterator unorderedMatches(BytesRef prefix, BytesRef exact) throws IOException {
         final BytesRef target = exact != null ? exact : prefix;
         final SlotWindow window = lengthWindow(target.length, exact != null ? target.length : Integer.MAX_VALUE);
-        final ColumnIterator presence = exact != null
-            ? presenceWithin(PlainSkipQuery.range(exact, true, exact, true))
-            : presenceWithin(PlainSkipQuery.prefix(prefix));
+        final PlainSkipQuery query = exact != null ? PlainSkipQuery.term(exact) : PlainSkipQuery.prefix(prefix);
+        final PlainSkipKind.Reader bounds = skipReader();
+        if (rulesOut(bounds, query)) {
+            return DocIdSetIterator.empty();
+        }
+        final ColumnIterator presence = presenceWithin(bounds, query);
         final PlainRangePresence region = presence instanceof PlainRangePresence kept ? kept : null;
         final Slots candidates = slotsHeld(window, presence);
         final boolean settled = target.length == 0;
@@ -310,7 +335,7 @@ public final class PlainStringColumnReader extends StringColumnReader {
     @Override
     protected DocIdSetIterator unorderedRangeMatches(BytesRef lower, boolean includeLower, BytesRef upper, boolean includeUpper)
         throws IOException {
-        final ColumnIterator presence = presenceWithin(PlainSkipQuery.range(lower, includeLower, upper, includeUpper));
+        final ColumnIterator presence = presenceWithin(skipReader(), PlainSkipQuery.range(lower, includeLower, upper, includeUpper));
         final PlainRangePresence region = presence instanceof PlainRangePresence kept ? kept : null;
         final LastSeen lastSeen = new LastSeen();
         return TwoPhaseIterator.asDocIdSetIterator(new TwoPhaseIterator(presence) {
@@ -364,7 +389,12 @@ public final class PlainStringColumnReader extends StringColumnReader {
 
     @Override
     protected DocIdSetIterator unorderedAnyOfMatches(NavigableSet<BytesRef> terms, Set<BytesRef> membership) throws IOException {
-        final ColumnIterator presence = iterator();
+        final PlainSkipQuery query = PlainSkipQuery.anyOf(terms);
+        final PlainSkipKind.Reader bounds = skipReader();
+        if (rulesOut(bounds, query)) {
+            return DocIdSetIterator.empty();
+        }
+        final ColumnIterator presence = presenceWithin(bounds, query);
         final LastSeen lastSeen = new LastSeen();
         return TwoPhaseIterator.asDocIdSetIterator(new TwoPhaseIterator(presence) {
             @Override

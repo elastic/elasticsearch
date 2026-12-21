@@ -17,6 +17,7 @@ import org.apache.lucene.store.IOContext;
 import org.apache.lucene.store.IndexOutput;
 import org.elasticsearch.columnar.FormatVersion;
 import org.elasticsearch.columnar.substrate.BlockBytesCodec;
+import org.elasticsearch.columnar.substrate.ColumnInputs;
 import org.elasticsearch.columnar.substrate.ColumnIterator;
 import org.elasticsearch.columnar.substrate.ColumnIteratorMetadata;
 import org.elasticsearch.columnar.substrate.ColumnTestFiles;
@@ -192,6 +193,7 @@ public class NumericColumnTests extends ESTestCase {
             0L,
             0L,
             0L,
+            0L,
             new byte[0],
             0L,
             0L,
@@ -272,4 +274,106 @@ public class NumericColumnTests extends ESTestCase {
         }
     }
 
+    /**
+     * A column with values reserves a block of them and the bytes a block is decoded from; one
+     * with none reserves nothing.
+     */
+    public void testBytesToChargeIsTwoBlocksOfLongsAndNothingForAnEmptyColumn() throws IOException {
+        for (boolean multiValued : new boolean[] { false, true }) {
+            final int blockSize = randomValidBlockSize();
+            withWrittenColumn(blockSize, multiValued, (read, inputs) -> {
+                assertEquals(2L * blockSize * Long.BYTES, new NumericColumnReader(read, inputs).bytesToCharge());
+                final NumericColumnMetadata empty = NumericColumnMetadata.empty(read.iterator(), BlockBytesCodec.IDENTITY_ID);
+                assertEquals(0L, new NumericColumnReader(empty, inputs).bytesToCharge());
+            });
+        }
+    }
+
+    /**
+     * Opening a reader builds neither the decoder nor its buffer, so a query that opens one for
+     * every clause of a disjunction holds nothing until it reads. A column that names a stage this
+     * build does not know fails on the first read, not on open.
+     */
+    public void testTheDecoderIsBuiltOnTheFirstRead() throws IOException {
+        final int blockSize = randomValidBlockSize();
+        withWrittenColumn(blockSize, randomBoolean(), (read, inputs) -> {
+            final byte unknownTerminal = (byte) 0x7f;
+            final NumericColumnMetadata unreadable = new NumericColumnMetadata(
+                read.iterator(),
+                read.numDocsWithField(),
+                read.numValues(),
+                read.blockSize(),
+                read.blockBytesCodecId(),
+                unknownTerminal,
+                read.transformIds(),
+                read.valuesOffset(),
+                read.valuesLength(),
+                read.blockOffsetsDataOffset(),
+                read.blockOffsetsDataLength(),
+                read.blockOffsetsMeta(),
+                read.valueAddressesDataOffset(),
+                read.valueAddressesDataLength(),
+                read.valueAddressesMeta(),
+                read.skipper()
+            );
+            final NumericColumnReader reader = new NumericColumnReader(unreadable, inputs);
+            assertEquals(2L * blockSize * Long.BYTES, reader.bytesToCharge());
+            expectThrows(IllegalArgumentException.class, () -> reader.block(0));
+        });
+    }
+
+    private void withWrittenColumn(
+        int blockSize,
+        boolean multiValued,
+        CheckedBiConsumer<NumericColumnMetadata, ColumnInputs, IOException> check
+    ) throws IOException {
+        final int maxDoc = between(1, 3 * blockSize);
+        final long[][] docValues = new long[maxDoc][];
+        long numValues = 0;
+        for (int d = 0; d < maxDoc; d++) {
+            docValues[d] = new long[multiValued ? between(1, 4) : 1];
+            for (int i = 0; i < docValues[d].length; i++) {
+                docValues[d][i] = randomLong();
+            }
+            numValues += docValues[d].length;
+        }
+        final byte[] segmentId = new byte[16];
+        random().nextBytes(segmentId);
+        try (Directory dir = newDirectory()) {
+            final NumericColumnMetadata written;
+            try (
+                ColumnTestFiles.Outputs out = ColumnTestFiles.create(dir, "num", segmentId);
+                IndexOutput skip = dir.createOutput("num.cns", IOContext.DEFAULT)
+            ) {
+                ColumnarCodecUtil.writeHeader(skip, "ColumNARSkipIndex", FormatVersion.CURRENT, segmentId, "");
+                written = NumericColumnWriter.write(
+                    maxDoc,
+                    maxDoc,
+                    numValues,
+                    true,
+                    () -> multiValuedCursor(docValues),
+                    NumericPipeline.defaultPipeline(blockSize),
+                    BlockBytesCodec.forId(BlockBytesCodec.IDENTITY_ID),
+                    SkipIndexCodec.forId(SkipIndexCodec.MULTI_LEVEL_ID),
+                    out.outputs(),
+                    skip
+                );
+                ColumnarCodecUtil.writeFooter(skip);
+            }
+            try (IndexOutput meta = dir.createOutput("num.cnm", IOContext.DEFAULT)) {
+                ColumnarCodecUtil.writeHeader(meta, "ColumNARMeta", FormatVersion.CURRENT, segmentId, "");
+                written.writeTo(meta, FormatVersion.CURRENT);
+                ColumnarCodecUtil.writeFooter(meta);
+            }
+            final NumericColumnMetadata read = readNumericMeta(dir, "num.cnm", segmentId, maxDoc);
+            try (ColumnTestFiles.Inputs data = ColumnTestFiles.open(dir, "num", segmentId)) {
+                check.accept(read, data.inputs());
+            }
+        }
+    }
+
+    @FunctionalInterface
+    private interface CheckedBiConsumer<A, B, E extends Exception> {
+        void accept(A a, B b) throws E;
+    }
 }

@@ -8,6 +8,7 @@
 package org.elasticsearch.compute.operator.topn;
 
 import org.apache.lucene.util.BytesRef;
+import org.apache.lucene.util.NumericUtils;
 import org.elasticsearch.compute.data.Block;
 import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.BytesRefBlock;
@@ -335,6 +336,196 @@ public class SharedMinCompetitiveTests extends ComputeTestCase {
     private KeyExtractor longExtractor(Block block) {
         TopNOperator.SortOrder so = longSortOrder();
         return KeyExtractor.extractorFor(ElementType.LONG, TopNEncoder.DEFAULT_SORTABLE, so.asc(), so.nul(), so.nonNul(), block);
+    }
+
+    public void testMultiKeyLeadingKeyDecodesBytesRefAndLong() {
+        BlockFactory bf = blockFactory();
+        for (boolean asc : new boolean[] { true, false }) {
+            for (boolean nullsFirst : new boolean[] { true, false }) {
+                SharedMinCompetitive.KeyConfig key0 = new SharedMinCompetitive.KeyConfig(
+                    ElementType.BYTES_REF,
+                    TopNEncoder.UTF8,
+                    asc,
+                    nullsFirst
+                );
+                SharedMinCompetitive.KeyConfig key1 = new SharedMinCompetitive.KeyConfig(
+                    ElementType.LONG,
+                    TopNEncoder.DEFAULT_SORTABLE,
+                    !asc,
+                    !nullsFirst
+                );
+                try (SharedMinCompetitive channel = new SharedMinCompetitive.Supplier(bf.breaker(), List.of(key0, key1)).get()) {
+                    assertThat(channel.minCompetitiveValue(), nullValue());
+                    try (
+                        BytesRefBlock b0 = bf.newConstantBytesRefBlockWith(new BytesRef("beta"), 1);
+                        LongBlock b1 = bf.newConstantLongBlockWith(42L, 1);
+                        BreakingBytesRefBuilder buf = new BreakingBytesRefBuilder(bf.breaker(), "mk")
+                    ) {
+                        TopNOperator.SortOrder so0 = new TopNOperator.SortOrder(0, asc, nullsFirst);
+                        TopNOperator.SortOrder so1 = new TopNOperator.SortOrder(1, !asc, !nullsFirst);
+                        KeyExtractor ex0 = KeyExtractor.extractorFor(
+                            ElementType.BYTES_REF,
+                            TopNEncoder.UTF8,
+                            asc,
+                            so0.nul(),
+                            so0.nonNul(),
+                            b0
+                        );
+                        KeyExtractor ex1 = KeyExtractor.extractorFor(
+                            ElementType.LONG,
+                            TopNEncoder.DEFAULT_SORTABLE,
+                            !asc,
+                            so1.nul(),
+                            so1.nonNul(),
+                            b1
+                        );
+                        ex0.writeKey(buf, 0);
+                        ex1.writeKey(buf, 0);
+                        channel.offer(buf.bytesRefView());
+                    }
+                    assertThat(channel.minCompetitiveValue(), equalTo(new BytesRef("beta")));
+                }
+            }
+        }
+    }
+
+    public void testMinCompetitiveLongDecodesAllSupportedNumericTypes() {
+        BlockFactory bf = blockFactory();
+        for (boolean asc : new boolean[] { true, false }) {
+            for (boolean nullsFirst : new boolean[] { true, false }) {
+                // LONG (with secondary key to prove multi-key leading-key decode)
+                SharedMinCompetitive.KeyConfig longKey0 = new SharedMinCompetitive.KeyConfig(
+                    ElementType.LONG,
+                    TopNEncoder.DEFAULT_SORTABLE,
+                    asc,
+                    nullsFirst
+                );
+                SharedMinCompetitive.KeyConfig tieKey1 = new SharedMinCompetitive.KeyConfig(
+                    ElementType.INT,
+                    TopNEncoder.DEFAULT_SORTABLE,
+                    !asc,
+                    false
+                );
+                try (SharedMinCompetitive channel = new SharedMinCompetitive.Supplier(bf.breaker(), List.of(longKey0, tieKey1)).get()) {
+                    assertThat(channel.minCompetitiveLong(), nullValue());
+                    offerTwoKeys(
+                        bf,
+                        channel,
+                        longKey0,
+                        bf.newConstantLongBlockWith(-123_456_789L, 1),
+                        tieKey1,
+                        bf.newConstantIntBlockWith(7, 1)
+                    );
+                    assertThat(channel.minCompetitiveLong(), equalTo(-123_456_789L));
+                    // Tighter offer invalidates cache
+                    long tighter = asc ? -500_000_000L : 999_999L;
+                    offerTwoKeys(bf, channel, longKey0, bf.newConstantLongBlockWith(tighter, 1), tieKey1, bf.newConstantIntBlockWith(1, 1));
+                    assertThat(channel.minCompetitiveLong(), equalTo(tighter));
+                }
+
+                // INT
+                SharedMinCompetitive.KeyConfig intKey = new SharedMinCompetitive.KeyConfig(
+                    ElementType.INT,
+                    TopNEncoder.DEFAULT_SORTABLE,
+                    asc,
+                    nullsFirst
+                );
+                try (SharedMinCompetitive channel = new SharedMinCompetitive.Supplier(bf.breaker(), List.of(intKey)).get()) {
+                    offerSingleKey(bf, channel, intKey, bf.newConstantIntBlockWith(-42, 1));
+                    assertThat(channel.minCompetitiveLong(), equalTo(-42L));
+                }
+
+                // DOUBLE (normal & NaN)
+                SharedMinCompetitive.KeyConfig doubleKey = new SharedMinCompetitive.KeyConfig(
+                    ElementType.DOUBLE,
+                    TopNEncoder.DEFAULT_SORTABLE,
+                    asc,
+                    nullsFirst
+                );
+                try (SharedMinCompetitive channel = new SharedMinCompetitive.Supplier(bf.breaker(), List.of(doubleKey)).get()) {
+                    offerSingleKey(bf, channel, doubleKey, bf.newConstantDoubleBlockWith(-3.5d, 1));
+                    assertThat(channel.minCompetitiveLong(), equalTo(NumericUtils.doubleToSortableLong(-3.5d)));
+                }
+                try (SharedMinCompetitive channel = new SharedMinCompetitive.Supplier(bf.breaker(), List.of(doubleKey)).get()) {
+                    offerSingleKey(bf, channel, doubleKey, bf.newConstantDoubleBlockWith(Double.NaN, 1));
+                    assertThat(channel.minCompetitiveLong(), nullValue());
+                }
+
+                // BOOLEAN
+                SharedMinCompetitive.KeyConfig boolKey = new SharedMinCompetitive.KeyConfig(
+                    ElementType.BOOLEAN,
+                    TopNEncoder.DEFAULT_SORTABLE,
+                    asc,
+                    nullsFirst
+                );
+                try (SharedMinCompetitive channel = new SharedMinCompetitive.Supplier(bf.breaker(), List.of(boolKey)).get()) {
+                    offerSingleKey(bf, channel, boolKey, bf.newConstantBooleanBlockWith(true, 1));
+                    assertThat(channel.minCompetitiveLong(), equalTo(1L));
+                }
+
+                // Null leading key returns null even with non-null secondary key
+                try (SharedMinCompetitive channel = new SharedMinCompetitive.Supplier(bf.breaker(), List.of(longKey0, tieKey1)).get()) {
+                    offerTwoKeys(bf, channel, longKey0, bf.newConstantNullBlock(1), tieKey1, bf.newConstantIntBlockWith(10, 1));
+                    assertThat(channel.minCompetitiveLong(), nullValue());
+                }
+            }
+        }
+        // Non-numeric key returns null from minCompetitiveLong()
+        try (SharedMinCompetitive channel = bytesRefMinCompetitive(true, false)) {
+            offerBytesRef(bf, channel, true, false, "abc");
+            assertThat(channel.minCompetitiveLong(), nullValue());
+        }
+    }
+
+    public void testOfferOpaqueShortBytesDoesNotDecodeOnOffer() {
+        BlockFactory bf = blockFactory();
+        SharedMinCompetitive.KeyConfig longKey = new SharedMinCompetitive.KeyConfig(
+            ElementType.LONG,
+            TopNEncoder.DEFAULT_SORTABLE,
+            false,
+            false
+        );
+        // Callers such as SharedSortBound use SharedMinCompetitive as an opaque byte bound and may
+        // offer short synthetic slices without ever calling minCompetitiveLong().
+        try (SharedMinCompetitive channel = new SharedMinCompetitive.Supplier(bf.breaker(), List.of(longKey)).get()) {
+            assertTrue(channel.offer(new BytesRef(new byte[] { 1, 2, 3 })));
+            assertThat(channel.generation(), equalTo(1L));
+        }
+    }
+
+    private static void offerSingleKey(BlockFactory bf, SharedMinCompetitive channel, SharedMinCompetitive.KeyConfig config, Block block) {
+        try (block; BreakingBytesRefBuilder b = new BreakingBytesRefBuilder(bf.breaker(), "work")) {
+            TopNOperator.SortOrder so = new TopNOperator.SortOrder(0, config.asc(), config.nullsFirst());
+            KeyExtractor extractor = KeyExtractor.extractorFor(
+                config.elementType(),
+                config.encoder(),
+                config.asc(),
+                so.nul(),
+                so.nonNul(),
+                block
+            );
+            extractor.writeKey(b, 0);
+            channel.offer(b.bytesRefView());
+        }
+    }
+
+    private static void offerTwoKeys(
+        BlockFactory bf,
+        SharedMinCompetitive channel,
+        SharedMinCompetitive.KeyConfig key0,
+        Block block0,
+        SharedMinCompetitive.KeyConfig key1,
+        Block block1
+    ) {
+        try (block0; block1; BreakingBytesRefBuilder b = new BreakingBytesRefBuilder(bf.breaker(), "work")) {
+            TopNOperator.SortOrder so0 = new TopNOperator.SortOrder(0, key0.asc(), key0.nullsFirst());
+            TopNOperator.SortOrder so1 = new TopNOperator.SortOrder(1, key1.asc(), key1.nullsFirst());
+            KeyExtractor ex0 = KeyExtractor.extractorFor(key0.elementType(), key0.encoder(), key0.asc(), so0.nul(), so0.nonNul(), block0);
+            KeyExtractor ex1 = KeyExtractor.extractorFor(key1.elementType(), key1.encoder(), key1.asc(), so1.nul(), so1.nonNul(), block1);
+            ex0.writeKey(b, 0);
+            ex1.writeKey(b, 0);
+            channel.offer(b.bytesRefView());
+        }
     }
 
     private TopNOperator.SortOrder longSortOrder() {

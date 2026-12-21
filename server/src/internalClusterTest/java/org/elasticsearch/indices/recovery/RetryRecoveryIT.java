@@ -19,8 +19,13 @@ import org.elasticsearch.action.admin.cluster.reroute.ClusterRerouteUtils;
 import org.elasticsearch.action.admin.cluster.snapshots.restore.RestoreSnapshotResponse;
 import org.elasticsearch.action.admin.indices.ResizeIndexTestUtils;
 import org.elasticsearch.action.admin.indices.shrink.ResizeType;
+import org.elasticsearch.action.support.ActiveShardCount;
 import org.elasticsearch.action.support.PlainActionFuture;
+import org.elasticsearch.cluster.routing.ShardRouting;
+import org.elasticsearch.cluster.routing.ShardRoutingState;
+import org.elasticsearch.cluster.routing.UnassignedInfo;
 import org.elasticsearch.cluster.routing.allocation.command.AllocateStalePrimaryAllocationCommand;
+import org.elasticsearch.cluster.routing.allocation.decider.MaxRetryAllocationDecider;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.index.IndexModule;
 import org.elasticsearch.index.IndexSettings;
@@ -29,6 +34,9 @@ import org.elasticsearch.index.shard.IndexShard;
 import org.elasticsearch.index.shard.ShardId;
 import org.elasticsearch.indices.IndicesService;
 import org.elasticsearch.indices.cluster.IndicesClusterStateService;
+import org.elasticsearch.indices.cluster.IndicesClusterStateService.PendingAllocationState.AwaitingRecoveryRetry;
+import org.elasticsearch.indices.cluster.IndicesClusterStateService.PendingAllocationState.FailureReported;
+import org.elasticsearch.indices.cluster.IndicesClusterStateService.PendingAllocationState.InFlight;
 import org.elasticsearch.plugins.Plugin;
 import org.elasticsearch.rest.RestStatus;
 import org.elasticsearch.test.ESIntegTestCase;
@@ -46,6 +54,7 @@ import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Predicate;
 
 import static org.elasticsearch.cluster.action.shard.ShardStateAction.SHARD_FAILED_ACTION_NAME;
 import static org.elasticsearch.indices.recovery.RetryRecoveryIT.FailureTarget.AFTER_INDEX_SHARD_RECOVERY;
@@ -103,7 +112,7 @@ public class RetryRecoveryIT extends AbstractIndexRecoveryIntegTestCase {
     protected Settings nodeSettings(int nodeOrdinal, Settings otherSettings) {
         return Settings.builder()
             .put(super.nodeSettings(nodeOrdinal, otherSettings))
-            .put(IndicesClusterStateService.INDICES_RECOVERY_LOCAL_RETRY_SETTING.getKey(), true)
+            .put(IndicesClusterStateService.INDICES_RECOVERY_LOCAL_RETRY_ENABLED_SETTING.getKey(), true)
             .build();
     }
 
@@ -131,6 +140,65 @@ public class RetryRecoveryIT extends AbstractIndexRecoveryIntegTestCase {
         } finally {
             transportService.clearAllRules();
         }
+    }
+
+    public void testRecoveryFromEmptyStoreSucceedsWhenFailuresEqualRetryLimit() {
+        String node = internalCluster().startNode();
+        String indexName = randomIndexName();
+        final int maxAttempts = randomIntBetween(2, 4);
+        updateClusterSettings(
+            Settings.builder().put(IndicesClusterStateService.INDICES_RECOVERY_LOCAL_RETRY_MAX_ATTEMPTS_SETTING.getKey(), maxAttempts)
+        );
+
+        MockTransportService transportService = MockTransportService.getInstance(node);
+        try {
+            failTestIfReceiveShardFailure(transportService);
+
+            // Arm a number of failures one fewer than the configured number of attempts. The final attempt should succeed.
+            armRandomFailures(maxAttempts - 1);
+
+            createIndex(indexName, indexSettings(1, 0).build());
+
+            ensureGreen(indexName);
+            assertLocalRetries(indexName, maxAttempts - 1);
+        } finally {
+            transportService.clearAllRules();
+        }
+    }
+
+    public void testRecoveryFromEmptyStoreFailsWhenFailuresExceedRetryLimit() throws Exception {
+        internalCluster().startNode();
+        String indexName = randomIndexName();
+        final int maxAttempts = randomIntBetween(2, 4);
+        updateClusterSettings(
+            Settings.builder().put(IndicesClusterStateService.INDICES_RECOVERY_LOCAL_RETRY_MAX_ATTEMPTS_SETTING.getKey(), maxAttempts)
+        );
+
+        // Arm a number of failures equal to the configured number of attempts. After the final failure, we have exhausted the allowed
+        // attempts, and we report a shard failure back to the master.
+        armRandomFailures(maxAttempts);
+
+        prepareCreate(
+            indexName,
+            // Only allow a single allocation attempt, with no master-side retries
+            // (despite the name, this setting limits attempts, not retries):
+            indexSettings(1, 0).put(MaxRetryAllocationDecider.SETTING_ALLOCATION_MAX_RETRY.getKey(), 1)
+        )
+            // The primary never becomes active, so don't wait for it:
+            .setWaitForActiveShards(ActiveShardCount.NONE)
+            .get();
+
+        assertBusy(() -> {
+            final ShardRouting primary = clusterAdmin().prepareState(TEST_REQUEST_TIMEOUT)
+                .get()
+                .getState()
+                .routingTable()
+                .index(indexName)
+                .shard(0)
+                .primaryShard();
+            assertThat(primary.state(), equalTo(ShardRoutingState.UNASSIGNED));
+            assertThat(primary.unassignedInfo().reason(), equalTo(UnassignedInfo.Reason.ALLOCATION_FAILED));
+        });
     }
 
     public void testRetryOnFailureOnRecoveryFromExistingStore() {
@@ -253,7 +321,7 @@ public class RetryRecoveryIT extends AbstractIndexRecoveryIntegTestCase {
             PlainActionFuture<Void> closed = new PlainActionFuture<>();
             internalCluster().getInstance(IndicesService.class, node)
                 .indexServiceSafe(resolveIndex(indexName))
-                .removeShard(0, "test", internalCluster().getInstance(ThreadPool.class, node).generic(), closed);
+                .removeShard(0, "test", internalCluster().getInstance(ThreadPool.class, node).generic(), () -> closed.onResponse(null));
 
             // Recovery must ABORT on CLOSED shard, without retrying
             ShardId shardId = new ShardId(resolveIndex(indexName), 0);
@@ -262,7 +330,7 @@ public class RetryRecoveryIT extends AbstractIndexRecoveryIntegTestCase {
                 safeAwait(barrier);
                 safeGet(closed);
                 try {
-                    assertBusy(() -> assertFalse(indicesClusterStateService.hasPendingAllocationState(shardId)));
+                    assertBusy(() -> assertFalse(indicesClusterStateService.hasAllocationState(shardId, recoveryNotConcluded())));
                 } catch (Exception e) {
                     throw new AssertionError(e);
                 }
@@ -312,7 +380,7 @@ public class RetryRecoveryIT extends AbstractIndexRecoveryIntegTestCase {
             PlainActionFuture<Void> closed = new PlainActionFuture<>();
             internalCluster().getInstance(IndicesService.class, node)
                 .indexServiceSafe(resolveIndex(indexName))
-                .removeShard(0, "test", internalCluster().getInstance(ThreadPool.class, node).generic(), closed);
+                .removeShard(0, "test", internalCluster().getInstance(ThreadPool.class, node).generic(), () -> closed.onResponse(null));
 
             // Recovery must ABORT on CLOSED shard, without retrying
             ShardId shardId = new ShardId(resolveIndex(indexName), 0);
@@ -321,7 +389,7 @@ public class RetryRecoveryIT extends AbstractIndexRecoveryIntegTestCase {
                 safeAwait(barrier);
                 safeGet(closed);
                 try {
-                    assertBusy(() -> assertFalse(indicesClusterStateService.hasPendingAllocationState(shardId)));
+                    assertBusy(() -> assertFalse(indicesClusterStateService.hasAllocationState(shardId, recoveryNotConcluded())));
                 } catch (Exception e) {
                     throw new AssertionError(e);
                 }
@@ -376,7 +444,7 @@ public class RetryRecoveryIT extends AbstractIndexRecoveryIntegTestCase {
             PlainActionFuture<Void> closed = new PlainActionFuture<>();
             internalCluster().getInstance(IndicesService.class, node)
                 .indexServiceSafe(resolveIndex(targetIndexName))
-                .removeShard(0, "test", internalCluster().getInstance(ThreadPool.class, node).generic(), closed);
+                .removeShard(0, "test", internalCluster().getInstance(ThreadPool.class, node).generic(), () -> closed.onResponse(null));
 
             // Recovery must ABORT on CLOSED shard, without retrying
             ShardId shardId = new ShardId(resolveIndex(targetIndexName), 0);
@@ -385,7 +453,7 @@ public class RetryRecoveryIT extends AbstractIndexRecoveryIntegTestCase {
                 safeAwait(barrier);
                 safeGet(closed);
                 try {
-                    assertBusy(() -> assertFalse(indicesClusterStateService.hasPendingAllocationState(shardId)));
+                    assertBusy(() -> assertFalse(indicesClusterStateService.hasAllocationState(shardId, recoveryNotConcluded())));
                 } catch (Exception e) {
                     throw new AssertionError(e);
                 }
@@ -446,7 +514,7 @@ public class RetryRecoveryIT extends AbstractIndexRecoveryIntegTestCase {
             PlainActionFuture<Void> closed = new PlainActionFuture<>();
             internalCluster().getInstance(IndicesService.class, node)
                 .indexServiceSafe(resolveIndex(indexName))
-                .removeShard(0, "test", internalCluster().getInstance(ThreadPool.class, node).generic(), closed);
+                .removeShard(0, "test", internalCluster().getInstance(ThreadPool.class, node).generic(), () -> closed.onResponse(null));
 
             // Recovery must ABORT on CLOSED shard, without retrying
             ShardId shardId = new ShardId(resolveIndex(indexName), 0);
@@ -455,7 +523,7 @@ public class RetryRecoveryIT extends AbstractIndexRecoveryIntegTestCase {
                 safeAwait(barrier);
                 safeGet(closed);
                 try {
-                    assertBusy(() -> assertFalse(indicesClusterStateService.hasPendingAllocationState(shardId)));
+                    assertBusy(() -> assertFalse(indicesClusterStateService.hasAllocationState(shardId, recoveryNotConcluded())));
                 } catch (Exception e) {
                     throw new AssertionError(e);
                 }
@@ -477,6 +545,10 @@ public class RetryRecoveryIT extends AbstractIndexRecoveryIntegTestCase {
         } finally {
             transportService.clearAllRules();
         }
+    }
+
+    private static Predicate<IndicesClusterStateService.PendingAllocationState> recoveryNotConcluded() {
+        return ticket -> ticket instanceof AwaitingRecoveryRetry || ticket instanceof FailureReported || ticket instanceof InFlight;
     }
 
     public void testRetryOnExceptionFromTempWriterDuringCreateEmptyFromEmptyStore() {

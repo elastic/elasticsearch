@@ -9,7 +9,6 @@ package org.elasticsearch.xpack.esql.parser;
 
 import org.elasticsearch.common.logging.LoggerMessageFormat;
 import org.elasticsearch.index.IndexMode;
-import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
 import org.elasticsearch.xpack.esql.core.expression.Alias;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Literal;
@@ -30,7 +29,6 @@ import org.elasticsearch.xpack.esql.plan.logical.Subquery;
 import org.elasticsearch.xpack.esql.plan.logical.TimeSeriesAggregate;
 import org.elasticsearch.xpack.esql.plan.logical.UnionAll;
 import org.elasticsearch.xpack.esql.plan.logical.UnresolvedRelation;
-import org.junit.Before;
 
 import java.util.List;
 
@@ -47,23 +45,6 @@ import static org.hamcrest.Matchers.containsString;
  */
 public class SubqueryWithTSCommandTests extends AbstractStatementParserTests {
 
-    @Before
-    public void checkSubqueryWithTSCommand() {
-        assumeTrue("Requires subquery with TS as source command support", EsqlCapabilities.Cap.SUBQUERY_WITH_TS.isEnabled());
-    }
-
-    private static void requireSubqueryInFromCommand() {
-        assumeTrue("Requires subquery in FROM command support", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
-    }
-
-    private static void requireWhereInSubquery() {
-        assumeTrue("Requires WHERE IN subquery support", EsqlCapabilities.Cap.WHERE_IN_SUBQUERY.isEnabled());
-    }
-
-    private static void requireSubqueryWithRow() {
-        assumeTrue("Requires subquery with ROW as source command support", EsqlCapabilities.Cap.SUBQUERY_WITH_ROW.isEnabled());
-    }
-
     // subquery in the from command
 
     /**
@@ -75,7 +56,6 @@ public class SubqueryWithTSCommandTests extends AbstractStatementParserTests {
      *   \_UnresolvedRelation[, TIME_SERIES]
      */
     public void testIndexPatternWithTSSubquery() {
-        requireSubqueryInFromCommand();
         var mainQueryIndexPattern = randomIndexPatterns();
         var tsSubqueryIndexPattern = randomIndexPatterns();
         String query = LoggerMessageFormat.format(null, """
@@ -107,7 +87,6 @@ public class SubqueryWithTSCommandTests extends AbstractStatementParserTests {
      *     \_UnresolvedRelation[]
      */
     public void testIndexPatternWithTSAndFromSubqueries() {
-        requireSubqueryInFromCommand();
         var mainQueryIndexPattern = randomIndexPatterns();
         var fromSubqueryIndexPattern = randomIndexPatterns();
         var tsSubqueryIndexPattern = randomIndexPatterns();
@@ -145,7 +124,6 @@ public class SubqueryWithTSCommandTests extends AbstractStatementParserTests {
      *         \_UnresolvedRelation[, TIME_SERIES]
      */
     public void testTSSubqueryWithProcessingCommandsInSubquery() {
-        requireSubqueryInFromCommand();
         var mainQueryIndexPattern = randomIndexPatterns();
         var tsSubqueryIndexPattern = randomIndexPatterns();
         String query = LoggerMessageFormat.format(null, """
@@ -180,7 +158,6 @@ public class SubqueryWithTSCommandTests extends AbstractStatementParserTests {
      *       \_UnresolvedRelation[, TIME_SERIES]
      */
     public void testTSSubqueryWithProcessingCommandsInMainQuery() {
-        requireSubqueryInFromCommand();
         var mainQueryIndexPattern = randomIndexPatterns();
         var tsSubqueryIndexPattern = randomIndexPatterns();
         String query = LoggerMessageFormat.format(null, """
@@ -214,7 +191,6 @@ public class SubqueryWithTSCommandTests extends AbstractStatementParserTests {
      *         \_UnresolvedRelation[, TIME_SERIES]
      */
     public void testTSSubqueryWithProcessingCommandsInSubqueryAndMainQuery() {
-        requireSubqueryInFromCommand();
         var mainQueryIndexPattern = randomIndexPatterns();
         var tsSubqueryIndexPattern = randomIndexPatterns();
         String query = LoggerMessageFormat.format(null, """
@@ -246,7 +222,6 @@ public class SubqueryWithTSCommandTests extends AbstractStatementParserTests {
      * \_UnresolvedRelation[, TIME_SERIES]
      */
     public void testTSSubqueryOnly() {
-        requireSubqueryInFromCommand();
         var tsSubqueryIndexPattern = randomIndexPatterns();
         String query = LoggerMessageFormat.format(null, """
             FROM (TS {} | WHERE x > 5)
@@ -275,7 +250,6 @@ public class SubqueryWithTSCommandTests extends AbstractStatementParserTests {
      *     \_UnresolvedRelation[, TIME_SERIES]
      */
     public void testMultipleTSSubqueriesOnly() {
-        requireSubqueryInFromCommand();
         var tsSubqueryIndexPattern1 = randomIndexPatterns();
         var tsSubqueryIndexPattern2 = randomIndexPatterns();
         var tsSubqueryIndexPattern3 = randomIndexPatterns();
@@ -312,7 +286,6 @@ public class SubqueryWithTSCommandTests extends AbstractStatementParserTests {
      *   \_UnresolvedRelation[]
      */
     public void testTSAndFromSubqueriesOnly() {
-        requireSubqueryInFromCommand();
         var tsSubqueryIndexPattern = randomIndexPatterns();
         var fromSubqueryIndexPattern = randomIndexPatterns();
         String query = LoggerMessageFormat.format(null, """
@@ -343,7 +316,6 @@ public class SubqueryWithTSCommandTests extends AbstractStatementParserTests {
      *       \_UnresolvedRelation[, TIME_SERIES]
      */
     public void testTSSubqueryNestedInsideFromSubquery() {
-        requireSubqueryInFromCommand();
         var outerIndexPattern = randomIndexPatterns();
         var innerIndexPattern = randomIndexPatterns();
         var tsSubqueryIndexPattern = randomIndexPatterns();
@@ -375,7 +347,6 @@ public class SubqueryWithTSCommandTests extends AbstractStatementParserTests {
      * tree is asserted only at a high level since the goal is to ensure no parse errors occur.
      */
     public void testTSSubqueryEndsWithProcessingCommandsInDifferentMode() {
-        requireSubqueryInFromCommand();
         List<String> processingCommandInDifferentMode = List.of(
             "INLINE STATS max_x = MAX(x) BY x",
             "DISSECT y \"%{a} %{b}\"",
@@ -416,7 +387,6 @@ public class SubqueryWithTSCommandTests extends AbstractStatementParserTests {
      * \_UnresolvedRelation[main]
      */
     public void testWhereInTSSubqueryBasic() {
-        requireWhereInSubquery();
         boolean fromContext = randomBoolean();
         var mainQueryIndexPattern = randomIndexPatterns();
         var tsSubqueryIndexPattern = randomIndexPatterns();
@@ -442,7 +412,6 @@ public class SubqueryWithTSCommandTests extends AbstractStatementParserTests {
      * \_UnresolvedRelation[main]
      */
     public void testWhereNotInTSSubquery() {
-        requireWhereInSubquery();
         boolean fromContext = randomBoolean();
         var mainQueryIndexPattern = randomIndexPatterns();
         var tsSubqueryIndexPattern = randomIndexPatterns();
@@ -471,7 +440,6 @@ public class SubqueryWithTSCommandTests extends AbstractStatementParserTests {
      * Where the IN subquery's inner plan is Limit -&gt; Keep -&gt; Eval -&gt; Filter -&gt; TS UnresolvedRelation.
      */
     public void testWhereInTSSubqueryWithProcessingCommands() {
-        requireWhereInSubquery();
         boolean negated = randomBoolean();
         String notClause = negated ? "NOT " : "";
         boolean fromContext = randomBoolean();
@@ -517,7 +485,6 @@ public class SubqueryWithTSCommandTests extends AbstractStatementParserTests {
      * Where the IN subquery's inner plan is Limit -&gt; Keep -&gt; Eval -&gt; Filter -&gt; TS UnresolvedRelation.
      */
     public void testWhereInTSSubqueryWithOtherConditions() {
-        requireWhereInSubquery();
         boolean fromContext = randomBoolean();
         var mainQueryIndexPattern = randomIndexPatterns();
         var tsSubqueryIndexPattern = randomIndexPatterns();
@@ -559,7 +526,6 @@ public class SubqueryWithTSCommandTests extends AbstractStatementParserTests {
      * Where the outer IN subquery's inner plan is Keep -&gt; Filter[InSubquery[?y, TS ts2]] -&gt; TS ts1.
      */
     public void testWhereInSubqueryWithNestedInTSSubquery() {
-        requireWhereInSubquery();
         boolean fromContext = randomBoolean();
         var mainQueryIndexPattern = randomIndexPatterns();
         var tsSubqueryIndexPattern1 = randomIndexPatterns();
@@ -595,8 +561,6 @@ public class SubqueryWithTSCommandTests extends AbstractStatementParserTests {
      * Subquery[UnresolvedRelation[, TIME_SERIES]].
      */
     public void testWhereInSubqueryWithTSInsideFromSubquery() {
-        requireWhereInSubquery();
-        requireSubqueryInFromCommand();
         boolean negated = randomBoolean();
         String notClause = negated ? "NOT " : "";
         boolean fromContext = randomBoolean();
@@ -643,8 +607,6 @@ public class SubqueryWithTSCommandTests extends AbstractStatementParserTests {
      * Subquery[Eval -&gt; Filter -&gt; TS UnresolvedRelation] }.
      */
     public void testWhereInSubqueryWithTSAndProcessingCommandsInsideFromSubquery() {
-        requireWhereInSubquery();
-        requireSubqueryInFromCommand();
         boolean fromContext = randomBoolean();
         var mainQueryIndexPattern = randomIndexPatterns();
         var fromSubqueryIndexPattern = randomIndexPatterns();
@@ -688,8 +650,6 @@ public class SubqueryWithTSCommandTests extends AbstractStatementParserTests {
      * \_UnresolvedRelation[main]
      */
     public void testWhereInSubqueryWithSingleTSSubquery() {
-        requireWhereInSubquery();
-        requireSubqueryInFromCommand();
         boolean fromContext = randomBoolean();
         var mainQueryIndexPattern = randomIndexPatterns();
         var tsSubqueryIndexPattern = randomIndexPatterns();
@@ -718,8 +678,6 @@ public class SubqueryWithTSCommandTests extends AbstractStatementParserTests {
      * Subquery[TS UnresolvedRelation].
      */
     public void testWhereInSubqueryWithMultipleTSSubqueries() {
-        requireWhereInSubquery();
-        requireSubqueryInFromCommand();
         boolean fromContext = randomBoolean();
         var mainQueryIndexPattern = randomIndexPatterns();
         var tsSubqueryIndexPattern1 = randomIndexPatterns();
@@ -759,8 +717,6 @@ public class SubqueryWithTSCommandTests extends AbstractStatementParserTests {
      *     \_UnresolvedRelation[, TIME_SERIES]
      */
     public void testFromSubqueryWithWhereInFromSubquery() {
-        requireWhereInSubquery();
-        requireSubqueryInFromCommand();
         boolean fromContext = randomBoolean();
         var mainQueryIndexPattern = randomIndexPatterns();
         var subqueryIndexPattern = randomIndexPatterns();
@@ -796,8 +752,6 @@ public class SubqueryWithTSCommandTests extends AbstractStatementParserTests {
      *     \_UnresolvedRelation[sub]
      */
     public void testFromSubqueryWithWhereInTSSubquery() {
-        requireWhereInSubquery();
-        requireSubqueryInFromCommand();
         boolean fromContext = randomBoolean();
         var mainQueryIndexPattern = randomIndexPatterns();
         var subqueryIndexPattern = randomIndexPatterns();
@@ -866,8 +820,6 @@ public class SubqueryWithTSCommandTests extends AbstractStatementParserTests {
      *   \_Row[[1[INTEGER] AS x]]
      */
     public void testIndexPatternWithTSAndRowSubqueries() {
-        requireSubqueryInFromCommand();
-        requireSubqueryWithRow();
         var mainQueryIndexPattern = randomIndexPatterns();
         var tsSubqueryIndexPattern = randomIndexPatterns();
         String query = LoggerMessageFormat.format(null, """
@@ -905,8 +857,6 @@ public class SubqueryWithTSCommandTests extends AbstractStatementParserTests {
      *     \_Row[[1[INTEGER] AS x]]
      */
     public void testIndexPatternWithTSFromAndRowSubqueries() {
-        requireSubqueryInFromCommand();
-        requireSubqueryWithRow();
         var mainQueryIndexPattern = randomIndexPatterns();
         var tsSubqueryIndexPattern = randomIndexPatterns();
         var fromSubqueryIndexPattern = randomIndexPatterns();
@@ -949,8 +899,6 @@ public class SubqueryWithTSCommandTests extends AbstractStatementParserTests {
      *   \_UnresolvedRelation[]
      */
     public void testTSRowAndFromSubqueriesOnly() {
-        requireSubqueryInFromCommand();
-        requireSubqueryWithRow();
         var tsSubqueryIndexPattern = randomIndexPatterns();
         var fromSubqueryIndexPattern = randomIndexPatterns();
         String query = LoggerMessageFormat.format(null, """
@@ -988,8 +936,6 @@ public class SubqueryWithTSCommandTests extends AbstractStatementParserTests {
      *       \_Row[[1[INTEGER] AS x]]
      */
     public void testTSAndRowSubqueriesNestedInsideFromSubquery() {
-        requireSubqueryInFromCommand();
-        requireSubqueryWithRow();
         var outerIndexPattern = randomIndexPatterns();
         var innerIndexPattern = randomIndexPatterns();
         var tsSubqueryIndexPattern = randomIndexPatterns();
@@ -1031,9 +977,6 @@ public class SubqueryWithTSCommandTests extends AbstractStatementParserTests {
      * UnresolvedRelation[sub], Subquery[UnresolvedRelation[, TIME_SERIES]] and Subquery[Row[x=1]].
      */
     public void testWhereInSubqueryWithMixedTSRowAndFromSources() {
-        requireWhereInSubquery();
-        requireSubqueryInFromCommand();
-        requireSubqueryWithRow();
         boolean fromContext = randomBoolean();
         var mainQueryIndexPattern = randomIndexPatterns();
         var fromSubqueryIndexPattern = randomIndexPatterns();
@@ -1069,7 +1012,6 @@ public class SubqueryWithTSCommandTests extends AbstractStatementParserTests {
      * The TS source command does not allow subqueries as source, regardless of whether the subquery uses FROM or TS.
      */
     public void testSubqueryWithinTimeSeriesCommand() {
-        requireSubqueryInFromCommand();
         for (String query : List.of("TS mainIndex, (FROM subIndex)", "TS mainIndex, (TS subIndex)")) {
             expectThrows(ParsingException.class, containsString("Subqueries are not supported in TS command"), () -> query(query));
         }
@@ -1080,7 +1022,6 @@ public class SubqueryWithTSCommandTests extends AbstractStatementParserTests {
      * regardless of whether the nested subquery uses FROM or TS.
      */
     public void testSubqueryWithinTimeSeriesCommandInWhereInSubquery() {
-        requireWhereInSubquery();
         for (String query : List.of(
             "FROM mainIndex | WHERE x IN (TS subIndex1, (FROM subIndex2))",
             "FROM mainIndex | WHERE x IN (TS subIndex1, (TS subIndex2))"

@@ -32,10 +32,16 @@ public record MultipartUpload(
     static final Pattern METADATA_PATTERN = Pattern.compile("\"(bucket|name|generation|crc32c|md5Hash|storageClass)\":\"([^\"]*)\"");
 
     /**
-     * Reads HTTP content of MultipartUpload. First part is always json metadata, followed by binary parts.
+     * Reads HTTP content of MultipartUpload. First part is always json metadata, followed by binary parts. The body must not be
+     * compressed. The Elasticsearch GCS repository and the tests that upload through this fixture turn gzip off, so a
+     * {@code Content-Encoding} header other than {@code identity} fails the test.
      */
-    public static MultipartUpload parseBody(HttpExchange exchange, InputStream gzipInput) throws IOException {
-        final var reader = MultipartContent.Reader.readGzipStream(exchange, gzipInput);
+    public static MultipartUpload parseBody(HttpExchange exchange, InputStream body) throws IOException {
+        final var contentEncoding = exchange.getRequestHeaders().getFirst("Content-Encoding");
+        if (contentEncoding != null && "identity".equalsIgnoreCase(contentEncoding) == false) {
+            throw new AssertionError("multipart upload body must not be compressed, but Content-Encoding was [" + contentEncoding + "]");
+        }
+        final var reader = MultipartContent.Reader.readStream(MultipartContent.Reader.getBoundary(exchange), body);
 
         // read first body-part - blob metadata json
         final var firstPart = reader.next();

@@ -1,5 +1,0 @@
-area: ES|QL
-issues: []
-pr: 161339
-summary: Convert mixed date/numeric literals for filter pushdown
-type: enhancement

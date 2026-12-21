@@ -24,6 +24,7 @@ import org.elasticsearch.common.breaker.NoopCircuitBreaker;
 import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.collect.Iterators;
 import org.elasticsearch.common.io.stream.BytesStreamOutput;
+import org.elasticsearch.common.logging.LoggerMessageFormat;
 import org.elasticsearch.common.lucene.BytesRefs;
 import org.elasticsearch.common.regex.Regex;
 import org.elasticsearch.common.settings.Settings;
@@ -114,6 +115,7 @@ import org.elasticsearch.xpack.esql.datasources.ExternalSourceResolution;
 import org.elasticsearch.xpack.esql.datasources.ExternalSourceSpec;
 import org.elasticsearch.xpack.esql.datasources.metadata.DataSource;
 import org.elasticsearch.xpack.esql.datasources.metadata.DataSourceMetadata;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.expression.function.EsqlFunctionRegistry;
 import org.elasticsearch.xpack.esql.expression.function.FlattenedCases;
 import org.elasticsearch.xpack.esql.expression.function.scalar.spatial.StGeohash;
@@ -137,6 +139,7 @@ import org.elasticsearch.xpack.esql.optimizer.LogicalOptimizerContext;
 import org.elasticsearch.xpack.esql.optimizer.LogicalPlanOptimizer;
 import org.elasticsearch.xpack.esql.parser.EsqlConfig;
 import org.elasticsearch.xpack.esql.parser.EsqlParser;
+import org.elasticsearch.xpack.esql.parser.ExpressionBuilder;
 import org.elasticsearch.xpack.esql.parser.QueryParam;
 import org.elasticsearch.xpack.esql.parser.QueryParams;
 import org.elasticsearch.xpack.esql.plan.EsqlStatement;
@@ -359,6 +362,11 @@ public final class EsqlTestUtils {
         return new Literal(source, value, dataType);
     }
 
+    /** One column of a dataset's schema: a name, a type and whether it can be null. */
+    public static DatasetField datasetColumn(String name, DataType type, boolean nullable) {
+        return DatasetField.value(name, type, nullable);
+    }
+
     public static ReferenceAttribute referenceAttribute(String name, DataType type) {
         return new ReferenceAttribute(EMPTY, name, type);
     }
@@ -390,13 +398,23 @@ public final class EsqlTestUtils {
     public static class TestSearchStats implements SearchStats {
 
         private final boolean supportsLoaderConfig;
+        private final boolean singleValue;
 
         public TestSearchStats() {
             this(true);
         }
 
         public TestSearchStats(boolean supportsLoaderConfig) {
+            this(supportsLoaderConfig, false);
+        }
+
+        /**
+         * @param multiValue whether every field is reported as possibly multivalued, i.e. {@link #isSingleValue} returns
+         *                   {@code false}. Defaults to {@code false}, meaning all fields are single-valued.
+         */
+        public TestSearchStats(boolean supportsLoaderConfig, boolean multiValue) {
             this.supportsLoaderConfig = supportsLoaderConfig;
+            this.singleValue = multiValue == false;
         }
 
         @Override
@@ -412,6 +430,11 @@ public final class EsqlTestUtils {
         @Override
         public boolean hasDocValues(FieldName field) {
             return exists(field);
+        }
+
+        @Override
+        public boolean holdsValuesAsTerms(FieldName field) {
+            return isIndexed(field);
         }
 
         @Override
@@ -455,12 +478,17 @@ public final class EsqlTestUtils {
 
         @Override
         public boolean isSingleValue(FieldName field) {
-            return false;
+            return singleValue;
         }
 
         @Override
         public boolean canUseEqualityOnSyntheticSourceDelegate(FieldName name, String value) {
             return false;
+        }
+
+        @Override
+        public boolean supportsGeometryDocValueReconstruction(FieldName name) {
+            return true;
         }
 
         @Override
@@ -487,7 +515,8 @@ public final class EsqlTestUtils {
             INDEXED,
             DOC_VALUES,
             EXACT_SUBFIELD,
-            VALUE_QUERIES
+            VALUE_QUERIES,
+            GEOMETRY_DOC_VALUE_RECONSTRUCTION
         }
 
         private final Map<Config, Set<String>> includes = new HashMap<>();
@@ -554,6 +583,11 @@ public final class EsqlTestUtils {
         }
 
         @Override
+        public boolean supportsGeometryDocValueReconstruction(FieldName field) {
+            return isConfigationSet(Config.GEOMETRY_DOC_VALUE_RECONSTRUCTION, field.string());
+        }
+
+        @Override
         public String toString() {
             return "TestConfigurableSearchStats{" + "includes=" + includes + ", excludes=" + excludes + '}';
         }
@@ -569,7 +603,20 @@ public final class EsqlTestUtils {
         }
 
         public TestSearchStatsWithMinMax(Map<String, Object> minValues, Map<String, Object> maxValues, boolean supportsLoaderConfig) {
-            super(supportsLoaderConfig);
+            this(minValues, maxValues, supportsLoaderConfig, false);
+        }
+
+        /**
+         * @param multiValue whether every field is reported as possibly multivalued, see
+         *                   {@link TestSearchStats#TestSearchStats(boolean, boolean)}.
+         */
+        public TestSearchStatsWithMinMax(
+            Map<String, Object> minValues,
+            Map<String, Object> maxValues,
+            boolean supportsLoaderConfig,
+            boolean multiValue
+        ) {
+            super(supportsLoaderConfig, multiValue);
             this.minValues = minValues;
             this.maxValues = maxValues;
         }
@@ -1481,7 +1528,7 @@ public final class EsqlTestUtils {
             case HISTOGRAM -> randomHistogram();
             case DENSE_VECTOR -> Arrays.asList(randomArray(10, 10, i -> new Float[10], ESTestCase::randomFloat));
             case EXPONENTIAL_HISTOGRAM -> EsqlTestUtils.randomExponentialHistogram();
-            case UNSUPPORTED, OBJECT, PARTIAL_AGG, DOC_DATA_TYPE -> throw new IllegalArgumentException(
+            case UNSUPPORTED, OBJECT, PARTIAL_AGG, DOC_DATA_TYPE, NESTED -> throw new IllegalArgumentException(
                 "can't make random values for [" + type.typeName() + "]"
             );
             case TDIGEST -> EsqlTestUtils.randomTDigest();
@@ -1663,6 +1710,14 @@ public final class EsqlTestUtils {
 
     public static QueryParam paramAsConstant(String name, Object value) {
         return new QueryParam(name, value, DataType.fromJava(value), VALUE);
+    }
+
+    /**
+     * The warning the parser emits when a query names a new column {@code name} with a leading {@code _}, at the given
+     * one-based line and column.
+     */
+    public static String reservedColumnNameWarning(int line, int column, String name) {
+        return LoggerMessageFormat.format(null, ExpressionBuilder.RESERVED_COLUMN_NAME_WARNING, line, column, name);
     }
 
     public static QueryParam paramAsIdentifier(String name, Object value) {

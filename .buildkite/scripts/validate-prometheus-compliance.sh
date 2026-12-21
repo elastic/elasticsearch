@@ -1,28 +1,19 @@
 #!/bin/bash
 
-# Modes: oneshot compares a PR with its merge base; nightly indexes a single run in Overview.
-# Detects mismatches between Prometheus and Elasticsearch with promcheck
-# (https://github.com/elastic/promcheck) on the PR and its merge base, then reports
-# regressions, improvements, and flaky cases on the build and the PR.
-# Regressions fail the step; comparisons that cannot run are reported as warnings.
-# The grafanalabs-top100.tar.gz release asset supplies the dataset and queries.
+# Validates Elasticsearch's PromQL dialect with https://github.com/elastic/promcheck.
+# To compare a PR with its merge base, comment "buildkite run promcheck" or
+# "buildkite run promcheck with <challenge>" (for example, prometheus-go).
+# --on-demand notify posts the running note. --nightly indexes results in Overview.
 #
-# Required environment for oneshot:
-#   GITHUB_PR_TARGET_BRANCH          PR target branch used to find the merge base.
-#   GH_TOKEN or GITHUB_TOKEN         GitHub token for release asset downloads.
-#   GRADLEW                          CI Gradle command from the pre-command hook; its options are reused.
-# Shared release, workload, and startup timeout are supplied by .buildkite/pipelines/pull-request-validate-prometheus-compliance.yml.
-# Nightly also requires BUILDKITE_BUILD_ID and the results namespace, URL, and Vault secret
-# configured by that YAML (or PROMCHECK_RESULTS_API_KEY in place of the Vault secret).
-# Optional environment:
-#   PROMCHECK_CONCURRENCY            Cases and seeding writes promcheck keeps in flight (default: the CPU count).
-#   PROMETHEUS_COMPLIANCE_TMPDIR     Scratch/artifact parent directory (default /tmp).
-#   BUILDKITE_BUILD_URL              Build link included in the report.
-#   BUILDKITE_JOB_ID                 Job anchor added to the build link.
-# When buildkite-agent is available, the report is annotated and saved as PR-comment
-# metadata for the build bot (the pipeline enables ELASTIC_PR_COMMENTS_ENABLED).
-# With oneshot notify, it only posts the running note as an early PR comment and exits;
-# that needs only PROMCHECK_VER from the shared YAML configuration.
+# Environment for PR comparisons:
+#   GITHUB_PR_TARGET_BRANCH          Target branch used to find the merge base.
+#   GH_TOKEN or GITHUB_TOKEN         Token for downloading PromCheck release assets.
+#   GRADLEW                          Optional CI Gradle command. Its options are passed to the checkout's ./gradlew.
+#   GITHUB_PR_COMMENT_VAR_WORKLOAD   Optional challenge named in the PR comment.
+#   PROMCHECK_CONCURRENCY            Maximum concurrent cases and seeding requests (default: CPU count).
+#   PROMETHEUS_COMPLIANCE_TMPDIR     Parent of temporary worktrees and report artifacts (default: /tmp).
+#   BUILDKITE_BUILD_URL              Optional build link in the report.
+#   BUILDKITE_JOB_ID                 Optional job link in the PR report. Required as the nightly run ID.
 
 # Requires Bash 4.4+ (the Buildkite agent runs Linux).
 set -euo pipefail
@@ -38,7 +29,7 @@ promcheck_error() {
 # Reuse the CI Gradle command and size both Elasticsearch and promcheck for the agent.
 promcheck_configure() {
   local var cmd cpus pages page_size
-  for var in PROMCHECK_VER PROMCHECK_TEST_INSTANCE_TIMEOUT PROMCHECK_WORKLOAD GRADLEW; do
+  for var in PROMCHECK_VER PROMCHECK_TEST_INSTANCE_TIMEOUT PROMCHECK_WORKLOAD; do
     [[ -n "${!var:-}" ]] || { promcheck_error "$var must be set"; return 1; }
   done
   for cmd in curl getconf jq tee mkfifo; do
@@ -64,7 +55,7 @@ promcheck_configure() {
     || { promcheck_error "PROMCHECK_CONCURRENCY must be a positive integer: $PROMCHECK_CONCURRENCY"; return 1; }
   # Reuse the pre-command hook options (remote build cache and scans), without ./gradlew itself.
   local -a gradlew_words
-  read -ra gradlew_words <<< "$GRADLEW"
+  read -ra gradlew_words <<< "${GRADLEW:-./gradlew}"
   GRADLEW_OPTIONS=("${gradlew_words[@]:1}")
 }
 
@@ -77,7 +68,8 @@ promcheck_github_curl() {
 promcheck_download_asset() {
   local release="$1" name="$2" target="$3" url
   url=$(jq -er --arg name "$name" '.assets[] | select(.name == $name) | .url' <<< "$release") \
-    || { promcheck_error "The promcheck v$PROMCHECK_VER release has no $name"; return 1; }
+    || { promcheck_error "The promcheck v$PROMCHECK_VER release has no $name; it has $(jq -r '[.assets[].name] | join(", ")' <<< "$release")"
+         return 1; }
   promcheck_github_curl -H 'Accept: application/octet-stream' -o "$target" -- "$url" \
     || { promcheck_error "Could not download $name"; return 1; }
 }
@@ -106,6 +98,7 @@ promcheck_download() {
 # JSONL stdout and diagnostic stderr have separate artifacts.
 promcheck_run() {
   local workspace="$1" binary="$2" bundle="$3" log_file="$4"
+  shift 4 # Remaining arguments are promcheck options supplied by the calling step.
   # Keep the FIFO beside the temporary binary, outside the artifact glob.
   local stderr_log="${log_file%.log}.stderr.log" fifo="$binary.stderr.fifo"
   local stderr_pid stderr_status=0
@@ -126,6 +119,7 @@ promcheck_run() {
     --elasticsearch-timeout "${PROMCHECK_TEST_INSTANCE_TIMEOUT}s" \
     --output json \
     --concurrency "$PROMCHECK_CONCURRENCY" \
+    "$@" \
     -- "${gradle_args[@]}" \
     < "$bundle" 2> "$fifo" | tee -- "$log_file"
   statuses=("${PIPESTATUS[@]}")
@@ -136,18 +130,22 @@ promcheck_run() {
   (( (statuses[0] == 0 || statuses[0] == 1) && statuses[1] == 0 && stderr_status == 0 ))
 }
 
-# Reject truncated/malformed logs and inconsistent counts before either caller reports a result.
+# Reject truncated/malformed logs and inconsistent counts before reporting a PR comparison.
+# Only a corpus with such cases reports not_runnable (queries its dataset cannot carry) and both_rejected (queries
+# Prometheus rejects and Elasticsearch refuses with a 4xx).
 promcheck_summary() {
   jq -enc '
     reduce inputs as $row ({count: 0};
       if $row.type == "summary" then {count: (.count + 1), summary: $row} else . end)
     | if .count == 1 then .summary else error("Expected one complete promcheck summary") end
+    | . + {not_runnable: (.not_runnable // 0), both_rejected: (.both_rejected // 0)}
     | if all([.total, .inspected, .match, .mismatch, .es_4xx, .es_5xx, .error,
-              .request_filtered, .response_filtered, .flaky][]; type == "number" and . >= 0 and . == floor)
+              .request_filtered, .response_filtered, .flaky, .not_runnable, .both_rejected][];
+             type == "number" and . >= 0 and . == floor)
       then . else error("Invalid promcheck counts") end
     | . + {errors: (.es_4xx + .es_5xx + .error)}
     | if .total > 0 and .total == (.inspected + .request_filtered)
-         and .inspected == (.match + .mismatch + .errors + .response_filtered + .flaky)
+         and .inspected == (.match + .mismatch + .errors + .response_filtered + .flaky + .not_runnable + .both_rejected)
       then . else error("Inconsistent promcheck counts") end
   ' -- "$1"
 }
@@ -166,6 +164,11 @@ die() {
 configure_report() {
   local link_job="$1" build_url
   [[ -n "${PROMCHECK_VER:-}" ]] || die "PROMCHECK_VER must be set"
+  # The corpus the PR comment names takes the place of the default one. Its name becomes a release asset and the
+  # artifact file names.
+  PROMCHECK_WORKLOAD="${GITHUB_PR_COMMENT_VAR_WORKLOAD:-${PROMCHECK_WORKLOAD:-}}"
+  [[ "$PROMCHECK_WORKLOAD" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] \
+    || die "PROMCHECK_WORKLOAD must be a corpus name: ${PROMCHECK_WORKLOAD:-<unset>}"
   declare -gr RELEASE_URL="https://github.com/elastic/promcheck/releases/tag/v$PROMCHECK_VER"
   declare -gr ANNOTATION_CONTEXT="ctx-validate-prometheus-compliance"
   declare -gr PR_COMMENT_KEY="pr_comment:validate-prometheus-compliance:body"
@@ -224,7 +227,7 @@ report() {
   if [[ -n "$BUILD_URL" ]]; then
     printf '[Buildkite run](%s) | ' "$BUILD_URL"
   fi
-  printf '[promcheck v%s](%s)\n' "$PROMCHECK_VER" "$RELEASE_URL"
+  printf '[promcheck v%s](%s), corpus `%s`\n' "$PROMCHECK_VER" "$RELEASE_URL" "$PROMCHECK_WORKLOAD"
 }
 
 # The note shown while the comparison runs. The final report reuses the same annotation context and comment key, so
@@ -278,10 +281,13 @@ query_status() {
   local -n status_ref="$1"
   case "$2" in
     match|mismatch) status_ref="$2" ;;
+    # Prometheus rejects the query and so does Elasticsearch: they agree.
+    both_rejected) status_ref=match ;;
     skipped)
       case "$4" in
         flaky) status_ref=flaky ;;
-        response_filtered) status_ref=filtered ;;
+        # A not runnable query is one the corpus marks as needing data its dataset cannot carry: no run evaluates it.
+        response_filtered|not_runnable) status_ref=filtered ;;
         *) log "Unknown promcheck skip reason: $4"; return 1 ;;
       esac ;;
     error)
@@ -456,7 +462,7 @@ on_exit() {
 }
 
 # A subshell keeps the mode's locals available to the EXIT trap on errexit as well as explicit exit.
-run_oneshot() (
+run_on_demand() (
   local control_dir="" base revision control_summary test_summary regressions
   local style=success status=0 final_report=false
   # Populated and consumed through namerefs in the helpers.
@@ -472,7 +478,7 @@ run_oneshot() (
   announce_running
 
   log "--- Downloading promcheck v$PROMCHECK_VER"
-  promcheck_download "$PROMCHECK_BIN" "$BUNDLE" || not_compared "Could not prepare promcheck"
+  promcheck_download "$PROMCHECK_BIN" "$BUNDLE" || not_compared "Could not prepare promcheck with the \`$WORKLOAD\` corpus"
 
   log "--- Checking out the merge base with $GITHUB_PR_TARGET_BRANCH"
   git fetch --no-tags -- origin "+refs/heads/$GITHUB_PR_TARGET_BRANCH:refs/remotes/origin/$GITHUB_PR_TARGET_BRANCH" \
@@ -516,7 +522,7 @@ run_oneshot() (
 # The scheduled mode records one real run without the PR comparison or comment workflow.
 # A subshell keeps the temporary directory available to its EXIT trap on failure.
 run_nightly() (
-  for var in PROMCHECK_RESULTS_NAMESPACE BUILDKITE_BUILD_ID; do
+  for var in PROMCHECK_RESULTS_NAMESPACE BUILDKITE_BUILD_NUMBER BUILDKITE_JOB_ID; do
     [[ -n "${!var:-}" ]] || { echo "$var must be set" >&2; exit 1; }
   done
   promcheck_configure
@@ -526,13 +532,18 @@ run_nightly() (
   readonly PROMCHECK_RESULTS_INDEX="synthetics-promql.support-$PROMCHECK_RESULTS_NAMESPACE"
   # CI provides Vault access. Environment overrides also allow an explicitly configured destination.
   if [[ -z "${PROMCHECK_RESULTS_URL:-}" || -z "${PROMCHECK_RESULTS_API_KEY:-}" ]]; then
-    : "${PROMCHECK_RESULTS_SECRET:?Set the results URL and API key, or a Vault secret path}"
-    secret=$(vault read -format=json "$PROMCHECK_RESULTS_SECRET")
+    secret_path=${PROMCHECK_RESULTS_SECRET_PATH:-${PROMCHECK_RESULTS_SECRET:-}}
+    secret=$(vault read -format=json "${secret_path:?Set the results URL and API key, or a Vault secret path}")
     PROMCHECK_RESULTS_URL=${PROMCHECK_RESULTS_URL:-$(jq -er '.data.url' <<< "$secret")}
     PROMCHECK_RESULTS_API_KEY=${PROMCHECK_RESULTS_API_KEY:-$(jq -er '.data.api_key' <<< "$secret")}
     unset secret
   fi
   [[ "$PROMCHECK_RESULTS_URL" == https://* ]] || { echo "Results URL must use HTTPS" >&2; exit 1; }
+
+  # A retried job still belongs to the original build on the coverage timeline.
+  build_url="https://api.buildkite.com/v2/organizations/$BUILDKITE_ORGANIZATION_SLUG/pipelines/$BUILDKITE_PIPELINE_SLUG/builds/$BUILDKITE_BUILD_NUMBER"
+  scheduled_at=$(printf 'Authorization: Bearer %s\n' "$BUILDKITE_API_TOKEN" |
+    curl -fsS --retry 3 --max-time 30 -H @- "$build_url" | jq -er '.scheduled_at')
 
   readonly OUTPUT_DIR="${PROMCHECK_OUTPUT_DIR:-/tmp/prometheus-nightly-output}"
   mkdir -p "$OUTPUT_DIR"
@@ -541,52 +552,38 @@ run_nightly() (
   echo "--- Downloading promcheck v$PROMCHECK_VER"
   promcheck_download "$work_dir/promcheck" "$work_dir/$PROMCHECK_WORKLOAD.tar.gz"
 
-  revision=$(git rev-parse HEAD)
-  started_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)
   echo "--- Running promcheck"
-  promcheck_run "$PWD" "$work_dir/promcheck" "$work_dir/$PROMCHECK_WORKLOAD.tar.gz" "$OUTPUT_DIR/promcheck.log" \
+  promcheck_run "$PWD" "$work_dir/promcheck" "$work_dir/$PROMCHECK_WORKLOAD.tar.gz" "$OUTPUT_DIR/promcheck.log" "$@" \
     || { echo "promcheck failed to complete; see run artifacts" >&2; exit 1; }
-  promcheck_summary "$OUTPUT_DIR/promcheck.log" > "$OUTPUT_DIR/counts.json"
-  jq -n --slurpfile counts "$OUTPUT_DIR/counts.json" \
-    --arg timestamp "$started_at" --arg commit "$revision" --arg branch "${BUILDKITE_BRANCH:-}" \
-    --arg version "$PROMCHECK_VER" --arg corpus "$PROMCHECK_WORKLOAD" --arg namespace "$PROMCHECK_RESULTS_NAMESPACE" \
-    --arg build_id "$BUILDKITE_BUILD_ID" --arg build_url "${BUILDKITE_BUILD_URL:-}" \
-    --arg pipeline "${BUILDKITE_PIPELINE_SLUG:-elasticsearch-pull-request-validate-prometheus-compliance}" \
-    --argjson build_number "${BUILDKITE_BUILD_NUMBER:-0}" \
-    '$counts[0] as $c | {
-      "@timestamp": $timestamp, status: "ok", dataset: $corpus,
-      data_stream: {type: "synthetics", dataset: "promql.support", namespace: $namespace},
-      git: {commit: $commit, branch: $branch}, promcheck: {version: $version},
-      buildkite: {build_id: $build_id, build_number: $build_number, build_url: $build_url, pipeline: $pipeline},
-      compliance: {
-        input_total: $c.total, executed_total: $c.inspected, executed_success: $c.match,
-        executed_failure: $c.mismatch, executed_error: $c.errors,
-        executed_skip: ($c.response_filtered + $c.flaky), success_pct: ((1000 * $c.match / $c.total | round) / 10)
-      }}' > "$OUTPUT_DIR/result.json"
+  # Event types have different schemas (query.error is text, summary.error is a count).
+  # Keep each event intact under its type. A job ID identifies one execution, including retries.
+  jq -c --arg timestamp "$scheduled_at" --arg run "$BUILDKITE_JOB_ID" --arg corpus "$PROMCHECK_WORKLOAD" \
+    --argjson build "$BUILDKITE_BUILD_NUMBER" '
+      {create: {_id: ($run + "-" + (input_line_number | tostring))}},
+      {"@timestamp": $timestamp, run_id: $run, dataset: $corpus, buildkite: {build_number: $build}, promcheck: {(.type): .}}
+    ' "$OUTPUT_DIR/promcheck.log" | split -l 1000 - "$work_dir/bulk-"
 
   echo "--- Indexing promcheck results"
-  # Overview stores compliance history in a data stream, which requires create operations.
-  # A stable build/corpus ID lets an upload retry recognize an already-created result.
-  doc_id=$(jq -rn --arg id "$BUILDKITE_BUILD_ID-$PROMCHECK_WORKLOAD" '$id | @uri')
-  http_status=$(curl -sS --retry 3 --connect-timeout 30 --max-time 120 -X PUT \
-    -H "Authorization: ApiKey $PROMCHECK_RESULTS_API_KEY" -H 'Content-Type: application/json' \
-    --data-binary "@$OUTPUT_DIR/result.json" -o "$OUTPUT_DIR/index-response.json" --write-out '%{http_code}' \
-    "${PROMCHECK_RESULTS_URL%/}/$PROMCHECK_RESULTS_INDEX/_create/$doc_id")
-  case "$http_status" in
-    201) jq -e '.result == "created"' "$OUTPUT_DIR/index-response.json" >/dev/null ;;
-    409) jq -e '.error.type == "version_conflict_engine_exception"' "$OUTPUT_DIR/index-response.json" >/dev/null ;;
-    *) echo "Results upload failed (HTTP $http_status); see index-response.json" >&2; exit 1 ;;
-  esac
-  echo "Indexed $PROMCHECK_WORKLOAD results for $revision"
+  bulk_url="${PROMCHECK_RESULTS_URL%/}/$PROMCHECK_RESULTS_INDEX/_bulk?filter_path=errors,items.create.error"
+  for batch in "$work_dir"/bulk-*; do
+    curl --fail-with-body -sS --retry 3 --connect-timeout 30 --max-time 120 \
+      -H "Authorization: ApiKey $PROMCHECK_RESULTS_API_KEY" -H 'Content-Type: application/x-ndjson' \
+      --data-binary "@$batch" -o "$OUTPUT_DIR/index-response.json" "$bulk_url"
+    # Retrying the same bulk request can encounter records already created by its first attempt.
+    jq -e '
+      .errors == false or
+      (.errors == true and ([.items[].create.error.type] | unique) == ["version_conflict_engine_exception"])
+    ' "$OUTPUT_DIR/index-response.json" >/dev/null || { echo "Bulk upload failed; see index-response.json" >&2; exit 1; }
+  done
 )
 
 case "${1:-}" in
-  oneshot)
+  --on-demand)
     case "${2:-run}" in
       notify) notify ;;
-      run) run_oneshot ;;
-      *) die "Unknown oneshot action: $2 (expected run or notify)" ;;
+      run) run_on_demand ;;
+      *) die "Unknown on-demand action: $2 (expected run or notify)" ;;
     esac ;;
-  nightly) run_nightly ;;
-  *) die "Unknown promcheck mode: ${1:-<unset>} (expected oneshot or nightly)" ;;
+  --nightly) shift; run_nightly "$@" ;;
+  *) die "Unknown promcheck mode: ${1:-<unset>} (expected --on-demand or --nightly)" ;;
 esac

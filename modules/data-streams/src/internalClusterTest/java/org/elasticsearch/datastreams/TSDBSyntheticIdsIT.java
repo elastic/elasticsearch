@@ -26,6 +26,7 @@ import org.elasticsearch.action.admin.indices.get.GetIndexResponse;
 import org.elasticsearch.action.admin.indices.rollover.RolloverResponse;
 import org.elasticsearch.action.admin.indices.settings.get.GetSettingsResponse;
 import org.elasticsearch.action.admin.indices.template.put.TransportPutComposableIndexTemplateAction;
+import org.elasticsearch.action.bulk.BatchIndexingEnabled;
 import org.elasticsearch.action.bulk.BulkItemResponse;
 import org.elasticsearch.action.support.WriteRequest;
 import org.elasticsearch.cluster.metadata.ComposableIndexTemplate;
@@ -78,6 +79,7 @@ import org.elasticsearch.index.shard.IndexShard;
 import org.elasticsearch.index.shard.ShardId;
 import org.elasticsearch.index.translog.Translog;
 import org.elasticsearch.indices.IndicesService;
+import org.elasticsearch.indices.recovery.RecoverySettings;
 import org.elasticsearch.indices.recovery.RecoveryState;
 import org.elasticsearch.plugins.Plugin;
 import org.elasticsearch.search.SearchHit;
@@ -677,7 +679,8 @@ public class TSDBSyntheticIdsIT extends ESIntegTestCase {
                     false,
                     true,
                     true,
-                    randomLongBetween(1, ByteSizeValue.ofMb(32).getBytes())
+                    randomLongBetween(1, ByteSizeValue.ofMb(32).getBytes()),
+                    RecoverySettings.DEFAULT_MAX_PRELOADED_SOURCE_SIZE.getBytes()
                 )
             ) {
                 assertThat(luceneSnapshot.totalOperations(), equalTo(docsIdsBySeqNo.size()));
@@ -1785,6 +1788,12 @@ public class TSDBSyntheticIdsIT extends ESIntegTestCase {
             settings.put(IndexSettings.RECOVERY_USE_SYNTHETIC_SOURCE_SETTING.getKey(), randomBoolean());
         } else if (rarely()) {
             settings.put(IndexSettings.INDEX_MAPPER_SOURCE_MODE_SETTING.getKey(), SourceFieldMapper.Mode.STORED);
+            // in some cases we might have used randomBatchIndexing to set index.batch_indexing as extra settings
+            // that setting is not supported for TSDB with STORED source field mapper
+            // so we make sure to reset it here if enabled
+            if (BatchIndexingEnabled.FEATURE_FLAG.isEnabled()) {
+                extraSettings = Settings.builder().put(extraSettings).put(IndexSettings.BATCH_INDEXING.getKey(), false).build();
+            }
         }
         if (rarely()) {
             settings.put(IndexSettings.USE_DOC_VALUES_SKIPPER.getKey(), false);
@@ -2204,7 +2213,8 @@ public class TSDBSyntheticIdsIT extends ESIntegTestCase {
                 false,
                 true,
                 true,
-                randomLongBetween(1, ByteSizeValue.ofMb(32).getBytes())
+                randomLongBetween(1, ByteSizeValue.ofMb(32).getBytes()),
+                RecoverySettings.DEFAULT_MAX_PRELOADED_SOURCE_SIZE.getBytes()
             )
         ) {
             assertThat(luceneSnapshot.totalOperations(), equalTo(totalDocs + nbGaps));

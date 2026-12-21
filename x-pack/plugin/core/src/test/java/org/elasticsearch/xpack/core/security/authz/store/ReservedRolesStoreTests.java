@@ -211,6 +211,7 @@ import org.elasticsearch.xpack.core.security.user.SystemUser;
 import org.elasticsearch.xpack.core.security.user.UsernamesField;
 import org.elasticsearch.xpack.core.textstructure.action.FindStructureAction;
 import org.elasticsearch.xpack.core.transform.action.DeleteTransformAction;
+import org.elasticsearch.xpack.core.transform.action.GetCheckpointAction;
 import org.elasticsearch.xpack.core.transform.action.GetTransformAction;
 import org.elasticsearch.xpack.core.transform.action.GetTransformStatsAction;
 import org.elasticsearch.xpack.core.transform.action.PreviewTransformAction;
@@ -843,6 +844,16 @@ public class ReservedRolesStoreTests extends ESTestCase {
         assertThat(kibanaRole.cluster().check("cluster:admin/xpack/enrich/get", request, authentication), is(true));
         assertThat(kibanaRole.cluster().check("cluster:admin/xpack/enrich/delete", request, authentication), is(true));
         assertThat(kibanaRole.cluster().check("cluster:admin/xpack/enrich/stats", request, authentication), is(true));
+
+        // On-prem usage store: the totals are a cluster action, the write an index action on the store's index, and only that action
+        assertTrue(kibanaRole.cluster().check("cluster:admin/xpack/metering/usage/totals", request, authentication));
+        assertFalse(kibanaRole.cluster().check("indices:data/write/metering/usage", request, authentication));
+        IndexAbstraction usageIndex = mockIndexAbstraction(".metering-usage");
+        assertTrue(kibanaRole.indices().allowedIndicesMatcher("indices:data/write/metering/usage").test(usageIndex));
+        assertFalse(kibanaRole.indices().allowedIndicesMatcher(TransportIndexAction.NAME).test(usageIndex));
+        assertFalse(kibanaRole.indices().allowedIndicesMatcher(TransportSearchAction.TYPE.name()).test(usageIndex));
+        assertFalse(kibanaRole.indices().allowedIndicesMatcher(TransportDeleteIndexAction.TYPE.name()).test(usageIndex));
+        assertFalse(kibanaRole.indices().allowedIndicesMatcher("indices:data/write/metering/usage").test(mockIndexAbstraction("other")));
 
         // Project Routing
         assertTrue(kibanaRole.cluster().check("cluster:admin/project_routing/delete", request, authentication));
@@ -1665,6 +1676,49 @@ public class ReservedRolesStoreTests extends ESTestCase {
 
         // Significant events: kibana_system manages index plumbing and document access.
         Arrays.asList(".significant_events-" + randomAlphaOfLength(randomIntBetween(0, 13))).forEach((index) -> {
+            final IndexAbstraction indexAbstraction = mockIndexAbstraction(index);
+
+            // Plumbing: auto-configuration, index creation, rollover, mappings (manual + auto), settings,
+            // and data stream lifecycle PUT.
+            assertThat(kibanaRole.indices().allowedIndicesMatcher(AutoCreateAction.NAME).test(indexAbstraction), is(true));
+            assertThat(kibanaRole.indices().allowedIndicesMatcher(TransportCreateIndexAction.TYPE.name()).test(indexAbstraction), is(true));
+            assertThat(kibanaRole.indices().allowedIndicesMatcher(RolloverAction.NAME).test(indexAbstraction), is(true));
+            assertThat(kibanaRole.indices().allowedIndicesMatcher(TransportPutMappingAction.TYPE.name()).test(indexAbstraction), is(true));
+            assertThat(
+                kibanaRole.indices().allowedIndicesMatcher(TransportAutoPutMappingAction.TYPE.name()).test(indexAbstraction),
+                is(true)
+            );
+            assertThat(
+                kibanaRole.indices().allowedIndicesMatcher(TransportUpdateSettingsAction.TYPE.name()).test(indexAbstraction),
+                is(true)
+            );
+            assertThat(
+                kibanaRole.indices().allowedIndicesMatcher("indices:admin/data_stream/lifecycle/put").test(indexAbstraction),
+                is(true)
+            );
+
+            // Metadata reads come from the global view_index_metadata + monitor grant on "*".
+            assertViewIndexMetadata(kibanaRole, index);
+
+            assertThat(kibanaRole.indices().allowedIndicesMatcher(TransportSearchAction.TYPE.name()).test(indexAbstraction), is(true));
+            assertThat(kibanaRole.indices().allowedIndicesMatcher(TransportMultiSearchAction.TYPE.name()).test(indexAbstraction), is(true));
+            assertThat(kibanaRole.indices().allowedIndicesMatcher(TransportGetAction.TYPE.name()).test(indexAbstraction), is(true));
+            assertThat(kibanaRole.indices().allowedIndicesMatcher(READ_CROSS_CLUSTER_NAME).test(indexAbstraction), is(true));
+            assertThat(kibanaRole.indices().allowedIndicesMatcher(TransportIndexAction.NAME).test(indexAbstraction), is(true));
+            assertThat(kibanaRole.indices().allowedIndicesMatcher(TransportBulkAction.NAME).test(indexAbstraction), is(true));
+            assertThat(kibanaRole.indices().allowedIndicesMatcher(TransportDeleteAction.NAME).test(indexAbstraction), is(true));
+            assertThat(kibanaRole.indices().allowedIndicesMatcher(TransportUpdateAction.NAME).test(indexAbstraction), is(true));
+
+            // No destructive index lifecycle management.
+            assertThat(
+                kibanaRole.indices().allowedIndicesMatcher(TransportDeleteIndexAction.TYPE.name()).test(indexAbstraction),
+                is(false)
+            );
+        });
+
+        // Nightshift detection engine: kibana_system manages the engine's own state index and signals data
+        // stream, with the same grant as significant events.
+        Arrays.asList(".nightshift-detection_engine-" + randomAlphaOfLength(randomIntBetween(0, 13))).forEach((index) -> {
             final IndexAbstraction indexAbstraction = mockIndexAbstraction(index);
 
             // Plumbing: auto-configuration, index creation, rollover, mappings (manual + auto), settings,
@@ -4484,6 +4538,8 @@ public class ReservedRolesStoreTests extends ESTestCase {
         assertOnlyReadAllowed(role, ".entities.v2.updates.security_" + randomIntBetween(0, 5));
         assertOnlyReadAllowed(role, ".entities.v2.metadata." + randomAlphaOfLengthBetween(1, 8));
         assertOnlyReadAllowed(role, ".entities.v2.metadata.security_" + randomIntBetween(0, 5));
+        assertOnlyReadAllowed(role, ".entities.v2.system.events." + randomAlphaOfLengthBetween(1, 8));
+        assertOnlyReadAllowed(role, ".entities.v2.system.extraction_runs." + randomAlphaOfLengthBetween(1, 8));
         assertOnlyReadAllowed(role, ".asset-criticality.asset-criticality-" + randomIntBetween(0, 5));
         assertOnlyReadAllowed(role, ".entity_analytics.monitoring" + randomIntBetween(0, 5));
         assertOnlyReadAllowed(role, ".entity_analytics.entity-leads" + randomIntBetween(0, 5));
@@ -4584,6 +4640,8 @@ public class ReservedRolesStoreTests extends ESTestCase {
         assertOnlyReadAllowed(role, ".entities.v2.updates.security_" + randomIntBetween(0, 5));
         assertOnlyReadAllowed(role, ".entities.v2.metadata." + randomAlphaOfLengthBetween(1, 8));
         assertOnlyReadAllowed(role, ".entities.v2.metadata.security_" + randomIntBetween(0, 5));
+        assertOnlyReadAllowed(role, ".entities.v2.system.events." + randomAlphaOfLengthBetween(1, 8));
+        assertOnlyReadAllowed(role, ".entities.v2.system.extraction_runs." + randomAlphaOfLengthBetween(1, 8));
         assertOnlyReadAllowed(role, ".entity_analytics.monitoring" + randomIntBetween(0, 5));
         assertOnlyReadAllowed(role, ".entity_analytics.entity-leads" + randomIntBetween(0, 5));
         assertOnlyReadAllowed(role, ".entity_analytics.watchlists." + randomIntBetween(0, 5));
@@ -4688,7 +4746,8 @@ public class ReservedRolesStoreTests extends ESTestCase {
                 "monitoring_user",
                 "alertzero_threat_hunt",
                 "alertzero_rule_tuning",
-                "alertzero_rule_coverage"
+                "alertzero_rule_coverage",
+                "alertzero_attack_discovery"
             )
         );
     }
@@ -4741,8 +4800,23 @@ public class ReservedRolesStoreTests extends ESTestCase {
         }
     }
 
+    public void testAlertZeroAttackDiscoveryRoleRemoteIndices() {
+        final Role role = alertZeroRole("alertzero_attack_discovery");
+        assertRemoteAllowed(role, "logs-endpoint.events.process-sample", TransportSearchAction.TYPE.name(), true);
+        assertRemoteAllowed(role, "logs-endpoint.events.sample", TransportSearchAction.TYPE.name(), true);
+        assertRemoteAllowed(role, "logs-endpoint.events.process-sample", ResolveIndexAction.NAME, true);
+        assertRemoteAllowed(role, "logs-endpoint.events.process-sample", TransportIndexAction.NAME, false);
+        assertRemoteAllowed(role, "logs-endpoint.events.process-sample", TransportDeleteIndexAction.TYPE.name(), false);
+        // The data view's other streams, and the entity store, stay local.
+        assertRemoteAllowed(role, "logs-sample", TransportSearchAction.TYPE.name(), false);
+        assertRemoteAllowed(role, "entities-latest-sample", TransportSearchAction.TYPE.name(), false);
+        assertRemoteAllowed(role, ".alerts-security.alerts-default", TransportSearchAction.TYPE.name(), false);
+        // Attack Discovery alerts are written on this cluster.
+        assertRemoteAllowed(role, ".alerts-security.attack.discovery.alerts-default", TransportSearchAction.TYPE.name(), false);
+    }
+
     public void testAlertZeroWorkerRolesWithoutRemoteIndices() {
-        for (String roleName : List.of("alertzero_alert_triage", "alertzero_attack_discovery", "alertzero_endpoint_analysis")) {
+        for (String roleName : List.of("alertzero_alert_triage", "alertzero_endpoint_analysis")) {
             final RoleDescriptor roleDescriptor = ReservedRolesStore.roleDescriptor(roleName);
             assertNotNull(roleDescriptor);
             assertThat(roleName, roleDescriptor.hasRemoteIndicesPrivileges(), is(false));
@@ -4819,6 +4893,23 @@ public class ReservedRolesStoreTests extends ESTestCase {
                     hasItem("read_cross_cluster")
                 );
             });
+
+        // Of the Defend remote entries, only metrics-endpoint.metadata_current_* carries view_index_metadata, which the
+        // endpoint.metadata_united transform needs to checkpoint its cross-cluster source on the remote.
+        // The search assertions keep the checkpoint assertions from passing on names no pattern covers.
+        final Role role = Role.buildFromRoleDescriptor(roleDescriptor, new FieldPermissionsCache(Settings.EMPTY), RESTRICTED_INDICES);
+        assertRemoteAllowed(role, "metrics-endpoint.metadata_current_default", TransportSearchAction.TYPE.name(), true);
+        assertRemoteAllowed(role, "metrics-endpoint.metadata_current_default", GetCheckpointAction.NAME, true);
+        for (String index : List.of(
+            ".logs-endpoint.action.responses-default",
+            ".fleet-actions-results",
+            ".metrics-endpoint.metadata_united_default",
+            "metrics-endpoint.policy-default",
+            "logs-endpoint.events.process-default"
+        )) {
+            assertRemoteAllowed(role, index, TransportSearchAction.TYPE.name(), true);
+            assertRemoteAllowed(role, index, GetCheckpointAction.NAME, false);
+        }
     }
 
     public void testAlertZeroWorkerRoles() {

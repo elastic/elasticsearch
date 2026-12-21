@@ -10,6 +10,7 @@ package org.elasticsearch.xpack.esql.plan.logical;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.esql.core.expression.MetadataAttribute;
 import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
+import org.elasticsearch.xpack.esql.core.expression.UnresolvedMetadataAttributeExpression;
 import org.elasticsearch.xpack.esql.plan.IndexPattern;
 
 import java.util.List;
@@ -32,7 +33,7 @@ public class UnresolvedEqlRelationTests extends ESTestCase {
     private static final IndexPattern PATTERN = new IndexPattern(EMPTY, "logs-*");
     private static final String QUERY = "process where true | head 5";
     private static final Map<String, Object> OPTIONS = Map.of("size", 10);
-    private static final List<NamedExpression> METADATA = List.of(MetadataAttribute.create(EMPTY, "_id"));
+    private static final List<NamedExpression> METADATA = List.of(new UnresolvedMetadataAttributeExpression(EMPTY, "_id"));
 
     private static UnresolvedEqlRelation relation() {
         return new UnresolvedEqlRelation(EMPTY, PATTERN, QUERY, OPTIONS, EqlRelation.Mode.EVENT, true, METADATA);
@@ -53,7 +54,7 @@ public class UnresolvedEqlRelationTests extends ESTestCase {
         assertThat(relation.mode(), equalTo(EqlRelation.Mode.EVENT));
         assertTrue(relation.hasExplicitLimit());
         assertThat(relation.options(), equalTo(OPTIONS));
-        assertThat(relation.metadataFields().stream().map(NamedExpression::name).toList(), contains("_id"));
+        assertThat(relation.metadataFields().stream().map(MetadataAttribute::metadataName).toList(), contains("_id"));
     }
 
     public void testTelemetryLabelIsEql() {

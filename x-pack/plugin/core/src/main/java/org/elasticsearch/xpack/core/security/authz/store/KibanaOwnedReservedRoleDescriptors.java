@@ -123,7 +123,9 @@ class KibanaOwnedReservedRoleDescriptors {
                 // To cancel tasks and delete async searches
                 "cancel_task",
                 // To toggle logs streams activation
-                "cluster:admin/streams/logs/toggle" },
+                "cluster:admin/streams/logs/toggle",
+                // To read the totals of the on-prem usage store
+                "cluster:admin/xpack/metering/usage/totals" },
             new RoleDescriptor.IndicesPrivileges[] {
                 // System indices defined in KibanaPlugin
                 RoleDescriptor.IndicesPrivileges.builder()
@@ -131,7 +133,7 @@ class KibanaOwnedReservedRoleDescriptors {
                     .privileges("all")
                     .allowRestrictedIndices(true)
                     .build(),
-                // Context Engine system indices defined in KibanaPlugin
+                // Context Engine system indices defined in ContextEnginePlugin
                 RoleDescriptor.IndicesPrivileges.builder()
                     .indices(".context-engine-*", ".contextengine-*")
                     .privileges("read", "write", "manage")
@@ -191,6 +193,12 @@ class KibanaOwnedReservedRoleDescriptors {
                 RoleDescriptor.IndicesPrivileges.builder()
                     .indices(".logs-endpoint.diagnostic.collection-*")
                     .privileges("read", "create_index")
+                    .build(),
+                // To write usage to the on-prem usage store.
+                RoleDescriptor.IndicesPrivileges.builder()
+                    .indices(".metering-usage")
+                    .privileges("indices:data/write/metering/usage")
+                    .allowRestrictedIndices(true)
                     .build(),
                 // Fleet secrets. Kibana can only write to this index.
                 RoleDescriptor.IndicesPrivileges.builder()
@@ -378,9 +386,11 @@ class KibanaOwnedReservedRoleDescriptors {
                     .privileges("read", "read_cross_cluster")
                     .allowRestrictedIndices(true)
                     .build(),
+                // Mirrors the remote_indices entry below (testRemoteIndicesPrivileges pairs them);
+                // view_index_metadata adds nothing locally, where "*" already grants it.
                 RoleDescriptor.IndicesPrivileges.builder()
                     .indices("metrics-endpoint.metadata_current_*")
-                    .privileges("read", "read_cross_cluster")
+                    .privileges("read", "read_cross_cluster", "view_index_metadata")
                     .build(),
                 RoleDescriptor.IndicesPrivileges.builder()
                     .indices(".metrics-endpoint.metadata_united_default*")
@@ -814,6 +824,22 @@ class KibanaOwnedReservedRoleDescriptors {
                         "indices:admin/data_stream/lifecycle/put"
                     )
                     .build(),
+                // Nightshift detection engine. Kibana system user manages the engine's own state index and
+                // signals data stream, which hold no customer data.
+                RoleDescriptor.IndicesPrivileges.builder()
+                    .indices(".nightshift-detection_engine-*")
+                    .privileges(
+                        "auto_configure",
+                        "create_index",
+                        "read",
+                        "write",
+                        RolloverAction.NAME,
+                        TransportPutMappingAction.TYPE.name(),
+                        TransportAutoPutMappingAction.TYPE.name(),
+                        TransportUpdateSettingsAction.TYPE.name(),
+                        "indices:admin/data_stream/lifecycle/put"
+                    )
+                    .build(),
                 // For Agent Builder OTLP telemetry. Kibana ships OpenTelemetry spans
                 // via the /_otlp/v1/traces endpoint; span events are extracted by
                 // ES as log records into the logs data stream.
@@ -849,7 +875,15 @@ class KibanaOwnedReservedRoleDescriptors {
                         .build(),
                     "*"
                 ),
-                getRemoteIndicesReadPrivileges("metrics-endpoint.metadata_current_*"),
+                // view_index_metadata grants indices:monitor/transform/checkpoint, which the
+                // endpoint.metadata_united transform runs against its cross-cluster source.
+                new RoleDescriptor.RemoteIndicesPrivileges(
+                    RoleDescriptor.IndicesPrivileges.builder()
+                        .indices("metrics-endpoint.metadata_current_*")
+                        .privileges("read", "read_cross_cluster", "view_index_metadata")
+                        .build(),
+                    "*"
+                ),
                 getRemoteIndicesReadPrivileges(".metrics-endpoint.metadata_united_default*"),
                 getRemoteIndicesReadPrivileges("metrics-endpoint.policy-*"),
                 getRemoteIndicesReadPrivileges("logs-endpoint.events.*") },
@@ -931,6 +965,11 @@ class KibanaOwnedReservedRoleDescriptors {
 
     // package-private to expose to ReservedRoleStore
     static RoleDescriptor alertZeroAttackDiscovery(String name) {
+        // Split from entities-latest-*: a remote twin is rejected unless the local entry also has read_cross_cluster.
+        final RoleDescriptor.IndicesPrivileges endpointEvents = RoleDescriptor.IndicesPrivileges.builder()
+            .indices("logs-endpoint.events.*")
+            .privileges("read", "read_cross_cluster")
+            .build();
         return alertZeroWorker(
             name,
             "Attack Discovery",
@@ -943,6 +982,7 @@ class KibanaOwnedReservedRoleDescriptors {
                 "feature_workflowsManagement.workflow_execute",
                 "feature_securitySolutionAttackDiscovery.all",
                 "feature_securitySolutionAlertsV1.all" },
+            new RoleDescriptor.RemoteIndicesPrivileges[] { new RoleDescriptor.RemoteIndicesPrivileges(endpointEvents, "*") },
             RoleDescriptor.IndicesPrivileges.builder()
                 .indices(".alerts-security.attack.discovery.alerts-*", ".adhoc.alerts-security.attack.discovery.alerts-*")
                 .privileges("read", "view_index_metadata", "index", "maintenance")
@@ -967,7 +1007,8 @@ class KibanaOwnedReservedRoleDescriptors {
                 .indices(".kibana-elastic-ai-assistant-anonymization-fields-*")
                 .privileges("read")
                 .build(),
-            RoleDescriptor.IndicesPrivileges.builder().indices("logs-endpoint.events.*", "entities-latest-*").privileges("read").build(),
+            endpointEvents,
+            RoleDescriptor.IndicesPrivileges.builder().indices("entities-latest-*").privileges("read").build(),
             RoleDescriptor.IndicesPrivileges.builder()
                 .indices(
                     "apm-*-transaction*",

@@ -14,11 +14,12 @@ import java.util.Map;
  * One usage record as the Usage API receives it, and the unit that is summed downstream.
  * <p>
  * The {@code id} is stable: a record that is sent again after a failure carries the same id, so the Usage API sees a duplicate
- * and never counts it twice. This is the guard against over-counting. {@code quantityMillis} is the counted CPU time of
- * {@code periodSeconds} seconds of activity of one node, in milliseconds. {@code usageType} must match, character for
- * character, the key of the transform that interprets it (see {@link UsageTypes}). {@code exemption} is null for counted usage; usage
- * of queries that did not succeed is exported in separate records that carry an {@link Exemption} and is never mixed into a counted
- * record, because a record has a single exemption flag.
+ * and never counts it twice. This is the guard against over-counting. {@code usageTimestamp} is the end of the period that the
+ * quantity covers (the drain time), as on Serverless. {@code quantityMillis} is the counted CPU time of one node since the previous
+ * drain, in milliseconds; {@code periodSeconds} is the configured report period, not the real length of that window.
+ * {@code usageType} must match, character for character, the key of the transform that interprets it (see {@link UsageTypes}).
+ * {@code exemption} is null for counted usage; usage of queries that did not succeed is exported in separate records that carry an
+ * {@link Exemption} and is never mixed into a counted record, because a record has a single exemption flag.
  */
 public record UsageRecord(
     String id,

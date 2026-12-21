@@ -119,6 +119,9 @@
         "splits_scanned" : {
           "type" : "integer"
         },
+        "bytes_planned" : {
+          "type" : "integer"
+        },
         "bytes_scanned" : {
           "type" : "integer"
         },
@@ -153,6 +156,34 @@
         },
         "split_discovery_probes" : {
           "type" : "integer"
+        },
+        "cost" : {
+          "type" : "object",
+          "properties" : {
+            "fqs" : {
+              "type" : "number"
+            },
+            "cpu_nanos" : {
+              "type" : "integer"
+            },
+            "read_cpu_nanos" : {
+              "type" : "integer"
+            },
+            "planning_cpu_nanos" : {
+              "type" : "integer"
+            },
+            "split_discovery_cpu_nanos" : {
+              "type" : "integer"
+            }
+          },
+          "required" : [
+            "fqs",
+            "cpu_nanos",
+            "read_cpu_nanos",
+            "planning_cpu_nanos",
+            "split_discovery_cpu_nanos"
+          ],
+          "additionalProperties" : false
         },
         "drivers" : {
           "type" : "array",
@@ -191,6 +222,8 @@
         "planning_cpu_nanos",
         "field_caps_calls",
         "unmapped_fields",
+        "split_discovery_nanos",
+        "split_discovery_cpu_nanos",
         "drivers",
         "plans",
         "minimumTransportVersion"
@@ -1363,6 +1396,12 @@
         },
         "rows_emitted" : {
           "type" : "integer"
+        },
+        "process_nanos_per_evaluator" : {
+          "type" : "array",
+          "items" : {
+            "type" : "integer"
+          }
         }
       },
       "required" : [
@@ -1935,6 +1974,9 @@
         "row_groups_dictionary_filter_skipped" : {
           "type" : "integer"
         },
+        "row_groups_bloom_filter_skipped" : {
+          "type" : "integer"
+        },
         "page_index_used" : {
           "type" : "boolean"
         },
@@ -1985,6 +2027,7 @@
         "row_groups_total",
         "row_groups_kept",
         "row_groups_dictionary_filter_skipped",
+        "row_groups_bloom_filter_skipped",
         "page_index_used",
         "rows_in_kept_row_groups",
         "rows_after_page_index",
@@ -2093,6 +2136,21 @@
       },
       "required" : [
         "partitioning"
+      ],
+      "additionalProperties" : false
+    },
+    "OperatorExtraStatus_eval_per_evaluator_nanos" : {
+      "type" : "object",
+      "properties" : {
+        "process_nanos_per_evaluator" : {
+          "type" : "array",
+          "items" : {
+            "type" : "integer"
+          }
+        }
+      },
+      "required" : [
+        "process_nanos_per_evaluator"
       ],
       "additionalProperties" : false
     }

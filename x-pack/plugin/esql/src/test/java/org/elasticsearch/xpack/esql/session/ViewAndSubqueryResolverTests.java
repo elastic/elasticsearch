@@ -13,7 +13,6 @@ import org.elasticsearch.cluster.metadata.ProjectId;
 import org.elasticsearch.cluster.metadata.View;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.core.TimeValue;
-import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
 import org.elasticsearch.xpack.esql.analysis.InSubqueryResolver;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.UnresolvedAttribute;
@@ -33,7 +32,7 @@ import org.elasticsearch.xpack.esql.plan.logical.Subquery;
 import org.elasticsearch.xpack.esql.plan.logical.UnionAll;
 import org.elasticsearch.xpack.esql.plan.logical.UnresolvedRelation;
 import org.elasticsearch.xpack.esql.plan.logical.ViewSubquery;
-import org.elasticsearch.xpack.esql.plan.logical.join.AbstractSubqueryJoin;
+import org.elasticsearch.xpack.esql.plan.logical.join.AbstractInSubqueryJoin;
 import org.elasticsearch.xpack.esql.plan.logical.join.AntiJoin;
 import org.elasticsearch.xpack.esql.plan.logical.join.JoinConfig;
 import org.elasticsearch.xpack.esql.plan.logical.join.MarkJoin;
@@ -76,7 +75,6 @@ public class ViewAndSubqueryResolverTests extends AbstractStatementParserTests {
 
     @Before
     public void setup() {
-        assumeTrue("requires WHERE IN subquery capability", EsqlCapabilities.Cap.WHERE_IN_SUBQUERY_WITH_VIEW.isEnabled());
         viewService = InMemoryViewService.makeViewService();
         viewResolver = viewService.getViewResolver();
         for (String index : List.of("employees", "departments", "teams")) {
@@ -174,6 +172,29 @@ public class ViewAndSubqueryResolverTests extends AbstractStatementParserTests {
         SubqueryJoin join = as(result.plan(), SubqueryJoin.class);
         assertUnresolvedRelation(join.left(), "employees");
         ViewSubquery namedSubquery = as(join.right(), ViewSubquery.class);
+        Keep keep = as(namedSubquery.child(), Keep.class);
+        assertUnresolvedRelation(keep.child(), "departments");
+    }
+
+    /*
+     * SubqueryJoin[INNER,[?dept_id]]
+     * |_UnresolvedRelation[employees]
+     * \_ViewSubquery[dept_view]
+     *   \_Keep[[?dept_id]]
+     *     \_UnresolvedRelation[departments]
+     *
+     * A bare name after JOIN is short for (FROM name), so it names a view as FROM does.
+     */
+    public void testViewAsBareJoinTargetIsExpanded() {
+        assumeSubqueryJoinGrammar();
+        addView("dept_view", "FROM departments | KEEP dept_id");
+        ViewResolver.ViewResolutionResult result = resolve("FROM employees | JOIN dept_view ON dept_id");
+
+        assertEquals(Set.of("dept_view"), result.viewQueries().keySet());
+
+        SubqueryJoin subqueryJoin = as(result.plan(), SubqueryJoin.class);
+        assertUnresolvedRelation(subqueryJoin.left(), "employees");
+        ViewSubquery namedSubquery = as(subqueryJoin.right(), ViewSubquery.class);
         Keep keep = as(namedSubquery.child(), Keep.class);
         assertUnresolvedRelation(keep.child(), "departments");
     }
@@ -801,7 +822,7 @@ public class ViewAndSubqueryResolverTests extends AbstractStatementParserTests {
 
     // ---- helpers ----
 
-    private static void assertInSubqueryJoinKey(AbstractSubqueryJoin join, String expectedKey) {
+    private static void assertInSubqueryJoinKey(AbstractInSubqueryJoin join, String expectedKey) {
         JoinConfig joinConfig = as(join.config(), JoinConfig.class);
         assertEquals(1, joinConfig.leftFields().size());
         UnresolvedAttribute joinKey = as(joinConfig.leftFields().get(0), UnresolvedAttribute.class);

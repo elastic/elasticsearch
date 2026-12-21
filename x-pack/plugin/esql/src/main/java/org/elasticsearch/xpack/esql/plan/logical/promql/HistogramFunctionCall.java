@@ -98,7 +98,8 @@ public abstract sealed class HistogramFunctionCall extends PromqlFunctionCall pe
 
         // native histograms - distinguishable only at this point in planning are regular value transformations.
         if (result.value().resolved() && result.value().dataType().isHistogram()) {
-            return new ValueTransformationFunction(source(), child(), definition(), parameters()).translate(context);
+            return new ValueTransformationFunction(source(), child(), definition(), parameters(), context.enableTsMetaFunctions())
+                .translate(context);
         }
 
         // Classic counter-backed histograms need the special treatment below.

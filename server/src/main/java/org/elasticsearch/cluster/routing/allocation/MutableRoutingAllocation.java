@@ -14,6 +14,7 @@ import org.elasticsearch.cluster.ClusterState;
 import org.elasticsearch.cluster.RestoreInProgress;
 import org.elasticsearch.cluster.metadata.Metadata;
 import org.elasticsearch.cluster.routing.GlobalRoutingTable;
+import org.elasticsearch.cluster.routing.MoveReason;
 import org.elasticsearch.cluster.routing.RoutingChangesObserver;
 import org.elasticsearch.cluster.routing.RoutingNodes;
 import org.elasticsearch.cluster.routing.ShardRouting;
@@ -22,11 +23,13 @@ import org.elasticsearch.core.Releasable;
 import org.elasticsearch.snapshots.RestoreService;
 import org.elasticsearch.snapshots.SnapshotShardSizeInfo;
 
+import java.util.function.UnaryOperator;
+
 final class MutableRoutingAllocation extends RoutingAllocation {
 
     private final IndexMetadataUpdater indexMetadataUpdater = new IndexMetadataUpdater();
     private final RoutingNodesChangedObserver nodesChangedObserver = new RoutingNodesChangedObserver();
-    private final RestoreService.RestoreInProgressUpdater restoreInProgressUpdater = new RestoreService.RestoreInProgressUpdater();
+    private final RestoreService.RestoreInProgressUpdater restoreInProgressUpdater;
     private final ResizeSourceIndexSettingsUpdater resizeSourceIndexUpdater = new ResizeSourceIndexSettingsUpdater();
 
     private final RoutingChangesObserver routingChangesObserver;
@@ -34,6 +37,7 @@ final class MutableRoutingAllocation extends RoutingAllocation {
     private final boolean isSimulating;
     private boolean isReconciling;
     private boolean ignoreDisable;
+    private UnaryOperator<ShardRouting> inlineShardStarter;
 
     /**
      * Creates a new {@link RoutingAllocation}
@@ -43,6 +47,8 @@ final class MutableRoutingAllocation extends RoutingAllocation {
      * @param clusterInfo {@link ClusterInfo} to use for allocation decisions
      * @param currentNanoTime the nano time to use for all delay allocation calculation (typically {@link System#nanoTime()})
      * @param isSimulating {@code true} if "transient" deciders should be ignored because we are simulating the final allocation
+     * @param changesObserver additionally notified of every change to the routing nodes, after the built-in observers: the metrics and
+     *                        logging observer for a real reroute, or whatever the caller of a simulation wants to observe
      * @param preserveDecisionLabels whether decisions retain their decider label when not in debug mode
      */
     MutableRoutingAllocation(
@@ -53,8 +59,9 @@ final class MutableRoutingAllocation extends RoutingAllocation {
         SnapshotShardSizeInfo shardSizeInfo,
         long currentNanoTime,
         boolean isSimulating,
-        RoutingChangesObserver shardChangesObserver,
-        boolean preserveDecisionLabels
+        RoutingChangesObserver changesObserver,
+        boolean preserveDecisionLabels,
+        RestoreService.RestoreInProgressUpdater restoreInProgressUpdater
     ) {
         super(deciders, clusterState, clusterInfo, shardSizeInfo, currentNanoTime, preserveDecisionLabels);
         if (routingNodes == null || routingNodes.isReadOnly()) {
@@ -62,21 +69,14 @@ final class MutableRoutingAllocation extends RoutingAllocation {
         }
         this.routingNodes = routingNodes;
         this.isSimulating = isSimulating;
+        this.restoreInProgressUpdater = restoreInProgressUpdater;
         this.routingChangesObserver = new RoutingChangesObserver.DelegatingRoutingChangesObserver(
-            isSimulating
-                ? new RoutingChangesObserver[] {
-                    nodesChangedObserver,
-                    indexMetadataUpdater,
-                    restoreInProgressUpdater,
-                    resizeSourceIndexUpdater,
-                    new MaxWriteLoadProportionCacheInvalidator() }
-                : new RoutingChangesObserver[] {
-                    nodesChangedObserver,
-                    indexMetadataUpdater,
-                    restoreInProgressUpdater,
-                    resizeSourceIndexUpdater,
-                    new MaxWriteLoadProportionCacheInvalidator(),
-                    shardChangesObserver }
+            nodesChangedObserver,
+            indexMetadataUpdater,
+            restoreInProgressUpdater,
+            resizeSourceIndexUpdater,
+            new MaxWriteLoadProportionCacheInvalidator(),
+            changesObserver
         );
     }
 
@@ -120,6 +120,17 @@ final class MutableRoutingAllocation extends RoutingAllocation {
             currentNanoTime,
             preserveDecisionLabels
         );
+    }
+
+    @Override
+    public void setInlineShardStarter(UnaryOperator<ShardRouting> inlineShardStarter) {
+        assert isSimulating : "Should be called only while simulating";
+        this.inlineShardStarter = inlineShardStarter;
+    }
+
+    @Override
+    public UnaryOperator<ShardRouting> inlineShardStarter() {
+        return inlineShardStarter;
     }
 
     @Override
@@ -204,7 +215,7 @@ final class MutableRoutingAllocation extends RoutingAllocation {
         }
 
         @Override
-        public void relocationStarted(ShardRouting startedShard, ShardRouting targetRelocatingShard, String reason) {
+        public void relocationStarted(ShardRouting startedShard, ShardRouting targetRelocatingShard, MoveReason reason) {
             invalidateNodeMaxShardWriteLoadProportion(startedShard.currentNodeId());
         }
     }

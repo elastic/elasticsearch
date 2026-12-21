@@ -38,6 +38,7 @@ import org.elasticsearch.xcontent.XContentType;
 import org.elasticsearch.xpack.core.async.AsyncExecutionId;
 import org.elasticsearch.xpack.core.async.AsyncTask;
 import org.elasticsearch.xpack.esql.Column;
+import org.elasticsearch.xpack.esql.analysis.UnmappedResolution;
 import org.elasticsearch.xpack.esql.approximation.ApproximationSettings;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
@@ -45,9 +46,11 @@ import org.elasticsearch.xpack.esql.parser.ParserUtils;
 import org.elasticsearch.xpack.esql.parser.ParsingException;
 import org.elasticsearch.xpack.esql.parser.QueryParam;
 import org.elasticsearch.xpack.esql.parser.QueryParams;
+import org.elasticsearch.xpack.esql.plan.EsqlStatement;
 import org.elasticsearch.xpack.esql.plan.QuerySettings;
 import org.elasticsearch.xpack.esql.plugin.EsqlQueryStatus;
 import org.elasticsearch.xpack.esql.session.ExemplarsSettings;
+import org.elasticsearch.xpack.esql.telemetry.DirectClient;
 
 import java.io.IOException;
 import java.time.ZoneId;
@@ -59,6 +62,7 @@ import java.util.Map;
 import java.util.function.Function;
 import java.util.function.Supplier;
 
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.TEST_PARSER;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.paramAsConstant;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.paramAsIdentifier;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.paramAsPattern;
@@ -77,6 +81,18 @@ import static org.hamcrest.Matchers.nullValue;
 
 public class EsqlQueryRequestTests extends ESTestCase {
     private final NamedWriteableRegistry namedWriteableRegistry = new NamedWriteableRegistry(List.of(EsqlQueryStatus.ENTRY));
+
+    public void testDirectClientDefaultsToNone() {
+        assertThat(EsqlQueryRequest.syncEsqlQueryRequest("FROM idx").directClient(), is(DirectClient.NONE));
+        assertThat(EsqlQueryRequest.asyncEsqlQueryRequest("FROM idx").directClient(), is(DirectClient.NONE));
+        assertThat(new EsqlQueryRequest().directClient(), is(DirectClient.NONE));
+    }
+
+    public void testPreparedRequestKeepsTheDirectClientOfItsSource() {
+        EsqlQueryRequest source = EsqlQueryRequest.syncEsqlQueryRequest("ROW a = 1").setDirectClient(DirectClient.CURL);
+        EsqlStatement statement = TEST_PARSER.createStatement("ROW a = 1");
+        assertThat(PreparedEsqlQueryRequest.from(source, statement, "copy").directClient(), is(DirectClient.CURL));
+    }
 
     public void testParseFields() throws IOException {
         String query = randomAlphaOfLengthBetween(1, 100);
@@ -840,6 +856,30 @@ public class EsqlQueryRequestTests extends ESTestCase {
         assertEquals(ExemplarsSettings.ENABLED, request.get(QuerySettings.EXEMPLARS));
     }
 
+    public void testSettingsBlockUnmappedFields() throws IOException {
+        for (UnmappedResolution resolution : UnmappedResolution.values()) {
+            EsqlQueryRequest request = parseEsqlQueryRequestSync(Strings.format("""
+                {
+                    "query": "FROM idx",
+                    "settings": {
+                        "unmapped_fields": "%s"
+                    }
+                }""", resolution.settingValue()));
+            assertEquals(resolution, request.get(QuerySettings.UNMAPPED_FIELDS));
+        }
+    }
+
+    public void testSettingsBlockUnmappedFieldsRejectsUnknownValue() {
+        Exception e = expectThrows(IllegalArgumentException.class, () -> parseEsqlQueryRequestSync("""
+            {
+                "query": "FROM idx",
+                "settings": {
+                    "unmapped_fields": "everything"
+                }
+            }"""));
+        assertThat(e.getCause().getMessage(), containsString("Failed to parse value for setting [unmapped_fields]"));
+    }
+
     public void testSettingsBlockExemplarsObject() throws IOException {
         EsqlQueryRequest request = parseEsqlQueryRequestSync("""
             {
@@ -927,16 +967,19 @@ public class EsqlQueryRequestTests extends ESTestCase {
     }
 
     public void testSettingsBlockRejectsSetOnlySetting() {
-        // unmapped_fields is in the registry but opted out of body exposure.
+        // time_series_reduce_per_index is in the registry but opted out of body exposure.
         Exception e = expectThrows(IllegalArgumentException.class, () -> parseEsqlQueryRequestSync("""
             {
                 "query": "FROM idx",
                 "settings": {
-                    "unmapped_fields": "NULLIFY"
+                    "time_series_reduce_per_index": true
                 }
             }"""));
         assertThat(e.getMessage(), containsString("settings"));
-        assertThat(e.getCause().getMessage(), containsString("Setting [unmapped_fields] is not exposed as a request body parameter"));
+        assertThat(
+            e.getCause().getMessage(),
+            containsString("Setting [time_series_reduce_per_index] is not exposed as a request body parameter")
+        );
     }
 
     public void testRejectUnknownFields() {

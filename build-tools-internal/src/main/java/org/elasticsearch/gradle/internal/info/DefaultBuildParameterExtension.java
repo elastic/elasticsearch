@@ -9,6 +9,7 @@
 
 package org.elasticsearch.gradle.internal.info;
 
+import org.elasticsearch.gradle.Version;
 import org.elasticsearch.gradle.internal.BwcVersions;
 import org.gradle.api.Action;
 import org.gradle.api.JavaVersion;
@@ -44,6 +45,7 @@ public abstract class DefaultBuildParameterExtension implements BuildParameterEx
     private final Integer defaultParallel;
     private final Boolean snapshotBuild;
 
+    private final Provider<List<Version>> allVersions;
     // not final for testing
     private Provider<BwcVersions> bwcVersions;
     private Provider<String> gitOrigin;
@@ -63,6 +65,7 @@ public abstract class DefaultBuildParameterExtension implements BuildParameterEx
         boolean isCi,
         int defaultParallel,
         final boolean isSnapshotBuild,
+        Provider<List<Version>> allVersions,
         Provider<BwcVersions> bwcVersions
     ) {
         this.inFipsJvm = providers.systemProperty("tests.fips.enabled").map(DefaultBuildParameterExtension::parseBoolean);
@@ -81,6 +84,7 @@ public abstract class DefaultBuildParameterExtension implements BuildParameterEx
         this.isCi = isCi;
         this.defaultParallel = defaultParallel;
         this.snapshotBuild = isSnapshotBuild;
+        this.allVersions = cache(providers, allVersions);
         this.bwcVersions = cache(providers, bwcVersions);
         this.gitOrigin = gitOrigin;
     }
@@ -115,7 +119,8 @@ public abstract class DefaultBuildParameterExtension implements BuildParameterEx
 
     @Override
     public void withFipsEnabledOnly(Task task) {
-        task.onlyIf("FIPS mode disabled", task1 -> getInFipsJvm() == false);
+        boolean inFipsJvm = getInFipsJvm();
+        task.onlyIf("FIPS mode disabled", task1 -> inFipsJvm == false);
     }
 
     @Override
@@ -236,6 +241,11 @@ public abstract class DefaultBuildParameterExtension implements BuildParameterEx
         public T get() {
             return instance;
         }
+    }
+
+    @Override
+    public Provider<List<Version>> getAllVersionsProvider() {
+        return allVersions;
     }
 
     public Provider<BwcVersions> getBwcVersionsProvider() {

@@ -77,15 +77,15 @@ public class StatelessRecoveryMetricsIT extends AbstractStatelessPluginIntegTest
         var indexingNode2 = startIndexNode(indexingNodeSettings);
 
         var indexName = randomIdentifier();
-        createIndex(indexName, indexSettings(1, 0).build());
-        ensureGreen(indexName);
-
-        // ensure that index shard is allocated on `indexingNode1` and not on `indexingNode2`
-        assertAcked(
-            admin().indices()
-                .prepareUpdateSettings(indexName)
-                .setSettings(Settings.builder().put(IndexMetadata.INDEX_ROUTING_EXCLUDE_GROUP_PREFIX + "._name", indexingNode2))
+        // Keep the relocation target's cache cold by allocating the shard on indexingNode1 from the start.
+        createIndex(
+            indexName,
+            Settings.builder()
+                .put(indexSettings(1, 0).build())
+                .put(IndexMetadata.INDEX_ROUTING_EXCLUDE_GROUP_PREFIX + "._name", indexingNode2)
+                .build()
         );
+        ensureGreen(indexName);
 
         int numDocs = randomIntBetween(100, 1000);
         indexDocs(indexName, numDocs);
@@ -463,6 +463,22 @@ public class StatelessRecoveryMetricsIT extends AbstractStatelessPluginIntegTest
                 StatelessSearchNodeRecoveryMetricsCollector.RECOVERY_BYTES_READ_FROM_INDEXING_METRIC
             );
             readBytes = metric.getLong() > 0;
+            assertRecoveryMetricAttributes(metric, false);
+        }
+        {
+            var metric = getSingleRecordedMetric(
+                plugin::getLongCounterMeasurement,
+                StatelessSearchNodeRecoveryMetricsCollector.RECOVERY_BYTES_PREFETCHED_FROM_OBJECT_STORE_METRIC
+            );
+            assertThat(metric.getLong(), equalTo(0L));
+            assertRecoveryMetricAttributes(metric, false);
+        }
+        {
+            var metric = getSingleRecordedMetric(
+                plugin::getLongCounterMeasurement,
+                StatelessSearchNodeRecoveryMetricsCollector.RECOVERY_BYTES_PREFETCHED_FROM_INDEXING_METRIC
+            );
+            assertThat(metric.getLong(), equalTo(0L));
             assertRecoveryMetricAttributes(metric, false);
         }
         assertThat("No bytes read or warmed from indexing", warmedBytes || readBytes, equalTo(true));

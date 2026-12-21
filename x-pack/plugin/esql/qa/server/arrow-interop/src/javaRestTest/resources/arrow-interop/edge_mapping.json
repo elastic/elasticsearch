@@ -1,0 +1,22 @@
+{
+  "mappings": {
+    "properties": {
+      "i": { "type": "integer" },
+      "by": { "type": "byte" },
+      "sh": { "type": "short" },
+      "inte": { "type": "integer" },
+      "lng": { "type": "long" },
+      "fl": { "type": "float" },
+      "hf": { "type": "half_float" },
+      "sf": { "type": "scaled_float", "scaling_factor": 100 },
+      "ul": { "type": "unsigned_long" },
+      "t": { "type": "date" },
+      "dn": { "type": "date_nanos" },
+      "k": { "type": "keyword" },
+      "ip": { "type": "ip" },
+      "v": { "type": "version" },
+      "gs": { "type": "geo_shape" },
+      "dv": { "type": "dense_vector", "dims": 3, "index": false }
+    }
+  }
+}

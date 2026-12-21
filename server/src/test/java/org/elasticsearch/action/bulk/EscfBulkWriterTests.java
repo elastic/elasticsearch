@@ -18,6 +18,7 @@ import org.elasticsearch.action.DocWriteRequest;
 import org.elasticsearch.action.index.IndexRequest;
 import org.elasticsearch.action.index.IndexResponse;
 import org.elasticsearch.action.support.PlainActionFuture;
+import org.elasticsearch.action.support.WriteRequest;
 import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.breaker.CircuitBreakingException;
 import org.elasticsearch.common.breaker.NoopCircuitBreaker;
@@ -214,19 +215,29 @@ public class EscfBulkWriterTests extends ESTestCase {
 
     /** {@code count} rows, each holding its position from {@code first}. */
     static EscfBulkWriter.Rows page(int first, int count) {
+        return page(first, count, false);
+    }
+
+    static EscfBulkWriter.Rows page(int first, int count, boolean refresh) {
         return new EscfBulkWriter.Rows() {
+            @Override
+            public boolean refresh() {
+                return refresh;
+            }
+
             @Override
             public int count() {
                 return count;
             }
 
             @Override
-            public void append(EscfBatchBuilder batch) {
+            public void append(EscfBulkWriter.Batch batch) {
+                EscfBatchBuilder builder = batch.byRow();
                 for (int i = 0; i < count; i++) {
-                    EscfRowBuffer row = batch.beginRow();
+                    EscfRowBuffer row = builder.beginRow();
                     row.longField("value", first + i);
                     row.finishRow();
-                    batch.commit(0);
+                    builder.commit(0);
                 }
             }
 
@@ -246,13 +257,14 @@ public class EscfBulkWriterTests extends ESTestCase {
             }
 
             @Override
-            public void append(EscfBatchBuilder batch) {
+            public void append(EscfBulkWriter.Batch batch) {
+                EscfBatchBuilder builder = batch.byRow();
                 long[] values = new long[] { id, id + 1 };
                 byte[] packed = SourceBatchEncodeHelper.packFixedArray(SourceValueType.LONG, values, new Object[2], 2);
-                EscfRowBuffer row = batch.beginRow();
+                EscfRowBuffer row = builder.beginRow();
                 row.arrayField("value", SourceValueType.FIXED_ARRAY, packed);
                 row.finishRow();
-                batch.commit(0);
+                builder.commit(0);
             }
 
             @Override
@@ -270,6 +282,23 @@ public class EscfBulkWriterTests extends ESTestCase {
         expectThrows(IllegalArgumentException.class, () -> new EscfBulkWriter.Policy(0, ONE_MB));
         expectThrows(IllegalArgumentException.class, () -> new EscfBulkWriter.Policy(1, 0));
         expectThrows(IllegalArgumentException.class, () -> new EscfBulkWriter.Policy(1, MAX_TARGET + 1));
+    }
+
+    public void testBatchIsWrittenByRowOrByColumn() {
+        try (EscfBulkWriter.Batch batch = new EscfBulkWriter.Batch(recycler)) {
+            batch.byColumn().column("value").addLong(1L);
+            batch.byColumn().commitRows(1);
+            IllegalStateException e = expectThrows(IllegalStateException.class, batch::byRow);
+            assertThat(e.getMessage(), equalTo("rows written by row to a batch written by column"));
+            try (EscfBatch built = batch.build()) {
+                assertThat(built.docCount(), equalTo(1));
+            }
+        }
+        try (EscfBulkWriter.Batch batch = new EscfBulkWriter.Batch(recycler)) {
+            batch.byRow();
+            IllegalStateException e = expectThrows(IllegalStateException.class, batch::byColumn);
+            assertThat(e.getMessage(), equalTo("rows written by column to a batch written by row"));
+        }
     }
 
     public void testDefaultPolicyFollowsIndexingPressure() {
@@ -409,7 +438,7 @@ public class EscfBulkWriterTests extends ESTestCase {
         assertThat(contextBytes, greaterThan(0L));
         EscfBulkWriter.Rows rows = page(0, between(1, 100));
         long expected;
-        try (EscfBatchBuilder reference = new EscfBatchBuilder(recycler)) {
+        try (EscfBulkWriter.Batch reference = new EscfBulkWriter.Batch(recycler)) {
             rows.append(reference);
             expected = reference.ramBytesUsed();
         }
@@ -536,6 +565,51 @@ public class EscfBulkWriterTests extends ESTestCase {
         assertThat(ids(client.bulks.getFirst()), equalTo(List.of("id-1")));
         answer();
         assertThat(ids(client.bulks.getFirst()), equalTo(List.of("id-1")));
+    }
+
+    public void testRefreshRowsRefreshTheirBulk() {
+        try (EscfBulkWriter.Producer producer = writer(new EscfBulkWriter.Policy(1, MAX_TARGET)).newProducer()) {
+            producer.add(page(0, 1, true), false);
+        }
+        assertThat(client.bulks, hasSize(1));
+        assertThat(client.bulks.getFirst().getRefreshPolicy(), equalTo(WriteRequest.RefreshPolicy.IMMEDIATE));
+    }
+
+    public void testRowsWithoutRefreshDoNotRefresh() {
+        try (EscfBulkWriter.Producer producer = writer(new EscfBulkWriter.Policy(1, MAX_TARGET)).newProducer()) {
+            producer.add(page(0, 1), false);
+        }
+        assertThat(client.bulks, hasSize(1));
+        assertThat(client.bulks.getFirst().getRefreshPolicy(), equalTo(WriteRequest.RefreshPolicy.NONE));
+    }
+
+    public void testRefreshAppliesToTheWholeBatch() {
+        try (EscfBulkWriter.Producer producer = writer(new EscfBulkWriter.Policy(1, MAX_TARGET)).newProducer()) {
+            producer.add(page(0, 1), false);
+            producer.add(page(1, 1), false);
+            producer.add(page(2, 1, true), false);
+            producer.add(page(3, 1), false);
+        }
+        assertThat(client.bulks, hasSize(1));
+        BulkRequest first = client.bulks.getFirst();
+        assertThat(first.getRefreshPolicy(), equalTo(WriteRequest.RefreshPolicy.NONE));
+        answer();
+        assertThat(client.bulks, hasSize(1));
+        BulkRequest second = client.bulks.getFirst();
+        assertThat(ids(second), equalTo(List.of("id-1", "id-2", "id-3")));
+        assertThat(second.getRefreshPolicy(), equalTo(WriteRequest.RefreshPolicy.IMMEDIATE));
+    }
+
+    public void testRefreshDoesNotLeakIntoTheNextBulk() {
+        try (EscfBulkWriter.Producer producer = writer(new EscfBulkWriter.Policy(1, MAX_TARGET)).newProducer()) {
+            producer.add(page(0, 1, true), false);
+            producer.add(page(1, 1), true);
+        }
+        assertThat(ids(client.bulks.getFirst()), equalTo(List.of("id-0")));
+        assertThat(client.bulks.getFirst().getRefreshPolicy(), equalTo(WriteRequest.RefreshPolicy.IMMEDIATE));
+        answer();
+        assertThat(ids(client.bulks.getFirst()), equalTo(List.of("id-1")));
+        assertThat(client.bulks.getFirst().getRefreshPolicy(), equalTo(WriteRequest.RefreshPolicy.NONE));
     }
 
     public void testEmptyRows() {
@@ -841,6 +915,37 @@ public class EscfBulkWriterTests extends ESTestCase {
         assertFalse(done.isDone());
         producer.close();
         expectThrows(IllegalStateException.class, () -> completed(done));
+    }
+
+    public void testStopDropsTheRowsNotSentAndFinishesWithoutAFailure() {
+        EscfBulkService service = service(UNBOUNDED);
+        EscfBulkWriter writer = writer(service, new EscfBulkWriter.Policy(1, MAX_TARGET));
+        EscfBulkWriter.Producer producer = writer.newProducer();
+        producer.add(page(0, 1), false);
+        long inFlight = coordinatingBytes(service);
+        producer.add(page(1, 1), false);
+        PlainActionFuture<Void> done = new PlainActionFuture<>();
+        writer.finish(done);
+
+        // drops the producer's batch and calls the producers back
+        writer.stop();
+        taskQueue.runAllRunnableTasks();
+        assertThat(coordinatingBytes(service), equalTo(inFlight));
+        assertThat(capacitySignals.get(), greaterThan(0));
+        assertTrue(producer.hasCapacity());
+        assertNull(writer.failure());
+
+        // rows added after the stop are dropped as well
+        producer.add(page(2, 1), false);
+        assertThat(coordinatingBytes(service), equalTo(inFlight));
+
+        answer();
+        assertThat("only the bulk that was in flight is sent", client.bulks, empty());
+        assertFalse(done.isDone());
+        producer.close();
+        completed(done);
+        assertNull(writer.failure());
+        assertThat(coordinatingBytes(service), equalTo(0L));
     }
 
     public void testCloseOnceDoneDoesNothing() {
@@ -1183,7 +1288,7 @@ public class EscfBulkWriterTests extends ESTestCase {
                 }
 
                 @Override
-                public void append(EscfBatchBuilder batch) throws IOException {
+                public void append(EscfBulkWriter.Batch batch) throws IOException {
                     throw new IOException("unwritable");
                 }
 
@@ -1210,7 +1315,7 @@ public class EscfBulkWriterTests extends ESTestCase {
                 }
 
                 @Override
-                public void append(EscfBatchBuilder batch) throws IOException {
+                public void append(EscfBulkWriter.Batch batch) throws IOException {
                     rows.append(batch);
                 }
 

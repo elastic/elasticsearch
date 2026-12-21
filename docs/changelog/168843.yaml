@@ -1,0 +1,5 @@
+area: PromQL
+issues: []
+pr: 168843
+summary: Keep `scalar()` of a step expression an expression
+type: bug

@@ -252,6 +252,62 @@ public final class DynamicThreshold implements Releasable {
         return ascending ? rangeMin.compareTo(bound) > 0 : rangeMax.compareTo(bound) < 0;
     }
 
+    /**
+     * Soundness-preserving variant of {@link #dominates(BytesRef, BytesRef, long)} for raw byte
+     * bounds from a column whose reader runs {@code Utf8Sanitizer} (replacing each maximal
+     * ill-formed UTF-8 subsequence with {@code U+FFFD} = {@code EF BF BD}).
+     * <p>
+     * Checking only the page's {@code min}/{@code max} bytes is not enough because repair can move
+     * a malformed interior value outside the raw interval. Requiring every byte of {@code bound}
+     * in {@code [0, min(d + 1, bound.length))} (where {@code d} is the first differing byte index
+     * against the checked page bound, or the shorter length on a prefix) to be pure ASCII
+     * ({@code (b & 0x80) == 0}) guarantees no valid or malformed byte sequence in
+     * {@code [rangeMin, rangeMax]} can cross {@code bound} after sanitization:
+     * <ul>
+     *   <li>ASC ({@code bound < rangeMin <= v}): any differing byte {@code k <= d} satisfies
+     *       {@code v[k] > bound[k]} with pure-ASCII {@code bound[0..k]}, so repair either keeps
+     *       {@code v[k]} unchanged or lifts {@code >= 0x80} to {@code >= 0xC2 > bound[k]}; if
+     *       {@code bound} is a pure-ASCII strict prefix of {@code v}, repair keeps {@code bound}
+     *       followed by at least one byte.</li>
+     *   <li>DESC ({@code v <= rangeMax < bound}): either {@code v} is a pure-ASCII strict prefix
+     *       of {@code bound}, or {@code v} differs at some {@code k <= d} with
+     *       {@code v[k] < bound[k] < 0x80}, so {@code v[0..k]} is pure ASCII and unchanged by
+     *       repair.</li>
+     * </ul>
+     */
+    public boolean dominatesUtf8Sanitized(BytesRef rangeMin, BytesRef rangeMax, long nullCount) {
+        requireBytes();
+        if (bytesChannel.noFurtherCandidates()) {
+            return true;
+        }
+        if (nullCount > 0 && nullsFirst) {
+            return false;
+        }
+        BytesRef bound = bytesChannel.minCompetitiveValue();
+        if (bound == null) {
+            return false;
+        }
+        if (ascending) {
+            return rangeMin.compareTo(bound) > 0 && isAsciiDiscriminatingPrefix(rangeMin, bound);
+        }
+        return rangeMax.compareTo(bound) < 0 && isAsciiDiscriminatingPrefix(rangeMax, bound);
+    }
+
+    static boolean isAsciiDiscriminatingPrefix(BytesRef pageBound, BytesRef threshold) {
+        int minLen = Math.min(pageBound.length, threshold.length);
+        int d = 0;
+        while (d < minLen && pageBound.bytes[pageBound.offset + d] == threshold.bytes[threshold.offset + d]) {
+            d++;
+        }
+        int checkEnd = Math.min(d + 1, threshold.length);
+        for (int i = 0; i < checkEnd; i++) {
+            if ((threshold.bytes[threshold.offset + i] & 0x80) != 0) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     public boolean dominatesNulls(long nullCount) {
         if (noFurtherCandidates()) {
             return true;

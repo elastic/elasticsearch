@@ -94,6 +94,7 @@ import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -8666,5 +8667,293 @@ public class FileSplitProviderPagedListingTests extends ESTestCase {
             TransportVersion.current(),
             false
         ).withPagedListing(true);
+    }
+
+    /**
+     * Cold sample at depth 2 ({@code logs/2024/f*.csv}) followed by a Phase-2 page containing a deeper
+     * path ({@code logs/2024/01/15/g.csv}): {@code year} must read {@code null} (never {@code 15}) and
+     * emit the distinct template-depth warning without falsely reporting a type mismatch.
+     */
+    public void testTemplateDepthMismatchBeyondSampleReadsNullWithDistinctWarning() throws Exception {
+        String pattern = "s3://bucket/logs/" + "**/*.csv";
+        List<StorageEntry> files = List.of(
+            entry("s3://bucket/logs/2024/f0.csv"),
+            entry("s3://bucket/logs/2024/f1.csv"),
+            entry("s3://bucket/logs/2024/z/15/g.csv")
+        );
+        List<StorageEntry> sampleFiles = files.subList(0, 2);
+        List<Map<String, Object>> configs = List.of(
+            Map.of(PartitionConfig.CONFIG_PARTITIONING_DETECTION, "template", PartitionConfig.CONFIG_PARTITIONING_PATH, "{year}"),
+            Map.of(
+                PartitionConfig.CONFIG_PARTITIONING_DETECTION,
+                "template",
+                PartitionConfig.CONFIG_PARTITIONING_PATH,
+                "{year}",
+                PartitionConfig.CONFIG_PARTITION_TYPES,
+                "year:integer"
+            ),
+            Map.of(PartitionConfig.CONFIG_PARTITIONING_DETECTION, "auto", PartitionConfig.CONFIG_PARTITIONING_PATH, "{year}")
+        );
+        for (Map<String, Object> config : configs) {
+            PartitionConfig parsed = PartitionConfig.fromConfig(config);
+            PartitionMetadata sampleMeta = parsed.strategy() == PartitionConfig.Strategy.AUTO
+                ? new AutoPartitionDetector(parsed).detect(sampleFiles, w -> {})
+                : new TemplatePartitionDetector("{year}", parsed.declaredTypes()).detect(sampleFiles, w -> {});
+            assertEquals(2, sampleMeta.templateDepth());
+            FileList sample = GlobExpander.truncatedFileListOf(sampleFiles, pattern, sampleMeta);
+
+            ListingWalkHarness harness = new ListingWalkHarness(files, 2);
+            try (StorageProviderRegistry registry = registry(harness)) {
+                FileSplitProvider provider = provider(registry);
+                SplitDiscoveryContext ctx = new SplitDiscoveryContext(
+                    new SimpleSourceMetadata(List.of(), "csv", pattern),
+                    sample,
+                    Map.of(),
+                    config,
+                    sampleMeta,
+                    List.of(),
+                    ExternalSchema.EMPTY,
+                    null,
+                    SegmentableFormatReader.DEFAULT_MAX_RECORD_BYTES,
+                    () -> false,
+                    DeclaredReadSpec.NONE,
+                    Set.of(),
+                    null,
+                    FormatReader.NO_LIMIT,
+                    null,
+                    1,
+                    TransportVersion.current(),
+                    true
+                ).withPagedListing(true);
+
+                SplitDiscoveryResult page1 = provider.discoverSplits(ctx);
+                assertEquals(2, page1.splits().size());
+                assertTrue("page 1 conforms to depth 2: " + page1.warnings(), page1.warnings().isEmpty());
+                for (ExternalSplit raw : page1.splits()) {
+                    assertEquals(2024, ((FileSplit) raw).partitionValues().get("year"));
+                }
+                assertNotNull(page1.resume());
+
+                SplitDiscoveryResult page2 = provider.discoverSplits(ctx.withResume(page1.resume()));
+                assertEquals(1, page2.splits().size());
+                FileSplit deep = (FileSplit) page2.splits().get(0);
+                assertEquals("s3://bucket/logs/2024/z/15/g.csv", deep.path().toString());
+                assertNull("deep file must read null, never day=15", deep.partitionValues().get("year"));
+                assertNull(page2.resume());
+                assertTrue(
+                    "must emit template-depth warning: " + page2.warnings(),
+                    page2.warnings()
+                        .stream()
+                        .anyMatch(
+                            w -> w.contains("sampled folder depth (2)")
+                                && w.contains("partition_path")
+                                && w.contains("logs/2024/z/15/g.csv")
+                        )
+                );
+                assertFalse(
+                    "must not conflate sampled folder depth with template length: " + page2.warnings(),
+                    page2.warnings().stream().anyMatch(w -> w.contains("binds the last"))
+                );
+                assertFalse(
+                    "must not claim every row reads null: " + page2.warnings(),
+                    page2.warnings().stream().anyMatch(w -> w.contains("every row reads null"))
+                );
+                assertFalse(
+                    "must not misreport depth mismatch as type mismatch: " + page2.warnings(),
+                    page2.warnings().stream().anyMatch(w -> w.contains("do not fit the type"))
+                );
+            }
+        }
+    }
+
+    /**
+     * Paged Phase 2 under {@code AUTO} after a depth-2 template sample: conflicting Hive
+     * {@code year=1999} folders at both matching and mismatched depths must bind exclusively
+     * through the template (yielding {@code null}, never {@code 1999}).
+     */
+    public void testPagedAutoTemplateIgnoresConflictingHiveKeys() throws Exception {
+        String pattern = "s3://bucket/logs/" + "**/*.csv";
+        List<StorageEntry> files = List.of(
+            entry("s3://bucket/logs/2024/f0.csv"),
+            entry("s3://bucket/logs/2024/f1.csv"),
+            entry("s3://bucket/logs/year=1999/01/c.csv"),
+            entry("s3://bucket/logs/year=1999/b.csv")
+        );
+        List<StorageEntry> sampleFiles = files.subList(0, 2);
+        Map<String, Object> config = Map.of(
+            PartitionConfig.CONFIG_PARTITIONING_DETECTION,
+            "auto",
+            PartitionConfig.CONFIG_PARTITIONING_PATH,
+            "{year}"
+        );
+        PartitionMetadata sampleMeta = new AutoPartitionDetector(PartitionConfig.fromConfig(config)).detect(sampleFiles, w -> {});
+        assertEquals(2, sampleMeta.templateDepth());
+        FileList sample = GlobExpander.truncatedFileListOf(sampleFiles, pattern, sampleMeta);
+
+        ListingWalkHarness harness = new ListingWalkHarness(files, 2);
+        try (StorageProviderRegistry registry = registry(harness)) {
+            FileSplitProvider provider = provider(registry);
+            SplitDiscoveryContext ctx = new SplitDiscoveryContext(
+                new SimpleSourceMetadata(List.of(), "csv", pattern),
+                sample,
+                Map.of(),
+                config,
+                sampleMeta,
+                List.of(),
+                ExternalSchema.EMPTY,
+                null,
+                SegmentableFormatReader.DEFAULT_MAX_RECORD_BYTES,
+                () -> false,
+                DeclaredReadSpec.NONE,
+                Set.of(),
+                null,
+                FormatReader.NO_LIMIT,
+                null,
+                1,
+                TransportVersion.current(),
+                true
+            ).withPagedListing(true);
+
+            SplitDiscoveryResult page1 = provider.discoverSplits(ctx);
+            assertEquals(2, page1.splits().size());
+            assertTrue(page1.warnings().isEmpty());
+            for (ExternalSplit raw : page1.splits()) {
+                assertEquals(2024, ((FileSplit) raw).partitionValues().get("year"));
+            }
+            assertNotNull(page1.resume());
+
+            SplitDiscoveryResult page2 = provider.discoverSplits(ctx.withResume(page1.resume()));
+            assertEquals(2, page2.splits().size());
+            assertNull(page2.resume());
+            for (ExternalSplit raw : page2.splits()) {
+                FileSplit split = (FileSplit) raw;
+                assertNull(
+                    "conflicting Hive key must not bypass template provenance for " + split.path(),
+                    split.partitionValues().get("year")
+                );
+            }
+            assertTrue(
+                "must emit sampled folder depth warning: " + page2.warnings(),
+                page2.warnings().stream().anyMatch(w -> w.contains("sampled folder depth (2)") && w.contains("logs/year=1999/01/c.csv"))
+            );
+            assertFalse(
+                "must not claim every row reads null: " + page2.warnings(),
+                page2.warnings().stream().anyMatch(w -> w.contains("every row reads null"))
+            );
+        }
+    }
+
+    /**
+     * End-to-end paged parity for a fully-declared, fixed-depth {@code TEMPLATE} dataset with a
+     * non-fitting value beyond the Phase-1 sample: paged discovery yields the exact same file set,
+     * typed partition values (including {@code null} for the non-fitting value), and fit warnings
+     * as an unbounded listing, promotes the completed listing to cache on EOF, and serves the warm
+     * repeat with zero additional LIST calls.
+     */
+    public void testFullyDeclaredTemplatePagedParityNonFittingAndWarmRepeat() throws Exception {
+        String pattern = "s3://bucket/tmpl/?*/??/*.parquet";
+        Map<String, Object> config = Map.of(
+            "format",
+            "parquet",
+            "schema_resolution",
+            "first_file_wins",
+            "partition_detection",
+            "template",
+            "partition_path",
+            "{year}/{month}",
+            "partition_types",
+            "year:integer,month:integer"
+        );
+        assertTrue(ExternalSourceResolver.templatePartitionSchemaFixedWithoutFullListing(pattern, config));
+        List<StorageEntry> allFiles = List.of(
+            entry("s3://bucket/tmpl/2024/01/a.parquet"),
+            entry("s3://bucket/tmpl/2024/02/b.parquet"),
+            entry("s3://bucket/tmpl/2025/03/c.parquet"),
+            entry("s3://bucket/tmpl/not_a_year/04/d.parquet"),
+            entry("s3://bucket/tmpl/2026/05/e.parquet")
+        );
+        // Bounded Phase-1 sample sees only the first 2 valid integer files.
+        List<String> sampleWarnings = new ArrayList<>();
+        PartitionMetadata sampleMeta = new TemplatePartitionDetector(
+            "{year}/{month}",
+            Map.of("year", DataType.INTEGER, "month", DataType.INTEGER)
+        ).detect(allFiles.subList(0, 2), sampleWarnings::add);
+        assertTrue(sampleWarnings.isEmpty());
+        assertTrue(ExternalSourceResolver.templatePartitionSchemaFixedWithoutFullListing(pattern, config, sampleMeta));
+        FileList sample = GlobExpander.truncatedFileListOf(allFiles.subList(0, 2), pattern, sampleMeta);
+
+        // Forced-UNBOUNDED baseline sees all 5 files including non-fitting "not_a_year".
+        List<String> unboundedWarnings = new ArrayList<>();
+        PartitionMetadata unboundedMeta = new TemplatePartitionDetector(
+            "{year}/{month}",
+            Map.of("year", DataType.INTEGER, "month", DataType.INTEGER)
+        ).detect(allFiles, unboundedWarnings::add);
+        assertFalse("non-fitting declared year must emit a warning on unbounded detect", unboundedWarnings.isEmpty());
+        Map<String, Object> unboundedYears = new HashMap<>();
+        Map<String, Object> unboundedMonths = new HashMap<>();
+        for (int i = 0; i < allFiles.size(); i++) {
+            String p = allFiles.get(i).path().toString();
+            unboundedYears.put(p, unboundedMeta.getValue(i, "year"));
+            unboundedMonths.put(p, unboundedMeta.getValue(i, "month"));
+        }
+        assertNull(unboundedYears.get("s3://bucket/tmpl/not_a_year/04/d.parquet"));
+        assertEquals(4, unboundedMonths.get("s3://bucket/tmpl/not_a_year/04/d.parquet"));
+
+        ListingWalkHarness harness = new ListingWalkHarness(allFiles, 2);
+        withCachedEnv(CACHE_SETTINGS, harness, (cache, reg, fsp) -> {
+            // Cold paged run: drains 5 files across 3 pages (pageSize = 2).
+            SplitDiscoveryContext pagedCtx = new SplitDiscoveryContext(
+                new SimpleSourceMetadata(List.of(), "parquet", pattern),
+                sample,
+                Map.of(),
+                config,
+                sampleMeta,
+                List.of(),
+                ExternalSchema.EMPTY,
+                null,
+                SegmentableFormatReader.DEFAULT_MAX_RECORD_BYTES,
+                () -> false,
+                DeclaredReadSpec.NONE,
+                Set.of(),
+                null,
+                FormatReader.NO_LIMIT,
+                null,
+                1,
+                TransportVersion.current(),
+                true
+            ).withPagedListing(true);
+            assertTrue(fsp.listingShapeAllowsPaging(pagedCtx));
+
+            Map<String, Object> pagedYears = new HashMap<>();
+            Map<String, Object> pagedMonths = new HashMap<>();
+            List<String> pagedWarnings = new ArrayList<>();
+            SplitDiscoveryContext cursor = pagedCtx;
+            while (true) {
+                SplitDiscoveryResult res = fsp.discoverSplits(cursor);
+                for (ExternalSplit rawSplit : res.splits()) {
+                    FileSplit split = (FileSplit) rawSplit;
+                    String p = split.path().toString();
+                    pagedYears.put(p, split.partitionValues().get("year"));
+                    pagedMonths.put(p, split.partitionValues().get("month"));
+                }
+                pagedWarnings.addAll(res.warnings());
+                if (res.resume() == null) {
+                    break;
+                }
+                cursor = cursor.withResume(res.resume());
+            }
+
+            assertEquals(unboundedYears, pagedYears);
+            assertEquals(unboundedMonths, pagedMonths);
+            assertFalse("non-fitting declared year beyond sample must emit a warning", pagedWarnings.isEmpty());
+            assertEquals(3, harness.listObjectPages());
+
+            // EOF promoted the completed listing to cache; warm repeat triggers unbounded cache hit with 0 extra LISTs.
+            assertTrue("warm repeat must see cached unbounded listing", fsp.hasCachedUnboundedListing(pagedCtx));
+            SplitDiscoveryResult warm = fsp.discoverSplits(pagedCtx);
+            assertNull(warm.resume());
+            assertEquals(allFiles.size(), warm.splits().size());
+            assertEquals(3, harness.listObjectPages());
+        });
     }
 }

@@ -1047,7 +1047,8 @@ public class FileSplitProvider implements SplitProvider {
                     unused -> {},
                     ListingExtents.UNBOUNDED,
                     completing,
-                    listing.folderRange
+                    listing.folderRange,
+                    false
                 );
                 started = true;
                 return;

@@ -625,3 +625,18 @@ tests:
   - :x-pack:plugin:esql:internalClusterTest
   method: test {csv-spec:exemplars.metricsWithoutExemplarDataStreamWildcard}
   issue: https://github.com/elastic/elasticsearch/issues/171272
+- class: org.elasticsearch.xpack.esql.CsvFillNullIT
+  tasks:
+  - :x-pack:plugin:esql:internalClusterTest
+  method: test {csv-spec:exemplars.mixedIndexPattern}
+  issue: https://github.com/elastic/elasticsearch/issues/171233
+- class: org.elasticsearch.xpack.esql.CsvFillNullIT
+  tasks:
+  - :x-pack:plugin:esql:internalClusterTest
+  method: test {csv-spec:exemplars.exemplarsLimit}
+  issue: https://github.com/elastic/elasticsearch/issues/171282
+- class: org.elasticsearch.xpack.esql.action.IntoTypesIT
+  tasks:
+  - :x-pack:plugin:esql:internalClusterTest
+  method: testEveryTypeIsWrittenTwiceToADynamicDestination
+  issue: https://github.com/elastic/elasticsearch/issues/171285

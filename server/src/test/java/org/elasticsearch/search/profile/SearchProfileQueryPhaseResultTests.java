@@ -50,7 +50,41 @@ public class SearchProfileQueryPhaseResultTests extends AbstractWireSerializingT
 
     @Override
     protected SearchProfileQueryPhaseResult mutateInstance(SearchProfileQueryPhaseResult instance) {
-        return null;// TODO implement https://github.com/elastic/elasticsearch/issues/25929
+        List<QueryProfileShardResult> queryProfileResults = new ArrayList<>(instance.getQueryProfileResults());
+        AggregationProfileShardResult aggProfileShardResult = instance.getAggregationProfileResults();
+        List<ProfileResult> rescoreProfileResults = new ArrayList<>(instance.getRescoreProfileResults());
+        SearchProfileDfsPhaseResult dfsPhaseResult = instance.getSearchProfileDfsPhaseResult();
+        switch (between(0, 3)) {
+            case 0 -> {
+                if (queryProfileResults.isEmpty() || randomBoolean()) {
+                    queryProfileResults.add(QueryProfileShardResultTests.createTestItem());
+                } else {
+                    queryProfileResults.remove(randomIntBetween(0, queryProfileResults.size() - 1));
+                }
+            }
+            case 1 -> aggProfileShardResult = randomValueOtherThan(
+                aggProfileShardResult,
+                () -> AggregationProfileShardResultTests.createTestItem(1)
+            );
+            case 2 -> {
+                if (rescoreProfileResults.isEmpty() || randomBoolean()) {
+                    rescoreProfileResults.add(ProfileResultTests.createTestItem(2));
+                } else {
+                    rescoreProfileResults.remove(randomIntBetween(0, rescoreProfileResults.size() - 1));
+                }
+            }
+            case 3 -> dfsPhaseResult = dfsPhaseResult == null
+                ? SearchProfileDfsPhaseResultTests.createTestItem()
+                : randomValueOtherThan(dfsPhaseResult, () -> randomBoolean() ? null : SearchProfileDfsPhaseResultTests.createTestItem());
+            default -> throw new AssertionError("Illegal randomisation branch");
+        }
+        SearchProfileQueryPhaseResult mutated = new SearchProfileQueryPhaseResult(
+            queryProfileResults,
+            aggProfileShardResult,
+            rescoreProfileResults
+        );
+        mutated.setSearchProfileDfsPhaseResult(dfsPhaseResult);
+        return mutated;
     }
 
     @Override

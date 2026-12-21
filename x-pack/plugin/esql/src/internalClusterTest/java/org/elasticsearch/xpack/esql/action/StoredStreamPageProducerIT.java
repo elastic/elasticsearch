@@ -1167,9 +1167,8 @@ public class StoredStreamPageProducerIT extends AbstractEsqlIntegTestCase {
                     }
                 }
             };
-            GetStreamResultRequest request = new GetStreamResultRequest(streamId, 0, NO_LIMIT, NO_LIMIT, TimeValue.ZERO).withStreamListener(
-                this
-            );
+            GetStreamResultRequest request = new GetStreamResultRequest(streamId, 0, NO_LIMIT, NO_LIMIT, TimeValue.ZERO, null)
+                .withStreamListener(this);
             new StoredStreamPageProducer(
                 task,
                 request,

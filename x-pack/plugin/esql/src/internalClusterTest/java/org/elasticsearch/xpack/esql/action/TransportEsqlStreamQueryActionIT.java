@@ -159,6 +159,7 @@ public class TransportEsqlStreamQueryActionIT extends AbstractEsqlIntegTestCase 
             0,
             GetStreamResultRequest.NO_LIMIT,
             GetStreamResultRequest.NO_LIMIT,
+            null,
             null
         );
         Exception e = expectThrows(

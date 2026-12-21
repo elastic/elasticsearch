@@ -23,6 +23,8 @@ import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.common.util.concurrent.EsExecutors;
 import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.BlockFactoryProvider;
+import org.elasticsearch.core.TimeValue;
+import org.elasticsearch.index.engine.VersionConflictEngineException;
 import org.elasticsearch.injection.guice.Inject;
 import org.elasticsearch.rest.RestStatus;
 import org.elasticsearch.tasks.CancellableTask;
@@ -31,13 +33,16 @@ import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.transport.TransportService;
 import org.elasticsearch.xpack.core.security.SecurityContext;
 import org.elasticsearch.xpack.esql.action.EsqlStreamGetResultAction;
+import org.elasticsearch.xpack.esql.action.RestEsqlStreamQueryAction;
 import org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor;
 import org.elasticsearch.xpack.esql.streaming.GetStreamResultRequest;
 import org.elasticsearch.xpack.esql.streaming.StoredStreamPageProducer;
 import org.elasticsearch.xpack.esql.streaming.StreamMetadata;
 import org.elasticsearch.xpack.esql.streaming.StreamSearchSecurity;
 import org.elasticsearch.xpack.esql.streaming.SystemIndexStreamReader;
+import org.elasticsearch.xpack.esql.streaming.SystemIndexStreamWriter;
 
+import java.time.Instant;
 import java.util.List;
 
 /**
@@ -49,6 +54,8 @@ import java.util.List;
  * expired and belongs to the caller, see {@link #findStream}. Only then does a {@link StoredStreamPageProducer} read the pages and
  * publish them to the result stream listener of the request, which writes the response, as for {@code POST /_query/stream}. The action
  * completes when everything is published.
+ * <p>
+ * A request with a {@code keep_alive} stores the new expiration time after that check and before the pages are read.
  * <p>
  * Streams are stored behind a feature flag: on a node that has it off, every stream is not found.
  * <p>
@@ -96,6 +103,11 @@ public class TransportEsqlStreamGetResultsAction extends TransportAction<GetStre
     /** The current values of the batch settings. A change applies to the reads that start after it. */
     private volatile int maxBatchRows;
     private volatile long maxBatchBytes;
+    /** Retries of a {@code keep_alive} update after a conflict, as many as async does in {@code updateExpirationTime}. */
+    public static final int KEEP_ALIVE_RETRIES_ON_CONFLICT = 5;
+
+    /** {@link RestEsqlStreamQueryAction#STREAM_MAX_KEEP_ALIVE_SETTING}, or no limit where it is not registered. */
+    private volatile TimeValue maxKeepAlive = TimeValue.MINUS_ONE;
 
     @Inject
     public TransportEsqlStreamGetResultsAction(
@@ -117,6 +129,7 @@ public class TransportEsqlStreamGetResultsAction extends TransportAction<GetStre
         ClusterSettings clusterSettings = clusterService.getClusterSettings();
         clusterSettings.initializeAndWatchIfRegistered(STREAM_MAX_BATCH_ROWS_SETTING, v -> maxBatchRows = v);
         clusterSettings.initializeAndWatchIfRegistered(STREAM_MAX_BATCH_BYTES_SETTING, v -> maxBatchBytes = v.getBytes());
+        clusterSettings.initializeAndWatchIfRegistered(RestEsqlStreamQueryAction.STREAM_MAX_KEEP_ALIVE_SETTING, v -> maxKeepAlive = v);
     }
 
     @Override
@@ -135,15 +148,26 @@ public class TransportEsqlStreamGetResultsAction extends TransportAction<GetStre
         if (request.streamSubscriber() == null) {
             throw new IllegalStateException("[streamListener] is required to read a stream");
         }
-        SystemIndexStreamReader reader = new SystemIndexStreamReader(
-            new ParentTaskAssigningClient(
-                EsqlStreamResultsIndexDescriptor.createSystemIndexClient(client, projectResolver.getProjectId()),
-                transportService.getLocalNode(),
-                task
-            )
+        TimeValue keepAlive = request.keepAlive();
+        // the keep-alive counts from here, not from the end of the lookup
+        long nowMillis = threadPool.absoluteTimeInMillis();
+        if (keepAlive != null) {
+            // checked before the lookup, so the answer says nothing about the stream
+            try {
+                RestEsqlStreamQueryAction.checkMaxKeepAlive(keepAlive, maxKeepAlive);
+            } catch (IllegalArgumentException e) {
+                listener.onFailure(e);
+                return;
+            }
+        }
+        Client storeClient = new ParentTaskAssigningClient(
+            EsqlStreamResultsIndexDescriptor.createSystemIndexClient(client, projectResolver.getProjectId()),
+            transportService.getLocalNode(),
+            task
         );
+        SystemIndexStreamReader reader = new SystemIndexStreamReader(storeClient);
         // the limits only apply to reads of data pages, not to the lookup of the stream: they are fixed once the producer is created
-        findStream(reader, request.streamId(), listener.delegateFailureAndWrap((l, metadata) -> {
+        ActionListener<StreamMetadata> read = listener.delegateFailureAndWrap((l, metadata) -> {
             new StoredStreamPageProducer(
                 (CancellableTask) task,
                 request,
@@ -155,6 +179,52 @@ public class TransportEsqlStreamGetResultsAction extends TransportAction<GetStre
                 maxBatchBytes,
                 threadPool::relativeTimeInMillis
             ).start();
+        });
+        if (keepAlive == null) {
+            findStream(reader, request.streamId(), read.map(SystemIndexStreamReader.StoredStream::metadata));
+        } else {
+            Instant expiration = Instant.ofEpochMilli(nowMillis + keepAlive.millis());
+            updateExpiration(reader, storeClient, request.streamId(), expiration, KEEP_ALIVE_RETRIES_ON_CONFLICT, read);
+        }
+    }
+
+    /**
+     * Finds the stream as {@link #findStream} does and stores its new expiration time, on the condition that the metadata has not
+     * changed since it was found. After a conflict the stream is looked up again, so a stream that expired or was deleted in
+     * between is not found. Once no retry is left, the conflict is passed on.
+     */
+    private void updateExpiration(
+        SystemIndexStreamReader reader,
+        Client storeClient,
+        String id,
+        Instant expiration,
+        int retriesLeft,
+        ActionListener<StreamMetadata> listener
+    ) {
+        findStream(reader, id, listener.delegateFailureAndWrap((l, found) -> {
+            ActionListener<StreamMetadata> retrying = l.delegateResponse((ll, e) -> {
+                if (ExceptionsHelper.unwrapCause(e) instanceof VersionConflictEngineException && retriesLeft > 0) {
+                    ActionListener.run(ll, again -> updateExpiration(reader, storeClient, id, expiration, retriesLeft - 1, again));
+                } else if (ExceptionsHelper.status(e) == RestStatus.NOT_FOUND) {
+                    // as in findStream: the index may be gone as well
+                    ll.onFailure(new ResourceNotFoundException(id));
+                } else {
+                    ll.onFailure(e);
+                }
+            });
+            SystemIndexStreamWriter.updateExpiration(
+                storeClient,
+                id,
+                expiration,
+                found.seqNo(),
+                found.primaryTerm(),
+                retrying.delegateFailureAndWrap((ll, updated) -> {
+                    if (updated == false) {
+                        throw new ResourceNotFoundException(id);
+                    }
+                    ll.onResponse(found.metadata().withExpiration(expiration));
+                })
+            );
         }));
     }
 
@@ -163,8 +233,8 @@ public class TransportEsqlStreamGetResultsAction extends TransportAction<GetStre
      * may access, see {@link StreamSearchSecurity}. Otherwise it fails with the same {@link ResourceNotFoundException} in every case, so
      * a caller cannot tell an unknown stream from one that has expired or belongs to someone else. Any other failure is passed on.
      */
-    private void findStream(SystemIndexStreamReader reader, String id, ActionListener<StreamMetadata> listener) {
-        ActionListener<StreamMetadata> uniform = listener.delegateResponse((l, e) -> {
+    private void findStream(SystemIndexStreamReader reader, String id, ActionListener<SystemIndexStreamReader.StoredStream> listener) {
+        ActionListener<SystemIndexStreamReader.StoredStream> uniform = listener.delegateResponse((l, e) -> {
             if (ExceptionsHelper.status(e) == RestStatus.NOT_FOUND) {
                 l.onFailure(new ResourceNotFoundException(id));
             } else {
@@ -172,9 +242,9 @@ public class TransportEsqlStreamGetResultsAction extends TransportAction<GetStre
             }
         });
         long nowMillis = System.currentTimeMillis();
-        reader.getStreamMetadata(
-            id,
-            uniform.delegateFailureAndWrap((l, metadata) -> l.onResponse(security.getStreamAndCheckAuthentication(id, metadata, nowMillis)))
-        );
+        reader.getStoredStream(id, uniform.delegateFailureAndWrap((l, stored) -> {
+            security.getStreamAndCheckAuthentication(id, stored.metadata(), nowMillis);
+            l.onResponse(stored);
+        }));
     }
 }

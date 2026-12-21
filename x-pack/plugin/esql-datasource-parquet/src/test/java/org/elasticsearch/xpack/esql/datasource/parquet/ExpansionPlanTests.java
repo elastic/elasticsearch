@@ -511,6 +511,20 @@ public class ExpansionPlanTests extends ESTestCase {
         );
     }
 
+    /**
+     * The level from which the list inside the element has an entry, for the leaf that is read when no child is: the first
+     * repeated node below the element, which can be the leaf itself, and none for a leaf that is in no list.
+     */
+    public void testLevelOfTheListInsideTheElement() {
+        String list = "optional group tags (LIST) { repeated group list { optional binary element (STRING); } }";
+        assertEquals(5, resolve(ListReadTestCase.items(list), "items").innerListDefLevel());
+        assertEquals(4, resolve(ListReadTestCase.items("repeated binary tags (STRING);"), "items").innerListDefLevel());
+        String lists = "required group tags (LIST) { repeated group list { required group element (LIST) { "
+            + "repeated group list { optional int64 element; } } } }";
+        assertEquals(4, resolve(ListReadTestCase.items(lists), "items").innerListDefLevel());
+        assertEquals(0, resolve(ListReadTestCase.items("optional int64 x;"), "items").innerListDefLevel());
+    }
+
     private static void assertNullReasons(Resolved resolved, String... expected) {
         assertEquals(List.of(expected), resolved.nullReasons());
         resolved.nullReasons().forEach(ExpansionPlanTests::assertNoInternalNames);

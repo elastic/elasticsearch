@@ -271,7 +271,8 @@ export interface NonBlockingTest {
  * yet. Their failures are counted as exempted rather than real, so a job whose only failures are exempted is
  * never `flaky_detected`, and nothing about blocking has to know about this list.
  *
- * Remove an entry once the test survives repeated runs.
+ * Give every entry a `reason`, ideally linking a tracking issue. Keep the list short and temporary: remove an entry
+ * once the test survives repeated runs.
  */
 export const NON_BLOCKING_TESTS: readonly NonBlockingTest[] = [
   {

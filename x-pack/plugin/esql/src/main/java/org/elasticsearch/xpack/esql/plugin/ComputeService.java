@@ -919,9 +919,13 @@ public class ComputeService {
     /**
      * Whether {@code plan} should run via a coordinator-owned {@link ExternalSplitBroker} with
      * work-stealing multi-node pull workers. Restricted to {@code STATS} and {@code LIMIT BY}
-     * ({@code TopN}/{@code TopNBy} in the data-node subtree stay eager), single external source,
-     * no ES indices, no {@code writesInto}, adaptive/default distribution, and all participating
-     * nodes supporting {@link DynamicSplitSourceRef#ESQL_EXTERNAL_SPLIT_BROKER}.
+     * plans (preserving prior eligibility regardless of exchange placement), or {@code TopN} and
+     * {@code TopNBy} plans whose reduction runs in the data-node subtree below a collapsible
+     * {@link ExchangeExec}, single external source, no ES indices, no {@code writesInto},
+     * adaptive/default distribution, and all participating nodes supporting
+     * {@link DynamicSplitSourceRef#ESQL_EXTERNAL_SPLIT_BROKER} (plus
+     * {@link DynamicSplitSourceRef#ESQL_EXTERNAL_SPLIT_BROKER_RANKED_PULL} when {@code TopN} or
+     * {@code TopNBy} runs in the data-node subtree).
      */
     static boolean multiNodePagedReducer(
         PhysicalPlan plan,
@@ -947,23 +951,22 @@ public class ComputeService {
         }
         MultiNodePlanFacts facts = new MultiNodePlanFacts();
         collectMultiNodePlanFacts(plan, false, facts);
-        boolean hasTopNInDataNodeSubtree = facts.hasExchange ? facts.hasTopNUnderExchange : facts.hasTopNOutsideExchange;
-        return facts.hasEs == false && facts.externalSources == 1 && hasTopNInDataNodeSubtree == false && facts.hasStatsOrLimitBy;
+        if (facts.hasEs || facts.externalSources != 1 || (facts.hasStatsOrLimitBy == false && facts.hasTopNUnderExchange == false)) {
+            return false;
+        }
+        return facts.hasTopNUnderExchange == false || plannedFor.supports(DynamicSplitSourceRef.ESQL_EXTERNAL_SPLIT_BROKER_RANKED_PULL);
     }
 
     private static final class MultiNodePlanFacts {
-        boolean hasExchange;
         int externalSources;
         boolean hasEs;
         boolean hasStatsOrLimitBy;
         boolean hasTopNUnderExchange;
-        boolean hasTopNOutsideExchange;
     }
 
     private static void collectMultiNodePlanFacts(PhysicalPlan node, boolean underExchange, MultiNodePlanFacts facts) {
         boolean nextUnderExchange = underExchange;
         if (node instanceof ExchangeExec) {
-            facts.hasExchange = true;
             nextUnderExchange = true;
         } else if (node instanceof ExternalSourceExec) {
             facts.externalSources++;
@@ -971,12 +974,8 @@ public class ComputeService {
             facts.hasEs = true;
         } else if (node instanceof AggregateExec || node instanceof LimitByExec) {
             facts.hasStatsOrLimitBy = true;
-        } else if (node instanceof TopNExec || node instanceof TopNByExec) {
-            if (underExchange) {
-                facts.hasTopNUnderExchange = true;
-            } else {
-                facts.hasTopNOutsideExchange = true;
-            }
+        } else if (underExchange && (node instanceof TopNExec || node instanceof TopNByExec)) {
+            facts.hasTopNUnderExchange = true;
         } else if (node instanceof FragmentExec fragment) {
             final boolean inExchange = underExchange;
             fragment.fragment().forEachDown(LogicalPlan.class, logical -> {
@@ -986,12 +985,8 @@ public class ComputeService {
                     facts.hasEs = true;
                 } else if (logical instanceof Aggregate || logical instanceof LimitBy) {
                     facts.hasStatsOrLimitBy = true;
-                } else if (logical instanceof TopN || logical instanceof TopNBy) {
-                    if (inExchange) {
-                        facts.hasTopNUnderExchange = true;
-                    } else {
-                        facts.hasTopNOutsideExchange = true;
-                    }
+                } else if (inExchange && (logical instanceof TopN || logical instanceof TopNBy)) {
+                    facts.hasTopNUnderExchange = true;
                 }
             });
         }

@@ -48,7 +48,7 @@ import static org.hamcrest.Matchers.equalTo;
 public class ExternalParquetColumnKindMatrixIT extends AbstractExternalDataSourceIT {
 
     private static final int ROWS_PER_FILE = 6;
-    /** The type of a list of structs, which no query sees: the result leaves the column out, and nothing reads it as a value. */
+    /** The type of a list of structs: the result shows it as an unsupported column of nulls, and nothing reads it as a value. */
     private static final String NESTED = "nested";
 
     /** How a file holds {@code x}, and the type a query sees when every file holds it so. */
@@ -156,10 +156,8 @@ public class ExternalParquetColumnKindMatrixIT extends AbstractExternalDataSourc
                 String from = "FROM " + name + " | WHERE p == 2";
                 List<Row> alone = written.stream().filter(r -> r.id >= 100).map(r -> new Row(r.id, as(second.type, r.x), r.s)).toList();
                 long values = alone.stream().mapToLong(r -> values(r).size()).sum();
-                if (second.type.equals(NESTED)) {
-                    assertQuery(second.type, from + " | SORT id | KEEP id, " + NAME, ids(alone, r -> true));
-                } else {
-                    assertQuery(second.type, from + " | SORT id | KEEP id, " + NAME, alone.stream().map(r -> row(r.id, r.x)).toList());
+                assertQuery(second.type, from + " | SORT id | KEEP id, " + NAME, alone.stream().map(r -> row(r.id, r.x)).toList());
+                if (second.type.equals(NESTED) == false) {
                     assertQuery(second.type, from + " | STATS c = COUNT(" + NAME + ")", List.of(row(values)));
                     assertQuery(second.type, from + " AND " + NAME + " IS NULL | SORT id | KEEP id", ids(alone, r -> r.x == null));
                 }
@@ -168,7 +166,7 @@ public class ExternalParquetColumnKindMatrixIT extends AbstractExternalDataSourc
                 assertQuery(
                     type,
                     "FROM " + name + " | SORT id | KEEP id, s, " + NAME,
-                    rows.stream().map(r -> type.equals(NESTED) ? row(r.id, r.s) : row(r.id, r.s, r.x)).toList()
+                    rows.stream().map(r -> row(r.id, r.s, r.x)).toList()
                 );
                 assertQuery(type, "FROM " + name + " | WHERE s IS NULL | SORT id | KEEP id", ids(rows, r -> r.s == null));
                 assertQuery(type, "FROM " + name + " | STATS c = COUNT(s)", List.of(row(count(rows, r -> r.s != null))));
@@ -336,11 +334,8 @@ public class ExternalParquetColumnKindMatrixIT extends AbstractExternalDataSourc
         };
     }
 
-    /** The rows as a query reads them; a list of structs is left out of the result, which is no value. */
     private List<Row> readRows(String name) {
-        return query("FROM " + name + " | SORT id | KEEP id, " + NAME).stream()
-            .map(r -> new Row((Long) r.get(0), r.size() > 1 ? r.get(1) : null, null))
-            .toList();
+        return query("FROM " + name + " | SORT id | KEEP id, " + NAME).stream().map(r -> new Row((Long) r.get(0), r.get(1), null)).toList();
     }
 
     private void assertQueries(String name, String type, List<Row> rows, Map<String, Object> settings) {
@@ -466,9 +461,9 @@ public class ExternalParquetColumnKindMatrixIT extends AbstractExternalDataSourc
         }
     }
 
-    /** A list of structs is left out of the result, and reading it as a value is refused, as for an index's nested parent. */
+    /** A list of structs is a column of nulls in the result, and reading it as a value is refused, as for an index's nested parent. */
     private void assertNestedQueries(String from, List<Row> rows) {
-        assertQuery(NESTED, from + "SORT id | KEEP id, " + NAME, ids(rows, r -> true));
+        assertQuery(NESTED, from + "SORT id | KEEP id, " + NAME, rows.stream().map(r -> row(r.id, null)).toList());
         assertQuery(NESTED, from + "KEEP " + NAME + " | STATS n = COUNT(*)", List.of(row((long) rows.size())));
         for (String read : List.of("STATS c = COUNT({x})", "WHERE {x} IS NULL | KEEP id", "MV_EXPAND {x} | KEEP id")) {
             String query = from + read.replace("{x}", NAME);

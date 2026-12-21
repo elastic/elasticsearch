@@ -191,7 +191,7 @@ public class AnalyzerNestedAnyDatasetTests extends ESTestCase {
     public void testPathInferredFormBindsToTheSamePath() {
         LogicalPlan plan = bind("FROM dns | WHERE NESTED_ANY(answers.ttl < 60)");
         assertThat(predicate(plan).path(), equalTo("answers"));
-        assertThat(names(plan.output()), contains("question", "ttl_cap"));
+        assertThat(names(plan.output()), contains("question", "ttl_cap", "answers"));
     }
 
     public void testEvalBindsToABooleanColumn() {
@@ -499,8 +499,8 @@ public class AnalyzerNestedAnyDatasetTests extends ESTestCase {
         );
     }
 
-    /** The list is a nested column, as an index's nested parent is, and the result leaves it out. */
-    public void testListColumnIsANestedColumnThatTheResultLeavesOut() {
+    /** The list is a nested column, as an index's nested parent is, and the result shows it as an unsupported column of nulls. */
+    public void testListColumnIsANestedColumnOfNullsInTheResult() {
         LogicalPlan plan = analyze("FROM dns");
         Attribute answers = plan.collect(ExternalRelation.class)
             .getFirst()
@@ -512,7 +512,8 @@ public class AnalyzerNestedAnyDatasetTests extends ESTestCase {
         assertThat(answers, instanceOf(DatasetNestedAttribute.class));
         assertThat(answers.dataType(), equalTo(DataType.NESTED));
         assertThat(answers.synthetic(), equalTo(false));
-        assertThat(names(plan.output()), contains("question", "ttl_cap"));
+        assertThat(answers.isAlwaysNull(), equalTo(true));
+        assertThat(names(plan.output()), contains("question", "ttl_cap", "answers"));
     }
 
     /** Where a node does not know the nested type, the list stays an unsupported column, and the predicate binds the same. */
@@ -542,7 +543,7 @@ public class AnalyzerNestedAnyDatasetTests extends ESTestCase {
         for (int i = 0; i < columns.getPositionCount(); i++) {
             described.add(columns.getBytesRef(columns.getFirstValueIndex(i), new BytesRef()).utf8ToString());
         }
-        assertThat(described, contains("question", "ttl_cap"));
+        assertThat(described, contains("question", "ttl_cap", "answers"));
     }
 
     public void testScopeIsNotInUnionBranches() {
@@ -729,7 +730,7 @@ public class AnalyzerNestedAnyDatasetTests extends ESTestCase {
 
         LogicalPlan plan = analyze(analyzer, "FROM dns");
         assertNoScope(plan);
-        assertThat(names(plan.output()), contains("question", "ttl_cap"));
+        assertThat(names(plan.output()), contains("question", "ttl_cap", "answers"));
         error(analyzer, "FROM dns | WHERE NESTED_ANY(answers.ttl < 60)", containsString(REFUSAL));
     }
 

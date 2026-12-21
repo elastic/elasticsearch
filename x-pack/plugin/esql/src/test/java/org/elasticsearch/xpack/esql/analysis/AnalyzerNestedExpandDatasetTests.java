@@ -54,7 +54,6 @@ import static org.elasticsearch.xpack.esql.core.type.DataType.NESTED;
 import static org.elasticsearch.xpack.esql.core.type.DataType.UNSUPPORTED;
 import static org.hamcrest.Matchers.contains;
 import static org.hamcrest.Matchers.containsString;
-import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.endsWith;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.everyItem;
@@ -175,15 +174,16 @@ public class AnalyzerNestedExpandDatasetTests extends AnalyzerTestCase {
     }
 
     /**
-     * A list of structs is a column of the nested type, as an index's nested parent is, and the result leaves it out. A list of
-     * values or of lists, and a map, stay unsupported columns.
+     * A list of structs is a column of the nested type, as an index's nested parent is, and the result shows it as an unsupported
+     * column of nulls. A list of values or of lists, and a map, stay unsupported columns.
      */
-    public void testAListOfStructsIsANestedColumnThatTheResultLeavesOut() {
+    public void testAListOfStructsIsANestedColumnOfNullsInTheResult() {
         LogicalPlan plan = analyze("FROM ds");
         assertThat(types(relation(plan).output()), contains(KEYWORD, NESTED, NESTED, UNSUPPORTED, UNSUPPORTED, UNSUPPORTED, UNSUPPORTED));
-        assertThat(names(plan.output()), contains("id", "codes", "grid", "attrs", "odd"));
-        assertThat(analyze("FROM ds | KEEP items").output(), is(empty()));
-        assertThat(names(analyze("FROM ds | KEEP id, events").output()), contains("id"));
+        assertThat(names(plan.output()), contains("id", "items", "events", "codes", "grid", "attrs", "odd"));
+        assertThat(plan.output().get(1).isAlwaysNull(), is(true));
+        assertThat(names(analyze("FROM ds | KEEP items").output()), contains("items"));
+        assertThat(names(analyze("FROM ds | KEEP id, events").output()), contains("id", "events"));
     }
 
     /** The command reads the relation's own list column, which stays a column, as an index's nested parent does. */
@@ -197,11 +197,27 @@ public class AnalyzerNestedExpandDatasetTests extends AnalyzerTestCase {
         assertThat(expand.output(), hasItem(items));
         assertThat(
             names(plan.output()),
-            contains("id", "codes", "grid", "attrs", "odd", "items.dims.w", "items.qty", "items.sku", "items.tags")
+            contains(
+                "id",
+                "items",
+                "events",
+                "codes",
+                "grid",
+                "attrs",
+                "odd",
+                "items.dims.w",
+                "items.parts",
+                "items.qty",
+                "items.sku",
+                "items.tags"
+            )
         );
         assertThat(names(analyze("FROM ds | NESTED_EXPAND items | KEEP *").output()), equalTo(names(plan.output())));
-        assertThat(analyze("FROM ds | NESTED_EXPAND items | KEEP items").output(), is(empty()));
-        assertThat(names(analyze("FROM ds | NESTED_EXPAND items | DROP items").output()), equalTo(names(plan.output())));
+        assertThat(names(analyze("FROM ds | NESTED_EXPAND items | KEEP items").output()), contains("items"));
+        assertThat(
+            names(analyze("FROM ds | NESTED_EXPAND items | DROP items").output()),
+            contains("id", "events", "codes", "grid", "attrs", "odd", "items.dims.w", "items.parts", "items.qty", "items.sku", "items.tags")
+        );
         for (String tail : List.of("NESTED_EXPAND items | KEEP items", "NESTED_EXPAND items | KEEP id, items, items.sku")) {
             assertThat(
                 tail,
@@ -236,7 +252,7 @@ public class AnalyzerNestedExpandDatasetTests extends AnalyzerTestCase {
         assertThat(expand.column().field(), sameInstance(ITEMS));
         assertThat(names(plan.output()), contains("id", "c.sku"));
         AnalyzerNestedExpandTests.assertConsistent(plan);
-        assertThat(analyze("FROM ds | EVAL c = items | KEEP id, c").output(), hasSize(1));
+        assertThat(names(analyze("FROM ds | EVAL c = items | KEEP id, c").output()), contains("id", "c"));
     }
 
     /** Whatever name it goes by, a list is expanded once. */
@@ -399,7 +415,7 @@ public class AnalyzerNestedExpandDatasetTests extends AnalyzerTestCase {
     /** An element column replaces a column that has its name already, as any column a command adds does. */
     public void testElementColumnReplacesAColumnOfItsName() {
         LogicalPlan plan = analyze("FROM ds_dots | NESTED_EXPAND items");
-        assertThat(names(plan.output()), contains("items.a.b", "items.sku"));
+        assertThat(names(plan.output()), contains("items", "parts", "items.a.b", "items.parts", "items.sku"));
         assertThat(plan.output().getLast().dataType(), equalTo(KEYWORD));
 
         assertThat(

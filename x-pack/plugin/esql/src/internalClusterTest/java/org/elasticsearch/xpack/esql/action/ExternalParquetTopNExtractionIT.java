@@ -265,8 +265,8 @@ public class ExternalParquetTopNExtractionIT extends AbstractExternalDataSourceI
     }
 
     /**
-     * One file with a readable wide projection plus {@code outputs} as a Parquet {@code MAP}
-     * (maps to {@code unsupported}). {@code KEEP} after {@code SORT|LIMIT} leaves three
+     * One file with a readable wide projection plus {@code outputs} as a Parquet {@code LIST} of
+     * struct (maps to {@code unsupported}). {@code KEEP} after {@code SORT|LIMIT} leaves three
      * deferred columns so late materialization fires; the unsupported column must come back as
      * all-null cells rather than fail the extract.
      */
@@ -276,10 +276,12 @@ public class ExternalParquetTopNExtractionIT extends AbstractExternalDataSourceI
               required int64 id;
               required binary name (UTF8);
               required int32 value;
-              optional group outputs (MAP) {
-                repeated group key_value {
-                  required binary key (UTF8);
-                  optional int64 value;
+              optional group outputs (LIST) {
+                repeated group list {
+                  optional group element {
+                    optional binary key (UTF8);
+                    optional int64 n;
+                  }
                 }
               }
             }
@@ -292,9 +294,10 @@ public class ExternalParquetTopNExtractionIT extends AbstractExternalDataSourceI
             g.add("id", id);
             g.add("name", expectedName(id));
             g.add("value", (int) (id * 10));
-            Group entry = g.addGroup("outputs").addGroup("key_value");
-            entry.add("key", "k" + i);
-            entry.add("value", (long) i);
+            Group outputs = g.addGroup("outputs");
+            Group element = outputs.addGroup("list").addGroup("element");
+            element.add("key", "k" + i);
+            element.add("n", (long) i);
         });
         try {
             String dataset = registerDataset("topn_extract", StoragePath.fileUri(file), Map.of());

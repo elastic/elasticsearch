@@ -55,6 +55,7 @@ import org.elasticsearch.xpack.esql.datasources.glob.ExclusionConfig;
 import org.elasticsearch.xpack.esql.datasources.glob.FileOrderConfig;
 import org.elasticsearch.xpack.esql.datasources.glob.FolderRangePredicate;
 import org.elasticsearch.xpack.esql.datasources.glob.GlobExpander;
+import org.elasticsearch.xpack.esql.datasources.glob.ListedObjectsLimitException;
 import org.elasticsearch.xpack.esql.datasources.glob.ListingExtents;
 import org.elasticsearch.xpack.esql.datasources.glob.PlanningMemory;
 import org.elasticsearch.xpack.esql.datasources.pushdown.PushdownLiteralConversion;
@@ -1328,6 +1329,14 @@ public class FileSplitProvider implements SplitProvider {
                     LOGGER.debug("paged listing declined: {}, using eager listing", e.getMessage());
                     return discoverSplitsOnce(handedContext.withPagedListing(false), false);
                 }
+                case EAGER_LISTED_CAP -> {
+                    LOGGER.debug("paged listing declined: {}, using bounded eager listing", e.getMessage());
+                    return discoverSplitsOnce(
+                        handedContext.withPagedListing(false),
+                        false,
+                        cappedAtListedObjects(listingExtentsForTheDemand(handedContext))
+                    );
+                }
                 case RELIST_EAGER -> {
                     logAndInvalidateStaleListing(handedContext, "paged split discovery");
                     return discoverSplitsOnce(handedContext.withPagedListing(false), true);
@@ -1341,6 +1350,7 @@ public class FileSplitProvider implements SplitProvider {
     private enum PagedFallback {
         NONE,
         EAGER,
+        EAGER_LISTED_CAP,
         RELIST_EAGER
     }
 
@@ -1363,7 +1373,21 @@ public class FileSplitProvider implements SplitProvider {
                 return PagedFallback.EAGER;
             }
         }
+        if (context.resume() == null && e instanceof ListedObjectsLimitException) {
+            ListingExtents extents = listingExtentsForTheDemand(context);
+            if (extents.boundsFileSet() && extents.maxFiles() <= listingService.maxDiscoveredFiles()) {
+                return PagedFallback.EAGER_LISTED_CAP;
+            }
+        }
         return PagedFallback.NONE;
+    }
+
+    private ListingExtents cappedAtListedObjects(ListingExtents extents) {
+        int maxListed = listingService.maxListedObjects();
+        if (extents.boundsFileSet() && maxListed > 0 && extents.maxFiles() > maxListed) {
+            return new ListingExtents(maxListed);
+        }
+        return extents;
     }
 
     private void logAndInvalidateStaleListing(SplitDiscoveryContext context, String mode) {
@@ -2330,6 +2354,7 @@ public class FileSplitProvider implements SplitProvider {
         private final FolderRangePredicate folderRange;
         private final Set<String> walkPrunedColumns;
         private final Map<String, DataType> walkColumnFullTypes;
+        private final Map<String, DataType> filterColumnFullTypes;
         private final GlobExpander.WalkPageEvidence accumulatedWalkEvidence = GlobExpander.WalkPageEvidence.empty();
         private final int firstFolderSlot;
         private final Object lock = new Object();
@@ -2446,6 +2471,21 @@ public class FileSplitProvider implements SplitProvider {
             this.folderRange = folderRange;
             this.walkPrunedColumns = walkPrunedColumns;
             this.walkColumnFullTypes = walkColumnFullTypes;
+            this.filterColumnFullTypes = supplementWalkFilterTypes(walkColumnFullTypes, partitionInfo);
+        }
+
+        private static Map<String, DataType> supplementWalkFilterTypes(
+            Map<String, DataType> walkColumnFullTypes,
+            @Nullable PartitionMetadata partitionInfo
+        ) {
+            if (walkColumnFullTypes.isEmpty() || partitionInfo == null || partitionInfo.partitionColumns().isEmpty()) {
+                return walkColumnFullTypes;
+            }
+            Map<String, DataType> merged = new LinkedHashMap<>(walkColumnFullTypes);
+            for (Map.Entry<String, DataType> entry : partitionInfo.partitionColumns().entrySet()) {
+                merged.putIfAbsent(entry.getKey(), entry.getValue());
+            }
+            return merged;
         }
 
         void primeSlotPage(int slotIndex, @Nullable StorageProvider.ListingPage page, @Nullable Releasable reservation) {
@@ -3070,7 +3110,7 @@ public class FileSplitProvider implements SplitProvider {
                     sharedListedCount,
                     folderRange,
                     validateWalk,
-                    walkColumnFullTypes
+                    filterColumnFullTypes
                 );
                 GlobExpander.FilteredListing filtered = walkFiltered.filtered();
                 boolean hasMoreInSlot = filtered.nextToken() != null;
@@ -3900,7 +3940,10 @@ public class FileSplitProvider implements SplitProvider {
      * unbounded walk that can trip {@code max_discovered_files}.
      */
     private SplitDiscoveryResult discoverSplitsOnce(SplitDiscoveryContext handedContext, boolean forceRelist) {
-        ListingExtents extents = listingExtentsForTheDemand(handedContext);
+        return discoverSplitsOnce(handedContext, forceRelist, listingExtentsForTheDemand(handedContext));
+    }
+
+    private SplitDiscoveryResult discoverSplitsOnce(SplitDiscoveryContext handedContext, boolean forceRelist, ListingExtents extents) {
         Attempt attempt = discoverSplitsOver(handedContext, extents, forceRelist);
         // Only a listing that actually stopped short can have missed rows. Asking for a bound and getting the whole
         // dataset back - a dataset smaller than the bound - leaves nothing to list again, and retrying there would
@@ -4316,6 +4359,7 @@ public class FileSplitProvider implements SplitProvider {
                 listing.folderRange(),
                 listingService.maxListedObjects(),
                 listingService.maxDiscoveredFiles(),
+                listingService.maxDirectoryListings(),
                 handedContext.isCancelled(),
                 scanMemory(handedContext),
                 reducing,
@@ -4566,6 +4610,7 @@ public class FileSplitProvider implements SplitProvider {
                 listing.folderRange(),
                 listingService.maxListedObjects(),
                 listingService.maxDiscoveredFiles(),
+                listingService.maxDirectoryListings(),
                 handedContext.isCancelled(),
                 scanMemory(handedContext),
                 reducing,
@@ -4894,6 +4939,16 @@ public class FileSplitProvider implements SplitProvider {
                     LOGGER.debug("paged listing declined: {}, using eager listing", e.getMessage());
                     discoverSplitsAsyncOnce(handedContext.withPagedListing(false), requestedExecutor, false, l);
                 }
+                case EAGER_LISTED_CAP -> {
+                    LOGGER.debug("paged listing declined: {}, using bounded eager listing", e.getMessage());
+                    discoverSplitsAsyncOnce(
+                        handedContext.withPagedListing(false),
+                        requestedExecutor,
+                        false,
+                        cappedAtListedObjects(listingExtentsForTheDemand(handedContext)),
+                        l
+                    );
+                }
                 case RELIST_EAGER -> {
                     logAndInvalidateStaleListing(handedContext, "paged split discovery");
                     discoverSplitsAsyncOnce(handedContext.withPagedListing(false), requestedExecutor, true, l);
@@ -4951,6 +5006,16 @@ public class FileSplitProvider implements SplitProvider {
         boolean forceRelist,
         ActionListener<SplitDiscoveryResult> listener
     ) {
+        discoverSplitsAsyncOnce(handedContext, requestedExecutor, forceRelist, listingExtentsForTheDemand(handedContext), listener);
+    }
+
+    private void discoverSplitsAsyncOnce(
+        SplitDiscoveryContext handedContext,
+        Executor requestedExecutor,
+        boolean forceRelist,
+        ListingExtents extents,
+        ActionListener<SplitDiscoveryResult> listener
+    ) {
         if (forceRelist == false && DatasetDiscovery.shared(handedContext.fileList()).schemaListingIsComplete()) {
             // The listing is the query's file set already: nothing to discover, so nothing leaves this thread that
             // did not leave it before. Taking the same decision as the sync path through the same helper below is
@@ -4961,7 +5026,6 @@ public class FileSplitProvider implements SplitProvider {
         // Otherwise the file set is a walk of the object store, and this method's contract is that the calling thread
         // waits for no such thing. The same bounded first attempt and the same retry as discoverSplits: this is the
         // path production takes, so a rule that only the sync path applied would be a rule production never runs.
-        ListingExtents extents = listingExtentsForTheDemand(handedContext);
         attemptAsync(handedContext, extents, forceRelist, requestedExecutor, listener.delegateFailureAndWrap((l, attempt) -> {
             if (attempt.listingStoppedShort() == false || attempt.coveredTheDemand()) {
                 l.onResponse(attempt.result());

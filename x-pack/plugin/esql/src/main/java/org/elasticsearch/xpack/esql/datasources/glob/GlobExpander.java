@@ -807,7 +807,9 @@ public final class GlobExpander {
             public boolean isComputed() {
                 WalkDiagnostics diag = diagnostics.get();
                 return completed.get() != null
-                    || (diag != null && diag.stopReason() != WalkDiagnostics.StopReason.LIST_CHILDREN_UNSUPPORTED);
+                    || (diag != null
+                        && diag.stopReason() != null
+                        && diag.stopReason() != WalkDiagnostics.StopReason.LIST_CHILDREN_UNSUPPORTED);
             }
 
             @Nullable
@@ -881,6 +883,41 @@ public final class GlobExpander {
         boolean allowSecondProbe,
         @Nullable WalkSurvivors.WalkFallback fallbackOut
     ) throws IOException {
+        return discoverSurvivors(
+            provider,
+            prefix,
+            glob,
+            nameFilter,
+            hints,
+            partitionConfig,
+            folderRange,
+            maxListedObjects,
+            maxDiscoveredFiles,
+            PartitionPruningWalk.DEFAULT_MAX_DIRECTORY_LISTINGS,
+            cancelled,
+            probeMemory,
+            allowSecondProbe,
+            fallbackOut
+        );
+    }
+
+    @Nullable
+    public static WalkSurvivors discoverSurvivors(
+        StorageProvider provider,
+        StoragePath prefix,
+        String glob,
+        ExclusionConfig.NameFilter nameFilter,
+        @Nullable List<PartitionFilterHint> hints,
+        PartitionConfig partitionConfig,
+        @Nullable FolderRangePredicate folderRange,
+        int maxListedObjects,
+        int maxDiscoveredFiles,
+        int maxDirectoryListings,
+        BooleanSupplier cancelled,
+        PlanningMemory probeMemory,
+        boolean allowSecondProbe,
+        @Nullable WalkSurvivors.WalkFallback fallbackOut
+    ) throws IOException {
         return PartitionPruningWalk.discoverSurvivors(
             provider,
             prefix,
@@ -892,7 +929,7 @@ public final class GlobExpander {
             folderRange,
             fileKeepPredicate(hints),
             maxListedObjects,
-            PartitionPruningWalk.DEFAULT_MAX_DIRECTORY_LISTINGS,
+            maxDirectoryListings,
             cancelled,
             walkPathTemplate(partitionConfig),
             partitionConfig.declaredTypes(),
@@ -964,6 +1001,46 @@ public final class GlobExpander {
         @Nullable WalkSurvivors.WalkFallback fallbackOut,
         ActionListener<WalkSurvivors> listener
     ) {
+        discoverSurvivorsAsync(
+            provider,
+            prefix,
+            glob,
+            nameFilter,
+            hints,
+            partitionConfig,
+            folderRange,
+            maxListedObjects,
+            maxDiscoveredFiles,
+            PartitionPruningWalk.DEFAULT_MAX_DIRECTORY_LISTINGS,
+            cancelled,
+            probeMemory,
+            allowSecondProbe,
+            concurrency,
+            executor,
+            fallbackOut,
+            listener
+        );
+    }
+
+    public static void discoverSurvivorsAsync(
+        StorageProvider provider,
+        StoragePath prefix,
+        String glob,
+        ExclusionConfig.NameFilter nameFilter,
+        @Nullable List<PartitionFilterHint> hints,
+        PartitionConfig partitionConfig,
+        @Nullable FolderRangePredicate folderRange,
+        int maxListedObjects,
+        int maxDiscoveredFiles,
+        int maxDirectoryListings,
+        BooleanSupplier cancelled,
+        PlanningMemory probeMemory,
+        boolean allowSecondProbe,
+        int concurrency,
+        Executor executor,
+        @Nullable WalkSurvivors.WalkFallback fallbackOut,
+        ActionListener<WalkSurvivors> listener
+    ) {
         PartitionPruningWalk.discoverSurvivorsAsync(
             provider,
             prefix,
@@ -975,7 +1052,7 @@ public final class GlobExpander {
             folderRange,
             fileKeepPredicate(hints),
             maxListedObjects,
-            PartitionPruningWalk.DEFAULT_MAX_DIRECTORY_LISTINGS,
+            maxDirectoryListings,
             cancelled,
             concurrency,
             executor,
@@ -1369,7 +1446,7 @@ public final class GlobExpander {
         PartitionConfig partitionConfig = PartitionConfig.fromConfig(config);
         ExclusionConfig.NameFilter nameFilter = ExclusionConfig.fromConfig(config).compile();
         FileOrderConfig fileOrder = FileOrderConfig.fromConfig(config);
-        FileList expanded = doExpandGlob(
+        FileList expanded = expandGlobFlatWithRewriteFallback(
             normalizedPath,
             provider,
             hints,
@@ -1382,11 +1459,8 @@ public final class GlobExpander {
             extents,
             memory,
             cancelled,
-            true,
             folderRange,
-            PartitionPruningWalk.DEFAULT_MAX_DIRECTORY_LISTINGS,
             null,
-            true,
             null
         );
         return compactIfResolved(expanded, patternPrefixOf(normalizedPath, path, storagePath));
@@ -1415,7 +1489,7 @@ public final class GlobExpander {
         PartitionConfig partitionConfig = PartitionConfig.fromConfig(config);
         ExclusionConfig.NameFilter nameFilter = ExclusionConfig.fromConfig(config).compile();
         FileOrderConfig fileOrder = FileOrderConfig.fromConfig(config);
-        FileList expanded = doExpandGlob(
+        FileList expanded = expandGlobFlatWithRewriteFallback(
             normalizedPath,
             provider,
             hints,
@@ -1428,14 +1502,166 @@ public final class GlobExpander {
             extents,
             memory,
             cancelled,
-            true,
             folderRange,
-            PartitionPruningWalk.DEFAULT_MAX_DIRECTORY_LISTINGS,
             fallback.completed(),
-            true,
             fallback.diagnostics()
         );
         return compactIfResolved(expanded, patternPrefixOf(normalizedPath, path, storagePath));
+    }
+
+    /**
+     * Runs {@link #doExpandGlob} with {@code walkComputed = true} while preserving the original-glob retry
+     * when a Hive rewrite returns empty or throws a missing-prefix error and no completed walk result is held.
+     */
+    private static FileList expandGlobFlatWithRewriteFallback(
+        String pattern,
+        StorageProvider provider,
+        @Nullable List<PartitionFilterHint> hints,
+        PartitionConfig partitionConfig,
+        int maxDiscoveredFiles,
+        int maxGlobExpansion,
+        int maxListedObjects,
+        ExclusionConfig.NameFilter nameFilter,
+        FileOrderConfig fileOrder,
+        ListingExtents extents,
+        PlanningMemory memory,
+        BooleanSupplier cancelled,
+        @Nullable FolderRangePredicate folderRange,
+        @Nullable PartitionPruningWalk.WalkResult precomputedWalk,
+        @Nullable WalkDiagnostics precomputedWalkDiagnostics
+    ) throws IOException {
+        if (precomputedWalk != null) {
+            return doExpandGlob(
+                pattern,
+                provider,
+                hints,
+                partitionConfig,
+                maxDiscoveredFiles,
+                maxGlobExpansion,
+                maxListedObjects,
+                nameFilter,
+                fileOrder,
+                extents,
+                memory,
+                cancelled,
+                true,
+                folderRange,
+                PartitionPruningWalk.DEFAULT_MAX_DIRECTORY_LISTINGS,
+                precomputedWalk,
+                true,
+                precomputedWalkDiagnostics
+            );
+        }
+        String effective = effectivePattern(pattern, hints, partitionConfig);
+        boolean rewritten = effective.equals(pattern) == false;
+        if (rewritten == false) {
+            return doExpandGlob(
+                pattern,
+                provider,
+                hints,
+                partitionConfig,
+                maxDiscoveredFiles,
+                maxGlobExpansion,
+                maxListedObjects,
+                nameFilter,
+                fileOrder,
+                extents,
+                memory,
+                cancelled,
+                true,
+                folderRange,
+                PartitionPruningWalk.DEFAULT_MAX_DIRECTORY_LISTINGS,
+                null,
+                true,
+                precomputedWalkDiagnostics
+            );
+        }
+        FileList narrowed = null;
+        IOException failure = null;
+        try {
+            narrowed = doExpandGlob(
+                pattern,
+                provider,
+                hints,
+                partitionConfig,
+                maxDiscoveredFiles,
+                maxGlobExpansion,
+                maxListedObjects,
+                nameFilter,
+                fileOrder,
+                extents,
+                memory,
+                cancelled,
+                true,
+                folderRange,
+                PartitionPruningWalk.DEFAULT_MAX_DIRECTORY_LISTINGS,
+                null,
+                true,
+                precomputedWalkDiagnostics
+            );
+        } catch (IOException e) {
+            if (keepExactTemplatePrefix(partitionConfig) && isMissingPrefix(e)) {
+                narrowed = FileList.EMPTY;
+            } else {
+                failure = e;
+            }
+        }
+        if (failure == null && (narrowed.isResolved() == false || narrowed.fileCount() > 0)) {
+            return narrowed;
+        }
+        if (failure == null && retryOriginalGlobOnEmpty(true, partitionConfig) == false) {
+            FileList anchored = narrowed.isTruncated()
+                ? null
+                : exactPrefixInferenceAnchor(
+                    pattern,
+                    effective,
+                    provider,
+                    hints,
+                    partitionConfig,
+                    nameFilter,
+                    fileOrder,
+                    memory,
+                    cancelled,
+                    maxDiscoveredFiles,
+                    maxListedObjects
+                );
+            return anchored != null ? anchored : narrowed;
+        }
+        if (failure != null && (keepExactTemplatePrefix(partitionConfig) || isMissingPrefix(failure) == false)) {
+            throw failure;
+        }
+        final IOException narrowedFailure = failure;
+        logger.debug(
+            () -> "Narrowed listing of ["
+                + ExternalFailures.redactHttpUrl(pattern)
+                + "] yielded no files; re-listing the original glob with the partition filter",
+            narrowedFailure
+        );
+        try {
+            return doExpandGlob(
+                pattern,
+                provider,
+                hints,
+                partitionConfig,
+                maxDiscoveredFiles,
+                maxGlobExpansion,
+                maxListedObjects,
+                nameFilter,
+                fileOrder,
+                extents,
+                memory,
+                cancelled,
+                false,
+                folderRange,
+                PartitionPruningWalk.DEFAULT_MAX_DIRECTORY_LISTINGS,
+                null,
+                true,
+                null
+            );
+        } catch (IOException retryFailure) {
+            SuppressedFailures.attach(retryFailure, failure);
+            throw retryFailure;
+        }
     }
 
     /**

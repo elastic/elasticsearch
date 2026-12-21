@@ -16,6 +16,7 @@ import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.bytes.BytesArray;
 import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.compress.CompressorFactory;
+import org.elasticsearch.common.compress.NotXContentException;
 import org.elasticsearch.common.document.DocumentField;
 import org.elasticsearch.common.io.stream.Writeable;
 import org.elasticsearch.common.util.Maps;
@@ -247,6 +248,36 @@ public class SearchHitTests extends AbstractWireSerializingTestCase<SearchHit> {
             searchHit.toXContent(builder, ToXContent.EMPTY_PARAMS);
             assertEquals("""
                 {"_id":"id1","_score":1.5}""", Strings.toString(builder));
+        } finally {
+            searchHit.decRef();
+        }
+    }
+
+    public void testToXContentRendersMarkerlessYamlSource() throws IOException {
+        // A _source stored as YAML without its leading "---" is still detected and rendered, both in the response body and via
+        // getSourceAsString(), via Source's own fallback (see SearchHit#getSourceRef, #toInnerXContent and #getSourceAsString).
+        SearchHit searchHit = new SearchHit(1, "id1");
+        try {
+            searchHit.score(1.5f);
+            searchHit.sourceRef(new BytesArray("a: 1\nb: 2\n"));
+            XContentBuilder builder = JsonXContent.contentBuilder();
+            searchHit.toXContent(builder, ToXContent.EMPTY_PARAMS);
+            assertEquals("""
+                {"_id":"id1","_score":1.5,"_source":{"a":1,"b":2}}""", Strings.toString(builder));
+            assertEquals("{\"a\":1,\"b\":2}", searchHit.getSourceAsString());
+        } finally {
+            searchHit.decRef();
+        }
+    }
+
+    public void testToXContentOfGenuinelyUndetectableSourceStillThrows() throws IOException {
+        // Genuinely undetectable bytes (not YAML stored without its leading "---") still fail, as before.
+        SearchHit searchHit = new SearchHit(1, "id1");
+        try {
+            searchHit.sourceRef(new BytesArray(new byte[] { 0x7f, 0x7f, 0x7f, 0x7f }));
+            XContentBuilder builder = JsonXContent.contentBuilder();
+            expectThrows(NotXContentException.class, () -> searchHit.toXContent(builder, ToXContent.EMPTY_PARAMS));
+            expectThrows(NotXContentException.class, searchHit::getSourceAsString);
         } finally {
             searchHit.decRef();
         }

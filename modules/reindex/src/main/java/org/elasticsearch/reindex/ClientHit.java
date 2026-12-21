@@ -50,7 +50,7 @@ class ClientHit implements PaginatedHitSource.Hit {
 
     @Override
     public XContentType getXContentType() {
-        return source != null ? XContentHelper.xContentType(source) : null;
+        return source != null ? XContentHelper.xContentTypeOfSource(source) : null;
     }
 
     @Override

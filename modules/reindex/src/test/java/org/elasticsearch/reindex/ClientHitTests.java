@@ -80,6 +80,19 @@ public class ClientHitTests extends ESTestCase {
         }
     }
 
+    /** A _source stored as YAML without its leading "---" is still detected, via Source's own fallback. */
+    public void testGetXContentTypeOfMarkerlessYamlSource() {
+        SearchHit searchHit = new SearchHit(randomInt(), randomAlphaOfLengthBetween(1, 20));
+        searchHit.sourceRef(new BytesArray("a: 1\n"));
+        ClientHit clientHit = new ClientHit(searchHit);
+        try {
+            assertThat(clientHit.getXContentType(), equalTo(XContentType.YAML));
+        } finally {
+            clientHit.release();
+            searchHit.decRef();
+        }
+    }
+
     /** Verifies that source and XContentType are null when the SearchHit has no source. */
     public void testReturnsNullSourceWhenSearchHitHasNoSource() {
         SearchHit searchHit = new SearchHit(randomInt(), randomAlphaOfLengthBetween(1, 20));

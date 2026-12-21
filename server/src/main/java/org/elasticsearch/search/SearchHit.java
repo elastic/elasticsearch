@@ -44,6 +44,7 @@ import org.elasticsearch.xcontent.XContentBuilder;
 import org.elasticsearch.xcontent.XContentType;
 
 import java.io.IOException;
+import java.io.InputStream;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
@@ -477,7 +478,14 @@ public final class SearchHit implements Writeable, ToXContentObject, RefCounted 
             return null;
         }
         try {
-            return XContentHelper.convertToJson(getSourceRef(), false);
+            BytesReference bytes = getSourceRef();
+            XContentType sourceType = XContentHelper.xContentTypeOfSource(bytes);
+            if (sourceType == null) {
+                // Genuinely undetectable: preserve the original failure, rather than the NullPointerException that
+                // convertToJson's own, non-source-aware detection would otherwise throw.
+                throw new NotXContentException("Compressor detection can only be called on some xcontent bytes or compressed xcontent bytes");
+            }
+            return XContentHelper.convertToJson(bytes, false, sourceType);
         } catch (IOException e) {
             throw new ElasticsearchParseException("failed to convert source to a json string");
         }
@@ -919,7 +927,23 @@ public final class SearchHit implements Writeable, ToXContentObject, RefCounted 
             }
         }
         if (source != null) {
-            XContentHelper.writeRawField(SourceFieldMapper.NAME, source, builder, params);
+            if (XContentHelper.xContentType(source) != null) {
+                // The usual case: writeRawField's own, non-source-aware detection already recognises it.
+                XContentHelper.writeRawField(SourceFieldMapper.NAME, source, builder, params);
+            } else {
+                XContentType sourceType = XContentHelper.xContentTypeOfSource(source);
+                if (sourceType != null) {
+                    // YAML stored without its leading "---": never compressed, since a compressed source is already
+                    // recognised above. writeRawField's own detection would fail on it regardless of an explicit type, so
+                    // write the bytes directly instead.
+                    try (InputStream stream = source.streamInput()) {
+                        builder.rawField(SourceFieldMapper.NAME, stream, sourceType);
+                    }
+                } else {
+                    // Genuinely undetectable: preserve the original failure.
+                    XContentHelper.writeRawField(SourceFieldMapper.NAME, source, builder, params);
+                }
+            }
         }
         if (documentFields.isEmpty() == false &&
         // ignore fields all together if they are all empty

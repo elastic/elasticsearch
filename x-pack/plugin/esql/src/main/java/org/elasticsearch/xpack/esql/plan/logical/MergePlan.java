@@ -456,21 +456,24 @@ public abstract class MergePlan extends LogicalPlan implements PostAnalysisPlanV
     public static List<Attribute> outputUnion(List<LogicalPlan> subplans) {
         List<Attribute> output = new ArrayList<>();
         Set<String> names = new HashSet<>();
-        Set<String> listsAsUnsupported = listsOfStructsMergedAsUnsupported(subplans);
+        Set<String> nestedAsUnsupported = nestedMergedAsUnsupported(subplans);
         // these are attribute names we know should have an UNSUPPORTED data type in the merge output
-        Set<String> unsupportedAttributesNames = outputUnsupportedAttributeNames(subplans, listsAsUnsupported);
+        Set<String> unsupportedAttributesNames = outputUnsupportedAttributeNames(subplans, nestedAsUnsupported);
         Set<String> notAlwaysNullNames = namesNotAlwaysNullInSomeBranch(subplans);
 
         for (var subPlan : subplans) {
             for (var attr : subPlan.output()) {
-                DataType type = mergeType(attr, listsAsUnsupported);
+                DataType type = mergeType(attr, nestedAsUnsupported);
                 // When we have multiple attributes with the same name, the ones that have a supported data type take priority.
                 // We only add an attribute with an unsupported data type if we know that in the output of the rest of the branches
                 // there exists no attribute with the same name and with a supported data type.
                 if (type == DataType.UNSUPPORTED && unsupportedAttributesNames.contains(attr.name()) == false) {
                     continue;
                 }
-                if (type != attr.dataType()) {
+                // A merged nested column is one a query can read, whichever branch's column stands for it
+                if (type == DataType.UNSUPPORTED
+                    && nestedAsUnsupported.contains(attr.name())
+                    && (attr.getClass() != ReferenceAttribute.class || attr.dataType() != DataType.UNSUPPORTED)) {
                     attr = new ReferenceAttribute(
                         attr.source(),
                         attr.qualifier(),
@@ -522,13 +525,13 @@ public abstract class MergePlan extends LogicalPlan implements PostAnalysisPlanV
      * data type conflict, and so this attribute name will not be returned by this function.
      * Data type conflicts are later on checked in {@code postAnalysisPlanVerification}.
      */
-    private static Set<String> outputUnsupportedAttributeNames(List<LogicalPlan> subplans, Set<String> listsAsUnsupported) {
+    private static Set<String> outputUnsupportedAttributeNames(List<LogicalPlan> subplans, Set<String> nestedAsUnsupported) {
         Set<String> unsupportedAttributes = new HashSet<>();
         Set<String> conflicting = new HashSet<>();
 
         for (var subPlan : subplans) {
             for (var attr : subPlan.output()) {
-                if (mergeType(attr, listsAsUnsupported) == DataType.UNSUPPORTED) {
+                if (mergeType(attr, nestedAsUnsupported) == DataType.UNSUPPORTED) {
                     unsupportedAttributes.add(attr.name());
                 } else {
                     conflicting.add(attr.name());
@@ -541,10 +544,9 @@ public abstract class MergePlan extends LogicalPlan implements PostAnalysisPlanV
     }
 
     /**
-     * The names of the columns whose lists of structs merge as unsupported, see
-     * {@link MergeBranchAlignment#listsOfStructsMergeAsUnsupported}.
+     * The names of the columns whose nested columns merge as unsupported, see {@link MergeBranchAlignment#nestedMergesAsUnsupported}.
      */
-    private static Set<String> listsOfStructsMergedAsUnsupported(List<LogicalPlan> subplans) {
+    private static Set<String> nestedMergedAsUnsupported(List<LogicalPlan> subplans) {
         Map<String, List<Attribute>> columns = new HashMap<>();
         for (LogicalPlan subplan : subplans) {
             for (Attribute attr : subplan.output()) {
@@ -553,17 +555,15 @@ public abstract class MergePlan extends LogicalPlan implements PostAnalysisPlanV
         }
         Set<String> names = new HashSet<>();
         columns.forEach((name, attrs) -> {
-            if (MergeBranchAlignment.listsOfStructsMergeAsUnsupported(attrs)) {
+            if (MergeBranchAlignment.nestedMergesAsUnsupported(attrs)) {
                 names.add(name);
             }
         });
         return names;
     }
 
-    private static DataType mergeType(Attribute attr, Set<String> listsAsUnsupported) {
-        return listsAsUnsupported.contains(attr.name()) && MergeBranchAlignment.isListOfStructs(attr)
-            ? DataType.UNSUPPORTED
-            : attr.dataType();
+    private static DataType mergeType(Attribute attr, Set<String> nestedAsUnsupported) {
+        return nestedAsUnsupported.contains(attr.name()) && attr.dataType() == DataType.NESTED ? DataType.UNSUPPORTED : attr.dataType();
     }
 
     @Override

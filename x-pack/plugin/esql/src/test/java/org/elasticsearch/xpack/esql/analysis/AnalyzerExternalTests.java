@@ -1576,7 +1576,8 @@ public class AnalyzerExternalTests extends ESTestCase {
      * Where a union has a list of structs beside a column of another type and of its name, the list merges as the unsupported column
      * it is where a node does not know the nested type, so every query reads the merged column as it does there: in the same place,
      * of the same type and, where the types conflict, with the same original types. The other column is a dataset's list of values,
-     * map or value, or an index's field of an unsupported type, in either order. The list is read directly, or as a column of a merge:
+     * map or value, or an index's field of an unsupported type, in either order; beside the index's field the merged column reads as
+     * it does there with the list first, whichever comes first. The list is read directly, or as a column of a merge:
      * after a {@code FORK}, or of a union with a dataset without it that a {@code LIMIT} keeps apart.
      */
     public void testUnionOfAListOfStructsAndAnotherColumnIsAsWithoutTheNestedType() {
@@ -1597,10 +1598,12 @@ public class AnalyzerExternalTests extends ESTestCase {
                         "| DEDUP"
                     )) {
                         String query = "FROM sales " + tail;
+                        // Without the nested type, the merge takes the first of two unsupported columns, and the index's is unreadable
+                        boolean asListFirst = listFirst || (other.equals("index") && EsqlCapabilities.Cap.NESTED_EXPAND.isEnabled());
                         assertThat(
                             other + " list first [" + listFirst + "] merged [" + merged + "] " + query,
                             unionOutcome(true, other, listFirst, merged, query),
-                            equalTo(unionOutcome(false, other, listFirst, merged, query))
+                            equalTo(unionOutcome(false, other, asListFirst, merged, query))
                         );
                     }
                 }
@@ -1642,7 +1645,7 @@ public class AnalyzerExternalTests extends ESTestCase {
             );
             case "map" -> datasetRead(sources, "returns", List.of(id, TAGS.withName("answers")), List.of());
             case "value" -> datasetRead(sources, "returns", List.of(id, DatasetField.value("answers", LONG, true)), List.of());
-            case "index" -> TEST_PARSER.parseQuery("FROM network");
+            case "index" -> TEST_PARSER.parseQuery("FROM network | KEEP id, answers");
             default -> throw new IllegalArgumentException("unknown branch [" + other + "]");
         };
         List<LogicalPlan> reads = listFirst ? List.of(lists, otherRead) : List.of(otherRead, lists);

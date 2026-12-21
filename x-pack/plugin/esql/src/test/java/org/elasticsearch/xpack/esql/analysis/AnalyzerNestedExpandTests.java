@@ -23,6 +23,8 @@ import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
 import org.elasticsearch.xpack.esql.common.Failures;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
+import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
+import org.elasticsearch.xpack.esql.core.expression.UnsupportedAttribute;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.NestedScopeField;
 import org.elasticsearch.xpack.esql.core.type.UnionTypeEsField;
@@ -53,6 +55,7 @@ import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.is;
 import static org.hamcrest.Matchers.not;
+import static org.hamcrest.Matchers.nullValue;
 import static org.hamcrest.Matchers.startsWith;
 
 /**
@@ -286,17 +289,47 @@ public class AnalyzerNestedExpandTests extends AnalyzerTestCase {
         );
     }
 
-    /** A nested field beside a field of an unsupported type and of its name is a column of conflicting types, whichever comes first. */
-    public void testUnionOfANestedFieldAndAnUnsupportedFieldConflicts() {
+    /**
+     * A nested field beside a field of an unsupported type and of its name is an unsupported column of nulls that a query can read,
+     * whichever comes first, also after a {@code FORK}: neither holds a value, as a list of structs beside a map does.
+     */
+    public void testUnionOfANestedFieldAndAnUnsupportedFieldIsAnUnsupportedColumn() {
         TestAnalyzer analyzer = nestedAnalyzer().addIndex(
             "ne_range",
             resolution("ne_range", index("ne_range", IndexMode.STANDARD, field("items", "ip_range")))
         );
+        for (String nested : List.of("FROM ne | KEEP items", "FROM ne | FORK (WHERE true) (WHERE true) | KEEP items")) {
+            for (String query : List.of(
+                "FROM (" + nested + "), (FROM ne_range | KEEP items) | WHERE items IS NULL",
+                "FROM (FROM ne_range | KEEP items), (" + nested + ") | WHERE items IS NULL"
+            )) {
+                Attribute items = analyzer.query(query).output().getFirst();
+                assertThat(query, items.dataType(), equalTo(DataType.UNSUPPORTED));
+                assertThat(query, items.getClass(), equalTo(ReferenceAttribute.class));
+            }
+        }
+    }
+
+    /**
+     * A nested field beside a value of its name is a column of conflicting types, between the value and an unsupported column, as the
+     * nested field holds no value; so no cast to the value's type is suggested. A branch without the column takes the value's type.
+     */
+    public void testUnionOfANestedFieldAndAValueConflictsAsAnUnsupportedColumn() {
+        TestAnalyzer analyzer = nestedAnalyzer().addIndex(
+            "ne_long",
+            resolution("ne_long", index("ne_long", IndexMode.STANDARD, field("items", "long")))
+        );
         for (String query : List.of(
-            "FROM ne, (FROM ne_range | KEEP items) | KEEP items | WHERE items IS NULL",
-            "FROM ne_range, (FROM ne | KEEP items) | KEEP items | WHERE items IS NULL"
+            "FROM ne, (FROM ne_long | KEEP items) | KEEP items",
+            "FROM (FROM ne_long | KEEP items), (FROM ne | KEEP items) | KEEP items",
+            "FROM ne, (FROM ne_long | KEEP items), (FROM ne_orders | KEEP id) | KEEP items"
         )) {
-            analyzer.error(query, containsString("Column [items] has conflicting data types in subqueries"));
+            Attribute items = analyzer.query(query).output().getFirst();
+            assertThat(query, items, instanceOf(UnsupportedAttribute.class));
+            List<String> originalTypes = ((UnsupportedAttribute) items).originalTypes();
+            assertThat(query, originalTypes, hasItems("unsupported", "long"));
+            assertThat(query, originalTypes, not(hasItem("nested")));
+            assertThat(query, DataType.suggestedCastOfTypeNames(originalTypes), nullValue());
         }
     }
 

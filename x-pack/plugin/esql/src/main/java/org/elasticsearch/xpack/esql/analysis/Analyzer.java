@@ -6810,10 +6810,10 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
             List<DataType> commonTypes = new ArrayList<>(columnCount);
             for (int i = 0; i < columnCount; i++) {
                 List<Attribute> column = column(i, outputs);
-                boolean listsAsUnsupported = MergeBranchAlignment.listsOfStructsMergeAsUnsupported(column);
-                DataType type = mergeType(column.get(0), listsAsUnsupported);
+                boolean nestedAsUnsupported = MergeBranchAlignment.nestedMergesAsUnsupported(column);
+                DataType type = mergeType(column.get(0), nestedAsUnsupported);
                 for (Attribute attr : column) {
-                    type = commonType(type, mergeType(attr, listsAsUnsupported));
+                    type = commonType(type, mergeType(attr, nestedAsUnsupported));
                 }
                 commonTypes.add(type);
             }
@@ -6825,13 +6825,11 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
         }
 
         /**
-         * A dataset's list of structs merges as the unsupported column it was, see
-         * {@link MergeBranchAlignment#listsOfStructsMergeAsUnsupported}.
+         * A nested column merges as an unsupported one beside a column of another type, see
+         * {@link MergeBranchAlignment#nestedMergesAsUnsupported}.
          */
-        private static DataType mergeType(Attribute attr, boolean listsAsUnsupported) {
-            return listsAsUnsupported && MergeBranchAlignment.isListOfStructs(attr)
-                ? UNSUPPORTED
-                : MergeBranchAlignment.alignmentDataType(attr);
+        private static DataType mergeType(Attribute attr, boolean nestedAsUnsupported) {
+            return nestedAsUnsupported && attr.dataType() == DataType.NESTED ? UNSUPPORTED : MergeBranchAlignment.alignmentDataType(attr);
         }
 
         private static DataType commonType(DataType t1, DataType t2) {
@@ -6929,11 +6927,11 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
         private static List<String> collectIncompatibleTypes(int columnIndex, List<List<Attribute>> outputs) {
             List<String> dataTypes = new ArrayList<>();
             List<Attribute> column = column(columnIndex, outputs);
-            boolean listsAsUnsupported = MergeBranchAlignment.listsOfStructsMergeAsUnsupported(column);
+            boolean nestedAsUnsupported = MergeBranchAlignment.nestedMergesAsUnsupported(column);
             for (Attribute attr : column) {
                 if (attr instanceof FieldAttribute fa && fa.field() instanceof TypeConflictedField tcf) {
                     dataTypes.addAll(tcf.types().stream().map(DataType::typeName).toList());
-                } else if (listsAsUnsupported && MergeBranchAlignment.isListOfStructs(attr)) {
+                } else if (nestedAsUnsupported && attr.dataType() == DataType.NESTED) {
                     dataTypes.add(UNSUPPORTED.typeName());
                 } else {
                     dataTypes.add(attr.dataType().typeName());

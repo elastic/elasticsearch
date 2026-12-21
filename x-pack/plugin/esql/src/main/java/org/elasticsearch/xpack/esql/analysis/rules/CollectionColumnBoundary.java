@@ -7,6 +7,7 @@
 
 package org.elasticsearch.xpack.esql.analysis.rules;
 
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.xpack.esql.VerificationException;
 import org.elasticsearch.xpack.esql.common.Failure;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
@@ -87,10 +88,25 @@ public final class CollectionColumnBoundary extends Rule<LogicalPlan, LogicalPla
 
     /**
      * Whether {@code NESTED_EXPAND} and {@code NESTED_ANY} find a collection by this column: a collection column, or the mapped parent
-     * where a node does not know the nested type yet.
+     * of an index read without the nested type, such as a LOOKUP JOIN index, whose documents the commands then refuse to read.
      */
     public static boolean namesACollection(Expression expression) {
         return isCollectionColumn(expression) || isMappedParent(expression);
+    }
+
+    /**
+     * The column of {@code output} called {@code name}, or {@code null}. A later column of the name replaces an earlier one, and the
+     * private nested schema is no column.
+     */
+    @Nullable
+    public static Attribute column(List<Attribute> output, String name) {
+        Attribute column = null;
+        for (Attribute attribute : output) {
+            if (attribute.synthetic() == false && attribute.name().equals(name)) {
+                column = attribute;
+            }
+        }
+        return column;
     }
 
     /**

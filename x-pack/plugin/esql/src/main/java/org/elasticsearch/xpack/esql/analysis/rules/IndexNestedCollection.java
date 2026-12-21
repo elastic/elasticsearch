@@ -21,7 +21,6 @@ import org.elasticsearch.xpack.esql.plan.logical.NestedExpand;
 import org.elasticsearch.xpack.esql.plan.logical.join.IndependentSubqueryJoin;
 
 import java.util.HashMap;
-import java.util.List;
 import java.util.Map;
 
 /**
@@ -33,7 +32,7 @@ import java.util.Map;
  * @param parent the column of the collection as the index gives it
  * @param schema the private nested schema of the index, by name
  */
-public record IndexCollection(String path, Attribute parent, Map<String, FieldAttribute> schema) {
+public record IndexNestedCollection(String path, Attribute parent, Map<String, FieldAttribute> schema) {
 
     /**
      * The collection a column of {@code input} names, as the index that maps it describes it, or {@code null} when the column is no
@@ -44,7 +43,7 @@ public record IndexCollection(String path, Attribute parent, Map<String, FieldAt
      * an expansion below already turned into rows of its nested documents.
      */
     @Nullable
-    public static IndexCollection of(LogicalPlan input, Attribute column) {
+    public static IndexNestedCollection of(LogicalPlan input, Attribute column) {
         NestedAttribute<?> nested = NestedAttribute.of(column);
         String path = nested != null ? nested.fieldPath() : CollectionColumnBoundary.isMappedParent(column) ? column.name() : null;
         if (path == null) {
@@ -54,29 +53,14 @@ public record IndexCollection(String path, Attribute parent, Map<String, FieldAt
         return find(input, column, field, path);
     }
 
-    /**
-     * The column of {@code output} called {@code name}, or {@code null}. A later column of the name replaces an earlier one, and the
-     * private nested schema is no column.
-     */
     @Nullable
-    public static Attribute column(List<Attribute> output, String name) {
-        Attribute column = null;
-        for (Attribute attribute : output) {
-            if (attribute.synthetic() == false && attribute.name().equals(name)) {
-                column = attribute;
-            }
-        }
-        return column;
-    }
-
-    @Nullable
-    private static IndexCollection find(LogicalPlan plan, Attribute column, @Nullable EsField field, String path) {
+    private static IndexNestedCollection find(LogicalPlan plan, Attribute column, @Nullable EsField field, String path) {
         if (plan instanceof EsRelation relation) {
             for (Attribute attribute : relation.output()) {
                 boolean parent = attribute.id().equals(column.id())
                     || (field != null && attribute instanceof FieldAttribute mapped && mapped.field() == field);
                 if (parent) {
-                    return new IndexCollection(path, attribute, schemaOf(relation));
+                    return new IndexNestedCollection(path, attribute, schemaOf(relation));
                 }
             }
             return null;
@@ -85,7 +69,7 @@ public record IndexCollection(String path, Attribute parent, Map<String, FieldAt
             return null;
         }
         for (LogicalPlan child : IndependentSubqueryJoin.mainScopeChildren(plan)) {
-            IndexCollection found = find(child, column, field, path);
+            IndexNestedCollection found = find(child, column, field, path);
             if (found != null) {
                 return found;
             }
@@ -109,7 +93,7 @@ public record IndexCollection(String path, Attribute parent, Map<String, FieldAt
     }
 
     /** Whether {@code plan} reads an index that maps a nested collection. */
-    public static boolean readsACollection(LogicalPlan plan) {
+    public static boolean mapsACollection(LogicalPlan plan) {
         return plan.anyMatch(
             p -> p instanceof EsRelation relation
                 && schemaOf(relation).values()

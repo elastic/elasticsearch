@@ -34,7 +34,7 @@ import org.elasticsearch.xpack.esql.analysis.AnalyzerRules.ParameterizedAnalyzer
 import org.elasticsearch.xpack.esql.analysis.rules.BindNestedAny;
 import org.elasticsearch.xpack.esql.analysis.rules.CollectionColumnBoundary;
 import org.elasticsearch.xpack.esql.analysis.rules.DetermineUnmappedFieldsToKeep;
-import org.elasticsearch.xpack.esql.analysis.rules.IndexCollection;
+import org.elasticsearch.xpack.esql.analysis.rules.IndexNestedCollection;
 import org.elasticsearch.xpack.esql.analysis.rules.NestedRowChecks;
 import org.elasticsearch.xpack.esql.analysis.rules.ReplaceAnyParams;
 import org.elasticsearch.xpack.esql.analysis.rules.ResolveFunctions;
@@ -2027,16 +2027,16 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                 throw nestedExpandError(target, "NESTED_EXPAND requires all nodes to support nested expansion");
             }
             String name = target.name();
-            Attribute column = IndexCollection.column(childrenOutput, name);
+            Attribute column = CollectionColumnBoundary.column(childrenOutput, name);
             if (column instanceof DatasetNestedAttribute dataset) {
                 return expandDatasetColumn(expand, dataset);
             }
             // An index's collection is found through its column, which a node without the nested type gives as unsupported
             if (context.minimumVersion().supports(DataType.DataTypesTransportVersions.ESQL_NESTED_DATA_TYPE) == false
-                && IndexCollection.readsACollection(expand.child())) {
+                && IndexNestedCollection.mapsACollection(expand.child())) {
                 throw nestedExpandError(target, "NESTED_EXPAND requires all nodes to support the nested type");
             }
-            IndexCollection collection = column == null ? null : IndexCollection.of(expand.child(), column);
+            IndexNestedCollection collection = column == null ? null : IndexNestedCollection.of(expand.child(), column);
             if (collection == null) {
                 if (readsDataset(expand.child())) {
                     checkNotADatasetColumn(expand, childrenOutput);
@@ -2123,11 +2123,11 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
         private static void failForAMappedName(NestedExpand expand, @Nullable Attribute column, List<Attribute> childrenOutput) {
             NamedExpression target = expand.target();
             String name = target.name();
-            NestedScopeField mapped = IndexCollection.mappedCollection(expand.child(), name);
+            NestedScopeField mapped = IndexNestedCollection.mappedCollection(expand.child(), name);
             if (mapped != null) {
                 String path = mapped.path();
                 for (int dot = path.indexOf('.'); dot > 0; dot = path.indexOf('.', dot + 1)) {
-                    if (IndexCollection.mappedCollection(expand.child(), path.substring(0, dot)) != null) {
+                    if (IndexNestedCollection.mappedCollection(expand.child(), path.substring(0, dot)) != null) {
                         throw nestedExpandError(target, "NESTED_EXPAND supports one nesting level");
                     }
                 }

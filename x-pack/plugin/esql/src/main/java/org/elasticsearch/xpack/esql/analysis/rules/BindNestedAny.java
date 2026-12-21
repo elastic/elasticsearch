@@ -122,7 +122,7 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
         if (assigned.containsKey(name)) {
             return assigned.get(name);
         }
-        Attribute column = IndexCollection.column(output, name);
+        Attribute column = CollectionColumnBoundary.column(output, name);
         return column != null && CollectionColumnBoundary.namesACollection(column) ? column : null;
     }
 
@@ -162,8 +162,8 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
         List<Attribute> output,
         Map<String, Attribute> assigned
     ) {
-        boolean column = assigned.containsKey(name) || IndexCollection.column(output, name) != null;
-        return column && IndexCollection.mappedCollection(input, name) != null;
+        boolean column = assigned.containsKey(name) || CollectionColumnBoundary.column(output, name) != null;
+        return column && IndexNestedCollection.mappedCollection(input, name) != null;
     }
 
     /**
@@ -172,7 +172,7 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
      */
     @Nullable
     private static Attribute indexChild(UnresolvedAttribute attribute, Attribute column, String relative, LogicalPlan input) {
-        IndexCollection collection = IndexCollection.of(input, column);
+        IndexNestedCollection collection = IndexNestedCollection.of(input, column);
         FieldAttribute field = collection == null ? null : collection.schemaOf(relative);
         if (field == null) {
             return null;
@@ -218,7 +218,7 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
                 // An index's collection is found through its column, which a node without the nested type gives as unsupported
                 if (context.minimumVersion().supports(DataType.DataTypesTransportVersions.ESQL_NESTED_DATA_TYPE) == false
                     && readsDataset(any, input) == false
-                    && IndexCollection.readsACollection(input)) {
+                    && IndexNestedCollection.mapsACollection(input)) {
                     throw error(any, "NESTED_ANY requires all nodes to support the nested type");
                 }
                 return any.resolved() ? bind(any, input, context.configuration()) : any;
@@ -340,7 +340,7 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
             Map<String, FieldAttribute> byName = new HashMap<>();
             Set<String> paths = new HashSet<>();
             input.forEachDown(EsRelation.class, relation -> {
-                for (FieldAttribute field : IndexCollection.schemaOf(relation).values()) {
+                for (FieldAttribute field : IndexNestedCollection.schemaOf(relation).values()) {
                     byName.putIfAbsent(field.name(), field);
                     paths.add(((NestedScopeField) field.field()).path());
                 }
@@ -428,7 +428,7 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
         if (named == null) {
             return null;
         }
-        IndexCollection collection = named instanceof Attribute column ? IndexCollection.of(input, column) : null;
+        IndexNestedCollection collection = named instanceof Attribute column ? IndexNestedCollection.of(input, column) : null;
         if (collection != null) {
             NestedScopeField scope = collection.scope();
             if (scope != null && scope.conflict() != null) {
@@ -441,7 +441,7 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
         }
         if (named instanceof Attribute column
             && CollectionColumnBoundary.namesACollection(column) == false
-            && IndexCollection.mappedCollection(input, column.name()) != null) {
+            && IndexNestedCollection.mappedCollection(input, column.name()) != null) {
             throw error(nested, "NESTED_ANY cannot use [" + column.name() + "]: a column of that name replaces it here");
         }
         throw notACollection(nested);

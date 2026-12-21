@@ -29,9 +29,11 @@ import org.elasticsearch.xpack.esql.planner.PlannerUtils;
 
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 
 /**
  * {@code DESCRIBE} returns one row per column of its input: what the column is, where it comes from,
@@ -117,12 +119,17 @@ public class Describe extends UnaryPlan implements TelemetryAware {
 
     /**
      * The table that describes the child: a row per column of the child, then a row per column of {@code approximation},
-     * the columns that approximation adds to the child's output.
+     * the columns that approximation adds to the child's output. A column of the child with the name of an approximation
+     * column is left out: the approximation column shadows it.
      */
     public LocalRelation table(List<Attribute> approximation) {
+        Set<String> approximationNames = new HashSet<>();
+        for (Attribute column : approximation) {
+            approximationNames.add(column.name());
+        }
         List<Object[]> rows = new ArrayList<>();
         for (Attribute column : child().output()) {
-            if (column.synthetic()) {
+            if (column.synthetic() || approximationNames.contains(column.name())) {
                 continue;
             }
             ColumnDescription description = descriptions.get(column.id());

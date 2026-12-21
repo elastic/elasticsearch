@@ -1836,6 +1836,42 @@ _approximation_confidence_interval(count) | approximation  | count
 _approximation_certified(count)           | approximation  | count
 ;
 
+Approximation column shadows a column with its name
+required_capability: approximation_v7
+required_capability: describe_approximation_columns
+request_stored: skip
+
+SET approximation={"rows":10000}\;
+FROM many_numbers
+| STATS count=COUNT(), `_approximation_confidence_interval(count)`=COUNT(sv)
+| LIMIT 0
+;
+warning:Line 3:24: Column name [_approximation_confidence_interval(count)] starts with [_], which is reserved for internal columns
+
+count:long | _approximation_confidence_interval(count):long | _approximation_certified(count):boolean | _approximation_confidence_interval(_approximation_confidence_interval(count)):long | _approximation_certified(_approximation_confidence_interval(count)):boolean
+;
+
+Describe an approximation column that shadows a column
+required_capability: approximation_v7
+required_capability: describe_approximation_columns
+request_stored: skip
+
+SET approximation={"rows":10000}\;
+FROM many_numbers
+| STATS count=COUNT(), `_approximation_confidence_interval(count)`=COUNT(sv)
+| DESCRIBE
+| KEEP name, origin, approximation.column
+;
+warning:Line 3:24: Column name [_approximation_confidence_interval(count)] starts with [_], which is reserved for internal columns
+
+name:keyword                                                          | origin:keyword | approximation.column:keyword
+count                                                                 | computed       | null
+_approximation_confidence_interval(count)                             | approximation  | count
+_approximation_certified(count)                                       | approximation  | count
+_approximation_confidence_interval(_approximation_confidence_interval(count)) | approximation  | _approximation_confidence_interval(count)
+_approximation_certified(_approximation_confidence_interval(count))   | approximation  | _approximation_confidence_interval(count)
+;
+
 FORK with a DESCRIBE branch is approximated
 required_capability: approximation_v7
 required_capability: describe_approximation_columns

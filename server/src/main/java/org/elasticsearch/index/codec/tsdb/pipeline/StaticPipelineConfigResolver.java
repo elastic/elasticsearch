@@ -37,6 +37,10 @@ package org.elasticsearch.index.codec.tsdb.pipeline;
  *   <li>All other fields use the ES819 baseline {@code delta > offset > gcd > bitPack}.</li>
  * </ul>
  *
+ * <p>EXPERIMENT: every pipeline ends in the {@code zstd} payload instead of {@code bitPack}: the transform
+ * stages below run as described, and their output is written as full longs compressed with Zstandard per block.
+ * Where the stage lists below say {@code bitPack}, read {@code zstd}.
+ *
  * <p>The two production block sizes ({@code 128} and {@code 512}, see
  * {@code ES95TSDBDocValuesFormat.NUMERIC_BLOCK_SHIFT} and {@code NUMERIC_LARGE_BLOCK_SHIFT})
  * have their {@link PipelineConfig} precomputed at class load for the baseline, split-delta,
@@ -134,19 +138,19 @@ public final class StaticPipelineConfigResolver implements PipelineConfigResolve
     }
 
     private static PipelineConfig build(final int blockSize) {
-        return PipelineConfig.forLongs(blockSize).delta().offset().gcd().bitPack();
+        return PipelineConfig.forLongs(blockSize).delta().offset().gcd().zstd();
     }
 
     private static PipelineConfig buildSplitDelta(final int blockSize) {
-        return PipelineConfig.forLongs(blockSize).splitDelta().delta().offset().gcd().bitPack();
+        return PipelineConfig.forLongs(blockSize).splitDelta().delta().offset().gcd().zstd();
     }
 
     private static PipelineConfig buildAlpDoubleGauge(final int blockSize) {
-        return PipelineConfig.forDoubles(blockSize).alpDoubleStage().delta().offset().gcd().bitPack();
+        return PipelineConfig.forDoubles(blockSize).alpDoubleStage().delta().offset().gcd().zstd();
     }
 
     private static PipelineConfig buildAlpDoubleCounter(final int blockSize) {
-        return PipelineConfig.forDoubles(blockSize).alpDoubleStage().splitDelta(splitDeltaKMax(blockSize)).delta().offset().gcd().bitPack();
+        return PipelineConfig.forDoubles(blockSize).alpDoubleStage().splitDelta(splitDeltaKMax(blockSize)).delta().offset().gcd().zstd();
     }
 
     private static int splitDeltaKMax(final int blockSize) {

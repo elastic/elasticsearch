@@ -113,6 +113,12 @@ public class IndexResolverTests extends ESTestCase {
         assertEquals("Unknown index [missing-a]", flatStrictFailure("missing-a,-missing-b", "missing-a", lenientResponse()));
     }
 
+    /** CPS accepts an exclusion with the minus sign either before or after the project alias. */
+    public void testFlatStrictMissingWithQualifiedExclusionReportsFailingName() {
+        assertEquals("Unknown index [missing-a]", flatStrictFailure("missing-a,-remote:excluded", "missing-a", lenientResponse()));
+        assertEquals("Unknown index [missing-a]", flatStrictFailure("missing-a,remote:-excluded", "missing-a", lenientResponse()));
+    }
+
     /** Something matched in the lenient resolution, so only the missing name is reported. */
     public void testFlatStrictPartiallyMissingReportsFailingName() {
         FieldCapabilitiesResponse found = FieldCapabilitiesResponse.builder()
@@ -132,6 +138,7 @@ public class IndexResolverTests extends ESTestCase {
                     )
                 )
             )
+            .withResolvedLocally(resolved(notFound("missing-a"), resolvedTo("present", "present")))
             .build();
         assertEquals("Unknown index [missing-a]", flatStrictFailure("missing-a,present", "missing-a", found));
     }

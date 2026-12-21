@@ -409,9 +409,14 @@ public class IndexResolver {
                         null,
                         indexViewOrigins,
                         ActionListener.wrap(lenientResolution -> {
-                            // Wildcards and exclusions are not echoed back: the failing name is the more precise report for them.
+                            // Wildcards and exclusions, with the minus sign before or after the project alias, are not echoed back: the
+                            // failing name is the more precise report for them.
                             boolean onlyConcreteNames = Arrays.stream(Strings.splitStringByCommaToArray(indexPattern))
-                                .noneMatch(name -> name.substring(name.indexOf(':') + 1).startsWith("-") || name.contains("*"));
+                                .noneMatch(
+                                    name -> name.startsWith("-")
+                                        || name.contains("*")
+                                        || name.substring(name.indexOf(':') + 1).startsWith("-")
+                                );
                             String missing = onlyConcreteNames && lenientResolution.inner().resolvedIndices().isEmpty()
                                 ? indexPattern
                                 : infe.getIndex().getName();

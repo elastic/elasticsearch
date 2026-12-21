@@ -7,7 +7,6 @@
 
 package org.elasticsearch.xpack.esql.action;
 
-import org.elasticsearch.Build;
 import org.elasticsearch.ElasticsearchTimeoutException;
 import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.TransportVersion;
@@ -126,7 +125,6 @@ public class ExternalPagedReducerMultiNodeIT extends AbstractExternalDataSourceI
     }
 
     public void testThreeNodePullWhilePageTwoParked() throws Exception {
-        assumeTrue("external_paged_reducers is snapshot-only", Build.current().isSnapshot());
         String dataset = registerCsvDataset("pull_parked", FILES, ROWS_PER_FILE, 3);
         String coordinator = coordinatorNode();
 
@@ -158,6 +156,8 @@ public class ExternalPagedReducerMultiNodeIT extends AbstractExternalDataSourceI
                 pagedRows = getValuesList(response);
                 assertThat(CountingStorageProvider.listingPages(), greaterThan(1L));
                 profile = response.getExecutionInfo().queryProfile();
+                assertEquals(EsqlQueryProfile.ExternalListingMode.PAGED_BROKER, profile.externalListingMode());
+                assertThat(profile.externalListingRefillPages(), greaterThan(0));
                 Set<String> workerNodes = externalScanNodeNames(response);
                 assertThat("all 3 data nodes should participate in multi-node paged STATS", workerNodes.size(), equalTo(3));
             }
@@ -173,6 +173,9 @@ public class ExternalPagedReducerMultiNodeIT extends AbstractExternalDataSourceI
         try (EsqlQueryResponse eager = queryWithProfile(coordinator, q, eagerPragmas())) {
             assertThat(pagedRows, equalTo(getValuesList(eager)));
             EsqlQueryProfile eagerProfile = eager.getExecutionInfo().queryProfile();
+            assertEquals(EsqlQueryProfile.ExternalListingMode.EAGER, eagerProfile.externalListingMode());
+            assertEquals(0, eagerProfile.externalListingRefillPages());
+            assertEquals(0, eagerProfile.externalListingEmptyWaits());
             assertThat(profile.filesScanned(), equalTo(eagerProfile.filesScanned()));
             assertThat(profile.splitsScanned(), equalTo(eagerProfile.splitsScanned()));
             assertThat(profile.bytesPlanned(), equalTo(eagerProfile.bytesPlanned()));
@@ -180,7 +183,6 @@ public class ExternalPagedReducerMultiNodeIT extends AbstractExternalDataSourceI
     }
 
     public void testHighCardinalityStatsBySinglePartialFlushPerWorker() throws Exception {
-        assumeTrue("external_paged_reducers is snapshot-only", Build.current().isSnapshot());
         String dataset = registerCsvDataset("high_card_stats_by", FILES, 10, 50);
         String coordinator = coordinatorNode();
 
@@ -202,7 +204,6 @@ public class ExternalPagedReducerMultiNodeIT extends AbstractExternalDataSourceI
     }
 
     public void testLimitByMultiNodeEqualsEager() throws Exception {
-        assumeTrue("external_paged_reducers is snapshot-only", Build.current().isSnapshot());
         String dataset = registerCsvDataset("limit_by_multi", FILES, ROWS_PER_FILE, 3);
         String coordinator = coordinatorNode();
 
@@ -228,7 +229,6 @@ public class ExternalPagedReducerMultiNodeIT extends AbstractExternalDataSourceI
      * 3 data nodes and matches eager results with zero leaked breaker bytes.
      */
     public void testExceedingMaxDiscoveredFilesFailsEagerAndSucceedsMultiNodePaged() throws Exception {
-        assumeTrue("external_paged_reducers is snapshot-only", Build.current().isSnapshot());
         int totalFiles = 12;
         String dataset = registerCsvDataset("max_discovered_multi", totalFiles, ROWS_PER_FILE, 3);
         String coordinator = coordinatorNode();
@@ -277,7 +277,6 @@ public class ExternalPagedReducerMultiNodeIT extends AbstractExternalDataSourceI
      * finish with exact parity against eager discovery and zero leaked breaker bytes.
      */
     public void testRecursiveGlobMultiNodePagedRespectsMaxDiscoveredFiles() throws Exception {
-        assumeTrue("external_paged_reducers is snapshot-only", Build.current().isSnapshot());
         String dataset = registerRecursiveCsvDataset("recursive_max_discovered_multi", 4, 3, ROWS_PER_FILE, 3);
         String coordinator = coordinatorNode();
         awaitRequestBreakerZero(coordinator);
@@ -327,7 +326,6 @@ public class ExternalPagedReducerMultiNodeIT extends AbstractExternalDataSourceI
      * RPCs immediately with {@link TaskCancelledException}, closes the broker, and leaks zero tasks or breaker bytes.
      */
     public void testCancelMidPullDoesNotLeak() throws Exception {
-        assumeTrue("external_paged_reducers is snapshot-only", Build.current().isSnapshot());
         String dataset = registerCsvDataset("cancel_mid_pull", FILES, ROWS_PER_FILE, 3);
         String coordinator = coordinatorNode();
         awaitRequestBreakerZero(coordinator);
@@ -426,7 +424,6 @@ public class ExternalPagedReducerMultiNodeIT extends AbstractExternalDataSourceI
      * fails only that pull RPC immediately while Page 2 LIST and the real query complete cleanly.
      */
     public void testCancelSingleParkedPullTaskLeavesSharedRefillAlive() throws Exception {
-        assumeTrue("external_paged_reducers is snapshot-only", Build.current().isSnapshot());
         String dataset = registerCsvDataset("cancel_single_pull", FILES, ROWS_PER_FILE, 3);
         String coordinator = coordinatorNode();
         String worker = pickNonCoordinatorNonMaster(internalCluster().getNodeNames(), coordinator);
@@ -525,7 +522,6 @@ public class ExternalPagedReducerMultiNodeIT extends AbstractExternalDataSourceI
     }
 
     public void testTopNMultiNodeEqualsEager() throws Exception {
-        assumeTrue("external_paged_reducers is snapshot-only", Build.current().isSnapshot());
         String dataset = registerCsvDataset("topn_paged_multi", FILES, ROWS_PER_FILE, 3);
         String coordinator = coordinatorNode();
         awaitRequestBreakerZero(coordinator);
@@ -615,7 +611,6 @@ public class ExternalPagedReducerMultiNodeIT extends AbstractExternalDataSourceI
     }
 
     public void testParquetTopNMultiNodeColdAndWarmEqualsEager() throws Exception {
-        assumeTrue("external_paged_reducers is snapshot-only", Build.current().isSnapshot());
         String dataset = registerParquetWideDataset("topn_pq_multi", FILES, ROWS_PER_FILE, 3);
         String coordinator = coordinatorNode();
         awaitRequestBreakerZero(coordinator);
@@ -658,7 +653,6 @@ public class ExternalPagedReducerMultiNodeIT extends AbstractExternalDataSourceI
     }
 
     public void testTopNByMultiNodeEqualsEager() throws Exception {
-        assumeTrue("external_paged_reducers is snapshot-only", Build.current().isSnapshot());
         String csvDataset = registerCsvDataset("topn_by_csv_multi", FILES, ROWS_PER_FILE, 3);
         String pqDataset = registerParquetWideDataset("topn_by_pq_multi", FILES, ROWS_PER_FILE, 3);
         String coordinator = coordinatorNode();
@@ -694,7 +688,6 @@ public class ExternalPagedReducerMultiNodeIT extends AbstractExternalDataSourceI
     }
 
     public void testTopNCancelMidPullDoesNotLeak() throws Exception {
-        assumeTrue("external_paged_reducers is snapshot-only", Build.current().isSnapshot());
         String dataset = registerCsvDataset("topn_cancel_mid_pull", FILES, ROWS_PER_FILE, 3);
         String coordinator = coordinatorNode();
         awaitRequestBreakerZero(coordinator);
@@ -789,7 +782,6 @@ public class ExternalPagedReducerMultiNodeIT extends AbstractExternalDataSourceI
     }
 
     public void testTopNWorkerStopMidScanFailsCleanlyWithoutSilentLoss() throws Exception {
-        assumeTrue("external_paged_reducers is snapshot-only", Build.current().isSnapshot());
         String dataset = registerCsvDataset("topn_worker_stop_fail", FILES, ROWS_PER_FILE, 3);
         String coordinator = coordinatorNode();
         String victim = pickNonCoordinatorNonMaster(internalCluster().getNodeNames(), coordinator);
@@ -848,7 +840,6 @@ public class ExternalPagedReducerMultiNodeIT extends AbstractExternalDataSourceI
      * split loss and no leak) rather than rerouting without a replay ledger.
      */
     public void testWorkerStopMidScanFailsCleanlyWithoutSilentLoss() throws Exception {
-        assumeTrue("external_paged_reducers is snapshot-only", Build.current().isSnapshot());
         String dataset = registerCsvDataset("worker_stop_fail", FILES, ROWS_PER_FILE, 3);
         String coordinator = coordinatorNode();
         String victim = pickNonCoordinatorNonMaster(internalCluster().getNodeNames(), coordinator);
@@ -903,7 +894,6 @@ public class ExternalPagedReducerMultiNodeIT extends AbstractExternalDataSourceI
     }
 
     public void testFailureAfterPageFetchedFailsQueryWithoutReroute() throws Exception {
-        assumeTrue("external_paged_reducers is snapshot-only", Build.current().isSnapshot());
         String dataset = registerCsvDataset("fail_after_page", 12, 20, 40);
         String coordinator = coordinatorNode();
         String victim = pickNonCoordinatorNonMaster(internalCluster().getNodeNames(), coordinator);
@@ -990,7 +980,6 @@ public class ExternalPagedReducerMultiNodeIT extends AbstractExternalDataSourceI
      * then releases it immediately without waiting for page-2 listing or query completion.
      */
     public void testFirstPageReservationRetainedUntilInitialSplitHandoff() throws Exception {
-        assumeTrue("external_paged_reducers is snapshot-only", Build.current().isSnapshot());
         String dataset = registerCsvDataset("page1_breaker_handoff", FILES, ROWS_PER_FILE, 3);
         String coordinator = coordinatorNode();
         String gatedWorker = pickNonCoordinatorNonMaster(internalCluster().getNodeNames(), coordinator);
@@ -1079,7 +1068,6 @@ public class ExternalPagedReducerMultiNodeIT extends AbstractExternalDataSourceI
      * still releases the first-page breaker reservation and leaves every node's request breaker at zero.
      */
     public void testFirstPageReservationReleasedOnCancelBeforeInitialHandoff() throws Exception {
-        assumeTrue("external_paged_reducers is snapshot-only", Build.current().isSnapshot());
         String dataset = registerCsvDataset("page1_breaker_cancel", FILES, ROWS_PER_FILE, 3);
         String coordinator = coordinatorNode();
         awaitRequestBreakerZero(coordinator);

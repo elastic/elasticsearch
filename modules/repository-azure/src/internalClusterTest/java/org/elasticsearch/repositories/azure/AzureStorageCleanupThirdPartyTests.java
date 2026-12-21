@@ -258,7 +258,7 @@ public class AzureStorageCleanupThirdPartyTests extends AbstractThirdPartyReposi
     }
 
     public void testEmptyAndSmallUploads() throws Exception {
-        // every upload method, at lengths that go as a single Put Blob or Put Block, including empty blobs which Put Block cannot send
+        // every upload method, with lengths that go as one Put Blob or as Put Block, including empty blobs, which Put Block cannot send
         final BlobStoreRepository repo = getRepository();
         final List<byte[]> written = new ArrayList<>();
         final List<byte[]> readBack = new ArrayList<>();
@@ -293,9 +293,9 @@ public class AzureStorageCleanupThirdPartyTests extends AbstractThirdPartyReposi
         for (int i = 0; i < written.size(); i++) {
             assertArrayEquals(written.get(i), readBack.get(i));
             final Exception overwriteFailure = overwriteFailures.get(i);
-            final int method = i % 5; // the inner loop above
+            final int method = i % 5; // same method as in the loop above
             if (method == 0 || method == 4) {
-                // writes of in-memory bytes report the conflict as the BlobStorageException itself
+                // writes of in-memory bytes report the conflict as the BlobStorageException itself, not wrapped
                 assertNotNull("overwrite of an existing blob must fail", overwriteFailure);
             } else {
                 assertThat(overwriteFailure, instanceOf(FileAlreadyExistsException.class));

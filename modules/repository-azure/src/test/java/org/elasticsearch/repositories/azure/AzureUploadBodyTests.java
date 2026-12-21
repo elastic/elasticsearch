@@ -28,8 +28,8 @@ import java.util.concurrent.TimeUnit;
 import static org.hamcrest.Matchers.containsString;
 
 /**
- * The Azure SDK subscribes to an upload body once per attempt, and may cancel an attempt part way through. These tests check that the
- * CRC-64 we compare with Azure's is always that of the latest attempt's bytes.
+ * The Azure SDK subscribes to an upload body once for each attempt, and may cancel an attempt part way through. These tests check that
+ * the CRC-64 we compare with Azure's always covers the bytes of the latest attempt.
  */
 public class AzureUploadBodyTests extends ESTestCase {
 
@@ -67,7 +67,7 @@ public class AzureUploadBodyTests extends ESTestCase {
         final AzureBlobStore.UploadBody body = randomBody(data);
         assertArrayEquals(data, readAll(body.flux()));
         body.flux().take(1).blockLast();
-        // the full attempt no longer counts, so the check must not pass on its CRC-64
+        // the full attempt no longer counts, so the check must not pass with its CRC-64
         assertThat(expectThrows(IOException.class, () -> body.crcOfRead().get()).getMessage(), containsString("expected " + data.length));
     }
 

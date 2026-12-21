@@ -20,33 +20,32 @@ import java.util.Base64;
 import java.util.Objects;
 
 /**
- * CRC-64/NVME, the checksum Azure Blob Storage computes over the body of every Put Block and Put Blob request and returns in the
- * {@code x-ms-content-crc64} response header. Neither the JDK nor the Azure SDK we ship has an implementation, and we need our own
- * so that we can compare what we read with what Azure received.
+ * CRC-64/NVME, a checksum. Azure Blob Storage computes it over the body of every Put Block and Put Blob request and returns it in the
+ * {@code x-ms-content-crc64} response header. Neither the JDK nor the Azure SDK we ship has an implementation, so we have our own.
+ * We use it to compare the bytes we read with the bytes Azure received.
  * <p>
- * Like {@link java.util.zip.CRC32}, a value of {@code 0} stands for no bytes, and {@link #update} can be called on consecutive pieces
- * of the input. It looks bytes up eight at a time ("slicing by 8"), in four independent streams over 32-byte blocks so the CPU can
- * work on all four at once. That is about ten times faster than one byte at a time, which keeps the cost of checking every uploaded
- * byte small.
+ * Like {@link java.util.zip.CRC32}, a value of {@code 0} means no bytes yet, and {@link #update} can be called on one piece of the
+ * input after another. It reads eight bytes at a time ("slicing by 8") and runs four independent chains over 32-byte blocks, so the
+ * CPU can work on all four at once. This is about ten times faster than one byte at a time, so checking every uploaded byte is cheap.
  */
 final class Crc64 {
 
     /** The CRC-64/NVME polynomial in reflected form. */
     private static final long POLYNOMIAL = 0x9A6C9329AC4BC9B5L;
 
-    /** Bytes per block in the four-stream loop of {@link #update}: one eight-byte word for each stream. */
+    /** Bytes per block in the four-chain loop of {@link #update}: one eight-byte word for each chain. */
     private static final int BLOCK = 4 * Long.BYTES;
 
     /**
-     * Tables for one word that is followed by the rest of the input: entry {@code (k << 8) | b} is the CRC-64 state that byte
-     * {@code b} leaves after {@code k} more bytes of zeros, so the byte of a word at position {@code j} (counting from its least
-     * significant byte) is looked up with {@code k = 7 - j}.
+     * Lookup tables for a word that is followed directly by the rest of the input. Entry {@code (k << 8) | b} is the CRC-64 state that
+     * byte {@code b} leaves after {@code k} more bytes of zeros. The byte at position {@code j} of a word (0 is the least significant
+     * byte) is looked up with {@code k = 7 - j}.
      */
     private static final long[] WORD = new long[8 << 8];
 
     /**
-     * The same for a word whose stream skips the other three words of its block: entry {@code (k << 8) | b} carries byte {@code b}
-     * through {@code k + 24} more bytes of zeros.
+     * The same, for a word whose chain skips over the other three words of its block. Entry {@code (k << 8) | b} is the state that
+     * byte {@code b} leaves after {@code k + 24} more bytes of zeros.
      */
     private static final long[] STRIDE = new long[8 << 8];
 
@@ -74,7 +73,7 @@ final class Crc64 {
     private Crc64() {}
 
     /**
-     * Returns the CRC-64 of the bytes {@code crc} was computed over, followed by {@code length} bytes of {@code bytes} at {@code offset}.
+     * Returns the CRC-64 of the bytes behind {@code crc}, followed by {@code length} bytes of {@code bytes} starting at {@code offset}.
      */
     static long update(long crc, byte[] bytes, int offset, int length) {
         Objects.checkFromIndexSize(offset, length, bytes.length);
@@ -82,9 +81,9 @@ final class Crc64 {
         int position = offset;
         final int end = offset + length;
         if (length >= 2 * BLOCK) {
-            // Each step of a CRC needs the result of the one before, so a single stream of table lookups keeps the CPU waiting. Four
-            // streams over the interleaved words of each block have no such dependency on each other. A stream's state is what its
-            // words so far contribute to the next word it takes, so the last block folds the streams back into one, word by word.
+            // Each CRC step needs the result of the step before it, so one chain of table lookups leaves the CPU waiting. We run four
+            // chains side by side, one for each word in a 32-byte block, so the CPU can work on them at the same time. Each chain only
+            // holds what its own words add to the CRC. The last block merges the four chains back into one, word by word.
             long state0 = state;
             long state1 = 0L;
             long state2 = 0L;
@@ -111,7 +110,7 @@ final class Crc64 {
         return ~state;
     }
 
-    /** Looks up each byte of {@code word} in {@code tables}, the first byte through the most bytes of zeros. */
+    /** Looks up each byte of {@code word} in {@code tables}. The first byte is followed by the most zeros, the last by none. */
     private static long fold(long[] tables, long word) {
         long state = tables[7 << 8 | (int) word & 0xff];
         state ^= tables[6 << 8 | (int) (word >>> 8) & 0xff];
@@ -123,7 +122,7 @@ final class Crc64 {
         return state ^ tables[(int) (word >>> 56)];
     }
 
-    /** Returns the CRC-64 of all the bytes in {@code bytes}, without copying them. */
+    /** Returns the CRC-64 of all the bytes in {@code bytes}. The bytes are not copied. */
     static long of(BytesReference bytes) {
         long crc = 0L;
         final BytesRefIterator iterator = bytes.iterator();
@@ -137,7 +136,7 @@ final class Crc64 {
         return crc;
     }
 
-    /** Formats {@code crc} the way Azure sends it in {@code x-ms-content-crc64}: its eight bytes, least significant first, in base64. */
+    /** Formats {@code crc} the way Azure sends it in {@code x-ms-content-crc64}: eight bytes, least significant first, as base64. */
     static String toBase64(long crc) {
         final byte[] bytes = new byte[Long.BYTES];
         ByteUtils.writeLongLE(crc, bytes, 0);

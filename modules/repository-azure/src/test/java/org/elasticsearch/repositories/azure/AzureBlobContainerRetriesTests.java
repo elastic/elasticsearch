@@ -327,8 +327,8 @@ public class AzureBlobContainerRetriesTests extends AbstractBlobContainerRetries
         final Map<String, BytesReference> blocks = new ConcurrentHashMap<>();
         httpServer.createContext(downloadStorageEndpoint(blobContainer, "write_blob_max_retries"), exchange -> {
             if ("PUT".equals(exchange.getRequestMethod())) {
-                // writeBlobAtomic sends a blob up to the single-part threshold as one block then commits it, writeBlob as one Put Blob
-                // whose URI has no query string
+                // writeBlobAtomic sends a blob up to the single-part threshold as one block, then commits it. writeBlob sends one Put Blob,
+                // and its URI has no query string.
                 final var params = RequestParams.fromQueryString(Objects.requireNonNullElse(exchange.getRequestURI().getRawQuery(), ""));
                 if ("blocklist".equals(params.get("comp"))) {
                     final BytesReference committed = CompositeBytesReference.of(

@@ -312,8 +312,8 @@ public class AzureHttpHandler implements HttpHandler {
                 if (rangeHeader == null) {
                     rangeHeader = exchange.getRequestHeaders().getFirst("Range");
                 }
-                // The SDK sends a zero-length range, as when reading an empty blob, as "bytes=0--1". Azure answers it without error
-                // (seen reading an empty blob), so treat it as no range at all.
+                // When reading an empty blob, the SDK sends a zero-length range as "bytes=0--1". Azure answers it without an error,
+                // so we treat it as no range at all.
                 if (rangeHeader != null && ZERO_LENGTH_RANGE.matcher(rangeHeader).matches()) {
                     rangeHeader = null;
                 }
@@ -630,8 +630,8 @@ public class AzureHttpHandler implements HttpHandler {
     }
 
     /**
-     * Computes the CRC-64 of a Put Block or Put Blob body the way Azure does, and rejects the request as Azure does if it carries a
-     * CRC-64 that does not match. Returns the value for the {@code x-ms-content-crc64} response header.
+     * Computes the CRC-64 of a Put Block or Put Blob body the way Azure does. If the request carries a CRC-64 that does not match, it
+     * rejects the request the way Azure does. Returns the value for the {@code x-ms-content-crc64} response header.
      */
     private static String checkContentCrc64(HttpExchange exchange, BytesReference contents) {
         final String contentCrc64 = contentCrc64(contents);
@@ -658,9 +658,8 @@ public class AzureHttpHandler implements HttpHandler {
     }
 
     /**
-     * The CRC-64/NVME of {@code contents}, base64-encoded with its least significant byte first, as Azure returns it in
-     * {@code x-ms-content-crc64}. Written one byte at a time and separately from the repository's own implementation, so that the two
-     * check each other.
+     * The CRC-64/NVME of {@code contents}, as base64 with the least significant byte first, the way Azure returns it in
+     * {@code x-ms-content-crc64}. It works one byte at a time and is separate from the repository's own code, so the two check each other.
      */
     public static String contentCrc64(BytesReference contents) {
         long crc = -1L;

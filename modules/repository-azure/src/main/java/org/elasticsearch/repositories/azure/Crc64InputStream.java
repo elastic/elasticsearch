@@ -16,13 +16,12 @@ import java.io.InputStream;
 import static org.elasticsearch.core.Strings.format;
 
 /**
- * Computes the {@link Crc64} of the bytes read through it, so that an upload can be checked against the CRC-64 Azure computed over
- * the bytes it received.
+ * Computes the {@link Crc64} of the bytes read through it. We compare the result with the CRC-64 Azure computed over the bytes it got.
  * <p>
- * It sits directly on the stream we upload from, before any code that turns the bytes into request buffers, so the value covers the
- * bytes we meant to send and any mistake made after reading them shows up as a mismatch. {@link #mark} and {@link #reset} restore
- * the CRC along with the position, for uploads that retry by resetting a shared stream. Every method is synchronized: the stream may
- * be read from several threads one after another, and the result is read on yet another thread once Azure has answered.
+ * It wraps the stream we upload from, before any code that turns the bytes into request buffers. So the CRC covers the bytes we meant
+ * to send, and a mistake made after we read them shows up as a mismatch. {@link #mark} and {@link #reset} restore the CRC along with
+ * the position, for uploads that retry by resetting a shared stream. Every method is synchronized, because different threads can read
+ * the stream one after another, and another thread reads the result once Azure has answered.
  */
 final class Crc64InputStream extends FilterInputStream {
 
@@ -65,7 +64,7 @@ final class Crc64InputStream extends FilterInputStream {
 
     @Override
     public long skip(long n) {
-        // skipped bytes would be uploaded without being hashed
+        // skipped bytes would be uploaded without being included in the CRC
         throw new UnsupportedOperationException("skip is not supported");
     }
 
@@ -85,8 +84,8 @@ final class Crc64InputStream extends FilterInputStream {
     }
 
     /**
-     * Returns the CRC-64 of the bytes read so far, and stops any further reads, so a late read by an abandoned attempt cannot take
-     * bytes that belong to whatever is uploaded next from the same stream.
+     * Returns the CRC-64 of the bytes read so far and stops any further reads. This way, a late read by an abandoned attempt cannot
+     * take bytes that belong to the next upload from the same stream.
      *
      * @throws IOException if anything other than exactly {@code length} bytes were read
      */

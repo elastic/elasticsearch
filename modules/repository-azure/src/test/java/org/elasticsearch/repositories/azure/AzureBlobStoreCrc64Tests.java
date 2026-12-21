@@ -38,9 +38,9 @@ import static org.elasticsearch.repositories.blobstore.BlobStoreTestUtil.randomP
 import static org.hamcrest.Matchers.equalTo;
 
 /**
- * Corrupts upload bodies on their way to the Azure fixture the way elastic/elasticsearch#159805 did, by sending one 64 KB buffer twice
- * and dropping the next so the length stays right, and checks that no upload path stores such a body. From where the repository
- * compares checksums, this is the same as our own stream-to-buffer code corrupting the body before the SDK sends it.
+ * Corrupts upload bodies on their way to the Azure fixture, as elastic/elasticsearch#159805 did. It sends one 64 KB buffer twice and
+ * drops the next one, so the length stays right. The tests check that no upload path stores such a body. For the CRC-64 check, this
+ * looks the same as our own stream-to-buffer code corrupting the body before the SDK sends it.
  */
 @SuppressForbidden(reason = "uses HttpServer to emulate Azure storage")
 public class AzureBlobStoreCrc64Tests extends AbstractAzureServerTestCase {
@@ -53,13 +53,13 @@ public class AzureBlobStoreCrc64Tests extends AbstractAzureServerTestCase {
         NONE,
         /** stores a corrupted copy of the body */
         CORRUPT,
-        /** reads the body, then closes the connection without answering, so the client retries */
+        /** reads the body, then closes the connection without an answer, so the client retries */
         DROP,
         /** reads the body, then answers 500 without storing it, so the client retries */
         FAIL,
         /** reads the body, then answers 201 without storing it or returning its CRC-64 */
         NO_CRC_HEADER,
-        /** reads the body, then answers 201 without storing it, returning the CRC-64 of a corrupted copy */
+        /** reads the body, then answers 201 without storing it, and returns the CRC-64 of a corrupted copy */
         WRONG_CRC_HEADER
     }
 
@@ -113,11 +113,11 @@ public class AzureBlobStoreCrc64Tests extends AbstractAzureServerTestCase {
         }
     }
 
-    /** The ways to write a blob, all of which check the CRC-64 of what Azure stored. */
+    /** The ways to write a blob. All of them check the CRC-64 of what Azure stored. */
     private enum Write {
         ATOMIC_PROVIDER(true),
         ATOMIC_STREAM(true),
-        /** a non-atomic write, whose blob nothing uses until the write returns, so a single Put Blob may be stored before the check */
+        /** a non-atomic write. Nothing uses its blob until the write returns, so a single Put Blob can be stored before the check */
         STREAM(true),
         BYTES(false),
         METADATA(false);
@@ -162,14 +162,14 @@ public class AzureBlobStoreCrc64Tests extends AbstractAzureServerTestCase {
     }
 
     public void testCorruptedNonAtomicStreamWriteFails() {
-        // the corrupted blob may have been stored, but the write fails before its caller could use it
+        // the corrupted blob may be stored, but the write fails before its caller can use it
         final BlobContainer container = createBlobContainer(between(1, 3));
         faults = randomCorruption();
         assertCrcCheckFailed(() -> Write.STREAM.write(container, randomBlobBytes()));
     }
 
     public void testRetryAfterFailedAttemptSucceeds() throws IOException {
-        // each attempt of a streamed upload reads its body again, and only the latest attempt's bytes may count
+        // each attempt of a streamed upload reads its body again, and only the bytes of the latest attempt count
         final BlobContainer container = createBlobContainer(between(1, 3));
         faults = attempt -> attempt == 1 ? randomFrom(Fault.DROP, Fault.FAIL) : Fault.NONE;
         final byte[] data = randomBlobBytes();
@@ -178,7 +178,7 @@ public class AzureBlobStoreCrc64Tests extends AbstractAzureServerTestCase {
     }
 
     public void testStreamedUploadWithoutMatchingResponseCrcFails() {
-        // a streamed body's CRC-64 is only known once it has been sent, so the one Azure returns is required and must match
+        // we only know a streamed body's CRC-64 after sending it, so Azure must return one and it must match
         final BlobContainer container = createBlobContainer(between(1, 3));
         faults = attempt -> randomFrom(Fault.NO_CRC_HEADER, Fault.WRONG_CRC_HEADER);
         final Write write = randomValueOtherThanMany(w -> w.streamed == false, () -> randomFrom(Write.values()));
@@ -186,7 +186,7 @@ public class AzureBlobStoreCrc64Tests extends AbstractAzureServerTestCase {
     }
 
     public void testInMemoryUploadWithWrongResponseCrcFails() {
-        // Azure checks the CRC-64 we send with an in-memory body, but we still compare the one it returns
+        // Azure checks the CRC-64 we send with an in-memory body, but we also compare the one it returns
         final BlobContainer container = createBlobContainer(between(1, 3));
         faults = attempt -> Fault.WRONG_CRC_HEADER;
         final Write write = randomValueOtherThanMany(w -> w.streamed, () -> randomFrom(Write.values()));
@@ -194,13 +194,13 @@ public class AzureBlobStoreCrc64Tests extends AbstractAzureServerTestCase {
     }
 
     public void testCorruptedRegisterUploadIsNotStored() {
-        // a register value is a few bytes in memory, sent with its CRC-64 so that Azure refuses a corrupted body
+        // a register value is a few bytes in memory, sent with its CRC-64 so Azure refuses a corrupted body
         final BlobContainer container = createBlobContainer(between(1, 3));
         final String key = randomIdentifier();
         final BytesReference previous = randomBoolean() ? BytesArray.EMPTY : new BytesArray(randomByteArrayOfLength(between(1, 32)));
         if (previous.length() > 0) {
             assertThat(compareAndExchangeRegister(container, key, BytesArray.EMPTY, previous), equalTo(BytesArray.EMPTY));
-            attempts.clear(); // so the faults count only the attempts of the write under test
+            attempts.clear(); // so the faults only count attempts of the write under test
         }
         faults = attempt -> Fault.CORRUPT;
         final BytesReference updated = new BytesArray(randomByteArrayOfLength(between(1, 32)));
@@ -211,12 +211,12 @@ public class AzureBlobStoreCrc64Tests extends AbstractAzureServerTestCase {
         assertThat(current.actionGet().bytesReference(), equalTo(previous));
     }
 
-    /** Every attempt is corrupted, or the first is clean but fails so that the client sends the body again, corrupted. */
+    /** Either every attempt is corrupted, or the first is clean but fails, so the client sends the body again, corrupted. */
     private static IntFunction<Fault> randomCorruption() {
         return randomBoolean() ? attempt -> Fault.CORRUPT : attempt -> attempt == 1 ? Fault.FAIL : Fault.CORRUPT;
     }
 
-    /** Up to three times the 1 MB single-part threshold and block size, so both single-block and multi-block uploads are covered. */
+    /** Up to three times the 1 MB single-part threshold and block size, so we test both single-block and multi-block uploads. */
     private static byte[] randomBlobBytes() {
         return randomByteArrayOfLength(between(2 * CHUNK_SIZE, ByteSizeUnit.MB.toIntBytes(3)));
     }
@@ -227,7 +227,7 @@ public class AzureBlobStoreCrc64Tests extends AbstractAzureServerTestCase {
         }
         final byte[] previous = randomByteArrayOfLength(between(1, CHUNK_SIZE));
         container.writeBlob(randomPurpose(), BLOB_NAME, new BytesArray(previous), false);
-        attempts.clear(); // so the faults count only the attempts of the write under test
+        attempts.clear(); // so the faults only count attempts of the write under test
         return previous;
     }
 
@@ -282,7 +282,7 @@ public class AzureBlobStoreCrc64Tests extends AbstractAzureServerTestCase {
         exchange.close();
     }
 
-    /** Sends one 64 KB chunk twice in place of the next, keeping the length, or flips a byte of a body too short for that. */
+    /** Sends one 64 KB chunk twice instead of the next one, keeping the length. A body too short for that gets one byte flipped. */
     private static BytesReference corrupt(BytesReference body) {
         final byte[] bytes = BytesReference.toBytes(body);
         if (bytes.length >= 2 * CHUNK_SIZE) {

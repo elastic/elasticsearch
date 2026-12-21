@@ -23,7 +23,7 @@ import static org.hamcrest.Matchers.equalTo;
 public class Crc64Tests extends ESTestCase {
 
     public void testKnownValues() {
-        // the check value of CRC-64/NVME in the catalogue of parametrised CRC algorithms
+        // the standard check value of CRC-64/NVME, from the catalogue of CRC algorithms
         final byte[] check = "123456789".getBytes(StandardCharsets.US_ASCII);
         assertThat(Crc64.update(0L, check, 0, check.length), equalTo(0xAE8B14860A799888L));
         assertThat(Crc64.toBase64(0xAE8B14860A799888L), equalTo("iJh5CoYUi64="));
@@ -33,7 +33,7 @@ public class Crc64Tests extends ESTestCase {
     }
 
     public void testMatchesTheFixture() {
-        // the fixture computes the CRC-64 it returns with its own one-byte-at-a-time code
+        // the fixture computes its CRC-64 with its own code, one byte at a time
         for (int length : new int[] { 0, 1, 7, 8, 9, 15, 16, 17, between(18, 1 << 16) }) {
             final byte[] bytes = randomByteArrayOfLength(length);
             final int offset = between(0, 8);
@@ -48,7 +48,7 @@ public class Crc64Tests extends ESTestCase {
     }
 
     public void testEveryLengthAroundTheBlocks() {
-        // the four-stream loop starts at two 32-byte blocks and leaves a partial block and words to the simpler loops
+        // the four-chain loop starts at two 32-byte blocks, and the simpler loops handle a partial block and the leftover words
         final byte[] bytes = randomByteArrayOfLength(between(300, 1000));
         for (int length = 0; length <= 300; length++) {
             final int offset = between(0, bytes.length - length);

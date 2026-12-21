@@ -39,7 +39,7 @@ public class Crc64InputStreamTests extends ESTestCase {
     }
 
     public void testStaleReadAfterResetFails() throws IOException {
-        // an abandoned attempt that reads after the next attempt reset the shared stream takes bytes away from that attempt
+        // an abandoned attempt that reads after the next attempt has reset the shared stream would take bytes from that next attempt
         final byte[] bytes = randomByteArrayOfLength(between(2, 1 << 16));
         final Crc64InputStream stream = new Crc64InputStream(new ByteArrayInputStream(bytes), bytes.length - 1);
         stream.mark(Integer.MAX_VALUE);

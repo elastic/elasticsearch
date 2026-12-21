@@ -403,7 +403,8 @@ public class TransportShardBulkAction extends TransportWriteAction<BulkShardRequ
                         mappingUpdater,
                         waitForMappingUpdate,
                         onMappingUpdateDone,
-                        documentParsingProvider
+                        documentParsingProvider,
+                        executor
                     ) == false) {
                         // We are waiting for a mapping update on another thread, that will invoke this action again once its done
                         // so we just break out here.
@@ -478,7 +479,8 @@ public class TransportShardBulkAction extends TransportWriteAction<BulkShardRequ
         MappingUpdatePerformer mappingUpdater,
         ObjLongConsumer<ActionListener<Void>> waitForMappingUpdate,
         ActionListener<Void> itemDoneListener,
-        DocumentParsingProvider documentParsingProvider
+        DocumentParsingProvider documentParsingProvider,
+        Executor executor
     ) throws Exception {
         final DocWriteRequest.OpType opType = context.getCurrent().opType();
 
@@ -569,6 +571,7 @@ public class TransportShardBulkAction extends TransportWriteAction<BulkShardRequ
                     mappingUpdater,
                     waitForMappingUpdate,
                     itemDoneListener,
+                    executor,
                     primary,
                     result,
                     version,
@@ -585,6 +588,7 @@ public class TransportShardBulkAction extends TransportWriteAction<BulkShardRequ
         MappingUpdatePerformer mappingUpdater,
         ObjLongConsumer<ActionListener<Void>> waitForMappingUpdate,
         ActionListener<Void> itemDoneListener,
+        Executor writeExecutor,
         IndexShard primary,
         Engine.Result result,
         long version,
@@ -640,7 +644,15 @@ public class TransportShardBulkAction extends TransportWriteAction<BulkShardRequ
             // the operation only fails because of the fields of the other operations if its own update fails too
             mappingUpdater.updateMappings(mappingUpdate, primary.shardId(), mappingUpdateListener.delegateResponse((l, e) -> {
                 if (isRejectedMappingUpdate(e)) {
-                    mappingUpdater.updateMappings(ownMappingUpdate, primary.shardId(), l);
+                    // Here, we are on the thread that handles the response of the master, which releases the
+                    // inflight mapping-update permits, so updating the mapping here that acquires an inflight mapping-update permit
+                    // can deadlock. Because of this, we send the update from the write pool instead.
+                    writeExecutor.execute(
+                        ActionRunnable.wrap(
+                            l,
+                            retryListener -> mappingUpdater.updateMappings(ownMappingUpdate, primary.shardId(), retryListener)
+                        )
+                    );
                 } else {
                     l.onFailure(e);
                 }

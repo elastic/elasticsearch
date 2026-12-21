@@ -161,11 +161,16 @@ public final class PushdownLiteralConversion {
                 for (Expression item : in.list()) {
                     if (item instanceof Literal lit) {
                         if (lit.value() instanceof Number n) {
-                            if (item.dataType().isWholeNumber() == false
-                                && Double.doubleToRawLongBits(n.doubleValue()) == Double.doubleToRawLongBits(-0.0d)) {
-                                return in;
-                            }
-                            if (columnType == DataType.LONG && item.dataType().isWholeNumber()) {
+                            if (item.dataType().isWholeNumber() == false) {
+                                double d = n.doubleValue();
+                                if (Double.doubleToRawLongBits(d) == Double.doubleToRawLongBits(-0.0d)) {
+                                    return in;
+                                }
+                                if (columnType == DataType.LONG
+                                    && (Double.isFinite(d) == false || d <= -(double) (1L << 53) || d >= (double) (1L << 53))) {
+                                    return in;
+                                }
+                            } else if (columnType == DataType.LONG) {
                                 long v = n.longValue();
                                 if (v <= -(1L << 53) || v >= (1L << 53)) {
                                     return in;

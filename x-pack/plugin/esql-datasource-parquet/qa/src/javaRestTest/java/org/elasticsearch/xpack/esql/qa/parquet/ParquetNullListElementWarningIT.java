@@ -272,14 +272,32 @@ public class ParquetNullListElementWarningIT extends AbstractFromDatasetSubquery
                 assertThat("[" + mode + "] eq values", ffwEq.body().get("values"), equalTo(List.of(List.of(1), List.of(3))));
                 assertThat("[" + mode + "] eq matches FilterExec", ffwEq.body().get("values"), equalTo(unionEq.body().get("values")));
                 assertThat(
-                    "[" + mode + "] FIRST_FILE_WINS eq MV warning",
+                    "[" + mode + "] FIRST_FILE_WINS eq MV warning header",
                     ffwEq.warnings(),
-                    hasItem(containsString("single-value function encountered multi-value"))
+                    hasItem(
+                        containsString(
+                            "evaluation of [tags == \\\"x\\\"] failed, treating result as null. Only first 20 failures recorded."
+                        )
+                    )
                 );
                 assertThat(
-                    "[" + mode + "] union_by_name eq MV warning",
+                    "[" + mode + "] FIRST_FILE_WINS eq MV warning detail",
+                    ffwEq.warnings(),
+                    hasItem(containsString("java.lang.IllegalArgumentException: single-value function encountered multi-value"))
+                );
+                assertThat(
+                    "[" + mode + "] union_by_name eq MV warning header",
                     unionEq.warnings(),
-                    hasItem(containsString("single-value function encountered multi-value"))
+                    hasItem(
+                        containsString(
+                            "evaluation of [tags == \\\"x\\\"] failed, treating result as null. Only first 20 failures recorded."
+                        )
+                    )
+                );
+                assertThat(
+                    "[" + mode + "] union_by_name eq MV warning detail",
+                    unionEq.warnings(),
+                    hasItem(containsString("java.lang.IllegalArgumentException: single-value function encountered multi-value"))
                 );
 
                 QueryOutcome ffwNotEq = runQueryWithMode(
@@ -304,9 +322,18 @@ public class ParquetNullListElementWarningIT extends AbstractFromDatasetSubquery
                     equalTo(unionNotEq.body().get("values"))
                 );
                 assertThat(
-                    "[" + mode + "] FIRST_FILE_WINS NOT(eq) MV warning",
+                    "[" + mode + "] FIRST_FILE_WINS NOT(eq) MV warning header",
                     ffwNotEq.warnings(),
-                    hasItem(containsString("single-value function encountered multi-value"))
+                    hasItem(
+                        containsString(
+                            "evaluation of [tags == \\\"x\\\"] failed, treating result as null. Only first 20 failures recorded."
+                        )
+                    )
+                );
+                assertThat(
+                    "[" + mode + "] FIRST_FILE_WINS NOT(eq) MV warning detail",
+                    ffwNotEq.warnings(),
+                    hasItem(containsString("java.lang.IllegalArgumentException: single-value function encountered multi-value"))
                 );
             }
         } finally {

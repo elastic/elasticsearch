@@ -34,6 +34,7 @@ import org.elasticsearch.action.support.SubscribableListener;
 import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.breaker.CircuitBreakingException;
+import org.elasticsearch.common.logging.HeaderWarning;
 import org.elasticsearch.common.time.DateFormatter;
 import org.elasticsearch.common.util.concurrent.FutureUtils;
 import org.elasticsearch.compute.data.Block;
@@ -159,14 +160,20 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
      */
     @Nullable
     private final Consumer<String> warningSink;
-    private boolean multiValueWarningEmitted;
     @Nullable
-    private final Consumer<String> pushedPredicateWarningSink;
+    private Set<String> emittedPushedPredicateWarnings;
+    private final Consumer<String> pushedPredicateWarningSink = this::emitPushedPredicateWarning;
 
     private void emitPushedPredicateWarning(String msg) {
-        if (multiValueWarningEmitted == false && warningSink != null) {
-            multiValueWarningEmitted = true;
-            warningSink.accept(msg);
+        if (emittedPushedPredicateWarnings == null) {
+            emittedPushedPredicateWarnings = new HashSet<>();
+        }
+        if (emittedPushedPredicateWarnings.add(msg)) {
+            if (warningSink != null) {
+                warningSink.accept(msg);
+            } else {
+                HeaderWarning.addWarning(msg);
+            }
         }
     }
 
@@ -585,7 +592,6 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
     ) {
         this.errorPolicy = errorPolicy;
         this.warningSink = warningSink;
-        this.pushedPredicateWarningSink = warningSink != null ? this::emitPushedPredicateWarning : null;
         this.listCorruptionHandler = new ParquetColumnDecoding.ListCorruptionHandler(
             errorPolicy,
             fileLocation,

@@ -337,6 +337,27 @@ public class PushdownLiteralConversionTests extends ESTestCase {
         assertSame(original, PushdownLiteralConversion.rewrite(original));
     }
 
+    public void testMixedNumericInDeclinesLargeDoubleForLongColumn() {
+        FieldAttribute l = field("l", DataType.LONG);
+        double threshold = (double) (1L << 53);
+
+        // Single integral DOUBLE at +2^53 must decline so l == 9007199254740993L is not lost.
+        In singleLarge = new In(SRC, l, List.of(new Literal(SRC, threshold, DataType.DOUBLE)));
+        assertSame(singleLarge, PushdownLiteralConversion.rewrite(singleLarge));
+
+        // Mixed list containing a large DOUBLE alongside a small DOUBLE must also decline.
+        In mixedLarge = new In(SRC, l, List.of(new Literal(SRC, 1.0, DataType.DOUBLE), new Literal(SRC, threshold, DataType.DOUBLE)));
+        assertSame(mixedLarge, PushdownLiteralConversion.rewrite(mixedLarge));
+
+        // Negative boundary -2^53 and non-finite DOUBLE items must decline as well.
+        In negLarge = new In(SRC, l, List.of(new Literal(SRC, -threshold, DataType.DOUBLE)));
+        assertSame(negLarge, PushdownLiteralConversion.rewrite(negLarge));
+        In posInf = new In(SRC, l, List.of(new Literal(SRC, Double.POSITIVE_INFINITY, DataType.DOUBLE)));
+        assertSame(posInf, PushdownLiteralConversion.rewrite(posInf));
+        In nan = new In(SRC, l, List.of(new Literal(SRC, Double.NaN, DataType.DOUBLE)));
+        assertSame(nan, PushdownLiteralConversion.rewrite(nan));
+    }
+
     private static FieldAttribute field(String name, DataType type) {
         return new FieldAttribute(SRC, name, new EsField(name, type, Map.of(), false, EsField.TimeSeriesFieldType.NONE));
     }

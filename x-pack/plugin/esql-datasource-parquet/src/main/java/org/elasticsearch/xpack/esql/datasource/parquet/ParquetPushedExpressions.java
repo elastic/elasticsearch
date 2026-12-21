@@ -57,6 +57,7 @@ import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.Literal;
 import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
 import org.elasticsearch.xpack.esql.core.expression.predicate.regex.WildcardPattern;
+import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.util.ByteMatchers;
 import org.elasticsearch.xpack.esql.datasources.pushdown.PushdownPredicates;
@@ -129,6 +130,27 @@ final class ParquetPushedExpressions {
     private static final Logger logger = LogManager.getLogger(ParquetPushedExpressions.class);
 
     static final String MULTI_VALUE_WARNING = "single-value function encountered multi-value";
+    private static final int MAX_EVALUATION_WARNINGS = 20;
+
+    private static String multiValueWarningLocation(Source source) {
+        if (source.viewName() == null) {
+            return "Line " + source.lineNumber() + ":" + source.columnNumber() + ": ";
+        }
+        return "Line " + source.lineNumber() + ":" + source.columnNumber() + " (in view [" + source.viewName() + "]): ";
+    }
+
+    static String formatMultiValueWarningHeader(Source source) {
+        return multiValueWarningLocation(source)
+            + "evaluation of ["
+            + source.text()
+            + "] failed, treating result as null. Only first "
+            + MAX_EVALUATION_WARNINGS
+            + " failures recorded.";
+    }
+
+    static String formatMultiValueWarningDetail(Source source) {
+        return multiValueWarningLocation(source) + IllegalArgumentException.class.getName() + ": " + MULTI_VALUE_WARNING;
+    }
 
     static final long MILLIS_PER_DAY = Duration.ofDays(1).toMillis();
 
@@ -3053,9 +3075,16 @@ final class ParquetPushedExpressions {
         lastEvaluateExpressionCalls = 0;
         int evaluated = 0;
         for (Expression expr : subset) {
+            // Only YES-pushed expressions emit reader-side warnings; RECHECK expressions stay in FilterExec,
+            // which emits the standard ES|QL warning itself if a multivalued row reaches it.
+            Consumer<String> exprWarningSink = warningSink != null
+                && ParquetFilterPushdownSupport.pushabilityOfRewritten(
+                    expr,
+                    recheckMultivaluedColumns
+                ) == FilterPushdownSupport.Pushability.YES ? warningSink : null;
             WordMask exprResult = ParquetFilterPushdownSupport.isRootCidrStructure(expr)
-                ? evaluateRootCidr(expr, predicateBlocks, rowCount, reusable, warningSink)
-                : evaluateExpression(expr, predicateBlocks, rowCount, reusable, dictCache, warningSink);
+                ? evaluateRootCidr(expr, predicateBlocks, rowCount, reusable, exprWarningSink)
+                : evaluateExpression(expr, predicateBlocks, rowCount, reusable, dictCache, exprWarningSink);
             assert exprResult != null
                 || ParquetFilterPushdownSupport.pushabilityOfRewritten(
                     expr,
@@ -3119,6 +3148,7 @@ final class ParquetPushedExpressions {
     }
 
     private static void maybeWarnMultiValue(
+        Expression expr,
         Block block,
         int rowCount,
         @Nullable WordMask intermediateMask,
@@ -3129,7 +3159,9 @@ final class ParquetPushedExpressions {
         }
         for (int i = 0; i < rowCount; i++) {
             if ((intermediateMask == null || intermediateMask.get(i)) && block.getValueCount(i) > 1) {
-                warningSink.accept(MULTI_VALUE_WARNING);
+                Source source = expr.source();
+                warningSink.accept(formatMultiValueWarningHeader(source));
+                warningSink.accept(formatMultiValueWarningDetail(source));
                 return;
             }
         }
@@ -3156,7 +3188,7 @@ final class ParquetPushedExpressions {
             if (literal == null) {
                 return null;
             }
-            maybeWarnMultiValue(block, rowCount, intermediateMask, warningSink);
+            maybeWarnMultiValue(bc, block, rowCount, intermediateMask, warningSink);
             return evaluateComparison(bc, block, literal, rowCount, dictCache);
         }
         if (expr instanceof In inExpr && inExpr.value() instanceof NamedExpression ne) {
@@ -3167,7 +3199,7 @@ final class ParquetPushedExpressions {
             if (declinesMultivaluedRecheck(ne, block)) {
                 return null;
             }
-            maybeWarnMultiValue(block, rowCount, intermediateMask, warningSink);
+            maybeWarnMultiValue(inExpr, block, rowCount, intermediateMask, warningSink);
             return evaluateIn(inExpr, block, rowCount, dictCache);
         }
         if (expr instanceof IsNull isNull && isNull.field() instanceof NamedExpression ne) {
@@ -3212,7 +3244,7 @@ final class ParquetPushedExpressions {
             if (declinesMultivaluedRecheck(ne, block)) {
                 return null;
             }
-            maybeWarnMultiValue(block, rowCount, intermediateMask, warningSink);
+            maybeWarnMultiValue(range, block, rowCount, intermediateMask, warningSink);
             return evaluateRange(range, range, block, rowCount, dictCache);
         }
         // ---- multivalue comparison functions ----------------------------------------------------
@@ -3328,7 +3360,7 @@ final class ParquetPushedExpressions {
             if (declinesMultivaluedRecheck(sw.singleValueField(), block)) {
                 return null;
             }
-            maybeWarnMultiValue(block, rowCount, intermediateMask, warningSink);
+            maybeWarnMultiValue(sw, block, rowCount, intermediateMask, warningSink);
             return evaluateStartsWith(sw, block, rowCount, intermediateMask, dictCache);
         }
         if (expr instanceof Contains c) {
@@ -3339,7 +3371,7 @@ final class ParquetPushedExpressions {
             if (declinesMultivaluedRecheck(c.singleValueField(), block)) {
                 return null;
             }
-            maybeWarnMultiValue(block, rowCount, intermediateMask, warningSink);
+            maybeWarnMultiValue(c, block, rowCount, intermediateMask, warningSink);
             return evaluateContains(c, block, rowCount, intermediateMask, dictCache);
         }
         if (expr instanceof EndsWith ew) {
@@ -3350,7 +3382,7 @@ final class ParquetPushedExpressions {
             if (declinesMultivaluedRecheck(ew.singleValueField(), block)) {
                 return null;
             }
-            maybeWarnMultiValue(block, rowCount, intermediateMask, warningSink);
+            maybeWarnMultiValue(ew, block, rowCount, intermediateMask, warningSink);
             return evaluateEndsWith(ew, block, rowCount, intermediateMask, dictCache);
         }
         if (expr instanceof WildcardLike wl) {
@@ -3361,7 +3393,7 @@ final class ParquetPushedExpressions {
             if (declinesMultivaluedRecheck(wl.field(), block)) {
                 return null;
             }
-            maybeWarnMultiValue(block, rowCount, intermediateMask, warningSink);
+            maybeWarnMultiValue(wl, block, rowCount, intermediateMask, warningSink);
             return evaluateWildcardLike(wl, block, rowCount, intermediateMask, dictCache);
         }
         return null;
@@ -3394,7 +3426,7 @@ final class ParquetPushedExpressions {
             if (declinesMultivaluedRecheck(wl.field(), block)) {
                 return null;
             }
-            maybeWarnMultiValue(block, rowCount, intermediateMask, warningSink);
+            maybeWarnMultiValue(wl, block, rowCount, intermediateMask, warningSink);
             return evaluateNotWildcardLike(wl, block, rowCount, intermediateMask, dictCache);
         }
         if (inner instanceof StartsWith sw) {
@@ -3405,7 +3437,7 @@ final class ParquetPushedExpressions {
             if (declinesMultivaluedRecheck(sw.singleValueField(), block)) {
                 return null;
             }
-            maybeWarnMultiValue(block, rowCount, intermediateMask, warningSink);
+            maybeWarnMultiValue(sw, block, rowCount, intermediateMask, warningSink);
             return evaluateNotStartsWith(sw, block, rowCount, intermediateMask, dictCache);
         }
         if (inner instanceof Contains c) {
@@ -3416,7 +3448,7 @@ final class ParquetPushedExpressions {
             if (declinesMultivaluedRecheck(c.singleValueField(), block)) {
                 return null;
             }
-            maybeWarnMultiValue(block, rowCount, intermediateMask, warningSink);
+            maybeWarnMultiValue(c, block, rowCount, intermediateMask, warningSink);
             return evaluateNotContains(c, block, rowCount, intermediateMask, dictCache);
         }
         if (inner instanceof EndsWith ew) {
@@ -3427,7 +3459,7 @@ final class ParquetPushedExpressions {
             if (declinesMultivaluedRecheck(ew.singleValueField(), block)) {
                 return null;
             }
-            maybeWarnMultiValue(block, rowCount, intermediateMask, warningSink);
+            maybeWarnMultiValue(ew, block, rowCount, intermediateMask, warningSink);
             return evaluateNotEndsWith(ew, block, rowCount, intermediateMask, dictCache);
         }
         if (inner instanceof And and) {
@@ -3678,7 +3710,7 @@ final class ParquetPushedExpressions {
         if (mask == null) {
             return null;
         }
-        maybeWarnMultiValue(block, rowCount, intermediateMask, warningSink);
+        maybeWarnMultiValue(cm, block, rowCount, intermediateMask, warningSink);
         return negated ? tvlNegate(mask, block, rowCount) : mask;
     }
 

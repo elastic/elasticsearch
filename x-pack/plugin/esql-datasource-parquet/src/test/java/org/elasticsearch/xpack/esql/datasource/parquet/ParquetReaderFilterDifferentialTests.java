@@ -33,6 +33,7 @@ import org.apache.parquet.schema.Type;
 import org.apache.parquet.schema.Types;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.common.breaker.NoopCircuitBreaker;
+import org.elasticsearch.common.logging.HeaderWarning;
 import org.elasticsearch.common.network.CIDRUtils;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.BigArrays;
@@ -849,6 +850,7 @@ public class ParquetReaderFilterDifferentialTests extends ESTestCase {
         Set<Long> actual = new TreeSet<>();
         ParquetPushedExpressions pushed = new ParquetPushedExpressions(splitTopLevelAnd(filter));
         ParquetFormatReader reader = new ParquetFormatReader(blockFactory, true).withPushedFilter(pushed);
+        threadContext.stashContext();
         try (CloseableIterator<Page> iter = reader.read(inMemoryStorageObject(parquetBytes), FormatReadContext.of(null, READ_BATCH_SIZE))) {
             while (iter.hasNext()) {
                 Page page = iter.next();
@@ -860,6 +862,23 @@ public class ParquetReaderFilterDifferentialTests extends ESTestCase {
                 } finally {
                     page.releaseBlocks();
                 }
+            }
+        } finally {
+            List<String> warnings = threadContext.getResponseHeaders()
+                .getOrDefault("Warning", List.of())
+                .stream()
+                .map(s -> HeaderWarning.extractWarningValueFromWarningHeader(s, false))
+                .toList();
+            threadContext.stashContext();
+            if (warnings.isEmpty() == false) {
+                assertEquals(
+                    "unexpected warning headers for " + filter,
+                    List.of(
+                        ParquetPushedExpressions.formatMultiValueWarningHeader(filter.source()),
+                        ParquetPushedExpressions.formatMultiValueWarningDetail(filter.source())
+                    ),
+                    warnings
+                );
             }
         }
         assertEquals("filter: " + filter, expected, actual);
@@ -6096,6 +6115,11 @@ public class ParquetReaderFilterDifferentialTests extends ESTestCase {
         ParquetFormatReader eqReader = new ParquetFormatReader(blockFactory, true).withPushedFilter(eqPush.pushedFilter());
         ParquetFormatReader notEqReader = new ParquetFormatReader(blockFactory, true).withPushedFilter(notEqPush.pushedFilter());
 
+        List<String> expectedPair = List.of(
+            ParquetPushedExpressions.formatMultiValueWarningHeader(eqTags.source()),
+            ParquetPushedExpressions.formatMultiValueWarningDetail(eqTags.source())
+        );
+
         List<String> eqWarnings = new ArrayList<>();
         FormatReadContext eqCtx = FormatReadContext.builder()
             .readSchema(ExternalSchema.fieldsOf(List.of(idAttr, tagsAttr)))
@@ -6105,7 +6129,7 @@ public class ParquetReaderFilterDifferentialTests extends ESTestCase {
             .batchSize(READ_BATCH_SIZE)
             .build();
         assertEquals(List.of(1L), readLongColumn(eqReader, mvBytes, eqCtx));
-        assertEquals(List.of(ParquetPushedExpressions.MULTI_VALUE_WARNING), eqWarnings);
+        assertEquals(expectedPair, eqWarnings);
 
         List<String> notEqWarnings = new ArrayList<>();
         FormatReadContext notEqCtx = FormatReadContext.builder()
@@ -6116,7 +6140,27 @@ public class ParquetReaderFilterDifferentialTests extends ESTestCase {
             .batchSize(READ_BATCH_SIZE)
             .build();
         assertEquals(List.of(3L), readLongColumn(notEqReader, mvBytes, notEqCtx));
-        assertEquals(List.of(ParquetPushedExpressions.MULTI_VALUE_WARNING), notEqWarnings);
+        assertEquals(expectedPair, notEqWarnings);
+
+        // Null warningSink must fall back to HeaderWarning instead of dropping the warning pair.
+        threadContext.stashContext();
+        try {
+            FormatReadContext noSinkCtx = FormatReadContext.builder()
+                .readSchema(ExternalSchema.fieldsOf(List.of(idAttr, tagsAttr)))
+                .projectedColumns(List.of("id"))
+                .errorPolicy(ErrorPolicy.LENIENT)
+                .batchSize(READ_BATCH_SIZE)
+                .build();
+            assertEquals(List.of(1L), readLongColumn(eqReader, mvBytes, noSinkCtx));
+            List<String> headerWarnings = threadContext.getResponseHeaders()
+                .getOrDefault("Warning", List.of())
+                .stream()
+                .map(s -> HeaderWarning.extractWarningValueFromWarningHeader(s, false))
+                .toList();
+            assertEquals(expectedPair, headerWarnings);
+        } finally {
+            threadContext.stashContext();
+        }
 
         // Single-element-only LIST rows: no MV warning emitted.
         List<String> singleOnlyWarnings = new ArrayList<>();
@@ -6129,6 +6173,23 @@ public class ParquetReaderFilterDifferentialTests extends ESTestCase {
             .build();
         assertEquals(List.of(10L), readLongColumn(eqReader, singleOnlyBytes, singleOnlyCtx));
         assertTrue(singleOnlyWarnings.isEmpty());
+
+        // RECHECK Or expression (FilterExec retained even when tags is absent from recheckMultivaluedColumns):
+        // reader must stay silent so FilterExec emits the single standard warning without duplication.
+        Expression orExpr = new Or(Source.EMPTY, eqTags, eq(idAttr, 2L, DataType.LONG));
+        assertEquals(FilterPushdownSupport.Pushability.RECHECK, yesSupport.canPush(orExpr));
+        FilterPushdownSupport.PushdownResult orPush = yesSupport.pushFilters(List.of(orExpr));
+        ParquetFormatReader orReader = new ParquetFormatReader(blockFactory, true).withPushedFilter(orPush.pushedFilter());
+        List<String> orWarnings = new ArrayList<>();
+        FormatReadContext orCtx = FormatReadContext.builder()
+            .readSchema(ExternalSchema.fieldsOf(List.of(idAttr, tagsAttr)))
+            .projectedColumns(List.of("id", "tags"))
+            .errorPolicy(ErrorPolicy.LENIENT)
+            .informationalWarningSink(orWarnings::add)
+            .batchSize(READ_BATCH_SIZE)
+            .build();
+        assertEquals(List.of(1L, 2L), readLongColumn(orReader, mvBytes, orCtx));
+        assertTrue("RECHECK Or must not emit reader-side MV warning: " + orWarnings, orWarnings.isEmpty());
 
         // Known LIST column (RECHECK): reader preserves multivalued row for FilterExec and stays silent.
         FilterPushdownSupport recheckSupport = yesSupport.withMultivaluedColumns(Set.of("tags"));

@@ -806,22 +806,23 @@ public class FileSplitProvider implements SplitProvider {
             responses.add(response);
             // The node log is throttled; the response is not. Which rows a query answers with is the query's own
             // business, so it is told every time even when the operator has heard it already this hour.
-            if (warnings.firstInWindow(location + "|shares-no-partition-key|" + conformed.partitionColumns().keySet()) == false) {
+            if (warnings.firstInWindow(location + "|shares-no-partition-key|" + conformed.partitionColumns().keySet())) {
+                // The dataset declares partition columns and the scan's listing detected none, which happens when the
+                // paths past the sample do not agree with it on the key set - a detector answers all or nothing. Every
+                // file then reads null for every partition column, so this is the loudest case rather than a quiet one.
+                LOGGER.warn(
+                    "[{}]: the dataset's partition columns {} were detected over a sample of its paths, and the full "
+                        + "listing agrees with none of them, so every file reads null for them. Either those paths do not "
+                        + "share one key set, in which case the dataset has no partition columns to report, or [{}] is too "
+                        + "small to have reached the ones they do share.",
+                    location,
+                    conformed.partitionColumns().keySet(),
+                    PartitionConfig.CONFIG_PARTITION_SAMPLE_SIZE
+                );
+            }
+            if (checkMissingHiveKeys == false) {
                 return responses;
             }
-            // The dataset declares partition columns and the scan's listing detected none, which happens when the
-            // paths past the sample do not agree with it on the key set - a detector answers all or nothing. Every
-            // file then reads null for every partition column, so this is the loudest case rather than a quiet one.
-            LOGGER.warn(
-                "[{}]: the dataset's partition columns {} were detected over a sample of its paths, and the full "
-                    + "listing agrees with none of them, so every file reads null for them. Either those paths do not "
-                    + "share one key set, in which case the dataset has no partition columns to report, or [{}] is too "
-                    + "small to have reached the ones they do share.",
-                location,
-                conformed.partitionColumns().keySet(),
-                PartitionConfig.CONFIG_PARTITION_SAMPLE_SIZE
-            );
-            return responses;
         }
         // When depthExample fired alongside an empty scanned metadata, fall through so matching-depth
         // non-fitting values still emit their type-fit diagnostics while mismatched-depth paths return null.

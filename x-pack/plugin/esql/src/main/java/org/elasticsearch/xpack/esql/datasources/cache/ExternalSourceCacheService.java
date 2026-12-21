@@ -716,7 +716,10 @@ public class ExternalSourceCacheService implements Closeable {
         }
         if (listingStore.cache().getIfCompleted(key) instanceof CompleteListingEntry entry && isListingExpired(entry) == false) {
             FileList fileList = entry.fileList();
-            if (accept.test(fileList) && isListingExpired(entry) == false && listingStore.get(key) == entry) {
+            if (accept.test(fileList)
+                && isListingExpired(entry) == false
+                && listingStore.get(key) == entry
+                && isListingExpired(entry) == false) {
                 return fileList;
             }
         }

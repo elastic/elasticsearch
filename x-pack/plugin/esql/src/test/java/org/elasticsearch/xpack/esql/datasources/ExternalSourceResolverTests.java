@@ -4742,6 +4742,29 @@ public class ExternalSourceResolverTests extends ESTestCase {
             }
             assertEquals(0, acceptBase.getUsed());
 
+            // Tight breaker must trip during warm-cache validation reservation before allocating the sample.
+            CircuitBreaker tightBase = requestBreaker("100b");
+            ExternalSourceResolver tightTracked = new ExternalSourceResolver(
+                EsExecutors.DIRECT_EXECUTOR_SERVICE,
+                csvDataSourceModule(countingProvider, csvReader, tightBase, false),
+                Settings.EMPTY,
+                cacheService
+            );
+            ExternalPlanningReservation tightRes = bindPlanning(
+                tightTracked,
+                new EsqlExecutionInfo(Predicates.always(), EsqlExecutionInfo.IncludeExecutionMetadata.NEVER),
+                tightBase
+            );
+            try {
+                PlainActionFuture<ExternalSourceResolution> f = new PlainActionFuture<>();
+                tightTracked.resolve(List.of(cleanSpec), null, null, Set.of(cleanSpec), Set.of(), null, true, f);
+                expectThrows(CircuitBreakingException.class, f::actionGet);
+                assertEquals(0, tightRes.queryHeld());
+            } finally {
+                tightRes.close();
+            }
+            assertEquals(0, tightBase.getUsed());
+
             // 6. Invalidation between validation and adoption must return null with zero charge and no UNBOUNDED LIST.
             DatasetListingService listingSvc = new DatasetListingService(Settings.EMPTY, cacheService, () -> 10_000, null, null);
             ListingCacheKey cleanKey = DatasetListingService.listingCacheKey(

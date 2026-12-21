@@ -2406,7 +2406,7 @@ public class ExternalSourceResolver {
                     config,
                     folderRange,
                     candidate -> candidate.fileCount() <= extents.maxFiles()
-                        || hiveSampleMatchesCachedSchema(candidate, extents.maxFiles(), config),
+                        || hiveSampleMatchesCachedSchema(candidate, extents.maxFiles(), config, planningReservation),
                     planningMemory(),
                     usedListings::add
                 );
@@ -2456,15 +2456,30 @@ public class ExternalSourceResolver {
         ActionListener.run(sampleListener, l -> attempt.run(extents, sampleRun != null ? sampleRun : planningMemory(), l));
     }
 
-    private static boolean hiveSampleMatchesCachedSchema(FileList cached, int sampleSize, Map<String, Object> config) {
-        List<StorageEntry> sampleEntries = new ArrayList<>(sampleSize);
-        for (int i = 0; i < sampleSize; i++) {
-            sampleEntries.add(new StorageEntry(cached.path(i), cached.size(i), Instant.EPOCH));
+    private static boolean hiveSampleMatchesCachedSchema(
+        FileList cached,
+        int sampleSize,
+        Map<String, Object> config,
+        @Nullable ExternalPlanningReservation reservation
+    ) {
+        try (ExternalPlanningReservation.Run validationRun = reservation != null ? reservation.openRun() : null) {
+            if (validationRun != null) {
+                int colCount = sampleSize > 0 ? HivePartitionDetector.extractPartitions(cached.path(0)).size() : 0;
+                long sampleBytes = (long) sampleSize * FileList.LISTING_BYTES_PER_ENTRY;
+                long detectorBytes = (long) sampleSize * colCount * 16L;
+                validationRun.reserve(Math.addExact(sampleBytes, detectorBytes));
+            }
+            List<StorageEntry> sampleEntries = new ArrayList<>(sampleSize);
+            for (int i = 0; i < sampleSize; i++) {
+                sampleEntries.add(new StorageEntry(cached.path(i), cached.size(i), Instant.EPOCH));
+            }
+            PartitionConfig partitionConfig = PartitionConfig.fromConfig(config);
+            PartitionMetadata sampleMeta = HivePartitionDetector.of(partitionConfig.declaredTypes()).detect(sampleEntries, ignored -> {});
+            Map<String, DataType> cachedCols = cached.partitionMetadata() == null
+                ? Map.of()
+                : cached.partitionMetadata().partitionColumns();
+            return sampleMeta.partitionColumns().equals(cachedCols);
         }
-        PartitionConfig partitionConfig = PartitionConfig.fromConfig(config);
-        PartitionMetadata sampleMeta = HivePartitionDetector.of(partitionConfig.declaredTypes()).detect(sampleEntries, ignored -> {});
-        Map<String, DataType> cachedCols = cached.partitionMetadata() == null ? Map.of() : cached.partitionMetadata().partitionColumns();
-        return sampleMeta.partitionColumns().equals(cachedCols);
     }
 
     /**

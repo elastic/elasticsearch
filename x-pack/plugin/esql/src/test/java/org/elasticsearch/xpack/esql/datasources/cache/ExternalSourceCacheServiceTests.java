@@ -6541,4 +6541,50 @@ public class ExternalSourceCacheServiceTests extends ESTestCase {
             assertNull(service.getListingIfPresent(key));
         }
     }
+
+    public void testGetListingIfMatchingReturnsNullWhenPromotedEntryExpiresDuringCacheGet() throws Exception {
+        AtomicLong clockNanos = new AtomicLong(0L);
+        AtomicBoolean predicateRan = new AtomicBoolean();
+        AtomicLong postPredicateReads = new AtomicLong();
+        Settings settings = Settings.builder()
+            .put("esql.external.cache.enabled", true)
+            .put("esql.external.cache.size", "10mb")
+            .put("esql.external.cache.listing.ttl", "10s")
+            .build();
+        try (ExternalSourceCacheService service = new ExternalSourceCacheService(settings, () -> {
+            if (predicateRan.get() && postPredicateReads.incrementAndGet() >= 2L) {
+                return TimeUnit.SECONDS.toNanos(10);
+            }
+            return clockNanos.get();
+        })) {
+            String pattern = "s3://bucket/expiring-get/*.parquet";
+            ListingCacheKey key = ListingCacheKey.build("s3", "bucket", "/expiring-get/*.parquet", "ep1", "", Map.of(), "unbounded");
+            List<StorageEntry> p1 = List.of(new StorageEntry(StoragePath.of("s3://bucket/expiring-get/p=1/a.parquet"), 10, Instant.EPOCH));
+            List<StorageEntry> p2 = List.of(new StorageEntry(StoragePath.of("s3://bucket/expiring-get/p=2/b.parquet"), 10, Instant.EPOCH));
+
+            long gen = service.captureListingGeneration(key);
+            long chain = service.publishPrefixListingIfLonger(key, p1, "t1", 1, gen);
+            assertTrue(chain > 0);
+
+            clockNanos.set(TimeUnit.SECONDS.toNanos(7));
+            assertTrue(
+                service.promotePrefixToCompleteListing(
+                    key,
+                    "t1",
+                    p2,
+                    chain,
+                    2L,
+                    100,
+                    1000,
+                    entries -> GlobExpander.compactedListingOf(entries, pattern, HIVE_ON)
+                )
+            );
+            FileList result = service.getListingIfMatching(key, fileList -> {
+                predicateRan.set(true);
+                return true;
+            });
+            assertTrue(predicateRan.get());
+            assertNull("entry whose inherited deadline elapsed during listingStore.get must miss", result);
+        }
+    }
 }

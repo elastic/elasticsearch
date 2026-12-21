@@ -12604,4 +12604,55 @@ public class FileSplitProviderTests extends ESTestCase {
             result.warnings().stream().anyMatch(w -> w.contains("every row reads null"))
         );
     }
+
+    public void testEagerHiveAllNullReboundValuesStillReportsMissingKeyAndTypeMismatch() throws Exception {
+        Map<String, byte[]> payloads = new HashMap<>();
+        payloads.put("a.parquet", new byte[2000]);
+        payloads.put("b.parquet", new byte[2000]);
+        payloads.put("c.parquet", new byte[2000]);
+        List<StorageEntry> everyFile = List.of(
+            new StorageEntry(StoragePath.of("s3://b/hive/p=__HIVE_DEFAULT_PARTITION__/a.parquet"), 2000, Instant.EPOCH),
+            new StorageEntry(StoragePath.of("s3://b/hive/q=2/b.parquet"), 2000, Instant.EPOCH),
+            new StorageEntry(StoragePath.of("s3://b/hive/p=us/c.parquet"), 2000, Instant.EPOCH)
+        );
+        List<StorageEntry> prefix = everyFile.subList(0, 1);
+        Map<String, Object> config = Map.of(
+            PartitionConfig.CONFIG_PARTITIONING_DETECTION,
+            "hive",
+            PartitionConfig.CONFIG_PARTITION_TYPES,
+            Map.of("p", "integer")
+        );
+        PartitionMetadata sampleMeta = HivePartitionDetector.of(Map.of("p", DataType.INTEGER)).detect(prefix, w -> {});
+        assertEquals(Map.of("p", DataType.INTEGER), sampleMeta.partitionColumns());
+
+        ExternalSchema anchor = new ExternalSchema(List.of(datasetColumn("v", DataType.LONG, false)));
+        SplitDiscoveryContext handed = new SplitDiscoveryContext(
+            new SimpleSourceMetadata(anchor.attributes(), "parquet", "s3://b/hive/*/*.parquet"),
+            GlobExpander.truncatedFileListOf(prefix, "s3://b/hive/*/*.parquet"),
+            Map.of(prefix.get(0).path(), new SchemaReconciliation.FileSchemaInfo(anchor, null, null)),
+            config,
+            sampleMeta,
+            List.of(),
+            ExternalSchema.EMPTY
+        );
+        FileSplitProvider provider = rangeAwareProvider(
+            createMockRangeReader(List.of(new SplitRange(0, 2000))),
+            null,
+            Settings.EMPTY,
+            createMultiFileStorageRegistry(payloads, null, everyFile)
+        );
+
+        SplitDiscoveryResult result = provider.discoverSplits(handed);
+        assertEquals(3, result.splits().size());
+        assertTrue(
+            "must emit missing-key warning even when all rebound values are null: " + result.warnings(),
+            result.warnings()
+                .stream()
+                .anyMatch(w -> w.contains("have no") && w.contains("key in their path") && w.contains("q=2/b.parquet"))
+        );
+        assertTrue(
+            "must emit declared type-fit warning even when all rebound values are null: " + result.warnings(),
+            result.warnings().stream().anyMatch(w -> w.contains("do not fit the type") && w.contains("us"))
+        );
+    }
 }

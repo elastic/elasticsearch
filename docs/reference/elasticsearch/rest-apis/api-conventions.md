@@ -388,7 +388,7 @@ If restoring your cluster from a snapshot, restore the contents of system indice
 ### Node specification [cluster-nodes]
 
 Some cluster-level APIs may operate on a subset of the nodes which can be specified with node filters.
-For example,  [task management]({{es-apis}}group/endpoint-tasks), [node stats]({{es-apis}}operation/operation-nodes-stats), and [node info]({{es-apis}}operation/operation-nodes-info-1) APIs can all report results from a filtered set of nodes rather than from all nodes.
+For example,  [task management]({{es-apis}}group/endpoint-tasks), [node stats]({{es-apis}}operation/operation-nodes-stats), and [node info]({{es-apis}}operation/operation-nodes-info) APIs can all report results from a filtered set of nodes rather than from all nodes.
 
 Node filters are written as a comma-separated list of individual filters, each of which adds or removes nodes from the chosen subset.
 Each filter can be one of the following:

@@ -538,6 +538,13 @@ class RetryableStorageObject implements StorageObject, ResumeBypassingStorageObj
 
             @Override
             public void onFailure(Exception e) {
+                if (speculation != null && e instanceof StorageRetryCancellation.DeferredRetryException deferred) {
+                    if (cancelled.get() == false && speculation.cancelled() == false) {
+                        speculation.retryAfter(deferred.delayMillis(), retryScheduler, retryPolicy::nanoTime);
+                    }
+                    listener.onFailure(deferred.failure());
+                    return;
+                }
                 if (cancelled.get() || (speculation != null && speculation.cancelled())) {
                     listener.onFailure(e);
                     return;

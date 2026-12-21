@@ -162,6 +162,30 @@ public final class StorageRetryCancellation {
         return SPECULATION.get() != null;
     }
 
+    /**
+     * A provider-owned retry that should run only if the resolver adopts the speculative read. The
+     * retry layer uses the provider's backoff without keeping the speculative read's permit.
+     */
+    public static final class DeferredRetryException extends Exception {
+        private final Exception failure;
+        private final long delayMillis;
+
+        /** Carries the original read failure and the backoff the provider would have waited. */
+        public DeferredRetryException(Exception failure, long delayMillis) {
+            super(failure);
+            this.failure = failure;
+            this.delayMillis = delayMillis;
+        }
+
+        Exception failure() {
+            return failure;
+        }
+
+        long delayMillis() {
+            return delayMillis;
+        }
+    }
+
     static Speculation currentSpeculation() {
         return SPECULATION.get();
     }

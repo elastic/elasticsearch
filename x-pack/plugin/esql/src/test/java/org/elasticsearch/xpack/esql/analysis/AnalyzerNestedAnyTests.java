@@ -519,6 +519,21 @@ public class AnalyzerNestedAnyTests extends AnalyzerTestCase {
         );
     }
 
+    /** The copy is resolved before the unknown name in the body is reported, and still is the collection. */
+    public void testUnknownChildThroughACopyEarlierInTheSameEval() {
+        nestedAnalyzer().error(
+            "FROM ne | EVAL items = items, h = NESTED_ANY(items, items.nope > 1) | KEEP id, h",
+            containsString("Unknown column [items.nope]")
+        );
+    }
+
+    public void testCollectionWithADottedNameReadAsAValueIsRejected() {
+        nestedAnalyzer().error(
+            "FROM ne | EVAL items.sku = items | WHERE NESTED_ANY(items.sku, items.sku IS NOT NULL)",
+            containsString("NESTED_ANY requires a predicate over nested fields, not [items.sku]")
+        );
+    }
+
     public void testAssignmentLaterInTheSameEvalDoesNotReplaceTheChild() {
         LogicalPlan plan = nestedAnalyzer().statement("FROM ne | EVAL h = NESTED_ANY(items.sku == \"a\"), items.sku = \"z\" | KEEP id, h");
         assertThat(predicate(plan).path(), equalTo("items"));

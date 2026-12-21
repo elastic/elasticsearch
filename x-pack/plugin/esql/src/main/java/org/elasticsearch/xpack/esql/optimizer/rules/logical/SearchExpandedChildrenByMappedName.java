@@ -11,6 +11,7 @@ import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.NameId;
 import org.elasticsearch.xpack.esql.expression.function.fulltext.SingleFieldFullTextFunction;
+import org.elasticsearch.xpack.esql.plan.logical.Highlight;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.NestedExpand;
 import org.elasticsearch.xpack.esql.rule.Rule;
@@ -43,12 +44,15 @@ public final class SearchExpandedChildrenByMappedName extends Rule<LogicalPlan, 
         if (mappedNames.isEmpty()) {
             return plan;
         }
-        return plan.transformExpressionsUp(SingleFieldFullTextFunction.class, function -> {
-            if (function.field() instanceof FieldAttribute column && mappedNames.containsKey(column.id())) {
-                String mapped = mappedNames.get(column.id());
-                return function.transformDown(FieldAttribute.class, field -> field == column ? field.withName(mapped) : field);
-            }
-            return function;
-        });
+        // HIGHLIGHT analyzes the values of its ON columns, which keep the names the query gives them
+        return plan.transformUp(
+            p -> p instanceof Highlight ? p : p.transformExpressionsOnlyUp(SingleFieldFullTextFunction.class, function -> {
+                if (function.field() instanceof FieldAttribute column && mappedNames.containsKey(column.id())) {
+                    String mapped = mappedNames.get(column.id());
+                    return function.transformDown(FieldAttribute.class, field -> field == column ? field.withName(mapped) : field);
+                }
+                return function;
+            })
+        );
     }
 }

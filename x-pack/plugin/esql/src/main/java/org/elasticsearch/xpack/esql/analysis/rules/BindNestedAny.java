@@ -83,10 +83,11 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
         Map<String, Attribute> assigned = new HashMap<>();
         List<Alias> fields = new ArrayList<>();
         for (Alias field : eval.fields()) {
-            Map<String, Attribute> before = new HashMap<>(assigned);
-            fields.add((Alias) field.transformUp(NestedAny.class, nested -> scope(nested, input, childrenOutput, before)));
+            fields.add((Alias) field.transformUp(NestedAny.class, nested -> scope(nested, input, childrenOutput, assigned)));
+            // An earlier pass may have resolved the copy already
             Attribute collection = field.child() instanceof UnresolvedAttribute source
-                ? collectionColumn(source.name(), childrenOutput, before)
+                ? collectionColumn(source.name(), childrenOutput, assigned)
+                : field.child() instanceof Attribute column && CollectionColumnBoundary.namesACollection(column) ? column
                 : null;
             assigned.put(field.name(), collection);
         }
@@ -142,6 +143,10 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
         Map<String, NameId> ids
     ) {
         String name = attribute.name();
+        // The collection itself is a column, also where its name holds a dot
+        if (name.equals(argument)) {
+            return null;
+        }
         if (argument != null && name.startsWith(argument + ".")) {
             Attribute column = collectionColumn(argument, output, assigned);
             if (column == null && replacesAMappedCollection(argument, input, output, assigned)) {

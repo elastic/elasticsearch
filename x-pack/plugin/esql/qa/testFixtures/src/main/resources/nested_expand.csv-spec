@@ -500,6 +500,48 @@ a          | hello world
 b          | say Hello there
 ;
 
+highlightTextChildOfARenamedCollection
+required_capability: nested_expand
+required_capability: nested_expand_child_search
+required_capability: nested_collection_reference
+required_capability: highlight_v6
+
+FROM nested_notes
+| RENAME items AS i
+| NESTED_EXPAND i
+| HIGHLIGHT MATCH(i.note, "hello") ON i.note
+| KEEP id, i.note, highlight_i.note
+| SORT id, i.note
+;
+
+id:keyword | i.note:text     | highlight_i.note:keyword
+a          | goodbye         | null
+a          | hello world     | <em>hello</em> world
+b          | say Hello there | say <em>Hello</em> there
+c          | null            | null
+d          | nothing         | null
+;
+
+highlightBorrowsTheSearchOfATextChildOfARenamedCollection
+required_capability: nested_expand
+required_capability: nested_expand_child_search
+required_capability: nested_collection_reference
+required_capability: highlight_v6
+
+FROM nested_notes
+| RENAME items AS i
+| NESTED_EXPAND i
+| WHERE MATCH(i.note, "hello")
+| HIGHLIGHT ON i.note
+| KEEP id, i.note, highlight_i.note
+| SORT id, i.note
+;
+
+id:keyword | i.note:text     | highlight_i.note:keyword
+a          | hello world     | <em>hello</em> world
+b          | say Hello there | say <em>Hello</em> there
+;
+
 colonOnTextChildOfACopiedCollection
 required_capability: nested_expand
 required_capability: nested_expand_child_search

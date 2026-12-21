@@ -814,7 +814,16 @@ public class TumblingWindow implements Executable {
             FetchedHits.releaseRows(keptHits);
             return new EmptyPayload(Type.SEQUENCE, timeTook(), failures, clusterShards);
         }
-        return new SequencePayload(kept, addMissingEventPlaceholders(keptHits), false, timeTook(), failures, clusterShards);
+        SequencePayload payload = new SequencePayload(
+            kept,
+            addMissingEventPlaceholders(keptHits),
+            false,
+            timeTook(),
+            failures,
+            clusterShards
+        );
+        payload.adoptFetchCharge(client.takeFetchCharge());
+        return payload;
     }
 
     Payload sequencesFromReferences(List<Sequence> completed) {

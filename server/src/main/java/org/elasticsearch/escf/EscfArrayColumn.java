@@ -15,6 +15,8 @@ import org.apache.lucene.search.DocIdSetIterator;
 import org.apache.lucene.util.BytesRef;
 import org.apache.lucene.util.FixedBitSet;
 import org.apache.lucene.util.IntsRef;
+import org.elasticsearch.common.bytes.BytesReference;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.plugins.internal.MeteringModel;
 import org.elasticsearch.sourcebatch.ArrayReader;
 import org.elasticsearch.sourcebatch.SourceValueType;
@@ -31,7 +33,7 @@ final class EscfArrayColumn extends EscfColumn {
     private final IntsRef rowOffsets;
 
     EscfArrayColumn(int docCount, FixedBitSet validity, EscfColumn child, IntsRef rowOffsets) {
-        super(docCount, validity);
+        super(docCount, validity, SourceValueType.FIXED_ARRAY);
         this.child = child;
         this.rowOffsets = rowOffsets;
     }
@@ -105,6 +107,49 @@ final class EscfArrayColumn extends EscfColumn {
     @Override
     public int sizeInBytes(int row) {
         return isAbsent(row) ? 0 : elementsSizeInBytes(child.kind(), intAt(rowOffsets, row), intAt(rowOffsets, row + 1));
+    }
+
+    @Override
+    public EscfColumnCursor cursor() {
+        return new ArrayCursor(this);
+    }
+
+    /** The cursor of an ARRAY column, which reads the run of child elements the row it is on holds. */
+    private static final class ArrayCursor extends EscfColumnCursor {
+
+        ArrayCursor(EscfArrayColumn column) {
+            super(column);
+        }
+
+        private ArrayCursor(ArrayCursor other) {
+            super(other);
+        }
+
+        private EscfArrayColumn column() {
+            return (EscfArrayColumn) column;
+        }
+
+        @Override
+        public ArrayCursor copy() {
+            return new ArrayCursor(this);
+        }
+
+        @Override
+        public ArrayReader arrayValue() {
+            return column().getArrayValue(current());
+        }
+
+        @Override
+        public float[] numericArrayAsFloats(int length) {
+            return column().numericArrayAsFloats(current(), length);
+        }
+
+        @Override
+        int sizeOfPresent() {
+            final int row = current();
+            final EscfArrayColumn column = column();
+            return column.elementsSizeInBytes(column.child.kind(), intAt(column.rowOffsets, row), intAt(column.rowOffsets, row + 1));
+        }
     }
 
     @Override
@@ -318,6 +363,12 @@ final class EscfArrayColumn extends EscfColumn {
     EscfColumn sliceInternal(int from, int count) {
         // Child stays full/unsliced — ColumnarArrayReader uses absolute element indices.
         return new EscfArrayColumn(count, windowValidity(validity, from, count), child, sliceOffsets(rowOffsets, from, count));
+    }
+
+    @Override
+    @Nullable
+    BytesReference payload() {
+        return null;
     }
 
     @Override

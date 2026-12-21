@@ -147,6 +147,7 @@ order:keyword | items.sku:keyword | items.qty:long
 
 dropParentBeforeExpand
 required_capability: nested_expand
+required_capability: nested_collection_column
 
 FROM nested_orders
 | DROP id
@@ -154,15 +155,16 @@ FROM nested_orders
 | SORT items.sku NULLS LAST
 ;
 
-items.qty:long | items.sku:keyword
-1              | a
-2              | b
-5              | c
-null           | null
+events:unsupported | items:unsupported | items.qty:long | items.sku:keyword
+null               | null              | 1              | a
+null               | null              | 2              | b
+null               | null              | 5              | c
+null               | null              | null           | null
 ;
 
 dropParentAfterExpand
 required_capability: nested_expand
+required_capability: nested_collection_column
 
 FROM nested_orders
 | NESTED_EXPAND items
@@ -170,11 +172,11 @@ FROM nested_orders
 | SORT items.sku NULLS LAST
 ;
 
-items.qty:long | items.sku:keyword
-1              | a
-2              | b
-5              | c
-null           | null
+events:unsupported | items:unsupported | items.qty:long | items.sku:keyword
+null               | null              | 1              | a
+null               | null              | 2              | b
+null               | null              | 5              | c
+null               | null              | null           | null
 ;
 
 filterOnParentRenamedBeforeExpand
@@ -431,4 +433,592 @@ _fork:keyword | id:keyword | items.sku:keyword
 fork1         | 1          | b
 fork1         | 3          | c
 fork2         | 1          | a
+;
+
+matchOnTextChild
+required_capability: nested_expand
+required_capability: nested_expand_child_search
+
+FROM nested_notes
+| NESTED_EXPAND items
+| WHERE MATCH(items.note, "hello")
+| KEEP id, items.note
+| SORT id, items.note
+;
+
+id:keyword | items.note:text
+a          | hello world
+b          | say Hello there
+;
+
+colonOnTextChild
+required_capability: nested_expand
+required_capability: nested_expand_child_search
+
+FROM nested_notes
+| NESTED_EXPAND items
+| WHERE items.note : "hello"
+| KEEP id, items.note
+| SORT id, items.note
+;
+
+id:keyword | items.note:text
+a          | hello world
+b          | say Hello there
+;
+
+matchPhraseOnTextChild
+required_capability: nested_expand
+required_capability: nested_expand_child_search
+
+FROM nested_notes
+| NESTED_EXPAND items
+| WHERE MATCH_PHRASE(items.note, "hello world")
+| KEEP id, items.note
+| SORT id, items.note
+;
+
+id:keyword | items.note:text
+a          | hello world
+;
+
+matchOnKeywordChild
+required_capability: nested_expand
+required_capability: nested_expand_child_search
+
+FROM nested_notes
+| NESTED_EXPAND items
+| WHERE MATCH(items.tag, "x1")
+| KEEP id, items.tag
+| SORT id, items.tag
+;
+
+id:keyword | items.tag:keyword
+a          | x1
+d          | x1
+;
+
+matchOnChildOrParentCondition
+required_capability: nested_expand
+required_capability: nested_expand_child_search
+
+FROM nested_notes
+| NESTED_EXPAND items
+| WHERE MATCH(items.note, "hello") OR id == "d"
+| KEEP id, items.note
+| SORT id, items.note
+;
+
+id:keyword | items.note:text
+a          | hello world
+b          | say Hello there
+d          | nothing
+;
+
+notMatchOnChildKeepsRowsWithoutTheField
+required_capability: nested_expand
+required_capability: nested_expand_child_search
+
+FROM nested_notes
+| NESTED_EXPAND items
+| WHERE NOT MATCH(items.note, "hello")
+| KEEP id, items.note
+| SORT id, items.note
+;
+
+id:keyword | items.note:text
+a          | goodbye
+c          | null
+d          | nothing
+;
+
+matchOnChildAfterRename
+required_capability: nested_expand
+required_capability: nested_expand_child_search
+
+FROM nested_notes
+| NESTED_EXPAND items
+| RENAME items.note AS note
+| WHERE MATCH(note, "hello")
+| KEEP id, note
+| SORT id, note
+;
+
+id:keyword | note:text
+a          | hello world
+b          | say Hello there
+;
+
+matchOnChildScoresEachMatchingRow
+required_capability: nested_expand
+required_capability: nested_expand_child_search
+
+FROM nested_notes METADATA _score
+| NESTED_EXPAND items
+| WHERE MATCH(items.note, "hello")
+| EVAL scored = _score > 0.0
+| KEEP id, scored
+| SORT id
+;
+
+id:keyword | scored:boolean
+a          | true
+b          | true
+;
+
+matchOnParentFieldAfterExpansionStillWorks
+required_capability: nested_expand
+required_capability: nested_expand_child_search
+
+FROM nested_notes
+| NESTED_EXPAND items
+| WHERE MATCH(id, "a")
+| KEEP id, items.note
+| SORT items.note
+;
+
+id:keyword | items.note:text
+a          | goodbye
+a          | hello world
+;
+
+matchWithOptionsOnTextChild
+required_capability: nested_expand
+required_capability: nested_expand_child_search
+
+FROM nested_notes
+| NESTED_EXPAND items
+| WHERE MATCH(items.note, "world hello", {"operator": "AND"})
+| KEEP id, items.note
+| SORT id, items.note
+;
+
+id:keyword | items.note:text
+a          | hello world
+;
+
+matchOnChildAndParentCondition
+required_capability: nested_expand
+required_capability: nested_expand_child_search
+
+FROM nested_notes
+| NESTED_EXPAND items
+| WHERE MATCH(items.note, "hello") AND id == "b"
+| KEEP id, items.note
+| SORT id, items.note
+;
+
+id:keyword | items.note:text
+b          | say Hello there
+;
+
+matchOnNumericChild
+required_capability: nested_expand
+required_capability: nested_expand_child_search
+
+FROM nested_notes
+| NESTED_EXPAND items
+| WHERE MATCH(items.qty, 1)
+| KEEP id, items.qty
+| SORT id, items.qty
+;
+
+id:keyword | items.qty:integer
+a          | 1
+d          | 1
+;
+
+matchOnNumericChildWithStringValue
+required_capability: nested_expand
+required_capability: nested_expand_child_search
+
+FROM nested_notes
+| NESTED_EXPAND items
+| WHERE MATCH(items.qty, "2")
+| KEEP id, items.qty
+| SORT id, items.qty
+;
+
+id:keyword | items.qty:integer
+a          | 2
+b          | 2
+;
+
+matchOnNumericParentWithStringValue
+required_capability: nested_expand
+required_capability: nested_expand_child_search
+
+FROM nested_notes
+| WHERE MATCH(rank, "1")
+| KEEP id, rank
+| SORT id
+;
+
+id:keyword | rank:integer
+a          | 1
+d          | 1
+;
+
+matchOnBooleanChild
+required_capability: nested_expand
+required_capability: nested_expand_child_search
+
+FROM nested_notes
+| NESTED_EXPAND items
+| WHERE MATCH(items.flag, true)
+| KEEP id, items.flag
+| SORT id, items.flag
+;
+
+id:keyword | items.flag:boolean
+a          | true
+b          | true
+;
+
+matchOnBooleanChildWithStringValue
+required_capability: nested_expand
+required_capability: nested_expand_child_search
+
+FROM nested_notes
+| NESTED_EXPAND items
+| WHERE MATCH(items.flag, "false")
+| KEEP id, items.flag
+| SORT id, items.flag
+;
+
+id:keyword | items.flag:boolean
+a          | false
+d          | false
+;
+
+matchOnNumericChildWithNonNumericValueMatchesNothing
+required_capability: nested_expand
+required_capability: nested_expand_child_search
+
+FROM nested_notes
+| NESTED_EXPAND items
+| WHERE MATCH(items.qty, "abc")
+| KEEP id, items.qty
+;
+
+id:keyword | items.qty:integer
+;
+
+matchOnNumericParentWithNonNumericValueMatchesNothing
+required_capability: nested_expand
+required_capability: nested_expand_child_search
+
+FROM nested_notes
+| WHERE MATCH(rank, "abc")
+| KEEP id, rank
+;
+
+id:keyword | rank:integer
+;
+
+matchOnChildAfterLookupJoin
+required_capability: nested_expand
+required_capability: nested_expand_child_search
+required_capability: join_lookup_v12
+
+FROM nested_notes
+| EVAL language_code = rank
+| NESTED_EXPAND items
+| LOOKUP JOIN languages_lookup ON language_code
+| WHERE MATCH(items.note, "hello")
+| KEEP id, items.note, language_name
+| SORT id
+;
+
+id:keyword | items.note:text | language_name:keyword
+a          | hello world     | English
+b          | say Hello there | French
+;
+
+notMatchOnChildAfterLookupJoin
+required_capability: nested_expand
+required_capability: nested_expand_child_search
+required_capability: join_lookup_v12
+
+FROM nested_notes
+| EVAL language_code = rank
+| NESTED_EXPAND items
+| LOOKUP JOIN languages_lookup ON language_code
+| WHERE NOT MATCH(items.note, "hello")
+| KEEP id, items.note, language_name
+| SORT id, items.note
+;
+
+id:keyword | items.note:text | language_name:keyword
+a          | goodbye         | English
+c          | null            | null
+d          | nothing         | English
+;
+
+matchOnChildBeforeLookupJoin
+required_capability: nested_expand
+required_capability: nested_expand_child_search
+required_capability: join_lookup_v12
+
+FROM nested_notes
+| EVAL language_code = rank
+| NESTED_EXPAND items
+| WHERE MATCH(items.note, "hello")
+| LOOKUP JOIN languages_lookup ON language_code
+| KEEP id, items.note, language_name
+| SORT id
+;
+
+id:keyword | items.note:text | language_name:keyword
+a          | hello world     | English
+b          | say Hello there | French
+;
+
+matchOnChildAfterExpandOfALookedUpParent
+required_capability: nested_expand
+required_capability: nested_expand_child_search
+required_capability: join_lookup_v12
+
+FROM nested_notes
+| EVAL language_code = rank
+| LOOKUP JOIN languages_lookup ON language_code
+| NESTED_EXPAND items
+| WHERE MATCH(items.note, "hello")
+| KEEP id, items.note, language_name
+| SORT id
+;
+
+id:keyword | items.note:text | language_name:keyword
+a          | hello world     | English
+b          | say Hello there | French
+;
+
+matchOnChildInForkBranches
+required_capability: nested_expand
+required_capability: nested_expand_child_search
+required_capability: fork_v9
+
+FROM nested_notes
+| FORK (NESTED_EXPAND items | WHERE MATCH(items.note, "hello") | KEEP id, items.note)
+       (NESTED_EXPAND items | WHERE NOT MATCH(items.note, "hello") | KEEP id, items.note)
+| SORT _fork, id, items.note
+;
+
+id:keyword | items.note:text | _fork:keyword
+a          | hello world     | fork1
+b          | say Hello there | fork1
+a          | goodbye         | fork2
+c          | null            | fork2
+d          | nothing         | fork2
+;
+
+matchOnChildInSubquery
+required_capability: nested_expand
+required_capability: nested_expand_child_search
+required_capability: subquery_in_from_command
+
+FROM (FROM nested_notes | NESTED_EXPAND items | WHERE MATCH(items.note, "hello") | KEEP id, items.note)
+| SORT id
+;
+
+id:keyword | items.note:text
+a          | hello world
+b          | say Hello there
+;
+
+matchOnChildInSubqueryNextToTheIndex
+required_capability: nested_expand
+required_capability: nested_expand_child_search
+required_capability: subquery_in_from_command
+
+FROM nested_notes, (FROM nested_notes | NESTED_EXPAND items | WHERE MATCH(items.note, "hello") | KEEP id, items.note)
+| WHERE items.note IS NOT NULL
+| KEEP id, items.note
+| SORT id
+;
+
+id:keyword | items.note:text
+a          | hello world
+b          | say Hello there
+;
+
+statsAfterMatchOnChild
+required_capability: nested_expand
+required_capability: nested_expand_child_search
+
+FROM nested_notes
+| NESTED_EXPAND items
+| WHERE MATCH(items.note, "hello")
+| STATS matches = COUNT(*), parents = COUNT_DISTINCT(id)
+;
+
+matches:long | parents:long
+2            | 2
+;
+
+limitAfterMatchOnChild
+required_capability: nested_expand
+required_capability: nested_expand_child_search
+
+FROM nested_notes
+| NESTED_EXPAND items
+| WHERE MATCH(items.note, "hello")
+| SORT id
+| LIMIT 1
+| KEEP id, items.note
+;
+
+id:keyword | items.note:text
+a          | hello world
+;
+
+terminalKeepOfTheMappedParentKeepsAColumnOfNulls
+required_capability: nested_expand
+required_capability: nested_collection_column
+required_capability: fn_nested_any
+
+FROM nested_orders
+| WHERE NESTED_ANY(items.qty > 1)
+| KEEP id, items
+| SORT id
+;
+
+id:keyword | items:unsupported
+1          | null
+3          | null
+;
+
+
+describeAfterNestedExpandShowsTheCollectionColumnsAsUnsupported
+required_capability: nested_expand
+required_capability: nested_collection_column
+
+FROM nested_orders
+| NESTED_EXPAND items
+| DESCRIBE
+| KEEP name, type
+| SORT name
+;
+
+name:keyword | type:keyword
+events       | unsupported
+id           | keyword
+items        | unsupported
+items.qty    | long
+items.sku    | keyword
+;
+
+
+fillnullOnAllColumnsAfterNestedExpandLeavesTheCollectionColumnsAlone
+skip_flattened_rewrite: fillnull_cannot_fill_flattened_keyword
+required_capability: nested_expand
+required_capability: nested_collection_column
+required_capability: fillnull
+
+FROM nested_orders
+| NESTED_EXPAND items
+| FILLNULL DEFAULT ON *
+| KEEP id, items.qty
+| SORT id, items.qty
+;
+
+id:keyword | items.qty:long
+1          | 1
+1          | 2
+2          | 0
+3          | 5
+;
+
+
+dedupAfterNestedExpandIgnoresTheCollectionColumns
+required_capability: nested_expand
+required_capability: nested_collection_column
+required_capability: dedup_command
+
+FROM nested_orders
+| NESTED_EXPAND items
+| DEDUP
+| KEEP id, items.sku
+| SORT id, items.sku
+;
+
+id:keyword | items.sku:keyword
+1          | a
+1          | b
+2          | null
+3          | c
+;
+
+
+parentColumnIsAColumnOfNullsWhenUnmappedFieldsAreNullified
+required_capability: nested_expand
+required_capability: nested_collection_column
+required_capability: optional_fields_nullify_tech_preview
+
+SET unmapped_fields="nullify"\;
+FROM nested_orders
+| NESTED_EXPAND items
+| KEEP *
+| SORT id, items.sku
+| LIMIT 1
+;
+
+events:unsupported | id:keyword | items:unsupported | items.qty:long | items.sku:keyword
+null               | 1          | null              | 1              | a
+;
+
+
+parentColumnIsAColumnOfNullsWhenUnmappedFieldsAreLoaded
+required_capability: nested_expand
+required_capability: nested_collection_column
+required_capability: optional_fields_fix_partially_unmapped_small_numeric
+
+SET unmapped_fields="load"\;
+FROM nested_orders
+| NESTED_EXPAND items
+| KEEP *
+| SORT id, items.sku
+| LIMIT 1
+;
+
+events:unsupported | id:keyword | items:unsupported | items.qty:long | items.sku:keyword
+null               | 1          | null              | 1              | a
+;
+
+
+forkOfExpansionsKeepsTheCollectionColumnsAsColumnsOfNulls
+required_capability: nested_expand
+required_capability: nested_collection_column
+required_capability: fork_v9
+
+FROM nested_orders
+| FORK (NESTED_EXPAND items) (NESTED_EXPAND items)
+;
+ignoreOrder:true
+
+events:unsupported | id:keyword | items:unsupported | items.qty:long | items.sku:keyword | _fork:keyword
+null               | 1          | null              | 1              | a                 | fork1
+null               | 1          | null              | 2              | b                 | fork1
+null               | 2          | null              | null           | null              | fork1
+null               | 3          | null              | 5              | c                 | fork1
+null               | 1          | null              | 1              | a                 | fork2
+null               | 1          | null              | 2              | b                 | fork2
+null               | 2          | null              | null           | null              | fork2
+null               | 3          | null              | 5              | c                 | fork2
+;
+
+
+subqueriesOfExpansionsKeepTheCollectionColumnsAsColumnsOfNulls
+required_capability: nested_expand
+required_capability: nested_collection_column
+required_capability: subquery_in_from_command
+
+FROM (FROM nested_orders | WHERE id == "1" | NESTED_EXPAND items), (FROM nested_orders | WHERE id == "3" | NESTED_EXPAND items)
+| SORT id, items.sku
+;
+
+events:unsupported | id:keyword | items:unsupported | items.qty:long | items.sku:keyword
+null               | 1          | null              | 1              | a
+null               | 1          | null              | 2              | b
+null               | 3          | null              | 5              | c
 ;

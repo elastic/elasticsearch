@@ -6,6 +6,7 @@
  */
 package org.elasticsearch.xpack.core.analytics.mapper;
 
+import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.common.Strings;
 import org.elasticsearch.core.CheckedConsumer;
 import org.elasticsearch.index.mapper.DocumentMapper;
@@ -18,6 +19,7 @@ import org.elasticsearch.index.mapper.SourceToParse;
 import org.elasticsearch.plugins.Plugin;
 import org.elasticsearch.search.aggregations.metrics.TDigestExecutionHint;
 import org.elasticsearch.search.aggregations.metrics.TDigestState;
+import org.elasticsearch.sourcebatch.SourceSchema;
 import org.elasticsearch.tdigest.Centroid;
 import org.elasticsearch.xcontent.XContentBuilder;
 import org.elasticsearch.xcontent.json.JsonXContent;
@@ -80,6 +82,89 @@ public class TDigestFieldMapperTests extends MapperTestCase {
             source(b -> b.startObject("field").field("centroids", new double[] { 2, 3 }).field("counts", new int[] { 0, 4 }).endObject())
         );
         assertThat(doc.rootDoc().getField("field"), notNullValue());
+    }
+
+    /**
+     * What {@link TDigestEscfSchema} writes is a digest for this mapper, wherever it was written to, with or without its optional
+     * fields.
+     */
+    public void testParseWhatTheEscfSchemaWrites() throws Exception {
+        DocumentMapper mapper = createDocumentMapper(fieldMapping(this::minimalMapping));
+        BytesRef centroids = EncodedTDigest.encodeCentroids(List.of(2.0, 3.5), List.of(1L, 4L));
+        boolean optional = randomBoolean();
+        double min = optional ? 2 : Double.NaN;
+        double max = optional ? 3.5 : Double.NaN;
+        double sum = optional ? 16 : Double.NaN;
+        TDigestEscfSchema.Writer writer = new TDigestEscfSchema.Writer();
+        for (SourceToParse source : sourcesOfWrittenObject("field", sink -> writer.write(sink, centroids, min, max, sum))) {
+            ParsedDocument doc = mapper.parse(source);
+            assertThat(doc.rootDoc().getField("field"), notNullValue());
+        }
+    }
+
+    /** {@link TDigestEscfSchema} writes digests without this mapper, so its fields must be the ones this mapper parses. */
+    public void testParseEscfSchemaFieldNames() throws Exception {
+        SourceSchema schema = new SourceSchema();
+        TDigestEscfSchema digest = schema.getSubSchema(0, "field", TDigestEscfSchema.FACTORY);
+        DocumentMapper mapper = createDocumentMapper(fieldMapping(this::minimalMapping));
+        ParsedDocument doc = mapper.parse(
+            source(
+                b -> b.startObject("field")
+                    .field(schema.getLeafName(digest.centroidsColIdx()), new double[] { 2, 3 })
+                    .field(schema.getLeafName(digest.countsColIdx()), new int[] { 1, 4 })
+                    .field(schema.getLeafName(digest.sumColIdx()), 14.0)
+                    .field(schema.getLeafName(digest.minColIdx()), 2.0)
+                    .field(schema.getLeafName(digest.maxColIdx()), 3.0)
+                    .endObject()
+            )
+        );
+        assertThat(doc.rootDoc().getField("field"), notNullValue());
+    }
+
+    /** The sum, the minimum and the maximum are optional: a writer leaves the fields of the ones it does not have absent. */
+    public void testParseEscfSchemaFieldNamesWithoutOptionalFields() throws Exception {
+        SourceSchema schema = new SourceSchema();
+        TDigestEscfSchema digest = schema.getSubSchema(0, "field", TDigestEscfSchema.FACTORY);
+        boolean sum = randomBoolean();
+        boolean min = randomBoolean();
+        boolean max = sum && min ? false : randomBoolean();
+        DocumentMapper mapper = createDocumentMapper(fieldMapping(this::minimalMapping));
+        ParsedDocument doc = mapper.parse(source(b -> {
+            b.startObject("field");
+            b.field(schema.getLeafName(digest.centroidsColIdx()), new double[] { 2, 3 });
+            b.field(schema.getLeafName(digest.countsColIdx()), new int[] { 1, 4 });
+            if (sum) {
+                b.field(schema.getLeafName(digest.sumColIdx()), 14.0);
+            }
+            if (min) {
+                b.field(schema.getLeafName(digest.minColIdx()), 2.0);
+            }
+            if (max) {
+                b.field(schema.getLeafName(digest.maxColIdx()), 3.0);
+            }
+            b.endObject();
+        }));
+        assertThat(doc.rootDoc().getField("field"), notNullValue());
+    }
+
+    /** An optional field cannot be written as a null: it has to be left out. */
+    public void testParseEscfSchemaNullOptionalFieldIsRejected() throws Exception {
+        SourceSchema schema = new SourceSchema();
+        TDigestEscfSchema digest = schema.getSubSchema(0, "field", TDigestEscfSchema.FACTORY);
+        int optional = randomFrom(digest.sumColIdx(), digest.minColIdx(), digest.maxColIdx());
+        DocumentMapper mapper = createDocumentMapper(fieldMapping(this::minimalMapping));
+        expectThrows(
+            DocumentParsingException.class,
+            () -> mapper.parse(
+                source(
+                    b -> b.startObject("field")
+                        .field(schema.getLeafName(digest.centroidsColIdx()), new double[] { 2, 3 })
+                        .field(schema.getLeafName(digest.countsColIdx()), new int[] { 1, 4 })
+                        .nullField(schema.getLeafName(optional))
+                        .endObject()
+                )
+            )
+        );
     }
 
     public void testParseArrayValue() throws Exception {

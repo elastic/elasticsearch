@@ -39,6 +39,7 @@ public class EqlConfiguration extends org.elasticsearch.xpack.ql.session.Configu
     private final boolean allowPartialSequenceResults;
     private final boolean ccsMinimizeRoundtrips;
     private final boolean fetchSource;
+    private final boolean keepFetchCharge;
     private final String projectRouting;
     private final boolean crossProjectEnabled;
     private final ResolvedIndexExpressions resolvedIndexExpressions;
@@ -101,6 +102,7 @@ public class EqlConfiguration extends org.elasticsearch.xpack.ql.session.Configu
             null,
             RequestDefaults.CCS_MINIMIZE_ROUNDTRIPS,
             true,
+            false,
             null
         );
     }
@@ -129,6 +131,7 @@ public class EqlConfiguration extends org.elasticsearch.xpack.ql.session.Configu
         @Nullable FieldCapabilitiesResponse preResolvedFieldCaps,
         boolean ccsMinimizeRoundtrips,
         boolean fetchSource,
+        boolean keepFetchCharge,
         @Nullable ExternalPointInTime externalPointInTime
     ) {
         super(zi, username, clusterName);
@@ -153,6 +156,7 @@ public class EqlConfiguration extends org.elasticsearch.xpack.ql.session.Configu
         this.resolvedIndexExpressions = resolvedIndexExpressions;
         this.preResolvedFieldCaps = preResolvedFieldCaps;
         this.fetchSource = fetchSource;
+        this.keepFetchCharge = keepFetchCharge;
         this.externalPointInTime = externalPointInTime;
     }
 
@@ -164,6 +168,10 @@ public class EqlConfiguration extends org.elasticsearch.xpack.ql.session.Configu
     /** Whether the event query and the fetch of sequence and sample hits load {@code _source}, as {@code EqlSearchRequest} sets it. */
     public boolean fetchSource() {
         return fetchSource;
+    }
+
+    public boolean keepFetchCharge() {
+        return keepFetchCharge;
     }
 
     /** The caller-supplied merged field-caps for these indices, or {@code null} if the engine should self-resolve. */

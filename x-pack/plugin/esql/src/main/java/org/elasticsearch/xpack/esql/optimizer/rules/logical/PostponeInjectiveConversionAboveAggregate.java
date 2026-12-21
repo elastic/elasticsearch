@@ -286,7 +286,7 @@ public final class PostponeInjectiveConversionAboveAggregate extends Rule<Logica
             if (postAggregateEvals.isEmpty() == false) {
                 Source source = currentAggregate.source();
                 result = new Eval(source, result, postAggregateEvals);
-                result = new Project(source, result, currentAggregate.aggregates().stream().map(NamedExpression::toAttribute).toList());
+                result = new Project(source, result, currentAggregate.output());
             }
             return result;
         }

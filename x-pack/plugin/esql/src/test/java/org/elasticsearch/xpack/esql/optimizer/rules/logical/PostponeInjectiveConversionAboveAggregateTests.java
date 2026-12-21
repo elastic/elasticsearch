@@ -30,6 +30,7 @@ import org.elasticsearch.xpack.esql.optimizer.LocalLogicalPlanOptimizer;
 import org.elasticsearch.xpack.esql.optimizer.LocalPhysicalOptimizerContext;
 import org.elasticsearch.xpack.esql.optimizer.LocalPhysicalPlanOptimizer;
 import org.elasticsearch.xpack.esql.optimizer.LogicalPlanOptimizer;
+import org.elasticsearch.xpack.esql.optimizer.LogicalVerifier;
 import org.elasticsearch.xpack.esql.optimizer.PhysicalOptimizerContext;
 import org.elasticsearch.xpack.esql.optimizer.PhysicalPlanOptimizer;
 import org.elasticsearch.xpack.esql.optimizer.rules.PlanConsistencyChecker;
@@ -174,6 +175,40 @@ public class PostponeInjectiveConversionAboveAggregateTests extends AbstractLogi
         assertThat(Expressions.names(aggregate.groupings()), contains("dstport"));
         assertThat(aggregate.groupings().getFirst().dataType(), equalTo(INTEGER));
         as(aggregate.child(), ExternalRelation.class);
+    }
+
+    public void testProjectsAggregateOutputWhenGroupingShadowsAggregateName() {
+        var analyzed = defaultAnalyzer().query("""
+            FROM test
+            | EVAL k = TO_STRING(languages)
+            | STATS k = COUNT(*) BY k
+            """);
+        var originalAgg = singleAggregate(analyzed);
+        assertThat(Expressions.names(originalAgg.aggregates()), contains("k", "k"));
+        assertThat(originalAgg.output(), hasSize(1));
+        Attribute expectedOutput = originalAgg.output().getFirst();
+        assertThat(expectedOutput.dataType(), equalTo(KEYWORD));
+
+        // Direct rule check: Project must use Aggregate.output() and drop the shadowed COUNT(*) attribute.
+        var ruleRewritten = new PostponeInjectiveConversionAboveAggregate().apply(analyzed);
+        var ruleProject = as(as(ruleRewritten, Limit.class).child(), Project.class);
+        assertThat(ruleProject.projections(), contains(expectedOutput));
+        assertThat(ruleProject.output(), contains(expectedOutput));
+        var ruleEval = as(ruleProject.child(), Eval.class);
+        assertThat(Expressions.names(ruleEval.fields()), contains("k"));
+        var ruleAgg = as(ruleEval.child(), Aggregate.class);
+        assertThat(Expressions.names(ruleAgg.groupings()), contains("languages"));
+        assertPlanConsistent(ruleRewritten);
+        Failures ruleFailures = LogicalVerifier.INSTANCE.verify(ruleRewritten, analyzed.output());
+        assertFalse("expected verified rule plan, got: " + ruleFailures, ruleFailures.hasFailures());
+
+        // End-to-end optimizer check (runs LogicalVerifier inside optimize).
+        var optimized = logicalOptimizerWithLatestVersion.optimize(analyzed);
+        assertPlanConsistent(optimized);
+        Failures optFailures = LogicalVerifier.INSTANCE.verify(optimized, analyzed.output());
+        assertFalse("expected verified optimized plan, got: " + optFailures, optFailures.hasFailures());
+        assertThat(optimized.output(), contains(expectedOutput));
+        assertWarnings("Line 3:9: Field 'k' shadowed by field at line 3:25");
     }
 
     public void testSkipsShadowedRawGroupingKeyWhenRetainedChildEvalRebindsName() {

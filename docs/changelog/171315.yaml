@@ -1,0 +1,6 @@
+area: Machine Learning
+issues:
+ - 169554
+pr: 171315
+summary: Recommend a `query_delay` value in the delayed data warning
+type: enhancement

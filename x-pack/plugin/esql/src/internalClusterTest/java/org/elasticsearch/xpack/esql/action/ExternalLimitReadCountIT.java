@@ -941,24 +941,55 @@ public class ExternalLimitReadCountIT extends AbstractExternalDataSourceIT {
         );
     }
 
-    public void testMultiNodeAdaptiveParquetReducerStaysEager() throws Exception {
+    /**
+     * Multi-node adaptive {@code external_paged_reducers} over Parquet: {@code STATS} uses the
+     * coordinator {@code ExternalSplitBroker} to page listings while {@code TopN} ({@code SORT | LIMIT})
+     * stays eager, both matching eager query results.
+     */
+    public void testMultiNodeAdaptiveParquetStatsPagesAndTopNStaysEager() throws Exception {
         assumeTrue("external_paged_reducers is snapshot-only", Build.current().isSnapshot());
         internalCluster().ensureAtLeastNumDataNodes(2);
-        String dataset = registerParquetValDataset("adaptive_multinode_pq", 4, 2, 1, f -> f % 2 == 0);
+        String pagedStatsDataset = registerParquetValDataset("adaptive_multinode_pq_stats", 4, 2, 1, f -> f % 2 == 0);
+        String eagerStatsDataset = registerParquetValDataset("adaptive_multinode_pq_stats_eager", 4, 2, 1, f -> f % 2 == 0);
+        String adaptiveTopNDataset = registerParquetValDataset("adaptive_multinode_pq_topn", 4, 2, 1, f -> f % 2 == 0);
         String coordinator = internalCluster().getNodeNames()[0];
-        query(coordinator, "FROM " + dataset + " | LIMIT 0", null).close();
+        query(coordinator, "FROM " + pagedStatsDataset + " | LIMIT 0", null).close();
+        query(coordinator, "FROM " + eagerStatsDataset + " | LIMIT 0", null).close();
+        query(coordinator, "FROM " + adaptiveTopNDataset + " | LIMIT 0", null).close();
 
         QueryPragmas adaptive = new QueryPragmas(Settings.builder().put(QueryPragmas.EXTERNAL_PAGED_REDUCERS.getKey(), true).build());
-        for (String q : List.of(
-            "FROM " + dataset + " | STATS c = COUNT(*) BY val | SORT val",
-            "FROM " + dataset + " | SORT id | LIMIT 2"
-        )) {
-            CountingStorageProvider.reset();
-            CountingStorageProvider.listPageSize(2);
-            try (EsqlQueryResponse r = query(coordinator, q, adaptive)) {
-                assertThat(getValuesList(r).isEmpty(), equalTo(false));
-            }
-            assertThat("multi-node adaptive Parquet reducer must stay eager", CountingStorageProvider.listingPages(), equalTo(0L));
+        QueryPragmas eager = new QueryPragmas(Settings.builder().put(QueryPragmas.EXTERNAL_PAGED_REDUCERS.getKey(), false).build());
+
+        CountingStorageProvider.reset();
+        CountingStorageProvider.listPageSize(2);
+        List<List<Object>> pagedStatsRows;
+        try (EsqlQueryResponse r = query(coordinator, "FROM " + pagedStatsDataset + " | STATS c = COUNT(*) BY val | SORT val", adaptive)) {
+            pagedStatsRows = getValuesList(r);
+        }
+        assertThat("multi-node adaptive Parquet STATS must page listings", CountingStorageProvider.listingPages(), equalTo(2L));
+
+        CountingStorageProvider.reset();
+        CountingStorageProvider.listPageSize(2);
+        List<List<Object>> eagerStatsRows;
+        try (EsqlQueryResponse r = query(coordinator, "FROM " + eagerStatsDataset + " | STATS c = COUNT(*) BY val | SORT val", eager)) {
+            eagerStatsRows = getValuesList(r);
+        }
+        assertThat("eager Parquet STATS must not page listings", CountingStorageProvider.listingPages(), equalTo(0L));
+        assertThat(pagedStatsRows, equalTo(eagerStatsRows));
+        assertThat(pagedStatsRows, equalTo(List.of(List.of(4L, 0), List.of(4L, 1))));
+
+        CountingStorageProvider.reset();
+        CountingStorageProvider.listPageSize(2);
+        List<List<Object>> adaptiveTopNRows;
+        try (EsqlQueryResponse r = query(coordinator, "FROM " + adaptiveTopNDataset + " | SORT id, val | LIMIT 2", adaptive)) {
+            adaptiveTopNRows = getValuesList(r);
+        }
+        assertThat("multi-node adaptive Parquet TopN must stay eager", CountingStorageProvider.listingPages(), equalTo(0L));
+
+        CountingStorageProvider.reset();
+        CountingStorageProvider.listPageSize(2);
+        try (EsqlQueryResponse r = query(coordinator, "FROM " + eagerStatsDataset + " | SORT id, val | LIMIT 2", eager)) {
+            assertThat(adaptiveTopNRows, equalTo(getValuesList(r)));
         }
     }
 

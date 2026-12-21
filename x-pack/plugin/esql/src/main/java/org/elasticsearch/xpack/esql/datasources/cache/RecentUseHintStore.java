@@ -973,6 +973,7 @@ public final class RecentUseHintStore implements Releasable {
             if (val instanceof SecureString) {
                 return null;
             }
+            Object normalized = val;
             if (val instanceof String s) {
                 String lower = s.toLowerCase(Locale.ROOT);
                 if (s.indexOf('?') >= 0
@@ -982,19 +983,41 @@ public final class RecentUseHintStore implements Releasable {
                     || ((s.contains("//") || (s.contains("@") && s.contains(":"))) && sanitizeUri(s) == null)) {
                     return null;
                 }
-            } else if (val != null && (val instanceof Boolean) == false && (val instanceof Number) == false) {
+            } else if (val instanceof Number) {
+                normalized = normalizeNumericOption(val);
+                if (normalized == null) {
+                    return null;
+                }
+            } else if (val != null && (val instanceof Boolean) == false) {
                 return null;
             }
-            safe.put(key, normalizeNumericOption(val));
+            safe.put(key, normalized);
         }
         return Collections.unmodifiableMap(safe);
     }
 
     @Nullable
     private static Object normalizeNumericOption(@Nullable Object val) {
+        if (val instanceof Number == false) {
+            return val;
+        }
         if (val instanceof Byte || val instanceof Short || val instanceof Integer || val instanceof Long) {
             return ((Number) val).longValue();
         }
-        return val;
+        if (val instanceof Float f) {
+            if (Float.isFinite(f) == false) {
+                return null;
+            }
+            double d = f.doubleValue();
+            return d == 0.0d ? 0.0d : d;
+        }
+        if (val instanceof Double d) {
+            if (Double.isFinite(d) == false) {
+                return null;
+            }
+            return d == 0.0d ? 0.0d : d;
+        }
+        // Reject other Number subtypes (e.g. BigInteger, BigDecimal) without a canonical JSON round-trip type.
+        return null;
     }
 }

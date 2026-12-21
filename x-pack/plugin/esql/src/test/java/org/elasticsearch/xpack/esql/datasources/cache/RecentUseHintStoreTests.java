@@ -16,6 +16,8 @@ import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.test.MockLog;
 
 import java.io.IOException;
+import java.math.BigDecimal;
+import java.math.BigInteger;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -1080,6 +1082,48 @@ public class RecentUseHintStoreTests extends ESTestCase {
             assertEquals(1, afterSecondRestart.entries().size());
             assertEquals(3L, afterSecondRestart.entries().get(0).hitCount());
             assertEquals(3_000L, afterSecondRestart.entries().get(0).lastUsedEpochMs());
+        }
+    }
+
+    public void testFloatNumericOptionsRoundTripAndRejectNonFiniteOrUnsupported() throws Exception {
+        Path hintFile = createTempDir().resolve("float_hints.json");
+        AtomicLong clock = new AtomicLong(1_000L);
+        double expected = Float.valueOf(1.1f).doubleValue();
+
+        try (
+            RecentUseHintStore store = new RecentUseHintStore(hintFile, SECRET_SETTINGS, clock::get, TimeValue.timeValueSeconds(30), null)
+        ) {
+            assertFalse(store.recordUri("s3_ds", "s3://bucket/logs/*.parquet", Map.of("ratio", Float.NaN), "parquet"));
+            assertFalse(store.recordUri("s3_ds", "s3://bucket/logs/*.parquet", Map.of("ratio", Float.POSITIVE_INFINITY), "parquet"));
+            assertFalse(store.recordUri("s3_ds", "s3://bucket/logs/*.parquet", Map.of("ratio", Double.NEGATIVE_INFINITY), "parquet"));
+            assertFalse(store.recordUri("s3_ds", "s3://bucket/logs/*.parquet", Map.of("ratio", new BigDecimal("1.1")), "parquet"));
+            assertFalse(store.recordUri("s3_ds", "s3://bucket/logs/*.parquet", Map.of("ratio", BigInteger.valueOf(42)), "parquet"));
+            assertTrue(store.entries().isEmpty());
+
+            assertTrue(store.recordUri("s3_ds", "s3://bucket/logs/*.parquet", Map.of("ratio", 1.1f, "zero", -0.0f), "parquet"));
+            assertEquals(expected, store.entries().get(0).config().get("ratio"));
+            assertEquals(0.0d, store.entries().get(0).config().get("zero"));
+        }
+
+        // After restart, JSON reads floating-point numbers back as Double; recording the same Float hits the same key.
+        try (
+            RecentUseHintStore reloaded = new RecentUseHintStore(
+                hintFile,
+                SECRET_SETTINGS,
+                clock::get,
+                TimeValue.timeValueSeconds(30),
+                null
+            )
+        ) {
+            assertEquals(1, reloaded.entries().size());
+            assertEquals(1L, reloaded.entries().get(0).hitCount());
+            assertEquals(expected, reloaded.entries().get(0).config().get("ratio"));
+            assertEquals(0.0d, reloaded.entries().get(0).config().get("zero"));
+
+            clock.set(2_000L);
+            assertTrue(reloaded.recordUri("s3_ds", "s3://bucket/logs/*.parquet", Map.of("ratio", 1.1f, "zero", 0.0d), "parquet"));
+            assertEquals(1, reloaded.entries().size());
+            assertEquals(2L, reloaded.entries().get(0).hitCount());
         }
     }
 }

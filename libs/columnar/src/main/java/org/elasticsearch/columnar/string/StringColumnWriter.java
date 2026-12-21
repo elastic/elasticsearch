@@ -520,6 +520,7 @@ public final class StringColumnWriter {
                 numValues,
                 sizes,
                 skipIndex == null ? null : SkipIndexCodec.forId(SkipIndexCodec.MULTI_LEVEL_ID),
+                windows,
                 outputs
             );
             final StringColumnValues values = cursors.get();
@@ -696,6 +697,7 @@ public final class StringColumnWriter {
 
         private final StringColumnOptions.Sizes sizes;
         private final SkipIndexCodec skipCodec;
+        private final BlockWindows windows;
         private final ColumnOutputs outputs;
 
         /** The ordinals held for the trial, and the documents they came from; null once the stream is open. */
@@ -707,9 +709,16 @@ public final class StringColumnWriter {
 
         private NumericColumnWriter.Stream stream;
 
-        OrdinalStream(long numValues, StringColumnOptions.Sizes sizes, SkipIndexCodec skipCodec, ColumnOutputs outputs) {
+        OrdinalStream(
+            long numValues,
+            StringColumnOptions.Sizes sizes,
+            SkipIndexCodec skipCodec,
+            BlockWindows windows,
+            ColumnOutputs outputs
+        ) {
             this.sizes = sizes;
             this.skipCodec = skipCodec;
+            this.windows = windows;
             this.outputs = outputs;
             final int trialValues = ORDINAL_TRIAL_BLOCKS * sizes.compressedOrdinalBlockSize();
             if (numValues < trialValues) {
@@ -771,6 +780,7 @@ public final class StringColumnWriter {
                     : NumericPipeline.runsAndOutliersPipeline(ordinalBlockSize),
                 BlockBytesCodec.forId(compressOrdinals ? BlockBytesCodec.ZSTD_ID : BlockBytesCodec.IDENTITY_ID),
                 skipCodec,
+                windows,
                 outputs
             );
         }

@@ -17,7 +17,7 @@ import org.elasticsearch.sourcebatch.SourceValueType;
 public final class EscfLongColumn extends AbstractFixed64Column {
 
     EscfLongColumn(int docCount, FixedBitSet validity, BytesReference data) {
-        super(docCount, validity, data);
+        super(docCount, validity, data, SourceValueType.LONG);
     }
 
     @Override
@@ -42,6 +42,38 @@ public final class EscfLongColumn extends AbstractFixed64Column {
 
     public long longValueAt(int row) {
         return rawLong(row);
+    }
+
+    @Override
+    public EscfColumnCursor cursor() {
+        return new LongCursor(this);
+    }
+
+    /** The cursor of a LONG column, which reads the raw 8-byte slot of the row it is on as a long. */
+    private static final class LongCursor extends Fixed64Cursor {
+
+        LongCursor(EscfLongColumn column) {
+            super(column);
+        }
+
+        private LongCursor(LongCursor other) {
+            super(other);
+        }
+
+        @Override
+        public LongCursor copy() {
+            return new LongCursor(this);
+        }
+
+        @Override
+        public long longValue() {
+            return rawLong();
+        }
+
+        @Override
+        public int intValue() {
+            return Math.toIntExact(rawLong());
+        }
     }
 
     @Override

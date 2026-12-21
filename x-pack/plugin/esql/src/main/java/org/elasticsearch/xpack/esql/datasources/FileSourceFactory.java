@@ -828,7 +828,7 @@ final class FileSourceFactory implements ExternalSourceFactory {
             public void onResponse(SplitDiscoveryResult result) {
                 final SplitDiscoveryResult coalesced;
                 try {
-                    coalesced = coalesceRefillPage(result, queue.coalesceFloor());
+                    coalesced = queue.hasPagedStatsFold() ? result : coalesceRefillPage(result, queue.coalesceFloor());
                 } catch (Throwable t) {
                     try {
                         Releasables.close(result.planningReservation());
@@ -1004,20 +1004,30 @@ final class FileSourceFactory implements ExternalSourceFactory {
     }
 
     /**
-     * Streamed reducers ({@code lowWater > 0}) count resident unclaimed files. Paged LIMIT keeps
-     * the cumulative {@code keptSoFar} counter.
+     * Streamed reducers ({@code lowWater > 0}) normally count resident unclaimed files. When paged
+     * footer-stats folding is active, they use cumulative {@link ExternalSliceQueue#admittedFiles()}
+     * so {@code max_discovered_files} matches eager discovery even after unservable splits are
+     * claimed and their page leases released. Paged LIMIT keeps the cumulative
+     * {@code keptSoFar} counter.
      */
     private static int discoveredCapPrior(ExternalSliceQueue queue) {
-        return queue.lowWater() > 0 ? queue.residentFiles() : FileSplitProvider.CUMULATIVE_DISCOVERED_CAP;
+        if (queue.lowWater() > 0) {
+            return queue.hasPagedStatsFold() ? queue.admittedFiles() : queue.residentFiles();
+        }
+        return FileSplitProvider.CUMULATIVE_DISCOVERED_CAP;
     }
 
     /**
-     * Prefetch LIST for LIMIT uses the cumulative cap. Reducers LIST with prior 0 so page N's
-     * remainder does not trip before the page is planned; {@link FileSplitProvider#enforceResidentDiscoveredCap}
-     * then checks remainder plus the prefetched page.
+     * Prefetch LIST for LIMIT uses the cumulative cap. Reducers LIST with prior 0 (or cumulative
+     * {@link ExternalSliceQueue#admittedFiles()} when paged footer-stats folding is active) so
+     * normal page N's remainder does not trip before the page is planned while folded queries still
+     * enforce total discovered files across mixed pages.
      */
     static int prefetchCapPrior(ExternalSliceQueue queue) {
-        return queue.lowWater() > 0 ? 0 : FileSplitProvider.CUMULATIVE_DISCOVERED_CAP;
+        if (queue.lowWater() > 0) {
+            return queue.hasPagedStatsFold() ? queue.admittedFiles() : 0;
+        }
+        return FileSplitProvider.CUMULATIVE_DISCOVERED_CAP;
     }
 
     /**

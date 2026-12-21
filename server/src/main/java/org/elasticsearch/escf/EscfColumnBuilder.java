@@ -221,7 +221,9 @@ public final class EscfColumnBuilder implements Releasable {
 
     /**
      * Appends a double together with {@code lexicalForm}, the client's spelling when it is not the canonical
-     * {@code Double.toString} rendering of {@code value}; {@code null} appends a plain double.
+     * {@code Double.toString} rendering of {@code value}; {@code null} appends a plain double. The spelling survives
+     * every promotion: it becomes a {@link SourceValueType#DOUBLE_TEXT} row or element
+     * when the column turns into a union.
      */
     public void addDouble(double value, @Nullable XContentString.UTF8Bytes lexicalForm) {
         setDouble(nextAppendRow(), value, lexicalForm);
@@ -399,7 +401,7 @@ public final class EscfColumnBuilder implements Releasable {
     /**
      * Like {@link #addArray(byte, byte[])}, with the stored spellings of the elements of a fixed array of doubles, one
      * entry per element and {@code null} for an element without one; {@code null} when no element has one. They go into
-     * the DOUBLE child's sidecar.
+     * the DOUBLE child's sidecar, or into {@link SourceValueType#DOUBLE_TEXT} elements when the array goes inline on a union.
      */
     public void addArray(byte arrayType, byte[] packed, @Nullable XContentString.UTF8Bytes[] lexicalForms) {
         int row = nextAppendRow();
@@ -422,11 +424,40 @@ public final class EscfColumnBuilder implements Releasable {
                     assert lexicalForms == null || e == lexicalForms.length
                         : "spellings for " + lexicalForms.length + " elements, array has " + e;
                 }
+            } else if (lexicalForms != null && packed[0] == SourceValueType.DOUBLE) {
+                addInlineArrayWithLexicalForms((UnionBuilder) current, packed, lexicalForms);
             } else {
+                // also an array of FLOAT that came with spellings, which is one of float32 tokens of a binary format
                 ((UnionBuilder) current).addInlineArray(arrayType, packed);
             }
         }
         lastWrittenRow = row;
+    }
+
+    /**
+     * Writes a fixed array of doubles that came with its elements' spellings as an inline row of a union. A fixed array has
+     * no room for a spelling, so the row is a {@code UNION_ARRAY} whose spelled elements are
+     * {@link SourceValueType#DOUBLE_TEXT}.
+     */
+    private static void addInlineArrayWithLexicalForms(UnionBuilder union, byte[] packed, XContentString.UTF8Bytes[] lexicalForms) {
+        union.beginInlineSlot(SourceValueType.UNION_ARRAY);
+        InlineArrayReader reader = new InlineArrayReader(packed, 0, packed.length, true);
+        for (int e = 0; reader.next(); e++) {
+            long bits = Double.doubleToRawLongBits(reader.doubleValue());
+            XContentString.UTF8Bytes text = lexicalForms[e];
+            // If thhere are no lexical forms, add just the value
+            // If there are, add both the value and the text and change the type to DOUBLE_TEXT
+            if (text == null) {
+                union.slotByte(SourceValueType.DOUBLE);
+                union.slotLongLE(bits);
+            } else {
+                union.slotByte(SourceValueType.DOUBLE_TEXT);
+                union.slotIntLE(Long.BYTES + text.length());
+                union.slotLongLE(bits);
+                union.slotBytes(text.bytes(), text.offset(), text.length());
+            }
+        }
+        union.endInlineSlot();
     }
 
     /**
@@ -609,7 +640,8 @@ public final class EscfColumnBuilder implements Releasable {
      * <p>The type byte is stamped directly into the type vector; the payload bytes are copied into the
      * data buffer without interpretation. Zero-payload types ({@link SourceValueType#NULL},
      * {@link SourceValueType#TRUE}, {@link SourceValueType#FALSE}, {@link SourceValueType#ABSENT})
-     * must be passed with a zero-length {@code payload}; numeric types must carry exactly 8 bytes.
+     * must be passed with a zero-length {@code payload}; numeric types must carry exactly 8 bytes, except
+     * {@link SourceValueType#DOUBLE_TEXT}, which carries the double followed by its spelling.
      *
      * <p>Absent rows do not advance the write cursor ({@code lastWrittenRow} is not updated), matching
      * the convention of {@link #addAbsent()}.
@@ -711,25 +743,25 @@ public final class EscfColumnBuilder implements Releasable {
     }
 
     /**
-     * Like {@link #appendFixedBits(byte, long)}, carrying a DOUBLE element's stored spelling when it has one. Only an element
-     * that goes into a DOUBLE child keeps it; one that goes inline on a union keeps none.
+     * Like {@link #appendFixedBits(byte, long)}, carrying a DOUBLE element's stored spelling when it has one. An element
+     * that goes into a DOUBLE child keeps it in the child's sidecar; one that goes inline on a union keeps it as a
+     * {@link SourceValueType#DOUBLE_TEXT} element.
      */
     public void appendFixedBits(byte childKind, long bits, @Nullable BytesRef lexicalForm) {
         assert childKind == EscfColumnKind.LONG || childKind == EscfColumnKind.DOUBLE;
         assert lexicalForm == null || childKind == EscfColumnKind.DOUBLE : "only doubles carry a lexical form";
+        byte[] text = lexicalForm == null ? null : lexicalForm.bytes;
+        int off = lexicalForm == null ? 0 : lexicalForm.offset;
+        int len = lexicalForm == null ? 0 : lexicalForm.length;
+        byte typeByte = childKind == EscfColumnKind.LONG ? SourceValueType.LONG : doubleTypeByte(text);
         if (current instanceof ArrayBuilder ab) {
             if (ab.childKind() == UNSET_ARRAY_KIND || ab.childKind() == childKind) {
-                byte[] text = lexicalForm == null ? null : lexicalForm.bytes;
-                int off = lexicalForm == null ? 0 : lexicalForm.offset;
-                int len = lexicalForm == null ? 0 : lexicalForm.length;
                 ab.appendFixedBits(childKind, bits, text, off, len);
                 return;
             }
-            byte typeByte = childKind == EscfColumnKind.LONG ? SourceValueType.LONG : SourceValueType.DOUBLE;
-            heterogeneousArrayElement(typeByte, bits, Double.longBitsToDouble(bits), null, 0, 0);
+            heterogeneousArrayElement(typeByte, bits, Double.longBitsToDouble(bits), text, off, len);
         } else {
-            byte typeByte = childKind == EscfColumnKind.LONG ? SourceValueType.LONG : SourceValueType.DOUBLE;
-            appendUnionArrayElement(typeByte, bits, Double.longBitsToDouble(bits), null, 0, 0);
+            appendUnionArrayElement(typeByte, bits, Double.longBitsToDouble(bits), text, off, len);
         }
     }
 
@@ -748,6 +780,11 @@ public final class EscfColumnBuilder implements Releasable {
         } else {
             appendUnionArrayElement(SourceValueType.DOUBLE, 0L, Float.intBitsToFloat(bits), null, 0, 0);
         }
+    }
+
+    /** The inline type byte of a double: {@code DOUBLE_TEXT} when it carries its spelling. */
+    private static byte doubleTypeByte(@Nullable byte[] lexicalForm) {
+        return lexicalForm == null ? SourceValueType.DOUBLE : SourceValueType.DOUBLE_TEXT;
     }
 
     private void appendBytesElement(byte childKind, byte typeByte, byte[] bytes, int off, int len) {
@@ -867,7 +904,6 @@ public final class EscfColumnBuilder implements Releasable {
         leadingAbsents = 0;
     }
 
-    /** Writes a scalar value at a fresh row {@code row}. */
     /**
      * Writes a scalar into a new row. {@code bytes/off/len} is the value for STRING and BINARY, and the optional stored
      * spelling ({@code null} = none) for DOUBLE.
@@ -959,10 +995,14 @@ public final class EscfColumnBuilder implements Releasable {
             case EscfColumnKind.LONG -> ab.appendLong(reader.type() == SourceValueType.INT ? reader.intValue() : reader.longValue());
             case EscfColumnKind.DOUBLE -> {
                 double value = reader.type() == SourceValueType.FLOAT ? reader.floatValue() : reader.doubleValue();
-                if (lexicalForm == null) {
+                // The spelling came beside the packed array, or the element holds it itself
+                XContentString.UTF8Bytes text = lexicalForm == null && reader.type() == SourceValueType.DOUBLE_TEXT
+                    ? reader.textValue().bytes()
+                    : lexicalForm;
+                if (text == null) {
                     ab.appendDouble(value, null, 0, 0);
                 } else {
-                    ab.appendDouble(value, lexicalForm.bytes(), lexicalForm.offset(), lexicalForm.length());
+                    ab.appendDouble(value, text.bytes(), text.offset(), text.length());
                 }
             }
             case EscfColumnKind.STRING -> {
@@ -1030,6 +1070,11 @@ public final class EscfColumnBuilder implements Releasable {
         switch (typeByte) {
             case SourceValueType.LONG -> union.slotLongLE(longBits);
             case SourceValueType.DOUBLE -> union.slotLongLE(Double.doubleToRawLongBits(dbl));
+            case SourceValueType.DOUBLE_TEXT -> {
+                union.slotIntLE(Long.BYTES + len);
+                union.slotLongLE(Double.doubleToRawLongBits(dbl));
+                union.slotBytes(bytes, off, len);
+            }
             case SourceValueType.STRING, SourceValueType.BINARY -> {
                 union.slotIntLE(len);
                 union.slotBytes(bytes, off, len);
@@ -1068,6 +1113,7 @@ public final class EscfColumnBuilder implements Releasable {
         ab.seal();
         UnionBuilder union = new UnionBuilder(recycler);
         BytesReference childBytes = ab.childData.bytes();
+        BytesReference childLexicalFormBytes = ab.childLexicalForms == null ? null : ab.childLexicalForms.data.bytes();
         int width = fixedWidth(ab.childKind);
         // Unresolved kind (only empty arrays/absents) never reaches the typed slot branch below.
         byte elemType = ab.childKind == UNSET_ARRAY_KIND ? 0 : childInlineType(ab.childKind);
@@ -1078,6 +1124,14 @@ public final class EscfColumnBuilder implements Releasable {
                 union.addAbsent();
             } else if (from == to) {
                 union.addInlineArray(SourceValueType.UNION_ARRAY, EMPTY_BYTES); // present empty array
+            } else if (ab.anyLexicalForm(from, to)) {
+                // if there is a lexical form, we store array as [DOUBLE, DOUBLE_TEXT, ...]
+                // This needs to be a UNION_ARRAY
+                union.beginInlineSlot(SourceValueType.UNION_ARRAY);
+                for (int i = from; i < to; i++) {
+                    slotDoubleElement(union, ab, childBytes, childLexicalFormBytes, i);
+                }
+                union.endInlineSlot();
             } else {
                 union.beginInlineSlot(SourceValueType.FIXED_ARRAY);
                 union.slotByte(elemType);
@@ -1102,11 +1156,40 @@ public final class EscfColumnBuilder implements Releasable {
         return union;
     }
 
+    /**
+     * Writes element {@code row} of a DOUBLE child into the open {@code UNION_ARRAY} slot, typed by whether it has a spelling.
+     * {@code childLexicalFormBytes} are the bytes of the child's spellings, {@code null} when it has none. The caller takes them once
+     * for all the elements it writes, because building that view of a buffer walks all the pages of the buffer.
+     */
+    private static void slotDoubleElement(
+        UnionBuilder union,
+        ArrayBuilder ab,
+        BytesReference childBytes,
+        @Nullable BytesReference childLexicalFormBytes,
+        int row
+    ) {
+        assert ab.childKind == EscfColumnKind.DOUBLE;
+        int textLen = ab.lexicalFormLength(row);
+        if (textLen == 0) {
+            // If there is no lexical form associated with the DOUBLE, store it as a DOUBLE
+            union.slotByte(SourceValueType.DOUBLE);
+            union.slotSlice(childBytes, row * 8, 8);
+        } else {
+            // When lexical diverges from canonical it as a DOUBLE_TEXT
+            // First 8 bytes are the double value and then the text
+            union.slotByte(SourceValueType.DOUBLE_TEXT);
+            union.slotIntLE(Long.BYTES + textLen);
+            union.slotSlice(childBytes, row * 8, 8);
+            union.slotSlice(childLexicalFormBytes, ab.childLexicalForms.offsets[row], textLen);
+        }
+    }
+
     /** Replays row {@code r} of {@code ab} into the currently-open union slot as typed elements. */
     private void replayRowAsUnionElements(UnionBuilder union, ArrayBuilder ab, int r) {
         int width = fixedWidth(ab.childKind);
         byte elemType = childInlineType(ab.childKind);
         BytesReference childBytes = ab.childData.bytes();
+        BytesReference childLexicalFormBytes = ab.childLexicalForms == null ? null : ab.childLexicalForms.data.bytes();
         int from = ab.rowOffsets[r];
         int to = ab.elemCount;
         if (ab.childKind == EscfColumnKind.FLOAT) {
@@ -1115,13 +1198,17 @@ public final class EscfColumnBuilder implements Releasable {
                 union.slotLongLE(widen(bits));
             });
         } else {
-            for (int e = from; e < to; e++) {
+            for (int i = from; i < to; i++) {
+                if (ab.childKind == EscfColumnKind.DOUBLE) {
+                    slotDoubleElement(union, ab, childBytes, childLexicalFormBytes, i);
+                    continue;
+                }
                 union.slotByte(elemType);
                 if (width > 0) {
-                    union.slotSlice(childBytes, e * width, width);
+                    union.slotSlice(childBytes, i * width, width);
                 } else {
-                    int bf = ab.childOffsets[e];
-                    int bt = ab.childOffsets[e + 1];
+                    int bf = ab.childOffsets[i];
+                    int bt = ab.childOffsets[i + 1];
                     union.slotIntLE(bt - bf);
                     union.slotSlice(childBytes, bf, bt - bf);
                 }
@@ -1208,7 +1295,7 @@ public final class EscfColumnBuilder implements Releasable {
         }
         return switch (packed[0]) {
             case SourceValueType.INT, SourceValueType.LONG -> EscfColumnKind.LONG;
-            case SourceValueType.FLOAT, SourceValueType.DOUBLE -> EscfColumnKind.DOUBLE;
+            case SourceValueType.FLOAT, SourceValueType.DOUBLE, SourceValueType.DOUBLE_TEXT -> EscfColumnKind.DOUBLE;
             case SourceValueType.STRING -> EscfColumnKind.STRING;
             default -> UNION_CHILD_KIND;
         };
@@ -1539,10 +1626,8 @@ public final class EscfColumnBuilder implements Releasable {
         @Override
         public UnionBuilder promote(Recycler<BytesRef> recycler) {
             if (lexicalForms != null) {
-                // TODO: Union rows cannot carry a stored spelling yet, so a promoted column loses them and its string
-                // consumers see the canonical rendering again (the row keeps the same double).
-                lexicalForms.discard();
-                lexicalForms = null;
+                // If there were lexical forms, promote with them
+                return promoteWithLexicalForms(recycler);
             }
             byte present = kind == EscfColumnKind.LONG ? SourceValueType.LONG : SourceValueType.DOUBLE;
             byte[] typeVec = new byte[count];
@@ -1556,6 +1641,36 @@ public final class EscfColumnBuilder implements Releasable {
             RecyclerBytesStreamOutput adopted = data;
             data = null;
             return new UnionBuilder(adopted, typeVec, offsets, count * 8, count, validity);
+        }
+
+        /**
+         * Rows with a stored spelling become variable-length {@code DOUBLE_TEXT} slots, so the positional buffer
+         * cannot be adopted; every row is copied into a fresh union instead.
+         */
+        private UnionBuilder promoteWithLexicalForms(Recycler<BytesRef> recycler) {
+            UnionBuilder union = new UnionBuilder(recycler);
+            BytesReference values = data.bytes();
+            BytesReference text = lexicalForms.data.bytes();
+            for (int i = 0; i < count; i++) {
+                if (isAbsentAt(i)) {
+                    union.addAbsent();
+                    continue;
+                }
+                int textLen = lexicalForms.length(i);
+                // If there is a lexical form stored, store it as a DOUBLE_TEXT
+                // Then store both the value (8 bytes) and the text so that independent readers can
+                // read without parsing
+                union.beginInlineSlot(textLen == 0 ? SourceValueType.DOUBLE : SourceValueType.DOUBLE_TEXT);
+                union.slotSlice(values, i * 8, 8);
+                if (textLen > 0) {
+                    union.slotSlice(text, lexicalForms.offsets[i], textLen);
+                }
+                union.endInlineSlot();
+            }
+            discard();
+            data = null;
+            lexicalForms = null;
+            return union;
         }
 
         @Override
@@ -1810,6 +1925,13 @@ public final class EscfColumnBuilder implements Releasable {
             offsets = ensureIntCapacity(offsets, count + n);
             Arrays.fill(offsets, count, count + n, dataLen);
             bulkAdvancePresent(n);
+        }
+
+        /** The byte length of row {@code row}, valid before {@link #finish}. */
+        int length(int row) {
+            // if there is a next row, take its offset; else take the last byte position.
+            int end = row + 1 < count ? offsets[row + 1] : dataLen;
+            return end - offsets[row];
         }
 
         private void recordOffset() {
@@ -2107,6 +2229,24 @@ public final class EscfColumnBuilder implements Releasable {
             }
         }
 
+        /** The byte length of element {@code e}'s stored spelling, 0 when it has none. */
+        int lexicalFormLength(int e) {
+            return childLexicalForms == null ? 0 : childLexicalForms.length(e);
+        }
+
+        /** Whether any element in {@code [from, to)} has a stored spelling. */
+        boolean anyLexicalForm(int from, int to) {
+            if (childLexicalForms == null) {
+                return false;
+            }
+            for (int e = from; e < to; e++) {
+                if (childLexicalForms.length(e) > 0) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
         /** Closes the child buffers after a rewrite or replay copied them out. */
         void release() {
             childData.close();
@@ -2236,10 +2376,13 @@ public final class EscfColumnBuilder implements Releasable {
 
         @Override
         public void addDouble(double value, byte[] lexicalForm, int off, int len) {
-            // TODO: A union row cannot carry a stored spelling yet; the double is written without it.
-            prep(SourceValueType.DOUBLE);
+            prep(lexicalForm == null ? SourceValueType.DOUBLE : SourceValueType.DOUBLE_TEXT);
             writeLongLE(data, Double.doubleToRawLongBits(value));
             dataLen += 8;
+            if (lexicalForm != null) {
+                writeBytes(data, lexicalForm, off, len);
+                dataLen += len;
+            }
             advancePresent();
         }
 

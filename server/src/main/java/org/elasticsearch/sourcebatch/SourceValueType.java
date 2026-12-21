@@ -38,6 +38,20 @@ public final class SourceValueType {
     public static final byte LONG = 0x0B;
     public static final byte DOUBLE = 0x0C;
 
+    /**
+     * A floating-point value stored together with the text the client wrote, used when that text is not the
+     * canonical {@code Double.toString} rendering of the value. Variable length:
+     * as a union row the payload is {@code f64 LE | UTF-8 text} (the row offsets delimit it); as an inline array
+     * element or a key-value value it is {@code i32 len (= 8 + text length) LE | f64 LE | UTF-8 text}. Readers
+     * that only need the number read the first eight bytes of the payload.
+     */
+    public static final byte DOUBLE_TEXT = 0x0D;
+
+    /**
+     * Reserved: never the type of a value, and never written to a batch. Stands in for "no type" and is used as sentinel where needed.
+     */
+    public static final byte NONE = (byte) 0xFF;
+
     /** Small row threshold: var section must be ≤ 65,535 bytes. */
     public static final int SMALL_ROW_MAX_VAR_SIZE = 65535;
 
@@ -62,7 +76,7 @@ public final class SourceValueType {
      * Returns true if this type has a variable-length payload.
      */
     public static boolean isVariable(byte typeByte) {
-        return typeByte >= STRING && typeByte <= KEY_VALUE;
+        return (typeByte >= STRING && typeByte <= KEY_VALUE) || typeByte == DOUBLE_TEXT;
     }
 
     /**
@@ -74,7 +88,7 @@ public final class SourceValueType {
             case ABSENT, NULL, TRUE, FALSE -> 0;
             case INT, FLOAT -> 4;
             case LONG, DOUBLE -> 8;
-            default -> -1; // STRING, KEY_VALUE, UNION_ARRAY, FIXED_ARRAY, BINARY: length-prefixed
+            default -> -1; // STRING, KEY_VALUE, UNION_ARRAY, FIXED_ARRAY, BINARY, DOUBLE_TEXT: length-prefixed
         };
     }
 
@@ -100,6 +114,8 @@ public final class SourceValueType {
             case KEY_VALUE -> "KEY_VALUE";
             case LONG -> "LONG";
             case DOUBLE -> "DOUBLE";
+            case DOUBLE_TEXT -> "DOUBLE_TEXT";
+            case NONE -> "NONE";
             default -> "UNKNOWN(0x" + Integer.toHexString(typeByte & 0xFF) + ")";
         };
     }

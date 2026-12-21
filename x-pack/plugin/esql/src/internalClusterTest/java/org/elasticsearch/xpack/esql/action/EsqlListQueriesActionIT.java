@@ -134,7 +134,7 @@ public class EsqlListQueriesActionIT extends AbstractPausableIntegTestCase {
         }
 
         @Override
-        public void onNext(org.elasticsearch.compute.data.Page page) {
+        public void onNext(StreamedQueryStats stats, org.elasticsearch.compute.data.Page page) {
             try {
                 page.releaseBlocks();
             } finally {

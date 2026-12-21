@@ -1367,7 +1367,8 @@ public class SearchEngine extends Engine {
         boolean requiredFullRange,
         boolean singleConsumer,
         boolean accessStats,
-        long chunkSize
+        long chunkSize,
+        long maxPreloadedSourceBytes
     ) throws IOException {
         return null;
     }

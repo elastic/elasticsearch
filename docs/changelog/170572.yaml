@@ -1,0 +1,5 @@
+area: ES|QL
+issues: []
+pr: 170572
+summary: "ESQL:DS: Keep filter pushdown under `error_mode` `skip_row`"
+type: enhancement

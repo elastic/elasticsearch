@@ -382,6 +382,7 @@ public class FakeStatelessNode implements Closeable {
 
     protected List<Setting<?>> additionalClusterSettings() {
         return List.of(
+            StatelessCommitCleaner.DELETED_INDEX_BLOB_DELETION_DELAY_SETTING,
             SharedBlobCacheWarmingService.PREWARMING_RANGE_MINIMIZATION_STEP,
             SharedBlobCacheWarmingService.SEARCH_OFFLINE_WARMING_OPEN_ENGINE_DURING_WARMING_ENABLED_SETTING,
             SharedBlobCacheWarmingService.UPLOAD_PREWARM_MAX_SIZE_SETTING,
@@ -574,6 +575,25 @@ public class FakeStatelessNode implements Closeable {
         return generateIndexCommits(commitsNumber, false, DEFAULT_ID_GENERATOR_FOR_DELETES, generation -> {}, false);
     }
 
+    /// Generates the same commits as [#generateIndexCommits(int, boolean)], but the writer does not commit when it is closed, like the
+    /// engine's writer (see InternalEngine).
+    ///
+    /// A merge running in the background may finish after the last `commit()`. By default, `close()` then commits its result in a commit
+    /// that is never returned, so the outcome depends on the merge timing: the next call takes that commit as the previous one and does
+    /// not report the merged files as new.
+    public List<StatelessCommitRef> generateIndexCommitsWithoutCommitOnClose(int commitsNumber, boolean merge) throws IOException {
+        final var indexWriterConfig = defaultIndexWriterConfig(true);
+        indexWriterConfig.setCommitOnClose(false);
+        return generateIndexCommits(
+            commitsNumber,
+            merge,
+            DEFAULT_ID_GENERATOR_FOR_DELETES,
+            generation -> {},
+            FakeStatelessNode::defaultDocumentForCommit,
+            indexWriterConfig
+        );
+    }
+
     public List<StatelessCommitRef> generateCommitsWithGenerationalFiles(int count) throws IOException {
         var indexWriterConfig = new IndexWriterConfig(new KeywordAnalyzer());
         indexWriterConfig.setIndexDeletionPolicy(NoDeletionPolicy.INSTANCE);
@@ -620,15 +640,28 @@ public class FakeStatelessNode implements Closeable {
         LongConsumer onCommitClosed,
         boolean useCompoundFile
     ) throws IOException {
-        var indexWriterConfig = new IndexWriterConfig(new KeywordAnalyzer());
+        return generateIndexCommits(
+            commitsNumber,
+            merge,
+            idGeneratorForDeletes,
+            onCommitClosed,
+            FakeStatelessNode::defaultDocumentForCommit,
+            defaultIndexWriterConfig(useCompoundFile)
+        );
+    }
+
+    private static IndexWriterConfig defaultIndexWriterConfig(boolean useCompoundFile) {
+        final var indexWriterConfig = new IndexWriterConfig(new KeywordAnalyzer());
         indexWriterConfig.setIndexDeletionPolicy(NoDeletionPolicy.INSTANCE);
         indexWriterConfig.setMergePolicy(new TieredMergePolicy().setSegmentsPerTier(10)); // lucene 10.3 changed default to 8
         indexWriterConfig.setUseCompoundFile(useCompoundFile);
-        return generateIndexCommits(commitsNumber, merge, idGeneratorForDeletes, onCommitClosed, (commitNumber) -> {
-            LuceneDocument document = new LuceneDocument();
-            document.add(new KeywordField("field0", "term", Field.Store.YES));
-            return List.of(document);
-        }, indexWriterConfig);
+        return indexWriterConfig;
+    }
+
+    private static List<LuceneDocument> defaultDocumentForCommit(int commitNumber) {
+        final var document = new LuceneDocument();
+        document.add(new KeywordField("field0", "term", Field.Store.YES));
+        return List.of(document);
     }
 
     // Returns a randomly generated id.
@@ -755,7 +788,7 @@ public class FakeStatelessNode implements Closeable {
         ThreadPool threadPool,
         ObjectStoreService objectStoreService
     ) {
-        return new StatelessCommitCleaner(consistencyService, threadPool, objectStoreService);
+        return new StatelessCommitCleaner(consistencyService, threadPool, objectStoreService, clusterSettings);
     }
 
     protected SnapshotsCommitService createSnapshotsCommitService() {

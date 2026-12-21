@@ -606,7 +606,7 @@ A few standouts are:
 - `coordinationMetadata`: the current term, voting configurations ... etc. (see [Master Elections](#master-elections)
   section).
 - `persistentSettings`: cluster-level settings applied
-  via [the cluster settings API]({{es-apis}}operation/operation-cluster-put-settings).
+  via [the cluster settings API](https://www.elastic.co/docs/api/elasticsearch/operation/operation-cluster-put-settings).
 - `customs`: cluster-level custom metadata: `NodesShutdownMetadata`, `RepositoriesMetadata` .. etc.
 
 2. Project-scoped information (located in the [ProjectMetadata])
@@ -3148,7 +3148,7 @@ For a higher-level overview of the read and write paths, see
 ### Coordinator: REST to Transport
 
 A user sends a `POST` to `/_bulk` with a newline-delimited body of index, update, or delete actions
-(see [documentation]({{es-apis}}operation/operation-bulk)).
+(see [documentation](https://www.elastic.co/docs/api/elasticsearch/operation/operation-bulk)).
 The HTTP stack (described in [HTTP Server](#http-server)) hands the request to [RestBulkAction], which
 [parses](https://github.com/elastic/elasticsearch/blob/v9.3.0/server/src/main/java/org/elasticsearch/rest/action/document/RestBulkAction.java#L120)
 the body into a [BulkRequest] containing one [IndexRequest] (or [UpdateRequest] / [DeleteRequest]) per requested
@@ -3189,7 +3189,7 @@ If the client did not supply an `_id`, one is
 [generated](https://github.com/elastic/elasticsearch/blob/v9.3.0/server/src/main/java/org/elasticsearch/action/bulk/BulkOperation.java#L333)
 before routing. The latest applied [ClusterState](#cluster-state) supplies routing for the chosen index (`routingTable`,
 [ShardRouting](#cluster-state)). A routing key is chosen: by default the document `_id`, though the request may
-[set]({{es-apis}}operation/operation-index) `routing` explicitly.
+[set](https://www.elastic.co/docs/api/elasticsearch/operation/operation-index) `routing` explicitly.
 The routing key is then hashed to a shard number by `IndexRouting.hashToShardId`. For time series indices the key is
 [derived from the document's dimension fields](https://github.com/elastic/elasticsearch/blob/v9.3.0/server/src/main/java/org/elasticsearch/cluster/routing/IndexRouting.java#L62).
 For indices with a `routing_path` configured, it is derived from the configured value.
@@ -3197,7 +3197,7 @@ For indices with a `routing_path` configured, it is derived from the configured 
 The coordinator now knows which shard holds the document. It still needs the current primary node for that shard.
 
 Note that for a bulk request
-([multiple documents in one HTTP call]({{es-apis}}operation/operation-bulk)),
+([multiple documents in one HTTP call](https://www.elastic.co/docs/api/elasticsearch/operation/operation-bulk)),
 [BulkOperation] [groups](https://github.com/elastic/elasticsearch/blob/v9.3.0/server/src/main/java/org/elasticsearch/action/bulk/BulkOperation.java#L194)
 items by shard before dispatching each shard’s work to the appropriate primaries.
 

@@ -208,7 +208,7 @@ This requirement covers the multipart operations needed for regular large blob u
 ### **Notes on testing**
 
 Note that even though a requirement is marked as "tested", we cannot test every possible path, and it is possible that rare anomalies might slip through.
-Also note that "tested" assumes that the _analyze API was run with the recommended non-default parameters as described in the documentation at [https://www.elastic.co/docs/api/elasticsearch/operation/operation-snapshot-repository-analyze]({{es-apis}}operation/operation-snapshot-repository-analyze).
+Also note that "tested" assumes that the _analyze API was run with the recommended non-default parameters as described in the documentation at [https://www.elastic.co/docs/api/elasticsearch/operation/operation-snapshot-repository-analyze](https://www.elastic.co/docs/api/elasticsearch/operation/operation-snapshot-repository-analyze).
 
 ### **Performance**
 

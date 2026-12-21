@@ -4838,7 +4838,17 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
         return emitReadyPage();
     }
 
+    private int outputColumnCount = Integer.MAX_VALUE;
+
+    void setOutputColumnCount(int outputColumnCount) {
+        this.outputColumnCount = outputColumnCount;
+    }
+
     private Page emitReadyPage() {
+        return ParquetFormatReader.trimPage(emitReadyPageUnprojected(), outputColumnCount);
+    }
+
+    private Page emitReadyPageUnprojected() {
         if (twoPhase != null) {
             // Captured before nextTwoPhaseBatch decrements rowsRemainingInGroup: the in-block index
             // of the first source row this batch is about to emit. Same shape as the standard /

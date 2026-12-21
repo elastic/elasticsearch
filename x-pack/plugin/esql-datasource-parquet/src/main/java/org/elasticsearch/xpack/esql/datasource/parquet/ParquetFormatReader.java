@@ -3651,7 +3651,15 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
                     sharedErrorBudget,
                     counters
                 );
-                return trimPredicateFallbackColumns ? new ProjectedColumnProducer(iter, outputColumnCount) : iter;
+                if (trimPredicateFallbackColumns) {
+                    OptimizedParquetColumnIterator opci = iter instanceof OptimizedParquetColumnIterator direct ? direct
+                        : iter instanceof DeferredWarnProducer deferred ? deferred.delegate
+                        : null;
+                    if (opci != null) {
+                        opci.setOutputColumnCount(outputColumnCount);
+                    }
+                }
+                return iter;
             }
             CloseableIterator<Page> iter = new ParquetColumnIterator(
                 reader,
@@ -4931,51 +4939,51 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
         }
     }
 
+    static Page trimPage(@Nullable Page page, int outputColumnCount) {
+        if (page == null || page.getBlockCount() <= outputColumnCount) {
+            return page;
+        }
+        int blockCount = page.getBlockCount();
+        Block[] trimmed = new Block[outputColumnCount];
+        for (int i = 0; i < outputColumnCount; i++) {
+            trimmed[i] = page.getBlock(i);
+        }
+        Throwable failure = null;
+        for (int i = outputColumnCount; i < blockCount; i++) {
+            try {
+                page.getBlock(i).close();
+            } catch (Throwable t) {
+                if (failure == null) {
+                    failure = t;
+                } else {
+                    failure.addSuppressed(t);
+                }
+            }
+        }
+        if (failure != null) {
+            Releasables.closeWhileHandlingException(trimmed);
+            if (failure instanceof RuntimeException re) {
+                throw re;
+            }
+            if (failure instanceof Error err) {
+                throw err;
+            }
+            throw new IllegalStateException(failure);
+        }
+        return new Page(page.getPositionCount(), trimmed);
+    }
+
     /**
-     * Wraps a {@link CloseableIterator}{@code <Page>} to drop trailing predicate-only fallback
+     * Wraps a baseline {@link ParquetColumnIterator} to drop trailing predicate-only fallback
      * blocks appended by {@link #buildProjectedAttributes}, closing dropped blocks cleanly.
      */
-    private static class ProjectedColumnIterator implements CloseableIterator<Page> {
-        protected final CloseableIterator<Page> delegate;
+    private static final class ProjectedColumnIterator implements CloseableIterator<Page> {
+        private final CloseableIterator<Page> delegate;
         private final int outputColumnCount;
 
         ProjectedColumnIterator(CloseableIterator<Page> delegate, int outputColumnCount) {
             this.delegate = delegate;
             this.outputColumnCount = outputColumnCount;
-        }
-
-        private Page trim(Page page) {
-            if (page == null || page.getBlockCount() <= outputColumnCount) {
-                return page;
-            }
-            int blockCount = page.getBlockCount();
-            Block[] trimmed = new Block[outputColumnCount];
-            for (int i = 0; i < outputColumnCount; i++) {
-                trimmed[i] = page.getBlock(i);
-            }
-            Throwable failure = null;
-            for (int i = outputColumnCount; i < blockCount; i++) {
-                try {
-                    page.getBlock(i).close();
-                } catch (Throwable t) {
-                    if (failure == null) {
-                        failure = t;
-                    } else {
-                        failure.addSuppressed(t);
-                    }
-                }
-            }
-            if (failure != null) {
-                Releasables.closeWhileHandlingException(trimmed);
-                if (failure instanceof RuntimeException re) {
-                    throw re;
-                }
-                if (failure instanceof Error err) {
-                    throw err;
-                }
-                throw new IllegalStateException(failure);
-            }
-            return new Page(page.getPositionCount(), trimmed);
         }
 
         @Override
@@ -4985,12 +4993,12 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
 
         @Override
         public Page tryAdvance() {
-            return trim(delegate.tryAdvance());
+            return trimPage(delegate.tryAdvance(), outputColumnCount);
         }
 
         @Override
         public Page next() {
-            return trim(delegate.next());
+            return trimPage(delegate.next(), outputColumnCount);
         }
 
         @Override
@@ -5014,25 +5022,6 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
         }
     }
 
-    private static final class ProjectedColumnProducer extends ProjectedColumnIterator implements ColumnExtractorProducer {
-        private final ColumnExtractorProducer producer;
-
-        ProjectedColumnProducer(CloseableIterator<Page> delegate, int outputColumnCount) {
-            super(delegate, outputColumnCount);
-            this.producer = (ColumnExtractorProducer) delegate;
-        }
-
-        @Override
-        public ColumnExtractor createColumnExtractor(@Nullable Consumer<String> driverThreadWarningSink) throws IOException {
-            return producer.createColumnExtractor(driverThreadWarningSink);
-        }
-
-        @Override
-        public void setExtractorId(int id) {
-            producer.setExtractorId(id);
-        }
-    }
-
     @Nullable
     static OptimizedParquetColumnIterator unwrapOpciForTesting(CloseableIterator<Page> iter) {
         if (iter instanceof OptimizedParquetColumnIterator opci) {
@@ -5040,9 +5029,6 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
         }
         if (iter instanceof DeferredWarnProducer deferred) {
             return deferred.delegate;
-        }
-        if (iter instanceof ProjectedColumnIterator projected) {
-            return unwrapOpciForTesting(projected.delegate);
         }
         return null;
     }

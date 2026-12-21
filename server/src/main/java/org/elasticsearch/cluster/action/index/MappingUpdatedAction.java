@@ -81,8 +81,8 @@ public class MappingUpdatedAction {
     public void updateMappingOnMaster(Index index, CompressedXContent mappingUpdate, ActionListener<Void> listener) {
         // we must not be in the management thread pool, because the responses from the master are handled by the management thread pool,
         // so acquiring an inflight mapping-update permit can deadlock
-//        assert !ThreadPool.Names.MANAGEMENT.equals(EsExecutors.executorName(Thread.currentThread()))
-//            : "must not wait for a mapping update permit on [" + Thread.currentThread().getName() + "]";
+        // assert !ThreadPool.Names.MANAGEMENT.equals(EsExecutors.executorName(Thread.currentThread()))
+        // : "must not wait for a mapping update permit on [" + Thread.currentThread().getName() + "]";
         final RunOnce release = new RunOnce(semaphore::release);
         try {
             semaphore.acquire();

@@ -1,0 +1,6 @@
+area: Search
+issues:
+ - 167875
+pr: 168631
+summary: Rewrite as term filter as single value terms filter
+type: bug

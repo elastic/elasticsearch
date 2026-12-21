@@ -50,7 +50,7 @@ Combining `query` and `retrievers` is not supported.
 
     This value determines the size of the individual result sets per query.
     A higher value will improve result relevance at the cost of performance.
-    The final ranked result set is pruned down to the search request’s [size]({{es-apis}}operation/operation-search#search-size-param).
+    The final ranked result set is pruned down to the search request’s [size]({{es-apis}}operation/operation-search#query-size).
     `rank_window_size` must be greater than or equal to `size` and greater than or equal to `1`.
     Defaults to 10.
 

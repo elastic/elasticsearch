@@ -71,7 +71,7 @@ returns:
 % TESTRESPONSE[s/"_seq_no": 362/"_seq_no": $body._seq_no/]
 % TESTRESPONSE[s/"_primary_term": 2/"_primary_term": $body._primary_term/]
 
-Note: The [Search API]({{es-apis}}operation/operation-search) can return the `_seq_no` and `_primary_term` for each search hit by setting [`seq_no_primary_term` parameter]({{es-apis}}operation/operation-search#request-body-search-seq-no-primary-term).
+Note: The [Search API]({{es-apis}}operation/operation-search) can return the `_seq_no` and `_primary_term` for each search hit by setting [`seq_no_primary_term` parameter]({{es-apis}}operation/operation-search#req-seq_no_primary_term).
 
 The sequence number and the primary term uniquely identify a change. By noting down the sequence number and primary term returned, you can make sure to only change the document if no other change was made to it since you retrieved it. This is done by setting the `if_seq_no` and `if_primary_term` parameters of the [index API]({{es-apis}}operation/operation-create), [update API]({{es-apis}}operation/operation-update), or [delete API]({{es-apis}}operation/operation-delete).
 

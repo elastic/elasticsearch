@@ -7,7 +7,7 @@ applies_to:
 ---
 # Suggester examples [search-suggesters]
 
-The [suggest parameter of the search API]({{es-apis}}operation/operation-search#operation-search-body-application-json-suggest) suggests similar looking terms based on a provided text by using a suggester. The suggest request part is defined alongside the query part in a `_search` request. If the query part is left out, only suggestions are returned.
+The [suggest parameter of the search API]({{es-apis}}operation/operation-search#req-suggest) suggests similar looking terms based on a provided text by using a suggester. The suggest request part is defined alongside the query part in a `_search` request. If the query part is left out, only suggestions are returned.
 
 ::::{note}
 For the most up-to-date details, refer to [Search APIs]({{es-apis}}group/endpoint-search).

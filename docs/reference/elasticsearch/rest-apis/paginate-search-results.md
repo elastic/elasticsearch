@@ -7,7 +7,7 @@ applies_to:
 
 # Paginate search results [paginate-search-results]
 
-By default, searches return the top 10 matching hits. To page through a larger set of results, you can use the [search API]({{es-apis}}operation/operation-search)'s [`from`]({{es-apis}}operation/operation-search#operation-search-from) and [`size`]({{es-apis}}operation/operation-search#operation-search-size) parameters. The `from` parameter defines the number of hits to skip, defaulting to `0`. The `size` parameter is the maximum number of hits to return. Together, these two parameters define a page of results.
+By default, searches return the top 10 matching hits. To page through a larger set of results, you can use the [search API]({{es-apis}}operation/operation-search)'s [`from`]({{es-apis}}operation/operation-search#query-from) and [`size`]({{es-apis}}operation/operation-search#query-size) parameters. The `from` parameter defines the number of hits to skip, defaulting to `0`. The `size` parameter is the maximum number of hits to return. Together, these two parameters define a page of results.
 
 ```console
 GET /_search

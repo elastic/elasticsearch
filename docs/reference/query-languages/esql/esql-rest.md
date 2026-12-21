@@ -742,7 +742,7 @@ The [{{esql}} async query API]({{es-apis}}operation/operation-esql-async-query) 
 
 Executing an {{esql}} query is commonly quite fast, however queries across large data sets or frozen data can take some time. To avoid long waits, run an async {{esql}} query.
 
-Queries initiated by the async query API may return results or not. The `wait_for_completion_timeout` property determines how long to wait for the results. If the results are not available by this time, a [query id]({{es-apis}}operation/operation-esql-async-query#esql-async-query-api-response-body-query-id) is returned which can be later used to retrieve the results. For example:
+Queries initiated by the async query API may return results or not. The `wait_for_completion_timeout` property determines how long to wait for the results. If the results are not available by this time, a [query id]({{es-apis}}operation/operation-esql-async-query#res-200-id) is returned which can be later used to retrieve the results. For example:
 
 ```console
 POST /_query/async

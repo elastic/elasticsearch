@@ -228,7 +228,7 @@ FROM logs-*
 Use wildcards in [`KEEP`](/reference/query-languages/esql/commands/keep.md) sparingly. `host.*` is better than no `KEEP` at all, but `host.name` is better than `host.*` because it avoids pulling in adjacent fields.
 :::
 
-When using the REST API on sparse datasets where many columns are `null`, consider setting the [`drop_null_columns`]({{es-apis}}operation/operation-esql-async-query-get#operation-esql-async-query-get-drop_null_columns) query parameter. This removes columns that contain only `null` values from the response, which can significantly reduce serialization overhead.
+When using the REST API on sparse datasets where many columns are `null`, consider setting the [`drop_null_columns`]({{es-apis}}operation/operation-esql-async-query-get#query-drop_null_columns) query parameter. This removes columns that contain only `null` values from the response, which can significantly reduce serialization overhead.
 
 ### Cap rows with LIMIT
 

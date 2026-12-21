@@ -17,7 +17,7 @@ The relevance score is a positive floating point number, returned in the `_score
 
 In the query context, a query clause answers the question *How well does this document match this query clause?* Besides deciding whether or not the document matches, the query clause also calculates a relevance score in the `_score` metadata field.
 
-Query context is in effect whenever a query clause is passed to a `query` parameter, such as the `query` parameter in the [search]({{es-apis}}operation/operation-search#request-body-search-query) API.
+Query context is in effect whenever a query clause is passed to a `query` parameter, such as the `query` parameter in the [search]({{es-apis}}operation/operation-search#req-query) API.
 
 
 ## Filter context [filter-context]

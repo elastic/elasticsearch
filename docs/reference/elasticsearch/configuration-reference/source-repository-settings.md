@@ -38,7 +38,7 @@ The following settings are supported:
 :   (Optional, Boolean) If `true`, metadata files, such as index mappings and settings, are compressed in snapshots. Data files are not compressed. Defaults to `true`.
 
 `delegate_type`
-:   (Optional, string) Delegated repository type. For valid values, see the [`type` parameter]({{es-apis}}operation/operation-snapshot-create-repository#put-snapshot-repo-api-request-type). This must be set when you create a `source` repository.
+:   (Optional, string) Delegated repository type. For valid values, see the [`type` parameter]({{es-apis}}operation/operation-snapshot-create-repository#request-body). This must be set when you create a `source` repository.
 
     `source` repositories can use `settings` properties for their delegated repository type.
 

@@ -168,7 +168,7 @@ original input text.
 
 You can [pre-chunk content](./semantic-text-ingestions.md#pre-chunking) by providing text as arrays before indexing.
 
-Refer to the [{{infer-cap}} API documentation]({{es-apis}}operation/operation-inference-put#operation-inference-put-body-application-json-chunking_settings) for values for `chunking_settings` and to [Configuring chunking](docs-content://explore-analyze/elastic-inference/inference-api.md#infer-chunking-config) to learn about different chunking strategies.
+Refer to the [{{infer-cap}} API documentation]({{es-apis}}operation/operation-inference-put#req-chunking_settings) for values for `chunking_settings` and to [Configuring chunking](docs-content://explore-analyze/elastic-inference/inference-api.md#infer-chunking-config) to learn about different chunking strategies.
 
 ## Pre-filtering for dense vector queries
 ```{applies_to}

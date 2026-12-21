@@ -43,6 +43,7 @@ import org.elasticsearch.http.HttpServerTransport;
 import org.elasticsearch.indices.breaker.CircuitBreakerService;
 import org.elasticsearch.rest.RestHandler.Route;
 import org.elasticsearch.tasks.Task;
+import org.elasticsearch.tasks.TaskContext;
 import org.elasticsearch.telemetry.TelemetryProvider;
 import org.elasticsearch.telemetry.instrumentation.HttpServerInstrumentation;
 import org.elasticsearch.telemetry.metric.LongCounter;
@@ -742,6 +743,8 @@ public class RestController implements HttpServerTransport.Dispatcher {
                     }
                 } else {
                     startInstrumentation(channel, handlers.getPath());
+                    // record the route and request ID for annotating profiling data with it
+                    TaskContext.storeRestOrigin(threadContext, requestMethod.name(), handlers.getPath(), request.getRequestId());
                     var decoratedChannel = new MeteringRestChannelDecorator(channel, requestsCounter, handler.getConcreteRestHandler());
                     maybeAggregateAndDispatchRequest(request, decoratedChannel, handler, handlers, threadContext);
                     return;

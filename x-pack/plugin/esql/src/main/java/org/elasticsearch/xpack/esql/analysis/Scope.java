@@ -349,6 +349,14 @@ public final class Scope {
         }
     }
 
+    /**
+     * Whether a name under a map-like column is a child of it in this scope. Without, no name is a {@link Child}, and a caller
+     * that only wants to know about a child does not have to ask.
+     */
+    public boolean readsChildren() {
+        return children;
+    }
+
     /** The columns to resolve a name against. */
     public List<Attribute> columns() {
         return columns;

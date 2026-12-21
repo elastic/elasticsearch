@@ -282,6 +282,7 @@ import java.util.SortedMap;
 import java.util.TreeSet;
 import java.util.function.Function;
 import java.util.function.Predicate;
+import java.util.function.Supplier;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
@@ -2036,23 +2037,27 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
 
         /**
          * What {@code ua} means where a command takes an expression: the column of that name, else the child of that name of a
-         * map-like column of {@code scope}, see {@link ChildReads}. Else {@code unresolved}, which is {@code ua} as the lookup of
-         * the column left it. Whether a name may be a child at all is up to {@code scope}, see {@link Scope#of}.
+         * map-like column of {@code scope}, see {@link ChildReads}. Else what {@code column}, the lookup of the column, leaves
+         * it as. Whether a name may be a child at all is up to {@code scope}, see {@link Scope#of}.
+         * <p>
+         * A scope with children is asked before {@code column}. It looks for the column of the name before a child as well, so
+         * the answer is the same, and a name that is a child does not pay for the message of an unknown column, which goes
+         * through all columns for names that are similar.
          */
-        private static Expression orChildRead(Attribute unresolved, UnresolvedAttribute ua, Scope scope) {
-            if (unresolved instanceof UnresolvedAttribute && scope.meaning(ua) instanceof Scope.Child child) {
+        private static Expression childOrColumn(UnresolvedAttribute ua, Scope scope, Supplier<Attribute> column) {
+            if (scope.readsChildren() && scope.meaning(ua) instanceof Scope.Child child) {
                 return ChildReads.read(ua, child);
             }
-            return unresolved;
+            return column.get();
         }
 
         /**
          * Resolves {@code ua} where a command takes an expression: to the column of that name in {@code scope}, else to the child
-         * of that name, see {@link #orChildRead}. A place that takes the name of a column looks up the column only, with
+         * of that name, see {@link #childOrColumn}. A place that takes the name of a column looks up the column only, with
          * {@link #maybeResolveAttribute}.
          */
         private Expression resolveName(UnresolvedAttribute ua, Scope scope) {
-            return orChildRead(maybeResolveAttribute(ua, scope.columns()), ua, scope);
+            return childOrColumn(ua, scope, () -> maybeResolveAttribute(ua, scope.columns()));
         }
 
         /**
@@ -2440,7 +2445,7 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                             Expression maybeResolved = ua instanceof UnresolvedTimestamp
                                 ? maybeResolveAttribute(ua, childrenOutput)
                                 // A name that is the name of a grouping means that grouping, also while the grouping is not resolved
-                                : orChildRead(maybeResolveAttribute(ua, resolvedList), ua, scope);
+                                : childOrColumn(ua, scope, () -> maybeResolveAttribute(ua, resolvedList));
                             // An item in aggregations can reference to groupings explicitly, if groupings are not resolved yet and
                             // maybeResolved is not resolved, return the original UnresolvedAttribute, so that it has another chance
                             // to get resolved in the next iteration.
@@ -3278,7 +3283,7 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
             for (Alias field : rerank.rerankFields()) {
                 Alias resolved = (Alias) field.transformUp(
                     UnresolvedAttribute.class,
-                    ua -> orChildRead(resolveAttribute(ua, childrenOutput), ua, input)
+                    ua -> childOrColumn(ua, input, () -> resolveAttribute(ua, childrenOutput))
                 );
 
                 if (resolved.resolved()) {
@@ -3569,17 +3574,15 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                 };
             }
             return plan.transformExpressionsOnly(UnresolvedAttribute.class, ua -> {
-                Attribute resolved = column.apply(ua);
                 if (namesOfColumns == null) {
-                    return resolved;
+                    return column.apply(ua);
                 }
                 for (Expression nameOfColumn : namesOfColumns) {
                     if (nameOfColumn == ua) {
-                        return resolved;
+                        return column.apply(ua);
                     }
                 }
-                // The column comes first, and only a name that is no column asks the scope for a child
-                return orChildRead(resolved, ua, input);
+                return childOrColumn(ua, input, () -> column.apply(ua));
             });
         }
 
@@ -3677,7 +3680,7 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
             boolean changed = false;
             for (Alias field : fields) {
                 Alias result = (Alias) field.transformUp(UnresolvedAttribute.class, ua -> {
-                    Expression resolved = orChildRead(resolveAttribute(ua, scope.columns()), ua, scope);
+                    Expression resolved = childOrColumn(ua, scope, () -> resolveAttribute(ua, scope.columns()));
                     // If the unresolved attribute references another EVAL field, give it another opportunity to resolve
                     // in the next pass (after implicit casting has run). If we set customMessage() it won't try to resolve again
                     // The same goes for a name under an earlier field that is not resolved yet: what is under such a name is only

@@ -70,6 +70,7 @@ import org.elasticsearch.iplocation.api.IpLocationService;
 import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
 import org.elasticsearch.search.SearchService;
+import org.elasticsearch.search.scheduling.QueryAdmissionMetrics;
 import org.elasticsearch.search.scheduling.QueryLoad;
 import org.elasticsearch.search.scheduling.QueryScheduler;
 import org.elasticsearch.tasks.CancellableTask;
@@ -3143,7 +3144,7 @@ public class ComputeService {
         // the compute allocates through the query's breaker until it completes
         QueryScheduler.QueryPart computePart = admittedPart != null
             ? admittedPart
-            : searchService.queryScheduler().part(context.queryId(), task.getId());
+            : searchService.queryScheduler().part(context.queryId(), task.getId(), QueryAdmissionMetrics.languageOf(task));
 
         try {
             BigArrays queryBigArrays = computePart.bigArrays(bigArrays);
@@ -3648,7 +3649,7 @@ public class ComputeService {
      * A part of query {@code queryId} for the pages the remote sinks of {@code owner} receive.
      */
     QueryScheduler.QueryPart remoteSinkPart(TaskId queryId, Task owner) {
-        return searchService.queryScheduler().part(queryId, owner.getId());
+        return searchService.queryScheduler().part(queryId, owner.getId(), QueryAdmissionMetrics.languageOf(owner));
     }
 
     /**

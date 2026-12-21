@@ -162,6 +162,7 @@ import org.elasticsearch.tasks.TaskCancelHelper;
 import org.elasticsearch.tasks.TaskCancelledException;
 import org.elasticsearch.tasks.TaskId;
 import org.elasticsearch.tasks.TaskManager;
+import org.elasticsearch.telemetry.metric.MeterRegistry;
 import org.elasticsearch.test.ESSingleNodeTestCase;
 import org.elasticsearch.test.MockLog;
 import org.elasticsearch.test.hamcrest.ElasticsearchAssertions;
@@ -3994,7 +3995,8 @@ public class SearchServiceSingleNodeTests extends ESSingleNodeTestCase {
             getInstanceFromNode(CircuitBreakerService.class),
             getInstanceFromNode(ExecutorSelector.class),
             OnlinePrewarmingService.NOOP,
-            getInstanceFromNode(TransportService.class).getTaskManager()
+            getInstanceFromNode(TransportService.class).getTaskManager(),
+            MeterRegistry.NOOP
         );
         service.start();
         return service;

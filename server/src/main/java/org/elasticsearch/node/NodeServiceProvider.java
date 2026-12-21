@@ -49,6 +49,7 @@ import org.elasticsearch.search.crossproject.CrossProjectModeDecider;
 import org.elasticsearch.search.fetch.FetchPhase;
 import org.elasticsearch.tasks.TaskManager;
 import org.elasticsearch.telemetry.TelemetryProvider;
+import org.elasticsearch.telemetry.metric.MeterRegistry;
 import org.elasticsearch.telemetry.tracing.Tracer;
 import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.transport.ClusterConnectionManager;
@@ -205,7 +206,8 @@ class NodeServiceProvider {
         CircuitBreakerService circuitBreakerService,
         ExecutorSelector executorSelector,
         OnlinePrewarmingService onlinePrewarmingService,
-        TaskManager taskManager
+        TaskManager taskManager,
+        MeterRegistry meterRegistry
     ) {
         return new SearchService(
             clusterService,
@@ -217,7 +219,8 @@ class NodeServiceProvider {
             circuitBreakerService,
             executorSelector,
             onlinePrewarmingService,
-            taskManager
+            taskManager,
+            meterRegistry
         );
     }
 

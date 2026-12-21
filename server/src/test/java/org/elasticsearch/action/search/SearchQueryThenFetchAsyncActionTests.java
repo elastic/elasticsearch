@@ -81,6 +81,7 @@ import org.elasticsearch.search.sort.SortBuilders;
 import org.elasticsearch.tasks.CancellableTask;
 import org.elasticsearch.tasks.TaskId;
 import org.elasticsearch.telemetry.TelemetryProvider;
+import org.elasticsearch.telemetry.metric.MeterRegistry;
 import org.elasticsearch.test.ClusterServiceUtils;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.test.InternalAggregationTestCase;
@@ -1979,7 +1980,8 @@ public class SearchQueryThenFetchAsyncActionTests extends ESTestCase {
             breakerService,
             EmptySystemIndices.INSTANCE.getExecutorSelector(),
             OnlinePrewarmingService.NOOP,
-            transport.getTaskManager()
+            transport.getTaskManager(),
+            MeterRegistry.NOOP
         ) {
             @Override
             public TaskLoadAttribution.Target searchLoad(List<ShardId> shardIds, ToLongFunction<ShardId> weight) {
@@ -2139,7 +2141,8 @@ public class SearchQueryThenFetchAsyncActionTests extends ESTestCase {
             newLimitedBreakerService(ByteSizeValue.ofMb(10)),
             EmptySystemIndices.INSTANCE.getExecutorSelector(),
             OnlinePrewarmingService.NOOP,
-            transport.getTaskManager()
+            transport.getTaskManager(),
+            MeterRegistry.NOOP
         ) {
             @Override
             public TaskLoadAttribution.Target searchLoad(List<ShardId> shardIds, ToLongFunction<ShardId> weight) {

@@ -56,6 +56,7 @@ import org.elasticsearch.search.query.QuerySearchResult;
 import org.elasticsearch.tasks.Task;
 import org.elasticsearch.tasks.TaskCancelledException;
 import org.elasticsearch.tasks.TaskManager;
+import org.elasticsearch.telemetry.metric.MeterRegistry;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.test.InternalAggregationTestCase;
 import org.elasticsearch.test.transport.MockTransport;
@@ -955,7 +956,8 @@ public class FetchSearchPhaseChunkedTests extends ESTestCase {
                 newLimitedBreakerService(ByteSizeValue.ofMb(10)),
                 EmptySystemIndices.INSTANCE.getExecutorSelector(),
                 OnlinePrewarmingService.NOOP,
-                new TaskManager(Settings.EMPTY, threadPool, Collections.emptySet())
+                new TaskManager(Settings.EMPTY, threadPool, Collections.emptySet()),
+                MeterRegistry.NOOP
             );
             this.chunkedEnabled = chunkedEnabled;
         }

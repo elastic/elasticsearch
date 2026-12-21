@@ -140,6 +140,7 @@ import org.elasticsearch.search.rank.feature.RankFeatureResult;
 import org.elasticsearch.search.rank.feature.RankFeatureShardPhase;
 import org.elasticsearch.search.rank.feature.RankFeatureShardRequest;
 import org.elasticsearch.search.rescore.RescorerBuilder;
+import org.elasticsearch.search.scheduling.QueryAdmissionMetrics;
 import org.elasticsearch.search.scheduling.QueryLoad;
 import org.elasticsearch.search.scheduling.QueryScheduler;
 import org.elasticsearch.search.scheduling.SearchLoadMetrics;
@@ -159,6 +160,7 @@ import org.elasticsearch.tasks.Task;
 import org.elasticsearch.tasks.TaskCancelledException;
 import org.elasticsearch.tasks.TaskId;
 import org.elasticsearch.tasks.TaskManager;
+import org.elasticsearch.telemetry.metric.MeterRegistry;
 import org.elasticsearch.threadpool.Scheduler;
 import org.elasticsearch.threadpool.Scheduler.Cancellable;
 import org.elasticsearch.threadpool.ThreadPool;
@@ -470,6 +472,7 @@ public class SearchService extends AbstractLifecycleComponent implements IndexEv
 
     private final ThreadPool threadPool;
     private final QueryScheduler queryScheduler;
+    private final QueryAdmissionMetrics admissionMetrics;
 
     private final ClusterService clusterService;
 
@@ -549,7 +552,8 @@ public class SearchService extends AbstractLifecycleComponent implements IndexEv
         CircuitBreakerService circuitBreakerService,
         ExecutorSelector executorSelector,
         OnlinePrewarmingService onlinePrewarmingService,
-        TaskManager taskManager
+        TaskManager taskManager,
+        MeterRegistry meterRegistry
     ) {
         Settings settings = clusterService.getSettings();
         this.sessionId = UUIDs.randomBase64UUID();
@@ -567,6 +571,7 @@ public class SearchService extends AbstractLifecycleComponent implements IndexEv
             (command, delay) -> threadPool.schedule(command, delay, threadPool.generic()),
             taskId -> taskManager.getTask(taskId) != null
         );
+        this.admissionMetrics = QueryAdmissionMetrics.create(meterRegistry, queryScheduler);
         // a query is tracked on this node at most until the tasks that run it here are removed
         this.closeQueryParts = queryScheduler.removedTaskListener();
         this.multiBucketConsumerService = new MultiBucketConsumerService(clusterService, settings, circuitBreaker);
@@ -928,6 +933,7 @@ public class SearchService extends AbstractLifecycleComponent implements IndexEv
     protected void doClose() {
         doStop();
         keepAliveReaper.cancel();
+        admissionMetrics.close();
     }
 
     /**
@@ -3441,14 +3447,14 @@ public class SearchService extends AbstractLifecycleComponent implements IndexEv
      * Opens a part of the query that {@code task} runs for. It closes at the latest when {@code task} is removed.
      */
     public QueryScheduler.QueryPart queryPart(Task task) {
-        return queryScheduler.part(queryId(task), task.getId());
+        return queryScheduler.part(queryId(task), task.getId(), QueryAdmissionMetrics.languageOf(task));
     }
 
     /**
      * Opens a part of the query {@code queryId}. It closes at the latest when {@code owner} is removed.
      */
     public QueryScheduler.QueryPart queryPart(TaskId queryId, Task owner) {
-        return queryScheduler.part(queryId, owner.getId());
+        return queryScheduler.part(queryId, owner.getId(), QueryAdmissionMetrics.languageOf(owner));
     }
 
     /**
@@ -3465,7 +3471,7 @@ public class SearchService extends AbstractLifecycleComponent implements IndexEv
         String localNodeId = clusterService.localNode().getId();
         TaskId queryId = new TaskId(localNodeId, task.getId());
         if (hasTrackedLocalAncestor(task)) {
-            return queryScheduler.coordinate(queryId, task.getId());
+            return queryScheduler.coordinate(queryId, task.getId(), QueryAdmissionMetrics.languageOf(task));
         }
         return queryScheduler.admit(queryId, task);
     }

@@ -89,10 +89,7 @@ public class BaseInternalPluginBuildPlugin implements Plugin<Project> {
         var pluginModuleRegistryService = project.getGradle()
             .getSharedServices()
             .registerIfAbsent(PluginModuleRegistryService.NAME, PluginModuleRegistryService.class, spec -> {});
-        project.afterEvaluate(
-            ignored -> pluginModuleRegistryService.get()
-                .registerModule(project.getPath(), extension.getName(), extension.getExtendedPlugins(), isModule)
-        );
+        pluginModuleRegistryService.get().registerModule(project.getPath(), extension.getName(), extension.getExtendedPlugins(), isModule);
 
         boolean isXPackModule = isModule && project.getPath().startsWith(":x-pack");
         if (isModule == false || isXPackModule) {

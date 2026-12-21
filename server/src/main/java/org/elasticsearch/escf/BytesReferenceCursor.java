@@ -7,10 +7,12 @@
  * License v3.0 only", or the "Server Side Public License, v 1".
  */
 
-package org.elasticsearch.common.bytes;
+package org.elasticsearch.escf;
 
 import org.apache.lucene.util.BytesRef;
 import org.apache.lucene.util.BytesRefIterator;
+import org.elasticsearch.common.bytes.BytesReference;
+import org.elasticsearch.common.bytes.CompositeBytesReference;
 import org.elasticsearch.common.util.ByteUtils;
 
 import java.io.IOException;
@@ -32,10 +34,10 @@ import java.util.List;
  * <p>The pages are gathered once into {@link Pages}, which any number of cursors share; a cursor is cheap to make and to
  * {@link #copy()}.
  */
-public final class BytesReferenceCursor {
+final class BytesReferenceCursor {
 
     /** The non-empty pages of a {@link BytesReference}, gathered once and shared by every cursor over it. */
-    public static final class Pages {
+    static final class Pages {
 
         private static final Pages EMPTY = new Pages(new BytesRef[0], new int[] { 0 });
 
@@ -48,9 +50,15 @@ public final class BytesReferenceCursor {
             this.starts = starts;
         }
 
-        public static Pages of(BytesReference bytes) {
+        static Pages of(BytesReference bytes) {
             if (bytes.length() == 0) {
                 return EMPTY;
+            }
+            if (bytes.hasArray()) {
+                return new Pages(
+                    new BytesRef[] { new BytesRef(bytes.array(), bytes.arrayOffset(), bytes.length()) },
+                    new int[] { 0, bytes.length() }
+                );
             }
             final List<BytesRef> pages = new ArrayList<>();
             try {
@@ -73,12 +81,12 @@ public final class BytesReferenceCursor {
         }
 
         /** The number of bytes. */
-        public int length() {
+        int length() {
             return starts[pages.length];
         }
 
         /** A new cursor over the pages. */
-        public BytesReferenceCursor cursor() {
+        BytesReferenceCursor cursor() {
             return new BytesReferenceCursor(this);
         }
     }
@@ -112,12 +120,12 @@ public final class BytesReferenceCursor {
     }
 
     /** A cursor over the same pages that starts at the page this one is at and moves on its own. */
-    public BytesReferenceCursor copy() {
+    BytesReferenceCursor copy() {
         return new BytesReferenceCursor(this);
     }
 
     /** The little-endian int of the four bytes at {@code position}. */
-    public int getIntLE(int position) {
+    int getIntLE(int position) {
         final int i = position - start;
         if (i >= 0 && i <= length - Integer.BYTES) {
             return ByteUtils.readIntLE(bytes, offset + i);
@@ -126,7 +134,7 @@ public final class BytesReferenceCursor {
     }
 
     /** The little-endian long of the eight bytes at {@code position}. */
-    public long getLongLE(int position) {
+    long getLongLE(int position) {
         final int i = position - start;
         if (i >= 0 && i <= length - Long.BYTES) {
             return ByteUtils.readLongLE(bytes, offset + i);
@@ -139,10 +147,10 @@ public final class BytesReferenceCursor {
      * reused: they are the page's own when they lie within one page and a copy of their own when they span pages, so they stay
      * valid as long as the underlying reference does, but must not be modified.
      */
-    public BytesRef bytesRef(int position, int count, BytesRef scratch) {
-        assert count >= 0 : "cannot read [" + count + "] bytes";
+    BytesRef bytesRef(int position, int count, BytesRef scratch) {
         final int i = position - start;
-        if (i >= 0 && i <= length - count) {
+        // a negative count would pass the bounds check, so it is left to the range check of the out-of-line path
+        if (count >= 0 && i >= 0 && i <= length - count) {
             scratch.bytes = bytes;
             scratch.offset = offset + i;
             scratch.length = count;
@@ -154,11 +162,13 @@ public final class BytesReferenceCursor {
     private long readLESpanning(int position, int count) {
         checkRange(position, count);
         moveTo(position);
+        // the value lies within the page the read moved to
         if (position - start <= length - count) {
             return count == Long.BYTES
                 ? ByteUtils.readLongLE(bytes, offset + position - start)
                 : ByteUtils.readIntLE(bytes, offset + position - start);
         }
+        // the value spans pages, so assemble it byte by byte
         long value = 0;
         for (int b = 0; b < count; b++) {
             moveTo(position + b);
@@ -169,6 +179,7 @@ public final class BytesReferenceCursor {
 
     private BytesRef bytesRefSpanning(int position, int count, BytesRef scratch) {
         checkRange(position, count);
+        // no bytes to point at, which may be at the very end of the reference, past every page
         if (count == 0) {
             scratch.bytes = BytesRef.EMPTY_BYTES;
             scratch.offset = 0;
@@ -176,12 +187,14 @@ public final class BytesReferenceCursor {
             return scratch;
         }
         moveTo(position);
+        // the value lies within the page the read moved to
         if (position - start <= length - count) {
             scratch.bytes = bytes;
             scratch.offset = offset + position - start;
             scratch.length = count;
             return scratch;
         }
+        // the value spans pages, so copy it into an array of its own, which the caller may hold on to
         final byte[] copy = new byte[count];
         int copied = 0;
         while (copied < count) {

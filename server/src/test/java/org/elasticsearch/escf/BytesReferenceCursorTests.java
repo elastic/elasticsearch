@@ -7,9 +7,13 @@
  * License v3.0 only", or the "Server Side Public License, v 1".
  */
 
-package org.elasticsearch.common.bytes;
+package org.elasticsearch.escf;
 
 import org.apache.lucene.util.BytesRef;
+import org.elasticsearch.common.bytes.BytesArray;
+import org.elasticsearch.common.bytes.BytesReference;
+import org.elasticsearch.common.bytes.CompositeBytesReference;
+import org.elasticsearch.common.bytes.PagedBytesReference;
 import org.elasticsearch.common.util.BigArrays;
 import org.elasticsearch.common.util.ByteArray;
 import org.elasticsearch.common.util.ByteUtils;
@@ -97,7 +101,22 @@ public class BytesReferenceCursorTests extends ESTestCase {
         expectThrows(IndexOutOfBoundsException.class, () -> cursor.getIntLE(length - 3));
         expectThrows(IndexOutOfBoundsException.class, () -> cursor.getLongLE(-1));
         expectThrows(IndexOutOfBoundsException.class, () -> cursor.bytesRef(length - 1, 2, new BytesRef()));
+        expectThrows(IndexOutOfBoundsException.class, () -> cursor.bytesRef(0, -1, new BytesRef()));
         assertThat(cursor.bytesRef(length, 0, new BytesRef()).length, equalTo(0));
+    }
+
+    /** A reference backed by a single array is read straight from it. */
+    public void testSingleArray() {
+        final byte[] array = randomByteArrayOfLength(between(8, 64));
+        final int offset = between(0, 4);
+        final BytesReference ref = new BytesArray(array, offset, array.length - offset);
+        final BytesReferenceCursor cursor = BytesReferenceCursor.Pages.of(ref).cursor();
+        final int position = between(0, ref.length() - Long.BYTES);
+        assertThat(cursor.getLongLE(position), equalTo(ref.getLongLE(position)));
+        final BytesRef read = cursor.bytesRef(position, Long.BYTES, new BytesRef());
+        assertThat(read.bytes, sameInstance(array));
+        assertThat(read.offset, equalTo(offset + position));
+        expectThrows(IndexOutOfBoundsException.class, () -> cursor.bytesRef(0, -1, new BytesRef()));
     }
 
     public void testEmpty() {

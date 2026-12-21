@@ -16,7 +16,6 @@ import org.apache.lucene.util.BytesRef;
 import org.apache.lucene.util.FixedBitSet;
 import org.apache.lucene.util.IntsRef;
 import org.elasticsearch.common.bytes.BytesReference;
-import org.elasticsearch.common.bytes.BytesReferenceCursor;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.plugins.internal.MeteringModel;
 import org.elasticsearch.sourcebatch.ArrayReader;
@@ -47,7 +46,8 @@ public abstract class EscfColumn implements SliceableColumn {
      */
     final byte constantTypeByte;
 
-    /** The pages of the column's payload, gathered by the first {@link #dataCursor} and shared by every later one.
+    /**
+     * The pages of the column's payload, gathered by the first {@link #dataCursor} and shared by every later one.
      * We use this, as we need the ability to copy cursors into the data, which BytesRefIterator on BytesReference does not offer.
      * Every column, slices included, gathers its own pages, as we assume a payload typically has few of them. Should that turn
      * out otherwise, we should allow slicing {@link BytesReferenceCursor.Pages} directly, so slices share their parent's pages.

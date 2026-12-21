@@ -402,7 +402,8 @@ public class EscfColumnCursorTests extends ESTestCase {
 
     /**
      * The columns of {@code batch}, the element columns of its arrays, a random window of each, columns built row by row, and a
-     * copy of each whose payload is cut into pages of a few bytes, so values span pages.
+     * copy of each whose payload is cut into pages of a few bytes, so values span pages, along with a random window of that copy,
+     * which starts in the middle of its payload's pages.
      */
     private static List<EscfColumn> columnsToCheck(EscfBatch batch) {
         final List<EscfColumn> columns = new ArrayList<>();
@@ -418,14 +419,17 @@ public class EscfColumnCursorTests extends ESTestCase {
         columns.addAll(builtColumns());
         final int count = columns.size();
         for (int i = 0; i < count; i++) {
-            columns.add(EscfColumn.from(inSmallPages(columns.get(i).columnData())));
+            final EscfColumn inSmallPages = EscfColumn.from(inSmallPages(columns.get(i).columnData()));
+            columns.add(inSmallPages);
+            final int from = between(0, inSmallPages.docCount());
+            columns.add((EscfColumn) inSmallPages.slice(from, between(0, inSmallPages.docCount() - from)));
         }
         return columns;
     }
 
     /**
-     * {@code data} with every payload, its children's included, cut into pages of a few bytes: 1 to 7 for variable-width values,
-     * which then span pages, and whole values for fixed-width ones, whose pages must hold whole values.
+     * {@code data} with every payload, its children's included, cut into pages of a few bytes: 1 to 7, so values span pages, but
+     * whole values for LONG and DOUBLE columns, which require pages of whole values for their {@code longCursor()}.
      */
     private static EscfColumnData inSmallPages(EscfColumnData data) {
         return data == null
@@ -439,8 +443,7 @@ public class EscfColumnCursorTests extends ESTestCase {
                 data.offsets(),
                 data.data() == null ? null : inSmallPages(data.data(), switch (data.kind()) {
                     case EscfColumnKind.LONG, EscfColumnKind.DOUBLE -> Long.BYTES;
-                    case EscfColumnKind.FLOAT -> Float.BYTES;
-                    case EscfColumnKind.STRING, EscfColumnKind.BINARY, EscfColumnKind.UNION -> 1;
+                    case EscfColumnKind.FLOAT, EscfColumnKind.STRING, EscfColumnKind.BINARY, EscfColumnKind.UNION -> 1;
                     default -> throw new AssertionError("no payload in " + EscfColumnKind.name(data.kind()) + " columns");
                 }),
                 inSmallPages(data.child()),

@@ -698,6 +698,13 @@ public class CompressionDelegatingFormatReaderTests extends ESTestCase {
         assertSame(delegating, delegating.withBlockFactory(blockFactory));
     }
 
+    public void testWithExpansionIsRefusedWhenTheInnerReaderRefuses() {
+        FormatReader gz = new CompressionDelegatingFormatReader(new CsvFormatReader(blockFactory), new GzipDecompressionCodec());
+        DatasetField items = DatasetField.list("items", true, DatasetField.struct("e", true, Map.of()));
+        UnsupportedOperationException e = expectThrows(UnsupportedOperationException.class, () -> gz.withExpansion(List.of(items)));
+        assertThat(e.getMessage(), Matchers.containsString("[items]"));
+    }
+
     public void testSchemaSampleSizeIsForwardedByTheWrapper() {
         FormatReader configured = new CsvFormatReader(blockFactory).withConfig(Map.of("schema_sample_size", 800));
         FormatReader compressed = new CompressionDelegatingFormatReader(configured, new GzipDecompressionCodec());
@@ -946,7 +953,7 @@ public class CompressionDelegatingFormatReaderTests extends ESTestCase {
         }
         assertEquals(
             "the compression wrapper must forward every SPI wither and re-wrap the result; an unforwarded one is "
-                + "silent — the inner reader is never configured and warmth disappears for compressed files only",
+                + "not configured for compressed files only, mostly without an error",
             List.of(),
             unforwarded
         );

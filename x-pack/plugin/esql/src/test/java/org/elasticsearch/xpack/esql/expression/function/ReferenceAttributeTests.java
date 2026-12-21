@@ -141,7 +141,7 @@ public class ReferenceAttributeTests extends AbstractNamedExpressionSerializatio
     /** The column of an index's nested parent is written the same way, so a peer reads a reference without the field. */
     public void testIndexNestedAttributeIsWrittenAsReferenceAttribute() throws IOException {
         NestedEsField field = new NestedEsField(
-            new EsField("items", DataType.UNSUPPORTED, Map.of(), false, EsField.TimeSeriesFieldType.NONE),
+            new EsField("items", DataType.NESTED, Map.of(), false, EsField.TimeSeriesFieldType.NONE),
             Map.of("qty", new EsField("qty", DataType.LONG, Map.of(), true, EsField.TimeSeriesFieldType.NONE))
         );
         NameId id = new NameId();

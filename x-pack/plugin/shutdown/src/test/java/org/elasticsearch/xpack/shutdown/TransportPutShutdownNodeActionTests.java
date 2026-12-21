@@ -13,6 +13,9 @@ import org.elasticsearch.action.support.ActionFilters;
 import org.elasticsearch.cluster.ClusterState;
 import org.elasticsearch.cluster.ClusterStateTaskExecutor;
 import org.elasticsearch.cluster.ClusterStateTaskExecutor.TaskContext;
+import org.elasticsearch.cluster.metadata.Metadata;
+import org.elasticsearch.cluster.metadata.NodesShutdownMetadata;
+import org.elasticsearch.cluster.metadata.SingleNodeShutdownMetadata;
 import org.elasticsearch.cluster.metadata.SingleNodeShutdownMetadata.Type;
 import org.elasticsearch.cluster.node.DiscoveryNode;
 import org.elasticsearch.cluster.node.DiscoveryNodes;
@@ -38,6 +41,8 @@ import java.util.Set;
 
 import static org.elasticsearch.core.Strings.format;
 import static org.hamcrest.Matchers.containsString;
+import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.not;
 import static org.hamcrest.Matchers.notNullValue;
 import static org.hamcrest.Matchers.nullValue;
 import static org.hamcrest.Matchers.sameInstance;
@@ -176,5 +181,183 @@ public class TransportPutShutdownNodeActionTests extends ESTestCase {
                 .getMessage(),
             containsString("grace period is required for SIGTERM shutdowns")
         );
+    }
+
+    public void testSigtermNoopWhenGracePeriodMatches() throws Exception {
+        final String nodeId = "node1";
+        final String nodeName = "node-name-1";
+        final String nodeEphemeralId = "eph-node-1";
+        final TimeValue gracePeriod = TimeValue.timeValueMinutes(5);
+
+        final ClusterState initialState = clusterStateWithNode(nodeId, nodeName, nodeEphemeralId);
+        final PutShutdownNodeAction.Request request = sigtermRequest(nodeId, gracePeriod);
+        final PutShutdownNodeExecutor taskExecutor = getTaskExecutor();
+
+        clearTaskQueueInvocations();
+        ClusterState stableState = submitAndExecuteTask(initialState, request, taskExecutor);
+
+        clearTaskQueueInvocations();
+        action.masterOperation(null, request, stableState, ActionListener.noop());
+        verifyNoInteractions(taskQueue);
+    }
+
+    public void testSigtermGracePeriodUpdateIsNotNoopAndUpdatesGracePeriod() throws Exception {
+        final String nodeId = "node1";
+        final String nodeName = "node-name-1";
+        final String nodeEphemeralId = "eph-node-1";
+        final TimeValue initialGracePeriod = TimeValue.timeValueMinutes(5);
+        final TimeValue updatedGracePeriod = TimeValue.timeValueMinutes(7);
+
+        final ClusterState initialState = clusterStateWithNode(nodeId, nodeName, nodeEphemeralId);
+        final PutShutdownNodeExecutor taskExecutor = getTaskExecutor();
+
+        clearTaskQueueInvocations();
+        ClusterState stableState = submitAndExecuteTask(initialState, sigtermRequest(nodeId, initialGracePeriod), taskExecutor);
+
+        clearTaskQueueInvocations();
+        ClusterState updatedState = submitAndExecuteTask(stableState, sigtermRequest(nodeId, updatedGracePeriod), taskExecutor);
+
+        assertThat(updatedState.metadata().nodeShutdowns().get(nodeId).getGracePeriod(), equalTo(updatedGracePeriod));
+    }
+
+    public void testSigtermGracePeriodUpdateKeepsStartedAtMillisWhenEphemeralIdMatches() throws Exception {
+        final String nodeId = "node1";
+        final String nodeName = "node-name-1";
+        final String nodeEphemeralId = "eph-node-1";
+        final long startedAtMillis = randomLongBetween(10_000, 50_000);
+        final TimeValue existingGracePeriod = TimeValue.timeValueMinutes(5);
+        final TimeValue updatedGracePeriod = TimeValue.timeValueMinutes(6);
+
+        final SingleNodeShutdownMetadata existingRecord = sigtermShutdownMetadata(
+            nodeId,
+            nodeEphemeralId,
+            startedAtMillis,
+            existingGracePeriod
+        );
+        final ClusterState initialState = clusterStateWithNodeAndShutdown(nodeId, nodeName, nodeEphemeralId, existingRecord);
+        final PutShutdownNodeExecutor taskExecutor = getTaskExecutor();
+
+        clearTaskQueueInvocations();
+        ClusterState updatedState = submitAndExecuteTask(initialState, sigtermRequest(nodeId, updatedGracePeriod), taskExecutor);
+
+        assertThat(updatedState.metadata().nodeShutdowns().get(nodeId).getStartedAtMillis(), equalTo(startedAtMillis));
+    }
+
+    public void testSigtermGracePeriodUpdateResetsStartedAtMillisWhenEphemeralIdChanges() throws Exception {
+        final String nodeId = "node1";
+        final String nodeName = "node-name-1";
+        final String existingNodeEphemeralId = "eph-node-1";
+        final String currentNodeEphemeralId = "eph-node-2";
+        final long startedAtMillis = randomLongBetween(10_000, 50_000);
+        final TimeValue existingGracePeriod = TimeValue.timeValueMinutes(5);
+        final TimeValue updatedGracePeriod = TimeValue.timeValueMinutes(6);
+
+        final SingleNodeShutdownMetadata existingRecord = sigtermShutdownMetadata(
+            nodeId,
+            existingNodeEphemeralId,
+            startedAtMillis,
+            existingGracePeriod
+        );
+        final ClusterState initialState = clusterStateWithNodeAndShutdown(nodeId, nodeName, currentNodeEphemeralId, existingRecord);
+        final PutShutdownNodeExecutor taskExecutor = getTaskExecutor();
+
+        clearTaskQueueInvocations();
+        ClusterState updatedState = submitAndExecuteTask(initialState, sigtermRequest(nodeId, updatedGracePeriod), taskExecutor);
+
+        assertThat(updatedState.metadata().nodeShutdowns().get(nodeId).getStartedAtMillis(), not(equalTo(startedAtMillis)));
+    }
+
+    public void testSigtermGracePeriodUpdateResetsStartedAtMillisWhenExistingRecordTypeIsNotSigterm() throws Exception {
+        final String nodeId = "node1";
+        final String nodeName = "node-name-1";
+        final String nodeEphemeralId = "eph-node-1";
+        final long startedAtMillis = randomLongBetween(10_000, 50_000);
+        final TimeValue updatedGracePeriod = TimeValue.timeValueMinutes(6);
+
+        final SingleNodeShutdownMetadata existingRecord = SingleNodeShutdownMetadata.builder()
+            .setNodeId(nodeId)
+            .setNodeEphemeralId(nodeEphemeralId)
+            .setType(Type.REMOVE)
+            .setReason("sunsetting")
+            .setStartedAtMillis(startedAtMillis)
+            .setNodeSeen(true)
+            .build();
+        final ClusterState initialState = clusterStateWithNodeAndShutdown(nodeId, nodeName, nodeEphemeralId, existingRecord);
+        final PutShutdownNodeExecutor taskExecutor = getTaskExecutor();
+
+        clearTaskQueueInvocations();
+        ClusterState updatedState = submitAndExecuteTask(initialState, sigtermRequest(nodeId, updatedGracePeriod), taskExecutor);
+
+        assertThat(updatedState.metadata().nodeShutdowns().get(nodeId).getStartedAtMillis(), not(equalTo(startedAtMillis)));
+    }
+
+    private PutShutdownNodeExecutor getTaskExecutor() {
+        var taskExecutor = ArgumentCaptor.forClass(PutShutdownNodeExecutor.class);
+        verify(clusterService).createTaskQueue(any(), any(), taskExecutor.capture());
+        return taskExecutor.getValue();
+    }
+
+    private ClusterState submitAndExecuteTask(
+        ClusterState initialState,
+        PutShutdownNodeAction.Request request,
+        PutShutdownNodeExecutor taskExecutor
+    ) throws Exception {
+        action.masterOperation(null, request, initialState, ActionListener.noop());
+        var updateTask = ArgumentCaptor.forClass(PutShutdownNodeTask.class);
+        verify(taskQueue).submitTask(any(), updateTask.capture(), any());
+        when(taskContext.getTask()).thenReturn(updateTask.getValue());
+        return taskExecutor.execute(new ClusterStateTaskExecutor.BatchExecutionContext<>(initialState, List.of(taskContext), () -> null));
+    }
+
+    private PutShutdownNodeAction.Request sigtermRequest(String nodeId, TimeValue gracePeriod) {
+        return new PutShutdownNodeAction.Request(
+            TEST_REQUEST_TIMEOUT,
+            TEST_REQUEST_TIMEOUT,
+            nodeId,
+            Type.SIGTERM,
+            "sunsetting",
+            null,
+            null,
+            gracePeriod
+        );
+    }
+
+    private ClusterState clusterStateWithNode(String nodeId, String nodeName, String nodeEphemeralId) {
+        return ClusterState.builder(ClusterState.EMPTY_STATE)
+            .nodes(DiscoveryNodes.builder().add(discoveryNode(nodeName, nodeId, nodeEphemeralId)).build())
+            .build();
+    }
+
+    private ClusterState clusterStateWithNodeAndShutdown(
+        String nodeId,
+        String nodeName,
+        String nodeEphemeralId,
+        SingleNodeShutdownMetadata existingRecord
+    ) {
+        final Metadata metadata = Metadata.builder()
+            .putCustom(NodesShutdownMetadata.TYPE, new NodesShutdownMetadata(Map.of(nodeId, existingRecord)))
+            .build();
+        return ClusterState.builder(clusterStateWithNode(nodeId, nodeName, nodeEphemeralId)).metadata(metadata).build();
+    }
+
+    private SingleNodeShutdownMetadata sigtermShutdownMetadata(
+        String nodeId,
+        String nodeEphemeralId,
+        long startedAtMillis,
+        TimeValue gracePeriod
+    ) {
+        return SingleNodeShutdownMetadata.builder()
+            .setNodeId(nodeId)
+            .setNodeEphemeralId(nodeEphemeralId)
+            .setType(Type.SIGTERM)
+            .setReason("sunsetting")
+            .setStartedAtMillis(startedAtMillis)
+            .setNodeSeen(true)
+            .setGracePeriod(gracePeriod)
+            .build();
+    }
+
+    private DiscoveryNode discoveryNode(String nodeName, String nodeId, String nodeEphemeralId) {
+        return new DiscoveryNode(nodeName, nodeId, nodeEphemeralId, "host", "host-address", null, Map.of(), Set.of(), null);
     }
 }

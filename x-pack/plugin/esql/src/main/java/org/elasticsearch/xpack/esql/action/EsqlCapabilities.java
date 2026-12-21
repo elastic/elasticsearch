@@ -1483,6 +1483,12 @@ public class EsqlCapabilities {
         EXEMPLARS_SETTING_RELEASE,
 
         /**
+         * An exemplars query returns the document of an exemplar in the {@code exemplar_source} column, and no longer in
+         * {@code _source}.
+         */
+        EXEMPLARS_EXEMPLAR_SOURCE_COLUMN,
+
+        /**
          * Are the {@code documents_found} and {@code values_loaded} fields available
          * in the response and profile?
          */
@@ -4709,6 +4715,14 @@ public class EsqlCapabilities {
         FILLNULL_REPORTS_UNSUPPORTED_COLUMNS(FILLNULL.isEnabled()),
 
         /**
+         * {@code FILLNULL DEFAULT} only advises "provide an explicit value" for a column a value could still fill ({@code datetime},
+         * {@code date_nanos}, {@code ip}, {@code version}). A column no value can fill - an unsupported or {@code null}-typed column,
+         * a spatial type, a range, a histogram, a counter or {@code aggregate_metric_double} - is reported in a separate warning
+         * without that advice. See <a href="https://github.com/elastic/elasticsearch/issues/170261">#170261</a>.
+         */
+        FILLNULL_DEFAULT_ADVICE_ONLY_WHEN_FILLABLE(FILLNULL.isEnabled()),
+
+        /**
          * {@link org.elasticsearch.xpack.esql.session.IndexResolver} applies {@code -nested} on the
          * field-caps request, so the coordinator never plans nested subfields. Shard extraction
          * and {@code SearchContextStats} treat those fields as absent (constant nulls) instead of
@@ -5493,11 +5507,30 @@ public class EsqlCapabilities {
         FIX_SCORE_FILTER_PUSHDOWN,
 
         /**
+         * CHANGE_POINT uses the input grouping column even when an output alias shadows it.
+         * See <a href="https://github.com/elastic/elasticsearch/issues/148617">#148617</a>.
+         */
+        FIX_CHANGE_POINT_GROUPING_SHADOW,
+
+        /**
          * {@code FROM} over an index whose mapping has no fields no longer fails on the data node with
          * "optimized incorrectly due to missing references [{@code <no-fields>}]".
          * See https://github.com/elastic/elasticsearch/issues/111545.
          */
         NO_FIELDS_ON_DATA_NODE,
+
+        /**
+         * A scored {@code AND} adds the score of its searches only for the rows where it is true, so a false or null
+         * {@code AND} no longer adds a score to a row that an enclosing {@code OR} keeps through its other side.
+         */
+        FIX_SCORE_AND_OR_FALSE_SIDE,
+
+        /**
+         * The {@code <no-fields>} placeholder column is dropped from the result when the query produces other columns,
+         * e.g. {@code FROM <index without fields> | EVAL k = 1}.
+         * See https://github.com/elastic/elasticsearch/pull/162662.
+         */
+        DROP_NO_FIELDS_WITH_OTHER_COLUMNS,
 
         // Last capability should still have a comma for fewer merge conflicts when adding new ones :)
         // This comment prevents the semicolon from being on the previous capability when Spotless formats the file.

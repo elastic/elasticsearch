@@ -356,6 +356,7 @@ import org.elasticsearch.xpack.security.authz.AuthorizationService;
 import org.elasticsearch.xpack.security.authz.DlsFlsRequestCacheDifferentiator;
 import org.elasticsearch.xpack.security.authz.FileRoleValidator;
 import org.elasticsearch.xpack.security.authz.ReservedRoleNameChecker;
+import org.elasticsearch.xpack.security.authz.RestoreSecurityFeatureStateAuthorizer;
 import org.elasticsearch.xpack.security.authz.SecuritySearchOperationListener;
 import org.elasticsearch.xpack.security.authz.accesscontrol.OptOutQueryCache;
 import org.elasticsearch.xpack.security.authz.interceptor.BulkShardRequestInterceptor;
@@ -665,6 +666,7 @@ public class Security extends Plugin
     private final SetOnce<ReservedRoleMappingAction> reservedRoleMappingAction = new SetOnce<>();
     private final SetOnce<Realms> realms = new SetOnce<>();
     private final SetOnce<Client> client = new SetOnce<>();
+    private final SetOnce<RestoreSecurityFeatureStateAuthorizer> restoreSecurityFeatureStateAuthorizer = new SetOnce<>();
     private final SetOnce<List<ReloadableSecurityComponent>> reloadableComponents = new SetOnce<>();
     private final SetOnce<AuthorizationDenialMessages> authorizationDenialMessages = new SetOnce<>();
     private final SetOnce<ReservedRoleNameChecker.Factory> reservedRoleNameCheckerFactory = new SetOnce<>();
@@ -1291,6 +1293,7 @@ public class Security extends Plugin
         components.add(reservedRolesStore); // used by roles actions
         components.add(allRolesStore); // for SecurityInfoTransportAction and clear roles cache
         components.add(authzService);
+        restoreSecurityFeatureStateAuthorizer.set(new RestoreSecurityFeatureStateAuthorizer(settings, client, securityContext.get()));
         components.add(new PluginComponentBinding<>(AuthorizedProjectsResolver.class, authorizedProjectsResolver));
 
         final SecondaryAuthenticator secondaryAuthenticator = new SecondaryAuthenticator(
@@ -1800,6 +1803,7 @@ public class Security extends Plugin
         settingsList.add(NativePrivilegeStore.CACHE_MAX_APPLICATIONS_SETTING);
         settingsList.add(NativePrivilegeStore.CACHE_TTL_SETTING);
         settingsList.add(OPERATOR_PRIVILEGES_ENABLED);
+        settingsList.add(RestoreSecurityFeatureStateAuthorizer.REQUIRE_MANAGE_SECURITY_SETTING);
         settingsList.add(CachingServiceAccountTokenStore.CACHE_TTL_SETTING);
         settingsList.add(CachingServiceAccountTokenStore.CACHE_HASH_ALGO_SETTING);
         settingsList.add(CachingServiceAccountTokenStore.CACHE_MAX_TOKENS_SETTING);
@@ -2801,6 +2805,15 @@ public class Security extends Plugin
     @Override
     public String getFeatureDescription() {
         return "Manages configuration for Security features, such as users and roles";
+    }
+
+    @Override
+    public void authorizeFeatureStateRestore(ActionListener<Void> listener) {
+        if (enabled == false) {
+            listener.onResponse(null);
+            return;
+        }
+        restoreSecurityFeatureStateAuthorizer.get().authorize(listener);
     }
 
     @Override

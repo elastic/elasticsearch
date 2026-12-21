@@ -1134,7 +1134,8 @@ public class SnapshotResiliencyTestHelper {
                         threadPool,
                         restoreService,
                         actionFilters,
-                        projectResolver
+                        projectResolver,
+                        EmptySystemIndices.INSTANCE
                     )
                 );
                 actions.put(

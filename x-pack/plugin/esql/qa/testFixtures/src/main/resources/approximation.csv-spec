@@ -1844,9 +1844,14 @@ request_stored: skip
 SET approximation={"rows":10000}\;
 FROM many_numbers
 | FORK (STATS count=COUNT()) (DESCRIBE | KEEP name)
-| LIMIT 0
+| SORT _fork, name
 ;
 warning:line 2:1: approximation not supported: query must have [STATS] with aggregation function(s) that can be approximated
 
-count:long | _fork:keyword | name:keyword | _approximation_confidence_interval(count):long | _approximation_certified(count):boolean
+count:long | _fork:keyword | name:keyword  | _approximation_confidence_interval(count):long | _approximation_certified(count):boolean
+245350     | fork1         | null          | [245350, 245350]                               | true
+null       | fork2         | @timestamp    | null                                           | null
+null       | fork2         | mv            | null                                           | null
+null       | fork2         | sv            | null                                           | null
+null       | fork2         | sv_and_one_mv | null                                           | null
 ;

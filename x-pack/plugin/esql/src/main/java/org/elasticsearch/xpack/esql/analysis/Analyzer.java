@@ -462,7 +462,8 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
      * that ends with {@code DESCRIBE} becomes the number of rows of its table, see {@link AddImplicitLimit}.
      */
     private LogicalPlan replaceDescribe(LogicalPlan plan) {
-        Describe bounding = plan instanceof Limit limit ? boundingDescribe(limit.child()) : null;
+        Describe bounding = boundingDescribe(plan);
+        assert bounding == null || plan instanceof Limit : "a query that ends with DESCRIBE has an implicit limit";
         Holder<Integer> rows = new Holder<>();
         LogicalPlan replaced = plan.transformUp(Describe.class, describe -> {
             if (describe.descriptions() == null) {

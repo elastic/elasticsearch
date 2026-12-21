@@ -216,8 +216,7 @@ public abstract class IntervalsSourceProvider implements NamedWriteable, ToXCont
     }
 
     /**
-     * Returns the intervals of the wrapped source unchanged, including their width that gaps are computed from, but
-     * is not expanded by Lucene.
+     * Wraps a source and overrides pullUpDisjunctions so that it is always seen as a single disjunct.
      */
     private static class UnexpandedIntervalsSource extends IntervalsSource {
         private final IntervalsSource in;

@@ -520,11 +520,6 @@ tests:
 - class: org.elasticsearch.index.mapper.coveringarray.BatchPathParityCoveringArrayTests
   method: "testBatchPathParitySingle {*type=long,*index.binary_numeric_doc_values=true*}"
   issue: ""
-- class: org.elasticsearch.xpack.slm.SnapshotLifecycleRestIT
-  tasks:
-  - :x-pack:plugin:slm:javaRestTest
-  method: testPolicyFailure
-  issue: https://github.com/elastic/elasticsearch/issues/170273
 - class: org.elasticsearch.xpack.oteldata.otlp.OTLPMetricsEscfComparisonRestIT
   tasks:
   - :x-pack:plugin:otel-data:javaRestTest
@@ -550,11 +545,6 @@ tests:
   - :qa:smoke-test-multinode:yamlRestTest
   method: test {yaml=mapping/80_columnar_unmapped_fields/the sink absorbs nothing without dynamic flattened}
   issue: https://github.com/elastic/elasticsearch/issues/170644
-- class: org.elasticsearch.xpack.slm.SnapshotLifecycleRestIT
-  tasks:
-  - :x-pack:plugin:slm:javaRestTest
-  method: testStartStopStatus
-  issue: https://github.com/elastic/elasticsearch/issues/170740
 - class: org.elasticsearch.xpack.searchablesnapshots.heappressure.PartiallyMountedRequestCacheHitHeapPressureIT
   tasks:
   - :x-pack:plugin:searchable-snapshots:heapPressureTest

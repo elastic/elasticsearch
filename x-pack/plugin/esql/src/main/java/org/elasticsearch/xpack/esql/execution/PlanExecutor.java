@@ -436,15 +436,6 @@ public class PlanExecutor {
         return ActionListener.releaseBefore(reservation, listener);
     }
 
-    private void recordQuery(
-        EsqlQueryRequest request,
-        PlanTelemetry planTelemetry,
-        EsqlExecutionInfo executionInfo,
-        QueryMetricsListener.Outcome outcome
-    ) {
-        planTelemetryManager.recordQuery(planTelemetry, request.requestedTimeRange(), outcome, executionInfo.tookOrElapsed());
-    }
-
     private void onQuerySuccess(
         EsqlQueryRequest request,
         ActionListener<Versioned<Result>> listener,
@@ -457,7 +448,6 @@ public class PlanExecutor {
     ) {
         metrics.incSourceCommandSucceeded(planTelemetry.sourceCommand());
         planTelemetryManager.publish(planTelemetry, true);
-        recordQuery(request, planTelemetry, executionInfo, QueryMetricsListener.Outcome.SUCCESS);
         boolean partial = result != null && result.inner().completionInfo().partial();
         recordExternalSourceQuery(
             dataSourceModule.externalSourceMetrics(),
@@ -497,7 +487,6 @@ public class PlanExecutor {
         metrics.incDirectClientFailed(restOrigin, request.directClient());
         metrics.incSourceCommandFailed(planTelemetry.sourceCommand());
         planTelemetryManager.publish(planTelemetry, false);
-        recordQuery(request, planTelemetry, executionInfo, outcomeOf(ex));
         recordExternalSourceQuery(
             dataSourceModule.externalSourceMetrics(),
             queryLabels(client, planTelemetry),
@@ -601,6 +590,10 @@ public class PlanExecutor {
 
     public IndexResolver indexResolver() {
         return indexResolver;
+    }
+
+    public PlanTelemetryManager planTelemetryManager() {
+        return planTelemetryManager;
     }
 
     public Metrics metrics() {

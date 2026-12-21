@@ -244,7 +244,6 @@ public class SearchResponseCountTelemetryTests extends ESSingleNodeTestCase {
     }
 
     public void testAdditionalSearchAttributes() {
-        // target index attribute contains the system index name
         createIndex(".kibana");
         {
             SearchResponse searchResponse = client().prepareSearch(".kibana").setQuery(simpleQueryStringQuery("foo")).get();
@@ -254,16 +253,8 @@ public class SearchResponseCountTelemetryTests extends ESSingleNodeTestCase {
             } finally {
                 searchResponse.decRef();
             }
-            List<Measurement> measurements = getTestTelemetryPlugin().getLongCounterMeasurement(RESPONSE_COUNT_TOTAL_COUNTER_NAME);
-            assertEquals(1, measurements.size());
-            Measurement measurement = measurements.getFirst();
-            assertEquals(1, measurement.getLong());
-            Map<String, Object> attributes = measurement.attributes();
-            assertEquals(4, attributes.size());
-            assertEquals(".kibana", attributes.get("target"));
-            assertEquals("hits_only", attributes.get("query_type"));
-            assertEquals("_score", attributes.get("sort"));
-            assertEquals("success", attributes.get(RESPONSE_COUNT_TOTAL_STATUS_ATTRIBUTE_NAME));
+            // searches of system indices are not recorded
+            assertEquals(List.of(), getTestTelemetryPlugin().getLongCounterMeasurement(RESPONSE_COUNT_TOTAL_COUNTER_NAME));
         }
         // target index attribute should be "user"
         createIndex("custom-index");
@@ -276,7 +267,7 @@ public class SearchResponseCountTelemetryTests extends ESSingleNodeTestCase {
                 searchResponse.decRef();
             }
             List<Measurement> measurements = getTestTelemetryPlugin().getLongCounterMeasurement(RESPONSE_COUNT_TOTAL_COUNTER_NAME);
-            assertEquals(2, measurements.size());
+            assertEquals(1, measurements.size());
             Measurement measurement = measurements.getLast();
             Map<String, Object> attributes = measurement.attributes();
             assertEquals(4, attributes.size());

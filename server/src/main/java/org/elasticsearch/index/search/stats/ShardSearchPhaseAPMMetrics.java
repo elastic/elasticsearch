@@ -58,7 +58,13 @@ public final class ShardSearchPhaseAPMMetrics implements SearchOperationListener
 
     @Override
     public void onCanMatchPhase(Map<String, Object> searchRequestAttributes, long tookInNanos) {
-        canMatchPhaseMetric.record(TimeUnit.NANOSECONDS.toMillis(tookInNanos), searchRequestAttributes);
+        if (SearchRequestAttributesExtractor.isSystemTarget(searchRequestAttributes)) {
+            return;
+        }
+        canMatchPhaseMetric.record(
+            TimeUnit.NANOSECONDS.toMillis(tookInNanos),
+            SearchRequestAttributesExtractor.SHARD_ATTRIBUTES.check(searchRequestAttributes)
+        );
     }
 
     @Override
@@ -93,6 +99,12 @@ public final class ShardSearchPhaseAPMMetrics implements SearchOperationListener
             timeRangeFilterFromMillis,
             request.nowInMillis()
         );
-        histogramMetric.record(TimeUnit.NANOSECONDS.toMillis(tookInNanos), attributes);
+        if (SearchRequestAttributesExtractor.isSystemTarget(attributes)) {
+            return;
+        }
+        histogramMetric.record(
+            TimeUnit.NANOSECONDS.toMillis(tookInNanos),
+            SearchRequestAttributesExtractor.SHARD_ATTRIBUTES.check(attributes)
+        );
     }
 }

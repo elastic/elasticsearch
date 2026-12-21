@@ -60,6 +60,14 @@ public abstract class QueryCaptureContext {
         return error == null;
     }
 
+    /**
+     * Why the query failed, or {@code null} if it did not.
+     */
+    @Nullable
+    public Exception getError() {
+        return error;
+    }
+
     public boolean isTimedOut() {
         return false;
     }

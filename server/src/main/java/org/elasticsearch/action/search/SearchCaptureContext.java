@@ -91,6 +91,14 @@ public class SearchCaptureContext extends QueryCaptureContext {
     }
 
     /**
+     * The task of the search, or {@code null} if it does not run as a {@link SearchTask}.
+     */
+    @Nullable
+    SearchTask searchTask() {
+        return getTask() instanceof SearchTask searchTask ? searchTask : null;
+    }
+
+    /**
      * The source after coordinator rewrite, including inference results held by semantic query builders and vectors computed
      * from query vector builders. If rewriting changed nothing it is the same object as {@link #getRequestSource()}.
      * Consumers must treat the source as read-only.
@@ -173,7 +181,7 @@ public class SearchCaptureContext extends QueryCaptureContext {
         return directoryMetrics().metrics(SearchMemoryMetrics.NAME) instanceof SearchMemoryMetrics metrics ? metrics : null;
     }
 
-    private DirectoryMetrics directoryMetrics() {
+    DirectoryMetrics directoryMetrics() {
         return response == null ? failedDirectoryMetrics : response.getDirectoryMetrics();
     }
 

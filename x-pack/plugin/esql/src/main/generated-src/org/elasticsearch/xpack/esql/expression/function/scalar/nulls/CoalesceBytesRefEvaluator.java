@@ -15,13 +15,11 @@ import org.elasticsearch.compute.data.BytesRefBlock;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.expression.ExpressionEvaluator;
 import org.elasticsearch.compute.operator.DriverContext;
-import org.elasticsearch.core.Releasable;
 import org.elasticsearch.core.Releasables;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.evaluator.mapper.EvaluatorMapper;
 
 import java.util.List;
-import java.util.stream.IntStream;
 // end generated imports
 
 /**
@@ -59,7 +57,8 @@ abstract sealed class CoalesceBytesRefEvaluator implements ExpressionEvaluator p
                 return new CoalesceBytesRefLazyEvaluator(
                     // comment to make spotless happy about line breaks
                     context,
-                    childEvaluators.stream().map(x -> x.get(context)).toList()
+                    childEvaluators.stream().map(x -> x.get(context)).toList(),
+                    childEvaluators.stream().map(ExpressionEvaluator.Factory::eagerEvalSafeInLazy).toList()
                 );
             }
 
@@ -96,8 +95,8 @@ abstract sealed class CoalesceBytesRefEvaluator implements ExpressionEvaluator p
      *     <li>If the {@linkplain Block} is only nulls we skip it and try the next evaluator.</li>
      *     <li>If this is the last evaluator we just return it. COALESCE done.</li>
      *     <li>
-     *         Otherwise, the {@linkplain Block} has mixed nulls and non-nulls so we drop
-     *         into a per position evaluator.
+     *         Otherwise, the {@linkplain Block} has mixed nulls and non-nulls so we merge
+     *         it with the remaining evaluators position by position.
      *     </li>
      * </ul>
      */
@@ -119,8 +118,7 @@ abstract sealed class CoalesceBytesRefEvaluator implements ExpressionEvaluator p
     }
 
     /**
-     * Evaluate each position of the incoming {@link Page} for COALESCE
-     * independently. Our attempt to evaluate entire blocks has yielded
+     * Pick each position's value independently. Our attempt to evaluate entire blocks has yielded
      * a block that contains some nulls and some non-nulls and we have
      * to fill in the nulls with the results of calling the remaining
      * evaluators.
@@ -201,56 +199,81 @@ abstract sealed class CoalesceBytesRefEvaluator implements ExpressionEvaluator p
     }
 
     /**
-     * Evaluates {@code COALESCE} lazily per position if entire-block evaluation fails.
-     * For each position we either:
-     * <ul>
-     *     <li>Take the non-null values from the {@code lastFullBlock}</li>
-     *     <li>
-     *         Evaluator the remaining evaluators one at a time, keeping
-     *         the first non-null value.
-     *     </li>
-     * </ul>
+     * Evaluates {@code COALESCE} lazily if entire-block evaluation fails. Each remaining
+     * evaluator runs once, on the positions that are still null, and the page is filtered
+     * once for it rather than once per position. Evaluators that are
+     * {@link Factory#eagerEvalSafeInLazy safe} to evaluate eagerly, like field loads and
+     * literals, run on the whole page and need no filtering.
      */
     static final class CoalesceBytesRefLazyEvaluator extends CoalesceBytesRefEvaluator {
-        CoalesceBytesRefLazyEvaluator(DriverContext driverContext, List<ExpressionEvaluator> evaluators) {
+        private final List<Boolean> eagerEvalSafe;
+
+        CoalesceBytesRefLazyEvaluator(DriverContext driverContext, List<ExpressionEvaluator> evaluators, List<Boolean> eagerEvalSafe) {
             super(driverContext, evaluators);
+            this.eagerEvalSafe = eagerEvalSafe;
         }
 
         @Override
         protected BytesRefBlock perPosition(Page page, BytesRefBlock lastFullBlock, int firstToEvaluate) {
             BytesRef scratch = new BytesRef();
             int positionCount = page.getPositionCount();
-            try (
-                BytesRefBlock.Builder result = driverContext.blockFactory() //
-                    .newBytesRefBlockBuilder(positionCount)
-            ) {
-                position: for (int p = 0; p < positionCount; p++) {
-                    if (lastFullBlock.isNull(p) == false) {
-                        result.copyFrom(lastFullBlock, p, p + 1);
-                        continue;
-                    }
-                    int[] positions = new int[] { p };
-                    Page limited = new Page(
-                        1,
-                        IntStream.range(0, page.getBlockCount())
-                            .mapToObj(b -> page.getBlock(b).filter(false, positions))
-                            .toArray(Block[]::new)
-                    );
-                    try (Releasable ignored = limited::releaseBlocks) {
-                        for (int e = firstToEvaluate; e < evaluators.size(); e++) {
-                            try (BytesRefBlock block = (BytesRefBlock) evaluators.get(e).eval(limited)) {
-                                if (false == block.isNull(0)) {
-                                    result.copyFrom(block, 0, scratch);
-                                    continue position;
-                                }
-                            }
-                        }
-                        result.appendNull();
+            BytesRefBlock[] blocks = new BytesRefBlock[evaluators.size() - firstToEvaluate + 1];
+            try {
+                blocks[0] = lastFullBlock;
+                // Position p's value is at valuePosition[p] of blocks[valueBlock[p]], and it's null if valueBlock[p] is -1.
+                int[] valueBlock = new int[positionCount];
+                int[] valuePosition = new int[positionCount];
+                int[] remaining = new int[positionCount];
+                int remainingCount = 0;
+                for (int p = 0; p < positionCount; p++) {
+                    if (lastFullBlock.isNull(p)) {
+                        valueBlock[p] = -1;
+                        remaining[remainingCount++] = p;
+                    } else {
+                        valuePosition[p] = p;
                     }
                 }
-                return result.build();
+                for (int b = 1; b < blocks.length && remainingCount > 0; b++) {
+                    int e = firstToEvaluate + b - 1;
+                    boolean fullPage = eagerEvalSafe.get(e);
+                    if (fullPage) {
+                        blocks[b] = (BytesRefBlock) evaluators.get(e).eval(page);
+                    } else {
+                        Page remainingPage = page.filter(false, remaining, 0, remainingCount);
+                        try {
+                            blocks[b] = (BytesRefBlock) evaluators.get(e).eval(remainingPage);
+                        } finally {
+                            remainingPage.releaseBlocks();
+                        }
+                    }
+                    int stillNull = 0;
+                    for (int i = 0; i < remainingCount; i++) {
+                        int p = remaining[i];
+                        int position = fullPage ? p : i;
+                        if (blocks[b].isNull(position)) {
+                            remaining[stillNull++] = p;
+                        } else {
+                            valueBlock[p] = b;
+                            valuePosition[p] = position;
+                        }
+                    }
+                    remainingCount = stillNull;
+                }
+                try (
+                    BytesRefBlock.Builder result = driverContext.blockFactory() //
+                        .newBytesRefBlockBuilder(positionCount)
+                ) {
+                    for (int p = 0; p < positionCount; p++) {
+                        if (valueBlock[p] < 0) {
+                            result.appendNull();
+                        } else {
+                            result.copyFrom(blocks[valueBlock[p]], valuePosition[p], scratch);
+                        }
+                    }
+                    return result.build();
+                }
             } finally {
-                lastFullBlock.close();
+                Releasables.close(blocks);
             }
         }
     }

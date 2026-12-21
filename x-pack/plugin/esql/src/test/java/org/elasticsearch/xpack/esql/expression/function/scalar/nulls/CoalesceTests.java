@@ -16,6 +16,7 @@ import org.elasticsearch.compute.data.Block;
 import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.BlockUtils;
 import org.elasticsearch.compute.data.DoubleRangeBlockBuilder;
+import org.elasticsearch.compute.data.LongBlock;
 import org.elasticsearch.compute.data.LongRangeBlockBuilder;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.data.TDigestHolder;
@@ -49,6 +50,7 @@ import org.elasticsearch.xpack.esql.type.EsqlDataTypeConverter;
 
 import java.time.ZonedDateTime;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.function.Supplier;
@@ -397,6 +399,113 @@ public class CoalesceTests extends AbstractScalarFunctionTestCase {
             Block block = eval.eval(row(testCase.getDataValues()))
         ) {
             assertThat(toJavaObject(block, 0), testCase.getMatcher());
+        }
+    }
+
+    /**
+     * Over many rows, a child that isn't safe to evaluate eagerly must only see the rows every earlier child left null,
+     * while a safe one is run on the whole page.
+     */
+    public void testLaterChildrenOnlySeeStillNullRows() {
+        List<Expression> fields = new ArrayList<>();
+        Layout.Builder builder = new Layout.Builder();
+        for (int i = 0; i < 4; i++) {
+            EsField esField = new EsField("f" + i, DataType.LONG, Map.of(), true, EsField.TimeSeriesFieldType.NONE);
+            fields.add(new FieldAttribute(Source.EMPTY, "f" + i, esField));
+        }
+        Coalesce exp = build(Source.EMPTY, fields);
+        buildLayout(builder, exp);
+        Layout layout = builder.build();
+
+        int positions = between(1, 500);
+        List<Boolean> safe = new ArrayList<>(List.of(false, randomBoolean(), randomBoolean(), randomBoolean()));
+        Collections.shuffle(safe, random());
+        EvaluatorMapper.ToEvaluator toEvaluator = new EvaluatorMapper.ToEvaluator() {
+            @Override
+            public ExpressionEvaluator.Factory apply(Expression expression) {
+                int child = fields.indexOf(expression);
+                ExpressionEvaluator.Factory field = EvalMapper.toEvaluator(FoldContext.small(), expression, layout);
+                return new ExpressionEvaluator.Factory() {
+                    @Override
+                    public ExpressionEvaluator get(DriverContext context) {
+                        ExpressionEvaluator delegate = field.get(context);
+                        return new ExpressionEvaluator() {
+                            @Override
+                            public Block eval(Page page) {
+                                if (safe.get(child)) {
+                                    assertThat(page.getPositionCount(), equalTo(positions));
+                                } else {
+                                    for (int p = 0; p < page.getPositionCount(); p++) {
+                                        for (int earlier = 0; earlier < child; earlier++) {
+                                            assertTrue(page.getBlock(earlier).isNull(p));
+                                        }
+                                    }
+                                }
+                                return delegate.eval(page);
+                            }
+
+                            @Override
+                            public long baseRamBytesUsed() {
+                                return delegate.baseRamBytesUsed();
+                            }
+
+                            @Override
+                            public void close() {
+                                delegate.close();
+                            }
+                        };
+                    }
+
+                    @Override
+                    public boolean eagerEvalSafeInLazy() {
+                        return safe.get(child);
+                    }
+                };
+            }
+
+            @Override
+            public FoldContext foldCtx() {
+                return FoldContext.small();
+            }
+        };
+
+        BlockFactory blockFactory = driverContext().blockFactory();
+        Block[] blocks = new Block[fields.size()];
+        List<Object> expected = new ArrayList<>(Collections.nCopies(positions, null));
+        try {
+            for (int f = 0; f < blocks.length; f++) {
+                try (LongBlock.Builder values = blockFactory.newLongBlockBuilder(positions)) {
+                    for (int p = 0; p < positions; p++) {
+                        Object value = null;
+                        switch (between(0, 3)) {
+                            case 0, 1 -> values.appendNull();
+                            case 2 -> {
+                                long single = randomLong();
+                                values.appendLong(single);
+                                value = single;
+                            }
+                            default -> {
+                                List<Long> multiple = List.of(randomLong(), randomLong());
+                                values.beginPositionEntry();
+                                multiple.forEach(values::appendLong);
+                                values.endPositionEntry();
+                                value = multiple;
+                            }
+                        }
+                        if (expected.get(p) == null) {
+                            expected.set(p, value);
+                        }
+                    }
+                    blocks[f] = values.build();
+                }
+            }
+            try (ExpressionEvaluator eval = exp.toEvaluator(toEvaluator).get(driverContext()); Block result = eval.eval(new Page(blocks))) {
+                for (int p = 0; p < positions; p++) {
+                    assertThat("position " + p, toJavaObject(result, p), equalTo(expected.get(p)));
+                }
+            }
+        } finally {
+            Releasables.close(blocks);
         }
     }
 

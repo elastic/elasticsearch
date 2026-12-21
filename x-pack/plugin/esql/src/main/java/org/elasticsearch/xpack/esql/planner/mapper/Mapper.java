@@ -22,6 +22,7 @@ import org.elasticsearch.xpack.esql.optimizer.rules.logical.TemporaryNameGenerat
 import org.elasticsearch.xpack.esql.plan.logical.Aggregate;
 import org.elasticsearch.xpack.esql.plan.logical.BinaryPlan;
 import org.elasticsearch.xpack.esql.plan.logical.BranchPlan;
+import org.elasticsearch.xpack.esql.plan.logical.DatasetNestedExpand;
 import org.elasticsearch.xpack.esql.plan.logical.Enrich;
 import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
 import org.elasticsearch.xpack.esql.plan.logical.Eval;
@@ -241,6 +242,14 @@ public class Mapper {
         if (unary instanceof NestedExpand) {
             throw new VerificationException(
                 "NESTED_EXPAND must run on the data nodes, so it cannot follow [{}]",
+                unary.child().sourceText()
+            );
+        }
+
+        // Only the dataset's scan reads the elements, so the expansion has to stay inside the fragment that reads the dataset.
+        if (unary instanceof DatasetNestedExpand) {
+            throw new VerificationException(
+                "NESTED_EXPAND must run where the dataset is read, so it cannot follow [{}]",
                 unary.child().sourceText()
             );
         }

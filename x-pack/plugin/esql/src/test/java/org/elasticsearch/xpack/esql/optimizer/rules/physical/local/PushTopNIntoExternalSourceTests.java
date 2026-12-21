@@ -8,8 +8,13 @@
 package org.elasticsearch.xpack.esql.optimizer.rules.physical.local;
 
 import org.elasticsearch.TransportVersion;
+import org.elasticsearch.cluster.metadata.DataSourceReference;
+import org.elasticsearch.cluster.metadata.Dataset;
+import org.elasticsearch.cluster.metadata.ProjectId;
+import org.elasticsearch.cluster.metadata.ProjectMetadata;
 import org.elasticsearch.compute.aggregation.AggregatorMode;
 import org.elasticsearch.compute.aggregation.blockhash.BlockHash;
+import org.elasticsearch.indices.TestIndexNameExpressionResolver;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.esql.EsqlTestUtils;
 import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
@@ -22,6 +27,9 @@ import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
 import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.datasources.metadata.DataSource;
+import org.elasticsearch.xpack.esql.datasources.metadata.DataSourceMetadata;
+import org.elasticsearch.xpack.esql.datasources.spi.FileList;
 import org.elasticsearch.xpack.esql.expression.Order;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.Count;
 import org.elasticsearch.xpack.esql.optimizer.LocalPhysicalOptimizerContext;
@@ -41,9 +49,11 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.TEST_PARSER;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.alias;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.logicalOptimizerContext;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.referenceAttribute;
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.rewriteDatasetsUnsecured;
 import static org.hamcrest.Matchers.hasSize;
 
 public class PushTopNIntoExternalSourceTests extends ESTestCase {
@@ -65,6 +75,29 @@ public class PushTopNIntoExternalSourceTests extends ESTestCase {
         assertTrue(def.primaryKey().asc());
         assertFalse(def.primaryKey().nullsFirst());
         assertEquals(10, def.limit());
+    }
+
+    /** With a dataset's expansion between the aggregate and the scan, no scan is directly below the aggregate to take the hint. */
+    public void testTopNNotPushedOverADatasetExpansion() {
+        ExternalSourceExec scan = new ExternalSourceExec(
+            Source.EMPTY,
+            "file:///test.parquet",
+            "parquet",
+            List.of(USER_ID, DatasetExpansionFixtures.itemsColumn()),
+            Map.of(),
+            Map.of(),
+            null
+        );
+        TopNExec direct = topN(USER_ID, Order.OrderDirection.ASC, 10, aggregateExec(USER_ID, scan, countStarAlias()));
+        assertNotNull(unwrap((TopNExec) applyRule(direct)).pushedTopN());
+
+        TopNExec topN = topN(
+            USER_ID,
+            Order.OrderDirection.ASC,
+            10,
+            aggregateExec(USER_ID, DatasetExpansionFixtures.expandItems(scan), countStarAlias())
+        );
+        assertSame(topN, applyRule(topN));
     }
 
     public void testTopNPushedDescLimit5() {
@@ -208,19 +241,19 @@ public class PushTopNIntoExternalSourceTests extends ESTestCase {
      *
      * <p>Verifies end-to-end that {@link PushTopNIntoExternalSource} fires and annotates the
      * {@link ExternalSourceExec} when the query is
-     * {@code EXTERNAL "..." | STATS count(*) BY user_id, region | SORT user_id ASC, region ASC | LIMIT 10}.
+     * {@code FROM events | STATS count(*) BY user_id, region | SORT user_id ASC, region ASC | LIMIT 10} over a dataset.
      * Uses {@link LocalMapper} (the data-node path) so that {@code TopNExec → AggregateExec(INITIAL) →
      * ExternalSourceExec} appears in one contiguous plan tree where the rule can see both nodes.
      */
     public void testFullPipelineMultiKeySortPushesTopNAnnotation() {
-        assumeTrue("requires EXTERNAL command capability", EsqlCapabilities.Cap.EXTERNAL_COMMAND.isEnabled());
+        assumeTrue("requires FROM <dataset> capability", EsqlCapabilities.Cap.DATASET_IN_FROM_COMMAND.isEnabled());
 
-        String path = "file:///test.parquet";
         List<Attribute> schema = List.of(referenceAttribute("user_id", DataType.KEYWORD), referenceAttribute("region", DataType.KEYWORD));
 
-        LogicalPlan analyzed = EsqlTestUtils.analyzer()
-            .externalSourceUnresolved(path, schema)
-            .query("EXTERNAL \"" + path + "\" | STATS count(*) BY user_id, region | SORT user_id ASC, region ASC | LIMIT 10");
+        LogicalPlan analyzed = analyzeDataset(
+            "FROM events | STATS count(*) BY user_id, region | SORT user_id ASC, region ASC | LIMIT 10",
+            schema
+        );
 
         LogicalPlan logicallyOptimized = new LogicalPlanOptimizer(
             logicalOptimizerContext(EsqlTestUtils.TEST_CFG, FoldContext.small(), TransportVersion.current())
@@ -253,6 +286,28 @@ public class PushTopNIntoExternalSourceTests extends ESTestCase {
     }
 
     // --- helpers ---
+
+    /** Analyzes {@code query} over the dataset {@code events}, the way {@code AbstractLogicalPlanOptimizerTests} does. */
+    private static LogicalPlan analyzeDataset(String query, List<Attribute> schema) {
+        String path = "file:///test.parquet";
+        ProjectMetadata metadata = ProjectMetadata.builder(ProjectId.DEFAULT)
+            .putCustom(
+                DataSourceMetadata.TYPE,
+                new DataSourceMetadata(Map.of("events_ds", new DataSource("events_ds", "test", null, Map.of())))
+            )
+            .datasets(Map.of("events", new Dataset("events", new DataSourceReference("events_ds"), path, null, Map.of())))
+            .build();
+        LogicalPlan rewritten = rewriteDatasetsUnsecured(
+            TEST_PARSER.parseQuery(query),
+            metadata,
+            TestIndexNameExpressionResolver.newInstance(),
+            false
+        );
+        return EsqlTestUtils.analyzer()
+            .externalSourceResolution(metadata, path, schema, FileList.UNRESOLVED)
+            .buildAnalyzer()
+            .analyze(rewritten);
+    }
 
     private static TopNExec topN(Attribute sortAttr, Order.OrderDirection direction, int limit, PhysicalPlan child) {
         Order order = new Order(Source.EMPTY, sortAttr, direction, Order.NullsPosition.LAST);

@@ -87,6 +87,11 @@ public final class ExpansionRequest {
      * so nothing outside the expanding read can answer for it, not even a column of the file that has that name.
      */
     public boolean covers(String name) {
+        return covers(column, name);
+    }
+
+    /** Whether {@code name} is the list named {@code column} or a name below it. The planner asks the same question as the reader. */
+    public static boolean covers(String column, String name) {
         return name.equals(column) || name.startsWith(column + ".");
     }
 }

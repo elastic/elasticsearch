@@ -1998,6 +1998,30 @@ public class PushStatsToExternalSourceTests extends ESTestCase {
         assertEquals(4L, as(local.supplier().peek().getBlock(0), LongBlock.class).getLong(0));
     }
 
+    /**
+     * While a dataset's expansion is a separate step, the aggregate is over element rows and the scan reads file rows. So
+     * neither the statistics fold nor the partition fold finds a scan it can answer for.
+     */
+    public void testNothingIsFoldedOverADatasetExpansion() {
+        ExternalSourceExec scan = externalSource(statsMetadata(1000L, "age", 50L, null)).withAttributes(
+            List.of(AGE, DatasetExpansionFixtures.itemsColumn())
+        );
+        as(applyRule(aggregateExec(scan, countStarAlias())), LocalSourceExec.class);
+        AggregateExec count = aggregateExec(DatasetExpansionFixtures.expandItems(scan), countStarAlias());
+        assertSame(count, applyRule(count));
+
+        ReferenceAttribute month = referenceAttribute("month", DataType.INTEGER);
+        ExternalSourceExec partitioned = partitionSource(
+            List.of("month"),
+            List.of(month, DatasetExpansionFixtures.itemsColumn()),
+            partitionSplit(0, Map.of("month", 2), rowCount(3)),
+            partitionSplit(1, Map.of("month", 10), rowCount(4))
+        );
+        as(applyRule(partitionAggregate(partitioned, List.of(month), countStarAlias())), LocalSourceExec.class);
+        AggregateExec byMonth = partitionAggregate(DatasetExpansionFixtures.expandItems(partitioned), List.of(month), countStarAlias());
+        assertSame(byMonth, applyRule(byMonth));
+    }
+
     private static AggregateExec partitionAggregate(PhysicalPlan child, List<Expression> groups, NamedExpression... aggregates) {
         return new AggregateExec(
             Source.EMPTY,

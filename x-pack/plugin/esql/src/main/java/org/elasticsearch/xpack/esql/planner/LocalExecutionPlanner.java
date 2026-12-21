@@ -224,6 +224,7 @@ import org.elasticsearch.xpack.esql.plan.logical.inference.DenseVector;
 import org.elasticsearch.xpack.esql.plan.physical.AggregateExec;
 import org.elasticsearch.xpack.esql.plan.physical.ChangePointExec;
 import org.elasticsearch.xpack.esql.plan.physical.CompoundOutputEvalExec;
+import org.elasticsearch.xpack.esql.plan.physical.DatasetNestedExpandExec;
 import org.elasticsearch.xpack.esql.plan.physical.DissectExec;
 import org.elasticsearch.xpack.esql.plan.physical.DistinctByExec;
 import org.elasticsearch.xpack.esql.plan.physical.EnrichExec;
@@ -663,7 +664,7 @@ public class LocalExecutionPlanner {
     ) {
         Holder<ExternalSourceExec> matchSource = new Holder<>();
         localPhysicalPlan.forEachDown(ExternalSourceExec.class, e -> {
-            if (e.matchInitialPage() != null || (e.listingContinuation() != null && e.listingContinuation().pagedStatsFoldSpec() != null)) {
+            if (e.answersFromFileStatistics()) {
                 matchSource.set(e);
             }
         });
@@ -770,6 +771,11 @@ public class LocalExecutionPlanner {
             return planMvExpand(mvExpand, context);
         } else if (node instanceof NestedExpandExec nestedExpand) {
             return planNestedExpand(nestedExpand, context);
+        } else if (node instanceof DatasetNestedExpandExec datasetExpand) {
+            // Only the dataset's scan reads the elements. Reaching here means the expansion never moved into the scan.
+            throw new IllegalStateException(
+                "[" + datasetExpand.sourceText() + "] was not moved into the dataset's scan, and nothing else can expand a column"
+            );
         } else if (node instanceof TimeSeriesCollapseExec tsCollapse) {
             return planTimeSeriesCollapse(tsCollapse, context);
         } else if (node instanceof HighlightExec highlight) {
@@ -1517,11 +1523,11 @@ public class LocalExecutionPlanner {
     /**
      * True when the reader can compare a Top-N threshold on {@code columnName} with the file's own values. Two cases fail.
      * When {@code ColumnMapping} casts the column above the reader, such as DATETIME widened to DATE_NANOS, the threshold and
-     * the file's values are in different units. A field of a column to expand, such as {@code items.qty} under
-     * {@code items}, is not a column of the file at all.
+     * the file's values are in different units. A column to expand, or a field of one, such as {@code items.qty} under
+     * {@code items}, is not returned as the file holds it.
      */
     static boolean thresholdMatchesFileColumn(ExternalSourceExec externalSource, String columnName) {
-        return externalSource.isBelowExpandedColumns(columnName) == false
+        return externalSource.isExpandedColumnOrBelow(columnName) == false
             && externalSource.reconciliationCastColumnNames(Set.of(columnName)).isEmpty();
     }
 
@@ -1782,6 +1788,8 @@ public class LocalExecutionPlanner {
      *         input seen by the stateful/limiting operator.</li>
      *     <li>Exchange boundaries ({@link ExchangeExec}, {@link ExchangeSinkExec}) so the walk
      *         never crosses an in-process driver boundary.</li>
+     *     <li>A dataset's expansion ({@link DatasetNestedExpandExec}): the rows above it are elements, not the
+     *         scan's rows.</li>
      * </ul>
      *
      * <p>Streaming row-preserving {@link UnaryExec} nodes (including {@link FilterExec},
@@ -1806,7 +1814,8 @@ public class LocalExecutionPlanner {
                 || p instanceof LimitByExec
                 || p instanceof TopNByExec
                 || p instanceof DistinctByExec
-                || p instanceof MMRExec) {
+                || p instanceof MMRExec
+                || p instanceof DatasetNestedExpandExec) {
                 return null;
             }
             if (p instanceof UnaryExec u) {

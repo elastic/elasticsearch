@@ -201,6 +201,30 @@ final class ParquetPushedExpressions {
      * filters are reminted gets its own instance, hence its own cache.
      */
     private final IdentityHashMap<Expression, InLiterals> inLiteralsCache = new IdentityHashMap<>();
+    private final IdentityHashMap<Expression, Boolean> yesPushedCache = new IdentityHashMap<>();
+    private int yesPushabilityComputations;
+
+    private boolean isYesPushed(Expression expr) {
+        synchronized (yesPushedCache) {
+            Boolean cached = yesPushedCache.get(expr);
+            if (cached != null) {
+                return cached;
+            }
+            yesPushabilityComputations++;
+            boolean yes = ParquetFilterPushdownSupport.pushabilityOfRewritten(
+                expr,
+                recheckMultivaluedColumns
+            ) == FilterPushdownSupport.Pushability.YES;
+            yesPushedCache.put(expr, yes);
+            return yes;
+        }
+    }
+
+    int yesPushabilityComputationsForTesting() {
+        synchronized (yesPushedCache) {
+            return yesPushabilityComputations;
+        }
+    }
 
     /**
      * Compiled form of a {@link WildcardLike}: the runnable matcher, a flag indicating that the
@@ -3049,19 +3073,12 @@ final class ParquetPushedExpressions {
         for (Expression expr : subset) {
             // Only YES-pushed expressions emit reader-side warnings; RECHECK expressions stay in FilterExec,
             // which emits the standard ES|QL warning itself if a multivalued row reaches it.
-            Consumer<String> exprWarningSink = warningSink != null
-                && ParquetFilterPushdownSupport.pushabilityOfRewritten(
-                    expr,
-                    recheckMultivaluedColumns
-                ) == FilterPushdownSupport.Pushability.YES ? warningSink : null;
+            Consumer<String> exprWarningSink = warningSink != null && isYesPushed(expr) ? warningSink : null;
             WordMask exprResult = ParquetFilterPushdownSupport.isRootCidrStructure(expr)
                 ? evaluateRootCidr(expr, predicateBlocks, rowCount, reusable, exprWarningSink)
                 : evaluateExpression(expr, predicateBlocks, rowCount, reusable, dictCache, exprWarningSink);
-            assert exprResult != null
-                || ParquetFilterPushdownSupport.pushabilityOfRewritten(
-                    expr,
-                    recheckMultivaluedColumns
-                ) != FilterPushdownSupport.Pushability.YES : "YES-pushed expression must evaluate to a non-null survivor mask: " + expr;
+            assert exprResult != null || isYesPushed(expr) == false
+                : "YES-pushed expression must evaluate to a non-null survivor mask: " + expr;
             evaluated++;
             if (exprResult != null) {
                 reusable.and(exprResult);

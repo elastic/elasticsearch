@@ -6213,6 +6213,9 @@ public class ParquetReaderFilterDifferentialTests extends ESTestCase {
             while (iter.hasNext()) {
                 Page page = iter.next();
                 try {
+                    if (ctx.projectedColumns() != null && ctx.projectedColumns().isEmpty() == false) {
+                        assertEquals("emitted page block count must match projection", ctx.projectedColumns().size(), page.getBlockCount());
+                    }
                     for (int i = 0; i < page.getPositionCount(); i++) {
                         ids.add(((LongBlock) page.getBlock(0)).getLong(i));
                     }

@@ -44,6 +44,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.NavigableMap;
 import java.util.Set;
+import java.util.function.Predicate;
 
 /**
  * Builds a {@link PrefetchedPageReadStore} from prefetched column chunk bytes for a single Parquet
@@ -131,6 +132,58 @@ final class PrefetchedRowGroupBuilder {
         CircuitBreaker breaker,
         ParquetDecodeBudget decodeBudget
     ) {
+        return buildMatching(
+            block,
+            rowGroupOrdinal,
+            projectedSchema,
+            path -> projectedColumnPaths.contains(path.toDotString()),
+            rowRanges,
+            preloadedMetadata,
+            prefetchedChunks,
+            codecFactory,
+            breaker,
+            decodeBudget
+        );
+    }
+
+    static PrefetchedPageReadStore buildForPaths(
+        BlockMetaData block,
+        int rowGroupOrdinal,
+        MessageType projectedSchema,
+        Set<ColumnPath> projectedColumnPaths,
+        RowRanges rowRanges,
+        PreloadedRowGroupMetadata preloadedMetadata,
+        NavigableMap<Long, ColumnChunkPrefetcher.PrefetchedChunk> prefetchedChunks,
+        CompressionCodecFactory codecFactory,
+        CircuitBreaker breaker,
+        ParquetDecodeBudget decodeBudget
+    ) {
+        return buildMatching(
+            block,
+            rowGroupOrdinal,
+            projectedSchema,
+            projectedColumnPaths::contains,
+            rowRanges,
+            preloadedMetadata,
+            prefetchedChunks,
+            codecFactory,
+            breaker,
+            decodeBudget
+        );
+    }
+
+    private static PrefetchedPageReadStore buildMatching(
+        BlockMetaData block,
+        int rowGroupOrdinal,
+        MessageType projectedSchema,
+        Predicate<ColumnPath> includes,
+        RowRanges rowRanges,
+        PreloadedRowGroupMetadata preloadedMetadata,
+        NavigableMap<Long, ColumnChunkPrefetcher.PrefetchedChunk> prefetchedChunks,
+        CompressionCodecFactory codecFactory,
+        CircuitBreaker breaker,
+        ParquetDecodeBudget decodeBudget
+    ) {
         if (prefetchedChunks == null) {
             throw new IllegalArgumentException("prefetchedChunks must not be null");
         }
@@ -143,10 +196,10 @@ final class PrefetchedRowGroupBuilder {
         boolean success = false;
         try {
             for (ColumnChunkMetaData column : block.getColumns()) {
-                String path = column.getPath().toDotString();
-                if (projectedColumnPaths.contains(path) == false) {
+                if (includes.test(column.getPath()) == false) {
                     continue;
                 }
+                String path = column.getPath().toDotString();
                 if (column.isEncrypted()) {
                     // User-facing error: the file uses a feature we don't support. Use a plain
                     // IllegalArgumentException so it maps to HTTP 400 rather than 500 (a

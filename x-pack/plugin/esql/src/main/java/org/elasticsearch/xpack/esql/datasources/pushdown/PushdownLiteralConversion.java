@@ -213,7 +213,8 @@ public final class PushdownLiteralConversion {
         if (kept.isEmpty()) {
             return domainContradiction(in.source(), field, columnType);
         }
-        if (kept.size() == 1) {
+        // Keep singleton DOUBLE IN intact: IN compares with Double.compare (-0.0 != +0.0), unlike scalar Equals.
+        if (kept.size() == 1 && columnType != DataType.DOUBLE) {
             return new Equals(in.source(), field, kept.getFirst(), null);
         }
         return new In(in.source(), field, kept);

@@ -2324,4 +2324,34 @@ public class PreloadedRowGroupMetadataTests extends ESTestCase {
         assertSame(nestedOi, nestedOnly.getOffsetIndex(0, "a.b"));
         assertSame(nestedCi, nestedOnly.getColumnIndex(0, "a.b"));
     }
+
+    public void testNestedDottedChildIndexLookupUsesExactPath() {
+        MessageType schema = Types.buildMessage()
+            .requiredGroup()
+            .required(PrimitiveType.PrimitiveTypeName.INT64)
+            .named("http.status")
+            .named("attributes")
+            .named("nested_dotted_child");
+        ColumnPath exactPath = ColumnPath.get("attributes", "http.status");
+        OffsetIndex oi = ParquetMetadataConverter.fromParquetOffsetIndex(
+            new org.apache.parquet.format.OffsetIndex(List.of(new PageLocation(200, 48, 0)))
+        );
+        ColumnIndex ci = org.apache.parquet.internal.column.columnindex.ColumnIndexBuilder.build(
+            Types.required(PrimitiveType.PrimitiveTypeName.INT64).named("http.status"),
+            org.apache.parquet.internal.column.columnindex.BoundaryOrder.ASCENDING,
+            List.of(false),
+            List.of(0L),
+            List.of(ByteBuffer.allocate(8).putLong(200L).flip()),
+            List.of(ByteBuffer.allocate(8).putLong(500L).flip())
+        );
+        PreloadedRowGroupMetadata metadata = new PreloadedRowGroupMetadata(
+            Map.of(PreloadedRowGroupMetadata.key(0, exactPath), ci),
+            Map.of(PreloadedRowGroupMetadata.key(0, exactPath), oi),
+            schema
+        );
+        assertSame(oi, metadata.getOffsetIndex(0, "attributes.http.status"));
+        assertSame(ci, metadata.getColumnIndex(0, "attributes.http.status"));
+        assertSame(oi, metadata.getOffsetIndex(0, exactPath));
+        assertSame(ci, metadata.getColumnIndex(0, exactPath));
+    }
 }

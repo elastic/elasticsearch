@@ -1490,12 +1490,17 @@ final class PreloadedRowGroupMetadata implements Releasable {
         return schema;
     }
 
+    private ColumnPath resolveColumnPath(String columnPath) {
+        String[] resolved = ExpansionPlan.findColumn(schema, columnPath);
+        return resolved != null ? ColumnPath.get(resolved) : ColumnPath.fromDotString(columnPath);
+    }
+
     ColumnIndex getColumnIndex(int rowGroupOrdinal, String columnPath) {
         ColumnIndex exact = columnIndexes.get(key(rowGroupOrdinal, ColumnPath.get(columnPath)));
         if (exact != null || columnPath.indexOf('.') < 0 || schema.containsField(columnPath)) {
             return exact;
         }
-        return columnIndexes.get(key(rowGroupOrdinal, ColumnPath.fromDotString(columnPath)));
+        return columnIndexes.get(key(rowGroupOrdinal, resolveColumnPath(columnPath)));
     }
 
     ColumnIndex getColumnIndex(int rowGroupOrdinal, ColumnPath columnPath) {
@@ -1507,7 +1512,7 @@ final class PreloadedRowGroupMetadata implements Releasable {
         if (exact != null || columnPath.indexOf('.') < 0 || schema.containsField(columnPath)) {
             return exact;
         }
-        return offsetIndexes.get(key(rowGroupOrdinal, ColumnPath.fromDotString(columnPath)));
+        return offsetIndexes.get(key(rowGroupOrdinal, resolveColumnPath(columnPath)));
     }
 
     OffsetIndex getOffsetIndex(int rowGroupOrdinal, ColumnPath columnPath) {

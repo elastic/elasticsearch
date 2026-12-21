@@ -198,6 +198,7 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
     private final Set<ColumnPath> projectedColumnIndexPaths;
     private final Set<ColumnPath> listColumnIndexPaths;
     private final Set<String> predicateColumnPaths;
+    private final Set<ColumnPath> predicateColumnIndexPaths;
     private final Set<String> projectionOnlyColumnPaths;
     private final Set<ColumnPath> projectionOnlyColumnIndexPaths;
     private final CircuitBreaker breaker;
@@ -712,6 +713,7 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
             ? (rowGroupFirstRowGlobalOverride != null ? rowGroupFirstRowGlobalOverride : buildRowGroupFirstRowGlobal(reader.getRowGroups()))
             : null;
         this.predicateColumnPaths = buildColumnPaths(columnInfos, isPredicateColumn, true);
+        this.predicateColumnIndexPaths = buildColumnIndexPaths(columnInfos, isPredicateColumn, true);
         this.projectionOnlyColumnPaths = buildColumnPaths(columnInfos, isPredicateColumn, false);
         this.projectionOnlyColumnIndexPaths = buildColumnIndexPaths(columnInfos, isPredicateColumn, false);
         this.useTwoPhase = emitter.needsEveryPage() == false
@@ -720,14 +722,14 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
                 storageObject,
                 columnInfos,
                 reader.getRowGroups(),
-                projectedColumnPaths,
-                predicateColumnPaths,
-                projectionOnlyColumnPaths,
+                projectedColumnIndexPaths,
+                predicateColumnIndexPaths,
+                projectionOnlyColumnIndexPaths,
                 fileLocation
             );
         // That path does not give its rows to the emitter, so an expansion on it would emit rows as they were read.
         assert expansionPlan == null || useTwoPhase == false : "an expanding read must not take the two-phase path";
-        this.prefetchDepthFloor = computePrefetchDepth(reader.getRowGroups(), this.projectedColumnPaths);
+        this.prefetchDepthFloor = computePrefetchDepthForPaths(reader.getRowGroups(), this.projectedColumnIndexPaths);
         this.prefetchDepth = this.prefetchDepthFloor;
 
         reader.setRequestedSchema(projectedSchema);
@@ -842,21 +844,22 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
                     nextRowRanges = null;
                 }
                 long prefetchBytes;
+                Set<ColumnPath> phaseExactPaths = exactPathsFor(phaseColumns);
                 if (nextRowRanges != null) {
                     prefetchBytes = ColumnChunkPrefetcher.computePrefetchBytes(
-                        ColumnChunkPrefetcher.computeFilteredPageRanges(
+                        ColumnChunkPrefetcher.computeFilteredPageRangesForPaths(
                             nextBlock,
                             nextRowRanges,
                             preloadedMetadata,
                             nextOrdinal,
-                            phaseColumns,
+                            phaseExactPaths,
                             nextBlock.getRowCount()
                         )
                     );
                 } else {
-                    prefetchBytes = ColumnChunkPrefetcher.computePrefetchBytes(nextBlock, phaseColumns);
+                    prefetchBytes = ColumnChunkPrefetcher.computePrefetchBytesForPaths(nextBlock, phaseExactPaths);
                 }
-                long decodeBytes = ParquetDecodeWorkingSet.estimateBytes(nextBlock, phaseColumns);
+                long decodeBytes = ParquetDecodeWorkingSet.estimateBytesForPaths(nextBlock, phaseExactPaths);
                 boolean twoPhaseGroup = useTwoPhase && trivialFull == false;
                 GroupAdmitBytes sizes = groupAdmitBytes(prefetchBytes, decodeBytes, nextBlock, twoPhaseGroup);
                 if (prefetchBytes <= 0) {
@@ -1125,12 +1128,13 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
         @Nullable ParquetIoWatermark.AdmitHold admitHold,
         ParquetIoWatermark.ByteGate byteGate
     ) {
+        Set<ColumnPath> exactColumns = exactPathsFor(columns);
         if (rowRanges != null) {
             try (StorageIoAffinity.Scope ignored = StorageIoAffinity.open(lease, true)) {
-                return ColumnChunkPrefetcher.prefetchAsync(
+                return ColumnChunkPrefetcher.prefetchAsyncForPaths(
                     storageObject,
                     block,
-                    columns,
+                    exactColumns,
                     rowRanges,
                     preloadedMetadata,
                     ordinal,
@@ -1144,10 +1148,10 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
             }
         }
         try (StorageIoAffinity.Scope ignored = StorageIoAffinity.open(lease, true)) {
-            return ColumnChunkPrefetcher.prefetchAsync(
+            return ColumnChunkPrefetcher.prefetchAsyncForPaths(
                 storageObject,
                 block,
-                columns,
+                exactColumns,
                 breaker,
                 watermark,
                 admitHold,
@@ -1901,6 +1905,24 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
                 projectedBytes += col.getTotalSize();
             }
         }
+        return prefetchDepthForBytes(projectedBytes);
+    }
+
+    static int computePrefetchDepthForPaths(List<BlockMetaData> rowGroups, Set<ColumnPath> projectedColumnPaths) {
+        if (rowGroups.isEmpty()) {
+            return 1;
+        }
+        BlockMetaData block = rowGroups.get(0);
+        long projectedBytes = 0;
+        for (ColumnChunkMetaData col : block.getColumns()) {
+            if (projectedColumnPaths.contains(col.getPath())) {
+                projectedBytes += col.getTotalSize();
+            }
+        }
+        return prefetchDepthForBytes(projectedBytes);
+    }
+
+    private static int prefetchDepthForBytes(long projectedBytes) {
         // Larger projected sizes need a higher count floor: an S3 GET for a 20MB string column
         // takes ~200ms while decode takes ~10ms, so single-ahead can't hide the latency.
         // {@link #MAX_QUEUED_PREFETCH_BYTES} limits unread queued bytes; the circuit breaker is
@@ -2051,14 +2073,27 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
      * predicate and projection stores), and (e) the projected bytes must be dominated by
      * projection-only columns rather than predicate columns.
      */
+    private Set<ColumnPath> exactPathsFor(Set<String> columns) {
+        if (columns == projectedColumnPaths) {
+            return projectedColumnIndexPaths;
+        }
+        if (columns == predicateColumnPaths) {
+            return predicateColumnIndexPaths;
+        }
+        if (columns == projectionOnlyColumnPaths) {
+            return projectionOnlyColumnIndexPaths;
+        }
+        throw new IllegalArgumentException("Unexpected column path set: " + columns);
+    }
+
     private static boolean shouldUseTwoPhase(
         boolean lateMaterialization,
         StorageObject storageObject,
         ColumnInfo[] columnInfos,
         List<BlockMetaData> rowGroups,
-        Set<String> projectedColumnPaths,
-        Set<String> predicateColumnPaths,
-        Set<String> projectionOnlyColumnPaths,
+        Set<ColumnPath> projectedColumnPaths,
+        Set<ColumnPath> predicateColumnPaths,
+        Set<ColumnPath> projectionOnlyColumnPaths,
         String fileLocation
     ) {
         if (lateMaterialization == false) {
@@ -2083,7 +2118,7 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
         long totalBytes = 0;
         for (BlockMetaData block : rowGroups) {
             for (ColumnChunkMetaData col : block.getColumns()) {
-                String path = col.getPath().toDotString();
+                ColumnPath path = col.getPath();
                 if (projectedColumnPaths.contains(path) == false) {
                     continue;
                 }
@@ -2606,7 +2641,8 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
                     // Local / non-async storage still uses breaker-accounted sync I/O.
                     prefetch.drainForFallback(detachPendingPrefetches(), rowGroupOrdinal);
                     Set<String> syncColumns = currentRowGroupTriviallyPasses ? projectedColumnPaths : predicateColumnPaths;
-                    long syncBytes = ColumnChunkPrefetcher.computePrefetchBytes(block, syncColumns);
+                    Set<ColumnPath> syncExactColumns = exactPathsFor(syncColumns);
+                    long syncBytes = ColumnChunkPrefetcher.computePrefetchBytesForPaths(block, syncExactColumns);
                     RequiredSyncAdmit syncAdmit = admitRequiredSync(block, syncColumns, null, syncBytes);
                     if (syncAdmit.park()) {
                         return false;
@@ -2615,10 +2651,10 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
                     ColumnChunkPrefetcher.PrefetchedChunks fetched;
                     boolean keepDecode = false;
                     try (StorageIoAffinity.Scope ignored = StorageIoAffinity.open(lease, false)) {
-                        fetched = ColumnChunkPrefetcher.fetchSync(
+                        fetched = ColumnChunkPrefetcher.fetchSyncForPaths(
                             storageObjectForFallback(),
                             block,
-                            syncColumns,
+                            syncExactColumns,
                             breaker,
                             formatReader.ioWatermark(),
                             formatReader.footerBytes(),
@@ -2710,16 +2746,16 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
                     prefetch.drainForFallback(detachPendingPrefetches(), rowGroupOrdinal);
                     long syncBytes = buildRowRanges != null
                         ? ColumnChunkPrefetcher.computePrefetchBytes(
-                            ColumnChunkPrefetcher.computeFilteredPageRanges(
+                            ColumnChunkPrefetcher.computeFilteredPageRangesForPaths(
                                 block,
                                 buildRowRanges,
                                 preloadedMetadata,
                                 rowGroupOrdinal,
-                                projectedColumnPaths,
+                                projectedColumnIndexPaths,
                                 block.getRowCount()
                             )
                         )
-                        : ColumnChunkPrefetcher.computePrefetchBytes(block, projectedColumnPaths);
+                        : ColumnChunkPrefetcher.computePrefetchBytesForPaths(block, projectedColumnIndexPaths);
                     RequiredSyncAdmit syncAdmit = admitRequiredSync(block, projectedColumnPaths, buildRowRanges, syncBytes);
                     if (syncAdmit.park()) {
                         return false;
@@ -2728,10 +2764,10 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
                     ColumnChunkPrefetcher.PrefetchedChunks fetched;
                     boolean keepDecode = false;
                     try (StorageIoAffinity.Scope ignored = StorageIoAffinity.open(lease, false)) {
-                        fetched = ColumnChunkPrefetcher.fetchSync(
+                        fetched = ColumnChunkPrefetcher.fetchSyncForPaths(
                             storageObjectForFallback(),
                             block,
-                            projectedColumnPaths,
+                            projectedColumnIndexPaths,
                             buildRowRanges,
                             preloadedMetadata,
                             rowGroupOrdinal,
@@ -2750,11 +2786,11 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
                     heldLease = lease;
                     chunks = fetched.chunks();
                 }
-                rowGroup = PrefetchedRowGroupBuilder.build(
+                rowGroup = PrefetchedRowGroupBuilder.buildForPaths(
                     block,
                     rowGroupOrdinal,
                     projectedSchema,
-                    projectedColumnPaths,
+                    projectedColumnIndexPaths,
                     buildRowRanges,
                     preloadedMetadata,
                     chunks,
@@ -2971,11 +3007,11 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
         }
         // Build predicate-only PageReadStore. We pass predicateColumnPaths so PrefetchedRowGroupBuilder
         // skips projection columns entirely; phase1Chunks were fetched for the same subset.
-        PrefetchedPageReadStore predicateStore = PrefetchedRowGroupBuilder.build(
+        PrefetchedPageReadStore predicateStore = PrefetchedRowGroupBuilder.buildForPaths(
             block,
             rowGroupOrdinal,
             projectedSchema,
-            predicateColumnPaths,
+            predicateColumnIndexPaths,
             null,
             preloadedMetadata,
             phase1Chunks,
@@ -3189,17 +3225,17 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
         if (clipped.shouldDiscard()) {
             return false;
         }
-        List<CoalescedRangeReader.ByteRange> clippedPageRanges = ColumnChunkPrefetcher.computeFilteredPageRanges(
+        List<CoalescedRangeReader.ByteRange> clippedPageRanges = ColumnChunkPrefetcher.computeFilteredPageRangesForPaths(
             block,
             clipped,
             preloadedMetadata,
             rowGroupOrdinal,
-            projectionOnlyColumnPaths,
+            projectionOnlyColumnIndexPaths,
             rowGroupRowCount
         );
         long decodeBytes = 0L;
         if (currentGroupHold != null) {
-            decodeBytes = ParquetDecodeWorkingSet.estimateBytes(block, projectionOnlyColumnPaths);
+            decodeBytes = ParquetDecodeWorkingSet.estimateBytesForPaths(block, projectionOnlyColumnIndexPaths);
             long clippedPrefetchBytes = ColumnChunkPrefetcher.computePrefetchBytes(clippedPageRanges);
             long clippedAdmitBytes = ParquetDecodeWorkingSet.admitTotal(clippedPrefetchBytes, decodeBytes);
             if (phase2FetchRanges(clipped, clippedAdmitBytes, currentGroupHold.remaining()) == null) {
@@ -3208,14 +3244,14 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
         }
         List<CoalescedRangeReader.ByteRange> baselineRanges;
         if (unclipped.shouldDiscard()) {
-            baselineRanges = ColumnChunkPrefetcher.computeColumnChunkRanges(block, projectionOnlyColumnPaths);
+            baselineRanges = ColumnChunkPrefetcher.computeColumnChunkRangesForPaths(block, projectionOnlyColumnIndexPaths);
         } else {
-            baselineRanges = ColumnChunkPrefetcher.computeFilteredPageRanges(
+            baselineRanges = ColumnChunkPrefetcher.computeFilteredPageRangesForPaths(
                 block,
                 unclipped,
                 preloadedMetadata,
                 rowGroupOrdinal,
-                projectionOnlyColumnPaths,
+                projectionOnlyColumnIndexPaths,
                 rowGroupRowCount
             );
             if (currentGroupHold != null) {
@@ -3541,7 +3577,7 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
         ParquetIoWatermark watermark = formatReader.ioWatermark();
         long prefetchBytes = phaseIoBytes(block, projectionOnlyColumnPaths, rowRanges);
         Set<String> decodeColumns = currentRowGroupTriviallyPasses ? projectedColumnPaths : projectionOnlyColumnPaths;
-        long decodeBytes = ParquetDecodeWorkingSet.estimateBytes(block, decodeColumns);
+        long decodeBytes = ParquetDecodeWorkingSet.estimateBytesForPaths(block, exactPathsFor(decodeColumns));
         long phase2Bytes = ParquetDecodeWorkingSet.admitTotal(prefetchBytes, decodeBytes);
         RowGroupIo lease = leaseFor(rowGroupOrdinal);
         ParquetIoWatermark.AdmitHold hold = currentGroupHold;
@@ -3723,11 +3759,11 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
             closeAndSuppress(phase2Releasable, t);
             throw t;
         }
-        rowGroup = PrefetchedRowGroupBuilder.build(
+        rowGroup = PrefetchedRowGroupBuilder.buildForPaths(
             pending.block,
             rowGroupOrdinal,
             projectedSchema,
-            projectedColumnPaths,
+            projectedColumnIndexPaths,
             null,
             preloadedMetadata,
             merged,
@@ -3755,11 +3791,11 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
         } else {
             twoPhaseRowGroupsFullProjectionFetch++;
         }
-        PrefetchedPageReadStore projectionStore = PrefetchedRowGroupBuilder.build(
+        PrefetchedPageReadStore projectionStore = PrefetchedRowGroupBuilder.buildForPaths(
             pending.block,
             rowGroupOrdinal,
             projectedSchema,
-            projectionOnlyColumnPaths,
+            projectionOnlyColumnIndexPaths,
             pending.usePageFiltering ? pending.survivorRanges : null,
             preloadedMetadata,
             chunks,
@@ -3794,7 +3830,7 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
         long prefetchBytes
     ) {
         ParquetIoWatermark watermark = formatReader.ioWatermark();
-        long decodeBytes = ParquetDecodeWorkingSet.estimateBytes(block, columns);
+        long decodeBytes = ParquetDecodeWorkingSet.estimateBytesForPaths(block, exactPathsFor(columns));
         boolean twoPhasePred = useTwoPhase && currentRowGroupTriviallyPasses == false;
         GroupAdmitBytes sizes = groupAdmitBytes(prefetchBytes, decodeBytes, block, twoPhasePred);
         if (watermark == null || sizes.reservation() <= 0L) {
@@ -3826,7 +3862,7 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
             syncAdmit.drop();
             return;
         }
-        long decodeBytes = ParquetDecodeWorkingSet.estimateBytes(block, columns);
+        long decodeBytes = ParquetDecodeWorkingSet.estimateBytesForPaths(block, exactPathsFor(columns));
         if (useTwoPhase && currentRowGroupTriviallyPasses == false) {
             adoptGroupHold(syncAdmit.hold(), formatReader.ioWatermark(), decodeBytes);
             return;
@@ -4749,23 +4785,24 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
     private long phaseAdmitBytes(BlockMetaData block, Set<String> columns) {
         return ParquetDecodeWorkingSet.admitTotal(
             phaseIoBytes(block, columns, null),
-            ParquetDecodeWorkingSet.estimateBytes(block, columns)
+            ParquetDecodeWorkingSet.estimateBytesForPaths(block, exactPathsFor(columns))
         );
     }
 
     private long phaseIoBytes(BlockMetaData block, Set<String> columns, @Nullable RowRanges rowRanges) {
+        Set<ColumnPath> exactColumns = exactPathsFor(columns);
         return rowRanges != null
             ? ColumnChunkPrefetcher.computePrefetchBytes(
-                ColumnChunkPrefetcher.computeFilteredPageRanges(
+                ColumnChunkPrefetcher.computeFilteredPageRangesForPaths(
                     block,
                     rowRanges,
                     preloadedMetadata,
                     rowGroupOrdinal,
-                    columns,
+                    exactColumns,
                     block.getRowCount()
                 )
             )
-            : ColumnChunkPrefetcher.computePrefetchBytes(block, columns);
+            : ColumnChunkPrefetcher.computePrefetchBytesForPaths(block, exactColumns);
     }
 
     private ParquetDecodeBudget decodeBudgetOrNoop() {

@@ -358,6 +358,17 @@ public class PushdownLiteralConversionTests extends ESTestCase {
         assertSame(nan, PushdownLiteralConversion.rewrite(nan));
     }
 
+    public void testSingletonDoubleInPreservesSignedZero() {
+        FieldAttribute d = field("d", DataType.DOUBLE);
+        In inZero = new In(SRC, d, List.of(new Literal(SRC, 0, DataType.INTEGER)));
+        Expression rewritten = PushdownLiteralConversion.rewrite(inZero);
+        assertTrue("singleton DOUBLE IN must remain In to distinguish -0.0 from +0.0, got " + rewritten, rewritten instanceof In);
+
+        Not notInZero = new Not(SRC, inZero);
+        Expression rewrittenNot = PushdownLiteralConversion.rewrite(notInZero);
+        assertTrue(rewrittenNot instanceof Not not && not.field() instanceof In);
+    }
+
     private static FieldAttribute field(String name, DataType type) {
         return new FieldAttribute(SRC, name, new EsField(name, type, Map.of(), false, EsField.TimeSeriesFieldType.NONE));
     }

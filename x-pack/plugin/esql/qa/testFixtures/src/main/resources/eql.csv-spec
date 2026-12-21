@@ -353,11 +353,6 @@ cmd.exe        | 100      | fork1
 powershell.exe | 200      | fork2
 ;
 
-// A view whose stored body is an EQL command — FROM <view> and FROM (FROM <view>) — is proven end to end by
-// EqlCompositionIT (internalClusterTest). It is intentionally NOT a csv-spec case here: the single-node QA
-// csv-spec cluster does not provision views (the PUT /_query/view endpoint is unavailable there, so no view
-// loads), which would fail such a case rather than skip it.
-
 lookupJoinAfterEqlCommand
 required_capability: eql_command
 required_capability: join_lookup_v12
@@ -1324,4 +1319,801 @@ EQL date_nanos "any where true" WITH {"timestamp_field": "millis", "size": 100}
 
 c:long
 1
+;
+
+inlineStatsBySequenceAttachesTheMatchToEveryRow
+required_capability: eql_command
+required_capability: inline_stats
+
+EQL eql_test "sequence by pid [process where true] [network where true]" WITH {"event_category_field": "category", "size": 10}
+| INLINE STATS events = COUNT(*), started = MIN(@timestamp), ended = MAX(@timestamp) BY _sequence
+| KEEP join_keys, _sequence_stage, category, events, started, ended
+| SORT join_keys, _sequence_stage
+;
+
+join_keys:keyword | _sequence_stage:integer | category:keyword | events:long | started:datetime         | ended:datetime
+100               | 0                       | process          | 2           | 2026-07-22T10:00:00.000Z | 2026-07-22T10:00:01.000Z
+100               | 1                       | network          | 2           | 2026-07-22T10:00:00.000Z | 2026-07-22T10:00:01.000Z
+200               | 0                       | process          | 2           | 2026-07-22T10:00:02.000Z | 2026-07-22T10:00:03.000Z
+200               | 1                       | network          | 2           | 2026-07-22T10:00:02.000Z | 2026-07-22T10:00:03.000Z
+;
+
+inlineStatsWithoutGroupingIsNotNarrowedByALaterFilter
+required_capability: eql_command
+required_capability: inline_stats
+
+EQL eql_test "any where true" WITH {"event_category_field": "category", "size": 10}
+| INLINE STATS events = COUNT(*), named = COUNT(name)
+| WHERE name IS NOT NULL
+| KEEP name, events, named
+| SORT name
+;
+
+name:keyword   | events:long | named:long
+cmd.exe        | 4           | 2
+powershell.exe | 4           | 2
+;
+
+inlineStatsByJoinKeysThenFilterOnTheAggregate
+required_capability: eql_command
+required_capability: inline_stats
+
+EQL eql_test "sequence by pid [process where true] [network where true]" WITH {"event_category_field": "category", "size": 10}
+| INLINE STATS ended = MAX(@timestamp) BY join_keys
+| WHERE @timestamp == ended
+| KEEP join_keys, _sequence_stage, category
+| SORT join_keys
+;
+
+join_keys:keyword | _sequence_stage:integer | category:keyword
+100               | 1                       | network
+200               | 1                       | network
+;
+
+statsBySequenceRebuildsEachMatch
+required_capability: eql_command
+
+EQL eql_test "sequence by pid [process where true] [network where true]" WITH {"event_category_field": "category", "size": 10}
+| STATS stages = COUNT(*), started = MIN(@timestamp), ended = MAX(@timestamp), process = VALUES(name), categories = MV_SORT(VALUES(category)) BY _sequence, join_keys
+| KEEP join_keys, stages, started, ended, process, categories
+| SORT join_keys
+;
+
+join_keys:keyword | stages:long | started:datetime         | ended:datetime           | process:keyword | categories:keyword
+100               | 2           | 2026-07-22T10:00:00.000Z | 2026-07-22T10:00:01.000Z | cmd.exe         | [network, process]
+200               | 2           | 2026-07-22T10:00:02.000Z | 2026-07-22T10:00:03.000Z | powershell.exe  | [network, process]
+;
+
+statsBySequenceAfterALimitThatCutsAMatch
+required_capability: eql_command
+
+EQL endgame-140 "sequence [process where serial_event_id < 5] [process where serial_event_id < 5]" WITH {"tiebreaker_field": "serial_event_id", "result_position": "head", "size": 10}
+| LIMIT 3
+| STATS events = COUNT(*), first_event = MIN(serial_event_id) BY _sequence
+| SORT _sequence
+;
+
+events:long | first_event:long | _sequence:long
+2           | 1                | 0
+1           | 2                | 1
+;
+
+sortAndLimitOnSequenceRowsSpanMatches
+required_capability: eql_command
+
+EQL endgame-140 "sequence [process where serial_event_id < 5] [process where serial_event_id < 5]" WITH {"tiebreaker_field": "serial_event_id", "size": 10}
+| SORT serial_event_id DESC, _sequence DESC
+| LIMIT 3
+| KEEP _sequence, _sequence_stage, serial_event_id
+;
+
+_sequence:long | _sequence_stage:integer | serial_event_id:long
+2              | 1                       | 4
+2              | 0                       | 3
+1              | 1                       | 3
+;
+
+sortBySequenceThenLimitKeepsTheLastWholeMatch
+required_capability: eql_command
+
+EQL endgame-140 "sequence [process where serial_event_id < 5] [process where serial_event_id < 5]" WITH {"tiebreaker_field": "serial_event_id", "size": 10}
+| SORT _sequence DESC, _sequence_stage
+| LIMIT 2
+| KEEP _sequence, _sequence_stage, serial_event_id
+;
+
+_sequence:long | _sequence_stage:integer | serial_event_id:long
+2              | 0                       | 3
+2              | 1                       | 4
+;
+
+whereOnTheLastStageKeepsOneRowPerMatch
+required_capability: eql_command
+
+EQL eql_test "sequence by pid [process where true] [network where true]" WITH {"event_category_field": "category", "size": 10}
+| WHERE _sequence_stage == 1
+| EVAL key = TO_LONG(join_keys)
+| KEEP key, pid, category
+| SORT key
+;
+
+key:long | pid:long | category:keyword
+100      | 100      | network
+200      | 200      | network
+;
+
+renameAndDropOfSyntheticColumns
+required_capability: eql_command
+
+EQL eql_test "sequence by pid [process where true] [network where true]" WITH {"event_category_field": "category", "size": 10}
+| RENAME _sequence_stage AS stage, join_keys AS key
+| DROP _sequence
+| WHERE stage == 0
+| SORT key
+;
+
+stage:integer | key:keyword | @timestamp:datetime      | category:keyword | ingested:datetime        | name:keyword   | pid:long
+0             | 100         | 2026-07-22T10:00:00.000Z | process          | 2026-07-22T12:00:00.000Z | cmd.exe        | 100
+0             | 200         | 2026-07-22T10:00:02.000Z | process          | 2026-07-22T12:00:02.000Z | powershell.exe | 200
+;
+
+dissectOnAnEqlColumn
+required_capability: eql_command
+
+EQL eql_test "process where true" WITH {"event_category_field": "category", "size": 10}
+| DISSECT name "%{base}.%{extension}"
+| KEEP base, extension
+| SORT base
+;
+
+base:keyword | extension:keyword
+cmd          | exe
+powershell   | exe
+;
+
+fillNullOnAnEqlColumn
+required_capability: eql_command
+required_capability: fillnull
+
+EQL eql_test "any where true" WITH {"event_category_field": "category", "size": 10}
+| KEEP @timestamp, name
+| FILLNULL "n/a" ON name
+| SORT @timestamp
+;
+
+@timestamp:datetime      | name:keyword
+2026-07-22T10:00:00.000Z | cmd.exe
+2026-07-22T10:00:01.000Z | n/a
+2026-07-22T10:00:02.000Z | powershell.exe
+2026-07-22T10:00:03.000Z | n/a
+;
+
+fillNullOnTheJoinKeysOfASequenceWithoutKeys
+required_capability: eql_command
+required_capability: fillnull
+
+EQL eql_test "sequence [process where true] [network where true]" WITH {"event_category_field": "category", "size": 10}
+| FILLNULL "none" ON join_keys
+| STATS events = COUNT(*), sequences = COUNT_DISTINCT(_sequence) BY join_keys
+;
+
+events:long | sequences:long | join_keys:keyword
+4           | 2              | none
+;
+
+compositeJoinKeysKeepTheirDeclaredOrder
+required_capability: eql_command
+
+EQL endgame-140 "sequence by user_name, user_domain [process where serial_event_id < 5] [process where serial_event_id < 5]" WITH {"tiebreaker_field": "serial_event_id", "size": 10}
+| KEEP _sequence, _sequence_stage, join_keys
+| SORT _sequence, _sequence_stage
+| LIMIT 1
+;
+
+_sequence:long | _sequence_stage:integer | join_keys:keyword
+0              | 0                       | [SYSTEM, NT AUTHORITY]
+;
+
+mvExpandOnCompositeJoinKeys
+required_capability: eql_command
+
+EQL endgame-140 "sequence by user_name, user_domain [process where serial_event_id < 5] [process where serial_event_id < 5]" WITH {"tiebreaker_field": "serial_event_id", "size": 10}
+| MV_EXPAND join_keys
+| STATS rows = COUNT(*), sequences = COUNT_DISTINCT(_sequence) BY join_keys
+| SORT join_keys
+;
+
+rows:long | sequences:long | join_keys:keyword
+4         | 2              | NT AUTHORITY
+4         | 2              | SYSTEM
+;
+
+mvExpandOnAMultivaluedEventField
+required_capability: eql_command
+
+EQL employees "any where emp_no == 10004" WITH {"timestamp_field": "hire_date", "size": 10}
+| KEEP emp_no, job_positions
+| MV_EXPAND job_positions
+| SORT job_positions
+;
+
+emp_no:integer | job_positions:keyword
+10004          | Head Human Resources
+10004          | Reporting Analyst
+10004          | Support Engineer
+10004          | Tech Lead
+;
+
+multivaluedEventFieldsKeepEveryValue
+required_capability: eql_command
+
+EQL employees "any where emp_no == 10008" WITH {"timestamp_field": "hire_date", "size": 10}
+| KEEP emp_no, job_positions, is_rehired, salary_change
+| EVAL job_positions = MV_SORT(job_positions), is_rehired = MV_SORT(is_rehired), salary_change = MV_SORT(salary_change)
+;
+
+emp_no:integer | job_positions:keyword                                                     | is_rehired:boolean | salary_change:double
+10008          | [Internship, Junior Developer, Purchase Manager, Senior Python Developer] | [false, true]      | [-2.92, 0.75, 3.54, 12.68]
+;
+
+changePointOverEqlEvents
+required_capability: eql_command
+required_capability: change_point
+
+EQL employees "any where true" WITH {"timestamp_field": "hire_date", "size": 100}
+| STATS salary = AVG(salary) BY height
+| EVAL salary = CASE(height == 2.1, 0.0, salary)
+| CHANGE_POINT salary ON height AS type, pvalue
+;
+
+height:double | salary:double      | type:keyword | pvalue:double
+1.41          | 40031.0            | null         | null
+1.42          | 34142.5            | null         | null
+1.44          | 40266.0            | null         | null
+1.45          | 49095.0            | null         | null
+1.46          | 39878.0            | null         | null
+1.47          | 60408.0            | null         | null
+1.48          | 44307.0            | null         | null
+1.5           | 31120.0            | null         | null
+1.51          | 28035.0            | null         | null
+1.52          | 41243.5            | null         | null
+1.53          | 60079.333333333336 | null         | null
+1.54          | 61358.0            | null         | null
+1.55          | 36876.5            | null         | null
+1.56          | 60335.0            | null         | null
+1.57          | 38486.0            | null         | null
+1.58          | 41701.5            | null         | null
+1.59          | 36575.666666666664 | null         | null
+1.61          | 55299.5            | null         | null
+1.63          | 70011.0            | null         | null
+1.64          | 38992.0            | null         | null
+1.66          | 28946.0            | null         | null
+1.68          | 42155.5            | null         | null
+1.69          | 45656.0            | null         | null
+1.7           | 65092.25           | null         | null
+1.74          | 53178.0            | null         | null
+1.75          | 43429.0            | null         | null
+1.77          | 54184.25           | null         | null
+1.78          | 44147.5            | null         | null
+1.79          | 55360.0            | null         | null
+1.8           | 52833.0            | null         | null
+1.81          | 56475.666666666664 | null         | null
+1.82          | 56039.333333333336 | null         | null
+1.83          | 54195.333333333336 | null         | null
+1.85          | 66174.0            | null         | null
+1.87          | 47411.0            | null         | null
+1.89          | 58121.0            | null         | null
+1.9           | 37112.0            | null         | null
+1.91          | 39638.0            | null         | null
+1.92          | 67492.0            | null         | null
+1.93          | 33956.0            | null         | null
+1.94          | 48193.333333333336 | null         | null
+1.96          | 43026.0            | null         | null
+1.97          | 52851.0            | null         | null
+1.99          | 56068.0            | null         | null
+2.0           | 36314.666666666664 | null         | null
+2.01          | 35742.0            | null         | null
+2.03          | 51130.5            | null         | null
+2.04          | 49281.0            | null         | null
+2.05          | 63528.0            | null         | null
+2.06          | 56722.5            | null         | null
+2.07          | 39984.0            | null         | null
+2.08          | 60523.0            | null         | null
+2.09          | 38645.0            | null         | null
+2.1           | 0.0                | dip          | 0..1E-5
+;
+
+narrowNumericSubfieldsReadLikeFrom
+required_capability: eql_command
+
+EQL employees "any where emp_no == 10001" WITH {"timestamp_field": "hire_date", "size": 10}
+| KEEP emp_no, height, height.float, height.half_float, height.scaled_float, languages.short, languages.byte
+;
+
+emp_no:integer | height:double | height.float:double | height.half_float:double | height.scaled_float:double | languages.short:integer | languages.byte:integer
+10001          | 2.03          | 2.0299999713897705  | 2.029296875              | 2.03                       | 2                       | 2
+;
+
+sampleMatchesRebuiltBySequence
+required_capability: eql_command
+
+EQL eql_test "sample by pid [process where true] [network where true]" WITH {"event_category_field": "category", "size": 10}
+| STATS events = COUNT(*), categories = MV_SORT(VALUES(category)) BY _sequence, join_keys
+| KEEP join_keys, events, categories
+| SORT join_keys
+;
+
+join_keys:keyword | events:long | categories:keyword
+100               | 2           | [network, process]
+200               | 2           | [network, process]
+;
+
+missingEventStageYieldsAPlaceholderRow
+required_capability: eql_command
+required_capability: eql_command_metadata
+
+EQL eql_test "sequence by pid with maxspan=10s [process where true] ![file where true] [network where true]" METADATA _id WITH {"event_category_field": "category", "size": 10}
+| EVAL missing = _id IS NULL
+| KEEP join_keys, _sequence_stage, category, @timestamp, missing
+| SORT join_keys, _sequence_stage
+;
+
+join_keys:keyword | _sequence_stage:integer | category:keyword | @timestamp:datetime      | missing:boolean
+100               | 0                       | process          | 2026-07-22T10:00:00.000Z | false
+100               | 1                       | null             | null                     | true
+100               | 2                       | network          | 2026-07-22T10:00:01.000Z | false
+200               | 0                       | process          | 2026-07-22T10:00:02.000Z | false
+200               | 1                       | null             | null                     | true
+200               | 2                       | network          | 2026-07-22T10:00:03.000Z | false
+;
+
+missingEventRowsAreCountedButNotTheirFields
+required_capability: eql_command
+
+EQL eql_test "sequence by pid with maxspan=10s [process where true] ![file where true] [network where true]" WITH {"event_category_field": "category", "size": 10}
+| STATS rows = COUNT(*), events = COUNT(@timestamp) BY _sequence_stage
+| SORT _sequence_stage
+;
+
+rows:long | events:long | _sequence_stage:integer
+2         | 2           | 0
+2         | 0           | 1
+2         | 2           | 2
+;
+
+statsByCompositeJoinKeysGroupsByEachKey
+required_capability: eql_command
+
+EQL endgame-140 "sequence by user_name, user_domain [process where serial_event_id < 5] [process where serial_event_id < 5]" WITH {"tiebreaker_field": "serial_event_id", "size": 10}
+| STATS rows = COUNT(*) BY join_keys
+| SORT join_keys
+;
+
+rows:long | join_keys:keyword
+4         | NT AUTHORITY
+4         | SYSTEM
+;
+
+evalShadowingSyntheticColumnsBeforeStats
+required_capability: eql_command
+
+EQL eql_test "sequence by pid [process where true] [network where true]" WITH {"event_category_field": "category", "size": 10}
+| EVAL _sequence = _sequence + 10, join_keys = CONCAT("pid-", join_keys)
+| STATS low = MIN(_sequence), high = MAX(_sequence), keys = MV_SORT(VALUES(join_keys))
+;
+warningRegex:Column name \[_sequence\] starts with \[_\], which is reserved for internal columns
+
+low:long | high:long | keys:keyword
+10       | 11        | [pid-100, pid-200]
+;
+
+limitZeroKeepsTheEqlColumns
+required_capability: eql_command
+
+EQL eql_test "any where true" WITH {"event_category_field": "category", "size": 10}
+| LIMIT 0
+;
+
+@timestamp:datetime | category:keyword | ingested:datetime | name:keyword | pid:long
+;
+
+keepWildcardOverSyntheticColumns
+required_capability: eql_command
+
+EQL eql_test "sequence by pid [process where true] [network where true]" WITH {"event_category_field": "category", "size": 10}
+| KEEP _seq*, pid
+| DROP _sequence
+| SORT pid, _sequence_stage
+;
+
+_sequence_stage:integer | pid:long
+0                       | 100
+1                       | 100
+0                       | 200
+1                       | 200
+;
+
+bucketOverEqlTimestamps
+required_capability: eql_command
+
+EQL eql_test "any where true" WITH {"event_category_field": "category", "size": 10}
+| STATS events = COUNT(*) BY bucket = BUCKET(@timestamp, 2 seconds)
+| SORT bucket
+;
+
+events:long | bucket:datetime
+2           | 2026-07-22T10:00:00.000Z
+2           | 2026-07-22T10:00:02.000Z
+;
+
+sequenceMaxspanShorterThanTheGapMatchesNothing
+required_capability: eql_command
+
+EQL eql_test "sequence by pid with maxspan=500ms [process where true] [network where true]" WITH {"event_category_field": "category", "size": 10}
+| STATS events = COUNT(*)
+;
+
+events:long
+0
+;
+
+sequenceFetchSizeDoesNotChangeTheMatches
+required_capability: eql_command
+
+EQL endgame-140 "sequence [process where serial_event_id < 5] [process where serial_event_id < 5]" WITH {"tiebreaker_field": "serial_event_id", "size": 10, "fetch_size": 2}
+| KEEP _sequence, serial_event_id
+| SORT _sequence, serial_event_id
+;
+
+_sequence:long | serial_event_id:long
+0              | 1
+0              | 2
+1              | 2
+1              | 3
+2              | 3
+2              | 4
+;
+
+// AwaitsFix: https://github.com/elastic/elasticsearch/issues/169074
+unionTypesOverAnEqlPattern-Ignore
+required_capability: eql_command
+
+EQL sample_data,sample_data_str "any where true" WITH {"size": 100}
+| EVAL client_ip = client_ip::ip
+| STATS count = COUNT(*) BY client_ip
+| SORT count DESC, client_ip ASC
+| KEEP count, client_ip
+;
+
+count:long | client_ip:ip
+8          | 172.21.3.15
+2          | 172.21.0.5
+2          | 172.21.2.113
+2          | 172.21.2.162
+;
+
+inlineStatsHonorsTheRequestFilter
+required_capability: eql_command
+required_capability: inline_stats
+required_capability: eql_command_request_filter
+request_time_filter: 2026-07-22T10:00:01.000Z,2026-07-22T10:00:03.000Z
+
+EQL eql_test "any where true" WITH {"event_category_field": "category", "size": 10}
+| INLINE STATS events = COUNT(*)
+| KEEP category, pid, events
+| SORT pid, category
+;
+
+category:keyword | pid:long | events:long
+network          | 100      | 3
+network          | 200      | 3
+process          | 200      | 3
+;
+
+inlineStatsBySequenceThenLimitDoesNotCutTheAggregatedMatches
+required_capability: eql_command
+required_capability: inline_stats
+
+EQL endgame-140 "sequence [process where serial_event_id < 5] [process where serial_event_id < 5]" WITH {"tiebreaker_field": "serial_event_id", "result_position": "head", "size": 10}
+| INLINE STATS stages = COUNT(*), first_event = MIN(serial_event_id) BY _sequence
+| SORT _sequence DESC, serial_event_id
+| LIMIT 3
+| KEEP _sequence, serial_event_id, stages, first_event
+;
+
+_sequence:long | serial_event_id:long | stages:long | first_event:long
+2              | 3                    | 2           | 3
+2              | 4                    | 2           | 3
+1              | 2                    | 2           | 2
+;
+
+forkOverSequenceRows
+required_capability: eql_command
+required_capability: fork_v9
+
+EQL eql_test "sequence by pid [process where true] [network where true]" WITH {"event_category_field": "category", "size": 10}
+| FORK (WHERE _sequence_stage == 0 | KEEP join_keys, name) (STATS sequences = COUNT_DISTINCT(_sequence))
+| KEEP _fork, join_keys, name, sequences
+| SORT _fork, join_keys
+;
+
+_fork:keyword | join_keys:keyword | name:keyword   | sequences:long
+fork1         | 100               | cmd.exe        | null
+fork1         | 200               | powershell.exe | null
+fork2         | null              | null           | 2
+;
+
+twoEqlSubqueriesInOneFrom
+required_capability: eql_command
+required_capability: subquery_in_from_command
+required_capability: eql_in_subquery
+
+FROM (EQL eql_test "process where true" WITH {"event_category_field": "category", "size": 10} | KEEP name),
+     (EQL eql_test "network where true" WITH {"event_category_field": "category", "size": 10} | KEEP pid)
+| STATS rows = COUNT(*), named = COUNT(name), with_pid = COUNT(pid)
+;
+
+rows:long | named:long | with_pid:long
+4         | 2          | 2
+;
+
+eqlSubqueryReadingNoColumnBesideAnIndex
+required_capability: eql_command
+required_capability: subquery_in_from_command
+required_capability: eql_in_subquery
+
+FROM eql_test, (EQL eql_test "process where true" WITH {"event_category_field": "category", "size": 10} | STATS processes = COUNT(*))
+| STATS rows = COUNT(*), processes = SUM(processes)
+;
+
+rows:long | processes:long
+5         | 2
+;
+
+optionalJoinKeyRendersAsNullString
+required_capability: eql_command
+
+EQL endgame-140 "sequence by ?missing_key, user_name [process where serial_event_id < 5] [process where serial_event_id < 5]" WITH {"tiebreaker_field": "serial_event_id", "size": 10}
+| KEEP _sequence, _sequence_stage, join_keys
+| SORT _sequence, _sequence_stage
+| LIMIT 1
+;
+
+_sequence:long | _sequence_stage:integer | join_keys:keyword
+0              | 0                       | [null, SYSTEM]
+;
+
+sampleCompositeJoinKeys
+required_capability: eql_command
+
+EQL sample1,sample2,sample3 "sample by host [any where uptime > 0 and host == \"doom\" and (uptime > 15 or bool == true)] by os [any where port > 100 and ip == \"10.0.0.5\" or op_sys : \"REDHAT\"] by op_sys [any where bool == true] by os" WITH {"size": 10}
+| KEEP _sequence, join_keys
+| LIMIT 1
+;
+
+_sequence:long | join_keys:keyword
+0              | [doom, redhat]
+;
+
+sequenceUntilWithoutMatchingEventsKeepsEveryMatch
+required_capability: eql_command
+
+EQL eql_test "sequence by pid [process where true] [network where true] until [file where true]" WITH {"event_category_field": "category", "size": 10}
+| STATS events = COUNT(*), sequences = COUNT_DISTINCT(_sequence)
+;
+
+events:long | sequences:long
+4           | 2
+;
+
+sequenceRunsRepeatAStage
+required_capability: eql_command
+
+EQL endgame-140 "sequence [process where serial_event_id < 5] with runs=2" WITH {"tiebreaker_field": "serial_event_id", "size": 10}
+| KEEP _sequence, _sequence_stage, serial_event_id
+| SORT _sequence, _sequence_stage
+;
+
+_sequence:long | _sequence_stage:integer | serial_event_id:long
+0              | 0                       | 1
+0              | 1                       | 2
+1              | 0                       | 2
+1              | 1                       | 3
+2              | 0                       | 3
+2              | 1                       | 4
+;
+
+patternWithAnExcludedIndex
+required_capability: eql_command
+
+EQL eql_test,endgame-140,-endgame-140 "process where true" WITH {"event_category_field": "category", "size": 10}
+| KEEP name
+| SORT name
+;
+
+name:keyword
+cmd.exe
+powershell.exe
+;
+
+inlineStatsOverASizeLimitedResultSeesTheSameMatchesTwice
+required_capability: eql_command
+required_capability: inline_stats
+
+EQL endgame-140 "process where serial_event_id <= 12" WITH {"tiebreaker_field": "serial_event_id", "size": 5}
+| INLINE STATS first_event = MIN(serial_event_id), events = COUNT(*)
+| KEEP serial_event_id, first_event, events
+| SORT serial_event_id
+;
+
+serial_event_id:long | first_event:long | events:long
+8                    | 8                | 5
+9                    | 8                | 5
+10                   | 8                | 5
+11                   | 8                | 5
+12                   | 8                | 5
+;
+
+inlineStatsOverAHeadPositionResultSeesTheSameMatchesTwice
+required_capability: eql_command
+required_capability: inline_stats
+
+EQL endgame-140 "process where serial_event_id <= 12" WITH {"tiebreaker_field": "serial_event_id", "result_position": "head", "size": 3}
+| INLINE STATS last_event = MAX(serial_event_id), events = COUNT(*)
+| KEEP serial_event_id, last_event, events
+| SORT serial_event_id
+;
+
+serial_event_id:long | last_event:long | events:long
+1                    | 3               | 3
+2                    | 3               | 3
+3                    | 3               | 3
+;
+
+lookupJoinOnARawEventField
+required_capability: eql_command
+required_capability: join_lookup_v12
+required_capability: eql_command_lookup_join
+
+EQL sample_data "any where true" WITH {"size": 10}
+| LOOKUP JOIN message_types_lookup ON message
+| WHERE type == "Error"
+| KEEP @timestamp, client_ip, event_duration, message, type
+| SORT @timestamp DESC
+;
+
+@timestamp:datetime      | client_ip:ip | event_duration:long | message:keyword  | type:keyword
+2023-10-23T13:53:55.832Z | 172.21.3.15  | 5033755             | Connection error | Error
+2023-10-23T13:52:55.015Z | 172.21.3.15  | 8268153             | Connection error | Error
+2023-10-23T13:51:54.732Z | 172.21.3.15  | 725448              | Connection error | Error
+;
+
+enrichOnARawEventField
+required_capability: eql_command
+required_capability: enrich_load
+
+EQL sample_data "any where true" WITH {"size": 10}
+| ENRICH client_cidr_policy ON client_ip WITH env
+| EVAL max_env = MV_MAX(env), count_env = MV_COUNT(env)
+| KEEP client_ip, count_env, max_env
+| SORT client_ip
+;
+
+client_ip:ip | count_env:integer | max_env:keyword
+172.21.0.5   | 1                 | Development
+172.21.2.113 | 2           | QA
+172.21.2.162 | 2           | QA
+172.21.3.15  | 2           | Production
+172.21.3.15  | 2           | Production
+172.21.3.15  | 2           | Production
+172.21.3.15  | 2           | Production
+;
+
+inlineStatsByCompositeJoinKeysGivesEachRowAValuePerKey
+required_capability: eql_command
+required_capability: inline_stats
+
+EQL endgame-140 "sequence by user_name, user_domain [process where serial_event_id < 5] [process where serial_event_id < 5]" WITH {"tiebreaker_field": "serial_event_id", "size": 10}
+| INLINE STATS per_key = COUNT(*) BY join_keys
+| STATS rows = COUNT(*), values = COUNT(per_key), max_per_key = MAX(per_key)
+;
+
+rows:long | values:long | max_per_key:long
+4         | 8           | 4
+;
+
+mvFunctionsOnCompositeJoinKeysSeeTheDeclaredOrder
+required_capability: eql_command
+
+EQL endgame-140 "sequence by user_name, user_domain [process where serial_event_id < 5] [process where serial_event_id < 5]" WITH {"tiebreaker_field": "serial_event_id", "size": 10}
+| EVAL first_key = MV_FIRST(join_keys), last_key = MV_LAST(join_keys), lowest_key = MV_MIN(join_keys), keys = MV_COUNT(join_keys)
+| STATS rows = COUNT(*) BY first_key, last_key, lowest_key, keys
+;
+
+rows:long | first_key:keyword | last_key:keyword | lowest_key:keyword | keys:integer
+4         | SYSTEM            | NT AUTHORITY     | NT AUTHORITY       | 2
+;
+
+forkBranchesWithDifferentLimitsOverSequenceRows
+required_capability: eql_command
+required_capability: fork_v9
+
+EQL endgame-140 "sequence [process where serial_event_id < 5] [process where serial_event_id < 5]" WITH {"tiebreaker_field": "serial_event_id", "size": 10}
+| FORK (LIMIT 1) (LIMIT 3)
+| KEEP _fork, _sequence, serial_event_id
+| SORT _fork, _sequence, serial_event_id
+;
+
+_fork:keyword | _sequence:long | serial_event_id:long
+fork1         | 0              | 1
+fork2         | 0              | 1
+fork2         | 0              | 2
+fork2         | 1              | 2
+;
+
+inlineStatsByJoinKeysThenFilterOnTheGroupingKey
+required_capability: eql_command
+required_capability: inline_stats
+
+EQL eql_test "sequence by pid [process where true] [network where true]" WITH {"event_category_field": "category", "size": 10}
+| INLINE STATS stages = COUNT(*) BY join_keys
+| WHERE join_keys == "200"
+| KEEP join_keys, _sequence_stage, stages
+| SORT _sequence_stage
+;
+
+join_keys:keyword | _sequence_stage:integer | stages:long
+200               | 0                       | 2
+200               | 1                       | 2
+;
+
+inlineStatsInsideAForkBranchOverSequences
+required_capability: eql_command
+required_capability: inline_stats
+required_capability: fork_v9
+
+EQL eql_test "sequence by pid [process where true] [network where true]" WITH {"event_category_field": "category", "size": 10}
+| FORK (INLINE STATS stages = COUNT(*) BY _sequence | WHERE _sequence_stage == 0 | KEEP join_keys, stages) (STATS sequences = COUNT_DISTINCT(_sequence))
+| KEEP _fork, join_keys, stages, sequences
+| SORT _fork, join_keys
+;
+
+_fork:keyword | join_keys:keyword | stages:long | sequences:long
+fork1         | 100               | 2           | null
+fork1         | 200               | 2           | null
+fork2         | null              | null        | 2
+;
+
+fillNullThenInlineStatsByTheFilledColumn
+required_capability: eql_command
+required_capability: fillnull
+required_capability: inline_stats
+
+EQL eql_test "any where true" WITH {"event_category_field": "category", "size": 10}
+| FILLNULL "n/a" ON name
+| INLINE STATS events = COUNT(*) BY name
+| KEEP @timestamp, name, events
+| SORT @timestamp
+;
+
+@timestamp:datetime      | name:keyword   | events:long
+2026-07-22T10:00:00.000Z | cmd.exe        | 1
+2026-07-22T10:00:01.000Z | n/a            | 2
+2026-07-22T10:00:02.000Z | powershell.exe | 1
+2026-07-22T10:00:03.000Z | n/a            | 2
+;
+
+inlineStatsByAShadowedSequenceColumn
+required_capability: eql_command
+required_capability: inline_stats
+
+EQL eql_test "sequence by pid [process where true] [network where true]" WITH {"event_category_field": "category", "size": 10}
+| EVAL _sequence = _sequence + 10
+| INLINE STATS stages = COUNT(*) BY _sequence
+| STATS rows = COUNT(*), low = MIN(_sequence), stages = MAX(stages)
+;
+warningRegex:Column name \[_sequence\] starts with \[_\], which is reserved for internal columns
+
+rows:long | low:long | stages:long
+4         | 10       | 2
 ;

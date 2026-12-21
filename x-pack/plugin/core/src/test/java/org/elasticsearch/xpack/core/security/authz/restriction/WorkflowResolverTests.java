@@ -32,6 +32,9 @@ public class WorkflowResolverTests extends ESTestCase {
         Workflow actual = WorkflowResolver.resolveWorkflowForRestHandler("search_application_query_action");
         assertThat(actual, equalTo(WorkflowResolver.SEARCH_APPLICATION_QUERY_WORKFLOW));
 
+        actual = WorkflowResolver.resolveWorkflowForRestHandler("stored_search_template_action");
+        assertThat(actual, equalTo(WorkflowResolver.SEARCH_TEMPLATE_QUERY_WORKFLOW));
+
         assertThat(WorkflowResolver.resolveWorkflowForRestHandler(randomAlphaOfLengthBetween(3, 5)), nullValue());
     }
 }

@@ -259,6 +259,74 @@ public class ApiKeyWorkflowsRestrictionRestIT extends SecurityOnTrialLicenseRest
         assertThat(e.getMessage(), containsString("access restricted by workflow"));
     }
 
+    public void testSearchTemplateWorkflowRestriction() throws IOException {
+        final Request createApiKeyRequest = new Request("POST", "_security/api_key");
+        createApiKeyRequest.setJsonEntity("""
+            {
+                "name": "restricted_api_key",
+                "role_descriptors":{
+                    "r1": {
+                        "indices": [
+                          {
+                            "names": ["index-a"],
+                            "privileges": ["read"]
+                          }
+                        ],
+                        "restriction": {
+                            "workflows": ["search_template_query"]
+                        }
+                    }
+                }
+            }""");
+        ObjectPath createApiKeyResponse = assertOKAndCreateObjectPath(performRequestWithUser(createApiKeyRequest, WORKFLOW_API_KEY_USER));
+        String apiKeyEncoded = createApiKeyResponse.evaluate("encoded");
+        assertThat(apiKeyEncoded, notNullValue());
+
+        final Request putTemplateRequest = new Request("PUT", "_scripts/my-template");
+        putTemplateRequest.setJsonEntity("""
+            {
+              "script": {
+                "lang": "mustache",
+                "source": {
+                  "query": {
+                    "term": {
+                      "foo": "{{field_value}}"
+                    }
+                  },
+                  "sort": [ "value" ]
+                }
+              }
+            }""");
+        assertOK(adminClient().performRequest(putTemplateRequest));
+
+        final Request storedTemplateRequest = new Request("POST", "/index-a/_search/template/my-template");
+        storedTemplateRequest.setJsonEntity("""
+            { "params": { "field_value": "bar" } }""");
+        ObjectPath storedTemplateResponse = assertOKAndCreateObjectPath(performRequestWithApiKey(storedTemplateRequest, apiKeyEncoded));
+        assertThat(storedTemplateResponse.evaluate("hits.total.value"), equalTo(4));
+        assertThat(storedTemplateResponse.evaluate("hits.hits.0._id"), equalTo("doc1"));
+
+        final Request inlineTemplateRequest = new Request("POST", "/index-a/_search/template");
+        inlineTemplateRequest.setJsonEntity("""
+            { "source": { "query": { "match_all": {} } } }""");
+        var e = expectThrows(ResponseException.class, () -> performRequestWithApiKey(inlineTemplateRequest, apiKeyEncoded));
+        assertEquals(403, e.getResponse().getStatusLine().getStatusCode());
+        assertThat(e.getMessage(), containsString("access restricted by workflow"));
+
+        e = expectThrows(ResponseException.class, () -> performRequestWithApiKey(new Request("GET", "/index-a/_search"), apiKeyEncoded));
+        assertEquals(403, e.getResponse().getStatusLine().getStatusCode());
+        assertThat(e.getMessage(), containsString("access restricted by workflow"));
+
+        e = expectThrows(
+            ResponseException.class,
+            () -> performRequestWithApiKey(new Request("POST", "/index-b/_search/template/my-template"), apiKeyEncoded)
+        );
+        assertEquals(403, e.getResponse().getStatusLine().getStatusCode());
+        assertThat(e.getMessage(), not(containsString("access restricted by workflow")));
+
+        assertOK(adminClient().performRequest(new Request("DELETE", "_scripts/my-template")));
+    }
+
     private Response performRequestWithUser(Request request, String username) throws IOException {
         request.setOptions(
             RequestOptions.DEFAULT.toBuilder().addHeader("Authorization", UsernamePasswordToken.basicAuthHeaderValue(username, PASSWORD))

@@ -32,6 +32,7 @@ import org.elasticsearch.xpack.esql.expression.function.scalar.convert.ToString;
 import org.elasticsearch.xpack.esql.expression.predicate.nulls.IsNotNull;
 import org.elasticsearch.xpack.esql.index.IndexProperties;
 import org.elasticsearch.xpack.esql.optimizer.LogicalOptimizerContext;
+import org.elasticsearch.xpack.esql.plan.GeneratingPlan;
 import org.elasticsearch.xpack.esql.plan.logical.Aggregate;
 import org.elasticsearch.xpack.esql.plan.logical.DocPreserving;
 import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
@@ -358,7 +359,8 @@ public final class PlanFetch extends ParameterizedRule<LogicalPlan, LogicalPlan,
      * @param root            the projection that ends the branch, whose output lines up with the merge's
      * @param relation        the relation the branch reads
      * @param demand          the columns the branch would defer on its own, see {@link #demand}
-     * @param readAfterTheCut the columns the branch reads between its cut and its root, other than to pass them on
+     * @param readAfterTheCut the columns the branch reads between its cut and its root, other than to pass them on, and
+     *                        the ones it overwrites there, see {@link #readOrOverwritten}
      */
     private record Branch(Project root, EsRelation relation, Demand demand, AttributeSet readAfterTheCut) implements BranchShape {}
 
@@ -374,14 +376,14 @@ public final class PlanFetch extends ParameterizedRule<LogicalPlan, LogicalPlan,
      * <p>
      * A column of the merge is fetched when all of these hold:
      * <ul>
-     *     <li>every branch defers it on its own, see {@link #demand}, and passes it on after its cut without reading
-     *     it,</li>
+     *     <li>every branch defers it on its own, see {@link #demand}, and passes it on after its cut without reading or
+     *     overwriting it, see {@link #readOrOverwritten},</li>
      *     <li>it is the same field, or the same metadata, like {@code _source}, in every branch, so the document gives
      *     the same value whatever branch found it,</li>
-     *     <li>nothing between the merge and the cut reads it, nor the cut itself. The aggregation by document may read
-     *     it through one aggregate that takes any value of the group, see {@link #takesAnyValueOf}, if nothing between
-     *     the aggregation and the cut reads that aggregate, nor the cut itself. The fetch then loads the value under
-     *     the id of the aggregate.</li>
+     *     <li>nothing between the merge and the cut reads or overwrites it, nor does the cut read it. The aggregation by
+     *     document may read it through one aggregate that takes any value of the group, see {@link #takesAnyValueOf}, if
+     *     nothing between the aggregation and the cut reads or overwrites that aggregate, nor does the cut read it. The
+     *     fetch then loads the value under the id of the aggregate.</li>
      * </ul>
      * The branches no longer send a column the fetch loads, nor one that nothing after the cut reads. The merge drops
      * both, and the aggregation by document drops the aggregates that read them.
@@ -508,12 +510,17 @@ public final class PlanFetch extends ParameterizedRule<LogicalPlan, LogicalPlan,
      * it can only clash with the columns of the aggregation itself, whose names are unique.
      * <p>
      * A field attribute carries another name as a synthetic one, which keeps loading its own field, see
-     * {@link FieldAttribute#fieldName}. A metadata column is known by its name, so it keeps it.
+     * {@link FieldAttribute#fieldName}. A metadata column is known by its name, so it keeps it. For the same reason a
+     * field doesn't take the name of a metadata column: the data node reads a field named {@code _timeseries} back as
+     * the time-series metadata, whatever field it loads.
      */
     @Nullable
     private static Attribute standingFor(Attribute column, Attribute replaced, NameId id) {
         if (column.name().equals(replaced.name())) {
             return column.withId(id);
+        }
+        if (MetadataAttribute.isSupported(replaced.name()) || MetadataAttribute.isTimeSeriesAttributeName(replaced.name())) {
+            return null;
         }
         if (column instanceof FieldAttribute field && field.getClass() == FieldAttribute.class) {
             return new FieldAttribute(
@@ -531,7 +538,8 @@ public final class PlanFetch extends ParameterizedRule<LogicalPlan, LogicalPlan,
     }
 
     /**
-     * The columns that the commands between the cut and the merge, and the cut itself, read before the fetch.
+     * The columns that the commands between the cut and the merge, and the cut itself, read before the fetch. A column a
+     * command overwrites counts as read, see {@link #readOrOverwritten}.
      *
      * @param ofTheMerge     the merged columns they read. With an aggregation by document, the ones the commands below it
      *                       read, and its groupings. Its aggregates read merged columns too, see {@link #mergeShape}.
@@ -551,9 +559,9 @@ public final class PlanFetch extends ParameterizedRule<LogicalPlan, LogicalPlan,
                     byDocument.groupings().forEach(grouping -> ofTheMerge.addAll(grouping.references()));
                     belowTheAggregate = true;
                 } else if (belowTheAggregate) {
-                    ofTheMerge.addAll(command.references());
+                    ofTheMerge.addAll(readOrOverwritten(command));
                 } else {
-                    ofTheAggregate.addAll(command.references());
+                    ofTheAggregate.addAll(readOrOverwritten(command));
                 }
             }
             if (byDocument == null) {
@@ -562,6 +570,25 @@ public final class PlanFetch extends ParameterizedRule<LogicalPlan, LogicalPlan,
             }
             return new Reads(ofTheMerge.build(), ofTheAggregate.build());
         }
+    }
+
+    /**
+     * The columns {@code command} reads, and the ones it writes under the id of a column of its input. Such a column
+     * holds the value the command wrote, not the one of the document. {@code RERANK rating = ...} over a {@code double}
+     * column {@code rating} writes its score that way, and its references list only the columns it ranks. The command
+     * runs before the fetch, which would load the value of the document in place of the score, so the column counts as
+     * read.
+     */
+    private static AttributeSet readOrOverwritten(UnaryPlan command) {
+        AttributeSet references = command.references();
+        if (command instanceof GeneratingPlan<?> generating) {
+            AttributeSet input = command.child().outputSet();
+            List<Attribute> overwritten = generating.generatedAttributes().stream().filter(input::contains).toList();
+            if (overwritten.isEmpty() == false) {
+                return AttributeSet.builder().addAll(references).addAll(overwritten).build();
+            }
+        }
+        return references;
     }
 
     /**
@@ -637,7 +664,7 @@ public final class PlanFetch extends ParameterizedRule<LogicalPlan, LogicalPlan,
                     }
                 }
             } else {
-                readAfterTheCut.addAll(command.references());
+                readAfterTheCut.addAll(readOrOverwritten(command));
             }
         }
         for (UnaryPlan command : chain.subList(cutIndex + 1, chain.size())) {

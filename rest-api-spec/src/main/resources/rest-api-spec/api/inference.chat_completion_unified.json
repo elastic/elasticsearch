@@ -1,7 +1,7 @@
 {
   "inference.chat_completion_unified": {
     "documentation": {
-      "url": "https://www.elastic.co/docs/api/elasticsearch/operation/operation-inference-chat-completion-streaming",
+      "url": "https://www.elastic.co/docs/api/elasticsearch/operation/operation-inference-chat-completion-unified",
       "description": "Perform chat completion inference"
     },
     "stability": "stable",

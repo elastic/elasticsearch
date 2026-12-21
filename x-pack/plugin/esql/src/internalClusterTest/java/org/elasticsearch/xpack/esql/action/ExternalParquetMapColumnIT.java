@@ -148,6 +148,11 @@ public class ExternalParquetMapColumnIT extends AbstractExternalDataSourceIT {
         assertColumnsAndRows(withMap + " | SORT id", List.of("id:LONG", "answers:UNSUPPORTED"), nulls);
         assertColumnsAndRows(withMap + " | WHERE answers IS NULL | STATS c = COUNT(*)", List.of("c:LONG"), List.of(List.of(5L)));
         assertColumnsAndRows(withMap + " | SORT answers, id", List.of("id:LONG", "answers:UNSUPPORTED"), nulls);
+        assertColumnsAndRows(
+            "FROM lists, (FROM maps | RENAME m AS answers | KEEP id, answers) | SORT id",
+            List.of("id:LONG", "answers:UNSUPPORTED", "m:UNSUPPORTED"),
+            nulls.stream().map(row -> Arrays.asList(row.get(0), null, null)).toList()
+        );
 
         String withoutIt = "FROM lists, (FROM maps | KEEP id) | KEEP id, answers";
         assertColumnsAndRows(withoutIt + " | SORT id", List.of("id:LONG", "answers:UNSUPPORTED"), nulls);

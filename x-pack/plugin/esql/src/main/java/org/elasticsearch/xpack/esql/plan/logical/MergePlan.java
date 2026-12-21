@@ -468,7 +468,15 @@ public abstract class MergePlan extends LogicalPlan implements PostAnalysisPlanV
                     continue;
                 }
                 if (attr.dataType() == DataType.NESTED && unsupportedAttributesNames.contains(attr.name())) {
-                    continue;
+                    attr = new ReferenceAttribute(
+                        attr.source(),
+                        attr.qualifier(),
+                        attr.name(),
+                        DataType.UNSUPPORTED,
+                        attr.nullable(),
+                        attr.id(),
+                        attr.synthetic()
+                    );
                 }
 
                 // Keep union-type cast synthetics ($$field$converted_to$type): a conversion above the merge still references them. Drop

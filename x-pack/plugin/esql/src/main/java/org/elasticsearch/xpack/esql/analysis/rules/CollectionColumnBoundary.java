@@ -24,6 +24,7 @@ import org.elasticsearch.xpack.esql.plan.logical.LeafPlan;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.MergePlan;
 import org.elasticsearch.xpack.esql.plan.logical.Project;
+import org.elasticsearch.xpack.esql.plan.logical.join.Join;
 import org.elasticsearch.xpack.esql.rule.Rule;
 
 import java.util.HashSet;
@@ -146,13 +147,17 @@ public final class CollectionColumnBoundary extends Rule<LogicalPlan, LogicalPla
 
     /**
      * Rejects a read of a collection column as a value anywhere in {@code plan}, and gives the names of the collection columns that a
-     * {@code NESTED_EXPAND} in {@code plan} expanded. Only an expansion below a read, and not one after it or in another branch, makes
-     * that read one of an expanded collection.
+     * {@code NESTED_EXPAND} in {@code plan} expanded. Only an expansion below a read, and not one after it, in another branch or on
+     * the right side of a join, whose rows are not those of the read, makes that read one of an expanded collection.
      */
     private static Set<String> checkNoCollectionReads(LogicalPlan plan) {
         Set<String> expanded = new HashSet<>();
+        LogicalPlan rows = plan instanceof Join join ? join.left() : null;
         for (LogicalPlan child : plan.children()) {
-            expanded.addAll(checkNoCollectionReads(child));
+            Set<String> expandedInChild = checkNoCollectionReads(child);
+            if (rows == null || child == rows) {
+                expanded.addAll(expandedInChild);
+            }
         }
         checkNoCollectionRead(plan, expanded);
         if (plan instanceof AbstractNestedExpand expand) {

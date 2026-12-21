@@ -311,7 +311,23 @@ public class DatasetWarmingServiceTests extends ESTestCase {
     public void testPollIntervalZeroMidBatchStopsRemainingTargetsFromIssuingLists() throws Exception {
         Settings settings = baseSettings(true).put(ExternalSourceCacheSettings.WARMING_POLL_INTERVAL.getKey(), "1m").build();
         TestPollScheduler pollScheduler = new TestPollScheduler();
-        try (Fixture fixture = new Fixture(settings, null, pollScheduler)) {
+        CountDownLatch startupMruDone = new CountDownLatch(1);
+        AtomicBoolean trackingStartupMru = new AtomicBoolean(true);
+        try (Fixture fixture = new Fixture(settings, delegate -> wrapIoExecute(delegate, command -> {
+            // setRecovered(true) schedules runStartupMruBatch asynchronously; await it while hintStore is empty
+            // so it cannot later enter drainTargetsSequentially and prematurely trip batchDrained.
+            if (trackingStartupMru.compareAndSet(true, false)) {
+                delegate.execute(() -> {
+                    try {
+                        command.run();
+                    } finally {
+                        startupMruDone.countDown();
+                    }
+                });
+            } else {
+                delegate.execute(command);
+            }
+        }), pollScheduler)) {
             DataSource src1 = dataSource("src1", "s3", true);
             Dataset ds1 = dataset("ds_batch1", "src1", "s3://bucket/b1/*.parquet", true);
             Dataset ds2 = dataset("ds_batch2", "src1", "s3://bucket/b2/*.parquet", true);
@@ -321,6 +337,7 @@ public class DatasetWarmingServiceTests extends ESTestCase {
 
             fixture.service.start();
             fixture.setRecovered(true);
+            assertTrue("startup MRU check did not finish", startupMruDone.await(10, TimeUnit.SECONDS));
             fixture.service.onQueryUseDataset("ds_batch2", "parquet");
             fixture.clock.addAndGet(10L);
             fixture.service.onQueryUseDataset("ds_batch1", "parquet");

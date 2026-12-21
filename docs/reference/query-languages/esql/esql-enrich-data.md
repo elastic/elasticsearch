@@ -71,7 +71,7 @@ Enrich indices contain enrich data from source indices but have a few special pr
 * They are system indices, meaning they're managed internally by {{es}} and only intended for use with enrich processors and the {{esql}} `ENRICH` command.
 * They always begin with `.enrich-*`.
 * They are read-only, meaning you can't directly change them.
-* They are [force merged](https://www.elastic.co/docs/api/elasticsearch/operation/operation-indices-forcemerge) for fast retrieval.
+* They are [force merged]({{es-apis}}operation/operation-indices-forcemerge) for fast retrieval.
 
 ## Using `ENRICH` across clusters
 
@@ -104,13 +104,13 @@ To use enrich policies, you must have:
 
 To begin, add documents to one or more source indices. These documents should contain the enrich data you eventually want to add to incoming data.
 
-You can manage source indices just like regular {{es}} indices using the [document](https://www.elastic.co/docs/api/elasticsearch/group/endpoint-document) and [index](https://www.elastic.co/docs/api/elasticsearch/group/endpoint-indices) APIs.
+You can manage source indices just like regular {{es}} indices using the [document]({{es-apis}}group/endpoint-document) and [index]({{es-apis}}group/endpoint-indices) APIs.
 
 You also can set up [{{beats}}](beats://reference/index.md), such as a [{{filebeat}}](beats://reference/filebeat/filebeat-installation-configuration.md), to automatically send and index documents to your source indices. See [Getting started with {{beats}}](beats://reference/index.md).
 
 ### Create an enrich policy [esql-create-enrich-policy]
 
-After adding enrich data to your source indices, use the [create enrich policy API](https://www.elastic.co/docs/api/elasticsearch/operation/operation-enrich-put-policy) or [Index Management in {{kib}}](https://www.elastic.co/guide/en/elasticsearch/reference/current/index-mgmt.html#manage-enrich-policies) to create an enrich policy.
+After adding enrich data to your source indices, use the [create enrich policy API]({{es-apis}}operation/operation-enrich-put-policy) or [Index Management in {{kib}}](https://www.elastic.co/guide/en/elasticsearch/reference/current/index-mgmt.html#manage-enrich-policies) to create an enrich policy.
 
 ::::{warning}
 Once created, you can't update or change an enrich policy. See [Update an enrich policy](docs-content://manage-data/ingest/transform-enrich/set-up-an-enrich-processor.md#update-enrich-policies).
@@ -120,13 +120,13 @@ The policy's `match_field` and `enrich_fields` can't be inside a [`nested`](/ref
 
 ### Execute the enrich policy [esql-execute-enrich-policy]
 
-Once the enrich policy is created, you need to execute it using the [execute enrich policy API](https://www.elastic.co/docs/api/elasticsearch/operation/operation-enrich-execute-policy) or [Index Management in {{kib}}](https://www.elastic.co/guide/en/elasticsearch/reference/current/index-mgmt.html#manage-enrich-policies) to create an [enrich index](docs-content://manage-data/ingest/transform-enrich/data-enrichment.md#enrich-index).
+Once the enrich policy is created, you need to execute it using the [execute enrich policy API]({{es-apis}}operation/operation-enrich-execute-policy) or [Index Management in {{kib}}](https://www.elastic.co/guide/en/elasticsearch/reference/current/index-mgmt.html#manage-enrich-policies) to create an [enrich index](docs-content://manage-data/ingest/transform-enrich/data-enrichment.md#enrich-index).
 
 :::{image} ../images/esql-enrich-policy.png
 :alt: esql enrich policy
 :::
 
-The *enrich index* contains documents from the policy's source indices. Enrich indices always begin with `.enrich-*`, are read-only, and are [force merged](https://www.elastic.co/docs/api/elasticsearch/operation/operation-indices-forcemerge).
+The *enrich index* contains documents from the policy's source indices. Enrich indices always begin with `.enrich-*`, are read-only, and are [force merged]({{es-apis}}operation/operation-indices-forcemerge).
 
 ::::{warning}
 Enrich indices should only be used by the [enrich processor](/reference/ingest-processor/enrich-processor.md) or the [{{esql}} `ENRICH` command](/reference/query-languages/esql/commands/enrich.md). Avoid using enrich indices for other purposes.
@@ -189,15 +189,15 @@ In case of name collisions, the newly created columns will override existing col
 
 ## Update an enrich index [esql-update-enrich-data]
 
-Once created, you cannot update or index documents to an enrich index. Instead, update your source indices and [execute](https://www.elastic.co/docs/api/elasticsearch/operation/operation-enrich-execute-policy) the enrich policy again. This creates a new enrich index from your updated source indices. The previous enrich index will be deleted with a delayed maintenance job that executes by default every 15 minutes.
+Once created, you cannot update or index documents to an enrich index. Instead, update your source indices and [execute]({{es-apis}}operation/operation-enrich-execute-policy) the enrich policy again. This creates a new enrich index from your updated source indices. The previous enrich index will be deleted with a delayed maintenance job that executes by default every 15 minutes.
 
 ## Update an enrich policy [esql-update-enrich-policies]
 
 Once created, you can't update or change an enrich policy. Instead, you can:
 
-1. Create and [execute](https://www.elastic.co/docs/api/elasticsearch/operation/operation-enrich-execute-policy) a new enrich policy.
+1. Create and [execute]({{es-apis}}operation/operation-enrich-execute-policy) a new enrich policy.
 2. Replace the previous enrich policy with the new enrich policy in any in-use enrich processors or {{esql}} queries.
-3. Use the [delete enrich policy](https://www.elastic.co/docs/api/elasticsearch/operation/operation-enrich-delete-policy) API or [Index Management in {{kib}}](https://www.elastic.co/guide/en/elasticsearch/reference/current/index-mgmt.html#manage-enrich-policies) to delete the previous enrich policy.
+3. Use the [delete enrich policy]({{es-apis}}operation/operation-enrich-delete-policy) API or [Index Management in {{kib}}](https://www.elastic.co/guide/en/elasticsearch/reference/current/index-mgmt.html#manage-enrich-policies) to delete the previous enrich policy.
 
 ## Enrich Policy Types and Limitations [_enrich_policy_types_and_limitations]
 
@@ -217,7 +217,7 @@ While all three enrich policy types are supported, there are some limitations to
 * The `geo_match` enrich policy type only supports the `intersects` spatial relation.
 * It is required that the `match_field` in the `ENRICH` command is of the correct type. For example, if the enrich policy is of type `geo_match`, the `match_field` in the `ENRICH` command must be of type `geo_point` or `geo_shape`. Likewise, a `range` enrich policy requires a `match_field` of type `integer`, `long`, `date`, or `ip`, depending on the type of the range field in the original enrich index.
 * However, this constraint is relaxed for `range` policies when the `match_field` is of type `KEYWORD`. In this case the field values will be parsed during query execution, row by row. If any value fails to parse, the output values for that row will be set to `null`, an appropriate warning will be produced and the query will continue to execute.
-* The policy's `match_field` and `enrich_fields` can't be inside a [`nested`](/reference/elasticsearch/mapping-reference/nested.md) field. For example, if `n` is a `nested` field, the [create enrich policy API](https://www.elastic.co/docs/api/elasticsearch/operation/operation-enrich-put-policy) rejects a policy that uses `n.x` as its `match_field` or as one of its `enrich_fields`. If the source indices change after the policy is created, [executing](https://www.elastic.co/docs/api/elasticsearch/operation/operation-enrich-execute-policy) the policy fails instead.
+* The policy's `match_field` and `enrich_fields` can't be inside a [`nested`](/reference/elasticsearch/mapping-reference/nested.md) field. For example, if `n` is a `nested` field, the [create enrich policy API]({{es-apis}}operation/operation-enrich-put-policy) rejects a policy that uses `n.x` as its `match_field` or as one of its `enrich_fields`. If the source indices change after the policy is created, [executing]({{es-apis}}operation/operation-enrich-execute-policy) the policy fails instead.
 * `ENRICH` can't use [`object`](/reference/elasticsearch/mapping-reference/object.md) or `nested` fields as enrich fields. If a policy's `enrich_fields` include one, `ENRICH` returns an error. This also happens without a `WITH` clause, because `ENRICH` then adds all of the policy's enrich fields. Selecting only other enrich fields with `WITH` still works. To use the data of an object field, list each of its sub-fields in `enrich_fields` instead, for example `address.city` and `address.zip` instead of `address`. The [enrich processor](/reference/ingest-processor/enrich-processor.md) isn't affected by this and can use object fields as enrich fields.
 
 ## Related pages

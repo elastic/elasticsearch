@@ -41,7 +41,7 @@ The `indexing_pressure.memory.limit` setting’s 10% default limit is generously
 
 ## Monitoring [indexing-pressure-monitoring]
 
-You can use the [node stats API](https://www.elastic.co/docs/api/elasticsearch/operation/operation-nodes-stats) to retrieve indexing pressure metrics.
+You can use the [node stats API]({{es-apis}}operation/operation-nodes-stats) to retrieve indexing pressure metrics.
 
 
 ## Indexing pressure settings [indexing-pressure-settings]

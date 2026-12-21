@@ -63,7 +63,7 @@ Follow these steps to create a Search Application in the Kibana UI:
 4. Select the **index** used by the SharePoint Online content crawler.
 5. Select **Create**.
 
-Alternatively, you can use the [Put Search Application](https://www.elastic.co/docs/api/elasticsearch/operation/operation-search-application-put) API.
+Alternatively, you can use the [Put Search Application]({{es-apis}}operation/operation-search-application-put) API.
 
 
 ## Create Elasticsearch API keys [es-dls-e2e-guide-elasticsearch-api-keys-setup]
@@ -133,7 +133,7 @@ This document contains the Elasticsearch query that describes which documents th
 
 The `query` field contains the DLS query we will use to create an Elasticsearch API key. That key will ensure queries are restricted to the documents `john@example.com` has access to.
 
-To create the API key, we will use the [Create API Key](https://www.elastic.co/docs/api/elasticsearch/operation/operation-security-create-api-key) API. The API call will look like this:
+To create the API key, we will use the [Create API Key]({{es-apis}}operation/operation-security-create-api-key) API. The API call will look like this:
 
 ```console
 POST /_security/api_key
@@ -381,9 +381,9 @@ The example combines multiple identities into a single role descriptor. This is 
 If you’re building a frontend application, use the `encoded` field to pass the API key to the frontend. Your app can then use the API key to query the search application. The workflow will look something like this:
 
 1. User signs in to your application.
-2. Your application generates an Elasticsearch API key using the [Create API Key](https://www.elastic.co/docs/api/elasticsearch/operation/operation-security-create-api-key) API.
+2. Your application generates an Elasticsearch API key using the [Create API Key]({{es-apis}}operation/operation-security-create-api-key) API.
 3. The `encoded` field is returned to the frontend application.
-4. When the user searches for documents, the frontend application passes the `encoded` field to your search application’s [`_search` endpoint](https://www.elastic.co/docs/api/elasticsearch/operation/operation-search-application-search). For example, you might use the [Search Application client](https://github.com/elastic/search-application-client) to make the actual queries using the API key:
+4. When the user searches for documents, the frontend application passes the `encoded` field to your search application’s [`_search` endpoint]({{es-apis}}operation/operation-search-application-search). For example, you might use the [Search Application client](https://github.com/elastic/search-application-client) to make the actual queries using the API key:
 
     ```js
     const client = SearchApplicationClient(applicationName, endpoint, apiKey, params);
@@ -419,7 +419,7 @@ In this workflow you will need to handle the generation of the Elasticsearch API
 
 Once the key is generated, the backend will also need to return that key to the client (browser) to be used in subsequent search requests to your search application.
 
-The API key can be invalidated using the [Invalidate API Key API](https://www.elastic.co/docs/api/elasticsearch/operation/operation-security-invalidate-api-key). Additionally, if the user’s permission changes, you’ll need to update or recreate the Elasticsearch API key.
+The API key can be invalidated using the [Invalidate API Key API]({{es-apis}}operation/operation-security-invalidate-api-key). Additionally, if the user’s permission changes, you’ll need to update or recreate the Elasticsearch API key.
 
 
 ## Next steps [es-dls-e2e-guide-next-steps]

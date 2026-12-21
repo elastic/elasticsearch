@@ -16,7 +16,7 @@ This filter uses Lucene’s [DecimalDigitFilter](https://lucene.apache.org/core/
 
 ## Example [analysis-decimal-digit-tokenfilter-analyze-ex]
 
-The following [analyze API](https://www.elastic.co/docs/api/elasticsearch/operation/operation-indices-analyze) request uses the `decimal_digit` filter to convert Devanagari numerals to `0-9`:
+The following [analyze API]({{es-apis}}operation/operation-indices-analyze) request uses the `decimal_digit` filter to convert Devanagari numerals to `0-9`:
 
 ```console
 GET /_analyze
@@ -36,7 +36,7 @@ The filter produces the following tokens:
 
 ## Add to an analyzer [analysis-decimal-digit-tokenfilter-analyzer-ex]
 
-The following [create index API](https://www.elastic.co/docs/api/elasticsearch/operation/operation-indices-create) request uses the `decimal_digit` filter to configure a new [custom analyzer](docs-content://manage-data/data-store/text-analysis/create-custom-analyzer.md).
+The following [create index API]({{es-apis}}operation/operation-indices-create) request uses the `decimal_digit` filter to configure a new [custom analyzer](docs-content://manage-data/data-store/text-analysis/create-custom-analyzer.md).
 
 ```console
 PUT /decimal_digit_example

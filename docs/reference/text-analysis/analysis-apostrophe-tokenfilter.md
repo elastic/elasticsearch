@@ -16,7 +16,7 @@ This filter is included in {{es}}'s built-in [Turkish language analyzer](/refere
 
 ## Example [analysis-apostrophe-tokenfilter-analyze-ex]
 
-The following [analyze API](https://www.elastic.co/docs/api/elasticsearch/operation/operation-indices-analyze) request demonstrates how the apostrophe token filter works.
+The following [analyze API]({{es-apis}}operation/operation-indices-analyze) request demonstrates how the apostrophe token filter works.
 
 ```console
 GET /_analyze
@@ -36,7 +36,7 @@ The filter produces the following tokens:
 
 ## Add to an analyzer [analysis-apostrophe-tokenfilter-analyzer-ex]
 
-The following [create index API](https://www.elastic.co/docs/api/elasticsearch/operation/operation-indices-create) request uses the apostrophe token filter to configure a new [custom analyzer](docs-content://manage-data/data-store/text-analysis/create-custom-analyzer.md).
+The following [create index API]({{es-apis}}operation/operation-indices-create) request uses the apostrophe token filter to configure a new [custom analyzer](docs-content://manage-data/data-store/text-analysis/create-custom-analyzer.md).
 
 ```console
 PUT /apostrophe_example

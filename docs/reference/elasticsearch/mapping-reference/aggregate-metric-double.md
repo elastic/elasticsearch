@@ -96,7 +96,7 @@ delegating to the average using the `sum` and `value_count` metrics.
 
 ## Examples [aggregate-metric-double-example]
 
-The following [create index](https://www.elastic.co/docs/api/elasticsearch/operation/operation-indices-create) API request creates an index with an `aggregate_metric_double` field named `agg_metric`.
+The following [create index]({{es-apis}}operation/operation-indices-create) API request creates an index with an `aggregate_metric_double` field named `agg_metric`.
 
 ```console
 PUT stats-index
@@ -112,7 +112,7 @@ PUT stats-index
 }
 ```
 
-The following [index](https://www.elastic.co/docs/api/elasticsearch/operation/operation-create) API request adds documents with pre-aggregated data in the `agg_metric` field.
+The following [index]({{es-apis}}operation/operation-create) API request adds documents with pre-aggregated data in the `agg_metric` field.
 
 ```console
 PUT stats-index/_doc/1

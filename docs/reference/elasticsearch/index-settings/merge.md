@@ -58,7 +58,7 @@ $$$index-merge-scheduler-max-thread-count$$$
 
     The default works well for a good solid-state-disk (SSD). If your index is on spinning platter drives instead, decrease this to 1.
 
-    If you return default values with the `include_defaults` parameter of the [get index settings API](https://www.elastic.co/docs/api/elasticsearch/operation/operation-indices-get-settings), the default shown is calculated on the node that handles the request. A data node can use a different value if it has a different number of processors.
+    If you return default values with the `include_defaults` parameter of the [get index settings API]({{es-apis}}operation/operation-indices-get-settings), the default shown is calculated on the node that handles the request. A data node can use a different value if it has a different number of processors.
 
     {applies_to}`stack: ga 9.4+` When {{es}} reduces `max_thread_count` to `max_merge_count`, the default shown with `include_defaults` is not the value the data node uses.
 

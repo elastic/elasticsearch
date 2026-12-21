@@ -14,10 +14,10 @@ The entries in the cache are expensive to build, so the default behavior is to k
 
 If the cache size limit is set, the cache will begin clearing the least-recently-used entries in the cache. This setting can automatically avoid the circuit breaker limit, at the cost of rebuilding the cache as needed.
 
-If the circuit breaker limit is reached, further requests that increase the cache size will be prevented. In this case, you can manually [clear the cache](https://www.elastic.co/docs/api/elasticsearch/operation/operation-indices-clear-cache).
+If the circuit breaker limit is reached, further requests that increase the cache size will be prevented. In this case, you can manually [clear the cache]({{es-apis}}operation/operation-indices-clear-cache).
 
 ::::{tip}
-You can monitor memory usage for field data as well as the field data circuit breaker using the [nodes stats API](https://www.elastic.co/docs/api/elasticsearch/operation/operation-nodes-stats) or the [cat fielddata API](https://www.elastic.co/docs/api/elasticsearch/operation/operation-cat-fielddata).
+You can monitor memory usage for field data as well as the field data circuit breaker using the [nodes stats API]({{es-apis}}operation/operation-nodes-stats) or the [cat fielddata API]({{es-apis}}operation/operation-cat-fielddata).
 ::::
 
 

@@ -20,7 +20,7 @@ This filter uses Lucene’s [CommonGramsFilter](https://lucene.apache.org/core/1
 
 ## Example [analysis-common-grams-analyze-ex]
 
-The following [analyze API](https://www.elastic.co/docs/api/elasticsearch/operation/operation-indices-analyze) request creates bigrams for `is` and `the`:
+The following [analyze API]({{es-apis}}operation/operation-indices-analyze) request creates bigrams for `is` and `the`:
 
 ```console
 GET /_analyze
@@ -45,7 +45,7 @@ The filter produces the following tokens:
 
 ## Add to an analyzer [analysis-common-grams-tokenfilter-analyzer-ex]
 
-The following [create index API](https://www.elastic.co/docs/api/elasticsearch/operation/operation-indices-create) request uses the `common_grams` filter to configure a new [custom analyzer](docs-content://manage-data/data-store/text-analysis/create-custom-analyzer.md):
+The following [create index API]({{es-apis}}operation/operation-indices-create) request uses the `common_grams` filter to configure a new [custom analyzer](docs-content://manage-data/data-store/text-analysis/create-custom-analyzer.md):
 
 ```console
 PUT /common_grams_example

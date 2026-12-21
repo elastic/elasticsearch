@@ -8,7 +8,7 @@ navigation_title: Update a document
 
 # Update a document [update-document]
 
-The [Update API](https://www.elastic.co/docs/api/elasticsearch/operation/operation-update) enables you to script document updates, allowing you to update, delete, or skip modifying a document. 
+The [Update API]({{es-apis}}operation/operation-update) enables you to script document updates, allowing you to update, delete, or skip modifying a document. 
 
 The following examples show common use cases, such as incrementing a counter and adding or removing elements from a list, as well as how to:
 

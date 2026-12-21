@@ -68,9 +68,9 @@ Views are a good fit when you want to:
 
 Use the REST API to create, update, delete, and list views:
 
-* [Create or update a view](https://www.elastic.co/docs/api/elasticsearch/operation/operation-esql-put-view)
-* [Delete a view](https://www.elastic.co/docs/api/elasticsearch/operation/operation-esql-delete-view)
-* [Get or list views](https://www.elastic.co/docs/api/elasticsearch/operation/operation-esql-get-view)
+* [Create or update a view]({{es-apis}}operation/operation-esql-put-view)
+* [Delete a view]({{es-apis}}operation/operation-esql-delete-view)
+* [Get or list views]({{es-apis}}operation/operation-esql-get-view)
 
 {applies_to}`{"stack": "ga 9.6+", "serverless": "ga"}` You can also create and manage views in {{kib}}. Refer to [](#esql-views-kibana).
 
@@ -92,7 +92,7 @@ stack: ga 9.6+
 serverless: ga
 ```
 
-Reserved views are created by {{es}} or its components, so they're read-only. You can query and read them like any other view, subject to the same [privileges](#esql-views-privileges). The [get view](https://www.elastic.co/docs/api/elasticsearch/operation/operation-esql-get-view) response marks them with `"reserved": true`.
+Reserved views are created by {{es}} or its components, so they're read-only. You can query and read them like any other view, subject to the same [privileges](#esql-views-privileges). The [get view]({{es-apis}}operation/operation-esql-get-view) response marks them with `"reserved": true`.
 
 The REST API rejects these requests:
 

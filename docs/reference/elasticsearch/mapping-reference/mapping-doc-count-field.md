@@ -25,7 +25,7 @@ When field `_doc_count` is added to a document, all bucket aggregations will res
 
 ## Example [mapping-doc-count-field-example]
 
-The following [create index](https://www.elastic.co/docs/api/elasticsearch/operation/operation-indices-create) API request creates a new index with the following field mappings:
+The following [create index]({{es-apis}}operation/operation-indices-create) API request creates a new index with the following field mappings:
 
 * `my_histogram`, a `histogram` field used to store percentile data
 * `my_text`, a `keyword` field used to store a title for the histogram
@@ -46,7 +46,7 @@ PUT my_index
 }
 ```
 
-The following [index](https://www.elastic.co/docs/api/elasticsearch/operation/operation-create) API requests store pre-aggregated data for two histograms: `histogram_1` and `histogram_2`.
+The following [index]({{es-apis}}operation/operation-create) API requests store pre-aggregated data for two histograms: `histogram_1` and `histogram_2`.
 
 ```console
 PUT my_index/_doc/1

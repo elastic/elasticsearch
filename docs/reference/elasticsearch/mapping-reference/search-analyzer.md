@@ -76,7 +76,7 @@ GET my-index-000001/_search
 See [Index time search-as-you- type](https://www.elastic.co/guide/en/elasticsearch/guide/2.x/_index_time_search_as_you_type.html) for a full explanation of this example.
 
 ::::{tip}
-The `search_analyzer` setting can be updated on existing fields using the [update mapping API](https://www.elastic.co/docs/api/elasticsearch/operation/operation-indices-put-mapping). Note, that in order to do so, any existing "analyzer" setting and "type" need to be repeated in the updated field definition.
+The `search_analyzer` setting can be updated on existing fields using the [update mapping API]({{es-apis}}operation/operation-indices-put-mapping). Note, that in order to do so, any existing "analyzer" setting and "type" need to be repeated in the updated field definition.
 ::::
 
 

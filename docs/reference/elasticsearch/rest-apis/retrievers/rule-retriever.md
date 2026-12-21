@@ -10,7 +10,7 @@ The `rule` retriever enables fine-grained control over search results by applyin
 
 ## Prerequisites [_prerequisites_16]
 
-To use the `rule` retriever you must first create one or more query rulesets using the [query rules management APIs](https://www.elastic.co/docs/api/elasticsearch/group/endpoint-query_rules).
+To use the `rule` retriever you must first create one or more query rulesets using the [query rules management APIs]({{es-apis}}group/endpoint-query_rules).
 
 ## Parameters [rule-retriever-parameters]
 
@@ -23,7 +23,7 @@ To use the `rule` retriever you must first create one or more query rulesets usi
 `ruleset_ids`
 :   (Required, `array`)
 
-    An array of one or more unique [query ruleset](https://www.elastic.co/docs/api/elasticsearch/group/endpoint-query_rules) IDs with query-based rules to match and apply as applicable. Rulesets and their associated rules are evaluated in the order in which they are specified in the query and ruleset. The maximum number of rulesets to specify is 10.
+    An array of one or more unique [query ruleset]({{es-apis}}group/endpoint-query_rules) IDs with query-based rules to match and apply as applicable. Rulesets and their associated rules are evaluated in the order in which they are specified in the query and ruleset. The maximum number of rulesets to specify is 10.
 
 
 `match_criteria`

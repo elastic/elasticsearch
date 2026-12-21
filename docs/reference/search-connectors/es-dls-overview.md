@@ -320,7 +320,7 @@ We recommend relying on the content crawler access control sync to automate and 
 
 Consider setting an `expiration` time when creating an Elasticsearch API key. When `expiration` is not set, the Elasticsearch API will never expire.
 
-The API key can be invalidated using the [Invalidate API Key API](https://www.elastic.co/docs/api/elasticsearch/operation/operation-security-invalidate-api-key). Additionally, if the user’s permission changes, you’ll need to update or recreate the Elasticsearch API key.
+The API key can be invalidated using the [Invalidate API Key API]({{es-apis}}operation/operation-security-invalidate-api-key). Additionally, if the user’s permission changes, you’ll need to update or recreate the Elasticsearch API key.
 
 
 ### Learn more [es-dls-overview-search-time-learn-more]

@@ -179,4 +179,4 @@ The `distance` is the absolute difference between the `origin` value and a docum
 
 ### Skip non-competitive hits [distance-feature-skip-hits]
 
-Unlike the [`function_score`](/reference/query-languages/query-dsl/query-dsl-function-score-query.md) query or other ways to change [relevance scores](/reference/query-languages/query-dsl/query-filter-context.md#relevance-scores), the `distance_feature` query efficiently skips non-competitive hits when the [`track_total_hits`](https://www.elastic.co/docs/api/elasticsearch/operation/operation-search) parameter is **not** `true`.
+Unlike the [`function_score`](/reference/query-languages/query-dsl/query-dsl-function-score-query.md) query or other ways to change [relevance scores](/reference/query-languages/query-dsl/query-filter-context.md#relevance-scores), the `distance_feature` query efficiently skips non-competitive hits when the [`track_total_hits`]({{es-apis}}operation/operation-search) parameter is **not** `true`.

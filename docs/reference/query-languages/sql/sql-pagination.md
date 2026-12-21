@@ -41,7 +41,7 @@ Note that the `columns` object is only part of the first page.
 
 You’ve reached the last page when there is no `cursor` returned in the results. Like Elasticsearch’s [scroll](elasticsearch://reference/elasticsearch/rest-apis/paginate-search-results.md#scroll-search-results), SQL may keep state in Elasticsearch to support the cursor. Unlike scroll, receiving the last page is enough to guarantee that the Elasticsearch state is cleared.
 
-To clear the state earlier, use the [clear cursor API](https://www.elastic.co/docs/api/elasticsearch/operation/operation-sql-clear-cursor):
+To clear the state earlier, use the [clear cursor API]({{es-apis}}operation/operation-sql-clear-cursor):
 
 ```console
 POST /_sql/close

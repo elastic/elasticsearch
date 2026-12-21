@@ -16,7 +16,7 @@ When an index is rolled over, the previous index’s age is updated to reflect t
 
 
 ::::{important}
-If the rollover action is used on a [follower index](https://www.elastic.co/docs/api/elasticsearch/operation/operation-ccr-follow), policy execution waits until the leader index rolls over (or is [otherwise marked complete](docs-content://manage-data/lifecycle/index-lifecycle-management/skip-rollover.md)), then converts the follower index into a regular index with the [Unfollow action](/reference/elasticsearch/index-lifecycle-actions/ilm-unfollow.md).
+If the rollover action is used on a [follower index]({{es-apis}}operation/operation-ccr-follow), policy execution waits until the leader index rolls over (or is [otherwise marked complete](docs-content://manage-data/lifecycle/index-lifecycle-management/skip-rollover.md)), then converts the follower index into a regular index with the [Unfollow action](/reference/elasticsearch/index-lifecycle-actions/ilm-unfollow.md).
 ::::
 
 
@@ -65,7 +65,7 @@ The index will roll over once any `max_*` condition is satisfied and all `min_*`
     :::
 
     ::::{tip}
-    To see the current index size, use the [_cat indices](https://www.elastic.co/docs/api/elasticsearch/operation/operation-cat-indices) API. The `pri.store.size` value shows the combined size of all primary shards.
+    To see the current index size, use the [_cat indices]({{es-apis}}operation/operation-cat-indices) API. The `pri.store.size` value shows the combined size of all primary shards.
     ::::
 
 
@@ -73,7 +73,7 @@ The index will roll over once any `max_*` condition is satisfied and all `min_*`
 :   (Optional, [byte units](/reference/elasticsearch/rest-apis/api-conventions.md#byte-units)) Triggers rollover when the largest primary shard in the index reaches a certain size. This is the maximum size of the primary shards in the index. As with `max_size`, replicas are ignored.
 
     ::::{tip}
-    To see the current shard size, use the [_cat shards](https://www.elastic.co/docs/api/elasticsearch/operation/operation-cat-shards) API. The `store` value shows the size each shard, and `prirep` indicates whether a shard is a primary (`p`) or a replica (`r`).
+    To see the current shard size, use the [_cat shards]({{es-apis}}operation/operation-cat-shards) API. The `store` value shows the size each shard, and `prirep` indicates whether a shard is a primary (`p`) or a replica (`r`).
     ::::
 
 
@@ -85,7 +85,7 @@ The index will roll over once any `max_*` condition is satisfied and all `min_*`
     ::::
 
     ::::{tip}
-    To see the current shard docs, use the [_cat shards](https://www.elastic.co/docs/api/elasticsearch/operation/operation-cat-shards) API. The `docs` value shows the number of documents each shard.
+    To see the current shard docs, use the [_cat shards]({{es-apis}}operation/operation-cat-shards) API. The `docs` value shows the number of documents each shard.
     ::::
 
 

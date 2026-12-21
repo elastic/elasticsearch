@@ -16,7 +16,7 @@ This filter removes the english possessive (`'s`) from the end of words and remo
 
 ## Example [analysis-classic-tokenfilter-analyze-ex]
 
-The following [analyze API](https://www.elastic.co/docs/api/elasticsearch/operation/operation-indices-analyze) request demonstrates how the classic token filter works.
+The following [analyze API]({{es-apis}}operation/operation-indices-analyze) request demonstrates how the classic token filter works.
 
 ```console
 GET /_analyze
@@ -36,7 +36,7 @@ The filter produces the following tokens:
 
 ## Add to an analyzer [analysis-classic-tokenfilter-analyzer-ex]
 
-The following [create index API](https://www.elastic.co/docs/api/elasticsearch/operation/operation-indices-create) request uses the classic token filter to configure a new [custom analyzer](docs-content://manage-data/data-store/text-analysis/create-custom-analyzer.md).
+The following [create index API]({{es-apis}}operation/operation-indices-create) request uses the classic token filter to configure a new [custom analyzer](docs-content://manage-data/data-store/text-analysis/create-custom-analyzer.md).
 
 ```console
 PUT /classic_example

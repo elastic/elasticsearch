@@ -72,7 +72,7 @@ The `ignore_malformed` setting is currently supported by the following [mapping 
 :   `ip` for IPv4 and IPv6 addresses
 
 ::::{tip}
-The `ignore_malformed` setting value can be updated on existing fields using the [update mapping API](https://www.elastic.co/docs/api/elasticsearch/operation/operation-indices-put-mapping).
+The `ignore_malformed` setting value can be updated on existing fields using the [update mapping API]({{es-apis}}operation/operation-indices-put-mapping).
 ::::
 
 

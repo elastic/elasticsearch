@@ -40,7 +40,7 @@ The filter produces the following tokens:
 
 ## Add to an analyzer [analysis-porterstem-tokenfilter-analyzer-ex]
 
-The following [create index API](https://www.elastic.co/docs/api/elasticsearch/operation/operation-indices-create) request uses the `porter_stem` filter to configure a new [custom analyzer](docs-content://manage-data/data-store/text-analysis/create-custom-analyzer.md).
+The following [create index API]({{es-apis}}operation/operation-indices-create) request uses the `porter_stem` filter to configure a new [custom analyzer](docs-content://manage-data/data-store/text-analysis/create-custom-analyzer.md).
 
 ::::{important}
 To work properly, the `porter_stem` filter requires lowercase tokens. To ensure tokens are lowercased, add the [`lowercase`](/reference/text-analysis/analysis-lowercase-tokenfilter.md) filter before the `porter_stem` filter in the analyzer configuration.

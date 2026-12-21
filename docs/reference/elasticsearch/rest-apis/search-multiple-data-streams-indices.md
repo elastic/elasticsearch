@@ -12,7 +12,7 @@ There are two main methods for searching across multiple data streams and indice
 * **Query Level**: Directly specify indices in the search request path or use index patterns to target multiple indices.
 * **Index level**: Use [index aliases](docs-content://manage-data/data-store/aliases.md), which act as pointers to one or more backing indices, enabling logical grouping and management of indices.
 
-To search multiple data streams and indices, add them as comma-separated values in the [search API](https://www.elastic.co/docs/api/elasticsearch/operation/operation-search)'s request path.
+To search multiple data streams and indices, add them as comma-separated values in the [search API]({{es-apis}}operation/operation-search)'s request path.
 
 The following request searches the `my-index-000001` and `my-index-000002` indices.
 

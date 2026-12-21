@@ -27,7 +27,7 @@ This filter uses Lucene’s [ElisionFilter](https://lucene.apache.org/core/10_0_
 
 ## Example [analysis-elision-tokenfilter-analyze-ex]
 
-The following [analyze API](https://www.elastic.co/docs/api/elasticsearch/operation/operation-indices-analyze) request uses the `elision` filter to remove `j'` from `j’examine près du wharf`:
+The following [analyze API]({{es-apis}}operation/operation-indices-analyze) request uses the `elision` filter to remove `j'` from `j’examine près du wharf`:
 
 ```console
 GET _analyze
@@ -47,7 +47,7 @@ The filter produces the following tokens:
 
 ## Add to an analyzer [analysis-elision-tokenfilter-analyzer-ex]
 
-The following [create index API](https://www.elastic.co/docs/api/elasticsearch/operation/operation-indices-create) request uses the `elision` filter to configure a new [custom analyzer](docs-content://manage-data/data-store/text-analysis/create-custom-analyzer.md).
+The following [create index API]({{es-apis}}operation/operation-indices-create) request uses the `elision` filter to configure a new [custom analyzer](docs-content://manage-data/data-store/text-analysis/create-custom-analyzer.md).
 
 ```console
 PUT /elision_example

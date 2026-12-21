@@ -31,15 +31,15 @@ The `top_hits` aggregator can effectively be used to group result sets by certai
 The top_hits aggregation returns regular search hits, because of this many per hit features can be supported:
 
 * [Highlighting](/reference/elasticsearch/rest-apis/highlighting.md)
-* [Explain](https://www.elastic.co/docs/api/elasticsearch/operation/operation-search)
+* [Explain]({{es-apis}}operation/operation-search)
 * [Named queries](/reference/query-languages/query-dsl/query-dsl-bool-query.md#named-queries)
 * [Search fields](/reference/elasticsearch/rest-apis/retrieve-selected-fields.md#search-fields-param)
 * [Source filtering](/reference/elasticsearch/rest-apis/retrieve-selected-fields.md#source-filtering)
 * [Stored fields](/reference/elasticsearch/rest-apis/retrieve-selected-fields.md#stored-fields)
 * [Script fields](/reference/elasticsearch/rest-apis/retrieve-selected-fields.md#script-fields)
 * [Doc value fields](/reference/elasticsearch/rest-apis/retrieve-selected-fields.md#docvalue-fields)
-* [Include versions](https://www.elastic.co/docs/api/elasticsearch/operation/operation-search)
-* [Include Sequence Numbers and Primary Terms](https://www.elastic.co/docs/api/elasticsearch/operation/operation-search)
+* [Include versions]({{es-apis}}operation/operation-search)
+* [Include Sequence Numbers and Primary Terms]({{es-apis}}operation/operation-search)
 
 ::::{important}
 If you **only** need `docvalue_fields`, `size`, and `sort` then [Top metrics](/reference/aggregations/search-aggregations-metrics-top-metrics.md) might be a more efficient choice than the Top Hits Aggregation.

@@ -19,7 +19,7 @@ $$$script-options$$$
 | Name | Required | Default | Description |
 | --- | --- | --- | --- |
 | `lang` | no | "painless" | [Script language](docs-content://explore-analyze/scripting.md#scripting-available-languages). |
-| `id` | no | - | ID of a [stored script](https://www.elastic.co/docs/api/elasticsearch/operation/operation-put-script).                                         If no `source` is specified, this parameter is required. |
+| `id` | no | - | ID of a [stored script]({{es-apis}}operation/operation-put-script).                                         If no `source` is specified, this parameter is required. |
 | `source` | no | - | Inline script.                                         If no `id` is specified, this parameter is required. |
 | `params` | no | - | Object containing parameters for the script. |
 | `description` | no | - | Description of the processor. Useful for describing the purpose of the processor or its configuration. |

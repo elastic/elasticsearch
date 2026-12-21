@@ -15,7 +15,7 @@ Changes to Lucene are only persisted to disk during a Lucene commit, which is a 
 
 Lucene commits are too expensive to perform on every individual change, so each shard copy also writes operations into its *transaction log* known as the *translog*. All index and delete operations are written to the translog after being processed by the internal Lucene index but before they are acknowledged. In the event of a crash, recent operations that have been acknowledged but not yet included in the last Lucene commit are instead recovered from the translog when the shard recovers.
 
-An {{es}} [flush](https://www.elastic.co/docs/api/elasticsearch/operation/operation-indices-flush) is the process of performing a Lucene commit and starting a new translog generation. Flushes are performed automatically in the background in order to make sure the translog does not grow too large, which would make replaying its operations take a considerable amount of time during recovery.  The translog size will never exceed `1%` of the disk size. The ability to perform a flush manually is also exposed through an API, although this is rarely needed.
+An {{es}} [flush]({{es-apis}}operation/operation-indices-flush) is the process of performing a Lucene commit and starting a new translog generation. Flushes are performed automatically in the background in order to make sure the translog does not grow too large, which would make replaying its operations take a considerable amount of time during recovery.  The translog size will never exceed `1%` of the disk size. The ability to perform a flush manually is also exposed through an API, although this is rarely needed.
 
 
 ## Translog settings [_translog_settings]
@@ -24,7 +24,7 @@ The data in the translog is only persisted to disk when the translog is `fsync`e
 
 By default, `index.translog.durability` is set to `request` meaning that Elasticsearch will only report success of an index, delete, update, or bulk request to the client after the translog has been successfully `fsync`ed and committed on the primary and on every allocated replica. If `index.translog.durability` is set to `async` then Elasticsearch `fsync`s and commits the translog only every `index.translog.sync_interval` which means that any operations that were performed just before a crash may be lost when the node recovers.
 
-The following [dynamically updatable](https://www.elastic.co/docs/api/elasticsearch/operation/operation-indices-put-settings) per-index settings control the behaviour of the translog:
+The following [dynamically updatable]({{es-apis}}operation/operation-indices-put-settings) per-index settings control the behaviour of the translog:
 
 `index.translog.sync_interval`
 :   How often the translog is `fsync`ed to disk and committed, regardless of write operations. Defaults to `5s`. Values less than `100ms` are not allowed.

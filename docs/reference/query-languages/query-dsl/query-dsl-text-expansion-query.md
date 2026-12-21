@@ -16,7 +16,7 @@ This query has been replaced by [Sparse vector](/reference/query-languages/query
 
 
 ::::{admonition} Deprecation usage note
-You can continue using `rank_features` fields with `text_expansion` queries in the current version. However, if you plan to upgrade, we recommend updating mappings to use the `sparse_vector` field type and [reindexing your data](https://www.elastic.co/docs/api/elasticsearch/operation/operation-reindex). This will allow you to take advantage of the new capabilities and improvements available in newer versions.
+You can continue using `rank_features` fields with `text_expansion` queries in the current version. However, if you plan to upgrade, we recommend updating mappings to use the `sparse_vector` field type and [reindexing your data]({{es-apis}}operation/operation-reindex). This will allow you to take advantage of the new capabilities and improvements available in newer versions.
 
 ::::
 

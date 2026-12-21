@@ -53,7 +53,7 @@ PUT /my-index-000001
 }
 ```
 
-It can also be enabled or disabled dynamically on an existing index with the [update settings API](https://www.elastic.co/docs/api/elasticsearch/operation/operation-indices-put-settings):
+It can also be enabled or disabled dynamically on an existing index with the [update settings API]({{es-apis}}operation/operation-indices-put-settings):
 
 ```console
 PUT /my-index-000001/_settings
@@ -104,7 +104,7 @@ The size of the cache (in bytes) and the number of evictions can be viewed by in
 GET /_stats/request_cache?human
 ```
 
-Alternatively, view them by node with the [nodes stats API](https://www.elastic.co/docs/api/elasticsearch/operation/operation-nodes-stats):
+Alternatively, view them by node with the [nodes stats API]({{es-apis}}operation/operation-nodes-stats):
 
 ```console
 GET /_nodes/stats/indices/request_cache?human

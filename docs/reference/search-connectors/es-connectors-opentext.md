@@ -33,7 +33,7 @@ To use this content crawler, satisfy all [self-managed content crawler prerequis
 
 To set up this content crawler in the UI, select the **OpenText Documentum** tile when creating a new content crawler on the **{{content-crawlers-app}}** page (**Content connectors** in earlier versions).
 
-If you’re already familiar with how content crawlers work, you can also use the [Connector APIs](https://www.elastic.co/docs/api/elasticsearch/group/endpoint-connector).
+If you’re already familiar with how content crawlers work, you can also use the [Connector APIs]({{es-apis}}group/endpoint-connector).
 
 For additional operations, see [*Content crawlers UI in {{kib}}*](/reference/search-connectors/connectors-ui-in-kibana.md).
 

@@ -253,4 +253,4 @@ To learn more about the concepts and tools involved, refer to:
 * [Secure settings](docs-content://deploy-manage/security/secure-settings.md)
 * [`elasticsearch-keystore`](/reference/elasticsearch/command-line-tools/elasticsearch-keystore.md)
 * [Automatic security setup](docs-content://deploy-manage/security/self-auto-setup.md)
-* [Health API](https://www.elastic.co/docs/api/elasticsearch/operation/operation-health-report)
+* [Health API]({{es-apis}}operation/operation-health-report)

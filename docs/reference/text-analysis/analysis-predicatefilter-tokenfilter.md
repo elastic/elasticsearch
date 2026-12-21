@@ -14,7 +14,7 @@ Removes tokens that don’t match a provided predicate script. The filter suppor
 
 ## Example [analysis-predicatefilter-tokenfilter-analyze-ex]
 
-The following [analyze API](https://www.elastic.co/docs/api/elasticsearch/operation/operation-indices-analyze) request uses the `predicate_token_filter` filter to only output tokens longer than three characters from `the fox jumps the lazy dog`.
+The following [analyze API]({{es-apis}}operation/operation-indices-analyze) request uses the `predicate_token_filter` filter to only output tokens longer than three characters from `the fox jumps the lazy dog`.
 
 ```console
 GET /_analyze
@@ -81,7 +81,7 @@ The API response contains the position and offsets of each output token. Note th
 
 To customize the `predicate_token_filter` filter, duplicate it to create the basis for a new custom token filter. You can modify the filter using its configurable parameters.
 
-The following [create index API](https://www.elastic.co/docs/api/elasticsearch/operation/operation-indices-create) request configures a new [custom analyzer](docs-content://manage-data/data-store/text-analysis/create-custom-analyzer.md) using a custom `predicate_token_filter` filter, `my_script_filter`.
+The following [create index API]({{es-apis}}operation/operation-indices-create) request configures a new [custom analyzer](docs-content://manage-data/data-store/text-analysis/create-custom-analyzer.md) using a custom `predicate_token_filter` filter, `my_script_filter`.
 
 The `my_script_filter` filter removes tokens with of any type other than `ALPHANUM`.
 

@@ -97,7 +97,7 @@ Learn more about using [ES|QL for search use cases](docs-content://solutions/sea
 ### Inference endpoints
 
 `DENSE_VECTOR` uses an
-[inference endpoint](https://www.elastic.co/docs/api/elasticsearch/operation/operation-inference-put)
+[inference endpoint]({{es-apis}}operation/operation-inference-put)
 to embed its input. The endpoint must support the selected input type:
 
 - For text input, the endpoint must use the `text_embedding` or multimodal

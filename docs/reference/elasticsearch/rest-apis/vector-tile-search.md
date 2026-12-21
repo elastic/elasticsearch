@@ -8,7 +8,7 @@ navigation_title: Vector tile search API
 
 # Vector tile search API examples
 
-The [vector tile search API](https://www.elastic.co/docs/api/elasticsearch/operation/operation-search-mvt) searches for geospatial data within a specific tile coordinate (zoom/x/y) and returns the results as a binary Mapbox Vector Tile (MVT) containing hits, aggregations, and metadata. This page shows how to create an index with geospatial data and retrieve vector tile results using the API.
+The [vector tile search API]({{es-apis}}operation/operation-search-mvt) searches for geospatial data within a specific tile coordinate (zoom/x/y) and returns the results as a binary Mapbox Vector Tile (MVT) containing hits, aggregations, and metadata. This page shows how to create an index with geospatial data and retrieve vector tile results using the API.
 
 
 You can learn how to:

@@ -10,7 +10,7 @@ applies_to:
 # Semantic text field type [semantic-text]
 
 :::::{warning}
-The `semantic_text` field mapping can be added regardless of license state. However, it typically calls the [{{infer-cap}} API](https://www.elastic.co/docs/api/elasticsearch/group/endpoint-inference), which requires an [appropriate license](https://www.elastic.co/subscriptions). In these cases, using `semantic_text` in a cluster without the appropriate license causes operations such as indexing and reindexing to fail.
+The `semantic_text` field mapping can be added regardless of license state. However, it typically calls the [{{infer-cap}} API]({{es-apis}}group/endpoint-inference), which requires an [appropriate license](https://www.elastic.co/subscriptions). In these cases, using `semantic_text` in a cluster without the appropriate license causes operations such as indexing and reindexing to fail.
 :::::
 
 The `semantic_text` field type accepts text only. To index or search images, audio, video, or PDF files, use [`semantic`](./semantic-field.md) with a compatible multimodal embedding endpoint.

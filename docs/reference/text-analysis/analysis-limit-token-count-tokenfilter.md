@@ -35,7 +35,7 @@ _character length_, use the <<ignore-above,`ignore_above`>> mapping parameter.
 
 ## Example [analysis-limit-token-count-tokenfilter-analyze-ex]
 
-The following [analyze API](https://www.elastic.co/docs/api/elasticsearch/operation/operation-indices-analyze) request uses the `limit` filter to keep only the first two tokens in `quick fox jumps over lazy dog`:
+The following [analyze API]({{es-apis}}operation/operation-indices-analyze) request uses the `limit` filter to keep only the first two tokens in `quick fox jumps over lazy dog`:
 
 ```console
 GET _analyze
@@ -60,7 +60,7 @@ The filter produces the following tokens:
 
 ## Add to an analyzer [analysis-limit-token-count-tokenfilter-analyzer-ex]
 
-The following [create index API](https://www.elastic.co/docs/api/elasticsearch/operation/operation-indices-create) request uses the `limit` filter to configure a new [custom analyzer](docs-content://manage-data/data-store/text-analysis/create-custom-analyzer.md).
+The following [create index API]({{es-apis}}operation/operation-indices-create) request uses the `limit` filter to configure a new [custom analyzer](docs-content://manage-data/data-store/text-analysis/create-custom-analyzer.md).
 
 ```console
 PUT limit_example

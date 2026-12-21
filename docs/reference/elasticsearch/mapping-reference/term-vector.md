@@ -42,7 +42,7 @@ The `term_vector` setting accepts:
 `with_positions_offsets_payloads`
 :   Terms, positions, offsets and payloads are stored.
 
-The fast vector highlighter requires `with_positions_offsets`. [The term vectors API](https://www.elastic.co/docs/api/elasticsearch/operation/operation-termvectors) can retrieve whatever is stored.
+The fast vector highlighter requires `with_positions_offsets`. [The term vectors API]({{es-apis}}operation/operation-termvectors) can retrieve whatever is stored.
 
 ::::{warning}
 Setting `with_positions_offsets` will double the size of a field’s index.

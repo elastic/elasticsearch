@@ -42,7 +42,7 @@ To create a new Jira content crawler:
 
 #### Use the API [es-connectors-jira-client-create-use-the-api]
 
-You can use the {{es}} [Create connector API](https://www.elastic.co/docs/api/elasticsearch/group/endpoint-connector) to create a new self-managed Jira content crawler.
+You can use the {{es}} [Create connector API]({{es-apis}}group/endpoint-connector) to create a new self-managed Jira content crawler.
 
 For example:
 
@@ -100,7 +100,7 @@ To create an API key for the content crawler:
 :::::
 
 
-Refer to the [{{es}} API documentation](https://www.elastic.co/docs/api/elasticsearch/group/endpoint-connector) for details of all available Connector APIs.
+Refer to the [{{es}} API documentation]({{es-apis}}group/endpoint-connector) for details of all available Connector APIs.
 
 
 ### Usage [es-connectors-jira-client-usage]

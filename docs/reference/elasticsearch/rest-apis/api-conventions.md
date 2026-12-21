@@ -27,7 +27,7 @@ When using the `source` query string parameter, the content type must be specifi
 You can pass an `X-Opaque-Id` HTTP header to track the origin of a request in {{es}} logs and tasks. If provided, {{es}} surfaces the `X-Opaque-Id` value in the:
 
 * Response of any request that includes the header
-* [Task management API](https://www.elastic.co/docs/api/elasticsearch/group/endpoint-tasks) response
+* [Task management API]({{es-apis}}group/endpoint-tasks) response
 * [Slow logs](/reference/elasticsearch/index-settings/slow-log.md)
 * [Deprecation logs](docs-content://deploy-manage/monitor/logging-configuration/elasticsearch-deprecation-logs.md)
 * {applies_to}`stack: preview 9.4` {applies_to}`serverless: unavailable` [Query logs](docs-content://deploy-manage/monitor/logging-configuration/query-logs.md)
@@ -349,7 +349,7 @@ Some multi-target APIs that can target indices also support the following query 
     :::
 
 ::::{note}
-APIs with a single target, such as the [get document API](https://www.elastic.co/docs/api/elasticsearch/operation/operation-get), do not support multi-target syntax.
+APIs with a single target, such as the [get document API]({{es-apis}}operation/operation-get), do not support multi-target syntax.
 ::::
 
 
@@ -360,7 +360,7 @@ For most APIs, wildcard expressions do not match hidden data streams and indices
 
 Alternatively, querying an index pattern starting with a dot, such as `.watcher_hist*`, will match hidden indices by default. This is intended to mirror Unix file-globbing behavior and provide a smoother transition path to hidden indices.
 
-You can create hidden data streams by setting `data_stream.hidden` to `true` in the stream’s matching [index template](https://www.elastic.co/docs/api/elasticsearch/operation/operation-indices-put-index-template). You can hide indices using the [`index.hidden`](/reference/elasticsearch/index-settings/index-modules.md#index-hidden) index setting.
+You can create hidden data streams by setting `data_stream.hidden` to `true` in the stream’s matching [index template]({{es-apis}}operation/operation-indices-put-index-template). You can hide indices using the [`index.hidden`](/reference/elasticsearch/index-settings/index-modules.md#index-hidden) index setting.
 
 The backing indices for data streams are hidden automatically. Some features, such as {{ml}}, store information in hidden indices.
 
@@ -516,7 +516,7 @@ Accept: application/vnd.elasticsearch+json; compatible-with=7
 
 ## URL-based access control [api-url-access-control]
 
-Many users use a proxy with URL-based access control to secure access to {{es}} data streams and indices. For [multi-search](https://www.elastic.co/docs/api/elasticsearch/operation/operation-msearch), [multi-get](https://www.elastic.co/docs/api/elasticsearch/operation/operation-mget), and [bulk](https://www.elastic.co/docs/api/elasticsearch/operation/operation-bulk) requests, the user has the choice of specifying a data stream or  index in the URL and on each individual request within the request body. This can make URL-based access control challenging.
+Many users use a proxy with URL-based access control to secure access to {{es}} data streams and indices. For [multi-search]({{es-apis}}operation/operation-msearch), [multi-get]({{es-apis}}operation/operation-mget), and [bulk]({{es-apis}}operation/operation-bulk) requests, the user has the choice of specifying a data stream or  index in the URL and on each individual request within the request body. This can make URL-based access control challenging.
 
 To prevent the user from overriding the data stream or index specified in the URL, set `rest.action.multi.allow_explicit_index` to `false` in `elasticsearch.yml`.
 

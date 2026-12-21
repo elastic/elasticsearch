@@ -13,11 +13,11 @@ $$$index-modules-settings-description$$$
 These settings are configured on a per-index basis and may be:
 
 * _Static_
-  They can only be set at index creation time or on a closed index, or by using the [update index settings API](https://www.elastic.co/docs/api/elasticsearch/operation/operation-indices-put-settings) with the `reopen` query parameter set to `true` (which automatically closes and reopens impacted indices).
+  They can only be set at index creation time or on a closed index, or by using the [update index settings API]({{es-apis}}operation/operation-indices-put-settings) with the `reopen` query parameter set to `true` (which automatically closes and reopens impacted indices).
 * _Dynamic_
-  They can be changed on a live index using the [update index settings API](https://www.elastic.co/docs/api/elasticsearch/operation/operation-indices-put-settings).
+  They can be changed on a live index using the [update index settings API]({{es-apis}}operation/operation-indices-put-settings).
 
-To configure index settings at creation time, include a `settings` object in the [create index request](https://www.elastic.co/docs/api/elasticsearch/operation/operation-indices-create). The following example creates `my-index` with a refresh interval of 30 seconds:
+To configure index settings at creation time, include a `settings` object in the [create index request]({{es-apis}}operation/operation-indices-create). The following example creates `my-index` with a refresh interval of 30 seconds:
 
 ```console
 PUT /my-index

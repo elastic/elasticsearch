@@ -40,7 +40,7 @@ The filter produces the following tokens:
 
 ## Add to an analyzer [analysis-kstem-tokenfilter-analyzer-ex]
 
-The following [create index API](https://www.elastic.co/docs/api/elasticsearch/operation/operation-indices-create) request uses the `kstem` filter to configure a new [custom analyzer](docs-content://manage-data/data-store/text-analysis/create-custom-analyzer.md).
+The following [create index API]({{es-apis}}operation/operation-indices-create) request uses the `kstem` filter to configure a new [custom analyzer](docs-content://manage-data/data-store/text-analysis/create-custom-analyzer.md).
 
 ::::{important}
 To work properly, the `kstem` filter requires lowercase tokens. To ensure tokens are lowercased, add the [`lowercase`](/reference/text-analysis/analysis-lowercase-tokenfilter.md) filter before the `kstem` filter in the analyzer configuration.

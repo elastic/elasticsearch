@@ -76,7 +76,7 @@ final class ListExpander implements Releasable {
 
         Leaf(String name, ColumnDescriptor descriptor, PageReader pages, CircuitBreaker breaker, MissingElements missing) {
             this.name = name;
-            this.pages = new ChildPageReader(pages, descriptor, name, fileLocation, breaker, missing);
+            this.pages = new ChildPageReader(pages, descriptor, name, fileLocation, plan.innermost().depth(), breaker, missing);
         }
 
         /** Takes the levels out of the next page; {@code false} after the last. Nothing decodes the values of this leaf. */
@@ -135,7 +135,7 @@ final class ListExpander implements Releasable {
             @Nullable SkipWarnings coercion,
             @Nullable Consumer<String> sink
         ) {
-            super(name, info.descriptor(), pages, breaker, MissingElements.of(plan, plan.structDefLevel(slot), breaker));
+            super(name, info.descriptor(), pages, breaker, MissingElements.of(plan.step(slot), plan.structDefLevel(slot), breaker));
             this.slot = slot;
             // No row ranges: they are file rows, and the positions of a child are entries.
             this.values = PageColumnReader.ofListChild(this.pages, info.descriptor(), info, name, coercion, sink);
@@ -332,6 +332,7 @@ final class ListExpander implements Releasable {
         this.rowsBeforeGroup = rowsBeforeGroup;
         this.allPages = allPages;
         this.rowGroup = rowGroup;
+        assert plan.steps().size() == 1 : "a chain of lists is refused before it is read";
         boolean success = false;
         this.childOf = new Child[plan.fields().size()];
         try {
@@ -367,6 +368,15 @@ final class ListExpander implements Releasable {
         DataType inFile = info.fileEsqlType();
         boolean parsesDates = inFile != null && DataType.isString(inFile) && info.esqlType() == DataType.DATETIME;
         return parsesDates || ParquetColumnDecoding.needsBlockCast(inFile, info.esqlType(), info.dateFormatter() != null);
+    }
+
+    /** One mapping, from an entry to its row, cannot expand a list inside the element: a plan with one is not read. */
+    static void checkExpandable(ExpansionPlan plan) {
+        if (plan.steps().size() != 1) {
+            throw new IllegalStateException(
+                "cannot expand [" + plan.steps().get(1).column() + "]: a list inside an element of [" + plan.column() + "] is not expanded"
+            );
+        }
     }
 
     /** Fills {@link #leaves} and {@link #children}, and gives the leaf that drives the batches. */
@@ -647,7 +657,8 @@ final class ListExpander implements Releasable {
 
     /**
      * Takes the levels of the batch out of the pages of {@code child}, which gives its entries their bits, and compares them
-     * with the reference's. The pages are the ones its values are decoded from afterwards: the levels are not read twice.
+     * with the reference's. The pages are the ones its values are decoded from afterwards, which read the definition levels
+     * again; the repetition levels are read only here.
      */
     private void checkLevels(Child child) {
         int known = child.pages.rowStarts().size();

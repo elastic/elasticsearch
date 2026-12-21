@@ -630,3 +630,8 @@ tests:
   - :x-pack:plugin:esql:internalClusterTest
   method: test {csv-spec:exemplars.mixedIndexPattern}
   issue: https://github.com/elastic/elasticsearch/issues/171233
+- class: org.elasticsearch.xpack.esql.CsvFillNullIT
+  tasks:
+  - :x-pack:plugin:esql:internalClusterTest
+  method: test {csv-spec:exemplars.exemplarsLimit}
+  issue: https://github.com/elastic/elasticsearch/issues/171282

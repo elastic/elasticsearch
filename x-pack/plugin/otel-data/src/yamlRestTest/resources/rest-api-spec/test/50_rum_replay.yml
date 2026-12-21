@@ -10,6 +10,14 @@ teardown:
       cluster.delete_component_template:
         name: logs-rum.replay.otel@custom
         ignore: 404
+  - do:
+      cluster.delete_component_template:
+        name: logs-otel@custom
+        ignore: 404
+  - do:
+      cluster.delete_component_template:
+        name: logs@custom
+        ignore: 404
 
 ---
 "RUM replay uses columnar session sorting and data stream retention":
@@ -151,3 +159,37 @@ teardown:
   - match: { template.settings.index.mode: logsdb }
   - match: { template.settings.index.sort.field: ["resource.attributes.host.name", "@timestamp"] }
   - is_false: template.mappings.properties.replay_marker
+
+---
+"Custom components for all logs don't apply to RUM replay":
+  # Stored source is valid for logsdb but not for columnar modes. If replay used these
+  # components, these updates would be rejected.
+  - do:
+      cluster.put_component_template:
+        name: logs@custom
+        body:
+          template:
+            settings:
+              index.mapping.source.mode: stored
+  - do:
+      cluster.put_component_template:
+        name: logs-otel@custom
+        body:
+          template:
+            settings:
+              index.mapping.source.mode: stored
+            mappings:
+              properties:
+                logs_otel_marker:
+                  type: keyword
+  - do:
+      indices.simulate_index_template:
+        name: logs-rum.replay.otel-production
+  - match: { template.settings.index.mode: logsdb_columnar }
+  - is_false: template.settings.index.mapping.source.mode
+  - is_false: template.mappings.properties.logs_otel_marker
+  - do:
+      indices.simulate_index_template:
+        name: logs-browser.otel-production
+  - match: { template.settings.index.mapping.source.mode: stored }
+  - match: { template.mappings.properties.logs_otel_marker.type: keyword }

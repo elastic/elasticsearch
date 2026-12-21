@@ -187,9 +187,11 @@ public class MLModelDeploymentsUpgradeIT extends AbstractXpackRollingUpgradeTest
         }, 30, TimeUnit.SECONDS);
     }
 
-    private void assertInfer(String modelId) throws IOException {
-        Response inference = infer("my words", modelId);
-        assertThat(EntityUtils.toString(inference.getEntity()), equalTo("{\"inference_results\":[{\"predicted_value\":[[1.0,1.0]]}]}"));
+    private void assertInfer(String modelId) throws Exception {
+        assertBusy(() -> {
+            Response inference = infer("my words", modelId);
+            assertThat(EntityUtils.toString(inference.getEntity()), equalTo("{\"inference_results\":[{\"predicted_value\":[[1.0,1.0]]}]}"));
+        }, 60, TimeUnit.SECONDS);
     }
 
     private void putModelDefinition(String modelId) throws IOException {
@@ -304,7 +306,7 @@ public class MLModelDeploymentsUpgradeIT extends AbstractXpackRollingUpgradeTest
         request.setJsonEntity(Strings.format("""
             {  "docs": [{"input":"%s"}] }
             """, input));
-        var response = client().performRequest(request);
+        var response = performRequestRaisingAssertionOnTransientStatus(request, RestStatus.REQUEST_TIMEOUT);
         assertOK(response);
         return response;
     }

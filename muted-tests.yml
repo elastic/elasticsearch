@@ -232,11 +232,6 @@ tests:
   - :x-pack:plugin:stateless:internalClusterTest
   method: testReshardWithDisruption
   issue: https://github.com/elastic/elasticsearch/issues/161494
-- class: org.elasticsearch.compute.operator.exchange.ExchangeServiceTests
-  tasks:
-  - :x-pack:plugin:esql:compute:test
-  method: testExchangeSourceContinueOnFailure
-  issue: https://github.com/elastic/elasticsearch/issues/157535
 - class: org.elasticsearch.search.fieldcaps.FieldCapsHasValueTests
   tasks:
   - :server:internalClusterTest
@@ -349,11 +344,6 @@ tests:
   - :x-pack:plugin:stateless:internalClusterTest
   method: testPreferredNodeIdsAreUsedDuringRelocation
   issue: https://github.com/elastic/elasticsearch/issues/168942
-- class: org.elasticsearch.xpack.remotecluster.CrossClusterEsqlRCS2UnavailableRemotesIT
-  tasks:
-  - :x-pack:plugin:security:qa:multi-cluster:javaRestTest
-  method: testEsqlRcs2UnavailableRemoteScenarios
-  issue: https://github.com/elastic/elasticsearch/issues/169374
 - class: org.elasticsearch.repositories.hdfs.SecureHaHdfsFailoverTestSuiteIT
   tasks:
   - :plugins:repository-hdfs:javaRestTestHdfs2
@@ -414,3 +404,18 @@ tests:
   - :x-pack:plugin:ml:qa:native-multi-node-tests:javaRestTest
   method: testStopAndRestart
   issue: https://github.com/elastic/elasticsearch/issues/168883
+- class: org.elasticsearch.xpack.esql.qa.multi_node.GenerativeIT
+  tasks:
+  - :x-pack:plugin:esql:qa:server:multi-node:javaRestTest
+  method: test {feature:METRICS}
+  issue: https://github.com/elastic/elasticsearch/issues/159827
+- class: org.elasticsearch.xpack.esql.qa.single_node.GenerativeIT
+  tasks:
+  - :x-pack:plugin:esql:qa:server:single-node:javaRestTest
+  method: test {feature:METRICS}
+  issue: https://github.com/elastic/elasticsearch/issues/159827
+- class: org.elasticsearch.xpack.stateless.commits.StatelessClusterIntegrityStressIT
+  tasks:
+  - :x-pack:plugin:stateless:internalClusterTest
+  method: testRandomActivities
+  issue: https://github.com/elastic/elasticsearch/issues/161309

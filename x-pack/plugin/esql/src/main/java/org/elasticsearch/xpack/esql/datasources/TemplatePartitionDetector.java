@@ -135,7 +135,7 @@ public final class TemplatePartitionDetector implements PartitionDetector {
         // Only now is the rename true: the bail-outs above surface no partition column at all, and a notice raised
         // before them would ride the cached listing into every later run.
         ReservedPartitionNames.warnRenamed(renamedColumns, warningSink);
-        return HivePartitionDetector.typed(columnNames, rawValues, fileCount, declaredTypes, warningSink);
+        return HivePartitionDetector.typed(columnNames, rawValues, fileCount, declaredTypes, warningSink).withTemplateDepth(depth);
     }
 
     /**
@@ -156,12 +156,25 @@ public final class TemplatePartitionDetector implements PartitionDetector {
      */
     @Nullable
     public static String columnValue(String path, String column, String template) {
+        return columnValue(path, column, template, -1);
+    }
+
+    /**
+     * Like {@link #columnValue(String, String, String)} with an optional folder-depth constraint and
+     * whole-file repeated-placeholder agreement check. When {@code expectedDepth >= 0} and the path's
+     * directory count differs from {@code expectedDepth}, returns {@code null}. If any repeated
+     * placeholder in {@code template} binds disagreeing non-null values on this path, returns {@code null}
+     * even when requesting a different column.
+     */
+    @Nullable
+    public static String columnValue(String path, String column, String template, int expectedDepth) {
         List<TemplateSegment> segments = parseTemplate(template);
         List<String> dirs = directorySegments(path);
-        if (dirs.size() < segments.size()) {
+        if (dirs.size() < segments.size() || (expectedDepth >= 0 && dirs.size() != expectedDepth)) {
             return null;
         }
         int start = dirs.size() - segments.size();
+        Map<String, String> allBindings = hasDuplicatePlaceholder(segments) ? new LinkedHashMap<>() : null;
         String bound = null;
         for (int i = 0; i < segments.size(); i++) {
             String dir = dirs.get(start + i);
@@ -172,18 +185,47 @@ public final class TemplatePartitionDetector implements PartitionDetector {
                     }
                 }
                 case TemplateSegment.Placeholder(String name) -> {
-                    if (column.equals(ReservedPartitionNames.surface(name)) == false) {
+                    String surfaced = ReservedPartitionNames.surface(name);
+                    boolean isTarget = column.equals(surfaced);
+                    if (isTarget == false && allBindings == null) {
                         continue;
                     }
                     String decoded = HivePartitionDetector.decodePartitionValue(dir);
-                    if (bound != null && bound.equals(decoded) == false) {
-                        return null;
+                    if (allBindings != null) {
+                        if (allBindings.containsKey(surfaced)) {
+                            String previous = allBindings.get(surfaced);
+                            if (previous != null && previous.equals(decoded) == false) {
+                                return null;
+                            }
+                        }
+                        allBindings.put(surfaced, decoded);
                     }
-                    bound = decoded;
+                    if (isTarget) {
+                        if (bound != null && bound.equals(decoded) == false) {
+                            return null;
+                        }
+                        bound = decoded;
+                    }
                 }
             }
         }
         return bound;
+    }
+
+    private static boolean hasDuplicatePlaceholder(List<TemplateSegment> segments) {
+        // Placeholder grammar (\w+) cannot contain the dot produced by ReservedPartitionNames.surface,
+        // so surfacing is injective and raw name equality is equivalent without allocating.
+        int size = segments.size();
+        for (int i = 0; i < size; i++) {
+            if (segments.get(i) instanceof TemplateSegment.Placeholder(String first)) {
+                for (int j = i + 1; j < size; j++) {
+                    if (segments.get(j) instanceof TemplateSegment.Placeholder(String second) && first.equals(second)) {
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
     }
 
     private static int pathDepth(StoragePath storagePath) {

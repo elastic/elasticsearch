@@ -8,21 +8,31 @@
 package org.elasticsearch.xpack.esql.datasources;
 
 import org.elasticsearch.test.ESTestCase;
+import org.elasticsearch.xpack.esql.core.expression.Alias;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.Literal;
 import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
 import org.elasticsearch.xpack.esql.core.expression.UnresolvedAttribute;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.expression.function.UnresolvedFunction;
+import org.elasticsearch.xpack.esql.expression.predicate.logical.And;
+import org.elasticsearch.xpack.esql.expression.predicate.logical.Not;
+import org.elasticsearch.xpack.esql.expression.predicate.logical.Or;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.GreaterThan;
+import org.elasticsearch.xpack.esql.into.IntoOptions;
 import org.elasticsearch.xpack.esql.plan.logical.Aggregate;
 import org.elasticsearch.xpack.esql.plan.logical.Describe;
+import org.elasticsearch.xpack.esql.plan.logical.Eval;
 import org.elasticsearch.xpack.esql.plan.logical.Filter;
 import org.elasticsearch.xpack.esql.plan.logical.Fork;
 import org.elasticsearch.xpack.esql.plan.logical.InlineStats;
+import org.elasticsearch.xpack.esql.plan.logical.Into;
 import org.elasticsearch.xpack.esql.plan.logical.Keep;
 import org.elasticsearch.xpack.esql.plan.logical.Limit;
+import org.elasticsearch.xpack.esql.plan.logical.LimitBy;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
+import org.elasticsearch.xpack.esql.plan.logical.UnionAll;
 import org.elasticsearch.xpack.esql.plan.logical.UnresolvedExternalRelation;
 
 import java.util.List;
@@ -88,34 +98,118 @@ public class SchemaDiscoveryPathExtractorTests extends ESTestCase {
         assertEquals(Set.of(spec(PATH)), SchemaDiscoveryPathExtractor.specsReadingNoRows(plan));
     }
 
-    public void testAggregateUnderLimitZeroStillReadsRows() {
-        // STATS consumes rows to produce its one output row, and the outer LIMIT 0 discards that
-        // row rather than the scan. Marking this schema discovery would resolve from one file and
-        // answer COUNT(*) wrongly if the shape ever survived to execution.
+    public void testAggregateUnderLimitZeroReadsNoRows() {
+        // SkipQueryOnLimitZero replaces the entire Limit(0) subtree (including the aggregate) with an empty plan.
         Aggregate aggregate = new Aggregate(SRC, externalRelation(PATH), List.of(), List.<NamedExpression>of());
         LogicalPlan plan = new Limit(SRC, intLiteral(0), aggregate);
 
-        assertEquals(
-            "an aggregate below the zero limit still consumes rows",
-            Set.of(),
-            SchemaDiscoveryPathExtractor.specsReadingNoRows(plan)
-        );
+        assertEquals(Set.of(spec(PATH)), SchemaDiscoveryPathExtractor.specsReadingNoRows(plan));
     }
 
-    /**
-     * INLINESTATS wraps its aggregate as a child, so it consumes every row to compute the values it appends —
-     * the outer zero limit discards the appended rows, not the scan. The class clears the flag for it by name;
-     * without this case, removing that clause leaves every other test green.
-     */
-    public void testInlineStatsUnderLimitZeroStillReadsRows() {
+    public void testInlineStatsUnderLimitZeroReadsNoRows() {
+        // SkipQueryOnLimitZero removes the entire Limit(0) subtree including INLINESTATS.
         Aggregate aggregate = new Aggregate(SRC, externalRelation(PATH), List.of(), List.<NamedExpression>of());
         LogicalPlan plan = new Limit(SRC, intLiteral(0), new InlineStats(SRC, aggregate));
 
-        assertEquals(
-            "INLINESTATS below the zero limit still consumes rows",
-            Set.of(),
-            SchemaDiscoveryPathExtractor.specsReadingNoRows(plan)
+        assertEquals(Set.of(spec(PATH)), SchemaDiscoveryPathExtractor.specsReadingNoRows(plan));
+    }
+
+    public void testLimitByZeroReadsNoRows() {
+        LogicalPlan plain = new LimitBy(SRC, intLiteral(0), externalRelation(PATH), List.of(unresolved("k")));
+        assertEquals(Set.of(spec(PATH)), SchemaDiscoveryPathExtractor.specsReadingNoRows(plain));
+
+        Aggregate grouped = new Aggregate(SRC, externalRelation(PATH), List.of(unresolved("k")), List.<NamedExpression>of());
+        LogicalPlan plan = new LimitBy(SRC, intLiteral(0), grouped, List.of(unresolved("k")));
+        assertEquals(Set.of(spec(PATH)), SchemaDiscoveryPathExtractor.specsReadingNoRows(plan));
+    }
+
+    public void testPositiveLimitByReadsRows() {
+        LogicalPlan plan = new LimitBy(SRC, intLiteral(5), externalRelation(PATH), List.of(unresolved("k")));
+        assertEquals(Set.of(), SchemaDiscoveryPathExtractor.specsReadingNoRows(plan));
+    }
+
+    public void testConstantFalseOrNullFilterReadsNoRows() {
+        Expression nullLit = new Literal(SRC, null, DataType.NULL);
+        Expression flag = unresolved("flag");
+        Expression fn = new UnresolvedFunction(SRC, "f", List.of(unresolved("x")));
+        List<Expression> alwaysEmpty = List.of(
+            Literal.FALSE,
+            nullLit,
+            new Not(SRC, Literal.TRUE),
+            new And(SRC, Literal.FALSE, new GreaterThan(SRC, unresolved("x"), intLiteral(1))),
+            new And(SRC, new GreaterThan(SRC, unresolved("x"), intLiteral(1)), nullLit),
+            new And(SRC, flag, Literal.FALSE),
+            new And(SRC, Literal.FALSE, flag),
+            new And(SRC, fn, Literal.FALSE),
+            new And(SRC, Literal.FALSE, fn),
+            new Or(SRC, nullLit, Literal.FALSE)
         );
+        for (Expression condition : alwaysEmpty) {
+            LogicalPlan plan = new Filter(SRC, externalRelation(PATH), condition);
+            assertEquals(
+                "condition " + condition + " discards all rows",
+                Set.of(spec(PATH)),
+                SchemaDiscoveryPathExtractor.specsReadingNoRows(plan)
+            );
+        }
+
+        // Aggregate above constant-false filter is folded by PropagateEmptyRelation without reading rows.
+        LogicalPlan aggOverFalse = new Aggregate(
+            SRC,
+            new Filter(SRC, externalRelation(PATH), Literal.FALSE),
+            List.of(),
+            List.<NamedExpression>of()
+        );
+        assertEquals(Set.of(spec(PATH)), SchemaDiscoveryPathExtractor.specsReadingNoRows(aggOverFalse));
+
+        // Constant-false filter above aggregate discards the aggregate output via PruneFilters.
+        LogicalPlan falseOverAgg = new Filter(
+            SRC,
+            new Aggregate(SRC, externalRelation(PATH), List.of(), List.<NamedExpression>of()),
+            Literal.FALSE
+        );
+        assertEquals(Set.of(spec(PATH)), SchemaDiscoveryPathExtractor.specsReadingNoRows(falseOverAgg));
+    }
+
+    public void testNonEmptyFilterAndConstantEvalReadRows() {
+        Expression nullLit = new Literal(SRC, null, DataType.NULL);
+        Expression flag = unresolved("flag");
+        Expression fn = new UnresolvedFunction(SRC, "f", List.of(unresolved("x")));
+        List<Expression> mayPass = List.of(
+            Literal.TRUE,
+            new Not(SRC, Literal.FALSE),
+            flag,
+            fn,
+            new Or(SRC, flag, Literal.FALSE),
+            new Or(SRC, Literal.FALSE, flag),
+            new Or(SRC, nullLit, new GreaterThan(SRC, unresolved("x"), intLiteral(1))),
+            new GreaterThan(SRC, unresolved("x"), intLiteral(1))
+        );
+        for (Expression condition : mayPass) {
+            LogicalPlan plan = new Filter(SRC, externalRelation(PATH), condition);
+            assertEquals("condition " + condition + " may pass rows", Set.of(), SchemaDiscoveryPathExtractor.specsReadingNoRows(plan));
+        }
+
+        LogicalPlan evalKeep = new Keep(
+            SRC,
+            new Eval(SRC, externalRelation(PATH), List.of(new Alias(SRC, "x", intLiteral(1)))),
+            List.of(unresolved("x"))
+        );
+        assertEquals(Set.of(), SchemaDiscoveryPathExtractor.specsReadingNoRows(evalKeep));
+    }
+
+    public void testIntoGuardPreservesReadingDemand() {
+        LogicalPlan plan = new Limit(SRC, intLiteral(0), new Into(SRC, externalRelation(PATH), "dst", IntoOptions.DEFAULT));
+        assertEquals(Set.of(), SchemaDiscoveryPathExtractor.specsReadingNoRows(plan));
+    }
+
+    public void testUnionMixedBranchesKeepReadingDemand() {
+        LogicalPlan union = new UnionAll(
+            SRC,
+            List.of(new Filter(SRC, externalRelation(PATH), Literal.FALSE), externalRelation(PATH)),
+            List.of()
+        );
+        assertEquals(Set.of(), SchemaDiscoveryPathExtractor.specsReadingNoRows(union));
     }
 
     public void testInnerLimitZeroReadsNoRowsRegardlessOfOuterLimit() {

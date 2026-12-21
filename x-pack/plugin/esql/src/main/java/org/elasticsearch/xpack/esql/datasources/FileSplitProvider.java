@@ -759,7 +759,38 @@ public class FileSplitProvider implements SplitProvider {
         }
         PartitionMetadata scanned = listed.partitionMetadata();
         String location = handed.metadata() == null ? "?" : handed.metadata().location();
-        if (scanned == null || scanned.isEmpty()) {
+        PartitionConfig partitionConfig = PartitionConfig.fromConfig(handed.config());
+        List<String> responses = new ArrayList<>(2);
+        String depthExample = null;
+        if (conformed.templateDepth() >= 0
+            && (partitionConfig.strategy() == PartitionConfig.Strategy.TEMPLATE
+                || (partitionConfig.strategy() == PartitionConfig.Strategy.AUTO && partitionConfig.pathTemplate() != null))) {
+            for (int file = 0; file < listed.fileCount(); file++) {
+                StoragePath path = listed.path(file);
+                if (TemplatePartitionDetector.directorySegments(path.path()).size() != conformed.templateDepth()) {
+                    depthExample = path.toString();
+                    break;
+                }
+            }
+        }
+        if (depthExample != null) {
+            String depthResponse = Strings.format(
+                "files at a different folder depth than the sampled folder depth (%d) do not fit [%s] [%s], "
+                    + "so those rows read null for %s: e.g. [%s]. Narrow the pattern to the sampled depth, or raise [%s] if the "
+                    + "sample missed the dataset's layout.",
+                conformed.templateDepth(),
+                PartitionConfig.CONFIG_PARTITIONING_PATH,
+                partitionConfig.pathTemplate(),
+                conformed.partitionColumns().keySet(),
+                depthExample,
+                PartitionConfig.CONFIG_PARTITION_SAMPLE_SIZE
+            );
+            if (warnings.firstInWindow(location + "|template-depth|" + conformed.partitionColumns().keySet())) {
+                LOGGER.warn("[{}]: {}", location, depthResponse);
+            }
+            responses.add(depthResponse);
+        }
+        if ((scanned == null || scanned.isEmpty()) && depthExample == null) {
             String response = Strings.format(
                 "the dataset's partition columns %s were detected over a sample of its paths and the full listing "
                     + "agrees with none of them, so every row reads null for them. Raise [%s], or the dataset has no "
@@ -767,10 +798,11 @@ public class FileSplitProvider implements SplitProvider {
                 conformed.partitionColumns().keySet(),
                 PartitionConfig.CONFIG_PARTITION_SAMPLE_SIZE
             );
+            responses.add(response);
             // The node log is throttled; the response is not. Which rows a query answers with is the query's own
             // business, so it is told every time even when the operator has heard it already this hour.
             if (warnings.firstInWindow(location + "|shares-no-partition-key|" + conformed.partitionColumns().keySet()) == false) {
-                return List.of(response);
+                return responses;
             }
             // The dataset declares partition columns and the scan's listing detected none, which happens when the
             // paths past the sample do not agree with it on the key set - a detector answers all or nothing. Every
@@ -784,12 +816,13 @@ public class FileSplitProvider implements SplitProvider {
                 conformed.partitionColumns().keySet(),
                 PartitionConfig.CONFIG_PARTITION_SAMPLE_SIZE
             );
-            return List.of(response);
+            return responses;
         }
+        // When depthExample fired alongside an empty scanned metadata, fall through so matching-depth
+        // non-fitting values still emit their type-fit diagnostics while mismatched-depth paths return null.
         // One example per column is what a reader needs to find the folder; the walk stops once every column has
         // one, so a dataset whose values all fit pays one pass and a dataset whose values do not pays less.
         Map<String, Object> examples = new LinkedHashMap<>();
-        PartitionConfig partitionConfig = PartitionConfig.fromConfig(handed.config());
         // Read from the paths, like the values themselves: a bounded listing carries no parsed values to compare
         // against, but it still names its files. A column is reported when the path says something and the
         // declared type could not hold it - which is exactly the case that reads null without saying so.
@@ -799,7 +832,7 @@ public class FileSplitProvider implements SplitProvider {
                 if (conformed.getValue(file, path, column) != null) {
                     continue;
                 }
-                String token = PartitionMetadata.tokenFor(path, column, partitionConfig);
+                String token = PartitionMetadata.tokenFor(path, column, partitionConfig, conformed.templateDepth());
                 if (token != null) {
                     examples.putIfAbsent(column, token);
                 }
@@ -812,7 +845,6 @@ public class FileSplitProvider implements SplitProvider {
         Map<String, Object> declaredExamples = new LinkedHashMap<>(examples);
         declaredExamples.keySet().retainAll(partitionConfig.declaredTypes().keySet());
         examples.keySet().removeAll(declaredExamples.keySet());
-        List<String> responses = new ArrayList<>(2);
         if (declaredExamples.isEmpty() == false) {
             String response = Strings.format(
                 "partition values do not fit the type [%s] declares for them, so those rows read null for them: %s.",

@@ -83,7 +83,7 @@ public final class IntoMappingCheck {
 
     /** Such a column holds only nulls, which the writer omits, so the destination never sees it. */
     private static boolean holdsOnlyNulls(Attribute column) {
-        return column.dataType() == DataType.NULL || column.dataType() == DataType.UNSUPPORTED;
+        return column.dataType() == DataType.NULL || column.dataType() == DataType.UNSUPPORTED || column.isAlwaysNull();
     }
 
     private static String unindexedWarning(Into into, String object, List<String> columns) {

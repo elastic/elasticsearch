@@ -1744,6 +1744,10 @@ public final class ExternalSliceQueue {
     }
 
     private void finishRemoteAppend(RemoteBatch batch, SubscribableListener<Void> listener) {
+        SplitThresholdSkip.SplitOrder order = this.splitOrder;
+        SplitThresholdSkip.RankedSplit[] sortedPage = order != null && batch.splits().isEmpty() == false
+            ? order.rankAndSort(batch.splits())
+            : null;
         final Exception storedFailure;
         synchronized (lock) {
             if (inFlight == listener) {
@@ -1754,9 +1758,24 @@ public final class ExternalSliceQueue {
                 if (batch.warnings().isEmpty() == false) {
                     pageWarnings.addAll(batch.warnings());
                 }
-                for (ExternalSplit split : batch.splits()) {
-                    pending.add(new QueuedSplit(split, null));
-                    discovered++;
+                SplitThresholdSkip.SplitOrder lockedOrder = this.splitOrder;
+                if (lockedOrder == null) {
+                    for (ExternalSplit split : batch.splits()) {
+                        pending.add(new QueuedSplit(split, null));
+                        discovered++;
+                    }
+                } else if (batch.splits().isEmpty() == false) {
+                    if (sortedPage == null || order != lockedOrder) {
+                        sortedPage = lockedOrder.rankAndSort(batch.splits());
+                    }
+                    discovered += sortedPage.length;
+                    if (rankedPending.isEmpty()) {
+                        for (SplitThresholdSkip.RankedSplit entry : sortedPage) {
+                            rankedPending.addLast(new RankedEntry(entry, null));
+                        }
+                    } else {
+                        mergeRankedPendingLocked(lockedOrder, sortedPage, null);
+                    }
                 }
                 if (batch.eof()) {
                     remoteExhausted = true;

@@ -1890,14 +1890,15 @@ final class PageColumnReader implements Releasable {
      *   <li><b>constant</b>: every value so far equals {@code constant}; nothing is stored per value, and a
      *       batch that ends here becomes a constant block.</li>
      *   <li><b>flat</b>: the values sit in {@code flat}, whose arrays become a {@code DirectBytesRefVector}
-     *       without another copy. Well-formed PLAIN chunks are decoded straight into it.</li>
+     *       without another copy. Well-formed PLAIN and {@code DELTA_BYTE_ARRAY} chunks are decoded straight into it.</li>
      *   <li><b>slow</b>: the values sit in a {@link BytesRefArray}. A batch moves here, once and for good, when a
-     *       chunk is not PLAIN (UUID, dictionary or delta encodings, the fallback reader), when it holds malformed UTF-8 that
-     *       has to be sanitized, or when the flat arrays would grow past
+     *       chunk is neither PLAIN nor {@code DELTA_BYTE_ARRAY} (UUID, IP, dictionary, or the fallback reader), when it
+     *       holds malformed UTF-8 that has to be sanitized, or when the flat arrays would grow past
      *       {@link BlockFactory#maxPrimitiveArrayBytes()}.</li>
      * </ul>
-     * While a batch is still empty or constant, the flat tail is a scratch buffer for the next PLAIN chunk, as the
-     * per-chunk packed buffer was before, so a constant batch stays constant however large it is.
+     * While a batch is still empty or constant, the flat tail is a scratch buffer for the next PLAIN or
+     * {@code DELTA_BYTE_ARRAY} chunk, as the per-chunk packed buffer was before, so a constant batch stays constant
+     * however large it is.
      */
     private Block readRequiredBytesBatch(
         int maxRows,
@@ -2131,10 +2132,11 @@ final class PageColumnReader implements Releasable {
     }
 
     /**
-     * Reads a batch of an optional BINARY column. While every chunk so far is PLAIN, well-formed and null-free, the
-     * values go to {@code flat} as in {@link #readRequiredBytesBatch} and the batch becomes a
-     * {@code DirectBytesRefVector}. The first chunk that is not, or that would grow {@code flat} past
-     * {@link BlockFactory#maxPrimitiveArrayBytes()}, moves the batch to a {@link BytesRefBlock.Builder} for good.
+     * Reads a batch of an optional BINARY column. While every chunk so far is PLAIN or {@code DELTA_BYTE_ARRAY},
+     * well-formed, and null-free, the values go to {@code flat} as in {@link #readRequiredBytesBatch} and the batch
+     * becomes a {@code DirectBytesRefVector}. The first chunk that is not (UUID, IP, dictionary, fallback reader,
+     * nulls, or malformed UTF-8), or that would grow {@code flat} past {@link BlockFactory#maxPrimitiveArrayBytes()},
+     * moves the batch to a {@link BytesRefBlock.Builder} for good.
      * Unlike the required path there is no constant detection here, as before.
      */
     private Block readOptionalBytesBatch(

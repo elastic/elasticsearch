@@ -1,7 +1,7 @@
 {
   "esql.stats": {
     "documentation": {
-      "url": "https://www.elastic.co/docs/api/elasticsearch/operation/operation-esql-stats",
+      "url": null,
       "description": "Get live ES|QL datasource admission gauges (used, limit, untracked, waiters, permits, rescues). Sample during load; after-query occupancy is idle. Core GET /_nodes/stats is not pluggable for this plugin."
     },
     "stability": "experimental",

@@ -1,7 +1,7 @@
 {
   "shutdown.put_node": {
     "documentation": {
-      "url": "https://www.elastic.co/docs/api/elasticsearch/operation/operation-shutdown-put-node",
+      "url": null,
       "description": "Prepare a node to be shut down"
     },
     "stability": "stable",

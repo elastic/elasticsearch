@@ -1,7 +1,7 @@
 {
   "esql.open_dataset": {
     "documentation": {
-      "url": "https://www.elastic.co/docs/api/elasticsearch/operation/operation-esql-dataset-open",
+      "url": "https://www.elastic.co/docs/reference/query-languages/esql/esql-data-federation-manage-datasets-api#close-or-open-a-dataset",
       "description": "Open one or more closed ES|QL datasets so that queries can read them again."
     },
     "stability": "experimental",

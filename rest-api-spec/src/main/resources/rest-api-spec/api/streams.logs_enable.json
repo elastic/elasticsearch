@@ -1,7 +1,7 @@
 {
   "streams.logs_enable": {
     "documentation": {
-      "url": "https://www.elastic.co/docs/api/elasticsearch#TODO",
+      "url": "https://www.elastic.co/docs/api/elasticsearch/operation/operation-streams-logs-enable",
       "description": "Enable the Logs Streams feature for this cluster"
     },
     "stability": "experimental",

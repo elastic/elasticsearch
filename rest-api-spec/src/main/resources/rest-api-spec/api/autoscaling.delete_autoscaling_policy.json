@@ -1,7 +1,7 @@
 {
   "autoscaling.delete_autoscaling_policy": {
     "documentation": {
-      "url": "https://www.elastic.co/docs/api/elasticsearch/operation/operation-autoscaling-delete-autoscaling-policy",
+      "url": "https://www.elastic.co/docs/deploy-manage/autoscaling",
       "description": "Delete an autoscaling policy"
     },
     "stability": "stable",

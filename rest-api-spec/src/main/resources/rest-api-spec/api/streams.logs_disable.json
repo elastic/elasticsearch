@@ -1,7 +1,7 @@
 {
   "streams.logs_disable": {
     "documentation": {
-      "url": "https://www.elastic.co/docs/api/elasticsearch#TODO",
+      "url": "https://www.elastic.co/docs/api/elasticsearch/operation/operation-streams-logs-disable",
       "description": "Disable the Logs Streams feature for this cluster"
     },
     "stability": "experimental",

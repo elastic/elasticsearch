@@ -349,7 +349,7 @@ FROM books METADATA _score
 #### Scoring after FORK and subqueries [esql-runtime-search-scoring-fork]
 
 :::{warning}
-{applies_to}`stack: ga =9.6.0` In 9.6.0, a runtime search after `FORK` filters rows but doesn't add to `_score`, unless it can be pushed into the
+In 9.6.0, a runtime search after `FORK` filters rows but doesn't add to `_score`, unless it can be pushed into the
 branches. This is fixed in 9.6.1 ([#168526](https://github.com/elastic/elasticsearch/pull/168526)). Subqueries aren't
 affected. Refer to [#161746](https://github.com/elastic/elasticsearch/issues/161746).
 :::

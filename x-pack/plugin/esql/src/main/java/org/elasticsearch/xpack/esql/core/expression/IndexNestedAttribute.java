@@ -56,10 +56,9 @@ public final class IndexNestedAttribute extends ReferenceAttribute implements Ne
         this.fieldPath = fieldPath;
     }
 
-    /** The parent of nested objects always holds objects with fields of their own. */
     @Override
-    public boolean isExpandable() {
-        return true;
+    public boolean isCollection() {
+        return field.isCollection();
     }
 
     @Override

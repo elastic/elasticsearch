@@ -52,6 +52,7 @@ import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Tuple;
 import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
+import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.Literal;
 import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
@@ -96,6 +97,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.TreeSet;
 import java.util.function.BiPredicate;
 import java.util.function.Function;
 import java.util.function.LongPredicate;
@@ -2715,6 +2717,17 @@ final class ParquetPushedExpressions {
             return Binary.fromConstantByteArray(bytesRef.bytes, bytesRef.offset, bytesRef.length);
         }
         return Binary.fromString(value.toString());
+    }
+
+    /** Every column the pushed expressions refer to, also those no level of the filter evaluates. */
+    Set<String> referencedColumnNames() {
+        Set<String> names = new TreeSet<>();
+        for (Expression expr : expressions) {
+            for (Attribute attribute : expr.references()) {
+                names.add(attribute.name());
+            }
+        }
+        return names;
     }
 
     /**

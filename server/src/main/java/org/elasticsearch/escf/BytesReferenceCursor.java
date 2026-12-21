@@ -17,6 +17,9 @@ import org.elasticsearch.common.util.ByteUtils;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
+import java.lang.foreign.MemorySegment;
+import java.lang.foreign.ValueLayout;
+import java.nio.ByteOrder;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
@@ -35,6 +38,8 @@ import java.util.List;
  * {@link #copy()}.
  */
 final class BytesReferenceCursor {
+
+    private static final ValueLayout.OfFloat LE_FLOAT = ValueLayout.JAVA_FLOAT_UNALIGNED.withOrder(ByteOrder.LITTLE_ENDIAN);
 
     /** The non-empty pages of a {@link BytesReference}, gathered once and shared by every cursor over it. */
     static final class Pages {
@@ -157,6 +162,27 @@ final class BytesReferenceCursor {
             return scratch;
         }
         return bytesRefSpanning(position, count, scratch);
+    }
+
+    /**
+     * Reads the {@code dst.length} little-endian floats starting at {@code position} into {@code dst}, copying the whole slots of a
+     * page in bulk, a plain memory copy on little-endian machines.
+     */
+    void readFloatsLE(int position, float[] dst) {
+        checkRange(position, Math.multiplyExact(dst.length, Float.BYTES));
+        int i = 0;
+        while (i < dst.length) {
+            final int at = position + i * Float.BYTES;
+            moveTo(at);
+            final int whole = Math.min(dst.length - i, (length - (at - start)) / Float.BYTES);
+            if (whole == 0) {
+                // the slot spans pages
+                dst[i++] = Float.intBitsToFloat((int) readLESpanning(at, Float.BYTES));
+                continue;
+            }
+            MemorySegment.copy(MemorySegment.ofArray(bytes), LE_FLOAT, offset + at - start, dst, i, whole);
+            i += whole;
+        }
     }
 
     private long readLESpanning(int position, int count) {

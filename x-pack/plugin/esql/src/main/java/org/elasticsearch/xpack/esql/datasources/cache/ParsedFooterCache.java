@@ -20,15 +20,20 @@ import org.elasticsearch.common.util.concurrent.AbstractRunnable;
 import org.elasticsearch.common.util.concurrent.EsExecutors;
 import org.elasticsearch.common.util.concurrent.EsRejectedExecutionException;
 import org.elasticsearch.common.util.concurrent.UncategorizedExecutionException;
+import org.elasticsearch.core.Releasable;
 import org.elasticsearch.core.TimeValue;
+import org.elasticsearch.xpack.esql.datasources.BudgetedStorageProvider;
 import org.elasticsearch.xpack.esql.datasources.StorageRetryCancellation;
+import org.elasticsearch.xpack.esql.datasources.spi.ExternalPlanningIo;
 
 import java.io.IOException;
+import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executor;
+import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.function.ToLongFunction;
 
@@ -193,6 +198,16 @@ public final class ParsedFooterCache<T> {
         return expireAfterWrite;
     }
 
+    /** Maximum byte budget this cache was built with. */
+    public long maxWeightBytes() {
+        return maxWeightBytes;
+    }
+
+    /** Current retained byte weight of entries in this cache. */
+    public long weightBytes() {
+        return cache.weight();
+    }
+
     /**
      * Returns the cached parsed footer for the given key, or loads it via {@code loader}. The
      * loader is invoked at most once per key under concurrent access — additional callers for the
@@ -210,6 +225,17 @@ public final class ParsedFooterCache<T> {
         Weighted<T> cached = cache.get(key);
         if (cached != null) {
             return cached.value();
+        }
+        if (StorageRetryCancellation.isSpeculativeRead()) {
+            try {
+                T loaded = Objects.requireNonNull(loader.load(key), "loader returned a null value");
+                if (StorageRetryCancellation.isCancelled() == false) {
+                    put(key, loaded);
+                }
+                return loaded;
+            } catch (Exception e) {
+                throw new ExecutionException(e);
+            }
         }
 
         CompletableFuture<Weighted<T>> newLoad = new CompletableFuture<>();
@@ -321,7 +347,8 @@ public final class ParsedFooterCache<T> {
         ActionListener<T> listener,
         boolean retried
     ) {
-        if (coalesceAsyncLoads == false) {
+        // An opportunistic load can give up on admission; ordinary readers must not inherit that failure.
+        if (coalesceAsyncLoads == false || StorageRetryCancellation.isSpeculativeRead()) {
             loadWithoutCoalesce(key, loader, listener);
             return;
         }
@@ -414,6 +441,7 @@ public final class ParsedFooterCache<T> {
             listener.onResponse(cached.value());
             return;
         }
+        BooleanSupplier cancelled = StorageRetryCancellation.isSpeculativeRead() ? StorageRetryCancellation.current() : () -> false;
         ActionListener<T> loadListener = ActionListener.assertOnce(new ActionListener<>() {
             @Override
             public void onResponse(T value) {
@@ -421,7 +449,9 @@ public final class ParsedFooterCache<T> {
                     listener.onFailure(new NullPointerException("loader returned a null value"));
                     return;
                 }
-                put(key, value);
+                if (cancelled.getAsBoolean() == false) {
+                    put(key, value);
+                }
                 listener.onResponse(value);
             }
 
@@ -461,22 +491,27 @@ public final class ParsedFooterCache<T> {
         ActionListener<T> listener,
         boolean retried
     ) {
-        ActionListener<T> waiter = new ActionListener<>() {
+        ExternalPlanningIo callerIo = ExternalPlanningIo.current();
+        ActionListener<T> retryOrNotify = BudgetedStorageProvider.inheritGate(new ActionListener<>() {
             @Override
             public void onResponse(T value) {
-                listener.onResponse(value);
+                try (Releasable ignoredIo = ExternalPlanningIo.activate(callerIo)) {
+                    listener.onResponse(value);
+                }
             }
 
             @Override
             public void onFailure(Exception e) {
-                if (retried || StorageRetryCancellation.isCancelled() || shouldNotRetry(e)) {
-                    listener.onFailure(e);
-                    return;
+                try (Releasable ignoredIo = ExternalPlanningIo.activate(callerIo)) {
+                    if (retried || StorageRetryCancellation.isCancelled() || shouldNotRetry(e)) {
+                        listener.onFailure(e);
+                        return;
+                    }
+                    getOrLoadAsync(key, waiterExecutor, loader, listener, true);
                 }
-                getOrLoadAsync(key, waiterExecutor, loader, listener, true);
             }
-        };
-        flight.addListener(waiter, waiterExecutor, null);
+        });
+        flight.addListener(retryOrNotify, waiterExecutor, null);
     }
 
     private static boolean shouldNotRetry(Exception e) {

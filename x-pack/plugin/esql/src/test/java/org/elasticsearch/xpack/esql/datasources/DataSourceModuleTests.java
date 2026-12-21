@@ -31,8 +31,10 @@ import org.elasticsearch.xpack.esql.datasource.gzip.GzipDataSourcePlugin;
 import org.elasticsearch.xpack.esql.datasource.lz4.Lz4DataSourcePlugin;
 import org.elasticsearch.xpack.esql.datasource.snappy.SnappyDataSourcePlugin;
 import org.elasticsearch.xpack.esql.datasource.zstd.ZstdDataSourcePlugin;
+import org.elasticsearch.xpack.esql.datasources.cache.StorageProviderCache;
 import org.elasticsearch.xpack.esql.datasources.glob.GlobExpander;
 import org.elasticsearch.xpack.esql.datasources.spi.AbstractTestStorageObject;
+import org.elasticsearch.xpack.esql.datasources.spi.Configured;
 import org.elasticsearch.xpack.esql.datasources.spi.DataSourcePlugin;
 import org.elasticsearch.xpack.esql.datasources.spi.DirectBufferFactory;
 import org.elasticsearch.xpack.esql.datasources.spi.DirectReadBuffer;
@@ -77,6 +79,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.not;
@@ -1679,6 +1682,176 @@ public class DataSourceModuleTests extends ESTestCase {
             "Class identity test passed - DataSourcePlugin loaded from {} is consistent",
             testClassloader.getClass().getSimpleName()
         );
+    }
+
+    public void testProviderOwnedKeysRetainedInCacheKeyWhenCollidingWithFormatConfigKeys() throws Exception {
+        Set<String> providerOwnedKeys = Set.of("endpoint", "auth_profile", "mode");
+        List<Map<String, Object>> observedConfigs = new ArrayList<>();
+        AtomicInteger factoryCalls = new AtomicInteger();
+
+        DataSourcePlugin formatPlugin = new DataSourcePlugin() {
+            @Override
+            public Set<FormatSpec> formatSpecs() {
+                // Deliberately declare format config keys colliding with provider-owned keys ("mode", "auth_profile"),
+                // alongside a non-colliding format-only key ("format_only_opt").
+                return Set.of(new FormatSpec("collidingfmt", Set.of(".col"), Set.of("mode", "auth_profile", "format_only_opt"), null));
+            }
+
+            @Override
+            public Map<String, FormatReaderFactory> formatReaders(Settings settings) {
+                return Map.of("collidingfmt", (s, bf) -> new MockCsvFormatReader("collidingfmt", List.of(".col")));
+            }
+        };
+
+        DataSourcePlugin storagePlugin = new DataSourcePlugin() {
+            @Override
+            public Set<String> supportedSchemes() {
+                return Set.of("custom");
+            }
+
+            @Override
+            public Map<String, StorageProviderFactory> storageProviders(Settings settings) {
+                return Map.of("custom", StorageProviderFactory.of(MockStorageProvider::new, cfg -> {
+                    synchronized (observedConfigs) {
+                        observedConfigs.add(Map.copyOf(cfg));
+                    }
+                    factoryCalls.incrementAndGet();
+                    return Configured.fromKnownSubset(cfg, cfg, providerOwnedKeys);
+                }, cfg -> new MockStorageProvider(), providerOwnedKeys));
+            }
+        };
+
+        try (DataSourceModule module = createModule(List.of(formatPlugin, storagePlugin), Settings.EMPTY, blockFactory)) {
+            StorageProviderRegistry registry = module.storageProviderRegistry();
+            Map<String, Object> baseA = Map.of(
+                "endpoint",
+                "https://store.example",
+                "auth_profile",
+                "tenant-a",
+                "mode",
+                "path",
+                "format_only_opt",
+                "alpha"
+            );
+            Map<String, Object> sameProviderDiffFormat = Map.of(
+                "endpoint",
+                "https://store.example",
+                "auth_profile",
+                "tenant-a",
+                "mode",
+                "path",
+                "format_only_opt",
+                "beta"
+            );
+            Map<String, Object> diffCollidingAuth = Map.of(
+                "endpoint",
+                "https://store.example",
+                "auth_profile",
+                "tenant-b",
+                "mode",
+                "path",
+                "format_only_opt",
+                "alpha"
+            );
+            Map<String, Object> diffCollidingMode = Map.of(
+                "endpoint",
+                "https://store.example",
+                "auth_profile",
+                "tenant-a",
+                "mode",
+                "virtual_hosted",
+                "format_only_opt",
+                "alpha"
+            );
+
+            StorageProvider leaseA1 = registry.createProvider("custom", Settings.EMPTY, baseA);
+            StorageProvider leaseA2 = registry.createProvider("custom", Settings.EMPTY, sameProviderDiffFormat);
+            StorageProvider leaseB = registry.createProvider("custom", Settings.EMPTY, diffCollidingAuth);
+            StorageProvider leaseC = registry.createProvider("custom", Settings.EMPTY, diffCollidingMode);
+            try {
+                assertEquals("same provider-owned keys with different format-only key must share pooled provider", 3, factoryCalls.get());
+                for (Map<String, Object> seen : observedConfigs) {
+                    assertFalse("stripped format-only key must not be forwarded to provider factory", seen.containsKey("format_only_opt"));
+                }
+            } finally {
+                StorageProviderCache.closeLease(leaseA1);
+                StorageProviderCache.closeLease(leaseA2);
+                StorageProviderCache.closeLease(leaseB);
+                StorageProviderCache.closeLease(leaseC);
+            }
+        }
+    }
+
+    public void testUndeclaredProviderRetainsCollidingFormatConfigKeysInCacheKey() throws Exception {
+        List<Map<String, Object>> observedConfigs = new ArrayList<>();
+        AtomicInteger factoryCalls = new AtomicInteger();
+
+        DataSourcePlugin formatPlugin = new DataSourcePlugin() {
+            @Override
+            public Set<FormatSpec> formatSpecs() {
+                return Set.of(new FormatSpec("collidingfmt", Set.of(".col"), Set.of("mode", "auth_profile"), null));
+            }
+
+            @Override
+            public Map<String, FormatReaderFactory> formatReaders(Settings settings) {
+                return Map.of("collidingfmt", (s, bf) -> new MockCsvFormatReader("collidingfmt", List.of(".col")));
+            }
+        };
+
+        DataSourcePlugin undeclaredStoragePlugin = new DataSourcePlugin() {
+            @Override
+            public Set<String> supportedSchemes() {
+                return Set.of("undeclared");
+            }
+
+            @Override
+            public Map<String, StorageProviderFactory> storageProviders(Settings settings) {
+                return Map.of("undeclared", StorageProviderFactory.of(MockStorageProvider::new, cfg -> {
+                    synchronized (observedConfigs) {
+                        observedConfigs.add(Map.copyOf(cfg));
+                    }
+                    factoryCalls.incrementAndGet();
+                    return Configured.fromKnownSubset(cfg, cfg, cfg.keySet());
+                }, cfg -> new MockStorageProvider()));
+            }
+        };
+
+        try (DataSourceModule module = createModule(List.of(formatPlugin, undeclaredStoragePlugin), Settings.EMPTY, blockFactory)) {
+            StorageProviderRegistry registry = module.storageProviderRegistry();
+            StorageProvider leaseA1 = registry.createProvider(
+                "undeclared",
+                Settings.EMPTY,
+                Map.of("endpoint", "https://store.example", "auth_profile", "tenant-a", "mode", "path")
+            );
+            StorageProvider leaseA2 = registry.createProvider(
+                "undeclared",
+                Settings.EMPTY,
+                Map.of("endpoint", "https://store.example", "auth_profile", "tenant-a", "mode", "path")
+            );
+            StorageProvider leaseB = registry.createProvider(
+                "undeclared",
+                Settings.EMPTY,
+                Map.of("endpoint", "https://store.example", "auth_profile", "tenant-b", "mode", "path")
+            );
+            StorageProvider leaseC = registry.createProvider(
+                "undeclared",
+                Settings.EMPTY,
+                Map.of("endpoint", "https://store.example", "auth_profile", "tenant-a", "mode", "virtual_hosted")
+            );
+            try {
+                assertEquals("undeclared provider with colliding FormatSpec keys must isolate distinct values", 3, factoryCalls.get());
+                assertEquals(3, observedConfigs.size());
+                for (Map<String, Object> seen : observedConfigs) {
+                    assertTrue(seen.containsKey("auth_profile"));
+                    assertTrue(seen.containsKey("mode"));
+                }
+            } finally {
+                StorageProviderCache.closeLease(leaseA1);
+                StorageProviderCache.closeLease(leaseA2);
+                StorageProviderCache.closeLease(leaseB);
+                StorageProviderCache.closeLease(leaseC);
+            }
+        }
     }
 
     private static byte[] buildNdjsonPayload(int rows) {

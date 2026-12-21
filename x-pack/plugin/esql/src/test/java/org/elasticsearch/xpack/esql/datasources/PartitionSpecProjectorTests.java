@@ -131,7 +131,7 @@ public class PartitionSpecProjectorTests extends ESTestCase {
         Instant end = Instant.parse("2026-01-01T00:00:00Z");
         List<PartitionFilterHint> hints = List.of(hint("ts", Operator.GREATER_THAN_OR_EQUAL, start), hint("ts", Operator.LESS_THAN, end));
 
-        assertEquals(List.of(hint("year", Operator.IN, 2024, 2025)), spec.projectListingHints(hints));
+        assertEquals(List.of(PartitionFilterHint.specProjected("year", Operator.IN, List.of(2024, 2025))), spec.projectListingHints(hints));
     }
 
     public void testFifteenMinuteWindowEmitsOneValuePerGrain() {
@@ -217,7 +217,10 @@ public class PartitionSpecProjectorTests extends ESTestCase {
             hint("ts", Operator.GREATER_THAN_OR_EQUAL, start),
             hint("ts", Operator.LESS_THAN, end)
         );
-        assertEquals(List.of(hint("year", Operator.EQUALS, 2024), hint("year", Operator.IN, 2024, 2025)), spec.projectListingHints(hints));
+        assertEquals(
+            List.of(hint("year", Operator.EQUALS, 2024), PartitionFilterHint.specProjected("year", Operator.IN, List.of(2024, 2025))),
+            spec.projectListingHints(hints)
+        );
     }
 
     public void testEmptySpecIsIdentity() {
@@ -245,7 +248,10 @@ public class PartitionSpecProjectorTests extends ESTestCase {
         List<PartitionFilterHint> hints = List.of(hint("ts", Operator.GREATER_THAN_OR_EQUAL, start), hint("ts", Operator.LESS_THAN, end));
 
         assertEquals(hints, spec.projectListingHints(hints, Set.of("year")));
-        assertEquals(List.of(hint("yyy", Operator.IN, 2024)), spec.projectListingHints(hints, Set.of("yyy")));
+        assertEquals(
+            List.of(PartitionFilterHint.specProjected("yyy", Operator.IN, List.of(2024))),
+            spec.projectListingHints(hints, Set.of("yyy"))
+        );
 
         List<String> notices = new ArrayList<>();
         spec.emitListingNotices(Set.of("year"), hints, notices::add);

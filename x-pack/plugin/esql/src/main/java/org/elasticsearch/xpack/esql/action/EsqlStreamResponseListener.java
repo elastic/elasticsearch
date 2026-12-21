@@ -14,6 +14,7 @@ import org.elasticsearch.TransportVersion;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.ActionResponse;
 import org.elasticsearch.action.bulk.EscfBulkService;
+import org.elasticsearch.action.support.SubscribableListener;
 import org.elasticsearch.client.internal.Client;
 import org.elasticsearch.cluster.metadata.ProjectId;
 import org.elasticsearch.common.breaker.CircuitBreaker;
@@ -24,7 +25,7 @@ import org.elasticsearch.common.recycler.Recycler;
 import org.elasticsearch.common.util.concurrent.ThreadContext;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.operator.DriverCompletionInfo;
-import org.elasticsearch.compute.operator.PageStreamPublisher;
+import org.elasticsearch.compute.operator.StreamFooter;
 import org.elasticsearch.core.IOUtils;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.TimeValue;
@@ -41,6 +42,7 @@ import org.elasticsearch.xcontent.ToXContent;
 import org.elasticsearch.xcontent.XContentBuilder;
 import org.elasticsearch.xcontent.XContentFactory;
 import org.elasticsearch.xpack.esql.plugin.TransportEsqlStreamQueryAction;
+import org.elasticsearch.xpack.esql.streaming.StreamOffsetOutOfRangeException;
 import org.elasticsearch.xpack.esql.streaming.SystemIndexStreamWriter;
 import org.elasticsearch.xpack.esql.telemetry.StreamMetrics;
 
@@ -51,12 +53,9 @@ import java.time.ZoneId;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
-import java.util.concurrent.Flow;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
-import java.util.function.BooleanSupplier;
 import java.util.function.LongSupplier;
 import java.util.function.Supplier;
 
@@ -66,42 +65,46 @@ import static org.elasticsearch.xpack.esql.action.RestEsqlStreamQueryAction.NDJS
 import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.createSystemIndexClient;
 
 /**
- * REST listener for the streaming ES|QL query endpoint. Subscribes to a {@link PageStreamPublisher}
+ * REST listener for the streaming ES|QL query endpoint. Receives the stream as an {@link EsqlStreamListener}
  * and streams results as NDJSON to the HTTP client, one JSON line per logical unit:
  * <ul>
  *   <li>First line: {@code {"columns":[...]}}</li>
  *   <li>One line per row: a JSON array with the row's values in column order, {@code null} where there is no value</li>
  *   <li>Last line (success): {@code {"status":200,"took":N,"is_partial":false,"warnings":[...],"complete":true,
- *       "next_offset":N,"documents_found":N,...,"_clusters":{...}}}
+ *       "documents_found":N,...,"_clusters":{...}}}
  *       ({@code _clusters} is present only when {@link EsqlExecutionInfo#hasMetadataToReport()} is true: with
  *       {@code include_execution_metadata: true} (local-only queries included), on cross-cluster queries with
  *       {@code include_ccs_metadata: true}, or when a partial result carries cluster failures), optionally
  *       followed by a {@code "profile"} object when {@code profile: true} was set.</li>
  *   <li>Last line (failure after the first row line): {@code {"status":N,"took":N,"is_partial":<bool>,"warnings":[...],
- *       "complete":false,"next_offset":N,"error":{<standard ES error shape with root_cause, type, reason, caused_by>}}}</li>
+ *       "complete":false,"next_offset":N,"error":{<standard ES error shape with root_cause, type, reason, caused_by>}}}.
+ *       {@code next_offset} is there only when the result is stored.</li>
  *   <li>Failure before the first row line: the terminal record is the only line, and the response carries
  *       the error HTTP status code.</li>
  *   <li>Last line (a limit was reached): {@code {"status":200,"took":N,"is_partial":<bool>,"warnings":[...],
- *       "complete":false,"next_offset":N}}. The query did not finish, so there are no statistics, {@code _clusters}
- *       or profile. {@code is_partial} reflects the failures recorded up to the point the response ended (for example a
- *       skipped remote cluster), and {@code warnings} are the ones reported up to that point, including those of the
- *       phases that had already completed; {@code complete: false} is what signals the truncation. The query is cancelled
- *       when the response is released.</li>
+ *       "complete":false,"next_offset":N}}. {@code next_offset} is there only when the result is stored. The query did not
+ *       finish, so there are no statistics, {@code _clusters} or profile. {@code is_partial} reflects the failures recorded
+ *       up to the last page the query sent (for example a skipped remote cluster), and {@code warnings} are the ones
+ *       reported up to that page, including those of the phases that had already completed; {@code complete: false} is
+ *       what signals the truncation. The query is cancelled when the response is released.</li>
  * </ul>
  *
  * <p>{@code complete} is true only when the stream ended with a normal completion signal and, for a stream that is read back from
- * the storage, {@link EsqlStreamQueryAction.ResultStream#complete()} says that the whole result was delivered; any error, including
+ * the storage, {@link StreamFooter#complete()} says that the whole result was delivered; any error, including
  * one raised after the success footer was published, makes it false, and so does ending at a limit.
  * {@code next_offset} is the position in the whole result of the first row that was not sent: the row the response started at,
- * see {@link EsqlStreamQueryAction.ResultStream#firstRow()}, plus the number of rows written to it. For a running query, which
- * starts at 0, that is the number of rows written. It counts rows written, not rows the client received.</p>
+ * plus the number of rows written to it. For a running query, which
+ * starts at 0, that is the number of rows written. It counts rows written, not rows the client received. It is written only when
+ * {@code complete} is false and the result is stored, as only then can the client read the rows that follow. A read of a stored
+ * stream that fails before it starts, for example on an unknown id or an offset past the end of the result, has none. It is also
+ * written when storing the result failed, even though the stored stream can then miss rows or not exist.</p>
  *
  * <p>{@code max_rows} and {@code max_bytes} (see {@link StreamOptions}) end the response early. Bytes are counted
  * for the columns line and every row line, not the last line, and the first row is always written. The limits are
  * checked after each row. A response ends at a limit only when the result is known to have more rows: either the
  * limit falls inside a page, or the next signal after a page that filled it is another page. If that signal is the
  * end of the result instead, the response ends normally with {@code complete: true} (or what
- * {@link EsqlStreamQueryAction.ResultStream#complete()} says), so a result that is exactly as large as the limit is reported as
+ * {@link StreamFooter#complete()} says), so a result that is exactly as large as the limit is reported as
  * complete.</p>
  *
  * <p>The HTTP response is not sent until the publisher delivers the first page, the success footer or the
@@ -115,7 +118,7 @@ import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescr
  * across parts: the next page is only available via an async {@code request(1)} call, and buffering to fill
  * a chunk would hold rows back from the client.</p>
  */
-public class EsqlStreamResponseListener implements ActionListener<ActionResponse.Empty> {
+public class EsqlStreamResponseListener implements ActionListener<ActionResponse.Empty>, EsqlStreamListener {
 
     private static final Logger logger = LogManager.getLogger(EsqlStreamResponseListener.class);
 
@@ -171,21 +174,17 @@ public class EsqlStreamResponseListener implements ActionListener<ActionResponse
      */
     private final AtomicLong firstRowMillis = new AtomicLong(-1);
     private volatile boolean subscribed = false;
-    private final StreamingSubscriber subscriber = new StreamingSubscriber();
+    private volatile EsqlStreamSubscription subscription;
 
     private final Object continuationMonitor = new Object();
     private ActionListener<ChunkedRestResponseBodyPart> nextBodyPartListener;
     private ChunkedRestResponseBodyPart pendingTerminalPart;
     private ChunkedRestResponseBodyPart pendingPagePart;
 
-    private volatile PageStreamPublisher publisher;
     private volatile List<ColumnInfoImpl> columns;
     private volatile boolean[] nullColumns;
     private volatile ZoneId zoneId;
-    /** Whether the query has recorded failures so far; read when this listener builds its own last line. */
-    private volatile BooleanSupplier isPartial = () -> false;
-    /** The warnings of the phases that have completed so far; read when this listener builds its own last line. */
-    private volatile Supplier<Set<String>> completedWarnings = Set::of;
+    private volatile StreamedQueryStats stats;
     private final AtomicReference<Page> inFlightPage = new AtomicReference<>();
     private final AtomicLong rowsWritten = new AtomicLong();
     private final AtomicLong bytesWritten = new AtomicLong();
@@ -195,30 +194,22 @@ public class EsqlStreamResponseListener implements ActionListener<ActionResponse
      * while a running query shows an id only when it stores its result.
      */
     private volatile boolean storedRead;
-    /** See {@link EsqlStreamQueryAction.ResultStream#firstRow()}. */
+    /** The position in the whole result of the first row of this response. */
     private volatile long firstRow;
-    /** See {@link EsqlStreamQueryAction.ResultStream#complete()}. Not read when a limit or an error ends the response. */
-    private volatile BooleanSupplier complete = () -> true;
-    /** See {@link EsqlStreamQueryAction.ResultStream#limitFooter()}. {@code null} to build the line here. */
-    private volatile Supplier<PageStreamPublisher.StreamFooter> limitFooter;
     private volatile SystemIndexStreamWriter writer;
     private volatile Exception storeFailure;
+    private volatile StreamFooter preStartFooter;
     private volatile String streamId;
-    private final AtomicLong pagesSeen = new AtomicLong();
     private final AtomicLong rowsSeen = new AtomicLong();
-    private volatile long currentSeq;
     private volatile long currentOffset;
     private volatile Supplier<ThreadContext.StoredContext> contextRestorer;
     private boolean responseSent = false;
-
-    private volatile PageStreamPublisher.StreamFooter preHeaderFailureFooter;
 
     /**
      * A listener for the read of a stored stream. It has no writer, so it stores nothing, and it records no stream metrics, which
      * count {@code POST /_query/stream} only.
      *
-     * @param firstRow the row the response starts at. It is passed here and not only with the stream, so that a failure before the
-     *                 stream starts still reports it as {@code next_offset}
+     * @param firstRow the row the response starts at. The stream must start at this row
      */
     EsqlStreamResponseListener(RestChannel channel, ThreadContext threadContext, StreamOptions options, long firstRow) {
         this(channel, threadContext, null, null, null, null, options, null, StreamMetrics.NOOP);
@@ -328,27 +319,25 @@ public class EsqlStreamResponseListener implements ActionListener<ActionResponse
      * captured context, so the line is the same whichever thread ends the response. If the store failed ({@code failure} is not
      * null), the line is an error footer instead.
      * <p>
-     * A stream that is read back from the storage supplies this line itself, see
-     * {@link EsqlStreamQueryAction.ResultStream#limitFooter()}.
+     * A stream that is read back from the storage supplies its stored {@code took} and warnings, see {@link StreamedQueryStats}. The
+     * warnings of the read itself are not the warnings of the stored query.
      */
     private ChunkedRestResponseBodyPart limitFooterPart(Exception failure) {
         if (failure != null) {
             return new NdjsonFooterBodyPart(fallbackFailureFooter(failure), false);
         }
-        Supplier<PageStreamPublisher.StreamFooter> supplied = limitFooter;
-        if (supplied != null) {
-            return new NdjsonFooterBodyPart(supplied.get(), false);
-        }
-        long elapsedMillis = (nanoTime.getAsLong() - startNanos) / 1_000_000L;
-        PageStreamPublisher.StreamFooter footer = new PageStreamPublisher.StreamFooter(
+        StreamedQueryStats stats = this.stats;
+        StreamFooter footer = new StreamFooter(
             RestStatus.OK.getStatus(),
-            elapsedMillis,
-            isPartial.getAsBoolean(),
-            queryWarnings(),
+            stats.tookMillis(),
+            stats.isPartial(),
+            storedRead ? stats.completedWarnings() : queryWarnings(stats),
             null,
             null,
             null,
-            null
+            null,
+            false,
+            0L
         );
         return new NdjsonFooterBodyPart(footer, false);
     }
@@ -399,60 +388,38 @@ public class EsqlStreamResponseListener implements ActionListener<ActionResponse
         }
     }
 
-    void setPreHeaderFailureFooter(PageStreamPublisher.StreamFooter footer) {
-        this.preHeaderFailureFooter = footer;
-    }
-
-    private PageStreamPublisher.StreamFooter fallbackFailureFooter(Exception e) {
-        long elapsedMillis = (nanoTime.getAsLong() - startNanos) / 1_000_000L;
-        return new PageStreamPublisher.StreamFooter(
+    private StreamFooter fallbackFailureFooter(Exception e) {
+        StreamedQueryStats stats = this.stats;
+        return new StreamFooter(
             ExceptionsHelper.status(e).getStatus(),
-            elapsedMillis,
-            isPartial.getAsBoolean(),
-            queryWarnings(),
+            stats != null ? stats.tookMillis() : (nanoTime.getAsLong() - startNanos) / 1_000_000L,
+            stats != null && stats.isPartial(),
+            queryWarnings(stats),
             null,
             null,
             e,
-            null
+            null,
+            false,
+            0L
         );
     }
 
     /**
      * The query's warnings, read from the context captured when the stream started rather than from the calling thread,
      * which may be a Netty thread whose context holds none of the query's response headers. The warnings of the phases that
-     * have already completed are not in those headers, so they are added from {@link #completedWarnings}, which keeps the
-     * line consistent with {@code is_partial} when an earlier phase is what made the query partial.
+     * have already completed are not in those headers, so they are added from {@link StreamedQueryStats#completedWarnings()}, which
+     * keeps the line consistent with {@code is_partial} when an earlier phase is what made the query partial.
      */
-    private List<String> queryWarnings() {
+    private List<String> queryWarnings(@Nullable StreamedQueryStats stats) {
+        List<String> completedWarnings = stats != null ? stats.completedWarnings() : List.of();
         Supplier<ThreadContext.StoredContext> restorer = contextRestorer;
         if (restorer == null) {
             // Before the stream started: the caller is still on the query's own thread.
-            return TransportEsqlStreamQueryAction.footerWarnings(threadContext, completedWarnings.get());
+            return TransportEsqlStreamQueryAction.footerWarnings(threadContext, completedWarnings);
         }
         try (ThreadContext.StoredContext ignored = restorer.get()) {
-            return TransportEsqlStreamQueryAction.footerWarnings(threadContext, completedWarnings.get());
+            return TransportEsqlStreamQueryAction.footerWarnings(threadContext, completedWarnings);
         }
-    }
-
-    /**
-     * Turns a success footer into a failure footer for a stream that failed after the footer was published,
-     * keeping its timing, warnings, completion info, clusters and profile.
-     */
-    private static PageStreamPublisher.StreamFooter footerWithError(PageStreamPublisher.StreamFooter footer, Exception e) {
-        return new PageStreamPublisher.StreamFooter(
-            ExceptionsHelper.status(e).getStatus(),
-            footer.tookMillis(),
-            footer.isPartial(),
-            footer.warnings(),
-            footer.completionInfo(),
-            footer.clusters(),
-            e,
-            footer.profile()
-        );
-    }
-
-    public ActionListener<EsqlStreamQueryAction.ResultStream> resultStreamListener() {
-        return ActionListener.wrap(this::initializeStream, this::onFailure);
     }
 
     @Override
@@ -461,25 +428,19 @@ public class EsqlStreamResponseListener implements ActionListener<ActionResponse
         assert subscribed : "the transport action completed successfully without ever initializing the stream";
     }
 
-    private void initializeStream(EsqlStreamQueryAction.ResultStream resultStream) {
-        // a different row would give a next_offset that makes the client read rows again, or skip some
-        assert firstRow == resultStream.firstRow()
-            : "the stream starts at row [" + resultStream.firstRow() + "] but the listener was created for row [" + firstRow + "]";
-        this.publisher = resultStream.publisher();
-        this.columns = resultStream.columns();
-        this.nullColumns = resultStream.nullColumns();
-        this.zoneId = resultStream.zoneId();
-        this.isPartial = resultStream.isPartial();
-        this.completedWarnings = resultStream.completedWarnings();
-        this.firstRow = resultStream.firstRow();
-        this.complete = resultStream.complete();
-        this.limitFooter = resultStream.limitFooter();
+    @Override
+    public void onStart(StreamHeader header, EsqlStreamSubscription subscription) {
+        this.subscription = subscription;
+        this.columns = header.columns();
+        this.nullColumns = header.nullColumns();
+        this.zoneId = header.zoneId();
+        this.stats = header.stats();
         if (storedRead) {
-            assert resultStream.streamId() != null : "the read of a stored stream needs the id of the stream";
+            assert header.streamId() != null : "the read of a stored stream needs the id of the stream";
             // a running query writes its id only when it stores its result, and gets it from the writer below
-            this.streamId = resultStream.streamId().encoded();
+            this.streamId = header.streamId().encoded();
         }
-        assert zoneId != null : "ResultStream must carry the resolved query time zone";
+        assert zoneId != null : "StreamHeader must carry the resolved query time zone";
         this.contextRestorer = threadContext.newRestorableContext(false);
         if (client != null && options.store() != StreamOptions.Store.NONE) {
             writer = new SystemIndexStreamWriter(
@@ -490,15 +451,19 @@ public class EsqlStreamResponseListener implements ActionListener<ActionResponse
                 this::onStoreFailure
             );
             streamId = writer.createStarted(
-                resultStream.streamId(),
+                header.streamId(),
                 Instant.ofEpochMilli(client.threadPool().absoluteTimeInMillis() + keepAlive.millis()),
                 zoneId,
                 List.copyOf(columns),
-                resultStream.originHeaders(),
+                header.originHeaders(),
                 List.of()
             );
+            // A delete of the stream waits on this, as the stream task ends before its writer. A failed writer writes nothing more,
+            // so its failure completes this too.
+            SubscribableListener<Void> writerCompletion = new SubscribableListener<>();
+            writer.onFinished(ActionListener.running(() -> writerCompletion.onResponse(null)));
+            header.onWriterCreated().accept(writerCompletion);
         }
-        resultStream.publisher().subscribe(subscriber);
         subscribed = true;
         requestNextPage();
     }
@@ -508,21 +473,15 @@ public class EsqlStreamResponseListener implements ActionListener<ActionResponse
         storeFailure = e;
         if (limitReached()) {
             finishAtLimit();
-            Flow.Subscription subscription = subscriber.subscription;
+            EsqlStreamSubscription subscription = this.subscription;
             if (subscription != null) {
                 subscription.cancel();
             }
         }
     }
 
-    private void storePage(Page page) {
-        if (writer != null && page.getPositionCount() > 0) {
-            writer.appendPage((int) currentSeq, currentOffset, page);
-        }
-    }
-
     private void requestNextPage() {
-        Flow.Subscription subscription = subscriber.subscription;
+        EsqlStreamSubscription subscription = this.subscription;
         if (storeFailure != null && limitReached()) {
             finishAtLimit();
             subscription.cancel();
@@ -538,7 +497,7 @@ public class EsqlStreamResponseListener implements ActionListener<ActionResponse
         if (deferredSendState.compareAndSet(SendState.IN_PROGRESS, SendState.RELEASED_IN_PROGRESS) == false) {
             recordMetrics();
         }
-        Flow.Subscription subscription = subscriber.subscription;
+        EsqlStreamSubscription subscription = this.subscription;
         try {
             if (subscription != null && writer == null) {
                 subscription.cancel();
@@ -546,7 +505,9 @@ public class EsqlStreamResponseListener implements ActionListener<ActionResponse
         } finally {
             Page page = inFlightPage.getAndSet(null);
             if (page != null) {
-                storePage(page);
+                if (writer != null) {
+                    writer.appendPage(currentOffset, page);
+                }
                 page.releaseBlocks();
                 if (writer != null) {
                     requestNextPage();
@@ -557,19 +518,23 @@ public class EsqlStreamResponseListener implements ActionListener<ActionResponse
 
     @Override
     public void onFailure(Exception e) {
+        if (subscribed) {
+            logger.debug("transport failure after stream started; delivering the error via the publisher", e);
+            return;
+        }
+        failBeforeStart(preStartFooter, e);
+    }
+
+    private void failBeforeStart(@Nullable StreamFooter footer, Exception e) {
         try {
-            if (subscribed) {
-                logger.debug("transport failure after stream started; delivering the error via the publisher", e);
-                return;
-            }
             if (terminalEmitted.compareAndSet(false, true) == false) {
                 logger.debug("failure response already sent; discarding duplicate onFailure", e);
                 return;
             }
             decideTermination(terminationOf(e));
-            PageStreamPublisher.StreamFooter footer = preHeaderFailureFooter != null ? preHeaderFailureFooter : fallbackFailureFooter(e);
-            RestStatus status = RestStatus.fromCode(footer.status());
-            RestResponse response = RestResponse.chunked(status, new NdjsonFooterBodyPart(footer, false), this::release);
+            StreamFooter sent = footer != null ? footer : fallbackFailureFooter(e);
+            RestStatus status = RestStatus.fromCode(sent.status());
+            RestResponse response = RestResponse.chunked(status, new NdjsonFooterBodyPart(sent, false), this::release);
             if (e instanceof ElasticsearchException ese) {
                 response.copyHeaders(ese);
             }
@@ -577,11 +542,6 @@ public class EsqlStreamResponseListener implements ActionListener<ActionResponse
         } catch (Exception inner) {
             inner.addSuppressed(e);
             logger.error("failed to send failure response", inner);
-        } finally {
-            PageStreamPublisher p = publisher;
-            if (p != null) {
-                p.failStream(e);
-            }
         }
     }
 
@@ -628,12 +588,12 @@ public class EsqlStreamResponseListener implements ActionListener<ActionResponse
             pendingTerminalPart = null;
         }
         release();
-        publisher.failStream(e);
+        subscription.fail(e);
         if (status != RestStatus.OK) {
             return;
         }
         try {
-            PageStreamPublisher.StreamFooter footer = fallbackFailureFooter(e);
+            StreamFooter footer = fallbackFailureFooter(e);
             RestStatus errorStatus = RestStatus.fromCode(footer.status());
             channel.sendResponse(RestResponse.chunked(errorStatus, new NdjsonFooterBodyPart(footer, false), this::release));
         } catch (Exception inner) {
@@ -664,123 +624,116 @@ public class EsqlStreamResponseListener implements ActionListener<ActionResponse
             // onNext() acquires continuationMonitor. If request(1) were called while holding
             // continuationMonitor the lock order would be continuationMonitor → publisher-monitor in this
             // direction but publisher-monitor → continuationMonitor in deliverPages(), creating a deadlock.
-            Flow.Subscription subscription = subscriber.subscription;
-            assert subscription != null : "requestNextChunk before onSubscribe; initializeStream must subscribe before sendResponse";
+            EsqlStreamSubscription subscription = this.subscription;
+            assert subscription != null : "requestNextChunk before onStart; onStart must run before sendResponse";
             requestNextPage();
         }
     }
 
-    private class StreamingSubscriber implements Flow.Subscriber<Page> {
-        private volatile Flow.Subscription subscription;
-
-        @Override
-        public void onSubscribe(Flow.Subscription subscription) {
-            this.subscription = subscription;
+    @Override
+    public void onNext(StreamedQueryStats stats, Page page) {
+        this.stats = stats;
+        int positions = page.getPositionCount();
+        if (positions > 0) {
+            currentOffset = rowsSeen.getAndAdd(positions);
         }
+        if (limitReached()) {
+            // The last page filled the limit exactly and this page shows that the result goes on, so the response
+            // ends here, incomplete. (If the result had ended instead, onComplete would have run.) The Driver drops empty
+            // pages, but one that got here would prove nothing, so it is skipped and the next signal decides.
+            boolean moreRows = positions > 0;
+            if (writer != null) {
+                writer.appendPage(currentOffset, page);
+            }
+            page.releaseBlocks();
+            if (moreRows) {
+                finishAtLimit();
+            }
+            if (moreRows == false || writer != null) {
+                requestNextPage();
+            }
+            return;
+        }
+        if (responseSent == false) {
+            responseSent = true;
+            Page previous = inFlightPage.getAndSet(page);
+            assert previous == null : "a page is already in flight before the response was sent";
+            synchronized (continuationMonitor) {
+                pendingPagePart = new NdjsonPageBodyPart(page, columns, nullColumns, zoneId);
+            }
+            sendDeferred(RestStatus.OK, new NdjsonColumnsBodyPart(columns, nullColumns), null);
+            return;
+        }
+        ActionListener<ChunkedRestResponseBodyPart> next;
+        synchronized (continuationMonitor) {
+            next = nextBodyPartListener;
+            nextBodyPartListener = null;
+        }
+        if (next == null) {
+            if (writer != null) {
+                writer.appendPage(currentOffset, page);
+            }
+            page.releaseBlocks();
+            if (writer != null) {
+                requestNextPage();
+            }
+            return;
+        }
+        Page previous = inFlightPage.getAndSet(page);
+        assert previous == null : "a page is already in flight; demand must be one page at a time";
+        next.onResponse(new NdjsonPageBodyPart(page, columns, nullColumns, zoneId));
+    }
 
-        @Override
-        public void onNext(Page page) {
-            int positions = page.getPositionCount();
-            if (positions > 0) {
-                currentSeq = pagesSeen.getAndIncrement();
-                currentOffset = rowsSeen.getAndAdd(positions);
+    @Override
+    public void onError(@Nullable StreamFooter footer, Throwable throwable) {
+        Exception e = throwable instanceof Exception ex ? ex : new RuntimeException(throwable);
+        if (subscribed == false) {
+            preStartFooter = footer;
+            return;
+        }
+        if (footer == null) {
+            footer = fallbackFailureFooter(e);
+        }
+        long tookMillis = footer.tookMillis();
+        if (writer != null) {
+            if (ExceptionsHelper.unwrap(e, TaskCancelledException.class) != null) {
+                writer.markCanceled(tookMillis);
+            } else {
+                writer.markFailed(tookMillis, e);
             }
-            if (limitReached()) {
-                // The last page filled the limit exactly and this page shows that the result goes on, so the response
-                // ends here, incomplete. (If the result had ended instead, onComplete would have run.) The Driver drops empty
-                // pages, but one that got here would prove nothing, so it is skipped and the next signal decides.
-                boolean moreRows = positions > 0;
-                storePage(page);
-                page.releaseBlocks();
-                if (moreRows) {
-                    finishAtLimit();
-                }
-                if (moreRows == false || writer != null) {
-                    requestNextPage();
-                }
-                return;
-            }
+        }
+        if (terminalEmitted.compareAndSet(false, true)) {
+            decideTermination(terminationOf(e));
+            ChunkedRestResponseBodyPart footerPart = new NdjsonFooterBodyPart(footer, false);
             if (responseSent == false) {
                 responseSent = true;
-                Page previous = inFlightPage.getAndSet(page);
-                assert previous == null : "a page is already in flight before the response was sent";
+                sendDeferred(RestStatus.fromCode(footer.status()), footerPart, footer.error());
+                return;
+            }
+            deliverTerminalPart(footerPart);
+        }
+    }
+
+    @Override
+    public void onComplete(StreamFooter footer) {
+        if (writer != null) {
+            writer.markComplete(footer.isPartial(), footer.tookMillis());
+        }
+        if (terminalEmitted.compareAndSet(false, true)) {
+            Exception failure = storeFailure;
+            decideTermination(failure == null ? StreamMetrics.Termination.COMPLETED : StreamMetrics.Termination.FAILED);
+            ChunkedRestResponseBodyPart footerPart = failure == null
+                ? new NdjsonFooterBodyPart(footer, footer.complete())
+                : new NdjsonFooterBodyPart(footer.withError(failure), false);
+            if (responseSent == false) {
+                responseSent = true;
                 synchronized (continuationMonitor) {
-                    pendingPagePart = new NdjsonPageBodyPart(page, columns, nullColumns, zoneId);
+                    pendingTerminalPart = footerPart;
                 }
                 sendDeferred(RestStatus.OK, new NdjsonColumnsBodyPart(columns, nullColumns), null);
                 return;
             }
-            ActionListener<ChunkedRestResponseBodyPart> next;
-            synchronized (continuationMonitor) {
-                next = nextBodyPartListener;
-                nextBodyPartListener = null;
-            }
-            if (next == null) {
-                storePage(page);
-                page.releaseBlocks();
-                if (writer != null) {
-                    requestNextPage();
-                }
-                return;
-            }
-            Page previous = inFlightPage.getAndSet(page);
-            assert previous == null : "a page is already in flight; demand must be one page at a time";
-            next.onResponse(new NdjsonPageBodyPart(page, columns, nullColumns, zoneId));
-        }
-
-        @Override
-        public void onError(Throwable throwable) {
-            Exception e = throwable instanceof Exception ex ? ex : new RuntimeException(throwable);
-            if (writer != null) {
-                if (ExceptionsHelper.unwrap(e, TaskCancelledException.class) != null) {
-                    writer.markCanceled();
-                } else {
-                    writer.markFailed(isPartial.getAsBoolean(), (nanoTime.getAsLong() - startNanos) / 1_000_000L, e);
-                }
-            }
-            if (terminalEmitted.compareAndSet(false, true)) {
-                decideTermination(terminationOf(e));
-                PageStreamPublisher.StreamFooter footer = publisher.footer();
-                if (footer == null) {
-                    footer = fallbackFailureFooter(e);
-                } else if (footer.error() == null) {
-                    // completeWithFooter ran, then the stream failed: the stored footer is a success footer, but the
-                    // buffered pages were dropped, so it must be reported as a failure.
-                    footer = footerWithError(footer, e);
-                }
-                ChunkedRestResponseBodyPart footerPart = new NdjsonFooterBodyPart(footer, false);
-                if (responseSent == false) {
-                    responseSent = true;
-                    sendDeferred(RestStatus.fromCode(footer.status()), footerPart, footer.error());
-                    return;
-                }
-                deliverTerminalPart(footerPart);
-            }
-        }
-
-        @Override
-        public void onComplete() {
-            if (writer != null) {
-                PageStreamPublisher.StreamFooter completed = publisher.footer();
-                writer.markComplete(completed.isPartial(), completed.tookMillis(), pagesSeen.get(), rowsSeen.get());
-            }
-            if (terminalEmitted.compareAndSet(false, true)) {
-                PageStreamPublisher.StreamFooter footer = publisher.footer();
-                Exception failure = storeFailure;
-                decideTermination(failure == null ? StreamMetrics.Termination.COMPLETED : StreamMetrics.Termination.FAILED);
-                ChunkedRestResponseBodyPart footerPart = failure == null
-                    ? new NdjsonFooterBodyPart(footer, complete.getAsBoolean())
-                    : new NdjsonFooterBodyPart(footerWithError(footer, failure), false);
-                if (responseSent == false) {
-                    responseSent = true;
-                    synchronized (continuationMonitor) {
-                        pendingTerminalPart = footerPart;
-                    }
-                    sendDeferred(RestStatus.OK, new NdjsonColumnsBodyPart(columns, nullColumns), null);
-                    return;
-                }
-                deliverTerminalPart(footerPart);
-            }
+            deliverTerminalPart(footerPart);
         }
     }
 
@@ -910,8 +863,12 @@ public class EsqlStreamResponseListener implements ActionListener<ActionResponse
                 }
                 if (rows.allRowsWritten() || limitInsidePage) {
                     encoded = true;
-                    if (limitInsidePage || options.store() == StreamOptions.Store.ALL) {
-                        storePage(page);
+                    if (writer != null) {
+                        if (limitInsidePage || options.store() == StreamOptions.Store.ALL) {
+                            writer.appendPage(currentOffset, page);
+                        } else {
+                            writer.skipPage(currentOffset, page.getPositionCount());
+                        }
                     }
                 }
                 if (limitInsidePage) {
@@ -950,7 +907,7 @@ public class EsqlStreamResponseListener implements ActionListener<ActionResponse
     }
 
     private class NdjsonFooterBodyPart implements ChunkedRestResponseBodyPart {
-        private final PageStreamPublisher.StreamFooter footer;
+        private final StreamFooter footer;
         private final boolean complete;
         private boolean encoded = false;
 
@@ -969,7 +926,7 @@ public class EsqlStreamResponseListener implements ActionListener<ActionResponse
         private XContentBuilder builder;                          // created on the first encodeChunk
         private Iterator<? extends ToXContent> contentIterator;  // built on the first encodeChunk
 
-        NdjsonFooterBodyPart(PageStreamPublisher.StreamFooter footer, boolean complete) {
+        NdjsonFooterBodyPart(StreamFooter footer, boolean complete) {
             this.footer = footer;
             this.complete = complete;
         }
@@ -1005,7 +962,9 @@ public class EsqlStreamResponseListener implements ActionListener<ActionResponse
                         b.field(EsqlExecutionInfo.IS_PARTIAL_FIELD.getPreferredName(), footer.isPartial());
                         b.array("warnings", footer.warnings().toArray(String[]::new));
                         b.field("complete", complete);
-                        b.field("next_offset", firstRow + rowsWritten.get());
+                        if (streamId != null && complete == false && footer.error() instanceof StreamOffsetOutOfRangeException == false) {
+                            b.field("next_offset", firstRow + rowsWritten.get());
+                        }
                         if (footer.completionInfo() != null) {
                             DriverCompletionInfo ci = footer.completionInfo();
                             b.field("documents_found", ci.documentsFound());
@@ -1018,6 +977,10 @@ public class EsqlStreamResponseListener implements ActionListener<ActionResponse
                             b.field("search_load_nanos", ci.searchLoad().loadNanos());
                             b.field("search_cpu_nanos", ci.searchLoad().cpuNanos());
                             b.field("search_waiting_nanos", ci.searchLoad().waitingNanos());
+                            b.field("search_peak_memory_bytes", ci.peakMemoryBytes());
+                        } else if (footer.failedPeakMemoryBytes() > 0) {
+                            // a failed query reports no stats, but how much memory it held
+                            b.field("search_peak_memory_bytes", footer.failedPeakMemoryBytes());
                         }
                         if (footer.clusters() != null) {
                             b.field("_clusters");

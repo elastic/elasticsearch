@@ -1559,14 +1559,14 @@ public class RemoteClusterSecurityEsqlIT extends AbstractRemoteClusterSecurityTe
         // Adding a delay there so that the async query is not completed before we check the status
         Request request = esqlRequestAsync("""
             FROM employees, *:employees
+            | WHERE delay(2s)
             | SORT emp_id ASC
             | LIMIT 10
-            | WHERE delay(10ms)
             | KEEP emp_id, department""");
         Response response = performRequestWithRemoteSearchUser(request);
         assertOK(response);
         Map<String, Object> responseAsMap = entityAsMap(response);
-        assumeTrue("Query finished too fast, can not test", (boolean) responseAsMap.get("is_running"));
+        assertThat(responseAsMap.get("is_running"), equalTo(true));
 
         String asyncId = (String) responseAsMap.get("id");
         response = performRequestWithRemoteSearchUser(esqlAsyncGetRequest(asyncId));
@@ -1593,12 +1593,12 @@ public class RemoteClusterSecurityEsqlIT extends AbstractRemoteClusterSecurityTe
         populateData();
         String otherUser = populateOtherUser();
 
-        // query remote cluster only
+        // Delay before SORT/LIMIT so STOP closes the data-node exchange early instead of waiting on every row
         Request request = esqlRequestAsync("""
             FROM employees, *:employees
+            | WHERE delay(2s)
             | SORT emp_id ASC
             | LIMIT 10
-            | WHERE delay(10ms)
             | KEEP emp_id, department""");
         Response response = performRequestWithRemoteSearchUser(request);
         assertOK(response);

@@ -372,31 +372,64 @@ public final class NumericTopNOperator implements Operator {
             // output", which is exactly the desired semantics for a TopN over zero input.
             return EMPTY_OUTPUT;
         }
+        boolean hasNumericBound = false;
+        boolean dropNulls = false;
+        boolean dropNonNulls = false;
+        long bound = 0L;
+        if (threshold != null) {
+            // Read offeredCount -> current -> noFurtherCandidates so a concurrent
+            // offer() (accumulate then increment) cannot expose an uninitialized sentinel
+            // and a concurrent markNoFurtherCandidates() (flag then accumulate) cannot
+            // masquerade as an ordinary numeric bound.
+            long sharedOffered = threshold.offeredCount();
+            bound = threshold.current();
+            boolean noMore = threshold.noFurtherCandidates();
+            if (nullsFirst && noMore) {
+                dropNonNulls = true;
+            } else {
+                dropNulls = nullsFirst == false && sharedOffered > 0;
+                hasNumericBound = noMore == false && sharedOffered > 0 && (asc ? bound != Long.MAX_VALUE : bound != Long.MIN_VALUE);
+            }
+        }
         long[] encodedValues = new long[size];
         long[] outRowPositions = new long[size];
         boolean[] isNull = new boolean[size];
         // Pop yields entries in min-first (least-competitive-first) order. We want the output
-        // page in most-competitive-first order, so we fill the buffers from the end.
-        for (int i = size - 1; i >= 0; i--) {
+        // page in most-competitive-first order, so we fill the buffers from the end and drop
+        // entries strictly dominated by the node-shared threshold (ties always survive so
+        // _rowPosition tie-breaking is unaffected).
+        int kept = 0;
+        for (int i = 0; i < size; i++) {
             int slot = heap.popTop();
-            isNull[i] = heap.isNullAt(slot);
-            outRowPositions[i] = heap.rowPositionAt(slot);
-            encodedValues[i] = isNull[i] ? 0L : heap.valueAt(slot);
+            boolean slotIsNull = heap.isNullAt(slot);
+            long encoded = slotIsNull ? 0L : heap.valueAt(slot);
+            if (isDominatedByThreshold(slotIsNull, encoded, dropNulls, dropNonNulls, hasNumericBound, bound)) {
+                continue;
+            }
+            kept++;
+            int dst = size - kept;
+            isNull[dst] = slotIsNull;
+            outRowPositions[dst] = heap.rowPositionAt(slot);
+            encodedValues[dst] = encoded;
         }
+        if (kept == 0) {
+            return EMPTY_OUTPUT;
+        }
+        int offset = size - kept;
         // Build the two output blocks. The sort key column may contain nulls (carried over
         // from the input); the _rowPosition column is dense non-nullable by construction.
         Block sortBlock = null;
         LongVector rowPositionVector = null;
         boolean success = false;
         try {
-            sortBlock = buildSortBlock(size, encodedValues, isNull);
-            try (LongVector.FixedBuilder rowPositionBuilder = blockFactory.newLongVectorFixedBuilder(size)) {
-                for (int i = 0; i < size; i++) {
+            sortBlock = buildSortBlock(offset, size, encodedValues, isNull);
+            try (LongVector.FixedBuilder rowPositionBuilder = blockFactory.newLongVectorFixedBuilder(kept)) {
+                for (int i = offset; i < size; i++) {
                     rowPositionBuilder.appendLong(outRowPositions[i]);
                 }
                 rowPositionVector = rowPositionBuilder.build();
             }
-            Page page = new Page(size, sortBlock, rowPositionVector.asBlock());
+            Page page = new Page(kept, sortBlock, rowPositionVector.asBlock());
             success = true;
             return page;
         } finally {
@@ -409,16 +442,38 @@ public final class NumericTopNOperator implements Operator {
         }
     }
 
+    private boolean isDominatedByThreshold(
+        boolean slotIsNull,
+        long encoded,
+        boolean dropNulls,
+        boolean dropNonNulls,
+        boolean hasNumericBound,
+        long bound
+    ) {
+        if (slotIsNull) {
+            return dropNulls;
+        }
+        if (dropNonNulls) {
+            return true;
+        }
+        if (hasNumericBound == false) {
+            return false;
+        }
+        long raw = decodeLong(encoded);
+        return asc ? raw > bound : raw < bound;
+    }
+
     /**
      * Build the sort-key output block as the type the operator was configured for. Each
      * encoded value is undone by {@link #decodeLong} (bitwise NOT for ASC, identity for DESC)
      * and then narrowed / round-tripped back into the type's raw form before being appended.
      */
-    private Block buildSortBlock(int size, long[] encodedValues, boolean[] isNull) {
+    private Block buildSortBlock(int offset, int end, long[] encodedValues, boolean[] isNull) {
+        int kept = end - offset;
         return switch (elementType) {
             case LONG -> {
-                try (LongBlock.Builder b = blockFactory.newLongBlockBuilder(size)) {
-                    for (int i = 0; i < size; i++) {
+                try (LongBlock.Builder b = blockFactory.newLongBlockBuilder(kept)) {
+                    for (int i = offset; i < end; i++) {
                         if (isNull[i]) {
                             b.appendNull();
                         } else {
@@ -429,8 +484,8 @@ public final class NumericTopNOperator implements Operator {
                 }
             }
             case INT -> {
-                try (IntBlock.Builder b = blockFactory.newIntBlockBuilder(size)) {
-                    for (int i = 0; i < size; i++) {
+                try (IntBlock.Builder b = blockFactory.newIntBlockBuilder(kept)) {
+                    for (int i = offset; i < end; i++) {
                         if (isNull[i]) {
                             b.appendNull();
                         } else {
@@ -444,8 +499,8 @@ public final class NumericTopNOperator implements Operator {
                 }
             }
             case DOUBLE -> {
-                try (DoubleBlock.Builder b = blockFactory.newDoubleBlockBuilder(size)) {
-                    for (int i = 0; i < size; i++) {
+                try (DoubleBlock.Builder b = blockFactory.newDoubleBlockBuilder(kept)) {
+                    for (int i = offset; i < end; i++) {
                         if (isNull[i]) {
                             b.appendNull();
                         } else {
@@ -456,8 +511,8 @@ public final class NumericTopNOperator implements Operator {
                 }
             }
             case BOOLEAN -> {
-                try (BooleanBlock.Builder b = blockFactory.newBooleanBlockBuilder(size)) {
-                    for (int i = 0; i < size; i++) {
+                try (BooleanBlock.Builder b = blockFactory.newBooleanBlockBuilder(kept)) {
+                    for (int i = offset; i < end; i++) {
                         if (isNull[i]) {
                             b.appendNull();
                         } else {

@@ -465,7 +465,7 @@ public record TestConfiguration(
         private int ivfClusterSize = ESNextDiskBBQVectorsFormat.DEFAULT_VECTORS_PER_CLUSTER;
         private List<Float> overSamplingFactor = List.of(0f);
         private int hnswM = 16;
-        private int hnswEfConstruction = 200;
+        private int hnswEfConstruction = 100;
         private List<Integer> searchThreads = List.of(1);
         private List<Integer> numSearchers = List.of(1);
         private int indexThreads = 1;
@@ -477,7 +477,7 @@ public record TestConfiguration(
         private Integer queryQuantizeBits = null;
         private KnnIndexTester.VectorEncoding vectorEncoding = KnnIndexTester.VectorEncoding.FLOAT32;
         private int dimensions;
-        private List<Boolean> earlyTermination = List.of(Boolean.FALSE);
+        private List<Boolean> earlyTermination = List.of(Boolean.TRUE);
         private List<Boolean> postFilter = List.of(Boolean.FALSE);
         private List<Float> filterSelectivity = List.of(1f);
         private List<Long> seed = List.of(1751900822751L);

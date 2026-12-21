@@ -24,6 +24,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Random;
 import java.util.Set;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.CyclicBarrier;
@@ -36,6 +37,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.atomic.AtomicReferenceArray;
+import java.util.function.BooleanSupplier;
 import java.util.stream.Collectors;
 
 import static org.hamcrest.CoreMatchers.instanceOf;
@@ -1341,5 +1343,339 @@ public class CacheTests extends ESTestCase {
             complete();
             join();
         }
+    }
+
+    // T1
+    public void testGetIfCompletedSkipsInFlightLoadWithoutBlocking() throws Exception {
+        Cache<Integer, String> cache = CacheBuilder.<Integer, String>builder().build();
+        var computation = new SlowComputation(cache, 1, "loaded");
+        CountDownLatch probeDone = new CountDownLatch(1);
+        AtomicReference<String> probed = new AtomicReference<>("unset");
+        Thread probe = new Thread(() -> {
+            try {
+                probed.set(cache.getIfCompleted(1));
+            } finally {
+                probeDone.countDown();
+            }
+        });
+        try {
+            probe.start();
+            assertTrue("in-flight probe must return without waiting for loader", probeDone.await(5, TimeUnit.SECONDS));
+            assertNull("in-flight compute must return null immediately", probed.get());
+        } finally {
+            computation.completeAndJoin();
+            probe.join(5000);
+        }
+        assertEquals("loaded", cache.getIfCompleted(1));
+    }
+
+    // T2
+    public void testGetIfCompletedIsObservationalNoStatsNoLruNoAccessRenewalNoEvict() {
+        AtomicLong now = new AtomicLong();
+        List<Integer> evictedKeys = new ArrayList<>();
+        Cache<Integer, String> cache = new Cache<>() {
+            @Override
+            protected long now() {
+                return now.get();
+            }
+        };
+        cache.setMaximumWeight(2);
+        cache.setExpireAfterAccessNanos(10);
+        cache.setRemovalListener(n -> {
+            if (n.getRemovalReason() == RemovalNotification.RemovalReason.EVICTED) {
+                evictedKeys.add(n.getKey());
+            }
+        });
+
+        now.set(0);
+        cache.put(1, "v1");
+        now.set(5);
+        cache.put(2, "v2");
+
+        Cache.Stats statsBefore = cache.stats();
+        now.set(8);
+        assertEquals("v1", cache.getIfCompleted(1));
+        assertEquals(statsBefore.getHits(), cache.stats().getHits());
+        assertEquals(statsBefore.getMisses(), cache.stats().getMisses());
+        assertEquals(statsBefore.getEvictions(), cache.stats().getEvictions());
+
+        // Key 1 must NOT be promoted by getIfCompleted, so inserting key 3 evicts tail key 1
+        cache.put(3, "v3");
+        assertEquals(List.of(1), evictedKeys);
+        assertNull(cache.getIfCompleted(1));
+        assertEquals("v2", cache.getIfCompleted(2));
+        assertEquals("v3", cache.getIfCompleted(3));
+
+        // Probe must NOT renew accessTime or trigger eviction when expired
+        AtomicLong now2 = new AtomicLong();
+        Cache<Integer, String> accessCache = new Cache<>() {
+            @Override
+            protected long now() {
+                return now2.get();
+            }
+        };
+        accessCache.setExpireAfterAccessNanos(10);
+        now2.set(0);
+        accessCache.put(1, "v1");
+        now2.set(5);
+        accessCache.put(2, "v2");
+        now2.set(8);
+        assertEquals("v1", accessCache.getIfCompleted(1));
+        now2.set(11);
+        assertNull(accessCache.getIfCompleted(1));
+        assertEquals(2, accessCache.count());
+        assertEquals(0L, accessCache.stats().getMisses());
+        assertEquals(0L, accessCache.stats().getEvictions());
+        accessCache.refresh();
+        assertEquals(1, accessCache.count());
+        assertNull(accessCache.get(1));
+        assertEquals("v2", accessCache.get(2));
+    }
+
+    // T3
+    public void testGetIfCompletedDoesNotBlockOnHeldLruLockOrInvokeWeigher() throws Exception {
+        AtomicBoolean parkWeigher = new AtomicBoolean(false);
+        AtomicInteger weigherCalls = new AtomicInteger();
+        CountDownLatch weigherEntered = new CountDownLatch(1);
+        CountDownLatch allowWeigherProceed = new CountDownLatch(1);
+
+        Cache<Integer, String> cache = CacheBuilder.<Integer, String>builder().setMaximumWeight(10).weigher((k, v) -> {
+            weigherCalls.incrementAndGet();
+            if (k == 2 && parkWeigher.get()) {
+                weigherEntered.countDown();
+                safeAwait(allowWeigherProceed);
+            }
+            return 1L;
+        }).build();
+
+        cache.put(1, "v1");
+        weigherCalls.set(0);
+        parkWeigher.set(true);
+        Thread putThread = new Thread(() -> cache.put(2, "v2"));
+        putThread.start();
+        safeAwait(weigherEntered);
+        try {
+            assertEquals("v1", cache.getIfCompleted(1));
+            assertEquals("getIfCompleted must make 0 weigher calls", 1, weigherCalls.get());
+        } finally {
+            allowWeigherProceed.countDown();
+            putThread.join(5000);
+        }
+        assertEquals("v2", cache.getIfCompleted(2));
+    }
+
+    // T4 (zero prod hooks: uses forEach re-entrant segment.readLock seam to park cleanupFailedFuture)
+    public void testGetIfCompletedTreatsFailedAndCancelledFutureAsMiss() throws Exception {
+        for (Exception failure : new Exception[] { new RuntimeException("boom"), new CancellationException("cancelled") }) {
+            Cache<Integer, String> cache = CacheBuilder.<Integer, String>builder().build();
+            int target = 0; // segment 0, HashMap bucket 0
+            int sentinel = 65536; // segment 0, HashMap bucket 1 (visited after target in forEach)
+            cache.put(sentinel, "s");
+
+            CountDownLatch loaderStarted = new CountDownLatch(1);
+            CountDownLatch allowFail = new CountDownLatch(1);
+            AtomicReference<Throwable> loaderUnexpected = new AtomicReference<>();
+            Thread loaderThread = new Thread(() -> {
+                try {
+                    cache.computeIfAbsent(target, k -> {
+                        loaderStarted.countDown();
+                        safeAwait(allowFail);
+                        throw failure;
+                    });
+                    loaderUnexpected.set(new AssertionError("expected ExecutionException"));
+                } catch (ExecutionException expected) {
+                    assertSame(failure, expected.getCause());
+                } catch (Throwable t) {
+                    loaderUnexpected.set(t);
+                }
+            });
+            loaderThread.start();
+            safeAwait(loaderStarted);
+
+            AtomicReference<String> probed = new AtomicReference<>("unset");
+            AtomicReference<Throwable> probeError = new AtomicReference<>();
+            cache.forEach((k, v) -> {
+                if (k == sentinel) {
+                    allowFail.countDown();
+                    try {
+                        awaitTrue(() -> loaderThread.getState() == Thread.State.WAITING);
+                        probed.set(cache.getIfCompleted(target));
+                    } catch (Throwable t) {
+                        probeError.set(t);
+                    }
+                }
+            });
+            loaderThread.join(5000);
+
+            assertNull(loaderUnexpected.get());
+            assertNull(probeError.get());
+            assertNull("failed/cancelled future before cleanup must return null", probed.get());
+            assertNull(cache.getIfCompleted(target));
+        }
+    }
+
+    // T5
+    public void testGetIfCompletedWriteAndAccessExpiryWithoutEviction() {
+        AtomicLong nowWrite = new AtomicLong();
+        Cache<Integer, String> writeCache = new Cache<>() {
+            @Override
+            protected long now() {
+                return nowWrite.get();
+            }
+        };
+        writeCache.setExpireAfterWriteNanos(5);
+        nowWrite.set(0);
+        writeCache.put(1, "v1");
+        nowWrite.set(6);
+        assertNull(writeCache.getIfCompleted(1));
+        assertEquals(1, writeCache.count());
+        assertEquals(0L, writeCache.stats().getMisses());
+        assertEquals(0L, writeCache.stats().getEvictions());
+
+        AtomicLong nowAccess = new AtomicLong();
+        Cache<Integer, String> accessCache = new Cache<>() {
+            @Override
+            protected long now() {
+                return nowAccess.get();
+            }
+        };
+        accessCache.setExpireAfterAccessNanos(5);
+        nowAccess.set(0);
+        accessCache.put(1, "v1");
+        nowAccess.set(6);
+        assertNull(accessCache.getIfCompleted(1));
+        assertEquals(1, accessCache.count());
+        assertEquals(0L, accessCache.stats().getMisses());
+        assertEquals(0L, accessCache.stats().getEvictions());
+    }
+
+    private static void awaitTrue(BooleanSupplier condition) {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+        while (condition.getAsBoolean() == false) {
+            if (System.nanoTime() > deadline) {
+                fail("timed out waiting for condition");
+            }
+            Thread.onSpinWait();
+        }
+    }
+
+    public void testWeightDoesNotObserveTransientDropDuringReplacement() throws Exception {
+        AtomicInteger weigherCalls = new AtomicInteger();
+        CountDownLatch inReplacementGap = new CountDownLatch(1);
+        CountDownLatch releaseReplacementGap = new CountDownLatch(1);
+        Cache<String, Long> cache = CacheBuilder.<String, Long>builder().setMaximumWeight(1024).weigher((k, v) -> {
+            if (weigherCalls.incrementAndGet() == 3) {
+                inReplacementGap.countDown();
+                try {
+                    if (releaseReplacementGap.await(5, TimeUnit.SECONDS) == false) {
+                        throw new AssertionError("timed out waiting to release replacement");
+                    }
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw new RuntimeException(e);
+                }
+            }
+            return v;
+        }).build();
+
+        cache.put("k", 100L);
+        AtomicReference<Throwable> writerFailure = new AtomicReference<>();
+        Thread writer = new Thread(() -> {
+            try {
+                cache.put("k", 250L);
+            } catch (Throwable t) {
+                writerFailure.set(t);
+            }
+        });
+        writer.start();
+
+        assertTrue("writer did not enter replacement gap", inReplacementGap.await(5, TimeUnit.SECONDS));
+
+        AtomicLong midReplacement = new AtomicLong(-1L);
+        Thread reader = new Thread(() -> midReplacement.set(cache.weight()));
+        reader.start();
+        reader.join(5000);
+        assertFalse("weight() must not block on lruLock during replacement", reader.isAlive());
+        assertEquals(100L, midReplacement.get());
+
+        releaseReplacementGap.countDown();
+        writer.join(5000);
+        assertNull(writerFailure.get());
+
+        AtomicLong afterReplacement = new AtomicLong(-1L);
+        Thread afterReader = new Thread(() -> afterReplacement.set(cache.weight()));
+        afterReader.start();
+        afterReader.join(5000);
+        assertEquals(250L, afterReplacement.get());
+    }
+
+    public void testWeightInsideForEachWhileLruLockHeld() throws Exception {
+        AtomicInteger weigherCalls = new AtomicInteger();
+        CountDownLatch inLruLock = new CountDownLatch(1);
+        CountDownLatch releaseLruLock = new CountDownLatch(1);
+        Cache<String, Long> cache = CacheBuilder.<String, Long>builder().setMaximumWeight(1024).weigher((k, v) -> {
+            if (weigherCalls.incrementAndGet() == 3) {
+                inLruLock.countDown();
+                try {
+                    if (releaseLruLock.await(5, TimeUnit.SECONDS) == false) {
+                        throw new AssertionError("timed out waiting to release lruLock");
+                    }
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw new RuntimeException(e);
+                }
+            }
+            return v;
+        }).build();
+
+        cache.put("k", 100L);
+        AtomicReference<Throwable> writerFailure = new AtomicReference<>();
+        Thread writer = new Thread(() -> {
+            try {
+                cache.put("k", 150L);
+            } catch (Throwable t) {
+                writerFailure.set(t);
+            }
+        });
+        writer.start();
+
+        assertTrue("writer did not acquire lruLock", inLruLock.await(5, TimeUnit.SECONDS));
+
+        AtomicLong insideForEach = new AtomicLong(-1L);
+        cache.forEach((k, v) -> insideForEach.set(cache.weight()));
+        assertEquals(100L, insideForEach.get());
+
+        releaseLruLock.countDown();
+        writer.join(5000);
+        assertNull(writerFailure.get());
+        assertEquals(150L, cache.weight());
+    }
+
+    public void testWeightInsideRemovalListenerDuringTtlExpiryReturnsLiveWeight() {
+        AtomicLong now = new AtomicLong();
+        List<Long> observedWeights = new ArrayList<>();
+        Cache<String, Long> cache = new Cache<>() {
+            @Override
+            protected long now() {
+                return now.get();
+            }
+        };
+        cache.setMaximumWeight(100);
+        cache.setExpireAfterWriteNanos(10);
+        cache.setWeigher((k, v) -> v);
+        cache.setRemovalListener(notification -> observedWeights.add(cache.weight()));
+
+        now.set(0);
+        cache.put("a", 60L);
+        cache.put("b", 40L);
+        assertEquals(100L, cache.weight());
+
+        // Expire both entries at maximumWeight; each removal listener invocation runs under lruLock
+        // after unlink decrements live weight, so it must observe post-removal weights rather than 100.
+        now.set(11);
+        cache.refresh();
+
+        assertEquals(List.of(40L, 0L), observedWeights);
+        assertEquals(0L, cache.weight());
     }
 }

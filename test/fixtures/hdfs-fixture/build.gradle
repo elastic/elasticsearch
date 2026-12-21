@@ -80,6 +80,9 @@ dependencies {
 
   compileOnly("commons-io:commons-io:2.16.1")
   compileOnly("org.apache.hadoop:hadoop-common:2.8.5")
+  compileOnly("org.apache.hadoop:hadoop-auth:2.8.5") {
+    transitive = false
+  }
   compileOnly("org.apache.hadoop:hadoop-annotations:2.8.5")
   compileOnly("org.apache.hadoop:hadoop-hdfs:2.8.5")
   compileOnly("org.apache.hadoop:hadoop-hdfs:2.8.5:tests")

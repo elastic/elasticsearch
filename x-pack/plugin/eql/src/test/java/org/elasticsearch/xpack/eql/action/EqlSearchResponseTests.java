@@ -299,7 +299,13 @@ public class EqlSearchResponseTests extends AbstractBWCWireSerializingTestCase<E
                     if (fetchFields.isEmpty() && randomBoolean()) {
                         fetchFields = null;
                     }
-                    hits.add(new Event(String.valueOf(i), randomAlphaOfLength(10), bytes, fetchFields, false));
+                    EventDocReference docReference = randomBoolean()
+                        ? new EventDocReference(
+                            new ShardId(randomAlphaOfLength(5), IndexMetadata.INDEX_UUID_NA_VALUE, randomIntBetween(0, 5)),
+                            randomNonNegativeInt()
+                        )
+                        : null;
+                    hits.add(new Event(String.valueOf(i), randomAlphaOfLength(10), bytes, fetchFields, false, docReference));
                 }
             }
         }
@@ -568,9 +574,11 @@ public class EqlSearchResponseTests extends AbstractBWCWireSerializingTestCase<E
         if (original == null || original.isEmpty()) {
             return original;
         }
+        boolean keepDocReferences = version.supports(EqlSearchResponse.EQL_EXTERNAL_POINT_IN_TIME);
         List<Event> mutatedEvents = new ArrayList<>(original.size());
         for (Event e : original) {
-            mutatedEvents.add(new Event(e.index(), e.id(), e.source(), e.fetchFields(), e.missing()));
+            EventDocReference docReference = keepDocReferences ? e.docReference() : null;
+            mutatedEvents.add(new Event(e.index(), e.id(), e.source(), e.fetchFields(), e.missing(), docReference));
         }
         return mutatedEvents;
     }

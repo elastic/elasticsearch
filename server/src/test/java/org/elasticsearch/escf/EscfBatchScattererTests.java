@@ -26,6 +26,7 @@ import org.elasticsearch.xcontent.json.JsonXContent;
 
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -222,18 +223,46 @@ public class EscfBatchScattererTests extends ESTestCase {
         }
     }
 
+    /** Stored spellings of floating-point values survive the scatter for dense, columnar-array and union columns. */
     public void testLexicalForms() throws IOException {
-        List<BytesReference> docs = List.of(json("{\"d\":-1.90}"), json("{\"d\":3.14}"), json("{\"d\":7.50}"), json("{\"u\":null}"));
+        List<BytesReference> docs = List.of(
+            json("{\"d\":-1.90,\"a\":[12.40,1.90],\"u\":7.50}"),
+            json("{\"d\":3.14,\"a\":[2.5,0.10],\"u\":\"x\"}"),
+            json("{\"d\":7.50,\"a\":[3.25],\"u\":[0.5,1.0e2]}"),
+            json("{\"u\":null}")
+        );
         try (EscfBatch source = encode(docs)) {
             assertEquals(EscfColumnKind.DOUBLE, columnKind(source, "d"));
+            assertEquals(EscfColumnKind.ARRAY, columnKind(source, "a"));
+            assertEquals(EscfColumnKind.UNION, columnKind(source, "u"));
             int[] selectors = { 0, 1, 0, 1 };
             EscfBatch[] parts = scatter(source, selectors, 2);
             try {
                 assertRoundTripRows(source, selectors, parts);
                 assertEquals(List.of("-1.90", "7.50"), spellings(parts[0], "d"));
                 assertEquals(List.of("3.14"), spellings(parts[1], "d"));
+                // 3.25 has no stored spelling and follows two elements that have one
+                assertEquals(List.of("12.40", "1.90", "3.25"), spellings(parts[0], "a"));
+                // 2.5 has no stored spelling and comes before the first element that has one
+                assertEquals(List.of("2.5", "0.10"), spellings(parts[1], "a"));
+                assertEquals(List.of("7.50", "0.5", "1.0e2"), spellings(parts[0], "u"));
+                assertEquals(Arrays.asList("x", null), spellings(parts[1], "u"));
             } finally {
                 closeAll(parts);
+            }
+
+            // A slice that starts at the second document: its first array element is the third element of the child.
+            EscfBatch slice = (EscfBatch) source.slice(1, 4);
+            int[] sliceSelectors = { 1, 0, 1 };
+            EscfBatch[] sliceParts = scatter(slice, sliceSelectors, 2);
+            try {
+                assertRoundTripRows(slice, sliceSelectors, sliceParts);
+                assertEquals(List.of("7.50"), spellings(sliceParts[0], "d"));
+                assertEquals(List.of("3.14"), spellings(sliceParts[1], "d"));
+                assertEquals(List.of("3.25"), spellings(sliceParts[0], "a"));
+                assertEquals(List.of("2.5", "0.10"), spellings(sliceParts[1], "a"));
+            } finally {
+                closeAll(sliceParts);
             }
         }
     }

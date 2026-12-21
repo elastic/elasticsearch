@@ -6,12 +6,13 @@ FROM books METADATA _score
 | SORT _score DESC
 | LIMIT 100
 | RERANK "hobbit" ON description WITH { "inference_id" : "test_reranker" }
+| SORT _score DESC
 | LIMIT 3
 | KEEP title, _score
 ```
 
 | title:text | _score:double |
 | --- | --- |
-| Poems from the Hobbit | 0.0015673980815336108 |
-| The Lord of the Rings - Boxed Set | 0.0011135857785120606 |
-| Letters of J R R Tolkien | 0.0024999999441206455 |
+| A Tolkien Compass: Including J. R. R. Tolkien's Guide to the Names in The Lord of the Rings | 0.007936508394777775 |
+| Roverandom | 0.004566209856420755 |
+| Realms of Tolkien: Images of Middle-earth | 0.0037878789007663727 |

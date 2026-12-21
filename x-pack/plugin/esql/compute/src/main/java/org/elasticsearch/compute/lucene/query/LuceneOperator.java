@@ -581,6 +581,13 @@ public abstract class LuceneOperator extends SourceOperator {
             position = DocIdSetIterator.NO_MORE_DOCS;
         }
 
+        /**
+         * Skips the documents up to {@code docId}
+         */
+        void skipTo(int docId) {
+            position = Math.max(position, docId);
+        }
+
         ShardContext shardContext() {
             return shardContext;
         }

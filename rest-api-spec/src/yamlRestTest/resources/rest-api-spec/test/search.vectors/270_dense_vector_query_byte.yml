@@ -4,6 +4,18 @@ setup:
       test_runner_features: "close_to"
       reason: 'dense_vector query introduced in 9.5'
 
+  # Enable logging related to replica placement and status for debugging
+  # (see https://github.com/elastic/elasticsearch/issues/168581)
+  - do:
+      cluster.put_settings:
+        body: >
+          {
+            "persistent": {
+              "logger.org.elasticsearch.indices.recovery": "DEBUG",
+              "logger.org.elasticsearch.cluster.routing.allocation": "DEBUG",
+              "logger.org.elasticsearch.index.shard": "DEBUG"
+            }
+          }
   - do:
       indices.create:
         index: dv_byte
@@ -132,6 +144,8 @@ setup:
               field: vector
               query_vector: [4, -10, 15, -20, 25]
               similarity_function: l2_norm
+  # Stash the first search response body to allow debugging in the event that the test fails
+  - set: { "": dv_byte_search_response }
   - match: { hits.total.value: 3 }
   - set: { hits.hits.0._id: byte_top_id }
   - set: { hits.hits.0._score: byte_indexed_score_0 }

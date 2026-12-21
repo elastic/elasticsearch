@@ -8,8 +8,8 @@
 package org.elasticsearch.xpack.esql.datasource.grpc;
 
 import org.elasticsearch.test.ESTestCase;
-import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.SourceMetadata;
 
 import java.io.IOException;
@@ -49,7 +49,7 @@ public class FlightConnectorFactoryTests extends ESTestCase {
             assertEquals("flight", metadata.sourceType());
             assertEquals(location, metadata.location());
 
-            List<Attribute> schema = metadata.schema();
+            List<DatasetField> schema = metadata.schema();
             assertEquals(6, schema.size());
 
             assertEquals("emp_no", schema.get(0).name());

@@ -31,11 +31,13 @@ import org.elasticsearch.columnar.numeric.ColumnarNumericBinaryDocValues;
 import org.elasticsearch.columnar.numeric.NumericColumnMetadata;
 import org.elasticsearch.columnar.numeric.NumericColumnReader;
 import org.elasticsearch.columnar.string.ColumnarStringBinaryDocValues;
+import org.elasticsearch.columnar.string.MembershipFilterRegion;
 import org.elasticsearch.columnar.string.StringColumnMetadata;
 import org.elasticsearch.columnar.string.StringColumnReader;
 import org.elasticsearch.columnar.substrate.ColumnInputs;
 import org.elasticsearch.columnar.substrate.ColumnIterator;
 import org.elasticsearch.columnar.substrate.ColumnarCodecUtil;
+import org.elasticsearch.lucene.store.DocValuesDiskUsage;
 
 import java.io.IOException;
 import java.util.HashMap;
@@ -46,7 +48,7 @@ import java.util.Map;
  * ({@link #getBinary}). Fields are framed generically ({@code fieldNumber}, {@link ColumnarFieldType} id,
  * string framing, metadata), so a new column type slots in by extending the read dispatch here.
  */
-final class ColumNARDocValuesProducer extends DocValuesProducer {
+final class ColumNARDocValuesProducer extends DocValuesProducer implements DocValuesDiskUsage {
 
     private final int maxDoc;
     private final IndexInput data;
@@ -58,8 +60,11 @@ final class ColumNARDocValuesProducer extends DocValuesProducer {
     private final Map<Integer, Column> columns = new HashMap<>();
     private boolean closed = false;
 
-    /** A read-side column: its declared type, how a string column's blobs are framed, and the metadata needed to open it. */
-    private record Column(ColumnarFieldType type, boolean singleValued, ColumnMetadata metadata) {}
+    /**
+     * A read-side column: its declared type, how a string column's blobs are framed, the metadata needed to open it, and the bytes
+     * that metadata takes in the meta file.
+     */
+    private record Column(ColumnarFieldType type, boolean singleValued, ColumnMetadata metadata, long metadataLength) {}
 
     ColumNARDocValuesProducer(SegmentReadState state) throws IOException {
         this.maxDoc = state.segmentInfo.maxDoc();
@@ -80,7 +85,8 @@ final class ColumNARDocValuesProducer extends DocValuesProducer {
                     state.segmentSuffix
                 );
                 for (int fieldNumber = meta.readInt(); fieldNumber != -1; fieldNumber = meta.readInt()) {
-                    columns.put(fieldNumber, readColumn(ColumnarFieldType.fromId(meta.readByte()), meta, metaVersion));
+                    final long entryStart = meta.getFilePointer() - Integer.BYTES;
+                    columns.put(fieldNumber, readColumn(ColumnarFieldType.fromId(meta.readByte()), meta, metaVersion, entryStart));
                 }
             } catch (Throwable e) {
                 priorException = e;
@@ -154,12 +160,17 @@ final class ColumNARDocValuesProducer extends DocValuesProducer {
         }
     }
 
-    private Column readColumn(ColumnarFieldType type, ChecksumIndexInput meta, final FormatVersion formatVersion) throws IOException {
+    private Column readColumn(ColumnarFieldType type, ChecksumIndexInput meta, final FormatVersion formatVersion, long entryStart)
+        throws IOException {
         return switch (type) {
-            case LONG, DOUBLE -> new Column(type, false, NumericColumnMetadata.readFrom(meta, maxDoc, formatVersion));
+            case LONG, DOUBLE -> {
+                final NumericColumnMetadata numeric = NumericColumnMetadata.readFrom(meta, maxDoc, formatVersion);
+                yield new Column(type, false, numeric, meta.getFilePointer() - entryStart);
+            }
             case STRING -> {
                 final boolean singleValued = readSingleValued(meta);
-                yield new Column(type, singleValued, StringColumnMetadata.readFrom(meta, maxDoc, formatVersion));
+                final StringColumnMetadata string = StringColumnMetadata.readFrom(meta, maxDoc, formatVersion);
+                yield new Column(type, singleValued, string, meta.getFilePointer() - entryStart);
             }
         };
     }
@@ -226,6 +237,16 @@ final class ColumNARDocValuesProducer extends DocValuesProducer {
     }
 
     @Override
+    public boolean visitDiskUsage(FieldInfo field, Visitor visitor) {
+        final Column column = columns.get(field.number);
+        if (column == null || column.metadata().visitDiskUsage(visitor) == false) {
+            return false;
+        }
+        visitor.docValuesMetadata(column.metadataLength());
+        return true;
+    }
+
+    @Override
     public DocValuesSkipper getSkipper(FieldInfo field) {
         // Deliberately unsupported: a ColumNAR column is exposed as a BINARY field, and a BINARY field
         // cannot carry a Lucene skip index, so Lucene never calls this. Range pushdown does not rely on
@@ -238,6 +259,12 @@ final class ColumNARDocValuesProducer extends DocValuesProducer {
         return new UnsupportedOperationException(
             "ColumNAR is a binary doc-values format and does not serve " + shape + " doc values; read the column at getBinary"
         );
+    }
+
+    @Override
+    public long bloomFilterBytes(FieldInfo field) throws IOException {
+        final Column column = columns.get(field.number);
+        return column != null && column.metadata() instanceof StringColumnMetadata string ? MembershipFilterRegion.bytes(string) : 0L;
     }
 
     @Override

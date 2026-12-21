@@ -52,10 +52,6 @@ public class TimeSeriesAggregateKibanaDefinitionTests extends ESTestCase {
                 case DOUBLE -> conversions.put(fieldType.esNameIfPossible(), new Conversion("last_over_time", DataType.DOUBLE));
                 case INTEGER -> conversions.put(fieldType.esNameIfPossible(), new Conversion("last_over_time", DataType.INTEGER));
                 case LONG -> conversions.put(fieldType.esNameIfPossible(), new Conversion("last_over_time", DataType.LONG));
-                case TSID_DATA_TYPE -> conversions.put(
-                    fieldType.esNameIfPossible(),
-                    new Conversion("last_over_time", DataType.TSID_DATA_TYPE)
-                );
                 case DATETIME -> conversions.put(fieldType.esNameIfPossible(), new Conversion("last_over_time", DataType.DATETIME));
                 case DATE_NANOS -> conversions.put(fieldType.esNameIfPossible(), new Conversion("last_over_time", DataType.DATE_NANOS));
                 case FLATTENED -> conversions.put(fieldType.esNameIfPossible(), new Conversion("last_over_time", DataType.FLATTENED));

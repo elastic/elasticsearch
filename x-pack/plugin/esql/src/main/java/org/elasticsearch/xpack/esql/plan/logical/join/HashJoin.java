@@ -13,28 +13,20 @@ import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.xpack.esql.common.Failures;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
-import org.elasticsearch.xpack.esql.core.expression.NameId;
-import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
 import org.elasticsearch.xpack.esql.core.tree.NodeInfo;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
-import org.elasticsearch.xpack.esql.core.util.Holder;
 import org.elasticsearch.xpack.esql.plan.logical.ExecutesOn.ExecuteLocation;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.SortPreserving;
 import org.elasticsearch.xpack.esql.plan.logical.local.LocalRelation;
 
 import java.io.IOException;
-import java.util.ArrayList;
 import java.util.EnumSet;
-import java.util.HashMap;
 import java.util.List;
-import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 
-import static java.util.function.Predicate.not;
-import static java.util.stream.Stream.concat;
 import static org.elasticsearch.xpack.esql.common.Failure.fail;
 import static org.elasticsearch.xpack.esql.core.type.DataType.BOOLEAN;
 import static org.elasticsearch.xpack.esql.core.type.DataType.BYTE;
@@ -73,7 +65,6 @@ import static org.elasticsearch.xpack.esql.core.type.DataType.TSID_DATA_TYPE;
 import static org.elasticsearch.xpack.esql.core.type.DataType.UNSIGNED_LONG;
 import static org.elasticsearch.xpack.esql.core.type.DataType.UNSUPPORTED;
 import static org.elasticsearch.xpack.esql.core.type.DataType.VERSION;
-import static org.elasticsearch.xpack.esql.expression.NamedExpressions.mergeOutputAttributes;
 
 /**
  * A hash join whose build (right) side runs first, as a sub-plan, and is then replaced by its result (maps to {@code HashJoinExec}).
@@ -86,7 +77,7 @@ import static org.elasticsearch.xpack.esql.expression.NamedExpressions.mergeOutp
  * rows, on the data nodes, which is why it is serialized: the data nodes get it with its build side's result, as a
  * {@link LocalRelation}, in the plan fragment they run.
  */
-public class HashJoin extends Join implements SortPreserving {
+public class HashJoin extends Join implements SubPlanJoin, SortPreserving {
     public static final NamedWriteableRegistry.Entry ENTRY = new NamedWriteableRegistry.Entry(LogicalPlan.class, "HashJoin", HashJoin::new);
 
     /**
@@ -130,7 +121,6 @@ public class HashJoin extends Join implements SortPreserving {
 
     private final List<Attribute> addedFields;
     private final Kind kind;
-    private volatile List<Attribute> lazyOutput;
 
     /**
      * A join that runs on the coordinator.
@@ -242,6 +232,18 @@ public class HashJoin extends Join implements SortPreserving {
     }
 
     /**
+     * Whether the build side is a query of its own, as the right side of an {@link IndependentSubqueryJoin} is: the main query sees
+     * only its result, so the columns the join adds hold values, not the fields they were read from. Without it, the build side is an
+     * operand of the same expression as the probe side, and the columns the join adds are the attributes that operand outputs.
+     */
+    public boolean buildSideIsSeparateQuery() {
+        return switch (kind) {
+            case PROMQL_ONE_TO_ONE, PROMQL_MANY_TO_ONE -> false;
+            case ESQL_LEFT_OUTER_JOIN, ESQL_INNER_JOIN -> true;
+        };
+    }
+
+    /**
      * The ES|QL command this join runs, which names it in the errors of its checks, or {@code null} for a PromQL vector match,
      * whose command checks it.
      */
@@ -253,85 +255,35 @@ public class HashJoin extends Join implements SortPreserving {
         };
     }
 
-    /**
-     * Whether {@code plan} is a hash join that runs an ES|QL command.
-     */
-    public static boolean isEsqlJoin(LogicalPlan plan) {
-        return plan instanceof HashJoin hashJoin && hashJoin.esqlCommand() != null;
-    }
-
-    @Override
-    public List<Attribute> output() {
-        if (lazyOutput == null) {
-            lazyOutput = mergeOutputAttributes(
-                concat(right().output().stream().filter(not(rightFields()::contains)), leftFields().stream()).toList(),
-                left().output().stream().filter(not(leftFields()::contains)).toList()
-            );
-        }
-        return lazyOutput;
-    }
-
-    /**
-     * The join's output, in its own order, with each column taken from {@code left} or {@code right} when they define it. A rule
-     * that replaces the join with its left side and nulls for the right columns (see {@code PruneLeftJoinOnNullMatchingField}) passes
-     * aliases for the right columns, which must stay aliases: the second and later right columns of a type point at the first one's
-     * null.
-     */
-    @Override
-    public List<NamedExpression> computeOutputExpressions(List<? extends NamedExpression> left, List<? extends NamedExpression> right) {
-        Map<NameId, NamedExpression> byId = new HashMap<>(left.size() + right.size());
-        for (NamedExpression column : left) {
-            byId.put(column.id(), column);
-        }
-        for (NamedExpression column : right) {
-            byId.put(column.id(), column);
-        }
-        List<NamedExpression> output = new ArrayList<>(output().size());
-        for (Attribute attribute : output()) {
-            output.add(byId.getOrDefault(attribute.id(), attribute));
-        }
-        return output;
-    }
-
     @Override
     public boolean expressionsResolved() {
         return true;
     }
 
-    /**
-     * Finds the first (bottom-up) {@link HashJoin} whose right subquery has not yet been replaced with results.
-     */
-    public static LogicalPlanTuple firstSubPlan(LogicalPlan optimizedPlan, Set<LocalRelation> subPlansResults) {
-        var subPlanHolder = new Holder<LogicalPlan>();
-        optimizedPlan.forEachUp(HashJoin.class, join -> {
-            if (subPlanHolder.get() == null) {
-                if ((join.right() instanceof LocalRelation lr && subPlansResults.contains(lr)) == false) {
-                    subPlanHolder.set(join.right());
-                }
-            }
-        });
-
-        var subPlan = subPlanHolder.get();
-        if (subPlan == null) {
-            return null;
-        }
-        subPlan.setOptimized();
-        // same instance held on the join's right side, so it doubles as the identity key used to substitute the
-        // materialized result back into the main plan hence both tuple slots are the same.
-        return new LogicalPlanTuple(subPlan, subPlan);
+    @Override
+    public String subPlanKind() {
+        return "hash_join";
     }
 
     /**
-     * Rebuilds the main plan after the right-side subquery has been materialized, replacing the matching HashJoin's right child with
-     * the materialized local relation.
+     * A join that may run on the data nodes sends its build side's data along with it.
      */
-    public static LogicalPlan newMainPlan(LogicalPlan optimizedPlan, LogicalPlanTuple subPlans, LocalRelation resultWrapper) {
-        LogicalPlan newPlan = optimizedPlan.transformUp(
-            HashJoin.class,
-            join -> join.right() == subPlans.originalSubPlan() ? join.replaceRight(resultWrapper) : join
-        );
-        newPlan.setOptimized();
-        return newPlan;
+    @Override
+    public boolean sendsResultToDataNodes() {
+        return executesOn() != ExecuteLocation.COORDINATOR;
+    }
+
+    @Override
+    public boolean checksCopiedResultSize() {
+        return sendsResultToDataNodes();
+    }
+
+    /**
+     * Replaces the right child with the materialized result of the right-side subquery.
+     */
+    @Override
+    public LogicalPlan withSubPlanResult(LocalRelation result, ResultContext context) {
+        return replaceRight(result);
     }
 
     @Override
@@ -434,9 +386,4 @@ public class HashJoin extends Join implements SortPreserving {
         DENSE_VECTOR,
         FLATTENED
     );
-
-    /**
-     * Tuple holding the subplan to execute and the original plan node used as the identity key when substituting the result back.
-     */
-    public record LogicalPlanTuple(LogicalPlan subPlan, LogicalPlan originalSubPlan) {}
 }

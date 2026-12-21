@@ -1,0 +1,5 @@
+area: Snapshot/Restore
+issues: []
+pr: 169431
+summary: Throw `RepositoryMissingException` on racily removed repository instead of `NullPointerException`
+type: bug

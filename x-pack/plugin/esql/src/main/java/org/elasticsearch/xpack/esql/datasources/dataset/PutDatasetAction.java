@@ -80,6 +80,7 @@ public class PutDatasetAction extends ActionType<AcknowledgedResponse> {
         "hive_partitioning",
         "file_exclusions",
         "partition_spec",
+        "partition_types",
         "null_value",
         "comment",
         "multi_value_syntax",

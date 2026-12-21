@@ -23,6 +23,7 @@ User-facing documentation: `docs/reference/elasticsearch/index-lifecycle-actions
 - [How downsampling works](#how-downsampling-works)
 - [The transport action step by step](#the-transport-action-step-by-step)
 - [How the persistent task framework is used](#how-the-persistent-task-framework-is-used)
+- [Remembering completed shards](#remembering-completed-shards)
 - [The shard indexer](#the-shard-indexer)
 - [Failure handling and retries](#failure-handling-and-retries)
 - [Code map](#code-map)
@@ -169,7 +170,7 @@ Failures in this phase are recorded with the `INVALID_CONFIGURATION` metric stat
 | 1 | Get the source mappings | `masterOperation` | via `GetMappingsRequest` |
 | 2 | Validate the config and collect fields | `masterOperation` | Builds a `MapperService` for the source, runs `validateDownsamplingConfiguration` (re-downsampling rules), and `TimeSeriesFields.Collector` to split fields into dimensions, metrics, labels and multi-field sources. Fails if there are no dimension fields. |
 | 3 | Create the target index | `createDownsampleIndex` | Submitted to the `downsample` master task queue (priority `URGENT`) as a cluster state update that calls `MetadataCreateIndexService.applyCreateIndexRequest`, waiting for one active shard. If the index already exists the step does not fail; it goes to `canShortCircuit` and then to step 4 (a retry of an earlier invocation). |
-| 4 | Run the shard tasks | `performShardDownsampling` | Starts one persistent task per source shard and waits for all of them. See [below](#how-the-persistent-task-framework-is-used). |
+| 4 | Run the shard tasks | `performShardDownsampling` | Starts one persistent task per source shard and waits for all of them. Shards already [recorded as completed](#remembering-completed-shards) in the target index metadata are skipped, no task is started for them. See [below](#how-the-persistent-task-framework-is-used). |
 | 5 | Finalize the target settings | `updateTargetIndexSettingStep` | Sets `index.blocks.write`, restores the replica count (stateful only) and `index.hidden`. |
 | 6 | Refresh | `UpdateDownsampleIndexSettingsActionListener` → `RefreshDownsampleIndexActionListener` | Makes the data visible, a partial refresh failure is logged but not fatal. |
 | 7 | Mark success | `RefreshDownsampleIndexActionListener.onResponse` | Cluster state update: `index.downsample.status` becomes `success`. This is the commit point of the whole operation. |
@@ -227,10 +228,13 @@ source/target/interval therefore share the same tasks.
                                                   executor.nodeOperation(task, params, state)
                                                     1. DelegatingAction (local transport action), always
                                                        with no resume _tsid: every run scans the whole shard
-                                                    2. realNodeOperation → "downsample_indexing" thread pool
+                                                    2. realNodeOperation: already recorded as completed? then
+                                                       markAsCompleted and stop. Otherwise →
+                                                       "downsample_indexing" thread pool
                                                     3. DownsampleShardIndexer.execute()
    task state updated (STARTED, …) ◄──────────── updatePersistentTaskState
    task state updated (COMPLETED) ◄───────────── updatePersistentTaskState
+                                                    4. MarkDownsampleShardCompletedAction (see below)
    task removed from the cluster state ◄──────── markAsCompleted
 ```
 
@@ -261,7 +265,9 @@ an origin set, unlike `TransportDownsampleAction` which wraps its client with `C
 restriction is only enforced at request time, by `TransportDownsampleAction#masterOperation`, and only when the
 indices permissions are present in the thread context and cover the exact source index name.
 
-**Running.** `realNodeOperation` forks to the dedicated fixed `downsample_indexing` thread pool
+**Running.** `realNodeOperation` first checks whether the shard is already
+[recorded as completed](#remembering-completed-shards), and if so completes the task immediately without scanning anything. Otherwise,
+it forks to the dedicated fixed `downsample_indexing` thread pool
 (`xpack.downsample.thread_pool`, one eighth of the allocated processors, queue of 256), builds a
 `DownsampleShardIndexer` with an `INITIALIZED` state (the resume `_tsid` is currently always `null`), and runs it.
 
@@ -292,6 +298,44 @@ The start request itself has a fixed 30 seconds timeout.
 
 Failures are reported through the state before the task is stopped (`markAsFailed` publishes `FAILED` and then
 calls `task.markAsFailed(e)`), so that the waiting transport action can observe it even though the task is going away.
+
+## Remembering completed shards
+
+A shard's persistent task is removed from the cluster state when it completes, so afterwards, nothing distinguishes a
+completed shard from one that never ran. Without a record, a retried API call (for example after a failure in a later
+step, or after another shard failed) would start the tasks of the completed shards again and rescan them in full, only
+to have every bucket rejected as a version conflict. To avoid that, the completion of each shard is persisted in the
+target index metadata (best effort).
+
+| Element | Role |
+|---|---|
+| `DownsampleCompletedShards` | Reads and writes the record: the custom index metadata `downsample` with the key `completed_shards`, a sorted comma separated list of shard ids (e.g. `0,2`). Other keys under `downsample` are preserved. |
+| `MarkDownsampleShardCompletedAction` | Master node action `cluster:admin/xpack/downsample/shard_completed`. Its request carries the target `Index` (name and UUID) and the shard id. It runs on the `downsample-shard-completed` master task queue (priority `HIGH`) and is idempotent: if the shard is already recorded, the cluster state is not changed. It fails with `IndexNotFoundException` if the index is gone, and is blocked by a `METADATA_WRITE` block on the target. |
+| `DownsampleFeatures.COMPLETED_SHARDS` | Node feature `downsample.completed_shards`. The record is only written once every node knows the action, so that mixed clusters never send it to a master that does not understand it. Reading the record needs no gate. |
+
+**Writing.** After `DownsampleShardIndexer#execute` finishes successfully, `recordCompletionAndComplete` sends the action and
+only then calls `task.markAsCompleted()`, so the record is in the cluster state before the task disappears from it. The
+call uses the `ROLLUP_ORIGIN` client: it only stores a shard id, so it must not depend on the privileges of the user who
+started the downsample (a user with index privileges only can still downsample). The action is a cluster action and is
+registered as an operator-only action in the operator privileges tests (`Constants`).
+
+If recording fails, a warning is logged and the task completes anyway. The consequence is only a redundant rescan on a
+later retry, never an incorrect result, because duplicate buckets are still rejected as version conflicts.
+
+**The UUID check.** `realNodeOperation` captures the identity (name and UUID) of the target index before any work starts and
+sends that `Index` in the request. If the target is deleted and re-created with the same name while the shard is being
+downsampled, the completion is not recorded on the new index (the action cannot find an index with that UUID). If the
+target index was not found at the start of the task, nothing is recorded.
+
+**Reading.** The record is consulted in two places:
+
+- `performShardDownsampling` skips shards in the record: it starts no persistent task for them and counts them as done.
+  When all shards are done (skipped or completed), it proceeds to step 5.
+- `realNodeOperation` completes a task straight away if its shard is in the record. This covers a task that was already
+  in the cluster state, for instance one reassigned after the shard completed on its previous node.
+
+**Lifetime.** The record lives in the target index metadata and is kept with the index; it is not cleaned up once the
+downsample reaches `success`.
 
 ## The shard indexer
 
@@ -343,9 +387,14 @@ can simply be repeated.
 | Has `index.blocks.write` but is not `success` | The shard work finished in an earlier call but a later step failed; resume at the refresh step (step 6). The write block is the marker for this. |
 | Otherwise (`started`) | Go to step 4 again: start or join the shard tasks. |
 
+**Completed shards are not redone.** The shards that finished successfully are
+[recorded in the target index metadata](#remembering-completed-shards). A retried API call starts tasks only for the
+shards that are not recorded, so a failure of one shard does not make the other shards rescan their data.
+
 **Task reassigned or restarted.** The indexer rescans the whole source shard and recomputes every bucket (resuming from a
-`_tsid` is disabled). Buckets that were already indexed in the target are rejected as version conflicts and counted as
-skipped, so nothing is indexed twice and no missing bucket is lost. The cost is that the source shard is read again in full.
+`_tsid` is disabled), unless the shard is already recorded as completed. Buckets that were already indexed in the target are
+rejected as version conflicts and counted as skipped, so nothing is indexed twice and no missing bucket is lost. The cost is
+that the source shard is read again in full.
 
 **Retriable vs non-retriable.** `DownsampleShardIndexerException.isRetriable()` separates the two. A retriable failure
 (a bulk failure) calls `markAsLocallyAborted`, which lets the framework reassign the task; everything else, including
@@ -380,7 +429,9 @@ fails the downsample.
 | `Downsample` | Plugin entry point: thread pool, actions, REST handler, persistent task executor and registries. |
 | `RestDownsampleAction` | `POST /{index}/_downsample/{target_index}`. |
 | `TransportDownsampleAction` | Master action: validation, target index creation, starting and waiting for shard tasks, finalization. |
-| `DownsampleShardPersistentTaskExecutor` | Assignment, task creation, and the delegating action. |
+| `DownsampleShardPersistentTaskExecutor` | Assignment, task creation, the delegating action, and recording shard completion. |
+| `DownsampleCompletedShards` | The record of completed shards in the target index metadata. |
+| `MarkDownsampleShardCompletedAction` | Master action that adds a shard to that record. |
 | `DownsampleShardTaskParams` | Persistent task params. |
 | `DownsampleShardIndexer` | Shard scan, bucketing and bulk indexing. |
 | `DownsampleShardIndexerException` | Failure carrying a retriable flag. |
@@ -397,7 +448,9 @@ fails the downsample.
 | `src/test` | Unit tests: field downsamplers, serializers, task params, executor assignment (`DownsampleShardPersistentTaskExecutorTests`), transport action helpers (`TransportDownsampleActionTests`). |
 | `src/internalClusterTest` | Multi node integration tests. |
 | `src/test/.../DownsampleActionSingleNodeTests` | End to end downsampling on a single node. |
-| `qa/rest`, `qa/with-security`, `qa/mixed-cluster` | YAML REST tests, security (DLS/FLS), and mixed version clusters. |
+| `DownsampleCompletedShardsTests`, `MarkDownsampleShardCompletedActionTests`, `MarkDownsampleShardCompletedActionRequestTests` | The completed shards record, the master action and its request serialization. |
+| `DownsampleResilienceIT` | Disruption tests, including that completed shards are not downsampled again after a retry. |
+| `qa/rest`, `qa/with-security`, `qa/mixed-cluster` | YAML REST tests, security (DLS/FLS, and downsampling with index privileges only, which must still record completion), and mixed version clusters. |
 
 ```
 ./gradlew :x-pack:plugin:downsample:test

@@ -124,8 +124,7 @@ class KibanaOwnedReservedRoleDescriptors {
                 "cancel_task",
                 // To toggle logs streams activation
                 "cluster:admin/streams/logs/toggle",
-                // To write usage to the on-prem usage store, and to read its totals
-                "cluster:admin/xpack/metering/usage/write",
+                // To read the totals of the on-prem usage store
                 "cluster:admin/xpack/metering/usage/totals" },
             new RoleDescriptor.IndicesPrivileges[] {
                 // System indices defined in KibanaPlugin
@@ -194,6 +193,12 @@ class KibanaOwnedReservedRoleDescriptors {
                 RoleDescriptor.IndicesPrivileges.builder()
                     .indices(".logs-endpoint.diagnostic.collection-*")
                     .privileges("read", "create_index")
+                    .build(),
+                // To write usage to the on-prem usage store.
+                RoleDescriptor.IndicesPrivileges.builder()
+                    .indices(".metering-usage")
+                    .privileges("indices:data/write/metering/usage")
+                    .allowRestrictedIndices(true)
                     .build(),
                 // Fleet secrets. Kibana can only write to this index.
                 RoleDescriptor.IndicesPrivileges.builder()
@@ -381,9 +386,11 @@ class KibanaOwnedReservedRoleDescriptors {
                     .privileges("read", "read_cross_cluster")
                     .allowRestrictedIndices(true)
                     .build(),
+                // Mirrors the remote_indices entry below (testRemoteIndicesPrivileges pairs them);
+                // view_index_metadata adds nothing locally, where "*" already grants it.
                 RoleDescriptor.IndicesPrivileges.builder()
                     .indices("metrics-endpoint.metadata_current_*")
-                    .privileges("read", "read_cross_cluster")
+                    .privileges("read", "read_cross_cluster", "view_index_metadata")
                     .build(),
                 RoleDescriptor.IndicesPrivileges.builder()
                     .indices(".metrics-endpoint.metadata_united_default*")
@@ -868,7 +875,15 @@ class KibanaOwnedReservedRoleDescriptors {
                         .build(),
                     "*"
                 ),
-                getRemoteIndicesReadPrivileges("metrics-endpoint.metadata_current_*"),
+                // view_index_metadata grants indices:monitor/transform/checkpoint, which the
+                // endpoint.metadata_united transform runs against its cross-cluster source.
+                new RoleDescriptor.RemoteIndicesPrivileges(
+                    RoleDescriptor.IndicesPrivileges.builder()
+                        .indices("metrics-endpoint.metadata_current_*")
+                        .privileges("read", "read_cross_cluster", "view_index_metadata")
+                        .build(),
+                    "*"
+                ),
                 getRemoteIndicesReadPrivileges(".metrics-endpoint.metadata_united_default*"),
                 getRemoteIndicesReadPrivileges("metrics-endpoint.policy-*"),
                 getRemoteIndicesReadPrivileges("logs-endpoint.events.*") },

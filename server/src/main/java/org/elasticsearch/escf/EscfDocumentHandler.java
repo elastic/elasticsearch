@@ -258,10 +258,12 @@ final class EscfDocumentHandler implements JsonDocumentHandler {
     @Override
     public void doubleField(String fieldName, double value, boolean fitsFloat, byte[] srcBuf, int srcOff, int srcLen) {
         if (kvDepth > 0) {
-            if (fitsFloat) {
+            // A FLOAT value has no room for a spelling, so a number that has one is written as a double
+            XContentString.UTF8Bytes lexicalForm = lexicalForm(value, srcBuf, srcOff, srcLen);
+            if (fitsFloat && lexicalForm == null) {
                 kvWriter.writeFloatField(fieldName, (float) value);
             } else {
-                kvWriter.writeDoubleField(fieldName, value);
+                kvWriter.writeDoubleField(fieldName, value, lexicalForm);
             }
             return;
         }
@@ -454,16 +456,17 @@ final class EscfDocumentHandler implements JsonDocumentHandler {
             addFloatElement((float) value);
             return;
         }
-        if (fitsFloat) {
+        // Park the spelling in elemVar. A top-level array hands it on beside its bytes; a nested or key-value array is packed
+        // inline and keeps it in the element (see packAccumulatedElements).
+        XContentString.UTF8Bytes lexicalForm = srcBuf == null ? null : lexicalForm(value, srcBuf, srcOff, srcLen);
+        if (fitsFloat && lexicalForm == null) {
             elemTypes[elemCount] = SourceValueType.FLOAT;
             elemNumeric[elemCount] = Float.floatToRawIntBits((float) value);
         } else {
             elemTypes[elemCount] = SourceValueType.DOUBLE;
             elemNumeric[elemCount] = Double.doubleToRawLongBits(value);
         }
-        // Park the spelling overrides in elemVar. Only a top-level array hands them on; a nested or key-value array is packed
-        // inline and drops them, so skip the rendering there, as the JSON parser path does.
-        elemVar[elemCount] = srcBuf != null && arrayDepth == 1 && kvDepth == 0 ? lexicalForm(value, srcBuf, srcOff, srcLen) : null;
+        elemVar[elemCount] = lexicalForm;
         elemCount++;
     }
 
@@ -630,7 +633,16 @@ final class EscfDocumentHandler implements JsonDocumentHandler {
         }
         materializeRawElements();
         // A FLOAT here is a double that fits a float, so it can be widened next to doubles (see packAccumulatedElements)
-        PackedArray packed = SourceBatchEncodeHelper.packAccumulatedElements(elemTypes, elemNumeric, elemVar, elemCount, forceUnion, true);
+        // Only the top-level array hands its spellings on beside its bytes; a nested one is inline and keeps them in its elements.
+        PackedArray packed = SourceBatchEncodeHelper.packAccumulatedElements(
+            elemTypes,
+            elemNumeric,
+            elemVar,
+            elemCount,
+            forceUnion,
+            true,
+            arrayDepth > 1
+        );
         elemLevel.finish(elemCount);
 
         arrayDepth--;
@@ -695,7 +707,16 @@ final class EscfDocumentHandler implements JsonDocumentHandler {
     private void writeKvEndArray() {
         materializeRawElements();
         // A FLOAT here is a double that fits a float, so it can be widened next to doubles (see packAccumulatedElements)
-        PackedArray packed = SourceBatchEncodeHelper.packAccumulatedElements(elemTypes, elemNumeric, elemVar, elemCount, forceUnion, true);
+        // An array inside an object is inline and keeps its spellings in its elements.
+        PackedArray packed = SourceBatchEncodeHelper.packAccumulatedElements(
+            elemTypes,
+            elemNumeric,
+            elemVar,
+            elemCount,
+            forceUnion,
+            true,
+            true
+        );
         elemLevel.finish(elemCount);
 
         arrayDepth--;

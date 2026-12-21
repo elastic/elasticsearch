@@ -490,6 +490,7 @@ final class FileSourceFactory implements ExternalSourceFactory {
             } else {
                 provider = storageRegistry.provider(storagePath);
             }
+            provider = BudgetedStorageProvider.wrap(provider, BudgetedStorageProvider.currentGate());
 
             StorageObject storageObject = provider.newObject(storagePath);
             if (storageObject.exists() == false) {
@@ -545,6 +546,7 @@ final class FileSourceFactory implements ExternalSourceFactory {
             } else {
                 provider = storageRegistry.provider(storagePath);
             }
+            provider = BudgetedStorageProvider.wrap(provider, BudgetedStorageProvider.currentGate());
             int schemaSampleShare = hint != null ? hint.schemaSampleShare() : 1;
             prototype = unwrappedDatasetReader(location, config);
             reader = readerForListedObject(location, storagePath.objectName(), config).withSchemaSampleShare(schemaSampleShare);
@@ -613,7 +615,8 @@ final class FileSourceFactory implements ExternalSourceFactory {
             settings,
             splitDiscoveryExecutor,
             listingService,
-            warnings
+            warnings,
+            null
         );
     }
 
@@ -708,9 +711,17 @@ final class FileSourceFactory implements ExternalSourceFactory {
                 // the reader sees a pushed filter at all — that rides withPushedFilter above, straight off the plan.
                 // Suppressing it here would strand a drifted file with an un-adapted predicate, so it stays keyed on
                 // the pushed expressions alone.
-                FilterPushdownSupport pushdownSupport = (pushedExpressions != null && pushedExpressions.isEmpty() == false)
-                    ? format.filterPushdownSupport()
-                    : null;
+                FilterPushdownSupport pushdownSupport = null;
+                if (pushedExpressions != null && pushedExpressions.isEmpty() == false) {
+                    FilterPushdownSupport baseSupport = format.filterPushdownSupport();
+                    if (baseSupport != null) {
+                        Set<String> physicalMv = PhysicalNames.translateColumnNames(
+                            SourceStatisticsSerializer.multivaluedColumnNames(context.sourceMetadata()),
+                            context.declaredReadSpec().renames()
+                        );
+                        pushdownSupport = baseSupport.withMultivaluedColumns(physicalMv);
+                    }
+                }
 
                 // Per-query fairness: draw a dynamic slice of the per-scheme permit budget so one query cannot starve the
                 // rest on the same backend. Storage also carries reactive retry/backoff (per-store 503 backoff) from the

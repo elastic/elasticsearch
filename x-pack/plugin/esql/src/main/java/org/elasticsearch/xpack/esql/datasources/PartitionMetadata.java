@@ -569,7 +569,14 @@ public final class PartitionMetadata {
         if (strategy == PartitionConfig.Strategy.TEMPLATE || templateDepth >= 0) {
             return template == null ? null : TemplatePartitionDetector.columnValue(path.path(), column, template, templateDepth);
         }
-        String hive = HivePartitionDetector.extractPartitions(path).get(column);
+        Map<String, String> hiveMap = HivePartitionDetector.extractPartitions(path);
+        String hive = hiveMap.get(column);
+        if (hive == null && column.startsWith(ReservedPartitionNames.RESERVED_RENAME_PREFIX)) {
+            String rawKey = column.substring(ReservedPartitionNames.RESERVED_RENAME_PREFIX.length());
+            if (ReservedPartitionNames.isReserved(rawKey)) {
+                hive = hiveMap.get(rawKey);
+            }
+        }
         if (hive != null || strategy != PartitionConfig.Strategy.AUTO || template == null) {
             return hive;
         }

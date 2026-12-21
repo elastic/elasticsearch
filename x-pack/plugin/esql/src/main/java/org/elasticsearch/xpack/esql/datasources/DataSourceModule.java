@@ -371,6 +371,12 @@ public final class DataSourceModule implements Closeable {
                         real(scheme).testConnection(config);
                     }
 
+                    @Override
+                    @Nullable
+                    public Set<String> configKeys() {
+                        return real(scheme).configKeys();
+                    }
+
                     private StorageProviderFactory real(String scheme) {
                         Map<String, StorageProviderFactory> factories = state.storageFactories();
                         StorageProviderFactory real = factories.get(scheme);
@@ -408,6 +414,7 @@ public final class DataSourceModule implements Closeable {
                     return real.create(s, bf);
                 };
                 formatReaderRegistry.registerLazy(format, delegating, settings, blockFactory);
+                storageProviderRegistry.registerNonStorageKeys(spec.configKeys());
                 for (String ext : spec.extensions()) {
                     formatReaderRegistry.registerExtension(ext, format);
                 }

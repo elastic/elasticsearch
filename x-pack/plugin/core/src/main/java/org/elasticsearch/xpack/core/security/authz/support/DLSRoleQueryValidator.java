@@ -13,6 +13,7 @@ import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.xcontent.LoggingDeprecationHandler;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.index.query.AbstractQueryBuilder;
+import org.elasticsearch.index.query.DocumentLookupQueryBuilder;
 import org.elasticsearch.index.query.GeoShapeQueryBuilder;
 import org.elasticsearch.index.query.QueryBuilder;
 import org.elasticsearch.index.query.TermsQueryBuilder;
@@ -166,7 +167,12 @@ public final class DLSRoleQueryValidator {
                                     "geoshape query referring to indexed shapes isn't supported as part of a role query"
                                 );
                             }
-                        }
+                        } else if (namedObject instanceof DocumentLookupQueryBuilder lookupQueryBuilder
+                            && lookupQueryBuilder.usesDocumentLookup()) {
+                                throw new IllegalArgumentException(
+                                    ((QueryBuilder) namedObject).getName() + " query with lookup isn't supported as part of a role query"
+                                );
+                            }
                     }
                     return namedObject;
                 }

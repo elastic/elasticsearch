@@ -1,0 +1,5 @@
+area: ES|QL
+issues: []
+pr: 170538
+summary: Extract grouped LAST keyword fields after the aggregation
+type: enhancement

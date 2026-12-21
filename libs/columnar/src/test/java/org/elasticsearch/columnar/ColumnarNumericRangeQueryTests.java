@@ -19,6 +19,7 @@ import org.apache.lucene.index.IndexWriterConfig;
 import org.apache.lucene.search.IndexSearcher;
 import org.apache.lucene.search.Query;
 import org.apache.lucene.search.ScoreMode;
+import org.apache.lucene.search.ScorerSupplier;
 import org.apache.lucene.search.Weight;
 import org.apache.lucene.store.Directory;
 import org.apache.lucene.tests.search.FixedBitSetCollector;
@@ -103,6 +104,10 @@ public class ColumnarNumericRangeQueryTests extends ESTestCase {
         }
     }
 
+    /**
+     * The budget is spent when the supplier is used, not when it is made: an
+     * {@code IndexOrDocValuesQuery} makes the suppliers of both its sides and uses one.
+     */
     public void testTheBudgetIsSpentWhenTheColumnIsRead() throws IOException {
         final long[] values = new long[200];
         for (int d = 0; d < values.length; d++) {
@@ -115,7 +120,9 @@ public class ColumnarNumericRangeQueryTests extends ESTestCase {
                 final IndexSearcher searcher = new IndexSearcher(reader);
                 final Query query = new ColumnarNumericRangeQuery(FIELD, 1, 2, refuses);
                 final Weight weight = searcher.createWeight(query, ScoreMode.COMPLETE_NO_SCORES, 1f);
-                expectThrows(IllegalStateException.class, () -> weight.scorerSupplier(reader.leaves().get(0)));
+                final ScorerSupplier supplier = weight.scorerSupplier(reader.leaves().get(0));
+                assertNotNull("making the supplier spends nothing", supplier);
+                expectThrows(IllegalStateException.class, () -> supplier.get(Long.MAX_VALUE));
                 expectThrows(IllegalStateException.class, () -> searcher.search(query, 1));
             }
         }

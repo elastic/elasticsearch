@@ -64,14 +64,28 @@ public final class ColumnarNumericRangeQuery extends Query {
                     return null;
                 }
 
-                // Checked once the column is open and before it is read: the first read allocates.
-                leafBudget.check(context, values);
+                return new ConstantScoreScorerSupplier(score(), scoreMode, reader.maxDoc()) {
+                    @Override
+                    public long cost() {
+                        return values.cost();
+                    }
 
+                    @Override
+                    public DocIdSetIterator iterator(long leadCost) throws IOException {
+                        // Checked when the supplier is used, not when it is made: an IndexOrDocValuesQuery makes both of its
+                        // suppliers and then uses one, and the first read of the column is what allocates.
+                        leafBudget.check(context, values);
+                        return scan(values);
+                    }
+                };
+            }
+
+            private DocIdSetIterator scan(BinaryDocValues values) throws IOException {
                 // Fast path: a dense single-valued column serves the vectorized, skipper-aware iterator.
                 if (values instanceof NumericColumnSource column) {
                     final DocIdSetIterator iterator = column.rangeIterator(lowerValue, upperValue);
                     if (iterator != null) {
-                        return ConstantScoreScorerSupplier.fromIterator(iterator, score(), scoreMode, reader.maxDoc());
+                        return iterator;
                     }
                 }
 
@@ -95,12 +109,7 @@ public final class ColumnarNumericRangeQuery extends Query {
                         return 2f;
                     }
                 };
-                return ConstantScoreScorerSupplier.fromIterator(
-                    TwoPhaseIterator.asDocIdSetIterator(twoPhase),
-                    score(),
-                    scoreMode,
-                    reader.maxDoc()
-                );
+                return TwoPhaseIterator.asDocIdSetIterator(twoPhase);
             }
 
             @Override

@@ -186,6 +186,17 @@ public final class GlobExpander {
     }
 
     /**
+     * A truncated listing whose partition schema is detected over {@code entries} under {@code config},
+     * matching what a cold bounded listing produces when slicing a cached unbounded listing to a smaller bound.
+     */
+    public static FileList truncatedDetectedFileListOf(List<StorageEntry> entries, String pattern, @Nullable Map<String, Object> config) {
+        List<String> notices = new ArrayList<>();
+        PartitionConfig partitionConfig = PartitionConfig.fromConfig(config == null ? Map.of() : config);
+        PartitionMetadata metadata = detectPartitions(entries, partitionConfig, notices::add);
+        return new GenericFileList(entries, pattern, metadata, notices, true);
+    }
+
+    /**
      * One LIST page as a {@link FileList}. Partition columns and types come from the resolver
      * {@code schema}; per-file values are reparsed from each path with the same parser
      * {@link #detectPartitions} uses. The page does not re-detect the schema.

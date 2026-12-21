@@ -265,6 +265,7 @@ public class ExternalSourceResolver {
      * clear, so a failure that reaches the caller is.
      */
     private volatile boolean objectChangeRetryAhead;
+    private volatile boolean forceUnboundedListing;
     /** The listings and file-metadata entries this query read from the caches, so a failure can drop exactly those. */
     private final Set<ListingCacheKey> usedListings = ConcurrentHashMap.newKeySet();
     private final Set<FileMetadataCacheKey> usedFileMetadata = ConcurrentHashMap.newKeySet();
@@ -422,6 +423,15 @@ public class ExternalSourceResolver {
     }
 
     /**
+     * Forces multi-file resolution to request {@link ListingExtents#UNBOUNDED} even for schema modes
+     * that could otherwise settle on a bounded prefix, while keeping {@link ResolutionDemand#ROWS}
+     * semantics for per-file footer reads. Used by background warming.
+     */
+    public void forceUnboundedListing(boolean forceUnboundedListing) {
+        this.forceUnboundedListing = forceUnboundedListing;
+    }
+
+    /**
      * Reserves this resolution's listing against the query's planning reservation, as it is listed.
      * <p>
      * The listing walk reserves a batch of entries at a time, so a dataset this node cannot hold trips the breaker
@@ -484,6 +494,10 @@ public class ExternalSourceResolver {
         }
         cacheService.invalidateListings(usedListings);
         cacheService.invalidateFileMetadata(usedFileMetadata);
+    }
+
+    Set<ListingCacheKey> usedListings() {
+        return Collections.unmodifiableSet(usedListings);
     }
 
     /** Maximum in-flight per-file metadata reads for a multi-file discovery. Visible for wiring tests. */
@@ -669,6 +683,36 @@ public class ExternalSourceResolver {
         @Nullable IntSupplier maxListedObjects,
         @Nullable IntSupplier maxDirectoryListings
     ) {
+        this(
+            executor,
+            dataSourceModule,
+            settings,
+            cacheService,
+            isCancelled,
+            metadataReadConcurrency,
+            threadContext,
+            maxDiscoveredFiles,
+            maxGlobExpansion,
+            maxListedObjects,
+            maxDirectoryListings,
+            null
+        );
+    }
+
+    public ExternalSourceResolver(
+        Executor executor,
+        DataSourceModule dataSourceModule,
+        Settings settings,
+        @Nullable ExternalSourceCacheService cacheService,
+        @Nullable BooleanSupplier isCancelled,
+        int metadataReadConcurrency,
+        @Nullable ThreadContext threadContext,
+        @Nullable IntSupplier maxDiscoveredFiles,
+        @Nullable IntSupplier maxGlobExpansion,
+        @Nullable IntSupplier maxListedObjects,
+        @Nullable IntSupplier maxDirectoryListings,
+        @Nullable DatasetListingService listingService
+    ) {
         if (metadataReadConcurrency < 1) {
             throw new IllegalArgumentException("metadataReadConcurrency must be >= 1, got: " + metadataReadConcurrency);
         }
@@ -679,14 +723,16 @@ public class ExternalSourceResolver {
         this.dataSourceModule = dataSourceModule;
         this.settings = settings;
         this.cacheService = cacheService;
-        this.listingService = new DatasetListingService(
-            settings,
-            cacheService,
-            maxDiscoveredFiles,
-            maxGlobExpansion,
-            maxListedObjects,
-            maxDirectoryListings
-        );
+        this.listingService = listingService != null
+            ? listingService
+            : new DatasetListingService(
+                settings,
+                cacheService,
+                maxDiscoveredFiles,
+                maxGlobExpansion,
+                maxListedObjects,
+                maxDirectoryListings
+            );
         this.isCancelled = isCancelled;
         this.metrics = dataSourceModule == null ? ExternalSourceMetrics.NOOP : dataSourceModule.externalSourceMetrics();
         this.metadataReadConcurrency = metadataReadConcurrency;
@@ -1199,6 +1245,22 @@ public class ExternalSourceResolver {
 
     private RuntimeException doMapResolveFailure(String path, Exception e) {
         if (e instanceof TaskCancelledException tce) {
+            if (leaderFailureAsCancellation) {
+                CircuitBreakingException breaking = (CircuitBreakingException) ExceptionsHelper.unwrap(tce, CircuitBreakingException.class);
+                if (breaking != null) {
+                    LOGGER.debug("Failed to resolve external source [{}]: {}", path, breaking.getMessage(), breaking);
+                    return new CircuitBreakingException(
+                        breaking.getMessage(),
+                        breaking.getBytesWanted(),
+                        breaking.getByteLimit(),
+                        breaking.getDurability()
+                    );
+                }
+                if (tce.getCause() != null) {
+                    LOGGER.debug("Background warming resolution aborted for [{}]", path, tce);
+                    return tce;
+                }
+            }
             LOGGER.debug("External source resolution cancelled for [{}]", path);
             return ExternalFailures.detach(tce);
         }
@@ -2552,6 +2614,9 @@ public class ExternalSourceResolver {
         @Nullable String formatName,
         boolean externalPagedReducers
     ) {
+        if (forceUnboundedListing) {
+            return ListingExtents.UNBOUNDED;
+        }
         if (schemaAnswerableFromAPrefix(schemaResolution) == false) {
             return ListingExtents.UNBOUNDED;
         }
@@ -2817,10 +2882,22 @@ public class ExternalSourceResolver {
      */
     private Configured<StorageProvider> resolveProvider(StoragePath storagePath, Map<String, Object> config) {
         StorageProviderRegistry registry = dataSourceModule.storageProviderRegistry();
+        Configured<StorageProvider> resolved;
         if (config != null && config.isEmpty() == false) {
-            return registry.createProviderTrackingConsumedKeys(storagePath.scheme(), settings, storageConfig(config));
+            resolved = registry.createProviderTrackingConsumedKeys(storagePath.scheme(), settings, storageConfig(config));
+        } else {
+            resolved = Configured.empty(registry.provider(storagePath));
         }
-        return Configured.empty(registry.provider(storagePath));
+        FileSplitProvider.WarmingGate gate = BudgetedStorageProvider.currentGate();
+        if (gate == null) {
+            return resolved;
+        }
+        return new Configured<>(
+            BudgetedStorageProvider.wrap(resolved.value(), gate),
+            resolved.consumedKeys(),
+            resolved.identity(),
+            resolved.secretIdentity()
+        );
     }
 
     /**
@@ -4945,8 +5022,10 @@ public class ExternalSourceResolver {
         }
 
         Exception lastFailure = null;
+        List<ExternalSourceFactory> tried = new ArrayList<>(2);
         for (ExternalSourceFactory factory : dataSourceModule.sourceFactories().values()) {
-            if (factory.canHandle(path, config)) {
+            if (factory.canHandle(path, config) && containsFactoryIdentity(tried, factory) == false) {
+                tried.add(factory);
                 // Validate outside the try block so a user config error (unknown key) propagates
                 // immediately rather than being swallowed as a factory failure and retried against
                 // the next factory in the registry. Warnings are buffered, not emitted here: this
@@ -4955,6 +5034,9 @@ public class ExternalSourceResolver {
                 try {
                     return factory.resolveMetadata(path, config);
                 } catch (Exception e) {
+                    if (ExceptionsHelper.unwrap(e, TaskCancelledException.class) != null || isCancelled()) {
+                        throw e;
+                    }
                     LOGGER.debug("Factory [{}] claimed path [{}] but failed: {}", factory.type(), path, e.getMessage());
                     lastFailure = e;
                 }
@@ -5027,7 +5109,7 @@ public class ExternalSourceResolver {
             // Config-aware, like the synchronous resolveSingleSource: an explicit `format` names the reader
             // directly, so it must claim a resource whose extension alone says nothing. Every multi-file resolve
             // reaches here, so the path-only form would make `format` a no-op for all of them.
-            if (factory.canHandle(path, config)) {
+            if (factory.canHandle(path, config) && containsFactoryIdentity(candidates, factory) == false) {
                 candidates.add(factory);
             }
         }
@@ -5037,6 +5119,15 @@ public class ExternalSourceResolver {
             pendingMetadataWarnings.addAll(meta.warnings());
             return meta;
         }));
+    }
+
+    private static boolean containsFactoryIdentity(List<ExternalSourceFactory> list, ExternalSourceFactory target) {
+        for (int i = 0; i < list.size(); i++) {
+            if (list.get(i) == target) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /**
@@ -5064,6 +5155,10 @@ public class ExternalSourceResolver {
         }
         ExternalSourceFactory factory = candidates.get(index);
         ActionListener<SourceMetadata> next = ActionListener.wrap(listener::onResponse, e -> {
+            if (ExceptionsHelper.unwrap(e, TaskCancelledException.class) != null || isCancelled()) {
+                listener.onFailure(e);
+                return;
+            }
             LOGGER.debug("Factory [{}] claimed path [{}] but failed: {}", factory.type(), path, e.getMessage());
             resolveWithFactory(path, hint, config, candidates, index + 1, e, listener);
         });

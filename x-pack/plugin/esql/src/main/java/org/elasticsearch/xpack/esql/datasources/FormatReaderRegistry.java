@@ -524,6 +524,21 @@ public class FormatReaderRegistry implements Closeable {
     }
 
     /**
+     * Highest fill ratio across any materialized format readers' node-level footer/split-range caches.
+     */
+    public double maxFooterCacheFillRatio() {
+        List<FormatReader> snapshot;
+        synchronized (materialized) {
+            snapshot = List.copyOf(materialized);
+        }
+        double max = 0.0;
+        for (FormatReader reader : snapshot) {
+            max = Math.max(max, reader.maxCacheFillRatio());
+        }
+        return max;
+    }
+
+    /**
      * Closes each prototype this registry has materialized. Unaccessed formats are left uncreated.
      * Called from {@link DataSourceModule#close()} at node shutdown.
      */

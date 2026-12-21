@@ -2331,7 +2331,8 @@ public class EsqlSessionTests extends ESTestCase {
                     (indicesOptions, indexExpressions, returnLocalAll) -> Map.of(),
                     ProjectMetadata.builder(ProjectId.DEFAULT).build(),
                     PlannerSettings.DEFAULTS,
-                    services
+                    services,
+                    null
                 ) {
                     @Override
                     PlanningCpuTracker planningCpu() {

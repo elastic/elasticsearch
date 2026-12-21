@@ -84,6 +84,8 @@ public final class DataSourceModule implements Closeable {
     @Nullable
     private final AdmissionStallWatchdog admissionWatchdog;
     private final NodeByteBudget nodeByteBudget;
+    @Nullable
+    private final DatasetListingService listingService;
 
     public DataSourceModule(
         List<DataSourcePlugin> dataSourcePlugins,
@@ -317,6 +319,7 @@ public final class DataSourceModule implements Closeable {
         }
         this.nodeByteBudget = NodeByteBudgetService.forHeap();
         this.formatReaderRegistry = new FormatReaderRegistry(this.codecRegistry, this.nodeByteBudget);
+        this.listingService = listingService;
         this.formatReaderRegistry.setAdmissionTracker(admissionTracker);
 
         Map<String, ExternalSourceFactory> sourceFactoryMap = new LinkedHashMap<>();
@@ -573,6 +576,12 @@ public final class DataSourceModule implements Closeable {
     /** Shared I/O byte tickets for this node. */
     public NodeByteBudget nodeByteBudget() {
         return nodeByteBudget;
+    }
+
+    /** Shared listing service when wired at module creation, or {@code null} in minimal test setups. */
+    @Nullable
+    public DatasetListingService datasetListingService() {
+        return listingService;
     }
 
     /** Null when this module was built without a {@link ThreadPool} (unit-test constructors). */

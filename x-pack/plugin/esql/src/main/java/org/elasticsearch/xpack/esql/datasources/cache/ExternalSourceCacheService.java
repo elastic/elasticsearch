@@ -25,6 +25,7 @@ import org.elasticsearch.xpack.esql.datasources.BudgetedStorageProvider;
 import org.elasticsearch.xpack.esql.datasources.ColumnStatTypeSupport;
 import org.elasticsearch.xpack.esql.datasources.SourceStatisticsSerializer;
 import org.elasticsearch.xpack.esql.datasources.StorageEntry;
+import org.elasticsearch.xpack.esql.datasources.StorageRetryCancellation;
 import org.elasticsearch.xpack.esql.datasources.cache.SourceStatsContribution.Provenance;
 import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalFailures;
@@ -279,7 +280,11 @@ public class ExternalSourceCacheService implements Closeable {
             listingStore,
             k -> listingPartitionOf(datasetId(k)),
             ExternalSourceCacheService::inheritFollowerContext,
-            key -> {},
+            (key, admitted) -> {
+                if (admitted) {
+                    CacheInsertionObserver.recordListingInserted();
+                }
+            },
             () -> enabled,
             v -> v instanceof CompleteListingEntry complete && isListingExpired(complete) == false,
             this::isCacheEntryExpired
@@ -306,19 +311,40 @@ public class ExternalSourceCacheService implements Closeable {
 
     private static <T> ActionListener<T> inheritFollowerContext(ActionListener<T> listener) {
         ExternalPlanningIo callerIo = ExternalPlanningIo.current();
+        CacheInsertionObserver callerObserver = CacheInsertionObserver.current();
+        BooleanSupplier callerCancelled = StorageRetryCancellation.current();
+        List<Releasable> callerHooks = StorageRetryCancellation.currentCancelHooks();
         ActionListener<T> wrapped = BudgetedStorageProvider.inheritGate(PlanningCpuTracker.inheritMeteredCpu(listener));
         return new ActionListener<>() {
             @Override
             public void onResponse(T response) {
-                try (Releasable ignoredIo = ExternalPlanningIo.activate(callerIo)) {
-                    wrapped.onResponse(response);
+                try (
+                    Releasable ignoredIo = ExternalPlanningIo.activate(callerIo);
+                    Releasable ignoredObserver = CacheInsertionObserver.activate(callerObserver)
+                ) {
+                    StorageRetryCancellation.runWithCancellation(
+                        callerCancelled,
+                        () -> StorageRetryCancellation.callWithCancelHooks(callerHooks, () -> {
+                            wrapped.onResponse(response);
+                            return null;
+                        })
+                    );
                 }
             }
 
             @Override
             public void onFailure(Exception e) {
-                try (Releasable ignoredIo = ExternalPlanningIo.activate(callerIo)) {
-                    wrapped.onFailure(e);
+                try (
+                    Releasable ignoredIo = ExternalPlanningIo.activate(callerIo);
+                    Releasable ignoredObserver = CacheInsertionObserver.activate(callerObserver)
+                ) {
+                    StorageRetryCancellation.runWithCancellation(
+                        callerCancelled,
+                        () -> StorageRetryCancellation.callWithCancelHooks(callerHooks, () -> {
+                            wrapped.onFailure(e);
+                            return null;
+                        })
+                    );
                 }
             }
         };
@@ -461,7 +487,15 @@ public class ExternalSourceCacheService implements Closeable {
      * ceiling; correct-or-miss (re-scan) is required instead.
      */
     private void putSchemaIfWithinCeiling(SchemaCacheKey key, SchemaCacheEntry entry) {
-        schemaStore.putIfWithinCeiling(key, entry);
+        Cache.PutResult result = schemaStore.putIfWithinCeilingWithResult(key, entry);
+        if (result.wasAbsent() && result.retained()) {
+            CacheInsertionObserver.recordSchemaInserted();
+        }
+    }
+
+    /** Test-only: registers a callback fired right after a follower attaches to an in-flight listing load. */
+    public void setOnListingWaiterSubscribedForTests(@Nullable Consumer<ListingCacheKey> hook) {
+        listingInFlightCache.setOnAsyncWaiterSubscribedForTests(hook);
     }
 
     /**

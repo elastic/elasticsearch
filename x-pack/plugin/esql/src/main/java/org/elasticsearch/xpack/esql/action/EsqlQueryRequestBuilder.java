@@ -126,7 +126,7 @@ public class EsqlQueryRequestBuilder extends org.elasticsearch.xpack.core.esql.a
     public void executeStream(EsqlStreamResponseListener streamListener, ActionListener<Void> listener) {
         client.execute(
             EsqlStreamQueryAction.INSTANCE,
-            new EsqlStreamQueryRequest(request, new EsqlStreamListenerAdapter(streamListener), false),
+            new EsqlStreamQueryRequest(request, new EsqlStreamListenerAdapter(streamListener), false, true),
             listener.map(ignored -> null)
         );
     }

@@ -644,7 +644,7 @@ public class TransportShardBulkAction extends TransportWriteAction<BulkShardRequ
             // the operation only fails because of the fields of the other operations if its own update fails too
             mappingUpdater.updateMappings(mappingUpdate, primary.shardId(), mappingUpdateListener.delegateResponse((l, e) -> {
                 if (isRejectedMappingUpdate(e)) {
-                    // Here, we are on the management thread pool, which handles the responses of the master that release the
+                    // Here, we are on the thread that handles the response of the master, which releases the
                     // inflight mapping-update permits, so updating the mapping here that acquires an inflight mapping-update permit
                     // can deadlock. Because of this, we send the update from the write pool instead.
                     executor.execute(ActionRunnable.wrap(l, ll -> mappingUpdater.updateMappings(ownMappingUpdate, primary.shardId(), ll)));

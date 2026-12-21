@@ -18,6 +18,7 @@ import org.elasticsearch.action.fieldcaps.FieldCapabilitiesResponse;
 import org.elasticsearch.action.fieldcaps.IndexFieldCapabilities;
 import org.elasticsearch.action.fieldcaps.TransportFieldCapabilitiesAction;
 import org.elasticsearch.action.support.ActionFilters;
+import org.elasticsearch.action.support.SubscribableListener;
 import org.elasticsearch.action.support.TransportAction;
 import org.elasticsearch.client.internal.Client;
 import org.elasticsearch.cluster.service.ClusterService;
@@ -305,7 +306,8 @@ public class TransportEsqlStreamQueryAction extends TransportAction<EsqlStreamQu
             zoneId,
             streamTask(task).streamId(),
             stats,
-            originHeaders
+            originHeaders,
+            streamTask(task)::onWriterCreated
         );
         // The metrics of the query are reported once, with the first outcome that is decided for it.
         AtomicBoolean metricsCollected = new AtomicBoolean();
@@ -633,10 +635,11 @@ public class TransportEsqlStreamQueryAction extends TransportAction<EsqlStreamQu
         ZoneId zoneId,
         StreamId streamId,
         Supplier<StreamedQueryStats> stats,
-        Map<String, String> originHeaders
+        Map<String, String> originHeaders,
+        Consumer<SubscribableListener<Void>> onWriterCreated
     ) {
         request.streamSubscriber()
-            .start(new StreamHeader(columns, nullColumns, zoneId, streamId, stats.get(), originHeaders), stats, publisher);
+            .start(new StreamHeader(columns, nullColumns, zoneId, streamId, stats.get(), originHeaders, onWriterCreated), stats, publisher);
         Exception startFailure = publisher.failure();
         if (startFailure != null) {
             return startFailure;

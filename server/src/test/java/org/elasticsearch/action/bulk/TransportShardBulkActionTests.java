@@ -9,6 +9,7 @@
 
 package org.elasticsearch.action.bulk;
 
+import org.apache.logging.log4j.Level;
 import org.elasticsearch.ElasticsearchException;
 import org.elasticsearch.ElasticsearchStatusException;
 import org.elasticsearch.action.ActionListener;
@@ -48,6 +49,7 @@ import org.elasticsearch.core.Releasable;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.escf.EscfBatch;
 import org.elasticsearch.escf.EscfEncoder;
+import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.IndexVersion;
 import org.elasticsearch.index.IndexingPressure;
@@ -58,6 +60,8 @@ import org.elasticsearch.index.engine.DocIdSeqNoAndSource;
 import org.elasticsearch.index.engine.Engine;
 import org.elasticsearch.index.engine.VersionConflictEngineException;
 import org.elasticsearch.index.mapper.DocumentMapper;
+import org.elasticsearch.index.mapper.DynamicMappingUpdate;
+import org.elasticsearch.index.mapper.MapperException;
 import org.elasticsearch.index.mapper.MapperParsingException;
 import org.elasticsearch.index.mapper.MapperService;
 import org.elasticsearch.index.mapper.Mapping;
@@ -71,6 +75,7 @@ import org.elasticsearch.node.NodeClosedException;
 import org.elasticsearch.plugins.internal.DocumentParsingProvider;
 import org.elasticsearch.plugins.internal.XContentMeteringParserDecorator;
 import org.elasticsearch.rest.RestStatus;
+import org.elasticsearch.test.MockLog;
 import org.elasticsearch.threadpool.TestThreadPool;
 import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.threadpool.ThreadPool.Names;
@@ -82,6 +87,7 @@ import org.mockito.stubbing.Stubbing;
 
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
@@ -91,12 +97,14 @@ import java.util.concurrent.BrokenBarrierException;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.ObjLongConsumer;
 
 import static org.hamcrest.CoreMatchers.equalTo;
 import static org.hamcrest.CoreMatchers.instanceOf;
 import static org.hamcrest.CoreMatchers.not;
 import static org.hamcrest.CoreMatchers.notNullValue;
 import static org.hamcrest.Matchers.arrayWithSize;
+import static org.hamcrest.Matchers.contains;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.greaterThanOrEqualTo;
@@ -183,7 +191,8 @@ public class TransportShardBulkActionTests extends IndexShardTestCase {
             new NoopMappingUpdatePerformer(),
             (listener, mappingVersion) -> {},
             ASSERTING_DONE_LISTENER,
-            documentParsingProvider
+            documentParsingProvider,
+            threadPool.executor(Names.WRITE)
         );
         assertFalse(context.hasMoreOperationsToExecute());
 
@@ -215,7 +224,8 @@ public class TransportShardBulkActionTests extends IndexShardTestCase {
             new ThrowingMappingUpdatePerformer(new RuntimeException("fail")),
             (listener, mappingVersion) -> {},
             ASSERTING_DONE_LISTENER,
-            DocumentParsingProvider.EMPTY_INSTANCE
+            DocumentParsingProvider.EMPTY_INSTANCE,
+            threadPool.executor(Names.WRITE)
         );
         assertFalse(context.hasMoreOperationsToExecute());
 
@@ -317,7 +327,7 @@ public class TransportShardBulkActionTests extends IndexShardTestCase {
         items[0] = new BulkItemRequest(0, writeRequest);
         BulkShardRequest bulkShardRequest = new BulkShardRequest(shardId, SplitShardCountSummary.IRRELEVANT, RefreshPolicy.NONE, items);
 
-        Engine.IndexResult mappingUpdate = new Engine.IndexResult(Mapping.emptyCompressed(), "id");
+        Engine.IndexResult mappingUpdate = new Engine.IndexResult(DynamicMappingUpdate.INITIAL, "id");
         Translog.Location resultLocation = new Translog.Location(42, 42, 42);
         Engine.IndexResult success = new FakeIndexResult(1, 1, 13, true, resultLocation, "id");
 
@@ -345,7 +355,12 @@ public class TransportShardBulkActionTests extends IndexShardTestCase {
             assertNotNull(update);
             updateCalled.incrementAndGet();
             listener.onResponse(null);
-        }, (listener, mappingVersion) -> listener.onResponse(null), ASSERTING_DONE_LISTENER, DocumentParsingProvider.EMPTY_INSTANCE);
+        },
+            (listener, mappingVersion) -> listener.onResponse(null),
+            ASSERTING_DONE_LISTENER,
+            DocumentParsingProvider.EMPTY_INSTANCE,
+            threadPool.executor(Names.WRITE)
+        );
         assertTrue(context.isInitial());
         assertTrue(context.hasMoreOperationsToExecute());
         assertThat(context.getUpdateRetryCounter(), equalTo(0));
@@ -366,7 +381,8 @@ public class TransportShardBulkActionTests extends IndexShardTestCase {
             (update, shardId, listener) -> fail("should not have had to update the mappings"),
             (listener, mappingVersion) -> {},
             ASSERTING_DONE_LISTENER,
-            DocumentParsingProvider.EMPTY_INSTANCE
+            DocumentParsingProvider.EMPTY_INSTANCE,
+            threadPool.executor(Names.WRITE)
         );
 
         // Verify that the shard "executed" the operation only once (1 for previous invocations plus
@@ -415,7 +431,8 @@ public class TransportShardBulkActionTests extends IndexShardTestCase {
                     assertEquals(err, e);
                 }
             }, latch),
-            DocumentParsingProvider.EMPTY_INSTANCE
+            DocumentParsingProvider.EMPTY_INSTANCE,
+            threadPool.executor(Names.WRITE)
         );
         latch.await();
         assertFalse(context.hasMoreOperationsToExecute());
@@ -460,7 +477,8 @@ public class TransportShardBulkActionTests extends IndexShardTestCase {
             new NoopMappingUpdatePerformer(),
             (listener, mappingVersion) -> {},
             ASSERTING_DONE_LISTENER,
-            DocumentParsingProvider.EMPTY_INSTANCE
+            DocumentParsingProvider.EMPTY_INSTANCE,
+            threadPool.executor(Names.WRITE)
         );
         assertFalse(context.hasMoreOperationsToExecute());
 
@@ -508,7 +526,8 @@ public class TransportShardBulkActionTests extends IndexShardTestCase {
             new NoopMappingUpdatePerformer(),
             (listener, mappingVersion) -> {},
             ASSERTING_DONE_LISTENER,
-            DocumentParsingProvider.EMPTY_INSTANCE
+            DocumentParsingProvider.EMPTY_INSTANCE,
+            threadPool.executor(Names.WRITE)
         );
         assertFalse(context.hasMoreOperationsToExecute());
 
@@ -574,7 +593,8 @@ public class TransportShardBulkActionTests extends IndexShardTestCase {
             new NoopMappingUpdatePerformer(),
             (listener, mappingVersion) -> {},
             ASSERTING_DONE_LISTENER,
-            DocumentParsingProvider.EMPTY_INSTANCE
+            DocumentParsingProvider.EMPTY_INSTANCE,
+            threadPool.executor(Names.WRITE)
         );
 
         assertFalse(context.hasMoreOperationsToExecute());
@@ -631,7 +651,8 @@ public class TransportShardBulkActionTests extends IndexShardTestCase {
             new NoopMappingUpdatePerformer(),
             (listener, mappingVersion) -> {},
             ASSERTING_DONE_LISTENER,
-            DocumentParsingProvider.EMPTY_INSTANCE
+            DocumentParsingProvider.EMPTY_INSTANCE,
+            threadPool.executor(Names.WRITE)
         );
         assertFalse(context.hasMoreOperationsToExecute());
 
@@ -712,7 +733,8 @@ public class TransportShardBulkActionTests extends IndexShardTestCase {
                         new NoopMappingUpdatePerformer(),
                         (listener, mappingVersion) -> listener.onResponse(null),
                         ASSERTING_DONE_LISTENER,
-                        documentParsingProvider
+                        documentParsingProvider,
+                        threadPool.executor(Names.WRITE)
                     );
 
                     // For the retries, the expansion change should be reverted
@@ -799,7 +821,8 @@ public class TransportShardBulkActionTests extends IndexShardTestCase {
                     new NoopMappingUpdatePerformer(),
                     (listener, mappingVersion) -> {},
                     ASSERTING_DONE_LISTENER,
-                    documentParsingProvider
+                    documentParsingProvider,
+                    threadPool.executor(Names.WRITE)
                 );
                 assertFalse(context.hasMoreOperationsToExecute());
 
@@ -890,7 +913,8 @@ public class TransportShardBulkActionTests extends IndexShardTestCase {
                     new NoopMappingUpdatePerformer(),
                     (listener, mappingVersion) -> {},
                     ASSERTING_DONE_LISTENER,
-                    documentParsingProvider
+                    documentParsingProvider,
+                    threadPool.executor(Names.WRITE)
                 );
                 assertFalse(context.hasMoreOperationsToExecute());
 
@@ -975,7 +999,8 @@ public class TransportShardBulkActionTests extends IndexShardTestCase {
                     new NoopMappingUpdatePerformer(),
                     (listener, mappingVersion) -> {},
                     ASSERTING_DONE_LISTENER,
-                    documentParsingProvider
+                    documentParsingProvider,
+                    threadPool.executor(Names.WRITE)
                 );
 
                 assertFalse(context.hasMoreOperationsToExecute());
@@ -1052,7 +1077,8 @@ public class TransportShardBulkActionTests extends IndexShardTestCase {
                     new NoopMappingUpdatePerformer(),
                     (listener, mappingVersion) -> {},
                     ASSERTING_DONE_LISTENER,
-                    documentParsingProvider
+                    documentParsingProvider,
+                    threadPool.executor(Names.WRITE)
                 );
 
                 assertFalse(context.hasMoreOperationsToExecute());
@@ -1108,7 +1134,8 @@ public class TransportShardBulkActionTests extends IndexShardTestCase {
             new NoopMappingUpdatePerformer(),
             (listener, mappingVersion) -> listener.onResponse(null),
             ASSERTING_DONE_LISTENER,
-            DocumentParsingProvider.EMPTY_INSTANCE
+            DocumentParsingProvider.EMPTY_INSTANCE,
+            threadPool.executor(Names.WRITE)
         );
         assertFalse(context.hasMoreOperationsToExecute());
 
@@ -1148,7 +1175,8 @@ public class TransportShardBulkActionTests extends IndexShardTestCase {
             new NoopMappingUpdatePerformer(),
             (listener, mappingVersion) -> {},
             ASSERTING_DONE_LISTENER,
-            DocumentParsingProvider.EMPTY_INSTANCE
+            DocumentParsingProvider.EMPTY_INSTANCE,
+            threadPool.executor(Names.WRITE)
         );
         assertFalse(context.hasMoreOperationsToExecute());
 
@@ -1188,7 +1216,8 @@ public class TransportShardBulkActionTests extends IndexShardTestCase {
                     new NoopMappingUpdatePerformer(),
                     (listener, mappingVersion) -> {},
                     ASSERTING_DONE_LISTENER,
-                    DocumentParsingProvider.EMPTY_INSTANCE
+                    DocumentParsingProvider.EMPTY_INSTANCE,
+                    threadPool.executor(Names.WRITE)
                 );
             }
 
@@ -1288,7 +1317,8 @@ public class TransportShardBulkActionTests extends IndexShardTestCase {
                     new NoopMappingUpdatePerformer(),
                     (listener, mappingVersion) -> {},
                     ASSERTING_DONE_LISTENER,
-                    DocumentParsingProvider.EMPTY_INSTANCE
+                    DocumentParsingProvider.EMPTY_INSTANCE,
+                    threadPool.executor(Names.WRITE)
                 );
             }
             // Assert that documents were indexed
@@ -1330,7 +1360,7 @@ public class TransportShardBulkActionTests extends IndexShardTestCase {
 
         Exception err = new VersionConflictEngineException(shardId, "id", "I'm conflicted <(;_;)>");
         Engine.IndexResult conflictedResult = new Engine.IndexResult(err, 0, "id");
-        Engine.IndexResult mappingUpdate = new Engine.IndexResult(Mapping.emptyCompressed(), "id");
+        Engine.IndexResult mappingUpdate = new Engine.IndexResult(DynamicMappingUpdate.INITIAL, "id");
         Translog.Location resultLocation = new Translog.Location(42, 42, 42);
         Engine.IndexResult success = new FakeIndexResult(1, 1, 13, true, resultLocation, "id");
 
@@ -1744,7 +1774,7 @@ public class TransportShardBulkActionTests extends IndexShardTestCase {
             items[1] = new BulkItemRequest(1, writeRequest2);
             BulkShardRequest bulkShardRequest = new BulkShardRequest(shardId, SplitShardCountSummary.IRRELEVANT, RefreshPolicy.NONE, items);
 
-            Engine.IndexResult mappingUpdate = new Engine.IndexResult(Mapping.emptyCompressed(), "id");
+            Engine.IndexResult mappingUpdate = new Engine.IndexResult(DynamicMappingUpdate.INITIAL, "id");
             Translog.Location resultLocation1 = new Translog.Location(42, 36, 36);
             Translog.Location resultLocation2 = new Translog.Location(42, 42, 42);
             Engine.IndexResult success1 = new FakeIndexResult(1, 1, 10, true, resultLocation1, "id");
@@ -1871,10 +1901,10 @@ public class TransportShardBulkActionTests extends IndexShardTestCase {
     }
 
     public void testNoopMappingUpdateInfiniteLoopPrevention() throws Exception {
-        Engine.IndexResult mappingUpdate = new Engine.IndexResult(Mapping.emptyCompressed(), "id");
+        Engine.IndexResult mappingUpdate = new Engine.IndexResult(DynamicMappingUpdate.INITIAL, "id");
 
         MapperService mapperService = mock(MapperService.class);
-        when(mapperService.isNoOpUpdate(any())).thenReturn(true);
+        stubMappings(mapperService, MappingLookup.fromMapping(Mapping.EMPTY, IndexMode.STANDARD));
 
         IndexShard shard = mockShard(null, mapperService);
         when(shard.applyIndexOperationOnPrimary(anyLong(), any(), any(), anyLong(), anyLong(), anyLong(), anyBoolean())).thenReturn(
@@ -1918,15 +1948,18 @@ public class TransportShardBulkActionTests extends IndexShardTestCase {
     }
 
     public void testNoopMappingUpdateSuccessOnRetry() throws Exception {
-        Engine.IndexResult mappingUpdate = new Engine.IndexResult(Mapping.emptyCompressed(), "id");
+        Engine.IndexResult mappingUpdate = new Engine.IndexResult(DynamicMappingUpdate.INITIAL, "id");
         Translog.Location resultLocation = new Translog.Location(42, 42, 42);
         Engine.IndexResult successfulResult = new FakeIndexResult(1, 1, 10, true, resultLocation, "id");
 
         MapperService mapperService = mock(MapperService.class);
-        when(mapperService.isNoOpUpdate(any())).thenReturn(true);
-        // on the second invocation, the mapping version is incremented
-        // so that the second mapping update attempt doesn't trigger the infinite loop prevention
-        when(mapperService.mappingVersion()).thenReturn(0L, 0L, 1L);
+        // on the second invocation, the mappings have changed again, with the mapping version still unchanged because it is published
+        // after the mappings, so that the second mapping update attempt doesn't trigger the infinite loop prevention
+        stubMappings(
+            mapperService,
+            MappingLookup.fromMapping(Mapping.EMPTY, IndexMode.STANDARD),
+            MappingLookup.fromMapping(Mapping.EMPTY, IndexMode.STANDARD)
+        );
 
         IndexShard shard = mockShard(null, mapperService);
         when(shard.applyIndexOperationOnPrimary(anyLong(), any(), any(), anyLong(), anyLong(), anyLong(), anyBoolean())).thenReturn(
@@ -1934,7 +1967,7 @@ public class TransportShardBulkActionTests extends IndexShardTestCase {
             // the mapping update will be a noop and the operation is retired without contacting the master
             mappingUpdate,
             // the second invocation also returns a mapping update result
-            // this doesn't trigger the infinite loop detection because MapperService#mappingVersion returns a different mapping version
+            // this doesn't trigger the infinite loop detection because MapperService#mappingLookup returns different mappings
             mappingUpdate,
             // on the third attempt, return a successful result, indicating that no mapping update needs to be executed
             successfulResult
@@ -1972,7 +2005,347 @@ public class TransportShardBulkActionTests extends IndexShardTestCase {
         );
 
         latch.await();
-        verify(mapperService, times(2)).isNoOpUpdate(any());
+        verify(mapperService, Mockito.atLeast(2)).documentMapper();
+    }
+
+    /**
+     * When the mappings changed for an unrelated reason while the document was parsed, the document is parsed again, and the update
+     * that it still needs is the one that is sent to the master.
+     */
+    public void testStaleMappingUpdateIsRecomputedAndSentToTheMasterIfStillNeeded() throws Exception {
+        MappingLookup afterUnrelatedChange = MappingLookup.fromMapping(Mapping.EMPTY, IndexMode.STANDARD);
+        CompressedXContent stillNeeded = new CompressedXContent("""
+            {"_doc":{"properties":{"field":{"type":"keyword"}}}}
+            """);
+        Engine.IndexResult staleUpdate = new Engine.IndexResult(DynamicMappingUpdate.INITIAL, "id");
+        Engine.IndexResult recomputedUpdate = new Engine.IndexResult(
+            new DynamicMappingUpdate(stillNeeded, afterUnrelatedChange.cacheKey()),
+            "id"
+        );
+        Engine.IndexResult successfulResult = new FakeIndexResult(1, 1, 10, true, new Translog.Location(42, 42, 42), "id");
+
+        MapperService mapperService = mock(MapperService.class);
+        stubMappings(mapperService, afterUnrelatedChange);
+
+        IndexShard shard = mockShard(null, mapperService);
+        when(shard.applyIndexOperationOnPrimary(anyLong(), any(), any(), anyLong(), anyLong(), anyLong(), anyBoolean())).thenReturn(
+            // parsed against mappings that have been replaced since: stale, so the document is parsed again without the master
+            staleUpdate,
+            // parsed against the current mappings, so the update is still needed
+            recomputedUpdate,
+            // parsed again once the master has applied the update
+            successfulResult
+        );
+        when(shard.routingEntry()).thenReturn(newShardRouting(ShardRouting.Role.DEFAULT));
+
+        UpdateHelper updateHelper = mock(UpdateHelper.class);
+        when(updateHelper.prepare(any(), eq(shard), any(), any(), any(), anyBoolean())).thenReturn(
+            new UpdateHelper.Result(
+                new IndexRequest("index").id("id").source(Requests.INDEX_CONTENT_TYPE, "field", "value"),
+                randomBoolean() ? DocWriteResponse.Result.CREATED : DocWriteResponse.Result.UPDATED,
+                Collections.singletonMap("field", "value"),
+                Requests.INDEX_CONTENT_TYPE
+            )
+        );
+
+        BulkItemRequest[] items = new BulkItemRequest[] {
+            new BulkItemRequest(0, new UpdateRequest("index", "id").doc(Requests.INDEX_CONTENT_TYPE, "field", "value")) };
+        BulkShardRequest bulkShardRequest = new BulkShardRequest(shardId, SplitShardCountSummary.IRRELEVANT, RefreshPolicy.NONE, items);
+
+        List<CompressedXContent> sentToMaster = new ArrayList<>();
+        final CountDownLatch latch = new CountDownLatch(1);
+        TransportShardBulkAction.performOnPrimary(
+            bulkShardRequest,
+            shard,
+            updateHelper,
+            threadPool::absoluteTimeInMillis,
+            (update, shardId, listener) -> {
+                sentToMaster.add(update);
+                listener.onResponse(null);
+            },
+            (listener, mappingVersion) -> listener.onResponse(null),
+            new LatchedActionListener<>(ActionTestUtils.assertNoFailureListener(result -> {
+                BulkItemResponse primaryResponse = result.replicaRequest().items()[0].getPrimaryResponse();
+                assertFalse(primaryResponse.isFailed());
+            }), latch),
+            threadPool.executor(Names.WRITE)
+        );
+
+        latch.await();
+        assertThat(sentToMaster, contains(stillNeeded));
+    }
+
+    private static final CompressedXContent NEEDED_UPDATE = compressed("""
+        {"_doc":{"properties":{"field":{"type":"keyword"}}}}
+        """);
+
+    /**
+     * Makes the mapper service return the mappings in the order given, and the last ones from then on.
+     * The mapper and the lookup are stubbed together because the code under test reads the mapper and
+     * derives the lookup from it.
+     */
+    private static void stubMappings(MapperService mapperService, MappingLookup... lookups) {
+        final DocumentMapper[] mappers = Arrays.stream(lookups).map(lookup -> {
+            final DocumentMapper mapper = mock(DocumentMapper.class);
+            when(mapper.mappers()).thenReturn(lookup);
+            return mapper;
+        }).toArray(DocumentMapper[]::new);
+        when(mapperService.documentMapper()).thenReturn(mappers[0], Arrays.copyOfRange(mappers, 1, mappers.length));
+        when(mapperService.mappingLookup()).thenReturn(lookups[0], Arrays.copyOfRange(lookups, 1, lookups.length));
+    }
+
+    private static CompressedXContent compressed(String source) {
+        try {
+            return new CompressedXContent(source);
+        } catch (IOException e) {
+            throw new AssertionError(e);
+        }
+    }
+
+    /**
+     * Executes an item whose document needs a dynamic mapping update, against mappings that the update was made from, and returns the
+     * response of the item. The shard returns the results in order, the last one being returned from then on.
+     */
+    private BulkItemResponse performItemNeedingMappingUpdate(
+        MapperService mapperService,
+        MappingUpdatePerformer mappingUpdater,
+        Engine.IndexResult... results
+    ) throws Exception {
+        return performItemNeedingMappingUpdate(
+            mapperService,
+            mappingUpdater,
+            (listener, mappingVersion) -> listener.onResponse(null),
+            results
+        );
+    }
+
+    private BulkItemResponse performItemNeedingMappingUpdate(
+        MapperService mapperService,
+        MappingUpdatePerformer mappingUpdater,
+        ObjLongConsumer<ActionListener<Void>> waitForMappingUpdate,
+        Engine.IndexResult... results
+    ) throws Exception {
+        IndexShard shard = mockShard(null, mapperService);
+        when(shard.applyIndexOperationOnPrimary(anyLong(), any(), any(), anyLong(), anyLong(), anyLong(), anyBoolean())).thenReturn(
+            results[0],
+            Arrays.copyOfRange(results, 1, results.length)
+        );
+        when(shard.routingEntry()).thenReturn(newShardRouting(ShardRouting.Role.DEFAULT));
+
+        UpdateHelper updateHelper = mock(UpdateHelper.class);
+        when(updateHelper.prepare(any(), eq(shard), any(), any(), any(), anyBoolean())).thenReturn(
+            new UpdateHelper.Result(
+                new IndexRequest("index").id("id").source(Requests.INDEX_CONTENT_TYPE, "field", "value"),
+                randomBoolean() ? DocWriteResponse.Result.CREATED : DocWriteResponse.Result.UPDATED,
+                Collections.singletonMap("field", "value"),
+                Requests.INDEX_CONTENT_TYPE
+            )
+        );
+
+        BulkItemRequest[] items = new BulkItemRequest[] {
+            new BulkItemRequest(0, new UpdateRequest("index", "id").doc(Requests.INDEX_CONTENT_TYPE, "field", "value")) };
+        BulkShardRequest bulkShardRequest = new BulkShardRequest(shardId, SplitShardCountSummary.IRRELEVANT, RefreshPolicy.NONE, items);
+
+        final BulkItemResponse[] response = new BulkItemResponse[1];
+        final CountDownLatch latch = new CountDownLatch(1);
+        TransportShardBulkAction.performOnPrimary(
+            bulkShardRequest,
+            shard,
+            updateHelper,
+            threadPool::absoluteTimeInMillis,
+            mappingUpdater,
+            waitForMappingUpdate,
+            new LatchedActionListener<>(
+                ActionTestUtils.assertNoFailureListener(result -> response[0] = result.replicaRequest().items()[0].getPrimaryResponse()),
+                latch
+            ),
+            threadPool.executor(Names.WRITE)
+        );
+        latch.await();
+        return response[0];
+    }
+
+    private static Engine.IndexResult neededUpdateAgainst(MappingLookup mappings) {
+        return new Engine.IndexResult(new DynamicMappingUpdate(NEEDED_UPDATE, mappings.cacheKey()), "id");
+    }
+
+    private static Engine.IndexResult successfulIndexResult() {
+        return new FakeIndexResult(1, 1, 10, true, new Translog.Location(42, 42, 42), "id");
+    }
+
+    public void testUpdateThatFailsStrictValidationFailsTheItemWithoutContactingTheMaster() throws Exception {
+        MappingLookup mappings = MappingLookup.fromMapping(Mapping.EMPTY, IndexMode.STANDARD);
+        MapperService mapperService = mock(MapperService.class);
+        stubMappings(mapperService, mappings);
+        when(mapperService.validateDynamicMappingUpdate(any(DocumentMapper.class), eq(NEEDED_UPDATE))).thenThrow(
+            new MapperParsingException("rejected by the primary")
+        );
+
+        BulkItemResponse response = performItemNeedingMappingUpdate(
+            mapperService,
+            (update, shardId, listener) -> fail("the master should not be contacted for an update that fails validation"),
+            neededUpdateAgainst(mappings)
+        );
+
+        assertTrue(response.isFailed());
+        assertThat(response.getFailure().getCause(), instanceOf(MapperParsingException.class));
+        verify(mapperService, never()).onDynamicMappingUpdateRejected();
+    }
+
+    public void testUpdateThatStrictValidationFindsToChangeNothingIsRetriedWithoutContactingTheMaster() throws Exception {
+        MappingLookup mappings = MappingLookup.fromMapping(Mapping.EMPTY, IndexMode.STANDARD);
+        MapperService mapperService = mock(MapperService.class);
+        stubMappings(mapperService, mappings);
+        when(mapperService.validateDynamicMappingUpdate(any(DocumentMapper.class), eq(NEEDED_UPDATE))).thenReturn(true);
+
+        BulkItemResponse response = performItemNeedingMappingUpdate(
+            mapperService,
+            (update, shardId, listener) -> fail("the master should not be contacted for an update that changes nothing"),
+            neededUpdateAgainst(mappings),
+            successfulIndexResult()
+        );
+
+        assertFalse(response.isFailed());
+    }
+
+    /**
+     * Every decision about an item is made from one snapshot of the mappings. When the mappings are newer than the ones that the item
+     * was retried against, strict validation finds that the update changes nothing against the newer mappings, and the retry is for
+     * those, so it must not look like a repeat of the last one.
+     */
+    public void testStrictValidationAgainstNewerMappingsThanTheLastRetryIsNotARepeatedRetry() throws Exception {
+        MappingLookup retriedAgainst = MappingLookup.fromMapping(Mapping.EMPTY, IndexMode.STANDARD);
+        MappingLookup newer = MappingLookup.fromMapping(Mapping.EMPTY, IndexMode.STANDARD);
+        MapperService mapperService = mock(MapperService.class);
+        // each attempt takes a snapshot of the mappings, the second after they have changed
+        stubMappings(mapperService, retriedAgainst, newer);
+        when(mapperService.validateDynamicMappingUpdate(any(DocumentMapper.class), eq(NEEDED_UPDATE))).thenReturn(true);
+
+        BulkItemResponse response = performItemNeedingMappingUpdate(
+            mapperService,
+            (update, shardId, listener) -> fail("the master should not be contacted for an update that changes nothing"),
+            neededUpdateAgainst(retriedAgainst),
+            neededUpdateAgainst(newer),
+            successfulIndexResult()
+        );
+
+        assertFalse(response.isFailed());
+    }
+
+    public void testMasterRejectingAnUpdateSwitchesOnStrictValidation() throws Exception {
+        MappingLookup mappings = MappingLookup.fromMapping(Mapping.EMPTY, IndexMode.STANDARD);
+        MapperService mapperService = mock(MapperService.class);
+        stubMappings(mapperService, mappings);
+        Exception rejection = randomFrom(new IllegalArgumentException("conflict"), new MapperParsingException("invalid"));
+
+        BulkItemResponse response = performItemNeedingMappingUpdate(
+            mapperService,
+            (update, shardId, listener) -> listener.onFailure(rejection),
+            neededUpdateAgainst(mappings)
+        );
+
+        assertTrue(response.isFailed());
+        verify(mapperService).onDynamicMappingUpdateRejected();
+        verify(mapperService, never()).onDynamicMappingUpdateAccepted();
+    }
+
+    public void testFailureToReachTheMasterDoesNotSwitchOnStrictValidation() throws Exception {
+        MappingLookup mappings = MappingLookup.fromMapping(Mapping.EMPTY, IndexMode.STANDARD);
+        MapperService mapperService = mock(MapperService.class);
+        stubMappings(mapperService, mappings);
+
+        BulkItemResponse response = performItemNeedingMappingUpdate(
+            mapperService,
+            (update, shardId, listener) -> listener.onFailure(new ElasticsearchException("no master")),
+            neededUpdateAgainst(mappings)
+        );
+
+        assertTrue(response.isFailed());
+        verify(mapperService, never()).onDynamicMappingUpdateRejected();
+    }
+
+    public void testTimeoutWaitingForAnAcceptedUpdateIsLoggedWithTheUpdate() throws Exception {
+        MappingLookup mappings = MappingLookup.fromMapping(Mapping.EMPTY, IndexMode.STANDARD);
+        MapperService mapperService = mock(MapperService.class);
+        stubMappings(mapperService, mappings);
+
+        try (var mockLog = MockLog.capture(TransportShardBulkAction.class)) {
+            mockLog.addExpectation(
+                new MockLog.SeenEventExpectation(
+                    "timeout",
+                    TransportShardBulkAction.class.getCanonicalName(),
+                    Level.WARN,
+                    "timed out waiting for the mapping version to change after the master accepted a dynamic mapping update"
+                )
+            );
+            mockLog.addExpectation(
+                new MockLog.SeenEventExpectation(
+                    "update",
+                    TransportShardBulkAction.class.getCanonicalName(),
+                    Level.WARN,
+                    "\"field\":{\"type\":\"keyword\"}"
+                )
+            );
+
+            BulkItemResponse response = performItemNeedingMappingUpdate(
+                mapperService,
+                (update, shardId, listener) -> listener.onResponse(null),
+                (listener, mappingVersion) -> listener.onFailure(new TransportShardBulkAction.MappingUpdateTimeoutException()),
+                neededUpdateAgainst(mappings)
+            );
+
+            assertTrue(response.isFailed());
+            // the marker stays inside the primary: the item fails with a plain MapperException, which is what is sent on
+            assertSame(MapperException.class, response.getFailure().getCause().getClass());
+            mockLog.assertAllExpectationsMatched();
+        }
+    }
+
+    public void testOtherFailuresWaitingForAnAcceptedUpdateAreNotLogged() throws Exception {
+        MappingLookup mappings = MappingLookup.fromMapping(Mapping.EMPTY, IndexMode.STANDARD);
+        MapperService mapperService = mock(MapperService.class);
+        stubMappings(mapperService, mappings);
+
+        try (var mockLog = MockLog.capture(TransportShardBulkAction.class)) {
+            mockLog.addExpectation(
+                new MockLog.UnseenEventExpectation(
+                    "no timeout",
+                    TransportShardBulkAction.class.getCanonicalName(),
+                    Level.WARN,
+                    "timed out waiting for the mapping version to change"
+                )
+            );
+
+            BulkItemResponse response = performItemNeedingMappingUpdate(
+                mapperService,
+                (update, shardId, listener) -> listener.onResponse(null),
+                // a MapperException that is not the timeout does not count as one
+                (listener, mappingVersion) -> listener.onFailure(
+                    randomBoolean() ? new MapperException("not a timeout") : new ElasticsearchException("node closing")
+                ),
+                neededUpdateAgainst(mappings)
+            );
+
+            assertTrue(response.isFailed());
+            mockLog.assertAllExpectationsMatched();
+        }
+    }
+
+    public void testMasterAcceptingAnUpdateSwitchesOffStrictValidation() throws Exception {
+        MappingLookup mappings = MappingLookup.fromMapping(Mapping.EMPTY, IndexMode.STANDARD);
+        MapperService mapperService = mock(MapperService.class);
+        stubMappings(mapperService, mappings);
+
+        BulkItemResponse response = performItemNeedingMappingUpdate(
+            mapperService,
+            (update, shardId, listener) -> listener.onResponse(null),
+            neededUpdateAgainst(mappings),
+            successfulIndexResult()
+        );
+
+        assertFalse(response.isFailed());
+        verify(mapperService).onDynamicMappingUpdateAccepted();
+        verify(mapperService, never()).onDynamicMappingUpdateRejected();
     }
 
     private IndexShard mockShard(IndexSettings indexSettings, MapperService mapperService) {
@@ -2079,7 +2452,8 @@ public class TransportShardBulkActionTests extends IndexShardTestCase {
             new NoopMappingUpdatePerformer(),
             (listener, mappingVersion) -> {},
             ASSERTING_DONE_LISTENER,
-            DocumentParsingProvider.EMPTY_INSTANCE
+            DocumentParsingProvider.EMPTY_INSTANCE,
+            threadPool.executor(Names.WRITE)
         );
         assertFalse(context.hasMoreOperationsToExecute());
 

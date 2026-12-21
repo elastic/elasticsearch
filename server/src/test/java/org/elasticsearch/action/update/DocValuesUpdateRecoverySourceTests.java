@@ -31,6 +31,7 @@ import org.elasticsearch.index.shard.IndexShard;
 import org.elasticsearch.index.shard.IndexShardTestCase;
 import org.elasticsearch.index.shard.ShardId;
 import org.elasticsearch.index.translog.Translog;
+import org.elasticsearch.indices.recovery.RecoverySettings;
 import org.elasticsearch.xcontent.XContentParserConfiguration;
 import org.elasticsearch.xcontent.XContentType;
 
@@ -378,7 +379,16 @@ public class DocValuesUpdateRecoverySourceTests extends IndexShardTestCase {
     /** Reads the operation at {@code seqNo} back from the operation history, exactly as peer recovery and CCR do, returning its source. */
     private static Map<String, Object> reconstructSource(IndexShard shard, long seqNo) throws IOException {
         try (
-            Translog.Snapshot snapshot = shard.newChangesSnapshot("test", seqNo, seqNo, true, true, false, ByteSizeValue.ofMb(1).getBytes())
+            Translog.Snapshot snapshot = shard.newChangesSnapshot(
+                "test",
+                seqNo,
+                seqNo,
+                true,
+                true,
+                false,
+                ByteSizeValue.ofMb(1).getBytes(),
+                RecoverySettings.DEFAULT_MAX_PRELOADED_SOURCE_SIZE.getBytes()
+            )
         ) {
             final Translog.Operation op = snapshot.next();
             assertThat(op, notNullValue());

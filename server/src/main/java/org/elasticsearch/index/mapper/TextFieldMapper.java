@@ -1177,7 +1177,7 @@ public final class TextFieldMapper extends FieldMapper {
             }
             failIfNotIndexedNorDocValuesFallback(context);
             if (usesBinaryDocValues) {
-                return binaryQueries().prefix(name(), value, caseInsensitive);
+                return chargePrefixQuery(binaryQueries().prefix(name(), value, caseInsensitive), context);
             }
             if (caseInsensitive == false) {
                 return new PrefixQuery(new Term(name(), value), MultiTermQuery.DOC_VALUES_REWRITE);

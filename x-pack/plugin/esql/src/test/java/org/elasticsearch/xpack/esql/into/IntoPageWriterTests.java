@@ -336,12 +336,32 @@ public class IntoPageWriterTests extends ComputeTestCase {
         assertFalse(driverContext.hasPendingAsyncActions());
     }
 
-    public void testStopAfterTheLastPageCutsNothing() {
+    /**
+     * A write that took its last page is not done while its bulks are in flight: a stop then still cuts it, so that the query waits
+     * for the statistics of those bulks and does not answer without them.
+     */
+    public void testStopAfterTheLastPageCutsAWriteThatHasNotSettled() {
         writer.consume(page("h1"));
         writer.finish();
-        assertFalse("the write is winding down on its own", driverContext.runStopHooks());
+        assertThat(client.bulks, hasSize(1));
+
+        assertTrue("the bulk has not settled", driverContext.runStopHooks());
+        assertFalse("nothing is left to cut", driverContext.runStopHooks());
+        assertFalse("the bulk in flight still settles", writer.isFinished());
         client.answer(CREATED);
         assertTrue(writer.isFinished());
+        assertThat(sink.failure(), nullValue());
+        assertThat(writer.stats(), equalTo(noFailures(1, 1)));
+        assertThat(driverContext.breaker().getUsed(), equalTo(0L));
+        assertFalse(driverContext.hasPendingAsyncActions());
+    }
+
+    public void testStopAfterTheBulksSettledCutsNothing() {
+        writer.consume(page("h1"));
+        writer.finish();
+        client.answer(CREATED);
+        assertTrue(writer.isFinished());
+        assertFalse("the write is done", driverContext.runStopHooks());
         assertThat(writer.stats(), equalTo(noFailures(1, 1)));
     }
 

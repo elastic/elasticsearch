@@ -20,9 +20,10 @@ import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.io.stream.PlanStreamInput;
 
 import java.io.IOException;
-import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
+
+import static org.elasticsearch.xpack.esql.expression.NamedExpressions.mergeOutputAttributes;
 
 public class LookupJoinExec extends BinaryExec implements EstimatesRowSize {
     public static final NamedWriteableRegistry.Entry ENTRY = new NamedWriteableRegistry.Entry(
@@ -109,11 +110,7 @@ public class LookupJoinExec extends BinaryExec implements EstimatesRowSize {
     public List<Attribute> output() {
         List<Attribute> output = lazyOutput;
         if (output == null) {
-            // Fill a local and publish it once: this field is shared by every thread that holds the plan.
-            output = new ArrayList<>(left().output());
-            var addedFieldsNames = addedFields.stream().map(Attribute::name).toList();
-            output.removeIf(a -> addedFieldsNames.contains(a.name()));
-            output.addAll(addedFields);
+            output = mergeOutputAttributes(addedFields, left().output());
             lazyOutput = output;
         }
         return output;

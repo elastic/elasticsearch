@@ -1,0 +1,5 @@
+area: ES|QL
+issues: []
+pr: 170848
+summary: Page all safe range-aware LIMIT listings
+type: enhancement

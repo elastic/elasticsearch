@@ -14,6 +14,7 @@ import org.apache.parquet.hadoop.metadata.BlockMetaData;
 import org.apache.parquet.hadoop.metadata.ColumnChunkMetaData;
 import org.apache.parquet.hadoop.metadata.ColumnPath;
 import org.apache.parquet.hadoop.metadata.FileMetaData;
+import org.apache.parquet.hadoop.metadata.ParquetMetadata;
 import org.apache.parquet.internal.column.columnindex.ColumnIndex;
 import org.apache.parquet.internal.column.columnindex.OffsetIndex;
 import org.apache.parquet.internal.hadoop.metadata.IndexReference;
@@ -30,10 +31,12 @@ import org.elasticsearch.core.Releasable;
 import org.elasticsearch.core.Releasables;
 import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
+import org.elasticsearch.tasks.TaskCancelledException;
 import org.elasticsearch.xpack.esql.datasource.parquet.CoalescedRangeReader.ByteRange;
 import org.elasticsearch.xpack.esql.datasource.parquet.ParquetBloomProbe.ProbeResult;
 import org.elasticsearch.xpack.esql.datasource.parquet.ParquetBloomProbe.SpeculativeLayout;
 import org.elasticsearch.xpack.esql.datasources.InlineCompletionDrain;
+import org.elasticsearch.xpack.esql.datasources.StorageRetryCancellation;
 import org.elasticsearch.xpack.esql.datasources.cache.FooterByteCache;
 import org.elasticsearch.xpack.esql.datasources.spi.HeapFootprint;
 import org.elasticsearch.xpack.esql.datasources.spi.QueryAdmission;
@@ -145,6 +148,267 @@ final class PreloadedRowGroupMetadata implements Releasable {
 
     static PreloadedRowGroupMetadata empty() {
         return new PreloadedRowGroupMetadata(Map.of(), Map.of(), EMPTY_SCHEMA);
+    }
+
+    /**
+     * Maximum aggregate heap footprint allowed for a single deferred {@link OffsetIndex} preload
+     * batch. Larger requests fail open to whole-chunk extraction rather than retaining unbounded
+     * metadata buffers.
+     */
+    static final long MAX_DEFERRED_OFFSET_INDEX_PRELOAD_BYTES = 16L * 1024 * 1024;
+
+    /**
+     * Validates a footer {@link IndexReference} for an {@link OffsetIndex} before constructing a
+     * {@link ByteRange}, rejecting negative offsets, non-positive lengths, overflow, and ranges
+     * extending past {@code fileLength} (when positive).
+     */
+    static boolean isValidOffsetIndexReference(@Nullable IndexReference oiRef, long fileLength) {
+        if (oiRef == null) {
+            return false;
+        }
+        long offset = oiRef.getOffset();
+        int length = oiRef.getLength();
+        if (offset < 0 || length <= 0 || Long.MAX_VALUE - offset < length) {
+            return false;
+        }
+        return fileLength <= 0 || offset + length <= fileLength;
+    }
+
+    /**
+     * Validates a parsed {@link OffsetIndex} against its row group and column chunk bounds:
+     * non-empty page list, starts at row 0, strictly increasing {@code firstRowIndex} values
+     * below {@code rowGroupRowCount}, page 0 aligned with {@code col.getFirstDataPageOffset()},
+     * and positive non-overlapping page offsets/compressed sizes contained within the column
+     * chunk (and file length when positive) with the final page ending at the column chunk end.
+     */
+    static boolean isValidOffsetIndex(@Nullable OffsetIndex oi, ColumnChunkMetaData col, long rowGroupRowCount, long fileLength) {
+        if (oi == null || OptimizedParquetColumnIterator.isValidOffsetIndex(oi, rowGroupRowCount) == false) {
+            return false;
+        }
+        long chunkStart = col.getStartingPos();
+        long chunkSize = col.getTotalSize();
+        long chunkEnd = chunkSize > 0 ? chunkStart + chunkSize : -1L;
+        long firstDataPageOffset = col.getFirstDataPageOffset();
+        if (chunkStart < 0 || chunkSize <= 0 || chunkEnd < chunkStart || firstDataPageOffset <= 0) {
+            return false;
+        }
+        if (fileLength > 0 && chunkEnd > fileLength) {
+            return false;
+        }
+        if (oi.getOffset(0) != firstDataPageOffset) {
+            return false;
+        }
+        long prevEnd = firstDataPageOffset;
+        int pageCount = oi.getPageCount();
+        for (int p = 0; p < pageCount; p++) {
+            long offset = oi.getOffset(p);
+            long size = oi.getCompressedPageSize(p);
+            if (offset < 0 || size <= 0) {
+                return false;
+            }
+            long pageEnd = offset + size;
+            if (pageEnd < offset || offset < prevEnd || pageEnd > chunkEnd) {
+                return false;
+            }
+            prevEnd = pageEnd;
+        }
+        return prevEnd == chunkEnd;
+    }
+
+    /**
+     * Loads {@link OffsetIndex} entries for {@code visitedRowGroups} × {@code flatProjectedColumns}
+     * in one waste-bounded coalesced read for deferred page-filtered extraction. Returns
+     * {@code null} immediately (zero GETs) when no matching column advertises an offset index, when
+     * the merged preload exceeds admission bounds, or when a non-cancellation read failure occurs
+     * so callers fail open to whole-chunk prefetch. Invalid footer references and parsed indexes
+     * failing row-coverage, first-page alignment, or byte-bounds validation are dropped per column.
+     * The raw fetched buffers are released before this method returns; only the validated
+     * {@link OffsetIndex} objects are retained.
+     */
+    @Nullable
+    static PreloadedRowGroupMetadata preloadOffsetIndexes(
+        ParquetMetadata footer,
+        Set<Integer> visitedRowGroups,
+        Set<String> flatProjectedColumns,
+        @Nullable StorageObject storageObject,
+        CircuitBreaker breaker,
+        @Nullable ParquetIoWatermark ioWatermark,
+        @Nullable FooterByteCache footerBytes
+    ) {
+        if (storageObject == null || visitedRowGroups.isEmpty() || flatProjectedColumns.isEmpty()) {
+            return null;
+        }
+        List<BlockMetaData> rowGroups = footer.getBlocks();
+        record CandidateRef(int rowGroupIdx, ColumnChunkMetaData col, IndexReference ref) {}
+        List<CandidateRef> candidates = new ArrayList<>();
+        for (int rgIdx : visitedRowGroups) {
+            if (rgIdx < 0 || rgIdx >= rowGroups.size()) {
+                continue;
+            }
+            for (ColumnChunkMetaData col : rowGroups.get(rgIdx).getColumns()) {
+                String path = col.getPath().toDotString();
+                if (flatProjectedColumns.contains(path) == false) {
+                    continue;
+                }
+                IndexReference oiRef = col.getOffsetIndexReference();
+                if (isValidOffsetIndexReference(oiRef, -1L)) {
+                    candidates.add(new CandidateRef(rgIdx, col, oiRef));
+                } else if (oiRef != null) {
+                    logger.debug(
+                        "Dropping invalid [OFFSET_INDEX] reference for [{}] in row group [{}]: offset={}, length={}",
+                        col.getPath(),
+                        rgIdx,
+                        oiRef.getOffset(),
+                        oiRef.getLength()
+                    );
+                }
+            }
+        }
+        if (candidates.isEmpty()) {
+            return null;
+        }
+        if (StorageRetryCancellation.isCancelled()) {
+            throw new TaskCancelledException(StorageRetryCancellation.CANCELLED_MESSAGE);
+        }
+        long fileLength = -1L;
+        try {
+            fileLength = storageObject.length();
+        } catch (IOException e) {
+            logger.debug("Unable to read length for OffsetIndex bounds check: {}", e.getMessage());
+        }
+        if (StorageRetryCancellation.isCancelled()) {
+            throw new TaskCancelledException(StorageRetryCancellation.CANCELLED_MESSAGE);
+        }
+        List<ByteRange> ranges = new ArrayList<>(candidates.size());
+        List<RangeMeta> rangeMetas = new ArrayList<>(candidates.size());
+        for (CandidateRef candidate : candidates) {
+            if (isValidOffsetIndexReference(candidate.ref(), fileLength)) {
+                addRange(
+                    ranges,
+                    rangeMetas,
+                    candidate.ref().getOffset(),
+                    candidate.ref().getLength(),
+                    candidate.rowGroupIdx(),
+                    candidate.col(),
+                    RangeKind.OFFSET_INDEX
+                );
+            } else {
+                logger.debug(
+                    "Dropping out-of-bounds [OFFSET_INDEX] reference for [{}] in row group [{}]: offset={}, length={}, fileLength={}",
+                    candidate.col().getPath(),
+                    candidate.rowGroupIdx(),
+                    candidate.ref().getOffset(),
+                    candidate.ref().getLength(),
+                    fileLength
+                );
+            }
+        }
+        if (ranges.isEmpty()) {
+            return null;
+        }
+        List<CoalescedRangeReader.MergedRange> merged = CoalescedRangeReader.mergeRanges(
+            ranges,
+            CoalescedRangeReader.DEFAULT_MAX_COALESCE_GAP,
+            true
+        );
+        long mergedBytes = 0L;
+        for (CoalescedRangeReader.MergedRange mr : merged) {
+            long bytes = HeapFootprint.byteArrayBytes(mr.length());
+            if (bytes < 0L || Long.MAX_VALUE - mergedBytes < bytes) {
+                return null;
+            }
+            mergedBytes += bytes;
+        }
+        long maxPreloadBytes = ioWatermark != null
+            ? Math.min(MAX_DEFERRED_OFFSET_INDEX_PRELOAD_BYTES, ioWatermark.limit())
+            : MAX_DEFERRED_OFFSET_INDEX_PRELOAD_BYTES;
+        if (mergedBytes > maxPreloadBytes) {
+            logger.debug(
+                "Deferred OffsetIndex preload size [{}] exceeds limit [{}], falling back to whole-chunk extraction",
+                mergedBytes,
+                maxPreloadBytes
+            );
+            return null;
+        }
+        ParquetIoWatermark.AdmitHold hold = null;
+        if (ioWatermark != null) {
+            hold = ioWatermark.tryAdmit(mergedBytes);
+            if (hold == null) {
+                logger.debug("Deferred OffsetIndex preload [{}] bytes denied by IO watermark, falling back", mergedBytes);
+                return null;
+            }
+        }
+        CoalescedRangeReader.CoalescedRangeResult fetched;
+        try {
+            StartedCoalescedRead started = startCoalescedRead(
+                storageObject,
+                ranges,
+                breaker,
+                ioWatermark,
+                footerBytes,
+                /* boundWasteToUseful = */ true,
+                hold
+            );
+            fetched = awaitCoalescedCancellable(started, QueryAdmission.DEFAULT_ACQUIRE_TIMEOUT_MS);
+        } catch (TaskCancelledException | CancellationException e) {
+            if (hold != null) {
+                hold.drop();
+            }
+            throw e;
+        } catch (Exception e) {
+            if (hold != null) {
+                hold.drop();
+            }
+            if (Thread.currentThread().isInterrupted() || StorageRetryCancellation.isCancelled()) {
+                throw e;
+            }
+            if (e instanceof ElasticsearchTimeoutException && InlineCompletionDrain.draining()) {
+                throw e;
+            }
+            logger.debug("Deferred OffsetIndex preload failed, falling back to whole-chunk extraction: {}", e.getMessage());
+            return null;
+        }
+        Map<String, OffsetIndex> offsetIndexes = new HashMap<>();
+        try (Releasable ignored = fetched.release()) {
+            for (RangeMeta meta : rangeMetas) {
+                ByteBuffer buf = fetched.ranges().get(meta.range());
+                if (buf == null) {
+                    continue;
+                }
+                try {
+                    byte[] bytes = toByteArray(buf);
+                    org.apache.parquet.format.OffsetIndex thriftOI = Util.readOffsetIndex(new ByteArrayInputStream(bytes));
+                    if (thriftOI != null) {
+                        OffsetIndex oi = ParquetMetadataConverter.fromParquetOffsetIndex(thriftOI);
+                        long rgRowCount = rowGroups.get(meta.rowGroupIdx()).getRowCount();
+                        if (oi != null && isValidOffsetIndex(oi, meta.col(), rgRowCount, fileLength)) {
+                            offsetIndexes.put(key(meta.rowGroupIdx(), meta.col()), oi);
+                        } else if (oi != null) {
+                            logger.debug(
+                                "Dropping invalid [OFFSET_INDEX] for [{}] in row group [{}]",
+                                meta.col().getPath(),
+                                meta.rowGroupIdx()
+                            );
+                        }
+                    }
+                } catch (Exception e) {
+                    logger.debug(
+                        "Failed to parse [OFFSET_INDEX] for [{}] in row group [{}]: {}",
+                        meta.col().getPath(),
+                        meta.rowGroupIdx(),
+                        e.getMessage()
+                    );
+                }
+            }
+        } finally {
+            if (hold != null) {
+                hold.drop();
+            }
+        }
+        if (offsetIndexes.isEmpty()) {
+            return null;
+        }
+        return new PreloadedRowGroupMetadata(Map.of(), offsetIndexes, footer.getFileMetaData().getSchema());
     }
 
     /**
@@ -1376,6 +1640,48 @@ final class PreloadedRowGroupMetadata implements Releasable {
     private static CoalescedRangeReader.CoalescedRangeResult awaitStartedCoalescedRead(StartedCoalescedRead started, long timeoutMs) {
         try {
             return awaitCoalesced(started.future(), timeoutMs);
+        } catch (Throwable t) {
+            abandonCoalescedRead(started);
+            throw t;
+        }
+    }
+
+    private static CoalescedRangeReader.CoalescedRangeResult awaitCoalescedCancellable(StartedCoalescedRead started, long timeoutMs) {
+        try {
+            if (InlineCompletionDrain.draining()) {
+                throw new ElasticsearchTimeoutException("awaitCoalesced from a grant continuation; the nested ticket is not done yet");
+            }
+            long deadlineNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs);
+            while (true) {
+                if (StorageRetryCancellation.isCancelled()) {
+                    throw new TaskCancelledException(StorageRetryCancellation.CANCELLED_MESSAGE);
+                }
+                long remainingMs = remainingMs(deadlineNanos);
+                long waitMs = remainingMs <= 0L ? 0L : Math.min(50L, remainingMs);
+                try {
+                    return started.future().get(waitMs, TimeUnit.MILLISECONDS);
+                } catch (TimeoutException e) {
+                    if (remainingMs <= 0L) {
+                        throw new ElasticsearchTimeoutException(
+                            "timed out after [{}]ms waiting for coalesced parquet metadata",
+                            e,
+                            timeoutMs
+                        );
+                    }
+                    // loop to re-check ambient cancellation and overall deadline
+                } catch (CancellationException e) {
+                    throw new TaskCancelledException(StorageRetryCancellation.CANCELLED_MESSAGE);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw new TaskCancelledException(StorageRetryCancellation.CANCELLED_MESSAGE);
+                } catch (ExecutionException e) {
+                    Throwable cause = e.getCause() == null ? e : e.getCause();
+                    if (cause instanceof RuntimeException runtime) {
+                        throw runtime;
+                    }
+                    throw new ElasticsearchException("coalesced parquet metadata failed", cause);
+                }
+            }
         } catch (Throwable t) {
             abandonCoalescedRead(started);
             throw t;

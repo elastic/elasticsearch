@@ -5090,7 +5090,7 @@ public class TwoPhaseReaderTests extends ESTestCase {
             null,
             FoldContext.small(),
             null,
-            new ExternalOptimizerContext(registry)
+            new ExternalOptimizerContext(registry, false)
         );
         ExternalSourceExec sourceExec = new ExternalSourceExec(
             Source.EMPTY,

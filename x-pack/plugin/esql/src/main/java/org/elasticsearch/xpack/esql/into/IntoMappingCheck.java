@@ -59,17 +59,31 @@ public final class IntoMappingCheck {
      * columns that {@code mapping} does not map and leaves out of the fields it indexes.
      */
     public static void check(Into into, IntoDestinationMapping mapping, Failures failures, Consumer<String> warnings) {
+        check(into, into.child().output(), mapping, failures, warnings);
+    }
+
+    /**
+     * As {@link #check(Into, IntoDestinationMapping, Failures, Consumer)}, for {@code columns} only: the columns that {@code into}
+     * writes and that were not checked yet, such as those that the plan got after it was analyzed.
+     */
+    public static void check(
+        Into into,
+        List<Attribute> columns,
+        IntoDestinationMapping mapping,
+        Failures failures,
+        Consumer<String> warnings
+    ) {
         // The columns that are left out, by the object whose dynamic: false leaves them out
         Map<String, List<String>> unindexed = new LinkedHashMap<>();
-        for (Attribute column : into.child().output()) {
+        for (Attribute column : columns) {
             checkColumn(into, column, mapping, failures, unindexed);
         }
-        unindexed.forEach((object, columns) -> warnings.accept(unindexedWarning(into, object, columns)));
+        unindexed.forEach((object, unmapped) -> warnings.accept(unindexedWarning(into, object, unmapped)));
     }
 
     /** Such a column holds only nulls, which the writer omits, so the destination never sees it. */
     private static boolean holdsOnlyNulls(Attribute column) {
-        return column.dataType() == DataType.NULL || column.dataType() == DataType.UNSUPPORTED;
+        return column.dataType() == DataType.NULL || column.dataType() == DataType.UNSUPPORTED || column.isAlwaysNull();
     }
 
     private static String unindexedWarning(Into into, String object, List<String> columns) {

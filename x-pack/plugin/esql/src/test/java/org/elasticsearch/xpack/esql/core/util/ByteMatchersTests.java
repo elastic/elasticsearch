@@ -357,7 +357,41 @@ public class ByteMatchersTests extends ESTestCase {
                 expected,
                 actual
             );
+            BytesRef guarded = wrapWithGuards(value);
+            assertEquals(expected, ByteMatchers.affixContains(guarded.bytes, guarded.offset, guarded.length, pRef, lRef, sRef));
         }
+    }
+
+    public void testPrimitiveOverloadsHonorOffsetAndLength() {
+        BytesRef guarded = wrapWithGuards("prefix-mid-suffix");
+        assertTrue(ByteMatchers.equals(guarded.bytes, guarded.offset, guarded.length, new BytesRef("prefix-mid-suffix")));
+        assertFalse(ByteMatchers.equals(guarded.bytes, guarded.offset, guarded.length, new BytesRef("!prefix-mid-suffix")));
+        assertTrue(ByteMatchers.startsWith(guarded.bytes, guarded.offset, guarded.length, new BytesRef("prefix")));
+        assertFalse(ByteMatchers.startsWith(guarded.bytes, guarded.offset, guarded.length, new BytesRef("!")));
+        assertTrue(ByteMatchers.endsWith(guarded.bytes, guarded.offset, guarded.length, new BytesRef("suffix")));
+        assertFalse(ByteMatchers.endsWith(guarded.bytes, guarded.offset, guarded.length, new BytesRef("!")));
+        assertTrue(ByteMatchers.containsLiteral(guarded.bytes, guarded.offset, guarded.length, new BytesRef("-mid-")));
+        assertFalse(ByteMatchers.containsLiteral(guarded.bytes, guarded.offset, guarded.length, new BytesRef("!")));
+        assertTrue(
+            ByteMatchers.affixContains(
+                guarded.bytes,
+                guarded.offset,
+                guarded.length,
+                new BytesRef("prefix"),
+                new BytesRef("mid"),
+                new BytesRef("suffix")
+            )
+        );
+        assertFalse(
+            ByteMatchers.affixContains(
+                guarded.bytes,
+                guarded.offset,
+                guarded.length,
+                new BytesRef("prefix"),
+                new BytesRef("!"),
+                new BytesRef("suffix")
+            )
+        );
     }
 
     private static String randomStringFromAlphabet(String alphabet, int length) {

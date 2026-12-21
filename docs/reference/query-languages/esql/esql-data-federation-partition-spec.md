@@ -130,9 +130,13 @@ PUT /_query/dataset/vpc_flow
 `aws-region=region` (row 3) applies only when the file itself has a `region` column. Default VPC Flow Logs Parquet
 does not.
 
-Default text layout uses no `key=value` folders. A segment is a placeholder only when it is exactly `{name}`; a
-literal such as `vpcflowlogs` stays a required path segment. VPC Flow Logs have no header, so CSV settings must set
-`"header_row": false`. `delimiter` is a single character; space is valid.
+Default text layout uses no `key=value` folders. A literal segment such as `vpcflowlogs` stays a required path
+segment. VPC Flow Logs have no header, so CSV settings must set `"header_row": false`. `delimiter` is a single
+character; space is valid.
+
+{applies_to}`stack: preview 9.7+` {applies_to}`serverless: preview` When `partition_detection` is `template`, a
+segment can also combine literal text and placeholders, such as `dt={year}-{month}-{day}`, to supply
+`partition_spec` keys. Refer to [composite path segments](esql-data-federation-patterns.md#composite-path-segments).
 
 With `"header_row": false`, generated names are `col0`, `col1`, … (`column_prefix`). `partition_spec` binds a file
 column by that name, so declare `start` in `mappings` with `path` set to its position or prune never fires. Default

@@ -400,16 +400,16 @@ final class ColumnIndexRowRangesComputer implements FilterPredicate.Visitor<RowR
 
         // Resolve the file-level primitive type from the captured MessageType so decodeValue can
         // pick the right reader (FLOAT vs DOUBLE) and reject non-native DOUBLE backings (DECIMAL,
-        // Float16) instead of misreading the raw bytes. Uses the same containsField + getType
-        // idiom as ParquetPushedExpressions#buildDatetimePredicate, which is correct for ESQL's
-        // current flat-column pushdown surface (all leaf columns are top-level). When the column
-        // is absent (e.g. legacy metadata built without a schema, or a path not in the file), we
-        // fall back to keeping all rows so FilterExec rechecks per-row.
+        // Float16) instead of misreading the raw bytes. Looked up by the column's segments, since a
+        // nested leaf (or a field whose name contains a dot) is not found by its dotted string. When
+        // the column is absent (e.g. legacy metadata built without a schema, or a path not in the
+        // file), we fall back to keeping all rows so FilterExec rechecks per-row.
         MessageType schema = metadata.schema();
-        if (schema.containsField(columnPath) == false) {
+        String[] segments = column.getColumnPath().toArray();
+        if (schema.containsPath(segments) == false) {
             return all();
         }
-        PrimitiveType primitive = schema.getType(columnPath).asPrimitiveType();
+        PrimitiveType primitive = schema.getType(segments).asPrimitiveType();
         Comparator<T> cmp = comparatorFor(column.getColumnType(), primitive);
 
         int pageCount = oi.getPageCount();

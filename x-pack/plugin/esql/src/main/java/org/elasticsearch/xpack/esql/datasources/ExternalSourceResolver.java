@@ -2627,12 +2627,19 @@ public class ExternalSourceResolver {
         Map<String, DataType> declaredTypes = partitionConfig.declaredTypes();
         Set<String> seenPlaceholders = new HashSet<>();
         for (TemplatePartitionDetector.TemplateSegment segment : segments) {
-            if (segment instanceof TemplatePartitionDetector.TemplateSegment.Placeholder(String name)) {
-                String surfaced = ReservedPartitionNames.surface(name);
-                if (seenPlaceholders.add(surfaced) == false) {
-                    return false;
+            switch (segment) {
+                case TemplatePartitionDetector.TemplateSegment.Literal ignored -> {
                 }
-                if (declaredTypes.containsKey(surfaced) == false) {
+                case TemplatePartitionDetector.TemplateSegment.Placeholder(String name) -> {
+                    String surfaced = ReservedPartitionNames.surface(name);
+                    if (seenPlaceholders.add(surfaced) == false) {
+                        return false;
+                    }
+                    if (declaredTypes.containsKey(surfaced) == false) {
+                        return false;
+                    }
+                }
+                case TemplatePartitionDetector.TemplateSegment.Composite ignored -> {
                     return false;
                 }
             }

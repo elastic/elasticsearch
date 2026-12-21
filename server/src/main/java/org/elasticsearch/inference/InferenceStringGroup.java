@@ -70,7 +70,12 @@ public final class InferenceStringGroup implements Accountable, Writeable, ToXCo
     private static final long SHALLOW_SIZE = RamUsageEstimator.shallowSizeOfInstance(InferenceStringGroup.class);
 
     static {
-        PARSER.declareObjectArray(constructorArg(), InferenceString.PARSER::apply, new ParseField(CONTENT_FIELD));
+        // Not InferenceString.PARSER, which silently drops an entry that is not an object when it is followed by one
+        PARSER.declareObjectArray(
+            constructorArg(),
+            (parser, context) -> InferenceString.parseObject(parser),
+            new ParseField(CONTENT_FIELD)
+        );
     }
 
     private final List<InferenceString> inferenceStrings;

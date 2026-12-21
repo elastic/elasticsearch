@@ -53,9 +53,6 @@ public class RecoveryState implements ToXContentFragment, Writeable {
     public static final TransportVersion RECOVERY_LOCAL_RETRY_COUNT_REMOVED_TRANSPORT_VERSION = TransportVersion.fromName(
         "recovery_local_retry_count_removed"
     );
-    // local_retries is still part of output from GET /_recovery and GET /_cat/recovery, even though feature is not supported anymore,
-    // so use hardcoded 0 for those cases
-    private static final int LEGACY_LOCAL_RETRIES = 0;
 
     public enum Stage {
         /**
@@ -218,7 +215,7 @@ public class RecoveryState implements ToXContentFragment, Writeable {
         if (out.getTransportVersion().supports(RECOVERY_LOCAL_RETRY_COUNT_REMOVED_TRANSPORT_VERSION)) {
             // do nothing; the peer no longer expects this field
         } else if (out.getTransportVersion().supports(RECOVERY_LOCAL_RETRY_COUNT_TRANSPORT_VERSION)) {
-            out.writeVInt(LEGACY_LOCAL_RETRIES);
+            out.writeVInt(0); // local recovery retries are no longer tracked
         }
         shardId.writeTo(out);
         recoverySource.writeTo(out);
@@ -338,7 +335,7 @@ public class RecoveryState implements ToXContentFragment, Writeable {
     }
 
     public int getLocalRetries() {
-        return LEGACY_LOCAL_RETRIES;
+        return 0; // local recovery retries are no longer tracked
     }
 
     public Index getIndex() {
@@ -412,7 +409,7 @@ public class RecoveryState implements ToXContentFragment, Writeable {
         builder.field(Fields.ID, shardId.id());
         builder.field(Fields.TYPE, recoverySource.getType());
         builder.field(Fields.STAGE, stage.toString());
-        builder.field(Fields.LOCAL_RETRIES, LEGACY_LOCAL_RETRIES);
+        builder.field(Fields.LOCAL_RETRIES, 0); // local recovery retries are no longer tracked
         builder.field(Fields.PRIMARY, primary);
         builder.field(Fields.PRIORITY, recoveryPriority);
         // Note: a recovery still at Stage.CREATED has not started its timer, so it reports a start time of 0.

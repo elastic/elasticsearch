@@ -8,6 +8,7 @@ setup:
 teardown:
   - do:
       security.delete_service_token:
+        refresh: true
         namespace: elastic
         service: fleet-server
         name: api-token-fleet
@@ -15,6 +16,7 @@ teardown:
 
   - do:
       security.delete_service_token:
+        refresh: true
         namespace: elastic
         service: kibana
         name: api-token-kibana

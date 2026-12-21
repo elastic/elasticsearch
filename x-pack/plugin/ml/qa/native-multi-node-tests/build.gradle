@@ -45,7 +45,7 @@ tasks.named("processJavaRestTestResources").configure { dependsOn("copyKeyCerts"
 tasks.named("javaRestTest").configure {
   dependsOn "copyKeyCerts"
   usesDefaultDistribution("uses xpack.security transport SSL, ML native processes, and the trial license")
-  // All IT classes share one 3-node cluster (see Clusters#CLUSTER); the shared-cluster
-  // contract requires serial execution.
-  maxParallelForks = 1
+  // The IT classes of each fork share one 3-node cluster (see Clusters#CLUSTER, which uses sharedPerFork()).
+  // Two forks run two such clusters; the longest class (DatafeedJobsIT) takes ~3.5 min of the ~15 min task.
+  maxParallelForks = 2
 }

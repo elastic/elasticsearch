@@ -108,6 +108,7 @@ setup:
 teardown:
   - do:
       security.delete_user_managed_service_account:
+        refresh: true
         namespace: apps
         service: worker_1
         force: true
@@ -115,6 +116,7 @@ teardown:
 
   - do:
       security.delete_user_managed_service_account:
+        refresh: true
         namespace: apps
         service: worker_2
         force: true
@@ -122,6 +124,7 @@ teardown:
 
   - do:
       security.delete_user_managed_service_account:
+        refresh: true
         namespace: batch
         service: nightly_job
         force: true
@@ -129,36 +132,43 @@ teardown:
 
   - do:
       security.delete_user:
+        refresh: true
         username: "sa_reader"
         ignore: 404
 
   - do:
       security.delete_user:
+        refresh: true
         username: "sa_manager"
         ignore: 404
 
   - do:
       security.delete_user:
+        refresh: true
         username: "sa_nobody"
         ignore: 404
 
   - do:
       security.delete_role:
+        refresh: true
         name: "query_sa_monitor"
         ignore: 404
 
   - do:
       security.delete_role:
+        refresh: true
         name: "query_sa_api_key"
         ignore: 404
 
   - do:
       security.delete_role:
+        refresh: true
         name: "query_sa_reader"
         ignore: 404
 
   - do:
       security.delete_role:
+        refresh: true
         name: "query_sa_manager"
         ignore: 404
 

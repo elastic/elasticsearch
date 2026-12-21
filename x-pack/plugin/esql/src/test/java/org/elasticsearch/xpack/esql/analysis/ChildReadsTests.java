@@ -245,6 +245,36 @@ public class ChildReadsTests extends ESTestCase {
         }
     }
 
+    /**
+     * A name under a grouping that is not resolved yet waits for the grouping, as it does under an {@code EVAL} field: the grouping
+     * {@code a.copy} is a map once {@code nope} is nullified, and the most specific map answers {@code a.copy.host}.
+     * <p>
+     * TODO: the aggregate does not wait and reads from {@code a}. It has to read from the grouping {@code a.copy}.
+     */
+    public void testAnAggregateUnderAGroupingThatIsNotResolvedYet() {
+        LogicalPlan plan = flat().statement(
+            "SET unmapped_fields=\"nullify\"; FROM flat | RENAME attrs AS a | STATS v = VALUES(a.copy.host) BY a.copy = COALESCE(nope, a)"
+        );
+        ChildRead read = singleRead(plan);
+        // TODO: should be [a.copy] and [host]
+        assertThat(mapOf(read).name(), equalTo("a"));
+        assertThat(read.path(), equalTo("copy.host"));
+    }
+
+    /**
+     * Renaming a name to itself leaves it what it was, here an unmapped field that is no map, so the name under it is unmapped too.
+     * <p>
+     * TODO: the name under it stays an unknown column, as the renamed name counts as not resolved yet. Both have to be unmapped
+     * fields of the index.
+     */
+    public void testANameUnderAnUnmappedNameThatIsRenamedToItself() {
+        for (String mode : UNMAPPED_MODES) {
+            String set = "SET unmapped_fields=\"" + mode + "\"; ";
+            // TODO: should analyze, with [a] and [a.host] as fields of [plain]
+            flat().statementError(set + "FROM plain | RENAME a AS a, a.host AS h", containsString("Unknown column [a.host]"));
+        }
+    }
+
     public void testStatsNamesAGroupingByItsText() {
         LogicalPlan plan = flat().query("FROM flat | STATS c = COUNT(*), v = VALUES(attrs.zone) BY attrs.host");
         assertThat(Expressions.names(plan.output()), contains("c", "v", "attrs.host"));

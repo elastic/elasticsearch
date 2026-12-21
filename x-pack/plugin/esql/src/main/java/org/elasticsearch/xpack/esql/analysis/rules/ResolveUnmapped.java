@@ -279,6 +279,10 @@ public class ResolveUnmapped extends ParameterizedRule<LogicalPlan, LogicalPlan,
         if (ChildReads.enabled(context) == false) {
             return false;
         }
+        // Only a name with a dot can be under a map; checked first, as building the scope is not free
+        if (name.name().indexOf('.') < 0 || name.qualifier() != null) {
+            return false;
+        }
         if (plan instanceof UnaryPlan unary) {
             return ChildReads.mayBeChild(name, scopeOf(unary, name));
         }

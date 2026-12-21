@@ -161,7 +161,6 @@ public class ClusterShardHealthTests extends AbstractXContentSerializingTestCase
         assertThat(ClusterShardHealth.getInactivePrimaryHealth(existingStore), equalTo(ClusterHealthStatus.RED));
     }
 
-    /// A reshard-split target stays `YELLOW` even after failed allocation attempts.
     public void testInactivePrimaryHealthOfReshardSplitTargetIgnoresFailures() {
         var recoverySource = new RecoverySource.ReshardSplitRecoverySource(new ShardId("index", "_na_", 1));
         var unassignedInfos = List.of(

@@ -1,6 +1,0 @@
-area: ES|QL
-issues:
- - 171113
-pr: 171160
-summary: Report unsupported RIGHT JOIN at the command for ES|QL subquery targets
-type: bug

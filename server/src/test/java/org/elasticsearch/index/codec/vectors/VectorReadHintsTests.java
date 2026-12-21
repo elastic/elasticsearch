@@ -35,6 +35,8 @@ import org.elasticsearch.index.codec.CodecService;
 import org.elasticsearch.index.codec.vectors.diskbbq.ES920DiskBBQVectorsFormat;
 import org.elasticsearch.index.codec.vectors.diskbbq.es94.ES940DiskBBQVectorsFormat;
 import org.elasticsearch.index.codec.vectors.diskbbq.es95.ES950DiskBBQVectorsFormat;
+import org.elasticsearch.index.codec.vectors.diskbbq.es97.ES970DiskASHVectorsFormat;
+import org.elasticsearch.index.codec.vectors.diskbbq.es97.ES970DiskBBQVectorsFormat;
 import org.elasticsearch.index.codec.vectors.diskbbq.next.ESNextDiskASHVectorsFormat;
 import org.elasticsearch.index.codec.vectors.diskbbq.next.ESNextDiskBBQVectorsFormat;
 import org.elasticsearch.index.codec.vectors.es816.ES816BinaryQuantizedRWVectorsFormat;
@@ -155,6 +157,8 @@ public class VectorReadHintsTests extends MapperServiceTestCase {
         cases.add(diskCase("ES920DiskBBQVectorsFormat", new ES920DiskBBQVectorsFormat(384, 16)));
         cases.add(diskCase("ES940DiskBBQVectorsFormat", new ES940DiskBBQVectorsFormat(384, 16)));
         cases.add(diskCase("ES950DiskBBQVectorsFormat", new ES950DiskBBQVectorsFormat()));
+        cases.add(diskCase("ES970DiskBBQVectorsFormat", new ES970DiskBBQVectorsFormat(384, 16, null)));
+        cases.add(diskCase("ES970DiskASHVectorsFormat", new ES970DiskASHVectorsFormat()));
         cases.add(diskCase("ESNextDiskBBQVectorsFormat", new ESNextDiskBBQVectorsFormat(384, 16, null)));
         cases.add(diskCase("ESNextDiskASHVectorsFormat", new ESNextDiskASHVectorsFormat()));
         cases.add(

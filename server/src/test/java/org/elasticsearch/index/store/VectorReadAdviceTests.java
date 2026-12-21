@@ -257,9 +257,12 @@ public class VectorReadAdviceTests extends MapperServiceTestCase {
                 open.context().hints(DataAccessHint.class).forEach(rawCopyReads::add);
             }
         }
-        if (opens.stream().anyMatch(o -> o.name().contains("_ivfvec_"))
-            && rawCopyReads.equals(Set.of(DataAccessHint.SEQUENTIAL, DataAccessHint.RANDOM)) == false) {
-            failures.add(each + ": the merge did not stream its copy of the raw vectors to cluster and read it at random after");
+        // ASH posting lists read the copy cluster by cluster
+        Set<DataAccessHint> expectedCopyReads = each.name().contains("ASH")
+            ? Set.of(DataAccessHint.SEQUENTIAL, DataAccessHint.RANDOM)
+            : Set.of(DataAccessHint.SEQUENTIAL);
+        if (opens.stream().anyMatch(o -> o.name().contains("_ivfvec_")) && rawCopyReads.equals(expectedCopyReads) == false) {
+            failures.add(each + ": the merge read its copy of the raw vectors with " + rawCopyReads + ", not " + expectedCopyReads);
         }
     }
 

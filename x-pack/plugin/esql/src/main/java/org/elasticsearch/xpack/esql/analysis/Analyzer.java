@@ -471,7 +471,7 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
         Describe bounding = boundingDescribe(plan);
         assert bounding == null || plan instanceof Limit : "a query that ends with DESCRIBE has an implicit limit";
         Holder<Integer> rows = new Holder<>();
-        LogicalPlan replaced = plan.transformUp(Describe.class, describe -> {
+        LogicalPlan replaced = plan.transformDown(Describe.class, describe -> {
             if (describe.descriptions() == null) {
                 return describe;
             }
@@ -501,11 +501,12 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
 
     /**
      * The columns that approximation adds to the output of {@code query}, if it is on: the columns that the optimizer's
-     * substitutions add and that approximation reports on.
+     * substitutions add and that approximation reports on. A query whose result is a {@code DESCRIBE} is not approximated.
      */
     private List<Attribute> approximationColumns(LogicalPlan query) {
         Configuration configuration = context().configuration();
-        if (ApproximationSettings.isOn(QuerySettings.APPROXIMATION.get(configuration.resolvedSettings())) == false) {
+        if (ApproximationSettings.isOn(QuerySettings.APPROXIMATION.get(configuration.resolvedSettings())) == false
+            || Describe.isDescribe(query)) {
             return List.of();
         }
         var optimizerContext = new LogicalOptimizerContext(

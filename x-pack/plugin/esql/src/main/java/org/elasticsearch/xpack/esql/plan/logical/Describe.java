@@ -118,6 +118,17 @@ public class Describe extends UnaryPlan implements TelemetryAware {
     }
 
     /**
+     * Whether the result of {@code plan} is a {@code DESCRIBE}, possibly followed by commands on its rows. Such a query reads
+     * no data, so it is not approximated.
+     */
+    public static boolean isDescribe(LogicalPlan plan) {
+        while (plan instanceof UnaryPlan unary && plan instanceof Describe == false) {
+            plan = unary.child();
+        }
+        return plan instanceof Describe;
+    }
+
+    /**
      * The table that describes the child: a row per column of the child, then a row per column of {@code approximation},
      * the columns that approximation adds to the child's output. A column of the child with the name of an approximation
      * column is left out: the approximation column shadows it.

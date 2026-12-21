@@ -1891,3 +1891,37 @@ null       | fork2         | mv            | null                               
 null       | fork2         | sv            | null                                           | null
 null       | fork2         | sv_and_one_mv | null                                           | null
 ;
+
+Query on a DESCRIBE is not approximated
+required_capability: approximation_v7
+required_capability: describe_approximation_columns
+request_stored: skip
+
+SET approximation={"rows":10000}\;
+FROM many_numbers
+| STATS count=COUNT()
+| DESCRIBE
+| STATS n=COUNT()
+;
+
+n:long
+3
+;
+
+DESCRIBE of a query on a DESCRIBE
+required_capability: approximation_v7
+required_capability: describe_approximation_columns
+request_stored: skip
+
+SET approximation={"rows":10000}\;
+FROM many_numbers
+| STATS count=COUNT()
+| DESCRIBE
+| STATS n=COUNT()
+| DESCRIBE
+| KEEP name, origin, approximation.type
+;
+
+name:keyword | origin:keyword | approximation.type:keyword
+n            | computed       | null
+;

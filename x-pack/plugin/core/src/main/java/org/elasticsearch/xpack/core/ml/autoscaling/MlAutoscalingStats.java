@@ -9,11 +9,13 @@
 
 package org.elasticsearch.xpack.core.ml.autoscaling;
 
+import org.elasticsearch.TransportVersion;
 import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.common.io.stream.Writeable;
 
 import java.io.IOException;
+import java.util.List;
 
 /**
  * MlAutoscalingStats is the record which is transmitted to the elasticsearch-autoscaler to decide which nodes to deliver.
@@ -53,6 +55,8 @@ import java.io.IOException;
  *                                          of those allocations. Zero otherwise.
  * @param unwantedNodeMemoryBytesToRemove   The size of the ML node to be removed, in GB rounded to the nearest GB,
  *                                          or zero if no nodes could be removed.
+ * @param nodeDeletionCosts                 One entry per ML node. Kubernetes deletes the pod with the lowest cost first when the
+ *                                          replica count goes down. Empty if the costs could not be computed.
  */
 
 public record MlAutoscalingStats(
@@ -66,8 +70,60 @@ public record MlAutoscalingStats(
     long wantedExtraModelMemoryBytes,
     int wantedExtraProcessors,
     long unwantedNodeMemoryBytesToRemove,
-    long currentPerNodeMemoryOverheadBytes
+    long currentPerNodeMemoryOverheadBytes,
+    List<NodeDeletionCost> nodeDeletionCosts
 ) implements Writeable {
+
+    static final TransportVersion ML_AUTOSCALING_NODE_DELETION_COSTS = TransportVersion.fromName("ml_autoscaling_node_deletion_costs");
+
+    /** The deletion cost of one ML node. Lower costs are deleted first. */
+    public record NodeDeletionCost(String nodeId, String nodeName, int cost) implements Writeable {
+
+        public NodeDeletionCost(StreamInput in) throws IOException {
+            this(in.readString(), in.readString(), in.readVInt());
+        }
+
+        @Override
+        public void writeTo(StreamOutput out) throws IOException {
+            out.writeString(nodeId);
+            out.writeString(nodeName);
+            out.writeVInt(cost);
+        }
+    }
+
+    public MlAutoscalingStats {
+        nodeDeletionCosts = List.copyOf(nodeDeletionCosts);
+    }
+
+    /** Stats without deletion costs. */
+    public MlAutoscalingStats(
+        int currentTotalNodes,
+        long currentPerNodeMemoryBytes,
+        long currentTotalModelMemoryBytes,
+        int currentTotalProcessorsInUse,
+        int wantedMinNodes,
+        long wantedExtraPerNodeMemoryBytes,
+        int wantedExtraPerNodeNodeProcessors,
+        long wantedExtraModelMemoryBytes,
+        int wantedExtraProcessors,
+        long unwantedNodeMemoryBytesToRemove,
+        long currentPerNodeMemoryOverheadBytes
+    ) {
+        this(
+            currentTotalNodes,
+            currentPerNodeMemoryBytes,
+            currentTotalModelMemoryBytes,
+            currentTotalProcessorsInUse,
+            wantedMinNodes,
+            wantedExtraPerNodeMemoryBytes,
+            wantedExtraPerNodeNodeProcessors,
+            wantedExtraModelMemoryBytes,
+            wantedExtraProcessors,
+            unwantedNodeMemoryBytesToRemove,
+            currentPerNodeMemoryOverheadBytes,
+            List.of()
+        );
+    }
 
     public MlAutoscalingStats(StreamInput in) throws IOException {
         this(
@@ -81,7 +137,27 @@ public record MlAutoscalingStats(
             in.readVLong(), // wantedExtraModelMemoryBytes
             in.readVInt(), // wantedExtraProcessors
             in.readVLong(), // unwantedNodeMemoryBytesToRemove
-            in.readVLong() // currentPerNodeMemoryOverheadBytes
+            in.readVLong(), // currentPerNodeMemoryOverheadBytes
+            in.getTransportVersion().supports(ML_AUTOSCALING_NODE_DELETION_COSTS)
+                ? in.readCollectionAsImmutableList(NodeDeletionCost::new)
+                : List.of() // nodeDeletionCosts
+        );
+    }
+
+    public MlAutoscalingStats withNodeDeletionCosts(List<NodeDeletionCost> costs) {
+        return new MlAutoscalingStats(
+            currentTotalNodes,
+            currentPerNodeMemoryBytes,
+            currentTotalModelMemoryBytes,
+            currentTotalProcessorsInUse,
+            wantedMinNodes,
+            wantedExtraPerNodeMemoryBytes,
+            wantedExtraPerNodeNodeProcessors,
+            wantedExtraModelMemoryBytes,
+            wantedExtraProcessors,
+            unwantedNodeMemoryBytesToRemove,
+            currentPerNodeMemoryOverheadBytes,
+            costs
         );
     }
 
@@ -98,5 +174,8 @@ public record MlAutoscalingStats(
         out.writeVInt(wantedExtraProcessors);
         out.writeVLong(unwantedNodeMemoryBytesToRemove);
         out.writeVLong(currentPerNodeMemoryOverheadBytes);
+        if (out.getTransportVersion().supports(ML_AUTOSCALING_NODE_DELETION_COSTS)) {
+            out.writeCollection(nodeDeletionCosts);
+        }
     }
 }

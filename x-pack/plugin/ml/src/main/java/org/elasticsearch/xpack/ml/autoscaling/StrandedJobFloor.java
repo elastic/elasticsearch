@@ -221,7 +221,8 @@ public final class StrandedJobFloor {
             stats.wantedExtraModelMemoryBytes(),
             stats.wantedExtraProcessors(),
             stats.unwantedNodeMemoryBytesToRemove(),
-            stats.currentPerNodeMemoryOverheadBytes()
+            stats.currentPerNodeMemoryOverheadBytes(),
+            stats.nodeDeletionCosts()
         );
     }
 }

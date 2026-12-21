@@ -18,14 +18,18 @@ import org.elasticsearch.cluster.node.DiscoveryNodeRole;
 import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.settings.ClusterSettings;
 import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.common.util.LazyInitializable;
 import org.elasticsearch.core.Tuple;
 import org.elasticsearch.xpack.core.ml.MlTasks;
 import org.elasticsearch.xpack.core.ml.action.OpenJobAction;
 import org.elasticsearch.xpack.core.ml.autoscaling.MlAutoscalingStats;
 import org.elasticsearch.xpack.core.ml.inference.assignment.Priority;
 import org.elasticsearch.xpack.core.ml.inference.assignment.TrainedModelAssignment;
+import org.elasticsearch.xpack.core.ml.inference.assignment.TrainedModelAssignmentMetadata;
 import org.elasticsearch.xpack.core.ml.utils.MemoryTrackedTaskState;
 import org.elasticsearch.xpack.ml.MachineLearning;
+import org.elasticsearch.xpack.ml.autoscaling.RemovalGuard.Denial;
+import org.elasticsearch.xpack.ml.job.NodeLoad;
 import org.elasticsearch.xpack.ml.job.NodeLoadDetector;
 import org.elasticsearch.xpack.ml.process.MlMemoryTracker;
 import org.elasticsearch.xpack.ml.utils.MlProcessors;
@@ -38,12 +42,16 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.PriorityQueue;
+import java.util.function.Function;
+import java.util.function.Supplier;
 import java.util.stream.Collectors;
 
 import static org.elasticsearch.core.Strings.format;
 import static org.elasticsearch.core.Tuple.tuple;
+import static org.elasticsearch.xpack.core.ml.MachineLearningField.USE_AUTO_MACHINE_MEMORY_PERCENT;
 import static org.elasticsearch.xpack.ml.MachineLearning.DUMMY_ENTITY_MEMORY;
 import static org.elasticsearch.xpack.ml.MachineLearning.DUMMY_ENTITY_PROCESSORS;
+import static org.elasticsearch.xpack.ml.MachineLearning.MAX_MACHINE_MEMORY_PERCENT;
 import static org.elasticsearch.xpack.ml.MachineLearning.MAX_OPEN_JOBS_PER_NODE;
 import static org.elasticsearch.xpack.ml.job.JobNodeSelector.AWAITING_LAZY_ASSIGNMENT;
 
@@ -82,6 +90,7 @@ public final class MlAutoscalingResourceTracker {
         ClusterSettings clusterSettings,
         MlMemoryTracker mlMemoryTracker,
         Settings settings,
+        RemovalGuardGate removalGuardGate,
         ActionListener<MlAutoscalingStats> listener
     ) {
         Map<String, Long> nodeSizeByMlNode = clusterState.nodes()
@@ -109,8 +118,27 @@ public final class MlAutoscalingResourceTracker {
         // Todo: MAX_LOW_PRIORITY_MODELS_PER_NODE not checked yet
         int maxOpenJobsPerNode = MAX_OPEN_JOBS_PER_NODE.get(settings);
 
+        MlAutoscalingContext autoscalingContext = new MlAutoscalingContext(clusterState);
+        // The guard reads the allocator's load view with the live cluster settings, not the node settings.
+        NodeLoadDetector nodeLoadDetector = new NodeLoadDetector(mlMemoryTracker);
+        var trainedModelAssignments = TrainedModelAssignmentMetadata.fromState(clusterState);
+        Function<DiscoveryNode, NodeLoad> nodeLoadOf = node -> nodeLoadDetector.detectNodeLoad(
+            clusterState,
+            trainedModelAssignments,
+            node,
+            clusterSettings.get(MAX_OPEN_JOBS_PER_NODE),
+            clusterSettings.get(MAX_MACHINE_MEMORY_PERCENT),
+            clusterSettings.get(USE_AUTO_MACHINE_MEMORY_PERCENT)
+        );
+        var shuttingDownNodeIds = clusterState.metadata().nodeShutdowns().getAllNodeIds();
+
+        // The assessment feeds both the removal check and the deletion costs, and is computed at most once per call.
+        var assessment = new LazyInitializable<RemovalGuard.Assessment, RuntimeException>(
+            () -> RemovalGuard.assess(autoscalingContext, mlMemoryTracker, shuttingDownNodeIds, nodeLoadOf)
+        );
+
         getMemoryAndProcessors(
-            new MlAutoscalingContext(clusterState),
+            autoscalingContext,
             mlMemoryTracker,
             nodeSizeByMlNode,
             modelMemoryAvailableFirstNode,
@@ -118,7 +146,13 @@ public final class MlAutoscalingResourceTracker {
             maxOpenJobsPerNode,
             mlDummyAutoscalingEntity,
             clusterSettings.get(MachineLearning.ALLOCATED_PROCESSORS_SCALE),
-            listener
+            removalGuardGate,
+            () -> assessment.getOrCompute().denial(),
+            listener.delegateFailureAndWrap(
+                (l, stats) -> l.onResponse(
+                    stats.withNodeDeletionCosts(removalGuardGate.deletionCosts(() -> assessment.getOrCompute().deletionCosts()))
+                )
+            )
         );
     }
 
@@ -131,6 +165,8 @@ public final class MlAutoscalingResourceTracker {
         int maxOpenJobsPerNode,
         MlDummyAutoscalingEntity dummyAutoscalingEntity,
         int allocatedProcessorsScale,
+        RemovalGuardGate removalGuardGate,
+        Supplier<Denial> removalCheck,
         ActionListener<MlAutoscalingStats> listener
     ) {
 
@@ -337,6 +373,7 @@ public final class MlAutoscalingResourceTracker {
         // - no jobs wait for assignment
         // - the total memory usage is less than memory usage after taking away 1 node
         // - the current number of nodes is greater than the minimum number of nodes
+        // - the removal guard allows it: Kubernetes may delete any node, not the one modelled here (the guard is evaluated last)
         if (perNodeMemoryInBytes > 0
             && perNodeAvailableModelMemoryBytes > 0
             && extraModelMemoryInBytes == 0
@@ -350,7 +387,8 @@ public final class MlAutoscalingResourceTracker {
                     perNodeAvailableProcessors,
                     maxOpenJobsPerNode,
                     dummyAutoscalingEntity
-                ))) {
+                ))
+            && removalGuardGate.allowRemoval(removalCheck)) {
             removeNodeMemoryInBytes = perNodeMemoryInBytes;
         }
 

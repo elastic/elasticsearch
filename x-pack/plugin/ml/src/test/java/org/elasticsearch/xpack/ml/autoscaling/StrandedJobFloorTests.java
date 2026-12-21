@@ -218,7 +218,14 @@ public class StrandedJobFloorTests extends ESTestCase {
 
     private MlAutoscalingStats legacyStats(MlMemoryTracker tracker) {
         PlainActionFuture<MlAutoscalingStats> future = new PlainActionFuture<>();
-        MlAutoscalingResourceTracker.getMlAutoscalingStats(state(), clusterSettings(), tracker, Settings.EMPTY, future);
+        MlAutoscalingResourceTracker.getMlAutoscalingStats(
+            state(),
+            clusterSettings(),
+            tracker,
+            Settings.EMPTY,
+            RemovalGuardGate.NOOP,
+            future
+        );
         return future.actionGet();
     }
 
@@ -234,7 +241,8 @@ public class StrandedJobFloorTests extends ESTestCase {
             stats.wantedExtraModelMemoryBytes(),
             stats.wantedExtraProcessors(),
             stats.unwantedNodeMemoryBytesToRemove(),
-            stats.currentPerNodeMemoryOverheadBytes()
+            stats.currentPerNodeMemoryOverheadBytes(),
+            stats.nodeDeletionCosts()
         );
     }
 

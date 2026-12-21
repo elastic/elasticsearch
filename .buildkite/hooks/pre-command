@@ -268,7 +268,8 @@ TESTS_SEED=""
 
 # Steps that set SMART_RETRY_DISABLED=true (flakiness-detection) re-run tests on purpose: a retry must run
 # every test again with a new seed, so neither the seed nor the previous attempt's results are reused.
-# Leftover smart-retry inputs are removed so a reused workspace cannot filter the retry either.
+# Leftover smart-retry inputs are removed so a reused workspace cannot filter the retry either. The origin
+# job and retry type are still looked up below, so the build scan links back to the retried job.
 REUSE_PREVIOUS_ATTEMPT=false
 if [[ "${BUILDKITE_RETRY_COUNT:-0}" -gt 0 ]]; then
   if [[ "${SMART_RETRY_DISABLED:-}" == "true" ]]; then
@@ -279,8 +280,8 @@ if [[ "${BUILDKITE_RETRY_COUNT:-0}" -gt 0 ]]; then
   fi
 fi
 
-if [[ "$REUSE_PREVIOUS_ATTEMPT" == "true" ]]; then
-  echo "--- Retrieving test seed from original job"
+if [[ "${BUILDKITE_RETRY_COUNT:-0}" -gt 0 ]]; then
+  echo "--- Retrieving retry information from original job"
 
   if BUILD_JSON=$(curl --max-time 30 -H "Authorization: Bearer $BUILDKITE_API_TOKEN" -X GET "https://api.buildkite.com/v2/organizations/elastic/pipelines/${BUILDKITE_PIPELINE_SLUG}/builds/${BUILDKITE_BUILD_NUMBER}?include_retried_jobs=true" 2>/dev/null); then
     if ORIGIN_JOB_ID=$(printf '%s\n' "$BUILD_JSON" | jq -r --arg jobId "$BUILDKITE_JOB_ID" ' .jobs[] | select(.id == $jobId) | .retry_source.job_id' 2>/dev/null) && [ "$ORIGIN_JOB_ID" != "null" ] && [ -n "$ORIGIN_JOB_ID" ]; then
@@ -295,9 +296,13 @@ if [[ "$REUSE_PREVIOUS_ATTEMPT" == "true" ]]; then
       fi
 
       # Retrieve test seed from Buildkite metadata
-      TESTS_SEED=$(printf '%s\n' "$BUILD_JSON" | jq -r --arg job_id "$ORIGIN_JOB_ID" '.meta_data["tests-seed-" + $job_id]' 2>/dev/null)
+      if [[ "$REUSE_PREVIOUS_ATTEMPT" == "true" ]]; then
+        TESTS_SEED=$(printf '%s\n' "$BUILD_JSON" | jq -r --arg job_id "$ORIGIN_JOB_ID" '.meta_data["tests-seed-" + $job_id]' 2>/dev/null)
+      fi
 
-      if [[ -n "$TESTS_SEED" ]] && [[ "$TESTS_SEED" != "null" ]]; then
+      if [[ "$REUSE_PREVIOUS_ATTEMPT" != "true" ]]; then
+        echo "Tests will use a new random seed."
+      elif [[ -n "$TESTS_SEED" ]] && [[ "$TESTS_SEED" != "null" ]]; then
         echo "Using test seed $TESTS_SEED from original job $ORIGIN_JOB_ID"
         export TESTS_SEED
       else

@@ -1093,6 +1093,12 @@ public abstract class FullTextFunction extends Function
      * expression is safe when it already is {@code targetType}.
      */
     private static boolean isUnsafeAnalysisConversion(DataType targetType, Expression converted) {
+        if (converted instanceof FieldAttribute fieldAttribute
+            && fieldAttribute.field() instanceof UnionTypeEsField unionTypeEsField
+            && unionTypeEsField.hasAlwaysNullConversions()) {
+            // Where a conversion is null, the field has no values, whatever the index has.
+            return true;
+        }
         if (targetType != TEXT && targetType != KEYWORD && targetType != DENSE_VECTOR) {
             return false;
         }

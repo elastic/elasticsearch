@@ -4674,4 +4674,24 @@ public class ParquetPushedExpressionsTests extends ESTestCase {
         }
         return new CIDRMatch(Source.EMPTY, srcIp, blocks);
     }
+
+    public void testEvaluateExpressionsCachesYesPushability() {
+        Expression wl = new WildcardLike(Source.EMPTY, attr("label", DataType.KEYWORD), new WildcardPattern("abc*"));
+        ParquetPushedExpressions pushed = new ParquetPushedExpressions(List.of(wl));
+        List<String> warnings = new java.util.ArrayList<>();
+        try (var builder = blockFactory.newBytesRefBlockBuilder(2)) {
+            builder.appendBytesRef(new BytesRef("abc1"));
+            builder.appendBytesRef(new BytesRef("xyz2"));
+            try (Block block = builder.build()) {
+                WordMask mask = new WordMask();
+                pushed.evaluateExpressions(List.of(wl), Map.of("label", block), 2, mask, null, warnings::add);
+                assertEquals(1, pushed.yesPushabilityComputationsForTesting());
+                assertTrue(mask.get(0));
+                assertFalse(mask.get(1));
+
+                pushed.evaluateExpressions(List.of(wl), Map.of("label", block), 2, mask, null, warnings::add);
+                assertEquals(1, pushed.yesPushabilityComputationsForTesting());
+            }
+        }
+    }
 }

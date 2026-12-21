@@ -103,6 +103,16 @@ public final class ExternalPlanningIo {
         requestCount.add(metrics.requestCount());
     }
 
+    /** Adds raw byte and request totals from a finished sub-tally. */
+    public void add(long bytes, long requests) {
+        if (bytes > 0L) {
+            saturatingAdd(bytesRead, bytes);
+        }
+        if (requests > 0L) {
+            requestCount.add(requests);
+        }
+    }
+
     /** Received stream bytes while this holder is current. */
     public static void addStreamBytes(long bytes) {
         ExternalPlanningIo io = CURRENT.get();

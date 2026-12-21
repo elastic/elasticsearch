@@ -8,7 +8,9 @@ package org.elasticsearch.xpack.esql.datasources;
 
 import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.action.ActionListener;
+import org.elasticsearch.action.ActionRunnable;
 import org.elasticsearch.action.support.ContextPreservingActionListener;
+import org.elasticsearch.action.support.SubscribableListener;
 import org.elasticsearch.cluster.metadata.DatasetFieldMapping;
 import org.elasticsearch.cluster.metadata.DatasetMapping;
 import org.elasticsearch.common.breaker.CircuitBreakingException;
@@ -18,6 +20,7 @@ import org.elasticsearch.common.util.concurrent.EsExecutors;
 import org.elasticsearch.common.util.concurrent.EsRejectedExecutionException;
 import org.elasticsearch.common.util.concurrent.ThreadContext;
 import org.elasticsearch.common.util.concurrent.ThrottledIterator;
+import org.elasticsearch.core.CheckedConsumer;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Releasable;
 import org.elasticsearch.core.Releasables;
@@ -365,6 +368,15 @@ public class ExternalSourceResolver {
         synchronized boolean drainTo(List<String> out) {
             out.addAll(notices);
             return overflowed;
+        }
+
+        void publishTo(NoticeBuffer target) {
+            List<String> all = new ArrayList<>();
+            boolean overflow = drainTo(all);
+            synchronized (target) {
+                target.addAll(all);
+                target.overflowed |= overflow;
+            }
         }
     }
 
@@ -1680,6 +1692,7 @@ public class ExternalSourceResolver {
             listener.onFailure(e);
             return;
         }
+        AtomicReference<AnchorSpeculation> speculation = new AtomicReference<>();
         try {
             // Strict declaration is the whole schema for every file, so inference is skipped — listing plus,
             // for columnar formats, one anchor footer read. The non-strict overlay is applied by the caller.
@@ -1713,10 +1726,24 @@ public class ExternalSourceResolver {
                 );
                 return;
             }
+            // A FIRST_FILE_WINS sample is bounded, so it lists in provider order (a bound implies the default file order):
+            // its first kept file is the anchor unless the listing reorders, so its read can start while the listing runs.
+            StorageProvider listingProvider = schemaResolution == FormatReader.SchemaResolution.FIRST_FILE_WINS && extents.boundsFileSet()
+                ? GlobExpander.observeFirstKept(
+                    provider,
+                    path,
+                    hints,
+                    fileConfig,
+                    folderRange,
+                    entry -> speculation.set(
+                        speculateAnchor(entry, storageIdentity, secretIdentity, fileConfig, cacheable, declaredMapping)
+                    )
+                )
+                : provider;
             listAndRecordAsync(
                 path,
                 storagePath,
-                provider,
+                listingProvider,
                 storageIdentity,
                 secretIdentity,
                 hints,
@@ -1736,8 +1763,7 @@ public class ExternalSourceResolver {
                         // The 760-per-file credit is already on the reservation. Further schema bytes charge only the overflow.
                         schemaInterner.setAllowance(listing.fileCount() * SCHEMA_MAP_BYTES_PER_FILE);
                         if (listing.fileCount() == 0) {
-                            listener.onFailure(noFilesMatched(path, listing, fileConfig));
-                            return;
+                            throw noFilesMatched(path, listing, fileConfig);
                         }
                         if (datasetFormat != null) {
                             FormatNameResolver.rejectConflictingListedFormats(
@@ -1764,15 +1790,11 @@ public class ExternalSourceResolver {
                         StoragePath anchorPath = listing.path(0);
                         long anchorMtime = listing.lastModifiedMillis(0);
 
-                        // Glob expansion / cache listing above can be slow on wide globs; re-check before the anchor footer read.
+                        // Glob expansion / cache listing above can be slow on wide globs; re-check before adopting or starting the
+                        // anchor read.
                         throwIfCancelled();
 
-                        // The anchor's length/mtime are already known from the listing, so seed a ListingHint and resolve it on the
-                        // async footer-read path (like the fan-out) rather than a synchronous resolveSingleSource. This both skips
-                        // the existence/HEAD + length probe and, more importantly, avoids pinning the metadata-read executor thread
-                        // across the anchor footer read. Unlike the single-file {@code getOrComputeSchema} path this does not
-                        // coalesce concurrent misses for the same anchor key; that matches the fan-out's peek/put trade-off and is
-                        // safe because footer resolution is idempotent (see cachedResolveSingleSourceAsync).
+                        // The anchor's length/mtime are already known from the listing; see resolveAnchorAsync.
                         ListingHint anchorHint = new ListingHint(listing.size(0), anchorMtime, 1, listing.version(0));
                         ActionListener<ExternalSourceMetadata> anchorListener = ActionListener.wrap(
                             anchorMetadata -> completeFirstFileWins(
@@ -1789,43 +1811,192 @@ public class ExternalSourceResolver {
                             ),
                             listener::onFailure
                         );
-                        if (cacheable) {
-                            // cachedResolveSingleSourceAsync always completes with the ExternalSourceMetadata built by
-                            // buildMetadataFromCache, so the cast is safe.
-                            cachedResolveSingleSourceAsync(
+                        adoptOrResolveAnchor(
+                            speculation.get(),
+                            anchorPath,
+                            anchorHint,
+                            metadataReadExecutor,
+                            l -> resolveAnchorAsync(
                                 anchorPath,
                                 anchorHint,
                                 storageIdentity,
                                 secretIdentity,
                                 fileConfig,
+                                cacheable,
+                                declaredMapping,
                                 null,
-                                // The anchor resolve is what DECIDES the bound read, so there is no bound read to address
-                                // statistics by yet. Its own schema record is the right answer for it either way: the file it
-                                // describes and the file the query will read at that schema are the same file.
-                                null,
-                                anchorListener.map(meta -> (ExternalSourceMetadata) meta)
-                            );
-                        } else {
-                            resolveSingleSourceAsync(
-                                anchorPath.toString(),
-                                anchorHint,
-                                fileConfig,
-                                anchorListener.map(
-                                    meta -> wrapAsExternalSourceMetadata(meta, fileConfig, declaredReadSpecOf(declaredMapping))
-                                )
-                            );
-                        }
+                                l
+                            ),
+                            anchorListener
+                        );
                     } catch (Exception e) {
-                        listener.onFailure(e);
+                        abandonAnchor(speculation.get(), () -> listener.onFailure(e));
                     }
                 }, e -> {
                     StorageProviderCache.closeLease(provider);
-                    listener.onFailure(e);
+                    abandonAnchor(speculation.get(), () -> listener.onFailure(e));
                 })
             );
         } catch (Exception e) {
             StorageProviderCache.closeLease(provider);
-            listener.onFailure(e);
+            abandonAnchor(speculation.get(), () -> listener.onFailure(e));
+        }
+    }
+
+    /** Stages the earliest candidate's notices and schema publication until the listing adopts the read. */
+    static final class AnchorSpeculation {
+        final StoragePath path;
+        final ListingHint hint;
+        final StorageRetryCancellation.Speculation io;
+        final SubscribableListener<ExternalSourceMetadata> result = new SubscribableListener<>();
+        final NoticeBuffer warnings = new NoticeBuffer();
+        Runnable publishWarnings = () -> {};
+        Runnable publishSchema = () -> {};
+
+        AnchorSpeculation(StoragePath path, ListingHint hint, BooleanSupplier isCancelled) {
+            this.path = path;
+            this.hint = hint;
+            this.io = new StorageRetryCancellation.Speculation(isCancelled);
+        }
+    }
+
+    /**
+     * Starts an async anchor read from the listing thread, without waiting for a storage permit.
+     * The read has its own cancellation signal and cannot publish schema or notices until adopted.
+     */
+    private AnchorSpeculation speculateAnchor(
+        StorageEntry entry,
+        String storageIdentity,
+        String secretIdentity,
+        Map<String, Object> config,
+        boolean cacheable,
+        @Nullable DatasetMapping declaredMapping
+    ) {
+        AnchorSpeculation speculation = new AnchorSpeculation(
+            entry.path(),
+            new ListingHint(entry.length(), entry.lastModified().toEpochMilli(), 1, entry.version()),
+            this::isCancelled
+        );
+        speculation.publishWarnings = () -> speculation.warnings.publishTo(pendingMetadataWarnings);
+        speculation.io.run(
+            () -> ActionListener.run(
+                speculation.result,
+                l -> resolveAnchorAsync(
+                    speculation.path,
+                    speculation.hint,
+                    storageIdentity,
+                    secretIdentity,
+                    config,
+                    cacheable,
+                    declaredMapping,
+                    speculation,
+                    l
+                )
+            )
+        );
+        return speculation;
+    }
+
+    /**
+     * Only a matching read that doesn't need a fallback can publish. A wrong guess, local capacity miss, or
+     * retryable speculative GET falls back to the ordinary read after the listing and the discarded read finish.
+     */
+    static void adoptOrResolveAnchor(
+        @Nullable AnchorSpeculation speculation,
+        StoragePath anchorPath,
+        ListingHint anchorHint,
+        Executor executor,
+        CheckedConsumer<ActionListener<ExternalSourceMetadata>, Exception> resolve,
+        ActionListener<ExternalSourceMetadata> listener
+    ) {
+        if (speculation == null) {
+            ActionListener.run(listener, resolve);
+            return;
+        }
+        // The ordinary read may join a cache load, so never start it on the speculative GET's completion thread.
+        var fallback = ActionRunnable.wrap(listener, l -> {
+            speculation.io.ensureQueryNotCancelled();
+            executor.execute(ActionRunnable.wrap(l, resolved -> {
+                speculation.io.ensureQueryNotCancelled();
+                resolve.accept(resolved);
+            }));
+        });
+        if (speculation.path.equals(anchorPath) && speculation.hint.equals(anchorHint)) {
+            speculation.result.addListener(ActionListener.wrap(metadata -> speculation.io.finish(() -> ActionListener.run(listener, l -> {
+                speculation.publishSchema.run();
+                speculation.publishWarnings.run();
+                l.onResponse(metadata);
+            })), e -> speculation.io.finish(() -> {
+                if (anchorNeedsFallback(speculation, e)) {
+                    ActionListener.run(listener, l -> speculation.io.scheduleFallback(fallback));
+                } else {
+                    speculation.publishWarnings.run();
+                    listener.onFailure(e);
+                }
+            })));
+        } else {
+            abandonAnchor(speculation, fallback);
+        }
+    }
+
+    private static boolean anchorNeedsFallback(AnchorSpeculation speculation, Exception e) {
+        // Some format libraries translate their I/O errors without preserving the cause.
+        return speculation.io.needsFallback() || ExternalException.hasCondition(e, ExternalException.Condition.LOCAL_CAPACITY);
+    }
+
+    private static void abandonAnchor(@Nullable AnchorSpeculation speculation, Runnable next) {
+        if (speculation == null) {
+            next.run();
+        } else {
+            speculation.io.abandon();
+            speculation.result.addListener(ActionListener.running(() -> speculation.io.finish(next)));
+        }
+    }
+
+    /**
+     * Reads the FIRST_FILE_WINS anchor on the async metadata path. Its length/mtime come from the listing, so the
+     * {@link ListingHint} skips the existence/HEAD + length probe, and no metadata-read thread is pinned across the read.
+     * Unlike the single-file {@code getOrComputeSchema} path this does not coalesce concurrent misses for the same anchor
+     * key; that matches the fan-out's peek/put trade-off and is safe because footer resolution is idempotent (see
+     * {@link #cachedResolveSingleSourceAsync}).
+     */
+    private void resolveAnchorAsync(
+        StoragePath anchorPath,
+        ListingHint anchorHint,
+        String storageIdentity,
+        String secretIdentity,
+        Map<String, Object> fileConfig,
+        boolean cacheable,
+        @Nullable DatasetMapping declaredMapping,
+        @Nullable AnchorSpeculation speculation,
+        ActionListener<ExternalSourceMetadata> listener
+    ) {
+        if (cacheable) {
+            // cachedResolveSingleSourceAsync always completes with the ExternalSourceMetadata built by
+            // buildMetadataFromCache, so the cast is safe.
+            cachedResolveSingleSourceAsync(
+                anchorPath,
+                anchorHint,
+                storageIdentity,
+                secretIdentity,
+                fileConfig,
+                null,
+                // The anchor resolve is what DECIDES the bound read, so there is no bound read to address
+                // statistics by yet. Its own schema record is the right answer for it either way: the file it
+                // describes and the file the query will read at that schema are the same file.
+                null,
+                null,
+                speculation,
+                listener.map(meta -> (ExternalSourceMetadata) meta)
+            );
+        } else {
+            resolveSingleSourceAsync(
+                anchorPath.toString(),
+                anchorHint,
+                fileConfig,
+                speculation,
+                listener.map(meta -> wrapAsExternalSourceMetadata(meta, fileConfig, declaredReadSpecOf(declaredMapping)))
+            );
         }
     }
 
@@ -3349,6 +3520,16 @@ public class ExternalSourceResolver {
                         buildUnifiedMetadata(firstMeta, unifiedSchema, config, aggregatedStats),
                         datasetFormat
                     );
+                    Set<String> unionMultivalued = new LinkedHashSet<>();
+                    for (SourceMetadata meta : allMetadata.values()) {
+                        unionMultivalued.addAll(SourceStatisticsSerializer.multivaluedColumnNames(meta.sourceMetadata()));
+                    }
+                    if (unionMultivalued.isEmpty() == false) {
+                        extMetadata = replaceSourceMetadata(
+                            extMetadata,
+                            SourceStatisticsSerializer.stampMultivaluedColumns(extMetadata.sourceMetadata(), unionMultivalued)
+                        );
+                    }
 
                     // Mirror the FFW invariants: file count enables canSkipSplitDiscovery. Partial-stats
                     // marking is gated on fileCount > 1 (a genuine single-file glob has no other file missing
@@ -3928,6 +4109,32 @@ public class ExternalSourceResolver {
         @Nullable Map<String, Integer> sharedSampleSizeByFormat,
         ActionListener<SourceMetadata> listener
     ) {
+        cachedResolveSingleSourceAsync(
+            filePath,
+            hint,
+            storageIdentity,
+            secretIdentity,
+            config,
+            admission,
+            boundReadConfig,
+            sharedSampleSizeByFormat,
+            null,
+            listener
+        );
+    }
+
+    private void cachedResolveSingleSourceAsync(
+        StoragePath filePath,
+        ListingHint hint,
+        String storageIdentity,
+        String secretIdentity,
+        Map<String, Object> config,
+        @Nullable SchemaFanOutAdmission admission,
+        @Nullable String boundReadConfig,
+        @Nullable Map<String, Integer> sharedSampleSizeByFormat,
+        @Nullable AnchorSpeculation speculation,
+        ActionListener<SourceMetadata> listener
+    ) {
         ListingHint readHint = hint;
         int sharedSampleSize = 0;
         if (hint.schemaSampleShare() > 1) {
@@ -3969,15 +4176,17 @@ public class ExternalSourceResolver {
                 String measuredUnder = schemaRecordAnswersTheRead(cached, boundReadConfig) ? readConfigStampOf(cached) : boundReadConfig;
                 statistics = cachedStatistics(schemaKey, cached, measuredUnder);
             }
-            pendingMetadataWarnings.addAll(cached.warnings());
+            metadataNotices(speculation).addAll(cached.warnings());
             // Served with no statistics when nothing has been harvested under that read yet: a correct schema
             // answer, and the aggregate above it re-scans rather than folding numbers nobody measured.
             listener.onResponse(buildMetadataFromCache(cached, cached.schema(), config, statistics, null));
             return;
         }
-        resolveSingleSourceAsync(filePath.toString(), readHint, config, listener.map(meta -> {
+        resolveSingleSourceAsync(filePath.toString(), readHint, config, speculation, listener.map(meta -> {
             SchemaCacheEntry entry = stampInferredReadConfig(SchemaCacheEntry.from(meta));
-            if (admission == null || admission.tryAdmit(entry)) {
+            if (speculation != null) {
+                speculation.publishSchema = () -> cacheService.putSchema(schemaKey, entry);
+            } else if (admission == null || admission.tryAdmit(entry)) {
                 cacheService.putSchema(schemaKey, entry);
             }
             return buildMetadataFromCache(entry, entry.schema(), config, meta.statistics().orElse(null));
@@ -5004,6 +5213,20 @@ public class ExternalSourceResolver {
         Map<String, Object> config,
         ActionListener<SourceMetadata> listener
     ) {
+        resolveSingleSourceAsync(path, hint, config, null, listener);
+    }
+
+    private NoticeBuffer metadataNotices(@Nullable AnchorSpeculation speculation) {
+        return speculation == null ? pendingMetadataWarnings : speculation.warnings;
+    }
+
+    private void resolveSingleSourceAsync(
+        String path,
+        @Nullable ListingHint hint,
+        Map<String, Object> config,
+        @Nullable AnchorSpeculation speculation,
+        ActionListener<SourceMetadata> listener
+    ) {
         try {
             StoragePath parsed = StoragePath.of(path);
             DataSourceCapabilities capabilities = dataSourceModule.capabilities();
@@ -5033,8 +5256,8 @@ public class ExternalSourceResolver {
         }
         // Buffer the metadata's notices here, where every fresh async resolve passes, so a non-cacheable source (or a
         // node with the cache disabled) delivers them exactly like a cacheable one.
-        resolveWithFactory(path, hint, config, candidates, 0, null, listener.map(meta -> {
-            pendingMetadataWarnings.addAll(meta.warnings());
+        resolveWithFactory(path, hint, config, candidates, 0, null, speculation, listener.map(meta -> {
+            metadataNotices(speculation).addAll(meta.warnings());
             return meta;
         }));
     }
@@ -5052,8 +5275,13 @@ public class ExternalSourceResolver {
         List<ExternalSourceFactory> candidates,
         int index,
         @Nullable Exception lastFailure,
+        @Nullable AnchorSpeculation speculation,
         ActionListener<SourceMetadata> listener
     ) {
+        if (speculation != null && speculation.io.cancelled()) {
+            listener.onFailure(new TaskCancelledException(StorageRetryCancellation.CANCELLED_MESSAGE));
+            return;
+        }
         if (index >= candidates.size()) {
             if (lastFailure != null) {
                 listener.onFailure(lastFactoryFailure(path, lastFailure));
@@ -5064,19 +5292,24 @@ public class ExternalSourceResolver {
         }
         ExternalSourceFactory factory = candidates.get(index);
         ActionListener<SourceMetadata> next = ActionListener.wrap(listener::onResponse, e -> {
+            if (speculation != null && anchorNeedsFallback(speculation, e)) {
+                listener.onFailure(e);
+                return;
+            }
             LOGGER.debug("Factory [{}] claimed path [{}] but failed: {}", factory.type(), path, e.getMessage());
-            resolveWithFactory(path, hint, config, candidates, index + 1, e, listener);
+            resolveWithFactory(path, hint, config, candidates, index + 1, e, speculation, listener);
         });
         try {
             // The metered listener starts a planning CPU measurement on whichever thread completes the read (SDK, Netty, or
             // executor), so the continuation is counted and the wait before it is not.
+            ActionListener<SourceMetadata> metered = planningCpu.meteredCpu(next);
             factory.resolveMetadataAsync(
                 path,
                 hint,
                 config,
-                metadataReadExecutor,
-                pendingMetadataWarnings::add,
-                planningCpu.meteredCpu(next)
+                speculation == null ? metadataReadExecutor : ExternalIoExecutors.preserving(metadataReadExecutor, speculation.io::run),
+                metadataNotices(speculation)::add,
+                speculation == null ? metered : speculation.io.preserve(metered)
             );
         } catch (Exception e) {
             // A factory that throws synchronously from dispatch (before invoking the listener) must not abort the
@@ -5506,7 +5739,7 @@ public class ExternalSourceResolver {
         rejectDeclaredMappingViolations(singletonList.partitionMetadata(), declaredMapping);
         long mtimeMillis = meta.mtimeMillis();
         String version = meta.version();
-        rejectStrictColumnarUncoercibleTypes(
+        Set<String> multivaluedColumns = rejectStrictColumnarUncoercibleTypes(
             sourceType,
             provider,
             storageIdentity,
@@ -5528,7 +5761,8 @@ public class ExternalSourceResolver {
             logicalSchema,
             sourceType,
             mtimeMillis,
-            version
+            version,
+            multivaluedColumns
         );
         PartitionMetadata partitionMetadata = singletonList.partitionMetadata();
         if (partitionMetadata != null && partitionMetadata.isEmpty() == false) {
@@ -5611,7 +5845,8 @@ public class ExternalSourceResolver {
         List<DatasetField> logicalSchema,
         String sourceType,
         long mtimeMillis,
-        @Nullable String version
+        @Nullable String version,
+        Set<String> multivaluedColumns
     ) throws Exception {
         if (isCacheable(provider) && FILE_TYPED_FORMATS.contains(sourceType) == false && warmsRowCountSafely(sourceType, config)) {
             SchemaCacheKey schemaKey = SchemaCacheKey.build(
@@ -5662,7 +5897,15 @@ public class ExternalSourceResolver {
             return replaceSourceMetadata(full, rowCountOnlyStats(full.sourceMetadata()));
         }
         return wrapAsExternalSourceMetadata(
-            new SimpleSourceMetadata(logicalSchema, sourceType, path),
+            new SimpleSourceMetadata(
+                logicalSchema,
+                sourceType,
+                path,
+                null,
+                null,
+                SourceStatisticsSerializer.stampMultivaluedColumns(Map.of(), multivaluedColumns),
+                null
+            ),
             config,
             declaredReadSpecOf(declaredMapping)
         );
@@ -5868,8 +6111,8 @@ public class ExternalSourceResolver {
             // throws, never alters the schema, and every query that reads rows still runs it. The footer read is
             // async: this may be running on a listing thread, which must not block on a read that pool also serves.
             final PartitionMetadata finalPartitionMetadata = partitionMetadata;
-            ActionListener<Void> footerChecked = ActionListener.wrap(
-                ignored -> finishStrictMultiFile(
+            ActionListener<Set<String>> footerChecked = ActionListener.wrap(
+                multivaluedColumns -> finishStrictMultiFile(
                     listing,
                     path,
                     config,
@@ -5877,12 +6120,13 @@ public class ExternalSourceResolver {
                     sourceType,
                     logicalSchema,
                     finalPartitionMetadata,
+                    multivaluedColumns,
                     listener
                 ),
                 listener::onFailure
             );
             if (demand.isSchemaDiscovery()) {
-                footerChecked.onResponse(null);
+                footerChecked.onResponse(Set.of());
             } else {
                 rejectStrictColumnarUncoercibleTypesAsync(
                     sourceType,
@@ -5910,11 +6154,20 @@ public class ExternalSourceResolver {
         String sourceType,
         List<DatasetField> logicalSchema,
         @Nullable PartitionMetadata partitionMetadata,
+        Set<String> multivaluedColumns,
         ActionListener<ExternalSourceResolution.ResolvedSource> listener
     ) {
         try {
             ExternalSourceMetadata extMetadata = wrapAsExternalSourceMetadata(
-                new SimpleSourceMetadata(logicalSchema, sourceType, path),
+                new SimpleSourceMetadata(
+                    logicalSchema,
+                    sourceType,
+                    path,
+                    null,
+                    null,
+                    SourceStatisticsSerializer.stampMultivaluedColumns(Map.of(), multivaluedColumns),
+                    null
+                ),
                 config,
                 declaredReadSpecOf(declaredMapping)
             );
@@ -6066,15 +6319,21 @@ public class ExternalSourceResolver {
         ListingHint anchorHint,
         Map<String, Object> config,
         DatasetMapping declaredMapping,
-        ActionListener<Void> listener
+        ActionListener<Set<String>> listener
     ) {
         if (sourceType == null || FILE_TYPED_FORMATS.contains(sourceType) == false || declaredMapping.mappings() == null) {
-            listener.onResponse(null);
+            listener.onResponse(Set.of());
             return;
         }
         ActionListener<SourceMetadata> checked = ActionListener.wrap(metadata -> {
             rejectUncoercibleFileTypedRetypes(metadata.schema(), sourceType, declaredMapping);
-            listener.onResponse(null);
+            Map<String, String> physicalToLogical = PhysicalNames.inverse(declaredReadSpecOf(declaredMapping).renames());
+            listener.onResponse(
+                SourceStatisticsSerializer.rekeyMultivaluedColumns(
+                    SourceStatisticsSerializer.multivaluedColumnNames(metadata.sourceMetadata()),
+                    physicalToLogical
+                )
+            );
         }, listener::onFailure);
         Map<String, Object> probeConfig = declaredProbeConfig(sourceType, config);
         if (isCacheable(provider)) {
@@ -6095,7 +6354,7 @@ public class ExternalSourceResolver {
      * either a working read-time coercion or an actionable resolution error. No-op for text formats, which parse into
      * the declared type.
      */
-    private void rejectStrictColumnarUncoercibleTypes(
+    private Set<String> rejectStrictColumnarUncoercibleTypes(
         String sourceType,
         StorageProvider provider,
         String storageIdentity,
@@ -6110,13 +6369,18 @@ public class ExternalSourceResolver {
         // throws, so the null branch is defensive-only today; it is kept so a future null-returning resolution path
         // cannot silently NPE on Set.contains(null) and resurrect the earlier NPE-wrapped-500.
         if (sourceType == null || FILE_TYPED_FORMATS.contains(sourceType) == false || declaredMapping.mappings() == null) {
-            return;
+            return Set.of();
         }
         Map<String, Object> probeConfig = declaredProbeConfig(sourceType, config);
-        List<DatasetField> physicalSchema = (isCacheable(provider)
+        SourceMetadata metadata = isCacheable(provider)
             ? cachedResolveSingleSource(anchor, anchorMtime, anchorVersion, storageIdentity, secretIdentity, probeConfig)
-            : resolveSingleSource(anchor.toString(), probeConfig)).schema();
-        rejectUncoercibleFileTypedRetypes(physicalSchema, sourceType, declaredMapping);
+            : resolveSingleSource(anchor.toString(), probeConfig);
+        rejectUncoercibleFileTypedRetypes(metadata.schema(), sourceType, declaredMapping);
+        Map<String, String> physicalToLogical = PhysicalNames.inverse(declaredReadSpecOf(declaredMapping).renames());
+        return SourceStatisticsSerializer.rekeyMultivaluedColumns(
+            SourceStatisticsSerializer.multivaluedColumnNames(metadata.sourceMetadata()),
+            physicalToLogical
+        );
     }
 
     /**

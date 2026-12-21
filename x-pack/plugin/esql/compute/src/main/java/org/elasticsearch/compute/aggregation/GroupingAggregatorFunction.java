@@ -275,6 +275,14 @@ public interface GroupingAggregatorFunction extends Releasable {
         return false;
     }
 
+    /**
+     * Estimates memory held by this aggregator's grouping state for partitioning decisions.
+     * Operators with low key counts and large per-group states include this alongside key memory.
+     */
+    default long estimatedStateBytesForPartitioning() {
+        return 0L;
+    }
+
     interface PartitionedState {
         /**
          * Whether every group of the given partition has value.

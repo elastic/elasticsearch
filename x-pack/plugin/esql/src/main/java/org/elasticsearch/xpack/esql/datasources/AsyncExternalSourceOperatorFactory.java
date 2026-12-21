@@ -1709,7 +1709,7 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
      * reader if no adaptation is needed. The mapping must already be query-width (as
      * {@link ColumnMapping#mapFilters} indexes {@code queryDataSchema} by mapping slot).
      */
-    private FormatReader readerForMapping(@Nullable ColumnMapping mapping) {
+    FormatReader readerForMapping(@Nullable ColumnMapping mapping) {
         FormatReader reader = formatReader;
         if (pushedExpressions.isEmpty() == false && pushdownSupport != null && mapping != null) {
             List<Expression> adapted = mapping.mapFilters(pushedExpressions, queryDataSchema);
@@ -1717,14 +1717,15 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
                 if (adapted.isEmpty()) {
                     // Every adapted conjunct was dropped — typically because this file has a one-way
                     // widening cast (e.g. int32→KEYWORD) and every conjunct referenced that column.
-                    // Do NOT clear the filter entirely: YES-pushed conjuncts (LIKE-family) were
-                    // removed from FilterExec and must still be enforced by the reader. Re-push only
-                    // the YES conjuncts from the original list so they reach the evaluator, while the
-                    // RECHECK conjuncts remain in FilterExec. (A YES conjunct on the cast column itself
-                    // is the one case the reader cannot answer here; PushFiltersToSource keeps those in
-                    // the FilterExec as well, so the reader's "no constraint" answer is re-checked.)
+                    // Do NOT clear the filter entirely: YES-pushed conjuncts on non-cast (including
+                    // missing) columns were removed from FilterExec and must still be enforced by
+                    // the reader. YES conjuncts that reference a cast column of this file cannot be
+                    // evaluated against pre-cast physical blocks and are already retained in
+                    // FilterExec via castConjuncts, so exclude them here.
+                    Set<String> castColumns = mapping.castColumnNames(queryDataSchema);
                     List<Expression> yesConjuncts = pushedExpressions.stream()
-                        .filter(e -> pushdownSupport.canPush(e) == FilterPushdownSupport.Pushability.YES)
+                        .filter(e -> pushdownSupport.canPush(physicalForCanPush(e)) == FilterPushdownSupport.Pushability.YES)
+                        .filter(e -> castColumns.isEmpty() || e.references().stream().noneMatch(r -> castColumns.contains(r.name())))
                         .toList();
                     reader = applyPushedFilter(yesConjuncts);
                 } else {
@@ -1742,6 +1743,13 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
      * returns a reader variant carrying the resulting pushed filter, or one with no filter when
      * nothing pushes. Shared by both branches of {@link #readerForMapping}.
      */
+    private Expression physicalForCanPush(Expression logicalExpr) {
+        if (renames.isEmpty()) {
+            return logicalExpr;
+        }
+        return PhysicalNames.translateExpressionNames(List.of(logicalExpr), renames).get(0);
+    }
+
     private FormatReader applyPushedFilter(List<Expression> logicalExprs) {
         if (logicalExprs.isEmpty()) {
             return formatReader.withPushedFilter(null);

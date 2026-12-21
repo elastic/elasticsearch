@@ -17,11 +17,9 @@ import org.elasticsearch.common.io.stream.Writeable;
 import java.io.IOException;
 import java.util.Map;
 
-/// Encapsulates information about the shard recoveries which have failed and are being retried locally on a data node.
-///
-/// The map is keyed by [ShardAllocationId], which includes the allocation ID as well as the shard ID, so that a count recorded for one
-/// allocation of a shard to a node is not applied to a later allocation of the same shard to the same node (e.g. if the master has since
-/// cancelled the earlier one) while the cached instance of this object is out of date.
+/// Unused -- only kept to preserve the deserialization format for [org.elasticsearch.health.node.HealthInfo] and
+/// [org.elasticsearch.health.node.UpdateHealthInfoCacheAction.Request]'s `discardLegacyLocalRecoveryRetriesHealthInfo`
+/// compatibility shim. Safe to delete once that shim is removed.
 public record LocalRecoveryRetriesHealthInfo(Map<ShardAllocationId, Integer> localRetries) implements Writeable {
 
     public static final LocalRecoveryRetriesHealthInfo EMPTY = new LocalRecoveryRetriesHealthInfo(Map.of());

@@ -797,8 +797,7 @@ public class IndicesClusterStateServiceRandomUpdatesTests extends AbstractIndice
             RetentionLeaseSyncer retentionLeaseSyncer,
             DiscoveryNode targetNode,
             DiscoveryNode sourceNode,
-            long clusterStateVersion,
-            int localRecoveryRetries
+            long clusterStateVersion
         ) throws IOException {
             lastRecoveryListener = recoveryListener;
             super.createShard(
@@ -812,8 +811,7 @@ public class IndicesClusterStateServiceRandomUpdatesTests extends AbstractIndice
                 retentionLeaseSyncer,
                 targetNode,
                 sourceNode,
-                clusterStateVersion,
-                localRecoveryRetries
+                clusterStateVersion
             );
         }
 

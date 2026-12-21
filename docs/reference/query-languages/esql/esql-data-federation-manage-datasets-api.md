@@ -86,6 +86,8 @@ PUT /_query/dataset/daily_logs
 }
 ```
 
+{applies_to}`stack: preview 9.7+` {applies_to}`serverless: preview` [`partition_types`](esql-data-federation-dataset-settings.md#partition-types) requires Stack 9.7+. On earlier versions, omit `partition_types` from the request so partition column types are inferred instead.
+
 For more layout examples, refer to [common partition path templates](esql-data-federation-patterns.md#common-partition-path-templates).
 
 ### Setting validation

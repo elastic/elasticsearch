@@ -311,12 +311,14 @@ For Hive `key=value` folders, write `key=*` in the resource rather than a bare `
 #### Common partition path templates
 
 Each layout below sets `"partition_detection": "template"` and uses one `*` segment per placeholder in
-`resource`. Declare column types with [`partition_types`](esql-data-federation-dataset-settings.md#partition-types)
-(for example, `keyword` for identifiers whose leading zeros must be preserved), and add an optional
+`resource`. {applies_to}`stack: preview 9.7+` {applies_to}`serverless: preview` Declare column types with
+[`partition_types`](esql-data-federation-dataset-settings.md#partition-types) (for example, `keyword` for
+identifiers whose leading zeros must be preserved); on Stack 9.6, omit `partition_types` from the examples
+below so types are inferred. Add an optional
 [`partition_spec`](esql-data-federation-partition-spec.md) when you want filters on a file timestamp column
 to skip folders.
 
-| Layout | Example folder | `resource` | `partition_path` | Recommended `partition_types` |
+| Layout | Example folder | `resource` | `partition_path` | Recommended `partition_types` {applies_to}`stack: preview 9.7+` {applies_to}`serverless: preview` |
 |---|---|---|---|---|
 | **Slash date** | `2026/08/29/` | `s3://logs/*/*/*/*.parquet` | `{year}/{month}/{day}` | `year:integer, month:integer, day:integer` |
 | **Slash date and hour** | `2026/08/29/14/` | `s3://logs/*/*/*/*/*.parquet` | `{year}/{month}/{day}/{hour}` | `year:integer, month:integer, day:integer, hour:integer` |

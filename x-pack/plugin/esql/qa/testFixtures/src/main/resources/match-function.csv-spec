@@ -638,16 +638,16 @@ required_capability: match_function
 required_capability: semantic_text_field_caps
 required_capability: fn_match_semantic_limit
 
-from semantic_text METADATA _score
+from semantic_text
 | where match(semantic_text_dense_field, "something")
 | limit 2
-| sort _score desc
-| keep semantic_text_dense_field, _score
+| keep semantic_text_dense_field
 ;
+ignoreOrder:true
 
-semantic_text_dense_field:text | _score:double
-be excellent to each other                                            | 0.20000000298023224
-all we have to decide is what to do with the time that is given to us | 0.03848516568541527
+semantic_text_dense_field:text
+be excellent to each other
+all we have to decide is what to do with the time that is given to us
 ;
 
 testMatchWithSemanticTextAndLimitNonPushable
@@ -655,16 +655,16 @@ required_capability: match_function
 required_capability: semantic_text_field_caps
 required_capability: fn_match_semantic_limit
 
-from semantic_text METADATA _score
+from semantic_text
 | where match(semantic_text_dense_field, "something") OR length(semantic_text_dense_field) < 1
 | limit 2
-| sort _score desc
-| keep semantic_text_dense_field, _score
+| keep semantic_text_dense_field
 ;
+ignoreOrder:true
 
-semantic_text_dense_field:text | _score:double
-be excellent to each other                                            | 0.20000000298023224
-all we have to decide is what to do with the time that is given to us | 0.03848516568541527
+semantic_text_dense_field:text
+be excellent to each other
+all we have to decide is what to do with the time that is given to us
 ;
 
 

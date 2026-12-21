@@ -105,6 +105,8 @@ public final class ShardCodecStateDirectory extends DelegatingByteSizeDirectory 
             try {
                 state.releaseTransientState();
             } catch (Exception e) {
+                // no state is expected to throw here, so this is a bug; WARN rather than DEBUG, as it may leave memory or
+                // circuit breaker reservations held until the store closes
                 logger.warn(() -> Strings.format("failed to release transient state of [%s]", state.getClass().getName()), e);
             }
         }

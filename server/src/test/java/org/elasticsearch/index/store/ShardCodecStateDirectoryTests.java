@@ -166,14 +166,7 @@ public class ShardCodecStateDirectoryTests extends ESTestCase {
             ReleaseCountingShardCodecState.class,
             ReleaseCountingShardCodecState::new
         );
-        MockLog.LoggingExpectation warning = new MockLog.SeenEventExpectation(
-            "release failure",
-            ShardCodecStateDirectory.class.getCanonicalName(),
-            Level.WARN,
-            "failed to release transient state of [" + FailingState.class.getName() + "]"
-        );
-
-        MockLog.assertThatLogger(stateDirectory::releaseTransientState, ShardCodecStateDirectory.class, warning);
+        MockLog.assertThatLogger(stateDirectory::releaseTransientState, ShardCodecStateDirectory.class, releaseFailureWarning());
         assertThat(counting.released(), equalTo(1));
 
         MockLog.assertThatLogger(() -> {
@@ -182,9 +175,19 @@ public class ShardCodecStateDirectoryTests extends ESTestCase {
             } catch (IOException e) {
                 throw new AssertionError(e);
             }
-        }, ShardCodecStateDirectory.class, warning);
+        }, ShardCodecStateDirectory.class, releaseFailureWarning());
         assertThat(counting.released(), equalTo(2));
         assertThat(delegateClosed.get(), equalTo(1));
+    }
+
+    /** A fresh expectation of the release failure's WARN: a {@link MockLog.SeenEventExpectation} stays matched once seen. */
+    private static MockLog.LoggingExpectation releaseFailureWarning() {
+        return new MockLog.SeenEventExpectation(
+            "release failure",
+            ShardCodecStateDirectory.class.getCanonicalName(),
+            Level.WARN,
+            "failed to release transient state of [" + FailingState.class.getName() + "]"
+        );
     }
 
     /** A {@link Store} releases its codecs' transient state when asked, and when it closes. */

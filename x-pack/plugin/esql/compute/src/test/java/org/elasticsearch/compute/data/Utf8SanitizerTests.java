@@ -707,12 +707,24 @@ public class Utf8SanitizerTests extends ESTestCase {
             sanitizedSingles[b] = Utf8Sanitizer.sanitize(singles[b]);
         }
         int[] interestingExt = { 0x00, 0x7F, 0x80, 0xBF, 0xC0, 0xC2, 0xC3, 0xE0, 0xED, 0xEF, 0xF0, 0xF4, 0xFF };
+        BytesRef[][] twoBytes = new BytesRef[255][interestingExt.length];
+        BytesRef[][] sanitizedTwoBytes = new BytesRef[255][interestingExt.length];
+        for (int s = 0; s < 255; s++) {
+            for (int e = 0; e < interestingExt.length; e++) {
+                BytesRef two = new BytesRef(new byte[] { (byte) s, (byte) interestingExt[e] });
+                twoBytes[s][e] = two;
+                sanitizedTwoBytes[s][e] = Utf8Sanitizer.sanitize(two);
+            }
+        }
         for (int lo = 0; lo < 256; lo++) {
             BytesRef min = singles[lo];
             for (int hi = lo; hi < 256; hi++) {
                 BytesRef max = singles[hi];
                 boolean exactMin = Utf8Sanitizer.isExactRawMin(min, max);
                 boolean exactMax = Utf8Sanitizer.isExactRawMax(min, max);
+                if (exactMin == false && exactMax == false) {
+                    continue;
+                }
                 if (exactMin) {
                     assertEquals(min, sanitizedSingles[lo]);
                 }
@@ -720,21 +732,21 @@ public class Utf8SanitizerTests extends ESTestCase {
                     assertEquals(max, sanitizedSingles[hi]);
                 }
                 for (int s = lo; s <= hi; s++) {
-                    if (exactMin) {
-                        assertTrue("MIN violation: min=" + min + " max=" + max + " s=" + s, sanitizedSingles[s].compareTo(min) >= 0);
+                    if (exactMin && sanitizedSingles[s].compareTo(min) < 0) {
+                        fail("MIN violation: min=" + min + " max=" + max + " s=" + s);
                     }
-                    if (exactMax) {
-                        assertTrue("MAX violation: min=" + min + " max=" + max + " s=" + s, sanitizedSingles[s].compareTo(max) <= 0);
+                    if (exactMax && sanitizedSingles[s].compareTo(max) > 0) {
+                        fail("MAX violation: min=" + min + " max=" + max + " s=" + s);
                     }
                     if (s < hi) {
-                        for (int ext : interestingExt) {
-                            BytesRef two = new BytesRef(new byte[] { (byte) s, (byte) ext });
-                            BytesRef san = Utf8Sanitizer.sanitize(two);
-                            if (exactMin) {
-                                assertTrue("MIN 2-byte violation: min=" + min + " max=" + max + " s=" + two, san.compareTo(min) >= 0);
+                        BytesRef[] sanRow = sanitizedTwoBytes[s];
+                        for (int e = 0; e < interestingExt.length; e++) {
+                            BytesRef san = sanRow[e];
+                            if (exactMin && san.compareTo(min) < 0) {
+                                fail("MIN 2-byte violation: min=" + min + " max=" + max + " s=" + twoBytes[s][e]);
                             }
-                            if (exactMax) {
-                                assertTrue("MAX 2-byte violation: min=" + min + " max=" + max + " s=" + two, san.compareTo(max) <= 0);
+                            if (exactMax && san.compareTo(max) > 0) {
+                                fail("MAX 2-byte violation: min=" + min + " max=" + max + " s=" + twoBytes[s][e]);
                             }
                         }
                     }

@@ -73,10 +73,14 @@ final class SplitThresholdSkip {
             // All-null only when every row is a recorded null, not when min/max are unusable.
             return nullCount == stats.rowCount() && threshold.dominatesNulls(nullCount);
         }
-        if (min == null || max == null) {
+        // Only the directional endpoint is needed: ascending checks min, descending checks max.
+        // A poisoned opposite bound (e.g. exact ASCII min with an unsafe UTF-8 max) leaves the
+        // safe directional bound usable for pruning.
+        Object directional = threshold.ascending() ? min : max;
+        if (directional == null) {
             return false;
         }
-        return rangeDominated(min, max, nullCount, threshold);
+        return rangeDominated(directional, directional, nullCount, threshold);
     }
 
     private static boolean partitionDominated(FileSplit split, DynamicThreshold threshold, String column) {

@@ -194,6 +194,10 @@ public final class DynamicThreshold implements Releasable {
         return elementType;
     }
 
+    public boolean ascending() {
+        return ascending;
+    }
+
     public boolean nullsFirst() {
         return nullsFirst;
     }

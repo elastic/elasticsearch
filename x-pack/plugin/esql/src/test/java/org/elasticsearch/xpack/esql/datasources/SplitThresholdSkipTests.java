@@ -407,6 +407,50 @@ public class SplitThresholdSkipTests extends ESTestCase {
         }
     }
 
+    public void testSingleDirectionalEndpointPrunesWhenOppositeBoundPoisoned() {
+        // Range ["a", "é"] poisons MAX only, leaving MIN="a" present; ASC with threshold "0" must still skip.
+        SplitStats.Builder ascOnlyMin = new SplitStats.Builder().rowCount(10);
+        ascOnlyMin.addColumn("name", 0L, "a", null, 8L);
+        ExternalSplit ascSplit = FileSplit.withSplitStats(
+            "test",
+            StoragePath.of("s3://b/asc-min-only"),
+            0,
+            10,
+            "parquet",
+            Map.of(),
+            Map.of(),
+            null,
+            ascOnlyMin.build()
+        );
+        try (DynamicThreshold asc = bytesThreshold("0", true)) {
+            assertTrue(SplitThresholdSkip.dominated(ascSplit, asc));
+        }
+        try (DynamicThreshold desc = bytesThreshold("z", false)) {
+            assertFalse("DESC requires MAX bound", SplitThresholdSkip.dominated(ascSplit, desc));
+        }
+
+        // Only MAX present: DESC may skip when safe, ASC must fail open.
+        SplitStats.Builder descOnlyMax = new SplitStats.Builder().rowCount(10);
+        descOnlyMax.addColumn("name", 0L, null, "b", 8L);
+        ExternalSplit descSplit = FileSplit.withSplitStats(
+            "test",
+            StoragePath.of("s3://b/desc-max-only"),
+            0,
+            10,
+            "parquet",
+            Map.of(),
+            Map.of(),
+            null,
+            descOnlyMax.build()
+        );
+        try (DynamicThreshold desc = bytesThreshold("z", false)) {
+            assertTrue(SplitThresholdSkip.dominated(descSplit, desc));
+        }
+        try (DynamicThreshold asc = bytesThreshold("0", true)) {
+            assertFalse("ASC requires MIN bound", SplitThresholdSkip.dominated(descSplit, asc));
+        }
+    }
+
     public void testPartitionConstantExactPruningPreserved() {
         // Partition values are already decoded keyword strings (never raw Parquet bytes): "é" < DESC "ê" must still skip.
         ExternalSplit split = FileSplit.withSplitStats(

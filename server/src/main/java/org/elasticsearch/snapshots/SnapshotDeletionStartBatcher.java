@@ -311,7 +311,7 @@ final class SnapshotDeletionStartBatcher {
             final var repositoryBatch = new RepositoryBatch(projectId, repositoryName, initialState, repositoryData, tasks);
             final ClusterState updatedState;
             try {
-                updatedState = repositoryBatch.computeUpdatedState(projectMetadata);
+                updatedState = repositoryBatch.computeUpdatedState();
             } catch (Exception e) {
                 taskContexts.forEach(taskContext -> taskContext.onFailure(e));
                 return initialState;
@@ -432,7 +432,7 @@ final class SnapshotDeletionStartBatcher {
             }
         }
 
-        ClusterState computeUpdatedState(ProjectMetadata projectMetadata) {
+        ClusterState computeUpdatedState() {
             // NB it is ok if we're in the middle of a RepositoryData update (i.e. the pending and safe generations are unequal) because
             // this update will either be finalizing the creation of a snapshot or the deletion of some collection of snapshots. If this
             // batch requests to delete a snapshot whose creation that is being finalized then this snapshot will be added to the deletion

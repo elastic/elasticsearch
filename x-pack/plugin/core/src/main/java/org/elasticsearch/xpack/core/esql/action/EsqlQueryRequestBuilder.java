@@ -56,6 +56,17 @@ public abstract class EsqlQueryRequestBuilder<Request extends EsqlQueryRequest, 
 
     public abstract EsqlQueryRequestBuilder<Request, Response> params(List<EsqlQueryParam> params);
 
+    /**
+     * Runs the query as a stream on the local node.
+     * <ul>
+     *   <li>If the query fails before the stream starts, for example at parsing, validation or the security check, only
+     *       {@code listener} gets the failure. {@code streamListener} gets no call.</li>
+     *   <li>Otherwise {@code streamListener} gets the header, the pages and the end of the stream.
+     *       {@code listener} completes after the stream ends: after {@link EsqlStreamResponseListener#onComplete},
+     *       {@link EsqlStreamResponseListener#onFailure} or {@link EsqlStreamResponseListener.Stream#cancel()}.
+     *       The query releases its resources only then.</li>
+     * </ul>
+     */
     public abstract void executeStream(EsqlStreamResponseListener streamListener, ActionListener<Void> listener);
 
     /** What to request for the per-cluster metadata that {@link EsqlResponse#clusters()} returns. */

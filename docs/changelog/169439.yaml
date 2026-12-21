@@ -1,0 +1,6 @@
+area: ES|QL
+issues:
+ - 161267
+pr: 169439
+summary: Optimize MATCH evaluation on unindexed text when explicit options match default values
+type: enhancement

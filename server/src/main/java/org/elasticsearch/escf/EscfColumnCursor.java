@@ -199,16 +199,18 @@ public abstract class EscfColumnCursor {
     /**
      * The current value as text. A DOUBLE column answers with the value's stored spelling when it has one and with its canonical
      * {@code Double.toString} rendering otherwise; a FLOAT element renders the widened double. A union answers the same way for a
-     * row that is a double: with the spelling of a {@link SourceValueType#DOUBLE_TEXT} row.
+     * row that is a double: with the spelling of a {@link SourceValueType#DOUBLE_TEXT} row. The returned text may share the
+     * column's memory, so its bytes must not be modified, but they stay valid as long as the column does.
      */
     public Text stringValue() {
         throw notA("string");
     }
 
     /**
-     * The payload bytes of the current value. The returned ref points into the column's memory, so its bytes must not be
-     * modified. It may be {@code scratch} itself, repointed at the value, so it is only valid until {@code scratch} is passed
-     * again.
+     * The payload bytes of the current value. The returned ref may be {@code scratch} itself, repointed at the value, so the ref is
+     * only valid until {@code scratch} is passed again. The bytes it points to are not reused, though: they are the column's
+     * memory, or a copy of their own for a value that spans pages, so they must not be modified but can be held on to as long as
+     * the column lives.
      */
     public BytesRef binaryValue(BytesRef scratch) {
         throw notA("binary");

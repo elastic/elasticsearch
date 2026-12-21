@@ -1,0 +1,6 @@
+area: Machine Learning
+issues:
+ - 142103
+pr: 170758
+summary: Honor ECS compatibility mode when inferring date mappings for non-timestamp fields
+type: bug

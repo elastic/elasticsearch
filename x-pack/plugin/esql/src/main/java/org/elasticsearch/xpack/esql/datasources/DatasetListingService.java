@@ -7,10 +7,12 @@
 
 package org.elasticsearch.xpack.esql.datasources;
 
+import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.common.settings.Setting;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.core.Nullable;
+import org.elasticsearch.tasks.TaskCancelledException;
 import org.elasticsearch.xpack.esql.datasources.cache.ExternalSourceCacheService;
 import org.elasticsearch.xpack.esql.datasources.cache.ListingCacheKey;
 import org.elasticsearch.xpack.esql.datasources.glob.FolderRangePredicate;
@@ -267,10 +269,16 @@ public final class DatasetListingService {
             usedListing,
             extents,
             listener,
-            null
+            null,
+            false
         );
     }
 
+    /**
+     * Variant of {@link #cachedListingAsync} allowing background warming callers to translate non-cancellation
+     * leader failures into {@link TaskCancelledException} so coalesced query followers transparently retry as
+     * leader under their own retry and budget policies.
+     */
     public void cachedListingAsync(
         String path,
         StoragePath storagePath,
@@ -286,7 +294,8 @@ public final class DatasetListingService {
         Consumer<ListingCacheKey> usedListing,
         ListingExtents extents,
         ActionListener<FileList> listener,
-        @Nullable FolderRangePredicate folderRange
+        @Nullable FolderRangePredicate folderRange,
+        boolean leaderFailureAsCancellation
     ) {
         ListingCacheKey listingKey = listingCacheKey(
             path,
@@ -304,20 +313,33 @@ public final class DatasetListingService {
         AtomicBoolean computedHere = new AtomicBoolean();
         cacheService.getOrComputeListingAsync(listingKey, innerListener -> {
             computedHere.set(true);
-            expandAsync(
-                path,
-                provider,
-                hints,
-                config,
-                storagePath,
-                extents,
-                memory,
-                cancelled,
-                concurrency,
-                executor,
-                innerListener,
-                folderRange
-            );
+            ActionListener<FileList> expandListener = leaderFailureAsCancellation ? innerListener.delegateResponse((l, e) -> {
+                if (e instanceof TaskCancelledException || ExceptionsHelper.maybeError(e).isPresent()) {
+                    l.onFailure(e);
+                } else {
+                    TaskCancelledException aborted = new TaskCancelledException("listing warm aborted");
+                    aborted.initCause(e);
+                    l.onFailure(aborted);
+                }
+            }) : innerListener;
+            try {
+                expandAsync(
+                    path,
+                    provider,
+                    hints,
+                    config,
+                    storagePath,
+                    extents,
+                    memory,
+                    cancelled,
+                    concurrency,
+                    executor,
+                    expandListener,
+                    folderRange
+                );
+            } catch (Exception e) {
+                expandListener.onFailure(e);
+            }
         }, ActionListener.wrap(listing -> {
             // Same refusal as the synchronous path, and for the same reason - except that the bound is now part of
             // the key, so a bounded prefix is addressed as a prefix. What must never be served from the cache is a

@@ -1389,8 +1389,9 @@ public class DynamicMappingIT extends ESIntegTestCase {
                     // The master holds the second mapping update of the combined index (i.e., the combined update of `field_1`
                     // and `field_2`). Note that the first update of a bulk, `field_0` is sent on its own
                     // (see `shouldLookAheadForMappingUpdates`).
-                    // Holding the second update keeps the only permit taken until the other bulk waits for it, so that rejecting it
-                    // hands the permit to the other bulk just as the combined bulk retries the update of `field_1` on its own.
+                    // Hold the second update so the combined bulk keeps the only permit while the other bulk waits for it.
+                    // When we reject it, the permit goes to the other bulk,
+                    // and the combined bulk's retry of `field_1` has to wait for a permit.
                     combinedUpdate.onResponse(channel);
                 } else {
                     handler.messageReceived(request, channel, task);
@@ -1421,7 +1422,8 @@ public class DynamicMappingIT extends ESIntegTestCase {
             assertNoFailures(safeGet(otherBulk));
             assertNoFailures(safeGet(combinedBulk));
 
-            // 4 = (1 for `field_0`) + (1 for both `field_1` and `field_2`) + (1 for the `field_1` retry) + (1 for `field_2` alone)
+            // 4 = (1 for `field_0`) + (1 for the combined updated of `field_1` and `field_2` that the master rejected)
+            //     + (1 for the `field_1` retry after the rejected update) + (1 for `field_2` alone)
             assertThat(combinedIndexUpdates.get(), equalTo(4));
         } finally {
             masterTransportService.clearAllRules();

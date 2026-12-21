@@ -1485,20 +1485,25 @@ public final class GlobExpander {
         int prefixDirCount = nonEmptySegmentCount(datasetPrefix.path());
         int lastPlaceholder = -1;
         int lastAny = -1;
+        int lastPrefixSplice = -1;
         for (int d = 0; d < n; d++) {
             String origSlot = origRaw[origDirs.get(d)];
             String effSlot = effRaw[effDirs.get(d)];
-            if (origSlot.equals(effSlot) == false && effSlot.endsWith("*") == false) {
-                lastAny = d;
-                int globLevel = d - prefixDirCount;
-                if (layout == null || globLevel < 0) {
-                    lastPlaceholder = d;
-                } else if (globLevel < layout.depth() && layout.level(globLevel).isPlaceholder()) {
-                    lastPlaceholder = d;
+            if (origSlot.equals(effSlot) == false) {
+                if (effSlot.endsWith("*")) {
+                    lastPrefixSplice = d;
+                } else {
+                    lastAny = d;
+                    int globLevel = d - prefixDirCount;
+                    if (layout == null || globLevel < 0) {
+                        lastPlaceholder = d;
+                    } else if (globLevel < layout.depth() && layout.level(globLevel).isPlaceholder()) {
+                        lastPlaceholder = d;
+                    }
                 }
             }
         }
-        int splice = lastPlaceholder >= 0 ? lastPlaceholder : lastAny;
+        int splice = lastPlaceholder >= 0 ? lastPlaceholder : (lastAny >= 0 ? lastAny : lastPrefixSplice);
         if (splice < 0) {
             return null;
         }

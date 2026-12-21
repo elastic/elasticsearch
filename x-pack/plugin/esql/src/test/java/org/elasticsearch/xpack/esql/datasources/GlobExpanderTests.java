@@ -4528,6 +4528,45 @@ public class GlobExpanderTests extends ESTestCase {
         assertEquals(List.of("s3://bucket/data/us/other/a.parquet"), paths(listed));
     }
 
+    public void testCompositePrefixOnlySpliceKeepsInferenceAnchor() throws IOException {
+        ListingWalkHarness provider = new ListingWalkHarness(List.of(ListingWalkHarness.entry("s3://bucket/other/f.csv")));
+        Map<String, Object> config = Map.of(
+            PartitionConfig.CONFIG_PARTITIONING_DETECTION,
+            "template",
+            PartitionConfig.CONFIG_PARTITIONING_PATH,
+            "loc={region}-{zone}",
+            "file_exclusions",
+            List.of()
+        );
+        List<PartitionFilterHintExtractor.PartitionFilterHint> usOnly = List.of(
+            hint("region", PartitionFilterHintExtractor.Operator.EQUALS, "us")
+        );
+        FileList listed = GlobExpander.expand("s3://bucket/*/*.csv", provider, usOnly, config, MAX, MAX);
+        assertTrue(listed.isInferenceAnchor());
+        assertEquals(List.of("s3://bucket/other/f.csv"), paths(listed));
+        assertNull(listed.partitionMetadata().getValue(0, "region"));
+        assertNull(listed.partitionMetadata().getValue(0, "zone"));
+
+        // Mixed case: exact placeholder splice {region} -> eu plus trailing composite prefix splice loc=*
+        // must still keep the inference anchor from the parent of {region}.
+        ListingWalkHarness mixedProvider = new ListingWalkHarness(List.of(ListingWalkHarness.entry("s3://bucket/data/us/other/f.csv")));
+        Map<String, Object> mixedConfig = Map.of(
+            PartitionConfig.CONFIG_PARTITIONING_DETECTION,
+            "template",
+            PartitionConfig.CONFIG_PARTITIONING_PATH,
+            "{region}/loc={zone}-{az}",
+            "file_exclusions",
+            List.of()
+        );
+        List<PartitionFilterHintExtractor.PartitionFilterHint> mixedHints = List.of(
+            hint("region", PartitionFilterHintExtractor.Operator.EQUALS, "eu"),
+            hint("zone", PartitionFilterHintExtractor.Operator.EQUALS, "a")
+        );
+        FileList mixedListed = GlobExpander.expand("s3://bucket/data/*/*/*.csv", mixedProvider, mixedHints, mixedConfig, MAX, MAX);
+        assertTrue(mixedListed.isInferenceAnchor());
+        assertEquals(List.of("s3://bucket/data/us/other/f.csv"), paths(mixedListed));
+    }
+
     public void testCompositeUnrelatedPredicatePreservesNullBoundRow() throws IOException {
         ListingWalkHarness provider = new ListingWalkHarness(
             List.of(

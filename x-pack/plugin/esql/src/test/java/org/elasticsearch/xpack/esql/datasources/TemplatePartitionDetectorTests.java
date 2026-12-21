@@ -719,6 +719,37 @@ public class TemplatePartitionDetectorTests extends ESTestCase {
         assertEquals(1, secondWarnings.size());
     }
 
+    public void testCompositeMismatchWarningCountsDistinctFolders() {
+        TemplatePartitionDetector detector = new TemplatePartitionDetector("dt={year}-{month}-{day}");
+        List<StorageEntry> sameFolder = new ArrayList<>();
+        sameFolder.add(entry("s3://bucket/data/dt=2026-08-29/valid.parquet"));
+        for (int i = 0; i < 50; i++) {
+            sameFolder.add(entry("s3://bucket/data/dt=bad/part-" + i + ".parquet"));
+        }
+        List<String> singleFolderWarnings = new ArrayList<>();
+        detector.detect(sameFolder, singleFolderWarnings::add);
+        assertEquals(
+            List.of("partition_path [dt={year}-{month}-{day}] did not match [dt=bad]; affected partition columns read as null"),
+            singleFolderWarnings
+        );
+
+        List<StorageEntry> multiFolder = List.of(
+            entry("s3://bucket/data/dt=bad1/a.parquet"),
+            entry("s3://bucket/data/dt=bad1/b.parquet"),
+            entry("s3://bucket/data/dt=bad2/a.parquet"),
+            entry("s3://bucket/data/dt=bad2/b.parquet"),
+            entry("s3://bucket/data/dt=bad3/a.parquet")
+        );
+        List<String> multiFolderWarnings = new ArrayList<>();
+        detector.detect(multiFolder, multiFolderWarnings::add);
+        assertEquals(
+            List.of(
+                "partition_path [dt={year}-{month}-{day}] did not match [dt=bad1] (and 2 more); affected partition columns read as null"
+            ),
+            multiFolderWarnings
+        );
+    }
+
     public void testCompositeStrayNestedDepthStillReturnsEmpty() {
         TemplatePartitionDetector detector = new TemplatePartitionDetector("dt={year}-{month}-{day}");
         List<StorageEntry> files = List.of(

@@ -419,26 +419,39 @@ public final class TemplatePartitionDetector implements PartitionDetector {
     }
 
     private static final class MismatchTracker {
+        private static final int MAX_TRACKED_FOLDERS = 1024;
+
         @Nullable
         String firstFolder;
-        int count;
+        private final Set<String> seenFolders = new HashSet<>();
+        private int distinctCount;
+        private boolean capped;
 
         void record(String folder) {
             if (firstFolder == null) {
                 firstFolder = folder;
             }
-            count++;
+            if (seenFolders.contains(folder)) {
+                return;
+            }
+            if (seenFolders.size() < MAX_TRACKED_FOLDERS) {
+                seenFolders.add(folder);
+                distinctCount++;
+            } else {
+                capped = true;
+            }
         }
 
         void warn(String template, Consumer<String> warningSink) {
-            if (count > 0) {
+            if (distinctCount > 0) {
+                String more = distinctCount > 1 ? " (and " + (distinctCount - 1) + (capped ? "+" : "") + " more)" : "";
                 warningSink.accept(
                     "partition_path ["
                         + template
                         + "] did not match ["
                         + firstFolder
                         + "]"
-                        + (count > 1 ? " (and " + (count - 1) + " more)" : "")
+                        + more
                         + "; affected partition columns read as null"
                 );
             }

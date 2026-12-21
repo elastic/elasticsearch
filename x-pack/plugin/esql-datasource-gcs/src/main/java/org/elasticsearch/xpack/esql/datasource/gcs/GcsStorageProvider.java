@@ -471,10 +471,9 @@ public class GcsStorageProvider implements StorageProvider {
     }
 
     /**
-     * Iterator for GCS object listing with pagination support.
-     * Uses the Google Cloud Storage client's built-in lazy pagination via {@link com.google.api.gax.paging.Page#iterateAll()}.
-     * Note: {@code iterateAll()} fetches pages lazily as the iterator is consumed, but for very large listings
-     * (millions of objects), the GCS client may buffer page results in memory.
+     * Iterator for GCS object listing with lazy pagination support.
+     * Fetches pages explicitly via {@link com.google.api.gax.paging.Page#getValues()} and
+     * {@link com.google.api.gax.paging.Page#getNextPage()} so each page fetch passes through the request gate.
      */
     private static final class GcsStorageIterator implements StorageIterator {
         private final Storage storage;

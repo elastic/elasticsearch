@@ -675,6 +675,10 @@ public final class AzureStorageProvider implements StorageProvider {
                         return null;
                     }
                 }
+                String token = page.getContinuationToken();
+                if (token == null || token.isEmpty()) {
+                    break;
+                }
             }
             return new StorageChildren(files, directories);
         }
@@ -978,7 +982,12 @@ public final class AzureStorageProvider implements StorageProvider {
                             return false;
                         }
                         ExternalPlanningIo.addMetadataGet(0);
-                        iterator = pages.next().getElements().iterator();
+                        PagedResponse<BlobItem> page = pages.next();
+                        iterator = page.getElements().iterator();
+                        String token = page.getContinuationToken();
+                        if (token == null || token.isEmpty()) {
+                            pages = null;
+                        }
                     }
                 }
             } catch (TaskCancelledException e) {

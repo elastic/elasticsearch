@@ -156,9 +156,18 @@ import static org.elasticsearch.xpack.esql.type.EsqlDataTypeConverter.maybeParse
 public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerContext> {
     // marker list of attributes for plans that do not have any concrete fields to return, but have other computed columns to return
     // ie from test | stats c = count(*)
+    public static final String NO_FIELDS_NAME = "<no-fields>";
     public static final List<Attribute> NO_FIELDS = List.of(
-        new ReferenceAttribute(Source.EMPTY, "<no-fields>", DataType.NULL, Nullability.TRUE, null, true)
+        new ReferenceAttribute(Source.EMPTY, NO_FIELDS_NAME, DataType.NULL, Nullability.TRUE, null, true)
     );
+
+    /**
+     * Whether {@code attr} is the {@link #NO_FIELDS} placeholder. Matched by name, not identity: deserialization, as on the data
+     * node, makes a new instance with a new name id.
+     */
+    public static boolean isNoFieldsPlaceholder(Attribute attr) {
+        return attr instanceof ReferenceAttribute && attr.synthetic() && NO_FIELDS_NAME.equals(attr.name());
+    }
 
     private static final List<Batch<LogicalPlan>> RULES = List.of(
         new Batch<>(

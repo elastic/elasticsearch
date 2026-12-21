@@ -15,10 +15,13 @@ import org.elasticsearch.xcontent.XContentParser;
 import org.elasticsearch.xcontent.XContentParserConfiguration;
 import org.elasticsearch.xcontent.XContentType;
 import org.elasticsearch.xpack.core.inference.results.StreamingUnifiedChatCompletionResults;
+import org.elasticsearch.xpack.inference.external.response.streaming.ServerSentEvent;
 
 import java.io.IOException;
+import java.util.ArrayDeque;
 import java.util.List;
 
+import static org.elasticsearch.xpack.inference.common.DelegatingProcessorTests.onNext;
 import static org.hamcrest.Matchers.is;
 
 public class OpenAiUnifiedStreamingProcessorTests extends ESTestCase {
@@ -473,5 +476,50 @@ public class OpenAiUnifiedStreamingProcessorTests extends ESTestCase {
         assertThat(chunks.size(), is(2));
         assertThat(chunks.get(0).id(), is("1"));
         assertThat(chunks.get(1).id(), is("2"));
+    }
+
+    public void testParsesDeltaWithExplicitNullRoleAndVendorFields() {
+        var events = new ArrayDeque<ServerSentEvent>();
+        events.add(new ServerSentEvent(deltaChunkJson("{\"role\":\"assistant\"}")));
+        events.add(new ServerSentEvent(deltaChunkJson("""
+            {"content":"Hello","function_call":null,"refusal":null,"role":null,"tool_calls":null,"obfuscation":"wf04z"}
+            """)));
+        var chunks = onNext(new OpenAiUnifiedStreamingProcessor((data, exception) -> exception), events).chunks();
+        assertThat(chunks.size(), is(2));
+        var delta = chunks.getLast().choices().get(0).delta();
+        assertThat(delta.content(), is("Hello"));
+        assertNull(delta.role());
+        assertNull(delta.toolCalls());
+    }
+
+    public void testOptionalNullFieldsMatchOmission() throws IOException {
+        for (var delta : List.of(
+            List.of("{}", "{\"role\":null,\"tool_calls\":null}"),
+            List.of("{\"tool_calls\":[{\"index\":0}]}", "{\"tool_calls\":[{\"index\":0,\"id\":null,\"type\":null,\"function\":null}]}"),
+            List.of(
+                "{\"tool_calls\":[{\"index\":0,\"function\":{}}]}",
+                "{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":null}}]}"
+            )
+        )) {
+            assertEquals(parseChunk(deltaChunkJson(delta.get(0))), parseChunk(deltaChunkJson(delta.get(1))));
+        }
+    }
+
+    public void testStreamingToolCallIndexRejectsNull() {
+        expectThrows(IllegalArgumentException.class, () -> parseChunk(deltaChunkJson("{\"tool_calls\":[{\"index\":null}]}")));
+    }
+
+    private static String deltaChunkJson(String deltaJson) {
+        return Strings.format(
+            "{\"id\":\"c\",\"model\":\"m\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":%s}]}",
+            deltaJson
+        );
+    }
+
+    private static StreamingUnifiedChatCompletionResults.ChatCompletionChunk parseChunk(String chunkJson) throws IOException {
+        var parserConfig = XContentParserConfiguration.EMPTY.withDeprecationHandler(LoggingDeprecationHandler.INSTANCE);
+        try (var parser = XContentFactory.xContent(XContentType.JSON).createParser(parserConfig, chunkJson)) {
+            return OpenAiUnifiedStreamingProcessor.ChatCompletionChunkParser.parse(parser);
+        }
     }
 }

@@ -119,6 +119,10 @@ class HttpCertificateCommand extends EnvironmentAwareCommand {
     private static final byte[] MAGIC_BYTES2_PKCS12 = new byte[] { (byte) 0x30, (byte) 0x56 };
     private static final byte[] MAGIC_BYTES2_JDK16_PKCS12 = new byte[] { (byte) 0x30, (byte) 0x65 };
     /**
+     * Magic bytes for an empty PKCS#12 file protected by PBMAC1, the default MAC algorithm since JDK 28 (JDK-8370245)
+     */
+    private static final byte[] MAGIC_BYTES2_JDK28_PKCS12 = new byte[] { (byte) 0x30, (byte) 0x81 };
+    /**
      * Magic bytes for a JKS keystore
      */
     private static final byte[] MAGIC_BYTES_JKS = new byte[] { (byte) 0xFE, (byte) 0xED };
@@ -1250,7 +1254,8 @@ class HttpCertificateCommand extends EnvironmentAwareCommand {
             }
             if (Arrays.equals(leadingBytes, MAGIC_BYTES1_PKCS12)
                 || Arrays.equals(leadingBytes, MAGIC_BYTES2_PKCS12)
-                || Arrays.equals(leadingBytes, MAGIC_BYTES2_JDK16_PKCS12)) {
+                || Arrays.equals(leadingBytes, MAGIC_BYTES2_JDK16_PKCS12)
+                || Arrays.equals(leadingBytes, MAGIC_BYTES2_JDK28_PKCS12)) {
                 return FileType.PKCS12;
             }
             if (Arrays.equals(leadingBytes, MAGIC_BYTES_JKS)) {

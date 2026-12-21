@@ -24,7 +24,6 @@ import static org.elasticsearch.inference.UnifiedCompletionRequest.INCLUDE_STREA
 public class UnifiedChatCompletionRequestEntity implements ToXContentFragment {
 
     public static final String STREAM_FIELD = "stream";
-    private static final String NUMBER_OF_RETURNED_CHOICES_FIELD = "n";
     private static final String STREAM_OPTIONS_FIELD = "stream_options";
     private static final String INCLUDE_USAGE_FIELD = "include_usage";
 
@@ -43,9 +42,6 @@ public class UnifiedChatCompletionRequestEntity implements ToXContentFragment {
     @Override
     public XContentBuilder toXContent(XContentBuilder builder, Params params) throws IOException {
         unifiedRequest.toXContent(builder, params);
-
-        // Underlying providers expect OpenAI to only return 1 possible choice.
-        builder.field(NUMBER_OF_RETURNED_CHOICES_FIELD, 1);
 
         builder.field(STREAM_FIELD, stream);
         // If request is streamed and skip stream options parameter is not true, include stream options in the request.

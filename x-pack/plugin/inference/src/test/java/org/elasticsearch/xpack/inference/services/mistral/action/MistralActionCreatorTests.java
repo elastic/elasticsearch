@@ -173,10 +173,9 @@ public class MistralActionCreatorTests extends ESTestCase {
         assertThat(webServer.requests().get(0).getHeader(HttpHeaders.AUTHORIZATION), equalTo("Bearer secret"));
 
         var requestMap = entityAsMap(webServer.requests().get(0).getBody());
-        assertThat(requestMap.size(), is(4));
+        assertThat(requestMap.size(), is(3));
         assertThat(requestMap.get("messages"), is(List.of(Map.of("role", "user", "content", "Hello"))));
         assertThat(requestMap.get("model"), is("model"));
-        assertThat(requestMap.get("n"), is(1));
         assertThat(requestMap.get("stream"), is(false));
     }
 }

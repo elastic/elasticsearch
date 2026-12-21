@@ -41,6 +41,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
 import java.util.function.Supplier;
+import java.util.function.UnaryOperator;
 
 /**
  * Wraps a {@link StorageObject} with retry logic for transient storage failures.
@@ -76,6 +77,7 @@ class RetryableStorageObject implements StorageObject, ResumeBypassingStorageObj
     private final RetryScheduler retryScheduler;
     @Nullable
     private final ThreadContext threadContext;
+    private final boolean stopOnThrottle;
     /** Set by {@link #close()}; first {@link #newStream} and resume must not issue another GET. */
     private volatile boolean aborted;
     /**
@@ -194,6 +196,16 @@ class RetryableStorageObject implements StorageObject, ResumeBypassingStorageObj
         RetryScheduler retryScheduler,
         @Nullable ThreadContext threadContext
     ) {
+        this(delegate, retryPolicy, retryScheduler, threadContext, false);
+    }
+
+    RetryableStorageObject(
+        StorageObject delegate,
+        RetryPolicy retryPolicy,
+        RetryScheduler retryScheduler,
+        @Nullable ThreadContext threadContext,
+        boolean stopOnThrottle
+    ) {
         if (delegate == null) {
             throw new IllegalArgumentException("delegate cannot be null");
         }
@@ -207,6 +219,11 @@ class RetryableStorageObject implements StorageObject, ResumeBypassingStorageObj
         this.retryPolicy = retryPolicy;
         this.retryScheduler = retryScheduler;
         this.threadContext = threadContext;
+        this.stopOnThrottle = stopOnThrottle;
+    }
+
+    RetryableStorageObject wrappingDelegate(UnaryOperator<StorageObject> wrapper, boolean stopOnThrottle) {
+        return new RetryableStorageObject(wrapper.apply(delegate), retryPolicy, retryScheduler, threadContext, stopOnThrottle);
     }
 
     @Override
@@ -267,7 +284,8 @@ class RetryableStorageObject implements StorageObject, ResumeBypassingStorageObj
             "length",
             delegate.path(),
             retryCounters::addRetryProfileOnly,
-            RetryPolicy.RetryTelemetry.NONE
+            RetryPolicy.RetryTelemetry.NONE,
+            stopOnThrottle
         );
     }
 
@@ -278,7 +296,8 @@ class RetryableStorageObject implements StorageObject, ResumeBypassingStorageObj
             "lengthForFooterCacheKey",
             delegate.path(),
             retryCounters::addRetryProfileOnly,
-            RetryPolicy.RetryTelemetry.NONE
+            RetryPolicy.RetryTelemetry.NONE,
+            stopOnThrottle
         );
     }
 
@@ -291,7 +310,8 @@ class RetryableStorageObject implements StorageObject, ResumeBypassingStorageObj
             "lastModified",
             delegate.path(),
             retryCounters::addRetryProfileOnly,
-            RetryPolicy.RetryTelemetry.NONE
+            RetryPolicy.RetryTelemetry.NONE,
+            stopOnThrottle
         );
     }
 
@@ -304,7 +324,8 @@ class RetryableStorageObject implements StorageObject, ResumeBypassingStorageObj
             "exists",
             delegate.path(),
             retryCounters::addRetryProfileOnly,
-            RetryPolicy.RetryTelemetry.NONE
+            RetryPolicy.RetryTelemetry.NONE,
+            stopOnThrottle
         );
     }
 
@@ -335,7 +356,7 @@ class RetryableStorageObject implements StorageObject, ResumeBypassingStorageObj
         try {
             return StorageRetryCancellation.callWithCancellation(
                 () -> aborted || (previous != null && previous.getAsBoolean()),
-                () -> retryPolicy.execute(open, operationName, delegate.path(), retryCounters::addRetry, storageTelemetry)
+                () -> retryPolicy.execute(open, operationName, delegate.path(), retryCounters::addRetry, storageTelemetry, stopOnThrottle)
             );
         } catch (TaskCancelledException tce) {
             if (aborted) {
@@ -377,7 +398,7 @@ class RetryableStorageObject implements StorageObject, ResumeBypassingStorageObj
         return retryPolicy.execute(() -> {
             target.position(savedPosition);
             return delegate.readBytes(position, target);
-        }, "readBytes", delegate.path(), retryCounters::addRetry, storageTelemetry);
+        }, "readBytes", delegate.path(), retryCounters::addRetry, storageTelemetry, stopOnThrottle);
     }
 
     @Override
@@ -570,7 +591,7 @@ class RetryableStorageObject implements StorageObject, ResumeBypassingStorageObj
                 // One shared decision point (classify, budget, backoff) for every driver. The delegate has
                 // already released its DirectReadBuffer on the failure path, so a retry simply allocates a
                 // fresh one via the factory on the next attempt — nothing to release here.
-                RetryPolicy.RetryDecision decision = retryPolicy.decide(e, attempt, startNanos);
+                RetryPolicy.RetryDecision decision = retryPolicy.decide(e, attempt, startNanos, stopOnThrottle);
                 if (decision.retry() == false) {
                     // Terminal give-up on the async path: mirror the sync driver's telemetry.
                     recordTerminalFailure(e, accumulatedBackoffMillis);
@@ -996,7 +1017,7 @@ class RetryableStorageObject implements StorageObject, ResumeBypassingStorageObj
             }
             // One shared decision: classify, apply the per-episode budget (failuresSinceProgress, which resets on
             // byte progress), feed adaptive backoff on a throttle, and check the episode time budget.
-            RetryPolicy.RetryDecision decision = retryPolicy.decide(e, failuresSinceProgress, episodeStartNanos);
+            RetryPolicy.RetryDecision decision = retryPolicy.decide(e, failuresSinceProgress, episodeStartNanos, stopOnThrottle);
             if (decision.retry() == false) {
                 throw rethrow(e);
             }
@@ -1076,7 +1097,8 @@ class RetryableStorageObject implements StorageObject, ResumeBypassingStorageObj
                     operationName,
                     delegate.path(),
                     retryCounters::addRetry,
-                    storageTelemetry
+                    storageTelemetry,
+                    stopOnThrottle
                 );
             } catch (UncheckedIOException uio) {
                 if (uio.getCause() instanceof IOException io) {

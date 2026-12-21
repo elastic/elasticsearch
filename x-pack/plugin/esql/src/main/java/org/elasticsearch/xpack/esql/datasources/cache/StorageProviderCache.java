@@ -26,6 +26,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.LongSupplier;
+import java.util.function.UnaryOperator;
 
 /**
  * Pool of live {@link StorageProvider} clients, keyed by {@code (scheme, config)}.
@@ -191,6 +192,17 @@ public class StorageProviderCache implements Closeable {
         return provider instanceof PooledStorageProvider;
     }
 
+    /**
+     * Wraps the underlying provider of a {@link PooledStorageProvider} while keeping the pooled lease
+     * wrapper outermost so {@link #isPooledLease} and {@link #closeLease} continue to manage the borrow.
+     */
+    public static StorageProvider wrapLeased(StorageProvider provider, UnaryOperator<StorageProvider> wrapper) {
+        if (provider instanceof PooledStorageProvider pooled) {
+            return pooled.wrappingDelegate(wrapper);
+        }
+        return wrapper.apply(provider);
+    }
+
     private Configured<StorageProvider> wrap(Entry entry) {
         return new Configured<>(new PooledStorageProvider(entry), entry.consumedKeys, entry.identity, entry.secretIdentity);
     }
@@ -346,6 +358,15 @@ public class StorageProviderCache implements Closeable {
                 }
                 evictExcessIdle();
             });
+        }
+
+        private PooledStorageProvider(StorageProvider delegate, Releasable lease) {
+            this.delegate = delegate;
+            this.lease = lease;
+        }
+
+        PooledStorageProvider wrappingDelegate(UnaryOperator<StorageProvider> wrapper) {
+            return new PooledStorageProvider(wrapper.apply(delegate), lease);
         }
 
         @Override

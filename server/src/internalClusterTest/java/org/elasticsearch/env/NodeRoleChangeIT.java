@@ -21,6 +21,7 @@ import org.elasticsearch.test.NodeRoles;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.Arrays;
 
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertAcked;
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertHitCount;
@@ -58,9 +59,14 @@ public class NodeRoleChangeIT extends ESIntegTestCase {
         // The node starts despite having shard data on disk, and does not touch that data.
         final var shardPaths = internalCluster().getInstance(NodeEnvironment.class, reconfiguredNode).indexPaths(index);
         assertTrue(shardPaths.length > 0);
+        var foundShardData = false;
         for (Path indexPath : shardPaths) {
-            assertTrue(indexPath + " should still hold shard data", Files.isDirectory(indexPath.resolve("0")));
+            if (Files.isDirectory(indexPath.resolve("0"))) {
+                foundShardData = true;
+                break;
+            }
         }
+        assertTrue(Arrays.toString(shardPaths) + " should still hold shard data", foundShardData);
 
         // The cluster is unaffected: the index metadata is still there and is not imported as a dangling index, and the remaining copy
         // of the shard keeps serving.

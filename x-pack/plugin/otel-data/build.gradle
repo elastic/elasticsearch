@@ -42,7 +42,7 @@ configurations {
   }
 }
 
-def protobufVersion = "4.32.0"
+def protobufVersion = "4.36.0"
 
 dependencies {
   registerTransform(UnzipTransform, transformSpec -> {

@@ -22,7 +22,6 @@ import org.elasticsearch.xpack.esql.core.type.NestedEsField;
 import org.elasticsearch.xpack.esql.plan.logical.AbstractNestedExpand;
 import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
 import org.elasticsearch.xpack.esql.plan.logical.Eval;
-import org.elasticsearch.xpack.esql.plan.logical.Into;
 import org.elasticsearch.xpack.esql.plan.logical.LeafPlan;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.MergePlan;
@@ -39,15 +38,15 @@ import java.util.Set;
 /**
  * A nested collection column holds no value: it stands for the nested documents of a row, which {@code NESTED_EXPAND} and
  * {@code NESTED_ANY} read through it. Once they have, a plan that still reads a collection column as a value, in a {@code WHERE}, a
- * {@code STATS}, a function or a {@code FORK} branch, is rejected. Copying or moving it is not reading it, and the columns that are
- * left are not part of the result, nor of the rows {@code INTO} writes.
+ * {@code STATS}, a function or a {@code FORK} branch, is rejected. Copying, moving or returning it is not reading it: the result
+ * shows it as an unsupported column of nulls, see {@link Attribute#isAlwaysNull}.
  * <p>
  * The children a collection column carries are read only while the plan is analyzed. This is the last rule that reads them, so it
  * leaves the plan without them, as it is written to other nodes.
  * <p>
- * This is transitional: once the column holds the nested objects of its row as its value, it is read and returned like any other
- * column, and only the stripping of the children is left. Which collections it covers is decided by their type, see
- * {@link #isCollectionColumn}, and not by their source.
+ * This is transitional: once the column holds the nested objects of its row as its value, it is read like any other column, and
+ * only the stripping of the children is left. Which collections it covers is decided by their type, see {@link #isCollectionColumn},
+ * and not by their source.
  */
 public final class CollectionColumnBoundary extends Rule<LogicalPlan, LogicalPlan> {
     private static final String NOT_A_VALUE = "[{}] is a nested collection [{}]; read it with NESTED_EXPAND or NESTED_ANY";
@@ -65,11 +64,7 @@ public final class CollectionColumnBoundary extends Rule<LogicalPlan, LogicalPla
         Map<NameId, String> paths = new HashMap<>();
         Set<NameId> collections = collectionColumns(plan, paths);
         checkNoCollectionReads(plan, paths, collections);
-        LogicalPlan written = plan.transformDown(Into.class, into -> {
-            LogicalPlan rows = withoutCollections(into.child(), collections);
-            return rows == into.child() ? into : into.replaceChild(rows);
-        });
-        return withoutCarriedChildren(withoutCollections(written, collections));
+        return withoutCarriedChildren(plan);
     }
 
     /** Whether {@code plan} reads a source that has a collection column, whichever source it is. */
@@ -78,15 +73,13 @@ public final class CollectionColumnBoundary extends Rule<LogicalPlan, LogicalPla
     }
 
     /**
-     * Whether the expression is a collection column that no result can hold, see {@link Attribute#isCollection}: the mapped parent, a
-     * copy of it, or a column of a merge of such columns. A collection of a type a result can hold, such as the unsupported column of
-     * a dataset's list of structs or of a parent where a node does not know the nested type yet, is an unsupported column like any
-     * other, which is returned as null and read as no value.
+     * Whether the expression is a collection column of the {@link DataType#NESTED nested} type, see {@link Attribute#isCollection}: the
+     * mapped parent, a copy of it, or a column of a merge of such columns. A collection of another type, such as the unsupported column
+     * of a dataset's list of structs or of a parent where a node does not know the nested type yet, is an unsupported column like any
+     * other, which is read as no value.
      */
     public static boolean isCollectionColumn(Expression expression) {
-        return expression instanceof Attribute attribute
-            && attribute.isCollection()
-            && DataType.isRepresentableInOutput(attribute.dataType()) == false;
+        return expression instanceof Attribute attribute && attribute.isCollection() && attribute.dataType() == DataType.NESTED;
     }
 
     /**
@@ -194,12 +187,6 @@ public final class CollectionColumnBoundary extends Rule<LogicalPlan, LogicalPla
             }
         }
         return columns;
-    }
-
-    /** The rows of {@code plan} without the collection columns: those of the result, and those {@code INTO} writes. */
-    private static LogicalPlan withoutCollections(LogicalPlan plan, Set<NameId> collections) {
-        List<Attribute> visible = plan.output().stream().filter(column -> collections.contains(column.id()) == false).toList();
-        return visible.size() == plan.output().size() ? plan : new Project(plan.source(), plan, visible);
     }
 
     /**

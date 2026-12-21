@@ -2220,7 +2220,7 @@ setup:
           query: 'FROM nested_expand | WHERE NESTED_ANY(items.qty > 0) | WHERE items IS NOT NULL'
 
 ---
-"KEEP of the nested parent by name or by pattern leaves it out of the output":
+"KEEP of the nested parent by name or by pattern keeps it as an unsupported column of nulls":
   - requires:
       test_runner_features: [capabilities, allowed_warnings_regex]
       capabilities:
@@ -2235,17 +2235,22 @@ setup:
       esql.query:
         body:
           query: 'FROM nested_expand | NESTED_EXPAND items | KEEP id, items | SORT id'
-  - length: { columns: 1 }
+  - length: { columns: 2 }
   - match: { columns.0.name: "id" }
+  - match: { columns.1.name: "items" }
+  - match: { columns.1.type: "unsupported" }
   - length: { values: 3 }
+  - match: { values.0.1: null }
   - do:
       allowed_warnings_regex:
         - "No limit defined, adding default limit of \\[.*\\]"
       esql.query:
         body:
           query: 'FROM nested_expand | WHERE NESTED_ANY(items.qty > 1) | KEEP items'
-  - length: { columns: 0 }
+  - length: { columns: 1 }
+  - match: { columns.0.type: "unsupported" }
   - length: { values: 1 }
+  - match: { values.0.0: null }
   - do:
       allowed_warnings_regex:
         - "No limit defined, adding default limit of \\[.*\\]"
@@ -2253,8 +2258,9 @@ setup:
         body:
           query: 'FROM nested_expand | NESTED_EXPAND items | KEEP i* | SORT id, items.sku'
   - match: { columns.0.name: "id" }
-  - match: { columns.1.name: "items.qty" }
-  - match: { columns.2.name: "items.sku" }
+  - match: { columns.1.name: "items" }
+  - match: { columns.2.name: "items.qty" }
+  - match: { columns.3.name: "items.sku" }
 
 ---
 "A name that is nested in only some indices is a value of the others and cannot be expanded":

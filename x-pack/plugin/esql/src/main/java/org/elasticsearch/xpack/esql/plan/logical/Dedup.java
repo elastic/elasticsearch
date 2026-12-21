@@ -7,7 +7,6 @@
 package org.elasticsearch.xpack.esql.plan.logical;
 
 import org.elasticsearch.common.io.stream.StreamOutput;
-import org.elasticsearch.xpack.esql.analysis.rules.CollectionColumnBoundary;
 import org.elasticsearch.xpack.esql.capabilities.PostAnalysisVerificationAware;
 import org.elasticsearch.xpack.esql.capabilities.TelemetryAware;
 import org.elasticsearch.xpack.esql.common.Failures;
@@ -15,7 +14,6 @@ import org.elasticsearch.xpack.esql.core.capabilities.Resolvables;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.Literal;
-import org.elasticsearch.xpack.esql.core.expression.UnsupportedAttribute;
 import org.elasticsearch.xpack.esql.core.tree.NodeInfo;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
@@ -49,7 +47,7 @@ public class Dedup extends UnaryPlan implements SurrogateLogicalPlan, TelemetryA
     /**
      * The columns of {@code child} that can tell two rows apart. Synthetic attributes (e.g. union-type conversions pushed into
      * UnionAll branches) are dropped before the final output, {@code _doc} is internal, and an
-     * {@link UnsupportedAttribute#isAlwaysNull() always null} column is {@code null} in every row. Every other column is a key,
+     * {@link Attribute#isAlwaysNull() always null} column is {@code null} in every row. Every other column is a key,
      * whatever its type: the verifier checks it as it checks a {@code LIMIT BY} key, and reports it at the position of the
      * command, under the name of the column. While {@code child} is unresolved its output is not known yet, so there are none.
      */
@@ -59,11 +57,7 @@ public class Dedup extends UnaryPlan implements SurrogateLogicalPlan, TelemetryA
         }
         List<Attribute> columns = new ArrayList<>();
         for (Attribute attr : child.output()) {
-            boolean alwaysNull = attr instanceof UnsupportedAttribute ua && ua.isAlwaysNull();
-            if (attr.dataType() != DataType.DOC_DATA_TYPE
-                && CollectionColumnBoundary.isCollectionColumn(attr) == false
-                && attr.synthetic() == false
-                && alwaysNull == false) {
+            if (attr.dataType() != DataType.DOC_DATA_TYPE && attr.synthetic() == false && attr.isAlwaysNull() == false) {
                 columns.add(attr.withLocation(new Source(source.source(), attr.name(), source.viewName())));
             }
         }

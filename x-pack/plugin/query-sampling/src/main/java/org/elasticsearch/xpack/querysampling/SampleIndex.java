@@ -7,6 +7,7 @@
 
 package org.elasticsearch.xpack.querysampling;
 
+import org.elasticsearch.action.admin.indices.create.CreateIndexRequest;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.indices.SystemIndexDescriptor;
@@ -22,17 +23,16 @@ import java.util.OptionalLong;
  * is the start of the cycle in milliseconds since the epoch. The alias {@link #ALIAS} points at the index of the latest complete
  * cycle, so readers see the whole of one cycle or the whole of the previous one. A finished cycle replaces the previous
  * sample by moving the alias and deleting the old index freeing the space.
- *
- * TODO (this may change) It is also why the descriptor is unmanaged: a managed system index has a single primary index, and the mapping
- * and the settings below are applied by this plugin when it creates the index of a cycle. As every cycle starts a new index, a
- * change to the mapping needs no migration of the existing data: it applies from the next cycle, and an index of the old cycle
- * is deleted before long.
  * <p>
- * The samples are what users searched for, so they are not meant to be read by users: the index is a system index, and
- * no external product is allowed to use it. The plugin reaches it with its own origin, {@link ClientHelper#QUERY_SAMPLING_ORIGIN},
- * which security runs as the internal {@code _xpack} user, as it does for most plugins. The descriptor is not net-new: the server
- * only applies that to reads of a managed descriptor, so on this unmanaged one it would deny creating an index through REST and
- * nothing more. A REST request for a sample index is warned about, and needs a role with {@code allow_restricted_indices}.
+ * The descriptor is a managed system index, so that it can be net-new: the server only enforces that for managed descriptors, and
+ * it denies any REST request for the samples, not just warns about it. A managed descriptor has a single primary index, which
+ * here is a name that is never created: the plugin creates the index of each cycle itself with {@link #createIndexRequest}, and
+ * the server leaves the mappings of the other indices that match the pattern alone, which is what is wanted, as a mapping change
+ * applies from the next cycle and the index of the old cycle is deleted before long.
+ * <p>
+ * The samples are what users searched for, so they are not meant to be read by users. No external product is allowed to use the
+ * index. The plugin reaches it with its own origin, {@link ClientHelper#QUERY_SAMPLING_ORIGIN}, which security runs as the internal
+ * {@code _xpack} user, as it does for most plugins.
  */
 public final class SampleIndex {
 
@@ -49,8 +49,9 @@ public final class SampleIndex {
     public static final String FEATURE_NAME = "query_sampling";
 
     /**
-     * The version of the layout of a document, in {@code _meta} of the mapping. It tells the readers what to expect in the index of
-     * a cycle that was written by another version of the plugin.
+     * The version of the mappings, in {@code _meta.managed_index_mappings_version} as a managed descriptor needs. It tells the readers
+     * what to expect in the index of a cycle that was written by another version of the plugin, and is increased when the mapping
+     * changes.
      */
     public static final int SCHEMA_VERSION = 1;
 
@@ -95,17 +96,33 @@ public final class SampleIndex {
     }
 
     /**
-     * Internal and unmanaged: the plugin creates and deletes the indices of the cycles and gives them the {@link #settings()}
-     * and the {@link #mappings()}. No external origin is allowed, so users and other products reach the samples through no API.
+     * Internal, managed and net-new. No external origin is allowed, so users and other products reach the samples through no API.
+     * The primary index is never created: the plugin creates the index of each cycle, see {@link #createIndexRequest}.
      */
     public static SystemIndexDescriptor descriptor() {
         return SystemIndexDescriptor.builder()
             .setIndexPattern(INDEX_PATTERN)
+            .setPrimaryIndex(indexName(0))
             .setAliasName(ALIAS)
             .setDescription("Query vectors sampled from production kNN searches, to measure and tune recall")
-            .setType(SystemIndexDescriptor.Type.INTERNAL_UNMANAGED)
+            .setType(SystemIndexDescriptor.Type.INTERNAL_MANAGED)
             .setAllowedElasticProductOrigins(List.of())
+            .setMappings(mappings())
+            .setSettings(settings())
+            .setOrigin(ClientHelper.QUERY_SAMPLING_ORIGIN)
+            .setNetNew()
             .build();
+    }
+
+    /**
+     * The request to create the index of a cycle with the {@link #settings()} and the {@link #mappings()}. It has an origin, which
+     * is needed: for a managed descriptor the server turns a create request without one into the primary index and refuses any other
+     * name, as the origin tells it that the cluster is creating the index itself, as it does when it is upgraded.
+     */
+    public static CreateIndexRequest createIndexRequest(long cycleId) {
+        return new CreateIndexRequest(indexName(cycleId)).settings(settings())
+            .mapping(mappings())
+            .origin(ClientHelper.QUERY_SAMPLING_ORIGIN);
     }
 
     /**
@@ -137,7 +154,7 @@ public final class SampleIndex {
             {
               "_doc": {
                 "dynamic": "strict",
-                "_meta": { "schema_version": {{schema_version}} },
+                "_meta": { "managed_index_mappings_version": {{schema_version}} },
                 "properties": {
                   "indices": { "type": "keyword" },
                   "field": { "type": "keyword" },

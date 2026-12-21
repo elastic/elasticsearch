@@ -73,9 +73,10 @@ public class SampleIndexTests extends ESTestCase {
 
     public void testTheDescriptorIsInternalAndUnmanaged() {
         SystemIndexDescriptor descriptor = SampleIndex.descriptor();
-        assertThat("the plugin applies the mapping and the settings of each cycle", descriptor.isAutomaticallyManaged(), is(false));
+        assertThat("the plugin applies the mapping and the settings of each cycle", descriptor.isAutomaticallyManaged(), is(true));
         assertThat("no product can reach the samples", descriptor.isExternal(), is(false));
         assertThat(descriptor.getAllowedElasticProductOrigins().isEmpty(), is(true));
+        assertThat(descriptor.isNetNew(), is(true));
     }
 
     @SuppressWarnings("unchecked")
@@ -86,7 +87,10 @@ public class SampleIndexTests extends ESTestCase {
         }
         Map<String, Object> doc = (Map<String, Object>) mapping.get("_doc");
         assertThat(doc.get("dynamic"), equalTo("strict"));
-        assertThat(((Map<String, Object>) doc.get("_meta")).get("schema_version"), equalTo(SampleIndex.SCHEMA_VERSION));
+        assertThat(
+            ((Map<String, Object>) doc.get("_meta")).get(SystemIndexDescriptor.VERSION_META_KEY),
+            equalTo(SampleIndex.SCHEMA_VERSION)
+        );
         Map<String, Object> properties = (Map<String, Object>) doc.get("properties");
         assertThat(properties.containsKey("indices_options"), is(false));
         assertThat(((Map<String, Object>) properties.get("vector")).get("type"), equalTo("binary"));

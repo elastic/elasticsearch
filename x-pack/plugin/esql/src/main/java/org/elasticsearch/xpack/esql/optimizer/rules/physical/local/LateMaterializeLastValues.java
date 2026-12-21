@@ -94,7 +94,6 @@ public class LateMaterializeLastValues extends PhysicalOptimizerRules.Parameteri
         List<Attribute> newIntermediates = new ArrayList<>(oldIntermediates.subList(0, aggregate.groupings().size()));
         List<NamedExpression> newAggregates = new ArrayList<>();
         Map<NameId, PerSort> bySort = new LinkedHashMap<>();
-        List<Alias> renames = new ArrayList<>();
         Set<AggregateFunction> seen = new HashSet<>();
         int offset = aggregate.groupings().size();
         for (NamedExpression agg : aggregate.aggregates()) {
@@ -108,7 +107,7 @@ public class LateMaterializeLastValues extends PhysicalOptimizerRules.Parameteri
                             ((Attribute) late.sort()).id(),
                             id -> new PerSort(aggregate.source(), doc, (Attribute) late.sort())
                         );
-                        perSort.rename(state, (FieldAttribute) late.field(), renames);
+                        perSort.rename(state, (FieldAttribute) late.field());
                     } else {
                         newIntermediates.addAll(state);
                     }
@@ -134,7 +133,9 @@ public class LateMaterializeLastValues extends PhysicalOptimizerRules.Parameteri
             newIntermediates,
             aggregate.estimatedRowSize()
         );
-        // The extraction reads the first document column of its input, so each sort's runs on its own column and drops it.
+        // The extraction reads the first document column of its input, so each sort extracts, renames, and drops its
+        // own state and extracted fields before the next sort runs, avoiding duplicate field attributes across sorts.
+        int remaining = bySort.size();
         for (PerSort perSort : bySort.values()) {
             plan = new FieldExtractExec(
                 aggregate.source(),
@@ -142,10 +143,22 @@ public class LateMaterializeLastValues extends PhysicalOptimizerRules.Parameteri
                 List.copyOf(perSort.fields),
                 context.configuration().pragmas().fieldExtractPreference()
             );
-            Attribute docColumn = perSort.state.getLast();
-            plan = new ProjectExec(aggregate.source(), plan, plan.output().stream().filter(a -> a != docColumn).toList());
+            plan = new EvalExec(aggregate.source(), plan, perSort.renames);
+            if (--remaining > 0) {
+                Set<NameId> toDrop = HashSet.newHashSet(perSort.state.size() + perSort.fields.size());
+                for (Attribute a : perSort.state) {
+                    toDrop.add(a.id());
+                }
+                for (FieldAttribute f : perSort.fields) {
+                    toDrop.add(f.id());
+                }
+                plan = new ProjectExec(
+                    aggregate.source(),
+                    plan,
+                    plan.output().stream().filter(a -> toDrop.contains(a.id()) == false).toList()
+                );
+            }
         }
-        plan = new EvalExec(aggregate.source(), plan, renames);
         return new ProjectExec(aggregate.source(), plan, oldIntermediates);
     }
 
@@ -157,6 +170,7 @@ public class LateMaterializeLastValues extends PhysicalOptimizerRules.Parameteri
         /** observed, timestamps present, timestamps and the document. */
         private final List<Attribute> state;
         private final Set<FieldAttribute> fields = new LinkedHashSet<>();
+        private final List<Alias> renames = new ArrayList<>();
 
         PerSort(Source source, Attribute doc, Attribute sort) {
             this.lastDocId = new Alias(source, "$$last_doc$" + sort.name(), new LastDocId(source, doc, sort));
@@ -167,7 +181,7 @@ public class LateMaterializeLastValues extends PhysicalOptimizerRules.Parameteri
          * Renames this sort's state to the state of a {@code LAST(field, sort)}: observed, timestamps present, timestamps,
          * then the field in place of the values.
          */
-        void rename(List<Attribute> lastState, FieldAttribute field, List<Alias> renames) {
+        void rename(List<Attribute> lastState, FieldAttribute field) {
             fields.add(field);
             for (int i = 0; i < 3; i++) {
                 renames.add(alias(lastState.get(i), state.get(i)));

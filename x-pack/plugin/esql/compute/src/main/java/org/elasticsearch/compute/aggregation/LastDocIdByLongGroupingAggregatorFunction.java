@@ -246,21 +246,20 @@ public final class LastDocIdByLongGroupingAggregatorFunction implements Grouping
                 segmentsBuilder.appendInt(state.segment(docGroup));
                 docsBuilder.appendInt(state.doc(docGroup));
             }
+            blocks[offset] = observed.build();
+            blocks[offset + 1] = hasTimestamp.build();
+            blocks[offset + 2] = timestamps.build();
             shards = shardsBuilder.build();
             segments = segmentsBuilder.build();
             docIds = docsBuilder.build();
-            DocVector docs = new DocVector(
+            blocks[offset + 3] = new DocVector(
                 new FirstDocIdGroupingAggregatorFunction.MappedShardRefs<>(contextRefs),
                 shards,
                 segments,
                 docIds,
                 DocVector.config().mayContainDuplicates()
-            );
+            ).asBlock();
             shards = segments = docIds = null;
-            blocks[offset] = observed.build();
-            blocks[offset + 1] = hasTimestamp.build();
-            blocks[offset + 2] = timestamps.build();
-            blocks[offset + 3] = docs.asBlock();
         } finally {
             Releasables.close(shards, segments, docIds);
         }

@@ -61,6 +61,20 @@ public class LateMaterializeLastValuesTests extends AbstractLocalPhysicalPlanOpt
         assertThat(extractedAbove(plan, initial), containsInAnyOrder(List.of("first_name"), List.of("last_name")));
     }
 
+    public void testSameFieldAcrossDifferentSorts() {
+        PhysicalPlan plan = plannerOptimizer.plan("""
+            FROM test
+            | EVAL later = hire_date + 1 day
+            | STATS a = LAST(first_name, hire_date), b = LAST(first_name, later) BY languages
+            """);
+
+        AggregateExec initial = initialAggregate(plan);
+        assertThat(lastDocIds(initial), hasSize(2));
+        assertThat(lasts(initial), empty());
+        assertThat(extractedBelow(initial), empty());
+        assertThat(extractedAbove(plan, initial), contains(List.of("first_name"), List.of("first_name")));
+    }
+
     public void testIsNotNullChecksDoNotCountAsReads() {
         PhysicalPlan plan = plannerOptimizer.plan("""
             FROM test

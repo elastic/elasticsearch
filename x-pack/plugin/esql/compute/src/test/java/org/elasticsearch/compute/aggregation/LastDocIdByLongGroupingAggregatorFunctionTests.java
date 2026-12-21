@@ -8,6 +8,8 @@
 package org.elasticsearch.compute.aggregation;
 
 import org.apache.lucene.util.BytesRef;
+import org.elasticsearch.common.breaker.CircuitBreakingException;
+import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.compute.data.Block;
 import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.BlockUtils;
@@ -19,9 +21,12 @@ import org.elasticsearch.compute.data.IntVector;
 import org.elasticsearch.compute.data.LongBlock;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.lucene.AlwaysReferencedIndexedByShardId;
+import org.elasticsearch.compute.lucene.IndexedByShardIdFromList;
 import org.elasticsearch.compute.operator.DriverContext;
 import org.elasticsearch.compute.test.ComputeTestCase;
+import org.elasticsearch.core.AbstractRefCounted;
 import org.elasticsearch.core.Releasables;
+import org.elasticsearch.test.BreakerTestUtil;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -189,6 +194,72 @@ public class LastDocIdByLongGroupingAggregatorFunctionTests extends ComputeTestC
         } catch (RuntimeException e) {
             Releasables.close(blocks);
             throw e;
+        }
+    }
+
+    public void testEvaluateIntermediateCircuitBreakerDoesNotLeak() throws Exception {
+        AbstractRefCounted shardRef = AbstractRefCounted.of(() -> {});
+        try {
+            var shardRefs = new IndexedByShardIdFromList<>(List.of(shardRef));
+            int rows = between(2, 16);
+            ByteSizeValue maxBreakLimit = BreakerTestUtil.findBreakerLimit(
+                ByteSizeValue.ofMb(16),
+                limit -> runEvaluateIntermediate(limit, shardRefs, shardRef, rows)
+            );
+            ByteSizeValue breakingLimit = ByteSizeValue.ofBytes(randomLongBetween(0, maxBreakLimit.getBytes()));
+            expectThrows(CircuitBreakingException.class, () -> runEvaluateIntermediate(breakingLimit, shardRefs, shardRef, rows));
+        } finally {
+            shardRef.decRef();
+        }
+    }
+
+    private void runEvaluateIntermediate(
+        ByteSizeValue limit,
+        IndexedByShardIdFromList<AbstractRefCounted> shardRefs,
+        AbstractRefCounted shardRef,
+        int rows
+    ) {
+        BlockFactory bf = blockFactory(limit);
+        DriverContext dc = new DriverContext(bf.bigArrays(), bf, null);
+        GroupingAggregatorFunction lastDoc = new LastDocIdByLongGroupingAggregatorFunction.FunctionSupplier().groupingAggregator(
+            dc,
+            List.of(0, 1)
+        );
+        try {
+            BlockFactory inputBf = blockFactory();
+            Block[] inputBlocks = new Block[2];
+            inputBlocks[0] = new DocVector(
+                shardRefs,
+                inputBf.newConstantIntVector(0, rows),
+                inputBf.newConstantIntVector(0, rows),
+                inputBf.newIntRangeVector(0, rows),
+                DocVector.config()
+            ).asBlock();
+            try (LongBlock.Builder b = inputBf.newLongBlockBuilder(rows)) {
+                for (int i = 0; i < rows; i++) {
+                    b.appendLong(i);
+                }
+                inputBlocks[1] = b.build();
+            }
+            Page page = new Page(inputBlocks);
+            IntVector groups = inputBf.newIntRangeVector(0, rows);
+            try {
+                addRaw(lastDoc, page, groups, rows);
+            } finally {
+                Releasables.close(groups, page::releaseBlocks);
+            }
+            try (IntVector selected = inputBf.newIntRangeVector(0, rows)) {
+                Block[] out = new Block[LastDocIdByLongGroupingAggregatorFunction.INTERMEDIATE_STATE_DESC.size()];
+                try (var ctx = new GroupingAggregatorEvaluationContext(dc)) {
+                    lastDoc.prepareEvaluateIntermediate(selected, ctx).evaluate(out, 0, selected);
+                } finally {
+                    Releasables.close(out);
+                }
+            }
+        } finally {
+            Releasables.close(lastDoc);
+            assertThat("shardRef leaked at limit " + limit, shardRef.refCount(), equalTo(1));
+            assertThat("breaker leaked at limit " + limit, bf.breaker().getUsed(), equalTo(0L));
         }
     }
 }

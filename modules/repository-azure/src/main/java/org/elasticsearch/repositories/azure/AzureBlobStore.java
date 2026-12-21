@@ -866,19 +866,7 @@ public class AzureBlobStore implements BlobStore {
      */
     private Flux<ByteBuffer> convertStreamToByteBuffer(InputStream delegate, long length, int chunkSize) {
         assert delegate.markSupported() : "An InputStream with mark support was expected";
-        // We need to introduce a read barrier in order to provide visibility for the underlying
-        // input stream state as the input stream can be read from different threads.
-        final InputStream inputStream = new FilterInputStream(delegate) {
-            @Override
-            public synchronized int read(byte[] b, int off, int len) throws IOException {
-                return super.read(b, off, len);
-            }
-
-            @Override
-            public synchronized int read() throws IOException {
-                return super.read();
-            }
-        };
+        final InputStream inputStream = new SynchronizedInputStream(delegate);
         // We need to mark the InputStream as it's possible that we need to retry for the same chunk
         inputStream.mark(Integer.MAX_VALUE);
         return Flux.defer(() -> {

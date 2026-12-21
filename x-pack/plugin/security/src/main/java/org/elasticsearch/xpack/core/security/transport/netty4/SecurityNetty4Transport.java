@@ -243,6 +243,7 @@ public class SecurityNetty4Transport extends Netty4Transport {
 
                 @Override
                 protected void oversizedHeaderAuthorizationRequired(TcpChannel tcpChannel, String credentials) {
+                    assert channel.eventLoop().inEventLoop() : Thread.currentThread().getName();
                     // only the credentials have been buffered beyond the fixed header; read nothing more until they authenticate
                     awaitingOversizedHeaderAuthorization = true;
                     channel.config().setAutoRead(false);

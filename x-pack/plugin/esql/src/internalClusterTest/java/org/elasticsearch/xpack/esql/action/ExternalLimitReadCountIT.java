@@ -213,9 +213,8 @@ public class ExternalLimitReadCountIT extends AbstractExternalDataSourceIT {
 
     /**
      * A filtered {@code LIMIT} needle in the last of {@link #FILES} files, with {@code task_concurrency} 2 so that file
-     * lies past the coordinator's first footer-planning wave: the row must come back cold and warm. Correctness only:
-     * it guards against cached split-range pruning past the wave dropping the needle's file. How many files a warm run
-     * may skip is pinned with that pruning, not here.
+     * lies past the coordinator's first footer-planning wave: the row must come back cold and after a full scan warms
+     * the same coordinator. This checks correctness, not how many files a warm run can skip.
      */
     public void testParquetNeedlePastThePlanWaveIsFoundColdAndWarm() throws Exception {
         Path dir = createTempDir();
@@ -237,6 +236,10 @@ public class ExternalLimitReadCountIT extends AbstractExternalDataSourceIT {
         String query = "FROM " + dataset + " | WHERE id == " + needle + " | LIMIT 1000";
         try (EsqlQueryResponse cold = query(coordinator, query, pragmas)) {
             assertThat("cold", getValuesList(cold), equalTo(List.of(List.of(needle))));
+        }
+        long rows = (long) FILES * ROWS_PER_FILE;
+        try (EsqlQueryResponse warmup = query(coordinator, "FROM " + dataset + " | STATS total = SUM(id)", pragmas)) {
+            assertThat("warmup must scan the full dataset", getValuesList(warmup), equalTo(List.of(List.of(rows * (rows - 1) / 2))));
         }
         try (EsqlQueryResponse warm = query(coordinator, query, pragmas)) {
             assertThat("warm", getValuesList(warm), equalTo(List.of(List.of(needle))));

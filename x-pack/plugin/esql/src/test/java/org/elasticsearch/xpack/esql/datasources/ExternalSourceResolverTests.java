@@ -9323,7 +9323,12 @@ public class ExternalSourceResolverTests extends ESTestCase {
             long warmReads = -1;
             if (warm) {
                 reads.set(0);
-                resolveWide(resolver, config);
+                Map<String, Object> warmStats = resolveWide(resolver, config).metadata().sourceMetadata();
+                for (DatasetField field : schema) {
+                    String name = field.name();
+                    assertEquals(name + " warm minimum", 1L, warmStats.get(SourceStatisticsSerializer.columnMinKey(name)));
+                    assertEquals(name + " warm maximum", 9L, warmStats.get(SourceStatisticsSerializer.columnMaxKey(name)));
+                }
                 warmReads = reads.get();
             }
             return new WideFanOut(
@@ -9336,10 +9341,13 @@ public class ExternalSourceResolverTests extends ESTestCase {
         }
     }
 
-    private void resolveWide(ExternalSourceResolver resolver, Map<String, Object> config) throws Exception {
+    private ExternalSourceResolution.ResolvedSource resolveWide(ExternalSourceResolver resolver, Map<String, Object> config)
+        throws Exception {
         PlainActionFuture<ExternalSourceResolution> future = new PlainActionFuture<>();
         resolvePaths(resolver, List.of(GLOB), Map.of(GLOB, new HashMap<>(config)), future);
-        assertNotNull(soleResolvedSource(future.actionGet(), GLOB));
+        ExternalSourceResolution.ResolvedSource source = soleResolvedSource(future.actionGet(), GLOB);
+        assertNotNull(source);
+        return source;
     }
 
     private static SourceStatistics.ColumnStatistics longColumn(long min, long max) {

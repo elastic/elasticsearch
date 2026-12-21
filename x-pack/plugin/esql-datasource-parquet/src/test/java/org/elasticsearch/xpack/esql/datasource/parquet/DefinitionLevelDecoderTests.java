@@ -474,6 +474,81 @@ public class DefinitionLevelDecoderTests extends ESTestCase {
         }
     }
 
+    /** Every threshold gets its own mask from one pass, in repeated and in bit-packed runs, however the pass is cut. */
+    public void testLevelsBelowEachThreshold() throws IOException {
+        int[] levels = new int[500];
+        for (int i = 0; i < levels.length; i++) {
+            levels[i] = i < 200 ? i / 50 : between(0, 3);
+        }
+        int[] thresholds = { 1, 2, 3 };
+        DefinitionLevelDecoder decoder = newDecoder(levels, 3, false);
+        for (int from = 0; from < levels.length;) {
+            int count = Math.min(levels.length - from, between(1, 130));
+            WordMask[] below = { new WordMask(), new WordMask(), new WordMask() };
+            for (WordMask mask : below) {
+                mask.reset(count);
+            }
+            decoder.readBelow(count, thresholds, below);
+            for (int t = 0; t < thresholds.length; t++) {
+                for (int i = 0; i < count; i++) {
+                    assertThat(
+                        "threshold " + thresholds[t] + " at " + (from + i),
+                        below[t].get(i),
+                        equalTo(levels[from + i] < thresholds[t])
+                    );
+                }
+            }
+            from += count;
+        }
+    }
+
+    /** With one bit a level, which the flat path reads eight at a time. */
+    public void testLevelsBelowTheThresholdOfOneBit() throws IOException {
+        int[] levels = new int[300];
+        for (int i = 0; i < levels.length; i++) {
+            levels[i] = i < 100 ? 1 : between(0, 1);
+        }
+        DefinitionLevelDecoder decoder = newDecoder(levels, 1, randomBoolean());
+        WordMask[] below = { new WordMask() };
+        below[0].reset(levels.length);
+        decoder.readBelow(levels.length, new int[] { 1 }, below);
+        for (int i = 0; i < levels.length; i++) {
+            assertThat("at " + i, below[0].get(i), equalTo(levels[i] == 0));
+        }
+    }
+
+    /** In one run of equal levels and in a run of packed ones. Only {@code readBelow} looks: a flat column does not. */
+    public void testLevelAboveTheMaximumIsRefused() throws IOException {
+        for (int[] levels : List.of(new int[] { 3, 3, 3, 3, 3, 3, 3, 3 }, new int[] { 0, 1, 2, 0, 1, 2, 3, 0 })) {
+            DefinitionLevelDecoder decoder = newDecoder(levels, 2, false);
+            WordMask[] below = { new WordMask() };
+            below[0].reset(levels.length);
+            Exception e = expectThrows(IllegalArgumentException.class, () -> decoder.readBelow(levels.length, new int[] { 1 }, below));
+            assertEquals("level [3] is outside [0, 2]", e.getMessage());
+        }
+    }
+
+    /** A header of packed levels that says more groups than the page can hold, also where the byte count wraps around. */
+    public void testPackedRunLongerThanThePageIsRefused() {
+        byte[] wrapsNegative = { (byte) 0x81, (byte) 0x80, (byte) 0x80, (byte) 0x80, 0x08, 0, 0, 0 };
+        // 0x55555556 groups of 3 bits: the byte count wraps to 2.
+        byte[] wrapsSmall = { (byte) 0xAD, (byte) 0xD5, (byte) 0xAA, (byte) 0xD5, 0x0A, 0, 0, 0 };
+        // Two groups of 3 bits need 6 bytes and 3 follow.
+        byte[] tooShort = { 0x05, 0, 0, 0 };
+        for (byte[] levels : List.of(wrapsNegative, wrapsSmall, tooShort)) {
+            WordMask below = new WordMask();
+            below.reset(8);
+            DefinitionLevelDecoder flat = new DefinitionLevelDecoder();
+            flat.init(ByteBuffer.wrap(levels), 4, false);
+            Exception e = expectThrows(IllegalArgumentException.class, () -> flat.readBatch(8, below, 0));
+            assertEquals("Truncated bit-packed level data", e.getMessage());
+            DefinitionLevelDecoder several = new DefinitionLevelDecoder();
+            several.init(ByteBuffer.wrap(levels), 4, false);
+            e = expectThrows(IllegalArgumentException.class, () -> several.readBelow(8, new int[] { 2 }, new WordMask[] { below }));
+            assertEquals("Truncated bit-packed level data", e.getMessage());
+        }
+    }
+
     // --- helpers ---
 
     /**
@@ -481,6 +556,12 @@ public class DefinitionLevelDecoderTests extends ESTestCase {
      * mimicking what a parquet-mr writer would emit for a page with this set of def levels.
      */
     private static DefinitionLevelDecoder newDecoder(int[] defs, int maxDefLevel, boolean withLengthPrefix) throws IOException {
+        DefinitionLevelDecoder decoder = new DefinitionLevelDecoder();
+        decoder.init(encode(defs, maxDefLevel, withLengthPrefix), maxDefLevel, withLengthPrefix);
+        return decoder;
+    }
+
+    private static ByteBuffer encode(int[] defs, int maxDefLevel, boolean withLengthPrefix) throws IOException {
         int bitWidth = 32 - Integer.numberOfLeadingZeros(maxDefLevel);
         ByteArrayOutputStream out = new ByteArrayOutputStream();
         try (
@@ -506,10 +587,7 @@ public class DefinitionLevelDecoderTests extends ESTestCase {
             } else {
                 buf = ByteBuffer.wrap(payload).order(ByteOrder.LITTLE_ENDIAN);
             }
-
-            DefinitionLevelDecoder decoder = new DefinitionLevelDecoder();
-            decoder.init(buf, maxDefLevel, withLengthPrefix);
-            return decoder;
+            return buf;
         }
     }
 

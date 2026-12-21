@@ -760,7 +760,7 @@ public class FileSplitProvider implements SplitProvider {
         PartitionMetadata scanned = listed.partitionMetadata();
         String location = handed.metadata() == null ? "?" : handed.metadata().location();
         PartitionConfig partitionConfig = PartitionConfig.fromConfig(handed.config());
-        List<String> responses = new ArrayList<>(2);
+        List<String> responses = new ArrayList<>(3);
         String depthExample = null;
         if (conformed.templateDepth() >= 0
             && (partitionConfig.strategy() == PartitionConfig.Strategy.TEMPLATE
@@ -790,7 +790,12 @@ public class FileSplitProvider implements SplitProvider {
             }
             responses.add(depthResponse);
         }
-        if ((scanned == null || scanned.isEmpty()) && depthExample == null) {
+        boolean checkMissingHiveKeys = ExternalSourceResolver.hivePartitionSchemaSampleable(handed.config());
+        // For Hive-only strategies, conforming files still bind values via valuedOver; when any row binds,
+        // skip the misleading every-row-null message and fall through to per-file missing-key and type-fit checks.
+        if ((scanned == null || scanned.isEmpty())
+            && depthExample == null
+            && (checkMissingHiveKeys && hasAnyConformedValue(conformed, listed)) == false) {
             String response = Strings.format(
                 "the dataset's partition columns %s were detected over a sample of its paths and the full listing "
                     + "agrees with none of them, so every row reads null for them. Raise [%s], or the dataset has no "
@@ -823,11 +828,17 @@ public class FileSplitProvider implements SplitProvider {
         // One example per column is what a reader needs to find the folder; the walk stops once every column has
         // one, so a dataset whose values all fit pays one pass and a dataset whose values do not pays less.
         Map<String, Object> examples = new LinkedHashMap<>();
+        Map<String, String> missingKeys = new LinkedHashMap<>();
+        int colCount = conformed.partitionColumns().size();
         // Read from the paths, like the values themselves: a bounded listing carries no parsed values to compare
         // against, but it still names its files. A column is reported when the path says something and the
-        // declared type could not hold it - which is exactly the case that reads null without saying so.
-        for (int file = 0; file < listed.fileCount() && examples.size() < conformed.partitionColumns().size(); file++) {
+        // declared type could not hold it - which is exactly the case that reads null without saying so. For
+        // Hive-only strategies, also report files whose path lacks a sampled partition key altogether (while
+        // leaving __HIVE_DEFAULT_PARTITION__ alone, since extractPartitions keeps that key with a null value).
+        for (int file = 0; file < listed.fileCount()
+            && (examples.size() < colCount || (checkMissingHiveKeys && missingKeys.size() < colCount)); file++) {
             StoragePath path = listed.path(file);
+            Map<String, String> extractedHive = null;
             for (String column : conformed.partitionColumns().keySet()) {
                 if (conformed.getValue(file, path, column) != null) {
                     continue;
@@ -835,6 +846,13 @@ public class FileSplitProvider implements SplitProvider {
                 String token = PartitionMetadata.tokenFor(path, column, partitionConfig, conformed.templateDepth());
                 if (token != null) {
                     examples.putIfAbsent(column, token);
+                } else if (checkMissingHiveKeys && missingKeys.containsKey(column) == false) {
+                    if (extractedHive == null) {
+                        extractedHive = HivePartitionDetector.extractPartitions(path);
+                    }
+                    if (containsSurfacedKey(extractedHive, column) == false) {
+                        missingKeys.put(column, path.toString());
+                    }
                 }
             }
         }
@@ -845,6 +863,20 @@ public class FileSplitProvider implements SplitProvider {
         Map<String, Object> declaredExamples = new LinkedHashMap<>(examples);
         declaredExamples.keySet().retainAll(partitionConfig.declaredTypes().keySet());
         examples.keySet().removeAll(declaredExamples.keySet());
+        if (missingKeys.isEmpty() == false) {
+            String response = Strings.format(
+                "files past the partition sample have no %s key in their path, so their rows read null for it "
+                    + "(and for any same-named file column it shadows): e.g. %s. Raise [%s] or set [%s] to none.",
+                missingKeys.keySet(),
+                missingKeys,
+                PartitionConfig.CONFIG_PARTITION_SAMPLE_SIZE,
+                PartitionConfig.CONFIG_PARTITIONING_DETECTION
+            );
+            if (warnings.firstInWindow(location + "|lacks-partition-key|" + missingKeys.keySet())) {
+                LOGGER.warn("[{}]: {}", location, response);
+            }
+            responses.add(response);
+        }
         if (declaredExamples.isEmpty() == false) {
             String response = Strings.format(
                 "partition values do not fit the type [%s] declares for them, so those rows read null for them: %s.",
@@ -876,6 +908,30 @@ public class FileSplitProvider implements SplitProvider {
         }
         responses.add(response);
         return responses;
+    }
+
+    private static boolean hasAnyConformedValue(PartitionMetadata conformed, FileList listed) {
+        for (int file = 0; file < listed.fileCount(); file++) {
+            StoragePath path = listed.path(file);
+            for (String column : conformed.partitionColumns().keySet()) {
+                if (conformed.getValue(file, path, column) != null) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private static boolean containsSurfacedKey(Map<String, String> extracted, String surfacedColumn) {
+        if (extracted.containsKey(surfacedColumn)) {
+            return true;
+        }
+        for (String rawKey : extracted.keySet()) {
+            if (ReservedPartitionNames.surface(rawKey).equals(surfacedColumn)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /**

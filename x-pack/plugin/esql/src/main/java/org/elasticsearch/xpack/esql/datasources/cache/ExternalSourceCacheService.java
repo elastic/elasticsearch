@@ -53,6 +53,7 @@ import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.LongFunction;
 import java.util.function.LongSupplier;
+import java.util.function.Predicate;
 
 /**
  * Coordinator-only, in-memory cache service for external source metadata. Maintains five independent caches, one per kind of fact:
@@ -700,6 +701,26 @@ public class ExternalSourceCacheService implements Closeable {
         return listingStore.cache().getIfCompleted(key) instanceof CompleteListingEntry entry && isListingExpired(entry) == false
             ? entry.fileList()
             : null;
+    }
+
+    /**
+     * Returns {@code key}'s completed, unexpired listing if present and accepted by {@code accept},
+     * touching LRU and recording a cache hit only when the exact validated entry is still resident.
+     * Returns {@code null} on miss, expiry, rejection, concurrent replacement/invalidation, or
+     * disabled cache without waiting on in-flight loads.
+     */
+    @Nullable
+    public FileList getListingIfMatching(ListingCacheKey key, Predicate<FileList> accept) {
+        if (enabled == false) {
+            return null;
+        }
+        if (listingStore.cache().getIfCompleted(key) instanceof CompleteListingEntry entry && isListingExpired(entry) == false) {
+            FileList fileList = entry.fileList();
+            if (accept.test(fileList) && isListingExpired(entry) == false && listingStore.get(key) == entry) {
+                return fileList;
+            }
+        }
+        return null;
     }
 
     private boolean isListingExpired(CompleteListingEntry entry) {

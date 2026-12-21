@@ -30,6 +30,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.function.IntSupplier;
+import java.util.function.Predicate;
 
 /**
  * Lists a dataset's objects: the node's live listing caps, and the shared listing cache in front of them.
@@ -402,6 +403,53 @@ public final class DatasetListingService {
             && cacheService.getListingIfPresent(
                 listingCacheKey(path, storagePath, storageIdentity, secretIdentity, hints, config, ListingExtents.UNBOUNDED, folderRange)
             ) != null;
+    }
+
+    /**
+     * Performs a single cache-only lookup for an unexpired {@link ListingExtents#UNBOUNDED} listing
+     * without issuing object-store I/O or blocking on in-flight loads. Evaluates {@code accept}
+     * before charging {@code memory}, refuses truncated entries, checks the discovered-files cap,
+     * and records {@code usedListing} only for an accepted hit. Returns {@code null} on miss,
+     * expiry, invalidation, concurrent replacement, or rejection.
+     */
+    @Nullable
+    FileList cachedUnboundedListingIfMatching(
+        String path,
+        StoragePath storagePath,
+        StorageProvider provider,
+        String storageIdentity,
+        String secretIdentity,
+        @Nullable List<PartitionFilterHintExtractor.PartitionFilterHint> hints,
+        Map<String, Object> config,
+        @Nullable FolderRangePredicate folderRange,
+        Predicate<FileList> accept,
+        PlanningMemory memory,
+        Consumer<ListingCacheKey> usedListing
+    ) {
+        if (isCacheable(provider) == false) {
+            return null;
+        }
+        ListingCacheKey listingKey = listingCacheKey(
+            path,
+            storagePath,
+            storageIdentity,
+            secretIdentity,
+            hints,
+            config,
+            ListingExtents.UNBOUNDED,
+            folderRange
+        );
+        FileList listing = cacheService.getListingIfMatching(
+            listingKey,
+            candidate -> candidate.isTruncated() == false && accept.test(candidate)
+        );
+        if (listing == null) {
+            return null;
+        }
+        GlobExpander.checkDiscoveredFilesLimit(listing.fileCount(), maxDiscoveredFiles.getAsInt());
+        memory.reserve(listing.fileCount() * FileList.LISTING_BYTES_PER_ENTRY);
+        usedListing.accept(listingKey);
+        return listing;
     }
 
     static ListingCacheKey listingCacheKey(

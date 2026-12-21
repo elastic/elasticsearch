@@ -2393,6 +2393,34 @@ public class ExternalSourceResolver {
             attempt.run(extents, planningMemory(), listener);
             return;
         }
+        if (cacheable && hivePartitionSchemaSampleable(config)) {
+            final FileList cached;
+            try {
+                cached = listingService.cachedUnboundedListingIfMatching(
+                    path,
+                    storagePath,
+                    provider,
+                    storageIdentity,
+                    secretIdentity,
+                    hints,
+                    config,
+                    folderRange,
+                    candidate -> candidate.fileCount() <= extents.maxFiles()
+                        || hiveSampleMatchesCachedSchema(candidate, extents.maxFiles(), config),
+                    planningMemory(),
+                    usedListings::add
+                );
+            } catch (Exception e) {
+                listener.onFailure(e);
+                return;
+            }
+            if (cached != null) {
+                listener.onResponse(cached);
+                return;
+            }
+            attempt.run(extents, planningMemory(), listener);
+            return;
+        }
         if (cacheable
             && listingService.hasCachedUnboundedListing(
                 path,
@@ -2410,6 +2438,7 @@ public class ExternalSourceResolver {
         ExternalPlanningReservation.Run sampleRun = planningReservation != null ? planningReservation.openRun() : null;
         ActionListener<FileList> sampleListener = ActionListener.wrap(listing -> {
             if (listing.isTruncated()
+                && hivePartitionSchemaSampleable(config) == false
                 && (hasPartitionColumns(listing) || templatePartitionSchemaFixedWithoutFullListing(path, config))
                 && templatePartitionSchemaFixedWithoutFullListing(path, config, listing.partitionMetadata()) == false) {
                 Releasables.close(sampleRun);
@@ -2425,6 +2454,32 @@ public class ExternalSourceResolver {
             listener.onFailure(e);
         });
         ActionListener.run(sampleListener, l -> attempt.run(extents, sampleRun != null ? sampleRun : planningMemory(), l));
+    }
+
+    private static boolean hiveSampleMatchesCachedSchema(FileList cached, int sampleSize, Map<String, Object> config) {
+        List<StorageEntry> sampleEntries = new ArrayList<>(sampleSize);
+        for (int i = 0; i < sampleSize; i++) {
+            sampleEntries.add(new StorageEntry(cached.path(i), cached.size(i), Instant.EPOCH));
+        }
+        PartitionConfig partitionConfig = PartitionConfig.fromConfig(config);
+        PartitionMetadata sampleMeta = HivePartitionDetector.of(partitionConfig.declaredTypes()).detect(sampleEntries, ignored -> {});
+        Map<String, DataType> cachedCols = cached.partitionMetadata() == null ? Map.of() : cached.partitionMetadata().partitionColumns();
+        return sampleMeta.partitionColumns().equals(cachedCols);
+    }
+
+    /**
+     * Whether the partition strategy can only yield Hive columns, whose sample-detected schema Phase 2 pages
+     * under ({@code valuedOver} plus per-page fit and missing-key warnings) exactly like a row query.
+     * {@link PartitionConfig.Strategy#AUTO} with a usable template is excluded: the full listing can collapse
+     * Hive and fall back to the template, renaming the columns.
+     */
+    static boolean hivePartitionSchemaSampleable(Map<String, Object> config) {
+        PartitionConfig pc = PartitionConfig.fromConfig(config);
+        return switch (pc.strategy()) {
+            case HIVE -> true;
+            case AUTO -> pc.pathTemplate() == null || TemplatePartitionDetector.parseTemplateColumns(pc.pathTemplate()).isEmpty();
+            case TEMPLATE, NONE -> false;
+        };
     }
 
     private static boolean hasPartitionColumns(FileList listing) {
@@ -2534,10 +2589,11 @@ public class ExternalSourceResolver {
      * can answer it. Either the query must not want dataset-wide statistics (which fold every file), or
      * {@code external_paged_reducers} is enabled for a registered reader (which bounds Phase 1 so Phase 2
      * can page, though Phase 2 may still list eagerly depending on distribution, partition walks, or
-     * listing shape; Phase 1 starts {@code UNBOUNDED} when {@code partition_types} or {@code TEMPLATE}
-     * partitioning is configured — unless {@link #templatePartitionSchemaFixedWithoutFullListing} holds —
-     * or drops the bound when the truncated sample detects any undeclared or variable-depth partition
-     * columns). And the
+     * listing shape; for template-capable strategies, Phase 1 starts {@code UNBOUNDED} when
+     * {@code partition_types} or {@code TEMPLATE} partitioning is configured — unless
+     * {@link #templatePartitionSchemaFixedWithoutFullListing} holds — or drops the bound when the
+     * truncated sample detects any undeclared or variable-depth partition columns; Hive-only strategies
+     * ({@link #hivePartitionSchemaSampleable}) keep the sample bound like row queries). And the
      * dataset must not have chosen its own file order: a prefix is a prefix in provider order, and any other order
      * makes the listing something other than the whole glob's front, which would move the file {@code FIRST_FILE_WINS}
      * reads. Filters still reach the expander and narrow which keys are kept; this prefix bound still applies, so a
@@ -2558,7 +2614,8 @@ public class ExternalSourceResolver {
         // A dataset-wide aggregate folds every file, so this query needs the whole dataset listed - unless
         // external_paged_reducers is enabled and the format reader supports Phase 2 paging (both text/line
         // formats and footer-stats formats such as Parquet/ORC), in which case Phase 2 pages the full
-        // listing instead of holding it from Phase 1. Skip the throwaway sample when partition_types or
+        // listing instead of holding it from Phase 1. Hive-only strategies keep the sample bound like row
+        // queries. For template-capable strategies, skip the throwaway sample when partition_types or
         // TEMPLATE partitioning is explicitly configured unless every template column is declared and the
         // glob guarantees fixed directory depth, since Phase 1 would re-list UNBOUNDED anyway once
         // partitions are seen.
@@ -2568,6 +2625,7 @@ public class ExternalSourceResolver {
             }
             PartitionConfig partitionConfig = PartitionConfig.fromConfig(config);
             if ((partitionConfig.declaredTypes().isEmpty() == false || partitionConfig.strategy() == PartitionConfig.Strategy.TEMPLATE)
+                && hivePartitionSchemaSampleable(config) == false
                 && templatePartitionSchemaFixedWithoutFullListing(path, config) == false) {
                 return ListingExtents.UNBOUNDED;
             }

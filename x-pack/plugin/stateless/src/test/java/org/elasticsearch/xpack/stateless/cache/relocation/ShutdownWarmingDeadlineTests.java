@@ -22,6 +22,33 @@ public class ShutdownWarmingDeadlineTests extends ESTestCase {
 
     private static final long STARTED_AT_MILLIS = 1_000_000L;
 
+    public void testDefaultGracePeriodCapFollowsExtendShutdownPeriodSetting() {
+        assertThat(
+            SharedBlobCacheWarmingService.SEARCH_RECOVERY_WARMING_GRACE_PERIOD_CAP_SETTING.get(Settings.EMPTY),
+            equalTo(TimeValue.timeValueMinutes(14))
+        );
+        assertThat(
+            SharedBlobCacheWarmingService.SEARCH_RECOVERY_WARMING_GRACE_PERIOD_CAP_SETTING.get(
+                Settings.builder()
+                    .put(SharedBlobCacheWarmingService.OFFLINE_WARMING_EXTEND_SHUTDOWN_PERIOD_ENABLED_SETTING.getKey(), true)
+                    .build()
+            ),
+            equalTo(TimeValue.timeValueMinutes(59))
+        );
+    }
+
+    public void testDeadlineUsesMinimumOfGraceAndCap() {
+        final var deadline = newDeadline(TimeValue.timeValueMinutes(59));
+        assertThat(
+            deadline.deadlineMillis(sigterm(TimeValue.timeValueMinutes(14))),
+            equalTo(STARTED_AT_MILLIS + TimeValue.timeValueMinutes(14).millis())
+        );
+        assertThat(
+            deadline.deadlineMillis(sigterm(TimeValue.timeValueHours(1))),
+            equalTo(STARTED_AT_MILLIS + TimeValue.timeValueMinutes(59).millis())
+        );
+    }
+
     public void testDeadlineIsTheShutdownStartPlusTheGracePeriodBelowTheCap() {
         final var cap = TimeValue.timeValueMinutes(randomIntBetween(2, 14));
         final var grace = TimeValue.timeValueSeconds(randomLongBetween(1, cap.seconds() - 1));

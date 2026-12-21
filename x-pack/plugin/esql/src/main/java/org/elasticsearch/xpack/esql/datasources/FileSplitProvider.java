@@ -4270,14 +4270,34 @@ public class FileSplitProvider implements SplitProvider {
         Executor requestedExecutor,
         ActionListener<SplitDiscoveryResult> listener
     ) {
-        ActionListener<FileList> completing = ActionListener.notifyOnce(ActionListener.runAfter(ActionListener.wrap(flat -> {
-            try {
-                SplitDiscoveryContext flatCtx = reboundOverListed(handedContext.withPagedListing(false), flat);
-                planSplitsAsync(flatCtx, requestedExecutor, listener.map(Attempt::result));
-            } catch (Exception e) {
-                listener.onFailure(e);
+        ActionListener<FileList> completing = ActionListener.notifyOnce(new ActionListener<>() {
+            @Override
+            public void onResponse(FileList flat) {
+                StorageProviderCache.closeLease(listing.provider());
+                try {
+                    SplitDiscoveryContext flatCtx = reboundOverListed(handedContext.withPagedListing(false), flat);
+                    planSplitsAsync(flatCtx, requestedExecutor, new ActionListener<>() {
+                        @Override
+                        public void onResponse(Attempt attempt) {
+                            listener.onResponse(attempt.result());
+                        }
+
+                        @Override
+                        public void onFailure(Exception e) {
+                            handlePagedFailureAsync(handedContext, requestedExecutor, e, listener);
+                        }
+                    });
+                } catch (Exception e) {
+                    handlePagedFailureAsync(handedContext, requestedExecutor, e, listener);
+                }
             }
-        }, listener::onFailure), () -> StorageProviderCache.closeLease(listing.provider())));
+
+            @Override
+            public void onFailure(Exception e) {
+                StorageProviderCache.closeLease(listing.provider());
+                handlePagedFailureAsync(handedContext, requestedExecutor, e, listener);
+            }
+        });
         try {
             GlobExpander.expandFlatAndCompactAsync(
                 listing.pattern(),

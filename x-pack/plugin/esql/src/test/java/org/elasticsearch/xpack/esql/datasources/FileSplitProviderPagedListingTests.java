@@ -9350,6 +9350,121 @@ public class FileSplitProviderPagedListingTests extends ESTestCase {
         }
     }
 
+    public void testDiscoverFlatAfterWalkAsyncRelistsOnceOnStaleObject() throws Exception {
+        long fileBytes = 2L * 1024 * 1024;
+        Map<String, Object> config = Map.of("schema_resolution", "first_file_wins", "mode", "plain");
+        List<StorageEntry> files = new ArrayList<>();
+        files.add(new StorageEntry(StoragePath.of("s3://bucket/logs/year=2024/part=0/drop.csv"), fileBytes, Instant.EPOCH));
+        for (int p = 0; p < 20; p++) {
+            files.add(new StorageEntry(StoragePath.of("s3://bucket/logs/year=2025/part=" + p + "/f.csv"), fileBytes, Instant.EPOCH));
+        }
+        String pattern = "s3://bucket/logs/" + "**/*.csv";
+        SourceMetadata meta = new SimpleSourceMetadata(List.of(), "csv", pattern);
+        FileList sample = GlobExpander.truncatedFileListOf(List.of(files.get(1)), pattern);
+        PartitionMetadata schema = new PartitionMetadata(Map.of("year", DataType.INTEGER, "part", DataType.INTEGER), Map.of());
+        List<Expression> hints = List.of(yearEquals(2025), intGte("part", 0));
+
+        // 0. Baseline non-failing sparse flat fallback (confirms flattenFallback and records baseline LIST count).
+        int controlLists;
+        ListingWalkHarness controlHarness = new ListingWalkHarness(files, 10);
+        controlHarness.setOnNewStream(path -> new ByteArrayInputStream("id,v\n1,ok\n".getBytes(StandardCharsets.UTF_8)));
+        ExecutorService io0 = Executors.newFixedThreadPool(2);
+        try (StorageProviderRegistry registry = registry(controlHarness)) {
+            GlobExpander.WalkSurvivors sparse = GlobExpander.discoverSurvivors(
+                controlHarness,
+                StoragePath.of(pattern).patternPrefix(),
+                "**/*.csv",
+                ExclusionConfig.fromConfig(config).compile(),
+                List.of(
+                    new PartitionFilterHintExtractor.PartitionFilterHint(
+                        "year",
+                        PartitionFilterHintExtractor.Operator.EQUALS,
+                        List.of(2025)
+                    ),
+                    new PartitionFilterHintExtractor.PartitionFilterHint(
+                        "part",
+                        PartitionFilterHintExtractor.Operator.GREATER_THAN_OR_EQUAL,
+                        List.of(0)
+                    )
+                ),
+                PartitionConfig.fromConfig(config),
+                null,
+                Integer.MAX_VALUE,
+                Integer.MAX_VALUE,
+                () -> false,
+                PlanningMemory.NONE,
+                false
+            );
+            assertNotNull(sparse);
+            assertTrue(sparse.flattenFallback());
+        } finally {
+            terminate(io0);
+        }
+        ListingWalkHarness cleanHarness = new ListingWalkHarness(files, 10);
+        cleanHarness.setOnNewStream(path -> new ByteArrayInputStream("id,v\n1,ok\n".getBytes(StandardCharsets.UTF_8)));
+        ExecutorService ioClean = Executors.newFixedThreadPool(2);
+        try (StorageProviderRegistry registry = registry(cleanHarness)) {
+            FileSplitProvider provider = warmProvider(registry, null, csvFormats(), 512L * 1024);
+            SplitDiscoveryContext ctx = new SplitDiscoveryContext(meta, sample, config, schema, hints).withPagedListing(true);
+            PlainActionFuture<SplitDiscoveryResult> future = new PlainActionFuture<>();
+            provider.discoverSplitsAsync(ctx, ioClean, future);
+            SplitDiscoveryResult result = future.actionGet(10, TimeUnit.SECONDS);
+            assertEquals(20L, result.splits().stream().map(s -> ((FileSplit) s).path().toString()).distinct().count());
+            controlLists = cleanHarness.listObjectsRequests();
+        } finally {
+            terminate(ioClean);
+        }
+
+        // 1. Transient stale object between flat LIST and footer read relists once and succeeds.
+        int transientLists;
+        ListingWalkHarness harness = new ListingWalkHarness(files, 10);
+        AtomicInteger staleTargetReads = new AtomicInteger();
+        harness.setOnNewStream(path -> {
+            if (path.toString().endsWith("part=0/f.csv") && staleTargetReads.getAndIncrement() == 0) {
+                throw new ExternalClientException(ExternalClientException.Condition.OBJECT_NOT_FOUND, path, "", "");
+            }
+            return new ByteArrayInputStream("id,v\n1,ok\n".getBytes(StandardCharsets.UTF_8));
+        });
+        ExecutorService io = Executors.newFixedThreadPool(2);
+        try (StorageProviderRegistry registry = registry(harness)) {
+            FileSplitProvider provider = warmProvider(registry, null, csvFormats(), 512L * 1024);
+            SplitDiscoveryContext ctx = new SplitDiscoveryContext(meta, sample, config, schema, hints).withPagedListing(true);
+            PlainActionFuture<SplitDiscoveryResult> future = new PlainActionFuture<>();
+            provider.discoverSplitsAsync(ctx, io, future);
+            SplitDiscoveryResult result = future.actionGet(10, TimeUnit.SECONDS);
+
+            assertEquals(20L, result.splits().stream().map(s -> ((FileSplit) s).path().toString()).distinct().count());
+            transientLists = harness.listObjectsRequests();
+            assertTrue("stale object must trigger a relist", transientLists > controlLists);
+            assertTrue("must retry reading stale object after relist", staleTargetReads.get() >= 2);
+        } finally {
+            terminate(io);
+        }
+
+        // 2. Persistent stale object on a fresh provider relists at most once and surfaces the failure.
+        ListingWalkHarness persistHarness = new ListingWalkHarness(files, 10);
+        AtomicInteger persistentReads = new AtomicInteger();
+        persistHarness.setOnNewStream(path -> {
+            if (path.toString().endsWith("part=0/f.csv")) {
+                persistentReads.incrementAndGet();
+                throw new ExternalClientException(ExternalClientException.Condition.OBJECT_NOT_FOUND, path, "", "");
+            }
+            return new ByteArrayInputStream("id,v\n1,ok\n".getBytes(StandardCharsets.UTF_8));
+        });
+        ExecutorService io2 = Executors.newFixedThreadPool(2);
+        try (StorageProviderRegistry registry = registry(persistHarness)) {
+            FileSplitProvider provider = warmProvider(registry, null, csvFormats(), 512L * 1024);
+            SplitDiscoveryContext ctx = new SplitDiscoveryContext(meta, sample, config, schema, hints).withPagedListing(true);
+            PlainActionFuture<SplitDiscoveryResult> failFuture = new PlainActionFuture<>();
+            provider.discoverSplitsAsync(ctx, io2, failFuture);
+            expectThrows(ExternalClientException.class, () -> failFuture.actionGet(10, TimeUnit.SECONDS));
+            assertEquals("persistent stale object must relist once", transientLists, persistHarness.listObjectsRequests());
+            assertTrue("must attempt stale object on both initial and relisted passes", persistentReads.get() >= 2);
+        } finally {
+            terminate(io2);
+        }
+    }
+
     public void testPostWalkCarriesForwardWalkListedObjects() throws Exception {
         // Two glob-mismatching files at the walked root count toward max_listed_objects alongside the 2 surviving CSV files.
         List<StorageEntry> files = List.of(

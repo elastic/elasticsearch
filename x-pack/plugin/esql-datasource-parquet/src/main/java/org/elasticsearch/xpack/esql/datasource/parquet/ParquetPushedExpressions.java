@@ -18,7 +18,6 @@ import org.apache.parquet.filter2.predicate.FilterPredicate;
 import org.apache.parquet.filter2.predicate.Operators;
 import org.apache.parquet.hadoop.metadata.ColumnPath;
 import org.apache.parquet.io.api.Binary;
-import org.apache.parquet.schema.GroupType;
 import org.apache.parquet.schema.LogicalTypeAnnotation;
 import org.apache.parquet.schema.MessageType;
 import org.apache.parquet.schema.PrimitiveType;
@@ -62,6 +61,7 @@ import org.elasticsearch.xpack.esql.core.util.ByteMatchers;
 import org.elasticsearch.xpack.esql.datasources.pushdown.PushdownPredicates;
 import org.elasticsearch.xpack.esql.datasources.pushdown.StringPrefixUtils;
 import org.elasticsearch.xpack.esql.datasources.spi.DeclaredTypeCoercions;
+import org.elasticsearch.xpack.esql.datasources.spi.FilterPushdownSupport;
 import org.elasticsearch.xpack.esql.expression.function.scalar.ip.CIDRMatch;
 import org.elasticsearch.xpack.esql.expression.function.scalar.multivalue.MvCompare;
 import org.elasticsearch.xpack.esql.expression.function.scalar.multivalue.MvContains;
@@ -238,6 +238,12 @@ final class ParquetPushedExpressions {
 
     List<Expression> expressions() {
         return expressions;
+    }
+
+    /** Whether a conjunct was pushed as {@code YES}, so only this reader evaluates it ({@code FilterExec} no longer does). */
+    boolean evaluatedOnlyHere() {
+        return expressions.stream()
+            .anyMatch(e -> ParquetFilterPushdownSupport.pushabilityOfRewritten(e) == FilterPushdownSupport.Pushability.YES);
     }
 
     @Override
@@ -1937,8 +1943,8 @@ final class ParquetPushedExpressions {
 
     /**
      * Resolves a (possibly dotted) {@code name} to the leaf {@link PrimitiveType} in {@code schema}.
-     * A literal top-level field named exactly {@code "a.b.c"} wins over the dotted-path traversal
-     * {@code a -> b -> c}. Returns {@code null} when the path is missing, lands on a group
+     * A field named exactly {@code "a.b.c"} wins over the dotted-path traversal {@code a -> b -> c},
+     * at the top level and below a struct alike. Returns {@code null} when the path is missing, lands on a group
      * (e.g. an intermediate STRUCT, MAP, or LIST) rather than a primitive, or any type on the
      * resolved path is {@link Type.Repetition#REPEATED}. parquet-mr FilterPredicates cannot
      * target a repeated column ({@code maxRepLevel > 0}); a 2-level {@code repeated} leaf is a
@@ -1959,8 +1965,8 @@ final class ParquetPushedExpressions {
     }
 
     /**
-     * Physical parquet-mr path for {@code dottedName}: a one-element array when the file has a
-     * top-level leaf named exactly that string, otherwise one segment per group walked.
+     * Physical parquet-mr path for {@code dottedName}: one element per field on the path, each
+     * of which may itself contain dots (a literal name wins over its dotted split at every level).
      */
     @Nullable
     static String[] resolveColumnPath(MessageType schema, String dottedName) {
@@ -1979,59 +1985,21 @@ final class ParquetPushedExpressions {
 
     private record ResolvedLeaf(PrimitiveType type, String[] path) {}
 
+    /**
+     * Resolves the column the same way the read path projects it ({@link ExpansionPlan#findColumn}), then declines anything
+     * that is not a pushable primitive, has a repeated field on its path, or (when {@code pruning}) is an ambiguous nested name.
+     */
     @Nullable
     private static ResolvedLeaf resolveLeaf(MessageType schema, String dottedName, boolean pruning) {
-        if (schema.containsField(dottedName)) {
-            PrimitiveType primitive = pushablePrimitive(schema.getType(dottedName));
-            return primitive == null ? null : new ResolvedLeaf(primitive, new String[] { dottedName });
+        String[] path = ExpansionPlan.findColumn(schema, dottedName);
+        PrimitiveType primitive = path == null ? null : pushablePrimitive(schema.getType(path));
+        if (primitive == null || schema.getMaxRepetitionLevel(path) > 0) {
+            return null;
         }
-        // Walk left-to-right, allowing literal-dot top-level prefixes to compose with nested
-        // children — the exact-name fast path above already handled the no-dot case. Probe each
-        // prefix via substring rather than re-joining segments on every iteration; when
-        // {@code dottedName} has no dot at all the loop is skipped and we return null below.
-        String[] segments = dottedName.split("\\.");
-        int probeDot = dottedName.indexOf('.');
-        int prefixLen = 1;
-        while (probeDot >= 0) {
-            String topLevel = dottedName.substring(0, probeDot);
-            if (schema.containsField(topLevel)) {
-                Type field = schema.getType(topLevel);
-                boolean repeatedOnPath = field.isRepetition(Type.Repetition.REPEATED);
-                for (int i = prefixLen; i < segments.length; i++) {
-                    if (field.isPrimitive()) {
-                        return null;
-                    }
-                    GroupType group = field.asGroupType();
-                    if (group.containsField(segments[i]) == false) {
-                        field = null;
-                        break;
-                    }
-                    field = group.getType(segments[i]);
-                    repeatedOnPath |= field.isRepetition(Type.Repetition.REPEATED);
-                }
-                if (field != null) {
-                    // Stop at the first prefix match (matching buildProjectedSchema's first-match break)
-                    // instead of falling through a repeated or non-pushable path to a later literal-dot group.
-                    if (repeatedOnPath) {
-                        return null;
-                    }
-                    PrimitiveType primitive = pushablePrimitive(field);
-                    if (primitive == null) {
-                        return null;
-                    }
-                    String[] path = new String[1 + segments.length - prefixLen];
-                    path[0] = topLevel;
-                    System.arraycopy(segments, prefixLen, path, 1, segments.length - prefixLen);
-                    if (pruning && isAmbiguousDottedLeaf(schema, dottedName, path)) {
-                        return null;
-                    }
-                    return new ResolvedLeaf(primitive, path);
-                }
-            }
-            probeDot = dottedName.indexOf('.', probeDot + 1);
-            prefixLen++;
+        if (pruning && path.length > 1 && isAmbiguousDottedLeaf(schema, dottedName, path)) {
+            return null;
         }
-        return null;
+        return new ResolvedLeaf(primitive, path);
     }
 
     private static boolean isAmbiguousDottedLeaf(MessageType schema, String dottedName, String[] matchedPath) {

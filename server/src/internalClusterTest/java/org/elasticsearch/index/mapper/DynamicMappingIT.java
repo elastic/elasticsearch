@@ -1423,7 +1423,7 @@ public class DynamicMappingIT extends ESIntegTestCase {
             assertNoFailures(safeGet(combinedBulk));
 
             // 4 = (1 for `field_0`) + (1 for the combined updated of `field_1` and `field_2` that the master rejected)
-            //     + (1 for the `field_1` retry after the rejected update) + (1 for `field_2` alone)
+            // + (1 for the `field_1` retry after the rejected update) + (1 for `field_2` alone)
             assertThat(combinedIndexUpdates.get(), equalTo(4));
         } finally {
             masterTransportService.clearAllRules();

@@ -680,3 +680,8 @@ tests:
   - :x-pack:plugin:esql:internalClusterTest
   method: test {csv-spec:exemplars.exponentialHistogramMetric}
   issue: https://github.com/elastic/elasticsearch/issues/171334
+- class: org.elasticsearch.xpack.esql.CsvFillNullIT
+  tasks:
+  - :x-pack:plugin:esql:internalClusterTest
+  method: test {csv-spec:exemplars.exemplarsWithoutTimeseriesExplicitly}
+  issue: https://github.com/elastic/elasticsearch/issues/171337

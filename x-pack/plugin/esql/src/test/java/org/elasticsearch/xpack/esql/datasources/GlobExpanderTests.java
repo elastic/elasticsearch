@@ -5244,6 +5244,10 @@ public class GlobExpanderTests extends ESTestCase {
         assertEquals(List.of("hits.csv.gz"), GlobExpander.expandBracesKeepingWildcards("hits.csv.gz"));
         assertEquals(List.of("*"), GlobExpander.expandBracesKeepingWildcards("*"));
         assertEquals(List.of("file{a,b"), GlobExpander.expandBracesKeepingWildcards("file{a,b"));
+        assertEquals(1024, GlobExpander.expandBracesKeepingWildcards("{1..1024}.parquet").size());
+        assertEquals(List.of("{1..1024}{1..2}.parquet"), GlobExpander.expandBracesKeepingWildcards("{1..1024}{1..2}.parquet"));
+        String cartesian = "*{1..1024}{1..1024}{1..1024}.parquet";
+        assertEquals(List.of(cartesian), GlobExpander.expandBracesKeepingWildcards(cartesian));
     }
 
     /** A partition column renamed off a reserved name is a listing notice, so it rides the listing. */

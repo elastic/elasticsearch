@@ -174,6 +174,7 @@ final class PageColumnReader implements Releasable {
         DICT,
         PLAIN,
         DELTA_BA,
+        DELTA_BP,
         FALLBACK
     }
 
@@ -184,6 +185,7 @@ final class PageColumnReader implements Releasable {
     private final PlainValueDecoder plainDecoder = new PlainValueDecoder();
     private final DictionaryValueDecoder dictDecoder = new DictionaryValueDecoder();
     private final DeltaByteArrayDecoder deltaDecoder = new DeltaByteArrayDecoder();
+    private final DeltaBinaryPackedDecoder deltaIntDecoder = new DeltaBinaryPackedDecoder();
     @Nullable
     private CircuitBreaker activeBreaker;
     private ValuesReader fallbackReader;
@@ -904,6 +906,7 @@ final class PageColumnReader implements Releasable {
         currentDefLevelBytes = null;
         currentValueBytes = null;
         deltaDecoder.clear();
+        deltaIntDecoder.clearInput();
         fallbackReader = null;
         activeDecoder = ActiveDecoder.PLAIN;
     }
@@ -1039,6 +1042,7 @@ final class PageColumnReader implements Releasable {
             defDecoder.init(EMPTY_BYTE_BUFFER.duplicate(), 0, false);
         }
 
+        deltaIntDecoder.clearInput();
         if (currentEncoding.usesDictionary()) {
             activeDecoder = ActiveDecoder.DICT;
             deltaDecoder.clear();
@@ -1059,10 +1063,24 @@ final class PageColumnReader implements Releasable {
             } else {
                 initFallbackDecoder();
             }
+        } else if (currentEncoding == Encoding.DELTA_BINARY_PACKED && isDeltaIntType()) {
+            deltaDecoder.clear();
+            boolean isInt64 = info.parquetType() == PrimitiveType.PrimitiveTypeName.INT64;
+            if (deltaIntDecoder.init(currentValueBytes, isInt64, physicalPageValueCount)) {
+                activeDecoder = ActiveDecoder.DELTA_BP;
+                fallbackReader = null;
+            } else {
+                initFallbackDecoder();
+            }
         } else {
             deltaDecoder.clear();
             initFallbackDecoder();
         }
+    }
+
+    private boolean isDeltaIntType() {
+        PrimitiveType.PrimitiveTypeName type = info.parquetType();
+        return type == PrimitiveType.PrimitiveTypeName.INT32 || type == PrimitiveType.PrimitiveTypeName.INT64;
     }
 
     private void initFallbackDecoder() {
@@ -1194,6 +1212,7 @@ final class PageColumnReader implements Releasable {
             case DICT -> dictDecoder.skip(nonNullCount);
             case PLAIN -> skipPlainValues(nonNullCount);
             case DELTA_BA -> deltaDecoder.skip(nonNullCount);
+            case DELTA_BP -> deltaIntDecoder.skip(nonNullCount);
             case FALLBACK -> fallbackReader.skip(nonNullCount);
         }
     }
@@ -1224,6 +1243,10 @@ final class PageColumnReader implements Releasable {
                 markPlainIds(ids, offset, count);
                 plainDecoder.readInts(values, offset, count);
             }
+            case DELTA_BP -> {
+                markPlainIds(ids, offset, count);
+                deltaIntDecoder.readInts(values, offset, count);
+            }
             case FALLBACK -> {
                 markPlainIds(ids, offset, count);
                 for (int i = 0; i < count; i++) {
@@ -1245,6 +1268,10 @@ final class PageColumnReader implements Releasable {
             case PLAIN -> {
                 markPlainIds(ids, offset, count);
                 plainDecoder.readLongs(values, offset, count);
+            }
+            case DELTA_BP -> {
+                markPlainIds(ids, offset, count);
+                deltaIntDecoder.readLongs(values, offset, count);
             }
             case FALLBACK -> {
                 markPlainIds(ids, offset, count);
@@ -1273,6 +1300,7 @@ final class PageColumnReader implements Releasable {
                 }
             }
             case DELTA_BA -> throw new AssertionError("DELTA_BA decoder cannot be active for FLOAT column " + name);
+            case DELTA_BP -> throw new AssertionError("DELTA_BP decoder cannot be active for FLOAT column " + name);
         }
     }
 
@@ -1286,6 +1314,7 @@ final class PageColumnReader implements Releasable {
                 }
             }
             case DELTA_BA -> throw new AssertionError("DELTA_BA decoder cannot be active for DOUBLE column " + name);
+            case DELTA_BP -> throw new AssertionError("DELTA_BP decoder cannot be active for DOUBLE column " + name);
         }
     }
 
@@ -1299,6 +1328,7 @@ final class PageColumnReader implements Releasable {
                 }
             }
             case DELTA_BA -> throw new AssertionError("DELTA_BA decoder cannot be active for BOOLEAN column " + name);
+            case DELTA_BP -> throw new AssertionError("DELTA_BP decoder cannot be active for BOOLEAN column " + name);
         }
     }
 
@@ -1306,6 +1336,7 @@ final class PageColumnReader implements Releasable {
         switch (activeDecoder) {
             case DICT -> dictDecoder.readBinaries(values, offset, count, dictionary);
             case DELTA_BA -> deltaDecoder.readBinaries(values, offset, count);
+            case DELTA_BP -> throw new AssertionError("DELTA_BP decoder cannot be active for BINARY column " + name);
             case FALLBACK -> {
                 for (int i = 0; i < count; i++) {
                     org.apache.parquet.io.api.Binary bin = fallbackReader.readBytes();
@@ -2762,6 +2793,7 @@ final class PageColumnReader implements Releasable {
         deltaDecoder.close();
         activeBreaker = null;
         lastIds = null;
+        deltaIntDecoder.clearInput();
         Releasables.close(chunkDictionary);
         chunkDictionary = null;
         releaseCachedDictVector();
@@ -3216,6 +3248,7 @@ final class PageColumnReader implements Releasable {
                 }
             }
             case DELTA_BA -> throw new AssertionError("DELTA_BA decoder cannot be active for INT96 column " + name);
+            case DELTA_BP -> throw new AssertionError("DELTA_BP decoder cannot be active for INT96 column " + name);
         }
         for (int i = 0; i < count; i++) {
             values[offset + i] = ParquetColumnDecoding.int96ToEpochMillis(binaries[i].bytes, binaries[i].offset, binaries[i].length);

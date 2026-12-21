@@ -7,13 +7,17 @@
 
 package org.elasticsearch.xpack.stateless.memory;
 
+import org.elasticsearch.ElasticsearchTimeoutException;
+import org.elasticsearch.action.support.SubscribableListener;
 import org.elasticsearch.action.support.replication.ClusterStateCreationUtils;
 import org.elasticsearch.cluster.ClusterChangedEvent;
 import org.elasticsearch.cluster.ClusterName;
 import org.elasticsearch.cluster.ClusterState;
 import org.elasticsearch.cluster.EstimatedHeapUsageStats;
 import org.elasticsearch.cluster.NodeHeapEstimates;
+import org.elasticsearch.cluster.NotMasterException;
 import org.elasticsearch.cluster.ShardAndIndexHeapUsage;
+import org.elasticsearch.cluster.coordination.CoordinationMetadata;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
 import org.elasticsearch.cluster.metadata.MappingMetadata;
 import org.elasticsearch.cluster.metadata.Metadata;
@@ -39,6 +43,7 @@ import org.elasticsearch.common.settings.ClusterSettings;
 import org.elasticsearch.common.settings.Setting;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.unit.ByteSizeValue;
+import org.elasticsearch.common.util.concurrent.EsExecutors;
 import org.elasticsearch.core.Tuple;
 import org.elasticsearch.index.Index;
 import org.elasticsearch.index.IndexVersion;
@@ -59,6 +64,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 import java.util.stream.Stream;
@@ -75,6 +81,7 @@ import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.greaterThanOrEqualTo;
 import static org.hamcrest.Matchers.hasSize;
+import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.lessThan;
 import static org.hamcrest.Matchers.lessThanOrEqualTo;
 import static org.hamcrest.Matchers.not;
@@ -103,6 +110,7 @@ public class StatelessMemoryMetricsServiceTests extends ESTestCase {
                 StatelessMemoryMetricsService.ADAPTIVE_EXTRA_OVERHEAD_SETTING,
                 StatelessMemoryMetricsService.SELF_REPORTED_SHARD_MEMORY_OVERHEAD_ENABLED_SETTING,
                 StatelessMemoryMetricsService.ADAPTIVE_SHARD_MEMORY_ESTIMATION_MIN_THRESHOLD_ENABLED_SETTING,
+                StatelessMemoryMetricsService.INITIAL_HEAP_USAGE_SHARD_REPORTS_TIMEOUT_SETTING,
                 SETTING_CLUSTER_MAX_SHARDS_PER_NODE
             )
         ).collect(Collectors.toSet());
@@ -176,11 +184,142 @@ public class StatelessMemoryMetricsServiceTests extends ESTestCase {
 
         final long rawSize = randomLongBetween(1L, 10_000_000L);
         service.updateLargestIndexingOperationSize(rawSize);
-        service.clusterChanged(new ClusterChangedEvent(randomIdentifier(), masterState, ClusterState.EMPTY_STATE));
+        service.applyClusterState(new ClusterChangedEvent(randomIdentifier(), masterState, ClusterState.EMPTY_STATE));
         assertThat(service.largestRecentIndexingOpSize(), equalTo(rawSize));
 
-        service.clusterChanged(new ClusterChangedEvent(randomIdentifier(), demotedState, masterState));
+        service.applyClusterState(new ClusterChangedEvent(randomIdentifier(), demotedState, masterState));
         assertThat(service.largestRecentIndexingOpSize(), equalTo(0L));
+    }
+
+    public void testInitialHeapUsageShardReportsWaitEndsWhenLastStartedPrimaryReports() {
+        final var clusterState = randomInitialTwoNodeClusterState(between(1, 5));
+        service.applyClusterState(new ClusterChangedEvent("elected", clusterState, ClusterState.EMPTY_STATE));
+        final var waitForReports = addInitialHeapUsageShardReportsListener();
+        assertFalse(waitForReports.isDone());
+
+        final Map<ShardId, ShardMappingSize> allReports = new HashMap<>();
+        clusterState.nodes().forEach(node -> allReports.putAll(randomMemoryMetrics(node, clusterState)));
+        final var lastShard = randomFrom(allReports.keySet());
+        final Map<ShardId, ShardMappingSize> firstReports = new HashMap<>(allReports);
+        final var lastReport = firstReports.remove(lastShard);
+
+        service.updateShardsMappingSize(new HeapMemoryUsage(1, firstReports, clusterState.version()));
+        assertFalse(waitForReports.isDone());
+
+        service.updateShardsMappingSize(new HeapMemoryUsage(2, Map.of(lastShard, lastReport), clusterState.version()));
+        safeAwait(waitForReports);
+        assertTrue("a later refresh must not wait again", addInitialHeapUsageShardReportsListener().isDone());
+    }
+
+    public void testInitialHeapUsageShardReportsWaitTimesOut() {
+        clusterSettings.applySettings(
+            Settings.builder().put(StatelessMemoryMetricsService.INITIAL_HEAP_USAGE_SHARD_REPORTS_TIMEOUT_SETTING.getKey(), "10ms").build()
+        );
+        final var clusterState = randomInitialTwoNodeClusterState(between(1, 5));
+        service.applyClusterState(new ClusterChangedEvent("elected", clusterState, ClusterState.EMPTY_STATE));
+
+        assertThat(safeAwaitFailure(addInitialHeapUsageShardReportsListener()), instanceOf(ElasticsearchTimeoutException.class));
+        assertTrue("a later refresh must not wait again", addInitialHeapUsageShardReportsListener().isDone());
+    }
+
+    public void testInitialHeapUsageShardReportsWaitEndsWhenNoLongerMaster() {
+        final var clusterState = randomInitialTwoNodeClusterState(between(1, 5));
+        service.applyClusterState(new ClusterChangedEvent("elected", clusterState, ClusterState.EMPTY_STATE));
+        final var waitForReports = addInitialHeapUsageShardReportsListener();
+        assertFalse(waitForReports.isDone());
+
+        final var demotedState = ClusterState.builder(clusterState)
+            .nodes(clusterState.nodes().withMasterNodeId("node_1"))
+            .incrementVersion()
+            .build();
+        service.applyClusterState(new ClusterChangedEvent("demoted", demotedState, clusterState));
+        assertThat(safeAwaitFailure(waitForReports), instanceOf(NotMasterException.class));
+        assertTrue(addInitialHeapUsageShardReportsListener().isDone());
+    }
+
+    public void testNoInitialHeapUsageShardReportsWaitOnReElectionWithoutSteppingDown() {
+        clusterSettings.applySettings(
+            Settings.builder().put(StatelessMemoryMetricsService.INITIAL_HEAP_USAGE_SHARD_REPORTS_TIMEOUT_SETTING.getKey(), "0s").build()
+        );
+        final var clusterState = randomInitialTwoNodeClusterState(between(1, 5));
+        service.applyClusterState(new ClusterChangedEvent("elected", clusterState, ClusterState.EMPTY_STATE));
+        assertTrue(addInitialHeapUsageShardReportsListener().isDone());
+
+        // the map built for the previous term is still valid and complete, so there is nothing to wait for
+        clusterSettings.applySettings(Settings.EMPTY);
+        final var reElectedState = ClusterState.builder(clusterState)
+            .metadata(
+                Metadata.builder(clusterState.metadata())
+                    .coordinationMetadata(
+                        CoordinationMetadata.builder(clusterState.coordinationMetadata()).term(clusterState.term() + 1).build()
+                    )
+            )
+            .incrementVersion()
+            .build();
+        service.applyClusterState(new ClusterChangedEvent("re-elected", reElectedState, clusterState));
+        assertTrue(addInitialHeapUsageShardReportsListener().isDone());
+    }
+
+    public void testInitialHeapUsageShardReportsWaitEndsWhenWaitedForIndexIsDeleted() {
+        final var clusterState = randomInitialTwoNodeClusterState(1);
+        service.applyClusterState(new ClusterChangedEvent("elected", clusterState, ClusterState.EMPTY_STATE));
+        final var waitForReports = addInitialHeapUsageShardReportsListener();
+        assertFalse(waitForReports.isDone());
+
+        final var index = clusterState.metadata().getProject().indices().values().iterator().next().getIndex();
+        final var deletedState = ClusterState.builder(clusterState)
+            .metadata(
+                Metadata.builder(clusterState.metadata())
+                    .put(ProjectMetadata.builder(clusterState.metadata().getProject()).remove(index.getName()))
+            )
+            .routingTable(GlobalRoutingTable.builder().put(ProjectId.DEFAULT, RoutingTable.builder().build()).build())
+            .incrementVersion()
+            .build();
+        service.applyClusterState(new ClusterChangedEvent("deleted", deletedState, clusterState));
+        safeAwait(waitForReports);
+    }
+
+    /// A report can be handled as soon as the elected state is visible to [ClusterService#state()]. Since the service is an applier,
+    /// the shard entries exist by then and the report is applied instead of being rejected and retried seconds later.
+    public void testReportHandledOnceNewMasterStateIsVisibleIsApplied() {
+        clusterService.addStateApplier(service);
+        final var localNode = clusterService.localNode();
+        final var shardsState = randomInitialTwoNodeClusterState(between(1, 5));
+        final var followerState = ClusterState.builder(shardsState)
+            .nodes(DiscoveryNodes.builder(shardsState.nodes()).add(localNode).localNodeId(localNode.getId()).masterNodeId("node_1"))
+            .version(clusterService.state().version() + 1)
+            .build();
+        final var electedState = ClusterState.builder(followerState)
+            .nodes(followerState.nodes().withMasterNodeId(localNode.getId()))
+            .incrementVersion()
+            .build();
+        ClusterServiceUtils.setState(clusterService, followerState);
+
+        final Map<ShardId, ShardMappingSize> allReports = new HashMap<>();
+        electedState.nodes().forEach(node -> allReports.putAll(randomMemoryMetrics(node, electedState)));
+
+        final AtomicReference<Exception> failure = new AtomicReference<>();
+        clusterService.addListener(event -> {
+            if (event.localNodeMaster() && event.previousState().nodes().isLocalNodeElectedMaster() == false) {
+                try {
+                    service.updateShardsMappingSize(new HeapMemoryUsage(1, allReports, event.state().version()));
+                } catch (Exception e) {
+                    failure.set(e);
+                }
+            }
+        });
+        ClusterServiceUtils.setState(clusterService, electedState);
+
+        assertNull(failure.get());
+        assertTrue(addInitialHeapUsageShardReportsListener().isDone());
+        allReports.keySet()
+            .forEach(shardId -> assertThat(service.getShardMemoryMetrics().get(shardId).getMetricQuality(), equalTo(MetricQuality.EXACT)));
+    }
+
+    private SubscribableListener<Void> addInitialHeapUsageShardReportsListener() {
+        final var listener = new SubscribableListener<Void>();
+        service.addInitialHeapUsageShardReportsListener(listener, EsExecutors.DIRECT_EXECUTOR_SERVICE);
+        return listener;
     }
 
     public void testLargestIndexingOperationAndLegacyHeapStayIndependent() {
@@ -325,7 +464,7 @@ public class StatelessMemoryMetricsServiceTests extends ESTestCase {
         );
         final ClusterState clusterState = randomInitialTwoNodeClusterState(4);
         final DiscoveryNode node0 = clusterState.nodes().get("node_0");
-        service.clusterChanged(new ClusterChangedEvent("test", clusterState, ClusterState.EMPTY_STATE));
+        service.applyClusterState(new ClusterChangedEvent("test", clusterState, ClusterState.EMPTY_STATE));
 
         final Map<ShardId, ShardMappingSize> metricsWithoutPoints = createShardMappingMetricsWithPointsInMemory(
             randomMemoryMetrics(node0, clusterState),
@@ -355,7 +494,7 @@ public class StatelessMemoryMetricsServiceTests extends ESTestCase {
         final ClusterState clusterState = randomInitialSingleNodeClusterState(1, 1);
         final DiscoveryNode node0 = clusterState.nodes().get("node_0");
         final ShardId shardId = clusterState.getRoutingNodes().node(node0.getId()).iterator().next().shardId();
-        service.clusterChanged(new ClusterChangedEvent("init", clusterState, ClusterState.EMPTY_STATE));
+        service.applyClusterState(new ClusterChangedEvent("init", clusterState, ClusterState.EMPTY_STATE));
 
         final ShardMappingSize initialMappingSize = new ShardMappingSize(
             10_000L,
@@ -583,7 +722,7 @@ public class StatelessMemoryMetricsServiceTests extends ESTestCase {
     public void testPerNodeMemoryMetricsUsesCallerIndexCount() {
         final int initialIndices = between(1, 10);
         final ClusterState appliedState = randomInitialTwoNodeClusterState(initialIndices);
-        service.clusterChanged(new ClusterChangedEvent("init", appliedState, ClusterState.EMPTY_STATE));
+        service.applyClusterState(new ClusterChangedEvent("init", appliedState, ClusterState.EMPTY_STATE));
         final var baseline = service.getPerNodeMemoryMetrics(appliedState);
 
         final int extraIndices = between(1, 10);
@@ -619,7 +758,7 @@ public class StatelessMemoryMetricsServiceTests extends ESTestCase {
             .findFirst()
             .orElseThrow();
 
-        service.clusterChanged(new ClusterChangedEvent("init", clusterState, ClusterState.EMPTY_STATE));
+        service.applyClusterState(new ClusterChangedEvent("init", clusterState, ClusterState.EMPTY_STATE));
         final StatelessMemoryMetricsService.ShardMemoryMetrics metricsWithWrongReporter = randomShardMemoryMetrics(
             nodeWithoutShard.getId()
         );
@@ -667,7 +806,7 @@ public class StatelessMemoryMetricsServiceTests extends ESTestCase {
             .findFirst()
             .orElseThrow();
 
-        service.clusterChanged(new ClusterChangedEvent("init", startedState, ClusterState.EMPTY_STATE));
+        service.applyClusterState(new ClusterChangedEvent("init", startedState, ClusterState.EMPTY_STATE));
         final StatelessMemoryMetricsService.ShardMemoryMetrics metrics = randomShardMemoryMetrics(randomIdentifier()); // metricShardNodeId
         // doesn't
         // matter
@@ -688,7 +827,7 @@ public class StatelessMemoryMetricsServiceTests extends ESTestCase {
         final GlobalRoutingTable globalRoutingTable = startedState.globalRoutingTable().rebuild(routingNodes, startedState.metadata());
         final ClusterState relocatingState = ClusterState.builder(startedState).routingTable(globalRoutingTable).incrementVersion().build();
 
-        service.clusterChanged(new ClusterChangedEvent("relocate", relocatingState, startedState));
+        service.applyClusterState(new ClusterChangedEvent("relocate", relocatingState, startedState));
         final Map<String, NodeHeapEstimates> perNodeRelocating = service.getPerNodeMemoryMetrics(relocatingState);
 
         // The heap usage of the target node should remain the same, the original node should be unchanged
@@ -730,7 +869,7 @@ public class StatelessMemoryMetricsServiceTests extends ESTestCase {
             .map(DiscoveryNode::getId)
             .collect(Collectors.toSet());
 
-        service.clusterChanged(new ClusterChangedEvent("init", clusterState, ClusterState.EMPTY_STATE));
+        service.applyClusterState(new ClusterChangedEvent("init", clusterState, ClusterState.EMPTY_STATE));
         final Map<String, NodeHeapEstimates> perNode = service.getPerNodeMemoryMetrics(clusterState);
 
         assertThat(perNode.size(), equalTo(3));
@@ -749,7 +888,7 @@ public class StatelessMemoryMetricsServiceTests extends ESTestCase {
         var discoveryNodes = clusterState1.getNodes();
         var node0 = discoveryNodes.get("node_0");
         var node1 = discoveryNodes.get("node_1");
-        service.clusterChanged(new ClusterChangedEvent("test", clusterState1, ClusterState.EMPTY_STATE));
+        service.applyClusterState(new ClusterChangedEvent("test", clusterState1, ClusterState.EMPTY_STATE));
 
         final long node0EstimateBeforeUpdate;
         final long node1EstimateBeforeUpdate;
@@ -930,7 +1069,7 @@ public class StatelessMemoryMetricsServiceTests extends ESTestCase {
 
         final ClusterState clusterState = randomInitialSingleNodeClusterState(between(1, 4));
         final DiscoveryNode node0 = clusterState.nodes().get("node_0");
-        service.clusterChanged(new ClusterChangedEvent("init", clusterState, ClusterState.EMPTY_STATE));
+        service.applyClusterState(new ClusterChangedEvent("init", clusterState, ClusterState.EMPTY_STATE));
         final Map<ShardId, ShardMappingSize> shardMappingSizes = randomMemoryMetrics(
             node0,
             clusterState,
@@ -957,7 +1096,7 @@ public class StatelessMemoryMetricsServiceTests extends ESTestCase {
             .nodes(DiscoveryNodes.builder(clusterState.nodes()).add(DiscoveryNodeUtils.create("node_1")).masterNodeId("node_1"))
             .build();
         final StatelessMemoryMetricsService nonMasterService = new StatelessMemoryMetricsService(System::nanoTime, clusterService);
-        nonMasterService.clusterChanged(new ClusterChangedEvent("init", nonMasterClusterState, ClusterState.EMPTY_STATE));
+        nonMasterService.applyClusterState(new ClusterChangedEvent("init", nonMasterClusterState, ClusterState.EMPTY_STATE));
 
         final int totalIndices = clusterState.metadata().getTotalNumberOfIndices();
         assertEstimateNodeHeapUsageMatches("elected master", service, node0, totalIndices, shardMappingSizes, masterEstimate);
@@ -1012,7 +1151,7 @@ public class StatelessMemoryMetricsServiceTests extends ESTestCase {
             0,
             ClusterStateCreationUtils.ShardAllocationStrategy.RoundRobin
         );
-        service.clusterChanged(new ClusterChangedEvent("init", clusterState, ClusterState.EMPTY_STATE));
+        service.applyClusterState(new ClusterChangedEvent("init", clusterState, ClusterState.EMPTY_STATE));
 
         final Map<String, NodeHeapEstimates> before = service.getPerNodeMemoryMetrics(clusterState);
         final long ingestModelHeapBytes = randomLongBetween(1, 1_000_000);
@@ -1122,7 +1261,7 @@ public class StatelessMemoryMetricsServiceTests extends ESTestCase {
     public void testGetIndexMetadataEstimatedHeapBytesIsReadFromCurrentClusterState() {
         ClusterState emptyClusterState = ClusterState.builder(new ClusterName("test")).build();
         ClusterServiceUtils.setState(clusterService, emptyClusterState);
-        service.clusterChanged(new ClusterChangedEvent("test", emptyClusterState, ClusterState.EMPTY_STATE));
+        service.applyClusterState(new ClusterChangedEvent("test", emptyClusterState, ClusterState.EMPTY_STATE));
         assertThat(service.getIndexMetadataEstimatedHeapBytes(), equalTo(0L));
 
         ClusterState clusterState = randomInitialTwoNodeClusterState(between(1, 10));
@@ -1247,7 +1386,7 @@ public class StatelessMemoryMetricsServiceTests extends ESTestCase {
             )
             .build();
 
-        service.clusterChanged(new ClusterChangedEvent("init", clusterState, ClusterState.EMPTY_STATE));
+        service.applyClusterState(new ClusterChangedEvent("init", clusterState, ClusterState.EMPTY_STATE));
         service.updateShardsMappingSize(new HeapMemoryUsage(1, shardSizes));
 
         final Map<String, NodeHeapEstimates> perNode = service.getPerNodeMemoryMetrics(clusterState);

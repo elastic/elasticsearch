@@ -96,7 +96,9 @@ public class ExternalParquetMapColumnIT extends AbstractExternalDataSourceIT {
     }
 
     /**
-     * A list of structs and a map are columns of type {@code unsupported} that read as null, whatever passes them through.
+     * A list of structs and a map are columns of type {@code unsupported} that read as null, whatever passes them through. Reading
+     * a list of structs as a value is refused, as for an index's nested parent, where the nested type is on; elsewhere it is read
+     * as null too.
      */
     public void testListAndMapColumnsReadAsNull() throws Exception {
         registerDataset("lists", StoragePath.fileUri(writeListOfStructsParquetFile()), Map.of());
@@ -117,9 +119,77 @@ public class ExternalParquetMapColumnIT extends AbstractExternalDataSourceIT {
             List.of(Arrays.asList(null, 0L), Arrays.asList(null, 1L))
         );
         assertColumnsAndRows(
-            "FROM lists | MV_EXPAND answers | SORT id | KEEP id, answers",
-            List.of("id:LONG", "answers:UNSUPPORTED"),
+            "FROM lists | MV_EXPAND m | SORT id | KEEP id, m",
+            List.of("id:LONG", "m:UNSUPPORTED"),
             List.of(Arrays.asList(0L, null), Arrays.asList(1L, null))
+        );
+        String mvExpand = "FROM lists | MV_EXPAND answers | SORT id | KEEP id, answers";
+        if (EsqlCapabilities.Cap.NESTED_EXPAND.isEnabled()) {
+            assertRefused(mvExpand, "[answers] is a nested collection [answers]; read it with NESTED_EXPAND or NESTED_ANY");
+        } else {
+            assertColumnsAndRows(
+                mvExpand,
+                List.of("id:LONG", "answers:UNSUPPORTED"),
+                List.of(Arrays.asList(0L, null), Arrays.asList(1L, null))
+            );
+        }
+    }
+
+    /**
+     * In a union, of subqueries or of views, a list of structs beside a map of its name is an unsupported column of nulls that a
+     * query can read, as two files of one dataset that disagree so make it. Beside a dataset without the column, it is a list of
+     * structs filled with nulls where the nested type is on.
+     */
+    public void testListOfStructsInAUnion() throws Exception {
+        registerDataset("lists", StoragePath.fileUri(writeListOfStructsParquetFile()), Map.of());
+        registerDataset("maps", StoragePath.fileUri(writeMapParquetFile(3)), Map.of());
+        String withMap = "FROM lists, (FROM maps | RENAME m AS answers | KEEP id, answers) | KEEP id, answers";
+        List<List<Object>> nulls = List.of(
+            Arrays.asList(0L, null),
+            Arrays.asList(0L, null),
+            Arrays.asList(1L, null),
+            Arrays.asList(1L, null),
+            Arrays.asList(2L, null)
+        );
+
+        assertColumnsAndRows(withMap + " | SORT id", List.of("id:LONG", "answers:UNSUPPORTED"), nulls);
+        assertColumnsAndRows(withMap + " | WHERE answers IS NULL | STATS c = COUNT(*)", List.of("c:LONG"), List.of(List.of(5L)));
+        assertColumnsAndRows(withMap + " | SORT answers, id", List.of("id:LONG", "answers:UNSUPPORTED"), nulls);
+        assertColumnsAndRows(
+            "FROM lists, (FROM maps | RENAME m AS answers | KEEP id, answers) | SORT id",
+            List.of("id:LONG", "answers:UNSUPPORTED", "m:UNSUPPORTED"),
+            nulls.stream().map(row -> Arrays.asList(row.get(0), null, null)).toList()
+        );
+
+        String withoutIt = "FROM lists, (FROM maps | KEEP id) | KEEP id, answers";
+        assertColumnsAndRows(withoutIt + " | SORT id", List.of("id:LONG", "answers:UNSUPPORTED"), nulls);
+        if (EsqlCapabilities.Cap.NESTED_EXPAND.isEnabled()) {
+            assertRefused(withoutIt + " | WHERE answers IS NULL", "[answers] is a nested collection [answers]");
+        }
+
+        putView("lists_view", "FROM lists | KEEP id, answers");
+        putView("maps_view", "FROM maps | RENAME m AS answers | KEEP id, answers");
+        try {
+            String views = "FROM lists_view, maps_view | KEEP id, answers";
+            assertColumnsAndRows(views + " | SORT id", List.of("id:LONG", "answers:UNSUPPORTED"), nulls);
+            assertColumnsAndRows(views + " | WHERE answers IS NULL | STATS c = COUNT(*)", List.of("c:LONG"), List.of(List.of(5L)));
+        } finally {
+            deleteViews("lists_view", "maps_view");
+        }
+    }
+
+    private void putView(String name, String query) {
+        assertAcked(
+            client().execute(
+                PutViewAction.INSTANCE,
+                new PutViewAction.Request(TEST_REQUEST_TIMEOUT, TEST_REQUEST_TIMEOUT, new View(name, query))
+            )
+        );
+    }
+
+    private void deleteViews(String... names) {
+        assertAcked(
+            client().execute(DeleteViewAction.INSTANCE, new DeleteViewAction.Request(TEST_REQUEST_TIMEOUT, TEST_REQUEST_TIMEOUT, names))
         );
     }
 
@@ -149,12 +219,7 @@ public class ExternalParquetMapColumnIT extends AbstractExternalDataSourceIT {
     public void testNestedExpandOfAFilteredViewIsRefused() throws Exception {
         assumeTrue("NESTED_EXPAND needs the nested feature flag", EsqlCapabilities.Cap.NESTED_EXPAND.isEnabled());
         registerDataset("lists", StoragePath.fileUri(writeListOfStructsParquetFile()), Map.of());
-        assertAcked(
-            client().execute(
-                PutViewAction.INSTANCE,
-                new PutViewAction.Request(TEST_REQUEST_TIMEOUT, TEST_REQUEST_TIMEOUT, new View("lists_view", "FROM lists | WHERE id >= 0"))
-            )
-        );
+        putView("lists_view", "FROM lists | WHERE id >= 0");
         try {
             EsqlQueryRequest request = syncEsqlQueryRequest("FROM lists_view | NESTED_EXPAND answers");
             assertRefused(request, "NESTED_EXPAND is not supported on a dataset yet: [NESTED_EXPAND answers]");
@@ -163,12 +228,7 @@ public class ExternalParquetMapColumnIT extends AbstractExternalDataSourceIT {
                 "NESTED_EXPAND is not supported on a dataset yet: [NESTED_EXPAND answers]"
             );
         } finally {
-            assertAcked(
-                client().execute(
-                    DeleteViewAction.INSTANCE,
-                    new DeleteViewAction.Request(TEST_REQUEST_TIMEOUT, TEST_REQUEST_TIMEOUT, new String[] { "lists_view" })
-                )
-            );
+            deleteViews("lists_view");
         }
     }
 

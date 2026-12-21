@@ -49,7 +49,6 @@ import org.elasticsearch.telemetry.TelemetryProvider;
 import org.elasticsearch.telemetry.metric.DoubleHistogram;
 import org.elasticsearch.telemetry.metric.LongCounter;
 import org.elasticsearch.telemetry.metric.LongUpDownCounter;
-import org.elasticsearch.telemetry.metric.MeterRegistry;
 import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.xpack.stateless.StatelessThreadPools;
 import org.elasticsearch.xpack.stateless.cache.reader.CacheBlobReader;
@@ -488,7 +487,7 @@ public class SharedBlobCacheWarmingService {
         // the PREWARM_THREAD_POOL does the actual work but we want to limit the number of prewarming tasks in flight at once so that each
         // one completes sooner, so we use a ThrottledTaskRunner. The throttle limit is a little more than the threadpool size just to avoid
         // having the PREWARM_THREAD_POOL stall while the next task is being queued up
-        final MeterRegistry meterRegistry = telemetryProvider.getMeterRegistry();
+        final var meterRegistry = telemetryProvider.getMeterRegistry();
         this.warmingTaskRunner = new PrioritizedThrottledAsyncTaskRunner<>(
             "prewarming_cache",
             1 + threadPool.info(StatelessThreadPools.PREWARM_THREAD_POOL).getMax(),

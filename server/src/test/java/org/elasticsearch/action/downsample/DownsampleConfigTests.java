@@ -195,31 +195,6 @@ public class DownsampleConfigTests extends AbstractXContentSerializingTestCase<D
         assertFalse(DownsampleConfig.isTargetOfSource(downsampledIndex, downsampledIndex.getIndex()));
     }
 
-    public void testIsGeneratedDownsampleIndexName() {
-        IndexMetadata source = IndexMetadata.builder("source").settings(indexSettings(IndexVersion.current(), 1, 0)).build();
-
-        assertTrue(DownsampleConfig.isGeneratedDownsampleIndexName("downsample-5m-source", source));
-        assertTrue(DownsampleConfig.isGeneratedDownsampleIndexName(generateDownsampleIndexName(source, randomInterval()), source));
-        // The interval and anything around the source name is not checked
-        assertTrue(DownsampleConfig.isGeneratedDownsampleIndexName("downsample-whatever-2-source", source));
-
-        assertFalse(DownsampleConfig.isGeneratedDownsampleIndexName("other-5m-source", source));
-        assertFalse(DownsampleConfig.isGeneratedDownsampleIndexName("source", source));
-        assertFalse(DownsampleConfig.isGeneratedDownsampleIndexName("downsample-5m-another", source));
-        assertFalse(DownsampleConfig.isGeneratedDownsampleIndexName("downsample-5m-source-suffix", source));
-        assertFalse(DownsampleConfig.isGeneratedDownsampleIndexName("some-other-namespace-source", source));
-        assertFalse(DownsampleConfig.isGeneratedDownsampleIndexName(null, source));
-    }
-
-    public void testIsGeneratedDownsampleIndexNameUsesOriginOfDownsampledSource() {
-        // Downsampling an already downsampled index is named after the original index
-        IndexMetadata downsampled = IndexMetadata.builder("downsample-5m-origin")
-            .settings(indexSettings(IndexVersion.current(), 1, 0).put(IndexMetadata.INDEX_DOWNSAMPLE_ORIGIN_NAME_KEY, "origin"))
-            .build();
-        assertTrue(DownsampleConfig.isGeneratedDownsampleIndexName("downsample-1h-origin", downsampled));
-        assertFalse(DownsampleConfig.isGeneratedDownsampleIndexName("downsample-1h-another", downsampled));
-    }
-
     private static IndexMetadata downsampleTarget(
         String name,
         IndexMetadata.DownsampleTaskStatus status,

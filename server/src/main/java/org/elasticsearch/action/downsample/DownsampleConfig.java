@@ -324,21 +324,10 @@ public class DownsampleConfig implements NamedWriteable, ToXContentObject {
     }
 
     /**
-     * Checks that {@code targetIndexName} has the shape of a name generated for downsampling {@code sourceIndexMetadata}:
-     * - it starts with {@link #DOWNSAMPLED_INDEX_PREFIX} and
-     * - contains the base name of the source, which is the name of the original index when the source is itself a downsample index.
-     */
-    public static boolean isGeneratedDownsampleIndexName(String targetIndexName, IndexMetadata sourceIndexMetadata) {
-        return targetIndexName != null
-            && targetIndexName.startsWith(DOWNSAMPLED_INDEX_PREFIX)
-            && targetIndexName.endsWith(baseIndexName(sourceIndexMetadata));
-    }
-
-    /**
      * The name that generated downsample index names end with: the original index name when the source is itself a downsample index,
      * otherwise the name of the source.
      */
-    public static String baseIndexName(IndexMetadata sourceIndexMetadata) {
+    private static String baseIndexName(IndexMetadata sourceIndexMetadata) {
         String downsampleOriginName = IndexMetadata.INDEX_DOWNSAMPLE_ORIGIN_NAME.get(sourceIndexMetadata.getSettings());
         if (Strings.hasText(downsampleOriginName)) {
             return downsampleOriginName;

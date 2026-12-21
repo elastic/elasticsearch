@@ -125,8 +125,8 @@ public class DownsampleRequestInterceptorTests extends ESTestCase {
             )
             .build();
         Role role = Role.builder(RESTRICTED_INDICES, "role").add(IndexPrivilege.MANAGE, downsampledSource).build();
-        String generatedName = DownsampleConfig.generateDownsampleIndexName(project.index(downsampledSource), DateHistogramInterval.DAY);
-        assertThat(generatedName, equalTo(DownsampleConfig.DOWNSAMPLED_INDEX_PREFIX + "1d-" + originName));
+        String generatedName = DownsampleConfig.generateDownsampleIndexName(project.index(downsampledSource), DateHistogramInterval.HOUR);
+        assertThat(generatedName, equalTo(DownsampleConfig.DOWNSAMPLED_INDEX_PREFIX + "1h-" + originName));
         intercept(userAuthentication(), role, downsampledSource, generatedName).actionGet();
     }
 
@@ -141,6 +141,17 @@ public class DownsampleRequestInterceptorTests extends ESTestCase {
             .add(IndexPrivilege.WRITE, SOURCE, TARGET)
             .build();
         assertDeniedCreation(intercept(userAuthentication(), role));
+    }
+
+    public void testDeniedWhenNewTargetOnlyResemblesTheGeneratedName() {
+        addIndex(SOURCE);
+        Role role = Role.builder(RESTRICTED_INDICES, "role").add(IndexPrivilege.MANAGE, SOURCE).build();
+        // The generated target of another index whose name ends with the source name: it would block the lifecycle of that index
+        assertDeniedCreation(intercept(userAuthentication(), role, SOURCE, "downsample-1h-other-" + SOURCE));
+        // The generated name for a different interval than the requested one
+        assertDeniedCreation(intercept(userAuthentication(), role, SOURCE, "downsample-1d-" + SOURCE));
+        // A custom label in place of the interval
+        assertDeniedCreation(intercept(userAuthentication(), role, SOURCE, "downsample-custom-" + SOURCE));
     }
 
     public void testGrantedWhenTargetIsSystemNameSoTheDownsampleActionRejectsIt() {

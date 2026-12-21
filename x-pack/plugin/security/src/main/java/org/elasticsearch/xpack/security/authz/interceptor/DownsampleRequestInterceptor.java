@@ -43,8 +43,8 @@ import static org.elasticsearch.xpack.security.audit.AuditUtil.extractRequestId;
  * source. Otherwise, the caller could read the source's data through a target it is allowed to read. If the source is a backing index,
  * the target may alternatively be within the privileges of the parent data stream.</li>
  * <li><b>Target creation</b>: the target is created without index-level authorization, so if it does not exist yet the caller must
- * hold {@code create_index} on it. This check is skipped when the target already exists or when its name is a generated downsample
- * name, see {@link DownsampleConfig#isGeneratedDownsampleIndexName}.</li>
+ * hold {@code create_index} on it. This check is skipped when the target already exists or when its name is exactly the one lifecycle
+ * management generates for the source and the requested interval, see {@link DownsampleConfig#generateDownsampleIndexName}.</li>
  * </ol>
  * <p>
  * Lifecycle management is compatible with these checks:
@@ -130,8 +130,10 @@ public final class DownsampleRequestInterceptor implements RequestInterceptor {
 
     /**
      * The downsample target is created by the transport action without index-level authorization, so we verify here that the caller
-     * is allowed to create it. This is not needed when the target already exists, or when the target has the shape of a generated
-     * downsample index name, which is what lifecycle management uses.
+     * is allowed to create it. This is not needed when the target already exists, or when the target is exactly the name lifecycle
+     * management generates for this source and interval. The match must be exact: a looser one could let the caller create the
+     * generated target of another index, for example {@code downsample-1h-other-source} when downsampling {@code source}, and
+     * block the lifecycle of that index.
      */
     private void checkTargetCreation(
         RequestInfo requestInfo,
@@ -148,7 +150,10 @@ public final class DownsampleRequestInterceptor implements RequestInterceptor {
             return;
         }
         final IndexMetadata sourceMetadata = project.index(request.getSourceIndex());
-        if (sourceMetadata != null && DownsampleConfig.isGeneratedDownsampleIndexName(targetIndex, sourceMetadata)) {
+        final String generatedName = sourceMetadata == null
+            ? null
+            : DownsampleConfig.generateDownsampleIndexName(sourceMetadata, request.getDownsampleConfig().getFixedInterval());
+        if (targetIndex.equals(generatedName)) {
             listener.onResponse(null);
             return;
         }
@@ -175,11 +180,8 @@ public final class DownsampleRequestInterceptor implements RequestInterceptor {
                         listener,
                         "Downsampling into the new index ["
                             + targetIndex
-                            + "] requires the [create_index] privilege on it, unless the index name follows the format ["
-                            + DownsampleConfig.DOWNSAMPLED_INDEX_PREFIX
-                            + "<any text>"
-                            + (sourceMetadata == null ? "-<source index name>" : DownsampleConfig.baseIndexName(sourceMetadata))
-                            + "]"
+                            + "] requires the [create_index] privilege on it"
+                            + (generatedName == null ? "" : ", unless the index name is [" + generatedName + "]")
                     );
                 }
             }, listener::onFailure), threadContext)

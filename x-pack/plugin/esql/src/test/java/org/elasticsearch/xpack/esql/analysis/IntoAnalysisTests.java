@@ -7,6 +7,7 @@
 
 package org.elasticsearch.xpack.esql.analysis;
 
+import org.elasticsearch.TransportVersion;
 import org.elasticsearch.cluster.metadata.ComposableIndexTemplate;
 import org.elasticsearch.cluster.metadata.DataStreamTestHelper;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
@@ -149,6 +150,19 @@ public class IntoAnalysisTests extends AnalyzerTestCase {
             """;
         as(analyzer().addIndex("books", "mapping-books.json").addAnalysisTestsInferenceResolution().query(query), Into.class);
         assertWarnings("INTO dropped metadata column [_score] from the rows it writes");
+    }
+
+    public void testSortBeforeDecisionIsUnbounded() {
+        assumeTrue("DECISION command required", EsqlCapabilities.Cap.DECISION_COMMAND.isEnabled());
+        analyzer().addIndex("books", "mapping-books.json")
+            .addAnalysisTestsInferenceResolution()
+            .minimumTransportVersion(TransportVersion.current())
+            .error("""
+                FROM books
+                | SORT title
+                | DECISION p = PREDICATE("Is it about food?") ON title WITH { "inference_id" : "decision-inference-id" }
+                | INTO dst
+                """, containsString("INTO cannot be preceded by an unbounded SORT [SORT title]"));
     }
 
     public void testUnsupportedSourcesBelowDescribeAreRejected() {

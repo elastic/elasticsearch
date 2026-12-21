@@ -10120,6 +10120,20 @@ public class LogicalPlanOptimizerTests extends AbstractLogicalPlanOptimizerTests
         as(decision.child(), Filter.class);
     }
 
+    public void testDecisionLimitAfterSortBoundsTheRequests() {
+        assumeTrue("DECISION command required", EsqlCapabilities.Cap.DECISION_COMMAND.isEnabled());
+        var query = """
+            from types
+            | sort keyword
+            | decision p = predicate("P?") on text with { "inference_id" : "decision-inference-id" }
+            | limit 10
+            """;
+
+        var decision = as(planDecision(query), Decision.class);
+        var topN = as(decision.child(), TopN.class);
+        assertThat(as(topN.limit(), Literal.class).value(), equalTo(10));
+    }
+
     private LogicalPlan planDecision(String query) {
         return logicalOptimizerWithLatestVersion.optimize(typesAnalyzer().minimumTransportVersion(TransportVersion.current()).query(query));
     }

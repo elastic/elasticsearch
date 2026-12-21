@@ -55,7 +55,12 @@ public final class PushDownAndCombineLimits extends OptimizerRules.Parameterized
     @Override
     public LogicalPlan rule(Limit limit, LogicalOptimizerContext ctx) {
         if (limit.child() instanceof Limit childLimit) {
-            return combineLimits(limit, childLimit, ctx.foldCtx());
+            Limit combined = combineLimits(limit, childLimit, ctx.foldCtx());
+            // push it below an inference command now, before PushDownInferencePlan moves the command below a SORT
+            if (combined.child() instanceof InferencePlan<?> inference) {
+                return inference.replaceChild(combined.replaceChild(inference.child()));
+            }
+            return combined;
         } else if (limit.child() instanceof UnaryPlan unary) {
             if (unary instanceof Eval
                 || unary instanceof Project

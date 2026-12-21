@@ -3164,6 +3164,13 @@ public class FieldNameUtilsTests extends ESTestCase {
         );
     }
 
+    public void testDecisionInputNamedLikeAField() {
+        assertFieldNames("""
+            FROM employees
+            | DECISION urgent = PREDICATE("Is it urgent?") ON first_name = CONCAT(first_name, " ", last_name) WITH { "inference_id" : "x" }
+            | KEEP first_name, urgent""", Set.of("_index", "first_name", "first_name.*", "last_name", "last_name.*", "urgent", "urgent.*"));
+    }
+
     public void testForkBeforeCompletion() {
         assertFieldNames("""
             FROM employees

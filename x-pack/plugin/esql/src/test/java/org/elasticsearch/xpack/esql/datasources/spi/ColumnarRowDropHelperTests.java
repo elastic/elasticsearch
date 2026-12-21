@@ -58,6 +58,14 @@ public class ColumnarRowDropHelperTests extends ESTestCase {
         }
     }
 
+    public void testSurvivorPositions() {
+        ColumnarRowDropHelper helper = helper(100);
+        helper.beginBatch(5);
+        helper.markFailed(0);
+        helper.markFailed(3);
+        assertArrayEquals(new int[] { 1, 2, 4 }, helper.survivorPositions());
+    }
+
     // ---- one row failing two columns counts once (idempotent markFailed) ----
 
     public void testOneRowFailingTwoColumnsCountsOnce() {

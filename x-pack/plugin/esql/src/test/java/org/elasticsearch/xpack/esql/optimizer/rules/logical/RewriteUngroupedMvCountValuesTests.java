@@ -152,6 +152,18 @@ public class RewriteUngroupedMvCountValuesTests extends AbstractLogicalPlanOptim
         assertNotRewritten(defaultAnalyzer().query("FROM test | STATS u = MV_COUNT(VALUES(emp_no)) BY first_name"));
     }
 
+    public void testInlineStatsOverFieldNotRewritten() {
+        LogicalPlan analyzed = defaultAnalyzer().query("FROM test | INLINE STATS u = MV_COUNT(VALUES(emp_no))");
+        assertNotRewritten(analyzed);
+        assertNotRewrittenFullOptimizer(analyzed);
+    }
+
+    public void testInlineStatsOverExpressionNotRewritten() {
+        LogicalPlan analyzed = defaultAnalyzer().query("FROM test | INLINE STATS u = MV_COUNT(VALUES(salary + 1))");
+        assertNotRewritten(analyzed);
+        assertNotRewrittenFullOptimizer(analyzed);
+    }
+
     public void testSiblingAggregateNotRewritten() {
         assertNotRewritten(defaultAnalyzer().query("FROM test | STATS c = COUNT(*), u = MV_COUNT(VALUES(emp_no))"));
     }

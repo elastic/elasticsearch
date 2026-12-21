@@ -25,6 +25,7 @@ import org.elasticsearch.xpack.esql.plan.logical.Eval;
 import org.elasticsearch.xpack.esql.plan.logical.Filter;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.Project;
+import org.elasticsearch.xpack.esql.plan.logical.join.StubRelation;
 
 import java.util.ArrayList;
 import java.util.EnumSet;
@@ -83,6 +84,11 @@ public final class RewriteUngroupedMvCountValues extends OptimizerRules.Optimize
             return project;
         }
         if (agg.getClass() != Aggregate.class || agg.groupings().isEmpty() == false || agg.aggregates().size() != 1) {
+            return project;
+        }
+        // Skip INLINE STATS RHS aggregates: PropagateInlineEvals treats ReferenceAttribute groupings
+        // above StubRelation as join keys and would hoist a synthetic Eval into the InlineJoin output.
+        if (agg.child().anyMatch(StubRelation.class::isInstance)) {
             return project;
         }
         if (!(agg.aggregates().get(0) instanceof Alias valuesAlias)

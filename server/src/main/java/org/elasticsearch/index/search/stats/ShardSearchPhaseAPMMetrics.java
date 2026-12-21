@@ -58,9 +58,6 @@ public final class ShardSearchPhaseAPMMetrics implements SearchOperationListener
 
     @Override
     public void onCanMatchPhase(Map<String, Object> searchRequestAttributes, long tookInNanos) {
-        if (SearchRequestAttributesExtractor.isSystemTarget(searchRequestAttributes)) {
-            return;
-        }
         canMatchPhaseMetric.record(
             TimeUnit.NANOSECONDS.toMillis(tookInNanos),
             SearchRequestAttributesExtractor.SHARD_ATTRIBUTES.check(searchRequestAttributes)
@@ -71,37 +68,39 @@ public final class ShardSearchPhaseAPMMetrics implements SearchOperationListener
     public void onDfsPhase(SearchContext searchContext, long tookInNanos) {
         SearchExecutionContext searchExecutionContext = searchContext.getSearchExecutionContext();
         Long timeRangeFilterFromMillis = searchExecutionContext.getTimeRangeFilterFromMillis();
-        recordPhaseLatency(dfsPhaseMetric, tookInNanos, searchContext.request(), timeRangeFilterFromMillis);
+        recordPhaseLatency(dfsPhaseMetric, tookInNanos, searchContext, timeRangeFilterFromMillis);
     }
 
     @Override
     public void onQueryPhase(SearchContext searchContext, long tookInNanos) {
         SearchExecutionContext searchExecutionContext = searchContext.getSearchExecutionContext();
         Long timeRangeFilterFromMillis = searchExecutionContext.getTimeRangeFilterFromMillis();
-        recordPhaseLatency(queryPhaseMetric, tookInNanos, searchContext.request(), timeRangeFilterFromMillis);
+        recordPhaseLatency(queryPhaseMetric, tookInNanos, searchContext, timeRangeFilterFromMillis);
     }
 
     @Override
     public void onFetchPhase(SearchContext searchContext, long tookInNanos) {
         SearchExecutionContext searchExecutionContext = searchContext.getSearchExecutionContext();
         Long timeRangeFilterFromMillis = searchExecutionContext.getTimeRangeFilterFromMillis();
-        recordPhaseLatency(fetchPhaseMetric, tookInNanos, searchContext.request(), timeRangeFilterFromMillis);
+        recordPhaseLatency(fetchPhaseMetric, tookInNanos, searchContext, timeRangeFilterFromMillis);
     }
 
     private static void recordPhaseLatency(
         LongHistogram histogramMetric,
         long tookInNanos,
-        ShardSearchRequest request,
+        SearchContext searchContext,
         Long timeRangeFilterFromMillis
     ) {
+        if (searchContext.indexShard().indexSettings().getIndexMetadata().isSystem()) {
+            // search metrics leave out system indices
+            return;
+        }
+        ShardSearchRequest request = searchContext.request();
         Map<String, Object> attributes = SearchRequestAttributesExtractor.extractAttributes(
             request,
             timeRangeFilterFromMillis,
             request.nowInMillis()
         );
-        if (SearchRequestAttributesExtractor.isSystemTarget(attributes)) {
-            return;
-        }
         histogramMetric.record(
             TimeUnit.NANOSECONDS.toMillis(tookInNanos),
             SearchRequestAttributesExtractor.SHARD_ATTRIBUTES.check(attributes)

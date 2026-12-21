@@ -1001,10 +1001,12 @@ public abstract class AbstractSearchAsyncAction<Result extends SearchPhaseResult
     }
 
     /**
-     * Returns search request attributes used to record attributes for search phase timings in an immutable map.
+     * Returns search request attributes used to record attributes for search phase timings in an immutable map, or {@code null} if
+     * they are not recorded.
      */
+    @Nullable
     public Map<String, Object> getSearchRequestAttributes() {
-        return Collections.unmodifiableMap(searchRequestAttributes);
+        return searchRequestAttributes == null ? null : Collections.unmodifiableMap(searchRequestAttributes);
     }
 
     public final void execute(Runnable command) {

@@ -22,6 +22,7 @@ import org.elasticsearch.indices.SystemIndexDescriptor;
 import org.elasticsearch.plugins.Plugin;
 import org.elasticsearch.plugins.PluginsService;
 import org.elasticsearch.plugins.SystemIndexPlugin;
+import org.elasticsearch.rest.action.search.SearchResponseMetrics;
 import org.elasticsearch.search.builder.SearchSourceBuilder;
 import org.elasticsearch.search.rescore.QueryRescorerBuilder;
 import org.elasticsearch.search.retriever.RescorerRetrieverBuilder;
@@ -281,6 +282,40 @@ public class ShardSearchPhaseAPMMetricsTests extends ESSingleNodeTestCase {
         assertAttributes(queryMeasurements, false, false);
         final List<Measurement> fetchMeasurements = getFetchMeasurementsEventually(1);
         assertAttributes(fetchMeasurements, false, false);
+    }
+
+    public void testCoordinatorMetricsSystemSearch() {
+        assertSearchHitsWithoutFailures(
+            client().prepareSearch(TestSystemIndexPlugin.INDEX_NAME)
+                .setSearchType(SearchType.QUERY_THEN_FETCH)
+                .setQuery(simpleQueryStringQuery("doc1")),
+            "1"
+        );
+        for (String metric : List.of(
+            SearchResponseMetrics.TOOK_DURATION_TOTAL_HISTOGRAM_NAME,
+            SearchResponseMetrics.QUERY_SHARD_RESULT_BYTES_HISTOGRAM_NAME,
+            "es.search_response.took_durations.query.histogram"
+        )) {
+            assertThat(metric, getTestTelemetryPlugin().getLongHistogramMeasurement(metric), empty());
+        }
+        assertThat(getTestTelemetryPlugin().getLongCounterMeasurement(SearchResponseMetrics.RESPONSE_COUNT_TOTAL_COUNTER_NAME), empty());
+    }
+
+    public void testCanMatchMultipleIndices() {
+        assertSearchHitsWithoutFailures(
+            client().prepareSearch(indexName, TestSystemIndexPlugin.INDEX_NAME)
+                .setSearchType(SearchType.QUERY_THEN_FETCH)
+                .setPreFilterShardSize(1)
+                .setQuery(simpleQueryStringQuery("doc1")),
+            "1",
+            "1"
+        );
+        // the shards of both indices are checked in one request, only the user index is recorded
+        final List<Measurement> canMatchMeasurements = getTestTelemetryPlugin().getLongHistogramMeasurement(CAN_MATCH_SEARCH_PHASE_METRIC);
+        assertEquals(num_primaries, canMatchMeasurements.size());
+        for (Measurement measurement : canMatchMeasurements) {
+            assertEquals("user", measurement.attributes().get("target"));
+        }
     }
 
     /**

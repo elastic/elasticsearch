@@ -147,17 +147,18 @@ public abstract class QueryCaptureContext {
     public abstract String[] getIndices();
 
     public boolean isSystemSearch(Predicate<String> systemChecker) {
-        if (systemChecker == null) {
-            return false;
+        if (isSystemSearch == null) {
+            isSystemSearch = isSystemSearch(getIndices(), systemChecker);
         }
-        if (isSystemSearch != null) {
-            return isSystemSearch;
-        }
-
-        final String[] indices = getIndices();
-        // Request that only asks for system indices is system search
-        isSystemSearch = indices != null && indices.length > 0 && Arrays.stream(indices).allMatch(systemChecker);
         return isSystemSearch;
+    }
+
+    /**
+     * Whether a query on {@code indices} is a system query: it only targets system indices. Query logs and query metrics leave these
+     * out.
+     */
+    public static boolean isSystemSearch(@Nullable String[] indices, @Nullable Predicate<String> systemChecker) {
+        return systemChecker != null && indices != null && indices.length > 0 && Arrays.stream(indices).allMatch(systemChecker);
     }
 
     public Collection<String> getRemoteClusterAliases(Map<String, String> clusters) {

@@ -174,21 +174,45 @@ public class SearchTookTimeTelemetryTests extends ESSingleNodeTestCase {
         return pluginList(TestTelemetryPlugin.class);
     }
 
-    /**
-     * Searches whose target is a family of system indices are not recorded; searches of several dotted indices are.
-     */
     public void testOthersDottedIndexName() {
         createIndex(".whatever");
         createIndex(".kibana");
-        assertNotRecorded(client().prepareSearch(".whatever").setQuery(simpleQueryStringQuery("foo")).get());
-        assertNotRecorded(client().prepareSearch(".kibana*").setQuery(simpleQueryStringQuery("foo")).get());
-        // because the second index does not exist, yet the search goes through, the remaining index is categorized correctly
-        assertNotRecorded(
-            client().prepareSearch(".kibana", ".does_not_exist")
-                .setIndicesOptions(IndicesOptions.LENIENT_EXPAND_OPEN)
-                .setQuery(simpleQueryStringQuery("foo"))
-                .get()
-        );
+        {
+            SearchResponse searchResponse = client().prepareSearch(".whatever").setQuery(simpleQueryStringQuery("foo")).get();
+            try {
+                assertNoFailures(searchResponse);
+                assertSearchHits(searchResponse);
+            } finally {
+                searchResponse.decRef();
+            }
+            List<Measurement> measurements = getTestTelemetryPlugin().getLongHistogramMeasurement(TOOK_DURATION_TOTAL_HISTOGRAM_NAME);
+            assertEquals(1, measurements.size());
+            Measurement measurement = measurements.getFirst();
+            assertEquals(searchResponse.getTook().millis(), measurement.getLong());
+            Map<String, Object> attributes = measurement.attributes();
+            assertEquals(3, attributes.size());
+            assertEquals(".others", attributes.get("target"));
+            assertEquals("hits_only", attributes.get("query_type"));
+            assertEquals("_score", attributes.get("sort"));
+        }
+        {
+            SearchResponse searchResponse = client().prepareSearch(".kibana*").setQuery(simpleQueryStringQuery("foo")).get();
+            try {
+                assertNoFailures(searchResponse);
+                assertSearchHits(searchResponse);
+            } finally {
+                searchResponse.decRef();
+            }
+            List<Measurement> measurements = getTestTelemetryPlugin().getLongHistogramMeasurement(TOOK_DURATION_TOTAL_HISTOGRAM_NAME);
+            assertEquals(2, measurements.size());
+            Measurement measurement = measurements.getLast();
+            assertEquals(searchResponse.getTook().millis(), measurement.getLong());
+            Map<String, Object> attributes = measurement.attributes();
+            assertEquals(3, attributes.size());
+            assertEquals(".kibana", attributes.get("target"));
+            assertEquals("hits_only", attributes.get("query_type"));
+            assertEquals("_score", attributes.get("sort"));
+        }
         {
             SearchResponse searchResponse = client().prepareSearch(".*").setQuery(simpleQueryStringQuery("foo")).get();
             try {
@@ -198,7 +222,7 @@ public class SearchTookTimeTelemetryTests extends ESSingleNodeTestCase {
                 searchResponse.decRef();
             }
             List<Measurement> measurements = getTestTelemetryPlugin().getLongHistogramMeasurement(TOOK_DURATION_TOTAL_HISTOGRAM_NAME);
-            assertEquals(1, measurements.size());
+            assertEquals(3, measurements.size());
             Measurement measurement = measurements.getLast();
             assertEquals(searchResponse.getTook().millis(), measurement.getLong());
             // two dotted indices: categorized as "user"
@@ -213,11 +237,33 @@ public class SearchTookTimeTelemetryTests extends ESSingleNodeTestCase {
                 searchResponse.decRef();
             }
             List<Measurement> measurements = getTestTelemetryPlugin().getLongHistogramMeasurement(TOOK_DURATION_TOTAL_HISTOGRAM_NAME);
-            assertEquals(2, measurements.size());
+            assertEquals(4, measurements.size());
             Measurement measurement = measurements.getLast();
             assertEquals(searchResponse.getTook().millis(), measurement.getLong());
             // two dotted indices: categorized as "user"
             assertSimpleQueryAttributes(measurement.attributes());
+        }
+        {
+            SearchResponse searchResponse = client().prepareSearch(".kibana", ".does_not_exist")
+                .setIndicesOptions(IndicesOptions.LENIENT_EXPAND_OPEN)
+                .setQuery(simpleQueryStringQuery("foo"))
+                .get();
+            try {
+                assertNoFailures(searchResponse);
+                assertSearchHits(searchResponse);
+            } finally {
+                searchResponse.decRef();
+            }
+            List<Measurement> measurements = getTestTelemetryPlugin().getLongHistogramMeasurement(TOOK_DURATION_TOTAL_HISTOGRAM_NAME);
+            assertEquals(5, measurements.size());
+            Measurement measurement = measurements.getLast();
+            assertEquals(searchResponse.getTook().millis(), measurement.getLong());
+            Map<String, Object> attributes = measurement.attributes();
+            assertEquals(3, attributes.size());
+            // because the second index does not exist, yet the search goes through, the remaining index is categorized correctly
+            assertEquals(".kibana", attributes.get("target"));
+            assertEquals("hits_only", attributes.get("query_type"));
+            assertEquals("_score", attributes.get("sort"));
         }
         {
             SearchResponse searchResponse = client().prepareSearch("_all").setQuery(simpleQueryStringQuery("foo")).get();
@@ -228,21 +274,11 @@ public class SearchTookTimeTelemetryTests extends ESSingleNodeTestCase {
                 searchResponse.decRef();
             }
             List<Measurement> measurements = getTestTelemetryPlugin().getLongHistogramMeasurement(TOOK_DURATION_TOTAL_HISTOGRAM_NAME);
-            assertEquals(3, measurements.size());
+            assertEquals(6, measurements.size());
             Measurement measurement = measurements.getLast();
             assertEquals(searchResponse.getTook().millis(), measurement.getLong());
             assertSimpleQueryAttributes(measurement.attributes());
         }
-    }
-
-    private void assertNotRecorded(SearchResponse searchResponse) {
-        try {
-            assertNoFailures(searchResponse);
-            assertSearchHits(searchResponse);
-        } finally {
-            searchResponse.decRef();
-        }
-        assertEquals(List.of(), getTestTelemetryPlugin().getLongHistogramMeasurement(TOOK_DURATION_TOTAL_HISTOGRAM_NAME));
     }
 
     public void testIndexNameMustExist() {

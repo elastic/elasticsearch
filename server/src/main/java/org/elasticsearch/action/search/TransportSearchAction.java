@@ -62,6 +62,7 @@ import org.elasticsearch.common.io.stream.NamedWriteableRegistry;
 import org.elasticsearch.common.logging.DeprecationCategory;
 import org.elasticsearch.common.logging.DeprecationLogger;
 import org.elasticsearch.common.logging.activity.ActivityLogWriterProvider;
+import org.elasticsearch.common.logging.activity.QueryCaptureContext;
 import org.elasticsearch.common.logging.activity.QueryInterceptor;
 import org.elasticsearch.common.logging.activity.QueryLogger;
 import org.elasticsearch.common.logging.activity.QuerySinkRegistry;
@@ -145,6 +146,7 @@ import java.util.function.BiFunction;
 import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.LongSupplier;
+import java.util.function.Predicate;
 import java.util.stream.Collectors;
 
 import static org.elasticsearch.action.search.AbstractSearchAsyncAction.ALL_SHARDS_FAILED_DUE_TO_INTERNAL_CANCEL;
@@ -204,6 +206,7 @@ public class TransportSearchAction extends HandledTransportAction<SearchRequest,
     private final TimeValue forceConnectTimeoutSecs;
     private final CrossProjectModeDecider crossProjectModeDecider;
     private final QueryInterceptor<SearchCaptureContext> queryInterceptor;
+    private final Predicate<String> systemNamePredicate;
 
     @Inject
     public TransportSearchAction(
@@ -272,14 +275,17 @@ public class TransportSearchAction extends HandledTransportAction<SearchRequest,
         this.usageService = usageService;
         this.forceConnectTimeoutSecs = settings.getAsTime("search.ccs.force_connect_timeout", null);
         this.crossProjectModeDecider = crossProjectModeDecider;
+        this.systemNamePredicate = indexNameExpressionResolver.getSystemNamePredicate();
         var queryLogger = new QueryLogger<>(
             clusterService.getClusterSettings(),
             new SearchLogProducer(),
             logWriterProvider,
             fieldProvider,
-            indexNameExpressionResolver.getSystemNamePredicate()
+            systemNamePredicate
         );
-        this.queryInterceptor = querySinkRegistry.createInterceptor(List.of(queryLogger, new SearchMetricsSink(searchResponseMetrics)));
+        this.queryInterceptor = querySinkRegistry.createInterceptor(
+            List.of(queryLogger, new SearchMetricsSink(searchResponseMetrics, systemNamePredicate))
+        );
     }
 
     private Map<String, OriginalIndices> buildPerIndexOriginalIndices(
@@ -2188,10 +2194,11 @@ public class TransportSearchAction extends HandledTransportAction<SearchRequest,
             iteratorsForSearchPhase = shardIterators;
         }
 
-        final Map<String, Object> searchRequestAttributes = SearchRequestAttributesExtractor.extractAttributes(
-            searchRequest,
-            concreteLocalIndices
-        );
+        // system searches are not recorded, as in SearchMetricsSink
+        final Map<String, Object> searchRequestAttributes = QueryCaptureContext.isSystemSearch(
+            SearchCaptureContext.indexNames(searchRequest, namedWriteableRegistry),
+            systemNamePredicate
+        ) ? null : SearchRequestAttributesExtractor.extractAttributes(searchRequest, concreteLocalIndices);
         searchPhaseProvider.runNewSearchPhase(
             task,
             searchRequest,

@@ -3143,25 +3143,35 @@ public class SearchService extends AbstractLifecycleComponent implements IndexEv
                 CanMatchShardResponse canMatchShardResponse = canMatch(canMatchContext, true);
                 responses.add(new CanMatchNodeResponse.ResponseOrFailure(canMatchShardResponse));
 
-                if (searchRequestAttributes == null) {
-                    // Do an initial extraction of the search request attributes which should mostly be the same across shards
-                    searchRequestAttributes = SearchRequestAttributesExtractor.extractAttributes(
-                        shardSearchRequest,
-                        canMatchContext.getTimeRangeFilterFromMillis(),
-                        shardSearchRequest.nowInMillis()
-                    );
-                } else if (canMatchContext.getTimeRangeFilterFromMillis() != null
-                    && searchRequestAttributes.containsKey(TIME_RANGE_FILTER_FROM_ATTRIBUTE) == false) {
-                        // Add in the time_range_filter_from attribute if it was missing before due to skipped empty shards
-                        SearchRequestAttributesExtractor.addTimeRangeAttribute(
+                // search metrics leave out system indices
+                if (indexService.getMetadata().isSystem() == false) {
+                    if (searchRequestAttributes == null) {
+                        // Do an initial extraction of the search request attributes which should mostly be the same across shards
+                        searchRequestAttributes = SearchRequestAttributesExtractor.extractAttributes(
+                            shardSearchRequest,
                             canMatchContext.getTimeRangeFilterFromMillis(),
-                            shardSearchRequest.nowInMillis(),
+                            shardSearchRequest.nowInMillis()
+                        );
+                    } else {
+                        // The shards of a node can belong to different indices
+                        SearchRequestAttributesExtractor.addTargetAttribute(
+                            shardSearchRequest.shardId().getIndexName(),
                             searchRequestAttributes
                         );
+                        if (canMatchContext.getTimeRangeFilterFromMillis() != null
+                            && searchRequestAttributes.containsKey(TIME_RANGE_FILTER_FROM_ATTRIBUTE) == false) {
+                            // Add in the time_range_filter_from attribute if it was missing before due to skipped empty shards
+                            SearchRequestAttributesExtractor.addTimeRangeAttribute(
+                                canMatchContext.getTimeRangeFilterFromMillis(),
+                                shardSearchRequest.nowInMillis(),
+                                searchRequestAttributes
+                            );
+                        }
                     }
 
-                indexShard.getSearchOperationListener()
-                    .onCanMatchPhase(searchRequestAttributes, System.nanoTime() - shardCanMatchStartTimeInNanos);
+                    indexShard.getSearchOperationListener()
+                        .onCanMatchPhase(searchRequestAttributes, System.nanoTime() - shardCanMatchStartTimeInNanos);
+                }
             } catch (Exception e) {
                 responses.add(new CanMatchNodeResponse.ResponseOrFailure(e));
             }

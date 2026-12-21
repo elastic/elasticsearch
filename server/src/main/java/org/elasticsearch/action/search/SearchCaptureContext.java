@@ -136,14 +136,17 @@ public class SearchCaptureContext extends QueryCaptureContext {
 
     String[] getIndexNames() {
         if (indexNames == null) {
-            if (request.pointInTimeBuilder() == null) {
-                indexNames = request.indices();
-            } else {
-                final SearchContextId searchContextId = request.pointInTimeBuilder().getSearchContextId(namedWriteableRegistry);
-                indexNames = searchContextId.getActualIndices();
-            }
+            indexNames = indexNames(request, namedWriteableRegistry);
         }
         return indexNames;
+    }
+
+    /** The indices a search targets: those of its point in time, if it has one. */
+    static String[] indexNames(SearchRequest request, NamedWriteableRegistry namedWriteableRegistry) {
+        if (request.pointInTimeBuilder() == null) {
+            return request.indices();
+        }
+        return request.pointInTimeBuilder().getSearchContextId(namedWriteableRegistry).getActualIndices();
     }
 
     @Override

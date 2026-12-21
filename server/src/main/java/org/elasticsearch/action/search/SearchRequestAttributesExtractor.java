@@ -31,7 +31,9 @@ import org.elasticsearch.search.retriever.KnnRetrieverBuilder;
 import org.elasticsearch.search.retriever.RetrieverBuilder;
 import org.elasticsearch.search.retriever.StandardRetrieverBuilder;
 import org.elasticsearch.search.sort.FieldSortBuilder;
+import org.elasticsearch.search.sort.GeoDistanceSortBuilder;
 import org.elasticsearch.search.sort.ScoreSortBuilder;
+import org.elasticsearch.search.sort.ScriptSortBuilder;
 import org.elasticsearch.search.sort.SortBuilder;
 import org.elasticsearch.search.vectors.KnnVectorQueryBuilder;
 import org.elasticsearch.telemetry.metric.MetricAttributeSchema;
@@ -41,7 +43,6 @@ import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
 
 /**
  * Used to introspect a search request and extract metadata from it around the features it uses.
@@ -60,14 +61,6 @@ public final class SearchRequestAttributesExtractor {
      */
     public static Map<String, Object> extractAttributes(SearchRequest searchRequest, String[] localIndices) {
         return extractAttributes(searchRequest.source(), searchRequest.scroll(), null, -1, localIndices);
-    }
-
-    /**
-     * Whether the search targets system indices. Search metrics leave these out: they are most searches and say little about users.
-     * Data stream backing indices are not system indices.
-     */
-    public static boolean isSystemTarget(Map<String, Object> attributes) {
-        return attributes.get(TARGET_ATTRIBUTE) instanceof String target && SYSTEM_TARGETS.contains(target);
     }
 
     /**
@@ -214,15 +207,6 @@ public final class SearchRequestAttributesExtractor {
     private static final String TARGET_DS = ".ds-";
     private static final String TARGET_OTHERS = ".others";
     private static final String TARGET_USER = "user";
-    private static final Set<String> SYSTEM_TARGETS = Set.of(
-        TARGET_KIBANA,
-        TARGET_ML,
-        TARGET_FLEET,
-        TARGET_SLO,
-        TARGET_ALERTS,
-        TARGET_ELASTIC,
-        TARGET_OTHERS
-    );
     private static final String ERROR = "error";
 
     static String extractIndices(String... indices) {
@@ -315,7 +299,19 @@ public final class SearchRequestAttributesExtractor {
                 ERROR
             )
         ),
-        Attribute.of(SORT_ATTRIBUTE, List.of(ScoreSortBuilder.NAME, TIMESTAMP, EVENT_INGESTED, _DOC, FIELD, ERROR)),
+        Attribute.of(
+            SORT_ATTRIBUTE,
+            List.of(
+                ScoreSortBuilder.NAME,
+                TIMESTAMP,
+                EVENT_INGESTED,
+                _DOC,
+                FIELD,
+                GeoDistanceSortBuilder.NAME,
+                ScriptSortBuilder.NAME,
+                ERROR
+            )
+        ),
         Attribute.of(QUERY_TYPE_ATTRIBUTE, List.of(HITS_AND_AGGS, HITS_ONLY, AGGS_ONLY, COUNT_ONLY, SCROLL, ERROR)),
         Attribute.of(PIT_SCROLL_ATTRIBUTE, List.of(PIT, SCROLL)),
         Attribute.flag(KNN_ATTRIBUTE),
@@ -438,6 +434,13 @@ public final class SearchRequestAttributesExtractor {
                 break;
             default:
         }
+    }
+
+    /**
+     * Sets the target to the given index, for attributes extracted from a shard request of another index.
+     */
+    public static void addTargetAttribute(String index, Map<String, Object> attributes) {
+        attributes.put(TARGET_ATTRIBUTE, extractIndices(index));
     }
 
     public static void addTimeRangeAttribute(Long timeRangeFrom, long nowInMillis, Map<String, Object> attributes) {

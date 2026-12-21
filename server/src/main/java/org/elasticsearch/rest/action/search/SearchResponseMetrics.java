@@ -362,9 +362,6 @@ public class SearchResponseMetrics {
     }
 
     public long recordTookTime(long tookTime, Long timeRangeFilterFromMillis, long nowInMillis, Map<String, Object> attributes) {
-        if (SearchRequestAttributesExtractor.isSystemTarget(attributes)) {
-            return tookTime;
-        }
         SearchRequestAttributesExtractor.addTimeRangeAttribute(timeRangeFilterFromMillis, nowInMillis, attributes);
         tookDurationTotalMillisHistogram.record(tookTime, SEARCH_ATTRIBUTES.check(attributes));
         return tookTime;
@@ -378,16 +375,14 @@ public class SearchResponseMetrics {
     }
 
     public void incrementResponseCount(ResponseCountTotalStatus responseCountTotalStatus, Map<String, Object> attributes) {
-        if (SearchRequestAttributesExtractor.isSystemTarget(attributes)) {
-            return;
-        }
         Map<String, Object> attributesWithStatus = new HashMap<>(attributes);
         attributesWithStatus.put(RESPONSE_COUNT_TOTAL_STATUS_ATTRIBUTE_NAME, responseCountTotalStatus.getDisplayName());
         responseCountTotalCounter.incrementBy(1L, RESPONSE_COUNT_ATTRIBUTES.check(attributesWithStatus));
     }
 
     public void recordSearchPhaseDuration(String phaseName, long tookInNanos, Map<String, Object> attributes) {
-        if (SearchRequestAttributesExtractor.isSystemTarget(attributes)) {
+        if (attributes == null) {
+            // not recorded
             return;
         }
         attributes = SEARCH_ATTRIBUTES.check(attributes);
@@ -398,7 +393,7 @@ public class SearchResponseMetrics {
 
     /** Records the store bytes read and cache miss wait of a search. */
     public void recordDirectoryMetrics(DirectoryMetrics directoryMetrics, Map<String, Object> attributes) {
-        if (directoryMetrics.isEmpty() || SearchRequestAttributesExtractor.isSystemTarget(attributes)) {
+        if (directoryMetrics.isEmpty()) {
             return;
         }
         attributes = SEARCH_ATTRIBUTES.check(attributes);
@@ -424,7 +419,8 @@ public class SearchResponseMetrics {
      * as a single observation representing one search request.
      */
     public void recordSearchPhaseShardResultBytes(String phaseName, long bytes, Map<String, Object> attributes) {
-        if (SearchRequestAttributesExtractor.isSystemTarget(attributes)) {
+        if (attributes == null) {
+            // not recorded
             return;
         }
         attributes = SEARCH_ATTRIBUTES.check(attributes);
@@ -445,7 +441,8 @@ public class SearchResponseMetrics {
      * as a single observation representing one search request.
      */
     public void recordSearchPhaseShardRequestBytes(String phaseName, long bytes, Map<String, Object> attributes) {
-        if (SearchRequestAttributesExtractor.isSystemTarget(attributes)) {
+        if (attributes == null) {
+            // not recorded
             return;
         }
         attributes = SEARCH_ATTRIBUTES.check(attributes);

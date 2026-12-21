@@ -18,18 +18,22 @@ import org.elasticsearch.rest.action.search.SearchResponseMetrics;
 import org.elasticsearch.rest.action.search.SearchResponseMetrics.ResponseCountTotalStatus;
 
 import java.util.Map;
+import java.util.function.Predicate;
 
 /**
  * Records the metrics of a search when it completes, with the attributes of its other metrics so that they are exported together.
+ * System searches are not recorded.
  */
 final class SearchMetricsSink extends QuerySink<SearchCaptureContext> {
     private static final Logger logger = LogManager.getLogger(SearchMetricsSink.class);
 
     private final SearchResponseMetrics metrics;
+    private final Predicate<String> systemChecker;
 
-    SearchMetricsSink(SearchResponseMetrics metrics) {
+    SearchMetricsSink(SearchResponseMetrics metrics, Predicate<String> systemChecker) {
         super(() -> "search_metrics");
         this.metrics = metrics;
+        this.systemChecker = systemChecker;
     }
 
     @Override
@@ -39,6 +43,9 @@ final class SearchMetricsSink extends QuerySink<SearchCaptureContext> {
 
     @Override
     public void accept(SearchCaptureContext context) {
+        if (context.isSystemSearch(systemChecker)) {
+            return;
+        }
         SearchTask task = context.searchTask();
         Map<String, Object> attributes = task == null ? null : task.metricAttributes();
         if (attributes == null) {

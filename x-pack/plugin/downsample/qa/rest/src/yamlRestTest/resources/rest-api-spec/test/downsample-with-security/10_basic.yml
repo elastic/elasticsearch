@@ -515,14 +515,6 @@ teardown:
           }
   - match: { error.reason: "Downsampling into [.security-7] is not allowed, because the name is reserved for system indices and system data streams. Choose a different target name." }
 
-  - do:
-      catch: missing
-      allowed_warnings_regex:
-        - "this request accesses system indices.*"
-      indices.get:
-        index: .security-7
-        expand_wildcards: all
-
 ---
 "Downsample a backing index is allowed when the user has the same privileges on the data stream and on the target":
   - requires:

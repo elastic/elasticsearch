@@ -1,0 +1,5 @@
+area: ES|QL
+issues: []
+pr: 171172
+summary: Rewrite ungrouped MV_COUNT(VALUES(x)) into two-stage aggregation
+type: enhancement

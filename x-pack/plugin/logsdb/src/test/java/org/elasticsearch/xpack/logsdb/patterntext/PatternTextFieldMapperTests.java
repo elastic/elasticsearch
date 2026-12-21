@@ -582,6 +582,35 @@ public class PatternTextFieldMapperTests extends MapperTestCase {
         }
     }
 
+    public void testReadersFromOneLeafKeepIndependentState() throws IOException {
+        MapperService mapperService = createMapperService(fieldMapping(b -> b.field("type", "pattern_text")));
+        MappedFieldType ft = mapperService.fieldType("field");
+        ParsedDocument first = mapperService.documentMapper().parse(source(b -> b.field("field", "abc 123")));
+        ParsedDocument second = mapperService.documentMapper().parse(source(b -> b.field("field", "foo 12")));
+
+        withLuceneIndex(mapperService, iw -> {
+            iw.addDocument(first.rootDoc());
+            iw.addDocument(second.rootDoc());
+        }, reader -> {
+            var fieldDataContext = new FieldDataContext(
+                "",
+                null,
+                () -> null,
+                Set::of,
+                () -> false,
+                MappedFieldType.FielddataOperation.SCRIPT
+            );
+            var fieldData = ft.fielddataBuilder(fieldDataContext).build(new IndexFieldDataCache.None(), new NoneCircuitBreakerService());
+            var leafData = fieldData.load(reader.leaves().get(0));
+            var bytesValues0 = leafData.getBytesValues();
+            var bytesValues1 = leafData.getBytesValues();
+            assertTrue(bytesValues0.advanceExact(0));
+            assertTrue(bytesValues1.advanceExact(1));
+            assertEquals("abc 123", bytesValues0.nextValue().utf8ToString());
+            assertEquals("foo 12", bytesValues1.nextValue().utf8ToString());
+        });
+    }
+
     public void testValueFetcherWithDisabledTemplating() throws IOException {
         MapperService mapperService = createMapperService(
             Settings.builder().put("index.mapping.pattern_text.disable_templating", true).build(),

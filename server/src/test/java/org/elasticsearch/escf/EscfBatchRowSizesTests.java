@@ -65,6 +65,9 @@ public class EscfBatchRowSizesTests extends ESTestCase {
                 ? oracleArraySize(row.getArrayValue(col))
                 : row.getBinaryValue(col).length;
         }
+        if (type == SourceValueType.DOUBLE_TEXT) {
+            return Long.BYTES; // a double with its stored spelling sizes as the double
+        }
         return Math.max(SourceValueType.elemDataSize(type), 0);
     }
 
@@ -72,13 +75,15 @@ public class EscfBatchRowSizesTests extends ESTestCase {
         int size = 0;
         while (array.next()) {
             byte type = array.type();
-            // Before BOOL children these elements occupied one type byte each in a UNION_ARRAY.
-            if (type == SourceValueType.TRUE || type == SourceValueType.FALSE) {
+            if (type == SourceValueType.STRING) {
+                size += array.textValue().bytes().length();
+            } else if (type == SourceValueType.DOUBLE_TEXT) {
+                size += Long.BYTES;
+            } else if (type == SourceValueType.TRUE || type == SourceValueType.FALSE) {
+                // Before BOOL children these elements occupied one type byte each in a UNION_ARRAY.
                 size++;
             } else {
-                size += type == SourceValueType.STRING
-                    ? array.textValue().bytes().length()
-                    : Math.max(SourceValueType.elemDataSize(type), 0);
+                size += Math.max(SourceValueType.elemDataSize(type), 0);
             }
         }
         return size;
@@ -172,11 +177,12 @@ public class EscfBatchRowSizesTests extends ESTestCase {
      * first two documents pin a string and a long, so the leaf {@code u} is a union whatever the random values are.
      */
     public void testUnionColumn() throws IOException {
-        final int docCount = randomIntBetween(2, 100);
+        final int docCount = randomIntBetween(3, 100);
         final List<BytesReference> sources = new ArrayList<>(docCount);
         sources.add(toJson(Map.of("u", randomFrom(STRINGS))));
         sources.add(toJson(Map.of("u", randomLong())));
-        for (int d = 2; d < docCount; d++) {
+        sources.add(new BytesArray("{\"u\":1.50}")); // a double with its stored spelling, in a union row
+        for (int d = 3; d < docCount; d++) {
             final Map<String, Object> doc = new LinkedHashMap<>();
             if (randomBoolean()) {
                 doc.put("u", randomUnionValue());

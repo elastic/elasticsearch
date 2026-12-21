@@ -91,7 +91,10 @@ final class BatchRouterSet implements Releasable {
      * Returns the router set for this bulk, or {@code null} when batch indexing does not apply. When the bulk
      * carries pre-built batches, the set owns them, taken from the request; if this throws, they are released.
      *
-     * @throws IllegalStateException    if pre-built batches are present but batch indexing is not supported on this node
+     * @param batchIndexingSupported for a bulk without pre-built batches, whether items may be converted into a batch. For a bulk
+     *                               with them, whether the cluster can receive batches at all: the caller leaves the
+     *                               {@code indices.batch_indexing} setting out of it, as the batches have been built already
+     * @throws IllegalStateException    if pre-built batches are present but the cluster cannot receive them
      * @throws IllegalArgumentException if any item is not an {@link IndexRequest} carrying a source-row reference, if
      *                                  any batch is not an {@link EscfBatch}, if one batch is supplied under several
      *                                  keys, if an item holds a row of a batch that was not supplied, if two items
@@ -120,8 +123,7 @@ final class BatchRouterSet implements Releasable {
         }
         if (batchIndexingSupported == false) {
             throw new IllegalStateException(
-                "pre-built source batch submitted but batch indexing is not supported"
-                    + " (setting disabled, feature flag off, or mixed-version cluster)"
+                "pre-built source batches cannot be indexed because at least one node in the cluster is too old to receive them"
             );
         }
         Map<String, SourceBatch> provided = bulkRequest.takePreBuiltBatches();

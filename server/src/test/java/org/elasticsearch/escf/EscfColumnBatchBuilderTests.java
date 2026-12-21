@@ -135,6 +135,25 @@ public class EscfColumnBatchBuilderTests extends ESTestCase {
         }
     }
 
+    public void testSparseColumnUnderAnObjectIsAbsentInTheRowsItIsNotWrittenFor() throws IOException {
+        try (EscfColumnBatchBuilder builder = newBuilder()) {
+            int object = builder.object(EscfColumnBatchBuilder.ROOT, "o");
+            EscfColumnBuilder x = builder.sparseColumn(object, "x");
+            x.addAbsent();
+            x.addLong(2L);
+            // The rows after the last value are not written
+            builder.sparseColumn(object, "y").addBoolean(true);
+            builder.commitRows(3);
+
+            try (EscfBatch batch = builder.build()) {
+                assertEquals(3, batch.docCount());
+                assertEquals(asMap("{\"o\":{\"y\":true}}"), reconstruct(batch, 0));
+                assertEquals(asMap("{\"o\":{\"x\":2}}"), reconstruct(batch, 1));
+                assertEquals(asMap("{}"), reconstruct(batch, 2));
+            }
+        }
+    }
+
     public void testColumnAddedAfterRowsWereCommittedIsAbsentInThem() throws IOException {
         try (EscfColumnBatchBuilder builder = newBuilder()) {
             builder.column("a").addLong(1L);

@@ -124,9 +124,11 @@ import static org.hamcrest.CoreMatchers.is;
 import static org.hamcrest.CoreMatchers.notNullValue;
 import static org.hamcrest.CoreMatchers.sameInstance;
 import static org.hamcrest.Matchers.contains;
+import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.emptyArray;
 import static org.hamcrest.Matchers.greaterThan;
+import static org.hamcrest.Matchers.nullValue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doThrow;
@@ -551,6 +553,64 @@ public class BulkOperationTests extends ESTestCase {
         BatchResult result = runBatchBulk(scenario, clusterState);
         assertThat(scenario.toString(), result.batchShards(), equalTo(dispatchedShards(scenario)));
         assertExpectedBatchItems(scenario, result.response());
+    }
+
+    /**
+     * A bulk that holds a pre-built batch carries on when the {@code indices.batch_indexing} setting has been turned off since its
+     * producer built the batch: the batch is scattered and sent to the shards as it would be with the setting on, and released.
+     */
+    public void testPreBuiltBatchIsIndexedWhenSettingIsOff() throws IOException {
+        assumeTrue("batch indexing requires the batch_indexing feature flag", BatchIndexingEnabled.FEATURE_FLAG.isEnabled());
+        BatchScenario scenario = batchScenario(true, indexName, ShardOutcome.ACCEPT, ShardOutcome.ACCEPT);
+        BatchResult result = runBatchBulk(scenario, clusterState, batchIndexingSetting(false));
+        assertThat(scenario.toString(), result.failure(), nullValue());
+        assertThat(scenario.toString(), result.batchShards(), equalTo(dispatchedShards(scenario)));
+        assertExpectedBatchItems(scenario, result.response());
+    }
+
+    /**
+     * The setting is still what decides whether the items of a bulk without a pre-built batch are converted into batches, so with
+     * it turned off they are sent to the shards as they are.
+     */
+    public void testXContentBulkIsNotBatchedWhenSettingIsOff() throws IOException {
+        assumeTrue("batch indexing requires the batch_indexing feature flag", BatchIndexingEnabled.FEATURE_FLAG.isEnabled());
+        BatchScenario scenario = batchScenario(false, indexName, ShardOutcome.ACCEPT, ShardOutcome.ACCEPT);
+        BulkRequest bulkRequest = xContentBatchRequest(scenario);
+        NodeClient client = getNodeClient((request, listener) -> {
+            assertNull("the bulk is not batch-indexed", request.getBulkShardBatch());
+            acceptAllShardWrites().accept(request, listener);
+        });
+
+        BulkResponse response = safeAwait(
+            l -> newBatchBulkOperation(clusterState, client, bulkRequest, batchIndexingSetting(false), l).run()
+        );
+
+        assertThat(response.getItems().length, equalTo(scenario.docCount()));
+        assertFalse(response.hasFailures());
+    }
+
+    /**
+     * A node that is too old to receive a batch is what still fails a bulk that holds a pre-built batch, as the batch cannot be sent
+     * to it. The bulk keeps the batch, for the caller to release.
+     */
+    public void testPreBuiltBatchIsRejectedWhenANodeCannotReceiveBatches() throws IOException {
+        assumeTrue("batch indexing requires the batch_indexing feature flag", BatchIndexingEnabled.FEATURE_FLAG.isEnabled());
+        BatchScenario scenario = batchScenario(true, indexName, ShardOutcome.ACCEPT, ShardOutcome.ACCEPT);
+        BulkRequest bulkRequest = providedBatchRequest(scenario);
+        TransportVersion tooOld = TransportVersionUtils.getPreviousVersion(BulkShardRequest.BULK_SHARD_ESCF_BATCH);
+        ClusterState mixedVersionState = ClusterState.builder(clusterState).putCompatibilityVersions("old-node", tooOld, Map.of()).build();
+        NodeClient client = getNodeClient((request, listener) -> fail("the bulk should not be dispatched"));
+        try {
+            var e = expectThrows(
+                IllegalStateException.class,
+                () -> newBatchBulkOperation(mixedVersionState, client, bulkRequest, batchIndexingSetting(true), ActionListener.noop())
+            );
+            assertThat(e.getMessage(), containsString("too old to receive them"));
+            assertTrue("the bulk still holds the batch", bulkRequest.hasPreBuiltBatches());
+        } finally {
+            bulkRequest.releasePreBuiltBatches();
+        }
+        assertThat(recycler.activePageCount(), equalTo(0));
     }
 
     /** A failed shard request releases its batch, and its items fail. */
@@ -1612,6 +1672,12 @@ public class BulkOperationTests extends ESTestCase {
      * coordinating bytes, short-circuited batches count too, and the count is back to 0 once the bulk completes.
      */
     private BatchResult runBatchBulk(BatchScenario scenario, ClusterState state) throws IOException {
+        return runBatchBulk(scenario, state, batchIndexingSetting(true));
+    }
+
+    /** As {@link #runBatchBulk(BatchScenario, ClusterState)}, with the {@code indices.batch_indexing} setting as given. */
+    private BatchResult runBatchBulk(BatchScenario scenario, ClusterState state, BatchIndexingEnabled batchIndexingEnabled)
+        throws IOException {
         BulkRequest bulkRequest = scenario.providedBatch() ? providedBatchRequest(scenario) : xContentBatchRequest(scenario);
         Map<ShardId, Exception> shortCircuited = new HashMap<>();
         scenario.outcomes().forEach((shardId, outcome) -> {
@@ -1640,7 +1706,7 @@ public class BulkOperationTests extends ESTestCase {
         AtomicReference<BulkResponse> response = new AtomicReference<>();
         AtomicReference<Exception> failure = new AtomicReference<>();
         CountDownLatch completed = new CountDownLatch(1);
-        newBatchBulkOperation(state, client, bulkRequest, ActionListener.runAfter(ActionListener.wrap(r -> {
+        newBatchBulkOperation(state, client, bulkRequest, batchIndexingEnabled, ActionListener.runAfter(ActionListener.wrap(r -> {
             completions.incrementAndGet();
             response.set(r);
         }, e -> {
@@ -1768,6 +1834,7 @@ public class BulkOperationTests extends ESTestCase {
         ClusterState state,
         NodeClient client,
         BulkRequest request,
+        BatchIndexingEnabled batchIndexingEnabled,
         ActionListener<BulkResponse> listener
     ) {
         ClusterState batchCapableState = ClusterState.builder(state)
@@ -1783,10 +1850,15 @@ public class BulkOperationTests extends ESTestCase {
             new FailureStoreDocumentConverter(),
             DataStreamFailureStoreSettings.create(ClusterSettings.createBuiltInClusterSettings()),
             true,
-            new BatchIndexingEnabled(
-                ClusterSettings.createBuiltInClusterSettings(
-                    Settings.builder().put(BatchIndexingEnabled.BATCH_INDEXING.getKey(), true).build()
-                )
+            batchIndexingEnabled
+        );
+    }
+
+    /** The {@code indices.batch_indexing} cluster setting, turned on or off. */
+    private static BatchIndexingEnabled batchIndexingSetting(boolean enabled) {
+        return new BatchIndexingEnabled(
+            ClusterSettings.createBuiltInClusterSettings(
+                Settings.builder().put(BatchIndexingEnabled.BATCH_INDEXING.getKey(), enabled).build()
             )
         );
     }

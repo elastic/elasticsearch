@@ -15,6 +15,7 @@ import org.elasticsearch.action.ActionType;
 import org.elasticsearch.action.search.OpenPointInTimeRequest;
 import org.elasticsearch.action.search.OpenPointInTimeResponse;
 import org.elasticsearch.action.search.RenewPointInTimeRequest;
+import org.elasticsearch.action.search.RenewPointInTimeResponse;
 import org.elasticsearch.action.search.SearchContextId;
 import org.elasticsearch.action.search.SearchContextIdForNode;
 import org.elasticsearch.action.search.SearchResponse;
@@ -38,6 +39,7 @@ import org.elasticsearch.search.internal.ShardSearchContextId;
 import org.elasticsearch.tasks.CancellableTask;
 import org.elasticsearch.tasks.Task;
 import org.elasticsearch.tasks.TaskCancelHelper;
+import org.elasticsearch.tasks.TaskCancelledException;
 import org.elasticsearch.tasks.TaskId;
 import org.elasticsearch.tasks.TaskManager;
 import org.elasticsearch.test.ESTestCase;
@@ -149,8 +151,7 @@ public class QuerySnapshotTests extends ESTestCase {
     }
 
     /**
-     * An open snapshot is renewed every quarter of its keep-alive with the same keep-alive, until it's closed, its task is
-     * cancelled, or its task ends.
+     * An open snapshot is renewed every quarter of its keep-alive with the same keep-alive, until it's closed or its task ends.
      */
     public void testRenewedUntilClosed() {
         DeterministicTaskQueue tasks = new DeterministicTaskQueue();
@@ -195,11 +196,8 @@ public class QuerySnapshotTests extends ESTestCase {
             assertThat(renewal.getParentTask(), equalTo(new TaskId("node", task.getId())));
         }
 
-        int end = between(0, 2);
-        if (end == 0) {
+        if (randomBoolean()) {
             QuerySnapshots.close(client, snapshot);
-        } else if (end == 1) {
-            TaskCancelHelper.cancel(task, "test");
         } else {
             // a query that ends without closing its snapshot
             taskManager.unregister(task);
@@ -207,6 +205,51 @@ public class QuerySnapshotTests extends ESTestCase {
         tasks.runAllTasksInTimeOrder();
         assertThat(closes.get(), equalTo(1));
         assertThat("no renewal once closed", renewals.size(), equalTo(3));
+    }
+
+    /**
+     * A cancelled query keeps its snapshot, because its executions may still read the readers, and closes it once it ends.
+     * The renewals stop, so the readers of a cancelled query that never ends expire.
+     */
+    public void testCancelledQueryKeepsItsSnapshot() {
+        DeterministicTaskQueue tasks = new DeterministicTaskQueue();
+        PointInTimeClient client = new PointInTimeClient(tasks, () -> {});
+        TaskManager taskManager = new TaskManager(Settings.EMPTY, tasks.getThreadPool(), Set.of());
+        CancellableTask task = (CancellableTask) taskManager.register("test", "test", new QueryRequest());
+        OpenPointInTimeRequest request = new OpenPointInTimeRequest("idx").keepAlive(TimeValue.timeValueSeconds(60));
+        PlainActionFuture<QuerySnapshot> opened = new PlainActionFuture<>();
+        QuerySnapshots.open(client, new NamedWriteableRegistry(List.of()), taskManager, "node", task, request, opened);
+        QuerySnapshot snapshot = opened.actionGet();
+
+        long start = tasks.getCurrentTimeMillis();
+        tasks.runTasksUpToTimeInOrder(start + 15_000);
+        assertThat(client.renewals.get(), equalTo(1));
+        TaskCancelHelper.cancel(task, "test");
+        tasks.runAllTasksInTimeOrder();
+        assertFalse("the query closes its snapshot", snapshot.isClosed());
+        assertThat(client.closes.get(), equalTo(0));
+        assertThat("no renewal once cancelled", client.renewals.get(), equalTo(1));
+
+        QuerySnapshots.close(client, snapshot);
+        assertThat(client.closes.get(), equalTo(1));
+    }
+
+    /**
+     * A snapshot that opens once its query was cancelled is closed at once: the query never gets it.
+     */
+    public void testOpenedAfterTheCancelIsClosed() {
+        DeterministicTaskQueue tasks = new DeterministicTaskQueue();
+        TaskManager taskManager = new TaskManager(Settings.EMPTY, tasks.getThreadPool(), Set.of());
+        CancellableTask task = (CancellableTask) taskManager.register("test", "test", new QueryRequest());
+        PointInTimeClient client = new PointInTimeClient(tasks, () -> TaskCancelHelper.cancel(task, "test"));
+        OpenPointInTimeRequest request = new OpenPointInTimeRequest("idx").keepAlive(TimeValue.timeValueSeconds(60));
+        PlainActionFuture<QuerySnapshot> opened = new PlainActionFuture<>();
+        QuerySnapshots.open(client, new NamedWriteableRegistry(List.of()), taskManager, "node", task, request, opened);
+
+        expectThrows(TaskCancelledException.class, opened::actionGet);
+        assertThat(client.closes.get(), equalTo(1));
+        tasks.runAllTasksInTimeOrder();
+        assertThat("never renewed", client.renewals.get(), equalTo(0));
     }
 
     /**
@@ -254,6 +297,41 @@ public class QuerySnapshotTests extends ESTestCase {
         @Override
         public Task createTask(long id, String type, String action, TaskId parentTaskId, Map<String, String> headers) {
             return new CancellableTask(id, type, action, "a test query", parentTaskId, headers);
+        }
+    }
+
+    /**
+     * Opens a point in time on no shards, and counts the renewals and closes it gets. Every renewal succeeds.
+     */
+    private static final class PointInTimeClient extends NoOpClient {
+        private static final BytesReference PIT = SearchContextId.encode(List.of(), Map.of(), TransportVersion.current(), List.of());
+
+        private final Runnable beforeOpenAnswers;
+        private final AtomicInteger renewals = new AtomicInteger();
+        private final AtomicInteger closes = new AtomicInteger();
+
+        PointInTimeClient(DeterministicTaskQueue tasks, Runnable beforeOpenAnswers) {
+            super(tasks.getThreadPool());
+            this.beforeOpenAnswers = beforeOpenAnswers;
+        }
+
+        @Override
+        @SuppressWarnings("unchecked")
+        protected <Request extends ActionRequest, Response extends ActionResponse> void doExecute(
+            ActionType<Response> action,
+            Request request,
+            ActionListener<Response> listener
+        ) {
+            if (action == TransportOpenPointInTimeAction.TYPE) {
+                beforeOpenAnswers.run();
+                listener.onResponse((Response) new OpenPointInTimeResponse(PIT, 0, 0, 0, 0, SearchResponse.Clusters.EMPTY));
+            } else if (action == TransportRenewPointInTimeAction.TYPE) {
+                renewals.incrementAndGet();
+                listener.onResponse((Response) new RenewPointInTimeResponse(0, 0));
+            } else {
+                assertThat(action, equalTo(TransportClosePointInTimeAction.TYPE));
+                closes.incrementAndGet();
+            }
         }
     }
 

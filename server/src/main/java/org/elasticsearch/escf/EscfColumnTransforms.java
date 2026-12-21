@@ -127,9 +127,10 @@ public final class EscfColumnTransforms {
      * Returns a cursor that stringifies every present value to its UTF-8 keyword form. Nested and
      * flat arrays are flattened to one tuple per leaf element (same doc-id repeated); absent rows
      * and empty arrays emit nothing. JSON null emits a tuple with {@code value()==null}.
-     * Numbers render as {@code Long.toString} / {@code Double.toString}, except that a value in a dense DOUBLE
-     * column that was stored with its spelling yields that spelling (see {@link EscfColumnData#lexicalForms()}).
-     * BINARY and KEY_VALUE throw.
+     * Numbers render as {@code Long.toString} / {@code Double.toString}, except that a floating-point value that was
+     * stored with its spelling yields that spelling, whether a dense DOUBLE column keeps it (see
+     * {@link EscfColumnData#lexicalForms()}) or the value itself does ({@link SourceValueType#DOUBLE_TEXT}, which this
+     * cursor reports as {@code DOUBLE}). BINARY and KEY_VALUE throw.
      *
      * @param column the source ESCF column
      * @param retainValues {@code false} when each value is consumed before the next {@link
@@ -254,12 +255,13 @@ public final class EscfColumnTransforms {
                         currentValue = new BytesRef(Long.toString(currentLong));
                         return doc;
                     }
-                    case SourceValueType.DOUBLE -> {
+                    case SourceValueType.DOUBLE, SourceValueType.DOUBLE_TEXT -> {
+                        // A DOUBLE_TEXT row is a double that a union row stores with its spelling: report the double
+                        valueType = SourceValueType.DOUBLE;
                         currentDouble = column.getDoubleValue(doc);
                         // A dense DOUBLE column renders the double, or returns its stored spelling when it has
-                        // one.
-                        // TODO: a union row has no spelling and renders canonically.
-                        currentValue = column.kind() == EscfColumnKind.DOUBLE
+                        // one; a union row returns the spelling of a DOUBLE_TEXT row.
+                        currentValue = column.kind() == EscfColumnKind.DOUBLE || t == SourceValueType.DOUBLE_TEXT
                             ? utf8(column.getStringValue(doc))
                             : new BytesRef(Double.toString(currentDouble));
                         return doc;
@@ -327,10 +329,12 @@ public final class EscfColumnTransforms {
                         currentValue = new BytesRef(Float.toString(cur.floatValue()));
                         return true;
                     }
-                    case SourceValueType.DOUBLE -> {
+                    case SourceValueType.DOUBLE, SourceValueType.DOUBLE_TEXT -> {
+                        // A DOUBLE_TEXT element is a double stored with its spelling: report the double
+                        valueType = SourceValueType.DOUBLE;
                         currentDouble = cur.doubleValue();
-                        // The element's stored spelling when it has one (a columnar array's DOUBLE child), else its
-                        // canonical rendering.
+                        // The element's stored spelling when it has one (a columnar array's DOUBLE child, or a DOUBLE_TEXT
+                        // element), else its canonical rendering.
                         currentValue = utf8(cur.textValue());
                         return true;
                     }

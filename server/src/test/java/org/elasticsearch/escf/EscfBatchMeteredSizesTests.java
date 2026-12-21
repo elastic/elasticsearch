@@ -139,6 +139,19 @@ public class EscfBatchMeteredSizesTests extends ESTestCase {
         assertKnownSize("{\"a\":[[1,2],[\"x\"]]}", 16 + 1);
         assertKnownSize("{\"a\":[{\"x\":1},{\"y\":\"two\"}]}", 8 + 3);
         assertKnownSize("{\"o\":{\"k\":7,\"s\":\"ab\",\"i\":{\"z\":2.5}}}", 8 + 2 + 8);
+        // A floating-point value stored with its spelling is a number like any other, wherever it sits.
+        assertKnownSize("{\"d\":1.50}", 8);
+        assertKnownSize("{\"a\":[1.50,2e3]}", 16);
+        assertKnownSize("{\"a\":[1,\"two\",3.50,true,null]}", 8 + 3 + 8 + 1);
+        assertKnownSize("{\"a\":[{\"x\":1.50},{\"y\":[2.50]}]}", 8 + 8);
+    }
+
+    /** A column that mixes kinds is a union, whose rows are charged by their own type: a spelled double as a number. */
+    public void testUnionRowWithSpelledDouble() throws IOException {
+        final List<BytesReference> sources = List.of(new BytesArray("{\"u\":\"text\"}"), new BytesArray("{\"u\":1.50}"));
+        try (EscfBatch batch = EscfEncoder.encode(sources, XContentType.JSON)) {
+            assertSizesMatchSequential(batch, sources, XContentType.JSON, model(Set.of(), 0, 0, 8, 1));
+        }
     }
 
     /** The root field is the first dot-separated segment, whichever way the document spells it, and matches whole names only. */

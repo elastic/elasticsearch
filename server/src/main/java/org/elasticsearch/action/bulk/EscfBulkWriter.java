@@ -299,7 +299,7 @@ public final class EscfBulkWriter implements Releasable {
          */
         private synchronized boolean append(Rows rows, boolean newBulk) throws IOException {
             assert closed == false : "rows added to a closed producer";
-            if (failure != null) {
+            if (abandoned()) {
                 drop();
                 return false;
             }
@@ -421,6 +421,8 @@ public final class EscfBulkWriter implements Releasable {
     private boolean done;
 
     private volatile Exception failure;
+    // set by stop(): the rows not sent are dropped as for a failure, but the writer finishes without one
+    private volatile boolean stopped;
 
     EscfBulkWriter(
         EscfBulkService service,
@@ -479,7 +481,7 @@ public final class EscfBulkWriter implements Releasable {
      * See {@link Producer#hasCapacity()}.
      */
     synchronized boolean hasCapacity() {
-        if (failure != null) {
+        if (abandoned()) {
             return true;
         }
         // otherwise a bulk of this writer settles first
@@ -573,7 +575,7 @@ public final class EscfBulkWriter implements Releasable {
     private void handOver(Chunk chunk) {
         boolean dropped;
         synchronized (this) {
-            dropped = failure != null;
+            dropped = abandoned();
             if (dropped == false) {
                 chunks.add(chunk);
                 if (chunk.tripped) {
@@ -605,7 +607,7 @@ public final class EscfBulkWriter implements Releasable {
             Chunk chunk;
             synchronized (this) {
                 int slots = nodeBelowLimit() ? policy.maxBulksInFlight() : 1;
-                if (chunks.isEmpty() || failure != null || bulksInFlight >= slots) {
+                if (chunks.isEmpty() || abandoned() || bulksInFlight >= slots) {
                     return;
                 }
                 chunk = chunks.poll();
@@ -721,7 +723,7 @@ public final class EscfBulkWriter implements Releasable {
     private void takeBack() {
         List<Producer> holding;
         synchronized (this) {
-            if (failure != null) {
+            if (abandoned()) {
                 return;
             }
             holding = new ArrayList<>(producers);
@@ -757,14 +759,38 @@ public final class EscfBulkWriter implements Releasable {
      * called under a producer's monitor.
      */
     private void fail(Exception e) {
+        abandon(e);
+    }
+
+    /**
+     * Drops the rows not sent yet and takes no more, for a task that was asked to stop and return what it has. Unlike
+     * {@link #close}, this is not a failure: the bulks already sent still index their rows, and {@link #finish} completes
+     * normally once they settle. Does nothing once the writer is done or has failed.
+     */
+    public void stop() {
+        abandon(null);
+    }
+
+    private boolean abandoned() {
+        return failure != null || stopped;
+    }
+
+    /**
+     * Drops every batch not sent, with the failure {@code e} or, if that is {@code null}, without one.
+     */
+    private void abandon(@Nullable Exception e) {
         long dropped = 0;
         List<Releasable> pressure = new ArrayList<>();
         List<Producer> holding;
         synchronized (this) {
-            if (done || failure != null) {
+            if (done || failure != null || (e == null && stopped)) {
                 return;
             }
-            failure = e;
+            if (e == null) {
+                stopped = true;
+            } else {
+                failure = e;
+            }
             for (Chunk chunk : chunks) {
                 dropped += chunk.bytes();
                 pressure.add(chunk.releasePressure());

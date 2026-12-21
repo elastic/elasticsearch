@@ -39,7 +39,7 @@ import java.util.List;
 public final class EscfColumnBatchBuilder implements Releasable {
 
     /** Parent index of top-level fields. */
-    private static final int ROOT = 0;
+    static final int ROOT = 0;
 
     private final Recycler<BytesRef> recycler;
     private final boolean booleanArrayColumns;
@@ -77,8 +77,35 @@ public final class EscfColumnBatchBuilder implements Releasable {
      * builder.
      */
     public EscfColumnBuilder column(String name) {
+        return leafBuilder(ROOT, name, true);
+    }
+
+    /** Returns the index of the object {@code name} under {@code parent}, adding it if it is new. */
+    int object(int parent, String name) {
+        return schema.appendNonLeaf(name, parent);
+    }
+
+    /**
+     * As {@link #column(String)}, for a leaf under the object {@code parent}, which is {@link #ROOT} or what
+     * {@link #object(int, String)} returned, that only some rows of the run have a value for, such as a field of an object whose
+     * fields change from one row to the next. The caller makes the rows before a value absent itself, and does not have to write
+     * the rows after the last value: {@link #commitRows(int)} makes those absent.
+     */
+    EscfColumnBuilder sparseColumn(int parent, String name) {
+        return leafBuilder(parent, name, false);
+    }
+
+    /**
+     * Returns the columns for the top-level field {@code name} whose values are objects, see {@link EscfObjectColumns}. Nothing
+     * is added until a field of an object is written.
+     */
+    public EscfObjectColumns objectColumns(String name) {
+        return new EscfObjectColumns(this, name);
+    }
+
+    private EscfColumnBuilder leafBuilder(int parent, String name, boolean everyRow) {
         assert built == false : "column written after the batch was built";
-        final int leaf = schema.appendLeaf(name, ROOT);
+        final int leaf = schema.appendLeaf(name, parent);
         while (columns.size() <= leaf) {
             EscfColumnBuilder column = new EscfColumnBuilder(
                 EscfColumnBuilder.CollisionPolicy.MERGE_PRESERVE_ABSENTS,
@@ -88,16 +115,18 @@ public final class EscfColumnBatchBuilder implements Releasable {
             column.addAbsents(docCount);
             columns.add(column);
         }
-        written.set(leaf);
+        if (everyRow) {
+            written.set(leaf);
+        }
         return columns.get(leaf);
     }
 
     /**
-     * Commits {@code rows} rows written through the builders that {@link #column(String)} returned, and returns the zero-based
-     * index of the first of them.
+     * Commits {@code rows} rows written through the builders that {@link #column} returned and through {@link #objectColumns},
+     * and returns the zero-based index of the first of them.
      *
-     * @throws IllegalStateException if a column was given more than {@code rows} values. Fewer is as much of a mistake, as the
-     *     values after the row that was skipped are then one row early, but it is only asserted on.
+     * @throws IllegalStateException if a column was given more than {@code rows} values. Fewer is as much of a mistake for a
+     *     {@link #column}, as the values after the row that was skipped are then one row early, but it is only asserted on.
      */
     public int commitRows(int rows) {
         assert rows > 0 : "no rows to commit";

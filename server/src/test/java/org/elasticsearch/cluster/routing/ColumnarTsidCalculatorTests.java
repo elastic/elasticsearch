@@ -11,6 +11,7 @@ package org.elasticsearch.cluster.routing;
 
 import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
+import org.elasticsearch.common.bytes.BytesArray;
 import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.core.Nullable;
@@ -219,6 +220,15 @@ public class ColumnarTsidCalculatorTests extends ESTestCase {
                 sources.add(BytesReference.bytes(b));
             }
         }
+        assertParityForBothLayouts(sources, "dim.*");
+    }
+
+    /** Floating-point dimension values that are not spelled canonically hash as their double, as scalars and as array elements. */
+    public void testSpelledFloatingPointDimensions() throws IOException {
+        List<BytesReference> sources = List.of(
+            new BytesArray("{\"dim.ratio\":3.140,\"dim.dbls\":[0.50,1e1,-1.5],\"dim.host\":\"n0\"}"),
+            new BytesArray("{\"dim.ratio\":3.14,\"dim.dbls\":[0.5,10.0,-1.50],\"dim.host\":\"n1\"}")
+        );
         assertParityForBothLayouts(sources, "dim.*");
     }
 

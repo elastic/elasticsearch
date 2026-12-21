@@ -5375,6 +5375,13 @@ public class EsqlCapabilities {
         OPTIONAL_FIELDS_FIX_STATS_GROUPING_ALIAS_OF_UNMAPPED_FIELD,
 
         /**
+         * An {@code INLINE STATS} grouping with the name of a column that its definition reads, as in
+         * {@code INLINE STATS ... BY x = LENGTH(x)}, reads that column in the whole command. The grouping was resolved a second time
+         * against its own output, which failed when the grouping has another type than the column.
+         */
+        INLINE_STATS_FIX_GROUPING_NAMED_LIKE_A_COLUMN_IT_READS,
+
+        /**
          * The ES|QL "Any" controls: the {@code param_any_value} query setting, and the query parameters holding its value, which stand
          * for "no filter on this".
          */

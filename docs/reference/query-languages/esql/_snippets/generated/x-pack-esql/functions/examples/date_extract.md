@@ -16,10 +16,48 @@ Find all events that occurred outside of business hours (before 9 AM or after 5P
 ```esql
 FROM sample_data
 | WHERE DATE_EXTRACT("hour_of_day", @timestamp) < 9
-    AND DATE_EXTRACT("hour_of_day", @timestamp) >= 17
+    OR DATE_EXTRACT("hour_of_day", @timestamp) >= 17
 ```
 
 | @timestamp:date | client_ip:ip | event_duration:long | message:keyword |
 | --- | --- | --- | --- |
+
+Count events by hour of the day:
+
+```esql
+FROM sample_data
+| STATS events = COUNT(*) BY hour = DATE_EXTRACT("hour_of_day", @timestamp)
+| SORT hour
+```
+
+| events:long | hour:long |
+| --- | --- |
+| 2 | 12 |
+| 5 | 13 |
+
+Count hires per year:
+
+```esql
+FROM employees
+| STATS hires = COUNT(*) BY year = DATE_EXTRACT("year", hire_date)
+| SORT year
+```
+
+| hires:long | year:long |
+| --- | --- |
+| 11 | 1985 |
+| 11 | 1986 |
+| 15 | 1987 |
+| 9 | 1988 |
+| 13 | 1989 |
+| 12 | 1990 |
+| 6 | 1991 |
+| 8 | 1992 |
+| 3 | 1993 |
+| 4 | 1994 |
+| 5 | 1995 |
+| 1 | 1996 |
+| 1 | 1997 |
+| 1 | 1999 |
 
 

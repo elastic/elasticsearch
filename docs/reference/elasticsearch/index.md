@@ -87,7 +87,7 @@ Search, query, and analyze your data with {{es}}.
 
 Work with {{es}} from your code and extend it with plugins.
 
-- [{{es}} API reference]({{es-apis}}) and [{{es-serverless}} API reference]({{es-serverless-apis}})
+- [{{es}} API reference](https://www.elastic.co/docs/api/elasticsearch) and [{{es-serverless}} API reference](https://www.elastic.co/docs/api/elasticsearch-serverless)
 - [{{es}} clients](docs-content://reference/elasticsearch-clients/index.md)
 - [](/reference/scripting-languages/painless/painless.md)
 - [](/reference/elasticsearch-plugins/index.md)

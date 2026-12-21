@@ -12,7 +12,7 @@ navigation_title: REST APIs
 
 Elasticsearch exposes REST APIs that are used by the UI components and can be called directly to configure and access Elasticsearch features.
 
-For API reference information, go to [{{es}} API]({{es-apis}}) and [{{es-serverless}} API]({{es-serverless-apis}}).
+For API reference information, go to [{{es}} API](https://www.elastic.co/docs/api/elasticsearch) and [{{es-serverless}} API](https://www.elastic.co/docs/api/elasticsearch-serverless).
 
 This section includes:
 

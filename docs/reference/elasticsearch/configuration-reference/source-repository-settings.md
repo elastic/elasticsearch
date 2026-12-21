@@ -6,7 +6,7 @@ applies_to:
 
 # Source-only repository settings [repository-source-settings]
 
-You can use a `source` repository to take [source-only snapshots](docs-content://deploy-manage/tools/snapshot-and-restore/source-only-repository.md) that delegate storage to another registered repository type. This page lists settings that apply to the `source` repository type when you create or update it via the [Create or update a snapshot repository](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-snapshot-create-repository) API.
+You can use a `source` repository to take [source-only snapshots](docs-content://deploy-manage/tools/snapshot-and-restore/source-only-repository.md) that delegate storage to another registered repository type. This page lists settings that apply to the `source` repository type when you create or update it via the [Create or update a snapshot repository](https://www.elastic.co/docs/api/elasticsearch/operation/operation-snapshot-create-repository) API.
 
 ## Repository settings [repository-source-repository-settings]
 
@@ -38,7 +38,7 @@ The following settings are supported:
 :   (Optional, Boolean) If `true`, metadata files, such as index mappings and settings, are compressed in snapshots. Data files are not compressed. Defaults to `true`.
 
 `delegate_type`
-:   (Optional, string) Delegated repository type. For valid values, see the [`type` parameter](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-snapshot-create-repository#put-snapshot-repo-api-request-type). This must be set when you create a `source` repository.
+:   (Optional, string) Delegated repository type. For valid values, see the [`type` parameter](https://www.elastic.co/docs/api/elasticsearch/operation/operation-snapshot-create-repository#put-snapshot-repo-api-request-type). This must be set when you create a `source` repository.
 
     `source` repositories can use `settings` properties for their delegated repository type.
 

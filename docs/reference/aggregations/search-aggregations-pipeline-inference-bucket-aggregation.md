@@ -12,7 +12,7 @@ applies_to:
 
 A parent pipeline aggregation which loads a pre-trained model and performs {{infer}} on the collated result fields from the parent bucket aggregation.
 
-To use the {{infer}} bucket aggregation, you need to have the same security privileges that are required for using the [get trained models API](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-ml-get-trained-models).
+To use the {{infer}} bucket aggregation, you need to have the same security privileges that are required for using the [get trained models API](https://www.elastic.co/docs/api/elasticsearch/operation/operation-ml-get-trained-models).
 
 This aggregation supports regression and classification models. In {{stack}}, you can use compatible models covered by the Basic license. Other compatible models are available with a Platinum or Enterprise license.
 

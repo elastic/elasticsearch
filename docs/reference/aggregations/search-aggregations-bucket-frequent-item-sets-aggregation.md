@@ -16,7 +16,7 @@ In the versioned {{stack}}, this aggregation is available with a Platinum or Ent
 
 The aggregation reports closed item sets. A frequent item set is called closed if no superset exists with the same ratio of documents (also known as its [support value](#frequent-item-sets-minimum-support)). For example, we have the two following candidates for a frequent item set, which have the same support value: 1. `apple, orange, banana` 2. `apple, orange, banana, tomato`. Only the second item set (`apple, orange, banana, tomato`) is returned, and the first set – which is a subset of the second one – is skipped. Both item sets might be returned if their support values are different.
 
-The runtime of the aggregation depends on the data and the provided parameters. It might take a significant time for the aggregation to complete. For this reason, it is recommended to use [async search](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-async-search-submit) to run your requests asynchronously.
+The runtime of the aggregation depends on the data and the provided parameters. It might take a significant time for the aggregation to complete. For this reason, it is recommended to use [async search](https://www.elastic.co/docs/api/elasticsearch/operation/operation-async-search-submit) to run your requests asynchronously.
 
 ## Syntax [_syntax_2]
 
@@ -85,7 +85,7 @@ The following examples use the {{kib}} eCommerce sample data set.
 
 In the first example, the goal is to find out based on transaction data (1.) from what product categories the customers purchase products frequently together and (2.) from which cities they make those purchases. We want to exclude results where location information is not available (where the city name is `other`). Finally, we are interested in sets with three or more items, and want to see the first three frequent item sets with the highest support.
 
-Note that we use the [async search](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-async-search-submit) endpoint in this first example.
+Note that we use the [async search](https://www.elastic.co/docs/api/elasticsearch/operation/operation-async-search-submit) endpoint in this first example.
 
 ```console
 POST /kibana_sample_data_ecommerce/_async_search

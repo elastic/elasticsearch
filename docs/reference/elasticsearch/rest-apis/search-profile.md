@@ -20,7 +20,7 @@ Note that the Profile API, [amongst other things](search-profile.md#profile-limi
 The output from the Profile API is **very** verbose, especially for complicated requests executed across many shards. Pretty-printing the response is recommended to help understand the output.
 
 ::::{admonition} New API reference
-For the most up-to-date API details, refer to [Search APIs](https://www.elastic.co/docs/api/doc/elasticsearch/group/endpoint-search).
+For the most up-to-date API details, refer to [Search APIs](https://www.elastic.co/docs/api/elasticsearch/group/endpoint-search).
 ::::
 
 Any `_search` request can be profiled by adding a top-level `profile` parameter:

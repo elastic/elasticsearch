@@ -51,7 +51,7 @@ PUT my-index-000001/_doc/2
 
 
 ::::{tip}
-The `coerce` setting value can be updated on existing fields using the [update mapping API](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-indices-put-mapping).
+The `coerce` setting value can be updated on existing fields using the [update mapping API](https://www.elastic.co/docs/api/elasticsearch/operation/operation-indices-put-mapping).
 ::::
 
 

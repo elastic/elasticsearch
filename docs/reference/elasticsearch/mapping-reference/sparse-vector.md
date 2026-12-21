@@ -235,7 +235,7 @@ GET my-index-000001/_search
 
 ## Updating `sparse_vector` fields
 
-When using the [Update API](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-update) with the `doc` parameter, `sparse_vector` fields behave like nested objects and are **merged** rather than replaced. This means:
+When using the [Update API](https://www.elastic.co/docs/api/elasticsearch/operation/operation-update) with the `doc` parameter, `sparse_vector` fields behave like nested objects and are **merged** rather than replaced. This means:
 
 - Existing tokens in the sparse vector are preserved
 - New tokens are added

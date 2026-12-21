@@ -101,7 +101,7 @@ A *k-nearest neighbor* (kNN) search finds the *k* nearest vectors to a query vec
 
 Dense vector fields can be used to rank documents in [`script_score` queries](/reference/query-languages/query-dsl/query-dsl-script-score-query.md). This lets you perform a brute-force kNN search by scanning all documents and ranking them by similarity.
 
-In many cases, a brute-force kNN search is not efficient enough. For this reason, the `dense_vector` type supports indexing vectors into a specialized data structure to support fast kNN retrieval through the [`knn` option](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-search) in the search API
+In many cases, a brute-force kNN search is not efficient enough. For this reason, the `dense_vector` type supports indexing vectors into a specialized data structure to support fast kNN retrieval through the [`knn` option](https://www.elastic.co/docs/api/elasticsearch/operation/operation-search) in the search API
 
 Unmapped array fields of float elements with size between 128 and 4096 are dynamically mapped as `dense_vector` with a default similarity of `cosine`. You can override the default similarity by explicitly mapping the field as `dense_vector` with the desired similarity.
 
@@ -515,7 +515,7 @@ $$$dense-vector-element-type$$$
     {applies_to}`serverless: ga` {applies_to}`stack: ga 9.7` For indices created in 9.7 or later, `dims` can only be inferred from a vector provided as an array of numbers.
 
 `index`
-:   (Optional, Boolean) If `true`, you can search this field using the [knn query](/reference/query-languages/query-dsl/query-dsl-knn-query.md) or [knn in _search](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-search) . Defaults to `true`.
+:   (Optional, Boolean) If `true`, you can search this field using the [knn query](/reference/query-languages/query-dsl/query-dsl-knn-query.md) or [knn in _search](https://www.elastic.co/docs/api/elasticsearch/operation/operation-search) . Defaults to `true`.
 
 $$$dense-vector-similarity$$$
 
@@ -837,7 +837,7 @@ It also inherits the behavior and [limitations](/reference/elasticsearch/columna
 
 ## Updatable field type [_updatable_field_type]
 
-To better accommodate scaling and performance needs, updating the `type` setting in `index_options` is possible with the [Update Mapping API](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-indices-put-mapping), according to the following graph (jumps allowed):
+To better accommodate scaling and performance needs, updating the `type` setting in `index_options` is possible with the [Update Mapping API](https://www.elastic.co/docs/api/elasticsearch/operation/operation-indices-put-mapping), according to the following graph (jumps allowed):
 
 ::::{applies-switch}
 :::{applies-item} stack: ga 9.1+

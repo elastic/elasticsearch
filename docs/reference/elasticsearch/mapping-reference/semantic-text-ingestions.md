@@ -131,10 +131,10 @@ Full document updates
 :   Full document updates re-run {{infer}} on all `semantic_text` fields, even if their values did not change. This ensures that embeddings remain consistent with the current document state but can increase ingestion costs.
 
 Partial updates using the Bulk API
-:   Partial updates submitted through the [Bulk API](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-bulk) reuse existing embeddings when you omit `semantic_text` fields. {{infer}} does not run for omitted fields, which can significantly reduce processing time and cost.
+:   Partial updates submitted through the [Bulk API](https://www.elastic.co/docs/api/elasticsearch/operation/operation-bulk) reuse existing embeddings when you omit `semantic_text` fields. {{infer}} does not run for omitted fields, which can significantly reduce processing time and cost.
 
 Partial updates using the Update API
-:   Partial updates submitted through the [Update API](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-update) re-run {{infer}} on all `semantic_text` fields, even when you omit them from the `doc` object. Embeddings are re-generated regardless of whether field values changed.
+:   Partial updates submitted through the [Update API](https://www.elastic.co/docs/api/elasticsearch/operation/operation-update) re-run {{infer}} on all `semantic_text` fields, even when you omit them from the `doc` object. Embeddings are re-generated regardless of whether field values changed.
 
 To preserve existing embeddings and avoid unnecessary {{infer}} costs:
 
@@ -146,5 +146,5 @@ To preserve existing embeddings and avoid unnecessary {{infer}} costs:
 For indices containing `semantic_text` fields, updates that use scripts have the
 following behavior:
 
-- ✅ **Supported:** [Update API](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-update)
-- ❌ **Not supported:** [Bulk API](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-bulk-1). Scripted updates will fail even if the script targets non-`semantic_text` fields.
+- ✅ **Supported:** [Update API](https://www.elastic.co/docs/api/elasticsearch/operation/operation-update)
+- ❌ **Not supported:** [Bulk API](https://www.elastic.co/docs/api/elasticsearch/operation/operation-bulk). Scripted updates will fail even if the script targets non-`semantic_text` fields.

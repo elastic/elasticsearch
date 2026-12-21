@@ -40,7 +40,7 @@ GET my-index-000001/_doc/1?routing=user1 <2>
 % TESTSETUP
 
 1. This document uses `user1` as its routing value, instead of its ID.
-2. The same `routing` value needs to be provided when [getting](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-get), [deleting](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-delete), or [updating](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-update) the document.
+2. The same `routing` value needs to be provided when [getting](https://www.elastic.co/docs/api/elasticsearch/operation/operation-get), [deleting](https://www.elastic.co/docs/api/elasticsearch/operation/operation-delete), or [updating](https://www.elastic.co/docs/api/elasticsearch/operation/operation-update) the document.
 
 
 The value of the `_routing` field is accessible in queries:
@@ -60,7 +60,7 @@ GET my-index-000001/_search
 
 
 ::::{note}
-Data streams do not support custom routing unless they were created with the [`allow_custom_routing`](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-indices-put-index-template) setting enabled in the template.
+Data streams do not support custom routing unless they were created with the [`allow_custom_routing`](https://www.elastic.co/docs/api/elasticsearch/operation/operation-indices-put-index-template) setting enabled in the template.
 ::::
 
 
@@ -85,7 +85,7 @@ GET my-index-000001/_search?routing=user1,user2 <1>
 
 ## Making a routing value required [_making_a_routing_value_required]
 
-When using custom routing, it is important to provide the routing value whenever [indexing](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-create), [getting](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-get), [deleting](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-delete), or [updating](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-update) a document.
+When using custom routing, it is important to provide the routing value whenever [indexing](https://www.elastic.co/docs/api/elasticsearch/operation/operation-create), [getting](https://www.elastic.co/docs/api/elasticsearch/operation/operation-get), [deleting](https://www.elastic.co/docs/api/elasticsearch/operation/operation-delete), or [updating](https://www.elastic.co/docs/api/elasticsearch/operation/operation-update) a document.
 
 Forgetting the routing value can lead to a document being indexed on more than one shard. As a safeguard, the `_routing` field can be configured to make a custom `routing` value required for all CRUD operations:
 

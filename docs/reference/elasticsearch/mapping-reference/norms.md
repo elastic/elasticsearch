@@ -32,5 +32,5 @@ PUT my-index-000001
 
 To turn off norms on a field that already has data, use one of these options:
 
-- Update the index template, then [roll over](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-indices-rollover) the data stream. Only new backing indices get the change; existing data keeps its norms.
+- Update the index template, then [roll over](https://www.elastic.co/docs/api/elasticsearch/operation/operation-indices-rollover) the data stream. Only new backing indices get the change; existing data keeps its norms.
 - [Reindex](docs-content://manage-data/data-store/data-streams/modify-data-stream.md#data-streams-use-reindex-to-change-mappings-settings) into a new index or data stream that has `norms` set to `false`.

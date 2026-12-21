@@ -5,7 +5,7 @@ navigation_title: Update cross-cluster API examples
 ---
 # Update cross-cluster API key API examples
 
-The [update cross-cluster API key API](https://www.elastic.co/docs/api/doc/elasticsearch/v9/operation/operation-security-update-cross-cluster-api-key) updates the attributes of an existing cross-cluster API key, which is used for API key based remote cluster access. This page shows you examples of using this API.
+The [update cross-cluster API key API](https://www.elastic.co/docs/api/elasticsearch/v9/operation/operation-security-update-cross-cluster-api-key) updates the attributes of an existing cross-cluster API key, which is used for API key based remote cluster access. This page shows you examples of using this API.
 
 ## Create a cross-cluster API key
 
@@ -44,7 +44,7 @@ A successful call returns a JSON structure that provides API key information. Fo
 
 ## Inspect the API key
 
-To retrieve key information about the API key, including the exact role descriptor, use the [Get API key API](https://www.elastic.co/docs/api/doc/elasticsearch/v9/operation/operation-security-get-api-key).
+To retrieve key information about the API key, including the exact role descriptor, use the [Get API key API](https://www.elastic.co/docs/api/elasticsearch/v9/operation/operation-security-get-api-key).
 
 ```console
 GET /_security/api_key?id=VuaCfGcBCdbkQm-e5aOx
@@ -143,7 +143,7 @@ A successful call returns a JSON structure indicating that the API key was updat
 }
 ```
 
-The API key's permissions after the update can be inspected again with the [Get API key API](https://www.elastic.co/docs/api/doc/elasticsearch/v9/operation/operation-security-get-api-key) and it will be:
+The API key's permissions after the update can be inspected again with the [Get API key API](https://www.elastic.co/docs/api/elasticsearch/v9/operation/operation-security-get-api-key) and it will be:
 
 ```js
 {

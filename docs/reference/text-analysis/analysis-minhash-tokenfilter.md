@@ -51,7 +51,7 @@ The filter reads all of its input before it outputs any tokens, and can keep up 
 Indices created before these limits were introduced keep working, but report a deprecation warning if their filter exceeds them.
 Index and component templates that define such a filter also report a deprecation warning, because creating an index from them fails.
 Lower the parameters before you reindex using such an index or create one from such a template.
-* For a filter defined inline in an [analyze API](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-indices-analyze) request: each parameter must not exceed `10000`, and `hash_count` × `bucket_count` × `hash_set_size` must not exceed [`index.analyze.max_token_count`](/reference/elasticsearch/index-settings/index-modules.md#dynamic-index-settings).
+* For a filter defined inline in an [analyze API](https://www.elastic.co/docs/api/elasticsearch/operation/operation-indices-analyze) request: each parameter must not exceed `10000`, and `hash_count` × `bucket_count` × `hash_set_size` must not exceed [`index.analyze.max_token_count`](/reference/elasticsearch/index-settings/index-modules.md#dynamic-index-settings).
 
 
 ## Tips for configuring the `min_hash` filter [analysis-minhash-tokenfilter-configuration-tips]
@@ -81,7 +81,7 @@ In practice, instead of random permutations, a number of hash functions are chos
 
 To customize the `min_hash` filter, duplicate it to create the basis for a new custom token filter. You can modify the filter using its configurable parameters.
 
-For example, the following [create index API](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-indices-create) request uses the following custom token filters to configure a new [custom analyzer](docs-content://manage-data/data-store/text-analysis/create-custom-analyzer.md):
+For example, the following [create index API](https://www.elastic.co/docs/api/elasticsearch/operation/operation-indices-create) request uses the following custom token filters to configure a new [custom analyzer](docs-content://manage-data/data-store/text-analysis/create-custom-analyzer.md):
 
 * `my_shingle_filter`, a custom [`shingle` filter](/reference/text-analysis/analysis-shingle-tokenfilter.md). `my_shingle_filter` only outputs five-word shingles.
 * `my_minhash_filter`, a custom `min_hash` filter. `my_minhash_filter` hashes each five-word shingle once. It then assigns the hashes into 512 buckets, keeping only the smallest hash from each bucket.

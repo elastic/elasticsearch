@@ -10,7 +10,7 @@ products:
 
 # Reindex context [painless-reindex-context]
 
-Use a Painless script in a [reindex](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-reindex) operation to add, modify, or delete fields within each document in an original index as its reindexed into a target index.
+Use a Painless script in a [reindex](https://www.elastic.co/docs/api/elasticsearch/operation/operation-reindex) operation to add, modify, or delete fields within each document in an original index as its reindexed into a target index.
 
 ## Variables
 

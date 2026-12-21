@@ -30,7 +30,7 @@ The `keyword_repeat` filter uses Lucene’s [KeywordRepeatFilter](https://lucene
 
 ## Example [analysis-keyword-repeat-tokenfilter-analyze-ex]
 
-The following [analyze API](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-indices-analyze) request uses the `keyword_repeat` filter to output a keyword and non-keyword version of each token in `fox running and jumping`.
+The following [analyze API](https://www.elastic.co/docs/api/elasticsearch/operation/operation-indices-analyze) request uses the `keyword_repeat` filter to output a keyword and non-keyword version of each token in `fox running and jumping`.
 
 To return the `keyword` attribute for these tokens, the analyze API request also includes the following arguments:
 
@@ -353,7 +353,7 @@ The API returns the following response. Note that the duplicate tokens for `fox`
 
 ## Add to an analyzer [analysis-keyword-repeat-tokenfilter-analyzer-ex]
 
-The following [create index API](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-indices-create) request uses the `keyword_repeat` filter to configure a new [custom analyzer](docs-content://manage-data/data-store/text-analysis/create-custom-analyzer.md).
+The following [create index API](https://www.elastic.co/docs/api/elasticsearch/operation/operation-indices-create) request uses the `keyword_repeat` filter to configure a new [custom analyzer](docs-content://manage-data/data-store/text-analysis/create-custom-analyzer.md).
 
 This custom analyzer uses the `keyword_repeat` and `porter_stem` filters to create a stemmed and unstemmed version of each token in a stream. The `remove_duplicates` filter then removes any duplicate tokens from the stream.
 

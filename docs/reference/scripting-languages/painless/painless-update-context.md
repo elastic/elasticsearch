@@ -10,7 +10,7 @@ products:
 
 # Update context [painless-update-context]
 
-Use a Painless script in an [update](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-update) operation to add, modify, or delete fields within a single document.
+Use a Painless script in an [update](https://www.elastic.co/docs/api/elasticsearch/operation/operation-update) operation to add, modify, or delete fields within a single document.
 
 Check out the [document update tutorial](docs-content://explore-analyze/scripting/modules-scripting-document-update-tutorial.md) for related examples.
 

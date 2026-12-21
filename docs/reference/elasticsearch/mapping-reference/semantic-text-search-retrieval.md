@@ -91,10 +91,10 @@ POST my-index/_search
 The embeddings will appear under `_inference_fields` in `_source`.
 
 This works with the
-[Get](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-get),
-[Search](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-search),
+[Get](https://www.elastic.co/docs/api/elasticsearch/operation/operation-get),
+[Search](https://www.elastic.co/docs/api/elasticsearch/operation/operation-search),
 and
-[Reindex](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-reindex)
+[Reindex](https://www.elastic.co/docs/api/elasticsearch/operation/operation-reindex)
 APIs.
 
 #### Example: Reindex while preserving embeddings [reindex-while-preserving-embeddings]
@@ -239,11 +239,11 @@ POST my-index/_search
 ```
 % TEST[skip:Requires {{infer}} endpoint]
 
-The `fields` parameter works with the [Search](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-search) API.
+The `fields` parameter works with the [Search](https://www.elastic.co/docs/api/elasticsearch/operation/operation-search) API.
 
 ## Highlight the most relevant fragments [highlighting-fragments]
 
-Extract the most relevant fragments from a `semantic_text` field using the [highlight parameter](/reference/elasticsearch/rest-apis/highlighting.md) in the [Search API](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-search).
+Extract the most relevant fragments from a `semantic_text` field using the [highlight parameter](/reference/elasticsearch/rest-apis/highlighting.md) in the [Search API](https://www.elastic.co/docs/api/elasticsearch/operation/operation-search).
 
 :::::{stepper}
 
@@ -387,7 +387,7 @@ serverless: unavailable
 :::{applies-item} stack: ga 9.3+
 `semantic_text` supports [{{ccs}} (CCS)](docs-content://explore-analyze/cross-cluster-search.md) through:
 
-- The [`_search` endpoint](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-search) when [`ccs_minimize_roundtrips`](docs-content://explore-analyze/cross-cluster-search.md#ccs-network-delays) is `true` or `false`.
+- The [`_search` endpoint](https://www.elastic.co/docs/api/elasticsearch/operation/operation-search) when [`ccs_minimize_roundtrips`](docs-content://explore-analyze/cross-cluster-search.md#ccs-network-delays) is `true` or `false`.
 - [Retrievers](/reference/elasticsearch/rest-apis/retrievers.md)
 - [ES|QL](/reference/query-languages/esql.md)
 
@@ -421,7 +421,7 @@ POST _query
 :::
 
 :::{applies-item} stack: ga =9.2
-`semantic_text` supports [{{ccs}} (CCS)](docs-content://explore-analyze/cross-cluster-search.md) through the [`_search` endpoint](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-search) when [`ccs_minimize_roundtrips`](docs-content://explore-analyze/cross-cluster-search.md#ccs-network-delays) is set to `true`.
+`semantic_text` supports [{{ccs}} (CCS)](docs-content://explore-analyze/cross-cluster-search.md) through the [`_search` endpoint](https://www.elastic.co/docs/api/elasticsearch/operation/operation-search) when [`ccs_minimize_roundtrips`](docs-content://explore-analyze/cross-cluster-search.md#ccs-network-delays) is set to `true`.
 This is the default value, so most CCS queries work automatically.
 
 CCS is **not** supported in [retrievers](/reference/elasticsearch/rest-apis/retrievers.md) or [ES|QL](/reference/query-languages/esql.md).

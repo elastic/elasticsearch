@@ -90,7 +90,7 @@ You can run the content crawler service from source or use Docker:
 ## Tutorials [es-build-connector-example]
 
 * Follow our [UI-based tutorial](/reference/search-connectors/es-postgresql-connector-client-tutorial.md) to learn how to run the self-managed content crawler service and set up a self-managed content crawler, **using the UI**.
-* Follow our [API-based tutorial](/reference/search-connectors/api-tutorial.md) to learn how to set up a self-managed content crawler **using the** [**connector APIs**](https://www.elastic.co/docs/api/doc/elasticsearch/group/endpoint-connector).
+* Follow our [API-based tutorial](/reference/search-connectors/api-tutorial.md) to learn how to set up a self-managed content crawler **using the** [**connector APIs**](https://www.elastic.co/docs/api/elasticsearch/group/endpoint-connector).
 
 These examples use the PostgreSQL content crawler but the basic process is the same for all self-managed content crawlers.
 

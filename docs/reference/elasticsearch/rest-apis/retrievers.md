@@ -8,7 +8,7 @@ applies_to:
 
 # Retrievers [retriever]
 
-A retriever is a specification to describe top documents returned from a search. A retriever replaces other elements of the [search API](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-search) that also return top documents such as [`query`](/reference/query-languages/querydsl.md) and [`knn`](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-search#search-api-knn). A retriever may have child retrievers where a retriever with two or more children is considered a compound retriever. This allows for complex behavior to be depicted in a tree-like structure, called the retriever tree, which clarifies the order of operations that occur during a search.
+A retriever is a specification to describe top documents returned from a search. A retriever replaces other elements of the [search API](https://www.elastic.co/docs/api/elasticsearch/operation/operation-search) that also return top documents such as [`query`](/reference/query-languages/querydsl.md) and [`knn`](https://www.elastic.co/docs/api/elasticsearch/operation/operation-search#search-api-knn). A retriever may have child retrievers where a retriever with two or more children is considered a compound retriever. This allows for complex behavior to be depicted in a tree-like structure, called the retriever tree, which clarifies the order of operations that occur during a search.
 
 ::::{tip}
 Refer to [*Retrievers*](docs-content://solutions/search/retrievers-overview.md) for a high level overview of the retrievers abstraction. Refer to [Retrievers examples](retrievers/retrievers-examples.md) for additional examples.
@@ -21,7 +21,7 @@ The following retrievers are available:
 :   The [diversify](retrievers/diversify-retriever.md) retriever reduces the results from another retriever by applying a diversification strategy to the top-N results.
 
 `knn`
-:   The [knn](retrievers/knn-retriever.md) retriever replaces the functionality of a [knn search](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-search#search-api-knn).
+:   The [knn](retrievers/knn-retriever.md) retriever replaces the functionality of a [knn search](https://www.elastic.co/docs/api/elasticsearch/operation/operation-search#search-api-knn).
 
 `linear`
 :   The [linear](retrievers/linear-retriever.md) retriever linearly combines the scores of other retrievers for the top documents.
@@ -49,7 +49,7 @@ The following retrievers are available:
 
 ### Using `from` and `size` with a retriever tree [retriever-size-pagination]
 
-The [`from`](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-search#search-from-param) and [`size`](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-search#search-size-param) parameters are provided globally as part of the general [search API](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-search). They are applied to all retrievers in a retriever tree, unless a specific retriever overrides the `size` parameter using a different parameter such as `rank_window_size`. Though, the final search hits are always limited to `size`.
+The [`from`](https://www.elastic.co/docs/api/elasticsearch/operation/operation-search#search-from-param) and [`size`](https://www.elastic.co/docs/api/elasticsearch/operation/operation-search#search-size-param) parameters are provided globally as part of the general [search API](https://www.elastic.co/docs/api/elasticsearch/operation/operation-search). They are applied to all retrievers in a retriever tree, unless a specific retriever overrides the `size` parameter using a different parameter such as `rank_window_size`. Though, the final search hits are always limited to `size`.
 
 
 ### Using aggregations with a retriever tree [retriever-aggregations]
@@ -71,11 +71,11 @@ Because `min_score` is applied after score normalization or RRF computation, the
 
 When a retriever is specified as part of a search, the following elements are not allowed at the top-level:
 
-* [`query`](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-search#request-body-search-query)
-* [`knn`](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-search#search-api-knn)
+* [`query`](https://www.elastic.co/docs/api/elasticsearch/operation/operation-search#request-body-search-query)
+* [`knn`](https://www.elastic.co/docs/api/elasticsearch/operation/operation-search#search-api-knn)
 * [`search_after`](/reference/elasticsearch/rest-apis/paginate-search-results.md#search-after)
-* [`terminate_after`](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-search#request-body-search-terminate-after)
-* [`sort`](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-search#search-sort-param)
+* [`terminate_after`](https://www.elastic.co/docs/api/elasticsearch/operation/operation-search#request-body-search-terminate-after)
+* [`sort`](https://www.elastic.co/docs/api/elasticsearch/operation/operation-search#search-sort-param)
 * [`rescore`](/reference/elasticsearch/rest-apis/rescore-search-results.md#rescore) use a [rescorer retriever](retrievers/rescorer-retriever.md) instead
 
 

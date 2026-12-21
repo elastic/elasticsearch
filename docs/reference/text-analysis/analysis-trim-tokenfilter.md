@@ -24,7 +24,7 @@ Many commonly used tokenizers, such as the [`standard`](/reference/text-analysis
 
 To see how the `trim` filter works, you first need to produce a token containing whitespace.
 
-The following [analyze API](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-indices-analyze) request uses the [`keyword`](/reference/text-analysis/analysis-keyword-tokenizer.md) tokenizer to produce a token for `" fox "`.
+The following [analyze API](https://www.elastic.co/docs/api/elasticsearch/operation/operation-indices-analyze) request uses the [`keyword`](/reference/text-analysis/analysis-keyword-tokenizer.md) tokenizer to produce a token for `" fox "`.
 
 ```console
 GET _analyze
@@ -80,7 +80,7 @@ The API returns the following response. The returned `fox` token does not includ
 
 ## Add to an analyzer [analysis-trim-tokenfilter-analyzer-ex]
 
-The following [create index API](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-indices-create) request uses the `trim` filter to configure a new [custom analyzer](docs-content://manage-data/data-store/text-analysis/create-custom-analyzer.md).
+The following [create index API](https://www.elastic.co/docs/api/elasticsearch/operation/operation-indices-create) request uses the `trim` filter to configure a new [custom analyzer](docs-content://manage-data/data-store/text-analysis/create-custom-analyzer.md).
 
 ```console
 PUT trim_example

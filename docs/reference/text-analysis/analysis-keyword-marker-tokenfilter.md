@@ -26,7 +26,7 @@ The `keyword_marker` filter uses Lucene’s [KeywordMarkerFilter](https://lucene
 
 To see how the `keyword_marker` filter works, you first need to produce a token stream containing stemmed tokens.
 
-The following [analyze API](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-indices-analyze) request uses the [`stemmer`](/reference/text-analysis/analysis-stemmer-tokenfilter.md) filter to create stemmed tokens for `fox running and jumping`.
+The following [analyze API](https://www.elastic.co/docs/api/elasticsearch/operation/operation-indices-analyze) request uses the [`stemmer`](/reference/text-analysis/analysis-stemmer-tokenfilter.md) filter to create stemmed tokens for `fox running and jumping`.
 
 ```console
 GET /_analyze
@@ -245,7 +245,7 @@ Poorly written regular expressions can cause {{es}} to run slowly or result in s
 
 To customize the `keyword_marker` filter, duplicate it to create the basis for a new custom token filter. You can modify the filter using its configurable parameters.
 
-For example, the following [create index API](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-indices-create) request uses a custom `keyword_marker` filter and the `porter_stem` filter to configure a new [custom analyzer](docs-content://manage-data/data-store/text-analysis/create-custom-analyzer.md).
+For example, the following [create index API](https://www.elastic.co/docs/api/elasticsearch/operation/operation-indices-create) request uses a custom `keyword_marker` filter and the `porter_stem` filter to configure a new [custom analyzer](docs-content://manage-data/data-store/text-analysis/create-custom-analyzer.md).
 
 The custom `keyword_marker` filter marks tokens in the `keywords` array. The `porter_stem` filter skips these tokens.
 

@@ -135,7 +135,7 @@ The only case where the join field makes sense is if your data contains a one-to
 ## Parent-join restrictions [_parent_join_restrictions]
 
 * Only one `join` field mapping is allowed per index.
-* Parent and child documents must be indexed on the same shard. This means that the same `routing` value needs to be provided when [getting](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-get), [deleting](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-delete), or [updating](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-update) a child document.
+* Parent and child documents must be indexed on the same shard. This means that the same `routing` value needs to be provided when [getting](https://www.elastic.co/docs/api/elasticsearch/operation/operation-get), [deleting](https://www.elastic.co/docs/api/elasticsearch/operation/operation-delete), or [updating](https://www.elastic.co/docs/api/elasticsearch/operation/operation-update) a child document.
 * An element can have multiple children but only one parent.
 * It is possible to add a new relation to an existing `join` field.
 * It is also possible to add a child to an existing element but only if the element is already a parent.

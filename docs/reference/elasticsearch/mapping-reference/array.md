@@ -77,7 +77,7 @@ GET my-index-000001/_search
 
 
 ::::{tip}
-You can modify arrays using the [update API](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-update).
+You can modify arrays using the [update API](https://www.elastic.co/docs/api/elasticsearch/operation/operation-update).
 
 ::::
 

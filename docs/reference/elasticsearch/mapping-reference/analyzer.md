@@ -23,7 +23,7 @@ We recommend testing analyzers before using them in production. See [Test an ana
 
 
 ::::{tip}
-The `analyzer` setting can **not** be updated on existing fields using the [update mapping API](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-indices-put-mapping).
+The `analyzer` setting can **not** be updated on existing fields using the [update mapping API](https://www.elastic.co/docs/api/elasticsearch/operation/operation-indices-put-mapping).
 ::::
 
 
@@ -100,7 +100,7 @@ GET my-index-000001/_search
 ```
 
 ::::{tip}
-The `search_quote_analyzer` setting can be updated on existing fields using the [update mapping API](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-indices-put-mapping).
+The `search_quote_analyzer` setting can be updated on existing fields using the [update mapping API](https://www.elastic.co/docs/api/elasticsearch/operation/operation-indices-put-mapping).
 ::::
 
 

@@ -325,7 +325,7 @@ The `priority` field inside the `passthrough` object is used to resolve conflict
 The following mapping parameters are accepted:
 
 `depth_limit`
-:   The maximum allowed depth of the flattened object field, in terms of nested inner objects. If a flattened object field exceeds this limit, then an error will be thrown. Defaults to `20`. Note that `depth_limit` can be updated dynamically through the [update mapping](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-indices-put-mapping) API.
+:   The maximum allowed depth of the flattened object field, in terms of nested inner objects. If a flattened object field exceeds this limit, then an error will be thrown. Defaults to `20`. Note that `depth_limit` can be updated dynamically through the [update mapping](https://www.elastic.co/docs/api/elasticsearch/operation/operation-indices-put-mapping) API.
 
 [`doc_values`](/reference/elasticsearch/mapping-reference/doc-values.md)
 :   Should the field be stored on disk in a column-stride fashion, so that it can later be used for sorting, aggregations, or scripting? Accepts `true` (default) or `false`.

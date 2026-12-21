@@ -94,7 +94,7 @@ By default, all thresholds are set to `-1`, which results in no events being log
 
 Query log thresholds can be enabled for the four logging levels: `trace`, `debug`, `info`, and `warn`.
 
-To view the current query log settings, use the [get cluster settings API](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-cluster-get-settings):
+To view the current query log settings, use the [get cluster settings API](https://www.elastic.co/docs/api/elasticsearch/operation/operation-cluster-get-settings):
 
 ```console
 GET _cluster/settings?filter_path=*.esql.querylog.*
@@ -102,7 +102,7 @@ GET _cluster/settings?filter_path=*.esql.querylog.*
 
 You can use the `esql.querylog.include.user` setting to append `user.*` and `auth.type` fields to slow log entries. These fields contain information about the user who triggered the request.
 
-The following snippet adjusts all available {{esql}} query log settings [update cluster settings API](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-cluster-put-settings):
+The following snippet adjusts all available {{esql}} query log settings [update cluster settings API](https://www.elastic.co/docs/api/elasticsearch/operation/operation-cluster-put-settings):
 
 ```console
 PUT /_cluster/settings
@@ -126,7 +126,7 @@ Logging slow requests can be resource intensive to your {{es}} cluster depending
 * Set high thresholds to reduce the number of logged events.
 * Enable slow logs only when troubleshooting.
 
-If you aren’t sure how to start investigating traffic issues, consider enabling the `warn` threshold with a high `30s` threshold at the index level using the [update cluster settings API](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-cluster-put-settings):
+If you aren’t sure how to start investigating traffic issues, consider enabling the `warn` threshold with a high `30s` threshold at the index level using the [update cluster settings API](https://www.elastic.co/docs/api/elasticsearch/operation/operation-cluster-put-settings):
 
 Here is an example of how to change cluster settings to enable query logging at `warn` level, for queries taking more than 30 seconds, and include user information in the logs:
 

@@ -12,7 +12,7 @@ applies_to:
 
 
 ::::{admonition} New API reference
-For the most up-to-date API details, refer to [Migration APIs](https://www.elastic.co/docs/api/doc/elasticsearch/group/endpoint-migration).
+For the most up-to-date API details, refer to [Migration APIs](https://www.elastic.co/docs/api/elasticsearch/group/endpoint-migration).
 
 ::::
 
@@ -24,7 +24,7 @@ These APIs are designed for indirect use by {{kib}}'s **Upgrade Assistant**. We 
 
 The reindex data stream API is used to upgrade the backing indices of a data stream to the most recent major version. It works by reindexing each backing index into a new index, then replacing the original backing index with its replacement and deleting the original backing index. The settings and mappings from the original backing indices are copied to the resulting backing indices.
 
-This api runs in the background because reindexing all indices in a large data stream is expected to take a large amount of time and resources. The endpoint will return immediately and a persistent task will be created to run in the background. The current status of the task can be checked with the [reindex status API](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-indices-get-migrate-reindex-status). This status will be available for 24 hours after the task completes, whether it finished successfully or failed. If the status is still available for a task, the task must be cancelled before it can be re-run. A running or recently completed data stream reindex task can be cancelled using the [reindex cancel API](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-indices-cancel-migrate-reindex).
+This api runs in the background because reindexing all indices in a large data stream is expected to take a large amount of time and resources. The endpoint will return immediately and a persistent task will be created to run in the background. The current status of the task can be checked with the [reindex status API](https://www.elastic.co/docs/api/elasticsearch/operation/operation-indices-get-migrate-reindex-status). This status will be available for 24 hours after the task completes, whether it finished successfully or failed. If the status is still available for a task, the task must be cancelled before it can be re-run. A running or recently completed data stream reindex task can be cancelled using the [reindex cancel API](https://www.elastic.co/docs/api/elasticsearch/operation/operation-indices-cancel-migrate-reindex).
 
 <!--
 ```console
@@ -64,7 +64,7 @@ $$$migrate_max_concurrent_indices_reindexed_per_data_stream-setting$$$
 `migrate.max_concurrent_indices_reindexed_per_data_stream` ([Dynamic](docs-content://deploy-manage/stack-settings.md#dynamic-cluster-setting)) The number of backing indices within a given data stream which will be reindexed concurrently. Defaults to `1`.
 
 $$$migrate_data_stream_reindex_max_request_per_second-setting$$$
-`migrate.data_stream_reindex_max_request_per_second` ([Dynamic](docs-content://deploy-manage/stack-settings.md#dynamic-cluster-setting)) The average maximum number of documents within a given backing index to reindex per second. Defaults to `1000`, though can be any decimal number greater than `0`. To remove throttling, set to `-1`. This setting can be used to throttle the reindex process and manage resource usage. Consult the [reindex throttle docs](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-reindex#docs-reindex-throttle) for more information.
+`migrate.data_stream_reindex_max_request_per_second` ([Dynamic](docs-content://deploy-manage/stack-settings.md#dynamic-cluster-setting)) The average maximum number of documents within a given backing index to reindex per second. Defaults to `1000`, though can be any decimal number greater than `0`. To remove throttling, set to `-1`. This setting can be used to throttle the reindex process and manage resource usage. Consult the [reindex throttle docs](https://www.elastic.co/docs/api/elasticsearch/operation/operation-reindex#docs-reindex-throttle) for more information.
 
 
 ## {{api-examples-title}} [reindex-data-stream-api-example]
@@ -102,14 +102,14 @@ Once the data stream has a write index with an 8.x version we can proceed with r
 * Open the source index if it is closed.
 * Delete the destination index if one exists. This is done in case we are retrying after a failure, so that we start with a fresh index.
 * Create the destination index using the [create from source API](/reference/elasticsearch/rest-apis/create-index-from-source.md). This copies the settings and mappings from the old backing index to the new backing index.
-* Use the [reindex API](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-reindex) to copy the contents of the old backing index to the new backing index.
+* Use the [reindex API](https://www.elastic.co/docs/api/elasticsearch/operation/operation-reindex) to copy the contents of the old backing index to the new backing index.
 * Close the destination index if the source index was originally closed.
-* Replace the old index in the data stream with the new index, using the [modify data streams API](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-indices-modify-data-stream).
+* Replace the old index in the data stream with the new index, using the [modify data streams API](https://www.elastic.co/docs/api/elasticsearch/operation/operation-indices-modify-data-stream).
 * Finally, the old backing index is deleted.
 
 By default only one backing index will be processed at a time. This can be modified using the [`migrate_max_concurrent_indices_reindexed_per_data_stream-setting` setting](#migrate_max_concurrent_indices_reindexed_per_data_stream-setting).
 
-While the reindex data stream task is running, we can inspect the current status using the [reindex status API](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-indices-get-migrate-reindex-status):
+While the reindex data stream task is running, we can inspect the current status using the [reindex status API](https://www.elastic.co/docs/api/elasticsearch/operation/operation-indices-get-migrate-reindex-status):
 
 ```console
 GET /_migration/reindex/my-data-stream/_status
@@ -144,7 +144,7 @@ This output means that the first backing index, `.ds-my-data-stream-2025.01.23-0
 
 The [reindex datastream settings](#reindex-data-stream-api-settings) provide a few ways to control the performance and resource usage of a reindex task. This example shows how we can stop a running reindex task, modify the settings, and restart the task.
 
-Continuing with the above example, assume the reindexing task has not yet completed, and the [reindex status API](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-indices-get-migrate-reindex-status) returns the following:
+Continuing with the above example, assume the reindexing task has not yet completed, and the [reindex status API](https://www.elastic.co/docs/api/elasticsearch/operation/operation-indices-get-migrate-reindex-status) returns the following:
 
 ```console-result
 {
@@ -170,14 +170,14 @@ Let’s assume the task has been running for a long time. By default, we throttl
 
 Changing this setting won’t have an effect on the backing index that is currently being reindexed. For example, changing the setting won’t have an effect on `.ds-my-data-stream-2025.01.23-000002`, but would have an effect on the next backing index.
 
-But in the above status, `.ds-my-data-stream-2025.01.23-000002` has values of 1000 and 10M for the `reindexed_doc_count` and `total_doc_count`, respectively. This means it has only reindexed 0.01% of the documents in the index. It might be a good time to cancel the run and optimize some settings without losing much work. So we call the [cancel API](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-indices-cancel-migrate-reindex):
+But in the above status, `.ds-my-data-stream-2025.01.23-000002` has values of 1000 and 10M for the `reindexed_doc_count` and `total_doc_count`, respectively. This means it has only reindexed 0.01% of the documents in the index. It might be a good time to cancel the run and optimize some settings without losing much work. So we call the [cancel API](https://www.elastic.co/docs/api/elasticsearch/operation/operation-indices-cancel-migrate-reindex):
 
 ```console
 POST /_migration/reindex/my-data-stream/_cancel
 ```
 % TEST[skip:task will not be present]
 
-Now we can use the [update cluster settings API](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-cluster-put-settings) to increase the throttle:
+Now we can use the [update cluster settings API](https://www.elastic.co/docs/api/elasticsearch/operation/operation-cluster-put-settings) to increase the throttle:
 
 ```console
 PUT /_cluster/settings
@@ -191,7 +191,7 @@ PUT /_cluster/settings
 
 The [original reindex command](#reindex-data-stream-start) can now be used to restart reindexing. Because the first backing index, `.ds-my-data-stream-2025.01.23-000001`, has already been reindexed and thus is already version 8.x, it will be skipped. The task will start by reindexing `.ds-my-data-stream-2025.01.23-000002` again from the beginning.
 
-Later, once all the backing indices have finished, the [reindex status API](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-indices-get-migrate-reindex-status) will return something like the following:
+Later, once all the backing indices have finished, the [reindex status API](https://www.elastic.co/docs/api/elasticsearch/operation/operation-indices-get-migrate-reindex-status) will return something like the following:
 
 ```console-result
 {
@@ -272,7 +272,7 @@ which returns:
 
 ### Handling Failures [reindex-data-stream-handling-failure]
 
-Since the reindex data stream API runs in the background, failure information can be obtained through the [reindex status API](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-indices-get-migrate-reindex-status). For example, if the backing index `.ds-my-data-stream-2025.01.23-000002` was accidentally deleted by a user, we would see a status like the following:
+Since the reindex data stream API runs in the background, failure information can be obtained through the [reindex status API](https://www.elastic.co/docs/api/elasticsearch/operation/operation-indices-get-migrate-reindex-status). For example, if the backing index `.ds-my-data-stream-2025.01.23-000002` was accidentally deleted by a user, we would see a status like the following:
 
 ```console-result
 {
@@ -293,4 +293,4 @@ Since the reindex data stream API runs in the background, failure information ca
 ```
 % TEST[skip:result just part of explanation]
 
-Once the issue has been fixed, the failed reindex task can be re-run. First, the failed run’s status must be cleared using the [reindex cancel API](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-indices-cancel-migrate-reindex). Then the [original reindex command](#reindex-data-stream-start) can be called to pick up where it left off.
+Once the issue has been fixed, the failed reindex task can be re-run. First, the failed run’s status must be cleared using the [reindex cancel API](https://www.elastic.co/docs/api/elasticsearch/operation/operation-indices-cancel-migrate-reindex). Then the [original reindex command](#reindex-data-stream-start) can be called to pick up where it left off.

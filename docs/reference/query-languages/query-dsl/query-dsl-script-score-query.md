@@ -719,7 +719,7 @@ Currently, the `cosineSimilarity` function is not supported for `bit` vectors.
 
 ### Explain request [score-explanation]
 
-Using an [explain request](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-explain) provides an explanation of how the parts of a score were computed. The `script_score` query can add its own explanation by setting the `explanation` parameter:
+Using an [explain request](https://www.elastic.co/docs/api/elasticsearch/operation/operation-explain) provides an explanation of how the parts of a score were computed. The `script_score` query can add its own explanation by setting the `explanation` parameter:
 
 ```console
 GET /my-index-000001/_explain/0

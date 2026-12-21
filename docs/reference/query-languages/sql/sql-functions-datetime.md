@@ -589,7 +589,7 @@ SELECT DATE_PARSE('07/04/2020', 'dd/MM/yyyy') AS "date";
 ```
 
 ::::{note}
-The resulting `date` will have the time zone specified by the user through the [`time_zone`](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-sql-query)/[`timezone`](docs-content://explore-analyze/query-filter/languages/sql-jdbc.md#jdbc-cfg-timezone) REST/driver parameters with no conversion applied.
+The resulting `date` will have the time zone specified by the user through the [`time_zone`](https://www.elastic.co/docs/api/elasticsearch/operation/operation-sql-query)/[`timezone`](docs-content://explore-analyze/query-filter/languages/sql-jdbc.md#jdbc-cfg-timezone) REST/driver parameters with no conversion applied.
 
 ```sql
 {
@@ -694,7 +694,7 @@ SELECT DATETIME_PARSE('10:20:30 07/04/2020 Europe/Berlin', 'HH:mm:ss dd/MM/yyyy 
 ```
 
 ::::{note}
-If timezone is not specified in the datetime string expression and the parsing pattern, the resulting `datetime` will have the time zone specified by the user through the [`time_zone`](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-sql-query)/[`timezone`](docs-content://explore-analyze/query-filter/languages/sql-jdbc.md#jdbc-cfg-timezone) REST/driver parameters with no conversion applied.
+If timezone is not specified in the datetime string expression and the parsing pattern, the resulting `datetime` will have the time zone specified by the user through the [`time_zone`](https://www.elastic.co/docs/api/elasticsearch/operation/operation-sql-query)/[`timezone`](docs-content://explore-analyze/query-filter/languages/sql-jdbc.md#jdbc-cfg-timezone) REST/driver parameters with no conversion applied.
 
 ```sql
 {
@@ -751,7 +751,7 @@ SELECT TIME_PARSE('10:20:30-01:00', 'HH:mm:ssXXX') AS "time";
 ```
 
 ::::{note}
-If timezone is not specified in the time string expression and the parsing pattern, the resulting `time` will have the offset of the time zone specified by the user through the [`time_zone`](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-sql-query)/[`timezone`](docs-content://explore-analyze/query-filter/languages/sql-jdbc.md#jdbc-cfg-timezone) REST/driver parameters at the Unix epoch date (`1970-01-01`) with no conversion applied.
+If timezone is not specified in the time string expression and the parsing pattern, the resulting `time` will have the offset of the time zone specified by the user through the [`time_zone`](https://www.elastic.co/docs/api/elasticsearch/operation/operation-sql-query)/[`timezone`](docs-content://explore-analyze/query-filter/languages/sql-jdbc.md#jdbc-cfg-timezone) REST/driver parameters at the Unix epoch date (`1970-01-01`) with no conversion applied.
 
 ```sql
 {

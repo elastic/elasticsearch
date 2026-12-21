@@ -107,7 +107,7 @@ The heap size should be based on the available RAM:
     heap size [1.9gb], compressed ordinary object pointers [true]
     ```
 
-    Or check the `jvm.using_compressed_ordinary_object_pointers` value for the nodes using the [nodes info API](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-nodes-info):
+    Or check the `jvm.using_compressed_ordinary_object_pointers` value for the nodes using the [nodes info API](https://www.elastic.co/docs/api/elasticsearch/operation/operation-nodes-info):
 
     ```console
     GET _nodes/_all/jvm

@@ -7,7 +7,7 @@ applies_to:
 
 # The refresh parameter [docs-refresh]
 
-The [Index](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-create), [Update](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-update), [Delete](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-delete), and [Bulk](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-bulk) APIs support setting `refresh` to control when changes made by this request are made visible to search. These are the allowed values:
+The [Index](https://www.elastic.co/docs/api/elasticsearch/operation/operation-create), [Update](https://www.elastic.co/docs/api/elasticsearch/operation/operation-update), [Delete](https://www.elastic.co/docs/api/elasticsearch/operation/operation-delete), and [Bulk](https://www.elastic.co/docs/api/elasticsearch/operation/operation-bulk) APIs support setting `refresh` to control when changes made by this request are made visible to search. These are the allowed values:
 
 Empty string or `true`
 :   Refresh the relevant primary and replica shards (not the whole index) immediately after the operation occurs, so that the updated document appears in search results immediately. This should **ONLY** be done after careful thought and verification that it does not lead to poor performance, both from an indexing and a search standpoint.
@@ -15,7 +15,7 @@ Empty string or `true`
 `wait_for`
 :   Wait for the changes made by the request to be made visible by a refresh before replying. This doesn’t force an immediate refresh, rather, it waits for a refresh to happen. Elasticsearch automatically refreshes shards that have changed every [`index.refresh_interval`](/reference/elasticsearch/index-settings/index-modules.md#index-refresh-interval-setting).
 
-    Calling the [Refresh](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-indices-refresh) API or setting `refresh` to `true` on any of the APIs that support it will also cause a refresh, in turn causing already running requests with `refresh=wait_for` to return.
+    Calling the [Refresh](https://www.elastic.co/docs/api/elasticsearch/operation/operation-indices-refresh) API or setting `refresh` to `true` on any of the APIs that support it will also cause a refresh, in turn causing already running requests with `refresh=wait_for` to return.
 
     :::{note}
     In {{stack}}, the default value for `index.refresh_interval` is `1s`.<br><br>

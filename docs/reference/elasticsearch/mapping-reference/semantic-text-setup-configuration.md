@@ -163,7 +163,7 @@ When a query targets indices that use different {{infer}} endpoints, {{es}} must
 To mitigate this issue, ensure that indices queried together use the same {{infer}} endpoint. You can do this by:
 
 - explicitly setting the `inference_id` when defining the `semantic_text` field for new indices, or
-- by [reindexing](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-reindex) older indices with the desired endpoint.
+- by [reindexing](https://www.elastic.co/docs/api/elasticsearch/operation/operation-reindex) older indices with the desired endpoint.
 
 #### Alerts based on raw relevance scores might stop triggering
 
@@ -270,7 +270,7 @@ PUT my-index-e5
 
 ### Use external {{infer}} [using-external-inference]
 
-You can use your own API keys to connect to external model providers. Create an {{infer}} endpoint with the [Create {{infer}} API](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-inference-put), then set that endpoint's ID as the `inference_id` on your `semantic_text` field.
+You can use your own API keys to connect to external model providers. Create an {{infer}} endpoint with the [Create {{infer}} API](https://www.elastic.co/docs/api/elasticsearch/operation/operation-inference-put), then set that endpoint's ID as the `inference_id` on your `semantic_text` field.
 
 You can also manage external endpoints in {{kib}}. For details, refer to [External {{infer}}](docs-content://explore-analyze/elastic-inference/external.md).
 
@@ -375,7 +375,7 @@ For {{infer}} endpoints that produce `float` embeddings, `semantic_text` fields 
 This reduces the storage required per vector dimension from 4 to 2 bytes with a negligible impact on search relevance for the vast majority of use cases.
 
 The `bfloat16` format uses a 2-byte floating-point encoding that maintains the same value range as 4-byte floats, but with reduced precision.
-You can check if your `semantic_text` field is using `bfloat16` by default by inspecting the default `index_options` for the field using the [get field mapping API](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-indices-get-field-mapping):
+You can check if your `semantic_text` field is using `bfloat16` by default by inspecting the default `index_options` for the field using the [get field mapping API](https://www.elastic.co/docs/api/elasticsearch/operation/operation-indices-get-field-mapping):
 
 ```console
 GET semantic-embeddings/_mapping/field/content?include_defaults

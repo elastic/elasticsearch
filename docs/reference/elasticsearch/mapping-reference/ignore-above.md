@@ -62,7 +62,7 @@ GET my-index-000001/_search <4>
 
 
 ::::{tip}
-The `ignore_above` setting can be updated on existing fields using the [update mapping API](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-indices-put-mapping).
+The `ignore_above` setting can be updated on existing fields using the [update mapping API](https://www.elastic.co/docs/api/elasticsearch/operation/operation-indices-put-mapping).
 ::::
 
 

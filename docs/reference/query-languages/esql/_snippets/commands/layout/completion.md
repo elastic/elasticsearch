@@ -114,7 +114,7 @@ including:
 ## Requirements
 
 To use this command, you must deploy your LLM model in Elasticsearch as
-an [inference endpoint](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-inference-put) with the
+an [inference endpoint](https://www.elastic.co/docs/api/elasticsearch/operation/operation-inference-put) with the
 task type `completion`.
 
 In a [cross-cluster query](/reference/query-languages/esql/esql-cross-clusters.md#ccq-inference-endpoints), `COMPLETION` runs

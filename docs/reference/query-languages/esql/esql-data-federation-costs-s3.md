@@ -152,7 +152,7 @@ You can track S3 usage directly from {{es}} or from AWS.
 stack: preview 9.6+
 ```
 
-The [usage API](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-xpack-usage) (`GET /_xpack/usage`) reports cumulative counters for Data Federation under `esql.datasources.storage`. The counters cover every query, including queries from {{kib}}, and add up all nodes since each node started.
+The [usage API](https://www.elastic.co/docs/api/elasticsearch/operation/operation-xpack-usage) (`GET /_xpack/usage`) reports cumulative counters for Data Federation under `esql.datasources.storage`. The counters cover every query, including queries from {{kib}}, and add up all nodes since each node started.
 
 For example, to read only the S3 counters:
 

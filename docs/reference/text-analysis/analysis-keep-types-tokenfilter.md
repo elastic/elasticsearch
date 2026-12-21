@@ -30,7 +30,7 @@ This filter uses Lucene’s [TypeTokenFilter](https://lucene.apache.org/core/10_
 
 ## Include example [analysis-keep-types-tokenfilter-analyze-include-ex]
 
-The following [analyze API](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-indices-analyze) request uses the `keep_types` filter to keep only `<NUM>` (numeric) tokens from `1 quick fox 2 lazy dogs`.
+The following [analyze API](https://www.elastic.co/docs/api/elasticsearch/operation/operation-indices-analyze) request uses the `keep_types` filter to keep only `<NUM>` (numeric) tokens from `1 quick fox 2 lazy dogs`.
 
 ```console
 GET _analyze
@@ -55,7 +55,7 @@ The filter produces the following tokens:
 
 ## Exclude example [analysis-keep-types-tokenfilter-analyze-exclude-ex]
 
-The following [analyze API](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-indices-analyze) request uses the `keep_types` filter to remove `<NUM>` tokens from `1 quick fox 2 lazy dogs`. Note the `mode` parameter is set to `exclude`.
+The following [analyze API](https://www.elastic.co/docs/api/elasticsearch/operation/operation-indices-analyze) request uses the `keep_types` filter to remove `<NUM>` tokens from `1 quick fox 2 lazy dogs`. Note the `mode` parameter is set to `exclude`.
 
 ```console
 GET _analyze
@@ -99,7 +99,7 @@ The filter produces the following tokens:
 
 To customize the `keep_types` filter, duplicate it to create the basis for a new custom token filter. You can modify the filter using its configurable parameters.
 
-For example, the following [create index API](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-indices-create) request uses a custom `keep_types` filter to configure a new [custom analyzer](docs-content://manage-data/data-store/text-analysis/create-custom-analyzer.md). The custom `keep_types` filter keeps only `<ALPHANUM>` (alphanumeric) tokens.
+For example, the following [create index API](https://www.elastic.co/docs/api/elasticsearch/operation/operation-indices-create) request uses a custom `keep_types` filter to configure a new [custom analyzer](docs-content://manage-data/data-store/text-analysis/create-custom-analyzer.md). The custom `keep_types` filter keeps only `<ALPHANUM>` (alphanumeric) tokens.
 
 ```console
 PUT keep_types_example

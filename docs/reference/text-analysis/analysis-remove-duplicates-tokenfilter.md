@@ -18,7 +18,7 @@ The `remove_duplicates` filter uses Lucene’s [RemoveDuplicatesTokenFilter](htt
 
 To see how the `remove_duplicates` filter works, you first need to produce a token stream containing duplicate tokens in the same position.
 
-The following [analyze API](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-indices-analyze) request uses the [`keyword_repeat`](/reference/text-analysis/analysis-keyword-repeat-tokenfilter.md) and [`stemmer`](/reference/text-analysis/analysis-stemmer-tokenfilter.md) filters to create stemmed and unstemmed tokens for `jumping dog`.
+The following [analyze API](https://www.elastic.co/docs/api/elasticsearch/operation/operation-indices-analyze) request uses the [`keyword_repeat`](/reference/text-analysis/analysis-keyword-repeat-tokenfilter.md) and [`stemmer`](/reference/text-analysis/analysis-stemmer-tokenfilter.md) filters to create stemmed and unstemmed tokens for `jumping dog`.
 
 ```console
 GET _analyze
@@ -117,7 +117,7 @@ The API returns the following response. There is now only one `dog` token in pos
 
 ## Add to an analyzer [analysis-remove-duplicates-tokenfilter-analyzer-ex]
 
-The following [create index API](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-indices-create) request uses the `remove_duplicates` filter to configure a new [custom analyzer](docs-content://manage-data/data-store/text-analysis/create-custom-analyzer.md).
+The following [create index API](https://www.elastic.co/docs/api/elasticsearch/operation/operation-indices-create) request uses the `remove_duplicates` filter to configure a new [custom analyzer](docs-content://manage-data/data-store/text-analysis/create-custom-analyzer.md).
 
 This custom analyzer uses the `keyword_repeat` and `stemmer` filters to create a stemmed and unstemmed version of each token in a stream. The `remove_duplicates` filter then removes any duplicate tokens in the same position.
 

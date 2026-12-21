@@ -23,7 +23,7 @@ The following setting is *static* and must be configured on every data node in t
 
 ## Query cache index settings [query-cache-index-settings]
 
-The following setting is an *index* setting that can be configured on a per-index basis. Can only be set at index creation time or on a [closed index](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-indices-open):
+The following setting is an *index* setting that can be configured on a per-index basis. Can only be set at index creation time or on a [closed index](https://www.elastic.co/docs/api/elasticsearch/operation/operation-indices-open):
 
 `index.queries.cache.enabled`
 :   ([Static](/reference/elasticsearch/index-settings/index.md)) Controls whether to enable query caching. Accepts `true` (default) or `false`.

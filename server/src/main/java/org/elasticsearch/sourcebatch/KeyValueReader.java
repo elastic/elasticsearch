@@ -25,7 +25,8 @@ import java.util.Arrays;
  *
  * <p>Value data sizes follow the same rules as {@link InlineArrayReader} elements:
  * INT/FLOAT=4 bytes LE, LONG/DOUBLE=8 bytes LE, STRING=i32 length LE + UTF-8 bytes,
- * NULL/TRUE/FALSE=0 bytes, KEY_VALUE/UNION_ARRAY/FIXED_ARRAY=i32 length LE + payload bytes.
+ * NULL/TRUE/FALSE=0 bytes, KEY_VALUE/UNION_ARRAY/FIXED_ARRAY=i32 length LE + payload bytes,
+ * DOUBLE_TEXT=i32 length LE + f64 LE + UTF-8 bytes of the client's spelling.
  *
  * <p>Usage: call {@link #next()} to advance to each entry, then use {@link #key()} and the
  * appropriate value accessor. {@code next()} handles all positioning — value accessors are
@@ -105,17 +106,30 @@ public final class KeyValueReader {
     }
 
     public double doubleValue() {
-        return Double.longBitsToDouble(ByteUtils.readLongLE(data, dataStart));
+        // A DOUBLE_TEXT value is length-prefixed; the double follows the prefix.
+        int start = currentType == SourceValueType.DOUBLE_TEXT ? dataStart + 4 : dataStart;
+        return Double.longBitsToDouble(ByteUtils.readLongLE(data, start));
     }
 
+    /** The string of a STRING value, or the stored spelling of a DOUBLE_TEXT value. */
     public String stringValue() {
         int len = ByteUtils.readIntLE(data, dataStart);
+        if (currentType == SourceValueType.DOUBLE_TEXT) {
+            return new String(data, dataStart + 4 + Long.BYTES, len - Long.BYTES, StandardCharsets.UTF_8);
+        }
         return new String(data, dataStart + 4, len, StandardCharsets.UTF_8);
     }
 
-    /** The UTF-8 bytes of the current STRING value, as a view of the packed bytes, without decoding or copying them. */
+    /**
+     * The UTF-8 bytes of the current STRING value, or of the stored spelling of a DOUBLE_TEXT value, as a view of the packed bytes,
+     * without decoding or copying them.
+     */
     public XContentString.UTF8Bytes utf8Value() {
-        return new XContentString.UTF8Bytes(data, dataStart + 4, ByteUtils.readIntLE(data, dataStart));
+        int len = ByteUtils.readIntLE(data, dataStart);
+        if (currentType == SourceValueType.DOUBLE_TEXT) {
+            return new XContentString.UTF8Bytes(data, dataStart + 4 + Long.BYTES, len - Long.BYTES);
+        }
+        return new XContentString.UTF8Bytes(data, dataStart + 4, len);
     }
 
     /**

@@ -28,6 +28,7 @@ import org.apache.parquet.hadoop.ParquetFileWriter;
 import org.apache.parquet.hadoop.ParquetWriter;
 import org.apache.parquet.hadoop.example.ExampleParquetWriter;
 import org.apache.parquet.hadoop.metadata.BlockMetaData;
+import org.apache.parquet.hadoop.metadata.ColumnChunkMetaData;
 import org.apache.parquet.hadoop.metadata.CompressionCodecName;
 import org.apache.parquet.hadoop.metadata.FileMetaData;
 import org.apache.parquet.hadoop.metadata.ParquetMetadata;
@@ -1863,74 +1864,57 @@ public class ParquetFormatReaderTests extends ESTestCase {
     }
 
     /**
-     * When a file fits in the adapter's sliding window ({@code 64 KiB < length <= windowSize}),
-     * even a footer exceeding {@link ParquetFormatReader#FOOTER_TAIL_PREFETCH_BYTES} must load in
-     * 1 whole-file GET (for both default 4 MiB and {@code forRange} 8 MiB windows) without
-     * storing the whole file in {@link FooterByteCache}.
+     * A file in {@code (64 KiB, SYNC_WHOLE_FILE_FOOTER_MAX_BYTES]} with a wide footer ({@code > 64 KiB})
+     * still loads its footer in 1 sync GET and caches only the exact trailing {@code footer + 8}
+     * slice in {@link FooterByteCache}. Larger files ({@code > 256 KiB}), including on {@code forRange},
+     * never read the whole file on the sync footer path and instead issue a 64 KiB tail GET followed
+     * by an exact {@code footer + 8} GET.
      */
-    public void testSyncWithinWindowWideFooterTakesSingleGet() throws Exception {
+    public void testSyncSmallWideFooterTakesSingleGetAndCachesExactSlice() throws Exception {
         MessageType schema = Types.buildMessage()
             .required(PrimitiveType.PrimitiveTypeName.BINARY)
             .as(LogicalTypeAnnotation.stringType())
             .named("payload")
             .named("within_window_wide_footer");
-        ByteArrayOutputStream smallOut = new ByteArrayOutputStream();
-        SimpleGroupFactory groupFactory = new SimpleGroupFactory(schema);
-        try (
-            ParquetWriter<Group> writer = ExampleParquetWriter.builder(createOutputFile(smallOut))
-                .withConf(new PlainParquetConfiguration())
-                .withCodecFactory(new PlainCompressionCodecFactory())
-                .withType(schema)
-                .withCompressionCodec(CompressionCodecName.UNCOMPRESSED)
-                .withExtraMetaData(Map.of("pad", "x".repeat(128 * 1024)))
-                .build()
-        ) {
-            Group g = groupFactory.newGroup();
-            g.add("payload", "y");
-            writer.write(g);
-        }
-        byte[] defaultWindowData = smallOut.toByteArray();
-        assertThat(defaultWindowData.length, greaterThan(ParquetFormatReader.FOOTER_TAIL_PREFETCH_BYTES));
-        assertThat(defaultWindowData.length, lessThanOrEqualTo(ParquetStorageObjectAdapter.DEFAULT_WINDOW_SIZE));
-        assertThat(parquetFooterRegion(defaultWindowData), greaterThan(ParquetFormatReader.FOOTER_TAIL_PREFETCH_BYTES));
+        byte[] smallWideData = createWideFooterParquet(schema, 1);
+        int smallFooterRegion = parquetFooterRegion(smallWideData);
+        assertThat(smallWideData.length, greaterThan(ParquetFormatReader.FOOTER_TAIL_PREFETCH_BYTES));
+        assertThat(smallWideData.length, lessThanOrEqualTo(ParquetFormatReader.SYNC_WHOLE_FILE_FOOTER_MAX_BYTES));
+        assertThat(smallFooterRegion, greaterThan(ParquetFormatReader.FOOTER_TAIL_PREFETCH_BYTES));
 
         ParquetFormatReader reader = new ParquetFormatReader(blockFactory);
         reader.clearFooterCachesForTests();
-        List<long[]> defaultReads = new ArrayList<>();
-        StorageObject defaultObj = createRecordingSyncStorageObject(defaultWindowData, defaultReads);
-        FooterByteCache.Key defaultKey = FooterByteCache.Key.keyFor(defaultObj);
+        List<long[]> smallReads = new ArrayList<>();
+        StorageObject smallObj = createRecordingSyncStorageObject(smallWideData, smallReads);
+        FooterByteCache.Key smallKey = FooterByteCache.Key.keyFor(smallObj);
 
-        assertEquals(1, reader.metadata(defaultObj).schema().size());
-        assertEquals("file within default window with wide footer must take 1 GET", 1, defaultReads.size());
-        assertEquals(0L, defaultReads.getFirst()[0]);
-        assertEquals((long) defaultWindowData.length, defaultReads.getFirst()[1]);
-        assertNull(
-            "whole-file fill > 64 KiB must not displace genuine footers from FooterByteCache",
-            reader.footerByteCacheForTests().get(defaultKey)
-        );
+        SourceMetadata initialSmall = reader.metadata(smallObj);
+        assertEquals(1, initialSmall.schema().size());
+        int initialSmallBlocks = reader.parsedFooterForTests(smallKey).getBlocks().size();
+        assertEquals("small file <= 256 KiB with wide footer must take 1 GET", 1, smallReads.size());
+        assertEquals(0L, smallReads.getFirst()[0]);
+        assertEquals((long) smallWideData.length, smallReads.getFirst()[1]);
+        byte[] cachedSmall = reader.footerByteCacheForTests().get(smallKey);
+        assertNotNull("exact footer slice must be cached after whole-file sync footer read", cachedSmall);
+        assertEquals(smallFooterRegion, cachedSmall.length);
+        assertArrayEquals(Arrays.copyOfRange(smallWideData, smallWideData.length - smallFooterRegion, smallWideData.length), cachedSmall);
 
-        ByteArrayOutputStream rangeOut = new ByteArrayOutputStream();
-        try (
-            ParquetWriter<Group> writer = ExampleParquetWriter.builder(createOutputFile(rangeOut))
-                .withConf(new PlainParquetConfiguration())
-                .withCodecFactory(new PlainCompressionCodecFactory())
-                .withType(schema)
-                .withCompressionCodec(CompressionCodecName.UNCOMPRESSED)
-                .withExtraMetaData(Map.of("pad", "x".repeat(128 * 1024)))
-                .build()
-        ) {
-            Group g = groupFactory.newGroup();
-            g.add("payload", "x".repeat(ParquetStorageObjectAdapter.DEFAULT_WINDOW_SIZE + 256 * 1024));
-            writer.write(g);
-        }
-        byte[] rangeWindowData = rangeOut.toByteArray();
+        reader.clearParsedFootersForTests();
+        SourceMetadata reloadedSmall = reader.metadata(smallObj);
+        assertEquals("reload after parsed-footer eviction must hit FooterByteCache with 0 GETs", 1, smallReads.size());
+        assertEquals(initialSmall.schema(), reloadedSmall.schema());
+        assertEquals(initialSmallBlocks, reader.parsedFooterForTests(smallKey).getBlocks().size());
+
+        byte[] rangeWindowData = createWideFooterParquet(schema, ParquetStorageObjectAdapter.DEFAULT_WINDOW_SIZE + 256 * 1024);
+        int rangeFooterRegion = parquetFooterRegion(rangeWindowData);
         assertThat(rangeWindowData.length, greaterThan(ParquetStorageObjectAdapter.DEFAULT_WINDOW_SIZE));
         assertThat(rangeWindowData.length, lessThanOrEqualTo(ParquetStorageObjectAdapter.MAX_WINDOW_SIZE));
-        assertThat(parquetFooterRegion(rangeWindowData), greaterThan(ParquetFormatReader.FOOTER_TAIL_PREFETCH_BYTES));
+        assertThat(rangeFooterRegion, greaterThan(ParquetFormatReader.FOOTER_TAIL_PREFETCH_BYTES));
 
         reader.clearFooterCachesForTests();
         List<long[]> rangeReads = new ArrayList<>();
         StorageObject rangeObj = createRecordingSyncStorageObject(rangeWindowData, rangeReads);
+        FooterByteCache.Key rangeKey = FooterByteCache.Key.keyFor(rangeObj);
         try (
             CloseableIterator<Page> it = reader.readRange(
                 rangeObj,
@@ -1945,9 +1929,257 @@ public class ParquetFormatReaderTests extends ESTestCase {
             }
             assertEquals(1, rows);
         }
-        assertEquals("file within forRange 8 MiB window with wide footer must take 1 GET", 1, rangeReads.size());
-        assertEquals(0L, rangeReads.getFirst()[0]);
-        assertEquals((long) rangeWindowData.length, rangeReads.getFirst()[1]);
+        assertThat(
+            "forRange on > 256 KiB wide-footer file must use 2 bounded footer GETs plus scan reads",
+            rangeReads.size(),
+            greaterThanOrEqualTo(2)
+        );
+        assertEquals((long) rangeWindowData.length - ParquetFormatReader.FOOTER_TAIL_PREFETCH_BYTES, rangeReads.get(0)[0]);
+        assertEquals((long) ParquetFormatReader.FOOTER_TAIL_PREFETCH_BYTES, rangeReads.get(0)[1]);
+        assertEquals((long) rangeWindowData.length - rangeFooterRegion, rangeReads.get(1)[0]);
+        assertEquals((long) rangeFooterRegion, rangeReads.get(1)[1]);
+
+        byte[] cachedRange = reader.footerByteCacheForTests().get(rangeKey);
+        assertNotNull(cachedRange);
+        assertEquals(rangeFooterRegion, cachedRange.length);
+        assertArrayEquals(
+            Arrays.copyOfRange(rangeWindowData, rangeWindowData.length - rangeFooterRegion, rangeWindowData.length),
+            cachedRange
+        );
+
+        int readsAfterScan = rangeReads.size();
+        reader.clearParsedFootersForTests();
+        SourceMetadata reloadedRange = reader.metadata(rangeObj);
+        assertEquals("reload after parsed-footer eviction must hit FooterByteCache with 0 GETs", readsAfterScan, rangeReads.size());
+        assertEquals(1, reloadedRange.schema().size());
+        assertEquals(1, reader.parsedFooterForTests(rangeKey).getBlocks().size());
+    }
+
+    /**
+     * Pins the exact {@link ParquetFormatReader#SYNC_WHOLE_FILE_FOOTER_MAX_BYTES} transition:
+     * a wide-footer file of exact length 256 KiB reads in 1 whole-file GET, whereas 256 KiB + 1
+     * byte reads the 64 KiB tail first followed by the exact {@code footer + 8} GET.
+     */
+    public void testSyncWideFooterExactThresholdTransition() throws Exception {
+        MessageType schema = Types.buildMessage()
+            .required(PrimitiveType.PrimitiveTypeName.BINARY)
+            .as(LogicalTypeAnnotation.stringType())
+            .named("payload")
+            .named("threshold_wide_footer");
+        int threshold = 256 * 1024;
+        byte[] atThreshold = createWideFooterParquetExactSize(schema, threshold);
+        byte[] overThreshold = createWideFooterParquetExactSize(schema, threshold + 1);
+
+        int atFooterRegion = parquetFooterRegion(atThreshold);
+        int overFooterRegion = parquetFooterRegion(overThreshold);
+        assertEquals(threshold, atThreshold.length);
+        assertEquals(threshold + 1, overThreshold.length);
+        assertThat(atFooterRegion, greaterThan(ParquetFormatReader.FOOTER_TAIL_PREFETCH_BYTES));
+        assertThat(overFooterRegion, greaterThan(ParquetFormatReader.FOOTER_TAIL_PREFETCH_BYTES));
+
+        ParquetFormatReader reader = new ParquetFormatReader(blockFactory);
+        reader.clearFooterCachesForTests();
+
+        List<long[]> atReads = new ArrayList<>();
+        StorageObject atObj = createRecordingSyncStorageObject(atThreshold, atReads);
+        assertEquals(1, reader.metadata(atObj).schema().size());
+        assertEquals("exact 256 KiB wide-footer file must take 1 GET", 1, atReads.size());
+        assertEquals(0L, atReads.getFirst()[0]);
+        assertEquals((long) atThreshold.length, atReads.getFirst()[1]);
+
+        reader.clearFooterCachesForTests();
+        List<long[]> overReads = new ArrayList<>();
+        StorageObject overObj = createRecordingSyncStorageObject(overThreshold, overReads);
+        assertEquals(1, reader.metadata(overObj).schema().size());
+        assertEquals("256 KiB + 1 wide-footer file must take 2 GETs", 2, overReads.size());
+        assertEquals((long) overThreshold.length - ParquetFormatReader.FOOTER_TAIL_PREFETCH_BYTES, overReads.get(0)[0]);
+        assertEquals((long) ParquetFormatReader.FOOTER_TAIL_PREFETCH_BYTES, overReads.get(0)[1]);
+        assertEquals((long) overThreshold.length - overFooterRegion, overReads.get(1)[0]);
+        assertEquals((long) overFooterRegion, overReads.get(1)[1]);
+    }
+
+    private byte[] createWideFooterParquet(MessageType schema, int payloadBytes) throws IOException {
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        SimpleGroupFactory groupFactory = new SimpleGroupFactory(schema);
+        try (
+            ParquetWriter<Group> writer = ExampleParquetWriter.builder(createOutputFile(out))
+                .withConf(new PlainParquetConfiguration())
+                .withCodecFactory(new PlainCompressionCodecFactory())
+                .withType(schema)
+                .withCompressionCodec(CompressionCodecName.UNCOMPRESSED)
+                .withExtraMetaData(Map.of("pad", "x".repeat(128 * 1024)))
+                .build()
+        ) {
+            Group g = groupFactory.newGroup();
+            g.add("payload", "y".repeat(payloadBytes));
+            writer.write(g);
+        }
+        return out.toByteArray();
+    }
+
+    private byte[] createWideFooterParquetExactSize(MessageType schema, int targetLength) throws IOException {
+        int payloadBytes = 1;
+        byte[] data = createWideFooterParquet(schema, payloadBytes);
+        for (int i = 0; i < 4 && data.length != targetLength; i++) {
+            payloadBytes += targetLength - data.length;
+            assertTrue("targetLength must exceed wide-footer overhead", payloadBytes > 0);
+            data = createWideFooterParquet(schema, payloadBytes);
+        }
+        assertEquals("wide-footer fixture must match target length", targetLength, data.length);
+        return data;
+    }
+
+    /**
+     * A data-heavy file in {@code (SYNC_WHOLE_FILE_FOOTER_MAX_BYTES, DEFAULT_WINDOW_SIZE]} with a
+     * normal {@code <= 64 KiB} footer must read only the 64 KiB tail (no multi-MiB over-read),
+     * keep peak breaker usage bounded, populate {@link FooterByteCache}, and serve reloads after
+     * parsed-footer eviction with 0 GETs.
+     */
+    public void testSyncMediumDataHeavyFileReadsOnlyTailAndCachesFooter() throws Exception {
+        byte[] parquetData = createPaddedParquet(1024 * 1024);
+        int footerRegion = parquetFooterRegion(parquetData);
+        assertThat(parquetData.length, greaterThan(ParquetFormatReader.SYNC_WHOLE_FILE_FOOTER_MAX_BYTES));
+        assertThat(parquetData.length, lessThanOrEqualTo(ParquetStorageObjectAdapter.DEFAULT_WINDOW_SIZE));
+        assertThat(footerRegion, lessThan(ParquetFormatReader.FOOTER_TAIL_PREFETCH_BYTES));
+
+        var breaker = new LimitedBreaker("test", ByteSizeValue.ofMb(64));
+        ParquetFormatReader reader = new ParquetFormatReader(new BlockFactory(breaker, this.blockFactory.bigArrays()));
+        reader.clearFooterCachesForTests();
+
+        List<long[]> streamReads = new ArrayList<>();
+        AtomicLong peakBreakerUsed = new AtomicLong();
+        StorageObject object = new StorageObject() {
+            private final StorageObject delegate = createRecordingSyncStorageObject(parquetData, streamReads);
+
+            @Override
+            public void attachMetrics(ExternalSourceMetrics metrics, String scheme) {}
+
+            @Override
+            public String version() {
+                return delegate.version();
+            }
+
+            @Override
+            public StorageIdentity storageIdentity() {
+                return delegate.storageIdentity();
+            }
+
+            @Override
+            public InputStream newStream() throws IOException {
+                return delegate.newStream();
+            }
+
+            @Override
+            public InputStream newStream(long position, long length) throws IOException {
+                InputStream in = delegate.newStream(position, length);
+                return new InputStream() {
+                    @Override
+                    public int read() throws IOException {
+                        peakBreakerUsed.accumulateAndGet(breaker.getUsed(), Math::max);
+                        return in.read();
+                    }
+
+                    @Override
+                    public int read(byte[] b, int off, int len) throws IOException {
+                        peakBreakerUsed.accumulateAndGet(breaker.getUsed(), Math::max);
+                        return in.read(b, off, len);
+                    }
+
+                    @Override
+                    public void close() throws IOException {
+                        in.close();
+                    }
+                };
+            }
+
+            @Override
+            public long length() throws IOException {
+                return delegate.length();
+            }
+
+            @Override
+            public Instant lastModified() throws IOException {
+                return delegate.lastModified();
+            }
+
+            @Override
+            public boolean exists() throws IOException {
+                return delegate.exists();
+            }
+
+            @Override
+            public StoragePath path() {
+                return delegate.path();
+            }
+        };
+        FooterByteCache.Key key = FooterByteCache.Key.keyFor(object);
+
+        SourceMetadata initial = reader.metadata(object);
+        assertEquals(1, initial.schema().size());
+        int initialBlocks = reader.parsedFooterForTests(key).getBlocks().size();
+        assertEquals(1, streamReads.size());
+        assertEquals((long) parquetData.length - ParquetFormatReader.FOOTER_TAIL_PREFETCH_BYTES, streamReads.getFirst()[0]);
+        assertEquals((long) ParquetFormatReader.FOOTER_TAIL_PREFETCH_BYTES, streamReads.getFirst()[1]);
+        assertThat(
+            "peak breaker footprint must stay bounded to the 64 KiB tail read",
+            peakBreakerUsed.get(),
+            lessThan(HeapFootprint.byteArrayBytes(128 * 1024))
+        );
+        assertEquals(0L, breaker.getUsed());
+
+        byte[] cached = reader.footerByteCacheForTests().get(key);
+        assertNotNull(cached);
+        assertEquals(ParquetFormatReader.FOOTER_TAIL_PREFETCH_BYTES, cached.length);
+
+        reader.clearParsedFootersForTests();
+        SourceMetadata reloaded = reader.metadata(object);
+        assertEquals("reload after parsed-footer eviction must hit FooterByteCache with 0 GETs", 1, streamReads.size());
+        assertEquals(initial.schema(), reloaded.schema());
+        assertEquals(initialBlocks, reader.parsedFooterForTests(key).getBlocks().size());
+    }
+
+    /**
+     * Green-on-main control: when a {@code (64 KiB, SYNC_WHOLE_FILE_FOOTER_MAX_BYTES]} file's exact
+     * {@code footer + 8} exceeds {@link FooterByteCache#maxEntryBytes()}, sync load succeeds in 1
+     * GET and skips byte caching cleanly.
+     */
+    public void testSyncSmallWideFooterSkipsCacheWhenExceedingEntryCap() throws Exception {
+        MessageType schema = Types.buildMessage()
+            .required(PrimitiveType.PrimitiveTypeName.BINARY)
+            .as(LogicalTypeAnnotation.stringType())
+            .named("payload")
+            .named("small_wide_cap_control");
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        SimpleGroupFactory groupFactory = new SimpleGroupFactory(schema);
+        try (
+            ParquetWriter<Group> writer = ExampleParquetWriter.builder(createOutputFile(out))
+                .withConf(new PlainParquetConfiguration())
+                .withCodecFactory(new PlainCompressionCodecFactory())
+                .withType(schema)
+                .withCompressionCodec(CompressionCodecName.UNCOMPRESSED)
+                .withExtraMetaData(Map.of("pad", "x".repeat(128 * 1024)))
+                .build()
+        ) {
+            Group g = groupFactory.newGroup();
+            g.add("payload", "y");
+            writer.write(g);
+        }
+        byte[] parquetData = out.toByteArray();
+        int footerRegion = parquetFooterRegion(parquetData);
+        assertThat(parquetData.length, lessThanOrEqualTo(ParquetFormatReader.SYNC_WHOLE_FILE_FOOTER_MAX_BYTES));
+        assertThat(footerRegion, greaterThan(ParquetFormatReader.FOOTER_TAIL_PREFETCH_BYTES));
+
+        Settings settings = Settings.builder().put(ExternalSourceCacheSettings.FOOTER_CACHE_SIZE.getKey(), "64kb").build();
+        ParquetFormatReader reader = new ParquetFormatReader(settings, blockFactory);
+        assertThat(reader.footerByteCacheForTests().maxEntryBytes(), equalTo(16L * 1024));
+
+        List<long[]> streamReads = new ArrayList<>();
+        StorageObject object = createRecordingSyncStorageObject(parquetData, streamReads);
+        FooterByteCache.Key key = FooterByteCache.Key.keyFor(object);
+
+        assertEquals(1, reader.metadata(object).schema().size());
+        assertEquals(1, streamReads.size());
+        assertNull("exact footer exceeding maxEntryBytes must not be cached", reader.footerByteCacheForTests().get(key));
     }
 
     /**
@@ -2161,13 +2393,13 @@ public class ParquetFormatReaderTests extends ESTestCase {
      * watermark and request breaker on every exit including {@link Error}.
      */
     public void testSyncFooterReadChargesAndReleasesIoWatermarkIncludingOnError() throws Exception {
-        byte[] parquetData = createPaddedParquet(3 * 1024 * 1024);
-        assertThat(parquetData.length, lessThanOrEqualTo(ParquetStorageObjectAdapter.DEFAULT_WINDOW_SIZE));
+        byte[] parquetData = createPaddedParquet(200 * 1024);
+        assertThat(parquetData.length, lessThanOrEqualTo(ParquetFormatReader.SYNC_WHOLE_FILE_FOOTER_MAX_BYTES));
         long expectedFootprint = HeapFootprint.byteArrayBytes(parquetData.length);
 
         var breaker = new LimitedBreaker("test", ByteSizeValue.ofMb(64));
         var limitedFactory = new BlockFactory(breaker, this.blockFactory.bigArrays());
-        NodeByteBudgetService budget = new NodeByteBudgetService(4L * 1024 * 1024);
+        NodeByteBudgetService budget = new NodeByteBudgetService(expectedFootprint + 64L * 1024);
         ParquetFormatReader reader = new ParquetFormatReader(Settings.EMPTY, limitedFactory, budget);
         reader.clearFooterCachesForTests();
 
@@ -2204,7 +2436,7 @@ public class ParquetFormatReaderTests extends ESTestCase {
                         if (probed == false) {
                             probed = true;
                             watermarkDuringRead.set(reader.ioWatermark().used());
-                            ParquetIoWatermark.AdmitHold hold = reader.ioWatermark().tryAdmit(2L * 1024 * 1024);
+                            ParquetIoWatermark.AdmitHold hold = reader.ioWatermark().tryAdmit(128L * 1024);
                             lookAheadAdmittedDuringRead.set(hold != null);
                             if (hold != null) {
                                 hold.drop();
@@ -2261,7 +2493,7 @@ public class ParquetFormatReaderTests extends ESTestCase {
         assertFalse("look-ahead exceeding remaining budget must be refused during sync footer read", lookAheadAdmittedDuringRead.get());
         assertEquals(0L, reader.ioWatermark().used());
         assertEquals(0L, breaker.getUsed());
-        ParquetIoWatermark.AdmitHold postHold = reader.ioWatermark().tryAdmit(2L * 1024 * 1024);
+        ParquetIoWatermark.AdmitHold postHold = reader.ioWatermark().tryAdmit(128L * 1024);
         assertNotNull("look-ahead must succeed once sync footer buffer is released", postHold);
         postHold.drop();
 
@@ -2400,11 +2632,32 @@ public class ParquetFormatReaderTests extends ESTestCase {
      * humongous region rounding) on the request breaker before allocating large arrays.
      */
     public void testSyncFooterReadChargesHeapFootprintForLargeArray() throws Exception {
-        byte[] parquetData = createPaddedParquet(ParquetStorageObjectAdapter.DEFAULT_WINDOW_SIZE + 256 * 1024);
+        MessageType schema = Types.buildMessage()
+            .required(PrimitiveType.PrimitiveTypeName.BINARY)
+            .as(LogicalTypeAnnotation.stringType())
+            .named("payload")
+            .named("large_footer_footprint_schema");
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        SimpleGroupFactory groupFactory = new SimpleGroupFactory(schema);
+        try (
+            ParquetWriter<Group> writer = ExampleParquetWriter.builder(createOutputFile(out))
+                .withConf(new PlainParquetConfiguration())
+                .withCodecFactory(new PlainCompressionCodecFactory())
+                .withType(schema)
+                .withCompressionCodec(CompressionCodecName.UNCOMPRESSED)
+                .withExtraMetaData(Map.of("pad", "x".repeat(ParquetStorageObjectAdapter.DEFAULT_WINDOW_SIZE + 256 * 1024)))
+                .build()
+        ) {
+            Group g = groupFactory.newGroup();
+            g.add("payload", "y");
+            writer.write(g);
+        }
+        byte[] parquetData = out.toByteArray();
+        int footerRegion = parquetFooterRegion(parquetData);
         assertThat(parquetData.length, greaterThan(ParquetStorageObjectAdapter.DEFAULT_WINDOW_SIZE));
         assertThat(parquetData.length, lessThanOrEqualTo(ParquetStorageObjectAdapter.MAX_WINDOW_SIZE));
-        long expectedFootprint = HeapFootprint.byteArrayBytes(parquetData.length);
-        assertThat(expectedFootprint, greaterThan((long) parquetData.length));
+        long expectedFootprint = HeapFootprint.byteArrayBytes(footerRegion);
+        assertThat(expectedFootprint, greaterThan((long) footerRegion));
 
         var roomyBreaker = new LimitedBreaker("test", ByteSizeValue.ofMb(64));
         ParquetFormatReader roomyReader = new ParquetFormatReader(new BlockFactory(roomyBreaker, this.blockFactory.bigArrays()));
@@ -8504,15 +8757,12 @@ public class ParquetFormatReaderTests extends ESTestCase {
         assertEquals(ErrorPolicy.STRICT, new ParquetFormatReader(blockFactory).defaultErrorPolicy());
     }
 
-    public void testDoesNotDropRowsUnderPushedFilter() {
-        // Pin the capability PushFiltersToSource keys the skip_row row-drop guard on. A pushed
-        // ParquetPushedExpressions turns on late materialization, and neither nextWithLateMaterialization nor
-        // nextTwoPhaseBatch routes its page through ColumnarRowDropHelper#filterBlocks — a coercion failure there
-        // would null the cell and keep the row, i.e. null_field semantics for a skip_row read. Until both paths
-        // translate their post-predicate positions back into batch coordinates, this must stay false: it is what
-        // makes the planner hold the predicate in a FilterExec for skip_row reads that declare column types.
-        // ORC answers true (OrcFormatReaderTests.testDropsRowsUnderPushedFilter) because it filters on every path.
-        assertFalse(new ParquetFormatReader(blockFactory).dropsRowsUnderPushedFilter());
+    public void testDropsRowsUnderPushedFilter() {
+        // The capability PushFiltersToSource keys the skip_row row-drop guard on. A pushed ParquetPushedExpressions
+        // turns on late materialization; under skip_row the columns that can report a failed row are decoded in
+        // phase 1 and the failed rows leave the survivor mask, so the pushdown is safe
+        // (testSkipRowDropsUnderPushedFilter and TwoPhaseReaderTests#testSkipRowPushedFilterDropsFailedRows).
+        assertTrue(new ParquetFormatReader(blockFactory).dropsRowsUnderPushedFilter());
     }
 
     public void testStringToLongDoubleBooleanIpCoerces() throws Exception {
@@ -9280,21 +9530,15 @@ public class ParquetFormatReaderTests extends ESTestCase {
     }
 
     /**
-     * Characterizes the gap that {@link ParquetFormatReader#dropsRowsUnderPushedFilter()} exists to declare: with a
-     * {@link ParquetPushedExpressions} filter in hand the iterator switches to late materialization, and that path
-     * emits its page without {@code ColumnarRowDropHelper#filterBlocks} — so a {@code skip_row} coercion failure
-     * nulls the cell and the row survives, which is {@code null_field} behaviour. Three rows in, three rows out.
+     * With a {@link ParquetPushedExpressions} filter in hand the iterator switches to late materialization. Under
+     * {@code skip_row} a coercion failure in the projection-only {@code x} must still drop its row, rather than null
+     * the cell and keep it ({@code null_field} behaviour): three rows in, two out.
      * <p>
      * A {@code LIKE} is used because it pushes as {@code Pushability.YES} with no Parquet {@code FilterPredicate}
-     * translation, so the row group cannot be proved to trivially pass and the standard (row-dropping) path is not
-     * taken. It matches every row here, so the count is entirely about the row-drop.
-     * <p>
-     * This is why {@code PushFiltersToSource} refuses to hand this reader a filter for a {@code skip_row} read that
-     * declares column types (see {@code PushFiltersToSourceTests}) — in production the two never meet. If the
-     * late-mat and two-phase paths are ever taught to translate their post-predicate positions back into batch
-     * coordinates, this test flips to expecting 2 and the capability flag flips to {@code true} with it.
+     * translation, so the row group cannot be proved to trivially pass and the standard path is not taken. It matches
+     * every row here, so the count is entirely about the row-drop.
      */
-    public void testSkipRowDoesNotDropUnderPushedFilterHencePushdownIsWithheld() throws Exception {
+    public void testSkipRowDropsUnderPushedFilter() throws Exception {
         MessageType schema = Types.buildMessage()
             .required(PrimitiveType.PrimitiveTypeName.BINARY)
             .as(LogicalTypeAnnotation.stringType())
@@ -9335,11 +9579,7 @@ public class ParquetFormatReaderTests extends ESTestCase {
                 p.releaseBlocks();
             }
         }
-        assertEquals("the filtered path cannot drop rows -- the bad row survives with a null cell", 3, total);
-        assertFalse(
-            "so the reader must not advertise row-dropping under a pushed filter",
-            new ParquetFormatReader(blockFactory).dropsRowsUnderPushedFilter()
-        );
+        assertEquals("the bad row is dropped, not kept with a null cell", 2, total);
         drainWarnings();
     }
 
@@ -14445,6 +14685,7 @@ public class ParquetFormatReaderTests extends ESTestCase {
     public void testComputeIndexColumnPathsFullScanEmitsNothing() {
         ParquetFormatReader.IndexColumnPaths paths = ParquetFormatReader.computeIndexColumnPaths(
             false,
+            Set.of(),
             false,
             null,
             null,
@@ -14464,6 +14705,7 @@ public class ParquetFormatReaderTests extends ESTestCase {
     public void testComputeIndexColumnPathsFilteredQuery() {
         ParquetFormatReader.IndexColumnPaths paths = ParquetFormatReader.computeIndexColumnPaths(
             true,
+            Set.of("a"),
             true,
             Set.of("a"),
             null,
@@ -14486,6 +14728,7 @@ public class ParquetFormatReaderTests extends ESTestCase {
         MessageType projected = Types.buildMessage().required(PrimitiveType.PrimitiveTypeName.INT64).named("b").named("schema");
         ParquetFormatReader.IndexColumnPaths paths = ParquetFormatReader.computeIndexColumnPaths(
             true,
+            Set.of("a"),
             true,
             Set.of("a"),
             null,
@@ -14507,6 +14750,7 @@ public class ParquetFormatReaderTests extends ESTestCase {
     public void testComputeIndexColumnPathsThresholdOnly() {
         ParquetFormatReader.IndexColumnPaths paths = ParquetFormatReader.computeIndexColumnPaths(
             false,
+            Set.of(),
             false,
             null,
             "a",
@@ -14524,6 +14768,7 @@ public class ParquetFormatReaderTests extends ESTestCase {
     public void testComputeIndexColumnPathsLegacyFilterIsUnrestricted() {
         ParquetFormatReader.IndexColumnPaths paths = ParquetFormatReader.computeIndexColumnPaths(
             true,
+            null,
             true,
             null,
             null,
@@ -14543,6 +14788,7 @@ public class ParquetFormatReaderTests extends ESTestCase {
     public void testComputeIndexColumnPathsPushdownWithoutFilterPredicate() {
         ParquetFormatReader.IndexColumnPaths paths = ParquetFormatReader.computeIndexColumnPaths(
             false,
+            Set.of(),
             false,
             Set.of("a"),
             null,
@@ -14553,6 +14799,49 @@ public class ParquetFormatReaderTests extends ESTestCase {
         assertNotNull(paths.offsetIndexPaths());
         assertTrue("no FilterPredicate -> predicate column index must not be fetched", paths.columnIndexPaths().isEmpty());
         assertTrue("no FilterPredicate -> no offset index must be fetched", paths.offsetIndexPaths().isEmpty());
+    }
+
+    /**
+     * Unnarrowable filter (e.g. standalone IP UDP): ColumnIndex is skipped, predicate OffsetIndex is
+     * skipped, projection-only OffsetIndex is preserved for late-materialization clipping, and any
+     * dynamic TopN threshold column keeps both indexes.
+     */
+    public void testComputeIndexColumnPathsUnnarrowableUdpAndLateMat() {
+        ParquetFormatReader.IndexColumnPaths standalone = ParquetFormatReader.computeIndexColumnPaths(
+            true,
+            Set.of(),
+            true,
+            Set.of("a"),
+            null,
+            threeColumnSchema(),
+            FormatReader.NO_LIMIT
+        );
+        assertTrue(standalone.columnIndexPaths().isEmpty());
+        assertEquals(Set.of("b", "c"), standalone.offsetIndexPaths());
+
+        ParquetFormatReader.IndexColumnPaths withThreshold = ParquetFormatReader.computeIndexColumnPaths(
+            true,
+            Set.of(),
+            true,
+            Set.of("a"),
+            "b",
+            threeColumnSchema(),
+            FormatReader.NO_LIMIT
+        );
+        assertEquals(Set.of("b"), withThreshold.columnIndexPaths());
+        assertEquals(Set.of("b", "c"), withThreshold.offsetIndexPaths());
+
+        ParquetFormatReader.IndexColumnPaths withSibling = ParquetFormatReader.computeIndexColumnPaths(
+            true,
+            Set.of("b"),
+            true,
+            Set.of("a", "b"),
+            null,
+            threeColumnSchema(),
+            FormatReader.NO_LIMIT
+        );
+        assertEquals(Set.of("b"), withSibling.columnIndexPaths());
+        assertEquals(Set.of("a", "b", "c"), withSibling.offsetIndexPaths());
     }
 
     // --- Temporal stats decode regression ---
@@ -16885,4 +17174,861 @@ public class ParquetFormatReaderTests extends ESTestCase {
         assertEquals("eager vs deferred for an inferred date over a bare INT64 file", eager, deferred);
     }
 
+    public void testUnsignedInt32DeclaredIpReadsAllPaths() throws Exception {
+        MessageType scalarSchema = Types.buildMessage()
+            .optional(PrimitiveType.PrimitiveTypeName.INT32)
+            .as(LogicalTypeAnnotation.intType(32, false))
+            .named("ip")
+            .required(PrimitiveType.PrimitiveTypeName.INT64)
+            .named("tag")
+            .named("test_schema");
+        byte[] scalarData = createParquetFile(scalarSchema, factory -> {
+            Group g0 = factory.newGroup();
+            g0.add("ip", 0);
+            g0.add("tag", 1L);
+            Group g1 = factory.newGroup();
+            g1.add("ip", 167_772_161); // 10.0.0.1
+            g1.add("tag", 0L);
+            Group g2 = factory.newGroup();
+            g2.add("ip", (int) 0x8000_0000L); // 128.0.0.0
+            g2.add("tag", 1L);
+            Group g3 = factory.newGroup();
+            g3.add("ip", (int) 0xFFFF_FFFFL); // 255.255.255.255
+            g3.add("tag", 0L);
+            Group g4 = factory.newGroup(); // null ip
+            g4.add("tag", 1L);
+            return List.of(g0, g1, g2, g3, g4);
+        });
+        StorageObject scalarObj = createStorageObject(scalarData);
+        List<DatasetField> plannerTypes = List.of(datasetColumn("ip", DataType.IP, false));
+        List<String> expectedAll = Arrays.asList("0.0.0.0", "10.0.0.1", "128.0.0.0", "255.255.255.255", null);
+        List<String> expectedSelected = Arrays.asList("0.0.0.0", "128.0.0.0", null);
+
+        for (ParquetFormatReader reader : List.of(declaredReader("ip"), declaredReader("ip").withBaselinePath())) {
+            assertSinglePageIpValues(reader, scalarObj, List.of("ip"), scalarData.length, plannerTypes, ErrorPolicy.STRICT, 0, expectedAll);
+        }
+
+        // Noncontiguous late-materialization selection exercises PageColumnReader#readBatchFiltered.
+        ParquetFormatReader filteredReader = declaredReader("ip").withPushedFilter(
+            new ParquetPushedExpressions(
+                List.of(
+                    new Equals(
+                        Source.EMPTY,
+                        new ReferenceAttribute(Source.EMPTY, "tag", DataType.LONG),
+                        new Literal(Source.EMPTY, 1L, DataType.LONG)
+                    )
+                )
+            )
+        );
+        List<DatasetField> filteredPlannerTypes = List.of(
+            datasetColumn("tag", DataType.LONG, false),
+            datasetColumn("ip", DataType.IP, false)
+        );
+        assertSinglePageIpValues(
+            filteredReader,
+            scalarObj,
+            List.of("tag", "ip"),
+            scalarData.length,
+            filteredPlannerTypes,
+            ErrorPolicy.STRICT,
+            1,
+            expectedSelected
+        );
+
+        // Noncontiguous extractor selection exercises PageColumnReader#readBatchSparse.
+        assertExtractedIpValues(scalarObj, declaredReader("ip"), ErrorPolicy.STRICT, new long[] { 0L, 2L, 4L }, expectedSelected);
+
+        MessageType listSchema = new MessageType(
+            "test_schema",
+            Types.optionalList()
+                .optionalElement(PrimitiveType.PrimitiveTypeName.INT32)
+                .as(LogicalTypeAnnotation.intType(32, false))
+                .named("ip")
+        );
+        byte[] listData = createParquetFile(listSchema, factory -> {
+            Group g = factory.newGroup();
+            Group list = g.addGroup("ip");
+            list.addGroup("list").append("element", 167_772_161);
+            list.addGroup("list").append("element", (int) 0xFFFF_FFFFL);
+            return List.of(g);
+        });
+        StorageObject listObj = createStorageObject(listData);
+        try (
+            CloseableIterator<Page> it = declaredReader("ip").readRange(
+                listObj,
+                new RangeReadContext(List.of("ip"), 10, 0, listData.length, plannerTypes, ErrorPolicy.STRICT)
+            )
+        ) {
+            Page page = it.next();
+            try {
+                assertEquals(1, page.getPositionCount());
+                BytesRefBlock block = (BytesRefBlock) page.getBlock(0);
+                assertEquals(2, block.getValueCount(0));
+                assertEquals(StringUtils.parseIP("10.0.0.1"), block.getBytesRef(0, new BytesRef()));
+                assertEquals(StringUtils.parseIP("255.255.255.255"), block.getBytesRef(1, new BytesRef()));
+            } finally {
+                page.releaseBlocks();
+            }
+        }
+    }
+
+    public void testInt64DeclaredIpFollowsErrorPolicy() throws Exception {
+        MessageType schema = Types.buildMessage().required(PrimitiveType.PrimitiveTypeName.INT64).named("ip").named("test_schema");
+        byte[] parquetData = createParquetFile(schema, factory -> {
+            Group g0 = factory.newGroup();
+            g0.add("ip", 167_772_161L); // 10.0.0.1
+            Group g1 = factory.newGroup();
+            g1.add("ip", -1L);
+            Group g2 = factory.newGroup();
+            g2.add("ip", 4_294_967_296L);
+            Group g3 = factory.newGroup();
+            g3.add("ip", 0xFFFF_FFFFL); // 255.255.255.255
+            return List.of(g0, g1, g2, g3);
+        });
+        StorageObject storageObject = createStorageObject(parquetData);
+        List<DatasetField> plannerTypes = List.of(datasetColumn("ip", DataType.IP, false));
+        ParquetFormatReader reader = declaredReader("ip");
+
+        InvalidArgumentException strictEx = expectThrows(InvalidArgumentException.class, () -> {
+            try (
+                CloseableIterator<Page> it = reader.readRange(
+                    storageObject,
+                    new RangeReadContext(List.of("ip"), 10, 0, parquetData.length, plannerTypes, ErrorPolicy.STRICT)
+                )
+            ) {
+                while (it.hasNext()) {
+                    it.next().releaseBlocks();
+                }
+            }
+        });
+        assertThat(strictEx.getMessage(), containsString("unsigned 32-bit integer [0..4294967295]"));
+
+        assertSinglePageIpValues(
+            reader,
+            storageObject,
+            List.of("ip"),
+            parquetData.length,
+            plannerTypes,
+            ErrorPolicy.PERMISSIVE,
+            0,
+            Arrays.asList("10.0.0.1", null, null, "255.255.255.255")
+        );
+        List<String> permissiveWarnings = drainWarnings();
+        assertThat(permissiveWarnings, hasItem(allOf(containsString("column [ip]"), containsString("[-1]"))));
+        assertThat(permissiveWarnings, hasItem(allOf(containsString("column [ip]"), containsString("[4294967296]"))));
+
+        ErrorPolicy skipRow = new ErrorPolicy(ErrorPolicy.Mode.SKIP_ROW, 10, 0.0, false);
+        assertSinglePageIpValues(
+            reader,
+            storageObject,
+            List.of("ip"),
+            parquetData.length,
+            plannerTypes,
+            skipRow,
+            0,
+            List.of("10.0.0.1", "255.255.255.255")
+        );
+        List<String> skipWarnings = drainWarnings();
+        assertThat(skipWarnings, hasItem(allOf(containsString("column [ip]"), containsString("[-1]"))));
+        assertThat(skipWarnings, hasItem(allOf(containsString("column [ip]"), containsString("[4294967296]"))));
+
+        assertExtractedIpValues(
+            storageObject,
+            reader,
+            ErrorPolicy.PERMISSIVE,
+            new long[] { 0L, 1L, 3L },
+            Arrays.asList("10.0.0.1", null, "255.255.255.255")
+        );
+        List<String> extractorWarnings = drainWarnings();
+        assertThat(extractorWarnings, hasItem(allOf(containsString("column [ip]"), containsString("[-1]"))));
+    }
+
+    public void testInt64DeclaredIpWithPushedIpPredicateAndOutOfRangeRows() throws Exception {
+        MessageType schema = Types.buildMessage().required(PrimitiveType.PrimitiveTypeName.INT64).named("ip").named("test_schema");
+        byte[] parquetData = createParquetFile(schema, factory -> {
+            Group g0 = factory.newGroup();
+            g0.add("ip", 167_772_161L); // 10.0.0.1
+            Group g1 = factory.newGroup();
+            g1.add("ip", -1L);
+            Group g2 = factory.newGroup();
+            g2.add("ip", 4_294_967_296L);
+            Group g3 = factory.newGroup();
+            g3.add("ip", 0xFFFF_FFFFL); // 255.255.255.255
+            return List.of(g0, g1, g2, g3);
+        });
+        StorageObject storageObject = createStorageObject(parquetData);
+        List<DatasetField> plannerTypes = List.of(datasetColumn("ip", DataType.IP, false));
+        ReferenceAttribute ipAttr = new ReferenceAttribute(Source.EMPTY, "ip", DataType.IP);
+        // Range matching CIDR_MATCH(ip, "10.0.0.0/8") pushed on the ip column itself.
+        ParquetFormatReader cidrRangeReader = declaredReader("ip").withPushedFilter(
+            new ParquetPushedExpressions(
+                List.of(
+                    new GreaterThanOrEqual(
+                        Source.EMPTY,
+                        ipAttr,
+                        new Literal(Source.EMPTY, StringUtils.parseIP("10.0.0.0"), DataType.IP),
+                        null
+                    ),
+                    new LessThanOrEqual(
+                        Source.EMPTY,
+                        ipAttr,
+                        new Literal(Source.EMPTY, StringUtils.parseIP("10.255.255.255"), DataType.IP),
+                        null
+                    )
+                )
+            )
+        );
+        InvalidArgumentException strictEx = expectThrows(InvalidArgumentException.class, () -> {
+            try (
+                CloseableIterator<Page> it = cidrRangeReader.readRange(
+                    storageObject,
+                    new RangeReadContext(List.of("ip"), 10, 0, parquetData.length, plannerTypes, ErrorPolicy.STRICT)
+                )
+            ) {
+                while (it.hasNext()) {
+                    it.next().releaseBlocks();
+                }
+            }
+        });
+        assertThat(strictEx.getMessage(), containsString("unsigned 32-bit integer [0..4294967295]"));
+
+        assertSinglePageIpValues(
+            cidrRangeReader,
+            storageObject,
+            List.of("ip"),
+            parquetData.length,
+            plannerTypes,
+            ErrorPolicy.PERMISSIVE,
+            0,
+            List.of("10.0.0.1")
+        );
+        List<String> rangeWarnings = drainWarnings();
+        assertThat(rangeWarnings, hasItem(allOf(containsString("column [ip]"), containsString("[-1]"))));
+        assertThat(rangeWarnings, hasItem(allOf(containsString("column [ip]"), containsString("[4294967296]"))));
+
+        ParquetFormatReader isNullReader = declaredReader("ip").withPushedFilter(
+            new ParquetPushedExpressions(List.of(new IsNull(Source.EMPTY, ipAttr)))
+        );
+        assertSinglePageIpValues(
+            isNullReader,
+            storageObject,
+            List.of("ip"),
+            parquetData.length,
+            plannerTypes,
+            ErrorPolicy.PERMISSIVE,
+            0,
+            Arrays.asList(null, null)
+        );
+        List<String> isNullWarnings = drainWarnings();
+        assertThat(isNullWarnings, hasItem(allOf(containsString("column [ip]"), containsString("[-1]"))));
+        assertThat(isNullWarnings, hasItem(allOf(containsString("column [ip]"), containsString("[4294967296]"))));
+    }
+
+    private void assertSinglePageIpValues(
+        ParquetFormatReader reader,
+        StorageObject storageObject,
+        List<String> projection,
+        long fileLength,
+        List<DatasetField> plannerTypes,
+        ErrorPolicy errorPolicy,
+        int ipBlockIndex,
+        List<String> expectedIps
+    ) throws IOException {
+        try (
+            CloseableIterator<Page> it = reader.readRange(
+                storageObject,
+                new RangeReadContext(projection, 10, 0, fileLength, plannerTypes, errorPolicy)
+            )
+        ) {
+            int offset = 0;
+            BytesRef scratch = new BytesRef();
+            while (it.hasNext()) {
+                Page page = it.next();
+                try {
+                    BytesRefBlock block = (BytesRefBlock) page.getBlock(ipBlockIndex);
+                    for (int i = 0; i < page.getPositionCount(); i++) {
+                        assertTrue("unexpected extra row at " + offset, offset < expectedIps.size());
+                        String expected = expectedIps.get(offset++);
+                        if (expected == null) {
+                            assertTrue("row " + (offset - 1) + " expected null", block.isNull(i));
+                        } else {
+                            assertFalse("row " + (offset - 1) + " expected non-null", block.isNull(i));
+                            assertEquals(StringUtils.parseIP(expected), block.getBytesRef(i, scratch));
+                        }
+                    }
+                } finally {
+                    page.releaseBlocks();
+                }
+            }
+            assertEquals(expectedIps.size(), offset);
+        }
+    }
+
+    private void assertExtractedIpValues(
+        StorageObject storageObject,
+        ParquetFormatReader reader,
+        ErrorPolicy errorPolicy,
+        long[] positions,
+        List<String> expectedIps
+    ) throws IOException {
+        try (ColumnExtractor extractor = new ParquetColumnExtractor(storageObject, reader, footerOf(storageObject), errorPolicy)) {
+            Block[] blocks = extractor.extract(new String[] { "ip" }, new DataType[] { DataType.IP }, positions, blockFactory);
+            try {
+                assertIpBlockValues((BytesRefBlock) blocks[0], expectedIps);
+            } finally {
+                Releasables.close(blocks);
+            }
+        }
+    }
+
+    private static void assertIpBlockValues(BytesRefBlock block, List<String> expectedIps) {
+        BytesRef scratch = new BytesRef();
+        for (int i = 0; i < expectedIps.size(); i++) {
+            String expected = expectedIps.get(i);
+            if (expected == null) {
+                assertTrue("row " + i + " expected null", block.isNull(i));
+            } else {
+                assertFalse("row " + i + " expected non-null", block.isNull(i));
+                assertEquals(StringUtils.parseIP(expected), block.getBytesRef(i, scratch));
+            }
+        }
+    }
+
+    public void testNonUint32NumericTypesRemainUncoercibleToIp() throws Exception {
+        MessageType signedInt32 = Types.buildMessage().required(PrimitiveType.PrimitiveTypeName.INT32).named("ip").named("test_schema");
+        MessageType uint64 = Types.buildMessage()
+            .required(PrimitiveType.PrimitiveTypeName.INT64)
+            .as(LogicalTypeAnnotation.intType(64, false))
+            .named("ip")
+            .named("test_schema");
+        MessageType tsMillis = Types.buildMessage()
+            .required(PrimitiveType.PrimitiveTypeName.INT64)
+            .as(LogicalTypeAnnotation.timestampType(true, LogicalTypeAnnotation.TimeUnit.MILLIS))
+            .named("ip")
+            .named("test_schema");
+        List<DatasetField> plannerTypes = List.of(datasetColumn("ip", DataType.IP, false));
+        ParquetFormatReader reader = declaredReader("ip");
+
+        for (MessageType schema : List.of(signedInt32, uint64, tsMillis)) {
+            byte[] data = createParquetFile(schema, factory -> {
+                Group g = factory.newGroup();
+                if (schema == signedInt32) {
+                    g.add("ip", 167_772_161);
+                } else {
+                    g.add("ip", 167_772_161L);
+                }
+                return List.of(g);
+            });
+            StorageObject obj = createStorageObject(data);
+            Exception e = expectThrows(Exception.class, () -> {
+                try (
+                    CloseableIterator<Page> it = reader.readRange(
+                        obj,
+                        new RangeReadContext(List.of("ip"), 10, 0, data.length, plannerTypes, ErrorPolicy.STRICT)
+                    )
+                ) {
+                    while (it.hasNext()) {
+                        it.next().releaseBlocks();
+                    }
+                }
+            });
+            assertThat(e.getMessage(), containsString("column [ip]"));
+            assertThat(e.getMessage(), containsString("cannot be read as its declared type [ip]"));
+        }
+    }
+
+    public void testSupportsDeclaredCoercionLongToIpIsParquetOnly() {
+        ParquetFormatReader reader = new ParquetFormatReader(blockFactory);
+        assertTrue(reader.supportsDeclaredCoercion(DataType.LONG, DataType.IP));
+        assertFalse(DeclaredTypeCoercions.supports(DataType.LONG, DataType.IP));
+        assertFalse(reader.supportsDeclaredCoercion(DataType.INTEGER, DataType.IP));
+        assertFalse(reader.supportsDeclaredCoercion(DataType.UNSIGNED_LONG, DataType.IP));
+        assertFalse(reader.supportsDeclaredCoercion(DataType.DATETIME, DataType.IP));
+        assertFalse(reader.supportsDeclaredCoercion(DataType.DOUBLE, DataType.IP));
+        assertFalse(reader.supportsDeclaredCoercion(DataType.BOOLEAN, DataType.IP));
+    }
+
+    private record RawIpCase(
+        String tag,
+        PrimitiveType.PrimitiveTypeName physical,
+        int length,
+        @Nullable LogicalTypeAnnotation logical,
+        List<byte[]> rawRows,
+        List<String> expectedAll
+    ) {
+        MessageType scalarSchema() {
+            var builder = Types.optional(physical).length(length);
+            if (logical != null) {
+                builder = builder.as(logical);
+            }
+            return Types.buildMessage()
+                .addField(builder.named("ip"))
+                .required(PrimitiveType.PrimitiveTypeName.INT64)
+                .named("tag")
+                .named("test_schema");
+        }
+
+        MessageType listSchema() {
+            var elem = Types.optionalList().optionalElement(physical).length(length);
+            if (logical != null) {
+                elem = elem.as(logical);
+            }
+            return new MessageType("test_schema", elem.named("ip"));
+        }
+    }
+
+    public void testRawBinaryIpFormatsReadAllPaths() throws Exception {
+        byte[] ipv4Compatible = new byte[] { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 10, 0, 0, 1 };
+        List<RawIpCase> cases = List.of(
+            new RawIpCase(
+                "FLBA(16)",
+                PrimitiveType.PrimitiveTypeName.FIXED_LEN_BYTE_ARRAY,
+                16,
+                null,
+                Arrays.asList(rawIp16("2001:db8::1"), rawIp16("fe80::ff"), rawIp16("::ffff:192.168.1.1"), ipv4Compatible, null),
+                Arrays.asList("2001:db8::1", "fe80::ff", "::ffff:192.168.1.1", "::a00:1", null)
+            ),
+            new RawIpCase(
+                "UUID",
+                PrimitiveType.PrimitiveTypeName.FIXED_LEN_BYTE_ARRAY,
+                16,
+                LogicalTypeAnnotation.uuidType(),
+                Arrays.asList(rawIp16("fe80::1"), rawIp16("2001:db8::1"), rawIp16("::ffff:192.168.1.1"), rawIp16("::1"), null),
+                Arrays.asList("fe80::1", "2001:db8::1", "::ffff:192.168.1.1", "::1", null)
+            ),
+            new RawIpCase(
+                "FLBA(4)",
+                PrimitiveType.PrimitiveTypeName.FIXED_LEN_BYTE_ARRAY,
+                4,
+                null,
+                Arrays.asList(
+                    new byte[] { 0, 0, 0, 0 },
+                    new byte[] { 10, 0, 0, 1 },
+                    new byte[] { (byte) 128, 0, 0, 1 },
+                    new byte[] { (byte) 192, (byte) 168, 1, 1 },
+                    null,
+                    new byte[] { (byte) 255, (byte) 255, (byte) 255, (byte) 255 }
+                ),
+                Arrays.asList("0.0.0.0", "10.0.0.1", "128.0.0.1", "192.168.1.1", null, "255.255.255.255")
+            )
+        );
+        List<DatasetField> plannerTypes = List.of(datasetColumn("ip", DataType.IP, false));
+        List<DatasetField> filteredPlannerTypes = List.of(
+            datasetColumn("tag", DataType.LONG, false),
+            datasetColumn("ip", DataType.IP, false)
+        );
+        ParquetFormatReader filteredReader = declaredReader("ip").withPushedFilter(
+            new ParquetPushedExpressions(
+                List.of(
+                    new Equals(
+                        Source.EMPTY,
+                        new ReferenceAttribute(Source.EMPTY, "tag", DataType.LONG),
+                        new Literal(Source.EMPTY, 1L, DataType.LONG)
+                    )
+                )
+            )
+        );
+
+        for (RawIpCase spec : cases) {
+            MessageType scalarSchema = spec.scalarSchema();
+            int n = spec.rawRows().size();
+            GroupCreator smallCreator = createIpTagGroups(spec.rawRows(), 1);
+            // Repeat rows in V2 so dictionary encoding beats PLAIN and the IP page uses dictionary IDs.
+            int dictRepeats = 6;
+            GroupCreator dictCreator = createIpTagGroups(spec.rawRows(), dictRepeats);
+
+            byte[] dictData = createParquetFileWithWriter(scalarSchema, ParquetProperties.WriterVersion.PARQUET_2_0, true, dictCreator);
+            StorageObject dictObj = createStorageObject(dictData);
+            ColumnChunkMetaData ipCol = footerOf(dictObj).getBlocks().getFirst().getColumns().getFirst();
+            assertTrue(spec.tag + " must write a dictionary page", ipCol.hasDictionaryPage());
+            assertTrue(
+                spec.tag + " must use dictionary-encoded data pages",
+                ipCol.getEncodingStats() != null
+                    && ipCol.getEncodingStats().hasDictionaryPages()
+                    && ipCol.getEncodingStats().hasNonDictionaryEncodedPages() == false
+            );
+
+            List<String> dictExpected = new ArrayList<>(n * dictRepeats);
+            List<String> dictSelected = new ArrayList<>();
+            List<Long> dictExtractPos = new ArrayList<>();
+            for (int row = 0; row < n * dictRepeats; row++) {
+                String expected = spec.expectedAll().get(row % n);
+                dictExpected.add(expected);
+                if (row % 2 == 0) {
+                    dictSelected.add(expected);
+                    dictExtractPos.add((long) row);
+                }
+            }
+            long[] dictPosArr = dictExtractPos.stream().mapToLong(Long::longValue).toArray();
+            assertScalarIpPaths(
+                dictObj,
+                dictData.length,
+                plannerTypes,
+                filteredReader,
+                filteredPlannerTypes,
+                dictExpected,
+                dictSelected,
+                dictPosArr
+            );
+
+            List<String> smallSelected = new ArrayList<>();
+            List<Long> smallPos = new ArrayList<>();
+            for (int i = 0; i < n; i++) {
+                if (i % 2 == 0) {
+                    smallSelected.add(spec.expectedAll().get(i));
+                    smallPos.add((long) i);
+                }
+            }
+            long[] smallPosArr = smallPos.stream().mapToLong(Long::longValue).toArray();
+            for (byte[] data : List.of(
+                createParquetFileWithoutDictionary(scalarSchema, ParquetProperties.WriterVersion.PARQUET_1_0, smallCreator),
+                createParquetFileWithoutDictionary(scalarSchema, ParquetProperties.WriterVersion.PARQUET_2_0, smallCreator)
+            )) {
+                assertScalarIpPaths(
+                    createStorageObject(data),
+                    data.length,
+                    plannerTypes,
+                    filteredReader,
+                    filteredPlannerTypes,
+                    spec.expectedAll(),
+                    smallSelected,
+                    smallPosArr
+                );
+            }
+
+            byte[] listData = createParquetFile(spec.listSchema(), factory -> {
+                Group g0 = factory.newGroup();
+                Group list0 = g0.addGroup("ip");
+                list0.addGroup("list").append("element", Binary.fromConstantByteArray(spec.rawRows().get(0)));
+                list0.addGroup("list").append("element", Binary.fromConstantByteArray(spec.rawRows().get(1)));
+                Group g1 = factory.newGroup();
+                g1.addGroup("ip").addGroup("list").append("element", Binary.fromConstantByteArray(spec.rawRows().get(2)));
+                return List.of(g0, g1);
+            });
+            StorageObject listObj = createStorageObject(listData);
+            List<String> listExpected = spec.expectedAll().subList(0, 3);
+            for (ParquetFormatReader reader : List.of(declaredReader("ip"), declaredReader("ip").withBaselinePath())) {
+                try (
+                    CloseableIterator<Page> it = reader.readRange(
+                        listObj,
+                        new RangeReadContext(List.of("ip"), 10, 0, listData.length, plannerTypes, ErrorPolicy.STRICT)
+                    )
+                ) {
+                    Page page = it.next();
+                    try {
+                        assertEquals(2, page.getPositionCount());
+                        assertIpListBlock((BytesRefBlock) page.getBlock(0), listExpected);
+                    } finally {
+                        page.releaseBlocks();
+                    }
+                }
+            }
+            try (
+                ColumnExtractor extractor = new ParquetColumnExtractor(listObj, declaredReader("ip"), footerOf(listObj), ErrorPolicy.STRICT)
+            ) {
+                Block[] blocks = extractor.extract(
+                    new String[] { "ip" },
+                    new DataType[] { DataType.IP },
+                    new long[] { 0L, 1L },
+                    blockFactory
+                );
+                try {
+                    assertIpListBlock((BytesRefBlock) blocks[0], listExpected);
+                } finally {
+                    Releasables.close(blocks);
+                }
+            }
+        }
+    }
+
+    public void testWrongWidthBinaryIpDeltaThrows() throws Exception {
+        record CorruptWidthCase(String tag, MessageType scalarSchema, MessageType listSchema, byte[] valid, byte[] corrupt) {}
+        List<CorruptWidthCase> cases = List.of(
+            new CorruptWidthCase(
+                "FLBA(16)",
+                Types.buildMessage()
+                    .optional(PrimitiveType.PrimitiveTypeName.FIXED_LEN_BYTE_ARRAY)
+                    .length(16)
+                    .named("ip")
+                    .named("test_schema"),
+                new MessageType(
+                    "test_schema",
+                    Types.optionalList().optionalElement(PrimitiveType.PrimitiveTypeName.FIXED_LEN_BYTE_ARRAY).length(16).named("ip")
+                ),
+                rawIp16("2001:db8::1"),
+                new byte[] { 1, 2, 3, 4, 5 }
+            ),
+            new CorruptWidthCase(
+                "UUID",
+                Types.buildMessage()
+                    .optional(PrimitiveType.PrimitiveTypeName.FIXED_LEN_BYTE_ARRAY)
+                    .length(16)
+                    .as(LogicalTypeAnnotation.uuidType())
+                    .named("ip")
+                    .named("test_schema"),
+                new MessageType(
+                    "test_schema",
+                    Types.optionalList()
+                        .optionalElement(PrimitiveType.PrimitiveTypeName.FIXED_LEN_BYTE_ARRAY)
+                        .length(16)
+                        .as(LogicalTypeAnnotation.uuidType())
+                        .named("ip")
+                ),
+                rawIp16("fe80::1"),
+                new byte[] { 1, 2, 3 }
+            ),
+            new CorruptWidthCase(
+                "FLBA(4)",
+                Types.buildMessage()
+                    .optional(PrimitiveType.PrimitiveTypeName.FIXED_LEN_BYTE_ARRAY)
+                    .length(4)
+                    .named("ip")
+                    .named("test_schema"),
+                new MessageType(
+                    "test_schema",
+                    Types.optionalList().optionalElement(PrimitiveType.PrimitiveTypeName.FIXED_LEN_BYTE_ARRAY).length(4).named("ip")
+                ),
+                new byte[] { 10, 0, 0, 1 },
+                new byte[] { 10, 0 }
+            )
+        );
+        List<DatasetField> plannerTypes = List.of(datasetColumn("ip", DataType.IP, false));
+
+        for (CorruptWidthCase spec : cases) {
+            byte[] scalarData = createParquetFileWithoutDictionary(
+                spec.scalarSchema(),
+                ParquetProperties.WriterVersion.PARQUET_2_0,
+                factory -> List.of(
+                    factory.newGroup().append("ip", Binary.fromConstantByteArray(spec.valid())),
+                    factory.newGroup().append("ip", Binary.fromConstantByteArray(spec.corrupt()))
+                )
+            );
+            StorageObject scalarObj = createStorageObject(scalarData);
+            for (ParquetFormatReader reader : List.of(declaredReader("ip"), declaredReader("ip").withBaselinePath())) {
+                for (ErrorPolicy policy : List.of(ErrorPolicy.STRICT, ErrorPolicy.PERMISSIVE)) {
+                    expectThrows(ParquetDecodingException.class, () -> {
+                        try (
+                            CloseableIterator<Page> it = reader.readRange(
+                                scalarObj,
+                                new RangeReadContext(List.of("ip"), 10, 0, scalarData.length, plannerTypes, policy)
+                            )
+                        ) {
+                            while (it.hasNext()) {
+                                it.next().releaseBlocks();
+                            }
+                        }
+                    });
+                }
+            }
+            try (
+                ColumnExtractor extractor = new ParquetColumnExtractor(
+                    scalarObj,
+                    declaredReader("ip"),
+                    footerOf(scalarObj),
+                    ErrorPolicy.PERMISSIVE
+                )
+            ) {
+                expectThrows(
+                    ParquetDecodingException.class,
+                    () -> extractor.extract(new String[] { "ip" }, new DataType[] { DataType.IP }, new long[] { 0L, 1L }, blockFactory)
+                );
+            }
+
+            byte[] listData = createParquetFileWithoutDictionary(
+                spec.listSchema(),
+                ParquetProperties.WriterVersion.PARQUET_2_0,
+                factory -> {
+                    Group g = factory.newGroup();
+                    Group list = g.addGroup("ip");
+                    list.addGroup("list").append("element", Binary.fromConstantByteArray(spec.valid()));
+                    list.addGroup("list").append("element", Binary.fromConstantByteArray(spec.corrupt()));
+                    return List.of(g);
+                }
+            );
+            StorageObject listObj = createStorageObject(listData);
+            expectThrows(ParquetDecodingException.class, () -> {
+                try (
+                    CloseableIterator<Page> it = declaredReader("ip").readRange(
+                        listObj,
+                        new RangeReadContext(List.of("ip"), 10, 0, listData.length, plannerTypes, ErrorPolicy.PERMISSIVE)
+                    )
+                ) {
+                    while (it.hasNext()) {
+                        it.next().releaseBlocks();
+                    }
+                }
+            });
+        }
+    }
+
+    public void testUnannotatedBinaryAndStringIpRemainUtf8Text() throws Exception {
+        record TextIpCase(MessageType schema, List<String> inputs, ErrorPolicy policy, List<String> expected) {}
+        List<TextIpCase> cases = List.of(
+            new TextIpCase(
+                Types.buildMessage().optional(PrimitiveType.PrimitiveTypeName.BINARY).named("ip").named("test_schema"),
+                List.of("1::1", "2001:0db8:0:0::1", "10.0.0.1", "not-an-ip"),
+                ErrorPolicy.PERMISSIVE,
+                Arrays.asList("1::1", "2001:db8::1", "10.0.0.1", null)
+            ),
+            new TextIpCase(
+                Types.buildMessage()
+                    .optional(PrimitiveType.PrimitiveTypeName.BINARY)
+                    .as(LogicalTypeAnnotation.stringType())
+                    .named("ip")
+                    .named("test_schema"),
+                List.of("1::1", "2001:0db8:0:0::1"),
+                ErrorPolicy.STRICT,
+                List.of("1::1", "2001:db8::1")
+            ),
+            new TextIpCase(
+                Types.buildMessage()
+                    .optional(PrimitiveType.PrimitiveTypeName.FIXED_LEN_BYTE_ARRAY)
+                    .length(8)
+                    .named("ip")
+                    .named("test_schema"),
+                List.of("10.0.0.1"),
+                ErrorPolicy.STRICT,
+                List.of("10.0.0.1")
+            )
+        );
+        List<DatasetField> plannerTypes = List.of(datasetColumn("ip", DataType.IP, false));
+
+        for (TextIpCase spec : cases) {
+            byte[] data = createParquetFile(
+                spec.schema(),
+                factory -> spec.inputs().stream().map(s -> factory.newGroup().append("ip", Binary.fromString(s))).toList()
+            );
+            StorageObject obj = createStorageObject(data);
+            long[] positions = new long[spec.inputs().size()];
+            for (int i = 0; i < positions.length; i++) {
+                positions[i] = i;
+            }
+            for (ParquetFormatReader reader : List.of(declaredReader("ip"), declaredReader("ip").withBaselinePath())) {
+                assertSinglePageIpValues(reader, obj, List.of("ip"), data.length, plannerTypes, spec.policy(), 0, spec.expected());
+            }
+            assertExtractedIpValues(obj, declaredReader("ip"), spec.policy(), positions, spec.expected());
+        }
+    }
+
+    public void testBinaryIpDecodeClassification() {
+        PrimitiveType flba16 = Types.optional(PrimitiveType.PrimitiveTypeName.FIXED_LEN_BYTE_ARRAY).length(16).named("ip");
+        PrimitiveType uuid = Types.optional(PrimitiveType.PrimitiveTypeName.FIXED_LEN_BYTE_ARRAY)
+            .length(16)
+            .as(LogicalTypeAnnotation.uuidType())
+            .named("ip");
+        PrimitiveType flba4 = Types.optional(PrimitiveType.PrimitiveTypeName.FIXED_LEN_BYTE_ARRAY).length(4).named("ip");
+        PrimitiveType flba8 = Types.optional(PrimitiveType.PrimitiveTypeName.FIXED_LEN_BYTE_ARRAY).length(8).named("ip");
+        PrimitiveType binary = Types.optional(PrimitiveType.PrimitiveTypeName.BINARY).named("ip");
+        PrimitiveType flbaDecimal = Types.optional(PrimitiveType.PrimitiveTypeName.FIXED_LEN_BYTE_ARRAY)
+            .length(16)
+            .as(LogicalTypeAnnotation.decimalType(2, 34))
+            .named("ip");
+
+        assertEquals(ParquetColumnDecoding.IpDecode.RAW_FLBA_16, ParquetColumnDecoding.ipDecodeFor(flba16));
+        assertEquals(ParquetColumnDecoding.IpDecode.RAW_FLBA_16, ParquetColumnDecoding.ipDecodeFor(uuid));
+        assertEquals(ParquetColumnDecoding.IpDecode.RAW_FLBA_4, ParquetColumnDecoding.ipDecodeFor(flba4));
+        assertEquals(ParquetColumnDecoding.IpDecode.STRING_CAST, ParquetColumnDecoding.ipDecodeFor(flba8));
+        assertEquals(ParquetColumnDecoding.IpDecode.STRING_CAST, ParquetColumnDecoding.ipDecodeFor(binary));
+        assertEquals(ParquetColumnDecoding.IpDecode.STRING_CAST, ParquetColumnDecoding.ipDecodeFor(flbaDecimal));
+
+        assertEquals(DataType.IP, ParquetColumnDecoding.effectiveFileEsqlType(flba16, DataType.IP));
+        assertEquals(DataType.IP, ParquetColumnDecoding.effectiveFileEsqlType(uuid, DataType.IP));
+        assertEquals(DataType.IP, ParquetColumnDecoding.effectiveFileEsqlType(flba4, DataType.IP));
+        assertEquals(DataType.KEYWORD, ParquetColumnDecoding.effectiveFileEsqlType(flba16, DataType.KEYWORD));
+        assertEquals(DataType.KEYWORD, ParquetColumnDecoding.effectiveFileEsqlType(flba8, DataType.IP));
+        assertEquals(DataType.KEYWORD, ParquetColumnDecoding.effectiveFileEsqlType(binary, DataType.IP));
+        assertEquals(DataType.DOUBLE, ParquetColumnDecoding.effectiveFileEsqlType(flbaDecimal, DataType.IP));
+
+        ColumnInfo flba16Info = ColumnInfo.of(new ColumnDescriptor(new String[] { "ip" }, flba16, 1, 0), DataType.IP, null);
+        ColumnInfo flba4Info = ColumnInfo.of(new ColumnDescriptor(new String[] { "ip" }, flba4, 1, 0), DataType.IP, null);
+        assertFalse(ParquetColumnDecoding.decodeCanFailOrWarn(flba16Info));
+        assertFalse(ParquetColumnDecoding.decodeCanFailOrWarn(flba4Info));
+        // RAW_FLBA_16 (FLBA(16), UUID) and RAW_FLBA_4 (FLBA(4)) are total decodes, so decodeCanNull is false.
+        assertFalse(ParquetColumnDecoding.decodeCanNull(flba16, DataType.IP, null));
+        assertFalse(ParquetColumnDecoding.decodeCanNull(uuid, DataType.IP, null));
+        assertFalse(ParquetColumnDecoding.decodeCanNull(flba4, DataType.IP, null));
+        assertTrue(ParquetColumnDecoding.decodeCanNull(flba8, DataType.IP, null));
+        assertTrue(ParquetColumnDecoding.decodeCanNull(binary, DataType.IP, null));
+        assertTrue(ParquetColumnDecoding.decodeCanNull(flbaDecimal, DataType.IP, null));
+    }
+
+    private static GroupCreator createIpTagGroups(List<byte[]> rawRows, int repeats) {
+        return factory -> {
+            List<Group> groups = new ArrayList<>(rawRows.size() * repeats);
+            for (int r = 0; r < repeats; r++) {
+                for (int i = 0; i < rawRows.size(); i++) {
+                    int rowIdx = r * rawRows.size() + i;
+                    Group g = factory.newGroup().append("tag", rowIdx % 2 == 0 ? 1L : 0L);
+                    if (rawRows.get(i) != null) {
+                        g.append("ip", Binary.fromConstantByteArray(rawRows.get(i)));
+                    }
+                    groups.add(g);
+                }
+            }
+            return groups;
+        };
+    }
+
+    private byte[] createParquetFileWithWriter(
+        MessageType schema,
+        ParquetProperties.WriterVersion version,
+        boolean dictionaryEncoding,
+        GroupCreator groupCreator
+    ) throws IOException {
+        ByteArrayOutputStream outputStream = new ByteArrayOutputStream();
+        List<Group> groups = groupCreator.create(new SimpleGroupFactory(schema));
+        try (
+            ParquetWriter<Group> writer = ExampleParquetWriter.builder(createOutputFile(outputStream))
+                .withConf(new PlainParquetConfiguration())
+                .withCodecFactory(new PlainCompressionCodecFactory())
+                .withType(schema)
+                .withWriterVersion(version)
+                .withDictionaryEncoding(dictionaryEncoding)
+                .build()
+        ) {
+            for (Group group : groups) {
+                writer.write(group);
+            }
+        }
+        return outputStream.toByteArray();
+    }
+
+    private void assertScalarIpPaths(
+        StorageObject obj,
+        long fileLength,
+        List<DatasetField> plannerTypes,
+        ParquetFormatReader filteredReader,
+        List<DatasetField> filteredPlannerTypes,
+        List<String> expectedAll,
+        List<String> expectedSelected,
+        long[] extractPositions
+    ) throws IOException {
+        for (ParquetFormatReader reader : List.of(declaredReader("ip"), declaredReader("ip").withBaselinePath())) {
+            assertSinglePageIpValues(reader, obj, List.of("ip"), fileLength, plannerTypes, ErrorPolicy.STRICT, 0, expectedAll);
+        }
+        assertSinglePageIpValues(
+            filteredReader,
+            obj,
+            List.of("tag", "ip"),
+            fileLength,
+            filteredPlannerTypes,
+            ErrorPolicy.STRICT,
+            1,
+            expectedSelected
+        );
+        assertExtractedIpValues(obj, declaredReader("ip"), ErrorPolicy.STRICT, extractPositions, expectedSelected);
+    }
+
+    private static void assertIpListBlock(BytesRefBlock block, List<String> expected) {
+        assertEquals(2, block.getValueCount(0));
+        assertEquals(StringUtils.parseIP(expected.get(0)), block.getBytesRef(0, new BytesRef()));
+        assertEquals(StringUtils.parseIP(expected.get(1)), block.getBytesRef(1, new BytesRef()));
+        assertEquals(1, block.getValueCount(1));
+        assertEquals(StringUtils.parseIP(expected.get(2)), block.getBytesRef(2, new BytesRef()));
+    }
+
+    private static byte[] rawIp16(String ip) {
+        BytesRef parsed = StringUtils.parseIP(ip);
+        return Arrays.copyOfRange(parsed.bytes, parsed.offset, parsed.offset + parsed.length);
+    }
 }

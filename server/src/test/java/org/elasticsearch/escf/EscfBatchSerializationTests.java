@@ -22,6 +22,7 @@ import org.elasticsearch.xcontent.json.JsonXContent;
 
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 
@@ -72,18 +73,23 @@ public class EscfBatchSerializationTests extends ESTestCase {
     }
 
     /**
-     * Stored spellings of floating-point values travel through the wire format, in a dense DOUBLE column and in an ARRAY
-     * column's DOUBLE child.
+     * Stored spellings of floating-point values travel through the wire format, in a dense DOUBLE column, in an ARRAY
+     * column's DOUBLE child and in the rows of a UNION column.
      */
     public void testLexicalFormsSurviveSerialization() throws IOException {
-        String[] docs = { "{\"d\":-1.90,\"arr\":[12.40,1.90]}", "{\"d\":3.14,\"arr\":[2.5,1.0e2]}", "{\"d\":1e3,\"arr\":[]}" };
+        String[] docs = {
+            "{\"d\":-1.90,\"arr\":[12.40,1.90],\"u\":null}",
+            "{\"d\":3.14,\"arr\":[2.5,1.0e2],\"u\":7.50}",
+            "{\"d\":1e3,\"arr\":[],\"u\":[0.5,1.0e2]}" };
         try (EscfBatch inMemory = encode(docs)) {
             assertEquals(EscfColumnKind.DOUBLE, columnKind(inMemory, "d"));
             assertEquals(EscfColumnKind.ARRAY, columnKind(inMemory, "arr"));
+            assertEquals(EscfColumnKind.UNION, columnKind(inMemory, "u"));
             BytesReference bytes = inMemory.data();
             try (EscfBatch parsed = EscfBatch.parse(bytes, () -> {})) {
                 assertEquals(List.of("-1.90", "3.14", "1e3"), spellings(parsed, "d"));
                 assertEquals(List.of("12.40", "1.90", "2.5", "1.0e2"), spellings(parsed, "arr"));
+                assertEquals(Arrays.asList(null, "7.50", "0.5", "1.0e2"), spellings(parsed, "u"));
                 for (int i = 0; i < docs.length; i++) {
                     assertEquals("row " + i + " vs source", asMap(docs[i]), reconstruct(parsed, i));
                 }

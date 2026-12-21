@@ -25,11 +25,13 @@ import org.elasticsearch.common.bytes.BytesArray;
 import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.settings.SecureString;
 import org.elasticsearch.common.xcontent.XContentHelper;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.inference.ChunkInferenceInput;
 import org.elasticsearch.inference.ChunkedInference;
 import org.elasticsearch.inference.ChunkingSettings;
 import org.elasticsearch.inference.DataType;
 import org.elasticsearch.inference.EmbeddingRequest;
+import org.elasticsearch.inference.InferenceRequestMetadata;
 import org.elasticsearch.inference.InferenceService;
 import org.elasticsearch.inference.InferenceServiceConfiguration;
 import org.elasticsearch.inference.InferenceServiceConfigurationTests;
@@ -51,6 +53,7 @@ import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.xcontent.ToXContent;
 import org.elasticsearch.xcontent.XContentFactory;
 import org.elasticsearch.xcontent.XContentType;
+import org.elasticsearch.xpack.core.inference.InferenceCaller;
 import org.elasticsearch.xpack.core.inference.chunking.ChunkingSettingsTests;
 import org.elasticsearch.xpack.core.inference.results.ChunkedInferenceEmbedding;
 import org.elasticsearch.xpack.core.inference.results.EmbeddingFloatResults;
@@ -65,7 +68,9 @@ import org.elasticsearch.xpack.inference.services.InferenceEventsAssertion;
 import org.elasticsearch.xpack.inference.services.InferenceServiceTestCase;
 import org.elasticsearch.xpack.inference.services.ServiceComponents;
 import org.elasticsearch.xpack.inference.services.ServiceFields;
+import org.elasticsearch.xpack.inference.services.openai.completion.OpenAiChatCompletionModel;
 import org.elasticsearch.xpack.inference.services.openai.completion.OpenAiChatCompletionModelTests;
+import org.elasticsearch.xpack.inference.services.openai.completion.OpenAiUserSource;
 import org.elasticsearch.xpack.inference.services.openai.embeddings.OpenAiEmbeddingsModel;
 import org.elasticsearch.xpack.inference.services.openai.embeddings.OpenAiEmbeddingsModelTests;
 import org.elasticsearch.xpack.inference.services.openai.embeddings.OpenAiEmbeddingsServiceSettings;
@@ -377,6 +382,90 @@ public class OpenAiServiceTests extends InferenceServiceTestCase {
                     }
                 }
                 """));
+        }
+    }
+
+    public void testUnifiedCompletionInfer_SendsRequestUser() throws Exception {
+        try (var service = createServiceForUserTests()) {
+            var caller = new InferenceCaller("alice", "alice@example.com");
+            assertUserSentForUnifiedCompletion(service, OpenAiUserSource.USERNAME, caller, "profile", "alice");
+            assertUserSentForUnifiedCompletion(service, OpenAiUserSource.EMAIL, caller, "profile", "alice@example.com");
+            assertUserSentForUnifiedCompletion(service, OpenAiUserSource.PROFILE_ID, caller, "profile", "profile");
+        }
+    }
+
+    public void testUnifiedCompletionInfer_SendsConfiguredUser_WhenRequestDoesNotHaveTheIdentifier() throws Exception {
+        try (var service = createServiceForUserTests()) {
+            assertUserSentForUnifiedCompletion(service, OpenAiUserSource.USERNAME, null, "profile", "configured-user");
+            assertUserSentForUnifiedCompletion(
+                service,
+                OpenAiUserSource.EMAIL,
+                new InferenceCaller("alice", null),
+                "profile",
+                "configured-user"
+            );
+            assertUserSentForUnifiedCompletion(
+                service,
+                OpenAiUserSource.PROFILE_ID,
+                new InferenceCaller("alice", "alice@example.com"),
+                null,
+                "configured-user"
+            );
+        }
+    }
+
+    public void testUnifiedCompletionInfer_SendsConfiguredUser_WhenUserSourceIsNotSet() throws Exception {
+        try (var service = createServiceForUserTests()) {
+            assertUserSentForUnifiedCompletion(
+                service,
+                null,
+                new InferenceCaller("alice", "alice@example.com"),
+                "profile",
+                "configured-user"
+            );
+        }
+    }
+
+    private OpenAiService createServiceForUserTests() {
+        var senderFactory = HttpRequestSenderTests.createSenderFactory(threadPool, clientManager);
+        return createOpenAiService(senderFactory, createWithEmptySettings(threadPool), mockClusterServiceEmpty());
+    }
+
+    private void assertUserSentForUnifiedCompletion(
+        OpenAiService service,
+        @Nullable OpenAiUserSource userSource,
+        @Nullable InferenceCaller caller,
+        @Nullable String profileId,
+        String expectedUser
+    ) throws Exception {
+        webServer.enqueue(new MockResponse().setResponseCode(200).setBody("data: [DONE]\n\n"));
+        var previousRequests = webServer.requests().size();
+
+        try (var ignored = threadPool.getThreadContext().stashContext()) {
+            if (caller != null) {
+                caller.store(threadPool.getThreadContext());
+            }
+            if (profileId != null) {
+                threadPool.getThreadContext().putHeader(InferenceRequestMetadata.Field.USER_ID.httpHeader(), profileId);
+            }
+
+            var model = OpenAiChatCompletionModel.of(
+                OpenAiChatCompletionModelTests.createChatCompletionModel(getUrl(webServer), "org", "secret", "model", "configured-user"),
+                userSource == null ? Map.of() : new HashMap<>(Map.of(OpenAiServiceFields.USER_SOURCE, userSource.toString()))
+            );
+            var listener = new TestPlainActionFuture<InferenceServiceResults>();
+            service.unifiedCompletionInfer(
+                model,
+                UnifiedCompletionRequest.streaming(
+                    UnifiedCompletionRequestBody.of(List.of(new Message(new ContentString("hello"), "user", null, null)))
+                ),
+                null,
+                listener
+            );
+            listener.actionGet(TEST_REQUEST_TIMEOUT);
+
+            assertThat(webServer.requests(), hasSize(previousRequests + 1));
+            assertThat(entityAsMap(webServer.requests().getLast().getBody()).get("user"), is(expectedUser));
         }
     }
 

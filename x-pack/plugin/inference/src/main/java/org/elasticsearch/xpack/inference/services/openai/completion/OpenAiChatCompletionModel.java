@@ -8,6 +8,7 @@
 package org.elasticsearch.xpack.inference.services.openai.completion;
 
 import org.apache.hc.core5.net.URIBuilder;
+import org.elasticsearch.common.util.concurrent.ThreadContext;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.inference.ModelConfigurations;
 import org.elasticsearch.inference.ModelSecrets;
@@ -150,6 +151,19 @@ public class OpenAiChatCompletionModel extends OpenAiModel {
 
     private OpenAiChatCompletionModel(OpenAiChatCompletionModel originalModel, OpenAiChatCompletionTaskSettings taskSettings) {
         super(originalModel, taskSettings);
+    }
+
+    /**
+     * Applies the identity of the user who made the current request, if the endpoint has opted in with
+     * {@link OpenAiChatCompletionTaskSettings#userSource()}. This has to be called in the thread context of the inference request, because
+     * the HTTP request is sent from a different one.
+     */
+    public OpenAiChatCompletionModel withRequestUser(ThreadContext threadContext) {
+        var userSource = getTaskSettings().userSource();
+        if (userSource == null) {
+            return this;
+        }
+        return new OpenAiChatCompletionModel(this, getTaskSettings().withRequestUser(userSource.resolve(threadContext)));
     }
 
     @Override

@@ -1,0 +1,79 @@
+---
+"Validating bitmap_terms does not expose the range of hidden documents":
+  - skip:
+      features: headers
+  - do:
+      indices.create:
+        index: bitmap_dls
+        body:
+          settings:
+            number_of_shards: 1
+          mappings:
+            properties:
+              visible: { type: boolean }
+              points: { type: long }
+              terms: { type: long, index_terms: true }
+  - do:
+      security.create_api_key:
+        body:
+          name: bitmap_reader
+          expiration: 1d
+          role_descriptors:
+            reader:
+              indices:
+                - names: [ "bitmap_dls" ]
+                  privileges: [ "read", "view_index_metadata" ]
+                  query: { term: { visible: true } }
+  - set: { encoded: credentials }
+  - do:
+      index:
+        index: bitmap_dls
+        refresh: true
+        body: { visible: true, points: 7, terms: 7 }
+
+  # The points bitmap contains only (10 << 32) + 1. The terms bitmap also contains 7.
+  # Pruning would turn the first clause into match_none and trim the second to one value.
+  - do:
+      headers:
+        Authorization: "ApiKey ${credentials}"
+      indices.validate_query:
+        index: bitmap_dls
+        explain: true
+        rewrite: false
+        body:
+          query:
+            bool:
+              should:
+                - bitmap_terms: { field: points, value: "AQAAAAAAAAAKAAAAOjAAAAEAAAAAAAAAEAAAAAEA" }
+                - bitmap_terms: { field: terms, value: "AgAAAAAAAAAAAAAAOjAAAAEAAAAAAAAAEAAAAAcACgAAADowAAABAAAAAAAAABAAAAABAA==" }
+  - is_true: valid
+  - is_true: explanations.0.explanation
+  - set: { explanations.0.explanation: before }
+
+  - do:
+      index:
+        index: bitmap_dls
+        refresh: true
+        body: { visible: false, points: 42949672961, terms: 42949672961 }
+  - do:
+      headers:
+        Authorization: "ApiKey ${credentials}"
+      search:
+        index: bitmap_dls
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._source.visible: true }
+  - do:
+      headers:
+        Authorization: "ApiKey ${credentials}"
+      indices.validate_query:
+        index: bitmap_dls
+        explain: true
+        rewrite: false
+        body:
+          query:
+            bool:
+              should:
+                - bitmap_terms: { field: points, value: "AQAAAAAAAAAKAAAAOjAAAAEAAAAAAAAAEAAAAAEA" }
+                - bitmap_terms: { field: terms, value: "AgAAAAAAAAAAAAAAOjAAAAEAAAAAAAAAEAAAAAcACgAAADowAAABAAAAAAAAABAAAAABAA==" }
+  - is_true: valid
+  - match: { explanations.0.explanation: $before }

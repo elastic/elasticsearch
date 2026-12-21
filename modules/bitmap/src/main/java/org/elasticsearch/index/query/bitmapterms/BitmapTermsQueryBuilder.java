@@ -358,7 +358,12 @@ public class BitmapTermsQueryBuilder extends LeafQueryBuilder<BitmapTermsQueryBu
         }
         BitmapValues values = switch (numberFieldType.numberType()) {
             case INTEGER -> integerValues(bitmapBytes);
-            case LONG -> longValues(bitmapBytes, shardHighRange(context.getIndexReader(), numberFieldType));
+            // The validation explanation includes the bitmap summary or a match-none shortcut. Neither
+            // may depend on term or point bounds that include documents hidden by document-level security.
+            case LONG -> longValues(
+                bitmapBytes,
+                context.isValidatingWithoutRewrite() ? HighRange.ALL : shardHighRange(context.getIndexReader(), numberFieldType)
+            );
             default -> throw new AssertionError("unexpected number type [" + numberFieldType.numberType() + "]");
         };
         if (values.isEmpty()) {

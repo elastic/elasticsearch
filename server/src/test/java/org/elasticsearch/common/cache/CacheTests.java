@@ -1969,4 +1969,51 @@ public class CacheTests extends ESTestCase {
         assertEquals(0L, cache.weight());
         assertNull(cache.get("A"));
     }
+
+    public void testInvalidateAllRacingComputeIfAbsentNotifiesOnceAndDoesNotPromote() throws Exception {
+        List<RemovalNotification<String, String>> notifications = new CopyOnWriteArrayList<>();
+        Cache<String, String> cache = CacheBuilder.<String, String>builder().removalListener(notifications::add).build();
+        CountDownLatch inLoader = new CountDownLatch(1);
+        CountDownLatch releaseLoader = new CountDownLatch(1);
+        AtomicReference<Throwable> failure = new AtomicReference<>();
+
+        Thread loaderThread = new Thread(() -> {
+            try {
+                cache.computeIfAbsent("A", k -> {
+                    inLoader.countDown();
+                    safeAwait(releaseLoader);
+                    return "loaded-before-invalidate";
+                });
+            } catch (Throwable t) {
+                failure.compareAndSet(null, t);
+            }
+        });
+        loaderThread.start();
+        assertTrue("loader did not start", inLoader.await(5, TimeUnit.SECONDS));
+
+        Thread waiterThread = new Thread(() -> {
+            try {
+                cache.computeIfAbsent("A", k -> { throw new AssertionError("waiter must not reload"); });
+            } catch (Throwable t) {
+                failure.compareAndSet(null, t);
+            }
+        });
+        waiterThread.start();
+        awaitTrue(() -> waiterThread.getState() == Thread.State.WAITING);
+
+        cache.invalidateAll();
+        releaseLoader.countDown();
+        loaderThread.join(5000);
+        waiterThread.join(5000);
+
+        assertNull(failure.get());
+        assertEquals(0, cache.count());
+        assertEquals(0L, cache.weight());
+        assertNull(cache.get("A"));
+        awaitTrue(() -> notifications.size() >= 1);
+        assertEquals(1, notifications.size());
+        assertEquals("A", notifications.get(0).getKey());
+        assertEquals("loaded-before-invalidate", notifications.get(0).getValue());
+        assertEquals(RemovalNotification.RemovalReason.INVALIDATED, notifications.get(0).getRemovalReason());
+    }
 }

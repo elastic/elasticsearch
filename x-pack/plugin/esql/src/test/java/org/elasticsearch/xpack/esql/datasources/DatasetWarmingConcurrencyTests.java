@@ -50,6 +50,7 @@ import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageProvider;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageProviderFactory;
 import org.junit.After;
+import org.junit.Before;
 
 import java.io.IOException;
 import java.util.ArrayList;
@@ -78,6 +79,11 @@ public class DatasetWarmingConcurrencyTests extends ESTestCase {
     private static final String IO_POOL = "esql_external_io_conc_test";
 
     private ThreadPool threadPool;
+
+    @Before
+    public void requireWarmingFeatureFlag() {
+        assumeTrue("requires esql_external_cache_warming feature flag", ExternalSourceCacheSettings.WARMING_FEATURE_FLAG.isEnabled());
+    }
 
     @After
     public void cleanupThreadPool() {

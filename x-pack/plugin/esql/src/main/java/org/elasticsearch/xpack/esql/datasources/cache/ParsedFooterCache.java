@@ -23,6 +23,7 @@ import org.elasticsearch.common.util.concurrent.UncategorizedExecutionException;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Releasable;
 import org.elasticsearch.core.TimeValue;
+import org.elasticsearch.tasks.TaskCancelledException;
 import org.elasticsearch.xpack.esql.datasources.BudgetedStorageProvider;
 import org.elasticsearch.xpack.esql.datasources.StorageRetryCancellation;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalPlanningIo;
@@ -235,6 +236,7 @@ public final class ParsedFooterCache<T> {
 
     /** Current retained byte weight of entries in this cache. */
     public long weightBytes() {
+        cache.pruneExpired();
         return cache.weight();
     }
 
@@ -252,55 +254,77 @@ public final class ParsedFooterCache<T> {
      * @throws ExecutionException if the loader throws an exception or returns null
      */
     public T getOrLoad(FooterByteCache.Key key, CacheLoader<FooterByteCache.Key, T> loader) throws ExecutionException {
-        Weighted<T> cached = cache.get(key);
-        if (cached != null) {
-            return cached.value();
-        }
-
-        CompletableFuture<Weighted<T>> newLoad = new CompletableFuture<>();
-        CompletableFuture<Weighted<T>> inFlight = inFlightLoads.putIfAbsent(key, newLoad);
-        if (inFlight != null) {
-            Consumer<FooterByteCache.Key> hook = onSyncWaiterSubscribedForTests;
-            if (hook != null) {
-                hook.accept(key);
-            }
-            return awaitLoad(inFlight).value();
-        }
-
-        try {
-            cached = cache.get(key);
+        boolean retried = false;
+        while (true) {
+            Weighted<T> cached = cache.get(key);
             if (cached != null) {
-                newLoad.complete(cached);
                 return cached.value();
             }
 
-            T loaded = loader.load(key);
-            if (loaded == null) {
-                throw new NullPointerException("loader returned a null value");
-            }
-            Weighted<T> weighted = wrap(loaded);
-            if (weighted.weight() <= maxWeightBytes) {
-                boolean[] inserted = new boolean[1];
-                Weighted<T> admitted = weighted;
-                weighted = cache.computeIfAbsent(key, ignored -> {
-                    inserted[0] = true;
-                    return admitted;
-                });
-                if (inserted[0] && trackInsertions) {
-                    CacheInsertionObserver.recordParsedFooterInserted();
+            CompletableFuture<Weighted<T>> newLoad = new CompletableFuture<>();
+            CompletableFuture<Weighted<T>> inFlight = inFlightLoads.putIfAbsent(key, newLoad);
+            if (inFlight != null) {
+                Consumer<FooterByteCache.Key> hook = onSyncWaiterSubscribedForTests;
+                if (hook != null) {
+                    hook.accept(key);
+                }
+                try {
+                    return awaitLoad(inFlight).value();
+                } catch (ExecutionException e) {
+                    Throwable cause = e.getCause();
+                    if (retried == false && StorageRetryCancellation.isCancelled() == false && isRecoverableLeaderFailure(cause)) {
+                        retried = true;
+                        continue;
+                    }
+                    throw e;
                 }
             }
-            newLoad.complete(weighted);
-            return weighted.value();
-        } catch (Exception e) {
-            newLoad.completeExceptionally(e);
-            throw new ExecutionException(e);
-        } catch (Error e) {
-            newLoad.completeExceptionally(e);
-            throw e;
-        } finally {
-            inFlightLoads.remove(key, newLoad);
+
+            try {
+                cached = cache.get(key);
+                if (cached != null) {
+                    newLoad.complete(cached);
+                    return cached.value();
+                }
+
+                T loaded = loader.load(key);
+                if (loaded == null) {
+                    throw new NullPointerException("loader returned a null value");
+                }
+                Weighted<T> weighted = wrap(loaded);
+                if (weighted.weight() <= maxWeightBytes) {
+                    boolean[] inserted = new boolean[1];
+                    Weighted<T> admitted = weighted;
+                    weighted = cache.computeIfAbsent(key, ignored -> {
+                        inserted[0] = true;
+                        return admitted;
+                    });
+                    if (inserted[0] && trackInsertions) {
+                        CacheInsertionObserver.recordParsedFooterInserted();
+                    }
+                }
+                inFlightLoads.remove(key, newLoad);
+                newLoad.complete(weighted);
+                return weighted.value();
+            } catch (Exception e) {
+                inFlightLoads.remove(key, newLoad);
+                newLoad.completeExceptionally(e);
+                throw new ExecutionException(e);
+            } catch (Error e) {
+                inFlightLoads.remove(key, newLoad);
+                newLoad.completeExceptionally(e);
+                throw e;
+            } finally {
+                inFlightLoads.remove(key, newLoad);
+            }
         }
+    }
+
+    private static boolean isRecoverableLeaderFailure(@Nullable Throwable cause) {
+        if (cause == null || ExceptionsHelper.maybeError(cause).isPresent()) {
+            return false;
+        }
+        return cause instanceof TaskCancelledException;
     }
 
     private static <T> Weighted<T> awaitLoad(CompletableFuture<Weighted<T>> inFlight) throws ExecutionException {

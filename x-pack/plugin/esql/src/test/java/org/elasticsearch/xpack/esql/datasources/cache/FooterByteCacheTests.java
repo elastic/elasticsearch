@@ -502,6 +502,70 @@ public class FooterByteCacheTests extends ESTestCase {
         assertEquals(0, delegated.entryCountForTests());
     }
 
+    public void testExternalByteCacheReportsInsertionsWithoutCountingHitsReplacementsOrRefusals() throws ExecutionException {
+        Map<FooterByteCache.Key, byte[]> ssdMap = new ConcurrentHashMap<>();
+        long ssdMaxEntry = 256L;
+        ExternalByteCache ssdStore = new ExternalByteCache() {
+            @Override
+            public byte[] get(FooterByteCache.Key key) {
+                return ssdMap.get(key);
+            }
+
+            @Override
+            public void put(FooterByteCache.Key key, byte[] bytes) {
+                if (bytes.length > 0 && bytes.length <= ssdMaxEntry) {
+                    ssdMap.put(key, bytes);
+                }
+            }
+
+            @Override
+            public long maxEntryBytes() {
+                return ssdMaxEntry;
+            }
+        };
+        FooterByteCache delegated = FooterByteCache.fromSettings(Settings.EMPTY, ssdStore);
+        AtomicInteger inserted = new AtomicInteger();
+        CacheInsertionObserver observer = new CacheInsertionObserver() {
+            @Override
+            public void onListingInserted() {}
+
+            @Override
+            public void onSchemaInserted() {}
+
+            @Override
+            public void onFooterBytesInserted() {
+                inserted.incrementAndGet();
+            }
+
+            @Override
+            public void onParsedFooterInserted() {}
+        };
+        try (var ignored = CacheInsertionObserver.activate(observer)) {
+            FooterByteCache.Key k1 = new FooterByteCache.Key(AbstractTestStorageObject.NOOP, "a.parquet", 100, "v1");
+            FooterByteCache.Key k2 = new FooterByteCache.Key(AbstractTestStorageObject.NOOP, "b.parquet", 200, "v1");
+            FooterByteCache.Key kBig = new FooterByteCache.Key(AbstractTestStorageObject.NOOP, "big.parquet", 300, "v1");
+
+            delegated.put(k1, randomByteArrayOfLength(64));
+            assertEquals(1, inserted.get());
+            // Replacing an existing entry must not increment insertion count.
+            delegated.put(k1, randomByteArrayOfLength(64));
+            assertEquals(1, inserted.get());
+            // Empty and oversized writes must not increment insertion count.
+            delegated.put(kBig, new byte[0]);
+            delegated.put(kBig, randomByteArrayOfLength(512));
+            assertEquals(1, inserted.get());
+
+            // Miss via getOrLoad inserts once; subsequent hit does not increment.
+            delegated.getOrLoad(k2, key -> randomByteArrayOfLength(64));
+            assertEquals(2, inserted.get());
+            delegated.getOrLoad(k2, key -> randomByteArrayOfLength(64));
+            assertEquals(2, inserted.get());
+            // Oversized load via getOrLoad is refused and not counted.
+            delegated.getOrLoad(kBig, key -> randomByteArrayOfLength(512));
+            assertEquals(2, inserted.get());
+        }
+    }
+
     /** A storage object at {@code path} with the given version. Only what key building reads is implemented. */
     private static StorageObject versionedObject(String path, long length, String version) {
         return new AbstractTestStorageObject() {

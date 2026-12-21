@@ -332,41 +332,49 @@ public final class DatasetWarmingService extends AbstractLifecycleComponent impl
             return;
         }
         scheduleStartupMruIfNeeded();
-        ProjectMetadata project = state.metadata().getProject(ProjectId.DEFAULT);
-        DatasetMetadata datasets = project == null ? DatasetMetadata.EMPTY : DatasetMetadata.get(project);
-        DataSourceMetadata dataSources = project == null ? DataSourceMetadata.EMPTY : DataSourceMetadata.get(project);
-
-        // Cancel any in-flight warming for datasets that were closed or deleted.
+        // Cancel any in-flight warming for datasets that were closed or deleted in their owning project.
         for (Map.Entry<String, WarmRun> entry : activeTargets.entrySet()) {
             WarmRun run = entry.getValue();
-            if (run.datasetName != null
-                && (datasets.get(run.datasetName) == null || DatasetRewriter.isClosed(run.datasetName, datasets, dataSources))) {
-                run.cancel(DataSourceUsageAccumulator.WARMING_ABORT_DATASET_CLOSED);
+            if (run.datasetName != null) {
+                ProjectMetadata project = state.metadata().getProject(run.projectId);
+                DatasetMetadata datasets = project == null ? DatasetMetadata.EMPTY : DatasetMetadata.get(project);
+                DataSourceMetadata dataSources = project == null ? DataSourceMetadata.EMPTY : DataSourceMetadata.get(project);
+                if (datasets.get(run.datasetName) == null || DatasetRewriter.isClosed(run.datasetName, datasets, dataSources)) {
+                    run.cancel(DataSourceUsageAccumulator.WARMING_ABORT_DATASET_CLOSED);
+                }
             }
         }
 
         // Clear cooldown when a dataset stops being usable and trigger warming on creation or re-enable on a recovered cluster.
         ClusterState prevState = event.previousState();
         if (started.get() && prevState != null && isRecovered(prevState)) {
-            ProjectMetadata prevProject = prevState.metadata().getProject(ProjectId.DEFAULT);
-            if (prevProject != project) {
+            Set<ProjectId> projectIds = new HashSet<>(state.metadata().projects().keySet());
+            projectIds.addAll(prevState.metadata().projects().keySet());
+            for (ProjectId projectId : projectIds) {
+                ProjectMetadata project = state.metadata().getProject(projectId);
+                ProjectMetadata prevProject = prevState.metadata().getProject(projectId);
+                if (prevProject == project) {
+                    continue;
+                }
+                DatasetMetadata datasets = project == null ? DatasetMetadata.EMPTY : DatasetMetadata.get(project);
+                DataSourceMetadata dataSources = project == null ? DataSourceMetadata.EMPTY : DataSourceMetadata.get(project);
                 DatasetMetadata prevDatasets = prevProject == null ? DatasetMetadata.EMPTY : DatasetMetadata.get(prevProject);
                 DataSourceMetadata prevDataSources = prevProject == null ? DataSourceMetadata.EMPTY : DataSourceMetadata.get(prevProject);
-                if (prevDatasets != datasets || prevDataSources != dataSources) {
-                    for (Dataset prevDataset : prevDatasets.datasets().values()) {
-                        String prevName = prevDataset.name();
-                        if (isUsableDataset(prevName, prevDatasets, prevDataSources)
-                            && isUsableDataset(prevName, datasets, dataSources) == false) {
-                            cooldownTimestamps.remove(WarmTarget.forDataset(prevName).targetId());
-                        }
+                if (prevDatasets == datasets && prevDataSources == dataSources) {
+                    continue;
+                }
+                for (Dataset prevDataset : prevDatasets.datasets().values()) {
+                    String prevName = prevDataset.name();
+                    if (isUsableDataset(prevName, prevDatasets, prevDataSources)
+                        && isUsableDataset(prevName, datasets, dataSources) == false) {
+                        cooldownTimestamps.remove(WarmTarget.forDataset(projectId, prevName).targetId());
                     }
-                    if (isEnabled() && datasets.datasets().isEmpty() == false) {
-                        for (Dataset dataset : datasets.datasets().values()) {
-                            String name = dataset.name();
-                            if (isUsableDataset(name, datasets, dataSources)
-                                && isUsableDataset(name, prevDatasets, prevDataSources) == false) {
-                                triggerPrewarm(WarmTarget.forDataset(name), true);
-                            }
+                }
+                if (isEnabled() && datasets.datasets().isEmpty() == false) {
+                    for (Dataset dataset : datasets.datasets().values()) {
+                        String name = dataset.name();
+                        if (isUsableDataset(name, datasets, dataSources) && isUsableDataset(name, prevDatasets, prevDataSources) == false) {
+                            triggerPrewarm(WarmTarget.forDataset(projectId, name), true);
                         }
                     }
                 }
@@ -392,17 +400,34 @@ public final class DatasetWarmingService extends AbstractLifecycleComponent impl
             && cacheService.isEnabled();
     }
 
-    /** Records query access to a declared dataset and triggers first-use warming if cooldown elapsed. */
+    /** Records query access to a declared dataset in {@link ProjectId#DEFAULT} and triggers first-use warming if cooldown elapsed. */
     public void onQueryUseDataset(String datasetName, @Nullable String formatHint) {
+        onQueryUseDataset(ProjectId.DEFAULT, datasetName, formatHint);
+    }
+
+    /** Records query access to a declared dataset in {@code projectId} and triggers first-use warming if cooldown elapsed. */
+    public void onQueryUseDataset(ProjectId projectId, String datasetName, @Nullable String formatHint) {
         if (started.get() == false || isEnabled() == false || datasetName == null || datasetName.isBlank()) {
             return;
         }
-        hintStore.recordDataset(datasetName, formatHint);
-        triggerPrewarm(WarmTarget.forDataset(datasetName));
+        ProjectId owner = projectId == null ? ProjectId.DEFAULT : projectId;
+        hintStore.recordDataset(owner, datasetName, formatHint);
+        triggerPrewarm(WarmTarget.forDataset(owner, datasetName));
     }
 
-    /** Records query access to an inline/ad-hoc URI and triggers first-use warming if cooldown elapsed. */
+    /** Records query access to an inline/ad-hoc URI in {@link ProjectId#DEFAULT} and triggers first-use warming if cooldown elapsed. */
     public void onQueryUseUri(
+        @Nullable String dataSource,
+        String rawUri,
+        @Nullable Map<String, Object> config,
+        @Nullable String formatHint
+    ) {
+        onQueryUseUri(ProjectId.DEFAULT, dataSource, rawUri, config, formatHint);
+    }
+
+    /** Records query access to an inline/ad-hoc URI in {@code projectId} and triggers first-use warming if cooldown elapsed. */
+    public void onQueryUseUri(
+        ProjectId projectId,
         @Nullable String dataSource,
         String rawUri,
         @Nullable Map<String, Object> config,
@@ -411,10 +436,11 @@ public final class DatasetWarmingService extends AbstractLifecycleComponent impl
         if (started.get() == false || isEnabled() == false || rawUri == null || rawUri.isBlank()) {
             return;
         }
-        if (hintStore.recordUri(dataSource, rawUri, config, formatHint) == false) {
+        ProjectId owner = projectId == null ? ProjectId.DEFAULT : projectId;
+        if (hintStore.recordUri(owner, dataSource, rawUri, config, formatHint) == false) {
             return;
         }
-        triggerPrewarm(WarmTarget.forUri(dataSource, rawUri, config));
+        triggerPrewarm(WarmTarget.forUri(owner, dataSource, rawUri, config));
     }
 
     private void onEnabledChanged(boolean newEnabled) {
@@ -485,28 +511,31 @@ public final class DatasetWarmingService extends AbstractLifecycleComponent impl
             }
             scheduledPoll = null;
         }
-        executeOnIoPool(() -> {
+        if (executeOnIoPool(() -> {
             try {
                 if (isPollGenerationValid(expectedGeneration) == false) {
                     return;
                 }
                 runPollCycle(expectedGeneration);
             } finally {
-                synchronized (pollLock) {
-                    long delayMs = pollIntervalMs;
-                    if (expectedGeneration == pollGeneration && scheduledPoll == null && started.get() && isEnabled() && delayMs > 0L) {
-                        try {
-                            scheduledPoll = pollScheduler.schedule(
-                                TimeValue.timeValueMillis(delayMs),
-                                () -> onPollTick(expectedGeneration)
-                            );
-                        } catch (EsRejectedExecutionException e) {
-                            logger.debug("skipping external dataset warming poll rescheduling; scheduler rejected execution", e);
-                        }
-                    }
+                reschedulePollIfSameGeneration(expectedGeneration);
+            }
+        }) == false) {
+            reschedulePollIfSameGeneration(expectedGeneration);
+        }
+    }
+
+    private void reschedulePollIfSameGeneration(long expectedGeneration) {
+        synchronized (pollLock) {
+            long delayMs = pollIntervalMs;
+            if (expectedGeneration == pollGeneration && scheduledPoll == null && started.get() && isEnabled() && delayMs > 0L) {
+                try {
+                    scheduledPoll = pollScheduler.schedule(TimeValue.timeValueMillis(delayMs), () -> onPollTick(expectedGeneration));
+                } catch (EsRejectedExecutionException e) {
+                    logger.debug("skipping external dataset warming poll rescheduling; scheduler rejected execution", e);
                 }
             }
-        });
+        }
     }
 
     private void runPollCycle(long pollGeneration) {
@@ -723,10 +752,10 @@ public final class DatasetWarmingService extends AbstractLifecycleComponent impl
                         return;
                     }
                     previousSnapshot = seenFilesByListingKey.get(refreshed.listingKey());
-                    seenFilesByListingKey.put(refreshed.listingKey(), currentSnapshot);
-                }
-                if (previousSnapshot == null) {
-                    return;
+                    if (previousSnapshot == null) {
+                        seenFilesByListingKey.put(refreshed.listingKey(), currentSnapshot);
+                        return;
+                    }
                 }
                 int[] newIndices = findNewVersionedIndices(listing, previousSnapshot, refreshed.config());
                 if (newIndices.length == 0) {
@@ -736,7 +765,15 @@ public final class DatasetWarmingService extends AbstractLifecycleComponent impl
                     recordAborted(DataSourceUsageAccumulator.WARMING_ABORT_TTL);
                     return;
                 }
-                warmDiffFilesAsync(targetId, datasetName, refreshed.path(), refreshed.config(), listing, newIndices);
+                warmDiffFilesAsync(
+                    targetId,
+                    datasetName,
+                    refreshed.path(),
+                    refreshed.config(),
+                    listing,
+                    newIndices,
+                    () -> publishListingSnapshot(currentSnapshot, List.of(refreshed.listingKey()))
+                );
             } finally {
                 notifyListingRefreshHandledForTests();
             }
@@ -763,7 +800,8 @@ public final class DatasetWarmingService extends AbstractLifecycleComponent impl
         String path,
         Map<String, Object> config,
         FileList listing,
-        int[] newIndices
+        int[] newIndices,
+        Runnable onWarmSuccess
     ) {
         if (isEnabled() == false) {
             return;
@@ -773,6 +811,7 @@ public final class DatasetWarmingService extends AbstractLifecycleComponent impl
         scheduleTtlHalfTimer(budget, ttlMs);
         WarmRun run = new WarmRun(
             targetId,
+            ProjectId.DEFAULT,
             datasetName,
             budget,
             ttlMs,
@@ -795,7 +834,7 @@ public final class DatasetWarmingService extends AbstractLifecycleComponent impl
             ).formatName();
             SourceMetadata sourceMeta = new SimpleSourceMetadata(List.of(), sourceType, path, null, null, Map.of(), config);
             run.inPhase2.set(true);
-            runSplitDiscoveryWarm(run, sourceMeta, subset, config);
+            runSplitDiscoveryWarm(run, sourceMeta, subset, config, onWarmSuccess);
         });
     }
 
@@ -827,7 +866,7 @@ public final class DatasetWarmingService extends AbstractLifecycleComponent impl
         }
         String targetId = target.targetId();
         String datasetName = target.kind() == RecentUseHintStore.Kind.DATASET ? target.dataset() : null;
-        WarmRun run = new WarmRun(targetId, datasetName, budget, minListingAndFooterTtlMs(), listener, batchValid);
+        WarmRun run = new WarmRun(targetId, target.projectId(), datasetName, budget, minListingAndFooterTtlMs(), listener, batchValid);
         if (registerActiveRun(targetId, run) == false) {
             listener.onResponse(null);
             return;
@@ -1027,7 +1066,9 @@ public final class DatasetWarmingService extends AbstractLifecycleComponent impl
             );
             splitProvider.discoverSplitsForWarmAsync(context, run.runExecutor, run.warmingGate, ActionListener.wrap(ignored -> {
                 try {
-                    onWarmSuccess.run();
+                    if (run.cancelled.get() == false && run.abortRecorded.get() == false) {
+                        onWarmSuccess.run();
+                    }
                 } finally {
                     run.finish(null);
                 }
@@ -1152,14 +1193,16 @@ public final class DatasetWarmingService extends AbstractLifecycleComponent impl
         }
     }
 
-    private void executeOnIoPool(Runnable task) {
+    private boolean executeOnIoPool(Runnable task) {
         if (closed.get()) {
-            return;
+            return false;
         }
         try {
             externalIoExecutor.execute(task);
+            return true;
         } catch (EsRejectedExecutionException e) {
             logger.debug("skipping external dataset warming task; executor rejected execution", e);
+            return false;
         }
     }
 
@@ -1319,7 +1362,8 @@ public final class DatasetWarmingService extends AbstractLifecycleComponent impl
         for (int[] snap : dataSourceModule.permitSnapshots().values()) {
             int available = snap[0];
             int max = snap[1];
-            if (max > 0 && available < max / 2) {
+            // max > 1: with a single permit, warming holding it for Phase 1 would report 0 available and abort itself.
+            if (max > 1 && available * 2L < max) {
                 return true;
             }
         }
@@ -1391,8 +1435,8 @@ public final class DatasetWarmingService extends AbstractLifecycleComponent impl
         return state.blocks().hasGlobalBlock(GatewayService.STATE_NOT_RECOVERED_BLOCK) == false;
     }
 
-    private boolean isDatasetClosed(String datasetName) {
-        ProjectMetadata project = clusterService.state().metadata().getProject(ProjectId.DEFAULT);
+    private boolean isDatasetClosed(ProjectId projectId, String datasetName) {
+        ProjectMetadata project = clusterService.state().metadata().getProject(projectId);
         if (project == null) {
             return true;
         }
@@ -1409,7 +1453,7 @@ public final class DatasetWarmingService extends AbstractLifecycleComponent impl
         }
         if (target.kind() == RecentUseHintStore.Kind.URI) {
             if (target.dataSource() != null) {
-                ProjectMetadata project = clusterService.state().metadata().getProject(ProjectId.DEFAULT);
+                ProjectMetadata project = clusterService.state().metadata().getProject(target.projectId());
                 if (project != null) {
                     DataSource ds = DataSourceMetadata.get(project).get(target.dataSource());
                     if (ds != null && ds.enabled() == false) {
@@ -1419,7 +1463,7 @@ public final class DatasetWarmingService extends AbstractLifecycleComponent impl
             }
             return new ResolvedTarget(target.rawUri(), target.config(), null, false);
         }
-        ProjectMetadata project = clusterService.state().metadata().getProject(ProjectId.DEFAULT);
+        ProjectMetadata project = clusterService.state().metadata().getProject(target.projectId());
         if (project == null) {
             return null;
         }
@@ -1427,7 +1471,7 @@ public final class DatasetWarmingService extends AbstractLifecycleComponent impl
         DataSourceMetadata dataSources = DataSourceMetadata.get(project);
         Dataset dataset = datasets.get(target.dataset());
         if (dataset == null) {
-            hintStore.pruneDatasets(Set.of(target.dataset()));
+            hintStore.pruneDatasets(target.projectId(), Set.of(target.dataset()));
             return null;
         }
         if (DatasetRewriter.isClosed(target.dataset(), datasets, dataSources)) {
@@ -1568,18 +1612,28 @@ public final class DatasetWarmingService extends AbstractLifecycleComponent impl
 
     private record WarmTarget(
         RecentUseHintStore.Kind kind,
+        ProjectId projectId,
         @Nullable String dataset,
         @Nullable String dataSource,
         @Nullable String rawUri,
         Map<String, Object> config
     ) {
-        static WarmTarget forDataset(String dataset) {
-            return new WarmTarget(RecentUseHintStore.Kind.DATASET, dataset, null, null, Map.of());
+        WarmTarget {
+            projectId = projectId == null ? ProjectId.DEFAULT : projectId;
+        }
+
+        static WarmTarget forDataset(ProjectId projectId, String dataset) {
+            return new WarmTarget(RecentUseHintStore.Kind.DATASET, projectId, dataset, null, null, Map.of());
         }
 
         static WarmTarget forUri(@Nullable String dataSource, String rawUri, @Nullable Map<String, Object> config) {
+            return forUri(ProjectId.DEFAULT, dataSource, rawUri, config);
+        }
+
+        static WarmTarget forUri(ProjectId projectId, @Nullable String dataSource, String rawUri, @Nullable Map<String, Object> config) {
             return new WarmTarget(
                 RecentUseHintStore.Kind.URI,
+                projectId,
                 null,
                 dataSource,
                 rawUri,
@@ -1588,19 +1642,21 @@ public final class DatasetWarmingService extends AbstractLifecycleComponent impl
         }
 
         static WarmTarget fromHint(RecentUseHintStore.HintEntry entry) {
-            return new WarmTarget(entry.kind(), entry.dataset(), entry.dataSource(), entry.uri(), entry.config());
+            return new WarmTarget(entry.kind(), entry.projectId(), entry.dataset(), entry.dataSource(), entry.uri(), entry.config());
         }
 
         String targetId() {
+            String prefix = projectId.equals(ProjectId.DEFAULT) ? "" : "project:" + projectId.id() + ":";
             if (kind == RecentUseHintStore.Kind.DATASET) {
-                return "dataset:" + dataset;
+                return prefix + "dataset:" + dataset;
             }
-            return "uri:" + (dataSource == null ? "" : dataSource + ":") + rawUri + ":" + config;
+            return prefix + "uri:" + (dataSource == null ? "" : dataSource + ":") + rawUri + ":" + config;
         }
     }
 
     private final class WarmRun {
         final String targetId;
+        final ProjectId projectId;
         @Nullable
         final String datasetName;
         final WarmBudget budget;
@@ -1626,12 +1682,20 @@ public final class DatasetWarmingService extends AbstractLifecycleComponent impl
         final FileSplitProvider.WarmingGate warmingGate;
         final CacheInsertionObserver cacheObserver;
 
-        WarmRun(String targetId, @Nullable String datasetName, WarmBudget budget, long ttlMs, ActionListener<Void> outerListener) {
-            this(targetId, datasetName, budget, ttlMs, outerListener, () -> true);
+        WarmRun(
+            String targetId,
+            ProjectId projectId,
+            @Nullable String datasetName,
+            WarmBudget budget,
+            long ttlMs,
+            ActionListener<Void> outerListener
+        ) {
+            this(targetId, projectId, datasetName, budget, ttlMs, outerListener, () -> true);
         }
 
         WarmRun(
             String targetId,
+            ProjectId projectId,
             @Nullable String datasetName,
             WarmBudget budget,
             long ttlMs,
@@ -1639,6 +1703,7 @@ public final class DatasetWarmingService extends AbstractLifecycleComponent impl
             BooleanSupplier batchValid
         ) {
             this.targetId = targetId;
+            this.projectId = projectId == null ? ProjectId.DEFAULT : projectId;
             this.datasetName = datasetName;
             this.budget = budget;
             this.reservation = new ExternalPlanningReservation(requestBreaker);
@@ -1727,10 +1792,7 @@ public final class DatasetWarmingService extends AbstractLifecycleComponent impl
         }
 
         void cancel(int reasonIndex) {
-            if (cancelled.compareAndSet(false, true)) {
-                recordAbortOnce(reasonIndex);
-                cancelHooks.forEach(StorageRetryCancellation::closeAbortBestEffort);
-            }
+            triggerLazyCancel(reasonIndex);
         }
 
         void triggerLazyCancel(int reasonIndex) {
@@ -1764,7 +1826,7 @@ public final class DatasetWarmingService extends AbstractLifecycleComponent impl
                 triggerLazyCancel(DataSourceUsageAccumulator.WARMING_ABORT_DISABLED);
                 return true;
             }
-            if (datasetName != null && isDatasetClosed(datasetName)) {
+            if (datasetName != null && isDatasetClosed(projectId, datasetName)) {
                 triggerLazyCancel(DataSourceUsageAccumulator.WARMING_ABORT_DATASET_CLOSED);
                 return true;
             }
@@ -1794,7 +1856,9 @@ public final class DatasetWarmingService extends AbstractLifecycleComponent impl
                 long bytes = runBytes.get();
                 long requests = runRequests.get();
                 long durationMs = Math.max(0L, clockMillis.getAsLong() - startMs);
-                lastWarmDurationMs.set(durationMs);
+                if (failure == null && cancelled.get() == false && abortRecorded.get() == false) {
+                    lastWarmDurationMs.set(durationMs);
+                }
                 ExternalSourceMetrics metrics = dataSourceModule.externalSourceMetrics();
                 metrics.recordWarmingRun(bytes, requests, durationMs);
 

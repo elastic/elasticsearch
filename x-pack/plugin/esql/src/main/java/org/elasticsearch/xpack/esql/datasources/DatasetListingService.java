@@ -23,8 +23,6 @@ import org.elasticsearch.xpack.esql.datasources.spi.FileList;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageProvider;
 
-import java.time.Instant;
-import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.Executor;
@@ -327,16 +325,6 @@ public final class DatasetListingService {
         // Set by whichever thread runs the compute and read by whichever completes the listing.
         AtomicBoolean computedHere = new AtomicBoolean();
         cacheService.getOrComputeListingAsync(listingKey, innerListener -> {
-            if (extents.boundsFileSet()) {
-                FileList cachedUnbounded = cacheService.getCompletedListingRecordingHit(canonicalKey);
-                if (cachedUnbounded != null
-                    && cachedUnbounded.isResolved()
-                    && cachedUnbounded.isTruncated() == false
-                    && cachedUnbounded.isInferenceAnchor() == false) {
-                    innerListener.onResponse(sliceToBounds(cachedUnbounded, extents.maxFiles(), config));
-                    return;
-                }
-            }
             computedHere.set(true);
             ActionListener<FileList> expandListener = leaderFailureAsCancellation ? innerListener.delegateResponse((l, e) -> {
                 if (e instanceof TaskCancelledException || ExceptionsHelper.maybeError(e).isPresent()) {
@@ -401,24 +389,6 @@ public final class DatasetListingService {
                 cacheService.publishListingIfAbsent(canonicalKey, listing, startGeneration);
             }
         }, listener::onFailure));
-    }
-
-    private static FileList sliceToBounds(FileList unbounded, int maxFiles, @Nullable Map<String, Object> config) {
-        if (unbounded.fileCount() <= maxFiles) {
-            return unbounded;
-        }
-        List<StorageEntry> prefix = new ArrayList<>(maxFiles);
-        for (int i = 0; i < maxFiles; i++) {
-            prefix.add(
-                new StorageEntry(
-                    unbounded.path(i),
-                    unbounded.size(i),
-                    Instant.ofEpochMilli(unbounded.lastModifiedMillis(i)),
-                    unbounded.version(i)
-                )
-            );
-        }
-        return GlobExpander.truncatedDetectedFileListOf(prefix, unbounded.originalPattern(), config);
     }
 
     /**

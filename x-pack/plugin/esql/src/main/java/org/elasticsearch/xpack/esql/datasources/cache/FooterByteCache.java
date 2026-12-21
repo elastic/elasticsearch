@@ -231,6 +231,7 @@ public class FooterByteCache {
         if (externalByteCache != null) {
             return externalByteCache.isHeapBacked() ? externalByteCache.weightBytes() : 0L;
         }
+        cache.pruneExpired();
         return cache.weight();
     }
 
@@ -290,17 +291,25 @@ public class FooterByteCache {
      */
     public void put(Key key, byte[] bytes) {
         if (externalByteCache != null) {
-            if (bytes.length > 0 && bytes.length <= externalByteCache.maxEntryBytes()) {
-                externalByteCache.put(key, bytes);
+            if (bytes.length > 0 && bytes.length <= externalByteCache.maxEntryBytes() && externalByteCache.putWithResult(key, bytes)) {
+                CacheInsertionObserver.recordFooterBytesInserted();
             }
             return;
         }
+        if (putInternalWithResult(key, bytes)) {
+            CacheInsertionObserver.recordFooterBytesInserted();
+        }
+    }
+
+    boolean putInternalWithResult(Key key, byte[] bytes) {
+        if (externalByteCache != null) {
+            return bytes.length > 0 && bytes.length <= externalByteCache.maxEntryBytes() && externalByteCache.putWithResult(key, bytes);
+        }
         if (bytes.length > 0 && bytes.length <= maxEntryBytes && bytes.length <= maxWeightBytes) {
             Cache.PutResult result = cache.putWithResult(key, bytes);
-            if (result.wasAbsent() && result.retained()) {
-                CacheInsertionObserver.recordFooterBytesInserted();
-            }
+            return result.wasAbsent() && result.retained();
         }
+        return false;
     }
 
     /** Removes all entries. Intended for test isolation. */

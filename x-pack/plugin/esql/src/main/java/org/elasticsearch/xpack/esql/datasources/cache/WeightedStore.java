@@ -144,6 +144,7 @@ final class WeightedStore<K, V> {
     }
 
     long weightBytes() {
+        cache.pruneExpired();
         return cache.weight();
     }
 

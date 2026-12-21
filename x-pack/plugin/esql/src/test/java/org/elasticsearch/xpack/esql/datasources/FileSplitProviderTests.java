@@ -133,6 +133,7 @@ import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
@@ -156,10 +157,12 @@ import java.util.function.BiPredicate;
 import java.util.function.BooleanSupplier;
 import java.util.function.Function;
 import java.util.function.LongConsumer;
+import java.util.function.Predicate;
 import java.util.function.Supplier;
 
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.TEST_CFG;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.datasetColumn;
+import static org.hamcrest.Matchers.containsInAnyOrder;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
@@ -2715,7 +2718,12 @@ public class FileSplitProviderTests extends ESTestCase {
         int misses = 500;
         AtomicInteger gets = new AtomicInteger();
         AtomicInteger cacheHits = new AtomicInteger();
-        RangeAwareFormatReader reader = countingCachedRangeReader(name -> name.startsWith("hit-"), gets, cacheHits);
+        RangeAwareFormatReader reader = countingCachedRangeReader(
+            name -> name.startsWith("hit-"),
+            name -> List.of(new SplitRange(0, 2000)),
+            gets,
+            cacheHits
+        );
         ExecutorService io = Executors.newFixedThreadPool(
             4,
             EsExecutors.daemonThreadFactory("test", EsqlPlugin.EXTERNAL_IO_THREAD_POOL_NAME)
@@ -9569,6 +9577,184 @@ public class FileSplitProviderTests extends ESTestCase {
         assertEquals(taskConcurrency, opened.get());
     }
 
+    private enum Discovery {
+        SYNC_PARALLEL,
+        SYNC_SEQUENTIAL,
+        ASYNC
+    }
+
+    private static final int TAIL_FILES = 12;
+    private static final int TAIL_WAVE = 2;
+
+    /**
+     * Warm filtered LIMIT: past the first wave nothing is read, but a cached footer still prunes on the
+     * coordinator. Under {@code id >= 1070} only {@code data-10} (narrowed to its one hit range) and
+     * {@code data-11} (all ranges hit, so one whole-file split) survive; no cached MISS file leaves a split.
+     */
+    public void testWarmFilteredLimitPrunesCachedTailSyncParallel() throws Exception {
+        assertWarmFilteredLimitPrunesCachedTail(Discovery.SYNC_PARALLEL);
+    }
+
+    public void testWarmFilteredLimitPrunesCachedTailSyncSequential() throws Exception {
+        assertWarmFilteredLimitPrunesCachedTail(Discovery.SYNC_SEQUENTIAL);
+    }
+
+    public void testWarmFilteredLimitPrunesCachedTailAsync() throws Exception {
+        assertWarmFilteredLimitPrunesCachedTail(Discovery.ASYNC);
+    }
+
+    private void assertWarmFilteredLimitPrunesCachedTail(Discovery mode) throws Exception {
+        AtomicInteger gets = new AtomicInteger();
+        AtomicInteger cacheHits = new AtomicInteger();
+        SplitDiscoveryResult result = discoverFilteredLimitTail(mode, name -> true, gets, cacheHits, 1070, () -> false);
+
+        assertEquals(List.of("data-10.parquet@1400", "data-11.parquet@0"), splitStarts(result));
+        boolean async = mode == Discovery.ASYNC;
+        assertEquals("only the sync wave reads a footer", async ? 0 : TAIL_WAVE, gets.get());
+        assertEquals("every file past the wave is served from the cache", async ? TAIL_FILES : TAIL_FILES - TAIL_WAVE, cacheHits.get());
+    }
+
+    /**
+     * Cold files past the wave keep today's contract: one unread whole-file split each. Even files are
+     * cached: past the wave they are dropped, except {@code data-10}, which keeps two of its three ranges
+     * under {@code id >= 1040} and so stays one whole-file split.
+     */
+    public void testFilteredLimitTailLeavesUncachedFilesUnread() throws Exception {
+        Discovery mode = randomFrom(Discovery.values());
+        AtomicInteger gets = new AtomicInteger();
+        AtomicInteger cacheHits = new AtomicInteger();
+        SplitDiscoveryResult result = discoverFilteredLimitTail(
+            mode,
+            name -> name.matches(".*[02468]\\.parquet"),
+            gets,
+            cacheHits,
+            1040,
+            () -> false
+        );
+
+        assertEquals(
+            List.of(
+                "data-10.parquet@0",
+                "data-11.parquet@0",
+                "data-3.parquet@0",
+                "data-5.parquet@0",
+                "data-7.parquet@0",
+                "data-9.parquet@0"
+            ),
+            splitStarts(result)
+        );
+        boolean async = mode == Discovery.ASYNC;
+        assertEquals("only wave misses read a footer", async ? 1 : TAIL_WAVE, gets.get());
+        assertEquals("cached even files, past the wave for sync", async ? 6 : 5, cacheHits.get());
+    }
+
+    /** A filter that overlaps every range prunes nothing, so a cached file past the wave stays one whole-file split. */
+    public void testFilteredLimitKeepsUnprunedCachedTailAsWholeFiles() throws Exception {
+        Discovery mode = randomFrom(Discovery.values());
+        AtomicInteger gets = new AtomicInteger();
+        SplitDiscoveryResult result = discoverFilteredLimitTail(mode, name -> true, gets, new AtomicInteger(), 0, () -> false);
+
+        List<String> starts = splitStarts(result);
+        assertEquals(
+            "three ranges per wave file, one whole-file split per tail file",
+            TAIL_WAVE * 3 + TAIL_FILES - TAIL_WAVE,
+            starts.size()
+        );
+        assertEquals("only wave files are split by range", TAIL_WAVE, starts.stream().filter(s -> s.endsWith("@1400")).count());
+        assertEquals("only the sync wave reads a footer", mode == Discovery.ASYNC ? 0 : TAIL_WAVE, gets.get());
+    }
+
+    /** A cancel raised while the tail is peeked stops before the next tail file's peek, on every path. */
+    public void testFilteredLimitTailStopsOnCancellation() {
+        Discovery mode = randomFrom(Discovery.values());
+        AtomicBoolean cancelled = new AtomicBoolean();
+        AtomicInteger cacheHits = new AtomicInteger();
+        Predicate<String> cancelOnFirstTailPeek = name -> {
+            if (name.matches("data-[01]\\.parquet") == false) {
+                cancelled.set(true);
+            }
+            return true;
+        };
+        Exception e = expectThrows(
+            Exception.class,
+            () -> discoverFilteredLimitTail(mode, cancelOnFirstTailPeek, new AtomicInteger(), cacheHits, 0, cancelled::get)
+        );
+
+        assertNotNull(ExceptionsHelper.unwrap(e, TaskCancelledException.class));
+        assertEquals("one tail peek, after the async wave's", mode == Discovery.ASYNC ? TAIL_WAVE + 1 : 1, cacheHits.get());
+    }
+
+    public void testAsyncFilteredLimitStartsWaveBeforeBoundedTailPeeks() throws Exception {
+        int cacheFiles = FileSplitProvider.MAX_TAIL_CACHE_FILES;
+        int maxRanges = FileSplitProvider.MAX_TAIL_CACHE_RANGES;
+        AtomicInteger gets = new AtomicInteger();
+        AtomicInteger cacheHits = new AtomicInteger();
+        AtomicInteger getsBeforeFirstTailPeek = new AtomicInteger(-1);
+        RangeAwareFormatReader reader = countingCachedRangeReader(name -> {
+            if (name.matches("data-[01]\\.parquet")) {
+                return false;
+            }
+            getsBeforeFirstTailPeek.compareAndSet(-1, gets.get());
+            return true;
+        },
+            name -> Collections.nCopies(
+                name.equals("data-2.parquet") ? maxRanges + 1 : 1,
+                new SplitRange(0, 2000, harvestStats("id", 0, 10))
+            ),
+            gets,
+            cacheHits
+        );
+        var filter = new GreaterThanOrEqual(SRC, fieldAttr("id"), intLiteral(100), null);
+        var ctx = contextWithFilteredLimit(rangeAwareContext(TAIL_WAVE + cacheFiles + 1, List.of(filter)), TAIL_WAVE);
+        PlainActionFuture<SplitDiscoveryResult> future = new PlainActionFuture<>();
+        ExecutorService io = Executors.newSingleThreadExecutor();
+        SplitDiscoveryResult result;
+        try {
+            rangeAwareProvider(reader, io).discoverSplitsAsync(ctx, io, future);
+            result = future.actionGet(30, TimeUnit.SECONDS);
+        } finally {
+            io.shutdown();
+        }
+        assertTrue("first-wave reads must start before the tail is peeked", getsBeforeFirstTailPeek.get() > 0);
+        assertEquals(cacheFiles, cacheHits.get());
+        assertThat(splitStarts(result), containsInAnyOrder("data-2.parquet@0", "data-" + (TAIL_WAVE + cacheFiles) + ".parquet@0"));
+    }
+
+    /**
+     * {@link #TAIL_FILES} files under a filtered LIMIT with a wave of {@link #TAIL_WAVE} and {@code id >= minId}. File
+     * {@code i} holds three ranges, at offsets 0, 700 and 1400, with ids {@code [100i, 100i + 32]},
+     * {@code [100i + 33, 100i + 65]} and {@code [100i + 66, 100i + 99]}.
+     */
+    private static SplitDiscoveryResult discoverFilteredLimitTail(
+        Discovery mode,
+        Predicate<String> cached,
+        AtomicInteger gets,
+        AtomicInteger cacheHits,
+        int minId,
+        BooleanSupplier isCancelled
+    ) throws Exception {
+        RangeAwareFormatReader reader = countingCachedRangeReader(cached, name -> {
+            long base = 100L * Integer.parseInt(name.substring("data-".length(), name.indexOf('.')));
+            return List.of(
+                new SplitRange(0, 700, harvestStats("id", base, base + 32)),
+                new SplitRange(700, 700, harvestStats("id", base + 33, base + 65)),
+                new SplitRange(1400, 600, harvestStats("id", base + 66, base + 99))
+            );
+        }, gets, cacheHits);
+        Expression filter = new GreaterThanOrEqual(SRC, fieldAttr("id"), intLiteral(minId), null);
+        SplitDiscoveryContext ctx = contextWithFilteredLimit(rangeAwareContext(TAIL_FILES, List.of(filter)), TAIL_WAVE, isCancelled);
+        return switch (mode) {
+            case SYNC_PARALLEL -> rangeAwareProvider(reader, EsExecutors.DIRECT_EXECUTOR_SERVICE).discoverSplits(ctx);
+            case SYNC_SEQUENTIAL -> rangeAwareProvider(reader, null).discoverSplits(ctx);
+            case ASYNC -> discoverAsync(rangeAwareProvider(reader, EsExecutors.DIRECT_EXECUTOR_SERVICE), ctx);
+        };
+    }
+
+    /** {@code <object name>@<offset>} per split, sorted so the listing order does not matter. */
+    private static List<String> splitStarts(SplitDiscoveryResult result) {
+        return result.splits().stream().map(FileSplit.class::cast).map(s -> s.path().objectName() + "@" + s.offset()).sorted().toList();
+    }
+
     private static SplitDiscoveryResult discoverAsync(FileSplitProvider provider, SplitDiscoveryContext ctx) throws Exception {
         PlainActionFuture<SplitDiscoveryResult> future = new PlainActionFuture<>();
         provider.discoverSplitsAsync(ctx, EsExecutors.DIRECT_EXECUTOR_SERVICE, future);
@@ -10009,6 +10195,14 @@ public class FileSplitProviderTests extends ESTestCase {
     }
 
     private static SplitDiscoveryContext contextWithFilteredLimit(SplitDiscoveryContext base, int taskConcurrency) {
+        return contextWithFilteredLimit(base, taskConcurrency, base.isCancelled());
+    }
+
+    private static SplitDiscoveryContext contextWithFilteredLimit(
+        SplitDiscoveryContext base,
+        int taskConcurrency,
+        BooleanSupplier isCancelled
+    ) {
         return new SplitDiscoveryContext(
             base.metadata(),
             base.fileList(),
@@ -10019,7 +10213,7 @@ public class FileSplitProviderTests extends ESTestCase {
             base.querySchema(),
             base.unifiedSchema(),
             base.maxRecordBytes(),
-            base.isCancelled(),
+            isCancelled,
             base.declaredReadSpec(),
             base.metadataColumnNames(),
             base.retainedPartitionKeys(),
@@ -10123,20 +10317,26 @@ public class FileSplitProviderTests extends ESTestCase {
     }
 
     private static SplitDiscoveryContext rangeAwareContext(int fileCount) {
+        return rangeAwareContext(fileCount, List.of());
+    }
+
+    private static SplitDiscoveryContext rangeAwareContext(int fileCount, List<Expression> filterHints) {
         List<StorageEntry> entries = new ArrayList<>(fileCount);
         for (int i = 0; i < fileCount; i++) {
             entries.add(new StorageEntry(StoragePath.of("s3://b/data-" + i + ".parquet"), 2000, Instant.EPOCH));
         }
         FileList fileList = GlobExpander.fileListOf(entries, "s3://b/*.parquet");
-        return new SplitDiscoveryContext(null, fileList, Map.of(), PartitionMetadata.EMPTY, List.of());
+        return new SplitDiscoveryContext(null, fileList, Map.of(), PartitionMetadata.EMPTY, filterHints);
     }
 
     /**
-     * Range reader that serves {@code cachedSplitRanges} for names matching {@code cachedObjectName}
-     * and counts one {@code readBytesAsync} per miss. Completes the GET inline so a few thousand files stay cheap.
+     * Range reader that serves {@code rangesByName} from {@code cachedSplitRanges} for names matching
+     * {@code cachedObjectName} and counts one {@code readBytesAsync} (or sync footer read) per miss.
+     * Completes the GET inline so a few thousand files stay cheap.
      */
     private static RangeAwareFormatReader countingCachedRangeReader(
-        java.util.function.Predicate<String> cachedObjectName,
+        Predicate<String> cachedObjectName,
+        Function<String, List<SplitRange>> rangesByName,
         AtomicInteger gets,
         AtomicInteger cacheHits
     ) {
@@ -10148,8 +10348,9 @@ public class FileSplitProviderTests extends ESTestCase {
             }
 
             @Override
-            public List<SplitRange> discoverSplitRanges(StorageObject object) throws IOException {
-                return List.of(new SplitRange(0, object.length()));
+            public List<SplitRange> discoverSplitRanges(StorageObject object) {
+                gets.incrementAndGet();
+                return rangesByName.apply(object.path().objectName());
             }
 
             @Override
@@ -10158,11 +10359,13 @@ public class FileSplitProviderTests extends ESTestCase {
                     return null;
                 }
                 cacheHits.incrementAndGet();
-                try {
-                    return List.of(new SplitRange(0, object.length()));
-                } catch (IOException e) {
-                    return null;
-                }
+                return rangesByName.apply(object.path().objectName());
+            }
+
+            @Override
+            public List<SplitRange> peekSplitRanges(StorageObject object, int maxRanges) {
+                List<SplitRange> ranges = cachedSplitRanges(object);
+                return ranges != null && ranges.size() <= maxRanges ? ranges : null;
             }
 
             @Override
@@ -10177,11 +10380,7 @@ public class FileSplitProviderTests extends ESTestCase {
                 object.readBytesAsync(0, len, factory, executor, ActionListener.wrap(buf -> {
                     gets.incrementAndGet();
                     buf.close();
-                    try {
-                        listener.onResponse(List.of(new SplitRange(0, object.length())));
-                    } catch (IOException e) {
-                        listener.onFailure(e);
-                    }
+                    listener.onResponse(rangesByName.apply(object.path().objectName()));
                 }, listener::onFailure));
             }
 
@@ -10244,7 +10443,7 @@ public class FileSplitProviderTests extends ESTestCase {
         CopyOnWriteArrayList<String> getPools,
         @Nullable AtomicInteger inFlight,
         @Nullable AtomicInteger peak,
-        @Nullable java.util.function.Predicate<String> cachedObjectName,
+        @Nullable Predicate<String> cachedObjectName,
         @Nullable AtomicInteger cacheHits
     ) {
         DirectBufferFactory factory = DirectBufferFactory.forBreaker(NoopCircuitBreaker.INSTANCE);

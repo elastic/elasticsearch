@@ -304,6 +304,7 @@ public final class StorageRequestGate {
         private final long requestedBytes;
         @Nullable
         private FileSplitProvider.WarmingGate.IoReservation initialReservation;
+        private FileSplitProvider.WarmingGate.IoReservation unsettledSyncReservation;
         private boolean attemptManaged;
         private volatile boolean throttled;
 
@@ -336,6 +337,32 @@ public final class StorageRequestGate {
             return new AsyncAttempt(this, extra);
         }
 
+        /**
+         * Installs a synchronous {@link AttemptScope} backed by this gate's underlying {@link FileSplitProvider.WarmingGate}
+         * for auxiliary probes (such as cold-bucket {@code HeadBucket} region discovery) so each probe acquires its
+         * own 1-request reservation rather than consuming the read's initial reservation.
+         */
+        public Releasable enterProbeScope() {
+            return activate(gate, null, true);
+        }
+
+        /**
+         * Installs a synchronous {@link AttemptScope} around an executor-backed storage call using this gate's
+         * initial reservation on the first physical dispatch and fresh reservations on any retries.
+         */
+        public Releasable enterSyncScope(boolean releaseInitialOnPhysicalRequest) {
+            FileSplitProvider.WarmingGate.IoReservation reserved;
+            synchronized (this) {
+                attemptManaged = true;
+                reserved = initialReservation;
+                initialReservation = null;
+                if (releaseInitialOnPhysicalRequest == false && reserved != null) {
+                    unsettledSyncReservation = reserved;
+                }
+            }
+            return activate(gate, reserved, releaseInitialOnPhysicalRequest);
+        }
+
         /** Marks the warming gate throttled so no further async retries are scheduled or admitted. */
         public void markThrottled() {
             throttled = true;
@@ -350,11 +377,15 @@ public final class StorageRequestGate {
         void reconcileFallback(long actualBytes, long actualRequests) {
             FileSplitProvider.WarmingGate.IoReservation remaining;
             synchronized (this) {
-                if (attemptManaged || initialReservation == null) {
+                if (unsettledSyncReservation != null) {
+                    remaining = unsettledSyncReservation;
+                    unsettledSyncReservation = null;
+                } else if (attemptManaged == false && initialReservation != null) {
+                    remaining = initialReservation;
+                    initialReservation = null;
+                } else {
                     return;
                 }
-                remaining = initialReservation;
-                initialReservation = null;
             }
             remaining.reconcile(actualBytes, actualRequests);
         }

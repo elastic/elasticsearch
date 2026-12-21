@@ -40,8 +40,20 @@ public interface ExternalByteCache {
     void put(FooterByteCache.Key key, byte[] bytes);
 
     /**
+     * Stores raw bytes for {@code key} and returns {@code true} iff a previously absent entry was admitted.
+     * Implementations that can distinguish hits, replacements, and refused writes cheaply should override
+     * this method; the default checks absence via {@link #get(FooterByteCache.Key)} around {@link #put}.
+     */
+    default boolean putWithResult(FooterByteCache.Key key, byte[] bytes) {
+        boolean wasAbsent = get(key) == null;
+        put(key, bytes);
+        return wasAbsent && get(key) != null;
+    }
+
+    /**
      * Returns cached bytes for {@code key}, or loads them via {@code loader} and stores them.
-     * Disk/SSD implementations may override to add cross-thread singleflight coalescing.
+     * Disk/SSD implementations may override to add cross-thread singleflight coalescing and should call
+     * {@link CacheInsertionObserver#recordFooterBytesInserted()} when admitting a newly absent entry.
      *
      * @throws ExecutionException if {@code loader} throws or returns {@code null}
      */
@@ -63,7 +75,9 @@ public interface ExternalByteCache {
         if (loaded == null) {
             throw new ExecutionException(new NullPointerException("loader returned null for key [" + key + "]"));
         }
-        put(key, loaded);
+        if (loaded.length > 0 && loaded.length <= maxEntryBytes() && putWithResult(key, loaded)) {
+            CacheInsertionObserver.recordFooterBytesInserted();
+        }
         return loaded;
     }
 
@@ -107,6 +121,11 @@ public interface ExternalByteCache {
             @Override
             public void put(FooterByteCache.Key key, byte[] bytes) {
                 heapCache.put(key, bytes);
+            }
+
+            @Override
+            public boolean putWithResult(FooterByteCache.Key key, byte[] bytes) {
+                return heapCache.putInternalWithResult(key, bytes);
             }
 
             @Override

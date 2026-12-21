@@ -27,6 +27,8 @@ import java.nio.ByteBuffer;
 import java.time.Instant;
 import java.util.Objects;
 import java.util.concurrent.Executor;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * Storage-level decorator that enforces pre-dispatch {@link FileSplitProvider.WarmingGate} admission on
@@ -75,14 +77,21 @@ final class BudgetedStorageObject implements StorageObject, ResumeBypassingStora
             if (RetryPolicy.isThrottlingError(t)) {
                 gate.onThrottled();
             }
-            reservation.reconcile(0L, 1L);
+            long reqs = t instanceof ConcurrencyLimiter.PermitMissException ? 0L : 1L;
+            reservation.reconcile(0L, reqs);
             throw t;
         }
     }
 
     @Override
     public InputStream newStream(long position, long length) throws IOException {
-        long requestedBytes = length >= 0L ? Math.max(1L, length) : 1L;
+        long requestedBytes;
+        if (length >= 0L) {
+            requestedBytes = Math.max(1L, length);
+        } else {
+            long known = delegate.knownLength();
+            requestedBytes = known > position ? known - position : 1L;
+        }
         FileSplitProvider.WarmingGate.IoReservation reservation = gate.tryReserveIo(requestedBytes);
         if (reservation == null) {
             throw new TaskCancelledException("Warming budget exhausted");
@@ -96,7 +105,8 @@ final class BudgetedStorageObject implements StorageObject, ResumeBypassingStora
             if (RetryPolicy.isThrottlingError(t)) {
                 gate.onThrottled();
             }
-            reservation.reconcile(0L, 1L);
+            long reqs = t instanceof ConcurrencyLimiter.PermitMissException ? 0L : 1L;
+            reservation.reconcile(0L, reqs);
             throw t;
         }
     }
@@ -108,6 +118,7 @@ final class BudgetedStorageObject implements StorageObject, ResumeBypassingStora
         if (reservation == null) {
             throw new TaskCancelledException("Warming budget exhausted");
         }
+        int startPos = target.position();
         long actualBytes = 0L;
         try (
             StorageRequestGate.AttemptScope ignoredScope = StorageRequestGate.activate(gate, reservation, false);
@@ -122,6 +133,7 @@ final class BudgetedStorageObject implements StorageObject, ResumeBypassingStora
             }
             throw t;
         } finally {
+            actualBytes = Math.max(actualBytes, Math.max(0L, target.position() - startPos));
             reservation.reconcile(actualBytes, 1L);
         }
     }
@@ -165,12 +177,14 @@ final class BudgetedStorageObject implements StorageObject, ResumeBypassingStora
         }
         StorageRequestGate.AsyncGate asyncGate = new StorageRequestGate.AsyncGate(gate, reservation, requestedBytes);
         ExternalPlanningIo callerIo = ExternalPlanningIo.current();
-        Executor isolatedExecutor = isolatedPlanningExecutor(executor);
+        Executor isolatedExecutor = isolatedPlanningExecutor(executor, null);
+        AtomicBoolean delivered = new AtomicBoolean();
         ActionListener<DirectReadBuffer> wrappedListener = new ActionListener<>() {
             @Override
             public void onResponse(DirectReadBuffer buf) {
                 long actualBytes = buf == null || buf.buffer() == null ? 0L : buf.buffer().remaining();
                 asyncGate.reconcileFallback(actualBytes, 1L);
+                delivered.set(true);
                 try (
                     Releasable ignored = ExternalPlanningIo.activate(callerIo);
                     Releasable ignoredGate = BudgetedStorageProvider.activateGate(gate)
@@ -186,6 +200,7 @@ final class BudgetedStorageObject implements StorageObject, ResumeBypassingStora
                     gate.onThrottled();
                 }
                 asyncGate.reconcileFallback(0L, reqs);
+                delivered.set(true);
                 try (
                     Releasable ignored = ExternalPlanningIo.activate(callerIo);
                     Releasable ignoredGate = BudgetedStorageProvider.activateGate(gate)
@@ -200,10 +215,14 @@ final class BudgetedStorageObject implements StorageObject, ResumeBypassingStora
         ) {
             return delegate.startReadBytesAsync(position, length, factory, isolatedExecutor, wrappedListener, barge);
         } catch (Throwable t) {
+            if (delivered.compareAndSet(false, true) == false) {
+                throw t;
+            }
             if (RetryPolicy.isThrottlingError(t)) {
                 gate.onThrottled();
             }
-            asyncGate.reconcileFallback(0L, 1L);
+            long reqs = t instanceof ConcurrencyLimiter.PermitMissException ? 0L : 1L;
+            asyncGate.reconcileFallback(0L, reqs);
             if (t instanceof Error err) {
                 throw err;
             }
@@ -220,13 +239,17 @@ final class BudgetedStorageObject implements StorageObject, ResumeBypassingStora
             listener.onFailure(new TaskCancelledException("Warming budget exhausted"));
             return;
         }
+        int startPos = target.position();
+        StorageRequestGate.AsyncGate asyncGate = new StorageRequestGate.AsyncGate(gate, reservation, requestedBytes);
         ExternalPlanningIo callerIo = ExternalPlanningIo.current();
-        Executor isolatedExecutor = isolatedPlanningExecutor(executor);
+        Executor isolatedExecutor = isolatedPlanningExecutor(executor, asyncGate);
+        AtomicBoolean delivered = new AtomicBoolean();
         ActionListener<Integer> wrappedListener = new ActionListener<>() {
             @Override
             public void onResponse(Integer read) {
                 long actualBytes = read == null ? 0L : Math.max(0L, read);
-                reservation.reconcile(actualBytes, 1L);
+                asyncGate.reconcileFallback(actualBytes, 1L);
+                delivered.set(true);
                 try (
                     Releasable ignored = ExternalPlanningIo.activate(callerIo);
                     Releasable ignoredGate = BudgetedStorageProvider.activateGate(gate)
@@ -237,11 +260,13 @@ final class BudgetedStorageObject implements StorageObject, ResumeBypassingStora
 
             @Override
             public void onFailure(Exception e) {
-                long reqs = e instanceof ConcurrencyLimiter.PermitMissException ? 0L : 1L;
                 if (RetryPolicy.isThrottlingError(e)) {
                     gate.onThrottled();
                 }
-                reservation.reconcile(0L, reqs);
+                long reqs = e instanceof ConcurrencyLimiter.PermitMissException ? 0L : 1L;
+                long partialBytes = Math.max(0L, target.position() - startPos);
+                asyncGate.reconcileFallback(partialBytes, reqs);
+                delivered.set(true);
                 try (
                     Releasable ignored = ExternalPlanningIo.activate(callerIo);
                     Releasable ignoredGate = BudgetedStorageProvider.activateGate(gate)
@@ -250,13 +275,21 @@ final class BudgetedStorageObject implements StorageObject, ResumeBypassingStora
                 }
             }
         };
-        try (Releasable ignored = ExternalPlanningIo.activate(NOOP_PLANNING_IO)) {
+        try (
+            Releasable ignoredAsync = StorageRequestGate.activateAsync(asyncGate);
+            Releasable ignored = ExternalPlanningIo.activate(NOOP_PLANNING_IO)
+        ) {
             delegate.readBytesAsync(position, target, isolatedExecutor, wrappedListener);
         } catch (Throwable t) {
+            if (delivered.compareAndSet(false, true) == false) {
+                throw t;
+            }
             if (RetryPolicy.isThrottlingError(t)) {
                 gate.onThrottled();
             }
-            reservation.reconcile(0L, 1L);
+            long reqs = t instanceof ConcurrencyLimiter.PermitMissException ? 0L : 1L;
+            long partialBytes = Math.max(0L, target.position() - startPos);
+            asyncGate.reconcileFallback(partialBytes, reqs);
             if (t instanceof Error err) {
                 throw err;
             }
@@ -264,9 +297,12 @@ final class BudgetedStorageObject implements StorageObject, ResumeBypassingStora
         }
     }
 
-    private static Executor isolatedPlanningExecutor(Executor executor) {
+    private static Executor isolatedPlanningExecutor(Executor executor, StorageRequestGate.AsyncGate syncGate) {
         return ExternalIoExecutors.preserving(executor, command -> {
-            try (Releasable ignored = ExternalPlanningIo.activate(NOOP_PLANNING_IO)) {
+            try (
+                Releasable ignored = ExternalPlanningIo.activate(NOOP_PLANNING_IO);
+                Releasable ignoredScope = syncGate == null ? () -> {} : syncGate.enterSyncScope(false)
+            ) {
                 command.run();
             }
         });
@@ -411,7 +447,8 @@ final class BudgetedStorageObject implements StorageObject, ResumeBypassingStora
     private static final class BudgetedInputStream extends FilterInputStream {
         private final FileSplitProvider.WarmingGate gate;
         private final FileSplitProvider.WarmingGate.IoReservation reservation;
-        private long bytesRead;
+        private final AtomicLong bytesRead = new AtomicLong();
+        private final AtomicBoolean settled = new AtomicBoolean();
 
         BudgetedInputStream(InputStream in, FileSplitProvider.WarmingGate gate, FileSplitProvider.WarmingGate.IoReservation reservation) {
             super(in);
@@ -424,7 +461,9 @@ final class BudgetedStorageObject implements StorageObject, ResumeBypassingStora
         }
 
         void reconcileOnce() {
-            reservation.reconcile(bytesRead, 1L);
+            if (settled.compareAndSet(false, true)) {
+                reservation.reconcile(bytesRead.get(), 1L);
+            }
         }
 
         @Override
@@ -432,7 +471,7 @@ final class BudgetedStorageObject implements StorageObject, ResumeBypassingStora
             try {
                 int b = in.read();
                 if (b >= 0) {
-                    bytesRead++;
+                    bytesRead.incrementAndGet();
                 }
                 return b;
             } catch (Throwable t) {
@@ -448,7 +487,7 @@ final class BudgetedStorageObject implements StorageObject, ResumeBypassingStora
             try {
                 int n = in.read(b, off, len);
                 if (n > 0) {
-                    bytesRead += n;
+                    bytesRead.addAndGet(n);
                 }
                 return n;
             } catch (Throwable t) {
@@ -463,7 +502,7 @@ final class BudgetedStorageObject implements StorageObject, ResumeBypassingStora
         public long skip(long n) throws IOException {
             long skipped = in.skip(n);
             if (skipped > 0) {
-                bytesRead += skipped;
+                bytesRead.addAndGet(skipped);
             }
             return skipped;
         }

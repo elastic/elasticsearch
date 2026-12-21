@@ -25,6 +25,7 @@ import org.elasticsearch.xpack.esql.datasources.BudgetedStorageProvider;
 import org.elasticsearch.xpack.esql.datasources.ColumnStatTypeSupport;
 import org.elasticsearch.xpack.esql.datasources.SourceStatisticsSerializer;
 import org.elasticsearch.xpack.esql.datasources.StorageEntry;
+import org.elasticsearch.xpack.esql.datasources.StorageRetryCancellation;
 import org.elasticsearch.xpack.esql.datasources.cache.SourceStatsContribution.Provenance;
 import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalFailures;
@@ -320,6 +321,8 @@ public class ExternalSourceCacheService implements Closeable {
     private static <T> ActionListener<T> inheritFollowerContext(ActionListener<T> listener) {
         ExternalPlanningIo callerIo = ExternalPlanningIo.current();
         CacheInsertionObserver callerObserver = CacheInsertionObserver.current();
+        BooleanSupplier callerCancelled = StorageRetryCancellation.current();
+        List<Releasable> callerHooks = StorageRetryCancellation.currentCancelHooks();
         ActionListener<T> wrapped = BudgetedStorageProvider.inheritGate(PlanningCpuTracker.inheritMeteredCpu(listener));
         return new ActionListener<>() {
             @Override
@@ -328,7 +331,13 @@ public class ExternalSourceCacheService implements Closeable {
                     Releasable ignoredIo = ExternalPlanningIo.activate(callerIo);
                     Releasable ignoredObserver = CacheInsertionObserver.activate(callerObserver)
                 ) {
-                    wrapped.onResponse(response);
+                    StorageRetryCancellation.runWithCancellation(
+                        callerCancelled,
+                        () -> StorageRetryCancellation.callWithCancelHooks(callerHooks, () -> {
+                            wrapped.onResponse(response);
+                            return null;
+                        })
+                    );
                 }
             }
 
@@ -338,7 +347,13 @@ public class ExternalSourceCacheService implements Closeable {
                     Releasable ignoredIo = ExternalPlanningIo.activate(callerIo);
                     Releasable ignoredObserver = CacheInsertionObserver.activate(callerObserver)
                 ) {
-                    wrapped.onFailure(e);
+                    StorageRetryCancellation.runWithCancellation(
+                        callerCancelled,
+                        () -> StorageRetryCancellation.callWithCancelHooks(callerHooks, () -> {
+                            wrapped.onFailure(e);
+                            return null;
+                        })
+                    );
                 }
             }
         };
@@ -759,18 +774,6 @@ public class ExternalSourceCacheService implements Closeable {
         return listingStore.cache().getIfCompleted(key) instanceof CompleteListingEntry entry && isListingExpired(entry) == false
             ? entry.fileList()
             : null;
-    }
-
-    /**
-     * Returns {@code key}'s completed, unexpired listing while recording a cache hit and refreshing LRU when present,
-     * or {@code null} on miss without recording a spurious miss.
-     */
-    @Nullable
-    public FileList getCompletedListingRecordingHit(ListingCacheKey key) {
-        if (enabled == false || getListingIfPresent(key) == null) {
-            return null;
-        }
-        return listingStore.get(key) instanceof CompleteListingEntry entry && isListingExpired(entry) == false ? entry.fileList() : null;
     }
 
     private boolean isListingExpired(CompleteListingEntry entry) {

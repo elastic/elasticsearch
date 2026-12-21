@@ -15211,15 +15211,15 @@ public class ExternalSourceResolverTests extends ESTestCase {
             int listsAfterWarm = provider.listCallCount.get();
 
             // Lower max_discovered_files to 5 (< 12 cached entries, >= sample_size 3) with warming disabled.
-            // A bounded foreground rows query (demand.requiresStats == false) must slice to 3 files and succeed
-            // without tripping max_discovered_files or issuing another LIST.
+            // A bounded foreground rows query (demand.requiresStats == false) must not serve the wider
+            // cached unbounded entry; it runs one bounded LIST, stops at 3 files, and succeeds.
             maxDiscoveredFiles.set(5);
             PlainActionFuture<ExternalSourceResolution> boundedFut = new PlainActionFuture<>();
             unboundedResolver.resolve(List.of(spec), null, null, Set.of(), Set.of(), null, false, boundedFut);
             ExternalSourceResolution.ResolvedSource bounded = soleResolvedSource(boundedFut.actionGet(), csvGlob);
             assertEquals(3, bounded.fileList().fileCount());
             assertTrue(bounded.fileList().isTruncated());
-            assertEquals(listsAfterWarm, provider.listCallCount.get());
+            assertEquals(listsAfterWarm + 1, provider.listCallCount.get());
         }
     }
 }

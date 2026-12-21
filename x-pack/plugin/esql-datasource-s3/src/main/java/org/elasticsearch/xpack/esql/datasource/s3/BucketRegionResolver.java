@@ -155,41 +155,49 @@ final class BucketRegionResolver {
         if (explicitRegion != null) {
             return explicitRegion;
         }
-        CompletableFuture<String> created = new CompletableFuture<>();
-        CompletableFuture<String> existing = regions.putIfAbsent(bucket, created);
-        if (existing == null) {
+        int waiterRetries = 0;
+        while (true) {
+            CompletableFuture<String> created = new CompletableFuture<>();
+            CompletableFuture<String> existing = regions.putIfAbsent(bucket, created);
+            if (existing == null) {
+                try {
+                    String region = probe(bucket);
+                    created.complete(region);
+                    return region;
+                } catch (Exception e) {
+                    regions.remove(bucket, created);
+                    created.completeExceptionally(e);
+                    rethrowProbeFailure(bucket, e);
+                    throw new AssertionError("unreachable");
+                }
+            }
             try {
-                String region = probe(bucket);
-                created.complete(region);
-                return region;
-            } catch (Exception e) {
-                regions.remove(bucket, created);
-                created.completeExceptionally(e);
+                return existing.get(waitTimeoutNanos, TimeUnit.NANOSECONDS);
+            } catch (TimeoutException e) {
+                StoragePath path = StoragePath.of("s3://" + bucket);
+                throw new ExternalUnavailableException(
+                    Condition.STORE_UNAVAILABLE,
+                    path,
+                    "timed out waiting for bucket region",
+                    "",
+                    false,
+                    0L,
+                    e
+                );
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
                 rethrowProbeFailure(bucket, e);
                 throw new AssertionError("unreachable");
+            } catch (ExecutionException e) {
+                Throwable cause = e.getCause() == null ? e : e.getCause();
+                // A leader's caller-local TaskCancelledException (e.g. exhausted warming budget) must
+                // not poison active foreground waiters; retry so another caller can run discovery.
+                if (ExceptionsHelper.unwrap(cause, TaskCancelledException.class) != null && waiterRetries++ < 3) {
+                    continue;
+                }
+                rethrowProbeFailure(bucket, cause);
+                throw new AssertionError("unreachable");
             }
-        }
-        try {
-            return existing.get(waitTimeoutNanos, TimeUnit.NANOSECONDS);
-        } catch (TimeoutException e) {
-            StoragePath path = StoragePath.of("s3://" + bucket);
-            throw new ExternalUnavailableException(
-                Condition.STORE_UNAVAILABLE,
-                path,
-                "timed out waiting for bucket region",
-                "",
-                false,
-                0L,
-                e
-            );
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            rethrowProbeFailure(bucket, e);
-            throw new AssertionError("unreachable");
-        } catch (ExecutionException e) {
-            Throwable cause = e.getCause() == null ? e : e.getCause();
-            rethrowProbeFailure(bucket, cause);
-            throw new AssertionError("unreachable");
         }
     }
 

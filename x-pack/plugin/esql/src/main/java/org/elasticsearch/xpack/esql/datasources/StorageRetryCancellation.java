@@ -152,6 +152,12 @@ public final class StorageRetryCancellation {
         return CURRENT.get();
     }
 
+    /** Returns the ambient cancel-hook list on this thread, or {@code null} when no scope is installed. */
+    @Nullable
+    public static List<Releasable> currentCancelHooks() {
+        return CANCEL_HOOKS.get();
+    }
+
     /** Runs {@code body} with {@code hooks} bound for cancel-hook registration. */
     public static <T, E extends Exception> T callWithCancelHooks(List<Releasable> hooks, CheckedSupplier<T, E> body) throws E {
         List<Releasable> previous = CANCEL_HOOKS.get();

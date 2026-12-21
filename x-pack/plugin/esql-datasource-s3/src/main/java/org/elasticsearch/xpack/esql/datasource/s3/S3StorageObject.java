@@ -1329,7 +1329,7 @@ public final class S3StorageObject extends AbstractMeteredStorageObject {
                     if (handle.isCancelled()) {
                         return;
                     }
-                    try {
+                    try (Releasable ignoredScope = asyncGate == null ? () -> {} : asyncGate.enterProbeScope()) {
                         ensureClients();
                     } catch (Exception e) {
                         if (handle.tryCompleteListener()) {
@@ -1557,8 +1557,9 @@ public final class S3StorageObject extends AbstractMeteredStorageObject {
                     // result future are different futures: failing this one does not release a buffer
                     // the transformer already holds. A retryable failure that already went through
                     // onError is a no-op; a buffer the SDK never forwarded gets closed.
+                    long receivedBytes = transformer.bytesReceived();
                     transformer.discard();
-                    attemptGate.reconcile(0L, 1L, isThrottlingFailure(throwable));
+                    attemptGate.reconcile(receivedBytes, 1L, isThrottlingFailure(throwable));
                     onReadAttemptFailure(
                         throwable,
                         request,

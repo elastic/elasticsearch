@@ -178,11 +178,17 @@ public class Cache<K, V> {
         volatile State state = State.NEW;
         volatile boolean superseded;
         boolean replacedActiveEntry;
+        long generation;
 
         Entry(K key, V value, long writeTime) {
             this.key = key;
             this.value = value;
             this.writeTime = this.accessTime = writeTime;
+        }
+
+        Entry(K key, V value, long writeTime, long generation) {
+            this(key, value, writeTime);
+            this.generation = generation;
         }
     }
 
@@ -281,6 +287,7 @@ public class Cache<K, V> {
             Entry<K, V> existing = null;
             writeLock.lock();
             try {
+                entry.generation = invalidationGeneration;
                 if (map == null) {
                     map = new HashMap<>();
                 }
@@ -469,10 +476,11 @@ public class Cache<K, V> {
             }
         }
 
-        void clear() {
+        List<Entry<K, V>> clear() {
             if (map == null) {
-                return;
+                return null;
             }
+            List<Entry<K, V>> invalidatedNew = null;
             for (CompletableFuture<Entry<K, V>> future : map.values()) {
                 if (future != null) {
                     if (future.isDone()) {
@@ -480,18 +488,26 @@ public class Cache<K, V> {
                             Entry<K, V> entry = future.getNow(null);
                             if (entry != null) {
                                 entry.superseded = true;
+                                if (entry.state == State.NEW) {
+                                    entry.state = State.DELETED;
+                                    if (invalidatedNew == null) {
+                                        invalidatedNew = new ArrayList<>();
+                                    }
+                                    invalidatedNew.add(entry);
+                                }
                             }
                         }
                     } else {
                         future.whenComplete((entry, ex) -> {
                             if (entry != null) {
-                                entry.superseded = true;
+                                discardInvalidated(entry);
                             }
                         });
                     }
                 }
             }
             map = null;
+            return invalidatedNew;
         }
 
     }
@@ -551,6 +567,10 @@ public class Cache<K, V> {
 
     // lock protecting mutations to the LRU list
     private final ReentrantLock lruLock = new ReentrantLock();
+
+    // Incremented by invalidateAll() while holding lruLock and all segment write locks so racing
+    // waiters cannot promote a pre-invalidation Entry even before future.whenComplete() runs.
+    private volatile long invalidationGeneration;
 
     /**
      * Returns the value to which the specified key is mapped, or null if this map contains no mapping for the key.
@@ -633,8 +653,10 @@ public class Cache<K, V> {
             CompletableFuture<Entry<K, V>> future;
             CompletableFuture<Entry<K, V>> completableFuture = new CompletableFuture<>();
 
+            final long loadGeneration;
             segment.writeLock.lock();
             try {
+                loadGeneration = invalidationGeneration;
                 if (segment.map == null) {
                     segment.map = new HashMap<>();
                 }
@@ -660,7 +682,7 @@ public class Cache<K, V> {
                     cleanupFailedFuture(segment, key, future);
                     throw new ExecutionException(npe);
                 }
-                Entry<K, V> entry = new Entry<>(key, loaded, now);
+                Entry<K, V> entry = new Entry<>(key, loaded, now, loadGeneration);
                 future.complete(entry);
                 promote(entry, now);
                 return loaded;
@@ -739,6 +761,7 @@ public class Cache<K, V> {
         Entry<K, V> entry = tuple.v1();
         Entry<K, V> existing = tuple.v2();
         List<Entry<K, V>> replacedEntries = null;
+        Entry<K, V> invalidatedEntry = null;
         PutResult result;
         lruLock.lock();
         try {
@@ -755,18 +778,25 @@ public class Cache<K, V> {
                     }
                 } else if (prev.state == State.NEW) {
                     // Existing entry was never admitted to the LRU yet; mark DELETED so its pending
-                    // promote() cannot link a superseded entry into the LRU list.
+                    // promote() cannot link a superseded entry into the LRU list, and notify once.
+                    prev.superseded = true;
                     prev.state = State.DELETED;
+                    if (replacedEntries == null) {
+                        replacedEntries = new ArrayList<>(1);
+                    }
+                    replacedEntries.add(prev);
                 }
                 prev = nextPrev;
             }
             entry.replacedEntry = null;
             boolean retained = false;
-            if (entry.superseded == false) {
+            if (entry.superseded == false && entry.generation >= invalidationGeneration) {
                 promote(entry, now);
                 retained = entry.state == State.EXISTING && entry.superseded == false;
             } else if (entry.state == State.NEW) {
+                entry.superseded = true;
                 entry.state = State.DELETED;
+                invalidatedEntry = entry;
             }
             result = new PutResult(entry.replacedActiveEntry == false, retained);
         } finally {
@@ -779,26 +809,43 @@ public class Cache<K, V> {
                 );
             }
         }
+        if (invalidatedEntry != null) {
+            removalListener.onRemoval(
+                new RemovalNotification<>(invalidatedEntry.key, invalidatedEntry.value, RemovalNotification.RemovalReason.INVALIDATED)
+            );
+        }
         return result;
     }
 
     private void notifyWithInvalidated(CompletableFuture<Entry<K, V>> f) {
         try {
-            Entry<K, V> entry = f.get();
-            entry.superseded = true;
-            lruLock.lock();
-            try {
-                if (entry.state == State.NEW) {
-                    entry.state = State.DELETED;
-                }
-                delete(entry, RemovalNotification.RemovalReason.INVALIDATED);
-            } finally {
-                unlockLru();
-            }
+            discardInvalidated(f.get());
         } catch (ExecutionException e) {
             // ok
         } catch (InterruptedException e) {
             throw new IllegalStateException(e);
+        }
+    }
+
+    private void discardInvalidated(Entry<K, V> entry) {
+        if (entry == null) {
+            return;
+        }
+        boolean notify;
+        lruLock.lock();
+        try {
+            entry.superseded = true;
+            if (entry.state == State.NEW) {
+                entry.state = State.DELETED;
+                notify = true;
+            } else {
+                notify = unlink(entry);
+            }
+        } finally {
+            unlockLru();
+        }
+        if (notify) {
+            removalListener.onRemoval(new RemovalNotification<>(entry.key, entry.value, RemovalNotification.RemovalReason.INVALIDATED));
         }
     }
 
@@ -853,6 +900,7 @@ public class Cache<K, V> {
      */
     public void invalidateAll() {
         Entry<K, V> h;
+        List<Entry<K, V>> invalidatedNew = null;
 
         boolean[] haveSegmentLock = new boolean[NUMBER_OF_SEGMENTS];
         lruLock.lock();
@@ -862,9 +910,17 @@ public class Cache<K, V> {
                     segments[i].segmentLock.writeLock().lock();
                     haveSegmentLock[i] = true;
                 }
+                invalidationGeneration++;
                 h = head;
                 for (CacheSegment segment : segments) {
-                    segment.clear();
+                    List<Entry<K, V>> segNew = segment.clear();
+                    if (segNew != null) {
+                        if (invalidatedNew == null) {
+                            invalidatedNew = segNew;
+                        } else {
+                            invalidatedNew.addAll(segNew);
+                        }
+                    }
                 }
                 Entry<K, V> current = head;
                 while (current != null) {
@@ -888,6 +944,11 @@ public class Cache<K, V> {
         while (h != null) {
             removalListener.onRemoval(new RemovalNotification<>(h.key, h.value, RemovalNotification.RemovalReason.INVALIDATED));
             h = h.after;
+        }
+        if (invalidatedNew != null) {
+            for (Entry<K, V> entry : invalidatedNew) {
+                removalListener.onRemoval(new RemovalNotification<>(entry.key, entry.value, RemovalNotification.RemovalReason.INVALIDATED));
+            }
         }
     }
 
@@ -1085,11 +1146,14 @@ public class Cache<K, V> {
 
     private void promote(Entry<K, V> entry, long now) {
         boolean promoted = true;
+        boolean notifyInvalidated = false;
         lruLock.lock();
         try {
-            if (entry.superseded) {
+            if (entry.superseded || entry.generation < invalidationGeneration) {
+                entry.superseded = true;
                 if (entry.state == State.NEW) {
                     entry.state = State.DELETED;
+                    notifyInvalidated = true;
                 }
                 promoted = false;
             } else {
@@ -1105,6 +1169,9 @@ public class Cache<K, V> {
         } finally {
             unlockLru();
         }
+        if (notifyInvalidated) {
+            removalListener.onRemoval(new RemovalNotification<>(entry.key, entry.value, RemovalNotification.RemovalReason.INVALIDATED));
+        }
     }
 
     private void unlockLru() {
@@ -1112,6 +1179,18 @@ public class Cache<K, V> {
             publishedWeight = weight;
         }
         lruLock.unlock();
+    }
+
+    /**
+     * Evicts entries at the LRU tail that are currently expired or over the weight limit.
+     */
+    public void pruneExpired() {
+        lruLock.lock();
+        try {
+            evict(now());
+        } finally {
+            unlockLru();
+        }
     }
 
     private void evict(long now) {

@@ -30,6 +30,7 @@ import org.elasticsearch.cluster.metadata.DatasetMetadata;
 import org.elasticsearch.cluster.metadata.IndexAbstraction;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
 import org.elasticsearch.cluster.metadata.IndexNameExpressionResolver;
+import org.elasticsearch.cluster.metadata.ProjectId;
 import org.elasticsearch.cluster.metadata.ProjectMetadata;
 import org.elasticsearch.cluster.service.ClusterService;
 import org.elasticsearch.common.Strings;
@@ -1631,7 +1632,8 @@ public class EsqlSession {
         executionInfo.addDataset(name, DatasetMetadata.get(projectMetadata).get(name).dataSource().getName());
     }
 
-    private static void recordWarmingHints(LogicalPlan plan, DatasetWarmingService datasetWarmingService) {
+    private static void recordWarmingHints(LogicalPlan plan, ProjectMetadata projectMetadata, DatasetWarmingService datasetWarmingService) {
+        ProjectId projectId = projectMetadata.id();
         plan.forEachDown(UnresolvedExternalRelation.class, relation -> {
             String formatHint;
             try {
@@ -1641,10 +1643,10 @@ public class EsqlSession {
             }
             String datasetName = relation.datasetName();
             if (datasetName != null) {
-                datasetWarmingService.onQueryUseDataset(datasetName, formatHint);
+                datasetWarmingService.onQueryUseDataset(projectId, datasetName, formatHint);
             } else if (relation.tablePath() instanceof Literal literal && literal.value() != null) {
                 String rawUri = literal.value() instanceof BytesRef bytes ? BytesRefs.toString(bytes) : literal.value().toString();
-                datasetWarmingService.onQueryUseUri(null, rawUri, relation.config(), formatHint);
+                datasetWarmingService.onQueryUseUri(projectId, null, rawUri, relation.config(), formatHint);
             }
         });
     }
@@ -2376,7 +2378,7 @@ public class EsqlSession {
                     datasetResolutionProfile.stop();
                     recordDatasetNames(rewritten, projectMetadata, executionInfo);
                     if (datasetWarmingService != null && configuration.explainOnly() == false) {
-                        recordWarmingHints(rewritten, datasetWarmingService);
+                        recordWarmingHints(rewritten, projectMetadata, datasetWarmingService);
                     }
                     // Once per query: index resolution may be retried without the filter, but the destination does not change.
                     // Nothing reads the destination before this, since the checks that do read cluster state, which security does not

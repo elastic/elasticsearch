@@ -7,6 +7,7 @@
 
 package org.elasticsearch.xpack.esql.datasources;
 
+import org.elasticsearch.Build;
 import org.elasticsearch.ElasticsearchException;
 import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.action.ActionListener;
@@ -165,7 +166,7 @@ public class DatasetWarmingServiceTests extends ESTestCase {
         assertEquals(TimeValue.ZERO, ExternalSourceCacheSettings.WARMING_POLL_INTERVAL.get(defaults));
         assertEquals(128, ExternalSourceCacheSettings.WARMING_MAX_FILES_PER_DATASET.get(defaults).intValue());
         assertEquals(500, ExternalSourceCacheSettings.WARMING_MAX_REQUESTS.get(defaults).intValue());
-        assertTrue(ExternalSourceCacheSettings.WARMING_FEATURE_FLAG.isEnabled());
+        assertEquals(Build.current().isSnapshot(), ExternalSourceCacheSettings.WARMING_FEATURE_FLAG.isEnabled());
 
         assertThat(ExternalSourceCacheSettings.settings(), hasItem(ExternalSourceCacheSettings.WARMING_ENABLED));
         assertThat(ExternalSourceCacheSettings.settings(), hasItem(ExternalSourceCacheSettings.WARMING_POLL_INTERVAL));
@@ -682,6 +683,207 @@ public class DatasetWarmingServiceTests extends ESTestCase {
                 assertThat(fixture.reader.warmedPaths, contains("s3://bucket/diff/f2.parquet"));
                 assertEquals(0, fixture.service.activeWarmCount());
             });
+        }
+    }
+
+    public void testPollReschedulesWhenIoExecutorRejectsTick() throws Exception {
+        Settings settings = baseSettings(true).put(ExternalSourceCacheSettings.WARMING_POLL_INTERVAL.getKey(), "1m").build();
+        TestPollScheduler pollScheduler = new TestPollScheduler();
+        AtomicBoolean rejectOnce = new AtomicBoolean(false);
+        try (Fixture fixture = new Fixture(settings, delegate -> new ExecutorService() {
+            @Override
+            public void shutdown() {
+                delegate.shutdown();
+            }
+
+            @Override
+            public List<Runnable> shutdownNow() {
+                return delegate.shutdownNow();
+            }
+
+            @Override
+            public boolean isShutdown() {
+                return delegate.isShutdown();
+            }
+
+            @Override
+            public boolean isTerminated() {
+                return delegate.isTerminated();
+            }
+
+            @Override
+            public boolean awaitTermination(long timeout, TimeUnit unit) throws InterruptedException {
+                return delegate.awaitTermination(timeout, unit);
+            }
+
+            @Override
+            public <T> Future<T> submit(Callable<T> task) {
+                return delegate.submit(task);
+            }
+
+            @Override
+            public <T> Future<T> submit(Runnable task, T result) {
+                return delegate.submit(task, result);
+            }
+
+            @Override
+            public Future<?> submit(Runnable task) {
+                return delegate.submit(task);
+            }
+
+            @Override
+            public <T> List<Future<T>> invokeAll(Collection<? extends Callable<T>> tasks) throws InterruptedException {
+                return delegate.invokeAll(tasks);
+            }
+
+            @Override
+            public <T> List<Future<T>> invokeAll(Collection<? extends Callable<T>> tasks, long timeout, TimeUnit unit)
+                throws InterruptedException {
+                return delegate.invokeAll(tasks, timeout, unit);
+            }
+
+            @Override
+            public <T> T invokeAny(Collection<? extends Callable<T>> tasks) throws InterruptedException, ExecutionException {
+                return delegate.invokeAny(tasks);
+            }
+
+            @Override
+            public <T> T invokeAny(Collection<? extends Callable<T>> tasks, long timeout, TimeUnit unit) throws InterruptedException,
+                ExecutionException, TimeoutException {
+                return delegate.invokeAny(tasks, timeout, unit);
+            }
+
+            @Override
+            public void execute(Runnable command) {
+                if (rejectOnce.compareAndSet(true, false)) {
+                    throw new EsRejectedExecutionException("injected poll tick rejection");
+                }
+                delegate.execute(command);
+            }
+        }, pollScheduler)) {
+            fixture.service.start();
+            fixture.setRecovered(true);
+            assertEquals(1, pollScheduler.pendingCount());
+
+            rejectOnce.set(true);
+            pollScheduler.fireNext();
+
+            assertFalse("rejection should have been injected", rejectOnce.get());
+            assertEquals("poll tick must reschedule after executor rejection", 1, pollScheduler.pendingCount());
+        }
+    }
+
+    public void testDiffOnListingPreservesBaselineWhenDiffWarmFails() throws Exception {
+        Settings settings = baseSettings(true).build();
+        try (Fixture fixture = new Fixture(settings)) {
+            DataSource src1 = dataSource("src1", "s3", true);
+            Dataset dsDiff = dataset("ds_diff_retry", "src1", "s3://bucket/diff_retry/*.parquet", true);
+            fixture.putFile("s3://bucket/diff_retry/f1.parquet", 1_000L, "v1");
+            fixture.setClusterMetadata(dsDiff, src1);
+            fixture.service.start();
+
+            fixture.service.onQueryUseDataset("ds_diff_retry", "parquet");
+            assertBusy(() -> {
+                assertThat(fixture.reader.warmedPaths, hasSize(1));
+                assertEquals(0, fixture.service.activeWarmCount());
+            });
+            fixture.reader.warmedPaths.clear();
+
+            fixture.putFile("s3://bucket/diff_retry/f2.parquet", 2_000L, "v2");
+            CountDownLatch failedAttempt = new CountDownLatch(1);
+            fixture.reader.discoverSplitRangesAsyncHook = obj -> {
+                failedAttempt.countDown();
+                throw new RuntimeException("transient diff warm failure");
+            };
+            fixture.cacheService.setEnabled(false);
+            fixture.cacheService.setEnabled(true);
+
+            ExternalSourceResolver queryResolver = new ExternalSourceResolver(
+                fixture.ioExecutor(),
+                fixture.module,
+                settings,
+                fixture.cacheService,
+                null,
+                ExternalSourceResolver.DEFAULT_METADATA_READ_CONCURRENCY,
+                null,
+                null,
+                null,
+                null,
+                null,
+                fixture.listingService
+            );
+            ExternalSourceSpec spec = new ExternalSourceSpec(dsDiff.resource(), DatasetRewriter.datasetConfig(src1, dsDiff));
+            PlainActionFuture<ExternalSourceResolution> fut1 = new PlainActionFuture<>();
+            queryResolver.resolve(List.of(spec), null, null, null, null, null, false, fut1);
+            fut1.get(10, TimeUnit.SECONDS);
+
+            assertTrue("diff warm did not run failed attempt", failedAttempt.await(10, TimeUnit.SECONDS));
+            assertBusy(() -> assertEquals(0, fixture.service.activeWarmCount()));
+            assertTrue("failed diff warm must not record f2 as warmed", fixture.reader.warmedPaths.isEmpty());
+
+            // Clear failure and trigger another listing refresh: f2 must still be detected and warmed.
+            fixture.reader.discoverSplitRangesAsyncHook = null;
+            fixture.cacheService.setEnabled(false);
+            fixture.cacheService.setEnabled(true);
+            PlainActionFuture<ExternalSourceResolution> fut2 = new PlainActionFuture<>();
+            queryResolver.resolve(List.of(spec), null, null, null, null, null, false, fut2);
+            fut2.get(10, TimeUnit.SECONDS);
+
+            assertBusy(() -> {
+                assertThat(fixture.reader.warmedPaths, contains("s3://bucket/diff_retry/f2.parquet"));
+                assertEquals(0, fixture.service.activeWarmCount());
+            });
+        }
+    }
+
+    public void testPollIntervalZeroRunsAbortHooksOffClusterApplierThread() throws Exception {
+        Settings settings = baseSettings(true).put(ExternalSourceCacheSettings.WARMING_POLL_INTERVAL.getKey(), "1m").build();
+        TestPollScheduler pollScheduler = new TestPollScheduler();
+        try (Fixture fixture = new Fixture(settings, null, pollScheduler)) {
+            DataSource src1 = dataSource("src1", "s3", true);
+            Dataset ds = dataset("ds_poll_hook", "src1", "s3://bucket/poll_hook/*.parquet", true);
+            fixture.putFile("s3://bucket/poll_hook/f1.parquet", 1_000L, "v1");
+            fixture.setClusterMetadata(ds, src1);
+            fixture.service.start();
+            fixture.setRecovered(true);
+
+            fixture.service.onQueryUseDataset("ds_poll_hook", "parquet");
+            assertBusy(() -> {
+                assertThat(fixture.reader.warmedPaths, hasSize(1));
+                assertEquals(0, fixture.service.activeWarmCount());
+            });
+
+            fixture.putFile("s3://bucket/poll_hook/f2.parquet", 2_000L, "v2");
+            fixture.clock.addAndGet(TimeValue.timeValueMinutes(5).millis() + 1_000L);
+
+            CountDownLatch inPollList = new CountDownLatch(1);
+            CountDownLatch releaseList = new CountDownLatch(1);
+            CountDownLatch hookRan = new CountDownLatch(1);
+            AtomicReference<Thread> hookThread = new AtomicReference<>();
+            fixture.storage.onListHook = () -> {
+                try (Releasable ignored = StorageRetryCancellation.registerCancel(() -> {
+                    hookThread.set(Thread.currentThread());
+                    hookRan.countDown();
+                    releaseList.countDown();
+                })) {
+                    inPollList.countDown();
+                    try {
+                        releaseList.await(10, TimeUnit.SECONDS);
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                    }
+                }
+            };
+
+            pollScheduler.fireNext();
+            assertTrue("poll run did not enter listing", inPollList.await(10, TimeUnit.SECONDS));
+
+            Thread callerThread = Thread.currentThread();
+            fixture.updateClusterSettings(Settings.builder().put(ExternalSourceCacheSettings.WARMING_POLL_INTERVAL.getKey(), "0s").build());
+
+            assertTrue("abort hook did not execute", hookRan.await(10, TimeUnit.SECONDS));
+            assertNotSame("abort hook must run off cluster-applier thread", callerThread, hookThread.get());
+            assertBusy(() -> assertEquals(0, fixture.service.activeWarmCount()));
         }
     }
 
@@ -2572,6 +2774,12 @@ public class DatasetWarmingServiceTests extends ESTestCase {
             @Nullable Function<ExecutorService, ExecutorService> ioExecutorWrapper,
             @Nullable DatasetWarmingService.PollScheduler pollScheduler
         ) throws Exception {
+            if (ExternalSourceCacheSettings.WARMING_ENABLED.get(settings)) {
+                assumeTrue(
+                    "requires esql_external_cache_warming feature flag",
+                    ExternalSourceCacheSettings.WARMING_FEATURE_FLAG.isEnabled()
+                );
+            }
             threadPool = new TestThreadPool(
                 getTestName(),
                 new FixedExecutorBuilder(settings, IO_POOL, 4, 100, IO_POOL, EsExecutors.TaskTrackingConfig.DEFAULT)

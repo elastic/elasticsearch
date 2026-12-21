@@ -20,6 +20,7 @@ import org.elasticsearch.xpack.esql.datasources.spi.StorageProvider;
 
 import java.io.IOException;
 import java.time.Instant;
+import java.util.NoSuchElementException;
 import java.util.Objects;
 
 /**
@@ -150,33 +151,36 @@ public final class BudgetedStorageProvider extends DelegatingStorageProvider {
 
     @Override
     public ListingPage listObjectsPage(StoragePath dir, String namePrefix, boolean recursive, @Nullable String token) throws IOException {
-        return runAttempt(1, () -> delegate.listObjectsPage(dir, namePrefix, recursive, token));
+        return runAttempt(1, () -> delegate.listObjectsPage(dir, namePrefix, recursive, token), true);
     }
 
     @Override
     public StorageChildren listChildren(StoragePath prefix, int limit) throws IOException {
-        return runAttempt(1, () -> delegate.listChildren(prefix, limit));
+        return runAttempt(1, () -> delegate.listChildren(prefix, limit), false);
     }
 
     @Override
     public boolean exists(StoragePath path) throws IOException {
-        return runAttempt(1, () -> delegate.exists(path));
+        return runAttempt(1, () -> delegate.exists(path), false);
     }
 
     @Override
     public StorageEntry objectMetadata(StoragePath path) throws IOException {
-        return runAttempt(1, () -> delegate.objectMetadata(path));
+        return runAttempt(1, () -> delegate.objectMetadata(path), false);
     }
 
-    private <T> T runAttempt(int requestedRequests, RetryPolicy.IOSupplier<T> op) throws IOException {
+    private <T> T runAttempt(int requestedRequests, RetryPolicy.IOSupplier<T> op, boolean refundIfNull) throws IOException {
         FileSplitProvider.WarmingGate.IoReservation reservation = gate.tryReserveIo(requestedRequests, 1L);
         if (reservation == null) {
             throw new TaskCancelledException("Warming budget exhausted");
         }
         ExternalPlanningIo attemptIo = new ExternalPlanningIo();
         StorageRequestGate.AttemptScope scope = StorageRequestGate.activate(gate, reservation, true);
+        boolean nullResult = false;
         try (scope; Releasable ignored = ExternalPlanningIo.activate(attemptIo)) {
-            return op.get();
+            T result = op.get();
+            nullResult = result == null;
+            return result;
         } catch (Throwable t) {
             if (RetryPolicy.isThrottlingError(t)) {
                 gate.onThrottled();
@@ -188,6 +192,9 @@ public final class BudgetedStorageProvider extends DelegatingStorageProvider {
                 if (io[0] > 0L) {
                     gate.recordUnreservedIo(io[0], 0L);
                 }
+            } else if (refundIfNull && nullResult && io[1] == 0L) {
+                // Provider returned null without issuing I/O (e.g. listObjectsPage unsupported fallback).
+                reservation.reconcile(0L, 0L);
             } else {
                 reservation.reconcile(io[0], Math.max(1L, io[1]));
             }
@@ -294,6 +301,9 @@ public final class BudgetedStorageProvider extends DelegatingStorageProvider {
 
         @Override
         public StorageEntry next() {
+            if (hasNext() == false) {
+                throw new NoSuchElementException();
+            }
             return delegate.next();
         }
 

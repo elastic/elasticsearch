@@ -135,23 +135,27 @@ public interface Source {
         if (bytes == null || bytes.length() == 0) {
             return empty(type);
         }
-        assert type == null || type.xContent() == XContentHelper.xContentType(bytes).xContent()
-            : "unexpected type " + type.xContent() + " expecting " + XContentHelper.xContentType(bytes).xContent();
         return new Source() {
 
             Map<String, Object> asMap = null;
             XContentType xContentType = type;
 
             private void parseBytes() {
-                Tuple<XContentType, Map<String, Object>> t = XContentHelper.convertToMap(bytes, true);
-                this.xContentType = t.v1();
-                this.asMap = t.v2();
+                XContentType resolvedType = sourceContentType();
+                if (resolvedType == null) {
+                    // Genuinely undetectable: keep throwing, as this deprecated overload already does.
+                    Tuple<XContentType, Map<String, Object>> t = XContentHelper.convertToMap(bytes, true);
+                    this.xContentType = t.v1();
+                    this.asMap = t.v2();
+                    return;
+                }
+                this.asMap = XContentHelper.convertToMap(bytes, true, resolvedType).v2();
             }
 
             @Override
             public XContentType sourceContentType() {
                 if (xContentType == null) {
-                    xContentType = XContentHelper.xContentType(bytes);
+                    xContentType = XContentHelper.xContentTypeOfSource(bytes);
                 }
                 return xContentType;
             }

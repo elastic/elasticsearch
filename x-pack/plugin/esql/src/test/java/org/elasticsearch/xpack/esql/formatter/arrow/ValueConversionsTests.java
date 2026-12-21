@@ -51,4 +51,20 @@ public class ValueConversionsTests extends ESTestCase {
         // Converted to JSON
         assertEquals("{\"foo\":42}", bytes2.utf8ToString());
     }
+
+    public void testMarkerlessYamlSourceToJson() {
+        // YAML stored without its leading "---" is still detected, via XContentHelper#xContentTypeOfSource.
+        BytesRef bytes = new BytesRef("foo: 42\n");
+
+        BytesRef scratch = new BytesRef();
+        BytesRef bytes2 = ValueConversions.sourceToJson(bytes, scratch);
+        assertEquals("{\"foo\":42}", bytes2.utf8ToString());
+    }
+
+    public void testSourceOfNoDetectableFormatIsNull() {
+        BytesRef bytes = new BytesRef(new byte[] { 0x7f, 0x7f, 0x7f, 0x7f });
+
+        BytesRef scratch = new BytesRef();
+        assertNull(ValueConversions.sourceToJson(bytes, scratch));
+    }
 }

@@ -15,6 +15,7 @@ import org.elasticsearch.TransportVersion;
 import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.compress.CompressorFactory;
+import org.elasticsearch.common.compress.NotXContentException;
 import org.elasticsearch.common.document.DocumentField;
 import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.io.stream.StreamOutput;
@@ -427,6 +428,13 @@ public final class SearchHit implements Writeable, ToXContentObject, RefCounted 
         try {
             this.source = CompressorFactory.uncompressIfNeeded(this.source);
             return this.source;
+        } catch (NotXContentException e) {
+            // Not compressed, and not detectable as plain xcontent either -- but check whether it's YAML stored without its leading
+            // "---": `_source` is always an object, so a successful parse that way is safe to accept here.
+            if (XContentHelper.xContentTypeOfSource(this.source) != null) {
+                return this.source;
+            }
+            throw e;
         } catch (IOException e) {
             throw new ElasticsearchParseException("failed to decompress source", e);
         }

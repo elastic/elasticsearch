@@ -345,6 +345,18 @@ public class SearchHitTests extends AbstractWireSerializingTestCase<SearchHit> {
         }
     }
 
+    public void testGetSourceRefOfMarkerlessYamlSource() {
+        // A _source stored as YAML without its leading "---" marker is still detected: see Source's own fallback.
+        SearchHit searchHit = new SearchHit(0, "id");
+        try {
+            BytesReference bytes = new BytesArray("a: 1\nb: 2\n");
+            searchHit.sourceRef(bytes);
+            assertThat(searchHit.getSourceRef(), equalTo(bytes));
+        } finally {
+            searchHit.decRef();
+        }
+    }
+
     public void testRawSourceLength() throws Exception {
         SearchHit searchHit = new SearchHit(0, "id");
         try {

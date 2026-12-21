@@ -718,6 +718,31 @@ public class XContentHelper {
     }
 
     /**
+     * Detects the format of a stored {@code _source}, the same way as {@link #xContentType(BytesReference)}, but when that
+     * finds nothing, also accepts YAML stored without its optional leading {@code ---} marker, if parsing the bytes as YAML
+     * yields a top-level object.
+     * <p>
+     * A stored {@code _source} is always an object, so this extra check is safe there. It is not a general-purpose
+     * content-type guess: arbitrary text can parse as a YAML scalar or sequence too, which this method rejects by requiring
+     * an object at the root. Only use this to read a stored {@code _source}, never to sniff the format of other content.
+     */
+    public static XContentType xContentTypeOfSource(BytesReference bytes) {
+        XContentType type = xContentType(bytes);
+        if (type != null) {
+            return type;
+        }
+        try (XContentParser parser = XContentType.YAML.xContent().createParser(XContentParserConfiguration.EMPTY, bytes.streamInput())) {
+            if (parser.nextToken() == XContentParser.Token.START_OBJECT) {
+                return XContentType.YAML;
+            }
+        } catch (IOException | XContentParseException e) {
+            // Not parseable as YAML either. The YAML parser reports malformed input (for example invalid UTF-8) by throwing
+            // XContentParseException, an IllegalArgumentException, not IOException.
+        }
+        return null;
+    }
+
+    /**
      * Returns the contents of an object as an unparsed BytesReference
      *
      * This is useful for things like mappings where we're copying bytes around but don't

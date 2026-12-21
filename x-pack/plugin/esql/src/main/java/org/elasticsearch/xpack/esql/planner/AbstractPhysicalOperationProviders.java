@@ -20,6 +20,7 @@ import org.elasticsearch.compute.data.ElementType;
 import org.elasticsearch.compute.expression.ExpressionEvaluator;
 import org.elasticsearch.compute.operator.AggregationOperator;
 import org.elasticsearch.compute.operator.HashAggregationOperator;
+import org.elasticsearch.compute.operator.HashCountTopNOperator;
 import org.elasticsearch.compute.operator.Operator;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.index.analysis.AnalysisRegistry;
@@ -43,6 +44,7 @@ import org.elasticsearch.xpack.esql.expression.function.aggregate.ToPartial;
 import org.elasticsearch.xpack.esql.expression.function.grouping.Categorize;
 import org.elasticsearch.xpack.esql.optimizer.rules.physical.InsertPartialWindowAggregates;
 import org.elasticsearch.xpack.esql.optimizer.rules.physical.local.ExternalSourceAggregatePushdown;
+import org.elasticsearch.xpack.esql.optimizer.rules.physical.local.PushCountQueryAndTagsToSource;
 import org.elasticsearch.xpack.esql.plan.physical.AggregateExec;
 import org.elasticsearch.xpack.esql.plan.physical.EsQueryExec;
 import org.elasticsearch.xpack.esql.plan.physical.EvalExec;
@@ -246,6 +248,21 @@ public abstract class AbstractPhysicalOperationProviders {
                     builder.topAggregation(topAggregation);
                 }
                 operatorFactory = builder.build();
+                if (pragmas.hashCountTopN() > 0
+                    && aggregatorMode == AggregatorMode.INITIAL
+                    && groupSpecs.size() == 1
+                    && groupSpecs.get(0).channel() != null
+                    && groupSpecs.get(0).elementType() == ElementType.BYTES_REF
+                    && PushCountQueryAndTagsToSource.isPushableGroupedCount(aggregateExec.aggregates(), aggregateExec.groupings())
+                    && Alias.unwrap(aggregateExec.aggregates().getFirst()) instanceof Count) {
+                    // The coordinator found that only the top groups matter and that this node sees every row. The regular aggregation
+                    // is the way back when the data does not suit.
+                    operatorFactory = new HashCountTopNOperator.Factory(
+                        groupSpecs.get(0).channel(),
+                        pragmas.hashCountTopN(),
+                        operatorFactory
+                    );
+                }
             }
         }
         if (operatorFactory != null) {

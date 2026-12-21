@@ -171,6 +171,8 @@ abstract class DataNodeRequestSender {
      */
     private final Map<ShardId, Map<String, Boolean>> triedCopies = ConcurrentCollections.newConcurrentMap();
     private final AtomicInteger skippedShards = new AtomicInteger();
+    /** Shards the query reads, without the ones can_match skipped. -1 until {@code search_shards} answered. */
+    private volatile int targetShardCount = -1;
     private final AtomicBoolean changed = new AtomicBoolean();
     // Written under sendingLock, but also read without the lock by RoutingWait#start(), so that a wait polled from
     // waitsToStart but not yet added to activeWaits still ends with QUERY_FAILED instead of running until timeout.
@@ -245,6 +247,11 @@ abstract class DataNodeRequestSender {
      * @param onFailureUsage told what the requests that succeeded, and the ones that failed saying what they did, used when the compute
      *                       fails, which the failure cannot carry; see {@link ComputeListener}
      */
+    /** Shards the query reads in this cluster, or -1 if not known yet. Known by the time a request is sent. */
+    final int targetShardCount() {
+        return targetShardCount;
+    }
+
     final void startComputeOnDataNodes(
         Set<String> concreteIndices,
         Runnable runOnTaskFailure,
@@ -261,6 +268,7 @@ abstract class DataNodeRequestSender {
         );
         final long startTimeInNanos = System.nanoTime();
         searchShards(concreteIndices, ActionListener.wrap(targetShards -> {
+            targetShardCount = targetShards.shards().size();
             try (var computeListener = new ComputeListener(runOnTaskFailure, listener.map(completionInfo -> {
                 final int totalSkipShards = targetShards.skippedShards() + skippedShards.get();
                 final int failedShards = shardFailures.size();

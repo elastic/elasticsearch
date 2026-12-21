@@ -157,6 +157,7 @@ import org.elasticsearch.xpack.esql.plan.physical.TopNExec;
 import org.elasticsearch.xpack.esql.planner.EsPhysicalOperationProviders;
 import org.elasticsearch.xpack.esql.planner.ExplainPlanTransformer;
 import org.elasticsearch.xpack.esql.planner.FetchOperatorProvider;
+import org.elasticsearch.xpack.esql.planner.HashCountTopNHint;
 import org.elasticsearch.xpack.esql.planner.LocalExecutionPlanner;
 import org.elasticsearch.xpack.esql.planner.PlannerSettings;
 import org.elasticsearch.xpack.esql.planner.PlannerUtils;
@@ -409,6 +410,7 @@ public class ComputeService {
     private final UserAgentParserRegistry userAgentParserRegistry;
     private final IpLocationService ipLocationService;
     private final ClusterService clusterService;
+    private volatile boolean hashCountTopNEnabled;
     private final ProjectResolver projectResolver;
     private final AtomicLong childSessionIdGenerator = new AtomicLong();
     private final ExternalSplitBrokerRegistry externalSplitBrokerRegistry = new ExternalSplitBrokerRegistry();
@@ -473,6 +475,8 @@ public class ComputeService {
         this.clusterService = transportActionServices.clusterService();
         this.projectResolver = transportActionServices.projectResolver();
         this.batchIndexingEnabled = transportActionServices.batchIndexingEnabled();
+        this.clusterService.getClusterSettings()
+            .initializeAndWatch(PlannerSettings.HASH_COUNT_TOP_N_ENABLED, enabled -> this.hashCountTopNEnabled = enabled);
         this.clusterService.getClusterSettings()
             .initializeAndWatch(
                 GROK_WATCHDOG_MAX_EXECUTION_TIME,
@@ -2294,6 +2298,23 @@ public class ComputeService {
             coordinatorPlan = new OutputExec(coordinatorPlan, pageCollector);
         }
 
+        // Count by hash when only the largest counts reach the result. The data node request sender decides whether one shard supplies
+        // every row.
+        final Configuration dataNodeConfiguration;
+        {
+            int hashCountHint = 0;
+            if ((hashCountTopNEnabled || configuration.pragmas().hashCountPushdown())
+                && clusterToConcreteIndices.entrySet()
+                    .stream()
+                    .filter(e -> e.getValue().indices().length > 0)
+                    .allMatch(e -> LOCAL_CLUSTER.equals(e.getKey()))) {
+                hashCountHint = HashCountTopNHint.topN(coordinatorAndDataNode.v1(), foldContext);
+            }
+            dataNodeConfiguration = hashCountHint > 0
+                ? configuration.withPragmas(configuration.pragmas().withHashCount(hashCountHint, 0))
+                : configuration;
+        }
+
         PhysicalPlan dataNodePlan = coordinatorAndDataNode.v2();
         if (dataNodePlan != null && dataNodePlan instanceof ExchangeSinkExec == false) {
             assert false : "expected data node plan starts with an ExchangeSink; got " + dataNodePlan;
@@ -2491,7 +2512,7 @@ public class ComputeService {
                             LOCAL_CLUSTER,
                             rootTask,
                             flags,
-                            configuration,
+                            dataNodeConfiguration,
                             dataNodePlan,
                             Set.of(localConcreteIndices.indices()),
                             localOriginalIndices,

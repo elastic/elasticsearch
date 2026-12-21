@@ -150,6 +150,7 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
         if (schema.paths().stream().anyMatch(path -> reads.path().startsWith(path + "."))) {
             throw error(nested, "NESTED_ANY supports one nesting level");
         }
+        requireTheCollectionColumn(nested, input, reads);
         rejectRuntimeFields(nested, reads, schema, input);
         Inputs inputs = inputs(nested, input, reads, schema);
         checkSearchesChildren(nested, body);
@@ -233,11 +234,11 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
 
     /**
      * Whether a column the query defined has this name. The column of a runtime field of the parent documents that shares the
-     * child's name is not one: it is beside the child, not a replacement of it.
+     * child's name is not one: it is beside the child, not a replacement of it. Nor is the column of the collection itself.
      */
     private static boolean queryColumnReplaces(List<Attribute> output, String name) {
         for (Attribute column : output) {
-            if (column.synthetic() || column.name().equals(name) == false) {
+            if (column.synthetic() || column.name().equals(name) == false || CollectionColumnBoundary.isMappedParent(column)) {
                 continue;
             }
             if (column instanceof FieldAttribute field
@@ -355,9 +356,27 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
         throw notACollection(nested);
     }
 
-    /** Whether a column of the query, not a private schema entry, has this name. */
+    /**
+     * The collection is still found by its mapped name, so its column must still be in the input under that name: a {@code RENAME} or
+     * a {@code DROP} of the column takes the collection away too. The error names what the call wrote: the collection, or else the
+     * first child it reads.
+     */
+    private static void requireTheCollectionColumn(NestedAny nested, LogicalPlan input, Reads reads) {
+        if (input.output().stream().anyMatch(a -> a.name().equals(reads.path()) && CollectionColumnBoundary.isMappedParent(a))) {
+            return;
+        }
+        String named = nested.collection() != null ? nested.collection().sourceText() : reads.children().values().iterator().next().name();
+        throw error(nested, "Unknown column [" + named + "]");
+    }
+
+    /** Whether a column of the query, not a private schema entry or the column of the collection itself, has this name. */
     private static boolean replacedByColumn(List<Attribute> output, String name) {
-        return output.stream().anyMatch(column -> column.synthetic() == false && column.name().equals(name));
+        return output.stream()
+            .anyMatch(
+                column -> column.synthetic() == false
+                    && column.name().equals(name)
+                    && CollectionColumnBoundary.isMappedParent(column) == false
+            );
     }
 
     private static Attribute nestedField(UnresolvedAttribute attribute, List<Attribute> output, Set<String> assigned, String named) {

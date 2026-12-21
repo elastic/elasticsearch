@@ -971,11 +971,11 @@ public class SystemIndexStreamDeleterIT extends AbstractEsqlIntegTestCase {
         }
 
         private Writer awaitStatus(StreamMetadata.Status status) {
-            awaitStored(() -> {
-                StreamMetadata stored = metadata(id);
-                assertThat(stored, notNullValue());
-                assertThat(stored.status(), equalTo(status));
-            });
+            // the writer is finished once the update with the final status is acknowledged: every copy has it and is refreshed
+            safeAwait((ActionListener<Void> l) -> writer.onFinished(l));
+            StreamMetadata stored = metadata(id);
+            assertThat(stored, notNullValue());
+            assertThat(stored.status(), equalTo(status));
             return this;
         }
 

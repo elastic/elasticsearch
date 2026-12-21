@@ -14,6 +14,7 @@ import org.apache.lucene.document.ShapeField;
 import org.apache.lucene.document.XYShape;
 import org.apache.lucene.geo.XYPolygon;
 import org.apache.lucene.geo.XYRectangle;
+import org.apache.lucene.index.BinaryDocValues;
 import org.apache.lucene.index.DirectoryReader;
 import org.apache.lucene.index.IndexReader;
 import org.apache.lucene.index.IndexWriter;
@@ -26,14 +27,18 @@ import org.apache.lucene.search.Query;
 import org.apache.lucene.store.Directory;
 import org.apache.lucene.tests.search.CheckHits;
 import org.apache.lucene.tests.search.QueryUtils;
+import org.elasticsearch.common.breaker.TrackingCircuitBreaker;
 import org.elasticsearch.common.geo.LuceneGeometriesUtils;
 import org.elasticsearch.common.geo.ShapeRelation;
+import org.elasticsearch.core.BytesChargeable;
 import org.elasticsearch.core.IOUtils;
 import org.elasticsearch.geo.ShapeTestUtils;
 import org.elasticsearch.geo.XShapeTestUtil;
 import org.elasticsearch.geometry.Geometry;
 import org.elasticsearch.index.mapper.IndexType;
 import org.elasticsearch.index.mapper.ShapeIndexer;
+import org.elasticsearch.index.mapper.blockloader.docvalues.tracking.TrackingBinaryDocValues;
+import org.elasticsearch.search.internal.ContextIndexSearcher;
 import org.elasticsearch.test.ESTestCase;
 
 import java.io.IOException;
@@ -69,6 +74,64 @@ public class CartesianShapeDocValuesQueryTests extends ESTestCase {
             polygon
         );
         QueryUtils.checkUnequal(q1, q5);
+    }
+
+    /**
+     * Whichever the relation, a scan reserves what the reader says it decodes into, or the default estimate if it does not say, and
+     * gives it back when the leaf is done. A segment without the field reserves nothing.
+     */
+    public void testScanReservesTheReadersEstimateAndReleasesIt() throws Exception {
+        GeometryDocValueFormat format = randomFrom(GeometryDocValueFormat.values());
+        try (Directory dir = newDirectory()) {
+            try (IndexWriter w = new IndexWriter(dir, newIndexWriterConfig())) {
+                CartesianShapeIndexer indexer = new CartesianShapeIndexer(FIELD_NAME);
+                for (int i = 0; i < between(1, 20); i++) {
+                    Geometry geometry = new org.elasticsearch.geometry.Point(i, i);
+                    Document document = new Document();
+                    List<IndexableField> fields = indexer.indexShape(geometry);
+                    for (IndexableField field : fields) {
+                        document.add(field);
+                    }
+                    BinaryShapeDocValuesField docVal = new BinaryShapeDocValuesField(FIELD_NAME, CoordinateEncoder.CARTESIAN, format);
+                    docVal.add(fields, geometry);
+                    document.add(docVal);
+                    w.addDocument(document);
+                }
+                w.forceMerge(1);
+            }
+            try (DirectoryReader reader = DirectoryReader.open(dir)) {
+                BinaryDocValues values = reader.leaves().get(0).reader().getBinaryDocValues(FIELD_NAME);
+                long expected = values instanceof BytesChargeable chargeable
+                    ? chargeable.bytesToCharge()
+                    : TrackingBinaryDocValues.ESTIMATED_SIZE;
+                XYRectangle rectangle = new XYRectangle(-10, 10, -10, 10);
+                for (ShapeField.QueryRelation relation : ShapeField.QueryRelation.values()) {
+                    TrackingCircuitBreaker breaker = new TrackingCircuitBreaker();
+                    try (ContextIndexSearcher searcher = searcherWith(reader, breaker)) {
+                        searcher.count(new CartesianShapeDocValuesQuery(FIELD_NAME, format, relation, rectangle));
+                        assertEquals("the reader's own estimate is reserved: " + relation, expected, breaker.peak());
+                        assertEquals("and released once the leaf is done: " + relation, 0L, breaker.getUsed());
+
+                        breaker = new TrackingCircuitBreaker();
+                        searcher.setCircuitBreaker(breaker);
+                        searcher.count(new CartesianShapeDocValuesQuery("absent", format, relation, rectangle));
+                        assertEquals(0L, breaker.peak());
+                    }
+                }
+            }
+        }
+    }
+
+    private static ContextIndexSearcher searcherWith(IndexReader reader, TrackingCircuitBreaker breaker) throws IOException {
+        ContextIndexSearcher searcher = new ContextIndexSearcher(
+            reader,
+            IndexSearcher.getDefaultSimilarity(),
+            null,
+            IndexSearcher.getDefaultQueryCachingPolicy(),
+            false
+        );
+        searcher.setCircuitBreaker(breaker);
+        return searcher;
     }
 
     public void testEmptySegment() throws Exception {

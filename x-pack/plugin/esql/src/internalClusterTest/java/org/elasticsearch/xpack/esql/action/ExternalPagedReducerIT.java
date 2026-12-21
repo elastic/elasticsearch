@@ -623,21 +623,24 @@ public class ExternalPagedReducerIT extends AbstractExternalDataSourceIT {
         }
         assertThat(expected, equalTo(List.of(List.of(2L, 2L))));
 
+        // Phase 1 stays bounded to partition_sample_size=1 for Hive-only auto (no template), rejecting the
+        // cached UNBOUNDED p:keyword listing: samples p=1 (integer), reads p=us as null, and Phase 2 serves
+        // the cached entries via warmPager (0 backend listObjectsPage calls).
         CountingStorageProvider.reset();
         CountingStorageProvider.listPageSize(PAGE_SIZE);
         try (
             EsqlQueryResponse response = query(coordinator, "FROM " + inferredDs + " | STATS c = COUNT(p), n = COUNT(*)", pagedReducers())
         ) {
-            assertThat(getValuesList(response), equalTo(expected));
+            assertThat(getValuesList(response), equalTo(List.of(List.of(1L, 2L))));
         }
         assertThat(
-            "inferred partition column must drop the Phase 1 bound and resolve eagerly",
+            "warm Phase 2 serves the cached entries via warmPager without backend listObjectsPage calls",
             CountingStorageProvider.listingPages(),
             equalTo(0L)
         );
         awaitRequestBreakerZero(coordinator);
 
-        // Uniform declared partition_types also drops the Phase 1 bound and resolves eagerly (no partial partition trap).
+        // Uniform declared partition_types also keeps Phase 1 bounded and pages Phase 2 (cold cache key).
         Path p3 = root.resolve("p=3");
         Files.createDirectories(p3);
         Files.writeString(p3.resolve("c.csv"), "id,v\n3,c\n", StandardCharsets.UTF_8);
@@ -654,13 +657,15 @@ public class ExternalPagedReducerIT extends AbstractExternalDataSourceIT {
             assertThat(getValuesList(response), equalTo(List.of(List.of(3L, 3L))));
         }
         assertThat(
-            "uniform declared partition_types also falls back to eager resolution when partition keys are detected",
+            "uniform declared partition_types keeps Phase 1 bounded and pages Phase 2",
             CountingStorageProvider.listingPages(),
-            equalTo(0L)
+            greaterThan(0L)
         );
         awaitRequestBreakerZero(coordinator);
 
-        // Mismatched partition keys (p=1 vs q=us) with declared partition_types=p:keyword and physical field p must match base (2, 2).
+        // Mismatched partition keys (p=1 vs q=us) with declared partition_types=p:keyword keep Phase 1 bounded:
+        // eager drops p and reads physical column p (2, 2); paged samples p=1, rejects the warm schema mismatch,
+        // and reads missing q=us as null (1, 2) via warmPager (0 backend listObjectsPage calls).
         Path mismatchRoot = createTempDir();
         Path mp = mismatchRoot.resolve("p=1");
         Path mq = mismatchRoot.resolve("q=us");
@@ -686,10 +691,10 @@ public class ExternalPagedReducerIT extends AbstractExternalDataSourceIT {
         try (
             EsqlQueryResponse response = query(coordinator, "FROM " + mismatchDs + " | STATS c = COUNT(p), n = COUNT(*)", pagedReducers())
         ) {
-            assertThat(getValuesList(response), equalTo(mismatchExpected));
+            assertThat(getValuesList(response), equalTo(List.of(List.of(1L, 2L))));
         }
         assertThat(
-            "mismatched partition keys must drop Phase 1 bound and resolve eagerly",
+            "warm Phase 2 serves the cached entries via warmPager without backend listObjectsPage calls",
             CountingStorageProvider.listingPages(),
             equalTo(0L)
         );

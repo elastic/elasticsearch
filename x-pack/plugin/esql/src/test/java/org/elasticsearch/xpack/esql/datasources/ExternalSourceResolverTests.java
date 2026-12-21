@@ -63,6 +63,7 @@ import org.elasticsearch.xpack.esql.datasources.cache.TestDatasetIdentities;
 import org.elasticsearch.xpack.esql.datasources.glob.ExclusionConfig;
 import org.elasticsearch.xpack.esql.datasources.glob.FileOrderConfig;
 import org.elasticsearch.xpack.esql.datasources.glob.GlobExpander;
+import org.elasticsearch.xpack.esql.datasources.glob.ListingExtents;
 import org.elasticsearch.xpack.esql.datasources.spi.AbstractMeteredStorageObject;
 import org.elasticsearch.xpack.esql.datasources.spi.AbstractTestStorageObject;
 import org.elasticsearch.xpack.esql.datasources.spi.AggregatePushdownSupport;
@@ -3165,6 +3166,41 @@ public class ExternalSourceResolverTests extends ESTestCase {
         assertEquals("and they are typed from the paths the mode's listing saw", Map.of("year", DataType.INTEGER), readingRows);
     }
 
+    /**
+     * With {@code external_paged_reducers} enabled, ungrouped {@code STATS} over a Hive dataset keeps the
+     * Phase-1 sample bound and therefore agrees with row queries on both column set and inferred type.
+     */
+    public void testPartitionColumnsAreTheSameForPagedStatsAndRows() throws Exception {
+        String glob = PREFIX + "year=*/*.parquet";
+        List<StorageEntry> listing = List.of(
+            entry(PREFIX + "year=2024/a.parquet", 100),
+            entry(PREFIX + "year=2024/b.parquet", 100),
+            entry(PREFIX + "year=unknown/c.parquet", 100)
+        );
+        Map<String, List<DatasetField>> schemas = new HashMap<>();
+        for (StorageEntry e : listing) {
+            schemas.put(e.path().toString(), List.of(attr("x", DataType.INTEGER)));
+        }
+        Map<String, Object> config = new HashMap<>(configFor(FormatReader.SchemaResolution.FIRST_FILE_WINS));
+        config.put("partition_detection", "hive");
+        config.put(PartitionConfig.CONFIG_PARTITION_SAMPLE_SIZE, 2);
+
+        ExternalSourceResolver resolver = createResolver(schemas, Map.of(PREFIX, listing));
+        ExternalSourceSpec spec = new ExternalSourceSpec(glob, config);
+
+        PlainActionFuture<ExternalSourceResolution> rowsFut = new PlainActionFuture<>();
+        resolver.resolve(List.of(spec), null, null, Set.of(), Set.of(), null, true, rowsFut);
+        Map<String, DataType> rowsCols = soleResolvedSource(rowsFut.actionGet(), glob).fileList().partitionMetadata().partitionColumns();
+
+        PlainActionFuture<ExternalSourceResolution> statsFut = new PlainActionFuture<>();
+        resolver.resolve(List.of(spec), null, null, Set.of(spec), Set.of(), null, true, statsFut);
+        ExternalSourceResolution.ResolvedSource statsSrc = soleResolvedSource(statsFut.actionGet(), glob);
+        assertTrue(statsSrc.fileList().isTruncated());
+        assertEquals(2, statsSrc.fileList().fileCount());
+        assertEquals(rowsCols, statsSrc.fileList().partitionMetadata().partitionColumns());
+        assertEquals(Map.of("year", DataType.INTEGER), statsSrc.fileList().partitionMetadata().partitionColumns());
+    }
+
     private Map<String, DataType> partitionColumnsOf(
         Map<String, List<DatasetField>> schemas,
         List<StorageEntry> listing,
@@ -3999,7 +4035,22 @@ public class ExternalSourceResolverTests extends ESTestCase {
         StubFormatReader csvReader = csvStatsStubReader(schemas, csvReads);
         DataSourceModule module = csvDataSourceModule(storageProvider, csvReader, wide, true);
 
-        // 1a. Inferred partition column (p=1, p=us) drops the bound and resolves eagerly.
+        // Predicate checks for Hive-only sample eligibility.
+        assertTrue(ExternalSourceResolver.hivePartitionSchemaSampleable(Map.of("partition_detection", "hive")));
+        assertTrue(ExternalSourceResolver.hivePartitionSchemaSampleable(Map.of()));
+        assertTrue(ExternalSourceResolver.hivePartitionSchemaSampleable(Map.of("partition_detection", "auto")));
+        assertTrue(
+            ExternalSourceResolver.hivePartitionSchemaSampleable(Map.of("partition_detection", "auto", "partition_path", "literal_only"))
+        );
+        assertFalse(
+            ExternalSourceResolver.hivePartitionSchemaSampleable(Map.of("partition_detection", "auto", "partition_path", "{year}"))
+        );
+        assertFalse(
+            ExternalSourceResolver.hivePartitionSchemaSampleable(Map.of("partition_detection", "template", "partition_path", "{year}"))
+        );
+        assertFalse(ExternalSourceResolver.hivePartitionSchemaSampleable(Map.of("partition_detection", "none")));
+
+        // 1a. Inferred Hive partition column (p=1, p=us) keeps the Phase-1 sample bound and types from the sample.
         ExternalSourceSpec inferredSpec = new ExternalSourceSpec(
             inferredGlob,
             Map.of("format", "csv", "schema_resolution", "first_file_wins", "partition_sample_size", 1)
@@ -4024,17 +4075,17 @@ public class ExternalSourceResolverTests extends ESTestCase {
         PlainActionFuture<ExternalSourceResolution> pagedInferredFut = new PlainActionFuture<>();
         pagedInferred.resolve(List.of(inferredSpec), null, null, Set.of(inferredSpec), Set.of(), null, true, pagedInferredFut);
         ExternalSourceResolution.ResolvedSource inferredSrc = soleResolvedSource(pagedInferredFut.actionGet(), inferredGlob);
-        assertEquals(2, inferredSrc.fileList().fileCount());
-        assertFalse(inferredSrc.fileList().isTruncated());
-        assertNull(inferredSrc.metadata().sourceMetadata().get(SourceStatisticsSerializer.STATS_PARTIAL));
+        assertEquals(1, inferredSrc.fileList().fileCount());
+        assertTrue(inferredSrc.fileList().isTruncated());
+        assertEquals(Boolean.TRUE, inferredSrc.metadata().sourceMetadata().get(SourceStatisticsSerializer.STATS_PARTIAL));
         assertEquals(
-            DataType.KEYWORD,
+            DataType.INTEGER,
             inferredSrc.metadata().schema().stream().filter(f -> "p".equals(f.name())).findFirst().orElseThrow().dataType()
         );
-        assertEquals(expectedUnboundedHeld, pagedRes.queryHeld());
+        assertThat(pagedRes.queryHeld(), lessThan(expectedUnboundedHeld));
         pagedRes.close();
 
-        // 1b. Uniform declared partition_types also drops the Phase 1 bound when partition keys are detected.
+        // 1b. Declared partition_types on a Hive-only dataset also keeps the Phase-1 sample bound.
         ExternalSourceSpec declaredSpec = new ExternalSourceSpec(
             inferredGlob,
             Map.of("format", "csv", "schema_resolution", "first_file_wins", "partition_sample_size", 1, "partition_types", "p:keyword")
@@ -4042,11 +4093,16 @@ public class ExternalSourceResolverTests extends ESTestCase {
         PlainActionFuture<ExternalSourceResolution> declaredFut = new PlainActionFuture<>();
         newResolver(module).resolve(List.of(declaredSpec), null, null, Set.of(declaredSpec), Set.of(), null, true, declaredFut);
         ExternalSourceResolution.ResolvedSource declaredSrc = soleResolvedSource(declaredFut.actionGet(), inferredGlob);
-        assertEquals(2, declaredSrc.fileList().fileCount());
-        assertFalse(declaredSrc.fileList().isTruncated());
-        assertNull(declaredSrc.metadata().sourceMetadata().get(SourceStatisticsSerializer.STATS_PARTIAL));
+        assertEquals(1, declaredSrc.fileList().fileCount());
+        assertTrue(declaredSrc.fileList().isTruncated());
+        assertEquals(Boolean.TRUE, declaredSrc.metadata().sourceMetadata().get(SourceStatisticsSerializer.STATS_PARTIAL));
+        assertEquals(
+            DataType.KEYWORD,
+            declaredSrc.metadata().schema().stream().filter(f -> "p".equals(f.name())).findFirst().orElseThrow().dataType()
+        );
 
-        // 1c. Mismatched partition keys (p=1 vs q=us) with declared partition_types=p:keyword and physical field p also fall back.
+        // 1c. Mismatched partition keys (p=1 vs q=us) with declared partition_types=p:keyword keeps the Hive sample bound;
+        // Phase 2 emits the lacks-partition-key warning for q=us/b.csv.
         ExternalSourceSpec mismatchSpec = new ExternalSourceSpec(
             mismatchGlob,
             Map.of("format", "csv", "schema_resolution", "first_file_wins", "partition_sample_size", 1, "partition_types", "p:keyword")
@@ -4054,13 +4110,36 @@ public class ExternalSourceResolverTests extends ESTestCase {
         PlainActionFuture<ExternalSourceResolution> mismatchFut = new PlainActionFuture<>();
         newResolver(module).resolve(List.of(mismatchSpec), null, null, Set.of(mismatchSpec), Set.of(), null, true, mismatchFut);
         ExternalSourceResolution.ResolvedSource mismatchSrc = soleResolvedSource(mismatchFut.actionGet(), mismatchGlob);
-        assertEquals(2, mismatchSrc.fileList().fileCount());
-        assertFalse(mismatchSrc.fileList().isTruncated());
-        assertTrue(mismatchSrc.fileList().partitionMetadata() == null || mismatchSrc.fileList().partitionMetadata().isEmpty());
+        assertEquals(1, mismatchSrc.fileList().fileCount());
+        assertTrue(mismatchSrc.fileList().isTruncated());
+        assertEquals(Map.of("p", DataType.KEYWORD), mismatchSrc.fileList().partitionMetadata().partitionColumns());
         assertEquals(
-            DataType.INTEGER,
+            DataType.KEYWORD,
             mismatchSrc.metadata().schema().stream().filter(f -> "p".equals(f.name())).findFirst().orElseThrow().dataType()
         );
+
+        // 1d. AUTO with a usable partition_path still re-lists UNBOUNDED (full listing collapses Hive / keeps template safety).
+        ExternalSourceSpec autoTmplSpec = new ExternalSourceSpec(
+            inferredGlob,
+            Map.of(
+                "format",
+                "csv",
+                "schema_resolution",
+                "first_file_wins",
+                "partition_sample_size",
+                1,
+                "partition_detection",
+                "auto",
+                "partition_path",
+                "{p}"
+            )
+        );
+        PlainActionFuture<ExternalSourceResolution> autoTmplFut = new PlainActionFuture<>();
+        newResolver(module).resolve(List.of(autoTmplSpec), null, null, Set.of(autoTmplSpec), Set.of(), null, true, autoTmplFut);
+        ExternalSourceResolution.ResolvedSource autoTmplSrc = soleResolvedSource(autoTmplFut.actionGet(), inferredGlob);
+        assertEquals(2, autoTmplSrc.fileList().fileCount());
+        assertFalse(autoTmplSrc.fileList().isTruncated());
+        assertNull(autoTmplSrc.metadata().sourceMetadata().get(SourceStatisticsSerializer.STATS_PARTIAL));
 
         // 2. Compressed .csv.gz without explicit format bounds Phase 1 when externalPagedReducers=true.
         ExternalSourceSpec gzSpec = new ExternalSourceSpec(
@@ -4147,9 +4226,22 @@ public class ExternalSourceResolverTests extends ESTestCase {
             new EsqlExecutionInfo(Predicates.always(), EsqlExecutionInfo.IncludeExecutionMetadata.NEVER),
             wide
         );
+        // Retargeted to AUTO + usable partition_path so the Phase-1 sample re-list path is exercised after
+        // Hive-only strategies keep their sample bound.
         ExternalSourceSpec partSpec = new ExternalSourceSpec(
             partitionedGlob,
-            Map.of("format", "csv", "schema_resolution", "first_file_wins", "partition_sample_size", 1)
+            Map.of(
+                "format",
+                "csv",
+                "schema_resolution",
+                "first_file_wins",
+                "partition_sample_size",
+                1,
+                "partition_detection",
+                "auto",
+                "partition_path",
+                "{p}"
+            )
         );
         PlainActionFuture<ExternalSourceResolution> wideFut = new PlainActionFuture<>();
         wideResolver.resolve(List.of(partSpec), null, null, Set.of(partSpec), Set.of(), null, false, wideFut);
@@ -4387,7 +4479,7 @@ public class ExternalSourceResolverTests extends ESTestCase {
             assertTrue(coldPagedSrc.fileList().isTruncated());
         }
 
-        // 2a. Explicit partition_types skips the throwaway sample (1 list call, UNBOUNDED) for EAGER_STATS.
+        // 2a. Explicit partition_types on a Hive-only dataset keeps Phase 1 bounded (1 list call, truncated) for EAGER_STATS.
         ExternalSourceResolver noCacheResolver = newResolver(module);
         countingProvider.listCallCount.set(0);
         ExternalSourceSpec typedSpec = new ExternalSourceSpec(
@@ -4397,9 +4489,10 @@ public class ExternalSourceResolverTests extends ESTestCase {
         PlainActionFuture<ExternalSourceResolution> typedFut = new PlainActionFuture<>();
         noCacheResolver.resolve(List.of(typedSpec), null, null, Set.of(typedSpec), Set.of(), null, true, typedFut);
         ExternalSourceResolution.ResolvedSource typedSrc = soleResolvedSource(typedFut.actionGet(), typedGlob);
-        assertEquals(3, typedSrc.fileList().fileCount());
-        assertFalse(typedSrc.fileList().isTruncated());
-        assertEquals("partition_types must skip throwaway sample", 1, countingProvider.listCallCount.get());
+        assertEquals(1, typedSrc.fileList().fileCount());
+        assertTrue(typedSrc.fileList().isTruncated());
+        assertEquals(Boolean.TRUE, typedSrc.metadata().sourceMetadata().get(SourceStatisticsSerializer.STATS_PARTIAL));
+        assertEquals("Hive partition_types keeps Phase 1 bounded to the sample", 1, countingProvider.listCallCount.get());
 
         // 2b. Strategy.TEMPLATE also skips the throwaway sample (1 list call, UNBOUNDED) for EAGER_STATS.
         countingProvider.listCallCount.set(0);
@@ -4431,6 +4524,298 @@ public class ExternalSourceResolverTests extends ESTestCase {
         ExternalSourceResolution.ResolvedSource scanSrc = soleResolvedSource(scanFut.actionGet(), typedGlob);
         assertEquals(1, scanSrc.fileList().fileCount());
         assertTrue(scanSrc.fileList().isTruncated());
+    }
+
+    /**
+     * Cold vs warm cache parity for Hive-only paged {@code EAGER_STATS}:
+     * heterogeneous datasets ({@code p=1,p=us} and {@code p=1,q=us}) must resolve the same
+     * sample-derived schema cold and after an unpaged resolve warms the {@code UNBOUNDED} cache,
+     * while clean homogeneous datasets ({@code p=1,p=2}) reuse the cached {@code UNBOUNDED} listing
+     * with zero extra LISTs or metadata reads. Also pins that {@code ROWS} and
+     * {@code SCHEMA_DISCOVERY} never enter the {@code EAGER_STATS} sample listener / cache backoff.
+     */
+    public void testHiveColdVsWarmSchemaParityAndCleanCacheReuse() throws Exception {
+        String typeHetGlob = "s3://bucket/het_type/*/*.csv";
+        List<StorageEntry> typeHetFiles = List.of(
+            entry("s3://bucket/het_type/p=1/a.csv", 100),
+            entry("s3://bucket/het_type/p=us/b.csv", 100)
+        );
+        String keyHetGlob = "s3://bucket/het_key/*/*.csv";
+        List<StorageEntry> keyHetFiles = List.of(entry("s3://bucket/het_key/p=1/a.csv", 100), entry("s3://bucket/het_key/q=us/b.csv", 100));
+        String cleanGlob = "s3://bucket/clean_hive/*/*.csv";
+        List<StorageEntry> cleanFiles = List.of(
+            entry("s3://bucket/clean_hive/p=1/a.csv", 100),
+            entry("s3://bucket/clean_hive/p=2/b.csv", 100)
+        );
+        List<DatasetField> schema = List.of(attr("x", DataType.INTEGER));
+        Map<String, List<DatasetField>> schemas = new HashMap<>();
+        for (List<StorageEntry> group : List.of(typeHetFiles, keyHetFiles, cleanFiles)) {
+            for (StorageEntry e : group) {
+                schemas.put(e.path().toString(), schema);
+            }
+        }
+        CountingStorageProvider countingProvider = new CountingStorageProvider(
+            Map.of("s3://bucket/het_type/", typeHetFiles, "s3://bucket/het_key/", keyHetFiles, "s3://bucket/clean_hive/", cleanFiles),
+            schemas
+        );
+        AtomicInteger csvReads = new AtomicInteger();
+        StubFormatReader csvReader = csvStatsStubReader(schemas, csvReads);
+        DataSourceModule module = csvDataSourceModule(countingProvider, csvReader, requestBreaker("1gb"), false);
+
+        Map<String, Object> hiveConfig = Map.of(
+            "format",
+            "csv",
+            "schema_resolution",
+            "first_file_wins",
+            "partition_detection",
+            "hive",
+            "partition_sample_size",
+            1
+        );
+
+        try (ExternalSourceCacheService cacheService = new ExternalSourceCacheService(cacheEnabledSettings())) {
+            ExternalSourceResolver resolver = new ExternalSourceResolver(
+                EsExecutors.DIRECT_EXECUTOR_SERVICE,
+                module,
+                Settings.EMPTY,
+                cacheService
+            );
+
+            // 1. Heterogeneous types (p=1, p=us): cold paged resolves p:INTEGER; warm after unpaged cache stays p:INTEGER.
+            ExternalSourceSpec typeHetSpec = new ExternalSourceSpec(typeHetGlob, hiveConfig);
+            PlainActionFuture<ExternalSourceResolution> coldTypeFut = new PlainActionFuture<>();
+            newResolver(module).resolve(List.of(typeHetSpec), null, null, Set.of(typeHetSpec), Set.of(), null, true, coldTypeFut);
+            ExternalSourceResolution.ResolvedSource coldType = soleResolvedSource(coldTypeFut.actionGet(), typeHetGlob);
+            assertTrue(coldType.fileList().isTruncated());
+            assertEquals(Map.of("p", DataType.INTEGER), coldType.fileList().partitionMetadata().partitionColumns());
+
+            PlainActionFuture<ExternalSourceResolution> warmSeedTypeFut = new PlainActionFuture<>();
+            resolver.resolve(List.of(typeHetSpec), null, null, Set.of(typeHetSpec), Set.of(), null, false, warmSeedTypeFut);
+            assertEquals(
+                Map.of("p", DataType.KEYWORD),
+                soleResolvedSource(warmSeedTypeFut.actionGet(), typeHetGlob).fileList().partitionMetadata().partitionColumns()
+            );
+
+            PlainActionFuture<ExternalSourceResolution> warmTypeFut = new PlainActionFuture<>();
+            resolver.resolve(List.of(typeHetSpec), null, null, Set.of(typeHetSpec), Set.of(), null, true, warmTypeFut);
+            ExternalSourceResolution.ResolvedSource warmType = soleResolvedSource(warmTypeFut.actionGet(), typeHetGlob);
+            assertTrue(warmType.fileList().isTruncated());
+            assertEquals(Map.of("p", DataType.INTEGER), warmType.fileList().partitionMetadata().partitionColumns());
+
+            // 2. Heterogeneous keys (p=1, q=us): cold paged resolves virtual p:INTEGER; warm after unpaged cache stays virtual p:INTEGER.
+            ExternalSourceSpec keyHetSpec = new ExternalSourceSpec(keyHetGlob, hiveConfig);
+            PlainActionFuture<ExternalSourceResolution> coldKeyFut = new PlainActionFuture<>();
+            newResolver(module).resolve(List.of(keyHetSpec), null, null, Set.of(keyHetSpec), Set.of(), null, true, coldKeyFut);
+            ExternalSourceResolution.ResolvedSource coldKey = soleResolvedSource(coldKeyFut.actionGet(), keyHetGlob);
+            assertTrue(coldKey.fileList().isTruncated());
+            assertEquals(Map.of("p", DataType.INTEGER), coldKey.fileList().partitionMetadata().partitionColumns());
+
+            PlainActionFuture<ExternalSourceResolution> warmSeedKeyFut = new PlainActionFuture<>();
+            resolver.resolve(List.of(keyHetSpec), null, null, Set.of(keyHetSpec), Set.of(), null, false, warmSeedKeyFut);
+            PartitionMetadata seededKeyMeta = soleResolvedSource(warmSeedKeyFut.actionGet(), keyHetGlob).fileList().partitionMetadata();
+            assertTrue(seededKeyMeta == null || seededKeyMeta.isEmpty());
+
+            PlainActionFuture<ExternalSourceResolution> warmKeyFut = new PlainActionFuture<>();
+            resolver.resolve(List.of(keyHetSpec), null, null, Set.of(keyHetSpec), Set.of(), null, true, warmKeyFut);
+            ExternalSourceResolution.ResolvedSource warmKey = soleResolvedSource(warmKeyFut.actionGet(), keyHetGlob);
+            assertTrue(warmKey.fileList().isTruncated());
+            assertEquals(Map.of("p", DataType.INTEGER), warmKey.fileList().partitionMetadata().partitionColumns());
+
+            // 3. Clean homogeneous dataset (p=1, p=2): warm paged reuses cached UNBOUNDED listing with 0 extra LISTs/reads.
+            ExternalSourceSpec cleanSpec = new ExternalSourceSpec(cleanGlob, hiveConfig);
+            PlainActionFuture<ExternalSourceResolution> cleanSeedFut = new PlainActionFuture<>();
+            resolver.resolve(List.of(cleanSpec), null, null, Set.of(cleanSpec), Set.of(), null, false, cleanSeedFut);
+            assertEquals(2, soleResolvedSource(cleanSeedFut.actionGet(), cleanGlob).fileList().fileCount());
+
+            int listsBefore = countingProvider.listCallCount.get();
+            int readsBefore = csvReads.get();
+            PlainActionFuture<ExternalSourceResolution> cleanWarmFut = new PlainActionFuture<>();
+            resolver.resolve(List.of(cleanSpec), null, null, Set.of(cleanSpec), Set.of(), null, true, cleanWarmFut);
+            ExternalSourceResolution.ResolvedSource cleanWarm = soleResolvedSource(cleanWarmFut.actionGet(), cleanGlob);
+            assertFalse(cleanWarm.fileList().isTruncated());
+            assertEquals(2, cleanWarm.fileList().fileCount());
+            assertEquals(Map.of("p", DataType.INTEGER), cleanWarm.fileList().partitionMetadata().partitionColumns());
+            assertEquals(listsBefore, countingProvider.listCallCount.get());
+            assertEquals(readsBefore, csvReads.get());
+
+            // 4. ROWS and SCHEMA_DISCOVERY never hit the EAGER_STATS sample listener or cache backoff (even with AUTO + template).
+            ExternalSourceSpec autoTmplSpec = new ExternalSourceSpec(
+                typeHetGlob,
+                Map.of(
+                    "format",
+                    "csv",
+                    "schema_resolution",
+                    "first_file_wins",
+                    "partition_detection",
+                    "auto",
+                    "partition_path",
+                    "{p}",
+                    "partition_sample_size",
+                    1
+                )
+            );
+            PlainActionFuture<ExternalSourceResolution> rowsFut = new PlainActionFuture<>();
+            resolver.resolve(List.of(autoTmplSpec), null, null, Set.of(), Set.of(), null, true, rowsFut);
+            ExternalSourceResolution.ResolvedSource rowsSrc = soleResolvedSource(rowsFut.actionGet(), typeHetGlob);
+            assertEquals(1, rowsSrc.fileList().fileCount());
+            assertTrue(rowsSrc.fileList().isTruncated());
+
+            PlainActionFuture<ExternalSourceResolution> discFut = new PlainActionFuture<>();
+            resolver.resolve(List.of(autoTmplSpec), null, null, Set.of(), Set.of(autoTmplSpec), null, true, discFut);
+            ExternalSourceResolution.ResolvedSource discSrc = soleResolvedSource(discFut.actionGet(), typeHetGlob);
+            assertEquals(1, discSrc.fileList().fileCount());
+            assertTrue(discSrc.fileList().isTruncated());
+
+            // 5. Constrained breaker on rejected warm cache candidate: must neither trip the breaker nor double-charge.
+            // Measure cold bounded peak & retained charge on typeHetSpec (sample size 1, full cached listing has 2 entries).
+            CircuitBreaker coldBase = requestBreaker("1gb");
+            AtomicLong coldPeak = new AtomicLong();
+            CircuitBreaker coldBreaker = trackingBreaker(coldBase, coldPeak, new AtomicInteger());
+            ExternalSourceResolver coldTracked = newResolver(csvDataSourceModule(countingProvider, csvReader, coldBreaker, false));
+            ExternalPlanningReservation coldRes = bindPlanning(
+                coldTracked,
+                new EsqlExecutionInfo(Predicates.always(), EsqlExecutionInfo.IncludeExecutionMetadata.NEVER),
+                coldBreaker
+            );
+            long coldRetained;
+            try {
+                PlainActionFuture<ExternalSourceResolution> f = new PlainActionFuture<>();
+                coldTracked.resolve(List.of(typeHetSpec), null, null, Set.of(typeHetSpec), Set.of(), null, true, f);
+                ExternalSourceResolution.ResolvedSource resolved = soleResolvedSource(f.actionGet(), typeHetGlob);
+                assertTrue(resolved.fileList().isTruncated());
+                assertEquals(Map.of("p", DataType.INTEGER), resolved.fileList().partitionMetadata().partitionColumns());
+                coldRetained = coldRes.queryHeld();
+                assertTrue("cold bounded resolution must reserve bytes", coldRetained > 0);
+            } finally {
+                coldRes.close();
+            }
+            assertEquals(0, coldBase.getUsed());
+
+            // Cap the warm breaker at exactly the cold peak (smaller than charging the 2-entry UNBOUNDED cache candidate + fallback).
+            CircuitBreaker warmBase = requestBreaker(coldPeak.get() + "b");
+            AtomicLong warmPeak = new AtomicLong();
+            CircuitBreaker warmBreaker = trackingBreaker(warmBase, warmPeak, new AtomicInteger());
+            ExternalSourceResolver warmTracked = new ExternalSourceResolver(
+                EsExecutors.DIRECT_EXECUTOR_SERVICE,
+                csvDataSourceModule(countingProvider, csvReader, warmBreaker, false),
+                Settings.EMPTY,
+                cacheService
+            );
+            ExternalPlanningReservation warmRes = bindPlanning(
+                warmTracked,
+                new EsqlExecutionInfo(Predicates.always(), EsqlExecutionInfo.IncludeExecutionMetadata.NEVER),
+                warmBreaker
+            );
+            try {
+                PlainActionFuture<ExternalSourceResolution> f = new PlainActionFuture<>();
+                warmTracked.resolve(List.of(typeHetSpec), null, null, Set.of(typeHetSpec), Set.of(), null, true, f);
+                ExternalSourceResolution.ResolvedSource resolved = soleResolvedSource(f.actionGet(), typeHetGlob);
+                assertTrue(resolved.fileList().isTruncated());
+                assertEquals(Map.of("p", DataType.INTEGER), resolved.fileList().partitionMetadata().partitionColumns());
+                assertEquals("rejected warm candidate must retain exact cold bounded charge", coldRetained, warmRes.queryHeld());
+                assertTrue("warm rejected candidate must not exceed cold peak", warmPeak.get() <= coldPeak.get());
+            } finally {
+                warmRes.close();
+            }
+            assertEquals(0, warmBase.getUsed());
+
+            // Accepted warm hit adopts warmRun continuously with 0 extra LISTs/reads and releases cleanly on close.
+            CircuitBreaker acceptBase = requestBreaker("1gb");
+            ExternalSourceResolver acceptTracked = new ExternalSourceResolver(
+                EsExecutors.DIRECT_EXECUTOR_SERVICE,
+                csvDataSourceModule(countingProvider, csvReader, acceptBase, false),
+                Settings.EMPTY,
+                cacheService
+            );
+            ExternalPlanningReservation acceptRes = bindPlanning(
+                acceptTracked,
+                new EsqlExecutionInfo(Predicates.always(), EsqlExecutionInfo.IncludeExecutionMetadata.NEVER),
+                acceptBase
+            );
+            int acceptListsBefore = countingProvider.listCallCount.get();
+            int acceptReadsBefore = csvReads.get();
+            try {
+                PlainActionFuture<ExternalSourceResolution> f = new PlainActionFuture<>();
+                acceptTracked.resolve(List.of(cleanSpec), null, null, Set.of(cleanSpec), Set.of(), null, true, f);
+                ExternalSourceResolution.ResolvedSource resolved = soleResolvedSource(f.actionGet(), cleanGlob);
+                assertFalse(resolved.fileList().isTruncated());
+                assertEquals(2, resolved.fileList().fileCount());
+                assertEquals(acceptListsBefore, countingProvider.listCallCount.get());
+                assertEquals(acceptReadsBefore, csvReads.get());
+                assertTrue("accepted warm hit must adopt reservation bytes", acceptRes.queryHeld() > 0);
+            } finally {
+                acceptRes.close();
+            }
+            assertEquals(0, acceptBase.getUsed());
+
+            // Tight breaker must trip during warm-cache validation reservation before allocating the sample.
+            CircuitBreaker tightBase = requestBreaker("100b");
+            ExternalSourceResolver tightTracked = new ExternalSourceResolver(
+                EsExecutors.DIRECT_EXECUTOR_SERVICE,
+                csvDataSourceModule(countingProvider, csvReader, tightBase, false),
+                Settings.EMPTY,
+                cacheService
+            );
+            ExternalPlanningReservation tightRes = bindPlanning(
+                tightTracked,
+                new EsqlExecutionInfo(Predicates.always(), EsqlExecutionInfo.IncludeExecutionMetadata.NEVER),
+                tightBase
+            );
+            try {
+                PlainActionFuture<ExternalSourceResolution> f = new PlainActionFuture<>();
+                tightTracked.resolve(List.of(cleanSpec), null, null, Set.of(cleanSpec), Set.of(), null, true, f);
+                expectThrows(CircuitBreakingException.class, f::actionGet);
+                assertEquals(0, tightRes.queryHeld());
+            } finally {
+                tightRes.close();
+            }
+            assertEquals(0, tightBase.getUsed());
+
+            // 6. Invalidation between validation and adoption must return null with zero charge and no UNBOUNDED LIST.
+            DatasetListingService listingSvc = new DatasetListingService(Settings.EMPTY, cacheService, () -> 10_000, null, null);
+            ListingCacheKey cleanKey = DatasetListingService.listingCacheKey(
+                cleanGlob,
+                StoragePath.of(cleanGlob),
+                "",
+                "",
+                null,
+                hiveConfig,
+                ListingExtents.UNBOUNDED,
+                null
+            );
+            AtomicBoolean predicateFired = new AtomicBoolean();
+            AtomicLong raceCharged = new AtomicLong();
+            List<ListingCacheKey> raceUsed = new ArrayList<>();
+            FileList raceResult = listingSvc.cachedUnboundedListingIfMatching(
+                cleanGlob,
+                StoragePath.of(cleanGlob),
+                countingProvider,
+                "",
+                "",
+                null,
+                hiveConfig,
+                null,
+                candidate -> {
+                    predicateFired.set(true);
+                    cacheService.invalidateListings(List.of(cleanKey));
+                    return true;
+                },
+                raceCharged::addAndGet,
+                raceUsed::add
+            );
+            assertTrue("validation predicate must observe the resident cached entry", predicateFired.get());
+            assertNull("invalidated entry between validation and adoption must miss", raceResult);
+            assertEquals("invalidated entry must not charge planning memory", 0L, raceCharged.get());
+            assertTrue("invalidated entry must not be recorded in usedListings", raceUsed.isEmpty());
+
+            int postInvalidLists = countingProvider.listCallCount.get();
+            PlainActionFuture<ExternalSourceResolution> postInvalidFut = new PlainActionFuture<>();
+            resolver.resolve(List.of(cleanSpec), null, null, Set.of(cleanSpec), Set.of(), null, true, postInvalidFut);
+            ExternalSourceResolution.ResolvedSource postInvalidSrc = soleResolvedSource(postInvalidFut.actionGet(), cleanGlob);
+            assertTrue("miss after invalidation must fall back to bounded listing", postInvalidSrc.fileList().isTruncated());
+            assertEquals(1, postInvalidSrc.fileList().fileCount());
+            assertEquals(postInvalidLists + 1, countingProvider.listCallCount.get());
+        }
     }
 
     /**

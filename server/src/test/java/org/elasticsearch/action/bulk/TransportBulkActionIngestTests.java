@@ -70,6 +70,7 @@ import org.mockito.ArgumentCaptor;
 import org.mockito.Captor;
 import org.mockito.MockitoAnnotations;
 
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
@@ -449,8 +450,12 @@ public class TransportBulkActionIngestTests extends ESTestCase {
             any(),
             listener.capture()
         );
-        listener.getValue().onFailure(exception);
-        assertTrue(failureCalled.get());
+        // the ingest service may fail the bulk, which passes through to the listener
+        final boolean failed = randomBoolean();
+        if (failed) {
+            listener.getValue().onFailure(exception);
+            assertTrue(failureCalled.get());
+        }
 
         // now check success
         Iterator<DocWriteRequest<?>> req = bulkDocsItr.getValue().iterator();
@@ -463,7 +468,9 @@ public class TransportBulkActionIngestTests extends ESTestCase {
         assertNull(redirectPredicate.getValue().apply("index")); // no redirects for non-existent indices with no templates
         redirectHandler.getValue().apply(2, WITH_FAILURE_STORE_ENABLED + "-1", exception); // exception and redirect for request 3 (slot 2)
         listener.getValue().onResponse(null); // all ingestion completed
-        assertTrue(action.isExecuted);
+        // a bulk that failed is not executed once its documents are through their pipelines
+        assertEquals(failed == false, action.isExecuted);
+        assertEquals(failed, failureCalled.get()); // success alone must not report a failure
         assertFalse(responseCalled.get()); // listener would only be called by real index action, not our mocked one
         verifyNoMoreInteractions(transportService);
     }
@@ -500,13 +507,19 @@ public class TransportBulkActionIngestTests extends ESTestCase {
             any(),
             listener.capture()
         );
-        listener.getValue().onFailure(exception);
-        assertTrue(failureCalled.get());
+        // the ingest service may fail the bulk, which passes through to the listener
+        final boolean failed = randomBoolean();
+        if (failed) {
+            listener.getValue().onFailure(exception);
+            assertTrue(failureCalled.get());
+        }
 
         // now check success
         indexRequest.setPipeline(IngestService.NOOP_PIPELINE_NAME); // this is done by the real pipeline execution service when processing
         listener.getValue().onResponse(null);
-        assertTrue(action.isExecuted);
+        // a bulk that failed is not executed once its documents are through their pipelines
+        assertEquals(failed == false, action.isExecuted);
+        assertEquals(failed, failureCalled.get()); // success alone must not report a failure
         assertFalse(responseCalled.get()); // listener would only be called by real index action, not our mocked one
         verifyNoMoreInteractions(transportService);
     }
@@ -549,8 +562,12 @@ public class TransportBulkActionIngestTests extends ESTestCase {
             any(),
             listener.capture()
         );
-        listener.getValue().onFailure(exception);
-        assertTrue(failureCalled.get());
+        // the ingest service may fail the bulk, which passes through to the listener
+        final boolean failed = randomBoolean();
+        if (failed) {
+            listener.getValue().onFailure(exception);
+            assertTrue(failureCalled.get());
+        }
 
         // now check success
         Iterator<DocWriteRequest<?>> req = bulkDocsItr.getValue().iterator();
@@ -558,7 +575,9 @@ public class TransportBulkActionIngestTests extends ESTestCase {
         failureHandler.getValue().apply(0, exception, IndexDocFailureStoreStatus.NOT_APPLICABLE_OR_UNKNOWN);
         indexRequest2.setPipeline(IngestService.NOOP_PIPELINE_NAME); // this is done by the real pipeline execution service when processing
         listener.getValue().onResponse(null);
-        assertTrue(action.isExecuted);
+        // a bulk that failed is not executed once its documents are through their pipelines
+        assertEquals(failed == false, action.isExecuted);
+        assertEquals(failed, failureCalled.get()); // success alone must not report a failure
         assertFalse(responseCalled.get()); // listener would only be called by real index action, not our mocked one
         verifyNoMoreInteractions(transportService);
     }
@@ -672,6 +691,53 @@ public class TransportBulkActionIngestTests extends ESTestCase {
         listener.getValue().onResponse(null);
         assertThat(indexingPressure.stats().getCurrentIngestExpansionBytes(), equalTo(0L));
         assertThat(indexingPressure.stats().getCurrentCombinedCoordinatingAndPrimaryBytes(), equalTo(0L));
+    }
+
+    /**
+     * The ingest service may fail a bulk while documents are still in their pipelines, and it says that it is done once the
+     * last of them is through. The bulk has failed by then, and whoever sent it has been told so and may send it again, so
+     * it must not go on to be executed.
+     */
+    public void testBulkThatFailedInIngestIsNotExecutedOnceIngestIsDone() throws Exception {
+        BulkRequest bulkRequest = bulkWithPipelineFor("index");
+        List<Exception> failures = new ArrayList<>();
+        ActionTestUtils.execute(action, null, bulkRequest, ActionListener.wrap(response -> fail("the bulk failed"), failures::add));
+        captureMemoryAccountant(bulkRequest);
+
+        Exception exception = new Exception("fake exception");
+        listener.getValue().onFailure(exception);
+        assertEquals(List.of(exception), failures);
+
+        // as the ingest service leaves the request of a document that is through its pipelines
+        TransportBulkAction.getIndexWriteRequest(bulkRequest.requests().get(0)).setPipeline(IngestService.NOOP_PIPELINE_NAME);
+        listener.getValue().onResponse(null);
+        assertFalse("executed a bulk that had failed", action.isExecuted);
+        assertEquals(List.of(exception), failures);
+    }
+
+    /**
+     * The ingest service may also say that it is done before it fails the bulk, when what failed it came after the last
+     * document was through its pipelines. The bulk is being executed by then and answers for itself, so it is not failed
+     * as well.
+     */
+    public void testBulkThatIsExecutedIsNotFailedByIngestAfterwards() throws Exception {
+        BulkRequest bulkRequest = bulkWithPipelineFor("index");
+        List<Exception> failures = new ArrayList<>();
+        AtomicBoolean responseCalled = new AtomicBoolean(false);
+        ActionTestUtils.execute(action, null, bulkRequest, ActionListener.wrap(response -> responseCalled.set(true), failures::add));
+        captureMemoryAccountant(bulkRequest);
+
+        // as the ingest service leaves the request of a document that is through its pipelines
+        TransportBulkAction.getIndexWriteRequest(bulkRequest.requests().get(0)).setPipeline(IngestService.NOOP_PIPELINE_NAME);
+        listener.getValue().onResponse(null);
+        assertTrue(action.isExecuted);
+
+        listener.getValue().onFailure(new Exception("fake exception"));
+        assertEquals("failed a bulk that was being executed", List.of(), failures);
+
+        action.executedListener.onResponse(new BulkResponse(new BulkItemResponse[0], 0));
+        assertTrue(responseCalled.get());
+        assertEquals(List.of(), failures);
     }
 
     public void testIngestForward() throws Exception {
@@ -848,15 +914,21 @@ public class TransportBulkActionIngestTests extends ESTestCase {
         assertEquals(indexRequest1.getPipeline(), "default_pipeline");
         assertEquals(indexRequest2.getPipeline(), "default_pipeline");
         assertEquals(indexRequest3.getPipeline(), "default_pipeline");
-        listener.getValue().onFailure(exception);
-        assertTrue(failureCalled.get());
+        // the ingest service may fail the bulk, which passes through to the listener
+        final boolean failed = randomBoolean();
+        if (failed) {
+            listener.getValue().onFailure(exception);
+            assertTrue(failureCalled.get());
+        }
 
         // now check success of the transport bulk action
         indexRequest1.setPipeline(IngestService.NOOP_PIPELINE_NAME); // this is done by the real pipeline execution service when processing
         indexRequest2.setPipeline(IngestService.NOOP_PIPELINE_NAME); // this is done by the real pipeline execution service when processing
         indexRequest3.setPipeline(IngestService.NOOP_PIPELINE_NAME); // this is done by the real pipeline execution service when processing
         listener.getValue().onResponse(null);
-        assertTrue(action.isExecuted);
+        // a bulk that failed is not executed once its documents are through their pipelines
+        assertEquals(failed == false, action.isExecuted);
+        assertEquals(failed, failureCalled.get()); // success alone must not report a failure
         assertFalse(responseCalled.get()); // listener would only be called by real index action, not our mocked one
         verifyNoMoreInteractions(transportService);
     }
@@ -896,15 +968,21 @@ public class TransportBulkActionIngestTests extends ESTestCase {
             any(),
             listener.capture()
         );
-        listener.getValue().onFailure(exception);
-        assertFalse(action.indexCreated); // still no index yet, the ingest node failed.
-        assertTrue(failureCalled.get());
+        // the ingest service may fail the bulk, which passes through to the listener
+        final boolean failed = randomBoolean();
+        if (failed) {
+            listener.getValue().onFailure(exception);
+            assertFalse(action.indexCreated); // still no index yet, the ingest node failed.
+            assertTrue(failureCalled.get());
+        }
 
         // now check success
         indexRequest.setPipeline(IngestService.NOOP_PIPELINE_NAME); // this is done by the real pipeline execution service when processing
         listener.getValue().onResponse(null);
-        assertTrue(action.isExecuted);
-        assertTrue(action.indexCreated); // now the index is created since we skipped the ingest node path.
+        // a bulk that failed is not executed once its documents are through their pipelines
+        assertEquals(failed == false, action.isExecuted);
+        assertEquals(failed, failureCalled.get()); // success alone must not report a failure
+        assertEquals(failed == false, action.indexCreated); // the index is created since we skipped the ingest node path
         assertFalse(responseCalled.get()); // listener would only be called by real index action, not our mocked one
         verifyNoMoreInteractions(transportService);
     }
@@ -1102,13 +1180,19 @@ public class TransportBulkActionIngestTests extends ESTestCase {
             listener.capture()
         );
         assertEquals(indexRequest.getPipeline(), "default_pipeline");
-        listener.getValue().onFailure(exception);
-        assertTrue(failureCalled.get());
+        // the ingest service may fail the bulk, which passes through to the listener
+        final boolean failed = randomBoolean();
+        if (failed) {
+            listener.getValue().onFailure(exception);
+            assertTrue(failureCalled.get());
+        }
 
         // now check success
         indexRequest.setPipeline(IngestService.NOOP_PIPELINE_NAME); // this is done by the real pipeline execution service when processing
         listener.getValue().onResponse(null);
-        assertTrue(action.isExecuted);
+        // a bulk that failed is not executed once its documents are through their pipelines
+        assertEquals(failed == false, action.isExecuted);
+        assertEquals(failed, failureCalled.get()); // success alone must not report a failure
         assertFalse(responseCalled.get()); // listener would only be called by real index action, not our mocked one
         verifyNoMoreInteractions(transportService);
     }

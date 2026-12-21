@@ -14,8 +14,10 @@ import org.elasticsearch.cluster.metadata.View;
 import org.elasticsearch.common.CheckedBiConsumer;
 import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.bytes.BytesReference;
+import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.xcontent.ChunkedToXContent;
 import org.elasticsearch.common.xcontent.XContentHelper;
+import org.elasticsearch.compute.operator.DriverProfile;
 import org.elasticsearch.plugins.ExtensiblePlugin;
 import org.elasticsearch.plugins.Plugin;
 import org.elasticsearch.plugins.PluginsService;
@@ -30,6 +32,7 @@ import org.elasticsearch.xcontent.json.JsonXContent;
 import org.elasticsearch.xpack.core.esql.QueryMetricsListener;
 import org.elasticsearch.xpack.esql.action.AbstractExternalDataSourceIT;
 import org.elasticsearch.xpack.esql.action.EsqlAsyncTestUtils;
+import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
 import org.elasticsearch.xpack.esql.action.EsqlPluginWithEnterpriseOrTrialLicense;
 import org.elasticsearch.xpack.esql.action.EsqlQueryAction;
 import org.elasticsearch.xpack.esql.action.EsqlQueryRequest;
@@ -693,6 +696,103 @@ public class EsqlQueryMetricsCollectorIT extends AbstractExternalDataSourceIT {
         }
 
         assertThat(lastMetrics, nullValue());
+    }
+
+    /**
+     * A query that mixes a dataset with an index is billed as a whole, once: the listener is called once for the query, and the CPU it
+     * reports is the one of every driver of the query, the ones that read the index included. Nothing meters the index side of the
+     * query on its own (https://github.com/elastic/esql-planning/issues/2565). The bytes are not what shows it: the bytes read from
+     * Lucene are counted only where a store metrics provider is registered, which a stateful node does not do.
+     */
+    public void testQueryMixingDatasetAndIndexIsMeteredOnceAsAWhole() throws Exception {
+        assumeFalse("Windows has bad timer resolution, metrics are not accurate", Constants.WINDOWS);
+        assumeTrue("requires subqueries in FROM", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
+        String dataset = registerMixedDataset("mixed_union_ds");
+        createMixedIndex("mixed_union_idx");
+
+        try (
+            var response = run(
+                syncEsqlQueryRequest("FROM (FROM " + dataset + "), (FROM mixed_union_idx) | KEEP emp_no, name").profile(true),
+                TIMEOUT
+            )
+        ) {
+            assertThat("one call for the query, not one per branch", collectorCalls.get(), equalTo(1));
+            assertThat(lastOutcome, equalTo(QueryMetricsListener.Outcome.SUCCESS));
+            long driverCpu = 0;
+            long indexDriverCpu = 0;
+            boolean indexDriver = false;
+            for (DriverProfile driver : response.profile().drivers()) {
+                driverCpu += driver.cpuNanos();
+                if (driver.operators().stream().anyMatch(o -> o.operator().contains("LuceneSourceOperator"))) {
+                    indexDriver = true;
+                    indexDriverCpu += driver.cpuNanos();
+                }
+            }
+            assertTrue("the query ran a driver that reads the index", indexDriver);
+            assertThat("the quantity is the CPU of every driver", lastMetrics.get(QueryMetricsListener.CPU_NANOS), equalTo(driverCpu));
+            assertThat("the drivers that read the index spent CPU", indexDriverCpu, greaterThan(0L));
+            assertThat(
+                "the index side is in the quantity",
+                lastMetrics.get(QueryMetricsListener.CPU_NANOS),
+                greaterThanOrEqualTo(indexDriverCpu)
+            );
+        }
+    }
+
+    /**
+     * The same for the lookup of a join, which runs on the index side of a query over a dataset, and for the sub-plan of a filter by a
+     * subquery over an index: one call each.
+     */
+    public void testQueryJoiningDatasetWithIndexIsMeteredOnce() throws Exception {
+        assumeFalse("Windows has bad timer resolution, metrics are not accurate", Constants.WINDOWS);
+        String dataset = registerMixedDataset("mixed_join_ds");
+        assertAcked(
+            client().admin()
+                .indices()
+                .prepareCreate("mixed_join_lookup")
+                .setSettings(Settings.builder().put("index.number_of_shards", 1).put("index.mode", "lookup"))
+                .setMapping("emp_no", "type=integer", "location", "type=keyword")
+        );
+        for (int i = 0; i < MIXED_ROWS; i++) {
+            client().prepareIndex("mixed_join_lookup").setSource("emp_no", i, "location", "location_" + i).get();
+        }
+        client().admin().indices().prepareRefresh("mixed_join_lookup").get();
+
+        try (
+            var ignored = run(
+                syncEsqlQueryRequest("FROM " + dataset + " | LOOKUP JOIN mixed_join_lookup ON emp_no | KEEP emp_no, location"),
+                TIMEOUT
+            )
+        ) {}
+        assertThat(collectorCalls.get(), equalTo(1));
+        assertThat(lastOutcome, equalTo(QueryMetricsListener.Outcome.SUCCESS));
+        resetCollectors();
+
+        createMixedIndex("mixed_in_idx");
+        try (
+            var ignored = run(
+                syncEsqlQueryRequest("FROM " + dataset + " | WHERE emp_no IN (FROM mixed_in_idx | KEEP emp_no) | KEEP emp_no"),
+                TIMEOUT
+            )
+        ) {}
+        assertThat(collectorCalls.get(), equalTo(1));
+        assertThat(lastOutcome, equalTo(QueryMetricsListener.Outcome.SUCCESS));
+    }
+
+    private static final int MIXED_ROWS = 500;
+
+    private String registerMixedDataset(String name) throws IOException {
+        Path dir = createTempDir();
+        Files.writeString(dir.resolve("data.csv"), createCsv(MIXED_ROWS));
+        return registerDataset(name, dir.resolve("data.csv").toUri().toString(), Map.of("format", "csv"));
+    }
+
+    private void createMixedIndex(String index) {
+        assertAcked(client().admin().indices().prepareCreate(index).setMapping("emp_no", "type=integer", "name", "type=keyword"));
+        for (int i = 0; i < MIXED_ROWS; i++) {
+            client().prepareIndex(index).setSource("emp_no", i, "name", "name_" + i).get();
+        }
+        client().admin().indices().prepareRefresh(index).get();
     }
 
     public void testWarmAggregate() throws Exception {

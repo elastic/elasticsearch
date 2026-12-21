@@ -16,6 +16,7 @@ import org.elasticsearch.xpack.esql.core.expression.Alias;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.Expressions;
+import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.EsField;
@@ -60,7 +61,12 @@ import static org.hamcrest.Matchers.not;
 public class ChildReadsTests extends ESTestCase {
 
     private static final List<String> UNMAPPED_MODES = List.of("nullify", "load", "load_all");
-    private static final List<String> MODES = List.of("", "SET unmapped_fields=\"nullify\"; ", "SET unmapped_fields=\"load\"; ");
+    private static final List<String> MODES = List.of(
+        "",
+        "SET unmapped_fields=\"nullify\"; ",
+        "SET unmapped_fields=\"load\"; ",
+        "SET unmapped_fields=\"load_all\"; "
+    );
 
     /** The queries have no {@code LIMIT}, and the warning about the default one is not what these tests are about. */
     @Override
@@ -236,6 +242,32 @@ public class ChildReadsTests extends ESTestCase {
         }
     }
 
+    /**
+     * A name under a grouping that is not resolved yet waits for the grouping, as it does under an {@code EVAL} field: the grouping
+     * {@code a.copy} is a map once {@code nope} is nullified, and the most specific map answers {@code a.copy.host}.
+     */
+    public void testAnAggregateUnderAGroupingThatIsNotResolvedYet() {
+        LogicalPlan plan = flat().statement(
+            "SET unmapped_fields=\"nullify\"; FROM flat | RENAME attrs AS a | STATS v = VALUES(a.copy.host) BY a.copy = COALESCE(nope, a)"
+        );
+        ChildRead read = singleRead(plan);
+        assertThat(mapOf(read).name(), equalTo("a.copy"));
+        assertThat(read.path(), equalTo("host"));
+    }
+
+    /**
+     * Renaming a name to itself leaves it what it was, here an unmapped field that is no map, so the name under it is unmapped too.
+     * The renaming itself does nothing and does not read {@code a}, so only {@code a.host} becomes a field of the index.
+     */
+    public void testANameUnderAnUnmappedNameThatIsRenamedToItself() {
+        for (String mode : UNMAPPED_MODES) {
+            String set = "SET unmapped_fields=\"" + mode + "\"; ";
+            LogicalPlan plan = flat().statement(set + "FROM plain | RENAME a AS a, a.host AS h");
+            assertThat(mode, relationFields(plan, "plain"), hasItem("a.host"));
+            assertThat(mode, reads(plan), empty());
+        }
+    }
+
     public void testStatsNamesAGroupingByItsText() {
         LogicalPlan plan = flat().query("FROM flat | STATS c = COUNT(*), v = VALUES(attrs.zone) BY attrs.host");
         assertThat(Expressions.names(plan.output()), contains("c", "v", "attrs.host"));
@@ -264,6 +296,87 @@ public class ChildReadsTests extends ESTestCase {
                 flat().statementError(set + "FROM flat | RENAME attrs AS a | " + command, containsString("Unknown column [a.host]"));
             }
         }
+    }
+
+    /**
+     * The other commands that take the name of a column: a child there is an unknown column in every mode as well, and neither
+     * nullified nor loaded.
+     */
+    public void testOtherCommandsThatTakeColumnsDoNotTakeAChild() {
+        String renamed = "FROM flat | RENAME attrs AS a | ";
+        for (String query : List.of(
+            renamed + "ENRICH languages ON a.host",
+            renamed + "FILLNULL \"x\" ON a.host",
+            renamed + "WHERE a.host IN (FROM plain | KEEP name)",
+            renamed + "CHANGE_POINT a.host ON id",
+            renamed + "CHANGE_POINT id ON a.host",
+            renamed + "EVAL k = \"x\" | HIGHLIGHT k:\"x\" ON a.host",
+            "FROM flat METADATA _id, _index, _score | RENAME attrs AS a | FORK (WHERE true) (WHERE true) | FUSE KEY BY a.host"
+        )) {
+            for (String set : MODES) {
+                flat().addAnalysisTestsEnrichResolution().statementError(set + query, containsString("Unknown column [a.host]"));
+            }
+        }
+        // The query of a HIGHLIGHT is an expression, but takes no child yet
+        for (String set : MODES) {
+            flat().statementError(set + renamed + "HIGHLIGHT MATCH(a.host, \"x\")", containsString("Unknown column [a.host]"));
+        }
+    }
+
+    /**
+     * A pattern matches columns, and a child is no column.
+     */
+    public void testAPatternDoesNotMatchAChild() {
+        for (String command : List.of("KEEP a.*", "DROP a.*")) {
+            flat().error("FROM flat | RENAME attrs AS a | " + command, containsString("No matches found for pattern [a.*]"));
+        }
+    }
+
+    /**
+     * A full-text function takes a child like any other expression.
+     */
+    public void testAFullTextFunctionTakesAChild() {
+        for (String filter : List.of("MATCH(a.host, \"x\")", "a.host:\"x\"")) {
+            for (String set : MODES) {
+                LogicalPlan plan = flat().statement(set + "FROM flat | RENAME attrs AS a | WHERE " + filter);
+                assertThat(set + filter, mapOf(singleRead(plan)).name(), equalTo("a"));
+                assertThat(set + filter, relationFields(plan, "flat"), not(hasItem("a.host")));
+            }
+        }
+    }
+
+    /**
+     * A label matcher of PROMQL is an expression and reads a child, where the label is nullified without the setting. A label of
+     * a grouping is the name of a column.
+     */
+    public void testALabelMatcherInPromqlReadsAChild() {
+        EsIndex metrics = new EsIndex(
+            "metrics",
+            Map.of(
+                "@timestamp",
+                field("@timestamp", DataType.DATETIME),
+                "cpu",
+                new EsField("cpu", DataType.DOUBLE, Map.of(), true, EsField.TimeSeriesFieldType.METRIC),
+                "labels",
+                field("labels", DataType.FLATTENED)
+            ),
+            Map.of("metrics", new IndexProperties(IndexMode.TIME_SERIES, 0)),
+            Map.of(),
+            Map.of()
+        );
+        for (String set : List.of("", "SET unmapped_fields=\"nullify\"; ")) {
+            String promql = set + "PROMQL index=metrics step=5m ";
+            LogicalPlan plan = flat().addIndex(metrics).statement(promql + "cpu{labels.zone=\"a\"}");
+            assertThat(set, mapOf(singleRead(plan)).name(), equalTo("labels"));
+            assertThat(set, relationFields(plan, "metrics"), not(hasItem("labels.zone")));
+            assertThat(set, reads(flat().addIndex(metrics).statement(promql + "sum by (labels.zone) (cpu)")), empty());
+        }
+        // Without the setting the label is nullified
+        LogicalPlan plan = analyzer().minimumTransportVersion(TransportVersion.current())
+            .addIndex(metrics)
+            .statement("SET unmapped_fields=\"nullify\"; PROMQL index=metrics step=5m cpu{labels.zone=\"a\"}");
+        assertThat(reads(plan), empty());
+        assertThat(relationFields(plan, "metrics"), hasItem("labels.zone"));
     }
 
     /**
@@ -504,6 +617,26 @@ public class ChildReadsTests extends ESTestCase {
         )) {
             for (String set : MODES) {
                 flat().statementError(set + query, containsString("Unknown column [attrs.host]"));
+            }
+        }
+    }
+
+    /**
+     * An {@code INLINE STATS} has a grouping with a name of its own a second time, in its aggregates. That copy is the grouping,
+     * so a name in it is a column of the input, also when the grouping has that name. This does not depend on the setting.
+     */
+    public void testInlineStatsGroupingWithTheNameOfAColumnItReads() {
+        LogicalPlan plan = analyzer().addIndex(flatIndex())
+            .minimumTransportVersion(TransportVersion.current())
+            .query("FROM flat | INLINE STATS c = COUNT(*) BY id = id + 1");
+        Aggregate aggregate = EsqlTestUtils.singleValue(plan.collect(Aggregate.class));
+        Expression grouping = EsqlTestUtils.singleValue(aggregate.groupings());
+        assertThat(aggregate.aggregates().contains(grouping), equalTo(true));
+        for (NamedExpression named : aggregate.aggregates()) {
+            if (named.name().equals("id")) {
+                for (Attribute read : named.references()) {
+                    assertThat(read, instanceOf(FieldAttribute.class));
+                }
             }
         }
     }

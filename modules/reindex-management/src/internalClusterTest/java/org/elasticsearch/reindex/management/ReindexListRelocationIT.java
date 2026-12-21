@@ -105,9 +105,11 @@ public class ReindexListRelocationIT extends ESIntegTestCase {
 
         // Verify listing after relocation preserves original identity
 
-        // we have millisecond precision here, so leave space for 1ms because runningTimeInNanos has nanosecond resolution
+        // The listed running time adds the relocated task's nanoTime-based running time to the gap between the two tasks' start
+        // times, which are System.currentTimeMillis() readings. These are truncated to whole milliseconds and on Windows only advance
+        // once per OS clock tick (15.6ms by default). 20ms gives a nice cushion here
         final long expectedMinimumRunningTimeNanos = TimeUnit.MILLISECONDS.toNanos(System.currentTimeMillis() - originalStartTimeMillis)
-            - TimeUnit.MILLISECONDS.toNanos(1);
+            - TimeUnit.MILLISECONDS.toNanos(20);
         final Map<String, Object> relocatedTask = getSingleListedReindexTask();
 
         assertThat("listed task ID is the original, not the relocated", relocatedTask.get("id"), equalTo(originalTaskId.toString()));

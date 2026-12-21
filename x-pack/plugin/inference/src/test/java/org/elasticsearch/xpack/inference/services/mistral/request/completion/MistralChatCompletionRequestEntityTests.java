@@ -54,7 +54,6 @@ public class MistralChatCompletionRequestEntityTests extends ESTestCase {
                     }
                 ],
                 "model": "test-endpoint",
-                "n": 1,
                 "stream": true
             }
             """;

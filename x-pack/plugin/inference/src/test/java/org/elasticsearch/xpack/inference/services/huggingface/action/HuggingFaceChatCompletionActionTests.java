@@ -133,10 +133,9 @@ public class HuggingFaceChatCompletionActionTests extends ESTestCase {
             assertThat(request.getHeader(HttpHeaders.AUTHORIZATION), equalTo("Bearer secret"));
 
             var requestMap = entityAsMap(request.getBody());
-            assertThat(requestMap.size(), is(4));
+            assertThat(requestMap.size(), is(3));
             assertThat(requestMap.get("messages"), is(List.of(Map.of("role", "user", "content", "abc"))));
             assertThat(requestMap.get("model"), is("model"));
-            assertThat(requestMap.get("n"), is(1));
             assertThat(requestMap.get("stream"), is(false));
         }
     }

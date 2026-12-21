@@ -361,10 +361,16 @@ public class DocsClientYamlTestSuiteIT extends ESClientYamlSuiteTestCase {
 
     /**
      * All tests run as a an administrative user but use <code>es-shield-runas-user</code> to become a less privileged user.
+     * <p>
+     * The socket timeout is raised above the 60s default because the retriever docs test warms up the default ELSER deployment, which
+     * downloads the model and then starts it. That request can legitimately take longer than 60s on slow CI hosts.
      */
     @Override
     protected Settings restClientSettings() {
-        return Settings.builder().put(ThreadContext.PREFIX + ".Authorization", USER_TOKEN).build();
+        return Settings.builder()
+            .put(ThreadContext.PREFIX + ".Authorization", USER_TOKEN)
+            .put(ESRestTestCase.CLIENT_SOCKET_TIMEOUT, "120s")
+            .build();
     }
 
     /**

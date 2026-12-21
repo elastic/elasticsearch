@@ -57,7 +57,6 @@ public class ElasticInferenceServiceUnifiedChatCompletionRequestEntityTests exte
                     }
                 ],
                 "model": "test-endpoint",
-                "n": 1,
                 "stream": true,
                 "stream_options": {
                     "include_usage": true

@@ -295,11 +295,42 @@ public class S3StorageProviderFailureTests extends ESTestCase {
         provider.testConnection();
     }
 
-    public void testTestConnectionCustomEndpointWithoutStsEndpointSkipsProbe() {
+    public void testTestConnectionNonAwsEndpointWithoutStsEndpointSkipsProbe() {
         // S3-compatible stores (MinIO and similar) do not implement the Security Token Service.
         S3Configuration config = S3Configuration.fromFields("key", "secret", "http://localhost:9000", null);
-        S3StorageProvider provider = new S3StorageProvider(config, null);
-        provider.testConnection();
+        assertTrue(S3StorageProvider.shouldSkipConnectionTest(config));
+        new S3StorageProvider(config, null).testConnection();
+    }
+
+    public void testTestConnectionAwsEndpointIsProbed() {
+        for (String endpoint : new String[] {
+            "https://s3.eu-west-1.amazonaws.com",
+            "https://bucket.vpce-0123456789abcdef-abcdefgh.s3.eu-west-1.vpce.amazonaws.com",
+            "https://s3.cn-north-1.amazonaws.com.cn",
+            "https://S3.US-GOV-WEST-1.AMAZONAWS.COM" }) {
+            assertFalse(endpoint, S3StorageProvider.shouldSkipConnectionTest(S3Configuration.fromFields("key", "secret", endpoint, null)));
+        }
+    }
+
+    public void testTestConnectionNonAwsEndpointWithStsEndpointIsProbed() {
+        S3Configuration config = S3Configuration.fromFederatedFields(
+            "arn:aws:iam::123456789012:role/r",
+            null,
+            null,
+            "https://sts.example.com",
+            null,
+            "http://localhost:9000",
+            null
+        );
+        assertFalse(S3StorageProvider.shouldSkipConnectionTest(config));
+    }
+
+    public void testTestConnectionLookalikeAwsHostIsSkipped() {
+        assertTrue(
+            S3StorageProvider.shouldSkipConnectionTest(
+                S3Configuration.fromFields("key", "secret", "https://amazonaws.com.evil.example", null)
+            )
+        );
     }
 
     public void testTestConnectionCallsGetCallerIdentity() {

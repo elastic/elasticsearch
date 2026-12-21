@@ -1178,8 +1178,9 @@ public class S3StorageProvider implements StorageProvider {
      * {@code sts_region}, then {@code region}, then {@code us-east-1}; {@code sts_endpoint} is honored.
      *
      * <p>Two configurations have nothing to verify and return normally: anonymous access (no credentials), and a custom
-     * {@code endpoint} without an {@code sts_endpoint} (an S3-compatible store such as MinIO, which does not implement
-     * the Security Token Service). A failed call propagates the AWS SDK's exception, whose message is shown to the caller.
+     * non-AWS {@code endpoint} without an {@code sts_endpoint} (an S3-compatible store such as MinIO, which does not implement
+     * the Security Token Service; see {@link #shouldSkipConnectionTest(S3Configuration)}). The probe needs a network path to
+     * the Security Token Service, which is separate from the one to S3. A failed call propagates the AWS SDK's exception, whose message is shown to the caller.
      *
      * <p>Called from the factory's {@code testConnection} on a GENERIC thread — blocking I/O is expected.
      */
@@ -1198,10 +1199,38 @@ public class S3StorageProvider implements StorageProvider {
     }
 
     private boolean shouldSkipConnectionTest() {
+        return shouldSkipConnectionTest(config);
+    }
+
+    /**
+     * Whether there is nothing the probe could verify: anonymous access, or an S3-compatible store. The latter is a custom
+     * {@code endpoint} on a host that is not an AWS host, with no {@code sts_endpoint} (such stores do not implement the Security
+     * Token Service). An explicit AWS endpoint, such as a regional or VPC one, is probed like the default endpoint.
+     */
+    static boolean shouldSkipConnectionTest(@Nullable S3Configuration config) {
         if (config == null) {
             return false;
         }
-        return config.isAnonymous() || (Strings.hasText(config.endpoint()) && Strings.hasText(config.stsEndpoint()) == false);
+        if (config.isAnonymous()) {
+            return true;
+        }
+        return Strings.hasText(config.endpoint())
+            && Strings.hasText(config.stsEndpoint()) == false
+            && isAwsEndpoint(config.endpoint()) == false;
+    }
+
+    private static boolean isAwsEndpoint(String endpoint) {
+        String host;
+        try {
+            host = URI.create(endpoint).getHost();
+        } catch (IllegalArgumentException e) {
+            return false;
+        }
+        if (host == null) {
+            return false;
+        }
+        host = host.toLowerCase(Locale.ROOT);
+        return host.endsWith(".amazonaws.com") || host.endsWith(".amazonaws.com.cn");
     }
 
     static StsClient buildStsClient(

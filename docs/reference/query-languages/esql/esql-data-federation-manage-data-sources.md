@@ -273,7 +273,7 @@ The test either succeeds or fails:
 
 The probe runs on every eligible node in parallel, with a 30-second timeout per node. Any failing node fails the test, including a node that doesn't answer in time.
 
-A success means the settings are valid and the credentials were accepted, or that there was nothing to verify: anonymous access, credentials scoped narrower than the probe, and types without a probe all succeed. It doesn't mean a particular bucket or container is reachable. Network or egress problems show up when you first query a dataset.
+A success means the settings are valid and the credentials were accepted, or that there was nothing to verify: anonymous access, credentials scoped narrower than the probe, and types without a probe all succeed. It doesn't mean a particular bucket or container is reachable. Network or egress problems usually show up when you first query a dataset. The exception is S3: the test calls the Security Token Service, so every node must be able to reach it, in addition to S3, for the test to succeed.
 
 ::::{tab-set}
 :group: api-ref

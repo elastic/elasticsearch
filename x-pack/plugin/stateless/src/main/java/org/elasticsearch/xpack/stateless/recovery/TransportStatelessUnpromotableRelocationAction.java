@@ -191,8 +191,8 @@ public class TransportStatelessUnpromotableRelocationAction extends TransportAct
             }).andThenApply(unused -> {
                 logger.trace("{} preparing unpromotable shard for recovery", recoveryTarget.shardId());
                 // Must stay after preRecovery, which waits on warming: once the wait ends because the recovery was cancelled,
-                // BlobByteRangeWarmer and ShardWarmer stop warming early, so without this check the shard would go on to start with a
-                // partially warmed cache.
+                // SearchBlobByteRangeWarmer and ShardWarmer stop warming early, so without this check the shard would go on to start with
+                // a partially warmed cache.
                 indexShard.ensureRecoveryNotCancelled();
                 indexShard.prepareForIndexRecovery();
                 // Skip unnecessary intermediate stages

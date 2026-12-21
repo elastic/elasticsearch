@@ -8,19 +8,24 @@
 package org.elasticsearch.xpack.esql.datasources;
 
 import org.elasticsearch.test.ESTestCase;
+import org.elasticsearch.xpack.esql.core.expression.Alias;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.Literal;
 import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
 import org.elasticsearch.xpack.esql.core.expression.UnresolvedAttribute;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.expression.function.UnresolvedFunction;
+import org.elasticsearch.xpack.esql.expression.predicate.logical.And;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.GreaterThan;
 import org.elasticsearch.xpack.esql.plan.logical.Aggregate;
+import org.elasticsearch.xpack.esql.plan.logical.Describe;
 import org.elasticsearch.xpack.esql.plan.logical.Filter;
 import org.elasticsearch.xpack.esql.plan.logical.Fork;
 import org.elasticsearch.xpack.esql.plan.logical.InlineStats;
 import org.elasticsearch.xpack.esql.plan.logical.Keep;
 import org.elasticsearch.xpack.esql.plan.logical.Limit;
+import org.elasticsearch.xpack.esql.plan.logical.LimitBy;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.Sample;
 import org.elasticsearch.xpack.esql.plan.logical.UnresolvedExternalRelation;
@@ -188,6 +193,61 @@ public class ExternalStatsRequirementExtractorTests extends ESTestCase {
         LogicalPlan plan = ungroupedAggregate(relation);
 
         assertTrue(ExternalStatsRequirementExtractor.specsRequiringEagerStats(plan).isEmpty());
+    }
+
+    public void testZeroDiscoveryShapesSuppressEagerStats() {
+        LogicalPlan agg = ungroupedAggregate(externalRelation(PATH));
+        assertTrue(ExternalStatsRequirementExtractor.specsRequiringEagerStats(new Limit(SRC, intLiteral(0), agg)).isEmpty());
+        assertTrue(
+            ExternalStatsRequirementExtractor.specsRequiringEagerStats(new LimitBy(SRC, intLiteral(0), agg, List.of(unresolved("k"))))
+                .isEmpty()
+        );
+        assertTrue(ExternalStatsRequirementExtractor.specsRequiringEagerStats(new Describe(SRC, agg)).isEmpty());
+        assertTrue(ExternalStatsRequirementExtractor.specsRequiringEagerStats(new Filter(SRC, agg, Literal.FALSE)).isEmpty());
+        assertTrue(
+            ExternalStatsRequirementExtractor.specsRequiringEagerStats(
+                ungroupedAggregate(new Filter(SRC, externalRelation(PATH), Literal.FALSE))
+            ).isEmpty()
+        );
+        assertTrue(
+            ExternalStatsRequirementExtractor.specsRequiringEagerStats(
+                ungroupedAggregate(
+                    new Filter(SRC, externalRelation(PATH), new And(SRC, new Literal(SRC, null, DataType.NULL), unresolved("flag")))
+                )
+            ).isEmpty()
+        );
+        Expression fn = new UnresolvedFunction(SRC, "f", List.of(unresolved("x")));
+        for (Expression cond : List.of(
+            new And(SRC, unresolved("flag"), Literal.FALSE),
+            new And(SRC, Literal.FALSE, unresolved("flag")),
+            new And(SRC, fn, Literal.FALSE),
+            new And(SRC, Literal.FALSE, fn)
+        )) {
+            assertTrue(
+                ExternalStatsRequirementExtractor.specsRequiringEagerStats(
+                    ungroupedAggregate(new Filter(SRC, externalRelation(PATH), cond))
+                ).isEmpty()
+            );
+        }
+    }
+
+    public void testLiteralOnlyUngroupedStatsDoesNotRequireEagerStats() {
+        NamedExpression literalOnly = new Alias(SRC, "x", intLiteral(1));
+        LogicalPlan plan = new Aggregate(SRC, externalRelation(PATH), List.of(), List.of(literalOnly));
+        assertTrue(ExternalStatsRequirementExtractor.specsRequiringEagerStats(plan).isEmpty());
+    }
+
+    public void testUnresolvedAggregateFunctionRequiresEagerStats() {
+        NamedExpression count = new Alias(SRC, "c", new UnresolvedFunction(SRC, "COUNT", List.of()));
+        LogicalPlan plan = new Aggregate(SRC, externalRelation(PATH), List.of(), List.of(count));
+        assertEquals(Set.of(spec(PATH)), ExternalStatsRequirementExtractor.specsRequiringEagerStats(plan));
+    }
+
+    public void testForkWithLimitZeroAndUngroupedStatsStaysEager() {
+        LogicalPlan discarded = new Limit(SRC, intLiteral(0), ungroupedAggregate(externalRelation(PATH)));
+        LogicalPlan live = ungroupedAggregate(externalRelation(PATH));
+        LogicalPlan plan = new Fork(SRC, List.of(discarded, live), List.of());
+        assertEquals(Set.of(spec(PATH)), ExternalStatsRequirementExtractor.specsRequiringEagerStats(plan));
     }
 
     private static Aggregate ungroupedAggregate(LogicalPlan child) {

@@ -289,10 +289,15 @@ PUT /_query/dataset/access_logs
   "data_source": "prod_s3_logs",
   "resource": "s3://logs-bucket/access/*/*.parquet",
   "settings": {
+    "partition_detection": "template",
     "partition_path": "{year}"
   }
 }
 ```
+
+Set `"partition_detection": "template"` explicitly. Leaving `partition_detection` at its default of
+`auto` can still infer partition columns from `partition_path` without walking those folders to narrow
+the listing.
 
 Here the placeholder belongs in `partition_path`, and the corresponding `resource` segment is a plain `*`.
 Writing `"resource": "s3://logs-bucket/access/{year}/*.parquet"` instead would read only a directory named
@@ -302,6 +307,73 @@ Writing `"resource": "s3://logs-bucket/access/{year}/*.parquet"` instead would r
 
 For Hive `key=value` folders, write `key=*` in the resource rather than a bare `*`. Refer to
 [Write the resource for a partitioned dataset](#write-the-resource-for-a-partitioned-dataset).
+
+#### Common partition path templates
+
+Each layout below sets `"partition_detection": "template"` and uses one `*` segment per placeholder in
+`resource`. {applies_to}`stack: preview 9.7+` {applies_to}`serverless: preview` Declare column types with
+[`partition_types`](esql-data-federation-dataset-settings.md#partition-types) (for example, `keyword` for
+identifiers whose leading zeros must be preserved); on Stack 9.6, omit `partition_types` from the examples
+below so types are inferred. Add an optional
+[`partition_spec`](esql-data-federation-partition-spec.md) when you want filters on a file timestamp column
+to skip folders.
+
+| Layout | Example folder | `resource` | `partition_path` | Recommended `partition_types` {applies_to}`stack: preview 9.7+` {applies_to}`serverless: preview` |
+|---|---|---|---|---|
+| **Slash date** | `2026/08/29/` | `s3://logs/*/*/*/*.parquet` | `{year}/{month}/{day}` | `year:integer, month:integer, day:integer` |
+| **Slash date and hour** | `2026/08/29/14/` | `s3://logs/*/*/*/*/*.parquet` | `{year}/{month}/{day}/{hour}` | `year:integer, month:integer, day:integer, hour:integer` |
+| **Prefixed positional** | `012345678901/service/us-east-1/2026/08/29/` | `s3://logs/*/service/*/*/*/*/*.parquet` | `{account}/service/{region}/{year}/{month}/{day}` | `account:keyword, region:keyword, year:integer, month:integer, day:integer` |
+| **Multi-attribute positional** | `prod/us-east-1/2026/08/29/` | `s3://logs/*/*/*/*/*/*.parquet` | `{env}/{region}/{year}/{month}/{day}` | `env:keyword, region:keyword, year:integer, month:integer, day:integer` |
+
+**Slash date with `partition_types` and optional `partition_spec`:**
+
+```console
+PUT /_query/dataset/daily_logs
+{
+  "data_source": "prod_s3_logs",
+  "resource": "s3://logs/*/*/*/*.parquet",
+  "settings": {
+    "partition_detection": "template",
+    "partition_path": "{year}/{month}/{day}",
+    "partition_types": "year:integer, month:integer, day:integer",
+    "partition_spec": "year=year(@timestamp), month=month(@timestamp), day=day(@timestamp)"
+  }
+}
+```
+
+**Slash date and hour:**
+
+```console
+PUT /_query/dataset/hourly_logs
+{
+  "data_source": "prod_s3_logs",
+  "resource": "s3://logs/*/*/*/*/*.parquet",
+  "settings": {
+    "partition_detection": "template",
+    "partition_path": "{year}/{month}/{day}/{hour}",
+    "partition_types": "year:integer, month:integer, day:integer, hour:integer"
+  }
+}
+```
+
+**Prefixed positional layout with a literal directory segment (`service`) and `account:keyword`:**
+
+```console
+PUT /_query/dataset/service_logs
+{
+  "data_source": "prod_s3_logs",
+  "resource": "s3://logs/*/service/*/*/*/*/*.parquet",
+  "settings": {
+    "partition_detection": "template",
+    "partition_path": "{account}/service/{region}/{year}/{month}/{day}",
+    "partition_types": "account:keyword, region:keyword, year:integer, month:integer, day:integer"
+  }
+}
+```
+
+Declaring `account:keyword` preserves leading zeros (for example, `012345678901`) instead of inferring the
+segment as a number. Keep literal segments such as `service` identical in both `resource` and
+`partition_path`.
 
 ### Exclude non-data objects
 ```{applies_to}

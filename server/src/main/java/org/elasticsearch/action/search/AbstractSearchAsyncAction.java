@@ -48,6 +48,7 @@ import org.elasticsearch.search.internal.AliasFilter;
 import org.elasticsearch.search.internal.SearchContext;
 import org.elasticsearch.search.internal.ShardSearchContextId;
 import org.elasticsearch.search.internal.ShardSearchRequest;
+import org.elasticsearch.search.scheduling.SearchLoadMetrics;
 import org.elasticsearch.snapshots.ShardRestoringException;
 import org.elasticsearch.transport.Transport;
 
@@ -184,6 +185,8 @@ public abstract class AbstractSearchAsyncAction<Result extends SearchPhaseResult
         this.executor = executor;
         this.request = request;
         this.task = task;
+        task.setDirectoryMetricsSoFar(mergedDirectoryMetrics::get);
+        task.setFailedShardLoad(this::addFailedShardLoad);
         this.listener = ActionListener.runBefore(listener, () -> doneFuture.onResponse(null));
         this.nodeIdToConnection = nodeIdToConnection;
         this.concreteIndexBoosts = concreteIndexBoosts;
@@ -649,6 +652,12 @@ public abstract class AbstractSearchAsyncAction<Result extends SearchPhaseResult
      */
     void accumulateDirectoryMetrics(DirectoryMetrics metrics) {
         DirectoryMetrics.accumulate(mergedDirectoryMetrics, metrics);
+    }
+
+    private void addFailedShardLoad(SearchLoadMetrics load) {
+        DirectoryMetrics.Builder builder = new DirectoryMetrics.Builder();
+        builder.add(SearchLoadMetrics.NAME, load);
+        accumulateDirectoryMetrics(builder.build());
     }
 
     // package private for testing

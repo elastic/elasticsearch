@@ -108,6 +108,11 @@ public class StatelessSearchNodeRecoveryListener extends AbstractStatelessRecove
         }
     }
 
+    @Override
+    public void onRecoveryCancellationRequested(IndexShard indexShard) {
+        warmingService.onRecoveryCancellationRequested(indexShard);
+    }
+
     private void beforeSearchShardRecovery(final IndexShard indexShard, final ActionListener<Void> listener) {
         final Store store = indexShard.store();
         // Store ref is held by IndicesService for the recovery lifetime.

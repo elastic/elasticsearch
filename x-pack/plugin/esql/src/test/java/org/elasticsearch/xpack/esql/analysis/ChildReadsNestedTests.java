@@ -21,6 +21,7 @@ import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.Expressions;
+import org.elasticsearch.xpack.esql.core.tree.Node;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.NestedScopeField;
 import org.elasticsearch.xpack.esql.expression.function.scalar.map.ChildRead;
@@ -50,6 +51,7 @@ import static org.hamcrest.Matchers.instanceOf;
  * How a name under a map-like column, see {@link ChildReads}, and a name under a nested field live next to each other.
  * {@code NESTED_EXPAND} makes the children of a nested field columns, so a name under one of them that is map-like is read like
  * under any other column. {@code NESTED_ANY} binds the names in it to the nested field itself, before any column is looked up.
+ * The nested field is a column as well, of the type {@code nested}: it is no map, and no name is read from it.
  * <p>
  * The indices: {@code nf} has a {@code flattened} {@code attrs} and a nested {@code items} with {@code sku}, {@code qty} and a
  * {@code flattened} {@code attrs} of its own. {@code nfk} is the same, resolved as for a query that names the keys
@@ -83,7 +85,8 @@ public class ChildReadsNestedTests extends ESTestCase {
     /**
      * Without a map-like column in scope, a query over nested fields is analyzed to the same plan, or fails with the same error,
      * with and without the setting, in every mode of {@code unmapped_fields}. This includes a name under the nested path that is not
-     * mapped: it is unmapped, as without the setting.
+     * mapped, and a name under the column of the nested field itself, also once that column has another name: the column has the
+     * type {@code nested} and is no map, so the name is unmapped, as without the setting.
      */
     public void testNestedQueriesWithoutAMapAreTheSameWithAndWithoutTheSetting() {
         for (String query : List.of(
@@ -102,6 +105,10 @@ public class ChildReadsNestedTests extends ESTestCase {
             "FROM ne | WHERE NESTED_ANY(nope, nope.x == \"a\") | KEEP id",
             "FROM ne | WHERE NESTED_ANY(items.sku == id) | KEEP id",
             "FROM ne | WHERE items.sku == \"a\" | KEEP id",
+            "FROM ne | EVAL u = items.nope, c = items | KEEP id, u, c",
+            "FROM ne | RENAME items AS it | EVAL u = it.qty | KEEP id, u",
+            "FROM ne | RENAME items AS it | WHERE NESTED_ANY(it.qty > 1) | KEEP id",
+            "FROM ne | EVAL items = id | WHERE NESTED_ANY(items.qty > 1) | KEEP id",
             "FROM ne_rt | NESTED_EXPAND items | KEEP id, items.sku, items.calc"
         )) {
             for (String set : MODES) {
@@ -134,14 +141,14 @@ public class ChildReadsNestedTests extends ESTestCase {
                 assertThat(query, read.path(), equalTo("zone"));
                 assertThat(query, expand(plan).expanded(), hasItem(mapOf(read)));
                 assertThat(query, mapOf(read).name(), equalTo("items.attrs"));
-                assertThat(query, relationFields(plan, "nf"), containsInAnyOrder("id", "attrs"));
+                assertThat(query, relationFields(plan, "nf"), containsInAnyOrder("id", "attrs", "items"));
             }
         }
         // Under another name, the expanded map is read like any other map that was renamed
         for (String set : MODES_OF_NESTED_EXPAND) {
             LogicalPlan plan = nested().statement(set + "FROM nf | NESTED_EXPAND items | RENAME items.attrs AS a | WHERE a.zone:\"x\"");
             assertThat(set, mapOf(singleRead(plan)).name(), equalTo("a"));
-            assertThat(set, relationFields(plan, "nf"), containsInAnyOrder("id", "attrs"));
+            assertThat(set, relationFields(plan, "nf"), containsInAnyOrder("id", "attrs", "items"));
         }
         // The map of the parent and the map of the nested document are two columns, and each answers for the names under it
         LogicalPlan plan = nested().query("FROM nf | NESTED_EXPAND items | EVAL p = attrs.zone, c = items.attrs.zone | KEEP p, c");
@@ -218,29 +225,33 @@ public class ChildReadsNestedTests extends ESTestCase {
     }
 
     /**
-     * Inside {@code NESTED_ANY} a name is bound to the nested field first: {@code items.qty} is the field of the nested documents
-     * also when a map {@code items} is in scope, and also when another index maps a prefix of the nested path as a map. Outside
-     * {@code NESTED_ANY} the same name is a child of the map.
+     * Inside {@code NESTED_ANY} a name is bound to the nested field first: {@code a.items.qty} is the field of the nested documents
+     * also when another index maps the prefix {@code a} of the nested path as a map.
      * <p>
-     * TODO: decide what a map with the name of the nested path does to {@code NESTED_ANY}. When the predicate names the path,
-     * the map replaces the nested field and the query fails. When it does not, the map is ignored. Both forms have to agree.
+     * The nested field is found through its column. A map that takes the name of that column takes the nested field away, so
+     * {@code NESTED_ANY} fails whether or not the predicate names the path, with and without the setting: it does not go on to
+     * read {@code items.qty} from the map. Outside {@code NESTED_ANY} the same name is a child of the map.
      */
     public void testNestedAnyBindsItsNamesToTheNestedFieldBeforeAMap() {
         for (String set : MODES) {
-            for (String map : List.of("RENAME attrs AS items", "EVAL items = attrs", "LOOKUP JOIN lk_items ON id")) {
-                LogicalPlan plan = nested().statement(set + "FROM nf | " + map + " | WHERE NESTED_ANY(items.qty > 1)");
-                assertThat(set + map, reads(plan), empty());
-                assertThat(set + map, predicate(plan).path(), equalTo("items"));
-            }
-            // TODO: the same predicate with the path named is refused
-            nested().statementError(
-                set + "FROM nf | RENAME attrs AS items | WHERE NESTED_ANY(items, items.qty > 1)",
-                containsString("NESTED_ANY cannot use [items]: a column of that name replaces it here")
-            );
             for (String predicate : List.of("NESTED_ANY(a.items.qty > 1)", "NESTED_ANY(a.items, a.items.qty > 1)")) {
                 LogicalPlan plan = nested().statement(set + "FROM amix | WHERE " + predicate);
                 assertThat(set + predicate, reads(plan), empty());
                 assertThat(set + predicate, predicate(plan).path(), equalTo("a.items"));
+            }
+            for (String map : List.of("RENAME attrs AS items", "EVAL items = attrs", "LOOKUP JOIN lk_items ON id")) {
+                for (boolean readChildren : List.of(true, false)) {
+                    TestAnalyzer analyzer = nestedMaps().configuration(EsqlTestUtils.TEST_CFG.withFlattenedKeys(readChildren))
+                        .minimumTransportVersion(TransportVersion.current());
+                    analyzer.statementError(
+                        set + "FROM nf | " + map + " | WHERE NESTED_ANY(items.qty > 1)",
+                        containsString("Unknown column [items.qty]")
+                    );
+                    analyzer.statementError(
+                        set + "FROM nf | " + map + " | WHERE NESTED_ANY(items, items.qty > 1)",
+                        containsString("NESTED_ANY cannot use [items]: a column of that name replaces it here")
+                    );
+                }
             }
         }
         ChildRead read = singleRead(nested().query("FROM nf | RENAME attrs AS items | WHERE items.qty == \"1\""));
@@ -268,10 +279,12 @@ public class ChildReadsNestedTests extends ESTestCase {
             }
             // A name under the nested path that is no nested field is a child of a map that has the name of the path
             for (String map : List.of("RENAME attrs AS items", "EVAL items = attrs", "LOOKUP JOIN lk_items ON id")) {
-                nested().statementError(
-                    set + "FROM nf | " + map + " | WHERE NESTED_ANY(items.qty > 1 AND items.nope == \"x\")",
-                    containsString("Field [items] is outside the nested scope")
-                );
+                for (String predicate : List.of("NESTED_ANY(items.nope == \"x\")", "NESTED_ANY(items.qty > 1 AND items.nope == \"x\")")) {
+                    nested().statementError(
+                        set + "FROM nf | " + map + " | WHERE " + predicate,
+                        containsString("Field [items] is outside the nested scope")
+                    );
+                }
             }
             nested().statementError(
                 set + "FROM mixed | WHERE NESTED_ANY(items.nope == \"x\")",
@@ -331,7 +344,8 @@ public class ChildReadsNestedTests extends ESTestCase {
     /**
      * After {@code NESTED_EXPAND items}, a map can get the name {@code items}. The expanded children are columns and come first;
      * a name under {@code items} that is no column is a child of the map. Once an expanded column is dropped or renamed, its name
-     * is a child of the map as well: a name is resolved where it is written.
+     * is a child of the map as well: a name is resolved where it is written. The map replaces the column of the nested field, which
+     * the expansion keeps next to the expanded children.
      */
     public void testAnExpandedColumnComesBeforeAMapWithTheNameOfTheNestedPath() {
         String expanded = "FROM nf | NESTED_EXPAND items | RENAME attrs AS items | ";
@@ -342,7 +356,7 @@ public class ChildReadsNestedTests extends ESTestCase {
             assertThat(set, mapOf(read).name(), equalTo("items"));
             assertThat(set, mapOf(read).dataType(), equalTo(DataType.FLATTENED));
             assertThat(set, read.path(), equalTo("nope"));
-            assertThat(set, relationFields(plan, "nf"), containsInAnyOrder("id", "attrs"));
+            assertThat(set, relationFields(plan, "nf"), containsInAnyOrder("id", "attrs", "items"));
 
             for (String gone : List.of("DROP items.qty", "RENAME items.qty AS q")) {
                 read = singleRead(nested().statement(set + expanded + gone + " | EVAL z = items.qty"));
@@ -405,13 +419,37 @@ public class ChildReadsNestedTests extends ESTestCase {
         assertThat(EsqlTestUtils.singleValue(plan.output()).dataType(), equalTo(DataType.NULL));
     }
 
-    /** The analyzed plan of {@code statement} without the ids of its attributes, or the message of the error it fails with. */
+    /**
+     * The nested field is a column of the type {@code nested}. It is no map: a name under it is unmapped as without the setting,
+     * also under another name of the column, and is never read from the column.
+     */
+    public void testTheColumnOfTheNestedFieldIsNoMap() {
+        for (String query : List.of("FROM nf | EVAL q = items.qty | KEEP q", "FROM nf | RENAME items AS it | EVAL q = it.qty | KEEP q")) {
+            nested().error(query, containsString("Unknown column [it"));
+            for (String set : MODES.subList(1, 3)) {
+                LogicalPlan plan = nested().statement(set + query);
+                assertThat(set + query, reads(plan), empty());
+                assertThat(
+                    set + query,
+                    EsqlTestUtils.singleValue(plan.output()).dataType(),
+                    equalTo(set.contains("nullify") ? DataType.NULL : DataType.KEYWORD)
+                );
+            }
+        }
+        LogicalPlan plan = nested().query("FROM nf | NESTED_EXPAND items | KEEP items*");
+        assertThat(Expressions.names(plan.output()), containsInAnyOrder("items", "items.attrs", "items.qty", "items.sku"));
+        assertThat(reads(plan), empty());
+    }
+
+    /**
+     * The analyzed plan of {@code statement} in full, without the ids of its attributes, or the message of the error it fails with.
+     */
     private static String outcome(TestAnalyzer analyzer, boolean readChildren, String statement) {
         try {
             return analyzer.configuration(EsqlTestUtils.TEST_CFG.withFlattenedKeys(readChildren))
                 .minimumTransportVersion(TransportVersion.current())
                 .statement(statement)
-                .toString()
+                .toString(Node.NodeStringFormat.FULL)
                 .replaceAll("#\\d+", "");
         } catch (VerificationException e) {
             return e.getMessage();

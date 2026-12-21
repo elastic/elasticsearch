@@ -219,11 +219,7 @@ public final class Scope {
      * the copy of a grouping that an {@code INLINE STATS} has in its aggregates, which is the grouping, and the implicit
      * {@code @timestamp} of an aggregation.
      */
-    private static void forEachNameOfAggregate(
-        Aggregate aggregate,
-        Scope inputScope,
-        BiConsumer<UnresolvedAttribute, List<Scope>> action
-    ) {
+    private static void forEachNameOfAggregate(Aggregate aggregate, Scope inputScope, BiConsumer<UnresolvedAttribute, List<Scope>> action) {
         List<Scope> input = List.of(inputScope);
         List<Scope> aggregates = List.of(inputScope.ofAggregates(aggregate.groupings()));
         Set<Expression> seesGroupings = Collections.newSetFromMap(new IdentityHashMap<>());

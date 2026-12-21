@@ -1,6 +1,5 @@
 area: ES|QL
-issues:
- - 170462
+issues: []
 pr: 170472
 summary: Read an undetectable `_source` as null
 type: bug

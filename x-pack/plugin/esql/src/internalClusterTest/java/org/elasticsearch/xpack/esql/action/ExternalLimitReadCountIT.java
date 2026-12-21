@@ -520,6 +520,131 @@ public class ExternalLimitReadCountIT extends AbstractExternalDataSourceIT {
     }
 
     /**
+     * All safe range-aware LIMIT shapes page cold with 1 Page-1 LIST and hit warm cache with 0 LISTs:
+     * implicit {@code LIMIT 1000}, explicit {@code LIMIT 10}, {@code MV_EXPAND | LIMIT},
+     * {@code error_mode: skip_row | LIMIT}, and Parquet + {@code _file.name} {@code LIMIT}.
+     */
+    public void testParquetSafeLimitShapesPageColdAndZeroListWarmRepeat() throws Exception {
+        String coordinator = internalCluster().getNodeNames()[0];
+        String implicitDs = registerParquetSizedDataset("parquet_implicit_limit", 12, 250, 2, Map.of());
+        String limit10Ds = registerParquetSizedDataset("parquet_limit10", 12, 50, 2, Map.of());
+        String mvDs = registerParquetSizedDataset("parquet_mv_expand_limit", 12, 10, 2, Map.of());
+        String skipDs = registerParquetSizedDataset("parquet_skip_row_limit", 12, 50, 2, Map.of("error_mode", "skip_row"));
+        String metaDs = registerParquetNamedDataset(
+            "parquet_file_name_limit",
+            List.of("a0.parquet", "a1.parquet", "a2.parquet", "b0.parquet", "b1.parquet", "b2.parquet"),
+            2,
+            2
+        );
+
+        assertColdAndWarmLimitPaging(coordinator, "implicit LIMIT 1000", "FROM " + implicitDs, 4, 1000, 4, true);
+        assertColdAndWarmLimitPaging(coordinator, "LIMIT 10", "FROM " + limit10Ds + " | LIMIT 10", 2, 10, 1, true);
+        assertColdAndWarmLimitPaging(
+            coordinator,
+            "MV_EXPAND | LIMIT",
+            "FROM " + mvDs + " | EVAL arr = SPLIT(\"a,b\", \",\") | MV_EXPAND arr | LIMIT 10",
+            4,
+            10,
+            4,
+            false
+        );
+        assertColdAndWarmLimitPaging(coordinator, "skip_row | LIMIT", "FROM " + skipDs + " | LIMIT 10", 4, 10, 4, false);
+        assertColdAndWarmLimitPaging(
+            coordinator,
+            "Parquet + _file.name LIMIT",
+            "FROM " + metaDs + " METADATA _file.name | WHERE `_file.name` LIKE \"a*\" | LIMIT 3",
+            2,
+            3,
+            2,
+            false
+        );
+    }
+
+    private void assertColdAndWarmLimitPaging(
+        String coordinator,
+        String label,
+        String esql,
+        int pageSize,
+        int expectedRows,
+        int maxFilesRead,
+        boolean exactFilesRead
+    ) throws Exception {
+        CountingStorageProvider.reset();
+        CountingStorageProvider.listPageSize(pageSize);
+        CountingStorageProvider.failOnResume();
+        try (EsqlQueryResponse response = query(coordinator, esql)) {
+            assertThat(getValuesList(response).size(), equalTo(expectedRows));
+        }
+        assertThat("cold " + label + " must issue 1 Page-1 LIST", CountingStorageProvider.listingPages(), equalTo(1L));
+        assertThat("cold " + label + " pays Phase-1 + Page-1 LIST", CountingStorageProvider.listingPasses(), equalTo(2L));
+        assertThat(
+            label + " files read",
+            CountingStorageProvider.pathsRead().size(),
+            exactFilesRead ? equalTo(maxFilesRead) : lessThanOrEqualTo(maxFilesRead)
+        );
+
+        CountingStorageProvider.reset();
+        CountingStorageProvider.listPageSize(pageSize);
+        try (EsqlQueryResponse response = query(coordinator, esql)) {
+            assertThat(getValuesList(response).size(), equalTo(expectedRows));
+        }
+        assertThat("warm repeat " + label + " must pay 0 LISTs", CountingStorageProvider.listingPasses(), equalTo(0L));
+        assertThat(CountingStorageProvider.listingPages(), equalTo(0L));
+        assertThat(CountingStorageProvider.backendListingPages(), equalTo(0L));
+    }
+
+    /**
+     * Discriminating controls: ineligible shapes ({@code union_by_name}, non-default sort/order,
+     * reducing scans without {@code external_paged_reducers}) stay eager even when Phase-1 is truncated.
+     */
+    public void testParquetIneligibleShapesStayEager() throws Exception {
+        String coordinator = internalCluster().getNodeNames()[0];
+        String ubnDs = registerParquetSizedDataset("parquet_ubn_control", 6, 10, 2, Map.of("schema_resolution", "union_by_name"));
+        String sortDs = registerParquetSizedDataset("parquet_sort_control", 6, 10, 2, Map.of("file_sort_by", "name"));
+        String reducingDs = registerParquetSizedDataset("parquet_reducing_control", 6, 10, 2, Map.of());
+        for (String[] control : List.of(
+            new String[] { "union_by_name", "FROM " + ubnDs + " | LIMIT 5" },
+            new String[] { "non-default file_sort_by", "FROM " + sortDs + " | LIMIT 5" },
+            new String[] { "reducing SORT | LIMIT", "FROM " + reducingDs + " | SORT id | LIMIT 5" }
+        )) {
+            CountingStorageProvider.reset();
+            CountingStorageProvider.listPageSize(2);
+            try (EsqlQueryResponse response = query(coordinator, control[1])) {
+                assertThat(getValuesList(response).size(), equalTo(5));
+            }
+            assertThat(control[0] + " must stay eager", CountingStorageProvider.listingPages(), equalTo(0L));
+        }
+    }
+
+    private String registerParquetSizedDataset(String name, int fileCount, int rowsPerFile, int sampleSize, Map<String, Object> extraConfig)
+        throws IOException {
+        Path dir = createTempDir();
+        for (int f = 0; f < fileCount; f++) {
+            writeParquet(dir.resolve(String.format(Locale.ROOT, "part-%04d.parquet", f)), rowsPerFile, rowsPerFile);
+        }
+        String glob = CountingStorageProvider.location(dir) + "/*.parquet";
+        Map<String, Object> opts = new HashMap<>();
+        opts.put("format", "parquet");
+        opts.put("schema_resolution", "first_file_wins");
+        opts.put("partition_sample_size", sampleSize);
+        opts.putAll(extraConfig);
+        return registerDataset(name, glob, opts);
+    }
+
+    private String registerParquetNamedDataset(String name, List<String> fileNames, int sampleSize, int rowsPerFile) throws IOException {
+        Path dir = createTempDir();
+        for (String fileName : fileNames) {
+            writeParquet(dir.resolve(fileName), rowsPerFile, rowsPerFile);
+        }
+        String glob = CountingStorageProvider.location(dir) + "/*.parquet";
+        return registerDataset(
+            name,
+            glob,
+            Map.of("format", "parquet", "schema_resolution", "first_file_wins", "partition_sample_size", sampleSize)
+        );
+    }
+
+    /**
      * Cold CSV {@code WHERE _file.name LIKE 'a*' | LIMIT} pages Phase-2 discovery, starts reading Page 1
      * while Page-2 LIST is parked on {@link CountingStorageProvider#holdOnResume()}, and matches eager on full drain.
      */
@@ -566,6 +691,11 @@ public class ExternalLimitReadCountIT extends AbstractExternalDataSourceIT {
         );
         try {
             assertTrue(CountingStorageProvider.resumeArrived().await(30, TimeUnit.SECONDS));
+            assertThat(
+                "Page 1 must be served from the prefix cache, so the parked Page-2 LIST is the only LIST so far",
+                CountingStorageProvider.listingPages(),
+                equalTo(1L)
+            );
             assertBusy(
                 () -> assertThat(
                     "Page-1 split must start reading while Page-2 LIST is parked, read=" + CountingStorageProvider.pathsRead(),
@@ -584,7 +714,9 @@ public class ExternalLimitReadCountIT extends AbstractExternalDataSourceIT {
         try (EsqlQueryResponse response = future.actionGet(60, TimeUnit.SECONDS)) {
             assertThat(getValuesList(response).size(), equalTo(5));
         }
-        assertThat(CountingStorageProvider.listingPages(), both(greaterThanOrEqualTo(2L)).and(lessThanOrEqualTo(3L)));
+        // Page 1 is served from the prefix cache Step 1 published, so the held Page-2 LIST is the only required one.
+        // A Page-3 prefetch may add one more, unless LIMIT 5 fills before it reaches its LIST.
+        assertThat(CountingStorageProvider.listingPages(), both(greaterThanOrEqualTo(1L)).and(lessThanOrEqualTo(2L)));
         assertThat(CountingStorageProvider.childListings(), equalTo(0L));
         assertThat(CountingStorageProvider.rangeRequests(), both(greaterThan(0L)).and(lessThanOrEqualTo(3L)));
         assertThat(CountingStorageProvider.bytesRead(), greaterThan(0L));
@@ -807,6 +939,66 @@ public class ExternalLimitReadCountIT extends AbstractExternalDataSourceIT {
                 .put(QueryPragmas.EXTERNAL_DISTRIBUTION.getKey(), "coordinator_only")
                 .build()
         );
+    }
+
+    /**
+     * Multi-node adaptive {@code external_paged_reducers} over Parquet: both {@code STATS} and
+     * {@code TopN} ({@code SORT | LIMIT}) use the coordinator {@code ExternalSplitBroker} to page
+     * cold listings, reuse warm EOF-promoted listings with 0 LISTs, and match eager query results.
+     */
+    public void testMultiNodeAdaptiveParquetStatsAndTopNPageListings() throws Exception {
+        assumeTrue("external_paged_reducers is snapshot-only", Build.current().isSnapshot());
+        internalCluster().ensureAtLeastNumDataNodes(2);
+        String pagedStatsDataset = registerParquetValDataset("adaptive_multinode_pq_stats", 4, 2, 1, f -> f % 2 == 0);
+        String eagerStatsDataset = registerParquetValDataset("adaptive_multinode_pq_stats_eager", 4, 2, 1, f -> f % 2 == 0);
+        String adaptiveTopNDataset = registerParquetValDataset("adaptive_multinode_pq_topn", 4, 2, 1, f -> f % 2 == 0);
+        String coordinator = internalCluster().getNodeNames()[0];
+        query(coordinator, "FROM " + pagedStatsDataset + " | LIMIT 0", null).close();
+        query(coordinator, "FROM " + eagerStatsDataset + " | LIMIT 0", null).close();
+        query(coordinator, "FROM " + adaptiveTopNDataset + " | LIMIT 0", null).close();
+
+        QueryPragmas adaptive = new QueryPragmas(Settings.builder().put(QueryPragmas.EXTERNAL_PAGED_REDUCERS.getKey(), true).build());
+        QueryPragmas eager = new QueryPragmas(Settings.builder().put(QueryPragmas.EXTERNAL_PAGED_REDUCERS.getKey(), false).build());
+
+        CountingStorageProvider.reset();
+        CountingStorageProvider.listPageSize(2);
+        List<List<Object>> pagedStatsRows;
+        try (EsqlQueryResponse r = query(coordinator, "FROM " + pagedStatsDataset + " | STATS c = COUNT(*) BY val | SORT val", adaptive)) {
+            pagedStatsRows = getValuesList(r);
+        }
+        assertThat("multi-node adaptive Parquet STATS must page listings", CountingStorageProvider.listingPages(), equalTo(2L));
+
+        CountingStorageProvider.reset();
+        CountingStorageProvider.listPageSize(2);
+        List<List<Object>> eagerStatsRows;
+        try (EsqlQueryResponse r = query(coordinator, "FROM " + eagerStatsDataset + " | STATS c = COUNT(*) BY val | SORT val", eager)) {
+            eagerStatsRows = getValuesList(r);
+        }
+        assertThat("eager Parquet STATS must not page listings", CountingStorageProvider.listingPages(), equalTo(0L));
+        assertThat(pagedStatsRows, equalTo(eagerStatsRows));
+        assertThat(pagedStatsRows, equalTo(List.of(List.of(4L, 0), List.of(4L, 1))));
+
+        CountingStorageProvider.reset();
+        CountingStorageProvider.listPageSize(2);
+        List<List<Object>> adaptiveTopNRows;
+        try (EsqlQueryResponse r = query(coordinator, "FROM " + adaptiveTopNDataset + " | SORT id, val | LIMIT 2", adaptive)) {
+            adaptiveTopNRows = getValuesList(r);
+        }
+        assertThat("multi-node adaptive Parquet TopN must page listings", CountingStorageProvider.listingPages(), equalTo(2L));
+
+        CountingStorageProvider.reset();
+        CountingStorageProvider.listPageSize(2);
+        try (EsqlQueryResponse r = query(coordinator, "FROM " + adaptiveTopNDataset + " | SORT id, val | LIMIT 2", adaptive)) {
+            assertThat(getValuesList(r), equalTo(adaptiveTopNRows));
+        }
+        assertThat("warm repeat multi-node adaptive Parquet TopN must pay 0 LISTs", CountingStorageProvider.listingPasses(), equalTo(0L));
+        assertThat(CountingStorageProvider.listingPages(), equalTo(0L));
+
+        CountingStorageProvider.reset();
+        CountingStorageProvider.listPageSize(2);
+        try (EsqlQueryResponse r = query(coordinator, "FROM " + eagerStatsDataset + " | SORT id, val | LIMIT 2", eager)) {
+            assertThat(adaptiveTopNRows, equalTo(getValuesList(r)));
+        }
     }
 
     /**

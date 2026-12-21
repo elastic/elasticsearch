@@ -79,7 +79,9 @@ $$$partition-path$$$
     - **Conflicts with:** `partition_detection` set to `hive` or `none`
     - **Related:** `partition_detection`, `partition_spec`
 
-    Each placeholder labels one path segment. For example, `{year}/{month}` extracts `year` and `month` columns from a two-level path. The default `partition_detection` of `auto` reads Hive directory names first and uses the template for other paths. For placeholder syntax, refer to [define partition paths](esql-data-federation-patterns.md#define-partition-paths).
+    Each placeholder labels one path segment. For example, `{year}/{month}` extracts `year` and `month` columns from a two-level path. The default `partition_detection` of `auto` reads Hive directory names first and uses the template for other paths. For placeholder syntax, refer to [define partition paths](esql-data-federation-patterns.md#define-partition-paths). For ready-to-use examples, refer to [common partition path templates](esql-data-federation-patterns.md#common-partition-path-templates).
+
+    {applies_to}`stack: preview 9.7+` {applies_to}`serverless: preview` When `partition_detection` is `template`, a segment can also combine literal text and placeholders, such as `dt={year}-{month}-{day}`. For the rules and upgrade behavior, refer to [composite path segments](esql-data-federation-patterns.md#composite-path-segments).
 
 $$$partition-spec$$$
 
@@ -135,14 +137,15 @@ $$$partition-sample-size$$$
 
     The sample is the first paths in listing order, not a random selection. Raise the value when some partition values first appear later in the listing, so that those values get a column.
 
-    The sample applies only to a query that reads no rows, and only when the listing covers the whole dataset in the store's own order. In the following cases, every file is listed and the sample size has no effect:
+    The sample applies during initial resolution when the schema can be answered from a prefix of the listing (`first_file_wins` or a declared mapping) and the dataset uses the default file order. Filters still reach the expander and narrow which keys are kept, while the prefix bound still applies.
 
-    - The query reads rows.
-    - The query filters on a partition column or on `_file.*`.
+    In the following cases, the initial listing is unbounded and the sample size has no effect:
+
+    - The query requires dataset-wide statistics (such as an ungrouped `STATS`).
     - The dataset sets `file_sort_by` or `file_order` to a value other than the default.
     - The dataset uses `union_by_name` or `strict` schema resolution.
 
-    The sample size is not the kept-files cap. Queries that read rows are bounded by `esql.external.max_discovered_files`. Refer to [file discovery limits](esql-data-federation-querying.md#file-discovery-limits).
+    The sample size is not the kept-files cap. Full split discovery is bounded by `esql.external.max_discovered_files`. Refer to [file discovery limits](esql-data-federation-querying.md#file-discovery-limits).
 
 ### Schema resolution [schema-resolution-settings]
 

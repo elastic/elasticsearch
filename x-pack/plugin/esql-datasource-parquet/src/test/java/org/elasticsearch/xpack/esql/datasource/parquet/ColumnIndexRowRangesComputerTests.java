@@ -70,6 +70,26 @@ public class ColumnIndexRowRangesComputerTests extends ESTestCase {
         assertFalse("Page [0,100) should be excluded (max=99, not > 700)", result.overlaps(0, 100));
     }
 
+    public void testGtIntOnDottedLeafUnderStruct() {
+        // attributes -> "http.status": the leaf type is found by the column's segments, not by its dotted string.
+        PreloadedRowGroupMetadata flat = buildIntMetadata("id", PAGE_COUNT, PAGE_SIZE);
+        String dotted = "attributes.http.status";
+        PreloadedRowGroupMetadata metadata = new PreloadedRowGroupMetadata(
+            Map.of("0:" + dotted, flat.getColumnIndex(0, "id")),
+            Map.of("0:" + dotted, flat.getOffsetIndex(0, "id")),
+            new MessageType(
+                "test",
+                Types.requiredGroup().required(PrimitiveType.PrimitiveTypeName.INT32).named("http.status").named("attributes")
+            )
+        );
+        FilterPredicate pred = FilterApi.gt(ParquetFilterColumns.intColumn("attributes", "http.status"), 700);
+
+        RowRanges result = ColumnIndexRowRangesComputer.compute(pred, metadata, 0, ROW_GROUP_ROW_COUNT);
+
+        assertTrue(result.overlaps(900, 1000));
+        assertFalse(result.overlaps(0, 100));
+    }
+
     public void testGtEqIntIncludesMatchingPages() {
         PreloadedRowGroupMetadata metadata = buildIntMetadata("id", PAGE_COUNT, PAGE_SIZE);
         FilterPredicate pred = FilterApi.gtEq(FilterApi.intColumn("id"), 500);

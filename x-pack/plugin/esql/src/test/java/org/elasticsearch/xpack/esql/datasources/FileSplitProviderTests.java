@@ -311,9 +311,17 @@ public class FileSplitProviderTests extends ESTestCase {
         );
         assertEquals(
             List.of(
-                new PartitionFilterHintExtractor.PartitionFilterHint("year", PartitionFilterHintExtractor.Operator.IN, List.of(2024)),
-                new PartitionFilterHintExtractor.PartitionFilterHint("month", PartitionFilterHintExtractor.Operator.IN, List.of(6)),
-                new PartitionFilterHintExtractor.PartitionFilterHint("day", PartitionFilterHintExtractor.Operator.IN, List.of(15))
+                PartitionFilterHintExtractor.PartitionFilterHint.specProjected(
+                    "year",
+                    PartitionFilterHintExtractor.Operator.IN,
+                    List.of(2024)
+                ),
+                PartitionFilterHintExtractor.PartitionFilterHint.specProjected(
+                    "month",
+                    PartitionFilterHintExtractor.Operator.IN,
+                    List.of(6)
+                ),
+                PartitionFilterHintExtractor.PartitionFilterHint.specProjected("day", PartitionFilterHintExtractor.Operator.IN, List.of(15))
             ),
             hints
         );
@@ -346,9 +354,21 @@ public class FileSplitProviderTests extends ESTestCase {
         );
         assertEquals(
             List.of(
-                new PartitionFilterHintExtractor.PartitionFilterHint("year", PartitionFilterHintExtractor.Operator.IN, List.of(2024)),
-                new PartitionFilterHintExtractor.PartitionFilterHint("month", PartitionFilterHintExtractor.Operator.IN, List.of(6)),
-                new PartitionFilterHintExtractor.PartitionFilterHint("day", PartitionFilterHintExtractor.Operator.IN, List.of(15, 16))
+                PartitionFilterHintExtractor.PartitionFilterHint.specProjected(
+                    "year",
+                    PartitionFilterHintExtractor.Operator.IN,
+                    List.of(2024)
+                ),
+                PartitionFilterHintExtractor.PartitionFilterHint.specProjected(
+                    "month",
+                    PartitionFilterHintExtractor.Operator.IN,
+                    List.of(6)
+                ),
+                PartitionFilterHintExtractor.PartitionFilterHint.specProjected(
+                    "day",
+                    PartitionFilterHintExtractor.Operator.IN,
+                    List.of(15, 16)
+                )
             ),
             hints
         );
@@ -9496,6 +9516,93 @@ public class FileSplitProviderTests extends ESTestCase {
     }
 
     /**
+     * Unfiltered LIMIT stops async planning once the first file's footer covers {@code rowLimit}
+     * without planning or emitting splits for trailing files.
+     */
+    public void testEagerPlanSplitsAsyncUnfilteredLimitStopsAtDemand() throws Exception {
+        AtomicInteger opened = new AtomicInteger();
+        SplitDiscoveryContext base = rangeAwareContext(12);
+        SplitDiscoveryResult result = discoverAsync(
+            rangeAwareProvider(countingRowCountReader(opened, 100), EsExecutors.DIRECT_EXECUTOR_SERVICE),
+            contextWithLimits(base, 2, 1, false)
+        );
+        assertEquals("dense file 0 covers LIMIT 1; trailing files must emit no splits", 1, result.splits().size());
+        assertEquals(1, opened.get());
+    }
+
+    /**
+     * All-cache-hit filtered LIMIT plans only wave 1 from cached footer ranges and emits whole-file
+     * splits for files at or past {@code planWave}.
+     */
+    public void testEagerPlanSplitsAsyncFilteredLimitWithAllCachedFootersEmitsWholeFileTail() throws Exception {
+        int files = 12;
+        int taskConcurrency = 2;
+        AtomicInteger opened = new AtomicInteger();
+        List<SplitRange> ranges = List.of(new SplitRange(0, 2000, Map.of(SourceStatisticsSerializer.STATS_ROW_COUNT, 100L)));
+        SplitDiscoveryResult result = discoverAsync(
+            rangeAwareProvider(
+                createMockRangeReader(ranges, opened::incrementAndGet, new AtomicInteger(), true),
+                EsExecutors.DIRECT_EXECUTOR_SERVICE
+            ),
+            contextWithFilteredLimit(files, taskConcurrency)
+        );
+        assertEquals("all-cache-hit wave 1 plus whole-file tail must emit one split per file", files, result.splits().size());
+        assertEquals("all files in wave 1 must be satisfied from cachedSplitRanges", 0, opened.get());
+    }
+
+    /**
+     * Guard against pre-filter row counts dropping tail files: even if {@code rowLimit} and
+     * {@code filteredLimit} are both supplied, async discovery matches sync and emits the whole-file tail.
+     */
+    public void testEagerPlanSplitsAsyncFilteredLimitWithRowLimitStillEmitsWholeFileTail() throws Exception {
+        int files = 12;
+        int taskConcurrency = 2;
+        AtomicInteger opened = new AtomicInteger();
+        FileSplitProvider provider = rangeAwareProvider(countingRowCountReader(opened, 100), EsExecutors.DIRECT_EXECUTOR_SERVICE);
+        SplitDiscoveryContext ctx = contextWithLimits(rangeAwareContext(files), taskConcurrency, 1, true);
+        SplitDiscoveryResult sync = provider.discoverSplits(ctx);
+        assertEquals(files, sync.splits().size());
+        assertEquals(taskConcurrency, opened.getAndSet(0));
+        SplitDiscoveryResult async = discoverAsync(provider, ctx);
+        assertEquals(files, async.splits().size());
+        assertEquals(taskConcurrency, opened.get());
+    }
+
+    private static SplitDiscoveryResult discoverAsync(FileSplitProvider provider, SplitDiscoveryContext ctx) throws Exception {
+        PlainActionFuture<SplitDiscoveryResult> future = new PlainActionFuture<>();
+        provider.discoverSplitsAsync(ctx, EsExecutors.DIRECT_EXECUTOR_SERVICE, future);
+        return future.actionGet(30, TimeUnit.SECONDS);
+    }
+
+    private static SplitDiscoveryContext contextWithLimits(
+        SplitDiscoveryContext base,
+        int taskConcurrency,
+        int rowLimit,
+        boolean filteredLimit
+    ) {
+        return new SplitDiscoveryContext(
+            base.metadata(),
+            base.fileList(),
+            base.schemaMap(),
+            base.config(),
+            base.partitionInfo(),
+            base.filterHints(),
+            base.querySchema(),
+            base.unifiedSchema(),
+            base.maxRecordBytes(),
+            base.isCancelled(),
+            base.declaredReadSpec(),
+            base.metadataColumnNames(),
+            base.retainedPartitionKeys(),
+            rowLimit,
+            null,
+            taskConcurrency,
+            TransportVersion.current(),
+            filteredLimit
+        );
+    }
+
+    /**
      * Text has no footer, so the filtered-LIMIT plan wave must not collapse files past
      * {@code taskConcurrency} into whole-file splits. Each CSV file large enough to range-split
      * still produces record-aligned macro splits: sequential {@code executor == null},
@@ -9614,6 +9721,60 @@ public class FileSplitProviderTests extends ESTestCase {
         FormatReader resolved = registry.byName("parquet").withConfig(Map.of());
         assertThat(resolved, instanceOf(RangeAwareFormatReader.class));
         assertEquals(2, FileSplitProvider.filteredLimitPlanWave(ctx, 8, resolved));
+    }
+
+    public void testFilteredLimitPlanWaveCoversPagedNonReducingUnboundedLimits() {
+        RangeAwareFormatReader parquet = countingRowCountReader(new AtomicInteger(), 10);
+        CsvFormatReader csv = new CsvFormatReader(
+            BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(NoopCircuitBreaker.INSTANCE).build()
+        );
+        FormatReader splittable = new CompressionDelegatingFormatReader(csv, new FakeSplittableCodec(new long[] { 0L }));
+        FormatReader gzip = new CompressionDelegatingFormatReader(csv, new GzipDecompressionCodec());
+
+        // Paged non-reducing LIMIT without usable RowBudget (e.g. MV_EXPAND | LIMIT): waves for range-aware & splittable.
+        SplitDiscoveryContext mvExpandPaged = pagedWaveContext(contextWithRowLimit(8, FormatReader.NO_LIMIT), FormatReader.NO_LIMIT);
+        assertEquals(2, FileSplitProvider.filteredLimitPlanWave(mvExpandPaged, 8, parquet));
+        assertEquals(2, FileSplitProvider.filteredLimitPlanWave(mvExpandPaged, 8, splittable));
+        assertEquals(8, FileSplitProvider.filteredLimitPlanWave(mvExpandPaged, 8, csv));
+        assertEquals(8, FileSplitProvider.filteredLimitPlanWave(mvExpandPaged, 8, gzip));
+        assertEquals(8, FileSplitProvider.filteredLimitPlanWave(mvExpandPaged, 8, null));
+
+        // Paged non-reducing LIMIT with error_mode: skip_row: RowBudget is unusable, so wave applies.
+        SplitDiscoveryContext skipRowPaged = pagedWaveContext(withConfig(contextWithRowLimit(8, 10), Map.of("error_mode", "skip_row")), 10);
+        assertEquals(2, FileSplitProvider.filteredLimitPlanWave(skipRowPaged, 8, parquet));
+
+        // Paged fail-fast LIMIT 10: RowBudget is usable, so no wave cap (budget stops once demand is covered).
+        SplitDiscoveryContext failFastLimitPaged = pagedWaveContext(contextWithRowLimit(8, 10), 10);
+        assertEquals(8, FileSplitProvider.filteredLimitPlanWave(failFastLimitPaged, 8, parquet));
+
+        // Paged reducing scan (STATS / SORT): never waves.
+        assertEquals(8, FileSplitProvider.filteredLimitPlanWave(mvExpandPaged.withReducingScan(true), 8, parquet));
+
+        // Non-paged eager without filteredLimit: never waves (even with skip_row or NO_LIMIT).
+        assertEquals(8, FileSplitProvider.filteredLimitPlanWave(skipRowPaged.withPagedListing(false), 8, parquet));
+    }
+
+    private static SplitDiscoveryContext pagedWaveContext(SplitDiscoveryContext base, int rowLimit) {
+        return new SplitDiscoveryContext(
+            base.metadata(),
+            base.fileList(),
+            base.schemaMap(),
+            base.config(),
+            base.partitionInfo(),
+            base.filterHints(),
+            base.querySchema(),
+            base.unifiedSchema(),
+            base.maxRecordBytes(),
+            base.isCancelled(),
+            base.declaredReadSpec(),
+            base.metadataColumnNames(),
+            base.retainedPartitionKeys(),
+            rowLimit,
+            null,
+            2,
+            TransportVersion.current(),
+            false
+        ).withPagedListing(true);
     }
 
     /**
@@ -12238,5 +12399,146 @@ public class FileSplitProviderTests extends ESTestCase {
         assertEquals("etag-7", versioned.get(FileSplitProvider.FILE_VERSION_KEY));
         assertEquals("the query's own keys are kept", "parquet", versioned.get("format"));
         assertNull("the query's config is not modified", query.get(FileSplitProvider.FILE_VERSION_KEY));
+    }
+
+    /**
+     * Eager Phase-2 listing over mixed folder depths with a depth-stamped template sample schema:
+     * deep files must read {@code null} (never {@code 15}) and surface the distinct sampled-depth
+     * warning, while matching-depth non-fitting files still surface their type-fit warning (and
+     * never the misleading every-row-null message).
+     */
+    public void testEagerTemplateDepthMismatchReadsNullAndEmitsDepthWarning() throws Exception {
+        Map<String, byte[]> payloads = new HashMap<>();
+        payloads.put("f0.parquet", new byte[2000]);
+        payloads.put("f1.parquet", new byte[2000]);
+        payloads.put("b.parquet", new byte[2000]);
+        payloads.put("g.parquet", new byte[2000]);
+        List<StorageEntry> everyFile = List.of(
+            new StorageEntry(StoragePath.of("s3://b/logs/2024/f0.parquet"), 2000, Instant.EPOCH),
+            new StorageEntry(StoragePath.of("s3://b/logs/2024/f1.parquet"), 2000, Instant.EPOCH),
+            new StorageEntry(StoragePath.of("s3://b/logs/not_a_year/b.parquet"), 2000, Instant.EPOCH),
+            new StorageEntry(StoragePath.of("s3://b/logs/2024/01/15/g.parquet"), 2000, Instant.EPOCH)
+        );
+        List<StorageEntry> prefix = everyFile.subList(0, 2);
+        Map<String, Object> config = Map.of(
+            PartitionConfig.CONFIG_PARTITIONING_DETECTION,
+            "template",
+            PartitionConfig.CONFIG_PARTITIONING_PATH,
+            "{year}"
+        );
+        PartitionMetadata sampleMeta = new TemplatePartitionDetector("{year}").detect(prefix, w -> {});
+        assertEquals(2, sampleMeta.templateDepth());
+
+        ExternalSchema anchor = new ExternalSchema(List.of(datasetColumn("v", DataType.LONG, false)));
+        SplitDiscoveryContext handed = new SplitDiscoveryContext(
+            new SimpleSourceMetadata(anchor.attributes(), "parquet", "s3://b/logs/" + "**/*.parquet"),
+            GlobExpander.truncatedFileListOf(prefix, "s3://b/logs/" + "**/*.parquet"),
+            Map.of(prefix.get(0).path(), new SchemaReconciliation.FileSchemaInfo(anchor, null, null)),
+            config,
+            sampleMeta,
+            List.of(),
+            ExternalSchema.EMPTY
+        );
+        FileSplitProvider provider = rangeAwareProvider(
+            createMockRangeReader(List.of(new SplitRange(0, 2000))),
+            null,
+            Settings.EMPTY,
+            createMultiFileStorageRegistry(payloads, null, everyFile)
+        );
+
+        SplitDiscoveryResult result = provider.discoverSplits(handed);
+        assertEquals(4, result.splits().size());
+        Map<String, Object> years = new HashMap<>();
+        for (ExternalSplit raw : result.splits()) {
+            FileSplit split = (FileSplit) raw;
+            years.put(split.path().toString(), split.partitionValues().get("year"));
+        }
+        assertEquals(2024, years.get("s3://b/logs/2024/f0.parquet"));
+        assertEquals(2024, years.get("s3://b/logs/2024/f1.parquet"));
+        assertNull("same-depth non-fitting file must read null", years.get("s3://b/logs/not_a_year/b.parquet"));
+        assertNull("deep file must read null, never day=15", years.get("s3://b/logs/2024/01/15/g.parquet"));
+        assertTrue(
+            "must emit template-depth warning: " + result.warnings(),
+            result.warnings()
+                .stream()
+                .anyMatch(
+                    w -> w.contains("sampled folder depth (2)") && w.contains("partition_path") && w.contains("logs/2024/01/15/g.parquet")
+                )
+        );
+        assertTrue(
+            "must preserve type-fit warning for same-depth non-fitting value: " + result.warnings(),
+            result.warnings().stream().anyMatch(w -> w.contains("do not fit the type the sample produced") && w.contains("not_a_year"))
+        );
+        assertFalse(
+            "must not claim every row reads null when matching-depth rows bind 2024: " + result.warnings(),
+            result.warnings().stream().anyMatch(w -> w.contains("every row reads null"))
+        );
+        assertFalse(
+            "must not conflate sampled folder depth with template length: " + result.warnings(),
+            result.warnings().stream().anyMatch(w -> w.contains("binds the last"))
+        );
+    }
+
+    /**
+     * When {@code AUTO} chose the template detector over a depth-2 sample, later files with
+     * same-name Hive {@code key=value} directories at either matching or mismatched depth must
+     * still bind exclusively through the template rather than returning Hive {@code 1999}.
+     */
+    public void testEagerAutoTemplateIgnoresConflictingHiveKeys() throws Exception {
+        Map<String, byte[]> payloads = new HashMap<>();
+        payloads.put("a.parquet", new byte[2000]);
+        payloads.put("b.parquet", new byte[2000]);
+        payloads.put("c.parquet", new byte[2000]);
+        List<StorageEntry> everyFile = List.of(
+            new StorageEntry(StoragePath.of("s3://b/logs/2024/a.parquet"), 2000, Instant.EPOCH),
+            new StorageEntry(StoragePath.of("s3://b/logs/year=1999/b.parquet"), 2000, Instant.EPOCH),
+            new StorageEntry(StoragePath.of("s3://b/logs/year=1999/01/c.parquet"), 2000, Instant.EPOCH)
+        );
+        List<StorageEntry> prefix = everyFile.subList(0, 1);
+        Map<String, Object> config = Map.of(
+            PartitionConfig.CONFIG_PARTITIONING_DETECTION,
+            "auto",
+            PartitionConfig.CONFIG_PARTITIONING_PATH,
+            "{year}"
+        );
+        PartitionConfig parsed = PartitionConfig.fromConfig(config);
+        PartitionMetadata sampleMeta = new AutoPartitionDetector(parsed).detect(prefix, w -> {});
+        assertEquals(2, sampleMeta.templateDepth());
+
+        ExternalSchema anchor = new ExternalSchema(List.of(datasetColumn("v", DataType.LONG, false)));
+        SplitDiscoveryContext handed = new SplitDiscoveryContext(
+            new SimpleSourceMetadata(anchor.attributes(), "parquet", "s3://b/logs/" + "**/*.parquet"),
+            GlobExpander.truncatedFileListOf(prefix, "s3://b/logs/" + "**/*.parquet"),
+            Map.of(prefix.get(0).path(), new SchemaReconciliation.FileSchemaInfo(anchor, null, null)),
+            config,
+            sampleMeta,
+            List.of(),
+            ExternalSchema.EMPTY
+        );
+        FileSplitProvider provider = rangeAwareProvider(
+            createMockRangeReader(List.of(new SplitRange(0, 2000))),
+            null,
+            Settings.EMPTY,
+            createMultiFileStorageRegistry(payloads, null, everyFile)
+        );
+
+        SplitDiscoveryResult result = provider.discoverSplits(handed);
+        assertEquals(3, result.splits().size());
+        Map<String, Object> years = new HashMap<>();
+        for (ExternalSplit raw : result.splits()) {
+            FileSplit split = (FileSplit) raw;
+            years.put(split.path().toString(), split.partitionValues().get("year"));
+        }
+        assertEquals(2024, years.get("s3://b/logs/2024/a.parquet"));
+        assertNull("matching-depth year=1999 must not bypass template provenance", years.get("s3://b/logs/year=1999/b.parquet"));
+        assertNull("mismatched-depth year=1999 must read null, never 1999", years.get("s3://b/logs/year=1999/01/c.parquet"));
+        assertTrue(
+            "must emit sampled folder depth warning: " + result.warnings(),
+            result.warnings().stream().anyMatch(w -> w.contains("sampled folder depth (2)") && w.contains("logs/year=1999/01/c.parquet"))
+        );
+        assertFalse(
+            "must not claim every row reads null: " + result.warnings(),
+            result.warnings().stream().anyMatch(w -> w.contains("every row reads null"))
+        );
     }
 }

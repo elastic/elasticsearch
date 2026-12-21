@@ -12,6 +12,7 @@ package org.elasticsearch.index.mapper;
 import org.apache.lucene.analysis.Analyzer;
 import org.apache.lucene.analysis.TokenStream;
 import org.apache.lucene.analysis.tokenattributes.PositionIncrementAttribute;
+import org.apache.lucene.analysis.tokenattributes.PositionLengthAttribute;
 import org.apache.lucene.analysis.tokenattributes.TermToBytesRefAttribute;
 import org.apache.lucene.util.BytesRef;
 
@@ -99,6 +100,30 @@ public final class TokenStreamMatching {
             stream.reset();
             while (stream.incrementToken()) {
                 if (increment.getPositionIncrement() != 1) {
+                    return false;
+                }
+            }
+            stream.end();
+        }
+        return true;
+    }
+
+    /**
+     * Whether no two terms {@code query} analyzes into share or span a position. Then a match query with the
+     * {@code OR} operator is a plain disjunction of its terms, as {@link AnyTerm} matches them.
+     *
+     * <p>Unlike {@link #termsSitOneToAPosition}, a gap is fine: a dropped stop word only moves the next term
+     * further on, and a disjunction ignores positions. Overlapping terms make a token graph: a same-position
+     * synonym becomes one {@code SynonymQuery} clause, which counts its terms as one, and a multi-word synonym
+     * becomes a phrase query.
+     */
+    public static boolean termsDoNotOverlap(Analyzer analyzer, String field, String query) throws IOException {
+        try (TokenStream stream = analyzer.tokenStream(field, query)) {
+            final PositionIncrementAttribute increment = stream.addAttribute(PositionIncrementAttribute.class);
+            final PositionLengthAttribute length = stream.addAttribute(PositionLengthAttribute.class);
+            stream.reset();
+            while (stream.incrementToken()) {
+                if (increment.getPositionIncrement() == 0 || length.getPositionLength() > 1) {
                     return false;
                 }
             }

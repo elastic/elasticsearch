@@ -7,6 +7,7 @@
 
 package org.elasticsearch.xpack.esql.datasources;
 
+import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.common.util.concurrent.FutureUtils;
 import org.elasticsearch.core.CheckedRunnable;
 import org.elasticsearch.core.CheckedSupplier;
@@ -20,9 +21,11 @@ import java.util.List;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.BooleanSupplier;
 
 /**
@@ -88,6 +91,7 @@ public final class StorageRetryCancellation {
 
     private static final Logger logger = LogManager.getLogger(StorageRetryCancellation.class);
     private static final ThreadLocal<BooleanSupplier> CURRENT = new ThreadLocal<>();
+    private static final ThreadLocal<Speculation> SPECULATION = new ThreadLocal<>();
     private static final ThreadLocal<List<Releasable>> CANCEL_HOOKS = new ThreadLocal<>();
 
     /** Message used for the {@link TaskCancelledException} thrown when a backoff sleep is cut short by cancellation. */
@@ -152,10 +156,100 @@ public final class StorageRetryCancellation {
         return CURRENT.get();
     }
 
+    /** Whether the read can be abandoned rather than waiting for node-local I/O admission. */
+    public static boolean isSpeculativeRead() {
+        return SPECULATION.get() != null;
+    }
+
+    static Speculation currentSpeculation() {
+        return SPECULATION.get();
+    }
+
+    /** An optional metadata read with a cancellation signal independent of the rest of its query. */
+    static final class Speculation {
+        private final BooleanSupplier queryCancelled;
+        private final AtomicBoolean abandoned = new AtomicBoolean();
+        private final List<Releasable> aborts = new CopyOnWriteArrayList<>();
+        private volatile boolean missedAdmission;
+
+        Speculation(BooleanSupplier queryCancelled) {
+            this.queryCancelled = queryCancelled;
+        }
+
+        void abandon() {
+            abandoned.set(true);
+            for (Releasable abort : aborts) {
+                if (aborts.remove(abort)) {
+                    closeAbortBestEffort(abort);
+                }
+            }
+        }
+
+        boolean cancelled() {
+            return abandoned.get() || queryCancelled.getAsBoolean();
+        }
+
+        RuntimeException admissionMiss() {
+            missedAdmission = true;
+            return new ConcurrencyLimiter.SpeculativeAdmissionException();
+        }
+
+        boolean missedAdmission() {
+            return missedAdmission;
+        }
+
+        void run(Runnable action) {
+            withScope(this, this::cancelled, action);
+        }
+
+        void finish(Runnable action) {
+            withScope(null, queryCancelled, action);
+        }
+
+        private static void withScope(@Nullable Speculation scope, BooleanSupplier cancelled, Runnable action) {
+            Speculation previous = SPECULATION.get();
+            if (scope == null) {
+                SPECULATION.remove();
+            } else {
+                SPECULATION.set(scope);
+            }
+            try {
+                runWithCancellation(cancelled, () -> callWithCancelHooks(scope == null ? null : scope.aborts, () -> {
+                    action.run();
+                    return null;
+                }));
+            } finally {
+                if (previous == null) {
+                    SPECULATION.remove();
+                } else {
+                    SPECULATION.set(previous);
+                }
+            }
+        }
+
+        <T> ActionListener<T> preserve(ActionListener<T> listener) {
+            return new ActionListener<>() {
+                @Override
+                public void onResponse(T value) {
+                    run(() -> listener.onResponse(value));
+                }
+
+                @Override
+                public void onFailure(Exception e) {
+                    run(() -> listener.onFailure(e));
+                }
+            };
+        }
+    }
+
     /** Runs {@code body} with {@code hooks} bound for cancel-hook registration. */
-    public static <T, E extends Exception> T callWithCancelHooks(List<Releasable> hooks, CheckedSupplier<T, E> body) throws E {
+    public static <T, E extends Exception> T callWithCancelHooks(@Nullable List<Releasable> hooks, CheckedSupplier<T, E> body) throws E {
         List<Releasable> previous = CANCEL_HOOKS.get();
-        CANCEL_HOOKS.set(hooks);
+        if (hooks == null) {
+            CANCEL_HOOKS.remove();
+        } else {
+            CANCEL_HOOKS.set(hooks);
+        }
         try {
             return body.get();
         } finally {

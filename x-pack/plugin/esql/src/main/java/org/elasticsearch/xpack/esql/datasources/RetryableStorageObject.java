@@ -9,6 +9,7 @@ package org.elasticsearch.xpack.esql.datasources;
 
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.support.ContextPreservingActionListener;
+import org.elasticsearch.action.support.SubscribableListener;
 import org.elasticsearch.common.util.concurrent.ThreadContext;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Releasable;
@@ -408,8 +409,13 @@ class RetryableStorageObject implements StorageObject, ResumeBypassingStorageObj
         AtomicBoolean cancelled = new AtomicBoolean();
         AtomicReference<InflightSlot> inflight = new AtomicReference<>(InflightSlot.NONE);
         Supplier<ThreadContext.StoredContext> issuingContext = threadContext == null ? null : threadContext.newRestorableContext(false);
+        var speculation = StorageRetryCancellation.currentSpeculation();
+        SubscribableListener<Void> done = speculation == null ? null : new SubscribableListener<>();
+        ActionListener<DirectReadBuffer> scoped = speculation == null
+            ? listener
+            : speculation.preserve(ActionListener.runBefore(listener, () -> done.onResponse(null)));
         OnceListener callerListener = new OnceListener(
-            issuingContext == null ? listener : new ContextPreservingActionListener<>(issuingContext, listener)
+            issuingContext == null ? scoped : new ContextPreservingActionListener<>(issuingContext, scoped)
         );
         readBytesAsyncWithRetry(
             position,
@@ -425,10 +431,15 @@ class RetryableStorageObject implements StorageObject, ResumeBypassingStorageObj
             cancelled,
             issuingContext
         );
-        return () -> {
-            cancelled.set(true);
-            inflight.get().handle().close();
+        Releasable cancel = () -> {
+            if (cancelled.compareAndSet(false, true)) {
+                inflight.get().handle().close();
+            }
         };
+        if (done != null && done.isDone() == false) {
+            done.addListener(ActionListener.releasing(StorageRetryCancellation.registerCancel(cancel)));
+        }
+        return cancel;
     }
 
     /**
@@ -469,7 +480,7 @@ class RetryableStorageObject implements StorageObject, ResumeBypassingStorageObj
         AtomicBoolean cancelled,
         @Nullable Supplier<ThreadContext.StoredContext> issuingContext
     ) {
-        if (cancelled.get()) {
+        if (cancelled.get() || (StorageRetryCancellation.isSpeculativeRead() && StorageRetryCancellation.isCancelled())) {
             listener.onFailure(new TaskCancelledException(StorageRetryCancellation.CANCELLED_MESSAGE));
             return;
         }
@@ -510,6 +521,7 @@ class RetryableStorageObject implements StorageObject, ResumeBypassingStorageObj
         AtomicBoolean cancelled,
         @Nullable Supplier<ThreadContext.StoredContext> issuingContext
     ) {
+        var speculation = StorageRetryCancellation.currentSpeculation();
         ActionListener<DirectReadBuffer> retryingListener = new ActionListener<>() {
             @Override
             public void onResponse(DirectReadBuffer result) {
@@ -525,7 +537,7 @@ class RetryableStorageObject implements StorageObject, ResumeBypassingStorageObj
 
             @Override
             public void onFailure(Exception e) {
-                if (cancelled.get()) {
+                if (cancelled.get() || (speculation != null && speculation.cancelled())) {
                     listener.onFailure(e);
                     return;
                 }
@@ -573,27 +585,24 @@ class RetryableStorageObject implements StorageObject, ResumeBypassingStorageObj
                 // graceful query drain is ever added — a stranded listener would then stall shutdown.
                 // Fresh storage attempt: reset the admission deadline so this hop gets a full permit wait.
                 try {
-                    retryScheduler.schedule(
-                        () -> runUnder(
-                            issuingContext,
-                            () -> readBytesAsyncWithRetry(
-                                position,
-                                length,
-                                factory,
-                                executor,
-                                listener,
-                                attempt + 1,
-                                startNanos,
-                                accumulatedBackoffMillis + decision.delayMillis(),
-                                0L,
-                                inflight,
-                                cancelled,
-                                issuingContext
-                            )
-                        ),
-                        decision.delayMillis(),
-                        executor
+                    Runnable retry = () -> runUnder(
+                        issuingContext,
+                        () -> readBytesAsyncWithRetry(
+                            position,
+                            length,
+                            factory,
+                            executor,
+                            listener,
+                            attempt + 1,
+                            startNanos,
+                            accumulatedBackoffMillis + decision.delayMillis(),
+                            0L,
+                            inflight,
+                            cancelled,
+                            issuingContext
+                        )
                     );
+                    retryScheduler.schedule(speculation == null ? retry : () -> speculation.run(retry), decision.delayMillis(), executor);
                 } catch (Exception rejected) {
                     if (listener.isTerminal()) {
                         throw rejected;

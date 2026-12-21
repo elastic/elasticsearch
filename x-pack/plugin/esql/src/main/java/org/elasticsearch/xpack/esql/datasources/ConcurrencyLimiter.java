@@ -116,6 +116,26 @@ class ConcurrencyLimiter implements AdmissionGate {
      * preserved as the cause ({@link EsRejectedExecutionException} has no cause constructor).
      */
     void acquireChecked() {
+        var speculation = StorageRetryCancellation.currentSpeculation();
+        if (speculation != null) {
+            if (speculation.cancelled()) {
+                throw cancelled();
+            }
+            if (semaphore != null) {
+                asyncLock.lock();
+                try {
+                    if (asyncWaiters.isEmpty() == false || semaphore.tryAcquire(0, TimeUnit.NANOSECONDS) == false) {
+                        throw speculation.admissionMiss();
+                    }
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw cancelled();
+                } finally {
+                    asyncLock.unlock();
+                }
+            }
+            return;
+        }
         try {
             acquire();
         } catch (TimeoutException e) {
@@ -230,6 +250,13 @@ class ConcurrencyLimiter implements AdmissionGate {
         }
     }
 
+    /** A speculative read must fall back to ordinary admission instead of joining the wait queue. */
+    static final class SpeculativeAdmissionException extends RuntimeException {
+        SpeculativeAdmissionException() {
+            super("No concurrency permit available for a speculative read");
+        }
+    }
+
     void release() {
         if (semaphore == null) {
             return;
@@ -279,6 +306,7 @@ class ConcurrencyLimiter implements AdmissionGate {
         }
         List<Runnable> completions = List.of();
         Exception failNow = null;
+        var speculation = StorageRetryCancellation.currentSpeculation();
         asyncLock.lock();
         try {
             if (cancel.getAsBoolean()) {
@@ -287,6 +315,8 @@ class ConcurrencyLimiter implements AdmissionGate {
                 AsyncWaiter waiter = new AsyncWaiter(listener, cancel);
                 waiter.completeGrant();
                 completions = takePendingCompletions();
+            } else if (speculation != null) {
+                failNow = speculation.admissionMiss();
             } else {
                 AsyncWaiter waiter = new AsyncWaiter(listener, cancel);
                 waiter.tracked = tracker.waitStarted(name(), Thread.currentThread().getName());

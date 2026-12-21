@@ -368,6 +368,15 @@ public class ExternalSourceResolver {
             out.addAll(notices);
             return overflowed;
         }
+
+        void publishTo(NoticeBuffer target) {
+            List<String> all = new ArrayList<>();
+            boolean overflow = drainTo(all);
+            synchronized (target) {
+                target.addAll(all);
+                target.overflowed |= overflow;
+            }
+        }
     }
 
     /**
@@ -1682,6 +1691,7 @@ public class ExternalSourceResolver {
             listener.onFailure(e);
             return;
         }
+        AtomicReference<AnchorSpeculation> speculation = new AtomicReference<>();
         try {
             // Strict declaration is the whole schema for every file, so inference is skipped — listing plus,
             // for columnar formats, one anchor footer read. The non-strict overlay is applied by the caller.
@@ -1717,7 +1727,6 @@ public class ExternalSourceResolver {
             }
             // A FIRST_FILE_WINS sample is bounded, so it lists in provider order (a bound implies the default file order):
             // its first kept file is the anchor unless the listing reorders, so its read can start while the listing runs.
-            AtomicReference<AnchorSpeculation> speculation = new AtomicReference<>();
             StorageProvider listingProvider = schemaResolution == FormatReader.SchemaResolution.FIRST_FILE_WINS && extents.boundsFileSet()
                 ? GlobExpander.observeFirstKept(
                     provider,
@@ -1753,8 +1762,7 @@ public class ExternalSourceResolver {
                         // The 760-per-file credit is already on the reservation. Further schema bytes charge only the overflow.
                         schemaInterner.setAllowance(listing.fileCount() * SCHEMA_MAP_BYTES_PER_FILE);
                         if (listing.fileCount() == 0) {
-                            listener.onFailure(noFilesMatched(path, listing, fileConfig));
-                            return;
+                            throw noFilesMatched(path, listing, fileConfig);
                         }
                         if (datasetFormat != null) {
                             FormatNameResolver.rejectConflictingListedFormats(
@@ -1814,32 +1822,45 @@ public class ExternalSourceResolver {
                                 fileConfig,
                                 cacheable,
                                 declaredMapping,
+                                null,
                                 l
                             ),
                             anchorListener
                         );
                     } catch (Exception e) {
-                        listener.onFailure(e);
+                        abandonAnchor(speculation.get(), () -> listener.onFailure(e));
                     }
                 }, e -> {
                     StorageProviderCache.closeLease(provider);
-                    listener.onFailure(e);
+                    abandonAnchor(speculation.get(), () -> listener.onFailure(e));
                 })
             );
         } catch (Exception e) {
             StorageProviderCache.closeLease(provider);
-            listener.onFailure(e);
+            abandonAnchor(speculation.get(), () -> listener.onFailure(e));
         }
     }
 
-    /** An anchor read started on the listing's first kept file, before the listing completed. */
-    record AnchorSpeculation(StoragePath path, ListingHint hint, SubscribableListener<ExternalSourceMetadata> result) {}
+    /** Stages the earliest candidate's notices and schema publication until the listing adopts the read. */
+    static final class AnchorSpeculation {
+        final StoragePath path;
+        final ListingHint hint;
+        final StorageRetryCancellation.Speculation io;
+        final SubscribableListener<ExternalSourceMetadata> result = new SubscribableListener<>();
+        final NoticeBuffer warnings = new NoticeBuffer();
+        Runnable publishWarnings = () -> {};
+        Runnable publishSchema = () -> {};
+
+        AnchorSpeculation(StoragePath path, ListingHint hint, BooleanSupplier isCancelled) {
+            this.path = path;
+            this.hint = hint;
+            this.io = new StorageRetryCancellation.Speculation(isCancelled);
+        }
+    }
 
     /**
-     * Starts the anchor read for {@code entry} from the listing thread. Only the call's setup runs here: the read itself
-     * is async ({@link FormatReader#metadataAsync}), exactly as when the continuation starts it. While the listing is
-     * open the read competes with it for the scheme's storage permits; under a saturated limit it waits for one, as any
-     * other read of this query would.
+     * Starts an async anchor read from the listing thread, without waiting for a storage permit.
+     * The read has its own cancellation signal and cannot publish schema or notices until adopted.
      */
     private AnchorSpeculation speculateAnchor(
         StorageEntry entry,
@@ -1849,22 +1870,34 @@ public class ExternalSourceResolver {
         boolean cacheable,
         @Nullable DatasetMapping declaredMapping
     ) {
-        ListingHint hint = new ListingHint(entry.length(), entry.lastModified().toEpochMilli(), 1, entry.version());
-        return new AnchorSpeculation(
+        AnchorSpeculation speculation = new AnchorSpeculation(
             entry.path(),
-            hint,
-            SubscribableListener.newForked(
-                l -> resolveAnchorAsync(entry.path(), hint, storageIdentity, secretIdentity, config, cacheable, declaredMapping, l)
+            new ListingHint(entry.length(), entry.lastModified().toEpochMilli(), 1, entry.version()),
+            this::isCancelled
+        );
+        speculation.publishWarnings = () -> speculation.warnings.publishTo(pendingMetadataWarnings);
+        speculation.io.run(
+            () -> ActionListener.run(
+                speculation.result,
+                l -> resolveAnchorAsync(
+                    speculation.path,
+                    speculation.hint,
+                    storageIdentity,
+                    secretIdentity,
+                    config,
+                    cacheable,
+                    declaredMapping,
+                    speculation,
+                    l
+                )
             )
         );
+        return speculation;
     }
 
     /**
-     * Completes {@code listener} with the anchor read. A speculation on the same path and file version is the very call
-     * {@code resolve} would make, so its result, or its failure, is the anchor's. One on another file (the listing
-     * reordered, or an evicted cached listing was re-listed unbounded) is waited out before {@code resolve} runs, so
-     * nothing it does outlives the resolve; its notices are still delivered with this resolve. That costs latency, and
-     * possibly a notice about the guessed file, only on this rare path.
+     * Only a matching, admitted read can publish. A wrong guess or exhausted local capacity falls back to
+     * ordinary admission after the listing and discarded read have both finished.
      */
     static void adoptOrResolveAnchor(
         @Nullable AnchorSpeculation speculation,
@@ -1875,10 +1908,35 @@ public class ExternalSourceResolver {
     ) {
         if (speculation == null) {
             ActionListener.run(listener, resolve);
-        } else if (speculation.path().equals(anchorPath) && speculation.hint().equals(anchorHint)) {
-            speculation.result().addListener(listener);
+        } else if (speculation.path.equals(anchorPath) && speculation.hint.equals(anchorHint)) {
+            speculation.result.addListener(ActionListener.wrap(metadata -> speculation.io.finish(() -> ActionListener.run(listener, l -> {
+                speculation.publishSchema.run();
+                speculation.publishWarnings.run();
+                l.onResponse(metadata);
+            })), e -> speculation.io.finish(() -> {
+                if (anchorAdmissionMiss(speculation, e)) {
+                    ActionListener.run(listener, resolve);
+                } else {
+                    speculation.publishWarnings.run();
+                    listener.onFailure(e);
+                }
+            })));
         } else {
-            speculation.result().addListener(ActionListener.running(() -> ActionListener.run(listener, resolve)));
+            abandonAnchor(speculation, () -> ActionListener.run(listener, resolve));
+        }
+    }
+
+    private static boolean anchorAdmissionMiss(AnchorSpeculation speculation, Exception e) {
+        // Some format libraries translate their I/O errors without preserving the cause.
+        return speculation.io.missedAdmission() || ExternalException.hasCondition(e, ExternalException.Condition.LOCAL_CAPACITY);
+    }
+
+    private static void abandonAnchor(@Nullable AnchorSpeculation speculation, Runnable next) {
+        if (speculation == null) {
+            next.run();
+        } else {
+            speculation.io.abandon();
+            speculation.result.addListener(ActionListener.running(() -> speculation.io.finish(next)));
         }
     }
 
@@ -1897,6 +1955,7 @@ public class ExternalSourceResolver {
         Map<String, Object> fileConfig,
         boolean cacheable,
         @Nullable DatasetMapping declaredMapping,
+        @Nullable AnchorSpeculation speculation,
         ActionListener<ExternalSourceMetadata> listener
     ) {
         if (cacheable) {
@@ -1913,6 +1972,8 @@ public class ExternalSourceResolver {
                 // statistics by yet. Its own schema record is the right answer for it either way: the file it
                 // describes and the file the query will read at that schema are the same file.
                 null,
+                null,
+                speculation,
                 listener.map(meta -> (ExternalSourceMetadata) meta)
             );
         } else {
@@ -1920,6 +1981,7 @@ public class ExternalSourceResolver {
                 anchorPath.toString(),
                 anchorHint,
                 fileConfig,
+                speculation,
                 listener.map(meta -> wrapAsExternalSourceMetadata(meta, fileConfig, declaredReadSpecOf(declaredMapping)))
             );
         }
@@ -4017,6 +4079,32 @@ public class ExternalSourceResolver {
         @Nullable Map<String, Integer> sharedSampleSizeByFormat,
         ActionListener<SourceMetadata> listener
     ) {
+        cachedResolveSingleSourceAsync(
+            filePath,
+            hint,
+            storageIdentity,
+            secretIdentity,
+            config,
+            admission,
+            boundReadConfig,
+            sharedSampleSizeByFormat,
+            null,
+            listener
+        );
+    }
+
+    private void cachedResolveSingleSourceAsync(
+        StoragePath filePath,
+        ListingHint hint,
+        String storageIdentity,
+        String secretIdentity,
+        Map<String, Object> config,
+        @Nullable SchemaFanOutAdmission admission,
+        @Nullable String boundReadConfig,
+        @Nullable Map<String, Integer> sharedSampleSizeByFormat,
+        @Nullable AnchorSpeculation speculation,
+        ActionListener<SourceMetadata> listener
+    ) {
         ListingHint readHint = hint;
         int sharedSampleSize = 0;
         if (hint.schemaSampleShare() > 1) {
@@ -4058,15 +4146,17 @@ public class ExternalSourceResolver {
                 String measuredUnder = schemaRecordAnswersTheRead(cached, boundReadConfig) ? readConfigStampOf(cached) : boundReadConfig;
                 statistics = cachedStatistics(schemaKey, cached, measuredUnder);
             }
-            pendingMetadataWarnings.addAll(cached.warnings());
+            metadataNotices(speculation).addAll(cached.warnings());
             // Served with no statistics when nothing has been harvested under that read yet: a correct schema
             // answer, and the aggregate above it re-scans rather than folding numbers nobody measured.
             listener.onResponse(buildMetadataFromCache(cached, cached.schema(), config, statistics, null));
             return;
         }
-        resolveSingleSourceAsync(filePath.toString(), readHint, config, listener.map(meta -> {
+        resolveSingleSourceAsync(filePath.toString(), readHint, config, speculation, listener.map(meta -> {
             SchemaCacheEntry entry = stampInferredReadConfig(SchemaCacheEntry.from(meta));
-            if (admission == null || admission.tryAdmit(entry)) {
+            if (speculation != null) {
+                speculation.publishSchema = () -> cacheService.putSchema(schemaKey, entry);
+            } else if (admission == null || admission.tryAdmit(entry)) {
                 cacheService.putSchema(schemaKey, entry);
             }
             return buildMetadataFromCache(entry, entry.schema(), config, meta.statistics().orElse(null));
@@ -5093,6 +5183,20 @@ public class ExternalSourceResolver {
         Map<String, Object> config,
         ActionListener<SourceMetadata> listener
     ) {
+        resolveSingleSourceAsync(path, hint, config, null, listener);
+    }
+
+    private NoticeBuffer metadataNotices(@Nullable AnchorSpeculation speculation) {
+        return speculation == null ? pendingMetadataWarnings : speculation.warnings;
+    }
+
+    private void resolveSingleSourceAsync(
+        String path,
+        @Nullable ListingHint hint,
+        Map<String, Object> config,
+        @Nullable AnchorSpeculation speculation,
+        ActionListener<SourceMetadata> listener
+    ) {
         try {
             StoragePath parsed = StoragePath.of(path);
             DataSourceCapabilities capabilities = dataSourceModule.capabilities();
@@ -5122,8 +5226,8 @@ public class ExternalSourceResolver {
         }
         // Buffer the metadata's notices here, where every fresh async resolve passes, so a non-cacheable source (or a
         // node with the cache disabled) delivers them exactly like a cacheable one.
-        resolveWithFactory(path, hint, config, candidates, 0, null, listener.map(meta -> {
-            pendingMetadataWarnings.addAll(meta.warnings());
+        resolveWithFactory(path, hint, config, candidates, 0, null, speculation, listener.map(meta -> {
+            metadataNotices(speculation).addAll(meta.warnings());
             return meta;
         }));
     }
@@ -5141,8 +5245,13 @@ public class ExternalSourceResolver {
         List<ExternalSourceFactory> candidates,
         int index,
         @Nullable Exception lastFailure,
+        @Nullable AnchorSpeculation speculation,
         ActionListener<SourceMetadata> listener
     ) {
+        if (speculation != null && speculation.io.cancelled()) {
+            listener.onFailure(new TaskCancelledException(StorageRetryCancellation.CANCELLED_MESSAGE));
+            return;
+        }
         if (index >= candidates.size()) {
             if (lastFailure != null) {
                 listener.onFailure(lastFactoryFailure(path, lastFailure));
@@ -5153,19 +5262,24 @@ public class ExternalSourceResolver {
         }
         ExternalSourceFactory factory = candidates.get(index);
         ActionListener<SourceMetadata> next = ActionListener.wrap(listener::onResponse, e -> {
+            if (speculation != null && anchorAdmissionMiss(speculation, e)) {
+                listener.onFailure(e);
+                return;
+            }
             LOGGER.debug("Factory [{}] claimed path [{}] but failed: {}", factory.type(), path, e.getMessage());
-            resolveWithFactory(path, hint, config, candidates, index + 1, e, listener);
+            resolveWithFactory(path, hint, config, candidates, index + 1, e, speculation, listener);
         });
         try {
             // The metered listener starts a planning CPU measurement on whichever thread completes the read (SDK, Netty, or
             // executor), so the continuation is counted and the wait before it is not.
+            ActionListener<SourceMetadata> metered = planningCpu.meteredCpu(next);
             factory.resolveMetadataAsync(
                 path,
                 hint,
                 config,
-                metadataReadExecutor,
-                pendingMetadataWarnings::add,
-                planningCpu.meteredCpu(next)
+                speculation == null ? metadataReadExecutor : ExternalIoExecutors.preserving(metadataReadExecutor, speculation.io::run),
+                metadataNotices(speculation)::add,
+                speculation == null ? metered : speculation.io.preserve(metered)
             );
         } catch (Exception e) {
             // A factory that throws synchronously from dispatch (before invoking the listener) must not abort the

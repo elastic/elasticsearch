@@ -161,10 +161,8 @@ public class TransportResolveIndexActionTests extends ESTestCase {
 
     public void testModeFilterSkipsRemoteWithoutModeFilterSupport() throws Exception {
         TransportVersion modeFilterVersion = TransportVersion.fromName("resolve_index_mode_filter");
-        TransportVersion oldRemoteVersion = randomValueOtherThanMany(
-            version -> version.supports(modeFilterVersion),
-            TransportVersionUtils::randomCompatibleVersion
-        );
+        TransportVersion oldRemoteVersion = TransportVersion.minimumCompatible();
+        assumeFalse("every compatible version supports the mode filter", oldRemoteVersion.supports(modeFilterVersion));
         List<DiscoveryNode> knownNodes = new CopyOnWriteArrayList<>();
         ClusterService clusterService = createClusterService(threadPool);
         try (

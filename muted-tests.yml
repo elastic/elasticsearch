@@ -610,3 +610,8 @@ tests:
   - :x-pack:plugin:esql:internalClusterTest
   method: test {csv-spec:exemplars.dimensionFilterOnUnmappedField}
   issue: https://github.com/elastic/elasticsearch/issues/171242
+- class: org.elasticsearch.xpack.esql.CsvFillNullIT
+  tasks:
+  - :x-pack:plugin:esql:internalClusterTest
+  method: test {csv-spec:exemplars.exemplarsWithoutExemplarDataStream}
+  issue: https://github.com/elastic/elasticsearch/issues/171265

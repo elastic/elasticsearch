@@ -56,32 +56,6 @@ abstract class AbstractFixed64Column extends EscfColumn {
     /** The value stored in {@code raw}, the raw 8-byte slot of a row, narrowed to a float. */
     abstract float toFloat(long raw);
 
-    /**
-     * Narrows the values of rows {@code [from, from + dst.length)} to floats into {@code dst}, reading the slots chunk by chunk
-     * rather than one random access per row.
-     */
-    final void readFloats(int from, float[] dst) {
-        int i = 0;
-        try {
-            BytesRefIterator chunks = data.slice(from * 8, dst.length * 8).iterator();
-            BytesRef chunk;
-            while ((chunk = chunks.next()) != null) {
-                // every chunk holds whole slots (see assertDataValid), and so does a slice starting on a slot
-                if ((chunk.length & 7) != 0) {
-                    throw new IllegalStateException("float column chunk length " + chunk.length + " is not a multiple of 8");
-                }
-                for (int off = chunk.offset, end = chunk.offset + chunk.length; off < end; off += 8) {
-                    dst[i++] = toFloat(ByteUtils.readLongLE(chunk.bytes, off));
-                }
-            }
-        } catch (IOException e) {
-            throw new UncheckedIOException(e);
-        }
-        if (i != dst.length) {
-            throw new IllegalStateException("read [" + i + "] floats but expected [" + dst.length + "]");
-        }
-    }
-
     /** The raw little-endian 8-byte slot for document {@code d}. */
     final long rawLong(int row) {
         return data.getLongLE(row * 8);
@@ -113,6 +87,15 @@ abstract class AbstractFixed64Column extends EscfColumn {
         /** The raw little-endian 8-byte slot of the current row. */
         final long rawLong() {
             return data.getLongLE(current() * 8);
+        }
+
+        /** Reads the values of the {@code dst.length} rows from the current one on, narrowed to floats, staying on the current row. */
+        final void readFloats(float[] dst) {
+            final AbstractFixed64Column column = (AbstractFixed64Column) this.column;
+            final int from = current();
+            for (int i = 0; i < dst.length; i++) {
+                dst[i] = column.toFloat(data.getLongLE((from + i) * Long.BYTES));
+            }
         }
 
         @Override

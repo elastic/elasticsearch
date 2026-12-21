@@ -9204,6 +9204,158 @@ public class ExternalSourceResolverTests extends ESTestCase {
         }
     }
 
+    /**
+     * Pinned ceiling for {@link #testWideSchemaFanOutAdmissionAtScale}. Today a LONG column weighs ~586 B: 5 harvested stat
+     * entries x ~100 B ({@code HeapEstimates} map entry), ~80 B of {@code DatasetField} (shell + name), a 4 B list slot and
+     * ~2 B of amortized entry overhead. Without compressed oops the shell and slot grow by ~20 B, so 640 holds on every
+     * JVM layout while one more ~100 B stat entry per column trips it.
+     */
+    private static final long WIDE_ENTRY_BYTES_PER_COLUMN = 640;
+
+    /**
+     * A wide schema (200 columns, each with a full Parquet-shaped harvest) over 1000 files: the scale at which per-column
+     * metadata decides whether a fan-out is cached at all. The per-column ceiling is pinned rather than derived, so heavier
+     * weighing or serialization of the harvested stats fails here instead of silently tipping real listings over the
+     * schema budget. The admission boundary is derived from the measured weight and checked against the reported budget.
+     */
+    public void testWideSchemaFanOutAdmissionAtScale() throws Exception {
+        int columns = 200;
+        int files = 1000;
+        WideFanOut probe = wideFanOut(columns, files, 1L << 30, true);
+        assertEquals("the probe must retain every file's entry", files, probe.count());
+        assertEquals("every entry must weigh the same as the anchor that sizes admission", 0L, probe.weightBytes() % files);
+        assertEquals("a warm re-resolve must read no file", 0L, probe.warmReads());
+        long entryBytes = probe.weightBytes() / files;
+        long bareBytes = SchemaCacheEntry.from(new SimpleSourceMetadata(wideSchema(columns), "parquet", PREFIX + "part-0000.parquet"))
+            .estimatedBytes();
+        assertThat(
+            "the harvest must reach the entry: at least one stat per column weighed",
+            entryBytes - bareBytes,
+            greaterThan(columns * 100L)
+        );
+        assertThat(
+            "per-column schema-cache weight grew; raise this ceiling only deliberately",
+            entryBytes / columns,
+            lessThanOrEqualTo(WIDE_ENTRY_BYTES_PER_COLUMN)
+        );
+
+        // The schema slice is a fifth of esql.external.cache.size; the budget assertions keep that share honest.
+        WideFanOut refused = wideFanOut(columns, files, (files * entryBytes - 1) * 5, false);
+        assertEquals(files * entryBytes - 1, refused.budgetBytes());
+        assertEquals("one byte under the boundary the fan-out is refused", 1L, refused.refused());
+        assertEquals(0L, refused.count());
+        WideFanOut admitted = wideFanOut(columns, files, files * entryBytes * 5, false);
+        assertEquals(files * entryBytes, admitted.budgetBytes());
+        assertEquals("exactly at the boundary the fan-out is admitted", 0L, admitted.refused());
+        assertEquals(files, admitted.count());
+    }
+
+    private static List<DatasetField> wideSchema(int columns) {
+        return IntStream.range(0, columns).mapToObj(c -> attr(String.format(Locale.ROOT, "c%03d", c), DataType.LONG)).toList();
+    }
+
+    /** {@link #wideFanOut} outcome; cache figures are taken after the cold pass, {@code warmReads} is -1 when not run. */
+    private record WideFanOut(long warmReads, long count, long weightBytes, long refused, long budgetBytes) {}
+
+    /**
+     * Cold (and optionally warm) union_by_name resolve of {@code files} zero-padded, equal-sized Parquet-stub files
+     * sharing one {@code columns}-wide schema, every column carrying the same full harvest.
+     */
+    private WideFanOut wideFanOut(int columns, int files, long cacheBytes, boolean warm) throws Exception {
+        List<DatasetField> schema = wideSchema(columns);
+        SourceStatistics.ColumnStatistics column = new SourceStatistics.ColumnStatistics() {
+            @Override
+            public OptionalLong nullCount() {
+                return OptionalLong.of(0);
+            }
+
+            @Override
+            public OptionalLong valueCount() {
+                return OptionalLong.of(100);
+            }
+
+            @Override
+            public OptionalLong distinctCount() {
+                return OptionalLong.of(10);
+            }
+
+            @Override
+            public Optional<Object> minValue() {
+                return Optional.of(1L);
+            }
+
+            @Override
+            public Optional<Object> maxValue() {
+                return Optional.of(9L);
+            }
+
+            @Override
+            public OptionalLong sizeInBytes() {
+                return OptionalLong.of(800);
+            }
+        };
+        Map<String, SourceStatistics.ColumnStatistics> harvest = new HashMap<>();
+        schema.forEach(field -> harvest.put(field.name(), column));
+        Map<String, List<DatasetField>> schemas = new HashMap<>();
+        Map<String, Long> rowCounts = new HashMap<>();
+        List<StorageEntry> listing = new ArrayList<>();
+        for (int f = 0; f < files; f++) {
+            String path = String.format(Locale.ROOT, "%spart-%04d.parquet", PREFIX, f);
+            schemas.put(path, schema);
+            rowCounts.put(path, 100L);
+            listing.add(entry(path, 100));
+        }
+        AtomicInteger reads = new AtomicInteger();
+        StubFormatReaderWithStats reader = new StubFormatReaderWithStats(schemas, rowCounts, reads) {
+            @Override
+            Optional<Map<String, SourceStatistics.ColumnStatistics>> columnsFor(String path) {
+                return Optional.of(harvest);
+            }
+        };
+        Settings settings = Settings.builder()
+            .put("esql.external.cache.size", cacheBytes + "b")
+            .put("esql.external.cache.enabled", true)
+            .put("esql.external.cache.listing.ttl", "30s")
+            .build();
+        try (ExternalSourceCacheService cacheService = new ExternalSourceCacheService(settings)) {
+            ExternalSourceResolver resolver = createResolverWithReader(
+                new StubStorageProvider(Map.of(PREFIX, listing), schemas),
+                reader,
+                cacheService
+            );
+            Map<String, Object> config = configFor(FormatReader.SchemaResolution.UNION_BY_NAME);
+            resolveWide(resolver, config);
+            Map<String, Object> stats = cacheService.usageStats();
+            long warmReads = -1;
+            if (warm) {
+                reads.set(0);
+                Map<String, Object> warmStats = resolveWide(resolver, config).metadata().sourceMetadata();
+                for (DatasetField field : schema) {
+                    String name = field.name();
+                    assertEquals(name + " warm minimum", 1L, warmStats.get(SourceStatisticsSerializer.columnMinKey(name)));
+                    assertEquals(name + " warm maximum", 9L, warmStats.get(SourceStatisticsSerializer.columnMaxKey(name)));
+                }
+                warmReads = reads.get();
+            }
+            return new WideFanOut(
+                warmReads,
+                ((Number) stats.get("schema_cache.count")).longValue(),
+                ((Number) stats.get("schema_cache.weight_bytes")).longValue(),
+                ((Number) stats.get("schema_fan_out.refused")).longValue(),
+                ((Number) stats.get("schema_budget_bytes")).longValue()
+            );
+        }
+    }
+
+    private ExternalSourceResolution.ResolvedSource resolveWide(ExternalSourceResolver resolver, Map<String, Object> config)
+        throws Exception {
+        PlainActionFuture<ExternalSourceResolution> future = new PlainActionFuture<>();
+        resolvePaths(resolver, List.of(GLOB), Map.of(GLOB, new HashMap<>(config)), future);
+        ExternalSourceResolution.ResolvedSource source = soleResolvedSource(future.actionGet(), GLOB);
+        assertNotNull(source);
+        return source;
+    }
+
     private static SourceStatistics.ColumnStatistics longColumn(long min, long max) {
         return new SourceStatistics.ColumnStatistics() {
             @Override

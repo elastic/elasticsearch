@@ -125,7 +125,9 @@ public class MlDailyMaintenanceService implements Releasable {
     private final boolean isNlpEnabled;
     private final boolean isIlmEnabled;
 
-    private volatile Scheduler.Cancellable cancellable;
+    // A task can already be running when stop() cancels its scheduled future.
+    private volatile long scheduleGeneration;
+    private Scheduler.Cancellable cancellable;
     private volatile float deleteExpiredDataRequestsPerSecond;
     private volatile ByteSizeValue rolloverMaxSize;
     private volatile TimeValue idleJobAutoCloseTimeout;
@@ -228,18 +230,22 @@ public class MlDailyMaintenanceService implements Releasable {
     }
 
     public synchronized void start() {
-        logger.debug("Starting ML daily maintenance service");
-        scheduleNext();
+        if (cancellable == null) {
+            logger.debug("Starting ML daily maintenance service");
+            scheduleNext(scheduleGeneration);
+        }
     }
 
     public synchronized void stop() {
         logger.debug("Stopping ML daily maintenance service");
-        if (cancellable != null && cancellable.isCancelled() == false) {
+        scheduleGeneration++;
+        if (cancellable != null) {
             cancellable.cancel();
+            cancellable = null;
         }
     }
 
-    boolean isStarted() {
+    synchronized boolean isStarted() {
         return cancellable != null;
     }
 
@@ -248,9 +254,12 @@ public class MlDailyMaintenanceService implements Releasable {
         stop();
     }
 
-    private synchronized void scheduleNext() {
+    private synchronized void scheduleNext(long generation) {
+        if (generation != scheduleGeneration) {
+            return;
+        }
         try {
-            cancellable = threadPool.schedule(this::triggerTasks, schedulerProvider.get(), threadPool.generic());
+            cancellable = threadPool.schedule(() -> triggerTasks(generation), schedulerProvider.get(), threadPool.generic());
         } catch (EsRejectedExecutionException e) {
             if (e.isExecutorShutdown()) {
                 logger.debug("failed to schedule next maintenance task; shutting down", e);
@@ -260,7 +269,10 @@ public class MlDailyMaintenanceService implements Releasable {
         }
     }
 
-    private void triggerTasks() {
+    private void triggerTasks(long generation) {
+        if (generation != scheduleGeneration) {
+            return;
+        }
         try {
             if (MlMetadata.getMlMetadata(clusterService.state()).isUpgradeMode()) {
                 logger.warn("skipping scheduled [ML] maintenance tasks because upgrade mode is enabled");
@@ -283,7 +295,7 @@ public class MlDailyMaintenanceService implements Releasable {
             }
             auditUnassignedMlTasks();
         } finally {
-            scheduleNext();
+            scheduleNext(generation);
         }
     }
 

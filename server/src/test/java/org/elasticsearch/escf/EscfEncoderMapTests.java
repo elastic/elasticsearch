@@ -649,9 +649,9 @@ public class EscfEncoderMapTests extends ESTestCase {
     }
 
     /**
-     * A number with a fraction is the double nearest to it. On its own, and as the element of an array of a field, it
-     * also keeps how it was spelled, so that the source of the document reads back with the digits that were sent. As the
-     * element of an array in an array it does not yet, nor in an object in an array.
+     * A number with a fraction is the double nearest to it. It also keeps how it was spelled, so that the source of the
+     * document reads back with the digits that were sent: on its own, as the element of an array of a field, as the element
+     * of an array in an array, and in an object in an array.
      */
     public void testBigDecimal() throws IOException {
         assertSameAsSerialized(Map.of("bd", new BigDecimal("3.141592653589793238")));
@@ -663,9 +663,9 @@ public class EscfEncoderMapTests extends ESTestCase {
         assertEquals("""
             {"l":[3.141592653589793238]}""", rendered(Map.of("l", List.of(new BigDecimal("3.141592653589793238")))));
         assertEquals("""
-            {"l":[[3.141592653589793]]}""", rendered(Map.of("l", List.of(List.of(new BigDecimal("3.141592653589793238"))))));
+            {"l":[[3.141592653589793238]]}""", rendered(Map.of("l", List.of(List.of(new BigDecimal("3.141592653589793238"))))));
         assertEquals("""
-            {"l":[{"bd":3.141592653589793}]}""", rendered(Map.of("l", List.of(Map.of("bd", new BigDecimal("3.141592653589793238"))))));
+            {"l":[{"bd":3.141592653589793238}]}""", rendered(Map.of("l", List.of(Map.of("bd", new BigDecimal("3.141592653589793238"))))));
     }
 
     /** As {@link #testBigDecimal}, for the spellings that a {@code BigDecimal} renders, on its own and in arrays. */

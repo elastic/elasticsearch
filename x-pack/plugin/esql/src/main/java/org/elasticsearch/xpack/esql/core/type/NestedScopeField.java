@@ -399,7 +399,8 @@ public final class NestedScopeField extends EsField {
                         )
                     );
                 } else {
-                    EsField unsupported = new UnsupportedEsField(fullName.substring(fullName.lastIndexOf('.') + 1), List.of("nested"));
+                    List<String> types = mapping.caps.stream().map(IndexFieldCapabilities::type).distinct().sorted().toList();
+                    EsField unsupported = new UnsupportedEsField(fullName.substring(fullName.lastIndexOf('.') + 1), types);
                     resolved.add(new ResolvedField(fullName, DataType.UNSUPPORTED, Kind.VALUE, mapping.firstPath, conflict, unsupported));
                 }
                 continue;

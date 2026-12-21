@@ -76,6 +76,7 @@ import org.elasticsearch.index.translog.Translog;
 import org.elasticsearch.index.translog.TranslogStats;
 import org.elasticsearch.indices.IndicesService;
 import org.elasticsearch.indices.breaker.CircuitBreakerService;
+import org.elasticsearch.indices.recovery.RecoverySettings;
 import org.elasticsearch.indices.recovery.RecoveryState;
 import org.elasticsearch.plugins.ClusterPlugin;
 import org.elasticsearch.plugins.Plugin;
@@ -942,7 +943,8 @@ public class IndexShardIT extends ESSingleNodeTestCase {
                 true,
                 randomBoolean(),
                 randomBoolean(),
-                randomLongBetween(1, ByteSizeValue.ofMb(32).getBytes())
+                randomLongBetween(1, ByteSizeValue.ofMb(32).getBytes()),
+                RecoverySettings.DEFAULT_MAX_PRELOADED_SOURCE_SIZE.getBytes()
             );
             Translog.Snapshot translogSnapshot = getTranslog(shard).newSnapshot()
         ) {

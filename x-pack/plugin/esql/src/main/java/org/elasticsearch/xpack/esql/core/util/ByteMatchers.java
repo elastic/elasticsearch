@@ -52,17 +52,18 @@ public final class ByteMatchers {
      * vectorized intrinsic on hot paths.
      */
     public static boolean equals(BytesRef value, BytesRef target) {
-        if (value.length != target.length) {
+        return equals(value.bytes, value.offset, value.length, target);
+    }
+
+    /**
+     * Primitive overload of {@link #equals(BytesRef, BytesRef)} avoiding {@link BytesRef}
+     * allocation or mutation when scanning packed byte buffers.
+     */
+    public static boolean equals(byte[] data, int offset, int length, BytesRef target) {
+        if (length != target.length) {
             return false;
         }
-        return Arrays.equals(
-            value.bytes,
-            value.offset,
-            value.offset + value.length,
-            target.bytes,
-            target.offset,
-            target.offset + target.length
-        );
+        return Arrays.equals(data, offset, offset + length, target.bytes, target.offset, target.offset + target.length);
     }
 
     /**
@@ -71,20 +72,21 @@ public final class ByteMatchers {
      * than {@code value}.
      */
     public static boolean startsWith(BytesRef value, BytesRef prefix) {
+        return startsWith(value.bytes, value.offset, value.length, prefix);
+    }
+
+    /**
+     * Primitive overload of {@link #startsWith(BytesRef, BytesRef)} avoiding {@link BytesRef}
+     * allocation or mutation when scanning packed byte buffers.
+     */
+    public static boolean startsWith(byte[] data, int offset, int length, BytesRef prefix) {
         if (prefix.length == 0) {
             return true;
         }
-        if (prefix.length > value.length) {
+        if (prefix.length > length) {
             return false;
         }
-        return Arrays.equals(
-            value.bytes,
-            value.offset,
-            value.offset + prefix.length,
-            prefix.bytes,
-            prefix.offset,
-            prefix.offset + prefix.length
-        );
+        return Arrays.equals(data, offset, offset + prefix.length, prefix.bytes, prefix.offset, prefix.offset + prefix.length);
     }
 
     /**
@@ -93,14 +95,22 @@ public final class ByteMatchers {
      * than {@code value}.
      */
     public static boolean endsWith(BytesRef value, BytesRef suffix) {
+        return endsWith(value.bytes, value.offset, value.length, suffix);
+    }
+
+    /**
+     * Primitive overload of {@link #endsWith(BytesRef, BytesRef)} avoiding {@link BytesRef}
+     * allocation or mutation when scanning packed byte buffers.
+     */
+    public static boolean endsWith(byte[] data, int offset, int length, BytesRef suffix) {
         if (suffix.length == 0) {
             return true;
         }
-        if (suffix.length > value.length) {
+        if (suffix.length > length) {
             return false;
         }
-        int tailStart = value.offset + value.length - suffix.length;
-        return Arrays.equals(value.bytes, tailStart, tailStart + suffix.length, suffix.bytes, suffix.offset, suffix.offset + suffix.length);
+        int tailStart = offset + length - suffix.length;
+        return Arrays.equals(data, tailStart, tailStart + suffix.length, suffix.bytes, suffix.offset, suffix.offset + suffix.length);
     }
 
     /**
@@ -118,13 +128,21 @@ public final class ByteMatchers {
      * needs to change.
      */
     public static boolean containsLiteral(BytesRef value, BytesRef literal) {
+        return containsLiteral(value.bytes, value.offset, value.length, literal);
+    }
+
+    /**
+     * Primitive overload of {@link #containsLiteral(BytesRef, BytesRef)} avoiding {@link BytesRef}
+     * allocation or mutation when scanning packed byte buffers.
+     */
+    public static boolean containsLiteral(byte[] data, int offset, int length, BytesRef literal) {
         if (literal.length == 0) {
             return true;
         }
-        if (literal.length > value.length) {
+        if (literal.length > length) {
             return false;
         }
-        return BinaryDocValuesContainsTermQuery.contains(value.bytes, value.offset, value.length, literal);
+        return BinaryDocValuesContainsTermQuery.contains(data, offset, length, literal);
     }
 
     /**
@@ -166,6 +184,21 @@ public final class ByteMatchers {
      * arguments is harmless but wasteful.
      */
     public static boolean affixContains(BytesRef value, @Nullable BytesRef prefix, @Nullable BytesRef literal, @Nullable BytesRef suffix) {
+        return affixContains(value.bytes, value.offset, value.length, prefix, literal, suffix);
+    }
+
+    /**
+     * Primitive overload of {@link #affixContains(BytesRef, BytesRef, BytesRef, BytesRef)} avoiding
+     * {@link BytesRef} allocation or mutation when scanning packed byte buffers.
+     */
+    public static boolean affixContains(
+        byte[] data,
+        int offset,
+        int length,
+        @Nullable BytesRef prefix,
+        @Nullable BytesRef literal,
+        @Nullable BytesRef suffix
+    ) {
         int prefixLen = prefix == null ? 0 : prefix.length;
         int suffixLen = suffix == null ? 0 : suffix.length;
         int literalLen = literal == null ? 0 : literal.length;
@@ -173,13 +206,13 @@ public final class ByteMatchers {
         // guard. In the LIKE-pattern path the lengths come from short UTF-8 segments and overflow
         // is impossible — but ByteMatchers advertises itself as a generic primitive, so this
         // single-instruction defense is the right price for the contract.
-        if ((long) prefixLen + suffixLen + literalLen > value.length) {
+        if ((long) prefixLen + suffixLen + literalLen > length) {
             return false;
         }
-        if (prefixLen > 0 && startsWith(value, prefix) == false) {
+        if (prefixLen > 0 && startsWith(data, offset, length, prefix) == false) {
             return false;
         }
-        if (suffixLen > 0 && endsWith(value, suffix) == false) {
+        if (suffixLen > 0 && endsWith(data, offset, length, suffix) == false) {
             return false;
         }
         if (literalLen == 0) {
@@ -188,8 +221,8 @@ public final class ByteMatchers {
         // The literal must fit in the middle slice (between prefix and suffix). Building a
         // sub-BytesRef would allocate; instead, call the underlying byte-array contains directly
         // with the slice bounds.
-        int sliceOffset = value.offset + prefixLen;
-        int sliceLength = value.length - prefixLen - suffixLen;
-        return BinaryDocValuesContainsTermQuery.contains(value.bytes, sliceOffset, sliceLength, literal);
+        int sliceOffset = offset + prefixLen;
+        int sliceLength = length - prefixLen - suffixLen;
+        return BinaryDocValuesContainsTermQuery.contains(data, sliceOffset, sliceLength, literal);
     }
 }

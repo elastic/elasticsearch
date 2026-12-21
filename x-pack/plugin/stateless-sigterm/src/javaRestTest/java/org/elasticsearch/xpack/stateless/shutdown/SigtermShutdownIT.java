@@ -67,7 +67,8 @@ public class SigtermShutdownIT extends ESRestTestCase {
         // Cleaned up
         assertBusy(
             () -> assertThat(assertOKAndCreateObjectPath(client().performRequest(shutdownStatus)).evaluate("nodes"), hasSize(0)),
-            SIGTERM_TIMEOUT.getSeconds(),
+            // SigtermShutdownCleanupService#computeDelay() uses +10% of the sigterm timeout for safety margin -- making sure we fit in that
+            SIGTERM_TIMEOUT.getSeconds() * 2,
             TimeUnit.SECONDS
         );
     }

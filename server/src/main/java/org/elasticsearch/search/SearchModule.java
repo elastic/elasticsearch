@@ -1276,6 +1276,11 @@ public class SearchModule {
                 IntervalsSourceProvider.class,
                 IntervalsSourceProvider.Range.NAME,
                 IntervalsSourceProvider.Range::new
+            ),
+            new NamedWriteableRegistry.Entry(
+                IntervalsSourceProvider.class,
+                IntervalsSourceProvider.Between.NAME,
+                IntervalsSourceProvider.Between::new
             )
         );
     }

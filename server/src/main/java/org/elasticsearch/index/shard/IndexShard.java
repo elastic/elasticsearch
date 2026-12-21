@@ -52,7 +52,6 @@ import org.elasticsearch.cluster.service.ClusterApplierService;
 import org.elasticsearch.cluster.service.MasterService;
 import org.elasticsearch.common.CheckedBiConsumer;
 import org.elasticsearch.common.UUIDs;
-import org.elasticsearch.common.compress.CompressedXContent;
 import org.elasticsearch.common.io.stream.BytesStreamOutput;
 import org.elasticsearch.common.lucene.Lucene;
 import org.elasticsearch.common.lucene.index.ElasticsearchDirectoryReader;
@@ -118,10 +117,10 @@ import org.elasticsearch.index.mapper.BatchMappingContext;
 import org.elasticsearch.index.mapper.BatchMappingShardContext;
 import org.elasticsearch.index.mapper.DateFieldMapper;
 import org.elasticsearch.index.mapper.DocumentMapper;
+import org.elasticsearch.index.mapper.DynamicMappingUpdate;
 import org.elasticsearch.index.mapper.MappedFieldType;
 import org.elasticsearch.index.mapper.MapperMetrics;
 import org.elasticsearch.index.mapper.MapperService;
-import org.elasticsearch.index.mapper.Mapping;
 import org.elasticsearch.index.mapper.MappingLookup;
 import org.elasticsearch.index.mapper.ParsedDocument;
 import org.elasticsearch.index.mapper.SourceToParse;
@@ -1104,7 +1103,7 @@ public class IndexShard extends AbstractIndexShardComponent implements IndicesCl
                 ifPrimaryTerm,
                 getRelativeTimeInNanos()
             );
-            CompressedXContent update = operation.parsedDoc().dynamicMappingsUpdate();
+            DynamicMappingUpdate update = operation.parsedDoc().dynamicMappingUpdate();
             if (update != null) {
                 return new Engine.IndexResult(update, operation.parsedDoc().id());
             }
@@ -1170,7 +1169,7 @@ public class IndexShard extends AbstractIndexShardComponent implements IndicesCl
             // some mappings do exist. It covers for the case of indexing an empty doc (`{}`).
             // TODO this can be removed if we eagerly create mappings as soon as a new index is created, regardless of
             // whether mappings were provided or not.
-            doc.addDynamicMappingsUpdate(Mapping.emptyCompressed());
+            doc.addDynamicMappingsUpdate(DynamicMappingUpdate.INITIAL);
         }
         final Uid uid = Uid.create(mapperService.getIndexSettings().isSliceEnabled(), doc.id(), source.routing());
         return new Engine.Index(
@@ -2098,9 +2097,11 @@ public class IndexShard extends AbstractIndexShardComponent implements IndicesCl
                     // can be rejected with 429 (retriable); parked listeners still drain with IndexShardClosedException.
                     searchReadyGate.onClosed(shardId);
                     final Engine engine = getAndSetCurrentEngine(null);
+                    store.recordCloseEvent("engine close queued");
                     closeExecutor.execute(ActionRunnable.run(closeListener, new CheckedRunnable<>() {
                         @Override
                         public void run() throws Exception {
+                            store.recordCloseEvent("engine close started");
                             try {
                                 if (engine != null && flushEngine) {
                                     engine.flushAndClose();
@@ -2954,6 +2955,10 @@ public class IndexShard extends AbstractIndexShardComponent implements IndicesCl
                                             // In case an ongoing flush was detected, revert active flag so that a next flushOnIdle request
                                             // will retry (#87888)
                                             active.set(true);
+                                        } else if (active.get() == false) {
+                                            // after the flush, which can add to what the codecs hold while the shard is written to,
+                                            // unless indexing resumed meanwhile
+                                            store.releaseTransientCodecState();
                                         }
                                         periodicFlushMetric.inc();
                                     }
@@ -3113,7 +3118,7 @@ public class IndexShard extends AbstractIndexShardComponent implements IndicesCl
      * @param source    the source of the request
      * @param fromSeqNo the start sequence number (inclusive)
      * @param toSeqNo   the end sequence number (inclusive)
-     * @see #newChangesSnapshot(String, long, long, boolean, boolean, boolean, long)
+     * @see #newChangesSnapshot(String, long, long, boolean, boolean, boolean, long, long)
      */
     public int countChanges(String source, long fromSeqNo, long toSeqNo) throws IOException {
         return getEngine().countChanges(source, fromSeqNo, toSeqNo);
@@ -3133,6 +3138,8 @@ public class IndexShard extends AbstractIndexShardComponent implements IndicesCl
      *                          snapshot can enable some optimizations to improve the performance.
      * @param accessStats       true if the stats of the snapshot is accessed via {@link Translog.Snapshot#totalOperations()}
      * @param maxChunkSize      The maximum allowable size, in bytes, for buffering source documents during recovery.
+     * @param maxPreloadedSourceBytes the most bytes of source that the snapshot may read ahead of time.
+     *                          Zero turns the read-ahead off.
      */
     public Translog.Snapshot newChangesSnapshot(
         String source,
@@ -3141,9 +3148,19 @@ public class IndexShard extends AbstractIndexShardComponent implements IndicesCl
         boolean requiredFullRange,
         boolean singleConsumer,
         boolean accessStats,
-        long maxChunkSize
+        long maxChunkSize,
+        long maxPreloadedSourceBytes
     ) throws IOException {
-        return getEngine().newChangesSnapshot(source, fromSeqNo, toSeqNo, requiredFullRange, singleConsumer, accessStats, maxChunkSize);
+        return getEngine().newChangesSnapshot(
+            source,
+            fromSeqNo,
+            toSeqNo,
+            requiredFullRange,
+            singleConsumer,
+            accessStats,
+            maxChunkSize,
+            maxPreloadedSourceBytes
+        );
     }
 
     public List<Segment> segments() {
@@ -4269,7 +4286,12 @@ public class IndexShard extends AbstractIndexShardComponent implements IndicesCl
                 this.warmer.warm(reader);
             }
         };
-        final boolean isTimeBasedIndex = mapperService == null ? false : mapperService.mappingLookup().getTimestampFieldType() != null;
+        final MappingLookup mappingLookup = mapperService == null ? MappingLookup.EMPTY : mapperService.mappingLookup();
+        final boolean hasTimestampField = mappingLookup.getTimestampFieldType() != null;
+        // A @timestamp field alone doesn't imply that documents are appended in time order.
+        final boolean isTimeBasedIndex = hasTimestampField
+            && (mappingLookup.isDataStreamTimestampFieldEnabled()
+                || indexSettings.getIndexVersionCreated().before(IndexVersions.TIME_BASED_MERGE_POLICY_REQUIRES_DATA_STREAM));
         return EngineConfig.builder()
             .shardId(shardId)
             .threadPool(threadPool)
@@ -4294,7 +4316,7 @@ public class IndexShard extends AbstractIndexShardComponent implements IndicesCl
             .retentionLeasesSupplier(replicationTracker::getRetentionLeases)
             .primaryTermSupplier(this::getOperationPrimaryTerm)
             .snapshotCommitSupplier(snapshotCommitSupplier)
-            .leafSorter(isTimeBasedIndex ? TIMESERIES_LEAF_READERS_SORTER : null)
+            .leafSorter(hasTimestampField ? TIMESERIES_LEAF_READERS_SORTER : null)
             .relativeTimeInNanosSupplier(relativeTimeInNanosSupplier)
             .indexCommitListener(indexCommitListener)
             .promotableToPrimary(routingEntry().isPromotableToPrimary())
@@ -5315,6 +5337,15 @@ public class IndexShard extends AbstractIndexShardComponent implements IndicesCl
     @Deprecated
     public void waitForSegmentGeneration(long segmentGeneration, ActionListener<Long> listener) {
         waitForPrimaryTermAndGeneration(getOperationPrimaryTerm(), segmentGeneration, listener);
+    }
+
+    /// Notifies listeners waiting on [#waitForEngineOrClosedShard(ActionListener)] once an unpromotable shard's engine
+    /// has been opened during recovery, without opening [#searchReadyGate] to live search traffic.
+    public void notifyEngineOpenedForUnpromotableRecovery() {
+        assert shardRouting.isPromotableToPrimary() == false : "expected unpromotable shard but got " + shardRouting;
+        assert withEngineOrNull(Objects::nonNull) || state == IndexShardState.CLOSED
+            : "expected engine to be open or shard closed for " + shardId + ", state=" + state;
+        checkAndCallWaitForEngineOrClosedShardListeners();
     }
 
     private void checkAndCallWaitForEngineOrClosedShardListeners() {

@@ -1,13 +1,5 @@
 ---
-"resolve index mode filter returns time series data streams":
-  - requires:
-      test_runner_features: [ capabilities ]
-      capabilities:
-        - method: GET
-          path: /_resolve/index/*
-          capabilities: [ mode_filter ]
-      reason: "Need support for mode filtering in indices.resolve_index"
-
+setup:
   - do:
       indices.put_index_template:
         name: mode-filter-ts-template
@@ -36,6 +28,16 @@
       indices.create_data_stream:
         name: mode-filter-std-ds
 
+---
+"resolve index mode filter returns time series data streams":
+  - requires:
+      test_runner_features: [ capabilities ]
+      capabilities:
+        - method: GET
+          path: /_resolve/index/*
+          capabilities: [ mode_filter ]
+      reason: "Need support for mode filtering in indices.resolve_index"
+
   - do:
       indices.resolve_index:
         name: 'mode-filter-*'
@@ -44,15 +46,21 @@
   - match: { data_streams.0.name: "mode-filter-ts-ds" }
   - length: { data_streams.0.backing_indices: 1 }
 
+---
+teardown:
   - do:
       indices.delete_data_stream:
         name: mode-filter-ts-ds
+        ignore: 404
   - do:
       indices.delete_data_stream:
         name: mode-filter-std-ds
+        ignore: 404
   - do:
       indices.delete_index_template:
         name: mode-filter-ts-template
+        ignore: 404
   - do:
       indices.delete_index_template:
         name: mode-filter-std-template
+        ignore: 404

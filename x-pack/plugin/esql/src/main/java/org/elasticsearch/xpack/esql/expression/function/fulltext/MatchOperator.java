@@ -80,7 +80,7 @@ public class MatchOperator extends Match {
         super(source, field, matchQuery, null, null);
     }
 
-    private MatchOperator(Source source, Expression field, Expression matchQuery, QueryBuilder queryBuilder, Integer implicitK) {
+    public MatchOperator(Source source, Expression field, Expression matchQuery, QueryBuilder queryBuilder, Integer implicitK) {
         super(source, field, matchQuery, null, queryBuilder, implicitK);
     }
 

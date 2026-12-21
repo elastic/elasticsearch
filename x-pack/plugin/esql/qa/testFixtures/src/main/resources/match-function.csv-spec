@@ -633,6 +633,37 @@ be excellent to each other
 live long and prosper
 ;
 
+testMatchWithSemanticTextAndLimit
+required_capability: match_function
+required_capability: semantic_text_field_caps
+required_capability: fn_match_semantic_limit
+
+from semantic_text
+| where match(semantic_text_field, "something")
+| limit 2
+| stats c = count(*)
+;
+
+c:long
+2
+;
+
+testMatchWithSemanticTextAndLimitNonPushable
+required_capability: match_function
+required_capability: semantic_text_field_caps
+required_capability: fn_match_semantic_limit
+
+from semantic_text
+| where match(semantic_text_field, "something") OR length(semantic_text_field) < 1
+| limit 2
+| stats c = count(*)
+;
+
+c:long
+2
+;
+
+
 testMatchWithSemanticTextAndKeyword
 
 required_capability: match_function

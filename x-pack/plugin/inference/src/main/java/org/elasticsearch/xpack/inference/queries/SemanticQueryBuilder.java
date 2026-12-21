@@ -242,6 +242,10 @@ public class SemanticQueryBuilder extends LeafQueryBuilder<SemanticQueryBuilder>
         return NAME;
     }
 
+    Integer semanticK() {
+        return semanticK;
+    }
+
     SemanticQueryBuilder semanticK(Integer k) {
         semanticK = k;
         return this;

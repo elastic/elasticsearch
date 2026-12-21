@@ -33,6 +33,10 @@ public abstract class SemanticMatchTestCase extends ESRestTestCase {
     public ProfileLogger profileLogger = new ProfileLogger();
 
     public void testDenseSemanticMatchUsesLimit() throws IOException {
+        assumeTrue(
+            "MATCH semantic limit capability not available",
+            clusterHasCapability("POST", "/_query", List.of(), List.of("fn_match_semantic_limit")).orElse(false)
+        );
         Request bulk = new Request("POST", "/test-semantic2/_bulk");
         bulk.addParameter("refresh", "true");
         bulk.setJsonEntity("""

@@ -55,6 +55,7 @@ import org.elasticsearch.inference.SimilarityMeasure;
 import org.elasticsearch.inference.TaskType;
 import org.elasticsearch.inference.WeightedToken;
 import org.elasticsearch.plugins.Plugin;
+import org.elasticsearch.search.vectors.KnnVectorQueryBuilder;
 import org.elasticsearch.search.vectors.SparseVectorQueryWrapper;
 import org.elasticsearch.test.AbstractQueryTestCase;
 import org.elasticsearch.test.ClusterServiceUtils;
@@ -95,8 +96,10 @@ import java.util.function.Supplier;
 
 import static org.apache.lucene.search.BooleanClause.Occur.FILTER;
 import static org.apache.lucene.search.BooleanClause.Occur.MUST;
+import static org.elasticsearch.index.query.MatchQueryBuilder.ESQL_SEMANTIC_MATCH_K;
 import static org.elasticsearch.transport.RemoteClusterAware.LOCAL_CLUSTER_GROUP_KEY;
 import static org.elasticsearch.xpack.core.ml.inference.trainedmodel.InferenceConfig.DEFAULT_RESULTS_FIELD;
+import static org.elasticsearch.xpack.inference.mapper.SemanticTextField.getEmbeddingsFieldName;
 import static org.elasticsearch.xpack.inference.queries.SemanticQueryBuilder.INFERENCE_RESULTS_MAP_WITH_CLUSTER_ALIAS;
 import static org.elasticsearch.xpack.inference.queries.SemanticQueryBuilder.SEMANTIC_QUERY_MULTIPLE_INFERENCE_IDS_TV;
 import static org.elasticsearch.xpack.inference.queries.SemanticQueryBuilder.SEMANTIC_SEARCH_CCS_SUPPORT;
@@ -106,6 +109,7 @@ import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.not;
 import static org.hamcrest.Matchers.notNullValue;
+import static org.hamcrest.Matchers.nullValue;
 
 public class SemanticQueryBuilderTests extends AbstractQueryTestCase<SemanticQueryBuilder> {
     private static final String SEMANTIC_TEXT_FIELD = "semantic";
@@ -530,6 +534,90 @@ public class SemanticQueryBuilderTests extends AbstractQueryTestCase<SemanticQue
         for (int i = 0; i < 100; i++) {
             TransportVersion transportVersion = TransportVersionUtils.randomCompatibleVersion();
             assertMultipleInferenceResults.accept(List.of(inferenceResults1, inferenceResults2), transportVersion);
+        }
+    }
+
+    /**
+     * {@code semanticK} is not part of the XContent format. It is only set internally (e.g. by ES|QL).
+     * The randomized builder from {@code doCreateTestQueryBuilder()} is round-tripped through XContent by
+     * the base class tests such as {@code testToQuery()}, so it can never carry {@code semanticK}.
+     * That is why this behavior is tested explicitly here.
+     */
+    public void testSemanticKSelection() throws IOException {
+        assumeTrue(
+            "k only applies to dense vector fields",
+            inferenceResultType == InferenceResultType.TEXT_EMBEDDING || inferenceResultType == InferenceResultType.EMBEDDING
+        );
+        int k = randomIntBetween(1, 1000);
+        SemanticQueryBuilder builder = new SemanticQueryBuilder(SEMANTIC_TEXT_FIELD, randomAlphaOfLength(QUERY_TOKEN_LENGTH)).semanticK(k);
+
+        SearchExecutionContext context = createSearchExecutionContext();
+        Query query = rewriteQuery(builder, createQueryRewriteContext(), new SearchExecutionContext(context)).toQuery(context);
+
+        ESToParentBlockJoinQuery nestedQuery = (ESToParentBlockJoinQuery) query;
+        Query knnQuery = assertOuterBooleanQuery(nestedQuery.getChildQuery());
+        // Build the expected Lucene query from a KnnVectorQueryBuilder with the same k so that the test does
+        // not depend on how it derives the number of candidates.
+        String embeddingsField = getEmbeddingsFieldName(SEMANTIC_TEXT_FIELD);
+        KnnVectorQueryBuilder expectedBuilder = switch (denseVectorElementType) {
+            case FLOAT, BFLOAT16 -> new KnnVectorQueryBuilder(
+                embeddingsField,
+                ((KnnFloatVectorQuery) knnQuery).getTargetCopy(),
+                k,
+                null,
+                null,
+                null,
+                null
+            );
+            case BYTE, BIT -> new KnnVectorQueryBuilder(
+                embeddingsField,
+                ((KnnByteVectorQuery) knnQuery).getTargetCopy(),
+                k,
+                null,
+                null,
+                null,
+                null
+            );
+        };
+        Query expectedQuery = expectedBuilder.setAutoPrefilteringEnabled(true).toQuery(context);
+        int expectedK = switch (denseVectorElementType) {
+            case FLOAT, BFLOAT16 -> ((KnnFloatVectorQuery) expectedQuery).getK();
+            case BYTE, BIT -> ((KnnByteVectorQuery) expectedQuery).getK();
+        };
+        int actualK = switch (denseVectorElementType) {
+            case FLOAT, BFLOAT16 -> ((KnnFloatVectorQuery) knnQuery).getK();
+            case BYTE, BIT -> ((KnnByteVectorQuery) knnQuery).getK();
+        };
+        assertThat(actualK, equalTo(expectedK));
+    }
+
+    public void testSemanticKSerialization() throws IOException {
+        SemanticQueryBuilder originalQuery = new SemanticQueryBuilder(randomAlphaOfLength(5), randomAlphaOfLength(5), null, Map.of(), false)
+            .semanticK(randomIntBetween(1, 1000));
+        QueryBuilder deserializedQuery = copyNamedWriteable(originalQuery, namedWriteableRegistry(), QueryBuilder.class);
+        assertThat(deserializedQuery, equalTo(originalQuery));
+        assertThat(((SemanticQueryBuilder) deserializedQuery).semanticK(), equalTo(originalQuery.semanticK()));
+    }
+
+    public void testSemanticKSerializationBwc() throws IOException {
+        SemanticQueryBuilder originalQuery = new SemanticQueryBuilder(randomAlphaOfLength(5), randomAlphaOfLength(5), null, Map.of(), false)
+            .semanticK(randomIntBetween(1, 1000));
+
+        for (int i = 0; i < 100; i++) {
+            TransportVersion transportVersion = TransportVersionUtils.randomCompatibleVersion();
+            SemanticQueryBuilder deserializedQuery = (SemanticQueryBuilder) copyNamedWriteable(
+                originalQuery,
+                namedWriteableRegistry(),
+                QueryBuilder.class,
+                transportVersion
+            );
+            if (transportVersion.supports(ESQL_SEMANTIC_MATCH_K)) {
+                assertThat(deserializedQuery, equalTo(originalQuery));
+                assertThat(deserializedQuery.semanticK(), equalTo(originalQuery.semanticK()));
+            } else {
+                // Older nodes cannot receive k, so it is dropped
+                assertThat(deserializedQuery.semanticK(), nullValue());
+            }
         }
     }
 

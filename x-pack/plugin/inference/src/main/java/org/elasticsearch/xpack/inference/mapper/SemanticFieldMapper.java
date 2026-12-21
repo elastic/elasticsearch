@@ -1260,7 +1260,7 @@ public class SemanticFieldMapper extends FieldMapper implements InferenceFieldMa
          * Build a {@link QueryBuilder} that executes a semantic search for the given inference results against this field.
          * The query wraps a task-type-appropriate child query (KNN or sparse vector) inside a {@link NestedQueryBuilder}.
          */
-        public QueryBuilder semanticQuery(InferenceResults inferenceResults, Integer k, float boost, String queryName) {
+        public QueryBuilder semanticQuery(InferenceResults inferenceResults, Integer requestSize, float boost, String queryName) {
             String nestedFieldPath = getChunksFieldName(name());
             String inferenceResultsFieldName = getEmbeddingsFieldName(name());
             QueryBuilder childQueryBuilder;
@@ -1305,7 +1305,7 @@ public class SemanticFieldMapper extends FieldMapper implements InferenceFieldMa
                             );
                         }
 
-                        yield new KnnVectorQueryBuilder(inferenceResultsFieldName, inference, k, null, null, null, null)
+                        yield new KnnVectorQueryBuilder(inferenceResultsFieldName, inference, requestSize, null, null, null, null)
                             .setAutoPrefilteringEnabled(true);
                     }
                     default -> throw new IllegalStateException(

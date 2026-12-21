@@ -22,8 +22,9 @@ import org.elasticsearch.xpack.esql.plan.logical.inference.Rerank;
 import org.elasticsearch.xpack.esql.rule.Rule;
 
 /**
- * Traverses the logical plan and pushes down the limit to filter predicates that can execute a kNN search,
- * including MATCH on dense semantic text.
+ * Traverses the logical plan and pushes down the limit to {@code KNN}, {@code MATCH} functions and `:` operators in filter expressions.
+ * KKN can use the limit to set k if not specified. MATCH and `:` operators on {@code semantic_text} field types
+ * perform kNN search and use the limit to set the {@code k} value.
  *
  * <p>Each path is cut independently at a nested {@code Limit}, {@code TopN}, {@code TopNBy}, {@code LimitBy},
  * {@code Rerank}, or {@code Aggregate}. A {@code Limit} in one {@code UnionAll} branch therefore cannot suppress

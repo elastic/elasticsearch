@@ -322,14 +322,7 @@ public class Match extends SingleFieldFullTextFunction implements OptionalArgume
         this(source, field, matchQuery, options, queryBuilder, null);
     }
 
-    protected Match(
-        Source source,
-        Expression field,
-        Expression matchQuery,
-        Expression options,
-        QueryBuilder queryBuilder,
-        Integer implicitK
-    ) {
+    public Match(Source source, Expression field, Expression matchQuery, Expression options, QueryBuilder queryBuilder, Integer implicitK) {
         super(
             source,
             field,
@@ -344,6 +337,10 @@ public class Match extends SingleFieldFullTextFunction implements OptionalArgume
     @Override
     public String getWriteableName() {
         return ENTRY.name;
+    }
+
+    public Integer implicitK() {
+        return implicitK;
     }
 
     private static Match readFrom(StreamInput in) throws IOException {

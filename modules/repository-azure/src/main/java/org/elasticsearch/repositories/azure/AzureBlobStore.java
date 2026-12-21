@@ -839,27 +839,15 @@ public class AzureBlobStore implements BlobStore {
      * @param chunkSize the chunk size in bytes
      * @return a Flux of ByteBuffers
      */
-    private Flux<ByteBuffer> convertStreamToByteBuffer(InputStream delegate, long length, int chunkSize) {
+    // package-private for testing
+    static Flux<ByteBuffer> convertStreamToByteBuffer(InputStream delegate, long length, int chunkSize) {
         assert delegate.markSupported() : "An InputStream with mark support was expected";
-        // We need to introduce a read barrier in order to provide visibility for the underlying
-        // input stream state as the input stream can be read from different threads.
-        final InputStream inputStream = new FilterInputStream(delegate) {
-            @Override
-            public synchronized int read(byte[] b, int off, int len) throws IOException {
-                return super.read(b, off, len);
-            }
-
-            @Override
-            public synchronized int read() throws IOException {
-                return super.read();
-            }
-        };
-        // We need to mark the InputStream as it's possible that we need to retry for the same chunk
-        inputStream.mark(Integer.MAX_VALUE);
+        final AttemptScopedStream stream = new AttemptScopedStream(delegate);
         return Flux.defer(() -> {
             final AtomicLong currentTotalLength = new AtomicLong(0);
+            final long attempt;
             try {
-                inputStream.reset();
+                attempt = stream.startAttempt();
             } catch (IOException e) {
                 throw new RuntimeException(e);
             }
@@ -885,7 +873,7 @@ public class AzureBlobStore implements BlobStore {
                 final byte[] buffer = new byte[len];
                 try {
                     while (numOfBytesRead != -1 && offset < count) {
-                        numOfBytesRead = inputStream.read(buffer, offset, len);
+                        numOfBytesRead = stream.read(attempt, buffer, offset, len);
                         offset += numOfBytesRead;
                         len -= numOfBytesRead;
                         if (numOfBytesRead != -1) {
@@ -914,6 +902,51 @@ public class AzureBlobStore implements BlobStore {
             });
         }).subscribeOn(Schedulers.boundedElastic()); // We need to subscribe on a different scheduler to avoid blocking the io threads when
                                                      // we read the input stream (i.e. when it's rate limited)
+    }
+
+    /**
+     * Gives the attempts to upload the same content, each of which starts reading again from the position the stream had when it was
+     * wrapped, exclusive access to that one stream. Attempts are numbered as they arrive and only the latest one to have arrived rewinds
+     * the stream and reads from it, whatever the order in which the waiting attempts get the lock. Starting an attempt waits for a read
+     * that an earlier attempt still has in flight, and the earlier attempts can no longer read once a later one has arrived, so the late
+     * read of a cancelled attempt cannot take bytes that belong to its retry. Every access is synchronized, which also provides
+     * visibility of the stream state to the different threads that read it.
+     */
+    // package-private for testing
+    static final class AttemptScopedStream {
+        private final InputStream delegate;
+        private final AtomicLong latestAttempt = new AtomicLong();
+
+        AttemptScopedStream(InputStream delegate) {
+            this.delegate = delegate;
+            // We need to mark the InputStream as it's possible that we need to retry for the same chunk
+            delegate.mark(Integer.MAX_VALUE);
+        }
+
+        /**
+         * Rewinds the stream and returns the number of the attempt that has to pass to {@link #read} to read from it.
+         */
+        long startAttempt() throws IOException {
+            final long attempt = latestAttempt.incrementAndGet();
+            synchronized (this) {
+                // an attempt that a later one overtook while it waited must not rewind the stream under that later attempt
+                if (attempt == latestAttempt.get()) {
+                    delegate.reset();
+                }
+            }
+            return attempt;
+        }
+
+        /**
+         * Reads from the stream on behalf of {@code attempt}, which fails if a later attempt has arrived.
+         */
+        synchronized int read(long attempt, byte[] buffer, int offset, int length) throws IOException {
+            final long latest = latestAttempt.get();
+            if (attempt != latest) {
+                throw new IllegalStateException("Attempt [" + attempt + "] was superseded by attempt [" + latest + "]");
+            }
+            return delegate.read(buffer, offset, length);
+        }
     }
 
     /**

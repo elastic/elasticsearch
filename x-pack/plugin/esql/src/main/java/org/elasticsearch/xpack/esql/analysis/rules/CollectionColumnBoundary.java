@@ -13,7 +13,6 @@ import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.IndexNestedAttribute;
-import org.elasticsearch.xpack.esql.core.expression.NameId;
 import org.elasticsearch.xpack.esql.core.expression.NestedAttribute;
 import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.type.DataType;
@@ -27,11 +26,8 @@ import org.elasticsearch.xpack.esql.plan.logical.MergePlan;
 import org.elasticsearch.xpack.esql.plan.logical.Project;
 import org.elasticsearch.xpack.esql.rule.Rule;
 
-import java.util.ArrayList;
-import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
-import java.util.Map;
 import java.util.Set;
 
 /**
@@ -63,9 +59,7 @@ public final class CollectionColumnBoundary extends Rule<LogicalPlan, LogicalPla
         if (readsACollection(plan) == false) {
             return plan;
         }
-        Map<NameId, String> paths = new HashMap<>();
-        Set<NameId> collections = collectionColumns(plan, paths);
-        checkNoCollectionReads(plan, paths, collections);
+        checkNoCollectionReads(plan);
         return withoutCarriedChildren(plan);
     }
 
@@ -134,47 +128,6 @@ public final class CollectionColumnBoundary extends Rule<LogicalPlan, LogicalPla
     }
 
     /**
-     * The ids of the collection columns of {@code plan}, with the path of the nested object of each that is the mapped parent or a copy
-     * of it in {@code paths}. A column of a merge that a branch has as a collection column is one too: it has no path of its own, as
-     * each branch fills it with its own collection. Where another branch has a value of that name, the merge has a type conflict,
-     * which the merge reports, and the column is no collection column.
-     */
-    private static Set<NameId> collectionColumns(LogicalPlan plan, Map<NameId, String> paths) {
-        Set<NameId> ids = new HashSet<>();
-        plan.forEachUp(p -> {
-            List<Attribute> columns = new ArrayList<>(p.output());
-            // An alias that a later one of the same EVAL shadows is no output column, but the later ones may read it
-            if (p instanceof Eval eval) {
-                eval.fields().forEach(field -> columns.add(field.toAttribute()));
-            }
-            for (Attribute column : columns) {
-                if (isCollectionColumn(column)) {
-                    ids.add(column.id());
-                    NestedAttribute<?> nested = NestedAttribute.of(column);
-                    if (nested != null) {
-                        paths.put(column.id(), nested.fieldPath());
-                    }
-                }
-            }
-            if (p instanceof MergePlan merge && merge.resolved()) {
-                Set<String> inBranches = new HashSet<>();
-                Set<String> valuesInBranches = new HashSet<>();
-                for (LogicalPlan branch : merge.children()) {
-                    for (Attribute column : branch.output()) {
-                        (ids.contains(column.id()) ? inBranches : valuesInBranches).add(column.name());
-                    }
-                }
-                for (Attribute column : merge.output()) {
-                    if (inBranches.contains(column.name()) && valuesInBranches.contains(column.name()) == false) {
-                        ids.add(column.id());
-                    }
-                }
-            }
-        });
-        return ids;
-    }
-
-    /**
      * The names of the collection columns {@code expand} expanded: each expanded column is named by the collection column followed by
      * the field's path in the nested object, which may hold dots. Columns that are not named that way, such as the generated columns of
      * a type conversion, name no collection column.
@@ -196,43 +149,42 @@ public final class CollectionColumnBoundary extends Rule<LogicalPlan, LogicalPla
      * {@code NESTED_EXPAND} in {@code plan} expanded. Only an expansion below a read, and not one after it or in another branch, makes
      * that read one of an expanded collection.
      */
-    private static Set<String> checkNoCollectionReads(LogicalPlan plan, Map<NameId, String> paths, Set<NameId> collections) {
+    private static Set<String> checkNoCollectionReads(LogicalPlan plan) {
         Set<String> expanded = new HashSet<>();
         for (LogicalPlan child : plan.children()) {
-            expanded.addAll(checkNoCollectionReads(child, paths, collections));
+            expanded.addAll(checkNoCollectionReads(child));
         }
-        checkNoCollectionRead(plan, paths, collections, expanded);
+        checkNoCollectionRead(plan, expanded);
         if (plan instanceof AbstractNestedExpand expand) {
             expanded.addAll(expandedColumns(expand));
         }
         return expanded;
     }
 
-    private static void checkNoCollectionRead(LogicalPlan plan, Map<NameId, String> paths, Set<NameId> collections, Set<String> expanded) {
+    private static void checkNoCollectionRead(LogicalPlan plan, Set<String> expanded) {
         if (plan instanceof LeafPlan || plan instanceof MergePlan || plan instanceof Project || plan instanceof AbstractNestedExpand) {
             return;
         }
         if (plan instanceof Eval eval) {
             eval.fields().forEach(field -> {
                 if (field.child() instanceof Attribute == false) {
-                    field.child()
-                        .forEachDown(Attribute.class, attribute -> failIfCollectionColumn(attribute, paths, collections, expanded));
+                    field.child().forEachDown(Attribute.class, attribute -> failIfCollectionColumn(attribute, expanded));
                 }
             });
             return;
         }
-        plan.forEachExpression(Attribute.class, attribute -> failIfCollectionColumn(attribute, paths, collections, expanded));
+        plan.forEachExpression(Attribute.class, attribute -> failIfCollectionColumn(attribute, expanded));
     }
 
-    private static void failIfCollectionColumn(
-        Attribute attribute,
-        Map<NameId, String> paths,
-        Set<NameId> collections,
-        Set<String> expanded
-    ) {
-        if (collections.contains(attribute.id())) {
+    /**
+     * Rejects {@code attribute} if it is a collection column. The message names the nested object it is the parent or a copy of; a
+     * column of a merge has none of its own, as each branch fills it with its own collection, so it is named by itself.
+     */
+    private static void failIfCollectionColumn(Attribute attribute, Set<String> expanded) {
+        if (isCollectionColumn(attribute)) {
             String column = attribute.name();
-            String path = paths.getOrDefault(attribute.id(), column);
+            NestedAttribute<?> nested = NestedAttribute.of(attribute);
+            String path = nested != null ? nested.fieldPath() : column;
             Failure failure = expanded.contains(column)
                 ? Failure.fail(attribute, ALREADY_EXPANDED, column, path, column)
                 : Failure.fail(attribute, NOT_A_VALUE, column, path);

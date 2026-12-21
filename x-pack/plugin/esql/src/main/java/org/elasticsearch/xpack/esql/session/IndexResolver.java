@@ -679,12 +679,13 @@ public class IndexResolver {
                     obj = new EsField(parent, OBJECT, new HashMap<>(), false, true, EsField.TimeSeriesFieldType.NONE);
                     isAlias = true;
                     fields.put(parent, obj);
-                } else if (firstUnsupportedParent == null && obj instanceof UnsupportedEsField unsupportedParent
-                // fields under a nested parent the nodes cannot use yet are fields of the parent documents, such as runtime
-                // fields, and keep their own type: the fields of the nested documents are only in the private nested schema
-                    && unsupportedParent.isCollection() == false) {
+                } else if (firstUnsupportedParent == null && obj instanceof UnsupportedEsField unsupportedParent) {
+                    // Fields under a nested parent the nodes cannot use yet are fields of the parent documents, such as runtime
+                    // fields, and keep their own type: the fields of the nested documents are only in the private nested schema
+                    if (unsupportedParent.isCollection() == false) {
                         firstUnsupportedParent = unsupportedParent;
                     }
+                }
                 fields = obj.getProperties();
                 name = name.substring(nextDot + 1);
             }

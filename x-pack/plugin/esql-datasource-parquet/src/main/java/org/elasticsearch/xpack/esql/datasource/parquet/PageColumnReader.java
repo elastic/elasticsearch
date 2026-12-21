@@ -2358,7 +2358,8 @@ final class PageColumnReader implements Releasable {
             }
             return;
         }
-        breaker.addEstimateBytesAndMaybeBreak(subBytes, DELTA_SCRATCH_BREAKER_LABEL);
+        long reserved = subBytes + (long) subCount * Integer.BYTES;
+        breaker.addEstimateBytesAndMaybeBreak(reserved, DELTA_SCRATCH_BREAKER_LABEL);
         try {
             int len = Math.toIntExact(subBytes);
             byte[] scratch = UninitializedArrays.newByteArray(len);
@@ -2370,7 +2371,7 @@ final class PageColumnReader implements Releasable {
                 appendSanitizedPacked(array, scratch, 0, ends, subCount);
             }
         } finally {
-            breaker.addWithoutBreaking(-subBytes);
+            breaker.addWithoutBreaking(-reserved);
         }
     }
 
@@ -2383,7 +2384,8 @@ final class PageColumnReader implements Releasable {
             }
             return;
         }
-        breaker.addEstimateBytesAndMaybeBreak(subBytes, DELTA_SCRATCH_BREAKER_LABEL);
+        long reserved = subBytes + (long) subCount * Integer.BYTES;
+        breaker.addEstimateBytesAndMaybeBreak(reserved, DELTA_SCRATCH_BREAKER_LABEL);
         try {
             int len = Math.toIntExact(subBytes);
             byte[] scratch = UninitializedArrays.newByteArray(len);
@@ -2401,7 +2403,7 @@ final class PageColumnReader implements Releasable {
                 start = end;
             }
         } finally {
-            breaker.addWithoutBreaking(-subBytes);
+            breaker.addWithoutBreaking(-reserved);
         }
     }
 

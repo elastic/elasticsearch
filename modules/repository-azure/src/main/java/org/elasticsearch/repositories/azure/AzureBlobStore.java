@@ -495,11 +495,16 @@ public class AzureBlobStore implements BlobStore {
      * @param chunkSize the chunk size in bytes
      * @return a Flux of ByteBuffers
      */
-<<<<<<< HEAD
+    <<<<<<<HEAD
     // package-private and static for testing
-=======
+    =======
     // package-private for testing
->>>>>>> f746655f3a59 (Isolate Azure upload retries on a shared stream (#170987))
+    >>>>>>>
+
+    f746655f3a59 (Isolate Azure upload retries on a
+
+    shared stream (#170987))
+
     static Flux<ByteBuffer> convertStreamToByteBuffer(InputStream delegate, long length, int chunkSize) {
         assert delegate.markSupported() : "An InputStream with mark support was expected";
         final AttemptScopedStream stream = new AttemptScopedStream(delegate);
@@ -561,8 +566,8 @@ public class AzureBlobStore implements BlobStore {
     }
 
     /**
-<<<<<<< HEAD
-=======
+    <<<<<<< HEAD
+    =======
      * Gives the attempts to upload the same content, each of which starts reading again from the position the stream had when it was
      * wrapped, exclusive access to that one stream. Attempts are numbered as they arrive and only the latest one to have arrived rewinds
      * the stream and reads from it, whatever the order in which the waiting attempts get the lock. Starting an attempt waits for a read
@@ -755,7 +760,7 @@ public class AzureBlobStore implements BlobStore {
     }
 
     /**
->>>>>>> f746655f3a59 (Isolate Azure upload retries on a shared stream (#170987))
+    >>>>>>> f746655f3a59 (Isolate Azure upload retries on a shared stream (#170987))
      * Returns the number parts of size of {@code partSize} needed to reach {@code totalSize},
      * along with the size of the last (or unique) part.
      *

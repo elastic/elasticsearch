@@ -21,6 +21,7 @@ import org.elasticsearch.core.Releasables;
 
 import java.util.Arrays;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.elasticsearch.compute.operator.topn.TopNOperator.BIG_NULL;
 import static org.elasticsearch.compute.operator.topn.TopNOperator.SMALL_NULL;
@@ -56,11 +57,46 @@ public class SharedMinCompetitive extends SideChannel {
     private final List<KeyConfig> keyConfig;
 
     /**
-     * Immutable snapshot of the current full encoded competitive bound, or {@code null} if none
-     * has been published yet. Replaced with a fresh breaker-accounted array on every accepted
-     * {@link #offer}; never mutated in place, so observers can read it lock-free.
+     * Immutable, ref-counted snapshot of the current full encoded competitive bound. The active
+     * {@link #publishedBound} slot holds one reference; lock-free readers call {@link #tryRetain()}
+     * before inspecting {@link #bytes} and {@link #release(CircuitBreaker)} in {@code finally}.
+     * The breaker reservation is refunded only when the last reference drops to zero, so retired
+     * snapshots stay charged for as long as any concurrent reader still holds them.
      */
-    private volatile byte[] publishedBound;
+    private static final class BoundSnapshot {
+        final byte[] bytes;
+        private final AtomicInteger refs = new AtomicInteger(1);
+
+        BoundSnapshot(byte[] bytes) {
+            this.bytes = bytes;
+        }
+
+        boolean tryRetain() {
+            while (true) {
+                int current = refs.get();
+                if (current == 0) {
+                    return false;
+                }
+                if (refs.compareAndSet(current, current + 1)) {
+                    return true;
+                }
+            }
+        }
+
+        void release(CircuitBreaker breaker) {
+            if (refs.decrementAndGet() == 0 && bytes.length > 0) {
+                breaker.addWithoutBreaking(-bytes.length);
+            }
+        }
+    }
+
+    /**
+     * Immutable ref-counted snapshot of the current full encoded competitive bound, or {@code null}
+     * if none has been published yet. Replaced with a fresh breaker-accounted snapshot on every
+     * accepted {@link #offer}; never mutated in place, so observers can read it lock-free while
+     * keeping the bytes charged until they release.
+     */
+    private volatile BoundSnapshot publishedBound;
 
     /**
      * Bumped under {@link #lock} on every accepted {@link #offer}, after {@link #publishedBound}
@@ -102,13 +138,13 @@ public class SharedMinCompetitive extends SideChannel {
      */
     public boolean offer(BytesRef minCompetitive) {
         synchronized (lock) {
-            byte[] current = publishedBound;
+            BoundSnapshot current = publishedBound;
             if (current != null
-                && current.length > 0
+                && current.bytes.length > 0
                 && Arrays.compareUnsigned(
-                    current,
+                    current.bytes,
                     0,
-                    current.length,
+                    current.bytes.length,
                     minCompetitive.bytes,
                     minCompetitive.offset,
                     minCompetitive.offset + minCompetitive.length
@@ -116,7 +152,6 @@ public class SharedMinCompetitive extends SideChannel {
                 return false;
             }
             int newLen = minCompetitive.length;
-            int oldLen = current == null ? 0 : current.length;
             if (newLen > 0) {
                 breaker.addEstimateBytesAndMaybeBreak(newLen, "min_competitive");
             }
@@ -124,7 +159,7 @@ public class SharedMinCompetitive extends SideChannel {
             try {
                 byte[] next = new byte[newLen];
                 System.arraycopy(minCompetitive.bytes, minCompetitive.offset, next, 0, newLen);
-                publishedBound = next;
+                publishedBound = new BoundSnapshot(next);
                 generation++;
                 installed = true;
             } finally {
@@ -132,8 +167,8 @@ public class SharedMinCompetitive extends SideChannel {
                     breaker.addWithoutBreaking(-newLen);
                 }
             }
-            if (oldLen > 0) {
-                breaker.addWithoutBreaking(-oldLen);
+            if (current != null) {
+                current.release(breaker);
             }
             return true;
         }
@@ -159,35 +194,54 @@ public class SharedMinCompetitive extends SideChannel {
         return generation;
     }
 
+    @Nullable
+    private BoundSnapshot retainBound() {
+        while (true) {
+            BoundSnapshot snap = publishedBound;
+            if (snap == null || snap.bytes.length == 0) {
+                return null;
+            }
+            if (snap.tryRetain()) {
+                return snap;
+            }
+        }
+    }
+
     /**
      * Counts trailing rows in {@code rows} (at index {@code >= minKeep}) whose full encoded sort
-     * key is strictly worse than the current published competitive bound. Reads the immutable
-     * {@link #publishedBound} reference lock-free with zero allocation, checks the last row as an
-     * O(1) fast path, and binary-searches the sorted suffix in O(log K) otherwise. {@code rows}
-     * must be sorted best-first in unsigned bytewise key order matching {@link #offer(BytesRef)}.
+     * key is strictly worse than the current published competitive bound. Pins the immutable
+     * {@link #publishedBound} snapshot lock-free so retired bytes remain breaker-charged while in
+     * use, checks the last row as an O(1) fast path, and binary-searches the sorted suffix in
+     * O(log K) otherwise. {@code rows} must be sorted best-first in unsigned bytewise key order
+     * matching {@link #offer(BytesRef)}.
      *
      * @return number of strictly worse trailing rows, or {@code 0} if no bound has been published
      *         yet or all rows in {@code [minKeep, rows.size())} are competitive (including ties)
      */
     int countStrictlyWorseTrailing(List<TopNRow> rows, int minKeep) {
-        byte[] bound = publishedBound;
-        if (bound == null || bound.length == 0) {
+        BoundSnapshot snap = retainBound();
+        if (snap == null) {
             return 0;
         }
-        int hi = rows.size() - 1;
-        if (hi < minKeep || compareKeys(rows.get(hi), bound) <= 0) {
-            return 0;
-        }
-        int lo = minKeep;
-        while (lo < hi) {
-            int mid = (lo + hi) >>> 1;
-            if (compareKeys(rows.get(mid), bound) > 0) {
-                hi = mid;
-            } else {
-                lo = mid + 1;
+        try {
+            byte[] bound = snap.bytes;
+            int hi = rows.size() - 1;
+            if (hi < minKeep || compareKeys(rows.get(hi), bound) <= 0) {
+                return 0;
             }
+            int lo = minKeep;
+            while (lo < hi) {
+                int mid = (lo + hi) >>> 1;
+                if (compareKeys(rows.get(mid), bound) > 0) {
+                    hi = mid;
+                } else {
+                    lo = mid + 1;
+                }
+            }
+            return rows.size() - lo;
+        } finally {
+            snap.release(breaker);
         }
-        return rows.size() - lo;
     }
 
     private static int compareKeys(TopNRow row, byte[] bound) {
@@ -202,11 +256,15 @@ public class SharedMinCompetitive extends SideChannel {
      */
     @Nullable
     BytesRef rawBound() {
-        byte[] current = publishedBound;
-        if (current == null || current.length == 0) {
+        BoundSnapshot snap = retainBound();
+        if (snap == null) {
             return null;
         }
-        return BytesRef.deepCopyOf(new BytesRef(current));
+        try {
+            return BytesRef.deepCopyOf(new BytesRef(snap.bytes));
+        } finally {
+            snap.release(breaker);
+        }
     }
 
     /**
@@ -216,13 +274,13 @@ public class SharedMinCompetitive extends SideChannel {
      */
     @Nullable
     public Page get(BlockFactory blockFactory) {
-        byte[] current = publishedBound;
-        if (current == null || current.length == 0) {
+        BoundSnapshot snap = retainBound();
+        if (snap == null) {
             // Not assigned anything yet
             return null;
         }
         try (BreakingBytesRefBuilder copy = new BreakingBytesRefBuilder(blockFactory.breaker(), "min_competitive_copy")) {
-            copy.append(current, 0, current.length);
+            copy.append(snap.bytes, 0, snap.bytes.length);
             ResultBuilder[] builders = new ResultBuilder[keyConfig.size()];
             BytesRef shallow = copy.bytesRefView();
             try {
@@ -245,6 +303,8 @@ public class SharedMinCompetitive extends SideChannel {
             } finally {
                 Releasables.close(builders);
             }
+        } finally {
+            snap.release(breaker);
         }
     }
 
@@ -324,11 +384,11 @@ public class SharedMinCompetitive extends SideChannel {
             if (cachedGeneration == generation) {
                 return null;
             }
-            byte[] current = publishedBound;
-            int length = current == null ? 0 : Math.min(current.length, maxBytes);
+            BoundSnapshot current = publishedBound;
+            int length = current == null ? 0 : Math.min(current.bytes.length, maxBytes);
             // Decoding munges the bytes in place (see TopNEncoder#decode*), so work on a private
             // copy and never touch the immutable array that other callers view read-only.
-            byte[] copy = length == 0 ? null : Arrays.copyOfRange(current, 0, length);
+            byte[] copy = length == 0 ? null : Arrays.copyOfRange(current.bytes, 0, length);
             return new EncodedSnapshot(generation, copy);
         }
     }
@@ -400,11 +460,11 @@ public class SharedMinCompetitive extends SideChannel {
     @Override
     protected void closeSideChannel() {
         synchronized (lock) {
-            byte[] current = publishedBound;
-            if (current != null && current.length > 0) {
-                breaker.addWithoutBreaking(-current.length);
-            }
+            BoundSnapshot current = publishedBound;
             publishedBound = null;
+            if (current != null) {
+                current.release(breaker);
+            }
         }
     }
 }

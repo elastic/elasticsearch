@@ -57,6 +57,7 @@ import org.elasticsearch.xpack.esql.expression.predicate.logical.Not;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.EsqlBinaryComparison;
 import org.elasticsearch.xpack.esql.optimizer.rules.physical.local.LucenePushdownPredicates;
 import org.elasticsearch.xpack.esql.plan.logical.Aggregate;
+import org.elasticsearch.xpack.esql.plan.logical.ChangePoint;
 import org.elasticsearch.xpack.esql.plan.logical.Dedup;
 import org.elasticsearch.xpack.esql.plan.logical.Enrich;
 import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
@@ -382,7 +383,10 @@ public abstract class FullTextFunction extends Function
                 FullTextFunction.class,
                 lp -> readsLuceneDocuments(lp, inlineStatsAggregates)
                     && (lp instanceof MvExpand == false)
-                    && (lp instanceof Highlight == false),
+                    && (lp instanceof Highlight == false)
+                    // A filter right above CHANGE_POINT must name it. The TopN of its surrogate plan below it would be reported as
+                    // SORT and LIMIT, which the user did not write.
+                    && (lp instanceof ChangePoint == false),
                 m -> "[" + m.functionName() + "] " + m.functionType(),
                 failures
             );
@@ -1040,7 +1044,7 @@ public abstract class FullTextFunction extends Function
     }
 
     private IndexedByShardId<ShardConfig> toShardConfigs(IndexedByShardId<? extends EsPhysicalOperationProviders.ShardContext> contexts) {
-        return contexts.map(sc -> new ShardConfig(sc.toQuery(evaluatorQueryBuilder()), sc.searcher()));
+        return contexts.map(sc -> new ShardConfig(sc.toEvaluatorQuery(evaluatorQueryBuilder()), sc.searcher()));
     }
 
     // TODO: this should likely be replaced by calls to FieldAttribute#fieldName; the UnionTypeEsField case looks

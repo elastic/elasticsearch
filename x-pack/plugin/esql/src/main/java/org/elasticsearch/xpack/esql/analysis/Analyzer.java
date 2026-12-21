@@ -32,6 +32,7 @@ import org.elasticsearch.xpack.esql.EsqlIllegalArgumentException;
 import org.elasticsearch.xpack.esql.VerificationException;
 import org.elasticsearch.xpack.esql.analysis.AnalyzerRules.ParameterizedAnalyzerRule;
 import org.elasticsearch.xpack.esql.analysis.rules.BindNestedAny;
+import org.elasticsearch.xpack.esql.analysis.rules.CollectionColumnBoundary;
 import org.elasticsearch.xpack.esql.analysis.rules.DetermineUnmappedFieldsToKeep;
 import org.elasticsearch.xpack.esql.analysis.rules.NestedRowChecks;
 import org.elasticsearch.xpack.esql.analysis.rules.ReplaceAnyParams;
@@ -53,7 +54,7 @@ import org.elasticsearch.xpack.esql.core.expression.Alias;
 import org.elasticsearch.xpack.esql.core.expression.AnalyzedTextExpression;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.AttributeSet;
-import org.elasticsearch.xpack.esql.core.expression.DatasetFieldAttribute;
+import org.elasticsearch.xpack.esql.core.expression.DatasetNestedAttribute;
 import org.elasticsearch.xpack.esql.core.expression.EmptyAttribute;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.Expressions;
@@ -148,6 +149,7 @@ import org.elasticsearch.xpack.esql.expression.function.scalar.convert.ToString;
 import org.elasticsearch.xpack.esql.expression.function.scalar.convert.ToText;
 import org.elasticsearch.xpack.esql.expression.function.scalar.convert.ToUnsignedLong;
 import org.elasticsearch.xpack.esql.expression.function.scalar.multivalue.MvCount;
+import org.elasticsearch.xpack.esql.expression.function.scalar.nested.AbstractNestedPredicate;
 import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedPredicate;
 import org.elasticsearch.xpack.esql.expression.function.scalar.nulls.Coalesce;
 import org.elasticsearch.xpack.esql.expression.function.vector.Knn;
@@ -281,6 +283,7 @@ import java.util.SortedMap;
 import java.util.TreeSet;
 import java.util.function.Function;
 import java.util.function.Predicate;
+import java.util.function.Supplier;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
@@ -321,6 +324,14 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
     public static final List<Attribute> NO_FIELDS = List.of(
         new ReferenceAttribute(Source.EMPTY, null, NO_FIELDS_NAME, NULL, Nullability.TRUE, null, true)
     );
+
+    /**
+     * Whether {@code attr} is the {@link #NO_FIELDS} placeholder. Matched by name, not identity: deserialization, as on the data
+     * node, makes a new instance with a new name id.
+     */
+    public static boolean isNoFieldsPlaceholder(Attribute attr) {
+        return attr instanceof ReferenceAttribute && attr.synthetic() && NO_FIELDS_NAME.equals(attr.name());
+    }
 
     @Override
     protected List<Batch<LogicalPlan>> batches() {
@@ -390,6 +401,7 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                 // doesn't type check is given the type error it would have for any value of the parameter.
                 ReplaceAnyParams.lastResort(),
                 new HideNestedScopeFields(),
+                new CollectionColumnBoundary(),
                 new RejectCollisionsPolicyIntoDataStream(),
                 new DropMetadataColumnsFromInto(),
                 new ResolveDescribe(),
@@ -773,10 +785,14 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
      * <p>
      *     Public for testing.
      * </p>
+     * The parent of nested objects is a column of the nested type whose field is a {@code NestedEsField}, which carries its
+     * children, see {@code NestedAttribute#of}.
+     * TODO: One path. The nested commands still read the children of an index from the private nested schema. They should find
+     * the column as they find a dataset's list.
      */
     public static List<Attribute> mappingAsAttributes(Source source, Map<String, EsField> mapping) {
         var list = new ArrayList<Attribute>();
-        mappingAsAttributes(list, source, null, mapping);
+        FieldAttribute.forEachMappedField(source, null, mapping, list::add);
         list.sort(Comparator.comparing(Attribute::name));
         return list;
     }
@@ -797,65 +813,7 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
      * The attribute a query plans with for one dataset column: the single-field form of {@link #datasetFieldsAsAttributes}.
      */
     public static ReferenceAttribute datasetFieldAsAttribute(Source source, DatasetField field) {
-        // Not synthetic: dataset columns are user-addressable, and name resolution skips synthetic attributes.
-        return switch (field.kind()) {
-            case VALUE, STRUCT -> new ReferenceAttribute(
-                source,
-                null,
-                field.name(),
-                field.dataType(),
-                datasetFieldNullability(field),
-                null,
-                false
-            );
-            case LIST, MAP -> new DatasetFieldAttribute(source, null, field.name(), field, datasetFieldNullability(field), null, false);
-        };
-    }
-
-    /**
-     * The nullability of the attribute {@link #datasetFieldAsAttribute} builds for a dataset column.
-     */
-    public static Nullability datasetFieldNullability(DatasetField field) {
-        return field.nullable() ? Nullability.TRUE : Nullability.FALSE;
-    }
-
-    private static FieldAttribute fieldAttribute(Source source, String parentName, String name, EsField field, boolean synthetic) {
-        if (field instanceof UnsupportedEsField uef) {
-            return UnsupportedAttribute.ofUnsupportedType(source, name, uef);
-        }
-        if (field instanceof InvalidMappedTsField imtf) {
-            // Convert the TS role conflict directly to an UnsupportedAttribute with a meaningful message.
-            // The original types don't matter. We pass a custom error message, anyway, which will fail the query in the verifier.
-            var carrier = new UnsupportedEsField(imtf.getName(), List.of(), null, imtf.getProperties());
-            return new UnsupportedAttribute(source, name, carrier, imtf.errorMessage());
-        }
-        return new FieldAttribute(source, parentName, null, name, field, synthetic);
-    }
-
-    private static void mappingAsAttributes(List<Attribute> list, Source source, String parentName, Map<String, EsField> mapping) {
-        for (Map.Entry<String, EsField> entry : mapping.entrySet()) {
-            String name = entry.getKey();
-            EsField t = entry.getValue();
-
-            if (t != null) {
-                name = parentName == null ? name : parentName + "." + name;
-                var fieldProperties = t.getProperties();
-                t = t.withWidenedSmallNumeric();
-                var type = t.getDataType();
-
-                // Nested-scope fields exist only for NESTED_EXPAND. Marking them synthetic keeps them out of name
-                // resolution and out of the query output.
-                FieldAttribute attribute = fieldAttribute(source, parentName, name, t, t instanceof NestedScopeField);
-                // primitive branch
-                if (DataType.isPrimitive(type)) {
-                    list.add(attribute);
-                }
-                // allow compound object even if they are unknown
-                if (fieldProperties.isEmpty() == false) {
-                    mappingAsAttributes(list, source, attribute.name(), fieldProperties);
-                }
-            }
-        }
+        return DatasetNestedAttribute.column(source, field);
     }
 
     /**
@@ -1085,7 +1043,9 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
     private static class HideNestedScopeFields extends Rule<LogicalPlan, LogicalPlan> {
         @Override
         public LogicalPlan apply(LogicalPlan plan) {
-            if (plan.anyMatch(AbstractNestedExpand.class::isInstance) == false && plan.anyMatch(NestedPredicate::usedBy) == false) {
+            if (plan.anyMatch(AbstractNestedExpand.class::isInstance) == false
+                && plan.anyMatch(p -> AbstractNestedPredicate.usedBy(p, NestedPredicate.class)) == false
+                && CollectionColumnBoundary.readsACollection(plan) == false) {
                 return plan;
             }
             Set<String> hidden = new HashSet<>();
@@ -2025,15 +1985,16 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
             // Nested fields are synthetic, so ordinary resolution cannot see them. Point NESTED_ANY at that schema first.
             plan = BindNestedAny.scope(plan, childrenOutput);
 
-            boolean children = ChildReads.enabled(context);
+            // What a name means in the input, for the commands that take expressions. It knows whether a name may be a child.
+            Scope input = Scope.of(childrenOutput, ChildReads.enabled(context));
             var resolved = switch (plan) {
-                case Aggregate a -> resolveAggregate(a, childrenOutput, children);
-                case Completion c -> resolveCompletion(c, childrenOutput, children);
+                case Aggregate a -> resolveAggregate(a, input);
+                case Completion c -> resolveCompletion(c, input);
                 case Drop d -> resolveDrop(d, context.unmappedResolution());
                 case Rename r -> resolveRename(r, context.unmappedResolution());
                 case Keep k -> resolveKeep(k, context.unmappedResolution());
                 case MergePlan mergePlan -> resolveMergePlan(mergePlan, context);
-                case Eval p -> resolveEval(p, childrenOutput, children);
+                case Eval p -> resolveEval(p, input);
                 case Enrich p -> resolveEnrich(p, childrenOutput);
                 case MvExpand p -> resolveMvExpand(p, childrenOutput);
                 case NestedExpand p -> resolveNestedExpand(p, childrenOutput, context);
@@ -2043,11 +2004,11 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                 case SubqueryJoin sj -> resolveSubqueryJoin(sj);
                 case FillNull f -> resolveFillNull(f, context);
                 case Fuse fuse -> resolveFuse(fuse, childrenOutput);
-                case Rerank r -> resolveRerank(r, childrenOutput, context, children);
+                case Rerank r -> resolveRerank(r, input, context);
                 case Row row -> resolveRow(row);
                 case MMR mmr -> resolveMMR(mmr, childrenOutput);
                 case DenseVector e -> resolveDenseVector(e, childrenOutput);
-                default -> resolveExpressions(plan, childrenOutput, children ? namesOfColumns(plan) : null);
+                default -> resolveExpressions(plan, input, namesOfColumns(plan));
             };
 
             return resolved;
@@ -2080,18 +2041,27 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
 
         /**
          * What {@code ua} means where a command takes an expression: the column of that name, else the child of that name of a
-         * map-like column of {@code scope}, see {@link ChildReads}. Else {@code unresolved}, which is {@code ua} as the lookup of
-         * the column left it.
+         * map-like column of {@code scope}, see {@link ChildReads}. Else what {@code column}, the lookup of the column, leaves
+         * it as. Whether a name may be a child at all is up to {@code scope}, see {@link Scope#of}.
+         * <p>
+         * A scope with children is asked before {@code column}. It looks for the column of the name before a child as well, so
+         * the answer is the same, and a name that is a child does not pay for the message of an unknown column, which goes
+         * through all columns for names that are similar.
          */
-        private static Expression orChildRead(Attribute unresolved, UnresolvedAttribute ua, List<Attribute> scope, boolean children) {
-            return children && unresolved instanceof UnresolvedAttribute ? orChildRead(unresolved, ua, Scope.of(scope), true) : unresolved;
-        }
-
-        private static Expression orChildRead(Attribute unresolved, UnresolvedAttribute ua, Scope scope, boolean children) {
-            if (children && unresolved instanceof UnresolvedAttribute && scope.meaning(ua, true) instanceof Scope.Child child) {
+        private static Expression childOrColumn(UnresolvedAttribute ua, Scope scope, Supplier<Attribute> column) {
+            if (scope.readsChildren() && scope.meaning(ua) instanceof Scope.Child child) {
                 return ChildReads.read(ua, child);
             }
-            return unresolved;
+            return column.get();
+        }
+
+        /**
+         * Resolves {@code ua} where a command takes an expression: to the column of that name in {@code scope}, else to the child
+         * of that name, see {@link #childOrColumn}. A place that takes the name of a column looks up the column only, with
+         * {@link #maybeResolveAttribute}.
+         */
+        private Expression resolveName(UnresolvedAttribute ua, Scope scope) {
+            return childOrColumn(ua, scope, () -> maybeResolveAttribute(ua, scope.columns()));
         }
 
         /**
@@ -2109,7 +2079,7 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
             }
             String name = target.name();
             for (Attribute attribute : childrenOutput) {
-                if (attribute instanceof DatasetFieldAttribute column && column.name().equals(name)) {
+                if (attribute instanceof DatasetNestedAttribute column && column.name().equals(name)) {
                     return expandDatasetColumn(expand, column);
                 }
             }
@@ -2146,11 +2116,17 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                     "NESTED_EXPAND cannot read [" + name + "] from a LOOKUP JOIN index; that index's documents are not the rows being read"
                 );
             }
-            if (childrenOutput.stream().anyMatch(a -> a.synthetic() == false && a.name().equals(path))) {
+            if (childrenOutput.stream()
+                .anyMatch(a -> a.synthetic() == false && a.name().equals(path) && CollectionColumnBoundary.isMappedParent(a) == false)) {
                 throw nestedExpandError(target, "NESTED_EXPAND cannot use [" + path + "]: a column of that name replaces it here");
             }
             if (collections.stream().anyMatch(parent -> path.startsWith(parent + "."))) {
                 throw nestedExpandError(target, "NESTED_EXPAND supports one nesting level");
+            }
+            // The collection is still found by its mapped name, so its column must still be there under that name: a RENAME or a DROP
+            // of the column takes the collection away too.
+            if (childrenOutput.stream().noneMatch(a -> a.name().equals(path) && CollectionColumnBoundary.isMappedParent(a))) {
+                throw nestedExpandError(target, "NESTED_EXPAND requires a mapped nested field, not [" + name + "]");
             }
             checkNestedExpandReadsInputRows(expand.child(), target, "nested documents");
             List<FieldAttribute> children = new ArrayList<>();
@@ -2176,7 +2152,7 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                 String relative = child.name().substring(NestedScopeField.PREFIX.length() + path.length() + 1);
                 String childName = path + "." + relative;
                 String parentName = childName.substring(0, childName.lastIndexOf('.'));
-                FieldAttribute expandedChild = fieldAttribute(
+                FieldAttribute expandedChild = FieldAttribute.ofMappedField(
                     expand.source(),
                     parentName,
                     childName,
@@ -2239,7 +2215,7 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                     .filter(a -> a.name().equals(name))
                     .toList();
                 // A column renamed since is only known by its type
-                return inBranches.isEmpty() ? unsupported : inBranches.stream().anyMatch(DatasetFieldAttribute.class::isInstance);
+                return inBranches.isEmpty() ? unsupported : inBranches.stream().anyMatch(DatasetNestedAttribute.class::isInstance);
             });
         }
 
@@ -2249,38 +2225,30 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
         }
 
         /** Binds {@code NESTED_EXPAND} to a dataset's list column, whose field describes the elements. */
-        private static LogicalPlan expandDatasetColumn(NestedExpand expand, DatasetFieldAttribute column) {
-            String name = column.name();
-            DatasetField element = column.field().element();
-            if (element == null || element.kind() != DatasetField.Kind.STRUCT) {
+        private static LogicalPlan expandDatasetColumn(NestedExpand expand, DatasetNestedAttribute column) {
+            if (column.isExpandable() == false) {
                 throw notAListOfStructs(expand, "");
             }
-            // The same instance, as a rename leaves the field alone and two lists can have equal fields
+            // The same field in the same place, both of which a rename keeps: one source may describe two lists with one
+            // field, and a top-level list may be named like the path of a list inside another column
             if (expand.child()
                 .anyMatch(
                     p -> p instanceof DatasetNestedExpand outer
-                        && outer.expanded().stream().anyMatch(a -> a instanceof DatasetFieldAttribute d && d.field() == column.field())
+                        && outer.expanded()
+                            .stream()
+                            .anyMatch(
+                                a -> a instanceof DatasetNestedAttribute d
+                                    && d.field() == column.field()
+                                    && d.fieldPath().equals(column.fieldPath())
+                            )
                 )) {
                 throw nestedExpandError(expand.target(), "NESTED_EXPAND supports one nesting level");
             }
             checkNestedExpandReadsInputRows(expand.child(), expand.target(), "list");
-            SortedMap<String, List<DatasetField>> leaves = element.leaves();
-            List<Attribute> expanded = new ArrayList<>();
-            for (Map.Entry<String, List<DatasetField>> leaf : leaves.entrySet()) {
-                String childName = name + "." + leaf.getKey();
-                List<DatasetField> fields = leaf.getValue();
-                if (fields.size() == 1) {
-                    // Nullable whatever the field says: a row whose list has no elements is kept with nulls
-                    expanded.add(datasetFieldAsAttribute(expand.source(), fields.getFirst().withNullability(true)).withName(childName));
-                    continue;
-                }
-                // A struct `a` with a field `b` next to a field named `a.b`. As for an index's ambiguous child, the expansion does
-                // not stop, and using the name is an error
-                String message = "NESTED_EXPAND cannot read [" + childName + "]: [" + name + "] has more than one field of that name";
-                List<String> types = fields.stream().map(f -> f.dataType().typeName()).distinct().sorted().toList();
-                expanded.add(new UnsupportedAttribute(expand.source(), childName, new UnsupportedEsField(childName, types), message));
-            }
-            return new DatasetNestedExpand(expand.source(), expand.child(), column, expanded, List.copyOf(leaves.keySet()));
+            // A path that two fields of the element have is one attribute that cannot be used. The expansion does not stop
+            SortedMap<String, Attribute> children = column.children(expand.source());
+            List<Attribute> expanded = List.copyOf(children.values());
+            return new DatasetNestedExpand(expand.source(), expand.child(), column, expanded, List.copyOf(children.keySet()));
         }
 
         /**
@@ -2324,17 +2292,19 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
             return new VerificationException(List.of(Failure.fail(expression, message)));
         }
 
+        /** Resolves an aggregate that the analyzer made itself: its names are those of columns, and none is a child. */
         private LogicalPlan resolveAggregate(Aggregate aggregate, List<Attribute> childrenOutput) {
-            return resolveAggregate(aggregate, childrenOutput, false);
+            return resolveAggregate(aggregate, Scope.of(childrenOutput, false));
         }
 
-        private LogicalPlan resolveAggregate(Aggregate aggregate, List<Attribute> childrenOutput, boolean children) {
+        private LogicalPlan resolveAggregate(Aggregate aggregate, Scope input) {
+            List<Attribute> childrenOutput = input.columns();
             // if the grouping is resolved but the aggs are not, use the former to resolve the latter
             // e.g. STATS a ... GROUP BY a = x + 1
             // first resolve groupings since the aggs might refer to them
             // trying to globally resolve unresolved attributes will lead to some being marked as unresolvable
-            List<Expression> newGroupings = maybeResolveGroupings(aggregate, childrenOutput, children);
-            List<? extends NamedExpression> newAggregates = maybeResolveAggregates(aggregate, newGroupings, childrenOutput, children);
+            List<Expression> newGroupings = maybeResolveGroupings(aggregate, input);
+            List<? extends NamedExpression> newAggregates = maybeResolveAggregates(aggregate, newGroupings, input);
             if (aggregate instanceof TimeSeriesAggregate) {
                 Map<NameId, Alias> renames = timeSeriesWithoutRenames(newGroupings);
                 if (renames.isEmpty() == false) {
@@ -2410,18 +2380,13 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
             return renamed;
         }
 
-        private List<Expression> maybeResolveGroupings(Aggregate aggregate, List<Attribute> childrenOutput, boolean children) {
+        private List<Expression> maybeResolveGroupings(Aggregate aggregate, Scope input) {
             List<Expression> groupings = aggregate.groupings();
 
             if (Resolvables.resolved(groupings) == false) {
                 Holder<Boolean> changed = new Holder<>(false);
                 List<Expression> newGroupings = new ArrayList<>(groupings.size());
-                Function<UnresolvedAttribute, Expression> resolve = ua -> orChildRead(
-                    maybeResolveAttribute(ua, childrenOutput),
-                    ua,
-                    childrenOutput,
-                    children
-                );
+                Function<UnresolvedAttribute, Expression> resolve = ua -> resolveName(ua, input);
                 for (Expression g : groupings) {
                     Expression resolved = g.transformUp(UnresolvedAttribute.class, resolve);
                     if (g instanceof UnresolvedAttribute ua && resolved instanceof Attribute == false) {
@@ -2442,12 +2407,8 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
             return groupings;
         }
 
-        private List<? extends NamedExpression> maybeResolveAggregates(
-            Aggregate aggregate,
-            List<Expression> newGroupings,
-            List<Attribute> childrenOutput,
-            boolean children
-        ) {
+        private List<? extends NamedExpression> maybeResolveAggregates(Aggregate aggregate, List<Expression> newGroupings, Scope input) {
+            List<Attribute> childrenOutput = input.columns();
             List<Expression> groupings = aggregate.groupings();
             List<? extends NamedExpression> aggregates = aggregate.aggregates();
 
@@ -2456,7 +2417,7 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
             // SET unmapped_fields="nullify"; ROW x = 1, language_code = 2
             // | STATS c = max(language_code) BY language_code = does_not_exist
             // max(language_code) should not be resolved to the input attribute language_code.
-            Scope scope = Scope.ofAggregates(newGroupings, childrenOutput);
+            Scope scope = input.ofAggregates(newGroupings);
             List<Attribute> resolvedGroupings = scope.defined();
             List<Attribute> resolvedList = scope.columns();
 
@@ -2464,12 +2425,6 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
             if (allGroupingsResolved == false || Resolvables.resolved(aggregates) == false) {
                 Holder<Boolean> changed = new Holder<>(false);
 
-                Map<NameId, Alias> groupingsById = new HashMap<>();
-                for (Expression grouping : newGroupings) {
-                    if (grouping instanceof Alias alias) {
-                        groupingsById.put(alias.id(), alias);
-                    }
-                }
                 List<NamedExpression> newAggregates = new ArrayList<>(aggregates.size());
                 // If no groupings are resolved, skip the resolution of the references to groupings in the aggregates, resolve the
                 // aggregations that do not reference to groupings, so that the fields/attributes referenced by the aggregations can be
@@ -2477,15 +2432,6 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                 int aggsIndexLimit = resolvedGroupings.isEmpty() ? aggregates.size() - groupings.size() : aggregates.size();
                 for (int i = 0; i < aggregates.size(); i++) {
                     NamedExpression maybeResolvedAgg = aggregates.get(i);
-                    // An INLINE STATS has each grouping with a name of its own in its aggregates a second time. That copy is the
-                    // grouping, so its names are those of the input and not those of the groupings.
-                    if (maybeResolvedAgg instanceof Alias copy && groupingsById.get(copy.id()) instanceof Alias grouping) {
-                        if (grouping.equals(copy) == false) {
-                            changed.set(true);
-                        }
-                        newAggregates.add(grouping);
-                        continue;
-                    }
                     if (i < aggsIndexLimit) { // Skip resolving references to groupings in the aggs if no groupings are resolved yet.
                         maybeResolvedAgg = (NamedExpression) maybeResolvedAgg.transformUp(UnresolvedAttribute.class, ua -> {
                             Expression ne = ua;
@@ -2494,7 +2440,7 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                             Expression maybeResolved = ua instanceof UnresolvedTimestamp
                                 ? maybeResolveAttribute(ua, childrenOutput)
                                 // A name that is the name of a grouping means that grouping, also while the grouping is not resolved
-                                : orChildRead(maybeResolveAttribute(ua, resolvedList), ua, scope, children);
+                                : childOrColumn(ua, scope, () -> maybeResolveAttribute(ua, resolvedList));
                             // An item in aggregations can reference to groupings explicitly, if groupings are not resolved yet and
                             // maybeResolved is not resolved, return the original UnresolvedAttribute, so that it has another chance
                             // to get resolved in the next iteration.
@@ -2517,7 +2463,7 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
             return aggregates;
         }
 
-        private LogicalPlan resolveCompletion(Completion p, List<Attribute> childrenOutput, boolean children) {
+        private LogicalPlan resolveCompletion(Completion p, Scope input) {
             Attribute targetField = p.targetField();
             Expression prompt = p.prompt();
 
@@ -2526,10 +2472,7 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
             }
 
             if (prompt.resolved() == false) {
-                prompt = prompt.transformUp(
-                    UnresolvedAttribute.class,
-                    ua -> orChildRead(maybeResolveAttribute(ua, childrenOutput), ua, childrenOutput, children)
-                );
+                prompt = prompt.transformUp(UnresolvedAttribute.class, ua -> resolveName(ua, input));
             }
 
             return new Completion(p.source(), p.child(), p.inferenceId(), p.rowLimit(), prompt, targetField, p.taskSettings(), p.timeout());
@@ -3061,7 +3004,7 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                 // A column the branch can't load from its own source contributes nulls, without anything to do here.
                 List<Alias> aliases = new ArrayList<>(missing.size());
                 List<FieldAttribute> toLoad = new ArrayList<>();
-                Scope branchScope = children && missing.isEmpty() == false ? Scope.of(logicalPlan.output()) : null;
+                Scope branchScope = children && missing.isEmpty() == false ? Scope.of(logicalPlan.output(), true) : null;
                 for (Attribute attr : missing) {
                     // The name of a column that a sibling has means in this branch what it means anywhere: the child of a map-like
                     // column of the branch comes before an unmapped field of that name, so it is read and never loaded
@@ -3134,7 +3077,7 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
             // defines the column, if that is known
             Source source = attr.source() == Source.EMPTY ? branchSource : attr.source();
             UnresolvedAttribute name = new UnresolvedAttribute(source, attr.name());
-            return branchScope.meaning(name, true) instanceof Scope.Child child
+            return branchScope.meaning(name) instanceof Scope.Child child
                 ? new Alias(source, attr.name(), ChildReads.read(name, child))
                 : null;
         }
@@ -3355,7 +3298,8 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
             };
         }
 
-        private LogicalPlan resolveRerank(Rerank rerank, List<Attribute> childrenOutput, AnalyzerContext context, boolean children) {
+        private LogicalPlan resolveRerank(Rerank rerank, Scope input, AnalyzerContext context) {
+            List<Attribute> childrenOutput = input.columns();
             List<Alias> newFields = new ArrayList<>();
             boolean changed = false;
 
@@ -3366,7 +3310,7 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
             for (Alias field : rerank.rerankFields()) {
                 Alias resolved = (Alias) field.transformUp(
                     UnresolvedAttribute.class,
-                    ua -> orChildRead(resolveAttribute(ua, childrenOutput), ua, childrenOutput, children)
+                    ua -> childOrColumn(ua, input, () -> resolveAttribute(ua, childrenOutput))
                 );
 
                 if (resolved.resolved()) {
@@ -3634,39 +3578,38 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
 
         // Resolve references for nodes without a dedicated resolver (WHERE, SORT, LIMIT, ...).
         private LogicalPlan resolveExpressions(LogicalPlan plan, List<Attribute> childrenOutput) {
-            return resolveExpressions(plan, childrenOutput, null);
+            return resolveExpressions(plan, Scope.of(childrenOutput, false), null);
         }
 
         /**
          * @param namesOfColumns see {@link #namesOfColumns}: every other name in {@code plan} may be a child of a map-like column.
          *                       {@code null} if none may.
          */
-        private LogicalPlan resolveExpressions(
-            LogicalPlan plan,
-            List<Attribute> childrenOutput,
-            @Nullable List<Expression> namesOfColumns
-        ) {
-            if (namesOfColumns != null) {
-                return plan.transformExpressionsOnly(UnresolvedAttribute.class, ua -> {
-                    Attribute resolved = maybeResolveAttribute(ua, childrenOutput);
-                    for (Expression column : namesOfColumns) {
-                        if (column == ua) {
-                            return resolved;
-                        }
-                    }
-                    return orChildRead(resolved, ua, childrenOutput, true);
-                });
-            }
+        private LogicalPlan resolveExpressions(LogicalPlan plan, Scope input, @Nullable List<Expression> namesOfColumns) {
+            List<Attribute> childrenOutput = input.columns();
+            Function<UnresolvedAttribute, Attribute> column;
             if (childrenOutput.size() <= nameIndexThreshold) {
-                return plan.transformExpressionsOnly(UnresolvedAttribute.class, ua -> maybeResolveAttribute(ua, childrenOutput));
+                column = ua -> maybeResolveAttribute(ua, childrenOutput);
+            } else {
+                // Build the exact-name index lazily on first reference so ref-less wide nodes (e.g. LIMIT) don't pay for it.
+                Holder<Map<String, List<Attribute>>> nameIndex = new Holder<>();
+                column = ua -> {
+                    if (nameIndex.get() == null) {
+                        nameIndex.set(buildNameIndex(childrenOutput));
+                    }
+                    return maybeResolveAttribute(ua, nameIndex.get(), childrenOutput);
+                };
             }
-            // Build the exact-name index lazily on first reference so ref-less wide nodes (e.g. LIMIT) don't pay for it.
-            Holder<Map<String, List<Attribute>>> nameIndex = new Holder<>();
             return plan.transformExpressionsOnly(UnresolvedAttribute.class, ua -> {
-                if (nameIndex.get() == null) {
-                    nameIndex.set(buildNameIndex(childrenOutput));
+                if (namesOfColumns == null) {
+                    return column.apply(ua);
                 }
-                return maybeResolveAttribute(ua, nameIndex.get(), childrenOutput);
+                for (Expression nameOfColumn : namesOfColumns) {
+                    if (nameOfColumn == ua) {
+                        return column.apply(ua);
+                    }
+                }
+                return childOrColumn(ua, input, () -> column.apply(ua));
             });
         }
 
@@ -3737,8 +3680,8 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
             return resolved;
         }
 
-        private LogicalPlan resolveEval(Eval eval, List<Attribute> childOutput, boolean children) {
-            var resolved = resolveFields(eval.fields(), childOutput, children);
+        private LogicalPlan resolveEval(Eval eval, Scope input) {
+            var resolved = resolveFields(eval.fields(), input);
             return resolved != null ? new Eval(eval.source(), eval.child(), resolved) : eval;
         }
 
@@ -3747,28 +3690,38 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
          * Field deduplication (shadowing) is handled by {@link Row#output()} via mergeOutputAttributes.
          */
         private LogicalPlan resolveRow(Row row) {
-            var resolved = resolveFields(row.fields(), List.of(), false);
+            // A ROW has no input, and so no map-like column that a name could be a child of
+            var resolved = resolveFields(row.fields(), Scope.of(List.of(), false));
             return resolved != null ? new Row(row.source(), resolved) : row;
         }
 
-        private List<Alias> resolveFields(List<Alias> fields, List<Attribute> initialInputs, boolean children) {
+        /**
+         * @param scope the input of the fields. Each field is defined in it for the fields after it.
+         */
+        private List<Alias> resolveFields(List<Alias> fields, Scope scope) {
             Set<String> evalFieldNames = new HashSet<>(fields.size());
             for (Alias f : fields) {
                 evalFieldNames.add(f.name());
             }
-            Scope scope = Scope.of(initialInputs);
+            // With many columns or fields, a name is looked up in the index of the scope, see nameIndexThreshold. Going through
+            // the columns for each name is quadratic in the number of fields, as each field adds a column.
+            boolean useIndex = scope.columns().size() + fields.size() > nameIndexThreshold;
             List<Alias> newFields = new ArrayList<>();
             boolean changed = false;
             for (Alias field : fields) {
                 Alias result = (Alias) field.transformUp(UnresolvedAttribute.class, ua -> {
-                    Expression resolved = orChildRead(resolveAttribute(ua, scope.columns()), ua, scope, children);
+                    Expression resolved = childOrColumn(
+                        ua,
+                        scope,
+                        () -> resolveAttribute(ua, useIndex ? scope.columnsByName() : null, scope.columns(), log)
+                    );
                     // If the unresolved attribute references another EVAL field, give it another opportunity to resolve
                     // in the next pass (after implicit casting has run). If we set customMessage() it won't try to resolve again
                     // The same goes for a name under an earlier field that is not resolved yet: what is under such a name is only
                     // known once it is resolved, and until then it hides the input column of its name.
                     if (resolved instanceof UnresolvedAttribute u
                         && u.customMessage()
-                        && (evalFieldNames.contains(ua.name()) || children && scope.meaning(ua, true) instanceof Scope.Pending)) {
+                        && (evalFieldNames.contains(ua.name()) || scope.meaning(ua) instanceof Scope.Pending)) {
                         return ua;
                     }
                     return resolved;

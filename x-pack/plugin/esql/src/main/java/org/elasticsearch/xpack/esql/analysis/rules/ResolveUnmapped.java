@@ -634,9 +634,9 @@ public class ResolveUnmapped extends ParameterizedRule<LogicalPlan, LogicalPlan,
         if (plan instanceof PromqlCommand promqlCommand) {
             // The expressions of the PromqlCommand itself are not relevant here.
             // The promqlPlan is a separate tree and its children may contain UnresolvedAttribute expressions
-            List<Scope> inputs = Scope.ofInputs(promqlCommand);
+            List<Scope> inputs = Scope.ofInputs(promqlCommand, children);
             promqlCommand.promqlPlan().forEachExpressionDown(UnresolvedAttribute.class, ua -> {
-                if (isChild(ua, inputs, children) == false) {
+                if (isChild(ua, inputs) == false) {
                     sink.accept(ua);
                 }
             });
@@ -658,9 +658,9 @@ public class ResolveUnmapped extends ParameterizedRule<LogicalPlan, LogicalPlan,
             // Which side a key is looked for on is the join's to say. A join asks each of its sides on its own whether the name is a
             // child: a map on either one makes it one. A column of that name on the other side does not hide the map, as it would in
             // the merged output of both sides.
-            List<Scope> sides = Scope.ofInputs(node);
+            List<Scope> sides = Scope.ofInputs(node, children);
             collectJoinLoadCandidates((Join) node, ua -> {
-                if (isChild(ua, sides, children) == false) {
+                if (isChild(ua, sides) == false) {
                     sink.accept(ua);
                 }
             });
@@ -684,9 +684,9 @@ public class ResolveUnmapped extends ParameterizedRule<LogicalPlan, LogicalPlan,
             // A name that its scope answers is one that ResolveRefs resolves, or will: a column of the input, or a name that the
             // command defines before it, such as a field of an EVAL or the grouping that an aggregate refers to. A name in the
             // definition of a grouping, as in `BY tag = TO_UPPER(tag)`, is in the scope of the input.
-            Scope.forEachName(node, (ua, scopes) -> {
+            Scope.forEachName(node, children, (ua, scopes) -> {
                 if (policyName.contains(ua) == false
-                    && scopes.stream().allMatch(scope -> scope.meaning(ua, children) instanceof Scope.Nothing)
+                    && scopes.stream().allMatch(scope -> scope.meaning(ua) instanceof Scope.Nothing)
                     && (boundToNestedScope.contains(ua) && hasNestedScopeField(scopes, ua)) == false) {
                     sink.accept(ua);
                 }
@@ -694,13 +694,14 @@ public class ResolveUnmapped extends ParameterizedRule<LogicalPlan, LogicalPlan,
         }
     }
 
-    private static boolean isChild(UnresolvedAttribute name, List<Scope> scopes, boolean children) {
-        return children && scopes.stream().anyMatch(scope -> scope.meaning(name, true) instanceof Scope.Child);
+    private static boolean isChild(UnresolvedAttribute name, List<Scope> scopes) {
+        return scopes.stream().anyMatch(scope -> scope.meaning(name) instanceof Scope.Child);
     }
 
     private static boolean hasNestedScopeField(List<Scope> scopes, UnresolvedAttribute name) {
         UnresolvedAttribute field = new UnresolvedAttribute(name.source(), NestedScopeField.PREFIX + name.name());
-        return scopes.stream().anyMatch(scope -> scope.meaning(field, false) instanceof Scope.Column);
+        // The column of that name: a nested scope field is no child, and a column comes before a child anyway
+        return scopes.stream().anyMatch(scope -> scope.meaning(field) instanceof Scope.Column);
     }
 
     /** The {@link #collectLoadCandidates} of a join that has them among its keys. */

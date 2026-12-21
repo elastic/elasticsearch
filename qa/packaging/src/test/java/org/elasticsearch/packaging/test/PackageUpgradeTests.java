@@ -22,6 +22,7 @@ import org.junit.BeforeClass;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Paths;
+import java.nio.file.StandardOpenOption;
 import java.util.List;
 
 import static org.elasticsearch.packaging.util.Packages.assertInstalled;
@@ -57,6 +58,12 @@ public class PackageUpgradeTests extends PackagingTestCase {
         // deliberately modify the keystore to force it to be preserved during package upgrade
         installation.executables().keystoreTool.run("remove keystore.seed");
         installation.executables().keystoreTool.run("add -x keystore.seed", "keystore_seed");
+    }
+
+    public void test11ModifyEnvFile() throws Exception {
+        // deliberately modify the env file so the package manager preserves it, including its
+        // ownership and mode, during package upgrade
+        Files.write(installation.envFile, List.of("# modified before upgrade"), StandardOpenOption.APPEND);
     }
 
     public void test12SetupBwcVersion() throws Exception {

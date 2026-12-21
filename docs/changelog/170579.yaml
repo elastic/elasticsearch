@@ -1,0 +1,6 @@
+area: ES|QL
+issues: []
+pr: 170579
+summary: "ESQL:DS: Stop filtered LIMIT look-ahead once all-match row groups cover\
+  \ it"
+type: enhancement

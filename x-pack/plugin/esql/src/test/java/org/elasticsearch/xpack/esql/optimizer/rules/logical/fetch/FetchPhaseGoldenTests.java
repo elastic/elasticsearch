@@ -46,6 +46,38 @@ public class FetchPhaseGoldenTests extends GoldenTestCase {
         Stage.NODE_REDUCE_LOCAL_PHYSICAL_OPTIMIZATION
     );
 
+    /**
+     * The stages of a {@code FORK}. The node reduce stages plan the data nodes of a plan with one exchange, and a
+     * {@code FORK} has one per branch.
+     */
+    private static final EnumSet<Stage> FORK_STAGES = EnumSet.of(
+        Stage.LOGICAL_OPTIMIZATION,
+        Stage.PHYSICAL_OPTIMIZATION,
+        Stage.LOCAL_PHYSICAL_OPTIMIZATION
+    );
+
+    /**
+     * Each branch sends the documents of its rows with the columns its cut reads, and the fetch loads the other columns
+     * for the ten rows of the cut after the merge. The fetch reads the readers of the query's snapshot, so the query
+     * reads a concrete index and every node can fetch from a snapshot.
+     */
+    public void testFork() {
+        assumeTrue("the fetch of a FORK reads the query snapshot", EsqlFlags.QUERY_SNAPSHOT_FEATURE_FLAG.isEnabled());
+        String query = """
+            FROM employees
+            | FORK ( WHERE salary > 50000 | SORT hire_date DESC | LIMIT 20 )
+                   ( WHERE languages > 2 | SORT hire_date DESC | LIMIT 20 )
+            | SORT hire_date DESC
+            | LIMIT 10
+            | KEEP first_name, last_name, hire_date, _fork
+            """;
+        withFetchPhase(query, EsqlTestUtils.TEST_SEARCH_STATS).stages(FORK_STAGES)
+            .singleConcreteIndex()
+            .since(PlanFetch.SNAPSHOT_MINIMUM)
+            .run();
+        withoutFetchPhase(query, EsqlTestUtils.TEST_SEARCH_STATS).stages(FORK_STAGES).singleConcreteIndex().run();
+    }
+
     /** The sort key crosses the exchange, the kept columns are fetched for the ten winners, the filter field stays local. */
     public void testTopN() {
         runBoth("""

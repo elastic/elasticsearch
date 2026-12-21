@@ -13,6 +13,7 @@ import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.compute.data.DocVector;
 import org.elasticsearch.core.Tuple;
 import org.elasticsearch.index.IndexMode;
+import org.elasticsearch.index.IndexVersion;
 import org.elasticsearch.index.mapper.MappedFieldType;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.test.MockLog;
@@ -21,12 +22,17 @@ import org.elasticsearch.test.junit.annotations.TestLogging;
 import org.elasticsearch.xpack.core.enrich.EnrichPolicy;
 import org.elasticsearch.xpack.esql.EsqlTestUtils;
 import org.elasticsearch.xpack.esql.TestAnalyzer;
+import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
 import org.elasticsearch.xpack.esql.analysis.AnalyzerTests;
 import org.elasticsearch.xpack.esql.analysis.rules.ResolveHighlightIndexKey;
+import org.elasticsearch.xpack.esql.approximation.ApproximationPlan;
+import org.elasticsearch.xpack.esql.approximation.ApproximationSettings;
+import org.elasticsearch.xpack.esql.approximation.ApproximationVerifier;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.FoldContext;
 import org.elasticsearch.xpack.esql.core.expression.Literal;
+import org.elasticsearch.xpack.esql.core.expression.MetadataAttribute;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.EsField;
@@ -42,7 +48,9 @@ import org.elasticsearch.xpack.esql.optimizer.TestPlannerOptimizer;
 import org.elasticsearch.xpack.esql.plan.logical.Enrich;
 import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
 import org.elasticsearch.xpack.esql.plan.logical.Fetch;
+import org.elasticsearch.xpack.esql.plan.logical.Fork;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
+import org.elasticsearch.xpack.esql.plan.logical.MergePlan;
 import org.elasticsearch.xpack.esql.plan.logical.Project;
 import org.elasticsearch.xpack.esql.plan.logical.TopN;
 import org.elasticsearch.xpack.esql.plan.physical.EsQueryExec;
@@ -52,6 +60,7 @@ import org.elasticsearch.xpack.esql.plan.physical.ExchangeSourceExec;
 import org.elasticsearch.xpack.esql.plan.physical.FetchExec;
 import org.elasticsearch.xpack.esql.plan.physical.FragmentExec;
 import org.elasticsearch.xpack.esql.plan.physical.HighlightExec;
+import org.elasticsearch.xpack.esql.plan.physical.MergeExec;
 import org.elasticsearch.xpack.esql.plan.physical.PhysicalPlan;
 import org.elasticsearch.xpack.esql.plan.physical.ProjectExec;
 import org.elasticsearch.xpack.esql.plan.physical.TopNExec;
@@ -61,6 +70,7 @@ import org.elasticsearch.xpack.esql.plugin.ComputeService;
 import org.elasticsearch.xpack.esql.plugin.EsqlFlags;
 import org.elasticsearch.xpack.esql.plugin.EsqlFlags.FetchPhaseMode;
 import org.elasticsearch.xpack.esql.plugin.QueryPragmas;
+import org.elasticsearch.xpack.esql.plugin.QuerySnapshots;
 import org.elasticsearch.xpack.esql.plugin.ReductionPlan;
 import org.elasticsearch.xpack.esql.session.Configuration;
 
@@ -76,6 +86,8 @@ import static org.hamcrest.Matchers.hasItem;
 import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.lessThanOrEqualTo;
+import static org.hamcrest.Matchers.not;
+import static org.hamcrest.Matchers.notNullValue;
 import static org.hamcrest.Matchers.sameInstance;
 
 public class PlanFetchTests extends ESTestCase {
@@ -85,6 +97,16 @@ public class PlanFetchTests extends ESTestCase {
     private static final EsqlFlags DISABLED = EsqlFlags.withFetchPhase(FetchPhaseMode.DISABLED);
     private static final EsqlFlags AUTO = EsqlFlags.withFetchPhase(FetchPhaseMode.AUTO);
     private static final EsqlFlags ALWAYS = EsqlFlags.withFetchPhase(FetchPhaseMode.ALWAYS);
+
+    /** Two branches that each cut their rows. The cut after the merge picks the rows of the result. */
+    private static final String FORK_BRANCHES =
+        " | FORK (WHERE salary > 1000 | SORT hire_date DESC | LIMIT 50) (WHERE languages > 2 | SORT hire_date DESC | LIMIT 50)";
+
+    /** A {@code FORK} with a branch that aggregates its rows, so no row of that branch has one document. */
+    private static final String FORK_WITH_STATS = "FROM employees"
+        + " | FORK (WHERE salary > 1000 | SORT hire_date DESC | LIMIT 50)"
+        + " (STATS hire_date = MAX(hire_date) BY first_name | SORT hire_date DESC | LIMIT 5)"
+        + " | SORT hire_date DESC | LIMIT 10 | KEEP first_name, hire_date";
 
     private static final String BASIC =
         "FROM employees | WHERE salary > 1000 | SORT hire_date DESC | LIMIT 10 | KEEP first_name, emp_no, hire_date";
@@ -347,6 +369,73 @@ public class PlanFetchTests extends ESTestCase {
         assertThat(relation.output().getFirst(), equalTo(fetch.doc()));
     }
 
+    /**
+     * The relation produces a {@code _doc} of its own and every projection keeps it, so it reaches the root of a plan
+     * whose commands pass the columns of their input on.
+     */
+    public void testEveryProjectionKeepsTheDocOfItsRelation() {
+        LogicalPlan eager = logicalPlan("FROM employees | EVAL x = salary + 1 | SORT x | LIMIT 10 | KEEP first_name, x", DISABLED);
+        LogicalPlan carried = PlanFetch.carryDocs(eager);
+        assertThat(names(carried.output()), equalTo(List.of("_doc", "first_name", "x")));
+        assertThat(single(carried, EsRelation.class).output().getFirst(), equalTo(carried.output().getFirst()));
+    }
+
+    /** An aggregation builds each row from several documents. Its output is its own, so it drops {@code _doc}. */
+    public void testAnAggregationDropsTheDoc() {
+        LogicalPlan carried = PlanFetch.carryDocs(logicalPlan("FROM employees | STATS m = MAX(salary) BY hire_date | LIMIT 10", DISABLED));
+        assertThat(names(carried.output()), equalTo(List.of("m", "hire_date")));
+        assertThat(names(single(carried, EsRelation.class).output()), hasItem("_doc"));
+    }
+
+    /**
+     * Each branch of a {@code FORK} reads a relation of its own, which produces a {@code _doc} of its own. The merge
+     * lines the columns of its branches up by position, so it passes a {@code _doc} of its own on, which names the
+     * document of each row whatever branch found it.
+     */
+    public void testEveryRelationProducesADocOfItsOwn() {
+        String query = "FROM employees" + FORK_BRANCHES + " | SORT hire_date DESC | LIMIT 10 | KEEP first_name";
+        LogicalPlan carried = PlanFetch.carryDocs(logicalPlan(query, DISABLED));
+        List<Attribute> docs = carried.collect(EsRelation.class).stream().map(relation -> relation.output().getFirst()).toList();
+        assertThat(names(docs), equalTo(List.of("_doc", "_doc")));
+        assertThat(docs.getFirst().id(), not(equalTo(docs.getLast().id())));
+        assertThat(names(carried.output()), equalTo(List.of("_doc", "first_name")));
+        Attribute merged = carried.output().getFirst();
+        assertThat(single(carried, Fork.class).output().getFirst(), equalTo(merged));
+        assertThat(docs, not(hasItem(merged)));
+    }
+
+    /** A {@code FORK} drops {@code _doc} when a branch has none, like one that aggregates its rows. */
+    public void testAForkDropsTheDocWhenABranchHasNone() {
+        LogicalPlan carried = PlanFetch.carryDocs(logicalPlan(FORK_WITH_STATS, DISABLED));
+        assertThat(names(carried.output()), equalTo(List.of("first_name", "hire_date")));
+        assertThat(names(single(carried, Fork.class).output()), not(hasItem("_doc")));
+    }
+
+    /** A plan stays eager when no {@code _doc} reaches the cut, and the rule logs the command that drops it. */
+    @TestLogging(value = "org.elasticsearch.xpack.esql.optimizer.rules.logical.fetch.PlanFetch:DEBUG", reason = "asserts the DEBUG event")
+    public void testLogsTheCommandThatDropsTheDoc() {
+        MockLog.assertThatLogger(
+            () -> assertEager(plan("FROM employees | STATS m = MAX(salary) BY hire_date | SORT m | LIMIT 10")),
+            PlanFetch.class,
+            new MockLog.SeenEventExpectation(
+                "an aggregation",
+                PlanFetch.class.getCanonicalName(),
+                Level.DEBUG,
+                "fetch phase not planned: [Aggregate] drops [_doc] before the cut"
+            )
+        );
+        MockLog.assertThatLogger(
+            () -> assertEager(plan(FORK_WITH_STATS)),
+            PlanFetch.class,
+            new MockLog.SeenEventExpectation(
+                "a branch without documents",
+                PlanFetch.class.getCanonicalName(),
+                Level.DEBUG,
+                "fetch phase not planned: [Fork] drops [_doc] before the cut"
+            )
+        );
+    }
+
     /** A plan the rule declines is returned as it came in, so the query plans exactly as without the fetch phase. */
     public void testDeclinedPlansAreUntouched() {
         LogicalPlan eager = logicalPlan("FROM employees | STATS m = MAX(salary) BY hire_date | SORT m | LIMIT 10", DISABLED);
@@ -357,6 +446,252 @@ public class PlanFetchTests extends ESTestCase {
     public void testRunningTwiceIsANoop() {
         LogicalPlan fetched = logicalPlan(BASIC, ALWAYS);
         assertThat(applyTo(fetched), sameInstance(fetched));
+    }
+
+    /**
+     * Each branch sends the documents of its rows with the columns its cut reads. The fetch reads the {@code _doc} the
+     * merge takes from every branch, and loads the other columns for the rows of the cut after the merge.
+     */
+    public void testForkFetchesTheColumnsOfTheCut() {
+        assumeQuerySnapshot();
+        PhysicalPlan plan = plan(
+            "FROM employees" + FORK_BRANCHES + " | SORT hire_date DESC | LIMIT 10 | KEEP first_name, emp_no, hire_date"
+        );
+        FetchExec fetch = single(plan, FetchExec.class);
+        assertThat(names(fetch.fetchedAttributes()), containsInAnyOrder("emp_no", "first_name"));
+        MergeExec merge = as(as(fetch.child(), TopNExec.class).child(), MergeExec.class);
+        assertThat(merge.output().getFirst(), equalTo(fetch.doc()));
+        for (PhysicalPlan branch : merge.children()) {
+            assertTrue(EsQueryExec.isDocAttribute(branch.output().getFirst()));
+            assertThat(names(branch.output()), not(hasItem("first_name")));
+        }
+        List<ExchangeExec> exchanges = plan.collect(ExchangeExec.class);
+        assertThat(exchanges, hasSize(2));
+        for (ExchangeExec exchange : exchanges) {
+            assertThat(names(exchange.output()), containsInAnyOrder("_doc", "hire_date"));
+        }
+    }
+
+    /** {@code _source} is the same metadata in every branch, so the fetch loads it for the rows of the cut. */
+    public void testForkFetchesTheSourceOfTheCut() {
+        assumeQuerySnapshot();
+        PhysicalPlan plan = plan("FROM employees METADATA _source" + FORK_BRANCHES + " | SORT hire_date DESC | LIMIT 10 | KEEP _source");
+        FetchExec fetch = single(plan, FetchExec.class);
+        assertThat(names(fetch.fetchedAttributes()), equalTo(List.of("_source")));
+        assertThat(fetch.fetchedAttributes().getFirst(), instanceOf(MetadataAttribute.class));
+        for (ExchangeExec exchange : plan.collect(ExchangeExec.class)) {
+            assertThat(names(exchange.output()), not(hasItem("_source")));
+        }
+    }
+
+    /** The cut after the merge sorts on a column no branch cut reads, so every branch keeps sending it. */
+    public void testAColumnTheCutAfterTheForkReadsStaysEager() {
+        assumeQuerySnapshot();
+        PhysicalPlan plan = plan("FROM employees" + FORK_BRANCHES + " | SORT emp_no | LIMIT 10 | KEEP first_name, emp_no, hire_date");
+        FetchExec fetch = single(plan, FetchExec.class);
+        assertThat(names(fetch.fetchedAttributes()), equalTo(List.of("first_name")));
+        for (ExchangeExec exchange : plan.collect(ExchangeExec.class)) {
+            assertThat(names(exchange.output()), hasItem("emp_no"));
+        }
+    }
+
+    /** A column a branch reads after its own cut must be there as a value, so every branch keeps sending it. */
+    public void testAColumnABranchReadsAfterItsCutStaysEager() {
+        assumeQuerySnapshot();
+        PhysicalPlan plan = plan(
+            "FROM employees"
+                + " | FORK (SORT hire_date DESC | LIMIT 50 | WHERE first_name != \"x\") (SORT hire_date DESC | LIMIT 50)"
+                + " | SORT hire_date DESC | LIMIT 10 | KEEP first_name, emp_no, hire_date"
+        );
+        FetchExec fetch = single(plan, FetchExec.class);
+        assertThat(names(fetch.fetchedAttributes()), equalTo(List.of("emp_no")));
+        for (ExchangeExec exchange : plan.collect(ExchangeExec.class)) {
+            assertThat(names(exchange.output()), hasItem("first_name"));
+        }
+    }
+
+    /**
+     * One branch computes a column of the same name after its cut, so the column isn't one field of the documents, and
+     * every branch keeps sending it.
+     */
+    public void testAColumnOneBranchComputesStaysEager() {
+        assumeQuerySnapshot();
+        PhysicalPlan plan = plan(
+            "FROM employees"
+                + " | FORK (WHERE salary > 1000 | SORT hire_date DESC | LIMIT 50)"
+                + " (WHERE languages > 2 | SORT hire_date DESC | LIMIT 50 | EVAL first_name = \"x\")"
+                + " | SORT hire_date DESC | LIMIT 10 | KEEP first_name, emp_no, hire_date"
+        );
+        FetchExec fetch = single(plan, FetchExec.class);
+        assertThat(names(fetch.fetchedAttributes()), equalTo(List.of("emp_no")));
+    }
+
+    /** A filter between the merge and the cut after it reads a column before the fetch, so every branch keeps sending it. */
+    public void testAColumnAFilterAfterTheForkReadsStaysEager() {
+        assumeQuerySnapshot();
+        PhysicalPlan plan = plan(
+            "FROM employees" + FORK_BRANCHES + " | WHERE first_name != \"x\" | SORT hire_date DESC | LIMIT 10 | KEEP first_name, emp_no"
+        );
+        FetchExec fetch = single(plan, FetchExec.class);
+        assertThat(names(fetch.fetchedAttributes()), equalTo(List.of("emp_no")));
+        for (ExchangeExec exchange : plan.collect(ExchangeExec.class)) {
+            assertThat(names(exchange.output()), hasItem("first_name"));
+        }
+    }
+
+    /**
+     * Each branch renames a column after its cut. The projection that renames it reads it there, so every branch keeps
+     * sending it.
+     */
+    public void testAColumnTheBranchesRenameAfterTheirCutsStaysEager() {
+        assumeQuerySnapshot();
+        PhysicalPlan plan = plan(
+            "FROM employees"
+                + " | FORK (SORT hire_date DESC | LIMIT 50 | RENAME first_name AS name)"
+                + " (SORT hire_date DESC | LIMIT 50 | RENAME first_name AS name)"
+                + " | SORT hire_date DESC | LIMIT 10 | KEEP name, emp_no, hire_date"
+        );
+        FetchExec fetch = single(plan, FetchExec.class);
+        assertThat(names(fetch.fetchedAttributes()), equalTo(List.of("emp_no")));
+        for (ExchangeExec exchange : plan.collect(ExchangeExec.class)) {
+            assertThat(names(exchange.output()), hasItem("first_name"));
+        }
+    }
+
+    /** An aggregation after the cut of a {@code FORK} runs over the fetched rows, a command of one input like any other. */
+    public void testAStatsAfterTheCutOfAForkReadsTheFetchedColumns() {
+        assumeQuerySnapshot();
+        PhysicalPlan plan = plan("FROM employees" + FORK_BRANCHES + " | SORT hire_date DESC | LIMIT 10 | STATS m = MAX(salary)");
+        FetchExec fetch = single(plan, FetchExec.class);
+        assertThat(names(fetch.fetchedAttributes()), equalTo(List.of("salary")));
+    }
+
+    /**
+     * Each branch picks its columns after its cut. A projection that only passes a column on doesn't read it, so the
+     * branches stop sending it and the fetch loads it.
+     */
+    public void testABranchThatKeepsColumnsAfterItsCutSendsOnlyTheEagerOnes() {
+        assumeQuerySnapshot();
+        PhysicalPlan plan = plan(
+            "FROM employees"
+                + " | FORK (WHERE salary > 1000 | SORT hire_date DESC | LIMIT 50 | KEEP first_name, emp_no, hire_date)"
+                + " (WHERE languages > 2 | SORT hire_date DESC | LIMIT 50 | KEEP first_name, emp_no, hire_date)"
+                + " | SORT hire_date DESC | LIMIT 10"
+        );
+        FetchExec fetch = single(plan, FetchExec.class);
+        assertThat(names(fetch.fetchedAttributes()), containsInAnyOrder("emp_no", "first_name"));
+        List<ExchangeExec> exchanges = plan.collect(ExchangeExec.class);
+        assertThat(exchanges, hasSize(2));
+        for (ExchangeExec exchange : exchanges) {
+            assertThat(names(exchange.output()), containsInAnyOrder("_doc", "hire_date"));
+        }
+    }
+
+    /** Running the rule on the {@code FORK} it planned changes nothing: the fetch runs after the cut. */
+    public void testRunningTwiceOnAForkIsANoop() {
+        assumeQuerySnapshot();
+        LogicalPlan fetched = logicalPlan(
+            "FROM employees" + FORK_BRANCHES + " | SORT hire_date DESC | LIMIT 10 | KEEP first_name, emp_no, hire_date",
+            ALWAYS
+        );
+        assertThat(fetched.collect(Fetch.class), hasSize(1));
+        assertThat(applyTo(fetched), sameInstance(fetched));
+    }
+
+    /** The rows of the merge reach the result without a cut that drops some, so there is nothing to save. */
+    public void testAForkWithoutACutAfterTheMergeStaysEager() {
+        assumeQuerySnapshot();
+        assertEager(plan("FROM employees" + FORK_BRANCHES + " | LIMIT 10 | KEEP first_name, hire_date"));
+    }
+
+    /** A branch without a cut doesn't keep the documents its data nodes read, so the plan stays eager. */
+    public void testAForkBranchWithoutACutStaysEager() {
+        assumeQuerySnapshot();
+        assertEager(
+            plan(
+                "FROM employees"
+                    + " | FORK (WHERE salary > 1000 | LIMIT 50) (WHERE languages > 2 | SORT hire_date DESC | LIMIT 50)"
+                    + " | SORT hire_date DESC | LIMIT 10 | KEEP first_name, hire_date"
+            )
+        );
+    }
+
+    /** An aggregation before the cut of a branch builds each row from several documents, so the plan stays eager. */
+    public void testAForkBranchWithStatsStaysEager() {
+        assertEager(plan(FORK_WITH_STATS));
+    }
+
+    /**
+     * With {@code AUTO}, a {@code FORK} stays eager: its cost is not modeled yet. The rule logs why at debug level.
+     */
+    @TestLogging(value = "org.elasticsearch.xpack.esql.optimizer.rules.logical.fetch.PlanFetch:DEBUG", reason = "asserts the DEBUG event")
+    public void testAutoKeepsAForkEager() {
+        assumeQuerySnapshot();
+        String query = "FROM employees METADATA _source" + FORK_BRANCHES + " | SORT hire_date DESC | LIMIT 10 | KEEP first_name, _source";
+        MockLog.assertThatLogger(
+            () -> assertEager(plan(employeesWithShards(3), query, AUTO, configuration(Settings.EMPTY))),
+            PlanFetch.class,
+            new MockLog.SeenEventExpectation(
+                "a fork",
+                PlanFetch.class.getCanonicalName(),
+                Level.DEBUG,
+                "fetch phase not planned: the cost of the fetch phase of a [FORK] is not modeled yet"
+            )
+        );
+        assertThat(
+            "the plan can use the fetch phase",
+            plan(employeesWithShards(3), query, ALWAYS, configuration(Settings.EMPTY)).collect(FetchExec.class),
+            hasSize(1)
+        );
+    }
+
+    /**
+     * Approximation checks the optimized plan again and fails on a {@link Fetch}, so an approximated plan stays eager.
+     * The plan needs a {@code FORK}: approximation accepts no other cut before its {@code STATS}.
+     */
+    public void testAnApproximatedPlanStaysEager() {
+        assumeQuerySnapshot();
+        assumeTrue("needs approximation of a fork", EsqlCapabilities.Cap.APPROXIMATION_FORK.isEnabled());
+        LogicalPlan plan = logicalPlan(
+            "FROM employees" + FORK_BRANCHES + " | SORT hire_date DESC | LIMIT 10 | STATS s = SUM(salary)",
+            DISABLED
+        );
+        ApproximationVerifier.QueryProperties properties = ApproximationVerifier.verifyPlan(plan, TransportVersion.current());
+        assertThat("approximation accepts the plan", properties, notNullValue());
+        LogicalPlan approximated = ApproximationPlan.get(plan, properties, ApproximationSettings.DEFAULT);
+        assertThat(applyTo(approximated), sameInstance(approximated));
+        assertThat("the plan can use the fetch phase", applyTo(plan).collect(Fetch.class), hasSize(1));
+    }
+
+    /** One fetch loads the documents of every branch, so the branches must read the same indices. */
+    public void testAForkOverOtherIndicesStaysEager() {
+        assumeQuerySnapshot();
+        Attribute firstName = field("first_name", DataType.KEYWORD);
+        Attribute sort = field("sort", DataType.LONG);
+        List<Attribute> output = List.of(firstName, sort);
+        LogicalPlan plan = forkPlan(
+            firstName,
+            sort,
+            List.of(relation("idx", output, Map.of("", List.of("idx"))), relation("other", output, Map.of("", List.of("other"))))
+        );
+        assertThat(applyTo(plan), sameInstance(plan));
+        LogicalPlan sameIndices = forkPlan(
+            firstName,
+            sort,
+            List.of(relation("idx", output, Map.of("", List.of("idx"))), relation("idx", output, Map.of("", List.of("idx"))))
+        );
+        assertThat("the same branches over one index get the fetch phase", applyTo(sameIndices).collect(Fetch.class), hasSize(1));
+    }
+
+    /** Rows from a remote cluster cannot be fetched yet, so a branch over one keeps the plan eager. */
+    public void testAForkBranchOverARemoteClusterStaysEager() {
+        assumeQuerySnapshot();
+        Attribute firstName = field("first_name", DataType.KEYWORD);
+        Attribute sort = field("sort", DataType.LONG);
+        List<Attribute> output = List.of(firstName, sort);
+        EsRelation remote = relation("idx", output, Map.of("remote", List.of("idx")));
+        LogicalPlan plan = forkPlan(firstName, sort, List.of(remote, remote));
+        assertThat(applyTo(plan), sameInstance(plan));
     }
 
     /** An aggregation before the cut builds each row from several documents, so no row has one {@code _doc}. */
@@ -543,6 +878,60 @@ public class PlanFetchTests extends ESTestCase {
         assertThat(plan(BASIC, ALWAYS, configuration(Settings.EMPTY), PlanFetch.PLANNER_MINIMUM).collect(FetchExec.class), hasSize(1));
     }
 
+    /**
+     * The fetch of a {@code FORK} reads the readers of the query's snapshot, so a cluster with a node that can't take one
+     * keeps the {@code FORK} eager. The rule logs why at debug level.
+     */
+    @TestLogging(value = "org.elasticsearch.xpack.esql.optimizer.rules.logical.fetch.PlanFetch:DEBUG", reason = "asserts the DEBUG event")
+    public void testAForkInAClusterThatCantReadASnapshotStaysEager() {
+        assumeQuerySnapshot();
+        String query = "FROM employees" + FORK_BRANCHES + " | SORT hire_date DESC | LIMIT 10 | KEEP first_name, emp_no, hire_date";
+        Configuration configuration = configuration(Settings.EMPTY);
+        TransportVersion noSnapshot = TransportVersionUtils.getPreviousVersion(TransportVersion.fromName("esql_query_snapshot"));
+        MockLog.assertThatLogger(
+            () -> assertEager(plan(query, ALWAYS, configuration, noSnapshot)),
+            PlanFetch.class,
+            new MockLog.SeenEventExpectation(
+                "no snapshot",
+                PlanFetch.class.getCanonicalName(),
+                Level.DEBUG,
+                "fetch phase not planned: the fetch of a [FORK] needs a snapshot, which the query can't take"
+            )
+        );
+        TransportVersion noFetchOnSnapshot = TransportVersionUtils.getPreviousVersion(PlanFetch.SNAPSHOT_MINIMUM);
+        MockLog.assertThatLogger(
+            () -> assertEager(plan(query, ALWAYS, configuration, noFetchOnSnapshot)),
+            PlanFetch.class,
+            new MockLog.SeenEventExpectation(
+                "no fetch on the snapshot",
+                PlanFetch.class.getCanonicalName(),
+                Level.DEBUG,
+                "fetch phase not planned: a node of the cluster can't fetch from the query's snapshot"
+            )
+        );
+        assertThat(plan(query, ALWAYS, configuration, PlanFetch.SNAPSHOT_MINIMUM).collect(FetchExec.class), hasSize(1));
+    }
+
+    /** A {@code FORK} that fetches takes the query's snapshot. The same {@code FORK} loading every column eagerly doesn't. */
+    public void testAForkThatFetchesNeedsASnapshot() {
+        assumeQuerySnapshot();
+        String query = "FROM employees" + FORK_BRANCHES + " | SORT hire_date DESC | LIMIT 10 | KEEP first_name, emp_no, hire_date";
+        LogicalPlan fetched = logicalPlan(query, ALWAYS);
+        assertThat(fetched.collect(Fetch.class), hasSize(1));
+        assertTrue(QuerySnapshots.needed(fetched, TransportVersion.current()));
+        LogicalPlan eager = logicalPlan(query, DISABLED);
+        assertThat(eager.collect(Fetch.class), empty());
+        assertFalse(QuerySnapshots.needed(eager, TransportVersion.current()));
+        LogicalPlan topN = logicalPlan(BASIC, ALWAYS);
+        assertThat(topN.collect(Fetch.class), hasSize(1));
+        assertFalse("the fetch after a plain TopN keeps its own contexts", QuerySnapshots.needed(topN, TransportVersion.current()));
+    }
+
+    /** The fetch of a {@code FORK} reads the query's snapshot, which exists only behind its feature flag. */
+    private static void assumeQuerySnapshot() {
+        assumeTrue("the fetch of a FORK reads the query snapshot", EsqlFlags.QUERY_SNAPSHOT_FEATURE_FLAG.isEnabled());
+    }
+
     private static void assertEager(PhysicalPlan plan) {
         assertThat(plan.collect(FetchExec.class), empty());
     }
@@ -564,18 +953,25 @@ public class PlanFetchTests extends ESTestCase {
         return new TestPlannerOptimizer(configuration, employees(TransportVersion.current()).buildAnalyzer(), flags).logicalPlan(query);
     }
 
+    /**
+     * {@code employees}, a local index of the same name. A query that reads it can take a snapshot, which the fetch of a
+     * {@code FORK} reads.
+     */
     private static TestAnalyzer employees(TransportVersion minimumVersion) {
-        return EsqlTestUtils.analyzer()
-            .addIndex(EsIndexGenerator.esIndex("employees", mapping(), Map.of("employees", IndexMode.STANDARD)))
-            .minimumTransportVersion(minimumVersion);
+        return employees(0, minimumVersion);
     }
 
     /** {@code employees} with a known number of shards. The other analyzers report 0, an unknown count. */
     private static TestAnalyzer employeesWithShards(int shards) {
-        Map<String, IndexProperties> properties = Map.of("employees", new IndexProperties(IndexMode.STANDARD, shards));
+        return employees(shards, TransportVersion.current());
+    }
+
+    private static TestAnalyzer employees(int shards, TransportVersion minimumVersion) {
+        IndexProperties properties = new IndexProperties(IndexMode.STANDARD, shards, IndexVersion.current().id(), null);
+        Map<String, List<String>> indices = Map.of("", List.of("employees"));
         return EsqlTestUtils.analyzer()
-            .addIndex(new EsIndex("employees", mapping(), properties, Map.of(), Map.of()))
-            .minimumTransportVersion(TransportVersion.current());
+            .addIndex(new EsIndex("employees", mapping(), Map.of("employees", properties), indices, indices))
+            .minimumTransportVersion(minimumVersion);
     }
 
     private static PhysicalPlan plan(TestAnalyzer analyzer, String query) {
@@ -685,15 +1081,32 @@ public class PlanFetchTests extends ESTestCase {
     }
 
     private static EsRelation relation(List<Attribute> output, Map<String, List<String>> concreteIndices) {
+        return relation("idx", output, concreteIndices);
+    }
+
+    private static EsRelation relation(String index, List<Attribute> output, Map<String, List<String>> concreteIndices) {
         return new EsRelation(
             Source.EMPTY,
-            "idx",
+            index,
             IndexMode.STANDARD,
-            Map.of("", List.of("idx")),
+            Map.of("", List.of(index)),
             concreteIndices,
-            Map.of("idx", new IndexProperties(IndexMode.STANDARD, 0)),
+            Map.of(index, new IndexProperties(IndexMode.STANDARD, 0)),
             output
         );
+    }
+
+    /**
+     * The optimized plan of {@code FORK (SORT sort | LIMIT 10) ... | SORT sort | LIMIT 10 | KEEP returned}, one branch per
+     * relation, built by hand for branches the analyzer cannot produce: over other indices or remote clusters.
+     */
+    private static LogicalPlan forkPlan(Attribute returned, Attribute sort, List<EsRelation> relations) {
+        List<LogicalPlan> branches = new ArrayList<>();
+        for (EsRelation relation : relations) {
+            branches.add(new Project(Source.EMPTY, topN(relation, sort), List.of(returned, sort)));
+        }
+        Fork fork = new Fork(Source.EMPTY, branches, MergePlan.outputUnion(branches));
+        return new Project(Source.EMPTY, topN(fork, sort), List.of(returned));
     }
 
     /** {@code SORT sort | LIMIT 10}, the cut the data nodes and the coordinator both apply. */

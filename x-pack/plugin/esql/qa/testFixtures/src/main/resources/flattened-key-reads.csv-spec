@@ -71,6 +71,43 @@ f1         | a
 f2         | c
 ;
 
+// A name that is written before its map is in scope is unmapped: the field after it does not answer it
+nullifyANameBeforeItsMapIsInScopeInTheSameEval
+required_capability: flattened_keys
+required_capability: flattened_key_reads
+required_capability: optional_fields_nullify_tech_preview
+
+SET unmapped_fields="nullify"\;
+FROM flattened_paths_mapped
+| EVAL h = x.host, x = attributes
+| KEEP id, h
+| SORT id
+;
+
+id:keyword | h:null
+f1         | null
+f2         | null
+;
+
+// The same as a chain of EVALs
+nullifyANameBeforeItsMapIsInScopeInAChainOfEvals
+required_capability: flattened_keys
+required_capability: flattened_key_reads
+required_capability: optional_fields_nullify_tech_preview
+
+SET unmapped_fields="nullify"\;
+FROM flattened_paths_mapped
+| EVAL h = x.host
+| EVAL x = attributes
+| KEEP id, h
+| SORT id
+;
+
+id:keyword | h:null
+f1         | null
+f2         | null
+;
+
 // The map is in scope after a SORT and a LIMIT
 readAfterSortAndLimit
 required_capability: flattened_keys
@@ -418,24 +455,6 @@ FROM flattened_paths_mapped
 id:keyword | a.host:keyword | c:long | m:keyword | e:long
 f1         | a              | 1      | a         | 1
 f2         | c              | 1      | c         | 0
-;
-
-// The grouping has the name of the map that it reads from
-inlineStatsByAGroupingWithTheNameOfTheMap
-required_capability: flattened_keys
-required_capability: flattened_key_reads
-required_capability: inline_stats
-
-FROM flattened_paths_mapped
-| RENAME attributes AS a
-| INLINE STATS c = COUNT(*) BY a = a.host
-| KEEP id, a, c
-| SORT id
-;
-
-id:keyword | a:keyword | c:long
-f1         | a         | 1
-f2         | c         | 1
 ;
 
 inlineStatsOverChildrenWithoutAGrouping

@@ -11,9 +11,4 @@ package org.elasticsearch.telemetry.metric;
 
 import java.util.Map;
 
-public record DoubleWithAttributes(double value, Map<String, Object> attributes) {
-
-    public DoubleWithAttributes(double value) {
-        this(value, Map.of());
-    }
-}
+public record DoubleWithAttributes(double value, Map<String, Object> attributes) {}

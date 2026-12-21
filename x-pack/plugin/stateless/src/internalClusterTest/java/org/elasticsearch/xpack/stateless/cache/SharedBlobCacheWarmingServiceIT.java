@@ -1581,7 +1581,6 @@ public class SharedBlobCacheWarmingServiceIT extends AbstractStatelessPluginInte
             safeAwait(shardFailureReceived);
             assertThat(searchShard.state(), equalTo(IndexShardState.CLOSED));
         } finally {
-            // only now, so that nothing is left held back
             warmingService.setScheduleWarmingTaskInterceptor(null);
             warmingService.setAwaitWarmingForSearchRecovery(false);
             for (var task : capturedTasks) {

@@ -30,7 +30,6 @@ import org.elasticsearch.xpack.stateless.lucene.BlobStoreCacheDirectory;
 
 import java.util.Map;
 import java.util.concurrent.ConcurrentMap;
-import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
 import java.util.function.LongSupplier;
 import java.util.function.Supplier;
@@ -111,7 +110,7 @@ final class SearchRecoveryWarmingWaitService {
         long bytesToWarm,
         String shardSizeBucket,
         ActionListener<Map<String, Object>> metricAttributesListener,
-        AtomicBoolean recoveryCancelled,
+        Runnable onRecoveryCancelled,
         ActionListener<Void> resumeRecoveryListener
     ) {
         assert initialPlan.awaitWarming();
@@ -147,7 +146,7 @@ final class SearchRecoveryWarmingWaitService {
         recoveryWait.addListener(metricAttributesListener.map(result -> result.metricAttributes().toMap()));
         recoveryWait.addListener(ActionListener.wrap(result -> {
             if (result.metricAttributes().outcome() == SearchRecoveryWaitOutcome.RECOVERY_CANCELLED) {
-                recoveryCancelled.set(true);
+                onRecoveryCancelled.run();
             }
         }, e -> {
             assert false : e; // the wait is only ever completed with a result: a warming failure travels inside it

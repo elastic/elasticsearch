@@ -250,7 +250,7 @@ public class ObservableSharedBlobCacheWarmingService extends SharedBlobCacheWarm
                     indexShard,
                     directory,
                     totalBytesToWarm(endTargetsToWarm),
-                    recoveryCancelled,
+                    () -> recoveryCancelled.set(true),
                     ActionListener.runBefore(fullWarmingListener, () -> shardOpenReadyListener.onResponse(null))
                 )
             );

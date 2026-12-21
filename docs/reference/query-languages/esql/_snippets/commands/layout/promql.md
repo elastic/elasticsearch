@@ -1,8 +1,3 @@
-```yaml {applies_to}
-serverless: ga
-stack: preview 9.4, ga 9.5
-```
-
 The `PROMQL` source command queries [time series indices](docs-content://manage-data/data-store/data-streams/time-series-data-stream-tsds.md) using [**{{prom}} Query Language ({{promql}})**](https://prometheus.io/docs/prometheus/latest/querying/basics/).
 Like [`TS`](/reference/query-languages/esql/commands/ts.md), it enables time series aggregation functions, but accepts {{promql}} syntax instead of {{esql}}.
 

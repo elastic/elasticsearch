@@ -153,6 +153,7 @@ import static org.elasticsearch.cluster.ClusterState.VERSION_INTRODUCING_TRANSPO
 import static org.elasticsearch.cluster.coordination.FollowersChecker.FOLLOWER_CHECK_ACTION_NAME;
 import static org.elasticsearch.cluster.coordination.LeaderChecker.LEADER_CHECK_ACTION_NAME;
 import static org.elasticsearch.core.Strings.format;
+import static org.elasticsearch.repositories.blobstore.BlobStoreRepository.READONLY_SETTING_KEY;
 import static org.elasticsearch.test.MapMatcher.assertMap;
 import static org.elasticsearch.test.MapMatcher.matchesMap;
 import static org.elasticsearch.test.rest.TestFeatureService.ALL_FEATURES;
@@ -1523,15 +1524,17 @@ public abstract class ESRestTestCase extends ESTestCase {
     }
 
     /**
-     * Wipe fs snapshots we created one by one and all repositories so that the next test can create the repositories fresh and they'll
-     * start empty.
+     * Wipe snapshots from writable fs repositories and unregister repositories so that the next test can create fresh repositories.
      */
     protected void wipeSnapshots() throws IOException {
-        for (Map.Entry<String, ?> repo : entityAsMap(cleanupClient().performRequest(new Request("GET", "/_snapshot/_all"))).entrySet()) {
-            String repoName = repo.getKey();
-            Map<?, ?> repoSpec = (Map<?, ?>) repo.getValue();
-            String repoType = (String) repoSpec.get("type");
-            if (false == preserveSnapshotsUponCompletion() && repoType.equals("fs")) {
+        final var response = ObjectPath.createFromResponse(cleanupClient().performRequest(new Request("GET", "/_snapshot/_all")));
+        for (String repoName : response.evaluateMapKeys("")) {
+            if (preserveSnapshotsUponCompletion() == false
+                && "fs".equals(response.evaluateExact(repoName, "type"))
+                && Booleans.parseBoolean(
+                    Objects.toString(response.evaluateExact(repoName, "settings", READONLY_SETTING_KEY), null),
+                    false
+                ) == false) {
                 // All other repo types we really don't have a chance of being able to iterate properly, sadly.
                 cleanupClient().performRequest(new Request("DELETE", "/_snapshot/" + repoName + "/*"));
             }

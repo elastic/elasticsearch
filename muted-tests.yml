@@ -245,7 +245,7 @@ tests:
   - :x-pack:plugin:security:qa:multi-cluster:javaRestTest
   method: testCrossClusterTransform
   issue: https://github.com/elastic/elasticsearch/issues/162405
-- class: org.elasticsearch.xpack.esql.ccq.MultiClusterSpecPrometheusK8sIT
+- class: org.elasticsearch.xpack.esql.ccq.MultiClusterSpecTimeseriesIT
   method: test {csv-spec:prometheus-k8s.derivative_of_gauge_metric_promql}
   issue: https://github.com/elastic/elasticsearch/issues/162491
 - class: org.elasticsearch.xpack.analytics.topmetrics.TopMetricsColumnarIT
@@ -309,7 +309,7 @@ tests:
   - :test:external-modules:test-esql-heap-attack:javaRestTest
   method: testGiantTextFieldInSubqueryIntermediateResultsWithSort
   issue: https://github.com/elastic/elasticsearch/issues/164383
-- class: org.elasticsearch.xpack.esql.qa.mixed.MixedClusterEsqlCurrentCoordinatorSpecK8sTimeseriesIncreaseIT
+- class: org.elasticsearch.xpack.esql.qa.mixed.MixedClusterEsqlCurrentCoordinatorSpecTimeseriesIT
   tasks:
   - :x-pack:plugin:esql:qa:server:mixed-cluster:v9.6.0#csvSpecTestsCurrentCoordinator
   method: test {csv-spec:k8s-timeseries-increase.increase_of_expression_promql}
@@ -361,7 +361,7 @@ tests:
   - :x-pack:plugin:esql:internalClusterTest
   method: testTripFailsQueryWithoutPartialResults
   issue: https://github.com/elastic/elasticsearch/issues/166996
-- class: org.elasticsearch.xpack.esql.qa.multi_node.EsqlSpecEqlIT
+- class: org.elasticsearch.xpack.esql.qa.multi_node.EsqlSpecCoreIT
   tasks:
   - :x-pack:plugin:esql:qa:server:multi-node:csvSpecTests
   method: test {csv-spec:eql.sampleSimpleIpAsKey}
@@ -386,7 +386,7 @@ tests:
   - :x-pack:plugin:stateless:test
   method: testNextUploadProceedsWhileCopyToSplitTargetIsSlow
   issue: https://github.com/elastic/elasticsearch/issues/167871
-- class: org.elasticsearch.xpack.esql.qa.multi_node.EsqlSpecSubqueryWithTsSourceIT
+- class: org.elasticsearch.xpack.esql.qa.multi_node.EsqlSpecCoreIT
   tasks:
   - :x-pack:plugin:esql:qa:server:multi-node:csvSpecTests
   method: test {csv-spec:subquery_with_ts_source.subqueryInFromWithTsSubqueryAndInlineStatsInSubquery}

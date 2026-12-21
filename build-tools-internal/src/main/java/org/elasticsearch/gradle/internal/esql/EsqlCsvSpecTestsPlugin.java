@@ -16,12 +16,15 @@ import org.gradle.api.plugins.JavaBasePlugin;
 import org.gradle.api.plugins.JavaPluginExtension;
 import org.gradle.api.tasks.SourceSet;
 import org.gradle.api.tasks.SourceSetContainer;
+import org.gradle.language.base.plugins.LifecycleBasePlugin;
+
+import java.io.File;
 
 /**
- * Sets up the {@code csvSpecTest} source set for per-csv-spec-file ES|QL test generation.
- * Registers a {@code generateEsqlSpecTests} task that produces one JUnit test class per spec
- * file for each declared variant. The generated classes live in their own {@code csvSpecTest}
- * source set so the standard {@code javaRestTest} task never sees them.
+ * Sets up the {@code csvSpecTest} source set for ES|QL csv-spec test generation.
+ * Registers a {@code generateEsqlSpecTests} task that produces one JUnit test class per
+ * csv-spec category for each declared variant. The generated classes live in their own {@code csvSpecTest} source set so the standard
+ * {@code javaRestTest} task never sees them.
  *
  * <p>This plugin does <em>not</em> create a {@code csvSpecTests} runner task. Each consuming
  * module is responsible for registering whatever test task(s) it needs (e.g. a single
@@ -30,7 +33,6 @@ import org.gradle.api.tasks.SourceSetContainer;
  * <pre>{@code
  *   testClassesDirs = sourceSets.csvSpecTest.output.classesDirs
  *   classpath       = sourceSets.csvSpecTest.runtimeClasspath
- *   dependsOn       generateEsqlSpecTests
  * }</pre>
  *
  * <p>Usage in {@code build.gradle} ({@code restTests} is provided by the REST test plugins, so one of
@@ -41,6 +43,7 @@ import org.gradle.api.tasks.SourceSetContainer;
  *
  * esqlCsvSpecTests {
  *     specFilesDir = project(xpackModule('esql:qa:testFixtures')).file('src/main/resources')
+ *     specDataYml  = project(xpackModule('esql:qa:testFixtures')).file('src/main/resources/spec_data.yml')
  *     packageName  = 'org.elasticsearch.xpack.esql.qa.single_node'
  *     variant 'EsqlSpec', 'AbstractEsqlSpecIT'
  * }
@@ -49,7 +52,6 @@ import org.gradle.api.tasks.SourceSetContainer;
  *     usesDefaultDistribution(...)
  *     testClassesDirs = sourceSets.csvSpecTest.output.classesDirs
  *     classpath       = sourceSets.csvSpecTest.runtimeClasspath
- *     dependsOn generateEsqlSpecTests
  * }
  * }</pre>
  */
@@ -63,14 +65,32 @@ public class EsqlCsvSpecTestsPlugin implements Plugin<Project> {
         var generateEsqlSpecTestsTaskTaskProvider = project.getTasks()
             .register("generateEsqlSpecTests", GenerateEsqlSpecTestsTask.class, task -> {
                 task.getSpecFilesDir().set(extension.getSpecFilesDir());
+                task.getSpecDataYml().set(extension.getSpecDataYml());
                 task.getPackageName().set(extension.getPackageName());
                 task.getVariantPrefixes().set(project.provider(extension::getVariantPrefixes));
                 task.getVariantBaseClasses().set(project.provider(extension::getVariantBaseClasses));
-                task.getVariantSpecFilePatterns().set(project.provider(extension::getVariantSpecFilePatterns));
                 task.getOutputDirectory().set(project.getLayout().getBuildDirectory().dir("generated-csv-spec-test-sources/java"));
-                task.setDescription("Generates per-csv-spec-file IT classes for each declared variant.");
+                task.setDescription("Generates one IT class per csv-spec category for each declared variant.");
                 task.setGroup("verification");
             });
+
+        var verifyMutes = project.getTasks().register("verifyEsqlSpecMutes", VerifyEsqlSpecMutesTask.class, task -> {
+            File mutedTests = project.getLayout().getSettingsDirectory().file("muted-tests.yml").getAsFile();
+            if (mutedTests.exists()) {
+                task.getMutedTestsFile().set(mutedTests);
+            }
+            task.getGeneratedSourcesDir().set(generateEsqlSpecTestsTaskTaskProvider.flatMap(GenerateEsqlSpecTestsTask::getOutputDirectory));
+            task.getPackageName().set(extension.getPackageName());
+            task.getVariantPrefixes().set(project.provider(extension::getVariantPrefixes));
+            task.getResultFile().set(project.getLayout().getBuildDirectory().file("tmp/verifyEsqlSpecMutes/result.txt"));
+            task.setDescription("Fails when muted-tests.yml mutes a generated csv-spec class that is not generated.");
+            task.setGroup("verification");
+        });
+        project.getPlugins()
+            .withType(
+                LifecycleBasePlugin.class,
+                p -> project.getTasks().named(LifecycleBasePlugin.CHECK_TASK_NAME).configure(t -> t.dependsOn(verifyMutes))
+            );
 
         project.getPlugins().withType(JavaBasePlugin.class, javaPlugin -> {
             SourceSetContainer sourceSets = project.getExtensions().getByType(JavaPluginExtension.class).getSourceSets();

@@ -60,6 +60,10 @@ import java.util.function.Supplier;
  * </ul>
  * {@code density} {@code sparse} drops each field from about half the documents, so the columns have absent rows.
  *
+ * <p>A column view caches state on first use, such as the pages its cursors walk. Production scatters every batch once, so each
+ * invocation scatters fresh views over the same encoded data, built before the timed region, rather than the views the previous
+ * invocation warmed up.
+ *
  * <p>The score is per document: an invocation scatters {@value #DOCS} documents into {@code partitions} batches, chosen at random
  * per document, and closes them. Pages come from a real {@link PageCacheRecycler}, so {@code gc.alloc.rate.norm} is the garbage a
  * document leaves behind rather than the pages of the partitions.
@@ -116,6 +120,8 @@ public class EscfBatchScattererBenchmark {
     public int partitions;
 
     private Recycler<BytesRef> recycler;
+    private EscfBatch encoded;
+    private EscfColumnData[] columnData;
     private EscfBatch source;
     private int[] partitionIds;
 
@@ -129,18 +135,29 @@ public class EscfBatchScattererBenchmark {
             for (int doc = 0; doc < DOCS; doc++) {
                 encoder.addDocument(new BytesArray(json(fields, sparse, doc, random)), XContentType.JSON, 0);
             }
-            source = encoder.buildPartition(0);
+            encoded = encoder.buildPartition(0);
+        }
+        columnData = new EscfColumnData[encoded.columnCount()];
+        for (int c = 0; c < columnData.length; c++) {
+            columnData[c] = encoded.column(c).columnData();
         }
         partitionIds = new int[DOCS];
         for (int doc = 0; doc < DOCS; doc++) {
             partitionIds[doc] = random.nextInt(partitions);
         }
+        freshViews();
         selfTest();
+    }
+
+    /** Wraps the encoded data in new column views, which {@link #encoded} keeps owning. */
+    @Setup(Level.Invocation)
+    public void freshViews() {
+        source = new EscfBatch(encoded.schema(), DOCS, columnData, Releasables.wrap());
     }
 
     @TearDown(Level.Trial)
     public void tearDown() {
-        source.close();
+        encoded.close();
     }
 
     @Benchmark

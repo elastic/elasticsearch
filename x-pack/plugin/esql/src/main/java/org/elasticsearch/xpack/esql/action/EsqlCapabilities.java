@@ -5375,16 +5375,11 @@ public class EsqlCapabilities {
         OPTIONAL_FIELDS_FIX_STATS_GROUPING_ALIAS_OF_UNMAPPED_FIELD,
 
         /**
-         * Under {@code unmapped_fields="load"}, {@code "load_all"} and {@code "nullify"}, an {@code INLINE STATS} grouping alias whose
-         * definition reads an unmapped field of the same name, as in {@code INLINE STATS ... BY tag = TO_UPPER(tag)}, loads or nullifies
-         * that field instead of failing with "Unknown column", as {@code STATS} does.
-         */
-        OPTIONAL_FIELDS_FIX_INLINE_STATS_GROUPING_ALIAS_OF_UNMAPPED_FIELD,
-
-        /**
          * An {@code INLINE STATS} grouping with the name of a column that its definition reads, as in
          * {@code INLINE STATS ... BY x = LENGTH(x)}, reads that column in the whole command. The grouping was resolved a second time
-         * against its own output, which failed when the grouping has another type than the column.
+         * against its own output, which failed when the grouping has another type than the column. And under
+         * {@code unmapped_fields="load"}, {@code "load_all"} and {@code "nullify"}, an unmapped field that such a grouping reads is
+         * loaded or nullified instead of failing with "Unknown column", as for {@code STATS}.
          */
         INLINE_STATS_FIX_GROUPING_NAMED_LIKE_A_COLUMN_IT_READS,
 

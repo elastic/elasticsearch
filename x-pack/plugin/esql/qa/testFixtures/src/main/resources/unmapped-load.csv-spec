@@ -5353,7 +5353,7 @@ message:keyword | language_code:keyword | language_name:keyword | unmapped_messa
 // An INLINE STATS grouping alias named like the unmapped field that its definition reads. The field in the definition is an input
 // field, which is loaded, and the aggregate of that name is over the grouping.
 loadInlineStatsGroupingAliasOfTheUnmappedFieldItReads
-required_capability: optional_fields_fix_inline_stats_grouping_alias_of_unmapped_field
+required_capability: inline_stats_fix_grouping_named_like_a_column_it_reads
 
 SET unmapped_fields="load"\;
 FROM partial_mapping_sample_data
@@ -5374,7 +5374,7 @@ FROM partial_mapping_sample_data
 
 // The grouping is computed once from the loaded field: its definition is not applied to its own result.
 loadInlineStatsGroupingAliasOfTheUnmappedFieldItAppendsTo
-required_capability: optional_fields_fix_inline_stats_grouping_alias_of_unmapped_field
+required_capability: inline_stats_fix_grouping_named_like_a_column_it_reads
 
 SET unmapped_fields="load"\;
 FROM partial_mapping_sample_data
@@ -5391,7 +5391,7 @@ FROM partial_mapping_sample_data
 
 // The grouping has another type than the loaded field of the same name that it reads.
 loadInlineStatsGroupingAliasOfAnotherTypeThanTheUnmappedFieldItReads
-required_capability: optional_fields_fix_inline_stats_grouping_alias_of_unmapped_field
+required_capability: inline_stats_fix_grouping_named_like_a_column_it_reads
 
 SET unmapped_fields="load"\;
 FROM partial_mapping_sample_data

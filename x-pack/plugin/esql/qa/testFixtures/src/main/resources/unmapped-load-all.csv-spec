@@ -9403,7 +9403,7 @@ id:keyword | message:keyword | event_duration:long | _unmapped_fields:_source
 
 // An INLINE STATS grouping alias named like the unmapped field that its definition reads. The field in the definition is an input field.
 inlineStatsGroupingAliasOfTheUnmappedFieldItReads
-required_capability: optional_fields_fix_inline_stats_grouping_alias_of_unmapped_field
+required_capability: inline_stats_fix_grouping_named_like_a_column_it_reads
 
 SET unmapped_fields="LOAD_ALL"\;
 FROM partial_mapping_sample_data

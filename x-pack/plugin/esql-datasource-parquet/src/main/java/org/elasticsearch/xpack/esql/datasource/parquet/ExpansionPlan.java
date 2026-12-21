@@ -13,6 +13,7 @@ import org.apache.parquet.schema.LogicalTypeAnnotation;
 import org.apache.parquet.schema.MessageType;
 import org.apache.parquet.schema.PrimitiveType;
 import org.apache.parquet.schema.Type;
+import org.elasticsearch.common.time.DateFormatter;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
@@ -25,6 +26,7 @@ import java.util.Comparator;
 import java.util.HashSet;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.function.Predicate;
@@ -38,8 +40,19 @@ import java.util.function.Predicate;
  * @param elementOptional whether an element can be null; its entries are then one level below {@code elementDefLevel}
  * @param fields          one per requested child, in the order of the request
  * @param reference       the narrowest child that is read, or another column of the element when none is
+ * @param innerListDefLevel the definition level from which a list inside the element, that {@code reference} is in, has an
+ *                        entry; 0 when it is in none
+ * @param sharedStructs   the structs of the element that two children read are both in
  */
-record ExpansionPlan(String column, int elementDefLevel, boolean elementOptional, List<Field> fields, ColumnInfo reference) {
+record ExpansionPlan(
+    String column,
+    int elementDefLevel,
+    boolean elementOptional,
+    List<Field> fields,
+    ColumnInfo reference,
+    int innerListDefLevel,
+    List<SharedStruct> sharedStructs
+) {
 
     /**
      * One requested child.
@@ -50,13 +63,46 @@ record ExpansionPlan(String column, int elementDefLevel, boolean elementOptional
     record Field(String name, @Nullable ColumnInfo info) {}
 
     /**
+     * Two children that are read from the same struct of the element, which can be null: the innermost one that both are
+     * in. Their columns say the same of it, and of every struct around it, in a file that is not damaged.
+     *
+     * @param name     the struct's name
+     * @param first    the index in {@link #fields} of one child
+     * @param second   the index of the other
+     * @param defLevel the definition level from which an entry has the struct
+     */
+    record SharedStruct(String name, int first, int second, int defLevel) {}
+
+    /**
+     * The definition level of the innermost struct the child at {@code slot} of {@link #fields} shares with another, or the
+     * element's when it shares none.
+     */
+    int structDefLevel(int slot) {
+        int level = elementDefLevel;
+        for (SharedStruct shared : sharedStructs) {
+            if (shared.first() == slot || shared.second() == slot) {
+                level = Math.max(level, shared.defLevel());
+            }
+        }
+        return level;
+    }
+
+    /**
      * What a file has of the request.
      *
      * @param plan           {@code null} when the file has no such list of structs, so that no row has elements
      * @param childrenInFile the children that the file has, at whatever type, or all when it has the list in another shape
      * @param nullReasons    why the list, or a child, reads as null although the file has it
+     * @param unconvertible  the children with a declared type that the file's type cannot be converted to, which the error
+     *                       mode of the read decides, as it does for a column outside the list
      */
-    record Resolved(@Nullable ExpansionPlan plan, Set<String> childrenInFile, List<String> nullReasons) {}
+    record Resolved(@Nullable ExpansionPlan plan, Set<String> childrenInFile, List<String> nullReasons, List<Unconvertible> unconvertible) {
+        /** Without a list to expand, or in a file that does not have it. */
+        static final Resolved NONE = new Resolved(null, Set.of(), List.of(), List.of());
+    }
+
+    /** A column that the file has at a type that cannot be read as the one that is wanted. */
+    record Unconvertible(String name, DataType inFile, DataType wanted, boolean declared) {}
 
     /** Every column to read. */
     Set<ColumnDescriptor> leaves() {
@@ -84,10 +130,24 @@ record ExpansionPlan(String column, int elementDefLevel, boolean elementOptional
      * @throws IllegalArgumentException when the file has two columns with the path of one to read, or the element has no columns
      */
     static Resolved resolve(MessageType fileSchema, ExpansionRequest request, String fileLocation) {
+        return resolve(fileSchema, request, fileLocation, Set.of(), Map.of());
+    }
+
+    /**
+     * @param declaredTypes the names of the columns whose type the dataset declares, which may be converted in more ways
+     * @param dateFormats   the date format the dataset declares for a column, by its name
+     */
+    static Resolved resolve(
+        MessageType fileSchema,
+        ExpansionRequest request,
+        String fileLocation,
+        Set<String> declaredTypes,
+        Map<String, String> dateFormats
+    ) {
         String column = request.column();
         String[] colPath = find(fileSchema, column, ExpansionPlan::isListOfStructs);
         if (colPath == null) {
-            return new Resolved(null, Set.of(), List.of());
+            return Resolved.NONE;
         }
         Type collection = fileSchema.getType(colPath);
         // Inference describes a list's element only up to a depth.
@@ -108,12 +168,23 @@ record ExpansionPlan(String column, int elementDefLevel, boolean elementOptional
         List<Field> fields = new ArrayList<>(request.children().size());
         Set<String> childrenInFile = new HashSet<>();
         List<String> nullReasons = new ArrayList<>();
+        List<Unconvertible> unconvertible = new ArrayList<>();
         for (DatasetField child : request.children().values()) {
             String[] below = find(element, child.name().substring(column.length() + 1), ExpansionPlan::isValue);
             ColumnInfo info = null;
             if (below != null) {
                 childrenInFile.add(child.name());
-                info = resolveField(fileSchema, append(elementPath, below), colPath.length + 1 + below.length, child, nullReasons);
+                String pattern = dateFormats.get(child.name());
+                info = resolveField(
+                    fileSchema,
+                    append(elementPath, below),
+                    colPath.length + 1 + below.length,
+                    child,
+                    declaredTypes.contains(child.name()),
+                    pattern == null ? null : DateFormatter.forPattern(pattern),
+                    nullReasons,
+                    unconvertible
+                );
             }
             fields.add(new Field(child.name(), info));
         }
@@ -123,14 +194,49 @@ record ExpansionPlan(String column, int elementDefLevel, boolean elementOptional
             .filter(Objects::nonNull)
             .min(Comparator.comparingInt(info -> widthRank(info.parquetType())))
             .orElseGet(() -> countLeaf(fileColumns, elementPath, column, fileLocation));
-        ExpansionPlan plan = new ExpansionPlan(column, elementDef, elementOptional, List.copyOf(fields), reference);
+        List<SharedStruct> shared = sharedStructs(fileSchema, column, elementPath, fields);
+        int innerList = innerListDefLevel(fileSchema, elementPath, reference.descriptor());
+        ExpansionPlan plan = new ExpansionPlan(column, elementDef, elementOptional, List.copyOf(fields), reference, innerList, shared);
         checkUnambiguous(fileColumns, plan, fileLocation);
-        return new Resolved(plan, Set.copyOf(childrenInFile), List.copyOf(nullReasons));
+        return new Resolved(plan, Set.copyOf(childrenInFile), List.copyOf(nullReasons), List.copyOf(unconvertible));
+    }
+
+    /**
+     * The structs of the element at {@code elementPath} that two of {@code fields} are both read from and that can be null.
+     * With the children in the order of their paths, the ones next to each other share the most: two children further apart
+     * share only structs that every pair between them shares too, so comparing each child with the next compares them all.
+     */
+    private static List<SharedStruct> sharedStructs(MessageType fileSchema, String column, String[] elementPath, List<Field> fields) {
+        List<Integer> read = new ArrayList<>();
+        for (int slot = 0; slot < fields.size(); slot++) {
+            if (fields.get(slot).info() != null) {
+                read.add(slot);
+            }
+        }
+        read.sort(Comparator.comparing(slot -> fields.get(slot).info().descriptor().getPath(), Arrays::compare));
+        int elementDef = fileSchema.getMaxDefinitionLevel(elementPath);
+        List<SharedStruct> shared = new ArrayList<>();
+        for (int i = 1; i < read.size(); i++) {
+            String[] first = fields.get(read.get(i - 1)).info().descriptor().getPath();
+            String[] second = fields.get(read.get(i)).info().descriptor().getPath();
+            int common = Arrays.mismatch(first, second);
+            // The same column read as two children has nothing to compare.
+            if (common <= elementPath.length) {
+                continue;
+            }
+            String[] struct = Arrays.copyOf(first, common);
+            int defLevel = fileSchema.getMaxDefinitionLevel(struct);
+            if (defLevel > elementDef) {
+                String name = column + "." + String.join(".", Arrays.copyOfRange(struct, elementPath.length, common));
+                shared.add(new SharedStruct(name, read.get(i - 1), read.get(i), defLevel));
+            }
+        }
+        return List.copyOf(shared);
     }
 
     private static Resolved otherShape(ExpansionRequest request, String inFile) {
         String reason = DeclaredTypeCoercions.uncoercibleColumnDetail(request.column(), inFile, "a list of structs");
-        return new Resolved(null, request.children().keySet(), List.of(reason));
+        return new Resolved(null, request.children().keySet(), List.of(reason), List.of());
     }
 
     /** The iterator keys column chunks by dotted path, so it could not tell two leaves with the same one apart. */
@@ -190,7 +296,10 @@ record ExpansionPlan(String column, int elementDefLevel, boolean elementOptional
         String[] path,
         int depth,
         DatasetField requested,
-        List<String> nullReasons
+        boolean declared,
+        @Nullable DateFormatter dateFormatter,
+        List<String> nullReasons,
+        List<Unconvertible> unconvertible
     ) {
         DataType wanted = requested.dataType();
         if (wanted == DataType.UNSUPPORTED || wanted == DataType.NULL) {
@@ -199,11 +308,33 @@ record ExpansionPlan(String column, int elementDefLevel, boolean elementOptional
         Type type = fileSchema.getType(path);
         boolean value = type.isPrimitive() && fileSchema.getMaxRepetitionLevel(path) == 1 && depth <= DatasetField.MAX_DEPTH;
         DataType fileType = value ? ParquetFormatReader.convertParquetTypeToEsql(type) : DataType.UNSUPPORTED;
-        if (ParquetFormatReader.plannerTypeCompatibleWithFileDerivedType(wanted, fileType) == false) {
-            nullReasons.add(DeclaredTypeCoercions.uncoercibleColumnDetail(requested.name(), fileType, wanted));
+        if (ParquetFormatReader.readableAs(wanted, fileType, declared) == false) {
+            if (declared) {
+                unconvertible.add(new Unconvertible(requested.name(), fileType, wanted, true));
+            } else {
+                nullReasons.add(DeclaredTypeCoercions.uncoercibleColumnDetail(requested.name(), fileType, wanted));
+            }
             return null;
         }
-        return ColumnInfo.of(fileSchema.getColumnDescription(path), wanted, null);
+        return ColumnInfo.of(fileSchema.getColumnDescription(path), wanted, dateFormatter);
+    }
+
+    /**
+     * The definition level from which the first list or repeated field between the element and {@code leaf} has an entry,
+     * or 0 when the leaf is in none. A level that goes on in that list is valid only where it has one.
+     */
+    private static int innerListDefLevel(MessageType fileSchema, String[] elementPath, ColumnDescriptor leaf) {
+        if (leaf.getMaxRepetitionLevel() == 1) {
+            return 0;
+        }
+        String[] path = leaf.getPath();
+        for (int depth = elementPath.length + 1; depth <= path.length; depth++) {
+            String[] node = Arrays.copyOf(path, depth);
+            if (fileSchema.getType(node).isRepetition(Type.Repetition.REPEATED)) {
+                return fileSchema.getMaxDefinitionLevel(node);
+            }
+        }
+        throw new IllegalStateException(String.join(".", path) + " is repeated below the element with no repeated field there");
     }
 
     /**

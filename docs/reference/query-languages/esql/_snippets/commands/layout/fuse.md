@@ -1,8 +1,3 @@
-```yaml {applies_to}
-serverless: ga
-stack: preview 9.2-9.4, ga 9.5+
-```
-
 The `FUSE` [processing command](/reference/query-languages/esql/commands/processing-commands.md) merges rows from multiple result sets and assigns
 new relevance scores.
 
@@ -22,6 +17,8 @@ Learn more about [how search works in ES|QL](docs-content://solutions/search/esq
 `FUSE` can also normalize scores, making it simple to apply a minimum score cutoff and filter out low-quality results.
 
 A `LIMIT` is required before `FUSE`, because `FUSE` can only work with a finite set of rows.
+
+With [`SET unmapped_fields`](/reference/query-languages/esql/esql-unmapped-fields.md), `FUSE` drops `_unmapped_fields` (`LOAD_ALL`). Reference a specific unmapped field before `FUSE` (for example, with `EVAL` or `KEEP`) to pass it through as a `keyword` column.
 
 ::::{applies-switch}
 

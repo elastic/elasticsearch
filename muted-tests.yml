@@ -146,11 +146,6 @@ tests:
   - :x-pack:plugin:ml:qa:native-multi-node-tests:javaRestTest
   method: testFailedDeploymentStats
   issue: https://github.com/elastic/elasticsearch/issues/157341
-- class: org.elasticsearch.compute.operator.exchange.ExchangeServiceTests
-  tasks:
-  - :x-pack:plugin:esql:compute:test
-  method: testExchangeSourceContinueOnFailure
-  issue: https://github.com/elastic/elasticsearch/issues/157535
 - class: org.elasticsearch.xpack.stateless.cache.SearchCommitPrefetcherIT
   tasks:
   - :x-pack:plugin:stateless:internalClusterTest
@@ -304,11 +299,6 @@ tests:
   - :x-pack:plugin:ml:qa:multi-cluster-tests-with-security:yamlRestTest
   method: "test {yaml=multi_cluster/40_text_expansion/*}"
   issue: https://github.com/elastic/elasticsearch/issues/164050
-- class: org.elasticsearch.xpack.esql.heap_attack.ManyRequestsIT
-  tasks:
-  - :test:external-modules:test-esql-heap-attack:javaRestTest
-  method: testCancelTailRequest
-  issue: https://github.com/elastic/elasticsearch/issues/153203
 - class: org.elasticsearch.xpack.stateless.commits.StatelessStateNotRecoveredFileDeletionIT
   tasks:
   - :x-pack:plugin:stateless:internalClusterTest
@@ -486,16 +476,6 @@ tests:
   - :server:test
   method: testRandomWithUpdatesAndGraph
   issue: https://github.com/elastic/elasticsearch/issues/160380
-- class: org.elasticsearch.action.admin.cluster.node.tasks.TasksIT
-  tasks:
-  - :server:internalClusterTest
-  method: testListTasksWaitForCompletion
-  issue: https://github.com/elastic/elasticsearch/issues/169707
-- class: org.elasticsearch.xpack.ml.integration.EsqlDatafeedJobsIT
-  tasks:
-  - :x-pack:plugin:ml:qa:native-multi-node-tests:javaRestTest
-  method: testRealtimeAfterSparseLookbackShouldSkipEmptyBuckets
-  issue: https://github.com/elastic/elasticsearch/issues/169710
 - class: org.elasticsearch.xpack.esql.optimizer.rules.RuleUtilsFoldableRefsTests
   tasks:
   - :x-pack:plugin:esql:test
@@ -515,16 +495,6 @@ tests:
   - :x-pack:plugin:esql:qa:server:single-node:javaRestTest
   method: test
   issue: https://github.com/elastic/elasticsearch/issues/156415
-- class: org.elasticsearch.xpack.slm.SnapshotLifecycleRestIT
-  tasks:
-  - :x-pack:plugin:slm:javaRestTest
-  method: testPolicyManualExecution
-  issue: https://github.com/elastic/elasticsearch/issues/169983
-- class: org.elasticsearch.xpack.esql.action.ExternalDataNodeAdmissionIT
-  tasks:
-  - :x-pack:plugin:esql:internalClusterTest
-  method: testAsyncStopWhileParkedCompletesGracefullyWithout429
-  issue: https://github.com/elastic/elasticsearch/issues/170158
 - class: org.elasticsearch.index.mapper.coveringarray.SourceRoundTripCoveringArrayTests
   method: "testSourceRoundTrip {*source_mode=synthetic,type=text,*root_dynamic=true,*subobject_dynamic=none,*field.on_failure=ignore,*index.on_failure=fail*}"
   issue: https://github.com/elastic/elasticsearch/issues/167980
@@ -546,6 +516,10 @@ tests:
 - class: org.elasticsearch.index.mapper.coveringarray.SourceRoundTripCoveringArrayTests
   method: "testSourceRoundTrip {*source_mode=synthetic,type=text,*subobject_dynamic=true,*field.on_failure=ignore,*index.on_failure=fail*}"
   issue: https://github.com/elastic/elasticsearch/issues/167980
+# No issue on the entry below: the batch path for long fields stored as ColumNAR columns is tracked separately.
+- class: org.elasticsearch.index.mapper.coveringarray.BatchPathParityCoveringArrayTests
+  method: "testBatchPathParitySingle {*type=long,*index.binary_numeric_doc_values=true*}"
+  issue: ""
 - class: org.elasticsearch.xpack.slm.SnapshotLifecycleRestIT
   tasks:
   - :x-pack:plugin:slm:javaRestTest
@@ -556,21 +530,11 @@ tests:
   - :x-pack:plugin:otel-data:javaRestTest
   method: testKillSwitchBypassesBatchIndexing
   issue: https://github.com/elastic/elasticsearch/issues/170310
-- class: org.elasticsearch.xpack.esql.heap_attack.HeapAttackUnmappedLoadAllIT
-  tasks:
-  - :test:external-modules:test-esql-heap-attack:javaRestTest
-  method: testConcurrentWideQueriesCircuitBreakAndEveryNodeStillAnswers
-  issue: https://github.com/elastic/elasticsearch/issues/168351
 - class: org.elasticsearch.xpack.stateless.StatelessHollowIndexShardsIT
   tasks:
   - :x-pack:plugin:stateless:internalClusterTest
   method: testStressWithRelocationFailures
   issue: https://github.com/elastic/elasticsearch/issues/170470
-- class: org.elasticsearch.xpack.encryption.ProjectEncryptionKeyIT
-  tasks:
-  - :x-pack:plugin:encryption:internalClusterTest
-  method: testKeyIsGeneratedOnFreshCluster
-  issue: https://github.com/elastic/elasticsearch/issues/170499
 - class: org.elasticsearch.xpack.ccr.CcrTimeSeriesDataStreamsIT
   tasks:
   - :x-pack:plugin:ccr:internalClusterTest
@@ -586,23 +550,43 @@ tests:
   - :qa:smoke-test-multinode:yamlRestTest
   method: test {yaml=mapping/80_columnar_unmapped_fields/the sink absorbs nothing without dynamic flattened}
   issue: https://github.com/elastic/elasticsearch/issues/170644
-- class: org.elasticsearch.xpack.esql.action.TransportEsqlStreamQueryActionIT
-  tasks:
-  - :x-pack:plugin:esql:internalClusterTest
-  method: testConsumerFailureAfterTheQueryFinishedFailsTheAction
-  issue: https://github.com/elastic/elasticsearch/issues/170706
-- class: org.elasticsearch.xpack.esql.action.ExternalLimitReadCountIT
-  tasks:
-  - :x-pack:plugin:esql:internalClusterTest
-  method: testFileMetadataHintPagesAndStartsGetBeforePageTwoList
-  issue: https://github.com/elastic/elasticsearch/issues/170716
 - class: org.elasticsearch.xpack.slm.SnapshotLifecycleRestIT
   tasks:
   - :x-pack:plugin:slm:javaRestTest
   method: testStartStopStatus
   issue: https://github.com/elastic/elasticsearch/issues/170740
-- class: org.elasticsearch.xpack.esql.datasources.ParallelParsingCoordinatorTests
+- class: org.elasticsearch.xpack.searchablesnapshots.heappressure.PartiallyMountedRequestCacheHitHeapPressureIT
   tasks:
-  - :x-pack:plugin:esql:test
-  method: testFirstErrorAbortsHangingSiblingSegmentStreams
-  issue: https://github.com/elastic/elasticsearch/issues/170784
+  - :x-pack:plugin:searchable-snapshots:heapPressureTest
+  method: testHeldRequestCacheHitsDoNotKillTheDataNode
+  issue: https://github.com/elastic/elasticsearch/issues/170726
+- class: org.elasticsearch.indices.breaker.HierarchyCircuitBreakerServiceTests
+  tasks:
+  - :server:test
+  method: testParentTriggersG1GCBeforeBreaking
+  issue: https://github.com/elastic/elasticsearch/issues/170974
+- class: org.elasticsearch.index.codec.columnar.ColumnarKeywordCodecTests
+  tasks:
+  - :server:test
+  method: testAKeywordFieldWithoutAnIndexWritesFiltersAndKeepsTermQueriesExact
+  issue: https://github.com/elastic/elasticsearch/issues/170976
+- class: org.elasticsearch.index.codec.tsdb.ES819DocValuesDuelTests
+  tasks:
+  - :server:test
+  method: testDuel
+  issue: https://github.com/elastic/elasticsearch/issues/170979
+- class: org.elasticsearch.index.codec.tsdb.es95.ES95VsES819DocValuesDuelTests
+  tasks:
+  - :server:test
+  method: testDuel
+  issue: https://github.com/elastic/elasticsearch/issues/170981
+- class: org.elasticsearch.backwards.MixedClusterClientYamlTestSuiteIT
+  tasks:
+  - :qa:mixed-cluster:v9.6.1#yamlRestTest
+  method: test {yaml=search.vectors/280_vectordb_columnar_index_mode/Create vectordb_columnar index with dynamic text and vector fields}
+  issue: https://github.com/elastic/elasticsearch/issues/171045
+- class: org.elasticsearch.reindex.management.ReindexListRelocationIT
+  tasks:
+  - :modules:reindex-management:internalClusterTest
+  method: testListReindexShowsOriginalIdentityAfterRelocation
+  issue: https://github.com/elastic/elasticsearch/issues/171199

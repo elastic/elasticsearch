@@ -1015,6 +1015,36 @@ public class XContentMapValuesTests extends AbstractFilteringTestCase {
         assertThat(map, Matchers.equalTo(originalMap));
     }
 
+    public void testInsertValueLenientSkipsNullListElements() throws IOException {
+        Map<String, Object> map = toSourceMap("{\"obj\":[null,{}]}");
+        XContentMapValues.insertValue("obj.vector", map, "value", false);
+        assertThat(map, Matchers.equalTo(toSourceMap("{\"obj\":[null,{\"vector\":\"value\"}]}")));
+
+        // not lenient: the null element still cannot be traversed. Only the failure is asserted, not its type: the type is an
+        // accident of how the error message is built, and nothing should depend on it.
+        Map<String, Object> strictMap = toSourceMap("{\"obj\":[null,{}]}");
+        expectThrows(RuntimeException.class, () -> XContentMapValues.insertValue("obj.vector", strictMap, "value"));
+    }
+
+    public void testInsertValueLenientSkipsLeafOnPathPrefix() throws IOException {
+        Map<String, Object> map = toSourceMap("{\"flat\":{\"v\":\"k\"}}");
+        XContentMapValues.insertValue("flat.v.vector", map, "value", false);
+        assertThat(map, Matchers.equalTo(toSourceMap("{\"flat\":{\"v\":\"k\",\"v.vector\":\"value\"}}")));
+
+        // the longer dotted key is used when it exists
+        Map<String, Object> longerKey = toSourceMap("{\"flat\":{\"v\":\"k\",\"v.vector\":\"old\"}}");
+        XContentMapValues.insertValue("flat.v.vector", longerKey, "value", false);
+        assertThat(longerKey, Matchers.equalTo(toSourceMap("{\"flat\":{\"v\":\"k\",\"v.vector\":\"value\"}}")));
+
+        // not lenient: the leaf cannot be traversed
+        Map<String, Object> strictMap = toSourceMap("{\"flat\":{\"v\":\"k\"}}");
+        IllegalArgumentException ex = expectThrows(
+            IllegalArgumentException.class,
+            () -> XContentMapValues.insertValue("flat.v.vector", strictMap, "value")
+        );
+        assertThat(ex.getMessage(), Matchers.containsString("cannot be traversed into further"));
+    }
+
     public void testCompileAutomatonTooComplexIsGeneric() {
         String[] patterns = new String[40];
         for (int i = 0; i < patterns.length; i++) {

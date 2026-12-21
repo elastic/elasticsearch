@@ -127,7 +127,8 @@ import java.util.function.IntConsumer;
  * the current one.
  *
  * <p><b>Trivially-passes guard:</b> when late materialization is enabled and row-group
- * statistics prove every row satisfies the pushed filter ({@link TriviallyPassesChecker}),
+ * statistics prove every row satisfies the pushed filter ({@link TriviallyPassesChecker}), or the
+ * dictionaries read for pruning do ({@link DictionaryPruning#allMatch}),
  * the iterator routes that row group through {@code nextStandard} for the remainder of the
  * row group, skipping per-row filter evaluation and survivor compaction. This benefits queries
  * that mix selective and non-selective row groups (e.g., time-bucketed data with skewed
@@ -168,6 +169,9 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
     @Nullable
     private final ColumnarRowDropHelper rowDropHelper;
     private final ColumnInfo[] columnInfos;
+    private final RowEmitter emitter;
+    /** The rows of the current row group; between row groups, those of none. */
+    private RowEmitter.Rows groupRows = RowEmitter.Rows.AS_READ;
     private final PreloadedRowGroupMetadata preloadedMetadata;
     private final StorageObject storageObject;
     private final ParquetStorageObjectAdapter adapter;
@@ -195,9 +199,9 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
      * synthetic {@link ColumnExtractor#ROW_POSITION_COLUMN} column when present in the projection;
      * the iterator turns each emitted row's (row-group ordinal, in-block index) coordinate into
      * a stable file-global {@code long} the deferred-extraction path can later use to look the
-     * row up directly from the file's footer. {@code null} when the projection does not include
-     * {@code _rowPosition} — building the prefix sum is cheap but pointless if no row-position
-     * column is asked for.
+     * row up directly from the file's footer. An expansion uses it to name the file row in a
+     * malformed-list failure. {@code null} when the projection does not include {@code _rowPosition}
+     * and no list is expanded.
      */
     private final long[] rowGroupFirstRowGlobal;
     /**
@@ -357,6 +361,12 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
      */
     private final boolean unfilteredLimit;
     /**
+     * A filtered {@code LIMIT} that emits every row of a group whose statistics prove all-match: that proof covers
+     * every pushed conjunct, and no {@code skip_row} policy or TopN threshold can drop such a row. Those groups then
+     * count toward the budget in {@link #limitPrefetchCovered}.
+     */
+    private final boolean allMatchLimit;
+    /**
      * When {@code true}, switches the prefetch + decode pipeline to a per-row-group two-phase
      * I/O flow: Phase 1 fetches only predicate column chunks, the iterator fully decodes them
      * to evaluate the filter and accumulate a global survivor mask, and Phase 2 then fetches
@@ -400,6 +410,9 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
     private final FilterPredicate triviallyPassesPredicate;
     private final Set<ColumnPath> triviallyPassesTemporalBoundsColumns;
     private final Set<ColumnPath> triviallyPassesNonNegativeLongColumns;
+    /** Row groups whose dictionaries prove every row matches; {@code null} when none was probed for that. */
+    @Nullable
+    private final boolean[] dictionaryAllMatch;
     private final WordMask survivorMask;
     /**
      * Memoizes the dictionary-match bitmap computed by {@link ParquetPushedExpressions} for
@@ -434,6 +447,11 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
      * evaluation and survivor compaction are skipped, and the standard read path is used.
      */
     private boolean currentRowGroupTriviallyPasses;
+    /**
+     * {@link #triviallyPasses} verdict per row-group ordinal. Each check builds a per-column map and the LIMIT look-ahead
+     * re-reads the whole queue on every admission; footer statistics are fixed, so each group is checked once.
+     */
+    private Boolean[] triviallyPassesVerdicts;
     /** Diagnostic counter: number of row groups for which the filter was proven to trivially pass. */
     private long rowGroupsWithTrivialFilter;
 
@@ -528,6 +546,7 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
         String createdBy,
         String fileLocation,
         ColumnInfo[] columnInfos,
+        @Nullable ExpansionPlan expansionPlan,
         PreloadedRowGroupMetadata preloadedMetadata,
         StorageObject storageObject,
         ParquetStorageObjectAdapter adapter,
@@ -539,6 +558,7 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
         FilterPredicate triviallyPassesPredicate,
         Set<ColumnPath> triviallyPassesTemporalBoundsColumns,
         Set<ColumnPath> triviallyPassesNonNegativeLongColumns,
+        @Nullable boolean[] dictionaryAllMatch,
         ParquetFormatReader formatReader,
         ParquetMetadata fullFooter,
         DynamicThreshold dynamicThreshold,
@@ -574,12 +594,6 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
         this.survivingRowGroups = survivingRowGroups;
         this.nextSurvivor = buildNextSurvivorLookup(survivingRowGroups);
         this.rowPositionColumnIndex = findRowPositionSlot(columnInfos);
-        // For full-file reads the prefix sum can be derived from the reader's blocks directly.
-        // For range-restricted reads the caller must supply file-global offsets — those are the
-        // identities the deferred-extraction path expects to look up against the full footer.
-        this.rowGroupFirstRowGlobal = rowPositionColumnIndex >= 0
-            ? (rowGroupFirstRowGlobalOverride != null ? rowGroupFirstRowGlobalOverride : buildRowGroupFirstRowGlobal(reader.getRowGroups()))
-            : null;
         this.formatReader = formatReader;
         this.fullFooter = fullFooter;
         this.dynamicThreshold = dynamicThreshold;
@@ -601,17 +615,18 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
         this.codecFactory = codecFactory;
         this.counters = counters;
         this.pushedExpressions = pushedExpressions;
-        this.isPredicateColumn = classifyPredicateColumns(attributes, columnInfos, pushedExpressions);
+        // Built before the predicate classification and unfilteredLimit below: both have to know whether this read can
+        // drop rows.
+        this.rowDropHelper = sharedErrorBudget != null
+            ? ColumnarRowDropHelper.forSharedBudget(sharedErrorBudget)
+            : ColumnarRowDropHelper.forPolicy(errorPolicy, fileLocation);
+        this.isPredicateColumn = classifyPredicateColumns(attributes, columnInfos, pushedExpressions, rowDropHelper != null);
         this.recordsDictionaryIds = markColumns(
             attributes,
             columnInfos,
             pushedExpressions == null ? Set.of() : pushedExpressions.dictionaryIdColumnNames()
         );
         this.lateMaterialization = pushedExpressions != null;
-        // Built before unfilteredLimit below, which has to know whether this read can drop rows.
-        this.rowDropHelper = sharedErrorBudget != null
-            ? ColumnarRowDropHelper.forSharedBudget(sharedErrorBudget)
-            : ColumnarRowDropHelper.forPolicy(errorPolicy, fileLocation);
         // Staged scalar casts report failures in compacted survivor coordinates.
         // Keep staging disabled for skip_row, which needs failed positions in source coordinates.
         if (rowDropHelper == null && pushedExpressions != null && pushedExpressions.expressions().size() > 1) {
@@ -639,21 +654,48 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
         this.triviallyPassesNonNegativeLongColumns = this.triviallyPassesPredicate != null && triviallyPassesNonNegativeLongColumns != null
             ? triviallyPassesNonNegativeLongColumns
             : Set.of();
+        this.dictionaryAllMatch = dictionaryAllMatch;
+        this.allMatchLimit = rowLimit != FormatReader.NO_LIMIT
+            && this.triviallyPassesPredicate != null
+            && rowDropHelper == null
+            && dynamicThreshold == null;
 
         this.projectedColumnPaths = buildProjectedColumnPaths(columnInfos);
         this.listColumnPaths = buildListColumnPaths(columnInfos);
+        this.emitter = expansionPlan == null
+            ? RowEmitter.AS_READ
+            : new RowExpansion(
+                expansionPlan,
+                attributes,
+                fileLocation,
+                blockFactory,
+                rowDropHelper != null,
+                coercionWarnings(),
+                warningSink
+            );
+        // Not listColumnPaths: a child's pages follow row ranges only for a limit's prefix, which checks every projected column.
+        projectedColumnPaths.addAll(emitter.leafPaths());
+        // For full-file reads the prefix sum can be derived from the reader's blocks directly.
+        // For range-restricted reads the caller must supply file-global offsets — those are the
+        // identities the deferred-extraction path expects to look up against the full footer.
+        this.rowGroupFirstRowGlobal = rowPositionColumnIndex >= 0 || emitter.namesFileRows()
+            ? (rowGroupFirstRowGlobalOverride != null ? rowGroupFirstRowGlobalOverride : buildRowGroupFirstRowGlobal(reader.getRowGroups()))
+            : null;
         this.predicateColumnPaths = buildColumnPaths(columnInfos, isPredicateColumn, true);
         this.projectionOnlyColumnPaths = buildColumnPaths(columnInfos, isPredicateColumn, false);
-        this.useTwoPhase = shouldUseTwoPhase(
-            lateMaterialization,
-            storageObject,
-            columnInfos,
-            reader.getRowGroups(),
-            projectedColumnPaths,
-            predicateColumnPaths,
-            projectionOnlyColumnPaths,
-            fileLocation
-        );
+        this.useTwoPhase = emitter.needsEveryPage() == false
+            && shouldUseTwoPhase(
+                lateMaterialization,
+                storageObject,
+                columnInfos,
+                reader.getRowGroups(),
+                projectedColumnPaths,
+                predicateColumnPaths,
+                projectionOnlyColumnPaths,
+                fileLocation
+            );
+        // That path does not give its rows to the emitter, so an expansion on it would emit rows as they were read.
+        assert expansionPlan == null || useTwoPhase == false : "an expanding read must not take the two-phase path";
         this.prefetchDepthFloor = computePrefetchDepth(reader.getRowGroups(), this.projectedColumnPaths);
         this.prefetchDepth = this.prefetchDepthFloor;
 
@@ -718,7 +760,8 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
             if (budgetExhausted()) {
                 break;
             }
-            if (limitPrefetchCovered()) {
+            boolean required = firstGroupMayBlock && pendingPrefetches.isEmpty();
+            if (limitPrefetchCovered(required)) {
                 break;
             }
             if (dynamicThreshold != null && dynamicThreshold.noFurtherCandidates()) {
@@ -731,13 +774,7 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
             }
             // Trivially-passes groups fetch every projected column on one ticket so peak is
             // P1+P2 until rollover. The filter path keeps predicate-only Phase 1.
-            boolean trivialFull = triviallyPassesPredicate != null
-                && TriviallyPassesChecker.check(
-                    triviallyPassesPredicate,
-                    nextBlock,
-                    triviallyPassesTemporalBoundsColumns,
-                    triviallyPassesNonNegativeLongColumns
-                );
+            boolean trivialFull = triviallyPasses(nextOrdinal);
             Set<String> phaseColumns = useTwoPhase && trivialFull == false ? predicateColumnPaths : projectedColumnPaths;
             boolean fullProjection = phaseColumns == projectedColumnPaths;
             try {
@@ -769,6 +806,9 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
                     // is for groups that still have rows (unsupported-only KEEP).
                     nextOrdinal = nextSurvivingRowGroupOrdinal(nextOrdinal + 1);
                     continue;
+                }
+                if (expandsWholeRowGroups()) {
+                    nextRowRanges = null;
                 }
                 long prefetchBytes;
                 if (nextRowRanges != null) {
@@ -804,7 +844,6 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
                 if (pendingPrefetches.isEmpty() == false && sizes.queueBytes() > prefetchByteBudget - queuedPrefetchBytes) {
                     break;
                 }
-                boolean required = firstGroupMayBlock && pendingPrefetches.isEmpty();
                 ParquetIoWatermark watermark = formatReader.ioWatermark();
                 ParquetIoWatermark.AdmitHold admitHold = null;
                 ParquetIoWatermark.ByteGate byteGate;
@@ -1375,15 +1414,62 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
     }
 
     /**
-     * True when already-open plus queued row groups contain at least {@link #rowBudget} rows, so
-     * later groups would never be read. Filtered / late-mat LIMIT must not use this: a large group
-     * may yield zero survivors.
+     * True when the open and queued row groups are sure to fill {@link #rowBudget}, so later groups would never be
+     * read. For an unfiltered {@code LIMIT} every source row counts. A filtered one counts only the groups whose
+     * statistics prove every row matches ({@link #allMatchLimit}): another group may yield no survivors. That credit
+     * never stops a {@code required} admission, the group the scan is waiting on: refusing it would fail the scan
+     * (defensive, as a required admission starts with an empty queue and no open group).
+     * Both counts are taken from the live queue on each call, so a group is not counted twice across a rollover, a
+     * cancellation or a granted ticket.
      */
-    private boolean limitPrefetchCovered() {
-        if (unfilteredLimit == false) {
+    private boolean limitPrefetchCovered(boolean required) {
+        if (unfilteredLimit) {
+            return limitCoveredRows() >= rowBudget;
+        }
+        return allMatchLimit && required == false && allMatchCoveredRows() >= rowBudget;
+    }
+
+    /**
+     * Rows of the open group, when it is all-match, plus those of the queued all-match groups. An undecided group adds
+     * nothing. The open group is the one built, not just chosen: until then {@link #rowsRemainingInGroup} may still
+     * describe the previous group.
+     */
+    private long allMatchCoveredRows() {
+        long rows = rowGroup != null && currentRowGroupTriviallyPasses ? rowsRemainingInGroup : 0;
+        for (PendingPrefetch pending : pendingPrefetches) {
+            int ordinal = pending.ordinal();
+            if (triviallyPasses(ordinal)) {
+                rows += reader.getRowGroups().get(ordinal).getRowCount();
+            }
+        }
+        return rows;
+    }
+
+    /**
+     * True when every row of the group at {@code ordinal} matches the pushed filter, by footer statistics or by the
+     * dictionaries read for pruning. Look-ahead and the open group must agree, so both ask here.
+     */
+    private boolean triviallyPasses(int ordinal) {
+        if (triviallyPassesPredicate == null) {
             return false;
         }
-        return limitCoveredRows() >= rowBudget;
+        if (dictionaryAllMatch != null && dictionaryAllMatch[ordinal]) {
+            return true;
+        }
+        if (triviallyPassesVerdicts == null) {
+            triviallyPassesVerdicts = new Boolean[reader.getRowGroups().size()];
+        }
+        Boolean verdict = triviallyPassesVerdicts[ordinal];
+        if (verdict == null) {
+            verdict = TriviallyPassesChecker.check(
+                triviallyPassesPredicate,
+                reader.getRowGroups().get(ordinal),
+                triviallyPassesTemporalBoundsColumns,
+                triviallyPassesNonNegativeLongColumns
+            );
+            triviallyPassesVerdicts[ordinal] = verdict;
+        }
+        return verdict;
     }
 
     /**
@@ -1413,6 +1499,15 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
             return null;
         }
         return RowRanges.of(0, end, rgRows);
+    }
+
+    /**
+     * Whether an expansion needs every page of a row group. The positions of a child are list entries, which row ranges do
+     * not select, so a group is skipped whole or not at all. The exception is the prefix of an unfiltered limit: each row
+     * gives at least one output row, so the limit is met before the pages that were fetched run out.
+     */
+    private boolean expandsWholeRowGroups() {
+        return emitter.needsEveryPage() && unfilteredLimit == false;
     }
 
     private boolean hasAllOffsetIndexes(int ordinal, Set<String> columnPaths) {
@@ -1689,9 +1784,9 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
      * Computes the initial (floor) prefetch depth from the projected byte footprint of the
      * first row group. This value serves as the floor for the adaptive depth — the runtime
      * stall detector may increase depth up to {@link #MAX_PREFETCH_DEPTH} but never below
-     * this byte-based result. {@link #limitPrefetchCovered()} still stops the queue once open
-     * plus queued groups cover an unfiltered {@code LIMIT} budget, so extra groups are not
-     * fetched even when this floor is greater than 1.
+     * this byte-based result. {@link #limitPrefetchCovered} still stops the queue once open
+     * plus queued groups cover an unfiltered {@code LIMIT} budget, or all-match groups cover a
+     * filtered one, so extra groups are not fetched even when this floor is greater than 1.
      */
     // Package-private for deterministic capped-request-wave policy tests.
     static int computePrefetchDepth(List<BlockMetaData> rowGroups, Set<String> projectedColumnPaths) {
@@ -1900,7 +1995,32 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
     }
 
     static boolean[] classifyPredicateColumns(List<DatasetField> attributes, ColumnInfo[] columnInfos, ParquetPushedExpressions pushed) {
-        return markColumns(attributes, columnInfos, pushed == null ? Set.of() : pushed.lateMaterializationColumnNames());
+        return classifyPredicateColumns(attributes, columnInfos, pushed, false);
+    }
+
+    /**
+     * Under {@code skip_row} with a pushed filter, every column whose read can report a failed row
+     * ({@link ParquetColumnDecoding#decodeCanDropRow}) is also decoded in phase 1, over the whole batch. Failed
+     * positions are then in source coordinates and can be cleared from the survivor mask before anything is
+     * compacted; a failure reported later, over survivors only, could not be mapped back, and in two-phase the
+     * {@code LIMIT} would already have been applied.
+     */
+    static boolean[] classifyPredicateColumns(
+        List<DatasetField> attributes,
+        ColumnInfo[] columnInfos,
+        ParquetPushedExpressions pushed,
+        boolean dropsRows
+    ) {
+        boolean[] marked = markColumns(attributes, columnInfos, pushed == null ? Set.of() : pushed.lateMaterializationColumnNames());
+        if (dropsRows && pushed != null) {
+            for (int i = 0; i < columnInfos.length; i++) {
+                ColumnInfo info = columnInfos[i];
+                if (info != null && info.isRowPosition() == false && ParquetColumnDecoding.decodeCanDropRow(info)) {
+                    marked[i] = true;
+                }
+            }
+        }
+        return marked;
     }
 
     private static boolean[] markColumns(List<DatasetField> attributes, ColumnInfo[] columnInfos, Set<String> names) {
@@ -2216,7 +2336,7 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
      * source-row count (LIMIT-truncated two-phase) cannot look like data. Mutates the two-phase
      * cursor. Must not read {@link DynamicThreshold#noFurtherCandidates()}: that volatile flag can
      * flip between a caller's {@link #hasNext()} and {@link #next()}, and buffered rows must still
-     * be served.
+     * be served. A row that is being expanded counts until its last element is emitted.
      */
     private boolean hasBufferedRows() {
         if (exhausted) {
@@ -2228,7 +2348,7 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
                 rowsRemainingInGroup = 0;
             }
         }
-        return rowsRemainingInGroup > 0;
+        return rowsRemainingInGroup > 0 || groupRows.owesRows();
     }
 
     /**
@@ -2278,6 +2398,8 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
         if (rowGroup != null) {
             rowsBeforeCurrentGroup += currentGroupRowsForBudget;
             currentGroupRowsForBudget = 0;
+            // Before the pages it reads from, as the next row group may not be ready for a while.
+            closeGroupRows();
             rowGroup.close();
             rowGroup = null;
         }
@@ -2336,13 +2458,7 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
             // eliminates filter evaluation. Note: when the trivially-passes case applies we
             // also force the single-phase code path even if useTwoPhase is enabled, since
             // there are no survivors-only pages to skip in Phase 2.
-            currentRowGroupTriviallyPasses = triviallyPassesPredicate != null
-                && TriviallyPassesChecker.check(
-                    triviallyPassesPredicate,
-                    block,
-                    triviallyPassesTemporalBoundsColumns,
-                    triviallyPassesNonNegativeLongColumns
-                );
+            currentRowGroupTriviallyPasses = triviallyPasses(rowGroupOrdinal);
             if (currentRowGroupTriviallyPasses) {
                 rowGroupsWithTrivialFilter++;
             }
@@ -2397,7 +2513,7 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
                 }
                 if (useTwoPhase) {
                     if (currentRowGroupTriviallyPasses && prefetch.fullProjection() == false && syncFallback == false) {
-                        // Queue-time and consume-time use the same checker on the same stats, so
+                        // Queue-time and consume-time ask the same triviallyPasses helper, so
                         // this path should be unreachable. Keep P1+P2 forced growth if the assert
                         // is wrong so the scan does not hang.
                         trivialFallbackForced++;
@@ -2451,7 +2567,7 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
                 // drops rows incorrectly. The trivially-passes case is handled the same way:
                 // we already know all rows match, so leaving page filtering off is consistent and
                 // safe (RowRanges would be all() anyway).
-                RowRanges buildRowRanges = lateMaterialization ? null : currentRowRanges;
+                RowRanges buildRowRanges = lateMaterialization || expandsWholeRowGroups() ? null : currentRowRanges;
                 if (buildRowRanges != null && canSynchronizeListRows(rowGroupOrdinal) == false) {
                     buildRowRanges = null;
                 }
@@ -2768,6 +2884,11 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
                 sourceRowsPerBatch.add(rowsToRead);
                 totalSurvivors += batch.survivorCount;
                 rowsConsumed += rowsToRead;
+                if (rowDropHelper != null) {
+                    // The two-phase emit path never reaches emitReadyPage's accounting, so each phase-1 batch is
+                    // charged here, once. A budget failure propagates to the catch below, which owns the batches.
+                    listCorruptionHandler.completeBatch(rowsToRead, rowDropHelper.failedCount());
+                }
             }
             // Predicate readers are exhausted; their per-column dictionary caches are still useful
             // only if we kept reading predicates, which we don't. Releasing them now frees the
@@ -2991,6 +3112,9 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
      */
     private BatchPredicateResult decodePredicateBatch(int rowsToRead, int rowsConsumedSoFar, WordMask globalSurvivors) {
         Block[] predicateBlocks = new Block[attributes.size()];
+        if (rowDropHelper != null) {
+            rowDropHelper.beginBatch(rowsToRead);
+        }
         try {
             if (stagedPredicateEval) {
                 StagedPredicateResult result = evaluateStagedPredicates(predicateBlocks, rowsToRead, dictionaryBitmapsForCurrentRowGroup());
@@ -3018,11 +3142,9 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
                 }
                 predicateBlockMap.put(attributes.get(col).name(), predicateBlocks[col]);
             }
-            WordMask mask = pushedExpressions.evaluateFilter(
-                predicateBlockMap,
-                rowsToRead,
-                survivorMask,
-                dictionaryBitmapsForCurrentRowGroup()
+            WordMask mask = excludeFailedRows(
+                pushedExpressions.evaluateFilter(predicateBlockMap, rowsToRead, survivorMask, dictionaryBitmapsForCurrentRowGroup()),
+                rowsToRead
             );
             int survivorCount;
             int[] positions;
@@ -3753,10 +3875,9 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
      * are intentionally left {@code null}; the iterator routes their decode through
      * {@link #initProjectionColumnReaders} once Phase 2 has materialized.
      * <p>
-     * The {@link #rowDropHelper} sink is intentionally <em>not</em> armed here: Phase-1 decode
-     * runs inside {@link #prepareTwoPhaseRowGroup} before {@link ColumnarRowDropHelper#beginBatch}
-     * has been called, so forwarding failures would NPE on the {@code failed[]} array.
-     * Skip-row row-dropping is a known limitation of the two-phase path.
+     * Under {@code skip_row} the {@link #rowDropHelper} sink is armed here: {@link #decodePredicateBatch} opens
+     * each batch with {@link ColumnarRowDropHelper#beginBatch} and removes the failed rows from the survivor mask,
+     * and {@link #classifyPredicateColumns} makes every column that can fail a predicate column.
      */
     private void initPredicateColumnReaders() {
         closePageColumnReaders();
@@ -3777,7 +3898,7 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
                 }
             }
         }
-        // Sink intentionally not armed: see Javadoc above.
+        applyDropHelperSinks(true);
     }
 
     /**
@@ -3787,8 +3908,8 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
      * <p>
      * The {@link #rowDropHelper} sink is intentionally <em>not</em> armed here: the two-phase
      * emission path ({@link #nextTwoPhaseBatch}) does not call
-     * {@link ColumnarRowDropHelper#filterBlocks}, so arming the sink would accumulate failure marks
-     * that are never acted upon. Skip-row row-dropping is a known limitation of the two-phase path.
+     * {@link ColumnarRowDropHelper#filterBlocks}, and these columns are infallible (see
+     * {@link #classifyPredicateColumns}), so there is nothing to report.
      */
     private void initProjectionColumnReaders(RowRanges survivorRowRanges) {
         closePageColumnReaders();
@@ -3841,32 +3962,51 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
      * <p>
      * Must be called by any method that rebuilds {@link #columnReaders}, because {@link #listColumnSink} is a field
      * rather than a per-call argument and would otherwise carry over from the previous row group. Today that is
-     * {@link #initColumnReaders} alone. The other two builders — {@link #initPredicateColumnReaders} and
-     * {@link #initProjectionColumnReaders} — deliberately do <em>not</em> call it and are safe without it on both
-     * counts: a freshly constructed {@link PageColumnReader} defaults to a {@code null} sink, and both null
+     * {@link #initColumnReaders} and {@link #initPredicateColumnReaders}. The other builder,
+     * {@link #initProjectionColumnReaders}, deliberately does <em>not</em> call it and is safe without it on both
+     * counts: a freshly constructed {@link PageColumnReader} defaults to a {@code null} sink, and it nulls
      * {@code columnReaders}, so the {@link #listColumnSink} branch of {@link #readColumnBlock} cannot be reached
-     * from them regardless of what the field holds.
+     * from it regardless of what the field holds.
      *
-     * @param arm when {@code true}, installs {@link ColumnarRowDropHelper#markFailed} as the sink
-     *            (only meaningful for {@code skip_row} mode, where the standard path will apply
-     *            {@link ColumnarRowDropHelper#filterBlocks} after the read); when {@code false},
-     *            installs a {@code null} sink so column readers do not forward failures to the helper.
-     *            Pass {@code false} for paths (late-materialization, two-phase) where
-     *            {@code filterBlocks} is never called — arming the sink without applying the filter
-     *            would leave {@code failed[]} in a stale state and risk an NPE if
-     *            {@link ColumnarRowDropHelper#beginBatch} has not yet been called.
+     * @param predicateOnly arm only the phase-1 (predicate) readers, as on the late-materialization paths:
+     *            there {@code filterBlocks} is never called, the failed positions are read back by
+     *            {@link #excludeFailedRows} while the batch is still whole, and every other reader is
+     *            infallible by {@link #classifyPredicateColumns} and decodes survivors only, whose positions
+     *            the helper could not map back.
      */
-    private void applyDropHelperSinks(boolean arm) {
-        IntConsumer sink = (arm && rowDropHelper != null) ? rowDropHelper::markFailed : null;
+    private void applyDropHelperSinks(boolean predicateOnly) {
+        IntConsumer sink = rowDropHelper != null ? rowDropHelper::markFailed : null;
         listColumnSink = sink;
         if (pageColumnReaders == null) {
             return;
         }
-        for (PageColumnReader r : pageColumnReaders) {
+        for (int i = 0; i < pageColumnReaders.length; i++) {
+            PageColumnReader r = pageColumnReaders[i];
             if (r != null) {
-                r.setFailedPositionSink(sink);
+                r.setFailedPositionSink(predicateOnly && isPredicateColumn[i] == false ? null : sink);
             }
         }
+    }
+
+    /**
+     * Removes the rows that failed declared-type coercion in the current batch from the survivor {@code mask}
+     * and returns the mask to continue with: {@code mask} itself, or, when it was {@code null} ("every row
+     * survives") and a row failed, {@link #survivorMask}, which a {@code null} result leaves all-ones. Callers
+     * must have called {@link ColumnarRowDropHelper#beginBatch} for this batch, whether or not any column is armed,
+     * since the helper's failed count is charged afterwards.
+     */
+    @Nullable
+    private WordMask excludeFailedRows(@Nullable WordMask mask, int rowsToRead) {
+        if (rowDropHelper == null || rowDropHelper.hasFailures() == false) {
+            return mask;
+        }
+        WordMask result = mask != null ? mask : survivorMask;
+        for (int i = 0; i < rowsToRead; i++) {
+            if (rowDropHelper.isFailed(i)) {
+                result.clear(i);
+            }
+        }
+        return result;
     }
 
     private void initColumnReaders(RowRanges currentRowRanges) {
@@ -3878,6 +4018,12 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
         columnReaders = null;
         listColumnReaders = null;
         validateListExhaustion = currentRowRanges == null || currentRowRanges.isAll();
+        groupRows = emitter.startRowGroup(
+            rowGroup,
+            rowGroupOrdinal,
+            emitter.namesFileRows() ? rowGroupFirstRowGlobal[rowGroupOrdinal] : 0,
+            validateListExhaustion
+        );
         for (int i = 0; i < columnInfos.length; i++) {
             if (columnInfos[i] != null && columnInfos[i].isRowPosition() == false && columnInfos[i].maxRepLevel() == 0) {
                 ColumnDescriptor desc = columnInfos[i].descriptor();
@@ -3888,11 +4034,10 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
                 }
             }
         }
-        // Arm the sink only when this batch will be processed by nextStandard, which is the only
-        // path that calls filterBlocks. On the late-materialization path (lateMaterialization &&
-        // !currentRowGroupTriviallyPasses) nextWithLateMaterialization handles filtering and never
-        // invokes filterBlocks, so the sink must stay disarmed to avoid stale failed[] state.
-        applyDropHelperSinks(!lateMaterialization || currentRowGroupTriviallyPasses);
+        // nextStandard calls filterBlocks, so every reader reports into the helper. On the late-materialization
+        // path (lateMaterialization && !currentRowGroupTriviallyPasses) only the phase-1 readers do: failures
+        // are read back by excludeFailedRows, and the survivors-only readers must not report at all.
+        applyDropHelperSinks(lateMaterialization && currentRowGroupTriviallyPasses == false);
         boolean hasListColumns = false;
         for (int i = 0; i < columnInfos.length; i++) {
             if (columnInfos[i] != null && columnInfos[i].isRowPosition() == false && columnInfos[i].maxRepLevel() > 0) {
@@ -4084,8 +4229,8 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
      * Adjusts {@link #prefetchDepth} based on whether {@link #waitForReady()} parked for this
      * group. A stall ({@code wasReady == false}) means the consumer outpaced the producer —
      * grow depth by {@link #PREFETCH_DEPTH_GROWTH} unless the circuit breaker is under pressure.
-     * Unfiltered LIMIT still grows: {@link #limitPrefetchCovered()} is what stops extra groups
-     * once the remaining budget is queued. Sustained no-stalls mean the queue is deep enough —
+     * LIMIT still grows: {@link #limitPrefetchCovered} is what stops extra groups once the
+     * remaining budget is queued. Sustained no-stalls mean the queue is deep enough —
      * shrink by 1 after {@link #SHRINK_AFTER_NO_STALLS} consecutive hits.
      */
     // Package-private for testing
@@ -4532,18 +4677,25 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
         if (rowBudget != FormatReader.NO_LIMIT) {
             effectiveBatch = Math.min(effectiveBatch, rowBudget);
         }
-        int rowsToRead = (int) Math.min(effectiveBatch, rowsRemainingInGroup);
+        int rowsToRead = groupRows.nextBatch(effectiveBatch, rowsRemainingInGroup);
         // Captured before the row counts are subtracted: the in-block index of the first row this
         // batch is about to emit. The row-position injector uses it to compute file-global ids.
-        int firstRowOfBatchInRG = (int) (reader.getRowGroups().get(rowGroupOrdinal).getRowCount() - rowsRemainingInGroup);
+        // A row group whose every page is needed is read from its first row, but a limit can cut its end off.
+        long rowsInGroup = emitter.needsEveryPage() ? currentGroupRowsForBudget : reader.getRowGroups().get(rowGroupOrdinal).getRowCount();
+        int firstRowOfBatchInRG = (int) (rowsInGroup - rowsRemainingInGroup);
 
         boolean useLateMaterialization = lateMaterialization && currentRowGroupTriviallyPasses == false;
-        Page result = useLateMaterialization
-            ? nextWithLateMaterialization(rowsToRead, firstRowOfBatchInRG)
-            : nextStandard(rowsToRead, firstRowOfBatchInRG);
-        int droppedRows = useLateMaterialization == false && rowDropHelper != null ? rowDropHelper.failedCount() : 0;
+        RowEmitter.Emitted emitted;
+        if (groupRows.continuesLastRow()) {
+            emitted = counted(groupRows.restOfLastRow());
+        } else if (useLateMaterialization) {
+            emitted = nextWithLateMaterialization(rowsToRead, firstRowOfBatchInRG);
+        } else {
+            emitted = nextStandard(rowsToRead, firstRowOfBatchInRG);
+        }
+        Page result = emitted.page();
         try {
-            listCorruptionHandler.completeBatch(rowsToRead, droppedRows);
+            listCorruptionHandler.completeBatch(emitted.rows(), emitted.errors());
         } catch (RuntimeException e) {
             result.releaseBlocks();
             throw e;
@@ -4565,6 +4717,18 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
             rowBudget -= result.getPositionCount();
         }
         return result;
+    }
+
+    /** Both paths open the batch with beginBatch, so the count is this batch's. */
+    private int failedRows() {
+        return rowDropHelper != null ? rowDropHelper.failedCount() : 0;
+    }
+
+    private RowEmitter.Emitted counted(RowEmitter.Emitted emitted) {
+        if (counters != null) {
+            counters.addRowsEmitted(emitted.page().getPositionCount());
+        }
+        return emitted;
     }
 
     /**
@@ -4800,7 +4964,7 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
         return out;
     }
 
-    private Page nextStandard(int rowsToRead, int firstRowOfBatchInRG) {
+    private RowEmitter.Emitted nextStandard(int rowsToRead, int firstRowOfBatchInRG) {
         Block[] blocks = new Block[attributes.size()];
         int producedRows = -1;
         if (rowDropHelper != null) {
@@ -4837,6 +5001,7 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
             if (producedRows < 0) {
                 producedRows = rowsToRead;
             }
+            int[] keptRows = null;
             if (rowDropHelper != null && rowDropHelper.hasFailures()) {
                 // Compact all blocks to exclude failed rows. filterBlocks closes each original
                 // block and replaces it with a filtered copy (or a 0-position constant-null
@@ -4847,13 +5012,15 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
                 // what the blocks above actually carry, and it is what the null-fill below must match.
                 blocks = rowDropHelper.filterBlocks(blocks, blockFactory);
                 producedRows -= rowDropHelper.failedCount();
+                keptRows = emitter.needsKeptRows() ? rowDropHelper.survivorPositions() : null;
             }
             for (int col = 0; col < columnInfos.length; col++) {
                 if (blocks[col] == null) {
                     blocks[col] = blockFactory.newConstantNullBlock(producedRows);
                 }
             }
-        } catch (CircuitBreakingException e) {
+            return counted(groupRows.emit(blocks, new RowEmitter.ReadRows(rowsToRead, keptRows, producedRows, failedRows())));
+        } catch (CircuitBreakingException | Error e) {
             ParquetReadFailures.closePreservingCause(e, blocks);
             throw e;
         } catch (Exception e) {
@@ -4869,14 +5036,14 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
                     + "]"
             );
         }
-        if (counters != null) {
-            counters.addRowsEmitted(producedRows);
-        }
-        return new Page(blocks);
     }
 
-    private Page nextWithLateMaterialization(int rowsToRead, int firstRowOfBatchInRG) {
+    private RowEmitter.Emitted nextWithLateMaterialization(int rowsToRead, int firstRowOfBatchInRG) {
         Block[] blocks = new Block[attributes.size()];
+        if (rowDropHelper != null) {
+            // Unconditional: emitReadyPage charges failedCount() for every batch, so a stale one must not survive.
+            rowDropHelper.beginBatch(rowsToRead);
+        }
         try {
             final int survivorCount;
             final int[] positions;
@@ -4906,11 +5073,9 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
                 // is already known and the values can be filled in survivor order.
 
                 // Phase 2: evaluate filter
-                WordMask mask = pushedExpressions.evaluateFilter(
-                    predicateBlockMap,
-                    rowsToRead,
-                    survivorMask,
-                    dictionaryBitmapsForCurrentRowGroup()
+                WordMask mask = excludeFailedRows(
+                    pushedExpressions.evaluateFilter(predicateBlockMap, rowsToRead, survivorMask, dictionaryBitmapsForCurrentRowGroup()),
+                    rowsToRead
                 );
 
                 int count = rowsToRead;
@@ -4982,10 +5147,7 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
                 }
             }
 
-            if (counters != null) {
-                counters.addRowsEmitted(survivorCount);
-            }
-            return new Page(blocks);
+            return counted(groupRows.emit(blocks, new RowEmitter.ReadRows(rowsToRead, positions, survivorCount, failedRows())));
         } catch (CircuitBreakingException | Error e) {
             ParquetReadFailures.closePreservingCause(e, blocks);
             throw e;
@@ -5129,7 +5291,8 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
                 blockFactory,
                 attributes.get(colIndex).name(),
                 coercionWarnings(),
-                listColumnSink,
+                // Survivor coordinates: the helper could not map a failure back, and these columns are infallible.
+                null,
                 warningSink,
                 nullListElementWarnings(),
                 survivorPositions,
@@ -5307,8 +5470,8 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
 
     /**
      * Closes any non-null entries in {@link #pageColumnReaders}, releasing each reader's cached
-     * dictionary {@link org.elasticsearch.compute.data.BytesRefVector}. Idempotent — null entries
-     * and a null array are both fine. The array is then discarded by the caller.
+     * dictionary {@link org.elasticsearch.compute.data.BytesRefVector}, and has the {@link #groupRows} let go of the row group they
+     * read. Idempotent — null entries and a null array are both fine. The array is then discarded by the caller.
      */
     private void closePageColumnReaders() {
         PageColumnReader[] readers = pageColumnReaders;
@@ -5317,7 +5480,13 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
         }
         pageColumnReaders = null;
         clearDictionaryIds();
-        Releasables.close(readers);
+        Releasables.close(Releasables.wrap(readers), this::closeGroupRows);
+    }
+
+    private void closeGroupRows() {
+        RowEmitter.Rows closing = groupRows;
+        groupRows = RowEmitter.Rows.AS_READ;
+        closing.close();
     }
 
     /** The memo's integer dictionary ids hold buffers charged to the readers, so they go when those readers close. */

@@ -152,7 +152,7 @@ public class SearchAsyncActionTests extends ESTestCase {
             new HashMap<>(Map.of(RemoteClusterAware.LOCAL_CLUSTER_GROUP_KEY, numSkipped)),
             new TransportSearchAction.SearchTimeProvider(0, 0, () -> 0),
             ClusterState.EMPTY_STATE,
-            null,
+            newSearchTask(),
             new ArraySearchPhaseResults<>(filteredShardsIter.size()),
             NoopCircuitBreaker.INSTANCE,
             request.getMaxConcurrentShardRequests(),
@@ -265,7 +265,7 @@ public class SearchAsyncActionTests extends ESTestCase {
                 Collections.emptyMap(),
                 new TransportSearchAction.SearchTimeProvider(0, 0, () -> 0),
                 ClusterState.EMPTY_STATE,
-                null,
+                newSearchTask(),
                 results,
                 NoopCircuitBreaker.INSTANCE,
                 request.getMaxConcurrentShardRequests(),
@@ -387,7 +387,7 @@ public class SearchAsyncActionTests extends ESTestCase {
                 Collections.emptyMap(),
                 new TransportSearchAction.SearchTimeProvider(0, 0, () -> 0),
                 ClusterState.EMPTY_STATE,
-                null,
+                newSearchTask(),
                 results,
                 NoopCircuitBreaker.INSTANCE,
                 request.getMaxConcurrentShardRequests(),
@@ -644,7 +644,7 @@ public class SearchAsyncActionTests extends ESTestCase {
                 Collections.emptyMap(),
                 new TransportSearchAction.SearchTimeProvider(0, 0, () -> 0),
                 ClusterState.EMPTY_STATE,
-                null,
+                newSearchTask(),
                 results,
                 NoopCircuitBreaker.INSTANCE,
                 request.getMaxConcurrentShardRequests(),
@@ -735,7 +735,7 @@ public class SearchAsyncActionTests extends ESTestCase {
             Map.of(RemoteClusterAware.LOCAL_CLUSTER_GROUP_KEY, numUnavailableSkippedShards),
             new TransportSearchAction.SearchTimeProvider(0, 0, () -> 0),
             ClusterState.EMPTY_STATE,
-            null,
+            newSearchTask(),
             new ArraySearchPhaseResults<>(0),
             NoopCircuitBreaker.INSTANCE,
             request.getMaxConcurrentShardRequests(),
@@ -941,5 +941,9 @@ public class SearchAsyncActionTests extends ESTestCase {
         public boolean hasReferences() {
             return true;
         }
+    }
+
+    private static SearchTask newSearchTask() {
+        return new SearchTask(randomLong(), "search", "test", () -> "test", TaskId.EMPTY_TASK_ID, Map.of());
     }
 }

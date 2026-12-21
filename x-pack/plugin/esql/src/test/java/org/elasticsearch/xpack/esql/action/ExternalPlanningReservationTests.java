@@ -215,4 +215,22 @@ public class ExternalPlanningReservationTests extends ESTestCase {
         assertEquals(0, breaker.outstanding.get());
     }
 
+    public void testPeakHeldCapturesTruePeakAcrossChargesAndRefunds() {
+        CountingBreaker breaker = new CountingBreaker();
+        try (ExternalPlanningReservation reservation = new ExternalPlanningReservation(breaker)) {
+            reservation.chargeQuery(1000);
+            ExternalPlanningReservation.Run run = reservation.openRun();
+            Releasable page1 = run.reservePage(4000);
+            Releasable page2 = run.reservePage(4000);
+            assertEquals(9000, reservation.peakHeld());
+            page1.close();
+            Releasable page3 = run.reservePage(2000);
+            assertEquals("later lower overlap must not overwrite higher prior peak", 9000, reservation.peakHeld());
+            page2.close();
+            page3.close();
+            assertEquals(9000, reservation.peakHeld());
+        }
+        assertEquals(0, breaker.outstanding.get());
+    }
+
 }

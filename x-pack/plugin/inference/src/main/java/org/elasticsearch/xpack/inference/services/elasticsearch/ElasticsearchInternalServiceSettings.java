@@ -159,10 +159,6 @@ public class ElasticsearchInternalServiceSettings implements ServiceSettings {
         return modelId;
     }
 
-    public String deloymentId() {
-        return modelId;
-    }
-
     public Integer getNumAllocations() {
         return numAllocations;
     }
@@ -302,9 +298,6 @@ public class ElasticsearchInternalServiceSettings implements ServiceSettings {
             return numThreads;
         }
 
-        public AdaptiveAllocationsSettings getAdaptiveAllocationsSettings() {
-            return adaptiveAllocationsSettings;
-        }
     }
 
     public boolean equals(Object o) {

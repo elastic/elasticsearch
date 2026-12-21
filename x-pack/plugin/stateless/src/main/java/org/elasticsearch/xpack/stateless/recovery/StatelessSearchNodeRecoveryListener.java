@@ -108,6 +108,11 @@ public class StatelessSearchNodeRecoveryListener extends AbstractStatelessRecove
         }
     }
 
+    @Override
+    public void onRecoveryCancellationRequested(IndexShard indexShard) {
+        warmingService.onRecoveryCancellationRequested(indexShard);
+    }
+
     private void beforeSearchShardRecovery(final IndexShard indexShard, final ActionListener<Void> listener) {
         final Store store = indexShard.store();
         // Store ref is held by IndicesService for the recovery lifetime.
@@ -257,17 +262,30 @@ public class StatelessSearchNodeRecoveryListener extends AbstractStatelessRecove
                     } else {
                         searchDirectory.updateCommit(compoundCommit);
                     }
-                    warmingService.warmCacheForSearchShardRecovery(
-                        clusterService::state,
-                        indexShard,
-                        compoundCommit,
-                        searchDirectory,
-                        warmingRatioProvider,
-                        warmingInputs != null ? warmingInputs.targetsToWarm() : null,
-                        sourceShardWarmingInfo,
-                        ActionListener.noop(),
-                        resumeRecovery
-                    );
+                    if (warmingService.isOpenEngineDuringWarmingEnabled()) {
+                        warmingService.startSearchRecoveryWarmingWithEarlyEngineOpen(
+                            clusterService::state,
+                            indexShard,
+                            compoundCommit,
+                            searchDirectory,
+                            warmingRatioProvider,
+                            warmingInputs != null ? warmingInputs.targetsToWarm() : null,
+                            sourceShardWarmingInfo,
+                            resumeRecovery
+                        );
+                    } else {
+                        warmingService.warmCacheForSearchShardRecovery(
+                            clusterService::state,
+                            indexShard,
+                            compoundCommit,
+                            searchDirectory,
+                            warmingRatioProvider,
+                            warmingInputs != null ? warmingInputs.targetsToWarm() : null,
+                            sourceShardWarmingInfo,
+                            ActionListener.noop(),
+                            resumeRecovery
+                        );
+                    }
                 }));
             })
         );

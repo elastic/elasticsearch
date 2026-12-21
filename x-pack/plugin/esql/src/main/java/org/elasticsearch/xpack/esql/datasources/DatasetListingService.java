@@ -49,12 +49,17 @@ import java.util.function.IntSupplier;
  */
 public final class DatasetListingService {
 
+    /** Notification emitted when a live listing completes and populates the listing cache. */
+    public record RefreshedListing(ListingCacheKey listingKey, String path, Map<String, Object> config, FileList listing) {}
+
     @Nullable
     private final ExternalSourceCacheService cacheService;
     private final IntSupplier maxDiscoveredFiles;
     private final IntSupplier maxGlobExpansion;
     private final IntSupplier maxListedObjects;
     private final IntSupplier maxDirectoryListings;
+    @Nullable
+    private volatile Consumer<RefreshedListing> listingRefreshObserver;
 
     /**
      * @param cacheService the shared listing cache, or {@code null} to list live every time.
@@ -100,6 +105,11 @@ public final class DatasetListingService {
     @Nullable
     public ExternalSourceCacheService cacheService() {
         return cacheService;
+    }
+
+    /** Registers an optional observer notified whenever a complete live listing is computed. */
+    public void setListingRefreshObserver(@Nullable Consumer<RefreshedListing> observer) {
+        this.listingRefreshObserver = observer;
     }
 
     public int maxDiscoveredFiles() {
@@ -307,6 +317,9 @@ public final class DatasetListingService {
             extents,
             folderRange
         );
+        ListingCacheKey canonicalKey = extents.boundsFileSet()
+            ? listingCacheKey(path, storagePath, storageIdentity, secretIdentity, hints, config, ListingExtents.UNBOUNDED, folderRange)
+            : listingKey;
         usedListing.accept(listingKey);
         long startGeneration = cacheService.captureListingGeneration(listingKey);
         // Set by whichever thread runs the compute and read by whichever completes the listing.
@@ -361,24 +374,19 @@ public final class DatasetListingService {
                 return;
             }
             listener.onResponse(listing);
+            Consumer<RefreshedListing> observer = listingRefreshObserver;
+            if (observer != null && computedHere.get() && DatasetDiscovery.shared(listing).schemaListingIsComplete()) {
+                try {
+                    observer.accept(new RefreshedListing(canonicalKey, path, config, listing));
+                } catch (RuntimeException ignored) {
+                    // Best-effort warming observer must never break a live query.
+                }
+            }
             // After the query has its listing: a wait on a concurrent sync compute of the unbounded key
             // must not delay or fail this one. Truncated prefixes and inference-anchor leftovers are not
             // the glob; DatasetDiscovery.schemaListingIsComplete is that test.
-            if (extents.boundsFileSet() && DatasetDiscovery.shared(listing).schemaListingIsComplete()) {
-                cacheService.publishListingIfAbsent(
-                    listingCacheKey(
-                        path,
-                        storagePath,
-                        storageIdentity,
-                        secretIdentity,
-                        hints,
-                        config,
-                        ListingExtents.UNBOUNDED,
-                        folderRange
-                    ),
-                    listing,
-                    startGeneration
-                );
+            if (extents.boundsFileSet() && computedHere.get() && DatasetDiscovery.shared(listing).schemaListingIsComplete()) {
+                cacheService.publishListingIfAbsent(canonicalKey, listing, startGeneration);
             }
         }, listener::onFailure));
     }

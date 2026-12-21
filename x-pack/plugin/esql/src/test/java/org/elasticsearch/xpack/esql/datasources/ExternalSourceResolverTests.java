@@ -15707,4 +15707,62 @@ public class ExternalSourceResolverTests extends ESTestCase {
         return names;
     }
 
+    public void testBoundedForegroundRowsQueryAgainstOversizedCachedUnboundedListingRespectsCap() throws Exception {
+        String csvGlob = "s3://bounded-cap/*.csv";
+        List<StorageEntry> entries = new ArrayList<>(12);
+        Map<String, List<DatasetField>> schemas = new HashMap<>();
+        for (int i = 0; i < 12; i++) {
+            String path = String.format(Locale.ROOT, "s3://bounded-cap/f%02d.csv", i);
+            entries.add(entry(path, 16));
+            schemas.put(path, List.of(datasetColumn("id", DataType.LONG, true)));
+        }
+        CountingStorageProvider provider = new CountingStorageProvider(Map.of("s3://bounded-cap/", entries), schemas);
+        DataSourceModule module = csvDataSourceModule(
+            provider,
+            csvStatsStubReader(schemas, new AtomicInteger()),
+            new NoopCircuitBreaker("test"),
+            false
+        );
+        Settings cacheSettings = Settings.builder()
+            .put("esql.external.cache.size", "10mb")
+            .put("esql.external.cache.enabled", true)
+            .put("esql.external.cache.listing.ttl", "5m")
+            .build();
+        AtomicInteger maxDiscoveredFiles = new AtomicInteger(100);
+        try (ExternalSourceCacheService cacheService = new ExternalSourceCacheService(cacheSettings)) {
+            ExternalSourceResolver unboundedResolver = new ExternalSourceResolver(
+                EsExecutors.DIRECT_EXECUTOR_SERVICE,
+                module,
+                Settings.EMPTY,
+                cacheService,
+                null,
+                1,
+                null,
+                maxDiscoveredFiles::get,
+                null,
+                null,
+                null
+            );
+            ExternalSourceSpec spec = new ExternalSourceSpec(
+                csvGlob,
+                Map.of("format", "csv", "schema_resolution", "first_file_wins", "partition_sample_size", 3)
+            );
+            PlainActionFuture<ExternalSourceResolution> warmFut = new PlainActionFuture<>();
+            // EAGER_STATS with externalPagedReducers=false populates the 12-file UNBOUNDED cache entry.
+            unboundedResolver.resolve(List.of(spec), null, null, Set.of(spec), Set.of(), null, false, warmFut);
+            assertEquals(12, soleResolvedSource(warmFut.actionGet(), csvGlob).fileList().fileCount());
+            int listsAfterWarm = provider.listCallCount.get();
+
+            // Lower max_discovered_files to 5 (< 12 cached entries, >= sample_size 3) with warming disabled.
+            // A bounded foreground rows query (demand.requiresStats == false) must not serve the wider
+            // cached unbounded entry; it runs one bounded LIST, stops at 3 files, and succeeds.
+            maxDiscoveredFiles.set(5);
+            PlainActionFuture<ExternalSourceResolution> boundedFut = new PlainActionFuture<>();
+            unboundedResolver.resolve(List.of(spec), null, null, Set.of(), Set.of(), null, false, boundedFut);
+            ExternalSourceResolution.ResolvedSource bounded = soleResolvedSource(boundedFut.actionGet(), csvGlob);
+            assertEquals(3, bounded.fileList().fileCount());
+            assertTrue(bounded.fileList().isTruncated());
+            assertEquals(listsAfterWarm + 1, provider.listCallCount.get());
+        }
+    }
 }

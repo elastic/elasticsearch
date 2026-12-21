@@ -346,6 +346,18 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
         return footerBytes;
     }
 
+    @Override
+    public double maxCacheFillRatio() {
+        double max = fillRatio(footerBytes.weightBytes(), footerBytes.maxWeightBytes());
+        max = Math.max(max, fillRatio(parsedFooters.weightBytes(), parsedFooters.maxWeightBytes()));
+        max = Math.max(max, fillRatio(splitRanges.weightBytes(), splitRanges.maxWeightBytes()));
+        return max;
+    }
+
+    private static double fillRatio(long weightBytes, long maxWeightBytes) {
+        return maxWeightBytes > 0L ? (double) weightBytes / maxWeightBytes : 0.0;
+    }
+
     /**
      * Estimated heap footprint of a parsed {@link ParquetMetadata}, used as the
      * {@link ParsedFooterCache} weigher. A structural estimate: a fixed base for the metadata
@@ -548,7 +560,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
             null,
             FooterByteCache.fromSettings(settings),
             ParsedFooterCache.fromSettings(settings, ParquetFormatReader::estimateParsedFooterWeightBytes),
-            ParsedFooterCache.fromSettings(settings, ParquetFormatReader::estimateSplitRangeWeightBytes),
+            ParsedFooterCache.fromSettingsWithoutInsertionTracking(settings, ParquetFormatReader::estimateSplitRangeWeightBytes),
             nodeByteBudget == null ? ParquetIoWatermark.forHeap() : new ParquetIoWatermark(nodeByteBudget),
             PoolingHeapByteBufferAllocator.forHeap(),
             MAX_FOOTER_READ_BYTES,
@@ -577,7 +589,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
             null,
             FooterByteCache.fromSettings(Settings.EMPTY),
             ParsedFooterCache.fromSettings(Settings.EMPTY, ParquetFormatReader::estimateParsedFooterWeightBytes),
-            ParsedFooterCache.fromSettings(Settings.EMPTY, ParquetFormatReader::estimateSplitRangeWeightBytes),
+            ParsedFooterCache.fromSettingsWithoutInsertionTracking(Settings.EMPTY, ParquetFormatReader::estimateSplitRangeWeightBytes),
             ParquetIoWatermark.forHeap(),
             PoolingHeapByteBufferAllocator.forHeap(),
             MAX_FOOTER_READ_BYTES,
@@ -604,7 +616,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
             null,
             FooterByteCache.fromSettings(Settings.EMPTY),
             ParsedFooterCache.fromSettings(Settings.EMPTY, ParquetFormatReader::estimateParsedFooterWeightBytes),
-            ParsedFooterCache.fromSettings(Settings.EMPTY, ParquetFormatReader::estimateSplitRangeWeightBytes),
+            ParsedFooterCache.fromSettingsWithoutInsertionTracking(Settings.EMPTY, ParquetFormatReader::estimateSplitRangeWeightBytes),
             ParquetIoWatermark.forHeap(),
             PoolingHeapByteBufferAllocator.forHeap(),
             maxFooterReadBytes,

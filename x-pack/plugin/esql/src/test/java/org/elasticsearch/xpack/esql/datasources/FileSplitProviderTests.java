@@ -8602,6 +8602,7 @@ public class FileSplitProviderTests extends ESTestCase {
                     ONE_FILE_FIRST,
                     null,
                     new DatasetListingService(ONE_FILE_FIRST, cache, null, null, null),
+                    null,
                     null
                 );
 
@@ -10310,7 +10311,8 @@ public class FileSplitProviderTests extends ESTestCase {
             settings,
             executor,
             listingService,
-            warnings
+            warnings,
+            null
         );
     }
 

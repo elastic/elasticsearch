@@ -212,7 +212,12 @@ $endif$
     static final class Coalesce$Type$LazyEvaluator extends Coalesce$Type$Evaluator {
         private final List<Boolean> eagerEvalSafe;
 
-        Coalesce$Type$LazyEvaluator(DriverContext driverContext, List<ExpressionEvaluator> evaluators, List<Boolean> eagerEvalSafe) {
+        Coalesce$Type$LazyEvaluator(
+            // comment to make spotless happy about line breaks
+            DriverContext driverContext,
+            List<ExpressionEvaluator> evaluators,
+            List<Boolean> eagerEvalSafe
+        ) {
             super(driverContext, evaluators);
             this.eagerEvalSafe = eagerEvalSafe;
         }

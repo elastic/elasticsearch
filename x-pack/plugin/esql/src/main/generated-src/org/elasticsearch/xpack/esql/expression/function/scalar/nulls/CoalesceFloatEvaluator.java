@@ -206,7 +206,12 @@ abstract sealed class CoalesceFloatEvaluator implements ExpressionEvaluator perm
     static final class CoalesceFloatLazyEvaluator extends CoalesceFloatEvaluator {
         private final List<Boolean> eagerEvalSafe;
 
-        CoalesceFloatLazyEvaluator(DriverContext driverContext, List<ExpressionEvaluator> evaluators, List<Boolean> eagerEvalSafe) {
+        CoalesceFloatLazyEvaluator(
+            // comment to make spotless happy about line breaks
+            DriverContext driverContext,
+            List<ExpressionEvaluator> evaluators,
+            List<Boolean> eagerEvalSafe
+        ) {
             super(driverContext, evaluators);
             this.eagerEvalSafe = eagerEvalSafe;
         }

@@ -206,7 +206,12 @@ abstract sealed class CoalesceLongEvaluator implements ExpressionEvaluator permi
     static final class CoalesceLongLazyEvaluator extends CoalesceLongEvaluator {
         private final List<Boolean> eagerEvalSafe;
 
-        CoalesceLongLazyEvaluator(DriverContext driverContext, List<ExpressionEvaluator> evaluators, List<Boolean> eagerEvalSafe) {
+        CoalesceLongLazyEvaluator(
+            // comment to make spotless happy about line breaks
+            DriverContext driverContext,
+            List<ExpressionEvaluator> evaluators,
+            List<Boolean> eagerEvalSafe
+        ) {
             super(driverContext, evaluators);
             this.eagerEvalSafe = eagerEvalSafe;
         }

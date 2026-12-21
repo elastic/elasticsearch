@@ -206,7 +206,12 @@ abstract sealed class CoalesceDoubleEvaluator implements ExpressionEvaluator per
     static final class CoalesceDoubleLazyEvaluator extends CoalesceDoubleEvaluator {
         private final List<Boolean> eagerEvalSafe;
 
-        CoalesceDoubleLazyEvaluator(DriverContext driverContext, List<ExpressionEvaluator> evaluators, List<Boolean> eagerEvalSafe) {
+        CoalesceDoubleLazyEvaluator(
+            // comment to make spotless happy about line breaks
+            DriverContext driverContext,
+            List<ExpressionEvaluator> evaluators,
+            List<Boolean> eagerEvalSafe
+        ) {
             super(driverContext, evaluators);
             this.eagerEvalSafe = eagerEvalSafe;
         }

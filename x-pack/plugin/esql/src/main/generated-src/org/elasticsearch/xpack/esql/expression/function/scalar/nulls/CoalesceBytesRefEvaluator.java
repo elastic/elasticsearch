@@ -208,7 +208,12 @@ abstract sealed class CoalesceBytesRefEvaluator implements ExpressionEvaluator p
     static final class CoalesceBytesRefLazyEvaluator extends CoalesceBytesRefEvaluator {
         private final List<Boolean> eagerEvalSafe;
 
-        CoalesceBytesRefLazyEvaluator(DriverContext driverContext, List<ExpressionEvaluator> evaluators, List<Boolean> eagerEvalSafe) {
+        CoalesceBytesRefLazyEvaluator(
+            // comment to make spotless happy about line breaks
+            DriverContext driverContext,
+            List<ExpressionEvaluator> evaluators,
+            List<Boolean> eagerEvalSafe
+        ) {
             super(driverContext, evaluators);
             this.eagerEvalSafe = eagerEvalSafe;
         }

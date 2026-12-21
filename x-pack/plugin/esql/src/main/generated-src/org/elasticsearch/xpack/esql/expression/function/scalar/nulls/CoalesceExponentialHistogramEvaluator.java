@@ -207,6 +207,7 @@ abstract sealed class CoalesceExponentialHistogramEvaluator implements Expressio
         private final List<Boolean> eagerEvalSafe;
 
         CoalesceExponentialHistogramLazyEvaluator(
+            // comment to make spotless happy about line breaks
             DriverContext driverContext,
             List<ExpressionEvaluator> evaluators,
             List<Boolean> eagerEvalSafe

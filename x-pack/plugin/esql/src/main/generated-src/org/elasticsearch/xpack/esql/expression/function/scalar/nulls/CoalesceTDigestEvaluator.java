@@ -206,7 +206,12 @@ abstract sealed class CoalesceTDigestEvaluator implements ExpressionEvaluator pe
     static final class CoalesceTDigestLazyEvaluator extends CoalesceTDigestEvaluator {
         private final List<Boolean> eagerEvalSafe;
 
-        CoalesceTDigestLazyEvaluator(DriverContext driverContext, List<ExpressionEvaluator> evaluators, List<Boolean> eagerEvalSafe) {
+        CoalesceTDigestLazyEvaluator(
+            // comment to make spotless happy about line breaks
+            DriverContext driverContext,
+            List<ExpressionEvaluator> evaluators,
+            List<Boolean> eagerEvalSafe
+        ) {
             super(driverContext, evaluators);
             this.eagerEvalSafe = eagerEvalSafe;
         }

@@ -7,7 +7,10 @@
 
 package org.elasticsearch.xpack.esql.datasource.csv;
 
+import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.core.Nullable;
+
+import java.util.Arrays;
 
 /**
  * Shared decode kernel for the CSV/TSV tokenizer. Contains the two genuinely complex, drift-prone
@@ -289,5 +292,257 @@ class CsvTokenizerKernel {
             j++;
         }
         return hasEsc | (long) Math.min(j, to);
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Validated UTF-8 byte[] overloads (zero-copy direct streaming path)
+    // -----------------------------------------------------------------------------------------
+
+    /** Byte length of the valid UTF-8 sequence starting at lead byte {@code b}. */
+    static int utf8SequenceLength(byte b) {
+        int u = b & 0xFF;
+        if (u < 0x80) {
+            return 1;
+        }
+        if (u < 0xE0) {
+            return 2;
+        }
+        if (u < 0xF0) {
+            return 3;
+        }
+        return 4;
+    }
+
+    /**
+     * Returns the UTF-16 code-unit length of validated UTF-8 bytes {@code src[from, to)},
+     * short-circuiting to {@code byteLen} when {@code byteLen <= maxFieldChars}.
+     */
+    static int countUtf16Chars(byte[] src, int from, int to, int maxFieldChars) {
+        int byteLen = to - from;
+        if (byteLen <= maxFieldChars) {
+            return byteLen;
+        }
+        int chars = 0;
+        for (int i = from; i < to; i++) {
+            byte b = src[i];
+            if ((b & 0xC0) != 0x80) {
+                chars++;
+                if ((b & 0xFF) >= 0xF0) {
+                    chars++;
+                }
+            }
+        }
+        return chars;
+    }
+
+    /**
+     * Validated UTF-8 {@code byte[]} overload of {@link #decodeQuotedBody}. Decoded bytes are
+     * written into {@code out} when non-null (resizing {@code out.bytes} as needed); the packed
+     * return encodes decoded UTF-16 char count in the high 32 bits and end offset in the low 32.
+     */
+    static long decodeQuotedBody(byte[] src, int from, int to, byte quote, byte esc, boolean escapeAware, @Nullable BytesRef out) {
+        int q = from;
+        int decodedChars = 0;
+        int outLen = 0;
+        byte[] dst = null;
+        if (out != null) {
+            out.offset = 0;
+            dst = out.bytes;
+        }
+        while (q < to) {
+            byte b = src[q];
+            if (b == quote) {
+                if (q + 1 < to && src[q + 1] == quote) {
+                    if (dst != null) {
+                        if (outLen == dst.length) {
+                            dst = grow(out, dst, outLen + 1);
+                        }
+                        dst[outLen++] = quote;
+                    }
+                    decodedChars++;
+                    q += 2;
+                    continue;
+                }
+                if (out != null) {
+                    out.length = outLen;
+                }
+                return ((long) decodedChars << 32) | ((long) (q + 1));
+            }
+            if (escapeAware && b == esc) {
+                if (q + 1 < to) {
+                    byte next = src[q + 1];
+                    int u = next & 0xFF;
+                    if (u < 0x80) {
+                        if (dst != null) {
+                            if (outLen == dst.length) {
+                                dst = grow(out, dst, outLen + 1);
+                            }
+                            dst[outLen++] = (byte) CsvFormatReader.decodeQuotedEscapeChar((char) u);
+                        }
+                        decodedChars++;
+                        q += 2;
+                    } else {
+                        int seqLen = Math.min(utf8SequenceLength(next), to - (q + 1));
+                        if (dst != null) {
+                            if (outLen + seqLen > dst.length) {
+                                dst = grow(out, dst, outLen + seqLen);
+                            }
+                            System.arraycopy(src, q + 1, dst, outLen, seqLen);
+                            outLen += seqLen;
+                        }
+                        decodedChars += (u >= 0xF0 ? 2 : 1);
+                        q += 1 + seqLen;
+                    }
+                } else {
+                    q++;
+                }
+                continue;
+            }
+            int u = b & 0xFF;
+            if (u < 0x80) {
+                if (dst != null) {
+                    if (outLen == dst.length) {
+                        dst = grow(out, dst, outLen + 1);
+                    }
+                    dst[outLen++] = b;
+                }
+                decodedChars++;
+                q++;
+            } else {
+                int seqLen = Math.min(utf8SequenceLength(b), to - q);
+                if (dst != null) {
+                    if (outLen + seqLen > dst.length) {
+                        dst = grow(out, dst, outLen + seqLen);
+                    }
+                    System.arraycopy(src, q, dst, outLen, seqLen);
+                    outLen += seqLen;
+                }
+                decodedChars += (u >= 0xF0 ? 2 : 1);
+                q += seqLen;
+            }
+        }
+        return UNCLOSED_QUOTED_FIELD;
+    }
+
+    /**
+     * Validated UTF-8 {@code byte[]} overload of {@link #decodeUnquotedEscapedBody}. Returns the
+     * decoded (and trimmed when {@code trimSpaces}) UTF-16 code-unit length.
+     */
+    static int decodeUnquotedEscapedBody(byte[] src, int start, int end, byte esc, boolean trimSpaces, @Nullable BytesRef out) {
+        if (trimSpaces) {
+            while (start < end && (src[start] & 0xFF) <= ' ') {
+                start++;
+            }
+        }
+        int decodedChars = 0;
+        int trailingWs = 0;
+        int outLen = 0;
+        byte[] dst = null;
+        if (out != null) {
+            out.offset = 0;
+            dst = out.bytes;
+        }
+        for (int k = start; k < end;) {
+            byte b = src[k];
+            if (b == esc) {
+                if (k + 1 < end) {
+                    byte next = src[k + 1];
+                    int u = next & 0xFF;
+                    if (u < 0x80) {
+                        byte decoded = (byte) CsvFormatReader.decodeQuotedEscapeChar((char) u);
+                        if (dst != null) {
+                            if (outLen == dst.length) {
+                                dst = grow(out, dst, outLen + 1);
+                            }
+                            dst[outLen++] = decoded;
+                        }
+                        decodedChars++;
+                        if (trimSpaces) {
+                            trailingWs = (decoded & 0xFF) <= ' ' ? trailingWs + 1 : 0;
+                        }
+                        k += 2;
+                    } else {
+                        int seqLen = Math.min(utf8SequenceLength(next), end - (k + 1));
+                        if (dst != null) {
+                            if (outLen + seqLen > dst.length) {
+                                dst = grow(out, dst, outLen + seqLen);
+                            }
+                            System.arraycopy(src, k + 1, dst, outLen, seqLen);
+                            outLen += seqLen;
+                        }
+                        decodedChars += (u >= 0xF0 ? 2 : 1);
+                        if (trimSpaces) {
+                            trailingWs = 0;
+                        }
+                        k += 1 + seqLen;
+                    }
+                } else {
+                    k++;
+                }
+            } else {
+                int u = b & 0xFF;
+                if (u < 0x80) {
+                    if (dst != null) {
+                        if (outLen == dst.length) {
+                            dst = grow(out, dst, outLen + 1);
+                        }
+                        dst[outLen++] = b;
+                    }
+                    decodedChars++;
+                    if (trimSpaces) {
+                        trailingWs = u <= ' ' ? trailingWs + 1 : 0;
+                    }
+                    k++;
+                } else {
+                    int seqLen = Math.min(utf8SequenceLength(b), end - k);
+                    if (dst != null) {
+                        if (outLen + seqLen > dst.length) {
+                            dst = grow(out, dst, outLen + seqLen);
+                        }
+                        System.arraycopy(src, k, dst, outLen, seqLen);
+                        outLen += seqLen;
+                    }
+                    decodedChars += (u >= 0xF0 ? 2 : 1);
+                    if (trimSpaces) {
+                        trailingWs = 0;
+                    }
+                    k += seqLen;
+                }
+            }
+        }
+        if (out != null) {
+            out.length = trimSpaces ? outLen - trailingWs : outLen;
+        }
+        return trimSpaces ? decodedChars - trailingWs : decodedChars;
+    }
+
+    /** Validated UTF-8 {@code byte[]} overload of {@link #scanUnquotedField}. */
+    static long scanUnquotedField(byte[] src, int from, int to, byte delim, byte esc, boolean escapeAware) {
+        int j = from;
+        long hasEsc = 0;
+        while (j < to) {
+            byte b = src[j];
+            if (escapeAware && b == esc) {
+                hasEsc = HAS_ESCAPE;
+                if (j + 1 < to) {
+                    j += 1 + utf8SequenceLength(src[j + 1]);
+                } else {
+                    j++;
+                }
+                continue;
+            }
+            if (b == delim) {
+                break;
+            }
+            j++;
+        }
+        return hasEsc | (long) Math.min(j, to);
+    }
+
+    private static byte[] grow(BytesRef out, byte[] dst, int minSize) {
+        int next = Math.max(Math.max(32, minSize), dst.length * 2);
+        byte[] grown = Arrays.copyOf(dst, next);
+        out.bytes = grown;
+        return grown;
     }
 }

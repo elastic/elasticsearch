@@ -467,9 +467,9 @@ public class SharedBlobCacheWarmingService {
     );
 
     /**
-     * Sizes the throttled task runners used by {@link AbstractWarmer.WarmBlobByteRangeTask} to fetch byte ranges into the cache, relative
-     * to the size of the prewarm thread pool. The same limit applies to the runner used when the early regions are not warmed first
-     * and to the ordered runner used when they are (see {@link #SEARCH_OFFLINE_WARMING_EARLY_REGIONS_FIRST_ENABLED_SETTING}).
+     * Sizes the throttled task runners used by {@link AbstractWarmer.WarmSearchBlobByteRangeTask} to fetch byte ranges into the cache,
+     * relative to the size of the prewarm thread pool. The same limit applies to the runner used when the early regions are not warmed
+     * first and to the ordered runner used when they are (see {@link #SEARCH_OFFLINE_WARMING_EARLY_REGIONS_FIRST_ENABLED_SETTING}).
      * The resulting throttle limit is rounded down and capped to a minimum of 1, so even with a value of 0 we still allow
      * one in-flight fetch. Throttling these fetches prevents the byte-range warming path from saturating the prewarm thread pool
      * and starving other prewarming work.
@@ -1778,7 +1778,15 @@ public class SharedBlobCacheWarmingService {
                 Map.of("prewarming_type", type.name(), "es_prewarming_type", type.name(), WARMING_TYPE_ATTRIBUTE_KEY, "offline")
             );
             try (
-                var warmer = new BlobByteRangeWarmer(warmingRun, bccBlob, target, store::isClosing, recoveryCancelled, directory, listener)
+                var warmer = new SearchBlobByteRangeWarmer(
+                    warmingRun,
+                    bccBlob,
+                    target,
+                    store::isClosing,
+                    recoveryCancelled,
+                    directory,
+                    listener
+                )
             ) {
                 warmer.run();
             }
@@ -2077,7 +2085,7 @@ public class SharedBlobCacheWarmingService {
             locations.forEach((blob, length) -> {
                 int endingRegion = cacheService.getEndingRegion(length);
                 for (int i = 0; i <= endingRegion; i++) {
-                    scheduleWarmingTask(new WarmBlobRegionTask(warmingRun.type, blob, i, listeners.acquire()));
+                    scheduleWarmingTask(new WarmIndexingBlobRegionTask(warmingRun.type, blob, i, listeners.acquire()));
                 }
             });
         }
@@ -2107,13 +2115,13 @@ public class SharedBlobCacheWarmingService {
      * Warms the first {@link WarmTarget#endOffset()} bytes (a prefix) of the blob file.
      * The caller must ensure that the end offset does not exceed the length of the blob file.
      */
-    private class BlobByteRangeWarmer extends SharedBlobCacheWarmingService.AbstractWarmer {
+    private class SearchBlobByteRangeWarmer extends SharedBlobCacheWarmingService.AbstractWarmer {
         private final BccBlob bccBlob;
         private final WarmTarget target;
         private final Map<String, Object> bccSizeAttributes;
         private final BooleanSupplier recoveryCancelled;
 
-        BlobByteRangeWarmer(
+        SearchBlobByteRangeWarmer(
             SharedBlobCacheWarmingService.WarmingRun warmingRun,
             BccBlob bccBlob,
             WarmTarget warmTarget,
@@ -2134,7 +2142,7 @@ public class SharedBlobCacheWarmingService {
         }
 
         void run() {
-            scheduleWarmingTask(new WarmBlobByteRangeTask(bccBlob, target, bccSizeAttributes, listeners.acquire()));
+            scheduleWarmingTask(new WarmSearchBlobByteRangeTask(bccBlob, target, bccSizeAttributes, listeners.acquire()));
         }
 
         @Override
@@ -2183,7 +2191,7 @@ public class SharedBlobCacheWarmingService {
 
         void run() {
             for (var blobFile : bccBlobs) {
-                scheduleWarmingTask(new WarmBlobRegionTask(warmingRun.type, blobFile, 0, listeners.acquire()));
+                scheduleWarmingTask(new WarmIndexingBlobRegionTask(warmingRun.type, blobFile, 0, listeners.acquire()));
             }
         }
 
@@ -2294,12 +2302,12 @@ public class SharedBlobCacheWarmingService {
 
         /// Warms a single blob region. Holds the [#warmingTaskRunner] slot until the [SharedBlobCacheService#maybeFetchRegion] completes
         /// and so the number of the in flight to-read regions is bounded by the limit of [#warmingTaskRunner].
-        protected class WarmBlobRegionTask extends AbstractWarmingTask {
+        protected class WarmIndexingBlobRegionTask extends AbstractWarmingTask {
             private final Blob blob;
             private final int region;
             private final ActionListener<Void> listener;
 
-            WarmBlobRegionTask(Type type, Blob blob, int region, ActionListener<Void> listener) {
+            WarmIndexingBlobRegionTask(Type type, Blob blob, int region, ActionListener<Void> listener) {
                 super(type, warmingTaskNumber.getAndIncrement());
                 assert region >= 0 : region;
                 this.blob = Objects.requireNonNull(blob);
@@ -2330,7 +2338,7 @@ public class SharedBlobCacheWarmingService {
                     cacheService.getRegionSize(),
                     new LazyRangeMissingHandler<>(
                         () -> new SequentialRangeMissingHandler(
-                            WarmBlobRegionTask.this,
+                            WarmIndexingBlobRegionTask.this,
                             cacheKey.fileName(),
                             ByteRange.of(offset, offset + cacheService.getRegionSize()),
                             directory.getCacheBlobReaderForWarming(blob),
@@ -2356,7 +2364,7 @@ public class SharedBlobCacheWarmingService {
 
             @Override
             public String toString() {
-                return "WarmBlobRegionTask{blob=" + blob + ", region=" + region + "}";
+                return "WarmIndexingBlobRegionTask{blob=" + blob + ", region=" + region + "}";
             }
         }
 
@@ -2504,7 +2512,7 @@ public class SharedBlobCacheWarmingService {
         }
 
         // protected for tests
-        protected class WarmBlobByteRangeTask extends AbstractWarmingTask {
+        protected class WarmSearchBlobByteRangeTask extends AbstractWarmingTask {
             // protected for tests
             protected final BccBlob bccBlob;
             // protected for tests
@@ -2515,7 +2523,7 @@ public class SharedBlobCacheWarmingService {
             // pinned when the task is created, so that the task releases its slot and orders its fetches consistently
             private final boolean earlyRegionsFirst = searchOfflineWarmingEarlyRegionsFirstEnabled;
 
-            WarmBlobByteRangeTask(
+            WarmSearchBlobByteRangeTask(
                 BccBlob bccBlob,
                 WarmTarget target,
                 Map<String, Object> bccSizeAttributes,
@@ -2578,7 +2586,7 @@ public class SharedBlobCacheWarmingService {
                     cacheKey,
                     byteRangeToWarm,
                     cacheBlobReader,
-                    WarmBlobByteRangeTask.this,
+                    WarmSearchBlobByteRangeTask.this,
                     writeBuffer::get,
                     totalBytesCopied::addAndGet,
                     newFetchExecutor(),
@@ -2620,7 +2628,7 @@ public class SharedBlobCacheWarmingService {
                 ActionListener<Boolean> listener
             ) {
                 orderedWarmByteRangeThrottledTaskRunner.enqueueTask(
-                    new WarmByteRangeFetch(type, regionBlobOffset, warmingTaskNumber.getAndIncrement(), regionListener -> {
+                    new WarmSearchBlobRegionTask(type, regionBlobOffset, warmingTaskNumber.getAndIncrement(), regionListener -> {
                         if (isCancelled()) {
                             regionListener.onResponse(false);
                         } else {
@@ -2650,14 +2658,14 @@ public class SharedBlobCacheWarmingService {
     /// It holds its slot in the runner until its region is fetched. It is an [AbstractWarmingTask] so that it shares its ordering, but it
     /// is run by a dedicated runner, as it is the fetch of a single region rather than the warming of a whole blob.
     // package-private for tests
-    static final class WarmByteRangeFetch extends AbstractWarmingTask {
+    static final class WarmSearchBlobRegionTask extends AbstractWarmingTask {
         private final long blobOffset;
         private final Consumer<ActionListener<Boolean>> regionFetch;
         private final ActionListener<Boolean> listener;
 
         /// @param regionFetch allocates the region in the cache and fetches it, and completes the listener it is given when done
         /// @param listener completed when the region is fetched, or if the fetch of the region could not be run
-        WarmByteRangeFetch(
+        WarmSearchBlobRegionTask(
             Type type,
             long blobOffset,
             long position,
@@ -2689,7 +2697,7 @@ public class SharedBlobCacheWarmingService {
 
         @Override
         public String toString() {
-            return "WarmByteRangeFetch{type=" + type + ", blobOffset=" + blobOffset + ", position=" + position + "}";
+            return "WarmSearchBlobRegionTask{type=" + type + ", blobOffset=" + blobOffset + ", position=" + position + "}";
         }
     }
 

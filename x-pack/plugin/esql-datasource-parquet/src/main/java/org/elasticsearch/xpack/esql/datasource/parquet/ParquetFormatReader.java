@@ -4139,18 +4139,22 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
         return blocks.size();
     }
 
-    private static ColumnDescriptor resolveDynamicThresholdColumn(MessageType schema, DynamicThreshold dynamicThreshold) {
+    static ColumnDescriptor resolveDynamicThresholdColumn(MessageType schema, DynamicThreshold dynamicThreshold) {
         if (dynamicThreshold == null) {
             return null;
         }
         String columnName = dynamicThreshold.columnName();
+        ColumnDescriptor dottedMatch = null;
         for (ColumnDescriptor descriptor : schema.getColumns()) {
             String[] path = descriptor.getPath();
-            if (String.join(".", path).equals(columnName) || (path.length == 1 && path[0].equals(columnName))) {
+            if (path.length == 1 && path[0].equals(columnName)) {
                 return descriptor;
             }
+            if (dottedMatch == null && String.join(".", path).equals(columnName)) {
+                dottedMatch = descriptor;
+            }
         }
-        return null;
+        return dottedMatch;
     }
 
     /**

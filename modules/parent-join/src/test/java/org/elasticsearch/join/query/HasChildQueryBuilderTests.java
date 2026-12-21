@@ -433,23 +433,12 @@ public class HasChildQueryBuilderTests extends AbstractQueryTestCase<HasChildQue
         withParentsAndChildren(parents, searcher -> {
             CircuitBreaker breaker = createCircuitBreakerService("100mb");
             SearchExecutionContext context = new SearchExecutionContext(createSearchExecutionContext(searcher), breaker);
-            Joiner joiner = Joiner.getJoiner(context);
-            String joinField = joiner.parentJoinField(CHILD_DOC);
             // matches a single child, so the join keeps a single block, but searches every document while it rewrites
-            Query inner = new SearchingOnRewriteQuery(
-                new TermQuery(new Term(IdFieldMapper.NAME, Uid.encodeId("c" + randomIntBetween(1, parents - 1))))
+            Query inner = new OnRewriteQuery(
+                new TermQuery(new Term(IdFieldMapper.NAME, Uid.encodeId("c" + randomIntBetween(1, parents - 1)))),
+                s -> s.search(Queries.ALL_DOCS_INSTANCE, s.getIndexReader().maxDoc())
             );
-            Query query = new LateParsingQuery(
-                joiner.parentFilter(CHILD_DOC, context),
-                Queries.filtered(inner, joiner.filter(CHILD_DOC, context)),
-                HasChildQueryBuilder.DEFAULT_MIN_CHILDREN,
-                HasChildQueryBuilder.DEFAULT_MAX_CHILDREN,
-                joinField,
-                randomValueOtherThan(ScoreMode.None, () -> randomFrom(ScoreMode.values())),
-                context.getForField(context.getFieldType(joinField), MappedFieldType.FielddataOperation.SEARCH),
-                context.getSearchSimilarity(),
-                bytes -> context.addCircuitBreakerMemory(bytes, HasChildQueryBuilder.BREAKER_LABEL)
-            );
+            Query query = lateParsingQuery(context, inner, randomValueOtherThan(ScoreMode.None, () -> randomFrom(ScoreMode.values())));
             Query join = searcher.rewrite(query);
             assertThat(breaker.getUsed(), equalTo(joinArrayBytes(join)));
             context.releaseQueryConstructionMemory();
@@ -457,26 +446,68 @@ public class HasChildQueryBuilderTests extends AbstractQueryTestCase<HasChildQue
         });
     }
 
-    /**
-     * Runs a search while it rewrites, as a vector rescore does, without needing vectors in the test index. It searches every
-     * document, so that every block is reached, and then rewrites to {@code query}.
-     */
-    private static final class SearchingOnRewriteQuery extends Query {
-        private final Query query;
+    public void testRewriteWithoutJoinValuesSkipsInnerQuery() throws IOException {
+        try (Directory dir = newDirectory(); RandomIndexWriter writer = new RandomIndexWriter(random(), dir)) {
+            // no segment, a single one or several, none of them with join values
+            for (int d = between(0, 10); d > 0; d--) {
+                writer.addDocument(List.of(new StringField(IdFieldMapper.NAME, Uid.encodeId("d" + d), Store.NO)));
+                if (randomBoolean()) {
+                    writer.commit();
+                }
+            }
+            try (DirectoryReader reader = ElasticsearchDirectoryReader.wrap(writer.getReader(), new ShardId("test", "_na_", 0))) {
+                IndexSearcher searcher = new IndexSearcher(reader);
+                CircuitBreaker breaker = createCircuitBreakerService("100mb");
+                SearchExecutionContext context = new SearchExecutionContext(createSearchExecutionContext(searcher), breaker);
+                Query inner = new OnRewriteQuery(
+                    Queries.ALL_DOCS_INSTANCE,
+                    s -> fail("the inner query is rewritten although nothing can match")
+                );
+                Query join = searcher.rewrite(lateParsingQuery(context, inner, randomFrom(ScoreMode.values())));
+                assertThat(join, instanceOf(MatchNoDocsQuery.class));
+                assertThat(breaker.getUsed(), equalTo(0L));
+            }
+        }
+    }
 
-        SearchingOnRewriteQuery(Query query) {
+    private static LateParsingQuery lateParsingQuery(SearchExecutionContext context, Query inner, ScoreMode scoreMode) {
+        Joiner joiner = Joiner.getJoiner(context);
+        String joinField = joiner.parentJoinField(CHILD_DOC);
+        return new LateParsingQuery(
+            joiner.parentFilter(CHILD_DOC, context),
+            Queries.filtered(inner, joiner.filter(CHILD_DOC, context)),
+            HasChildQueryBuilder.DEFAULT_MIN_CHILDREN,
+            HasChildQueryBuilder.DEFAULT_MAX_CHILDREN,
+            joinField,
+            scoreMode,
+            context.getForField(context.getFieldType(joinField), MappedFieldType.FielddataOperation.SEARCH),
+            context.getSearchSimilarity(),
+            bytes -> context.addCircuitBreakerMemory(bytes, HasChildQueryBuilder.BREAKER_LABEL)
+        );
+    }
+
+    /**
+     * Runs {@code onRewrite} on the searcher it is rewritten with, and then rewrites to {@code query}. It lets a test search while
+     * it rewrites, as a vector rescore does, without needing vectors in the test index, or check that it is not rewritten at all.
+     */
+    private static final class OnRewriteQuery extends Query {
+        private final Query query;
+        private final CheckedConsumer<IndexSearcher, IOException> onRewrite;
+
+        OnRewriteQuery(Query query, CheckedConsumer<IndexSearcher, IOException> onRewrite) {
             this.query = query;
+            this.onRewrite = onRewrite;
         }
 
         @Override
         public Query rewrite(IndexSearcher searcher) throws IOException {
-            searcher.search(Queries.ALL_DOCS_INSTANCE, searcher.getIndexReader().maxDoc());
+            onRewrite.accept(searcher);
             return query;
         }
 
         @Override
         public String toString(String field) {
-            return "searching_on_rewrite(" + query.toString(field) + ")";
+            return "on_rewrite(" + query.toString(field) + ")";
         }
 
         @Override
@@ -486,7 +517,7 @@ public class HasChildQueryBuilderTests extends AbstractQueryTestCase<HasChildQue
 
         @Override
         public boolean equals(Object o) {
-            return sameClassAs(o) && query.equals(((SearchingOnRewriteQuery) o).query);
+            return sameClassAs(o) && query.equals(((OnRewriteQuery) o).query);
         }
 
         @Override

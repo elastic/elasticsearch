@@ -70,6 +70,7 @@ import static org.elasticsearch.search.SearchService.ALLOW_EXPENSIVE_QUERIES;
 public class HasChildQueryBuilder extends LeafQueryBuilder<HasChildQueryBuilder> {
 
     private static final MatchNoDocsQuery CANNOT_LOAD_EMPTY_READER = new MatchNoDocsQuery("Can't load against an empty reader");
+    private static final MatchNoDocsQuery NO_JOIN_VALUES = new MatchNoDocsQuery("No join values");
     public static final String NAME = "has_child";
 
     /**
@@ -451,20 +452,28 @@ public class HasChildQueryBuilder extends LeafQueryBuilder<HasChildQueryBuilder>
                 }
                 IndexOrdinalsFieldData indexParentChildFieldData = fieldDataJoin.loadGlobal((DirectoryReader) reader);
                 OrdinalMap ordinalMap = indexParentChildFieldData.getOrdinalMap();
-                IndexSearcher indexSearcher = configure(chargingSearcher(reader, ordinalMap, joinValueCount(reader, ordinalMap)));
-                // rewritten on a plain searcher, so that a search the inner query runs to rewrite itself, such as the oversampled search
-                // of a vector rescore, is not charged as join blocks. The join's own rewrite then returns it unchanged.
-                Query rewrittenInnerQuery = configure(new IndexSearcher(reader)).rewrite(innerQuery);
-                join = JoinUtil.createJoinQuery(
-                    joinField,
-                    rewrittenInnerQuery,
-                    toQuery,
-                    indexSearcher,
-                    scoreMode,
-                    ordinalMap,
-                    minChildren,
-                    maxChildren
-                );
+                long valueCount = joinValueCount(reader, ordinalMap);
+                if (valueCount == 0) {
+                    // no document has a join value, so nothing can match. Returned before the inner query is rewritten, which may search.
+                    join = NO_JOIN_VALUES;
+                } else {
+                    IndexSearcher indexSearcher = configure(chargingSearcher(reader, ordinalMap, valueCount));
+                    // rewritten on a plain searcher, so that a search the inner query runs to rewrite itself, such as the oversampled
+                    // search of a vector rescore, is not charged as join blocks. The join's own rewrite then returns it unchanged.
+                    Query rewrittenInnerQuery = indexSearcher instanceof BlockChargingSearcher
+                        ? configure(new IndexSearcher(reader)).rewrite(innerQuery)
+                        : innerQuery;
+                    join = JoinUtil.createJoinQuery(
+                        joinField,
+                        rewrittenInnerQuery,
+                        toQuery,
+                        indexSearcher,
+                        scoreMode,
+                        ordinalMap,
+                        minChildren,
+                        maxChildren
+                    );
+                }
                 joinReaderId = readerId;
                 return join;
             } else {
@@ -508,9 +517,7 @@ public class HasChildQueryBuilder extends LeafQueryBuilder<HasChildQueryBuilder>
          * join over a few parents is charged for a few blocks, however many children match.
          */
         private IndexSearcher chargingSearcher(IndexReader reader, OrdinalMap ordinalMap, long valueCount) {
-            if (valueCount <= 0) {
-                return new IndexSearcher(reader);
-            }
+            assert valueCount > 0 : valueCount;
             boolean scores = scoreMode != ScoreMode.None;
             boolean counts = scoreMode == ScoreMode.Avg || minChildren > 1 || maxChildren < Integer.MAX_VALUE;
             int blocks = Math.toIntExact((valueCount + JOIN_BLOCK_SIZE - 1) / JOIN_BLOCK_SIZE);

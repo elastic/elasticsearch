@@ -6,8 +6,11 @@
  */
 package org.elasticsearch.xpack.esql.core.querydsl.query;
 
+import org.apache.lucene.search.BooleanClause;
+import org.apache.lucene.search.BooleanQuery;
 import org.apache.lucene.search.ConstantScoreQuery;
 import org.apache.lucene.search.MatchNoDocsQuery;
+import org.elasticsearch.common.lucene.search.Queries;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.index.mapper.MappedFieldType;
 import org.elasticsearch.index.query.ExistsQueryBuilder;
@@ -91,7 +94,16 @@ public class ExistsQuery extends Query {
             if (ft == null) {
                 return new MatchNoDocsQuery("missing field [" + fieldName() + "]");
             }
-            return new ConstantScoreQuery(ft.existsQuery(context));
+            org.apache.lucene.search.Query exists = new ConstantScoreQuery(ft.existsQuery(context));
+            // A runtime field named under a nested path is a column of the parent documents, and its exists query runs the field's
+            // script on each document it tests. Limit it to parent documents, so the script never runs on the nested object's hidden
+            // child documents, whose source is not the parent's.
+            if (context.isRuntimeField(fieldName(), ft) && context.nestedLookup().hasNestedParent(fieldName())) {
+                return new BooleanQuery.Builder().add(Queries.newNonNestedFilter(context.indexVersionCreated()), BooleanClause.Occur.FILTER)
+                    .add(exists, BooleanClause.Occur.FILTER)
+                    .build();
+            }
+            return exists;
         }
     }
 

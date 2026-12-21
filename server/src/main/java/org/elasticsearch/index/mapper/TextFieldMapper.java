@@ -59,6 +59,7 @@ import org.apache.lucene.util.FixedBitSet;
 import org.apache.lucene.util.IOFunction;
 import org.apache.lucene.util.automaton.Automata;
 import org.apache.lucene.util.automaton.Automaton;
+import org.apache.lucene.util.automaton.CompiledAutomaton;
 import org.apache.lucene.util.automaton.Operations;
 import org.elasticsearch.ElasticsearchException;
 import org.elasticsearch.columnar.string.DictionaryPolicy;
@@ -807,16 +808,31 @@ public final class TextFieldMapper extends FieldMapper {
             if (getTextSearchInfo().hasPositions() == false) {
                 throw new IllegalArgumentException("Cannot create intervals over a field [" + name() + "] without indexed positions");
             }
-            if (term.length > maxChars) {
-                return Intervals.prefix(term);
+            // similar to how the prefix subfield is built, count characters (code points)
+            String prefix = term.utf8ToString();
+            int length = prefix.codePointCount(0, prefix.length());
+            int maxExpansions = IndexSearcher.getMaxClauseCount();
+            if (length > maxChars) {
+                return Intervals.prefix(term, maxExpansions);
             }
-            if (term.length >= minChars) {
+            if (length >= minChars) {
                 return Intervals.fixField(name(), Intervals.term(term));
             }
-            String wildcardTerm = term.utf8ToString() + "?".repeat(Math.max(0, minChars - term.length));
+            // escape wildcard characters to match the prefix literally
+            String escaped = prefix.replaceAll("[*?\\\\]", "\\\\$0");
+            // tokens of at least min_chars, by their min_chars long prefix in the prefix subfield
+            int missing = minChars - length;
+            String wildcardTerm = escaped + "?".repeat(missing);
+            IntervalsSource indexedPrefixes = Intervals.fixField(name(), Intervals.wildcard(new BytesRef(wildcardTerm), maxExpansions));
+            if (missing == 1) {
+                return Intervals.or(indexedPrefixes, Intervals.term(term));
+            }
+            // Match all shorter tokens in a single clause on the parent field.
+            Automaton suffix = Operations.repeat(Automata.makeAnyChar(), 0, missing - 1);
+            Automaton shortTokens = Operations.concatenate(List.of(Automata.makeString(prefix), suffix));
             return Intervals.or(
-                Intervals.fixField(name(), Intervals.wildcard(new BytesRef(wildcardTerm), IndexSearcher.getMaxClauseCount())),
-                Intervals.term(term)
+                indexedPrefixes,
+                Intervals.multiterm(new CompiledAutomaton(shortTokens, true, false), maxExpansions, prefix + "*")
             );
         }
 
@@ -1130,7 +1146,7 @@ public final class TextFieldMapper extends FieldMapper {
 
             List<BytesRef> bytesRefs = values.stream().map(this::indexedValueForSearch).toList();
             if (usesBinaryDocValues) {
-                return binaryQueries().terms(name(), bytesRefs);
+                return chargeTermsQuery(binaryQueries().terms(name(), bytesRefs), context);
             } else {
                 return SortedSetDocValuesField.newSlowSetQuery(name(), bytesRefs);
             }
@@ -1162,7 +1178,7 @@ public final class TextFieldMapper extends FieldMapper {
             }
             failIfNotIndexedNorDocValuesFallback(context);
             if (usesBinaryDocValues) {
-                return binaryQueries().prefix(name(), value, caseInsensitive);
+                return chargePrefixQuery(binaryQueries().prefix(name(), value, caseInsensitive), context);
             }
             if (caseInsensitive == false) {
                 return new PrefixQuery(new Term(name(), value), MultiTermQuery.DOC_VALUES_REWRITE);
@@ -2176,6 +2192,7 @@ public final class TextFieldMapper extends FieldMapper {
             // The documents that carry the field but indexed nothing under it, and so need its index options stated separately.
             final FixedBitSet valuelessDocs = columnar && payloadTypeWhenValueless != null ? new FixedBitSet(docCount) : null;
             final boolean strictColumnar = indexSettings.getMode().isStrictColumnar();
+            final boolean dropsNulls = ColumnarNullPolicy.dropsNulls(indexSettings);
 
             while (true) {
                 final int nextDoc = cursor.nextDoc();
@@ -2217,6 +2234,10 @@ public final class TextFieldMapper extends FieldMapper {
                 final BytesRef value = cursor.value();
 
                 if (value == null) {
+                    if (dropsNulls) {
+                        // A null is dropped, as ColumnarNullPolicy does on the row path.
+                        continue;
+                    }
                     if (binaryDvs != null) {
                         if (columnar) {
                             payload.appendSlot(null);
@@ -2341,7 +2362,7 @@ public final class TextFieldMapper extends FieldMapper {
 
         if (value == null) {
             // Record the null slot so synthetic source can rebuild the array with its nulls in the original positions (columnar mode).
-            final boolean keepsNullSlot = MultiValuedBinaryDocValuesField.keepsNullSlot(context, indexSettings.getMode());
+            final boolean keepsNullSlot = ColumnarNullPolicy.keepsNullSlot(context);
             if (fieldType().usesColumnarPayload()) {
                 if (keepsNullSlot) {
                     ColumnarBinaryDocValuesField.recordNull(context.doc(), fieldType().name(), payloadTypeWhenValueless);

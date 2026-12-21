@@ -278,6 +278,24 @@ public class GeometryDocValueReader {
     }
 
     /**
+     * Reconstructs the geometries of a V2 doc-value, one per value of a multi-valued field, in the order they were
+     * indexed, so they can be returned the same way as from the source. Values made only of points cannot be told apart,
+     * since only their points are stored, so they are returned as the single geometry {@link #getGeometry} returns.
+     *
+     * @param encoder the coordinate encoder to decode vertex coordinates
+     * @return the reconstructed geometries, or null if not reconstructable
+     */
+    public List<Geometry> getGeometries(CoordinateEncoder encoder) throws IOException {
+        if (v2Format && isPointsOnly() == false) {
+            ensureVertexTableLoaded();
+            input.setPosition(connectivityOffset);
+            return GeometryConnectivityReader.readGeometries(input, vertexTable, encoder);
+        }
+        Geometry geometry = getGeometry(encoder);
+        return geometry == null ? null : List.of(geometry);
+    }
+
+    /**
      * Whether a V2 value made only of points holds a single point, which is stored as just the count 1, since the point
      * is the minimum of the extent. Avoids building a vertex table for the most common points value.
      */

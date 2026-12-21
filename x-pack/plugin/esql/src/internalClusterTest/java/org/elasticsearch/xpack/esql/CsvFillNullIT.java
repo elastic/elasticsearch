@@ -17,6 +17,8 @@ import org.elasticsearch.xpack.esql.CsvTestUtils.TestResults;
 import org.elasticsearch.xpack.esql.CsvTestUtils.Type;
 import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
 import org.elasticsearch.xpack.esql.core.expression.MetadataAttribute;
+import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.type.EsqlDataTypeConverter;
 import org.junit.BeforeClass;
 
 import java.util.ArrayList;
@@ -41,7 +43,8 @@ import static org.junit.Assume.assumeTrue;
  *     result has nulls.</li>
  *     <li>{@code DEFAULT}. A null in a column of a type that has a default ({@code integer}, {@code long}, {@code unsigned_long},
  *     {@code double}, {@code keyword}, {@code text} and {@code boolean}) becomes that default, a null in any other column stays, and
- *     a result with no nulls is unchanged. The columns without a default are listed in one added warning.</li>
+ *     a result with no nulls is unchanged. The columns without a default are listed in one added warning. A spec with a column
+ *     of type {@code unsupported} only runs with {@code NULL}, see {@link #hasUnsupportedColumn}.</li>
  * </ul>
  * The query is never expected to fail, so any exception from {@code FILLNULL} fails the test.
  */
@@ -118,9 +121,11 @@ public class CsvFillNullIT extends CsvIT {
 
         Map<String, Fill> fills = new ConcurrentHashMap<>();
         for (Object[] spec : selected) {
-            // DEFAULT would collapse the multivalue of an INLINE STATS aggregate (#167811), so such a spec is sampled with the no-op only,
-            // and no slot of the sample is spent on a run that the test then skips.
-            Fill fill = collapsesInlineStatsMultivalueUnderDefault((CsvSpecReader.CsvTestCase) spec[4])
+            // DEFAULT would collapse the multivalue of an INLINE STATS aggregate (#167811), and its warnings cannot be derived for a
+            // column of type unsupported, so such a spec is sampled with the no-op only, and no slot of the sample is spent on a run that
+            // the test then skips.
+            CsvSpecReader.CsvTestCase testCase = (CsvSpecReader.CsvTestCase) spec[4];
+            Fill fill = collapsesInlineStatsMultivalueUnderDefault(testCase) || hasUnsupportedColumn(testCase)
                 ? Fill.NULL_NO_OP
                 : Fill.values()[rng.nextInt(Fill.values().length)];
             fills.put(spec[1] + "." + spec[2], fill);
@@ -201,6 +206,15 @@ public class CsvFillNullIT extends CsvIT {
             }
         }
         return false;
+    }
+
+    /**
+     * Whether the result has a column of type {@code unsupported}. {@code DEFAULT ON *} warns about one that may hold values, such as a
+     * type conflict across indices, and not about one that is always null, such as a field of a type ES|QL does not support, and the
+     * spec does not tell the two apart.
+     */
+    private static boolean hasUnsupportedColumn(CsvSpecReader.CsvTestCase testCase) {
+        return rawColumnTypes(testCase).contains("unsupported");
     }
 
     private static boolean hasMetadataColumn(CsvSpecReader.CsvTestCase testCase) {
@@ -293,46 +307,88 @@ public class CsvFillNullIT extends CsvIT {
         }
 
         /**
-         * {@code DEFAULT ON *} leaves the columns whose type has no default unchanged and says so in one warning, whether or not they
-         * hold nulls. The metadata columns are not targeted by {@code *}.
+         * {@code DEFAULT ON *} leaves the columns whose type has no default unchanged and says so, whether or not they hold nulls. The
+         * metadata columns are not targeted by {@code *}. A column with no default splits in two: {@code datetime}, {@code date_nanos},
+         * {@code ip} and {@code version} still accept an explicit value, so they are told to provide one; the rest ({@code null}-typed,
+         * spatial, ranges, histograms, counters, {@code aggregate_metric_double}) no value can fill, so they get a separate warning
+         * without that advice. An {@code unsupported} column never reaches here, because such a spec is sampled with the no-op only.
          */
         private static void expectUnfillableWarning(CsvSpecReader.CsvTestCase testCase) {
             TestResults loaded = CsvTestUtils.loadCsvSpecValues(testCase.expectedResults);
             List<String> rawTypes = rawColumnTypes(testCase);
             assumeTrue("could not read the column types of the spec", rawTypes.size() == loaded.columnNames().size());
-            List<String> unfillable = new ArrayList<>();
+            List<String> acceptsValue = new ArrayList<>();
+            List<String> neverFillable = new ArrayList<>();
             for (int i = 0; i < rawTypes.size(); i++) {
                 String name = loaded.columnNames().get(i);
-                // A column of type unsupported, as when the indices disagree on its type, is left unchanged without a warning, see
-                // https://github.com/elastic/elasticsearch/issues/167575.
-                if (defaultedType(rawTypes.get(i)) == null
-                    && leftAloneByAllFields(name) == false
-                    && rawTypes.get(i).equals("unsupported") == false) {
-                    unfillable.add(name);
+                String rawType = rawTypes.get(i);
+                assert rawType.equals("unsupported") == false : "a spec with an unsupported column is not run with DEFAULT";
+                if (defaultedType(rawType) == null && leftAloneByAllFields(name) == false) {
+                    (acceptsExplicitValue(loaded.columnTypes().get(i)) ? acceptsValue : neverFillable).add(name);
                 }
             }
-            if (unfillable.isEmpty()) {
+            if (acceptsValue.isEmpty() && neverFillable.isEmpty()) {
                 return;
             }
-            StringJoiner names = new StringJoiner(", ");
-            unfillable.stream().limit(MAX_FIELDS_IN_WARNING).forEach(names::add);
-            String suffix = unfillable.size() > MAX_FIELDS_IN_WARNING
-                ? "; only the first " + MAX_FIELDS_IN_WARNING + " of " + unfillable.size() + " fields are shown"
-                : "";
-            // FILLNULL is on the line after the original query, and starts after the "| " that precedes it.
-            int line = (int) testCase.query.chars().filter(c -> c == '\n').count() + 2;
-            String warning = "Line "
-                + line
-                + ":3: [FILLNULL] the following fields have no default fill value for their type and were left unchanged: ["
-                + names
-                + "]; provide an explicit value"
-                + suffix;
             if (testCase.expectedWarningsRegex.isEmpty() == false) {
                 // Regex warnings are an allow-list, which cannot require this warning, so skip. Other specs assert it exactly.
                 assumeTrue("cannot require the FILLNULL warning on a spec that declares regex warnings", false);
             }
-            // transformQuery runs once per iteration on the shared CsvTestCase, so guard against adding the same warning twice
-            // under -Dtests.iters, which would make the exact-warning assertion expect two copies while the query emits one.
+            // FILLNULL is on the line after the original query, and starts after the "| " that precedes it.
+            int line = (int) testCase.query.chars().filter(c -> c == '\n').count() + 2;
+            if (acceptsValue.isEmpty() == false) {
+                addExpectedWarning(
+                    testCase,
+                    "Line "
+                        + line
+                        + ":3: [FILLNULL] the following fields have no default fill value for their type and were left "
+                        + "unchanged: ["
+                        + cappedNames(acceptsValue)
+                        + "]; provide an explicit value"
+                        + truncationSuffix(acceptsValue)
+                );
+            }
+            if (neverFillable.isEmpty() == false) {
+                addExpectedWarning(
+                    testCase,
+                    "Line "
+                        + line
+                        + ":3: [FILLNULL] the following fields cannot be filled with any value and were left unchanged: ["
+                        + cappedNames(neverFillable)
+                        + "]"
+                        + truncationSuffix(neverFillable)
+                );
+            }
+        }
+
+        /**
+         * Whether an explicit value could still fill this type even without a default. The spec {@link Type} has already resolved every
+         * header alias (such as {@code dt} and {@code v}), so mapping it back to its {@link DataType} and asking
+         * {@link EsqlDataTypeConverter#isStringImplicitlyCastableTo} mirrors the production rule exactly. Types with a default never reach
+         * here, so {@code boolean} (the one default-bearing type that method also accepts) is already excluded.
+         */
+        private static boolean acceptsExplicitValue(Type type) {
+            DataType dataType = DataType.fromTypeName(type.name());
+            return dataType != null && EsqlDataTypeConverter.isStringImplicitlyCastableTo(dataType);
+        }
+
+        private static String cappedNames(List<String> names) {
+            StringJoiner joiner = new StringJoiner(", ");
+            names.stream().limit(MAX_FIELDS_IN_WARNING).forEach(joiner::add);
+            return joiner.toString();
+        }
+
+        private static String truncationSuffix(List<String> names) {
+            return names.size() > MAX_FIELDS_IN_WARNING
+                ? "; only the first " + MAX_FIELDS_IN_WARNING + " of " + names.size() + " fields are shown"
+                : "";
+        }
+
+        /**
+         * transformQuery runs once per iteration on the shared CsvTestCase, so guard against adding the same warning twice under
+         * {@code -Dtests.iters}, which would make the exact-warning assertion expect two copies while the query emits one.
+         */
+        private static void addExpectedWarning(CsvSpecReader.CsvTestCase testCase, String warning) {
             if (testCase.expectedWarnings.contains(warning) == false) {
                 testCase.expectedWarnings.add(warning);
             }

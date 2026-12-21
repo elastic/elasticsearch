@@ -60,7 +60,6 @@ public abstract class EsqlFetchPhaseTestCase extends AbstractEsqlIntegTestCase {
 
     @Before
     public void setupIndex() {
-        assumeTrue("the fetch phase needs its feature flag", EsqlFlags.FETCH_PHASE_FEATURE_FLAG.isEnabled());
         indexName = "fetch_phase_" + getTestName().toLowerCase(Locale.ROOT).replaceAll("[^a-z0-9]+", "_");
         assertAcked(
             indicesAdmin().prepareCreate(indexName)
@@ -571,6 +570,97 @@ public abstract class EsqlFetchPhaseTestCase extends AbstractEsqlIntegTestCase {
         assertFetchedOnly(run, "_source");
     }
 
+    /**
+     * A document that two branches of a {@code FORK} found stays two rows. Every branch reads the readers of the query's
+     * snapshot, so both rows name the same document, and the fetch loads it once for the two of them.
+     */
+    public void testForkFetchesTheColumnsOfTheRowsOfEveryBranch() {
+        assumeQuerySnapshot();
+        Run run = runBoth(
+            "FROM "
+                + indexName
+                + " | FORK (WHERE unique_sort % 2 == 0 | SORT unique_sort DESC | LIMIT 3)"
+                + " (WHERE unique_sort % 3 == 0 | SORT unique_sort DESC | LIMIT 3)"
+                + " | SORT unique_sort DESC, _fork"
+                + " | LIMIT 4"
+                + " | KEEP unique_sort, payload, _fork"
+        );
+        assertThat(
+            run.rows(),
+            equalTo(
+                List.of(
+                    List.of(63L, "payload-63", "fork2"),
+                    List.of(62L, "payload-62", "fork1"),
+                    List.of(60L, "payload-60", "fork1"),
+                    List.of(60L, "payload-60", "fork2")
+                )
+            )
+        );
+        // the rows of 60 share one document
+        assertFetched(run, 3);
+        assertFetchedOnly(run, "payload");
+    }
+
+    /** {@code _source} is the column the fetch saves the most on, and a {@code FORK} loads it for the final cut only. */
+    public void testForkFetchesTheSourceOfTheRowsOfEveryBranch() {
+        assumeQuerySnapshot();
+        Run run = runBoth(
+            "FROM "
+                + indexName
+                + " METADATA _source"
+                + " | FORK (WHERE unique_sort % 2 == 0 | SORT unique_sort DESC | LIMIT 3)"
+                + " (WHERE unique_sort % 3 == 0 | SORT unique_sort DESC | LIMIT 3)"
+                + " | SORT unique_sort DESC, _fork"
+                + " | LIMIT 4"
+                + " | KEEP unique_sort, _source, _fork"
+        );
+        List<Long> expected = List.of(63L, 62L, 60L, 60L);
+        assertThat(run.rows(), hasSize(expected.size()));
+        for (int row = 0; row < expected.size(); row++) {
+            assertThat(run.rows().get(row).getFirst(), equalTo(expected.get(row)));
+            Map<?, ?> source = (Map<?, ?>) run.rows().get(row).get(1);
+            assertThat(source.get("payload"), equalTo("payload-" + expected.get(row)));
+        }
+        // the rows of 60 share one document
+        assertFetched(run, 3);
+        assertFetchedOnly(run, "_source");
+    }
+
+    /**
+     * With one branch at a time, the first branch ends long before the cut after the merge. The snapshot keeps the readers
+     * it read open until the fetch loaded the rows it found.
+     */
+    public void testTheBranchesOfAForkRunOneAfterTheOther() {
+        assumeQuerySnapshot();
+        Settings oneBranchAtATime = Settings.builder().put(QueryPragmas.BRANCH_PARALLEL_DEGREE.getKey(), 1).build();
+        Run run = runBoth(
+            "FROM "
+                + indexName
+                + " | FORK (WHERE unique_sort % 2 == 0 | SORT unique_sort DESC | LIMIT 2)"
+                + " (WHERE unique_sort % 3 == 0 | SORT unique_sort DESC | LIMIT 2)"
+                + " (WHERE unique_sort % 5 == 0 | SORT unique_sort DESC | LIMIT 2)"
+                + " | SORT unique_sort DESC, _fork"
+                + " | LIMIT 5"
+                + " | KEEP unique_sort, payload, _fork",
+            oneBranchAtATime
+        );
+        assertThat(
+            run.rows(),
+            equalTo(
+                List.of(
+                    List.of(63L, "payload-63", "fork2"),
+                    List.of(62L, "payload-62", "fork1"),
+                    List.of(60L, "payload-60", "fork1"),
+                    List.of(60L, "payload-60", "fork2"),
+                    List.of(60L, "payload-60", "fork3")
+                )
+            )
+        );
+        // the rows of 60 share one document
+        assertFetched(run, 3);
+        assertFetchedOnly(run, "payload");
+    }
+
     public void testFetchesTheSyntheticSource() {
         String index = indexName + "_synthetic";
         assertAcked(
@@ -851,14 +941,26 @@ public abstract class EsqlFetchPhaseTestCase extends AbstractEsqlIntegTestCase {
         return index;
     }
 
+    /** The fetch of a {@code FORK} reads the query's snapshot, which exists only behind its feature flag. */
+    protected static void assumeQuerySnapshot() {
+        assumeTrue("the fetch of a FORK reads the query snapshot", EsqlFlags.QUERY_SNAPSHOT_FEATURE_FLAG.isEnabled());
+    }
+
     /**
      * Runs {@code query} with the fetch phase off and on, checks that both return the same columns and rows, and returns
      * the run with the fetch phase.
      */
     protected Run runBoth(String query) {
-        Run eager = runQuery(query, false);
+        return runBoth(query, Settings.EMPTY);
+    }
+
+    /**
+     * @param extraPragmas pragmas both runs add to the ones that keep the plans deterministic
+     */
+    protected Run runBoth(String query, Settings extraPragmas) {
+        Run eager = runQuery(query, false, extraPragmas);
         assertNotFetched(eager);
-        Run fetched = runQuery(query, true);
+        Run fetched = runQuery(query, true, extraPragmas);
         assertThat(fetched.columns(), equalTo(eager.columns()));
         assertThat(fetched.rows(), equalTo(eager.rows()));
         return fetched;
@@ -868,8 +970,13 @@ public abstract class EsqlFetchPhaseTestCase extends AbstractEsqlIntegTestCase {
      * @param fetchPhase the {@code fetch_phase} pragma, {@code null} to follow the cluster setting
      */
     protected Run runQuery(String query, @Nullable Boolean fetchPhase) {
+        return runQuery(query, fetchPhase, Settings.EMPTY);
+    }
+
+    private Run runQuery(String query, @Nullable Boolean fetchPhase, Settings extraPragmas) {
         // one driver per shard keeps the shards and the node reduction of the plans deterministic
         Settings.Builder pragmas = Settings.builder()
+            .put(extraPragmas)
             .put(QueryPragmas.TASK_CONCURRENCY.getKey(), 1)
             .put(QueryPragmas.DATA_PARTITIONING.getKey(), "shard")
             .put(QueryPragmas.NODE_LEVEL_REDUCTION.getKey(), nodeLevelReduction);

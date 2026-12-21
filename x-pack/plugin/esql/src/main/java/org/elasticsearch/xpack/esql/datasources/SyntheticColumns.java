@@ -7,13 +7,12 @@
 
 package org.elasticsearch.xpack.esql.datasources;
 
-import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.MetadataAttribute;
 import org.elasticsearch.xpack.esql.core.expression.Nullability;
-import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.datasources.spi.ColumnExtractor;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 
 import java.util.HashMap;
 import java.util.List;
@@ -53,7 +52,7 @@ public final class SyntheticColumns {
         /**
          * Per-record token, surfaced as the virtual {@code _file.record_ref} column. Format-defined
          * opaque value (file-global row index on columnar formats, file-global byte offset on
-         * text formats). Nullability is UNKNOWN, not FALSE: readers without a row-position
+         * text formats). Nullable, not never-null: readers without a row-position
          * channel null-splice this slot, so a never-null declaration would license
          * null-aware optimizer rules to mis-fold against those sources.
          */
@@ -119,7 +118,7 @@ public final class SyntheticColumns {
      * Index of {@link ColumnExtractor#ROW_POSITION_COLUMN} in {@code attributes}, by attribute
      * name; {@code -1} when absent or the list is {@code null}.
      */
-    public static int rowPositionIndexInAttributes(List<? extends Attribute> attributes) {
+    public static int rowPositionIndexInAttributes(List<DatasetField> attributes) {
         if (attributes == null) {
             return -1;
         }
@@ -132,18 +131,18 @@ public final class SyntheticColumns {
     }
 
     /**
-     * Reader-side attribute shape for the slot of {@code kind}: a {@link ReferenceAttribute}
+     * Reader-side attribute shape for the slot of {@code kind}: a {@link DatasetField}
      * whose type and nullability come from the {@link Kind} record. Used by format readers
      * when they synthesize the projected attribute for a slot that has no source column behind
      * it (e.g. the {@code _rowPosition} channel in {@code CsvFormatReader}'s switch on
      * {@link Kind}).
      */
-    public static Attribute newAttribute(Kind kind) {
-        return new ReferenceAttribute(Source.EMPTY, null, kind.columnName(), kind.dataType(), kind.nullability(), null, false);
+    public static DatasetField newAttribute(Kind kind) {
+        return DatasetField.value(kind.columnName(), kind.dataType(), kind.nullability() != Nullability.FALSE);
     }
 
     /** Shorthand for {@code newAttribute(Kind.ROW_POSITION)}; kept for the kind-specific call sites. */
-    public static Attribute newRowPositionAttribute() {
+    public static DatasetField newRowPositionAttribute() {
         return newAttribute(Kind.ROW_POSITION);
     }
 

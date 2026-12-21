@@ -1,0 +1,18 @@
+[
+  { "name": "td",
+    "type": "struct<min: double, max: double, sum: double, centroids: list<double>, counts: list<int64>>",
+    "nullable": true,
+    "metadata": {"elastic:type": "tdigest"},
+    "children": [
+      {"name": "min", "type": "double", "nullable": true, "metadata": {}},
+      {"name": "max", "type": "double", "nullable": true, "metadata": {}},
+      {"name": "sum", "type": "double", "nullable": true, "metadata": {}},
+      {"name": "centroids", "type": "list<double>", "nullable": false, "metadata": {}, "children": [{"name": "$data$", "type": "double", "nullable": false, "metadata": {}}]},
+      {"name": "counts", "type": "list<int64>", "nullable": false, "metadata": {}, "children": [{"name": "$data$", "type": "int64", "nullable": false, "metadata": {}}]}
+    ],
+    "values": [
+      { "min": 1, "max": 3, "sum": 8, "centroids": [1, 2, 3], "counts": [1, 2, 1] },
+      null,
+      { "min": null, "max": null, "sum": null, "centroids": [], "counts": [] }
+    ] }
+]

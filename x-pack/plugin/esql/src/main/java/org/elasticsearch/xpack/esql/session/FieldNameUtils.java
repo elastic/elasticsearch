@@ -406,6 +406,17 @@ public class FieldNameUtils {
                 }
             } else {
                 referencesBuilder.get().addAll(p.references());
+                if (p instanceof UnresolvedMetadata metadata) {
+                    // The parser hands every METADATA name over unresolved, which references nothing. A known name counts as
+                    // a reference, so that a FORK branch whose only reference it is still asks for no more fields than that;
+                    // the removal of metadata names below drops it again before the request is made.
+                    for (NamedExpression field : metadata.metadataFields()) {
+                        String name = MetadataAttribute.metadataName(field);
+                        if (field.resolved() == false && MetadataAttribute.isSupported(name)) {
+                            referencesBuilder.get().add(new UnresolvedAttribute(field.source(), name));
+                        }
+                    }
+                }
                 if (p instanceof UnresolvedRelation ur && ur.isTimeSeriesMode()) {
                     // METRICS aggs generally rely on @timestamp without the user having to mention it.
                     referencesBuilder.get().add(UnresolvedTimestamp.withSource(ur.source()));

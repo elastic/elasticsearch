@@ -7,6 +7,8 @@
 
 package org.elasticsearch.xpack.security.operator;
 
+import org.elasticsearch.common.util.FeatureFlag;
+
 import java.util.Objects;
 import java.util.Set;
 import java.util.stream.Collectors;
@@ -176,6 +178,7 @@ public class Constants {
         "cluster:admin/xpack/connector/sync_job/update_stats",
         "cluster:admin/xpack/deprecation/info",
         "cluster:admin/xpack/deprecation/nodes/info",
+        "cluster:admin/xpack/downsample/shard_completed",
         "cluster:admin/xpack/enrich/delete",
         "cluster:admin/xpack/enrich/execute",
         "cluster:admin/xpack/enrich/internal_execute",
@@ -196,6 +199,7 @@ public class Constants {
         "cluster:admin/xpack/license/start_basic",
         "cluster:admin/xpack/license/start_trial",
         "cluster:admin/xpack/license/trial_status",
+        new FeatureFlag("metering_usage_store").isEnabled() ? "cluster:admin/xpack/metering/usage/totals" : null,
         "cluster:admin/xpack/ml/calendars/delete",
         "cluster:admin/xpack/ml/calendars/events/delete",
         "cluster:admin/xpack/ml/calendars/events/post",
@@ -634,8 +638,9 @@ public class Constants {
         "indices:data/read/esql/resolve_views",
         "indices:data/read/esql/search_shards",
         "indices:data/read/esql/stream",
-        "indices:data/read/esql/stream/delete",
-        "indices:data/read/esql/stream/get",
+        new FeatureFlag("esql_stream_results_stored").isEnabled() ? "indices:data/read/esql/stream/delete" : null,
+        new FeatureFlag("esql_stream_results_stored").isEnabled() ? "indices:data/read/esql/stream/get" : null,
+        new FeatureFlag("esql_stream_results_stored").isEnabled() ? "indices:data/read/esql/stream/pages" : null,
         "indices:data/read/esql/tsid_prefix_histograms",
         "indices:data/read/explain",
         "indices:data/read/field_caps",
@@ -679,6 +684,7 @@ public class Constants {
         "indices:data/write/index",
         "indices:data/write/index:op_type/create",
         "indices:data/write/index:op_type/index",
+        new FeatureFlag("metering_usage_store").isEnabled() ? "indices:data/write/metering/usage" : null,
         "indices:data/write/otlp/metrics",
         "indices:data/write/otlp/traces",
         "indices:data/write/otlp/logs",
@@ -713,6 +719,7 @@ public class Constants {
         "internal:cluster/nodes/state/await_version",
         "internal:cluster/master_history/get",
         "internal:cluster/coordination_diagnostics/info",
+        "internal:cluster/encryption/key/can_persist",
         "internal:cluster/formation/info",
         "internal:cluster/snapshot/update_snapshot_status",
         "internal:data/read/search/fetch/coordination",

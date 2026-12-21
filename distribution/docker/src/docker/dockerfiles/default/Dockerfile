@@ -14,15 +14,10 @@
 */ %>
 
 <% /*
-  Paths in the Elasticsearch home that are copied to the final image in layers of their own, so that
-  the layers that do not change between builds can be reused. List them from the least to the most
-  frequently changing. Wildcards are allowed: the distribution only contains the machine learning
-  libraries of the architecture being built.
-
-  The Docker Hub image does not split any layers: it is built by the Docker Official Images build system,
-  which does not normalize timestamps and so does not reuse these layers between builds.
-*/
-def separateLayers = docker_context == 'docker-hub-build-context' ? [] : ['jdk', 'modules/x-pack-ml/platform/*/lib'] %>
+  Unlike the Wolfi image, this image does not copy rarely changing paths (such as the JDK) in layers of their own.
+  Its Dockerfile is submitted to Docker Hub, whose Official Images build system does not normalize timestamps and
+  so would not reuse such layers between builds.
+*/ %>
 
 
 ################################################################################
@@ -52,9 +47,29 @@ RUN set -eux; \\
     mv /tmp/tini /bin/tini; \\
     chmod 0555 /bin/tini
 
-WORKDIR /usr/share/elasticsearch
-RUN arch="\$(rpm --query --queryformat='%{ARCH}' rpm)" && curl -f --retry 10 -S -L --output /tmp/elasticsearch.tar.gz https://artifacts-no-kpi.elastic.co/downloads/elasticsearch/elasticsearch-${version}-linux-\$arch.tar.gz
-RUN tar -zxf /tmp/elasticsearch.tar.gz --strip-components=1 && \\
+WORKDIR /usr/share/elasticsearch<% if (local_distribution) { %>
+COPY elasticsearch-${version} .
+RUN \\<% } else { %>
+<% /*
+  The published build contexts download the published distribution, which must be verified (the Docker Official
+  Images policy requires it for the Docker Hub image). DistributionChecksumFilter replaces the `@es_sha512_<arch>@`
+  tokens with the checksums of the tarballs built together with this Dockerfile. The tarballs are not reproducible,
+  so the checksums only match the tarballs published by the same build.
+
+  Images built locally copy in the distribution instead (`local_distribution`), so that building an image does not
+  require the tarballs of all architectures.
+*/ %>
+# Download the Elasticsearch distribution and verify it against its SHA-512 checksum.
+RUN set -eux; \\
+    arch="\$(rpm --query --queryformat='%{ARCH}' rpm)"; \\
+    case "\$arch" in \\
+        aarch64) es_sha512='@es_sha512_aarch64@' ;; \\
+        x86_64)  es_sha512='@es_sha512_x86_64@' ;; \\
+        *) echo >&2 "Unsupported architecture \$arch"; exit 1 ;; \\
+    esac; \\
+    curl -f --retry 10 -S -L --output /tmp/elasticsearch.tar.gz https://artifacts-no-kpi.elastic.co/downloads/elasticsearch/elasticsearch-${version}-linux-\$arch.tar.gz; \\
+    echo "\$es_sha512  /tmp/elasticsearch.tar.gz" | sha512sum -c -
+RUN tar -zxf /tmp/elasticsearch.tar.gz --strip-components=1 && \\<% } %>
 # Configure the distribution for Docker
     sed -i -e 's/ES_DISTRIBUTION_TYPE=tar/ES_DISTRIBUTION_TYPE=docker/' bin/elasticsearch-env && \\
 # Create required directory
@@ -80,18 +95,7 @@ RUN tar -zxf /tmp/elasticsearch.tar.gz --strip-components=1 && \\
 # Many modules and plugins bundle identical copies of the same jars. Replace the duplicates with hard links so
 # that each one is stored only once in the image layer. `hardlink` only links files that also have the same mode
 # and owner, so no jar's permissions change.
-    hardlink --ignore-time --include '\\.jar\$' lib modules plugins<% if (separateLayers) { %> && \\
-# Move the paths that are copied in layers of their own out of the way, keeping their paths, into a directory per layer
-    mkdir /layers && \\
-    n=0 && \\
-    for pattern in <%= separateLayers.collect { "'" + it + "'" }.join(' ') %>; do \\
-        mkdir "/layers/\$n" || exit 1; \\
-        for path in \$pattern; do \\
-            [ -d "\$path" ] || continue; \\
-            mkdir -p "/layers/\$n/\$(dirname "\$path")" && mv "\$path" "/layers/\$n/\$path" || exit 1; \\
-        done; \\
-        n=\$((n + 1)); \\
-    done<% } %>
+    hardlink --ignore-time --include '\\.jar\$' lib modules plugins
 
 # The distribution includes a `config` directory, no need to create it
 COPY --chmod=664 config/elasticsearch.yml config/log4j2.properties config/
@@ -123,10 +127,6 @@ COPY --from=builder /bin/tini /bin/tini
 
 WORKDIR /usr/share/elasticsearch
 
-<% separateLayers.eachWithIndex { path, i -> %>
-# Layer of its own: ${path}
-COPY --from=builder --chown=0:0 /layers/${i} .
-<% } %>
 COPY --from=builder --chown=0:0 /usr/share/elasticsearch .
 
 # Replace OpenJDK's built-in CA certificate keystore with the one from the OS

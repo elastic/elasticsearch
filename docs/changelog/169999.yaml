@@ -1,0 +1,5 @@
+area: ES|QL
+issues: []
+pr: 169999
+summary: Prune Hive partitions when an IN subquery filters an aliased partition key
+type: enhancement

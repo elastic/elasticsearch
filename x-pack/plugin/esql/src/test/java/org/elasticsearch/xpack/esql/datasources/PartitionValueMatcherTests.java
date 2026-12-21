@@ -64,6 +64,109 @@ public class PartitionValueMatcherTests extends ESTestCase {
         assertTrue(keep[1]);
     }
 
+    // -- a declared type is the read layer's type, so folders are typed by it and not by what they look like --
+
+    /** Inferred, all-digit accounts are numbers and a text literal cannot decide; declared keyword, it prunes by spelling. */
+    public void testDeclaredKeywordPrunesOnText() {
+        List<String> values = Arrays.asList("012345678901", "12345678901", null);
+        List<PartitionFilterHint> hints = List.of(hint("account", Operator.EQUALS, new BytesRef("012345678901")));
+        assertArrayEquals(new boolean[] { true, true, true }, PartitionValueMatcher.matchesFolders(values, hints));
+        assertArrayEquals(new boolean[] { true, false, true }, PartitionValueMatcher.matchesFolders(values, hints, DataType.KEYWORD));
+        assertFalse(PartitionValueMatcher.keepsIsolated("12345678901", hints, DataType.KEYWORD));
+    }
+
+    /** The engine compares a double column as doubles, where 2^53 and 2^53+1 are one value; as inferred longs they are two. */
+    public void testDeclaredDoubleComparesAsDouble() {
+        List<String> values = List.of("9007199254740993", "1");
+        List<PartitionFilterHint> hints = List.of(hint("v", Operator.EQUALS, 9007199254740992L));
+        assertArrayEquals(new boolean[] { false, false }, PartitionValueMatcher.matchesFolders(values, hints));
+        assertArrayEquals(new boolean[] { true, false }, PartitionValueMatcher.matchesFolders(values, hints, DataType.DOUBLE));
+    }
+
+    /**
+     * {@code code:double} rounds {@code 9007199254740993} onto {@code 9007199254740992}, so the virtual column is not
+     * greater. An identity bind of that key onto a file column must not use the rounded value: the file's long still is.
+     */
+    public void testIdentityBindDoesNotPruneOnALossyDeclaredDouble() {
+        List<String> values = List.of("9007199254740993", "1");
+        long bound = 9007199254740992L;
+        List<PartitionFilterHint> virtual = List.of(hint("code", Operator.GREATER_THAN, bound));
+        List<PartitionFilterHint> file = List.of(PartitionFilterHint.identityBind("code", Operator.GREATER_THAN, List.of(bound)));
+        assertArrayEquals(new boolean[] { false, false }, PartitionValueMatcher.matchesFolders(values, virtual, DataType.DOUBLE));
+        assertArrayEquals(new boolean[] { true, false }, PartitionValueMatcher.matchesFolders(values, file, DataType.DOUBLE));
+        assertTrue(PartitionValueMatcher.keepsIsolated("9007199254740993", file, DataType.DOUBLE));
+        assertFalse(
+            PartitionValueMatcher.keepsIsolated(
+                "4",
+                List.of(PartitionFilterHint.identityBind("code", Operator.GREATER_THAN, List.of(5))),
+                DataType.DOUBLE
+            )
+        );
+    }
+
+    /**
+     * {@code 0.1} is that double, but a parquet {@code FLOAT} {@code 0.1f} widens to a greater one, so an identity
+     * bind must not prune on it: {@code reading > 0.1} would drop a matching folder. A value exact in both widths,
+     * such as {@code 0.5}, still prunes. The virtual column keeps comparing as the double. An integer the double
+     * rounds stays unknown even when {@link Double#toString(double)} prints the original token.
+     */
+    public void testIdentityBindDoesNotPruneOnAFloatInexactDecimal() {
+        List<PartitionFilterHint> widened = List.of(PartitionFilterHint.identityBind("code", Operator.GREATER_THAN, List.of(0.1d)));
+        // 0.1 stays: the double is not greater, but the float widening is. 0.0 is exact in both widths, so it drops.
+        assertArrayEquals(
+            new boolean[] { true, false },
+            PartitionValueMatcher.matchesFolders(List.of("0.1", "0.0"), widened, DataType.DOUBLE)
+        );
+        List<PartitionFilterHint> exact = List.of(PartitionFilterHint.identityBind("code", Operator.EQUALS, List.of(0.5d)));
+        assertArrayEquals(
+            new boolean[] { true, false },
+            PartitionValueMatcher.matchesFolders(List.of("0.5", "0.0"), exact, DataType.DOUBLE)
+        );
+        assertArrayEquals(
+            new boolean[] { false, true },
+            PartitionValueMatcher.matchesFolders(List.of("0.1", "0.2"), List.of(hint("code", Operator.GREATER_THAN, 0.1d)), DataType.DOUBLE)
+        );
+        assertTrue(PartitionValueMatcher.doubleHolds("0.1"));
+        assertFalse(PartitionValueMatcher.identityHolds("0.1"));
+        assertTrue(PartitionValueMatcher.identityHolds("0.5"));
+        assertTrue(PartitionValueMatcher.identityHolds("1.5"));
+        assertTrue(PartitionValueMatcher.identityHolds("1e1"));
+        assertFalse(PartitionValueMatcher.identityHolds("16777217"));
+        assertTrue(PartitionValueMatcher.doubleHolds("36028797018963968"));
+        assertFalse(PartitionValueMatcher.doubleHolds("9007199254740993"));
+        assertFalse(PartitionValueMatcher.doubleHolds("36028797018963970"));
+        long rounded = 36028797018963968L;
+        assertTrue(
+            PartitionValueMatcher.keepsIsolated(
+                "36028797018963970",
+                List.of(PartitionFilterHint.identityBind("code", Operator.GREATER_THAN, List.of(rounded))),
+                DataType.DOUBLE
+            )
+        );
+    }
+
+    /** {@code partition_spec} projects plain integer INs on its keys: every declarable type either decides them right or keeps. */
+    public void testDeclaredTypesAgainstPartitionSpecHints() {
+        List<String> values = List.of("2024", "2023");
+        List<PartitionFilterHint> hints = List.of(new PartitionFilterHint("year", Operator.IN, List.of(2024, 2025)));
+        for (DataType numeric : List.of(DataType.INTEGER, DataType.LONG, DataType.DOUBLE)) {
+            assertArrayEquals(new boolean[] { true, false }, PartitionValueMatcher.matchesFolders(values, hints, numeric));
+        }
+        for (DataType undecidable : List.of(DataType.KEYWORD, DataType.BOOLEAN)) {
+            assertArrayEquals(new boolean[] { true, true }, PartitionValueMatcher.matchesFolders(values, hints, undecidable));
+        }
+    }
+
+    /** A value its declared type cannot hold reads null, which no hint excludes. */
+    public void testValueThatDoesNotFitItsDeclaredTypeIsKept() {
+        boolean[] keep = PartitionValueMatcher.matchesFolders(
+            List.of("2024", "unknown", "2023"),
+            List.of(hint("year", Operator.EQUALS, 2024)),
+            DataType.INTEGER
+        );
+        assertArrayEquals(new boolean[] { true, true, false }, keep);
+    }
+
     public void testBooleanLiteralAgainstBooleanValuesPrunes() {
         boolean[] keep = PartitionValueMatcher.matchesFolders(
             Arrays.asList("True", "False"),

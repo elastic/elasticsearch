@@ -8,22 +8,35 @@
 package org.elasticsearch.xpack.esql.datasource.parquet;
 
 import org.apache.lucene.util.BytesRef;
+import org.apache.parquet.column.ColumnDescriptor;
 import org.apache.parquet.conf.PlainParquetConfiguration;
 import org.apache.parquet.example.data.Group;
 import org.apache.parquet.example.data.simple.SimpleGroupFactory;
+import org.apache.parquet.format.BoundaryOrder;
+import org.apache.parquet.format.PageLocation;
+import org.apache.parquet.format.converter.ParquetMetadataConverter;
+import org.apache.parquet.hadoop.ParquetFileReader;
 import org.apache.parquet.hadoop.ParquetWriter;
 import org.apache.parquet.hadoop.example.ExampleParquetWriter;
+import org.apache.parquet.hadoop.metadata.BlockMetaData;
+import org.apache.parquet.hadoop.metadata.ColumnChunkMetaData;
 import org.apache.parquet.hadoop.metadata.CompressionCodecName;
+import org.apache.parquet.internal.column.columnindex.ColumnIndex;
+import org.apache.parquet.internal.column.columnindex.OffsetIndex;
 import org.apache.parquet.io.OutputFile;
 import org.apache.parquet.io.PositionOutputStream;
+import org.apache.parquet.io.api.Binary;
 import org.apache.parquet.schema.LogicalTypeAnnotation;
 import org.apache.parquet.schema.MessageType;
 import org.apache.parquet.schema.PrimitiveType;
 import org.apache.parquet.schema.Types;
 import org.elasticsearch.common.breaker.NoopCircuitBreaker;
+import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.BigArrays;
 import org.elasticsearch.compute.data.BlockFactory;
+import org.elasticsearch.compute.data.BooleanBlock;
 import org.elasticsearch.compute.data.BytesRefBlock;
+import org.elasticsearch.compute.data.DoubleBlock;
 import org.elasticsearch.compute.data.ElementType;
 import org.elasticsearch.compute.data.IntBlock;
 import org.elasticsearch.compute.data.LongBlock;
@@ -35,11 +48,10 @@ import org.elasticsearch.compute.operator.topn.SharedNumericThreshold;
 import org.elasticsearch.compute.operator.topn.TopNEncoder;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.test.ESTestCase;
-import org.elasticsearch.xpack.esql.core.expression.Attribute;
-import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
-import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.datasources.cache.FooterByteCache;
 import org.elasticsearch.xpack.esql.datasources.spi.AbstractTestStorageObject;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.DynamicThreshold;
 import org.elasticsearch.xpack.esql.datasources.spi.ErrorPolicy;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalSourceMetrics;
@@ -53,6 +65,8 @@ import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
@@ -61,6 +75,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.function.ObjIntConsumer;
 
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.datasetColumn;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.lessThan;
@@ -100,6 +115,11 @@ public class OptimizedParquetDynamicThresholdTests extends ESTestCase {
     // guaranteed to share BytesRef order.
     private static final MessageType UNANNOTATED_BINARY_SCHEMA = Types.buildMessage()
         .required(PrimitiveType.PrimitiveTypeName.BINARY)
+        .named("name")
+        .named("dynamic_threshold_test");
+    private static final MessageType JSON_BINARY_SCHEMA = Types.buildMessage()
+        .required(PrimitiveType.PrimitiveTypeName.BINARY)
+        .as(LogicalTypeAnnotation.jsonType())
         .named("name")
         .named("dynamic_threshold_test");
 
@@ -360,6 +380,429 @@ public class OptimizedParquetDynamicThresholdTests extends ESTestCase {
         assertThat(rows.size(), equalTo(1_000));
     }
 
+    public void testStringPageLevelSkipAscendingWithinSingleRowGroup() throws Exception {
+        byte[] data = writeStringParquet(REQUIRED_STRING_SCHEMA, 64L * 1024 * 1024, 64, 2_000, OptimizedParquetDynamicThresholdTests::key);
+
+        List<String> rows = readNamesWithThreshold(data, bytesRefThreshold(key(9), true, false));
+
+        assertThat(rows.size(), lessThan(2_000));
+        assertTrue(rows.contains(key(0)));
+        assertTrue(rows.contains(key(9)));
+        assertFalse(rows.contains(key(1_900)));
+    }
+
+    public void testStringPageLevelSkipDescendingWithinSingleRowGroup() throws Exception {
+        byte[] data = writeStringParquet(REQUIRED_STRING_SCHEMA, 64L * 1024 * 1024, 64, 2_000, OptimizedParquetDynamicThresholdTests::key);
+
+        List<String> rows = readNamesWithThreshold(data, bytesRefThreshold(key(1_990), false, false));
+
+        assertThat(rows.size(), lessThan(2_000));
+        assertTrue(rows.contains(key(1_999)));
+        assertTrue(rows.contains(key(1_990)));
+        assertFalse(rows.contains(key(100)));
+    }
+
+    public void testStringPageLevelSkipTruncated64ByteBounds() throws Exception {
+        String prefix = "a".repeat(64);
+        String otherPrefix = "z".repeat(64);
+        byte[] data = writeStringParquet(
+            REQUIRED_STRING_SCHEMA,
+            64L * 1024 * 1024,
+            128,
+            1_000,
+            i -> (i < 500 ? prefix : otherPrefix) + key(i)
+        );
+
+        // ASC bound inside the shared 64-byte prefix must keep all rows sharing that prefix while pruning "z..." pages.
+        String ascBound = prefix + key(5);
+        List<String> ascRows = readNamesWithThreshold(data, bytesRefThreshold(ascBound, true, false));
+        assertThat(ascRows.size(), lessThan(1_000));
+        assertTrue(ascRows.contains(prefix + key(0)));
+        assertTrue(ascRows.contains(prefix + key(499)));
+        assertFalse(ascRows.contains(otherPrefix + key(900)));
+
+        // DESC bound inside the "z..." prefix keeps all "z..." rows while pruning "a..." pages.
+        String descBound = otherPrefix + key(995);
+        List<String> descRows = readNamesWithThreshold(data, bytesRefThreshold(descBound, false, false));
+        assertThat(descRows.size(), lessThan(1_000));
+        assertTrue(descRows.contains(otherPrefix + key(999)));
+        assertTrue(descRows.contains(otherPrefix + key(500)));
+        assertFalse(descRows.contains(prefix + key(0)));
+    }
+
+    public void testStringPageLevelSkipEmptyStringAndMultibyteUtf8() throws Exception {
+        byte[] data = writeStringParquet(REQUIRED_STRING_SCHEMA, 64L * 1024 * 1024, 64, 100, 1_200, i -> {
+            if (i < 300) {
+                return "";
+            } else if (i < 600) {
+                return "alpha-" + key(i);
+            } else if (i < 900) {
+                return "привет-" + key(i);
+            } else {
+                return "\uD83D\uDE00-" + key(i);
+            }
+        });
+
+        // DESC bound "alpha-0000" must prune the empty-string page ("" < "alpha-0000") while keeping multibyte pages.
+        List<String> descRows = readNamesWithThreshold(data, bytesRefThreshold("alpha-0000", false, false));
+        assertFalse(descRows.contains(""));
+        assertTrue(descRows.contains("\uD83D\uDE00-" + key(1_199)));
+        assertTrue(descRows.contains("привет-" + key(899)));
+
+        // ASC bound "" keeps empty-string rows and prunes pages strictly greater than "".
+        List<String> ascRows = readNamesWithThreshold(data, bytesRefThreshold("", true, false));
+        assertTrue(ascRows.contains(""));
+        assertFalse(ascRows.contains("\uD83D\uDE00-" + key(1_199)));
+        assertFalse(ascRows.contains("привет-" + key(899)));
+    }
+
+    public void testStringPageLevelNullPagesNullsFirstVsNullsLast() throws Exception {
+        byte[] data = writeStringParquet(OPTIONAL_STRING_SCHEMA, 64L * 1024 * 1024, 64, 100, 1_500, i -> i < 500 ? null : key(i));
+
+        // NULLS LAST skips all-null pages and high non-null pages.
+        List<String> nullsLast = readNamesWithThreshold(data, bytesRefThreshold(key(509), true, false));
+        assertFalse(nullsLast.contains(null));
+        assertTrue(nullsLast.contains(key(500)));
+        assertTrue(nullsLast.contains(key(509)));
+        assertFalse(nullsLast.contains(key(1_400)));
+
+        // NULLS FIRST keeps all-null pages while still skipping high non-null pages.
+        List<String> nullsFirst = readNamesWithThreshold(data, bytesRefThreshold(key(509), true, true));
+        assertTrue(nullsFirst.contains(null));
+        assertTrue(nullsFirst.contains(key(500)));
+        assertFalse(nullsFirst.contains(key(1_400)));
+    }
+
+    public void testStringPageLevelMissingNullCounts() {
+        // Page 0: all nulls. Page 1: "".."" (empty string). Page 2: "m".."z". Null counts intentionally omitted.
+        org.apache.parquet.format.ColumnIndex formatCi = new org.apache.parquet.format.ColumnIndex(
+            List.of(Boolean.TRUE, Boolean.FALSE, Boolean.FALSE),
+            List.of(ByteBuffer.allocate(0), ByteBuffer.allocate(0), utf8Buf("m")),
+            List.of(ByteBuffer.allocate(0), ByteBuffer.allocate(0), utf8Buf("z")),
+            BoundaryOrder.ASCENDING
+        );
+        org.apache.parquet.format.OffsetIndex formatOi = new org.apache.parquet.format.OffsetIndex(
+            List.of(new PageLocation(0L, 50, 0L), new PageLocation(100L, 50, 10L), new PageLocation(200L, 50, 20L))
+        );
+        PrimitiveType ptype = OPTIONAL_STRING_SCHEMA.getType("name").asPrimitiveType();
+        ColumnIndex ci = ParquetMetadataConverter.fromParquetColumnIndex(ptype, formatCi);
+        OffsetIndex oi = ParquetMetadataConverter.fromParquetOffsetIndex(formatOi);
+        assertNull("synthetic ColumnIndex must omit nullCounts", ci.getNullCounts());
+
+        // NULLS FIRST with missing nullCounts keeps all pages conservatively.
+        RowRanges nfRanges = OptimizedParquetColumnIterator.thresholdRowRanges(
+            bytesRefThreshold("b", false, true),
+            true,
+            ci,
+            oi,
+            30L,
+            null
+        );
+        assertEquals(30L, nfRanges.selectedRowCount());
+
+        // NULLS LAST DESC bound "b" prunes page 0 (all null) and page 1 (empty string ""), keeping only page 2 ([20, 30)).
+        RowRanges nlRanges = OptimizedParquetColumnIterator.thresholdRowRanges(
+            bytesRefThreshold("b", false, false),
+            true,
+            ci,
+            oi,
+            30L,
+            null
+        );
+        assertEquals(10L, nlRanges.selectedRowCount());
+        assertFalse(nlRanges.overlaps(0, 20));
+        assertTrue(nlRanges.overlaps(20, 30));
+    }
+
+    public void testStringPageIndexUtf8SanitizationBoundsAndInteriorValues() {
+        PrimitiveType ptype = REQUIRED_STRING_SCHEMA.getType("name").asPrimitiveType();
+        OffsetIndex oi = ParquetMetadataConverter.fromParquetOffsetIndex(
+            new org.apache.parquet.format.OffsetIndex(
+                List.of(new PageLocation(0L, 10, 0L), new PageLocation(10L, 10, 10L), new PageLocation(20L, 10, 20L))
+            )
+        );
+
+        // ASC non-ASCII threshold "😀" (F0 9F 98 80):
+        // - page 0: raw malformed [0xFF]..[0xFF] (repairs to U+FFFD = EF BF BD < F0)
+        // - page 1: valid "😀a" .. "🙿" (F0 9F 98 80 61 .. F0 9F 99 BF), which encloses malformed F0 9F 98 FF -> U+FFFD < F0
+        // - page 2: pure-ASCII "a".."b"
+        ColumnIndex ascCi = ParquetMetadataConverter.fromParquetColumnIndex(
+            ptype,
+            new org.apache.parquet.format.ColumnIndex(
+                List.of(Boolean.FALSE, Boolean.FALSE, Boolean.FALSE),
+                List.of(ByteBuffer.wrap(new byte[] { (byte) 0xFF }), utf8Buf("\uD83D\uDE00a"), utf8Buf("a")),
+                List.of(ByteBuffer.wrap(new byte[] { (byte) 0xFF }), utf8Buf("\uD83D\uDE7F"), utf8Buf("b")),
+                BoundaryOrder.UNORDERED
+            )
+        );
+        RowRanges ascRanges = OptimizedParquetColumnIterator.thresholdRowRanges(
+            bytesRefThreshold("\uD83D\uDE00", true, false),
+            true,
+            ascCi,
+            oi,
+            30L,
+            null
+        );
+        assertEquals("non-ASCII ASC threshold must fail open for malformed bounds and interiors", 30L, ascRanges.selectedRowCount());
+
+        // DESC non-ASCII threshold "\uE100" (EE 84 80):
+        // - page 0: raw malformed [0x80]..[0x80] (repairs to U+FFFD = EF BF BD > EE)
+        // - page 1: valid "\uCFFF" (EC BF BF) .. "\uE000" (EE 80 80), enclosing surrogate ED A0 80 -> U+FFFD > EE 84 80
+        // - page 2: pure-ASCII "a".."z" (fails open because threshold byte 0 is non-ASCII)
+        ColumnIndex descCi = ParquetMetadataConverter.fromParquetColumnIndex(
+            ptype,
+            new org.apache.parquet.format.ColumnIndex(
+                List.of(Boolean.FALSE, Boolean.FALSE, Boolean.FALSE),
+                List.of(ByteBuffer.wrap(new byte[] { (byte) 0x80 }), utf8Buf("\uCFFF"), utf8Buf("a")),
+                List.of(ByteBuffer.wrap(new byte[] { (byte) 0x80 }), utf8Buf("\uE000"), utf8Buf("z")),
+                BoundaryOrder.UNORDERED
+            )
+        );
+        RowRanges descRanges = OptimizedParquetColumnIterator.thresholdRowRanges(
+            bytesRefThreshold("\uE100", false, false),
+            true,
+            descCi,
+            oi,
+            30L,
+            null
+        );
+        assertEquals("non-ASCII DESC threshold must fail open for malformed bounds and interiors", 30L, descRanges.selectedRowCount());
+
+        // Pure-ASCII discriminating prefixes STILL prune soundly in both directions (including strict prefix & raw 0xFF).
+        ColumnIndex asciiCi = ParquetMetadataConverter.fromParquetColumnIndex(
+            ptype,
+            new org.apache.parquet.format.ColumnIndex(
+                List.of(Boolean.FALSE, Boolean.FALSE, Boolean.FALSE),
+                List.of(utf8Buf(""), utf8Buf("ab"), ByteBuffer.wrap(new byte[] { (byte) 0xFF })),
+                List.of(utf8Buf("ab"), utf8Buf("az"), ByteBuffer.wrap(new byte[] { (byte) 0xFF })),
+                BoundaryOrder.UNORDERED
+            )
+        );
+        // ASC strict prefix "a": prunes "ab".."az" and [0xFF]..[0xFF], keeps "".."ab".
+        RowRanges ascPrefix = OptimizedParquetColumnIterator.thresholdRowRanges(
+            bytesRefThreshold("a", true, false),
+            true,
+            asciiCi,
+            oi,
+            30L,
+            null
+        );
+        assertEquals(10L, ascPrefix.selectedRowCount());
+        assertTrue(ascPrefix.overlaps(0, 10));
+        assertFalse(ascPrefix.overlaps(10, 30));
+
+        // DESC threshold "abc": prunes "".."ab" (max is pure-ASCII strict prefix of threshold), keeps pages 1 and 2.
+        RowRanges descPrefix = OptimizedParquetColumnIterator.thresholdRowRanges(
+            bytesRefThreshold("abc", false, false),
+            true,
+            asciiCi,
+            oi,
+            30L,
+            null
+        );
+        assertEquals(20L, descPrefix.selectedRowCount());
+        assertFalse(descPrefix.overlaps(0, 10));
+        assertTrue(descPrefix.overlaps(10, 30));
+
+        // ASC empty threshold "" prunes "ab".."az" and [0xFF]..[0xFF].
+        RowRanges ascEmpty = OptimizedParquetColumnIterator.thresholdRowRanges(
+            bytesRefThreshold("", true, false),
+            true,
+            asciiCi,
+            oi,
+            30L,
+            null
+        );
+        assertEquals(10L, ascEmpty.selectedRowCount());
+        assertTrue(ascEmpty.overlaps(0, 10));
+    }
+
+    public void testStringPageIndexRealParquetMalformedInteriorRowSurvives() throws Exception {
+        byte[] ascInterior = { (byte) 0xF0, (byte) 0x9F, (byte) 0x98, (byte) 0xFF };
+        byte[] ascMin = "\uD83D\uDE00a".getBytes(StandardCharsets.UTF_8);
+        byte[] ascMax = "\uD83D\uDE7F".getBytes(StandardCharsets.UTF_8);
+        byte[] ascData = writeRawBinaryParquet(REQUIRED_STRING_SCHEMA, 64L * 1024 * 1024, 64, 100, List.of(ascMin, ascInterior, ascMax));
+        List<String> ascRows = readNamesWithThreshold(ascData, bytesRefThreshold("\uD83D\uDE00", true, false));
+        assertTrue("ASC repaired U+FFFD interior row must survive page pruning: " + ascRows, ascRows.contains("\uFFFD\uFFFD"));
+
+        byte[] descMin = "\uCFFF".getBytes(StandardCharsets.UTF_8);
+        byte[] descInterior = { (byte) 0xED, (byte) 0xA0, (byte) 0x80 };
+        byte[] descMax = "\uE000".getBytes(StandardCharsets.UTF_8);
+        byte[] descData = writeRawBinaryParquet(
+            REQUIRED_STRING_SCHEMA,
+            64L * 1024 * 1024,
+            64,
+            100,
+            List.of(descMin, descInterior, descMax)
+        );
+        List<String> descRows = readNamesWithThreshold(descData, bytesRefThreshold("\uE100", false, false));
+        assertTrue("DESC repaired U+FFFD interior row must survive page pruning: " + descRows, descRows.contains("\uFFFD\uFFFD\uFFFD"));
+    }
+
+    private byte[] writeRawBinaryParquet(MessageType schema, long rowGroupSize, int pageSize, int pageRowCountLimit, List<byte[]> values)
+        throws IOException {
+        ByteArrayOutputStream outputStream = new ByteArrayOutputStream();
+        SimpleGroupFactory factory = new SimpleGroupFactory(schema);
+        try (
+            ParquetWriter<Group> writer = ExampleParquetWriter.builder(output(outputStream))
+                .withConf(new PlainParquetConfiguration())
+                .withCodecFactory(new PlainCompressionCodecFactory())
+                .withType(schema)
+                .withRowGroupSize(rowGroupSize)
+                .withPageSize(pageSize)
+                .withPageRowCountLimit(pageRowCountLimit)
+                .withCompressionCodec(CompressionCodecName.UNCOMPRESSED)
+                .build()
+        ) {
+            for (byte[] value : values) {
+                Group group = factory.newGroup();
+                group.add("name", Binary.fromConstantByteArray(value));
+                writer.write(group);
+            }
+        }
+        return outputStream.toByteArray();
+    }
+
+    public void testNonStringBinaryPageIndexNeverSkipped() throws Exception {
+        for (MessageType schema : List.of(UNANNOTATED_BINARY_SCHEMA, JSON_BINARY_SCHEMA)) {
+            byte[] data = writeStringParquet(schema, 64L * 1024 * 1024, 64, 1_000, OptimizedParquetDynamicThresholdTests::key);
+            List<String> rows = readNamesWithThreshold(data, bytesRefThreshold(key(9), true, false));
+            assertThat(rows.size(), equalTo(1_000));
+        }
+    }
+
+    /**
+     * Guards the {@code PreloadedRowGroupMetadata} dotted-path collision: when a Parquet schema has
+     * both literal {@code ["a.b"]} and nested {@code ["a", "b"]}, page-index metadata for one column
+     * overwrites the other. Tests both field orders against real Parquet files and preloaded metadata
+     * to pin: (1) literal-first sort column resolution, (2) exact physical-path chunk selection for
+     * row-group stats, (3) that nested {@code "z..."} bounds overwrite literal {@code "a..."} page
+     * metadata when literal comes first, and (4) that {@code hasAmbiguousDottedPath} disables
+     * page-index threshold pruning so no competitive literal {@code "a..."} row is discarded.
+     */
+    public void testCollidingLiteralAndNestedDottedPathNeverPrunesCompetitiveRows() throws Exception {
+        MessageType literalFirst = Types.buildMessage()
+            .required(PrimitiveType.PrimitiveTypeName.BINARY)
+            .as(LogicalTypeAnnotation.stringType())
+            .named("a.b")
+            .requiredGroup()
+            .required(PrimitiveType.PrimitiveTypeName.BINARY)
+            .as(LogicalTypeAnnotation.stringType())
+            .named("b")
+            .named("a")
+            .named("colliding_literal_first");
+        MessageType nestedFirst = Types.buildMessage()
+            .requiredGroup()
+            .required(PrimitiveType.PrimitiveTypeName.BINARY)
+            .as(LogicalTypeAnnotation.stringType())
+            .named("b")
+            .named("a")
+            .required(PrimitiveType.PrimitiveTypeName.BINARY)
+            .as(LogicalTypeAnnotation.stringType())
+            .named("a.b")
+            .named("colliding_nested_first");
+
+        int rowCount = 400;
+        for (MessageType schema : List.of(literalFirst, nestedFirst)) {
+            ByteArrayOutputStream outputStream = new ByteArrayOutputStream();
+            SimpleGroupFactory factory = new SimpleGroupFactory(schema);
+            try (
+                ParquetWriter<Group> writer = ExampleParquetWriter.builder(output(outputStream))
+                    .withConf(new PlainParquetConfiguration())
+                    .withCodecFactory(new PlainCompressionCodecFactory())
+                    .withType(schema)
+                    .withRowGroupSize(64L * 1024 * 1024)
+                    .withPageSize(1024 * 1024)
+                    .withPageRowCountLimit(100)
+                    .withCompressionCodec(CompressionCodecName.UNCOMPRESSED)
+                    .build()
+            ) {
+                for (int i = 0; i < rowCount; i++) {
+                    Group group = factory.newGroup();
+                    group.add("a.b", "a" + key(i));
+                    group.addGroup("a").add("b", "z" + key(i));
+                    writer.write(group);
+                }
+            }
+            byte[] data = outputStream.toByteArray();
+            StorageObject storage = storageObject(data);
+            try (
+                DynamicThreshold threshold = bytesRefThreshold("a.b", "b", true, false);
+                ParquetFileReader fileReader = ParquetFileReader.open(
+                    new ParquetStorageObjectAdapter(storage, FooterByteCache.fromSettings(Settings.EMPTY), blockFactory.breaker()),
+                    PlainParquetReadOptions.builder(new PlainCompressionCodecFactory()).build()
+                );
+                PreloadedRowGroupMetadata preloaded = PreloadedRowGroupMetadata.preload(fileReader, storage, blockFactory.breaker())
+            ) {
+                ColumnDescriptor resolved = ParquetFormatReader.resolveDynamicThresholdColumn(schema, threshold);
+                assertNotNull(schema.getName(), resolved);
+                assertArrayEquals(schema.getName(), new String[] { "a.b" }, resolved.getPath());
+
+                BlockMetaData block = fileReader.getFooter().getBlocks().get(0);
+                ColumnChunkMetaData literalChunk = OptimizedParquetColumnIterator.sortColumn(block, resolved);
+                assertNotNull(schema.getName(), literalChunk);
+                assertArrayEquals(schema.getName(), new String[] { "a.b" }, literalChunk.getPath().toArray());
+                String minStat = ((Binary) literalChunk.getStatistics().genericGetMin()).toStringUsingUTF8();
+                assertTrue(schema.getName() + " expected literal min starting with 'a', got " + minStat, minStat.startsWith("a"));
+
+                assertTrue(schema.getName(), OptimizedParquetColumnIterator.hasAmbiguousDottedPath(block, "a.b"));
+
+                if (schema == literalFirst) {
+                    // Prove the exact collision: nested ["a", "b"]'s "z..." ColumnIndex overwrote literal ["a.b"]'s
+                    // entry, so evaluating thresholdRowRanges without the ambiguity gate would drop every row.
+                    ColumnIndex collidedCi = preloaded.getColumnIndex(0, "a.b");
+                    OffsetIndex collidedOi = preloaded.getOffsetIndex(0, "a.b");
+                    assertNotNull(collidedCi);
+                    assertNotNull(collidedOi);
+                    RowRanges unguarded = OptimizedParquetColumnIterator.thresholdRowRanges(
+                        threshold,
+                        true,
+                        collidedCi,
+                        collidedOi,
+                        block.getRowCount(),
+                        null
+                    );
+                    assertEquals(0L, unguarded.selectedRowCount());
+                }
+            }
+        }
+    }
+
+    public void testBytesRefFromPageIndexHelper() {
+        assertNull(OptimizedParquetColumnIterator.bytesRefFromPageIndex(null));
+
+        ByteBuffer emptyHeap = ByteBuffer.allocate(0);
+        BytesRef emptyRef = OptimizedParquetColumnIterator.bytesRefFromPageIndex(emptyHeap);
+        assertNotNull(emptyRef);
+        assertEquals(0, emptyRef.length);
+
+        ByteBuffer emptyDirect = ByteBuffer.allocateDirect(0);
+        BytesRef emptyDirectRef = OptimizedParquetColumnIterator.bytesRefFromPageIndex(emptyDirect);
+        assertNotNull(emptyDirectRef);
+        assertEquals(0, emptyDirectRef.length);
+
+        byte[] backing = "xxhelloYY".getBytes(StandardCharsets.UTF_8);
+        ByteBuffer slice = ByteBuffer.wrap(backing, 2, 5).slice();
+        BytesRef heapRef = OptimizedParquetColumnIterator.bytesRefFromPageIndex(slice);
+        assertSame(backing, heapRef.bytes);
+        assertEquals(2, heapRef.offset);
+        assertEquals(5, heapRef.length);
+        assertEquals("hello", heapRef.utf8ToString());
+        assertEquals(0, slice.position());
+        assertEquals(5, slice.limit());
+
+        ByteBuffer direct = ByteBuffer.allocateDirect(5);
+        direct.put("world".getBytes(StandardCharsets.UTF_8)).flip();
+        BytesRef directRef = OptimizedParquetColumnIterator.bytesRefFromPageIndex(direct);
+        assertEquals("world", directRef.utf8ToString());
+        assertEquals(0, direct.position());
+        assertEquals(5, direct.limit());
+    }
+
+    private static ByteBuffer utf8Buf(String s) {
+        return ByteBuffer.wrap(s.getBytes(StandardCharsets.UTF_8));
+    }
+
     public void testNoBoundKeepsAllStringRows() throws Exception {
         byte[] data = writeStringParquet(REQUIRED_STRING_SCHEMA, 1L, 2 * 1024 * 1024, 500, OptimizedParquetDynamicThresholdTests::key);
         // A channel with nothing offered exposes no bound, so no row group may be skipped.
@@ -487,6 +930,134 @@ public class OptimizedParquetDynamicThresholdTests extends ESTestCase {
         assertTrue("the threshold rail mis-pruned an INT32 sort column:\n  " + String.join("\n  ", broken), broken.isEmpty());
     }
 
+    public void testNumericSharedMinCompetitivePrunesAndPreservesTiesAcrossRowGroups() throws Exception {
+        // 400 rows across many tiny row groups: ids 0..399, with ties at id=9 across row groups
+        byte[] data = writeLongParquet(REQUIRED_LONG_SCHEMA, 1L, 2 * 1024 * 1024, 400, i -> (long) (i / 10));
+
+        // Multi-key [id ASC, name DESC] with bound id=9: row groups with min>9 are skipped,
+        // while ALL rows with id==9 (the tie boundary) survive!
+        SharedMinCompetitive.KeyConfig key0 = new SharedMinCompetitive.KeyConfig(
+            ElementType.LONG,
+            TopNEncoder.DEFAULT_SORTABLE,
+            true,
+            false
+        );
+        SharedMinCompetitive.KeyConfig key1 = new SharedMinCompetitive.KeyConfig(ElementType.BYTES_REF, TopNEncoder.UTF8, false, false);
+        SharedMinCompetitive channel = new SharedMinCompetitive.Supplier(blockFactory.breaker(), List.of(key0, key1)).get();
+        TopNEncoder defaultSortable = TopNEncoder.DEFAULT_SORTABLE;
+        TopNEncoder utf8 = TopNEncoder.UTF8;
+        try (BreakingBytesRefBuilder buf = new BreakingBytesRefBuilder(blockFactory.breaker(), "mk")) {
+            buf.append((byte) 0x01); // nullsLast -> nonNul = SMALL_NULL (0x01)
+            defaultSortable.toSortable(true).encodeLong(9L, buf);
+            buf.append((byte) 0x01);
+            utf8.toSortable(false).encodeBytesRef(new BytesRef("tie"), buf);
+            channel.offer(buf.bytesRefView());
+        }
+        List<Long> rows = readIdsWithThreshold(data, new DynamicThreshold("id", ElementType.LONG, true, false, channel));
+        assertThat(rows.size(), lessThan(400));
+        assertThat(rows.stream().filter(v -> v == 9L).count(), equalTo(10L));
+        assertFalse(rows.contains(35L));
+    }
+
+    public void testNumericSharedMinCompetitiveSupportsIntDoubleBoolean() throws Exception {
+        TopNEncoder defaultSortable = TopNEncoder.DEFAULT_SORTABLE;
+        // INT via SharedMinCompetitive (ASC, bound=9)
+        byte[] intData = writeIntParquet(INT32_SCHEMA, 1L, 2 * 1024 * 1024, 300, i -> i);
+        SharedMinCompetitive.KeyConfig intKey = new SharedMinCompetitive.KeyConfig(
+            ElementType.INT,
+            TopNEncoder.DEFAULT_SORTABLE,
+            true,
+            false
+        );
+        SharedMinCompetitive intChannel = new SharedMinCompetitive.Supplier(blockFactory.breaker(), List.of(intKey)).get();
+        try (BreakingBytesRefBuilder buf = new BreakingBytesRefBuilder(blockFactory.breaker(), "int")) {
+            buf.append((byte) 0x01);
+            defaultSortable.toSortable(true).encodeInt(9, buf);
+            intChannel.offer(buf.bytesRefView());
+        }
+        List<Integer> intRows = readDeclaredIntegerIdsWithThreshold(
+            intData,
+            new DynamicThreshold("id", ElementType.INT, true, false, intChannel)
+        );
+        assertThat(intRows.size(), lessThan(300));
+        assertTrue(intRows.contains(0));
+        assertTrue(intRows.contains(9));
+        assertFalse(intRows.contains(250));
+
+        // DOUBLE via SharedMinCompetitive (DESC, bound=290.0)
+        MessageType doubleSchema = Types.buildMessage().required(PrimitiveType.PrimitiveTypeName.DOUBLE).named("id").named("t");
+        byte[] doubleData = writeParquet(doubleSchema, 1L, 2 * 1024 * 1024, 300, (g, i) -> g.add("id", (double) i));
+        SharedMinCompetitive.KeyConfig doubleKey = new SharedMinCompetitive.KeyConfig(
+            ElementType.DOUBLE,
+            TopNEncoder.DEFAULT_SORTABLE,
+            false,
+            false
+        );
+        SharedMinCompetitive doubleChannel = new SharedMinCompetitive.Supplier(blockFactory.breaker(), List.of(doubleKey)).get();
+        try (BreakingBytesRefBuilder buf = new BreakingBytesRefBuilder(blockFactory.breaker(), "dbl")) {
+            buf.append((byte) 0x01);
+            defaultSortable.toSortable(false).encodeDouble(290.0d, buf);
+            doubleChannel.offer(buf.bytesRefView());
+        }
+        List<Double> doubleRows = new ArrayList<>();
+        try (
+            DynamicThreshold t = new DynamicThreshold("id", ElementType.DOUBLE, false, false, doubleChannel);
+            CloseableIterator<Page> it = reader(t).read(storageObject(doubleData), FormatReadContext.of(List.of("id"), 128))
+        ) {
+            while (it.hasNext()) {
+                Page p = it.next();
+                try {
+                    DoubleBlock blk = p.getBlock(0);
+                    for (int i = 0; i < blk.getPositionCount(); i++) {
+                        doubleRows.add(blk.getDouble(blk.getFirstValueIndex(i)));
+                    }
+                } finally {
+                    p.releaseBlocks();
+                }
+            }
+        }
+        assertThat(doubleRows.size(), lessThan(300));
+        assertTrue(doubleRows.contains(299.0d));
+        assertTrue(doubleRows.contains(290.0d));
+        assertFalse(doubleRows.contains(0.0d));
+
+        // BOOLEAN via SharedMinCompetitive (ASC, bound=false -> skips all-true row groups)
+        MessageType boolSchema = Types.buildMessage().required(PrimitiveType.PrimitiveTypeName.BOOLEAN).named("id").named("t");
+        byte[] boolData = writeParquet(boolSchema, 1L, 2 * 1024 * 1024, 200, (g, i) -> g.add("id", i >= 100));
+        SharedMinCompetitive.KeyConfig boolKey = new SharedMinCompetitive.KeyConfig(
+            ElementType.BOOLEAN,
+            TopNEncoder.DEFAULT_SORTABLE,
+            true,
+            false
+        );
+        SharedMinCompetitive boolChannel = new SharedMinCompetitive.Supplier(blockFactory.breaker(), List.of(boolKey)).get();
+        try (BreakingBytesRefBuilder buf = new BreakingBytesRefBuilder(blockFactory.breaker(), "bool")) {
+            buf.append((byte) 0x01);
+            defaultSortable.toSortable(true).encodeBoolean(false, buf);
+            boolChannel.offer(buf.bytesRefView());
+        }
+        List<Boolean> boolRows = new ArrayList<>();
+        try (
+            DynamicThreshold t = new DynamicThreshold("id", ElementType.BOOLEAN, true, false, boolChannel);
+            CloseableIterator<Page> it = reader(t).read(storageObject(boolData), FormatReadContext.of(List.of("id"), 128))
+        ) {
+            while (it.hasNext()) {
+                Page p = it.next();
+                try {
+                    BooleanBlock blk = p.getBlock(0);
+                    for (int i = 0; i < blk.getPositionCount(); i++) {
+                        boolRows.add(blk.getBoolean(blk.getFirstValueIndex(i)));
+                    }
+                } finally {
+                    p.releaseBlocks();
+                }
+            }
+        }
+        assertThat(boolRows.size(), lessThan(200));
+        assertTrue(boolRows.contains(false));
+        assertFalse(boolRows.contains(true));
+    }
+
     /** An INT64 carrying a timestamp annotation, so the decode's unit differs from the file's raw values. */
     private static MessageType annotatedLong(LogicalTypeAnnotation.TimeUnit unit) {
         return Types.buildMessage()
@@ -509,6 +1080,10 @@ public class OptimizedParquetDynamicThresholdTests extends ESTestCase {
      * followed by the directional UTF-8 key.
      */
     private DynamicThreshold bytesRefThreshold(String boundValue, boolean ascending, boolean nullsFirst) {
+        return bytesRefThreshold("name", boundValue, ascending, nullsFirst);
+    }
+
+    private DynamicThreshold bytesRefThreshold(String columnName, String boundValue, boolean ascending, boolean nullsFirst) {
         SharedMinCompetitive.KeyConfig keyConfig = new SharedMinCompetitive.KeyConfig(
             ElementType.BYTES_REF,
             TopNEncoder.UTF8,
@@ -526,13 +1101,17 @@ public class OptimizedParquetDynamicThresholdTests extends ESTestCase {
             encoder.toSortable(ascending).encodeBytesRef(new BytesRef(boundValue), builder);
             channel.offer(builder.bytesRefView());
         }
-        return new DynamicThreshold("name", ascending, nullsFirst, channel);
+        return new DynamicThreshold(columnName, ascending, nullsFirst, channel);
     }
 
     private List<String> readNamesWithThreshold(byte[] data, DynamicThreshold threshold) throws IOException {
+        return readColumnWithThreshold(data, "name", threshold);
+    }
+
+    private List<String> readColumnWithThreshold(byte[] data, String columnName, DynamicThreshold threshold) throws IOException {
         try (
             threshold;
-            CloseableIterator<Page> iterator = reader(threshold).read(storageObject(data), FormatReadContext.of(List.of("name"), 128))
+            CloseableIterator<Page> iterator = reader(threshold).read(storageObject(data), FormatReadContext.of(List.of(columnName), 128))
         ) {
             List<String> values = new ArrayList<>();
             BytesRef scratch = new BytesRef();
@@ -584,7 +1163,7 @@ public class OptimizedParquetDynamicThresholdTests extends ESTestCase {
     }
 
     private List<Long> readDeclaredUnsignedLongIdsWithThreshold(byte[] data, DynamicThreshold threshold) throws IOException {
-        List<Attribute> readSchema = List.of(new ReferenceAttribute(Source.EMPTY, "id", DataType.UNSIGNED_LONG));
+        List<DatasetField> readSchema = List.of(datasetColumn("id", DataType.UNSIGNED_LONG, false));
         FormatReadContext context = FormatReadContext.builder()
             .projectedColumns(List.of("id"))
             .batchSize(128)
@@ -648,18 +1227,30 @@ public class OptimizedParquetDynamicThresholdTests extends ESTestCase {
 
     private byte[] writeStringParquet(MessageType schema, long rowGroupSize, int pageSize, int rows, StringForPosition valueForPosition)
         throws IOException {
+        return writeStringParquet(schema, rowGroupSize, pageSize, -1, rows, valueForPosition);
+    }
+
+    private byte[] writeStringParquet(
+        MessageType schema,
+        long rowGroupSize,
+        int pageSize,
+        int pageRowCountLimit,
+        int rows,
+        StringForPosition valueForPosition
+    ) throws IOException {
         ByteArrayOutputStream outputStream = new ByteArrayOutputStream();
         SimpleGroupFactory factory = new SimpleGroupFactory(schema);
-        try (
-            ParquetWriter<Group> writer = ExampleParquetWriter.builder(output(outputStream))
-                .withConf(new PlainParquetConfiguration())
-                .withCodecFactory(new PlainCompressionCodecFactory())
-                .withType(schema)
-                .withRowGroupSize(rowGroupSize)
-                .withPageSize(pageSize)
-                .withCompressionCodec(CompressionCodecName.UNCOMPRESSED)
-                .build()
-        ) {
+        ExampleParquetWriter.Builder builder = ExampleParquetWriter.builder(output(outputStream))
+            .withConf(new PlainParquetConfiguration())
+            .withCodecFactory(new PlainCompressionCodecFactory())
+            .withType(schema)
+            .withRowGroupSize(rowGroupSize)
+            .withPageSize(pageSize)
+            .withCompressionCodec(CompressionCodecName.UNCOMPRESSED);
+        if (pageRowCountLimit > 0) {
+            builder.withPageRowCountLimit(pageRowCountLimit);
+        }
+        try (ParquetWriter<Group> writer = builder.build()) {
             for (int i = 0; i < rows; i++) {
                 Group group = factory.newGroup();
                 String value = valueForPosition.value(i);
@@ -820,7 +1411,7 @@ public class OptimizedParquetDynamicThresholdTests extends ESTestCase {
 
     private List<Integer> readDeclaredIntegerIdsWithThreshold(byte[] data, DynamicThreshold threshold, ErrorPolicy errorPolicy)
         throws IOException {
-        List<Attribute> readSchema = List.of(new ReferenceAttribute(Source.EMPTY, "id", DataType.INTEGER));
+        List<DatasetField> readSchema = List.of(datasetColumn("id", DataType.INTEGER, false));
         FormatReadContext context = FormatReadContext.builder()
             .projectedColumns(List.of("id"))
             .batchSize(128)

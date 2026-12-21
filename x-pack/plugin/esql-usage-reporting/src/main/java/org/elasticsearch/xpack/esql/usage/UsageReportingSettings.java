@@ -42,7 +42,8 @@ public record UsageReportingSettings(
     String clusterId,
     String provider,
     String region,
-    boolean clientCertificateConfigured
+    boolean clientCertificateConfigured,
+    boolean sslSettingsPresent
 ) {
 
     public static final String PREFIX = "xpack.esql.usage_reporting.";
@@ -63,8 +64,8 @@ public record UsageReportingSettings(
 
     /**
      * The reporting interval: the reporter drains at every wall-clock multiple of it, so it must divide an hour exactly. The
-     * {@code period_seconds} of a record is the window that its drain really covers, which is this interval only when every cycle runs
-     * on time: the first, a delayed and the final drain cover a shorter or longer window.
+     * {@code period_seconds} of every record is this interval, as on Serverless; the first, a delayed and the final drain cover a
+     * shorter or longer window, which the record keeps in its metadata ({@code period_start}, {@code window_seconds}).
      */
     public static final Setting<TimeValue> PERIOD = Setting.timeSetting(
         PREFIX + "period",
@@ -125,7 +126,8 @@ public record UsageReportingSettings(
             CLUSTER_ID.get(settings),
             PROVIDER.get(settings),
             REGION.get(settings),
-            hasClientCertificate(settings)
+            hasClientCertificate(settings),
+            hasAnySslSetting(settings)
         );
     }
 
@@ -154,6 +156,15 @@ public record UsageReportingSettings(
         addIfBlank(problems, PROVIDER, provider);
         addIfBlank(problems, REGION, region);
         return problems;
+    }
+
+    /**
+     * Whether any {@code ssl.*} key of this plugin has a non-empty plain value (secure settings are not seen, since they read as
+     * empty), a lone {@code verification_mode} included: it is not a certificate, so it does not make the configuration complete, but
+     * nobody sets it on a node that has nothing to do with the Usage API.
+     */
+    private static boolean hasAnySslSetting(Settings settings) {
+        return settings.getByPrefix(SSL_PREFIX + ".").keySet().stream().anyMatch(key -> isSet(settings, SSL_PREFIX + "." + key));
     }
 
     /** A client certificate comes either as a certificate and a key, or from a keystore. */

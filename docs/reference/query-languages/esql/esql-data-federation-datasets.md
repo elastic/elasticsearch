@@ -29,8 +29,21 @@ To define a dataset, work through the following decisions:
 
 After defining what the dataset reads and how to interpret it, [create and manage the dataset](esql-data-federation-manage-datasets.md) in {{kib}} or with the `/_query/dataset` API.
 
+## Find datasets and their columns
+
+To find datasets, use the [list all datasets](esql-data-federation-manage-datasets-api.md#list-all-datasets) API.
+
+{applies_to}`stack: ga 9.7+` {applies_to}`serverless: ga` To see a dataset's columns and their types, run [`DESCRIBE`](commands/describe.md) on it:
+
+```esql
+FROM my_dataset
+| DESCRIBE
+```
+
+{applies_to}`stack: preview =9.6, experimental =9.5` To see a dataset's columns and their types, query it with a [`LIMIT`](commands/limit.md) of `0`, as shown in [check field mappings](esql-data-federation-quickstart.md#check-field-mappings).
+
 ## Query a dataset
 
-Reference the dataset by name in the {{esql}} `FROM` command. To learn how queries discover files and reduce the amount of external data read, refer to [Query data with {{esql}} Data Federation](esql-data-federation-querying.md).
+Reference the dataset by name in the {{esql}} [`FROM`](commands/from.md) command. To learn how queries discover files and reduce the amount of external data read, refer to [Query data with {{esql}} Data Federation](esql-data-federation-querying.md).
 
 For Amazon VPC Flow Logs, CloudTrail, and Application Load Balancer logs, refer to [](esql-data-federation-aws-logs.md).

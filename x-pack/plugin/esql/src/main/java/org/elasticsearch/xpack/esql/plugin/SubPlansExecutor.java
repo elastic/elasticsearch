@@ -394,16 +394,15 @@ final class SubPlansExecutor {
                         null,
                         null,
                         fetchOperators,
+                        // not the execution info itself: this compute must not report to it
                         null,
-                        new QueryLoad()
-                    )
-                        // not the execution info itself: this compute must not report to it. The plan of a merge reads only
-                        // exchanges, so it cannot show that the query is external
-                        .withCpuCap(
-                            execInfo.externalSource() && execInfo.cpuCapNanos() > 0
-                                ? new CpuCap(execInfo.cpuCapNanos(), execInfo::cpuBaselineNanos)
-                                : null
-                        ),
+                        new QueryLoad(),
+                        // the plan of a merge reads only exchanges, so it cannot show that the query is external
+                        execInfo.externalSource() && execInfo.cpuCapNanos() > 0
+                            ? new CpuCap(execInfo.cpuCapNanos(), execInfo::cpuBaselineNanos)
+                            : null,
+                        null
+                    ),
                     plan,
                     computeService.plannerSettings().get(),
                     LocalPhysicalOptimization.ENABLED,

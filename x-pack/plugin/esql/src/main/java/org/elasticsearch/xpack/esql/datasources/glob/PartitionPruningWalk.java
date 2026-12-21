@@ -2147,8 +2147,10 @@ final class PartitionPruningWalk {
             }
             boolean templateFrontier = templateLayout != null;
             // Measure the first shaped dir so junk dirs like _temporary in slot 0 cannot understate k
-            // and trigger flattening; for sequential LIMIT (allowSecondProbe == false), only reuse the
-            // probe page when that dir is slot 0.
+            // and trigger flattening. For sequential LIMIT (allowSecondProbe == false), we deliberately
+            // discard that probe page when measure != 0 rather than holding its memory across earlier
+            // slots; this trades one bounded extra listObjectsPage request for that dir (only when
+            // slot 0 is non-shaped) to preserve probe accuracy without changing slot-0 memory lifetime.
             int measure = templateFrontier ? 0 : indexOfFirstShapedDir(dirs);
             rethrowIfCancelled(cancelled);
             Releasable firstRes = null;
@@ -2166,7 +2168,10 @@ final class PartitionPruningWalk {
                 long k = firstPage.nextToken() != null ? Math.max(firstPage.entries().size(), LIST_PAGE_SIZE) : firstPage.entries().size();
                 int second = -1;
                 StorageProvider.ListingPage secondPage = null;
-                boolean floorPrefix = allowSecondProbe;
+                // Keep the MIN_FINISH_SAMPLE floor unless a second probe explicitly shows the next dir is
+                // also sparse; non-reducing LIMIT skips that probe, so flooring avoids flattening a wide
+                // prefix off a single tiny first survivor.
+                boolean floorPrefix = true;
                 if (allowSecondProbe
                     && shouldProbeSecondDir(dirs.size(), k, estimatedPrefixWidth, finishMode, firstPage.nextToken() == null)) {
                     floorPrefix = false;
@@ -2188,6 +2193,8 @@ final class PartitionPruningWalk {
                     return GlobExpander.WalkSurvivors.flatten();
                 }
                 publish(WalkDiagnostics.StopReason.FINISHED);
+                // When allowSecondProbe == false and measure != 0, release the non-slot-0 probe page
+                // immediately instead of retaining it until the coordinator reaches that slot.
                 boolean reuseFirstPage = allowSecondProbe || measure == 0;
                 GlobExpander.WalkSurvivors result = new GlobExpander.WalkSurvivors(
                     List.copyOf(dirs),

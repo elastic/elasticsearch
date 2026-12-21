@@ -1848,6 +1848,53 @@ public class PartitionPruningWalkTests extends ESTestCase {
         );
     }
 
+    public void testDiscoverSurvivorsLimitFloorsSparseFirstSurvivorInsteadOfFlattening() throws IOException {
+        // 100 dirs (97 pruned + 3 surviving), each with 1 file (k=1 < MIN_FINISH_SAMPLE=12):
+        // - unfloored: remaining=2, flat=ceil(100*1/1000)=1 -> gap=+1 (would flatten)
+        // - floored: remaining=2, flat=ceil(100*12/1000)=2 -> gap=0 (stays paged)
+        // Non-reducing LIMIT (allowSecondProbe == false) skips the second probe and must keep
+        // floorPrefix = true so a tiny first survivor cannot flatten the wide prefix.
+        List<StorageEntry> tree = new ArrayList<>(100);
+        for (int i = 0; i < 100; i++) {
+            tree.add(ListingWalkHarness.entry("s3://bucket/data/year=" + i + "/f-0.parquet"));
+        }
+        ListingWalkHarness harness = new ListingWalkHarness(tree);
+        List<PartitionFilterHint> hints = List.of(new PartitionFilterHint("year", Operator.GREATER_THAN_OR_EQUAL, List.of(97L), false));
+        GlobExpander.WalkSurvivors limitSurvivors = PartitionPruningWalk.discoverSurvivors(
+            harness,
+            StoragePath.of("s3://bucket/data/"),
+            new GlobMatcher("year=*/*.parquet"),
+            ExclusionConfig.fromConfig(null).compile(),
+            hints,
+            Integer.MAX_VALUE,
+            "year=*/*.parquet",
+            null,
+            null,
+            Integer.MAX_VALUE,
+            PartitionPruningWalk.DEFAULT_MAX_DIRECTORY_LISTINGS,
+            () -> false,
+            null,
+            Map.of("year", DataType.LONG),
+            Integer.MAX_VALUE,
+            null,
+            PlanningMemory.NONE,
+            false
+        );
+        try {
+            assertNotNull(limitSurvivors);
+            assertFalse(
+                "LIMIT scan must keep floorPrefix=true rather than flatten on sparse first survivor",
+                limitSurvivors.flattenFallback()
+            );
+            assertEquals(3, limitSurvivors.survivingDirs().size());
+            assertEquals("second probe must not run under non-reducing LIMIT", -1, limitSurvivors.secondProbedDirIndex());
+        } finally {
+            if (limitSurvivors != null) {
+                limitSurvivors.close();
+            }
+        }
+    }
+
     private static PartitionPruningWalk.WalkResult tryWalk(
         ListingWalkHarness provider,
         List<PartitionFilterHint> hints,

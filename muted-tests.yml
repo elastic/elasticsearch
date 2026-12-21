@@ -620,3 +620,8 @@ tests:
   - :x-pack:plugin:esql:internalClusterTest
   method: test {csv-spec:exemplars.metricNotNullCheckOnOtherMetricSelectsNothing}
   issue: https://github.com/elastic/elasticsearch/issues/171267
+- class: org.elasticsearch.xpack.esql.CsvFillNullIT
+  tasks:
+  - :x-pack:plugin:esql:internalClusterTest
+  method: test {csv-spec:exemplars.metricsWithoutExemplarDataStreamWildcard}
+  issue: https://github.com/elastic/elasticsearch/issues/171272

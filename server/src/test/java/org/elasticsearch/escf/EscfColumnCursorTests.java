@@ -12,11 +12,14 @@ package org.elasticsearch.escf;
 import org.apache.lucene.util.BytesRef;
 import org.apache.lucene.util.FixedBitSet;
 import org.elasticsearch.common.bytes.BytesArray;
+import org.elasticsearch.common.bytes.BytesReference;
+import org.elasticsearch.common.bytes.CompositeBytesReference;
 import org.elasticsearch.common.recycler.Recycler;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.MockPageCacheRecycler;
 import org.elasticsearch.sourcebatch.ArrayReader;
 import org.elasticsearch.sourcebatch.KeyValueReader;
+import org.elasticsearch.sourcebatch.SourceBatchEncodeHelper;
 import org.elasticsearch.sourcebatch.SourceValueType;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.transport.BytesRefRecycler;
@@ -427,8 +430,9 @@ public class EscfColumnCursorTests extends ESTestCase {
     }
 
     /**
-     * The columns of {@code batch}, the element columns of its arrays, a random window of each, and a BINARY column, which JSON
-     * documents do not make.
+     * The columns of {@code batch}, the element columns of its arrays, a random window of each, columns built row by row, and a
+     * copy of each whose payload is cut into pages of a few bytes, so values span pages, along with a random window of that copy,
+     * which starts in the middle of its payload's pages.
      */
     private static List<EscfColumn> columnsToCheck(EscfBatch batch) {
         final List<EscfColumn> columns = new ArrayList<>();
@@ -442,7 +446,48 @@ public class EscfColumnCursorTests extends ESTestCase {
             columns.add((EscfColumn) column.slice(from, between(0, column.docCount() - from)));
         }
         columns.addAll(builtColumns());
+        final int count = columns.size();
+        for (int i = 0; i < count; i++) {
+            final EscfColumn inSmallPages = EscfColumn.from(inSmallPages(columns.get(i).columnData()));
+            columns.add(inSmallPages);
+            final int from = between(0, inSmallPages.docCount());
+            columns.add((EscfColumn) inSmallPages.slice(from, between(0, inSmallPages.docCount() - from)));
+        }
         return columns;
+    }
+
+    /**
+     * {@code data} with every payload, its children's included, cut into pages of a few bytes: 1 to 7, so values span pages, but
+     * whole values for LONG and DOUBLE columns, which require pages of whole values for their {@code longCursor()}.
+     */
+    private static EscfColumnData inSmallPages(EscfColumnData data) {
+        return data == null
+            ? null
+            : new EscfColumnData(
+                data.kind(),
+                data.docCount(),
+                data.validity(),
+                data.values(),
+                data.typeVector(),
+                data.offsets(),
+                data.data() == null ? null : inSmallPages(data.data(), switch (data.kind()) {
+                    case EscfColumnKind.LONG, EscfColumnKind.DOUBLE -> Long.BYTES;
+                    case EscfColumnKind.FLOAT, EscfColumnKind.STRING, EscfColumnKind.BINARY, EscfColumnKind.UNION -> 1;
+                    default -> throw new AssertionError("no payload in " + EscfColumnKind.name(data.kind()) + " columns");
+                }),
+                inSmallPages(data.child()),
+                inSmallPages(data.lexicalForms())
+            );
+    }
+
+    private static BytesReference inSmallPages(BytesReference bytes, int valueLength) {
+        final List<BytesReference> pages = new ArrayList<>();
+        for (int from = 0; from < bytes.length();) {
+            final int length = Math.min(valueLength == 1 ? between(1, 7) : valueLength * between(1, 3), bytes.length() - from);
+            pages.add(new BytesArray(BytesRef.deepCopyOf(bytes.slice(from, length).toBytesRef())));
+            from += length;
+        }
+        return CompositeBytesReference.of(pages.toArray(new BytesReference[0]));
     }
 
     /**
@@ -460,6 +505,7 @@ public class EscfColumnCursorTests extends ESTestCase {
             columns.add(build(sparse, b -> b.addString(utf8(randomAlphaOfLengthBetween(0, 5)))));
             columns.add(build(sparse, b -> b.addBinary(new BytesRef(randomByteArrayOfLength(between(0, 8))))));
             columns.add(build(sparse, b -> b.addLongArray(new long[] { randomLong(), randomLong() }, between(0, 2))));
+            columns.add(build(sparse, EscfColumnCursorTests::addFloatArray));
             columns.add(floatColumn(sparse));
             columns.add(unionColumn(sparse));
         }
@@ -480,6 +526,23 @@ public class EscfColumnCursorTests extends ESTestCase {
         final EscfColumn column = EscfColumn.from(b.finish(BUILT_ROWS));
         assertEquals(EscfColumnKind.name(column.kind()), sparse, column.validity != null);
         return column;
+    }
+
+    /** Adds an array of up to three random floats, which the builder keeps in a FLOAT child. */
+    private static void addFloatArray(EscfColumnBuilder b) {
+        final int length = between(0, 3);
+        if (length == 0) {
+            b.addFloatArray(SourceValueType.UNION_ARRAY, new byte[0]); // an empty array, as the encoder packs it
+            return;
+        }
+        final long[] bits = new long[length];
+        for (int i = 0; i < length; i++) {
+            bits[i] = Float.floatToRawIntBits(randomFloat() * 2 - 1);
+        }
+        b.addFloatArray(
+            SourceValueType.FIXED_ARRAY,
+            SourceBatchEncodeHelper.packFixedArray(SourceValueType.FLOAT, bits, new Object[length], length)
+        );
     }
 
     /** A FLOAT column, which the column builder only makes as the child of an array, where it is always dense. */
@@ -779,9 +842,17 @@ public class EscfColumnCursorTests extends ESTestCase {
                 .append(' ')
                 .append(attempt(r::stringValue));
             case SourceValueType.FIXED_ARRAY, SourceValueType.UNION_ARRAY -> {
-                final int count = describe(r.arrayValue(), out);
-                out.append(" floats=")
-                    .append(Arrays.toString(r.numericArrayAsFloats(count)))
+                final StringBuilder elements = new StringBuilder();
+                final int count = describe(r.arrayValue(), elements);
+                final String floats = Arrays.toString(r.numericArrayAsFloats(count));
+                // the row reads the same again after its elements were read, one by one and in bulk
+                final StringBuilder again = new StringBuilder();
+                describe(r.arrayValue(), again);
+                assertEquals(elements.toString(), again.toString());
+                assertEquals(floats, Arrays.toString(r.numericArrayAsFloats(count)));
+                out.append(elements)
+                    .append(" floats=")
+                    .append(floats)
                     .append(' ')
                     .append(Arrays.toString(r.numericArrayAsFloats(count + 1)));
             }

@@ -1,0 +1,774 @@
+@timestamp:date,level:keyword,msg:keyword,service:keyword
+2026-01-01T00:46:58.000Z,INFO,OAuth token refresh,auth-api
+2026-01-01T00:48:23.000Z,ERROR,Login failed,auth-api
+2026-01-01T09:43:23.000Z,WARN,Session token expired,auth-api
+2026-01-01T12:37:40.000Z,ERROR,Login failed,auth-api
+2026-01-01T15:06:11.000Z,INFO,User login succeeded,auth-api
+2026-01-01T21:34:50.000Z,INFO,Logout,auth-api
+2026-01-02T16:09:17.000Z,INFO,Logout,auth-api
+2026-01-02T21:46:42.000Z,INFO,User login succeeded,auth-api
+2026-01-03T00:40:05.000Z,WARN,Session token expired,auth-api
+2026-01-03T01:36:31.000Z,INFO,Logout,auth-api
+2026-01-03T02:40:59.000Z,INFO,Logout,auth-api
+2026-01-03T03:16:59.000Z,INFO,Logout,auth-api
+2026-01-03T03:44:01.000Z,WARN,Session token expired,auth-api
+2026-01-03T04:23:01.000Z,INFO,OAuth token refresh,auth-api
+2026-01-03T05:23:16.000Z,INFO,User login succeeded,auth-api
+2026-01-03T08:04:43.000Z,INFO,Logout,auth-api
+2026-01-03T10:01:26.000Z,INFO,OAuth token refresh,auth-api
+2026-01-03T13:33:57.000Z,WARN,Session token expired,auth-api
+2026-01-03T14:32:18.000Z,INFO,User login succeeded,auth-api
+2026-01-03T15:43:01.000Z,INFO,OAuth token refresh,auth-api
+2026-01-03T17:49:44.000Z,INFO,OAuth token refresh,auth-api
+2026-01-03T22:36:12.000Z,INFO,Logout,auth-api
+2026-01-04T00:17:33.000Z,INFO,User login succeeded,auth-api
+2026-01-04T02:23:16.000Z,INFO,User login succeeded,auth-api
+2026-01-04T04:33:00.000Z,INFO,Logout,auth-api
+2026-01-04T09:16:21.000Z,INFO,User login succeeded,auth-api
+2026-01-04T12:01:49.000Z,INFO,Logout,auth-api
+2026-01-04T16:08:20.000Z,INFO,OAuth token refresh,auth-api
+2026-01-05T02:52:18.000Z,WARN,Session token expired,auth-api
+2026-01-05T06:56:53.000Z,INFO,OAuth token refresh,auth-api
+2026-01-05T08:31:54.000Z,WARN,Session token expired,auth-api
+2026-01-05T08:52:57.000Z,INFO,User login succeeded,auth-api
+2026-01-05T09:01:52.000Z,INFO,Logout,auth-api
+2026-01-05T09:04:28.000Z,INFO,Logout,auth-api
+2026-01-05T10:48:19.000Z,INFO,Logout,auth-api
+2026-01-05T11:34:08.000Z,INFO,OAuth token refresh,auth-api
+2026-01-05T11:46:00.000Z,INFO,User login succeeded,auth-api
+2026-01-05T12:02:25.000Z,ERROR,Login failed,auth-api
+2026-01-05T12:31:32.000Z,INFO,User login succeeded,auth-api
+2026-01-05T12:38:00.000Z,WARN,Session token expired,auth-api
+2026-01-06T04:14:03.000Z,INFO,OAuth token refresh,auth-api
+2026-01-06T04:41:07.000Z,INFO,Logout,auth-api
+2026-01-06T04:54:08.000Z,ERROR,Login failed,auth-api
+2026-01-06T05:25:36.000Z,INFO,Logout,auth-api
+2026-01-06T05:46:04.000Z,INFO,OAuth token refresh,auth-api
+2026-01-06T08:00:51.000Z,INFO,OAuth token refresh,auth-api
+2026-01-06T08:30:22.000Z,INFO,Logout,auth-api
+2026-01-06T08:35:12.000Z,INFO,Logout,auth-api
+2026-01-06T10:11:02.000Z,INFO,User login succeeded,auth-api
+2026-01-06T15:05:31.000Z,INFO,Logout,auth-api
+2026-01-06T15:28:28.000Z,INFO,OAuth token refresh,auth-api
+2026-01-06T17:07:32.000Z,INFO,OAuth token refresh,auth-api
+2026-01-06T22:07:33.000Z,ERROR,Login failed,auth-api
+2026-01-07T00:07:44.000Z,INFO,User login succeeded,auth-api
+2026-01-07T03:08:19.000Z,INFO,User login succeeded,auth-api
+2026-01-07T07:36:16.000Z,INFO,OAuth token refresh,auth-api
+2026-01-07T10:56:53.000Z,INFO,Logout,auth-api
+2026-01-07T11:11:02.000Z,INFO,OAuth token refresh,auth-api
+2026-01-07T14:13:26.000Z,INFO,OAuth token refresh,auth-api
+2026-01-07T14:56:05.000Z,INFO,OAuth token refresh,auth-api
+2026-01-07T15:13:29.000Z,INFO,User login succeeded,auth-api
+2026-01-07T17:18:40.000Z,INFO,Logout,auth-api
+2026-01-07T19:09:08.000Z,INFO,OAuth token refresh,auth-api
+2026-01-08T04:20:07.000Z,ERROR,Login failed,auth-api
+2026-01-08T04:51:54.000Z,INFO,Logout,auth-api
+2026-01-08T08:07:25.000Z,INFO,OAuth token refresh,auth-api
+2026-01-08T08:43:58.000Z,ERROR,Login failed,auth-api
+2026-01-08T10:18:23.000Z,INFO,User login succeeded,auth-api
+2026-01-08T11:27:02.000Z,ERROR,Login failed,auth-api
+2026-01-08T16:05:13.000Z,WARN,Session token expired,auth-api
+2026-01-08T16:11:43.000Z,INFO,OAuth token refresh,auth-api
+2026-01-08T16:20:13.000Z,ERROR,Login failed,auth-api
+2026-01-08T16:21:49.000Z,INFO,OAuth token refresh,auth-api
+2026-01-08T17:11:08.000Z,INFO,OAuth token refresh,auth-api
+2026-01-08T19:35:13.000Z,INFO,Logout,auth-api
+2026-01-08T20:55:23.000Z,INFO,OAuth token refresh,auth-api
+2026-01-09T08:30:14.000Z,INFO,User login succeeded,auth-api
+2026-01-09T21:05:56.000Z,INFO,User login succeeded,auth-api
+2026-01-10T00:09:31.000Z,ERROR,Login failed,auth-api
+2026-01-10T02:35:28.000Z,INFO,OAuth token refresh,auth-api
+2026-01-10T02:52:48.000Z,ERROR,Login failed,auth-api
+2026-01-10T10:27:04.000Z,INFO,User login succeeded,auth-api
+2026-01-10T13:00:11.000Z,INFO,OAuth token refresh,auth-api
+2026-01-10T13:07:17.000Z,INFO,OAuth token refresh,auth-api
+2026-01-10T15:23:38.000Z,INFO,User login succeeded,auth-api
+2026-01-10T18:20:52.000Z,INFO,Logout,auth-api
+2026-01-10T20:33:09.000Z,INFO,OAuth token refresh,auth-api
+2026-01-11T03:10:14.000Z,INFO,User login succeeded,auth-api
+2026-01-11T04:01:01.000Z,INFO,OAuth token refresh,auth-api
+2026-01-11T04:05:34.000Z,INFO,Logout,auth-api
+2026-01-11T04:35:47.000Z,INFO,OAuth token refresh,auth-api
+2026-01-11T05:54:05.000Z,INFO,User login succeeded,auth-api
+2026-01-11T07:03:15.000Z,INFO,Logout,auth-api
+2026-01-11T07:35:44.000Z,ERROR,Login failed,auth-api
+2026-01-11T12:24:25.000Z,ERROR,Login failed,auth-api
+2026-01-11T13:08:56.000Z,INFO,User login succeeded,auth-api
+2026-01-11T13:09:33.000Z,INFO,User login succeeded,auth-api
+2026-01-11T16:57:33.000Z,INFO,Logout,auth-api
+2026-01-11T19:37:21.000Z,INFO,OAuth token refresh,auth-api
+2026-01-11T19:44:30.000Z,INFO,Logout,auth-api
+2026-01-11T22:04:09.000Z,INFO,Logout,auth-api
+2026-01-12T01:56:23.000Z,INFO,Logout,auth-api
+2026-01-12T02:09:08.000Z,ERROR,Login failed,auth-api
+2026-01-12T10:00:59.000Z,INFO,Logout,auth-api
+2026-01-12T16:29:45.000Z,INFO,OAuth token refresh,auth-api
+2026-01-12T17:20:42.000Z,INFO,Logout,auth-api
+2026-01-12T17:24:26.000Z,INFO,OAuth token refresh,auth-api
+2026-01-12T18:28:14.000Z,INFO,Logout,auth-api
+2026-01-13T01:32:05.000Z,INFO,OAuth token refresh,auth-api
+2026-01-13T03:19:35.000Z,INFO,Logout,auth-api
+2026-01-13T05:48:02.000Z,INFO,OAuth token refresh,auth-api
+2026-01-13T06:05:24.000Z,INFO,Logout,auth-api
+2026-01-13T06:38:42.000Z,INFO,Logout,auth-api
+2026-01-13T06:49:35.000Z,INFO,Logout,auth-api
+2026-01-13T08:16:46.000Z,INFO,Logout,auth-api
+2026-01-13T15:56:58.000Z,INFO,Logout,auth-api
+2026-01-13T17:21:23.000Z,INFO,User login succeeded,auth-api
+2026-01-14T01:34:28.000Z,INFO,User login succeeded,auth-api
+2026-01-14T04:34:40.000Z,INFO,User login succeeded,auth-api
+2026-01-14T05:59:45.000Z,INFO,User login succeeded,auth-api
+2026-01-14T06:53:37.000Z,INFO,Logout,auth-api
+2026-01-14T07:54:46.000Z,INFO,User login succeeded,auth-api
+2026-01-14T18:55:26.000Z,ERROR,Login failed,auth-api
+2026-01-14T19:51:02.000Z,ERROR,Login failed,auth-api
+2026-01-14T20:57:58.000Z,ERROR,Login failed,auth-api
+2026-01-14T21:16:59.000Z,INFO,User login succeeded,auth-api
+2026-01-14T22:26:58.000Z,INFO,Logout,auth-api
+2026-01-15T00:59:20.000Z,INFO,User login succeeded,auth-api
+2026-01-15T01:21:54.000Z,ERROR,Login failed,auth-api
+2026-01-15T02:14:46.000Z,INFO,User login succeeded,auth-api
+2026-01-15T06:13:44.000Z,INFO,User login succeeded,auth-api
+2026-01-15T08:08:26.000Z,INFO,Logout,auth-api
+2026-01-15T11:09:34.000Z,INFO,Logout,auth-api
+2026-01-15T16:05:50.000Z,INFO,Logout,auth-api
+2026-01-15T16:25:32.000Z,ERROR,Login failed,auth-api
+2026-01-15T17:01:16.000Z,INFO,User login succeeded,auth-api
+2026-01-15T21:27:35.000Z,INFO,User login succeeded,auth-api
+2026-01-15T21:30:20.000Z,INFO,Logout,auth-api
+2026-01-15T22:09:21.000Z,INFO,Logout,auth-api
+2026-01-15T22:32:15.000Z,INFO,User login succeeded,auth-api
+2026-01-15T23:54:12.000Z,ERROR,Login failed,auth-api
+2026-01-16T06:35:55.000Z,INFO,Logout,auth-api
+2026-01-16T12:48:31.000Z,WARN,Session token expired,auth-api
+2026-01-17T02:16:50.000Z,INFO,Logout,auth-api
+2026-01-17T15:16:51.000Z,INFO,User login succeeded,auth-api
+2026-01-18T01:56:40.000Z,INFO,User login succeeded,auth-api
+2026-01-18T06:28:53.000Z,WARN,Session token expired,auth-api
+2026-01-19T05:50:41.000Z,INFO,Logout,auth-api
+2026-01-19T11:10:32.000Z,INFO,Logout,auth-api
+2026-01-19T19:14:38.000Z,INFO,User login succeeded,auth-api
+2026-01-19T23:31:51.000Z,INFO,Logout,auth-api
+2026-01-20T00:16:32.000Z,INFO,User login succeeded,auth-api
+2026-01-20T02:18:29.000Z,INFO,Logout,auth-api
+2026-01-20T06:22:04.000Z,INFO,OAuth token refresh,auth-api
+2026-01-20T06:28:03.000Z,INFO,Logout,auth-api
+2026-01-20T07:51:32.000Z,INFO,User login succeeded,auth-api
+2026-01-20T11:57:45.000Z,WARN,Session token expired,auth-api
+2026-01-20T19:26:13.000Z,ERROR,Login failed,auth-api
+2026-01-20T20:20:29.000Z,INFO,OAuth token refresh,auth-api
+2026-01-20T20:24:24.000Z,ERROR,Login failed,auth-api
+2026-01-21T00:47:56.000Z,ERROR,Login failed,auth-api
+2026-01-21T01:57:00.000Z,INFO,OAuth token refresh,auth-api
+2026-01-21T06:17:41.000Z,INFO,User login succeeded,auth-api
+2026-01-21T09:55:05.000Z,INFO,OAuth token refresh,auth-api
+2026-01-21T11:01:26.000Z,INFO,Logout,auth-api
+2026-01-21T14:14:57.000Z,INFO,Logout,auth-api
+2026-01-21T23:15:11.000Z,INFO,Logout,auth-api
+2026-01-22T03:41:14.000Z,ERROR,Login failed,auth-api
+2026-01-22T04:49:31.000Z,WARN,Session token expired,auth-api
+2026-01-22T06:26:37.000Z,INFO,Logout,auth-api
+2026-01-22T07:12:55.000Z,WARN,Session token expired,auth-api
+2026-01-22T16:17:22.000Z,WARN,Session token expired,auth-api
+2026-01-23T01:24:26.000Z,INFO,User login succeeded,auth-api
+2026-01-23T01:59:01.000Z,INFO,Logout,auth-api
+2026-01-23T03:29:14.000Z,ERROR,Login failed,auth-api
+2026-01-23T04:08:29.000Z,INFO,OAuth token refresh,auth-api
+2026-01-23T06:33:22.000Z,WARN,Session token expired,auth-api
+2026-01-23T07:55:34.000Z,INFO,OAuth token refresh,auth-api
+2026-01-23T08:20:03.000Z,INFO,User login succeeded,auth-api
+2026-01-23T09:49:53.000Z,INFO,OAuth token refresh,auth-api
+2026-01-23T11:58:31.000Z,INFO,Logout,auth-api
+2026-01-23T16:10:09.000Z,INFO,OAuth token refresh,auth-api
+2026-01-23T16:51:34.000Z,INFO,Logout,auth-api
+2026-01-23T22:55:13.000Z,INFO,OAuth token refresh,auth-api
+2026-01-24T02:55:46.000Z,INFO,Logout,auth-api
+2026-01-24T03:58:58.000Z,ERROR,Login failed,auth-api
+2026-01-24T06:12:02.000Z,INFO,User login succeeded,auth-api
+2026-01-24T06:28:29.000Z,INFO,OAuth token refresh,auth-api
+2026-01-24T06:58:08.000Z,INFO,Logout,auth-api
+2026-01-24T09:37:35.000Z,INFO,OAuth token refresh,auth-api
+2026-01-24T13:22:34.000Z,WARN,Session token expired,auth-api
+2026-01-24T15:59:39.000Z,INFO,Logout,auth-api
+2026-01-24T16:20:40.000Z,INFO,User login succeeded,auth-api
+2026-01-24T17:55:49.000Z,ERROR,Login failed,auth-api
+2026-01-24T20:36:31.000Z,INFO,User login succeeded,auth-api
+2026-01-24T21:31:20.000Z,INFO,OAuth token refresh,auth-api
+2026-01-24T22:07:16.000Z,INFO,User login succeeded,auth-api
+2026-01-24T23:00:54.000Z,INFO,OAuth token refresh,auth-api
+2026-01-25T02:12:09.000Z,INFO,User login succeeded,auth-api
+2026-01-25T02:37:27.000Z,INFO,User login succeeded,auth-api
+2026-01-25T08:32:51.000Z,INFO,Logout,auth-api
+2026-01-25T09:34:53.000Z,WARN,Session token expired,auth-api
+2026-01-25T10:30:45.000Z,INFO,OAuth token refresh,auth-api
+2026-01-25T11:57:02.000Z,INFO,OAuth token refresh,auth-api
+2026-01-25T14:27:55.000Z,INFO,OAuth token refresh,auth-api
+2026-01-25T14:35:22.000Z,INFO,User login succeeded,auth-api
+2026-01-25T16:00:31.000Z,INFO,Logout,auth-api
+2026-01-25T20:27:08.000Z,INFO,Logout,auth-api
+2026-01-25T23:29:20.000Z,INFO,User login succeeded,auth-api
+2026-01-26T05:37:27.000Z,INFO,OAuth token refresh,auth-api
+2026-01-26T05:48:27.000Z,INFO,OAuth token refresh,auth-api
+2026-01-26T08:13:21.000Z,INFO,OAuth token refresh,auth-api
+2026-01-26T11:01:05.000Z,INFO,OAuth token refresh,auth-api
+2026-01-26T12:34:40.000Z,INFO,Logout,auth-api
+2026-01-26T15:53:35.000Z,INFO,User login succeeded,auth-api
+2026-01-26T21:07:39.000Z,INFO,Logout,auth-api
+2026-01-26T23:34:21.000Z,INFO,User login succeeded,auth-api
+2026-01-27T00:33:39.000Z,WARN,Session token expired,auth-api
+2026-01-27T06:43:56.000Z,INFO,Logout,auth-api
+2026-01-27T07:32:06.000Z,INFO,User login succeeded,auth-api
+2026-01-27T12:28:50.000Z,INFO,OAuth token refresh,auth-api
+2026-01-27T19:50:08.000Z,ERROR,Login failed,auth-api
+2026-01-27T20:16:06.000Z,INFO,OAuth token refresh,auth-api
+2026-01-27T22:12:13.000Z,INFO,User login succeeded,auth-api
+2026-01-28T04:27:11.000Z,INFO,Logout,auth-api
+2026-01-28T05:52:37.000Z,INFO,OAuth token refresh,auth-api
+2026-01-28T08:22:50.000Z,INFO,OAuth token refresh,auth-api
+2026-01-28T08:22:52.000Z,INFO,OAuth token refresh,auth-api
+2026-01-28T09:37:15.000Z,INFO,Logout,auth-api
+2026-01-28T10:22:00.000Z,INFO,Logout,auth-api
+2026-01-28T12:35:02.000Z,INFO,OAuth token refresh,auth-api
+2026-01-28T15:24:04.000Z,INFO,User login succeeded,auth-api
+2026-01-28T17:12:24.000Z,INFO,User login succeeded,auth-api
+2026-01-28T18:25:21.000Z,INFO,User login succeeded,auth-api
+2026-01-28T19:31:27.000Z,WARN,Session token expired,auth-api
+2026-01-28T21:25:27.000Z,INFO,User login succeeded,auth-api
+2026-01-28T22:14:03.000Z,INFO,OAuth token refresh,auth-api
+2026-01-28T23:17:06.000Z,INFO,Logout,auth-api
+2026-01-29T00:54:32.000Z,INFO,Logout,auth-api
+2026-01-29T00:59:49.000Z,WARN,Session token expired,auth-api
+2026-01-29T05:17:51.000Z,INFO,User login succeeded,auth-api
+2026-01-29T06:25:02.000Z,INFO,Logout,auth-api
+2026-01-29T12:41:12.000Z,ERROR,Login failed,auth-api
+2026-01-29T15:22:01.000Z,ERROR,Login failed,auth-api
+2026-01-29T16:11:39.000Z,INFO,User login succeeded,auth-api
+2026-01-29T18:04:10.000Z,INFO,User login succeeded,auth-api
+2026-01-29T20:31:54.000Z,INFO,Logout,auth-api
+2026-01-29T21:31:03.000Z,INFO,OAuth token refresh,auth-api
+2026-01-30T02:44:14.000Z,ERROR,Login failed,auth-api
+2026-01-30T03:11:38.000Z,WARN,Session token expired,auth-api
+2026-01-30T09:33:38.000Z,ERROR,Login failed,auth-api
+2026-01-30T14:21:00.000Z,ERROR,Login failed,auth-api
+2026-01-30T15:58:09.000Z,INFO,OAuth token refresh,auth-api
+2026-01-30T20:41:40.000Z,INFO,Logout,auth-api
+2026-01-30T22:49:54.000Z,INFO,OAuth token refresh,auth-api
+2026-01-31T07:26:31.000Z,WARN,Session token expired,auth-api
+2026-01-31T07:49:54.000Z,INFO,User login succeeded,auth-api
+2026-01-31T12:01:51.000Z,INFO,Logout,auth-api
+2026-01-31T12:52:42.000Z,INFO,User login succeeded,auth-api
+2026-01-31T13:53:48.000Z,INFO,OAuth token refresh,auth-api
+2026-01-31T16:18:47.000Z,WARN,Session token expired,auth-api
+2026-01-31T17:39:03.000Z,INFO,Logout,auth-api
+2026-01-31T20:30:47.000Z,INFO,User login succeeded,auth-api
+2026-02-01T01:15:54.000Z,INFO,User login succeeded,auth-api
+2026-02-01T01:29:56.000Z,INFO,OAuth token refresh,auth-api
+2026-02-01T10:53:14.000Z,ERROR,Login failed,auth-api
+2026-02-01T14:00:51.000Z,INFO,User login succeeded,auth-api
+2026-02-01T14:19:06.000Z,INFO,Logout,auth-api
+2026-02-01T19:53:53.000Z,ERROR,Login failed,auth-api
+2026-02-02T03:34:09.000Z,INFO,User login succeeded,auth-api
+2026-02-02T09:19:49.000Z,INFO,OAuth token refresh,auth-api
+2026-02-02T11:44:07.000Z,INFO,User login succeeded,auth-api
+2026-02-02T18:27:02.000Z,WARN,Session token expired,auth-api
+2026-02-02T20:09:03.000Z,INFO,Logout,auth-api
+2026-02-02T20:43:18.000Z,INFO,OAuth token refresh,auth-api
+2026-02-02T21:09:26.000Z,ERROR,Login failed,auth-api
+2026-02-02T22:02:02.000Z,WARN,Session token expired,auth-api
+2026-02-02T23:50:48.000Z,WARN,Session token expired,auth-api
+2026-02-03T00:38:29.000Z,INFO,User login succeeded,auth-api
+2026-02-03T04:20:29.000Z,INFO,User login succeeded,auth-api
+2026-02-03T05:17:12.000Z,INFO,User login succeeded,auth-api
+2026-02-03T06:04:12.000Z,INFO,User login succeeded,auth-api
+2026-02-03T08:02:52.000Z,INFO,Logout,auth-api
+2026-02-03T08:31:03.000Z,INFO,User login succeeded,auth-api
+2026-02-03T09:59:50.000Z,INFO,Logout,auth-api
+2026-02-03T11:05:42.000Z,INFO,User login succeeded,auth-api
+2026-02-03T11:11:48.000Z,ERROR,Login failed,auth-api
+2026-02-03T12:09:19.000Z,INFO,User login succeeded,auth-api
+2026-02-03T17:57:31.000Z,INFO,User login succeeded,auth-api
+2026-02-03T23:06:22.000Z,INFO,User login succeeded,auth-api
+2026-02-04T01:15:40.000Z,INFO,User login succeeded,auth-api
+2026-02-04T01:55:40.000Z,WARN,Session token expired,auth-api
+2026-02-04T04:31:33.000Z,WARN,Session token expired,auth-api
+2026-02-04T06:04:36.000Z,INFO,Logout,auth-api
+2026-02-04T07:07:53.000Z,ERROR,Login failed,auth-api
+2026-02-04T08:16:54.000Z,ERROR,Login failed,auth-api
+2026-02-04T08:28:42.000Z,INFO,User login succeeded,auth-api
+2026-02-04T09:37:57.000Z,INFO,Logout,auth-api
+2026-02-04T14:46:39.000Z,INFO,OAuth token refresh,auth-api
+2026-02-04T14:49:05.000Z,INFO,User login succeeded,auth-api
+2026-02-04T15:24:58.000Z,ERROR,Login failed,auth-api
+2026-02-04T15:37:51.000Z,INFO,Logout,auth-api
+2026-02-04T23:57:18.000Z,INFO,OAuth token refresh,auth-api
+2026-02-05T00:07:07.000Z,INFO,User login succeeded,auth-api
+2026-02-05T00:48:35.000Z,INFO,OAuth token refresh,auth-api
+2026-02-05T02:30:41.000Z,INFO,OAuth token refresh,auth-api
+2026-02-05T02:53:00.000Z,INFO,Logout,auth-api
+2026-02-05T05:14:18.000Z,INFO,OAuth token refresh,auth-api
+2026-02-05T05:19:00.000Z,INFO,OAuth token refresh,auth-api
+2026-02-05T14:02:20.000Z,INFO,Logout,auth-api
+2026-02-05T14:26:17.000Z,INFO,Logout,auth-api
+2026-02-05T15:33:28.000Z,ERROR,Login failed,auth-api
+2026-02-05T18:44:44.000Z,INFO,OAuth token refresh,auth-api
+2026-02-05T19:29:05.000Z,INFO,Logout,auth-api
+2026-02-05T20:59:00.000Z,ERROR,Login failed,auth-api
+2026-02-06T00:04:37.000Z,ERROR,Login failed,auth-api
+2026-02-06T00:43:59.000Z,ERROR,Login failed,auth-api
+2026-02-06T02:29:38.000Z,WARN,Session token expired,auth-api
+2026-02-06T04:21:35.000Z,INFO,User login succeeded,auth-api
+2026-02-06T06:24:16.000Z,WARN,Session token expired,auth-api
+2026-02-06T06:26:52.000Z,INFO,OAuth token refresh,auth-api
+2026-02-06T13:04:20.000Z,INFO,OAuth token refresh,auth-api
+2026-02-06T13:35:42.000Z,INFO,OAuth token refresh,auth-api
+2026-02-06T15:18:25.000Z,INFO,Logout,auth-api
+2026-02-06T17:51:02.000Z,INFO,User login succeeded,auth-api
+2026-02-06T18:05:19.000Z,WARN,Session token expired,auth-api
+2026-02-06T19:13:41.000Z,INFO,OAuth token refresh,auth-api
+2026-02-06T22:03:41.000Z,INFO,OAuth token refresh,auth-api
+2026-02-07T00:12:32.000Z,WARN,Session token expired,auth-api
+2026-02-07T01:45:53.000Z,INFO,OAuth token refresh,auth-api
+2026-02-07T04:20:18.000Z,INFO,Logout,auth-api
+2026-02-07T05:00:43.000Z,INFO,User login succeeded,auth-api
+2026-02-07T07:53:13.000Z,WARN,Session token expired,auth-api
+2026-02-07T14:45:34.000Z,INFO,Logout,auth-api
+2026-02-07T17:12:49.000Z,INFO,User login succeeded,auth-api
+2026-02-07T18:54:17.000Z,ERROR,Login failed,auth-api
+2026-02-07T19:15:38.000Z,INFO,User login succeeded,auth-api
+2026-02-07T20:01:44.000Z,WARN,Session token expired,auth-api
+2026-02-07T20:23:22.000Z,INFO,Logout,auth-api
+2026-02-08T04:37:42.000Z,INFO,User login succeeded,auth-api
+2026-02-08T07:19:28.000Z,INFO,User login succeeded,auth-api
+2026-02-08T07:31:10.000Z,INFO,OAuth token refresh,auth-api
+2026-02-08T17:04:36.000Z,WARN,Session token expired,auth-api
+2026-02-08T20:51:56.000Z,INFO,User login succeeded,auth-api
+2026-02-08T22:06:17.000Z,ERROR,Login failed,auth-api
+2026-02-09T00:30:59.000Z,WARN,Session token expired,auth-api
+2026-02-09T01:05:43.000Z,INFO,OAuth token refresh,auth-api
+2026-02-09T01:06:48.000Z,ERROR,Login failed,auth-api
+2026-02-09T01:26:24.000Z,INFO,Logout,auth-api
+2026-02-09T01:29:18.000Z,INFO,Logout,auth-api
+2026-02-09T04:13:18.000Z,INFO,User login succeeded,auth-api
+2026-02-09T04:49:42.000Z,INFO,User login succeeded,auth-api
+2026-02-09T05:53:07.000Z,INFO,User login succeeded,auth-api
+2026-02-09T06:45:13.000Z,WARN,Session token expired,auth-api
+2026-02-09T11:52:49.000Z,INFO,Logout,auth-api
+2026-02-09T13:57:50.000Z,INFO,User login succeeded,auth-api
+2026-02-09T14:47:22.000Z,INFO,User login succeeded,auth-api
+2026-02-09T17:35:27.000Z,INFO,Logout,auth-api
+2026-02-09T19:01:44.000Z,INFO,OAuth token refresh,auth-api
+2026-02-09T22:56:34.000Z,INFO,OAuth token refresh,auth-api
+2026-02-10T10:59:53.000Z,WARN,Session token expired,auth-api
+2026-02-10T11:39:30.000Z,INFO,Logout,auth-api
+2026-02-10T12:40:45.000Z,WARN,Session token expired,auth-api
+2026-02-10T19:22:19.000Z,INFO,Logout,auth-api
+2026-02-11T04:57:37.000Z,INFO,User login succeeded,auth-api
+2026-02-11T08:32:33.000Z,ERROR,Login failed,auth-api
+2026-02-11T10:41:12.000Z,INFO,Logout,auth-api
+2026-02-11T11:42:43.000Z,ERROR,Login failed,auth-api
+2026-02-11T11:54:51.000Z,INFO,Logout,auth-api
+2026-02-11T15:20:40.000Z,INFO,OAuth token refresh,auth-api
+2026-02-11T16:01:58.000Z,INFO,Logout,auth-api
+2026-02-11T20:08:03.000Z,INFO,OAuth token refresh,auth-api
+2026-02-12T02:52:10.000Z,INFO,User login succeeded,auth-api
+2026-02-12T03:20:45.000Z,INFO,User login succeeded,auth-api
+2026-02-12T04:40:41.000Z,WARN,Session token expired,auth-api
+2026-02-12T04:50:46.000Z,INFO,OAuth token refresh,auth-api
+2026-02-12T13:43:35.000Z,INFO,User login succeeded,auth-api
+2026-02-12T16:44:13.000Z,INFO,OAuth token refresh,auth-api
+2026-02-12T16:51:30.000Z,INFO,OAuth token refresh,auth-api
+2026-02-12T16:52:08.000Z,INFO,Logout,auth-api
+2026-02-12T19:59:37.000Z,WARN,Session token expired,auth-api
+2026-02-12T22:20:10.000Z,INFO,Logout,auth-api
+2026-02-12T22:30:58.000Z,INFO,OAuth token refresh,auth-api
+2026-02-12T22:51:21.000Z,INFO,OAuth token refresh,auth-api
+2026-02-13T08:16:03.000Z,INFO,OAuth token refresh,auth-api
+2026-02-13T09:52:36.000Z,INFO,Logout,auth-api
+2026-02-13T12:31:35.000Z,ERROR,Login failed,auth-api
+2026-02-13T12:54:27.000Z,INFO,OAuth token refresh,auth-api
+2026-02-13T16:10:32.000Z,INFO,User login succeeded,auth-api
+2026-02-13T19:23:54.000Z,INFO,Logout,auth-api
+2026-02-13T21:03:32.000Z,WARN,Session token expired,auth-api
+2026-02-13T22:14:28.000Z,ERROR,Login failed,auth-api
+2026-02-14T00:06:18.000Z,ERROR,Login failed,auth-api
+2026-02-14T05:52:31.000Z,INFO,OAuth token refresh,auth-api
+2026-02-14T09:19:49.000Z,INFO,Logout,auth-api
+2026-02-14T16:57:55.000Z,WARN,Session token expired,auth-api
+2026-02-14T20:06:32.000Z,WARN,Session token expired,auth-api
+2026-02-14T21:42:49.000Z,INFO,User login succeeded,auth-api
+2026-02-14T23:31:45.000Z,ERROR,Login failed,auth-api
+2026-02-15T02:03:28.000Z,INFO,OAuth token refresh,auth-api
+2026-02-15T04:54:54.000Z,INFO,Logout,auth-api
+2026-02-15T05:45:31.000Z,INFO,User login succeeded,auth-api
+2026-02-15T07:27:11.000Z,INFO,Logout,auth-api
+2026-02-15T08:33:44.000Z,WARN,Session token expired,auth-api
+2026-02-15T10:53:31.000Z,INFO,User login succeeded,auth-api
+2026-02-15T11:02:45.000Z,INFO,OAuth token refresh,auth-api
+2026-02-15T11:29:07.000Z,WARN,Session token expired,auth-api
+2026-02-15T12:57:54.000Z,INFO,OAuth token refresh,auth-api
+2026-02-15T14:05:38.000Z,INFO,OAuth token refresh,auth-api
+2026-02-15T19:32:45.000Z,INFO,OAuth token refresh,auth-api
+2026-02-15T19:58:41.000Z,INFO,OAuth token refresh,auth-api
+2026-02-16T02:49:24.000Z,WARN,Session token expired,auth-api
+2026-02-16T03:54:49.000Z,INFO,User login succeeded,auth-api
+2026-02-16T04:11:25.000Z,WARN,Session token expired,auth-api
+2026-02-16T16:22:33.000Z,INFO,User login succeeded,auth-api
+2026-02-17T03:31:50.000Z,INFO,Logout,auth-api
+2026-02-17T08:45:30.000Z,INFO,User login succeeded,auth-api
+2026-02-17T10:40:41.000Z,INFO,User login succeeded,auth-api
+2026-02-17T12:43:49.000Z,INFO,Logout,auth-api
+2026-02-17T15:11:07.000Z,INFO,User login succeeded,auth-api
+2026-02-17T16:30:49.000Z,INFO,Logout,auth-api
+2026-02-17T20:19:33.000Z,INFO,User login succeeded,auth-api
+2026-02-17T20:36:31.000Z,INFO,Logout,auth-api
+2026-02-17T21:21:59.000Z,INFO,User login succeeded,auth-api
+2026-02-17T21:34:48.000Z,INFO,User login succeeded,auth-api
+2026-02-17T22:15:33.000Z,INFO,Logout,auth-api
+2026-02-18T00:15:19.000Z,INFO,OAuth token refresh,auth-api
+2026-02-18T00:39:16.000Z,INFO,OAuth token refresh,auth-api
+2026-02-18T06:18:38.000Z,INFO,OAuth token refresh,auth-api
+2026-02-18T09:54:45.000Z,INFO,Logout,auth-api
+2026-02-18T11:40:02.000Z,INFO,User login succeeded,auth-api
+2026-02-18T12:53:49.000Z,INFO,OAuth token refresh,auth-api
+2026-02-18T15:07:20.000Z,INFO,Logout,auth-api
+2026-02-18T15:34:44.000Z,ERROR,Login failed,auth-api
+2026-02-18T15:43:15.000Z,INFO,Logout,auth-api
+2026-02-18T16:07:56.000Z,INFO,Logout,auth-api
+2026-02-18T19:59:21.000Z,ERROR,Login failed,auth-api
+2026-02-18T21:20:18.000Z,INFO,OAuth token refresh,auth-api
+2026-02-19T00:47:18.000Z,ERROR,Login failed,auth-api
+2026-02-19T01:33:19.000Z,INFO,OAuth token refresh,auth-api
+2026-02-19T02:26:56.000Z,ERROR,Login failed,auth-api
+2026-02-19T11:44:50.000Z,INFO,OAuth token refresh,auth-api
+2026-02-19T16:16:13.000Z,INFO,User login succeeded,auth-api
+2026-02-20T00:14:16.000Z,INFO,Logout,auth-api
+2026-02-20T04:49:54.000Z,INFO,User login succeeded,auth-api
+2026-02-20T04:51:17.000Z,INFO,Logout,auth-api
+2026-02-20T07:51:24.000Z,INFO,OAuth token refresh,auth-api
+2026-02-20T09:34:44.000Z,INFO,Logout,auth-api
+2026-02-20T11:15:51.000Z,INFO,Logout,auth-api
+2026-02-20T13:20:13.000Z,INFO,OAuth token refresh,auth-api
+2026-02-20T16:33:14.000Z,ERROR,Login failed,auth-api
+2026-02-20T20:26:13.000Z,WARN,Session token expired,auth-api
+2026-02-20T21:54:13.000Z,INFO,User login succeeded,auth-api
+2026-02-20T23:49:53.000Z,INFO,User login succeeded,auth-api
+2026-02-21T00:10:06.000Z,ERROR,Login failed,auth-api
+2026-02-21T00:43:29.000Z,WARN,Session token expired,auth-api
+2026-02-21T02:24:07.000Z,INFO,Logout,auth-api
+2026-02-21T05:58:16.000Z,INFO,OAuth token refresh,auth-api
+2026-02-21T06:31:08.000Z,INFO,OAuth token refresh,auth-api
+2026-02-21T08:15:39.000Z,INFO,OAuth token refresh,auth-api
+2026-02-21T10:40:01.000Z,INFO,Logout,auth-api
+2026-02-21T10:45:30.000Z,INFO,OAuth token refresh,auth-api
+2026-02-21T11:13:41.000Z,INFO,OAuth token refresh,auth-api
+2026-02-21T14:15:17.000Z,INFO,OAuth token refresh,auth-api
+2026-02-21T17:36:05.000Z,INFO,Logout,auth-api
+2026-02-21T22:35:01.000Z,INFO,Logout,auth-api
+2026-02-22T01:01:23.000Z,WARN,Session token expired,auth-api
+2026-02-22T04:53:04.000Z,ERROR,Login failed,auth-api
+2026-02-22T05:08:30.000Z,INFO,OAuth token refresh,auth-api
+2026-02-22T07:13:21.000Z,INFO,User login succeeded,auth-api
+2026-02-22T07:19:18.000Z,INFO,OAuth token refresh,auth-api
+2026-02-22T08:00:26.000Z,INFO,User login succeeded,auth-api
+2026-02-22T09:32:09.000Z,INFO,Logout,auth-api
+2026-02-22T10:26:05.000Z,INFO,Logout,auth-api
+2026-02-22T11:36:46.000Z,WARN,Session token expired,auth-api
+2026-02-22T13:25:51.000Z,INFO,User login succeeded,auth-api
+2026-02-22T13:31:46.000Z,ERROR,Login failed,auth-api
+2026-02-22T14:49:41.000Z,INFO,User login succeeded,auth-api
+2026-02-22T17:43:08.000Z,ERROR,Login failed,auth-api
+2026-02-22T18:03:56.000Z,WARN,Session token expired,auth-api
+2026-02-22T22:04:34.000Z,INFO,OAuth token refresh,auth-api
+2026-02-23T00:11:47.000Z,INFO,User login succeeded,auth-api
+2026-02-23T01:50:19.000Z,INFO,OAuth token refresh,auth-api
+2026-02-23T03:19:21.000Z,WARN,Session token expired,auth-api
+2026-02-23T07:26:01.000Z,INFO,User login succeeded,auth-api
+2026-02-23T09:10:54.000Z,INFO,Logout,auth-api
+2026-02-23T12:54:39.000Z,ERROR,Login failed,auth-api
+2026-02-23T14:01:13.000Z,INFO,OAuth token refresh,auth-api
+2026-02-23T22:31:24.000Z,INFO,Logout,auth-api
+2026-02-24T00:09:58.000Z,INFO,OAuth token refresh,auth-api
+2026-02-24T02:36:32.000Z,INFO,OAuth token refresh,auth-api
+2026-02-24T03:07:03.000Z,INFO,OAuth token refresh,auth-api
+2026-02-24T11:57:41.000Z,INFO,Logout,auth-api
+2026-02-24T17:59:12.000Z,INFO,User login succeeded,auth-api
+2026-02-24T19:10:41.000Z,ERROR,Login failed,auth-api
+2026-02-24T20:02:46.000Z,ERROR,Login failed,auth-api
+2026-02-24T22:38:40.000Z,INFO,Logout,auth-api
+2026-02-25T05:25:59.000Z,INFO,Logout,auth-api
+2026-02-25T15:17:57.000Z,INFO,OAuth token refresh,auth-api
+2026-02-26T01:12:22.000Z,ERROR,Login failed,auth-api
+2026-02-26T01:21:34.000Z,INFO,User login succeeded,auth-api
+2026-02-26T01:56:58.000Z,INFO,OAuth token refresh,auth-api
+2026-02-26T02:15:38.000Z,INFO,Logout,auth-api
+2026-02-26T04:27:53.000Z,INFO,OAuth token refresh,auth-api
+2026-02-26T12:25:57.000Z,INFO,Logout,auth-api
+2026-02-26T15:55:42.000Z,WARN,Session token expired,auth-api
+2026-02-26T16:12:21.000Z,INFO,Logout,auth-api
+2026-02-26T17:01:39.000Z,INFO,OAuth token refresh,auth-api
+2026-02-26T23:31:20.000Z,INFO,User login succeeded,auth-api
+2026-02-27T08:54:10.000Z,ERROR,Login failed,auth-api
+2026-02-27T10:22:15.000Z,ERROR,Login failed,auth-api
+2026-02-27T12:43:55.000Z,ERROR,Login failed,auth-api
+2026-02-27T12:50:33.000Z,INFO,User login succeeded,auth-api
+2026-02-27T18:43:08.000Z,INFO,OAuth token refresh,auth-api
+2026-02-28T00:48:39.000Z,WARN,Session token expired,auth-api
+2026-02-28T03:30:00.000Z,INFO,User login succeeded,auth-api
+2026-02-28T03:53:38.000Z,INFO,Logout,auth-api
+2026-02-28T06:06:31.000Z,WARN,Session token expired,auth-api
+2026-02-28T08:39:29.000Z,INFO,Logout,auth-api
+2026-02-28T09:03:29.000Z,INFO,User login succeeded,auth-api
+2026-02-28T11:31:37.000Z,INFO,User login succeeded,auth-api
+2026-02-28T17:33:05.000Z,ERROR,Login failed,auth-api
+2026-02-28T18:05:00.000Z,WARN,Session token expired,auth-api
+2026-02-28T23:49:56.000Z,WARN,Session token expired,auth-api
+2026-03-01T04:13:44.000Z,INFO,OAuth token refresh,auth-api
+2026-03-01T05:21:23.000Z,WARN,Session token expired,auth-api
+2026-03-01T10:14:10.000Z,INFO,User login succeeded,auth-api
+2026-03-01T13:05:23.000Z,WARN,Session token expired,auth-api
+2026-03-01T13:36:56.000Z,WARN,Session token expired,auth-api
+2026-03-01T17:38:16.000Z,WARN,Session token expired,auth-api
+2026-03-01T17:38:59.000Z,INFO,User login succeeded,auth-api
+2026-03-01T19:53:52.000Z,INFO,User login succeeded,auth-api
+2026-03-01T23:15:07.000Z,WARN,Session token expired,auth-api
+2026-03-02T00:35:15.000Z,INFO,User login succeeded,auth-api
+2026-03-02T01:01:09.000Z,INFO,OAuth token refresh,auth-api
+2026-03-02T03:38:11.000Z,INFO,User login succeeded,auth-api
+2026-03-02T06:39:05.000Z,INFO,OAuth token refresh,auth-api
+2026-03-02T07:20:58.000Z,INFO,Logout,auth-api
+2026-03-02T08:17:59.000Z,INFO,User login succeeded,auth-api
+2026-03-02T08:33:55.000Z,INFO,Logout,auth-api
+2026-03-02T09:28:16.000Z,INFO,OAuth token refresh,auth-api
+2026-03-02T11:35:45.000Z,INFO,Logout,auth-api
+2026-03-02T16:49:29.000Z,INFO,Logout,auth-api
+2026-03-02T21:19:24.000Z,INFO,Logout,auth-api
+2026-03-02T21:20:56.000Z,INFO,Logout,auth-api
+2026-03-03T06:22:36.000Z,INFO,User login succeeded,auth-api
+2026-03-03T22:36:01.000Z,ERROR,Login failed,auth-api
+2026-03-04T01:03:22.000Z,INFO,OAuth token refresh,auth-api
+2026-03-04T13:07:00.000Z,INFO,OAuth token refresh,auth-api
+2026-03-04T22:00:01.000Z,INFO,Logout,auth-api
+2026-03-04T23:56:51.000Z,WARN,Session token expired,auth-api
+2026-03-05T00:56:13.000Z,INFO,User login succeeded,auth-api
+2026-03-05T03:37:48.000Z,INFO,Logout,auth-api
+2026-03-05T03:38:31.000Z,INFO,User login succeeded,auth-api
+2026-03-05T08:46:52.000Z,ERROR,Login failed,auth-api
+2026-03-05T09:22:44.000Z,WARN,Session token expired,auth-api
+2026-03-05T11:01:20.000Z,INFO,User login succeeded,auth-api
+2026-03-05T13:27:14.000Z,INFO,User login succeeded,auth-api
+2026-03-05T17:19:51.000Z,INFO,Logout,auth-api
+2026-03-05T18:16:56.000Z,INFO,OAuth token refresh,auth-api
+2026-03-05T23:19:11.000Z,INFO,User login succeeded,auth-api
+2026-03-05T23:25:16.000Z,ERROR,Login failed,auth-api
+2026-03-06T00:45:25.000Z,INFO,Logout,auth-api
+2026-03-06T02:00:48.000Z,INFO,Logout,auth-api
+2026-03-06T02:52:31.000Z,INFO,OAuth token refresh,auth-api
+2026-03-06T05:40:39.000Z,INFO,OAuth token refresh,auth-api
+2026-03-06T05:46:14.000Z,INFO,OAuth token refresh,auth-api
+2026-03-06T08:35:16.000Z,INFO,OAuth token refresh,auth-api
+2026-03-06T11:06:01.000Z,INFO,OAuth token refresh,auth-api
+2026-03-06T12:09:37.000Z,INFO,OAuth token refresh,auth-api
+2026-03-06T12:55:09.000Z,INFO,User login succeeded,auth-api
+2026-03-06T12:56:25.000Z,INFO,OAuth token refresh,auth-api
+2026-03-06T17:24:35.000Z,ERROR,Login failed,auth-api
+2026-03-06T19:15:04.000Z,ERROR,Login failed,auth-api
+2026-03-06T22:37:10.000Z,INFO,Logout,auth-api
+2026-03-06T22:37:26.000Z,INFO,OAuth token refresh,auth-api
+2026-03-06T23:40:37.000Z,INFO,OAuth token refresh,auth-api
+2026-03-07T02:45:50.000Z,INFO,User login succeeded,auth-api
+2026-03-07T07:37:40.000Z,INFO,User login succeeded,auth-api
+2026-03-07T08:59:15.000Z,ERROR,Login failed,auth-api
+2026-03-07T11:03:40.000Z,INFO,Logout,auth-api
+2026-03-07T14:23:10.000Z,ERROR,Login failed,auth-api
+2026-03-07T17:06:12.000Z,INFO,OAuth token refresh,auth-api
+2026-03-07T19:07:22.000Z,INFO,User login succeeded,auth-api
+2026-03-07T21:43:11.000Z,WARN,Session token expired,auth-api
+2026-03-08T04:45:41.000Z,INFO,User login succeeded,auth-api
+2026-03-08T07:40:21.000Z,WARN,Session token expired,auth-api
+2026-03-08T08:17:07.000Z,INFO,User login succeeded,auth-api
+2026-03-09T01:51:12.000Z,INFO,User login succeeded,auth-api
+2026-03-09T02:31:20.000Z,WARN,Session token expired,auth-api
+2026-03-09T03:09:53.000Z,INFO,User login succeeded,auth-api
+2026-03-09T05:37:50.000Z,INFO,Logout,auth-api
+2026-03-09T11:28:40.000Z,INFO,Logout,auth-api
+2026-03-09T16:51:31.000Z,INFO,OAuth token refresh,auth-api
+2026-03-09T17:25:01.000Z,INFO,User login succeeded,auth-api
+2026-03-10T04:09:10.000Z,INFO,OAuth token refresh,auth-api
+2026-03-10T05:09:35.000Z,INFO,User login succeeded,auth-api
+2026-03-10T07:30:22.000Z,INFO,OAuth token refresh,auth-api
+2026-03-10T16:59:02.000Z,INFO,User login succeeded,auth-api
+2026-03-10T23:18:16.000Z,INFO,Logout,auth-api
+2026-03-11T09:05:54.000Z,INFO,Logout,auth-api
+2026-03-11T09:08:08.000Z,INFO,User login succeeded,auth-api
+2026-03-11T10:26:11.000Z,INFO,OAuth token refresh,auth-api
+2026-03-11T16:18:51.000Z,INFO,Logout,auth-api
+2026-03-11T17:32:12.000Z,INFO,Logout,auth-api
+2026-03-12T02:23:34.000Z,INFO,User login succeeded,auth-api
+2026-03-12T03:11:52.000Z,WARN,Session token expired,auth-api
+2026-03-12T03:49:44.000Z,INFO,User login succeeded,auth-api
+2026-03-12T05:18:20.000Z,INFO,Logout,auth-api
+2026-03-12T07:34:39.000Z,INFO,OAuth token refresh,auth-api
+2026-03-12T09:20:51.000Z,WARN,Session token expired,auth-api
+2026-03-12T11:28:33.000Z,INFO,User login succeeded,auth-api
+2026-03-12T14:55:08.000Z,WARN,Session token expired,auth-api
+2026-03-12T18:13:28.000Z,INFO,Logout,auth-api
+2026-03-12T20:06:21.000Z,INFO,User login succeeded,auth-api
+2026-03-12T22:16:33.000Z,INFO,Logout,auth-api
+2026-03-13T05:56:02.000Z,ERROR,Login failed,auth-api
+2026-03-13T06:56:44.000Z,INFO,OAuth token refresh,auth-api
+2026-03-13T08:27:04.000Z,ERROR,Login failed,auth-api
+2026-03-13T13:07:27.000Z,INFO,User login succeeded,auth-api
+2026-03-13T13:11:43.000Z,INFO,User login succeeded,auth-api
+2026-03-13T13:58:09.000Z,ERROR,Login failed,auth-api
+2026-03-13T15:57:58.000Z,INFO,OAuth token refresh,auth-api
+2026-03-13T16:18:11.000Z,WARN,Session token expired,auth-api
+2026-03-13T16:50:46.000Z,ERROR,Login failed,auth-api
+2026-03-13T16:51:25.000Z,INFO,User login succeeded,auth-api
+2026-03-13T18:15:57.000Z,WARN,Session token expired,auth-api
+2026-03-13T21:49:28.000Z,INFO,User login succeeded,auth-api
+2026-03-13T21:50:13.000Z,INFO,User login succeeded,auth-api
+2026-03-13T22:31:21.000Z,INFO,User login succeeded,auth-api
+2026-03-14T01:48:15.000Z,INFO,User login succeeded,auth-api
+2026-03-14T01:52:14.000Z,INFO,Logout,auth-api
+2026-03-14T09:14:00.000Z,INFO,Logout,auth-api
+2026-03-14T11:13:55.000Z,ERROR,Login failed,auth-api
+2026-03-14T13:15:14.000Z,INFO,User login succeeded,auth-api
+2026-03-14T16:30:33.000Z,ERROR,Login failed,auth-api
+2026-03-14T16:32:13.000Z,ERROR,Login failed,auth-api
+2026-03-14T17:39:43.000Z,INFO,User login succeeded,auth-api
+2026-03-14T17:53:52.000Z,INFO,User login succeeded,auth-api
+2026-03-14T19:21:54.000Z,INFO,OAuth token refresh,auth-api
+2026-03-15T01:14:14.000Z,INFO,Logout,auth-api
+2026-03-15T03:17:53.000Z,INFO,User login succeeded,auth-api
+2026-03-15T05:21:43.000Z,INFO,Logout,auth-api
+2026-03-15T07:08:22.000Z,INFO,Logout,auth-api
+2026-03-15T10:18:05.000Z,ERROR,Login failed,auth-api
+2026-03-15T14:08:35.000Z,INFO,OAuth token refresh,auth-api
+2026-03-15T16:45:56.000Z,ERROR,Login failed,auth-api
+2026-03-15T17:25:03.000Z,INFO,OAuth token refresh,auth-api
+2026-03-15T19:10:05.000Z,INFO,OAuth token refresh,auth-api
+2026-03-15T20:16:11.000Z,INFO,OAuth token refresh,auth-api
+2026-03-16T01:03:43.000Z,INFO,OAuth token refresh,auth-api
+2026-03-16T06:18:54.000Z,INFO,OAuth token refresh,auth-api
+2026-03-16T08:26:10.000Z,INFO,Logout,auth-api
+2026-03-16T13:07:16.000Z,INFO,Logout,auth-api
+2026-03-16T13:45:44.000Z,ERROR,Login failed,auth-api
+2026-03-16T15:21:46.000Z,INFO,Logout,auth-api
+2026-03-16T23:23:09.000Z,INFO,OAuth token refresh,auth-api
+2026-03-17T04:31:57.000Z,WARN,Session token expired,auth-api
+2026-03-17T13:07:09.000Z,WARN,Session token expired,auth-api
+2026-03-17T14:13:53.000Z,WARN,Session token expired,auth-api
+2026-03-18T10:02:45.000Z,INFO,OAuth token refresh,auth-api
+2026-03-18T23:04:03.000Z,INFO,Logout,auth-api
+2026-03-18T23:20:38.000Z,INFO,User login succeeded,auth-api
+2026-03-19T06:39:10.000Z,ERROR,Login failed,auth-api
+2026-03-19T13:17:00.000Z,INFO,OAuth token refresh,auth-api
+2026-03-20T04:07:28.000Z,WARN,Session token expired,auth-api
+2026-03-20T11:40:17.000Z,INFO,Logout,auth-api
+2026-03-21T02:48:55.000Z,INFO,Logout,auth-api
+2026-03-21T05:32:27.000Z,INFO,OAuth token refresh,auth-api
+2026-03-21T14:05:32.000Z,INFO,Logout,auth-api
+2026-03-21T14:08:39.000Z,WARN,Session token expired,auth-api
+2026-03-21T14:56:53.000Z,INFO,OAuth token refresh,auth-api
+2026-03-21T16:22:04.000Z,INFO,User login succeeded,auth-api
+2026-03-21T18:57:48.000Z,INFO,Logout,auth-api
+2026-03-21T19:30:07.000Z,INFO,User login succeeded,auth-api
+2026-03-21T20:50:52.000Z,INFO,OAuth token refresh,auth-api
+2026-03-22T02:28:25.000Z,INFO,User login succeeded,auth-api
+2026-03-22T07:51:00.000Z,INFO,Logout,auth-api
+2026-03-22T11:56:16.000Z,ERROR,Login failed,auth-api
+2026-03-22T13:10:34.000Z,INFO,User login succeeded,auth-api
+2026-03-22T13:29:29.000Z,ERROR,Login failed,auth-api
+2026-03-22T14:27:52.000Z,WARN,Session token expired,auth-api
+2026-03-22T14:56:09.000Z,INFO,User login succeeded,auth-api
+2026-03-22T15:20:22.000Z,WARN,Session token expired,auth-api
+2026-03-22T15:48:06.000Z,INFO,Logout,auth-api
+2026-03-22T17:04:17.000Z,INFO,Logout,auth-api
+2026-03-22T17:53:32.000Z,ERROR,Login failed,auth-api
+2026-03-22T18:38:26.000Z,INFO,User login succeeded,auth-api
+2026-03-22T21:23:24.000Z,INFO,OAuth token refresh,auth-api
+2026-03-22T23:17:06.000Z,INFO,Logout,auth-api
+2026-03-23T00:43:13.000Z,INFO,User login succeeded,auth-api
+2026-03-23T01:36:35.000Z,INFO,User login succeeded,auth-api
+2026-03-23T02:05:17.000Z,INFO,Logout,auth-api
+2026-03-23T03:42:06.000Z,INFO,Logout,auth-api
+2026-03-23T05:58:59.000Z,INFO,OAuth token refresh,auth-api
+2026-03-23T06:21:09.000Z,INFO,User login succeeded,auth-api
+2026-03-23T06:47:25.000Z,WARN,Session token expired,auth-api
+2026-03-23T07:25:39.000Z,INFO,OAuth token refresh,auth-api
+2026-03-23T08:34:32.000Z,ERROR,Login failed,auth-api
+2026-03-23T14:03:28.000Z,INFO,User login succeeded,auth-api
+2026-03-23T18:57:13.000Z,INFO,OAuth token refresh,auth-api
+2026-03-23T20:15:54.000Z,ERROR,Login failed,auth-api
+2026-03-23T22:18:17.000Z,INFO,User login succeeded,auth-api
+2026-03-23T22:48:29.000Z,INFO,User login succeeded,auth-api
+2026-03-24T00:09:15.000Z,INFO,Logout,auth-api
+2026-03-24T07:46:53.000Z,ERROR,Login failed,auth-api
+2026-03-24T08:51:38.000Z,INFO,OAuth token refresh,auth-api
+2026-03-24T09:03:29.000Z,WARN,Session token expired,auth-api
+2026-03-24T10:12:21.000Z,INFO,OAuth token refresh,auth-api
+2026-03-24T13:43:18.000Z,INFO,Logout,auth-api
+2026-03-24T14:58:56.000Z,INFO,User login succeeded,auth-api
+2026-03-24T15:36:07.000Z,INFO,OAuth token refresh,auth-api
+2026-03-24T15:57:32.000Z,INFO,OAuth token refresh,auth-api
+2026-03-24T16:04:07.000Z,INFO,OAuth token refresh,auth-api
+2026-03-24T16:47:03.000Z,INFO,User login succeeded,auth-api
+2026-03-24T19:03:40.000Z,INFO,User login succeeded,auth-api
+2026-03-25T05:22:56.000Z,INFO,OAuth token refresh,auth-api
+2026-03-25T07:39:11.000Z,INFO,User login succeeded,auth-api
+2026-03-25T08:59:36.000Z,INFO,OAuth token refresh,auth-api
+2026-03-25T11:24:09.000Z,WARN,Session token expired,auth-api
+2026-03-26T00:53:02.000Z,INFO,Logout,auth-api
+2026-03-26T03:19:29.000Z,INFO,User login succeeded,auth-api
+2026-03-26T04:41:34.000Z,INFO,User login succeeded,auth-api
+2026-03-26T08:23:49.000Z,INFO,OAuth token refresh,auth-api
+2026-03-26T13:28:12.000Z,INFO,OAuth token refresh,auth-api
+2026-03-26T17:37:32.000Z,INFO,Logout,auth-api
+2026-03-26T20:23:45.000Z,INFO,OAuth token refresh,auth-api
+2026-03-26T21:28:13.000Z,INFO,OAuth token refresh,auth-api
+2026-03-26T22:32:28.000Z,WARN,Session token expired,auth-api
+2026-03-27T08:16:58.000Z,INFO,OAuth token refresh,auth-api
+2026-03-27T12:07:57.000Z,INFO,Logout,auth-api
+2026-03-27T12:08:07.000Z,INFO,User login succeeded,auth-api
+2026-03-27T13:33:38.000Z,INFO,OAuth token refresh,auth-api
+2026-03-27T13:53:08.000Z,WARN,Session token expired,auth-api
+2026-03-27T17:54:26.000Z,ERROR,Login failed,auth-api
+2026-03-27T18:42:05.000Z,ERROR,Login failed,auth-api
+2026-03-27T18:58:34.000Z,INFO,OAuth token refresh,auth-api
+2026-03-27T20:01:21.000Z,ERROR,Login failed,auth-api
+2026-03-27T22:59:10.000Z,WARN,Session token expired,auth-api
+2026-03-27T23:47:25.000Z,INFO,OAuth token refresh,auth-api
+2026-03-28T01:55:35.000Z,INFO,OAuth token refresh,auth-api
+2026-03-28T06:57:24.000Z,INFO,User login succeeded,auth-api
+2026-03-29T04:59:33.000Z,INFO,User login succeeded,auth-api
+2026-03-29T05:36:51.000Z,INFO,OAuth token refresh,auth-api
+2026-03-29T06:23:36.000Z,WARN,Session token expired,auth-api
+2026-03-29T06:30:51.000Z,INFO,Logout,auth-api
+2026-03-29T09:43:17.000Z,INFO,User login succeeded,auth-api
+2026-03-29T09:55:35.000Z,INFO,User login succeeded,auth-api
+2026-03-29T13:56:36.000Z,ERROR,Login failed,auth-api
+2026-03-29T19:45:59.000Z,INFO,Logout,auth-api
+2026-03-30T00:41:13.000Z,INFO,User login succeeded,auth-api
+2026-03-30T01:15:18.000Z,ERROR,Login failed,auth-api
+2026-03-30T02:39:36.000Z,INFO,OAuth token refresh,auth-api
+2026-03-30T07:38:18.000Z,WARN,Session token expired,auth-api
+2026-03-30T17:17:30.000Z,WARN,Session token expired,auth-api
+2026-03-30T18:46:20.000Z,ERROR,Login failed,auth-api
+2026-03-30T19:06:28.000Z,ERROR,Login failed,auth-api
+2026-03-30T22:43:43.000Z,WARN,Session token expired,auth-api
+2026-03-31T02:09:58.000Z,INFO,Logout,auth-api
+2026-03-31T06:06:10.000Z,INFO,User login succeeded,auth-api
+2026-03-31T06:56:59.000Z,INFO,Logout,auth-api
+2026-03-31T07:06:15.000Z,ERROR,Login failed,auth-api
+2026-03-31T08:23:16.000Z,INFO,Logout,auth-api
+2026-03-31T09:04:35.000Z,INFO,OAuth token refresh,auth-api
+2026-03-31T10:34:59.000Z,INFO,User login succeeded,auth-api
+2026-03-31T10:53:04.000Z,INFO,User login succeeded,auth-api
+2026-03-31T15:15:39.000Z,ERROR,Login failed,auth-api
+2026-03-31T16:00:02.000Z,ERROR,Login failed,auth-api
+2026-03-31T17:58:35.000Z,INFO,Logout,auth-api
+2026-03-31T19:34:46.000Z,INFO,OAuth token refresh,auth-api
+2026-03-31T19:34:54.000Z,ERROR,Login failed,auth-api
+2026-03-31T19:54:37.000Z,INFO,OAuth token refresh,auth-api
+2026-03-31T23:37:07.000Z,INFO,User login succeeded,auth-api

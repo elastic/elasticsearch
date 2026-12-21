@@ -1,0 +1,3 @@
+FROM error_summary
+| LOOKUP JOIN service_teams ON service
+| STATS errors = SUM(errors) BY team

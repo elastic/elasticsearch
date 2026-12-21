@@ -1,0 +1,2 @@
+SET wildcards_match_views = true;
+FROM *_tier

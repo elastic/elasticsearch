@@ -454,6 +454,39 @@ setup:
   - length: { values: 0 }
 
 ---
+'nullify does not read the fields of a time series index':
+  # extra is in the _source of the documents, but no index maps it, so nullify reads it as null in a time series aggregation too
+  - do:
+      indices.create:
+        index: unmapped_ts
+        body:
+          settings:
+            index:
+              mode: time_series
+              routing_path: [ host ]
+          mappings:
+            dynamic: false
+            properties:
+              "@timestamp":
+                type: date
+              host:
+                type: keyword
+                time_series_dimension: true
+              value:
+                type: long
+                time_series_metric: gauge
+  - do:
+      bulk:
+        refresh: true
+        body:
+          - { "index": { "_index": "unmapped_ts" } }
+          - { "@timestamp": "2024-05-10T00:00:00Z", "host": "a", "value": 3, "extra": 5 }
+  - do:
+      esql.query:
+        body:
+          query: 'SET unmapped_fields="nullify"; TS unmapped_ts | STATS c = COUNT(extra), m = MAX(value) BY host | KEEP host, c, m'
+  - match: { values: [ [ "a", 0, 3 ] ] }
+---
 'a filter pushed to each shard scores nothing':
   - do:
       indices.create:

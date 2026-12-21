@@ -409,10 +409,13 @@ public class ParquetTestingIT extends ESRestTestCase {
             "utf8_no_truncation",
             "binary_no_truncation" };
         boolean[] minMustScan = { true, true, true, true, false, false };
+        // utf8_partial_truncation has exact max bytes F0 9F 9A 80 "Kevin Bacon" (non-ASCII), so the
+        // raw range ["Al", "🚀Kevin Bacon"] admits interior F0 9F 9A 80 80 -> "🚀\uFFFD" > max.
         // binary_partial_truncation has exact max bytes 0xFFFF0102 (malformed UTF-8). Because ESQL
         // sanitizes invalid UTF-8 to U+FFFD (EF BF BD), which sorts below 4-byte UTF-8 (F0..), that
         // raw max cannot soundly prove the decoded MAX or be merged into macro-split stats.
-        boolean[] maxMustScan = { true, true, false, true, false, false };
+        // Pure-ASCII exact bounds (utf8_no_truncation, binary_no_truncation) stay folded.
+        boolean[] maxMustScan = { true, true, true, true, false, false };
         for (int i = 0; i < columns.length; i++) {
             assertExtremum(dataset, columns[i], "MIN", "ASC", minMustScan[i]);
             assertExtremum(dataset, columns[i], "MAX", "DESC", maxMustScan[i]);

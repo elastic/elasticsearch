@@ -2505,10 +2505,13 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
                     if (minVal == null || maxVal == null) {
                         poisonedTemporalStats.add(colName);
                     } else {
-                        // An inexact or malformed UTF-8 bound cannot stand for the true decoded extremum:
-                        // do not merge it, or a sibling row group's bound could discard the replacement char.
+                        // An inexact bound, or a UTF-8 bound whose raw [min, max] range cannot prove
+                        // the endpoint survives Utf8Sanitizer.sanitize unchanged as the decoded extremum,
+                        // must not be merged (or a sibling row group could discard U+FFFD).
+                        // Row-group and page-index pruning read raw Statistics directly via
+                        // Utf8Sanitizer.isSafeForRawStatsPruning.
                         if (exactness.minInexact(rowGroupIndex, physicalColumn)
-                            || isMalformedUtf8Bound(rawMin, minVal, pt)
+                            || isUnservableUtf8MinBound(rawMin, rawMax, minVal, maxVal, pt)
                             || isUnservableMinBound(minVal, maxVal, pt)) {
                             poisonedMinBounds.add(colName);
                         } else {
@@ -2522,7 +2525,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
                             });
                         }
                         if (exactness.maxInexact(rowGroupIndex, physicalColumn)
-                            || isMalformedUtf8Bound(rawMax, maxVal, pt)
+                            || isUnservableUtf8MaxBound(rawMin, rawMax, minVal, maxVal, pt)
                             || isUnservableMaxBound(minVal, maxVal, pt)) {
                             poisonedMaxBounds.add(colName);
                         } else {
@@ -3118,15 +3121,21 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
                 } else {
                     // A flagged bound is a skip bound, not a MIN/MAX answer. The marker carries no value:
                     // a node that ignores the servable bit would otherwise serve the truncated string.
-                    // Malformed UTF-8 Binary bounds are flagged here too so folding row groups into a
-                    // macro-split cannot discard U+FFFD behind a sibling row group's extremum.
+                    // UTF-8 Binary bounds whose raw [min, max] range cannot prove exactness after
+                    // Utf8Sanitizer.sanitize (including malformed opposite endpoints or interior
+                    // malformed bytes) are flagged here too so folding row groups into a macro-split
+                    // cannot discard U+FFFD behind a sibling row group's extremum.
+                    // Row-group and page-index pruning read raw Statistics directly via
+                    // Utf8Sanitizer.isSafeForRawStatsPruning.
                     // A floating bound that is merely unservable still omits the key, as before.
-                    if (exactness.minInexact(rowGroupIndex, physicalColumn) || isMalformedUtf8Bound(rawMin, minVal, pt)) {
+                    if (exactness.minInexact(rowGroupIndex, physicalColumn)
+                        || isUnservableUtf8MinBound(rawMin, rawMax, minVal, maxVal, pt)) {
                         stats.put(SourceStatisticsSerializer.columnMinUnservableKey(colName), Boolean.TRUE);
                     } else if (isUnservableFloatingBound(minVal, pt) == false) {
                         stats.put(SourceStatisticsSerializer.columnMinKey(colName), minVal);
                     }
-                    if (exactness.maxInexact(rowGroupIndex, physicalColumn) || isMalformedUtf8Bound(rawMax, maxVal, pt)) {
+                    if (exactness.maxInexact(rowGroupIndex, physicalColumn)
+                        || isUnservableUtf8MaxBound(rawMin, rawMax, minVal, maxVal, pt)) {
                         stats.put(SourceStatisticsSerializer.columnMaxUnservableKey(colName), Boolean.TRUE);
                     } else if (isUnservableFloatingBound(maxVal, pt) == false) {
                         stats.put(SourceStatisticsSerializer.columnMaxKey(colName), maxVal);
@@ -3312,19 +3321,61 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
     }
 
     /**
-     * Returns {@code true} when a raw {@link Binary} stat bound that {@link #normalizeStatValue}
-     * decoded via {@link Binary#toStringUsingUTF8()} is not well-formed UTF-8. Reuses
-     * {@code normalizedValue} (only {@code String} for UUID and UTF-8 string branches) to avoid
-     * re-decoding binary numeric stats such as {@code DECIMAL} or {@code FLOAT16}.
+     * Returns {@code true} when a raw {@link Binary} column decoded as UTF-8 {@code String} cannot
+     * prove {@code rawMin} equals the true decoded minimum across all raw values in
+     * {@code [rawMin, rawMax]} after {@link Utf8Sanitizer#sanitize}. Reuses
+     * {@code normalizedMin}/{@code normalizedMax} (only {@code String} for UUID and UTF-8 string
+     * branches) to avoid re-decoding binary numeric stats such as {@code DECIMAL} or {@code FLOAT16}.
      */
-    private static boolean isMalformedUtf8Bound(Object rawValue, Object normalizedValue, PrimitiveType primitiveType) {
-        if (normalizedValue instanceof String
-            && rawValue instanceof Binary binary
-            && (primitiveType.getLogicalTypeAnnotation() instanceof LogicalTypeAnnotation.UUIDLogicalTypeAnnotation) == false) {
-            byte[] bytes = binary.getBytes();
-            return Utf8Sanitizer.isWellFormed(bytes, 0, bytes.length) == false;
+    private static boolean isUnservableUtf8MinBound(
+        Object rawMin,
+        Object rawMax,
+        Object normalizedMin,
+        Object normalizedMax,
+        PrimitiveType primitiveType
+    ) {
+        if (isUtf8StringStat(rawMin, rawMax, normalizedMin, normalizedMax, primitiveType)) {
+            return Utf8Sanitizer.isExactRawMin(
+                new BytesRef(((Binary) rawMin).getBytes()),
+                new BytesRef(((Binary) rawMax).getBytes())
+            ) == false;
         }
         return false;
+    }
+
+    /**
+     * Returns {@code true} when a raw {@link Binary} column decoded as UTF-8 {@code String} cannot
+     * prove {@code rawMax} equals the true decoded maximum across all raw values in
+     * {@code [rawMin, rawMax]} after {@link Utf8Sanitizer#sanitize}.
+     */
+    private static boolean isUnservableUtf8MaxBound(
+        Object rawMin,
+        Object rawMax,
+        Object normalizedMin,
+        Object normalizedMax,
+        PrimitiveType primitiveType
+    ) {
+        if (isUtf8StringStat(rawMin, rawMax, normalizedMin, normalizedMax, primitiveType)) {
+            return Utf8Sanitizer.isExactRawMax(
+                new BytesRef(((Binary) rawMin).getBytes()),
+                new BytesRef(((Binary) rawMax).getBytes())
+            ) == false;
+        }
+        return false;
+    }
+
+    private static boolean isUtf8StringStat(
+        Object rawMin,
+        Object rawMax,
+        Object normalizedMin,
+        Object normalizedMax,
+        PrimitiveType primitiveType
+    ) {
+        return normalizedMin instanceof String
+            && normalizedMax instanceof String
+            && rawMin instanceof Binary
+            && rawMax instanceof Binary
+            && (primitiveType.getLogicalTypeAnnotation() instanceof LogicalTypeAnnotation.UUIDLogicalTypeAnnotation) == false;
     }
 
     static List<SplitRange> coalesceRowGroupRanges(List<SplitRange> rowGroupRanges, long targetBytes) {

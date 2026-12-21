@@ -982,6 +982,95 @@ public class OptimizedParquetDynamicThresholdTests extends ESTestCase {
         assertNull(rgStats.get(SourceStatisticsSerializer.columnMaxUnservableKey("dec")));
     }
 
+    public void testMalformedMinPoisonsNonAsciiMaxForFooterFold() throws Exception {
+        // Rows [0x80, 0xC3 0xA9]: MIN is malformed UTF-8 and MAX is valid U+00E9, yet scanning
+        // repairs 0x80 to U+FFFD (EF BF BD) > U+00E9, so neither MIN nor MAX may be served.
+        byte[][] vals = { new byte[] { (byte) 0x80 }, new byte[] { (byte) 0xC3, (byte) 0xA9 } };
+        byte[] data = writeParquet(
+            REQUIRED_STRING_SCHEMA,
+            64 * 1024 * 1024,
+            2 * 1024 * 1024,
+            vals.length,
+            (group, i) -> group.add("name", Binary.fromConstantByteArray(vals[i]))
+        );
+        ParquetFormatReader reader = new ParquetFormatReader(blockFactory);
+        var colMeta = reader.metadata(storageObject(data)).statistics().get().columnStatistics().get().get("name");
+        assertTrue("malformed MIN must not be served", colMeta.minValue().isEmpty());
+        assertTrue("non-ASCII MAX must not be served when MIN is malformed", colMeta.maxValue().isEmpty());
+
+        Map<String, Object> rgStats = reader.discoverSplitRanges(storageObject(data)).get(0).statistics();
+        assertNull(rgStats.get(SourceStatisticsSerializer.columnMinKey("name")));
+        assertNull(rgStats.get(SourceStatisticsSerializer.columnMaxKey("name")));
+        assertTrue(Boolean.TRUE.equals(rgStats.get(SourceStatisticsSerializer.columnMinUnservableKey("name"))));
+        assertTrue(Boolean.TRUE.equals(rgStats.get(SourceStatisticsSerializer.columnMaxUnservableKey("name"))));
+
+        List<String> rows = readNamesWithThreshold(data, null);
+        assertEquals(List.of("\uFFFD", "\u00E9"), rows);
+    }
+
+    public void testWellFormedEndpointsWithInteriorMalformedPoisonUnprovableSide() throws Exception {
+        ParquetFormatReader reader = new ParquetFormatReader(blockFactory);
+
+        // ["a", 0x80, "\u00E9"]: valid endpoints, but interior 0x80 repairs to U+FFFD > U+00E9.
+        // MIN ("a") remains provably exact; MAX must be withheld in both footer fold and per-RG stats.
+        byte[][] maxPoisonVals = { new byte[] { 'a' }, new byte[] { (byte) 0x80 }, new byte[] { (byte) 0xC3, (byte) 0xA9 } };
+        byte[] maxPoisonData = writeParquet(
+            REQUIRED_STRING_SCHEMA,
+            64 * 1024 * 1024,
+            2 * 1024 * 1024,
+            maxPoisonVals.length,
+            (group, i) -> group.add("name", Binary.fromConstantByteArray(maxPoisonVals[i]))
+        );
+        var maxPoisonMeta = reader.metadata(storageObject(maxPoisonData)).statistics().get().columnStatistics().get().get("name");
+        assertEquals("a", maxPoisonMeta.minValue().get());
+        assertTrue("interior malformed byte may lift above non-ASCII MAX", maxPoisonMeta.maxValue().isEmpty());
+        Map<String, Object> maxPoisonRg = reader.discoverSplitRanges(storageObject(maxPoisonData)).get(0).statistics();
+        assertEquals("a", maxPoisonRg.get(SourceStatisticsSerializer.columnMinKey("name")));
+        assertNull(maxPoisonRg.get(SourceStatisticsSerializer.columnMaxKey("name")));
+        assertNull(maxPoisonRg.get(SourceStatisticsSerializer.columnMinUnservableKey("name")));
+        assertTrue(Boolean.TRUE.equals(maxPoisonRg.get(SourceStatisticsSerializer.columnMaxUnservableKey("name"))));
+
+        // ["😀a", F0 9F 98 FF, "🙿"]: valid endpoints, yet interior F0 9F 98 FF repairs to U+FFFD U+FFFD < "😀a".
+        // Both MIN and MAX must be withheld in footer fold and per-RG stats.
+        byte[][] minPoisonVals = {
+            new byte[] { (byte) 0xF0, (byte) 0x9F, (byte) 0x98, (byte) 0x80, 'a' },
+            new byte[] { (byte) 0xF0, (byte) 0x9F, (byte) 0x98, (byte) 0xFF },
+            new byte[] { (byte) 0xF0, (byte) 0x9F, (byte) 0x99, (byte) 0xBF } };
+        byte[] minPoisonData = writeParquet(
+            REQUIRED_STRING_SCHEMA,
+            64 * 1024 * 1024,
+            2 * 1024 * 1024,
+            minPoisonVals.length,
+            (group, i) -> group.add("name", Binary.fromConstantByteArray(minPoisonVals[i]))
+        );
+        var minPoisonMeta = reader.metadata(storageObject(minPoisonData)).statistics().get().columnStatistics().get().get("name");
+        assertTrue("interior malformed byte may drop below >= 0xEF MIN", minPoisonMeta.minValue().isEmpty());
+        assertTrue("interior malformed byte may lift above non-ASCII MAX", minPoisonMeta.maxValue().isEmpty());
+        Map<String, Object> minPoisonRg = reader.discoverSplitRanges(storageObject(minPoisonData)).get(0).statistics();
+        assertNull(minPoisonRg.get(SourceStatisticsSerializer.columnMinKey("name")));
+        assertNull(minPoisonRg.get(SourceStatisticsSerializer.columnMaxKey("name")));
+        assertTrue(Boolean.TRUE.equals(minPoisonRg.get(SourceStatisticsSerializer.columnMinUnservableKey("name"))));
+        assertTrue(Boolean.TRUE.equals(minPoisonRg.get(SourceStatisticsSerializer.columnMaxUnservableKey("name"))));
+
+        // Pure-ASCII valid endpoints still fold cleanly on both sides.
+        byte[][] asciiVals = { new byte[] { 'a' }, new byte[] { 'm' }, new byte[] { 'z' } };
+        byte[] asciiData = writeParquet(
+            REQUIRED_STRING_SCHEMA,
+            64 * 1024 * 1024,
+            2 * 1024 * 1024,
+            asciiVals.length,
+            (group, i) -> group.add("name", Binary.fromConstantByteArray(asciiVals[i]))
+        );
+        var asciiMeta = reader.metadata(storageObject(asciiData)).statistics().get().columnStatistics().get().get("name");
+        assertEquals("a", asciiMeta.minValue().get());
+        assertEquals("z", asciiMeta.maxValue().get());
+        Map<String, Object> asciiRg = reader.discoverSplitRanges(storageObject(asciiData)).get(0).statistics();
+        assertEquals("a", asciiRg.get(SourceStatisticsSerializer.columnMinKey("name")));
+        assertEquals("z", asciiRg.get(SourceStatisticsSerializer.columnMaxKey("name")));
+        assertNull(asciiRg.get(SourceStatisticsSerializer.columnMinUnservableKey("name")));
+        assertNull(asciiRg.get(SourceStatisticsSerializer.columnMaxUnservableKey("name")));
+    }
+
     /**
      * The TopN threshold rail's unit matrix — the regression floor for touching {@code rawValueFromStats}.
      *

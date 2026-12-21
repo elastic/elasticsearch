@@ -649,4 +649,191 @@ public class Utf8SanitizerTests extends ESTestCase {
         }
         return out;
     }
+
+    public void testIsExactRawMinMaxCases() {
+        // [0x80, 0xC3 0xA9]: malformed MIN repairs to U+FFFD > U+00E9, so neither MIN nor MAX is exact.
+        assertFalse(Utf8Sanitizer.isExactRawMin(new BytesRef(new byte[] { (byte) 0x80 }), new BytesRef("\u00E9")));
+        assertFalse(Utf8Sanitizer.isExactRawMax(new BytesRef(new byte[] { (byte) 0x80 }), new BytesRef("\u00E9")));
+
+        // Valid endpoints ["a", "\u00E9"] enclose interior 0x80 -> U+FFFD > U+00E9: MIN exact, MAX not.
+        assertTrue(Utf8Sanitizer.isExactRawMin(new BytesRef("a"), new BytesRef("\u00E9")));
+        assertFalse(Utf8Sanitizer.isExactRawMax(new BytesRef("a"), new BytesRef("\u00E9")));
+
+        // Valid endpoints ["😀a", "🙿"] enclose F0 9F 98 FF -> U+FFFD U+FFFD < "😀a": neither exact.
+        assertFalse(Utf8Sanitizer.isExactRawMin(new BytesRef("\uD83D\uDE00a"), new BytesRef("\uD83D\uDE7F")));
+        assertFalse(Utf8Sanitizer.isExactRawMax(new BytesRef("\uD83D\uDE00a"), new BytesRef("\uD83D\uDE7F")));
+
+        // Complete valid UTF-8 common prefix with pure-ASCII tail: both exact.
+        assertTrue(Utf8Sanitizer.isExactRawMin(new BytesRef("\uD83D\uDE00a"), new BytesRef("\uD83D\uDE00z")));
+        assertTrue(Utf8Sanitizer.isExactRawMax(new BytesRef("\uD83D\uDE00a"), new BytesRef("\uD83D\uDE00z")));
+
+        // Singleton well-formed endpoints (including non-ASCII / 0xEF / 0xF0): both exact.
+        assertTrue(Utf8Sanitizer.isExactRawMin(new BytesRef("\uD83D\uDE00"), new BytesRef("\uD83D\uDE00")));
+        assertTrue(Utf8Sanitizer.isExactRawMax(new BytesRef("\uD83D\uDE00"), new BytesRef("\uD83D\uDE00")));
+        assertTrue(Utf8Sanitizer.isExactRawMin(new BytesRef("\uFFFD"), new BytesRef("\uFFFD")));
+        assertTrue(Utf8Sanitizer.isExactRawMax(new BytesRef("\uFFFD"), new BytesRef("\uFFFD")));
+
+        // Distinct endpoints starting at >= 0xEF: unsafe for both MIN and MAX.
+        assertFalse(Utf8Sanitizer.isExactRawMin(new BytesRef("\uFFFD"), new BytesRef("\uFFFE")));
+        assertFalse(Utf8Sanitizer.isExactRawMax(new BytesRef("\uFFFD"), new BytesRef("\uFFFE")));
+
+        // Pure ASCII range: both exact.
+        assertTrue(Utf8Sanitizer.isExactRawMin(new BytesRef("a"), new BytesRef("z")));
+        assertTrue(Utf8Sanitizer.isExactRawMax(new BytesRef("a"), new BytesRef("z")));
+
+        // Valid non-ASCII below 0xEF: MIN exact, MAX not (interior malformed byte lifts past max).
+        assertTrue(Utf8Sanitizer.isExactRawMin(new BytesRef("caf\u00E9"), new BytesRef("caf\u00F0")));
+        assertFalse(Utf8Sanitizer.isExactRawMax(new BytesRef("caf\u00E9"), new BytesRef("caf\u00F0")));
+        assertTrue(Utf8Sanitizer.isExactRawMin(new BytesRef("caf\u00E9"), new BytesRef("caf\u00E9")));
+        assertTrue(Utf8Sanitizer.isExactRawMax(new BytesRef("caf\u00E9"), new BytesRef("caf\u00E9")));
+
+        // Inverted bounds fail closed.
+        assertFalse(Utf8Sanitizer.isExactRawMin(new BytesRef("z"), new BytesRef("a")));
+        assertFalse(Utf8Sanitizer.isExactRawMax(new BytesRef("z"), new BytesRef("a")));
+
+        // Respects BytesRef offset/length slices.
+        byte[] backing = { (byte) 0xFF, 'a', 'z', (byte) 0xFF };
+        BytesRef minSlice = new BytesRef(backing, 1, 1);
+        BytesRef maxSlice = new BytesRef(backing, 2, 1);
+        assertTrue(Utf8Sanitizer.isExactRawMin(minSlice, maxSlice));
+        assertTrue(Utf8Sanitizer.isExactRawMax(minSlice, maxSlice));
+    }
+
+    public void testIsExactRawMinMaxExhaustiveOneByte() {
+        BytesRef[] singles = new BytesRef[256];
+        BytesRef[] sanitizedSingles = new BytesRef[256];
+        for (int b = 0; b < 256; b++) {
+            singles[b] = new BytesRef(new byte[] { (byte) b });
+            sanitizedSingles[b] = Utf8Sanitizer.sanitize(singles[b]);
+        }
+        int[] interestingExt = { 0x00, 0x7F, 0x80, 0xBF, 0xC0, 0xC2, 0xC3, 0xE0, 0xED, 0xEF, 0xF0, 0xF4, 0xFF };
+        for (int lo = 0; lo < 256; lo++) {
+            BytesRef min = singles[lo];
+            for (int hi = lo; hi < 256; hi++) {
+                BytesRef max = singles[hi];
+                boolean exactMin = Utf8Sanitizer.isExactRawMin(min, max);
+                boolean exactMax = Utf8Sanitizer.isExactRawMax(min, max);
+                if (exactMin) {
+                    assertEquals(min, sanitizedSingles[lo]);
+                }
+                if (exactMax) {
+                    assertEquals(max, sanitizedSingles[hi]);
+                }
+                for (int s = lo; s <= hi; s++) {
+                    if (exactMin) {
+                        assertTrue("MIN violation: min=" + min + " max=" + max + " s=" + s, sanitizedSingles[s].compareTo(min) >= 0);
+                    }
+                    if (exactMax) {
+                        assertTrue("MAX violation: min=" + min + " max=" + max + " s=" + s, sanitizedSingles[s].compareTo(max) <= 0);
+                    }
+                    if (s < hi) {
+                        for (int ext : interestingExt) {
+                            BytesRef two = new BytesRef(new byte[] { (byte) s, (byte) ext });
+                            BytesRef san = Utf8Sanitizer.sanitize(two);
+                            if (exactMin) {
+                                assertTrue("MIN 2-byte violation: min=" + min + " max=" + max + " s=" + two, san.compareTo(min) >= 0);
+                            }
+                            if (exactMax) {
+                                assertTrue("MAX 2-byte violation: min=" + min + " max=" + max + " s=" + two, san.compareTo(max) <= 0);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    public void testIsExactRawMinMaxDifferentialFuzz() {
+        int[] interesting = {
+            0x00,
+            0x01,
+            'a',
+            'z',
+            0x7F,
+            0x80,
+            0x8F,
+            0x9F,
+            0xA0,
+            0xBF,
+            0xC0,
+            0xC1,
+            0xC2,
+            0xC3,
+            0xDF,
+            0xE0,
+            0xED,
+            0xEE,
+            0xEF,
+            0xF0,
+            0xF4,
+            0xF5,
+            0xFE,
+            0xFF };
+        int iterations = 5_000;
+        for (int iter = 0; iter < iterations; iter++) {
+            BytesRef a = new BytesRef(randomEdgeBytes(interesting, randomIntBetween(0, 8)));
+            BytesRef b = new BytesRef(randomEdgeBytes(interesting, randomIntBetween(0, 8)));
+            if (rarely()) {
+                a = Utf8Sanitizer.sanitize(a);
+            }
+            if (rarely()) {
+                b = Utf8Sanitizer.sanitize(b);
+            }
+            BytesRef rawMin = a.compareTo(b) <= 0 ? a : b;
+            BytesRef rawMax = a.compareTo(b) <= 0 ? b : a;
+            boolean exactMin = Utf8Sanitizer.isExactRawMin(rawMin, rawMax);
+            boolean exactMax = Utf8Sanitizer.isExactRawMax(rawMin, rawMax);
+            if (exactMin) {
+                assertEquals("exact MIN must be well-formed", rawMin, Utf8Sanitizer.sanitize(rawMin));
+                assertTrue("exact MIN must be <= sanitized max", Utf8Sanitizer.sanitize(rawMax).compareTo(rawMin) >= 0);
+            }
+            if (exactMax) {
+                assertEquals("exact MAX must be well-formed", rawMax, Utf8Sanitizer.sanitize(rawMax));
+                assertTrue("exact MAX must be >= sanitized min", Utf8Sanitizer.sanitize(rawMin).compareTo(rawMax) <= 0);
+            }
+            if (exactMin == false && exactMax == false) {
+                continue;
+            }
+            // Synthesize adversarial interior candidates: mutations of rawMin/rawMax, extensions, and random bytes.
+            for (int c = 0; c < 12; c++) {
+                BytesRef cand = switch (c % 4) {
+                    case 0 -> new BytesRef(randomEdgeBytes(interesting, randomIntBetween(0, 8)));
+                    case 1 -> mutateOneByte(rawMin, interesting[randomIntBetween(0, interesting.length - 1)]);
+                    case 2 -> mutateOneByte(rawMax, interesting[randomIntBetween(0, interesting.length - 1)]);
+                    default -> extendWithByte(rawMin, (byte) interesting[randomIntBetween(0, interesting.length - 1)]);
+                };
+                if (cand.compareTo(rawMin) < 0 || cand.compareTo(rawMax) > 0) {
+                    continue;
+                }
+                BytesRef san = Utf8Sanitizer.sanitize(cand);
+                if (exactMin) {
+                    assertTrue(
+                        "MIN violation: rawMin=" + rawMin + " rawMax=" + rawMax + " cand=" + cand + " san=" + san,
+                        san.compareTo(rawMin) >= 0
+                    );
+                }
+                if (exactMax) {
+                    assertTrue(
+                        "MAX violation: rawMin=" + rawMin + " rawMax=" + rawMax + " cand=" + cand + " san=" + san,
+                        san.compareTo(rawMax) <= 0
+                    );
+                }
+            }
+        }
+    }
+
+    private BytesRef mutateOneByte(BytesRef src, int newByte) {
+        if (src.length == 0) {
+            return new BytesRef(new byte[] { (byte) newByte });
+        }
+        byte[] copy = Arrays.copyOfRange(src.bytes, src.offset, src.offset + src.length);
+        copy[randomIntBetween(0, copy.length - 1)] = (byte) newByte;
+        return new BytesRef(copy);
+    }
+
+    private static BytesRef extendWithByte(BytesRef src, byte extra) {
+        byte[] copy = Arrays.copyOfRange(src.bytes, src.offset, src.offset + src.length + 1);
+        copy[src.length] = extra;
+        return new BytesRef(copy);
+    }
 }

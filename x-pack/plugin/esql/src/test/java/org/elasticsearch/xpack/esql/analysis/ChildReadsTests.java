@@ -521,6 +521,25 @@ public class ChildReadsTests extends ESTestCase {
         );
     }
 
+    /**
+     * The copy of a grouping that an {@code INLINE STATS} has in its aggregates is the grouping also for {@code unmapped_fields}: the
+     * name in it is a child of the map of the input, and neither nullified nor loaded, although the grouping has the name of the map.
+     */
+    public void testInlineStatsGroupingWithTheNameOfTheMapUnderUnmappedFields() {
+        for (String mode : UNMAPPED_MODES) {
+            LogicalPlan plan = flat().statement(
+                "SET unmapped_fields=\"" + mode + "\"; FROM flat | INLINE STATS c = MAX(attrs) BY attrs = attrs.host"
+            );
+            List<ChildRead> reads = reads(plan);
+            assertThat(mode, reads, hasSize(2));
+            for (ChildRead read : reads) {
+                assertThat(mode, mapOf(read).dataType(), equalTo(DataType.FLATTENED));
+                assertThat(mode, read.path(), equalTo("host"));
+            }
+            assertThat(mode, relationFields(plan, "flat"), not(hasItem("attrs.host")));
+        }
+    }
+
     public void testTheMostSpecificMapAnswers() {
         LogicalPlan plan = flat().query("FROM maps | EVAL h = a.b.c");
         ChildRead read = singleRead(plan);

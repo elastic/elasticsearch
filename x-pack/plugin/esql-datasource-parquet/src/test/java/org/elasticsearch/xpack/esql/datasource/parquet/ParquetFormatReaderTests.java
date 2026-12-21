@@ -2184,6 +2184,43 @@ public class ParquetFormatReaderTests extends ESTestCase {
     }
 
     /**
+     * Narrow-footer files the sync footer load reads whole ({@code <= SYNC_WHOLE_FILE_FOOTER_MAX_BYTES}): one GET of the
+     * whole file, then 0 GETs on reload after parsed-footer eviction. A file that is its own footer ({@code <= 64 KiB})
+     * is cached whole; a data-heavy one in {@code (64 KiB, 256 KiB]} only as its exact {@code footer + 8} slice.
+     */
+    public void testSyncWholeFileReadNarrowFooterCachesAndReloadsWithoutGets() throws Exception {
+        ParquetFormatReader reader = new ParquetFormatReader(
+            Settings.builder().put(ExternalSourceCacheSettings.FOOTER_CACHE_SIZE.getKey(), "64mb").build(),
+            blockFactory
+        );
+        int tail = ParquetFormatReader.FOOTER_TAIL_PREFETCH_BYTES;
+        for (boolean ownFooter : List.of(true, false)) {
+            byte[] data = createPaddedParquet(ownFooter ? 1 : 128 * 1024);
+            int footerRegion = parquetFooterRegion(data);
+            assertThat(
+                data.length,
+                ownFooter
+                    ? lessThanOrEqualTo(tail)
+                    : allOf(greaterThan(tail), lessThanOrEqualTo(ParquetFormatReader.SYNC_WHOLE_FILE_FOOTER_MAX_BYTES))
+            );
+            assertThat(footerRegion, lessThan(tail));
+            List<long[]> reads = new ArrayList<>();
+            StorageObject object = createRecordingSyncStorageObject(data, reads);
+            FooterByteCache.Key key = FooterByteCache.Key.keyFor(object);
+
+            SourceMetadata initial = reader.metadata(object);
+            assertEquals(1, reads.size());
+            assertArrayEquals(new long[] { 0, data.length }, reads.getFirst());
+            int cachedFrom = ownFooter ? 0 : data.length - footerRegion;
+            assertArrayEquals(Arrays.copyOfRange(data, cachedFrom, data.length), reader.footerByteCacheForTests().get(key));
+
+            reader.clearParsedFootersForTests();
+            assertEquals(initial.schema(), reader.metadata(object).schema());
+            assertEquals("reload after parsed-footer eviction must be served by FooterByteCache", 1, reads.size());
+        }
+    }
+
+    /**
      * Cold sync scan on a small file ({@code <= 64 KiB}) must load the whole file in 1 GET, store
      * it in {@link FooterByteCache}, and serve the scan with no further GETs.
      */

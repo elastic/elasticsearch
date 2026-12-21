@@ -10478,6 +10478,144 @@ public class FileSplitProviderPagedListingTests extends ESTestCase {
         });
     }
 
+    /**
+     * Verifies Phase-2 warnings for Hive-sampled datasets:
+     * (a) out-of-sample type mismatch ({@code p=us}) reads {@code null} with the {@code do not fit} warning;
+     * (b) stray keyless / different-key files ({@code q=us/b.csv}) read {@code null} with the
+     *     {@code lacks-partition-key} warning;
+     * (c) {@code __HIVE_DEFAULT_PARTITION__} reads {@code null} with NO missing-key warning;
+     * (d) reserved Hive keys ({@code _index=alpha} surfaced as {@code _partition._index}) distinguish
+     *     present keys (no missing-key warning) from missing keys (emits missing-key warning).
+     */
+    public void testHiveSampledPagedTypeMismatchMissingKeyDefaultAndReserved() throws Exception {
+        String pattern = "s3://bucket/hive/*/*.csv";
+        Map<String, Object> hiveConfig = Map.of(
+            "format",
+            "csv",
+            "schema_resolution",
+            "first_file_wins",
+            PartitionConfig.CONFIG_PARTITIONING_DETECTION,
+            "hive"
+        );
+
+        // (a) Out-of-sample type mismatch: sample sees p=1 (INTEGER), page 2 sees p=us.
+        List<StorageEntry> typeFiles = List.of(entry("s3://bucket/hive/p=1/a.csv"), entry("s3://bucket/hive/p=us/b.csv"));
+        PartitionMetadata intSample = HivePartitionDetector.INSTANCE.detect(typeFiles.subList(0, 1), w -> {});
+        FileList intSampleList = GlobExpander.truncatedFileListOf(typeFiles.subList(0, 1), pattern, intSample);
+        try (StorageProviderRegistry registry = registry(new ListingWalkHarness(typeFiles, 1))) {
+            FileSplitProvider provider = provider(registry);
+            SplitDiscoveryContext ctx = hivePagedContext(pattern, intSampleList, intSample, hiveConfig);
+            SplitDiscoveryResult page1 = provider.discoverSplits(ctx);
+            assertEquals(1, ((FileSplit) page1.splits().get(0)).partitionValues().get("p"));
+            assertTrue(page1.warnings().isEmpty());
+            SplitDiscoveryResult page2 = provider.discoverSplits(ctx.withResume(page1.resume()));
+            assertNull(((FileSplit) page2.splits().get(0)).partitionValues().get("p"));
+            assertTrue(
+                "must warn about type mismatch: " + page2.warnings(),
+                page2.warnings().stream().anyMatch(w -> w.contains("do not fit the type the sample produced") && w.contains("us"))
+            );
+            assertFalse(
+                "present key must not emit missing-key warning: " + page2.warnings(),
+                page2.warnings().stream().anyMatch(w -> w.contains("have no") && w.contains("key in their path"))
+            );
+        }
+
+        // (b) Missing partition key beyond sample (q=us/b.csv) emits the missing-key warning.
+        List<StorageEntry> missingFiles = List.of(entry("s3://bucket/hive/p=1/a.csv"), entry("s3://bucket/hive/q=us/b.csv"));
+        PartitionMetadata pSample = HivePartitionDetector.INSTANCE.detect(missingFiles.subList(0, 1), w -> {});
+        FileList pSampleList = GlobExpander.truncatedFileListOf(missingFiles.subList(0, 1), pattern, pSample);
+        try (StorageProviderRegistry registry = registry(new ListingWalkHarness(missingFiles, 1))) {
+            FileSplitProvider provider = provider(registry);
+            SplitDiscoveryContext ctx = hivePagedContext(pattern, pSampleList, pSample, hiveConfig);
+            SplitDiscoveryResult page1 = provider.discoverSplits(ctx);
+            assertTrue(page1.warnings().isEmpty());
+            SplitDiscoveryResult page2 = provider.discoverSplits(ctx.withResume(page1.resume()));
+            assertNull(((FileSplit) page2.splits().get(0)).partitionValues().get("p"));
+            assertTrue(
+                "must emit missing-key warning: " + page2.warnings(),
+                page2.warnings()
+                    .stream()
+                    .anyMatch(w -> w.contains("have no") && w.contains("key in their path") && w.contains("q=us/b.csv"))
+            );
+        }
+
+        // (c) __HIVE_DEFAULT_PARTITION__ reads null with NO missing-key warning.
+        List<StorageEntry> defaultFiles = List.of(
+            entry("s3://bucket/hive/p=1/a.csv"),
+            entry("s3://bucket/hive/p=__HIVE_DEFAULT_PARTITION__/b.csv")
+        );
+        PartitionMetadata dSample = HivePartitionDetector.INSTANCE.detect(defaultFiles.subList(0, 1), w -> {});
+        FileList dSampleList = GlobExpander.truncatedFileListOf(defaultFiles.subList(0, 1), pattern, dSample);
+        try (StorageProviderRegistry registry = registry(new ListingWalkHarness(defaultFiles, 1))) {
+            FileSplitProvider provider = provider(registry);
+            SplitDiscoveryContext ctx = hivePagedContext(pattern, dSampleList, dSample, hiveConfig);
+            SplitDiscoveryResult page1 = provider.discoverSplits(ctx);
+            SplitDiscoveryResult page2 = provider.discoverSplits(ctx.withResume(page1.resume()));
+            assertNull(((FileSplit) page2.splits().get(0)).partitionValues().get("p"));
+            assertTrue(
+                "__HIVE_DEFAULT_PARTITION__ must not emit missing-key or type-fit warning: " + page2.warnings(),
+                page2.warnings().isEmpty()
+            );
+        }
+
+        // (d) Reserved key (_index -> _partition._index): present emits no missing-key warning; absent emits it.
+        List<StorageEntry> reservedFiles = List.of(
+            entry("s3://bucket/hive/_index=alpha/a.csv"),
+            entry("s3://bucket/hive/_index=beta/b.csv"),
+            entry("s3://bucket/hive/other=gamma/c.csv")
+        );
+        PartitionMetadata rSample = HivePartitionDetector.INSTANCE.detect(reservedFiles.subList(0, 1), w -> {});
+        assertEquals(Set.of("_partition._index"), rSample.partitionColumns().keySet());
+        FileList rSampleList = GlobExpander.truncatedFileListOf(reservedFiles.subList(0, 1), pattern, rSample);
+        try (StorageProviderRegistry registry = registry(new ListingWalkHarness(reservedFiles, 1))) {
+            FileSplitProvider provider = provider(registry);
+            SplitDiscoveryContext ctx = hivePagedContext(pattern, rSampleList, rSample, hiveConfig);
+            SplitDiscoveryResult page1 = provider.discoverSplits(ctx);
+            SplitDiscoveryResult page2 = provider.discoverSplits(ctx.withResume(page1.resume()));
+            assertEquals("beta", ((FileSplit) page2.splits().get(0)).partitionValues().get("_partition._index"));
+            assertFalse(
+                "present reserved key _index=beta must not trigger missing-key warning: " + page2.warnings(),
+                page2.warnings().stream().anyMatch(w -> w.contains("have no") && w.contains("key in their path"))
+            );
+            SplitDiscoveryResult page3 = provider.discoverSplits(ctx.withResume(page2.resume()));
+            assertNull(((FileSplit) page3.splits().get(0)).partitionValues().get("_partition._index"));
+            assertTrue(
+                "missing reserved key must trigger missing-key warning: " + page3.warnings(),
+                page3.warnings()
+                    .stream()
+                    .anyMatch(w -> w.contains("_partition._index") && w.contains("have no") && w.contains("other=gamma/c.csv"))
+            );
+        }
+    }
+
+    private static SplitDiscoveryContext hivePagedContext(
+        String pattern,
+        FileList sample,
+        PartitionMetadata sampleMeta,
+        Map<String, Object> config
+    ) {
+        return new SplitDiscoveryContext(
+            new SimpleSourceMetadata(List.of(), "csv", pattern),
+            sample,
+            Map.of(),
+            config,
+            sampleMeta,
+            List.of(),
+            ExternalSchema.EMPTY,
+            null,
+            SegmentableFormatReader.DEFAULT_MAX_RECORD_BYTES,
+            () -> false,
+            DeclaredReadSpec.NONE,
+            Set.of(),
+            null,
+            FormatReader.NO_LIMIT,
+            null,
+            1,
+            TransportVersion.current(),
+            true
+        ).withPagedListing(true);
+    }
+
     public void testPostWalkFilterUsesWalkTypesOverDeclaredTypes() {
         // Declared type is LONG, but validated walk inferred DOUBLE (due to 1.5 elsewhere).
         // Under DOUBLE, 9007199254740993 equals 9007199254740992; under LONG they differ.

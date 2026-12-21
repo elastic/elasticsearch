@@ -384,7 +384,45 @@ public class IndexResolver {
                 }
                 var infe = (IndexNotFoundException) ExceptionsHelper.unwrap(e, IndexNotFoundException.class);
                 if (infe != null) {
-                    l.onFailure(new VerificationException(EsqlCCSUtils.unknownIndexError(infe.getIndex().getName(), indexViewOrigins)));
+                    if (lenient) {
+                        l.onFailure(new VerificationException(EsqlCCSUtils.unknownIndexError(infe.getIndex().getName(), indexViewOrigins)));
+                        return;
+                    }
+                    // The strict resolution only reports the first missing name. To report the same error as the non-CPS path, which
+                    // names the whole expression when nothing matches, find out with a lenient resolution whether anything matched.
+                    resolveFlatIndicesVersioned(
+                        true,
+                        indexPattern,
+                        projectRouting,
+                        fieldNames,
+                        null,
+                        false,
+                        nestedScope,
+                        minimumVersion,
+                        useAggregateMetricDoubleWhenNotSupported,
+                        useDenseVectorWhenNotSupported,
+                        false,
+                        false,
+                        false,
+                        false,
+                        namedFields,
+                        null,
+                        indexViewOrigins,
+                        ActionListener.wrap(lenientResolution -> {
+                            // Wildcards and exclusions are not echoed back: the failing name is the more precise report for them.
+                            boolean onlyConcreteNames = Arrays.stream(Strings.splitStringByCommaToArray(indexPattern))
+                                .noneMatch(name -> name.substring(name.indexOf(':') + 1).startsWith("-") || name.contains("*"));
+                            String missing = onlyConcreteNames && lenientResolution.inner().resolvedIndices().isEmpty()
+                                ? indexPattern
+                                : infe.getIndex().getName();
+                            l.onFailure(new VerificationException(EsqlCCSUtils.unknownIndexError(missing, indexViewOrigins)));
+                        }, retryFailure -> {
+                            e.addSuppressed(retryFailure);
+                            l.onFailure(
+                                new VerificationException(EsqlCCSUtils.unknownIndexError(infe.getIndex().getName(), indexViewOrigins))
+                            );
+                        })
+                    );
                     return;
                 }
                 l.onFailure(e);

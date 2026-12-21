@@ -7,12 +7,29 @@
 
 package org.elasticsearch.xpack.esql.session;
 
+import org.elasticsearch.TransportVersion;
+import org.elasticsearch.action.ActionListener;
+import org.elasticsearch.action.ActionRequest;
+import org.elasticsearch.action.ActionResponse;
+import org.elasticsearch.action.ActionType;
 import org.elasticsearch.action.ResolvedIndexExpression;
 import org.elasticsearch.action.ResolvedIndexExpression.LocalIndexResolutionResult;
 import org.elasticsearch.action.ResolvedIndexExpressions;
+import org.elasticsearch.action.fieldcaps.FieldCapabilitiesIndexResponse;
 import org.elasticsearch.action.fieldcaps.FieldCapabilitiesResponse;
+import org.elasticsearch.action.support.PlainActionFuture;
+import org.elasticsearch.index.IndexMode;
+import org.elasticsearch.index.IndexNotFoundException;
+import org.elasticsearch.index.IndexVersion;
 import org.elasticsearch.test.ESTestCase;
+import org.elasticsearch.test.client.NoOpClient;
+import org.elasticsearch.threadpool.TestThreadPool;
+import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.xpack.esql.VerificationException;
+import org.elasticsearch.xpack.esql.action.EsqlResolveFieldsAction;
+import org.elasticsearch.xpack.esql.action.EsqlResolveFieldsRequest;
+import org.elasticsearch.xpack.esql.action.EsqlResolveFieldsResponse;
+import org.elasticsearch.xpack.esql.view.IndexViewOrigins;
 
 import java.util.List;
 import java.util.Map;
@@ -78,6 +95,107 @@ public class IndexResolverTests extends ESTestCase {
                     + "cannot resolve which of [exemplars-cpu,old:exemplars-cpu] exist otherwise"
             )
         );
+    }
+
+    /**
+     * A strict CPS resolution only reports the first missing concrete name, but the error must name the whole expression when none of
+     * the names exist, as in the non-CPS path.
+     */
+    public void testFlatStrictMissingConcreteNamesReportsWholePattern() {
+        assertEquals("Unknown index [missing-a,missing-b]", flatStrictFailure("missing-a,missing-b", "missing-a", lenientResponse()));
+    }
+
+    public void testFlatStrictMissingWithWildcardReportsFailingName() {
+        assertEquals("Unknown index [missing-a]", flatStrictFailure("missing-a,missing-*", "missing-a", lenientResponse()));
+    }
+
+    public void testFlatStrictMissingWithExclusionReportsFailingName() {
+        assertEquals("Unknown index [missing-a]", flatStrictFailure("missing-a,-missing-b", "missing-a", lenientResponse()));
+    }
+
+    /** Something matched in the lenient resolution, so only the missing name is reported. */
+    public void testFlatStrictPartiallyMissingReportsFailingName() {
+        FieldCapabilitiesResponse found = FieldCapabilitiesResponse.builder()
+            .withIndexResponses(
+                List.of(
+                    new FieldCapabilitiesIndexResponse(
+                        "present",
+                        null,
+                        Map.of(),
+                        true,
+                        IndexMode.STANDARD,
+                        1,
+                        IndexVersion.current().id(),
+                        0L,
+                        0L,
+                        null
+                    )
+                )
+            )
+            .build();
+        assertEquals("Unknown index [missing-a]", flatStrictFailure("missing-a,present", "missing-a", found));
+    }
+
+    /** A failing lenient retry must not hide the original error. */
+    public void testFlatStrictRetryFailureReportsFailingName() {
+        assertEquals("Unknown index [missing-a]", flatStrictFailure("missing-a,missing-b", "missing-a", null));
+    }
+
+    /**
+     * Runs a strict flat resolution where the strict field caps request fails with {@link IndexNotFoundException} for {@code missing},
+     * and the lenient one answers with {@code lenient} (or fails when it is {@code null}).
+     */
+    private static String flatStrictFailure(String pattern, String missing, FieldCapabilitiesResponse lenient) {
+        ThreadPool threadPool = new TestThreadPool(getTestClass().getSimpleName());
+        try {
+            NoOpClient client = new NoOpClient(threadPool) {
+                @Override
+                @SuppressWarnings("unchecked")
+                protected <Request extends ActionRequest, Response extends ActionResponse> void doExecute(
+                    ActionType<Response> action,
+                    Request request,
+                    ActionListener<Response> listener
+                ) {
+                    assertSame(EsqlResolveFieldsAction.TYPE, action);
+                    if (((EsqlResolveFieldsRequest) request).indicesOptions().ignoreUnavailable() == false) {
+                        listener.onFailure(new IndexNotFoundException(missing));
+                    } else if (lenient == null) {
+                        listener.onFailure(new IllegalStateException("lenient failure"));
+                    } else {
+                        listener.onResponse((Response) new EsqlResolveFieldsResponse(lenient));
+                    }
+                }
+            };
+            PlainActionFuture<Object> future = new PlainActionFuture<>();
+            new IndexResolver(client, () -> true).resolveFlatIndicesVersioned(
+                false,
+                pattern,
+                null,
+                Set.of("*"),
+                null,
+                false,
+                false,
+                TransportVersion.current(),
+                false,
+                false,
+                false,
+                false,
+                false,
+                false,
+                null,
+                null,
+                IndexViewOrigins.EMPTY,
+                future.map(r -> r)
+            );
+            return expectThrows(VerificationException.class, future::actionGet).getMessage()
+                .replaceFirst("^Found 1 problem\\nline -?\\d+:-?\\d+: ", "");
+        } finally {
+            terminate(threadPool);
+        }
+    }
+
+    private static FieldCapabilitiesResponse lenientResponse() {
+        return FieldCapabilitiesResponse.builder().build();
     }
 
     private static ResolvedIndexExpressions resolved(ResolvedIndexExpression... expressions) {

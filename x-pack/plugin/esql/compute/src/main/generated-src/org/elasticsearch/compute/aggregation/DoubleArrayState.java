@@ -128,6 +128,10 @@ final class DoubleArrayState extends AbstractArrayState implements GroupingAggre
         }
     }
 
+    int capacity() {
+        return capacity;
+    }
+
     void ensureCapacity(int minSize) {
         if (minSize > capacity) {
             grow(minSize);

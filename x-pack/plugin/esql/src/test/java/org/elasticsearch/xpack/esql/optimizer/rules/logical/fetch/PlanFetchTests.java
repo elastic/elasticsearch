@@ -15,6 +15,7 @@ import org.elasticsearch.core.Tuple;
 import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.index.IndexVersion;
 import org.elasticsearch.index.mapper.MappedFieldType;
+import org.elasticsearch.inference.TaskType;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.test.MockLog;
 import org.elasticsearch.test.TransportVersionUtils;
@@ -71,6 +72,7 @@ import org.elasticsearch.xpack.esql.plan.physical.MergeExec;
 import org.elasticsearch.xpack.esql.plan.physical.PhysicalPlan;
 import org.elasticsearch.xpack.esql.plan.physical.ProjectExec;
 import org.elasticsearch.xpack.esql.plan.physical.TopNExec;
+import org.elasticsearch.xpack.esql.plan.physical.inference.RerankExec;
 import org.elasticsearch.xpack.esql.planner.PlannerSettings;
 import org.elasticsearch.xpack.esql.planner.PlannerUtils;
 import org.elasticsearch.xpack.esql.plugin.ComputeService;
@@ -82,6 +84,7 @@ import org.elasticsearch.xpack.esql.plugin.ReductionPlan;
 import org.elasticsearch.xpack.esql.session.Configuration;
 
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 
@@ -946,6 +949,108 @@ public class PlanFetchTests extends ESTestCase {
     }
 
     /**
+     * A {@code FIRST} named after a metadata column keeps its column eager. The fetched column would carry that name, and
+     * the data node reads a field named {@code _timeseries} back as the time-series metadata instead of the field.
+     */
+    public void testAFirstNamedAfterAMetadataColumnStaysEager() {
+        assumeQuerySnapshot();
+        for (String name : List.of("_timeseries", "_version")) {
+            String query = "FROM employees METADATA _id, _index"
+                + FORK_BRANCHES
+                + " | STATS "
+                + name
+                + " = FIRST(first_name, null), emp_no = FIRST(emp_no, null), salary = MAX(salary) BY _id, _index"
+                + " | SORT salary DESC | LIMIT 10 | KEEP "
+                + name
+                + ", emp_no, salary";
+            PhysicalPlan plan = plan(query);
+            FetchExec fetch = single(plan, FetchExec.class);
+            assertThat(name, names(fetch.fetchedAttributes()), equalTo(List.of("emp_no")));
+            for (ExchangeExec exchange : plan.collect(ExchangeExec.class)) {
+                assertThat(name, names(exchange.output()), hasItem("first_name"));
+            }
+            assertThat(name, namesAndTypes(plan.output()), equalTo(namesAndTypes(plan(query, DISABLED).output())));
+        }
+    }
+
+    /**
+     * {@code RERANK} writes its score under the id of an existing {@code double} column of that name, without reading it.
+     * Between the merge and {@code FUSE} it runs before the fetch, so the fetch must not load the column over the score.
+     */
+    public void testARerankBetweenTheMergeAndFuseKeepsTheColumnItOverwrites() {
+        assumeQuerySnapshot();
+        String query = "FROM employees METADATA _id, _index, _score"
+            + FORK_BRANCHES
+            + " | RERANK rating = \"q\" ON first_name WITH { \"inference_id\" : \"reranking-inference-id\" }"
+            + " | FUSE | SORT _score DESC | LIMIT 10 | KEEP rating, emp_no, _score";
+        PhysicalPlan plan = plan(employeesWithRating(), query);
+        FetchExec fetch = single(plan, FetchExec.class);
+        assertThat(names(fetch.fetchedAttributes()), equalTo(List.of("emp_no")));
+        assertSameOutputWithoutTheFetch(plan, query);
+    }
+
+    /** {@code RERANK} between the merge and the cut, without {@code FUSE}, keeps the column it overwrites. */
+    public void testARerankBetweenTheMergeAndTheCutKeepsTheColumnItOverwrites() {
+        assumeQuerySnapshot();
+        String query = "FROM employees"
+            + FORK_BRANCHES
+            + " | RERANK rating = \"q\" ON first_name WITH { \"inference_id\" : \"reranking-inference-id\" }"
+            + " | SORT hire_date DESC | LIMIT 10 | KEEP rating, emp_no, hire_date";
+        PhysicalPlan plan = plan(employeesWithRating(), query);
+        FetchExec fetch = single(plan, FetchExec.class);
+        assertThat(names(fetch.fetchedAttributes()), equalTo(List.of("emp_no")));
+        assertSameOutputWithoutTheFetch(plan, query);
+    }
+
+    /** {@code RERANK} between {@code FUSE} and the cut keeps the {@code FIRST} it overwrites. */
+    public void testARerankBetweenFuseAndTheCutKeepsTheColumnItOverwrites() {
+        assumeQuerySnapshot();
+        String query = "FROM employees METADATA _id, _index, _score"
+            + FORK_BRANCHES
+            + " | FUSE | RERANK rating = \"q\" ON first_name WITH { \"inference_id\" : \"reranking-inference-id\" }"
+            + " | SORT _score DESC | LIMIT 10 | KEEP rating, emp_no, _score";
+        PhysicalPlan plan = plan(employeesWithRating(), query);
+        FetchExec fetch = single(plan, FetchExec.class);
+        assertThat(names(fetch.fetchedAttributes()), equalTo(List.of("emp_no")));
+        assertSameOutputWithoutTheFetch(plan, query);
+    }
+
+    /**
+     * {@code RERANK} after the cut of one branch overwrites the column in that branch only. The fetch would load the
+     * value of the document for its rows, so every branch keeps sending the column.
+     */
+    public void testARerankAfterTheCutOfABranchKeepsTheColumnItOverwrites() {
+        assumeQuerySnapshot();
+        String query = "FROM employees"
+            + " | FORK (WHERE salary > 1000 | SORT hire_date DESC | LIMIT 50"
+            + " | RERANK rating = \"q\" ON first_name WITH { \"inference_id\" : \"reranking-inference-id\" })"
+            + " (WHERE languages > 2 | SORT hire_date DESC | LIMIT 50)"
+            + " | SORT hire_date DESC | LIMIT 10 | KEEP rating, emp_no, hire_date";
+        PhysicalPlan plan = plan(employeesWithRating(), query);
+        FetchExec fetch = single(plan, FetchExec.class);
+        assertThat(names(fetch.fetchedAttributes()), equalTo(List.of("emp_no")));
+        for (ExchangeExec exchange : plan.collect(ExchangeExec.class)) {
+            assertThat(names(exchange.output()), hasItem("rating"));
+        }
+        assertSameOutputWithoutTheFetch(plan, query);
+    }
+
+    /**
+     * After the cut of a plan without {@code FORK}, {@code RERANK} runs over the rows the fetch completed, so it
+     * overwrites the loaded column as it overwrites the eager one.
+     */
+    public void testARerankAfterTheCutRunsAfterTheFetch() {
+        PhysicalPlan plan = plan(
+            employeesWithRating(),
+            "FROM employees | SORT hire_date DESC | LIMIT 10"
+                + " | RERANK rating = \"q\" ON first_name WITH { \"inference_id\" : \"reranking-inference-id\" }"
+                + " | KEEP rating, hire_date"
+        );
+        RerankExec rerank = single(plan, RerankExec.class);
+        assertThat(rerank.collect(FetchExec.class), hasSize(1));
+    }
+
+    /**
      * {@code FUSE} by a key computed from {@code _index} can put several documents in a group, so the aggregation keeps
      * no {@code _doc} and the plan stays eager. The {@code EVAL} between the merge and {@code FUSE} keeps each row tied to
      * its document, so only the key decides.
@@ -1336,6 +1441,28 @@ public class PlanFetchTests extends ESTestCase {
         return EsqlTestUtils.analyzer()
             .addIndex(new EsIndex("books", mapping, Map.of("books", properties), indices, indices))
             .minimumTransportVersion(TransportVersion.current());
+    }
+
+    /**
+     * {@code employees} with a {@code double} field {@code rating}, and a rerank endpoint. {@code RERANK rating = ...} writes
+     * its score under the id of that field.
+     */
+    private static TestAnalyzer employeesWithRating() {
+        Map<String, EsField> mapping = new HashMap<>(mapping());
+        mapping.put("rating", new EsField("rating", DataType.DOUBLE, Map.of(), true, EsField.TimeSeriesFieldType.NONE));
+        IndexProperties properties = new IndexProperties(IndexMode.STANDARD, 0, IndexVersion.current().id(), null);
+        Map<String, List<String>> indices = Map.of("", List.of("employees"));
+        return EsqlTestUtils.analyzer()
+            .addIndex(new EsIndex("employees", mapping, Map.of("employees", properties), indices, indices))
+            .addInferenceResolution("reranking-inference-id", TaskType.RERANK)
+            .minimumTransportVersion(TransportVersion.current());
+    }
+
+    /** The query returns the columns and types it returns without the fetch. */
+    private static void assertSameOutputWithoutTheFetch(PhysicalPlan plan, String query) {
+        PhysicalPlan eager = plan(employeesWithRating(), query, DISABLED, configuration(Settings.EMPTY));
+        assertEager(eager);
+        assertThat(namesAndTypes(plan.output()), equalTo(namesAndTypes(eager.output())));
     }
 
     private static Map<String, EsField> mapping() {

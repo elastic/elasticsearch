@@ -103,7 +103,6 @@ import java.util.function.Predicate;
 import java.util.function.Supplier;
 
 import static org.elasticsearch.inference.TaskType.EMBEDDING;
-import static org.elasticsearch.search.SearchService.DEFAULT_SIZE;
 import static org.elasticsearch.xpack.inference.mapper.SemanticTextField.CHUNKED_EMBEDDINGS_FIELD;
 import static org.elasticsearch.xpack.inference.mapper.SemanticTextField.CHUNKED_OFFSET_FIELD;
 import static org.elasticsearch.xpack.inference.mapper.SemanticTextField.CHUNKING_SETTINGS_FIELD;
@@ -1306,13 +1305,7 @@ public class SemanticFieldMapper extends FieldMapper implements InferenceFieldMa
                             );
                         }
 
-                        Integer k = requestSize;
-                        if (k != null) {
-                            // Ensure that k is at least the default size so that aggregations work when size is set to 0 in the request
-                            k = Math.max(k, DEFAULT_SIZE);
-                        }
-
-                        yield new KnnVectorQueryBuilder(inferenceResultsFieldName, inference, k, null, null, null, null)
+                        yield new KnnVectorQueryBuilder(inferenceResultsFieldName, inference, requestSize, null, null, null, null)
                             .setAutoPrefilteringEnabled(true);
                     }
                     default -> throw new IllegalStateException(

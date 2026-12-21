@@ -55,7 +55,19 @@ public class MatchQueryBuilder extends AbstractQueryBuilder<MatchQueryBuilder> {
     /** The default mode terms are combined in a match query */
     public static final Operator DEFAULT_OPERATOR = Operator.OR;
 
+    public static final TransportVersion ESQL_SEMANTIC_MATCH_K = TransportVersion.fromName("esql_semantic_match_k");
+
     private final String fieldName;
+
+    /**
+     * Internal hint, set only by ES|QL, holding the number of candidates the predicate's {@code LIMIT} needs. A semantic rewrite of this
+     * query (e.g. for {@code semantic_text} field) uses it as {@code k}; it has no effect on a plain text match.
+     * <p>
+     * It is deliberately <em>not</em> part of the public query DSL: it is serialized on the wire and included in {@link #doEquals} and
+     * {@link #doHashCode}, but is not part of the XContent format. Consequently {@link #toString()} does not show it and
+     * an XContent round trip drops it.
+     */
+    private Integer semanticK;
 
     private final Object value;
 
@@ -114,6 +126,9 @@ public class MatchQueryBuilder extends AbstractQueryBuilder<MatchQueryBuilder> {
         fuzzyRewrite = in.readOptionalString();
         fuzziness = in.readOptionalWriteable(Fuzziness::new);
         autoGenerateSynonymsPhraseQuery = in.readBoolean();
+        if (in.getTransportVersion().supports(ESQL_SEMANTIC_MATCH_K)) {
+            semanticK = in.readOptionalVInt();
+        }
     }
 
     @Override
@@ -132,6 +147,21 @@ public class MatchQueryBuilder extends AbstractQueryBuilder<MatchQueryBuilder> {
         out.writeOptionalString(fuzzyRewrite);
         out.writeOptionalWriteable(fuzziness);
         out.writeBoolean(autoGenerateSynonymsPhraseQuery);
+        if (out.getTransportVersion().supports(ESQL_SEMANTIC_MATCH_K)) {
+            out.writeOptionalVInt(semanticK);
+        }
+    }
+
+    public MatchQueryBuilder semanticK(Integer k) {
+        if (k != null && k <= 0) {
+            throw new IllegalArgumentException("semantic k must be positive");
+        }
+        semanticK = k;
+        return this;
+    }
+
+    public Integer semanticK() {
+        return semanticK;
     }
 
     /** Returns the field name used in this query. */
@@ -411,6 +441,7 @@ public class MatchQueryBuilder extends AbstractQueryBuilder<MatchQueryBuilder> {
     @Override
     protected boolean doEquals(MatchQueryBuilder other) {
         return Objects.equals(fieldName, other.fieldName)
+            && Objects.equals(semanticK, other.semanticK)
             && Objects.equals(value, other.value)
             && Objects.equals(operator, other.operator)
             && Objects.equals(analyzer, other.analyzer)
@@ -440,7 +471,8 @@ public class MatchQueryBuilder extends AbstractQueryBuilder<MatchQueryBuilder> {
             lenient,
             fuzzyTranspositions,
             zeroTermsQuery,
-            autoGenerateSynonymsPhraseQuery
+            autoGenerateSynonymsPhraseQuery,
+            semanticK
         );
     }
 

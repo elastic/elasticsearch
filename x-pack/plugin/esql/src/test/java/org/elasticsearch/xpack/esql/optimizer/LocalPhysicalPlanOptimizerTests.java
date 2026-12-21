@@ -1939,6 +1939,9 @@ public class LocalPhysicalPlanOptimizerTests extends AbstractLocalPhysicalPlanOp
                 var actualLuceneQuery = as(fieldExtract.child(), EsQueryExec.class).query();
 
                 var expectedLuceneQuery = new MatchQueryBuilder(fieldName, expectedValueProvider.apply(queryValue)).lenient(true);
+                if (fieldDataType == DataType.TEXT) {
+                    expectedLuceneQuery.semanticK(1000);
+                }
                 assertThat("Unexpected match query for data type " + fieldDataType, actualLuceneQuery, equalTo(expectedLuceneQuery));
             } catch (ParsingException e) {
                 fail("Error parsing ESQL query: " + esqlQuery + "\n" + e.getMessage());
@@ -2070,6 +2073,23 @@ public class LocalPhysicalPlanOptimizerTests extends AbstractLocalPhysicalPlanOp
             0.5f
         ).boost(2.0f);
         assertEquals(expectedQuery.toString(), planStr.get());
+    }
+
+    public void testSemanticMatchUsesNearestLimit() {
+        var planner = plannerOptimizer.withAnalyzer(makeAnalyzer("mapping-all-types.json"));
+        for (String predicate : List.of(
+            "MATCH(text, \"violins\")",
+            "text : \"violins\"",
+            "MATCH(semantic_text, \"violins\")",
+            "semantic_text : \"violins\""
+        )) {
+            var plan = planner.plan(
+                "FROM test METADATA _score | WHERE " + predicate + " | LIMIT 3 | SORT _score DESC | LIMIT 1",
+                IS_SV_STATS
+            );
+            var match = as(plan.collect(EsQueryExec.class).getFirst().query(), MatchQueryBuilder.class);
+            assertEquals(Integer.valueOf(3), match.semanticK());
+        }
     }
 
     public void testKnnUsesLimitForK() {

@@ -55,6 +55,7 @@ public class MatchQuery extends Query {
         );
     }
 
+    private final Integer semanticK;
     private final String name;
     private final Object text;
     private final Double boost;
@@ -66,7 +67,13 @@ public class MatchQuery extends Query {
     }
 
     public MatchQuery(Source source, String name, Object text, Map<String, Object> options) {
+        this(source, name, text, options, null);
+    }
+
+    /** Carries the candidate count until the shard mapping determines how to execute MATCH. */
+    public MatchQuery(Source source, String name, Object text, Map<String, Object> options, Integer semanticK) {
         super(source);
+        this.semanticK = semanticK;
         assert options != null;
         this.name = name;
         this.text = text;
@@ -77,7 +84,7 @@ public class MatchQuery extends Query {
 
     @Override
     protected QueryBuilder asBuilder() {
-        final MatchQueryBuilder queryBuilder = QueryBuilders.matchQuery(name, text);
+        final MatchQueryBuilder queryBuilder = QueryBuilders.matchQuery(name, text).semanticK(semanticK);
         options.forEach((k, v) -> {
             if (BUILDER_APPLIERS.containsKey(k)) {
                 BUILDER_APPLIERS.get(k).accept(queryBuilder, v);
@@ -104,7 +111,7 @@ public class MatchQuery extends Query {
 
     @Override
     public int hashCode() {
-        return Objects.hash(text, name, options, boost, fuzziness);
+        return Objects.hash(text, name, options, boost, fuzziness, semanticK);
     }
 
     @Override
@@ -115,6 +122,7 @@ public class MatchQuery extends Query {
 
         MatchQuery other = (MatchQuery) obj;
         return Objects.equals(text, other.text)
+            && Objects.equals(semanticK, other.semanticK)
             && Objects.equals(name, other.name)
             && Objects.equals(options, other.options)
             && Objects.equals(boost, other.boost)

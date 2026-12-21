@@ -68,6 +68,7 @@ import org.elasticsearch.xpack.esql.expression.function.aggregate.Sum;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.SummationMode;
 import org.elasticsearch.xpack.esql.expression.function.fulltext.FullTextFunction;
 import org.elasticsearch.xpack.esql.expression.function.fulltext.Match;
+import org.elasticsearch.xpack.esql.expression.function.fulltext.MatchOperator;
 import org.elasticsearch.xpack.esql.expression.function.fulltext.Score;
 import org.elasticsearch.xpack.esql.expression.function.fulltext.SingleFieldFullTextFunction;
 import org.elasticsearch.xpack.esql.expression.function.grouping.Bucket;
@@ -9936,80 +9937,141 @@ public class LogicalPlanOptimizerTests extends AbstractLogicalPlanOptimizerTests
         assertTrue(secondKnnFilters.contains(firstOr.right()));
     }
 
-    public void testKnnImplicitLimit() {
-        var query = """
-            from types
-            | where knn(dense_vector, [0, 1, 2])
-            """;
-        var optimized = planTypes(query);
+    /**
+     * Functions whose implicit {@code k} is derived from a pushed down LIMIT: {@code knn}, {@code match} and the {@code :} operator.
+     */
+    private static final List<String> IMPLICIT_K_PREDICATES = List.of(
+        "knn(dense_vector, [0, 1, 2])",
+        "match(text, \"test\")",
+        "text : \"test\""
+    );
 
-        var limit = as(optimized, Limit.class);
-        var filter = as(limit.child(), Filter.class);
-        var knn = as(filter.condition(), Knn.class);
-        assertThat(knn.implicitK(), equalTo(1000));
+    private static Integer implicitK(Expression condition) {
+        if (condition instanceof Knn knn) {
+            return knn.implicitK();
+        }
+        return as(condition, Match.class).implicitK();
     }
 
-    public void testKnnWithLimit() {
-        var query = """
-            from types
-            | where knn(dense_vector, [0, 1, 2])
-            | limit 10
-            """;
-        var optimized = planTypes(query);
+    public void testPushLimitToKnnImplicitLimit() {
+        for (String predicate : IMPLICIT_K_PREDICATES) {
+            var optimized = planTypes("from types | where " + predicate);
 
-        var limit = as(optimized, Limit.class);
-        var filter = as(limit.child(), Filter.class);
-        var knn = as(filter.condition(), Knn.class);
-        assertThat(knn.implicitK(), equalTo(10));
+            var limit = as(optimized, Limit.class);
+            var filter = as(limit.child(), Filter.class);
+            assertThat(predicate, implicitK(filter.condition()), equalTo(1000));
+        }
     }
 
-    public void testKnnWithTopN() {
-        var query = """
+    public void testPushLimitToKnnImplicitWithLimit() {
+        for (String predicate : IMPLICIT_K_PREDICATES) {
+            var optimized = planTypes("from types | where " + predicate + " | limit 10");
+
+            var limit = as(optimized, Limit.class);
+            var filter = as(limit.child(), Filter.class);
+            assertThat(predicate, implicitK(filter.condition()), equalTo(10));
+        }
+    }
+
+    public void testPushLimitToKnnWithTopN() {
+        for (String predicate : IMPLICIT_K_PREDICATES) {
+            var optimized = planTypes("from types metadata _score | where " + predicate + " | sort _score desc | limit 10");
+
+            var topN = as(optimized, TopN.class);
+            var filter = as(topN.child(), Filter.class);
+            assertThat(predicate, implicitK(filter.condition()), equalTo(10));
+        }
+    }
+
+    public void testPushLimitToKnnWithMultipleLimitsAfterTopN() {
+        for (String predicate : IMPLICIT_K_PREDICATES) {
+            var query = """
+                from types metadata _score
+                | where\s""" + predicate + """
+                | limit 20
+                | sort _score desc
+                | limit 10
+                """;
+            var optimized = planTypes(query);
+
+            var topN = as(optimized, TopN.class);
+            assertThat(topN.limit().fold(FoldContext.small()), equalTo(10));
+            var limit = as(topN.child(), Limit.class);
+            var filter = as(limit.child(), Filter.class);
+            assertThat(predicate, implicitK(filter.condition()), equalTo(20));
+        }
+    }
+
+    public void testPushLimitToKnnWithMultipleLimitsCombined() {
+        for (String predicate : IMPLICIT_K_PREDICATES) {
+            var query = """
+                from types metadata _score
+                | where\s""" + predicate + """
+                | limit 20
+                | limit 10
+                """;
+            var optimized = planTypes(query);
+
+            var limit = as(optimized, Limit.class);
+            assertThat(limit.limit().fold(FoldContext.small()), equalTo(10));
+            var filter = as(limit.child(), Filter.class);
+            assertThat(predicate, implicitK(filter.condition()), equalTo(10));
+        }
+    }
+
+    /** A LIMIT after STATS bounds groups, not documents, so it must not be pushed into MATCH. */
+    public void testMatchWithStatsAndLimitAfterStats() {
+        var optimized = planTypes("from types | where match(text, \"test\") | stats c = count(*) | limit 100");
+
+        List<Match> matches = new ArrayList<>();
+        optimized.forEachExpressionDown(Match.class, matches::add);
+        assertThat(matches, hasSize(1));
+        assertThat(matches.get(0).implicitK(), nullValue());
+    }
+
+    public void testMatchWithLimitBy() {
+        var optimized = planTypes("from types | where match(text, \"test\") | limit 1 by keyword | limit 2");
+
+        List<Match> matches = new ArrayList<>();
+        optimized.forEachExpressionDown(Match.class, matches::add);
+        assertThat(matches, hasSize(1));
+        assertThat(matches.get(0).implicitK(), nullValue());
+    }
+
+    /** MATCH on a non-text field is not a semantic candidate, so implicitK is not set */
+    public void testMatchOnKeywordDoesNotGetImplicitK() {
+        var optimized = planTypes("from types | where match(keyword, \"test\") | limit 10");
+
+        var filter = as(as(optimized, Limit.class).child(), Filter.class);
+        assertThat(as(filter.condition(), Match.class).implicitK(), nullValue());
+    }
+
+    public void testMatchAndKnnBothGetImplicitK() {
+        var optimized = planTypes("""
             from types metadata _score
-            | where knn(dense_vector, [0, 1, 2])
+            | where knn(dense_vector, [0, 1, 2]) and match(text, "test")
             | sort _score desc
             | limit 10
-            """;
-        var optimized = planTypes(query);
+            """);
 
-        var topN = as(optimized, TopN.class);
-        var filter = as(topN.child(), Filter.class);
-        var knn = as(filter.condition(), Knn.class);
-        assertThat(knn.implicitK(), equalTo(10));
+        var filter = as(as(optimized, TopN.class).child(), Filter.class);
+        var and = as(filter.condition(), And.class);
+        assertThat(as(and.left(), Knn.class).implicitK(), equalTo(10));
+        assertThat(as(and.right(), Match.class).implicitK(), equalTo(10));
     }
 
-    public void testKnnWithMultipleLimitsAfterTopN() {
-        var query = """
+    public void testMatchOperatorOrKnnBothGetImplicitK() {
+        var optimized = planTypes("""
             from types metadata _score
-            | where knn(dense_vector, [0, 1, 2])
-            | limit 20
+            | where text : "test" or knn(dense_vector, [0, 1, 2])
             | sort _score desc
             | limit 10
-            """;
-        var optimized = planTypes(query);
+            """);
 
-        var topN = as(optimized, TopN.class);
-        assertThat(topN.limit().fold(FoldContext.small()), equalTo(10));
-        var limit = as(topN.child(), Limit.class);
-        var filter = as(limit.child(), Filter.class);
-        var knn = as(filter.condition(), Knn.class);
-        assertThat(knn.implicitK(), equalTo(20));
-    }
-
-    public void testKnnWithMultipleLimitsCombined() {
-        var query = """
-            from types metadata _score
-            | where knn(dense_vector, [0, 1, 2])
-            | limit 20
-            | limit 10
-            """;
-        var optimized = planTypes(query);
-
-        var limit = as(optimized, Limit.class);
-        assertThat(limit.limit().fold(FoldContext.small()), equalTo(10));
-        var filter = as(limit.child(), Filter.class);
-        var knn = as(filter.condition(), Knn.class);
-        assertThat(knn.implicitK(), equalTo(10));
+        var filter = as(as(optimized, TopN.class).child(), Filter.class);
+        var or = as(filter.condition(), Or.class);
+        assertThat(as(or.left(), MatchOperator.class).implicitK(), equalTo(10));
+        assertThat(as(or.right(), Knn.class).implicitK(), equalTo(10));
     }
 
     public void testKnnWithMultipleClauses() {

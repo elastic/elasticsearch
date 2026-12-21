@@ -66,7 +66,7 @@ import java.util.concurrent.atomic.AtomicInteger;
  * to the driver thread by signalling done without calling either method. The driver then:
  * <ol>
  *   <li>Pops the worker's queue into {@code mergeTarget}'s queue in {@link #getOutput()}.
- *       {@link org.apache.lucene.util.PriorityQueue#pop()} nulls each heap slot, so the
+ *       {@link TopNQueue#popAllInto(TopNQueue)} nulls each heap slot, so the
  *       worker queue is empty after the drain; transferred rows still reference their worker
  *       LC. {@code allWorkersDone} guarantees the driver sees each LC's fully-updated state.</li>
  *   <li>Calls {@link TopNOperator#close()} on the worker. The queue is empty so no rows are
@@ -290,7 +290,7 @@ public class ParallelTopNOperator implements Operator, Accountable {
         if (mergeDone == false) {
             // Pop each worker's queue directly into the merge-target, bypassing page encode/decode.
             // Abort-path workers already closed themselves (inputQueue==null); skip them.
-            // PriorityQueue.pop() nulls each heap slot, so worker.close() after the drain only
+            // popAllInto nulls each heap slot, so worker.close() after the drain only
             // releases the empty queue's struct bytes — the transferred rows are not double-closed.
             // Worker LCs are released in close() after mergeTarget.close() drains surviving rows.
             for (var worker : workers) {

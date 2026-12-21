@@ -1,0 +1,6 @@
+area: ES|QL
+issues:
+ - 168280
+pr: 170864
+summary: "SORT with a large LIMIT no longer reserves memory for the whole limit"
+type: bug

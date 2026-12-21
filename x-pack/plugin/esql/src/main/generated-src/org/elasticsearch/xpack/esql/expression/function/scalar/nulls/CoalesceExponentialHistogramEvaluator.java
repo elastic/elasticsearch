@@ -206,7 +206,11 @@ abstract sealed class CoalesceExponentialHistogramEvaluator implements Expressio
     static final class CoalesceExponentialHistogramLazyEvaluator extends CoalesceExponentialHistogramEvaluator {
         private final List<Boolean> eagerEvalSafe;
 
-        CoalesceExponentialHistogramLazyEvaluator(DriverContext driverContext, List<ExpressionEvaluator> evaluators, List<Boolean> eagerEvalSafe) {
+        CoalesceExponentialHistogramLazyEvaluator(
+            DriverContext driverContext,
+            List<ExpressionEvaluator> evaluators,
+            List<Boolean> eagerEvalSafe
+        ) {
             super(driverContext, evaluators);
             this.eagerEvalSafe = eagerEvalSafe;
         }

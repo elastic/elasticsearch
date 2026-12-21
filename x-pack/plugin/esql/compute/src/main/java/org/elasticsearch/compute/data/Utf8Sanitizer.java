@@ -9,6 +9,7 @@ package org.elasticsearch.compute.data;
 
 import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.common.util.ByteUtils;
+import org.elasticsearch.simdjson.SimdJsonUtf8Validator;
 
 import java.util.Arrays;
 
@@ -41,6 +42,14 @@ public final class Utf8Sanitizer {
 
     /** ASCII skip block: eight little-endian {@code long} loads, one mask test. */
     private static final int ASCII_BLOCK_BYTES = 64;
+
+    /** Minimum payload size for {@code simdjson::validate_utf8} on packed chunks. */
+    private static final int SIMDJSON_PACKED_THRESHOLD = 64;
+
+    /** Minimum payload size for {@code simdjson::validate_utf8} on single values (~ASCII crossover). */
+    private static final int SIMDJSON_THRESHOLD = 512;
+
+    private static final boolean USE_SIMDJSON = SimdJsonUtf8Validator.isSupported();
 
     /**
      * Advances {@code i} past consecutive 64-byte all-ASCII blocks. On the first block that contains a
@@ -92,6 +101,19 @@ public final class Utf8Sanitizer {
      * or CJK text.
      */
     public static boolean isWellFormed(byte[] bytes, int off, int len) {
+        if (USE_SIMDJSON && len >= SIMDJSON_THRESHOLD) {
+            return SimdJsonUtf8Validator.isWellFormed(bytes, off, len);
+        }
+        return isWellFormedScalar(bytes, off, len);
+    }
+
+    /** Package-private for tests pinning native dispatch vs scalar fallback. */
+    static boolean isUsingSimdJson() {
+        return USE_SIMDJSON;
+    }
+
+    /** Package-private pure-Java scalar UTF-8 validator, exercised directly by fallback tests. */
+    static boolean isWellFormedScalar(byte[] bytes, int off, int len) {
         int i = off;
         int end = off + len;
         int wordEnd = end - Long.BYTES + 1;
@@ -224,7 +246,13 @@ public final class Utf8Sanitizer {
         if (len == 0) {
             return true;
         }
-        if (isWellFormed(packed, off, len) == false) {
+        return isPackedWellFormed(packed, off, len, exclusiveEnds, count, USE_SIMDJSON && len >= SIMDJSON_PACKED_THRESHOLD);
+    }
+
+    /** Package-private so tests can pin both native dispatch and scalar fallback explicitly. */
+    static boolean isPackedWellFormed(byte[] packed, int off, int len, int[] exclusiveEnds, int count, boolean useSimdJson) {
+        boolean wellFormed = useSimdJson ? SimdJsonUtf8Validator.isWellFormed(packed, off, len) : isWellFormedScalar(packed, off, len);
+        if (wellFormed == false) {
             return false;
         }
         int start = off;
@@ -258,6 +286,142 @@ public final class Utf8Sanitizer {
             return in;
         }
         return new BytesRef(repair(in.bytes, in.offset, in.length));
+    }
+
+    /**
+     * Returns whether a strict unsigned bytewise comparison against raw (unsanitized) statistics
+     * bounds ({@code statBound > thresholdBound} for ascending, {@code statBound < thresholdBound}
+     * for descending) remains sound after {@link #sanitize(BytesRef)} replaces maximal ill-formed
+     * UTF-8 subsequences with {@code U+FFFD} ({@code EF BF BD}).
+     * <p>
+     * Let {@code k} be the first byte index where {@code statBound} and {@code thresholdBound}
+     * differ (or {@code min(statBound.length, thresholdBound.length)} if one is a prefix of the
+     * other), treating all bytes as unsigned {@code 0..255}:
+     * <ul>
+     *   <li><b>Ascending ({@code statBound > thresholdBound}):</b> Require every byte of
+     *       {@code thresholdBound[0..min(k, thresholdBound.length - 1)]} to be {@code < 0xEF}.
+     *       Walking {@link #sanitize(BytesRef)}'s non-overlapping spans on any {@code s >= statBound},
+     *       input and output offsets coincide while spans are valid and match {@code statBound}.
+     *       At the first divergence or ill-formed span starting at {@code a <= k}, an ill-formed
+     *       span emits {@code 0xEF > thresholdBound[a]} (or extends past {@code thresholdBound}
+     *       when {@code a == thresholdBound.length}), and a valid span preserves
+     *       {@code s[j] >= statBound[j] > thresholdBound[j]}. Thus
+     *       {@code sanitize(s) > thresholdBound}.</li>
+     *   <li><b>Descending ({@code statBound < thresholdBound}):</b> Require every byte of
+     *       {@code statBound[0..k - 1]} to be ASCII ({@code < 0x80}) and, when
+     *       {@code k < statBound.length}, either {@code statBound[k] < 0x80} or
+     *       {@code thresholdBound[k] > 0xEF}. For any {@code s <= statBound}, any divergence at
+     *       {@code j < k} or truncation at {@code <= k} lies strictly in ASCII and is untouched by
+     *       {@link #sanitize(BytesRef)}; otherwise {@code s[0..k - 1]} is untouched ASCII and
+     *       {@code s[k] <= statBound[k]} maps to {@code s[k]} (if ASCII or valid) or {@code 0xEF}
+     *       (if ill-formed), both strictly below {@code thresholdBound[k]}. Thus
+     *       {@code sanitize(s) < thresholdBound}.</li>
+     * </ul>
+     * Callers must first verify {@code statBound > thresholdBound} (ascending) or
+     * {@code statBound < thresholdBound} (descending).
+     */
+    public static boolean isSafeForRawStatsPruning(BytesRef statBound, BytesRef thresholdBound, boolean ascending) {
+        int minLen = Math.min(statBound.length, thresholdBound.length);
+        int k = Arrays.mismatch(
+            statBound.bytes,
+            statBound.offset,
+            statBound.offset + minLen,
+            thresholdBound.bytes,
+            thresholdBound.offset,
+            thresholdBound.offset + minLen
+        );
+        if (k < 0) {
+            k = minLen;
+        }
+        if (ascending) {
+            int limit = Math.min(k + 1, thresholdBound.length);
+            for (int i = 0; i < limit; i++) {
+                if ((thresholdBound.bytes[thresholdBound.offset + i] & 0xFF) >= 0xEF) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        for (int i = 0; i < k; i++) {
+            if ((statBound.bytes[statBound.offset + i] & 0xFF) >= 0x80) {
+                return false;
+            }
+        }
+        if (k < statBound.length && (statBound.bytes[statBound.offset + k] & 0xFF) >= 0x80) {
+            return k < thresholdBound.length && (thresholdBound.bytes[thresholdBound.offset + k] & 0xFF) > 0xEF;
+        }
+        return true;
+    }
+
+    /**
+     * Returns whether an exact (untruncated) raw byte {@code min} bound (with accompanying raw
+     * range {@code [min, max]}) is guaranteed to equal {@code min_s sanitize(s)} across every raw
+     * byte sequence {@code s} with {@code min <= s <= max} (unsigned bytewise order).
+     * <p>
+     * First, {@code min <= max} and {@code min} must be well-formed UTF-8 (so
+     * {@code sanitize(min) == min}). Second, let {@code p} be the byte length of the longest common
+     * prefix of complete well-formed UTF-8 sequences shared by {@code min} and {@code max}. Every
+     * {@code s} in {@code [min, max]} begins with {@code min[0..p)}, which {@link #sanitize} copies
+     * verbatim. If every remaining byte in {@code min[p..)} is {@code < 0xEF}, then at the first
+     * differing byte or ill-formed span in {@code s[p..]}, an ill-formed span emits
+     * {@code 0xEF > min[j]} (or extends past {@code min}), and a valid span preserves
+     * {@code s[j] >= min[j]}. Thus {@code sanitize(s) >= min}.
+     * <p>
+     * Callers must separately verify that {@code min} itself is an exact (untruncated) raw bound.
+     */
+    public static boolean isExactRawMin(BytesRef min, BytesRef max) {
+        if (min.compareTo(max) > 0 || isWellFormed(min.bytes, min.offset, min.length) == false) {
+            return false;
+        }
+        int p = commonValidUtf8PrefixLength(min, max);
+        for (int i = p; i < min.length; i++) {
+            if ((min.bytes[min.offset + i] & 0xFF) >= 0xEF) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /**
+     * Returns whether an exact (untruncated) raw byte {@code max} bound (with accompanying raw
+     * range {@code [min, max]}) is guaranteed to equal {@code max_s sanitize(s)} across every raw
+     * byte sequence {@code s} with {@code min <= s <= max} (unsigned bytewise order).
+     * <p>
+     * First, {@code min <= max} and {@code max} must be well-formed UTF-8 (so
+     * {@code sanitize(max) == max}). Second, let {@code p} be the byte length of the longest common
+     * prefix of complete well-formed UTF-8 sequences shared by {@code min} and {@code max}. Every
+     * {@code s} in {@code [min, max]} begins with {@code max[0..p)}, which {@link #sanitize} copies
+     * verbatim. If every remaining byte in {@code max[p..)} is ASCII ({@code < 0x80}), then no
+     * {@code s[p..] <= max[p..]} can start an ill-formed span at or before its first divergence
+     * below {@code max[p..]} (every byte {@code < 0x80} is a valid 1-byte sequence). Thus
+     * {@code sanitize(s) <= max}.
+     * <p>
+     * Callers must separately verify that {@code max} itself is an exact (untruncated) raw bound.
+     */
+    public static boolean isExactRawMax(BytesRef min, BytesRef max) {
+        if (min.compareTo(max) > 0 || isWellFormed(max.bytes, max.offset, max.length) == false) {
+            return false;
+        }
+        int p = commonValidUtf8PrefixLength(min, max);
+        return isAllAscii(max.bytes, max.offset + p, max.length - p);
+    }
+
+    private static int commonValidUtf8PrefixLength(BytesRef a, BytesRef b) {
+        int minLen = Math.min(a.length, b.length);
+        int k = Arrays.mismatch(a.bytes, a.offset, a.offset + minLen, b.bytes, b.offset, b.offset + minLen);
+        if (k < 0) {
+            k = minLen;
+        }
+        int p = 0;
+        int end = a.offset + a.length;
+        while (p < k) {
+            int n = sequenceLength(a.bytes, a.offset + p, end);
+            if (n < 0 || p + n > k) {
+                break;
+            }
+            p += n;
+        }
+        return p;
     }
 
     /**

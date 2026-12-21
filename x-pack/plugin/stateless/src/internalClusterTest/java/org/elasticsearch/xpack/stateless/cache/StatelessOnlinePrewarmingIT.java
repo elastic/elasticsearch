@@ -61,6 +61,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.BooleanSupplier;
 
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertResponse;
 import static org.elasticsearch.xpack.stateless.cache.StatelessOnlinePrewarmingService.SEGMENT_PREWARMING_EXECUTION_WAITING_TIME_HISTOGRAM_NAME;
@@ -516,6 +517,7 @@ public class StatelessOnlinePrewarmingIT extends AbstractStatelessPluginIntegTes
                     StatelessCompoundCommit commit,
                     BlobStoreCacheDirectory directory,
                     boolean preWarmForIdLookup,
+                    BooleanSupplier recoveryCancelled,
                     ActionListener<Void> listener
                 ) {
                     listener.onResponse(null);
@@ -528,6 +530,7 @@ public class StatelessOnlinePrewarmingIT extends AbstractStatelessPluginIntegTes
                     BlobStoreCacheDirectory directory,
                     WarmingRatioProvider warmingRatioProvider,
                     @Nullable Map<BccBlob, WarmTarget> endTargetsToWarm,
+                    BooleanSupplier recoveryCancelled,
                     ActionListener<Void> listener
                 ) {
                     listener.onResponse(null);

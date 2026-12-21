@@ -38,6 +38,32 @@ final class PermitGuard {
         }
     }
 
+    boolean isTerminal() {
+        return terminal.get();
+    }
+
+    static <T> ActionListener<T> runAfter(ActionListener<T> listener, Runnable after) {
+        return new ActionListener<>() {
+            @Override
+            public void onResponse(T result) {
+                try {
+                    listener.onResponse(result);
+                } finally {
+                    after.run();
+                }
+            }
+
+            @Override
+            public void onFailure(Exception e) {
+                try {
+                    listener.onFailure(e);
+                } finally {
+                    after.run();
+                }
+            }
+        };
+    }
+
     <T> void complete(ActionListener<T> listener, T result) {
         releaseOnce();
         if (terminal.compareAndSet(false, true) == false) {

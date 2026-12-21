@@ -1614,3 +1614,21 @@ book_no:keyword | _score:double | _fork:keyword
 6818            | 1.0           | fork1
 7400            | 2.0           | fork1
 ;
+
+// The grouping has the name of the column that it reads, and another type, in both branches.
+forkBranchesWithInlineStatsGroupingOfAnotherTypeThanTheColumnItReads
+required_capability: inline_stats_fix_grouping_named_like_a_column_it_reads
+
+FROM employees
+| KEEP emp_no, first_name
+| FORK (WHERE emp_no <= 10002 | INLINE STATS c = COUNT(*) BY first_name = LENGTH(first_name))
+       (WHERE emp_no == 10003 | INLINE STATS c = COUNT(*) BY first_name = LENGTH(first_name))
+| KEEP emp_no, first_name, c, _fork
+| SORT emp_no
+;
+
+emp_no:integer | first_name:integer | c:long | _fork:keyword
+10001          | 6                  | 1      | fork1
+10002          | 7                  | 1      | fork1
+10003          | 5                  | 1      | fork2
+;

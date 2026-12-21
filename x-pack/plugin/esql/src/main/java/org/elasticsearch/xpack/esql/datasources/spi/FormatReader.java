@@ -278,7 +278,8 @@ public interface FormatReader extends Closeable {
      * Rows that carry no element:
      * <ul>
      *   <li>A null or empty list gives one row whose element fields are null. So does a null element.</li>
-     *   <li>A file without the column, or with another shape there, gives one row per file row with null element fields.</li>
+     *   <li>A file without the column, or with another shape there, gives one row per file row with null element fields.
+     *   For another shape the reader may warn that the column reads null.</li>
      * </ul>
      * <p>
      * The projection names an element field {@code <column>.<path>}, such as {@code items.qty}, as
@@ -287,10 +288,16 @@ public interface FormatReader extends Closeable {
      * {@code items.sku} when only {@code qty} is asked for, is refused with an {@link IllegalStateException} too. A name
      * below an expanded column never binds to a top-level file column of the same dotted name.
      * <p>
-     * Batch sizes and row limits apply to the rows after expanding. A pushed filter reads the other columns only.
+     * Batch sizes, row limits and the error mode apply to the rows after expanding. A value that cannot be converted
+     * follows the error mode for its element's row. A bad value in another column is handled as without an expansion.
+     * What the reader drops it counts in rows of the file, with or without an expansion: a row that is dropped or loses an
+     * element is one error. A row that is dropped after the read, where a column is converted to the dataset's type, is
+     * counted once for each row it was expanded to.
+     * Damage in the part of the list that is read fails the read in every error mode. A pushed filter reads the other
+     * columns only.
      * <p>
      * An element field's type comes from {@code columns}, not from {@link FormatReadContext#readSchema()}, which may or
-     * may not list the field.
+     * may not list the field. The reader converts it as it would a top-level column of the same types.
      * <p>
      * An empty {@code columns} means no expansion: a reader that expands nothing returns {@code this}, and a reader that
      * expands returns one that does not. A format that expands refuses more than one
@@ -661,5 +668,13 @@ public interface FormatReader extends Closeable {
      * that "don't care" still participate, by returning {@link PassThroughRowPositionStrategy}.
      */
     RowPositionStrategy rowPositionStrategy();
+
+    /**
+     * Returns the highest fill ratio ({@code weightBytes / maxWeightBytes}) among any node-level
+     * metadata caches owned by this reader, or {@code 0.0} when none apply.
+     */
+    default double maxCacheFillRatio() {
+        return 0.0;
+    }
 
 }

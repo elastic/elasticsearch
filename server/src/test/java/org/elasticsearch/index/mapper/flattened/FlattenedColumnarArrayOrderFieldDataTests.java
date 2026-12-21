@@ -21,6 +21,7 @@ import org.elasticsearch.index.IndexVersions;
 import org.elasticsearch.index.fielddata.FieldDataContext;
 import org.elasticsearch.index.fielddata.IndexFieldData;
 import org.elasticsearch.index.fielddata.IndexFieldDataCache;
+import org.elasticsearch.index.fielddata.LeafFieldData;
 import org.elasticsearch.index.fielddata.SortableBinaryDocValues;
 import org.elasticsearch.index.mapper.MapperService;
 import org.elasticsearch.index.mapper.MapperServiceTestCase;
@@ -134,6 +135,41 @@ public class FlattenedColumnarArrayOrderFieldDataTests extends MapperServiceTest
         assertEquals(List.of("apple", "banana"), fielddataValues("a", doc));
         assertEquals(List.of("prefixed"), fielddataValues("ab", doc));
         assertEquals(List.of("other"), fielddataValues("z", doc));
+    }
+
+    public void testReadersFromOneLeafKeepIndependentState() throws IOException {
+        MapperService mapperService = columnarMapperService();
+        CheckedConsumer<XContentBuilder, IOException> firstDoc = b -> b.startObject("field")
+            .startArray("k")
+            .value("cherry")
+            .value("apple")
+            .value("banana")
+            .endArray()
+            .endObject();
+        CheckedConsumer<XContentBuilder, IOException> secondDoc = b -> b.startObject("field")
+            .startArray("k")
+            .value("yak")
+            .value("xerus")
+            .endArray()
+            .endObject();
+        withLuceneIndex(mapperService, iw -> {
+            iw.addDocument(mapperService.documentMapper().parse(source(firstDoc)).rootDoc());
+            iw.addDocument(mapperService.documentMapper().parse(source(secondDoc)).rootDoc());
+        }, reader -> {
+            IndexFieldData<?> ifd = mapperService.fieldType("field.k")
+                .fielddataBuilder(FieldDataContext.noRuntimeFields("test", "test"))
+                .build(new IndexFieldDataCache.None(), new NoneCircuitBreakerService());
+            LeafFieldData leafData = ifd.load(reader.leaves().get(0));
+            SortableBinaryDocValues first = leafData.getBytesValues();
+            SortableBinaryDocValues second = leafData.getBytesValues();
+            assertTrue(first.advanceExact(0));
+            assertEquals("apple", first.nextValue().utf8ToString());
+            assertTrue(second.advanceExact(1));
+            assertEquals("xerus", second.nextValue().utf8ToString());
+            assertEquals("banana", first.nextValue().utf8ToString());
+            assertEquals("cherry", first.nextValue().utf8ToString());
+            assertEquals("yak", second.nextValue().utf8ToString());
+        });
     }
 
     /**

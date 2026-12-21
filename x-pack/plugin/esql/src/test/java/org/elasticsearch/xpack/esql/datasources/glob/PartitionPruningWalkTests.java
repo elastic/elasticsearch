@@ -12,6 +12,7 @@ import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.support.PlainActionFuture;
 import org.elasticsearch.common.util.concurrent.EsExecutors;
 import org.elasticsearch.core.CheckedRunnable;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.tasks.TaskCancelledException;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.threadpool.TestThreadPool;
@@ -22,6 +23,7 @@ import org.elasticsearch.xpack.esql.core.expression.Literal;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.EsField;
+import org.elasticsearch.xpack.esql.datasources.PartitionConfig;
 import org.elasticsearch.xpack.esql.datasources.PartitionFilterHintExtractor.Operator;
 import org.elasticsearch.xpack.esql.datasources.PartitionFilterHintExtractor.PartitionFilterHint;
 import org.elasticsearch.xpack.esql.datasources.PartitionSpec;
@@ -1589,6 +1591,263 @@ public class PartitionPruningWalkTests extends ESTestCase {
         assertEquals(0, provider.listObjectPages());
     }
 
+    public void testDeclaredTypesSkipPeeksSequentialAndAsync() throws Exception {
+        List<StorageEntry> tree = declaredPeekTree(true);
+        String keyedHiveGlob = "s3://bucket/logs/year=*/month=*/*.csv";
+        List<PartitionFilterHint> hints = List.of(
+            new PartitionFilterHint("year", Operator.EQUALS, List.of(2025)),
+            new PartitionFilterHint("status", Operator.EQUALS, List.of("ok"))
+        );
+        List<String> expectedHive = List.of("s3://bucket/logs/year=2025/month=01/f.csv", "s3://bucket/logs/year=2025/month=06/f.csv");
+        ExecutorService executor = Executors.newFixedThreadPool(4);
+        try {
+            for (DataType declaredType : List.of(DataType.KEYWORD, DataType.INTEGER)) {
+                Map<String, DataType> declaredTypes = Map.of("month", declaredType);
+                assertDeclaredPeekWalk(tree, keyedHiveGlob, hints, null, declaredTypes, expectedHive, "month", declaredType, 2, executor);
+
+                ListingWalkHarness expanded = new ListingWalkHarness(tree);
+                Map<String, Object> config = Map.of(
+                    PartitionConfig.CONFIG_PARTITIONING_DETECTION,
+                    "hive",
+                    PartitionConfig.CONFIG_PARTITION_TYPES,
+                    "month:" + declaredType.typeName()
+                );
+                FileList files = expand(expanded, keyedHiveGlob, hints, Integer.MAX_VALUE, config);
+                assertEquals(2, files.fileCount());
+                assertEquals(2, expanded.listChildrenRequests());
+                assertFalse(expanded.listedPrefixes().contains("s3://bucket/logs/"));
+                assertEquals(declaredType, files.partitionMetadata().partitionColumns().get("month"));
+            }
+        } finally {
+            executor.shutdownNow();
+            assertTrue(executor.awaitTermination(30, TimeUnit.SECONDS));
+        }
+    }
+
+    public void testDeclaredTypesSkipPeeksExclusionAndSafetyGuards() throws Exception {
+        List<StorageEntry> hiveTree = declaredPeekTree(true);
+        String unkeyedGlob = "s3://bucket/logs/*/*/*.csv";
+        String keyedHiveGlob = "s3://bucket/logs/year=*/month=*/*.csv";
+        List<PartitionFilterHint> hints = List.of(
+            new PartitionFilterHint("year", Operator.EQUALS, List.of(2025)),
+            new PartitionFilterHint("status", Operator.EQUALS, List.of("ok"))
+        );
+        List<String> expectedHive = List.of("s3://bucket/logs/year=2025/month=01/f.csv", "s3://bucket/logs/year=2025/month=06/f.csv");
+        ExecutorService executor = Executors.newFixedThreadPool(4);
+        try {
+            // 1. Reordered-key unkeyed Hive (**/*.csv) and keyed Hive with a later unpinned segment (year=*/month=*/*/*.csv)
+            // cannot skip peeks: year=2022/region=abc forces KEYWORD for region via flat fallback.
+            Map<String, Object> monthIntConfig = Map.of(
+                PartitionConfig.CONFIG_PARTITIONING_DETECTION,
+                "hive",
+                PartitionConfig.CONFIG_PARTITION_TYPES,
+                "month:integer"
+            );
+            List<StorageEntry> reorderedTree = List.of(
+                ListingWalkHarness.entry("s3://bucket/logs/year=2022/region=abc/month=1/f.csv"),
+                ListingWalkHarness.entry("s3://bucket/logs/year=2025/month=1/region=7/f.csv")
+            );
+            assertReorderedExpansionKeepsKeywordRegion(reorderedTree, "s3://bucket/logs/" + "**/*.csv", hints, monthIntConfig, executor);
+
+            List<StorageEntry> laterUnpinnedTree = List.of(
+                ListingWalkHarness.entry("s3://bucket/logs/year=2022/region=abc/month=1/f.csv"),
+                ListingWalkHarness.entry("s3://bucket/logs/year=2022/month=1/region=abc/f.csv"),
+                ListingWalkHarness.entry("s3://bucket/logs/year=2025/month=1/region=7/f.csv")
+            );
+            assertReorderedExpansionKeepsKeywordRegion(
+                laterUnpinnedTree,
+                "s3://bucket/logs/year=*/month=*/*/*.csv",
+                hints,
+                monthIntConfig,
+                executor
+            );
+
+            List<StorageEntry> earlierUnpinnedTree = List.of(
+                ListingWalkHarness.entry("s3://bucket/logs/year=2022/zone=2/region=abc/month=1/f.csv"),
+                ListingWalkHarness.entry("s3://bucket/logs/year=2025/noise=1/_SUCCESS"),
+                ListingWalkHarness.entry("s3://bucket/logs/year=2025/region=7/zone=1/region=abc/f.csv"),
+                ListingWalkHarness.entry("s3://bucket/logs/year=2025/region=7/zone=2/month=1/f.csv")
+            );
+            List<PartitionFilterHint> r3Hints = List.of(
+                new PartitionFilterHint("year", Operator.EQUALS, List.of(2025)),
+                new PartitionFilterHint("noise", Operator.EQUALS, List.of(1)),
+                new PartitionFilterHint("zone", Operator.EQUALS, List.of(2)),
+                new PartitionFilterHint("status", Operator.EQUALS, List.of("ok"))
+            );
+            assertReorderedExpansionKeepsKeywordRegion(
+                earlierUnpinnedTree,
+                "s3://bucket/logs/year=*/*/*/month=*/*.csv",
+                r3Hints,
+                monthIntConfig,
+                executor
+            );
+
+            // 2. Mixed current level (declared "month" + inferred "region" at walkLevel 1) must still run peeks.
+            List<StorageEntry> mixedLevelTree = List.of(
+                ListingWalkHarness.entry("s3://bucket/logs/year=2022/month=01/f.csv"),
+                ListingWalkHarness.entry("s3://bucket/logs/year=2023/month=02/f.csv"),
+                ListingWalkHarness.entry("s3://bucket/logs/year=2025/month=01/f.csv"),
+                ListingWalkHarness.entry("s3://bucket/logs/year=2025/region=abc/f.csv")
+            );
+            Map<String, DataType> monthDeclared = Map.of("month", DataType.INTEGER);
+            ListingWalkHarness mixedSeq = new ListingWalkHarness(mixedLevelTree);
+            assertNotNull(tryWalk(mixedSeq, keyedHiveGlob, hints, null, monthDeclared));
+            assertEquals(4, mixedSeq.listChildrenRequests());
+            ListingWalkHarness mixedAsync = new ListingWalkHarness(mixedLevelTree);
+            assertNotNull(tryWalkAsync(mixedAsync, keyedHiveGlob, hints, null, monthDeclared, 4, executor));
+            assertEquals(4, mixedAsync.listChildrenRequests());
+
+            ListingWalkHarness braceFile = new ListingWalkHarness(hiveTree);
+            assertNotNull(tryWalk(braceFile, "s3://bucket/logs/year=*/month=*/*.{csv,json}", hints, null, monthDeclared));
+            assertEquals(5, braceFile.listChildrenRequests());
+
+            List<StorageEntry> dottedKeyTree = List.of(
+                ListingWalkHarness.entry("s3://bucket/logs/year=2022/month=abc/tag.foo=a/f.csv"),
+                ListingWalkHarness.entry("s3://bucket/logs/year=2023/month=01/tag.foo=b/f.csv"),
+                ListingWalkHarness.entry("s3://bucket/logs/year=2024/month=06/tag.foo=c/f.csv"),
+                ListingWalkHarness.entry("s3://bucket/logs/year=2025/month=01/tag.foo=d/f.csv"),
+                ListingWalkHarness.entry("s3://bucket/logs/year=2025/month=06/tag.foo=e/f.csv")
+            );
+            String dottedKeyGlob = "s3://bucket/logs/year=*/month=*/tag.foo=*/*.csv";
+            List<String> expectedDottedKey = List.of(
+                "s3://bucket/logs/year=2025/month=01/tag.foo=d/f.csv",
+                "s3://bucket/logs/year=2025/month=06/tag.foo=e/f.csv"
+            );
+            assertDeclaredPeekWalk(
+                dottedKeyTree,
+                dottedKeyGlob,
+                hints,
+                null,
+                monthDeclared,
+                expectedDottedKey,
+                "month",
+                DataType.INTEGER,
+                5,
+                executor
+            );
+
+            // 3. Partial declaration (only parent "year" declared) and empty declaredTypes must still peek child level.
+            Map<String, DataType> partial = Map.of("year", DataType.INTEGER);
+            assertDeclaredPeekWalk(hiveTree, keyedHiveGlob, hints, null, partial, expectedHive, "month", DataType.KEYWORD, 5, executor);
+
+            ListingWalkHarness emptySeq = new ListingWalkHarness(hiveTree);
+            PartitionPruningWalk.WalkResult emptySeqResult = tryWalk(emptySeq, keyedHiveGlob, hints, null, Map.of());
+            assertEquals(5, emptySeq.listChildrenRequests());
+            assertEquals(DataType.KEYWORD, emptySeqResult.columnFullTypes().get("month"));
+
+            ListingWalkHarness emptyExpand = new ListingWalkHarness(hiveTree);
+            FileList widenedFiles = expand(emptyExpand, "s3://bucket/logs/" + "**/*.csv", hints, Integer.MAX_VALUE);
+            assertEquals(5, widenedFiles.fileCount());
+            assertTrue(emptyExpand.listedPrefixes().contains("s3://bucket/logs/"));
+            assertEquals(DataType.KEYWORD, widenedFiles.partitionMetadata().partitionColumns().get("month"));
+
+            // 4. Template layout with declaredTypes covering child placeholder skips peeks; partial still peeks.
+            List<StorageEntry> templateTree = declaredPeekTree(false);
+            String template = "{year}/{month}";
+            List<String> expectedTemplate = List.of("s3://bucket/logs/2025/01/f.csv", "s3://bucket/logs/2025/06/f.csv");
+            for (DataType declaredType : List.of(DataType.KEYWORD, DataType.INTEGER)) {
+                assertDeclaredPeekWalk(
+                    templateTree,
+                    unkeyedGlob,
+                    hints,
+                    template,
+                    Map.of("month", declaredType),
+                    expectedTemplate,
+                    "month",
+                    declaredType,
+                    2,
+                    executor
+                );
+            }
+            ListingWalkHarness tplPartial = new ListingWalkHarness(templateTree);
+            PartitionPruningWalk.WalkResult tplPartialResult = tryWalk(tplPartial, unkeyedGlob, hints, template, partial);
+            assertEquals(DataType.KEYWORD, tplPartialResult.columnFullTypes().get("month"));
+            assertEquals(5, tplPartial.listChildrenRequests());
+        } finally {
+            executor.shutdownNow();
+            assertTrue(executor.awaitTermination(30, TimeUnit.SECONDS));
+        }
+    }
+
+    private static void assertReorderedExpansionKeepsKeywordRegion(
+        List<StorageEntry> tree,
+        String glob,
+        List<PartitionFilterHint> hints,
+        Map<String, Object> config,
+        Executor executor
+    ) throws IOException {
+        ListingWalkHarness seqHarness = new ListingWalkHarness(tree);
+        FileList seqFiles = expand(seqHarness, glob, hints, Integer.MAX_VALUE, config);
+        assertEquals(DataType.KEYWORD, seqFiles.partitionMetadata().partitionColumns().get("region"));
+        assertEquals(DataType.INTEGER, seqFiles.partitionMetadata().partitionColumns().get("month"));
+        assertTrue(seqHarness.listedPrefixes().contains("s3://bucket/logs/"));
+
+        ListingWalkHarness asyncHarness = new ListingWalkHarness(tree);
+        PlainActionFuture<FileList> asyncFuture = new PlainActionFuture<>();
+        GlobExpander.expandAsync(
+            glob,
+            asyncHarness,
+            hints,
+            config,
+            Integer.MAX_VALUE,
+            Integer.MAX_VALUE,
+            Integer.MAX_VALUE,
+            ListingExtents.UNBOUNDED,
+            PlanningMemory.NONE,
+            4,
+            () -> false,
+            executor,
+            asyncFuture,
+            null,
+            PartitionPruningWalk.DEFAULT_MAX_DIRECTORY_LISTINGS
+        );
+        FileList asyncFiles = asyncFuture.actionGet();
+        assertEquals(DataType.KEYWORD, asyncFiles.partitionMetadata().partitionColumns().get("region"));
+        assertEquals(DataType.INTEGER, asyncFiles.partitionMetadata().partitionColumns().get("month"));
+        assertTrue(asyncHarness.listedPrefixes().contains("s3://bucket/logs/"));
+    }
+
+    private static void assertDeclaredPeekWalk(
+        List<StorageEntry> tree,
+        String glob,
+        List<PartitionFilterHint> hints,
+        @Nullable String template,
+        Map<String, DataType> declaredTypes,
+        List<String> expectedPaths,
+        String checkColumn,
+        DataType expectedType,
+        int expectedListChildren,
+        Executor executor
+    ) throws IOException {
+        for (boolean async : new boolean[] { false, true }) {
+            ListingWalkHarness provider = new ListingWalkHarness(tree);
+            PartitionPruningWalk.WalkResult result = async
+                ? tryWalkAsync(provider, glob, hints, template, declaredTypes, 4, executor)
+                : tryWalk(provider, glob, hints, template, declaredTypes);
+            assertNotNull(result);
+            assertEquals(expectedPaths, pathsOf(result));
+            assertEquals(expectedType, result.columnFullTypes().get(checkColumn));
+            assertEquals(expectedListChildren, provider.listChildrenRequests());
+            if (expectedListChildren == 2) {
+                assertFalse(provider.childListedPrefixes().contains("s3://bucket/logs/year=2022/"));
+                assertFalse(provider.childListedPrefixes().contains("s3://bucket/logs/year=2023/"));
+                assertFalse(provider.childListedPrefixes().contains("s3://bucket/logs/year=2024/"));
+            }
+        }
+    }
+
+    private static List<StorageEntry> declaredPeekTree(boolean hive) {
+        String y = hive ? "year=" : "";
+        String m = hive ? "month=" : "";
+        return List.of(
+            ListingWalkHarness.entry("s3://bucket/logs/" + y + "2022/" + m + "abc/f.csv"),
+            ListingWalkHarness.entry("s3://bucket/logs/" + y + "2023/" + m + "01/f.csv"),
+            ListingWalkHarness.entry("s3://bucket/logs/" + y + "2024/" + m + "06/f.csv"),
+            ListingWalkHarness.entry("s3://bucket/logs/" + y + "2025/" + m + "01/f.csv"),
+            ListingWalkHarness.entry("s3://bucket/logs/" + y + "2025/" + m + "06/f.csv")
+        );
+    }
+
     private static PartitionPruningWalk.WalkResult tryWalk(
         ListingWalkHarness provider,
         List<PartitionFilterHint> hints,
@@ -1641,6 +1900,56 @@ public class PartitionPruningWalkTests extends ESTestCase {
         int maxDirectoryListings,
         int maxFiles
     ) throws IOException {
+        return tryWalk(
+            provider,
+            glob,
+            hints,
+            pred,
+            cancelled,
+            maxDiscoveredFiles,
+            maxListedObjects,
+            maxDirectoryListings,
+            maxFiles,
+            null,
+            Map.of()
+        );
+    }
+
+    private static PartitionPruningWalk.WalkResult tryWalk(
+        ListingWalkHarness provider,
+        String glob,
+        List<PartitionFilterHint> hints,
+        @Nullable String pathTemplate,
+        Map<String, DataType> declaredTypes
+    ) throws IOException {
+        return tryWalk(
+            provider,
+            glob,
+            hints,
+            null,
+            () -> false,
+            Integer.MAX_VALUE,
+            Integer.MAX_VALUE,
+            PartitionPruningWalk.DEFAULT_MAX_DIRECTORY_LISTINGS,
+            Integer.MAX_VALUE,
+            pathTemplate,
+            declaredTypes
+        );
+    }
+
+    private static PartitionPruningWalk.WalkResult tryWalk(
+        ListingWalkHarness provider,
+        String glob,
+        List<PartitionFilterHint> hints,
+        FolderRangePredicate pred,
+        BooleanSupplier cancelled,
+        int maxDiscoveredFiles,
+        int maxListedObjects,
+        int maxDirectoryListings,
+        int maxFiles,
+        @Nullable String pathTemplate,
+        Map<String, DataType> declaredTypes
+    ) throws IOException {
         StoragePath globPath = StoragePath.of(glob);
         return PartitionPruningWalk.tryWalk(
             provider,
@@ -1655,11 +1964,40 @@ public class PartitionPruningWalkTests extends ESTestCase {
             maxListedObjects,
             maxDirectoryListings,
             cancelled,
-            null,
-            Map.of(),
+            pathTemplate,
+            declaredTypes,
             maxFiles,
             null
         );
+    }
+
+    private static PartitionPruningWalk.WalkResult tryWalkAsync(
+        ListingWalkHarness provider,
+        String glob,
+        List<PartitionFilterHint> hints,
+        @Nullable String pathTemplate,
+        Map<String, DataType> declaredTypes,
+        int concurrency,
+        Executor executor
+    ) {
+        PlainActionFuture<PartitionPruningWalk.WalkResult> future = new PlainActionFuture<>();
+        startWalkAsync(
+            provider,
+            glob,
+            hints,
+            null,
+            () -> false,
+            concurrency,
+            executor,
+            future,
+            Integer.MAX_VALUE,
+            Integer.MAX_VALUE,
+            PartitionPruningWalk.DEFAULT_MAX_DIRECTORY_LISTINGS,
+            Integer.MAX_VALUE,
+            pathTemplate,
+            declaredTypes
+        );
+        return future.actionGet();
     }
 
     private static PartitionPruningWalk.WalkResult tryWalkAsync(
@@ -1820,6 +2158,40 @@ public class PartitionPruningWalkTests extends ESTestCase {
         int maxDirectoryListings,
         int maxFiles
     ) {
+        startWalkAsync(
+            provider,
+            glob,
+            hints,
+            pred,
+            cancelled,
+            concurrency,
+            executor,
+            listener,
+            maxDiscoveredFiles,
+            maxListedObjects,
+            maxDirectoryListings,
+            maxFiles,
+            null,
+            Map.of()
+        );
+    }
+
+    private static void startWalkAsync(
+        ListingWalkHarness provider,
+        String glob,
+        List<PartitionFilterHint> hints,
+        FolderRangePredicate pred,
+        BooleanSupplier cancelled,
+        int concurrency,
+        Executor executor,
+        ActionListener<PartitionPruningWalk.WalkResult> listener,
+        int maxDiscoveredFiles,
+        int maxListedObjects,
+        int maxDirectoryListings,
+        int maxFiles,
+        @Nullable String pathTemplate,
+        Map<String, DataType> declaredTypes
+    ) {
         StoragePath globPath = StoragePath.of(glob);
         PartitionPruningWalk.tryWalkAsync(
             provider,
@@ -1837,8 +2209,8 @@ public class PartitionPruningWalkTests extends ESTestCase {
             concurrency,
             executor,
             listener,
-            null,
-            Map.of(),
+            pathTemplate,
+            declaredTypes,
             maxFiles,
             null
         );

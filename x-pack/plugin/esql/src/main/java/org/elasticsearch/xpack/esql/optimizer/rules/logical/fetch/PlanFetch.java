@@ -38,6 +38,7 @@ import org.elasticsearch.xpack.esql.plan.logical.UnaryPlan;
 import org.elasticsearch.xpack.esql.plan.physical.EsQueryExec;
 import org.elasticsearch.xpack.esql.plugin.EsqlFlags;
 import org.elasticsearch.xpack.esql.plugin.EsqlFlags.FetchPhaseMode;
+import org.elasticsearch.xpack.esql.plugin.QuerySnapshots;
 import org.elasticsearch.xpack.esql.rule.ParameterizedRule;
 
 import java.util.ArrayList;
@@ -84,9 +85,11 @@ import static org.elasticsearch.transport.RemoteClusterAware.isRemoteIndexName;
  * and {@code ts} across it. The data nodes plan their side as they plan any other. Node-level late materialization cuts
  * the rows of a node's shards once more, and loads the eager columns the cut doesn't read for the survivors only.
  * <p>
- * {@link #demand} decides which columns cross the exchange as values. {@link #shape} lists the plans the rule accepts.
- * Both are about correctness only. {@link #paysOff} then decides whether an accepted plan is likely faster with the
- * fetch phase. Every other plan keeps loading its columns eagerly, unchanged, and the rule logs why at debug level.
+ * {@link #shape} finds where the fetch goes and the relation it reads by following {@code _doc} up from the relations,
+ * see {@link #carryDocs}, then checks that the plan is one the fetch phase supports today. {@link #demand} decides which
+ * columns cross the exchange as values. Both are about correctness only. {@link #paysOff} then decides whether an
+ * accepted plan is likely faster with the fetch phase. Every other plan keeps loading its columns eagerly, unchanged, and
+ * the rule logs why at debug level.
  * <p>
  * {@link #mode} turns the rule on and picks its mode. {@link FetchPhaseMode#ALWAYS} skips {@link #paysOff}. The rule
  * runs in the last batch of the logical optimizer, so no other logical rule needs to know {@link Fetch}.
@@ -111,6 +114,10 @@ public final class PlanFetch extends ParameterizedRule<LogicalPlan, LogicalPlan,
             // the query still runs, eagerly, also when it asks for the fetch phase
             return declined(plan, "a node of the cluster can't read fetch requests");
         }
+        if (QuerySnapshots.needed(plan, context.minimumVersion())) {
+            // the fetch phase keeps reader contexts of its own
+            return declined(plan, "the query reads a snapshot");
+        }
         Shape shape = shape(plan);
         if (mode == FetchPhaseMode.AUTO && shape instanceof Candidate candidate) {
             shape = paysOff(candidate);
@@ -122,17 +129,13 @@ public final class PlanFetch extends ParameterizedRule<LogicalPlan, LogicalPlan,
     }
 
     /**
-     * The mode the rule plans a query with. A build without the fetch phase plans none, whatever the {@code fetch_phase}
-     * pragma says. Otherwise the pragma decides when the query sets it: {@code true} plans the fetch for every plan that
-     * can use it, {@code false} for none. Without the pragma the mode of the cluster decides.
+     * The mode the rule plans a query with. The pragma decides when the query sets it: {@code true} plans the fetch for
+     * every plan that can use it, {@code false} for none. Without the pragma the mode of the cluster decides.
      *
-     * @param clusterMode the mode the build and the cluster give, see {@link EsqlFlags#fetchPhaseMode()}
+     * @param clusterMode the mode the cluster setting gives, see {@link EsqlFlags#fetchPhaseMode()}
      * @param pragma      the {@code fetch_phase} pragma, {@code null} when the query does not set it
      */
     static FetchPhaseMode mode(FetchPhaseMode clusterMode, @Nullable Boolean pragma) {
-        if (clusterMode == FetchPhaseMode.UNAVAILABLE) {
-            return FetchPhaseMode.DISABLED;
-        }
         if (pragma != null) {
             return pragma ? FetchPhaseMode.ALWAYS : FetchPhaseMode.DISABLED;
         }
@@ -159,76 +162,164 @@ public final class PlanFetch extends ParameterizedRule<LogicalPlan, LogicalPlan,
     /**
      * A plan the rule can rewrite.
      *
-     * @param cut the cut the data nodes and the coordinator both apply
+     * @param cut      the cut the data nodes and the coordinator both apply
+     * @param input    the input of the cut, carrying {@code doc} from the relation up, see {@link #carryDocs}
+     * @param doc      the {@code _doc} column that reaches the cut
+     * @param relation the relation whose output holds {@code doc}, which the fetch reads
      */
-    private record Candidate(UnaryPlan cut, EsRelation relation, Demand demand) implements Shape {}
+    private record Candidate(UnaryPlan cut, LogicalPlan input, Attribute doc, EsRelation relation, Demand demand) implements Shape {}
 
     /**
-     * The plans the fetch phase supports. From the root down, the plan is one chain of commands over one relation:
-     * <ol>
-     *     <li>commands above the cut that can run on the coordinator, see {@link #isSupportedAfterCut},</li>
-     *     <li>the cut, the {@code TopN} closest to the relation that isn't local,</li>
-     *     <li>commands between the cut and the relation that keep the document of each row and run on the data nodes,
-     *     see {@link #isSupportedBeforeCut},</li>
-     *     <li>one {@code STANDARD} or {@code TIME_SERIES} relation, on the local cluster,</li>
-     *     <li>no column named {@code _doc}, the name of the document column the rule adds,</li>
-     *     <li>at least one column the query only needs after the cut, and that can be fetched.</li>
-     * </ol>
+     * Finds where the fetch goes and the relation it reads, then checks that the plan is one the fetch phase supports.
+     * <p>
+     * One fetch serves every row the query returns, so it goes where all of them pass: on the commands of one input
+     * that end the plan. It goes right above the cut closest to the rows' source, and a later cut runs over the fetched
+     * rows. Every relation produces a {@code _doc} column of its own, and the projections keep it, see
+     * {@link #carryDocs}. The {@code _doc} that reaches the cut names the document of each of its rows, and the relation
+     * whose output holds it is the one the fetch reads. A command that drops {@code _doc} before the cut, like an
+     * aggregation, keeps the plan eager.
+     * <p>
+     * The fetch phase supports only some of those plans today:
+     * <ul>
+     *     <li>the commands after the cut can run on the coordinator, see {@link #isSupportedAfterCut},</li>
+     *     <li>the commands before the cut form one chain down to the relation and run on the data nodes, see
+     *     {@link #isSupportedBeforeCut},</li>
+     *     <li>the relation is {@code STANDARD} or {@code TIME_SERIES}, on the local cluster,</li>
+     *     <li>no column is named {@code _doc}, the name of the document column the rule adds,</li>
+     *     <li>at least one column the query only needs after the cut can be fetched.</li>
+     * </ul>
      * Nothing between the cut and the relation breaks the pipeline, so the mapper copies the cut to the data nodes and
      * puts the only exchange of the plan right below the coordinator's copy. A plan that already fetches is left as it
      * is. Any other plan keeps loading its columns eagerly, which is always correct.
      */
     private static Shape shape(LogicalPlan plan) {
-        List<UnaryPlan> chain = new ArrayList<>();
-        LogicalPlan leaf = plan;
-        while (leaf instanceof UnaryPlan unary) {
-            if (unary instanceof Fetch) {
-                return new Declined("the plan already fetches");
-            }
-            chain.add(unary);
-            leaf = unary.child();
+        if (plan.anyMatch(node -> node instanceof Fetch)) {
+            return new Declined("the plan already fetches");
         }
-        if (leaf.children().isEmpty() == false) {
-            return new Declined("[" + leaf.nodeName() + "] combines several plans");
+        if (namesADocColumn(plan)) {
+            return new Declined("the query names a column [_doc]");
         }
-        if (leaf instanceof EsRelation == false) {
-            return new Declined("[" + leaf.nodeName() + "] is not an index relation");
-        }
-        EsRelation relation = (EsRelation) leaf;
 
-        int cutIndex = chain.size() - 1;
-        while (cutIndex >= 0 && isCut(chain.get(cutIndex)) == false) {
+        List<UnaryPlan> end = new ArrayList<>();
+        LogicalPlan source = plan;
+        while (source instanceof UnaryPlan unary) {
+            end.add(unary);
+            source = unary.child();
+        }
+        int cutIndex = end.size() - 1;
+        while (cutIndex >= 0 && isCut(end.get(cutIndex)) == false) {
             cutIndex--;
         }
         if (cutIndex < 0) {
-            return new Declined("no [TopN] cuts the rows");
+            return new Declined(
+                source.children().isEmpty() ? "no [TopN] cuts the rows" : "no [TopN] cuts the rows of [" + source.nodeName() + "]"
+            );
         }
-        for (UnaryPlan node : chain.subList(0, cutIndex)) {
+        for (UnaryPlan node : end.subList(0, cutIndex)) {
             if (isSupportedAfterCut(node) == false) {
                 return new Declined("[" + node.nodeName() + "] runs after the cut");
             }
         }
-        for (UnaryPlan node : chain.subList(cutIndex + 1, chain.size())) {
-            if (isSupportedBeforeCut(node) == false) {
-                return new Declined("[" + node.nodeName() + "] runs before the cut");
-            }
+        UnaryPlan cut = end.get(cutIndex);
+
+        LogicalPlan input = carryDocs(cut.child());
+        List<Attribute> docs = docs(input.output());
+        if (docs.isEmpty()) {
+            LogicalPlan dropping = dropsTheDocs(input);
+            return new Declined(
+                dropping == null
+                    ? "no index relation produces the rows of the cut"
+                    : "[" + dropping.nodeName() + "] drops [_doc] before the cut"
+            );
         }
+
+        LogicalPlan beforeTheCut = cut.child();
+        while (beforeTheCut instanceof UnaryPlan unary) {
+            if (isSupportedBeforeCut(unary) == false) {
+                return new Declined("[" + unary.nodeName() + "] runs before the cut");
+            }
+            beforeTheCut = unary.child();
+        }
+        if (beforeTheCut.children().isEmpty() == false) {
+            return new Declined("[" + beforeTheCut.nodeName() + "] combines several plans");
+        }
+        // one chain over one relation
+        assert docs.size() == 1 : "several [_doc] reach the cut: " + docs;
+        Attribute doc = docs.getFirst();
+        EsRelation relation = relationOf(input, doc);
         if (relation.indexMode() != IndexMode.STANDARD && relation.indexMode() != IndexMode.TIME_SERIES) {
             return new Declined("[" + relation.indexMode() + "] relation");
         }
         if (isLocal(relation) == false) {
             return new Declined("the relation reads a remote cluster");
         }
-        if (namesADocColumn(plan)) {
-            return new Declined("the query names a column [_doc]");
-        }
 
-        UnaryPlan cut = chain.get(cutIndex);
         Demand demand = demand(plan, cut, relation);
         if (demand.deferred().isEmpty()) {
             return new Declined("the cut reads every column, or the others cannot be fetched");
         }
-        return new Candidate(cut, relation, demand);
+        return new Candidate(cut, input, doc, relation, demand);
+    }
+
+    /**
+     * {@code plan} with a {@code _doc} column of its own on every relation, which every projection keeps. A command
+     * that passes the columns of its input on passes {@code _doc} on, so a {@code _doc} names the document of each row
+     * wherever it still is. A command with an output of its own, like an aggregation, drops it.
+     * <p>
+     * Every column named {@code _doc} is one the rule adds, see {@link #namesADocColumn}.
+     */
+    static LogicalPlan carryDocs(LogicalPlan plan) {
+        LogicalPlan carried = plan.transformUp(
+            EsRelation.class,
+            relation -> relation.withAttributes(CollectionUtils.prependToCopy(newDoc(), relation.output()))
+        );
+        return carried.transformUp(Project.class, project -> {
+            List<Attribute> docs = docs(project.child().output());
+            if (docs.isEmpty()) {
+                return project;
+            }
+            List<NamedExpression> projections = new ArrayList<>(docs.size() + project.projections().size());
+            projections.addAll(docs);
+            projections.addAll(project.projections());
+            return project.withProjections(projections);
+        });
+    }
+
+    private static Attribute newDoc() {
+        return new FieldAttribute(Source.EMPTY, null, null, EsQueryExec.DOC_ID_FIELD.getName(), EsQueryExec.DOC_ID_FIELD);
+    }
+
+    /** The {@code _doc} columns among {@code attributes}. */
+    private static List<Attribute> docs(List<Attribute> attributes) {
+        String docName = EsQueryExec.DOC_ID_FIELD.getName();
+        return attributes.stream().filter(attribute -> attribute.name().equals(docName)).toList();
+    }
+
+    /** The command of {@code plan} that drops the {@code _doc} of its input, or {@code null} if no relation adds one. */
+    @Nullable
+    private static LogicalPlan dropsTheDocs(LogicalPlan plan) {
+        for (LogicalPlan child : plan.children()) {
+            if (docs(child.output()).isEmpty() == false) {
+                return plan;
+            }
+        }
+        for (LogicalPlan child : plan.children()) {
+            LogicalPlan dropping = dropsTheDocs(child);
+            if (dropping != null) {
+                return dropping;
+            }
+        }
+        return null;
+    }
+
+    /** The relation whose output holds {@code doc}: the documents it names are the ones of this relation. */
+    private static EsRelation relationOf(LogicalPlan plan, Attribute doc) {
+        List<EsRelation> relations = plan.collect(EsRelation.class)
+            .stream()
+            .filter(relation -> relation.outputSet().contains(doc))
+            .toList();
+        assert relations.size() == 1 : "[" + doc + "] comes from " + relations;
+        return relations.getFirst();
     }
 
     /**
@@ -404,26 +495,14 @@ public final class PlanFetch extends ParameterizedRule<LogicalPlan, LogicalPlan,
     }
 
     private static LogicalPlan rewrite(LogicalPlan plan, Candidate candidate) {
-        // the data drivers produce _doc next to the eager columns, and every projection before the cut keeps it
-        Attribute doc = new FieldAttribute(Source.EMPTY, null, null, EsQueryExec.DOC_ID_FIELD.getName(), EsQueryExec.DOC_ID_FIELD);
         UnaryPlan cut = candidate.cut();
-        LogicalPlan beforeTheCut = cut.child()
-            .transformUp(EsRelation.class, relation -> relation.withAttributes(CollectionUtils.prependToCopy(doc, relation.output())));
-        beforeTheCut = beforeTheCut.transformUp(Project.class, project -> {
-            List<NamedExpression> projections = new ArrayList<>(project.projections().size() + 1);
-            projections.add(doc);
-            projections.addAll(project.projections());
-            return project.withProjections(projections);
-        });
-        if (beforeTheCut.outputSet().contains(doc) == false) {
-            assert false : "a command before the cut drops [_doc]: " + beforeTheCut;
-            return declined(plan, "a command before the cut drops [_doc]");
-        }
+        Attribute doc = candidate.doc();
 
-        // nothing above the narrowed cut reads the deferred columns from it, so they don't cross the exchange
+        // the input carries _doc from the relation up. Nothing above the narrowed cut reads the deferred columns from it,
+        // so they don't cross the exchange
         Project narrowed = new Project(
             cut.source(),
-            cut.replaceChild(beforeTheCut),
+            cut.replaceChild(candidate.input()),
             CollectionUtils.prependToCopy(doc, candidate.demand().eager())
         );
         Fetch fetch = new Fetch(

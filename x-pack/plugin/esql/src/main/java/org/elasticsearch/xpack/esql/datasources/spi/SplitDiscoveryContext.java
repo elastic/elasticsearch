@@ -92,8 +92,69 @@ public record SplitDiscoveryContext(
     boolean pagedListing,
     // True when the enclosing plan carries a reducing operator (STATS, SORT/TopN, LIMIT BY). Used to
     // distinguish paged reducers from unpushed LIMIT plans (e.g. MV_EXPAND | LIMIT).
-    boolean reducingScan
+    boolean reducingScan,
+    // Optional, system-derived pruning conditions from PrunableSource#pruningConditions().
+    // Isolated from filterHints so they never trigger listing hints, suppress paged listing, or
+    // fracture raw listing cache keys.
+    List<Expression> filePruningHints,
+    // Whether fan-out slot listing may issue speculative look-ahead LISTs beyond the active waiter.
+    // Multi-node paged reducers disable this before startup so resident + in-flight pages stay <= 3.
+    boolean allowSpeculativeLookAhead
 ) {
+    /**
+     * As the canonical constructor, with speculative look-ahead enabled.
+     */
+    public SplitDiscoveryContext(
+        SourceMetadata metadata,
+        FileList fileList,
+        Map<StoragePath, SchemaReconciliation.FileSchemaInfo> schemaMap,
+        Map<String, Object> config,
+        PartitionMetadata partitionInfo,
+        List<Expression> filterHints,
+        ExternalSchema querySchema,
+        @Nullable ExternalSchema unifiedSchema,
+        int maxRecordBytes,
+        BooleanSupplier isCancelled,
+        DeclaredReadSpec declaredReadSpec,
+        Set<String> metadataColumnNames,
+        @Nullable Set<String> retainedPartitionKeys,
+        int rowLimit,
+        @Nullable PlanningMemory listingMemory,
+        int taskConcurrency,
+        TransportVersion minTransportVersion,
+        boolean filteredLimit,
+        @Nullable ListingResume resume,
+        boolean pagedListing,
+        boolean reducingScan,
+        List<Expression> filePruningHints
+    ) {
+        this(
+            metadata,
+            fileList,
+            schemaMap,
+            config,
+            partitionInfo,
+            filterHints,
+            querySchema,
+            unifiedSchema,
+            maxRecordBytes,
+            isCancelled,
+            declaredReadSpec,
+            metadataColumnNames,
+            retainedPartitionKeys,
+            rowLimit,
+            listingMemory,
+            taskConcurrency,
+            minTransportVersion,
+            filteredLimit,
+            resume,
+            pagedListing,
+            reducingScan,
+            filePruningHints,
+            true
+        );
+    }
+
     /**
      * As the canonical constructor, with {@link TransportVersion#current()} as the minimum transport version.
      * <p>
@@ -139,7 +200,8 @@ public record SplitDiscoveryContext(
             false,
             null,
             false,
-            false
+            false,
+            List.of()
         );
     }
 
@@ -189,7 +251,8 @@ public record SplitDiscoveryContext(
             false,
             null,
             false,
-            false
+            false,
+            List.of()
         );
     }
 
@@ -238,7 +301,8 @@ public record SplitDiscoveryContext(
             filteredLimit,
             null,
             false,
-            false
+            false,
+            List.of()
         );
     }
 
@@ -329,7 +393,9 @@ public record SplitDiscoveryContext(
             filteredLimit,
             resume,
             pagedListing,
-            reducingScan
+            reducingScan,
+            filePruningHints,
+            allowSpeculativeLookAhead
         );
     }
 
@@ -356,7 +422,9 @@ public record SplitDiscoveryContext(
             filteredLimit,
             newResume,
             pagedListing,
-            reducingScan
+            reducingScan,
+            filePruningHints,
+            allowSpeculativeLookAhead
         );
     }
 
@@ -383,7 +451,9 @@ public record SplitDiscoveryContext(
             filteredLimit,
             resume,
             newPagedListing,
-            reducingScan
+            reducingScan,
+            filePruningHints,
+            allowSpeculativeLookAhead
         );
     }
 
@@ -409,7 +479,38 @@ public record SplitDiscoveryContext(
             filteredLimit,
             resume,
             pagedListing,
-            newReducingScan
+            newReducingScan,
+            filePruningHints,
+            allowSpeculativeLookAhead
+        );
+    }
+
+    /** Same context with speculative look-ahead enabled or disabled for fan-out slot listing. */
+    public SplitDiscoveryContext withSpeculativeLookAhead(boolean newAllowSpeculativeLookAhead) {
+        return new SplitDiscoveryContext(
+            metadata,
+            fileList,
+            schemaMap,
+            config,
+            partitionInfo,
+            filterHints,
+            querySchema,
+            unifiedSchema,
+            maxRecordBytes,
+            isCancelled,
+            declaredReadSpec,
+            metadataColumnNames,
+            retainedPartitionKeys,
+            rowLimit,
+            listingMemory,
+            taskConcurrency,
+            minTransportVersion,
+            filteredLimit,
+            resume,
+            pagedListing,
+            reducingScan,
+            filePruningHints,
+            newAllowSpeculativeLookAhead
         );
     }
 
@@ -439,7 +540,9 @@ public record SplitDiscoveryContext(
             filteredLimit,
             resume,
             pagedListing,
-            reducingScan
+            reducingScan,
+            filePruningHints,
+            allowSpeculativeLookAhead
         );
     }
 
@@ -635,5 +738,6 @@ public record SplitDiscoveryContext(
         if (minTransportVersion == null) {
             throw new IllegalArgumentException("minTransportVersion cannot be null");
         }
+        filePruningHints = filePruningHints != null ? List.copyOf(filePruningHints) : List.of();
     }
 }

@@ -18,6 +18,7 @@ import org.elasticsearch.logging.Logger;
 import org.elasticsearch.monitor.jvm.JvmInfo;
 import org.elasticsearch.xpack.esql.datasources.spi.FileList;
 import org.elasticsearch.xpack.esql.datasources.spi.HeapFootprint;
+import org.elasticsearch.xpack.esql.datasources.spi.QueryAdmission;
 
 import java.util.List;
 import java.util.function.Function;
@@ -339,14 +340,34 @@ public final class ExternalSourceSettings {
 
     /**
      * How long a node waits for the cluster state before failing the query with a retryable 503: a worker that has not
-     * applied its first state, or a coordinator waiting for a joining worker ({@code ExternalWorkerReadiness}); each wait
-     * bounded on its own. Not documented: a healthy node applies a state in well under a second, so this is an
-     * escape hatch, not a knob to tune. {@code 0} fails at once.
+     * applied its first state, a coordinator waiting for a joining worker ({@code ExternalWorkerReadiness}), or a coordinator
+     * whose workers for a group of splits are all gone, waiting for one that can take them; each wait bounded on its own.
+     * Not documented: a healthy node applies a state in well under a second, so this is an escape hatch, not a knob to tune.
+     * {@code 0} fails at once.
      */
     public static final Setting<TimeValue> WORKER_READY_TIMEOUT = Setting.timeSetting(
         "esql.external.worker_ready_timeout",
         TimeValue.timeValueSeconds(10),
         TimeValue.ZERO,
+        Setting.Property.NodeScope,
+        Setting.Property.Dynamic
+    );
+
+    /**
+     * The most CPU time one query that reads an external source may use, in all the components that are billed: planning, split
+     * discovery, driver execution and the CPU of format readers, summed over every node. A query that exceeds it is cancelled with
+     * an error that names this setting, and is reported as cancelled, so it is not billed. {@code -1} (the default) or {@code 0}
+     * means no cap.
+     * <p>
+     * Best effort: the cap is enforced from the CPU that has been measured, which is never more than the CPU that was spent, so a
+     * query is never cut that did not exceed the cap, and a query can exceed it by what is spent before it is measured. A data node
+     * measures its own CPU about once a second; the coordinator learns the CPU of a data node only when that node finishes or fails.
+     * A node on which thread CPU time is not available measures nothing, and the cap never fires there.
+     */
+    public static final Setting<TimeValue> MAX_QUERY_CPU_TIME = Setting.timeSetting(
+        "esql.external.max_query_cpu_time",
+        TimeValue.MINUS_ONE,
+        TimeValue.MINUS_ONE,
         Setting.Property.NodeScope,
         Setting.Property.Dynamic
     );
@@ -461,6 +482,33 @@ public final class ExternalSourceSettings {
      * trip on page 2. Prefetch LIST+filter of the next page is checked against this page alone
      * because those files are not resident until planned. {@link #MAX_LISTED_OBJECTS} stays
      * cumulative for every listing.
+     * <p>
+     * Coordinator listing memory bounds across shapes:
+     * <ul>
+     * <li><b>Phase 1 bounded prefix</b> (unfiltered {@code first_file_wins} or declared schema, no
+     * stats, default file order): {@code N = min(partition_sample_size, maxDiscoveredFiles)} kept
+     * files, charged {@link ExternalSourceResolver#listingPlanningCharge}
+     * ({@code max(N * 700, planningBytes()) + N * 320}; {@code ~1.02 MB (~0.97 MiB)} at default
+     * flat {@code N = 1,000}); filtered flat listings can also retain one-way reservations for
+     * rejected partition-value or folder-range entries while finding {@code N} kept files.</li>
+     * <li><b>Phase 2 single-prefix paged</b> ({@link ExternalSliceQueue}): {@code <= 3} pages (at
+     * most 2 planned plus 1 unplanned prefetch) on live single-prefix FIFO queues when
+     * {@code lowWater <= splitsPerPage} (such as {@code LIMIT} with {@code lowWater = 0} or
+     * standard 1,000-file pages), whereas warm-cache single-prefix scans
+     * ({@code openWarmPageOne} / {@code CachedListingPager}) also retain the cached listing
+     * snapshot reservation until close; when {@code lowWater > splitsPerPage}, or when
+     * ranked/best-first polling retains partially-drained pages across refills, additional planned
+     * pages can overlap until pending splits exceed {@code lowWater} or retained pages drain.</li>
+     * <li><b>Phase 2 fan-out paged</b> ({@link FileSplitProvider.SlotListingCoordinator}):
+     * {@code C = 16} when blob-store permits are disabled ({@code <= 0}), otherwise
+     * {@code min(16, blobStoreConcurrency) <= 16}, holding {@code <= C + 3} pages (at most 2
+     * planned plus {@code C + 1} unplanned) plus {@code slots * 700} for FIFO queues when
+     * {@code lowWater <= splitsPerPage}.</li>
+     * <li><b>Unpaged eager &amp; listing cache</b>: capped at {@link #MAX_DISCOVERED_FILES} (~15%
+     * heap default; flat-layout measured live-heap / query-held ratio {@code 0.48x-0.60x}), while
+     * listing-cache admission enforces a per-entry ceiling of roughly {@code slice / 4} on compact
+     * {@code estimatedBytes()}.</li>
+     * </ul>
      */
     public static final Setting<Integer> MAX_DISCOVERED_FILES = Setting.intSetting(
         "esql.external.max_discovered_files",
@@ -814,12 +862,39 @@ public final class ExternalSourceSettings {
         Setting.Property.Dynamic
     );
 
+    /**
+     * When true, external source compute requests on data nodes wait in
+     * {@link org.elasticsearch.search.scheduling.QueryScheduler#admitAsync} for the estimated
+     * reader memory before starting execution when {@code search.max_in_flight_query_memory} is
+     * configured. Dynamic so it can be toggled without restart.
+     */
+    public static final Setting<Boolean> ADMISSION_DATA_NODE_ENABLED = Setting.boolSetting(
+        "esql.external.admission.data_node.enabled",
+        false,
+        Setting.Property.NodeScope,
+        Setting.Property.Dynamic
+    );
+
+    /**
+     * How long an external source compute request on a data node waits in
+     * {@link org.elasticsearch.search.scheduling.QueryScheduler#admitAsync} for memory admission
+     * before failing with 429. Dynamic so it can be tuned without restart.
+     */
+    public static final Setting<TimeValue> ADMISSION_DATA_NODE_TIMEOUT = Setting.timeSetting(
+        "esql.external.admission.data_node.timeout",
+        TimeValue.timeValueMillis(QueryAdmission.DEFAULT_ACQUIRE_TIMEOUT_MS),
+        TimeValue.ZERO,
+        Setting.Property.NodeScope,
+        Setting.Property.Dynamic
+    );
+
     public static List<Setting<?>> settings() {
         return List.of(
             MAX_CONCURRENT_REQUESTS,
             MAX_CONCURRENT_SEGMENTATORS,
             THROTTLE_MAX_RETRY_DURATION,
             WORKER_READY_TIMEOUT,
+            MAX_QUERY_CPU_TIME,
             FIRST_ATTEMPT_LISTING_FILES,
             MAX_DISCOVERED_FILES,
             MAX_LISTED_OBJECTS,
@@ -829,6 +904,8 @@ public final class ExternalSourceSettings {
             MAX_DECOMPRESSION_RATIO_ZSTD,
             SCHEMA_MAX_FIELDS,
             ADMISSION_RESCUE_ENABLED,
+            ADMISSION_DATA_NODE_ENABLED,
+            ADMISSION_DATA_NODE_TIMEOUT,
             WORKLOAD_IDENTITY_ENABLED,
             WORKLOAD_IDENTITY_ENABLED_OLD,
             MANAGED_IDENTITY_ENABLED,

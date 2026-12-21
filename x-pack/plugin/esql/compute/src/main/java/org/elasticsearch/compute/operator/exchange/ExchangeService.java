@@ -40,14 +40,19 @@ import org.elasticsearch.tasks.Task;
 import org.elasticsearch.tasks.TaskCancelledException;
 import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.transport.AbstractTransportRequest;
+import org.elasticsearch.transport.TaskTransportChannel;
+import org.elasticsearch.transport.TcpChannel;
+import org.elasticsearch.transport.TcpTransportChannel;
 import org.elasticsearch.transport.Transport;
 import org.elasticsearch.transport.TransportChannel;
+import org.elasticsearch.transport.TransportException;
 import org.elasticsearch.transport.TransportRequestHandler;
 import org.elasticsearch.transport.TransportRequestOptions;
 import org.elasticsearch.transport.TransportService;
 import org.elasticsearch.transport.Transports;
 
 import java.io.IOException;
+import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
@@ -57,6 +62,8 @@ import java.util.concurrent.Executor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.atomic.LongAdder;
+import java.util.function.BooleanSupplier;
 
 /**
  * {@link ExchangeService} is responsible for exchanging pages between exchange sinks and sources on the same or different nodes.
@@ -77,6 +84,7 @@ public final class ExchangeService extends AbstractLifecycleComponent {
     private static final String OPEN_EXCHANGE_ACTION_NAME_FOR_CCS = "cluster:internal:data/read/esql/open_exchange";
 
     public static final String BATCH_EXCHANGE_STATUS_ACTION_NAME = "internal:data/read/esql/batch_exchange_status";
+    public static final String STOP_SINK_INPUTS_ACTION_NAME = "internal:data/read/esql/exchange_stop_inputs";
 
     /**
      * The time interval for an exchange sink handler to be considered inactive and subsequently
@@ -86,16 +94,41 @@ public final class ExchangeService extends AbstractLifecycleComponent {
     public static final TimeValue INACTIVE_SINKS_INTERVAL_DEFAULT = TimeValue.timeValueMinutes(5);
 
     static final TransportVersion ESQL_OPEN_EXCHANGE_KIND = TransportVersion.fromName("esql_open_exchange_kind");
+    static final TransportVersion ESQL_OPEN_EXCHANGE_DATA_FEDERATION = TransportVersion.fromName("esql_open_exchange_data_federation");
+    static final TransportVersion ESQL_OPEN_EXCHANGE_CROSS_CLUSTER = TransportVersion.fromName("esql_open_exchange_cross_cluster");
 
     /**
      * What a peer opens an exchange for. A draining node admits, records or refuses an open by its kind, see
      * {@link #closeAdmission()}. Written to the wire by ordinal: append only. A node that does not know a constant fails to read the
-     * request, so a new constant needs a transport version of its own and is sent only to nodes that have it.
+     * request, so a new constant comes with a transport version of its own and is sent only to nodes that have it.
      */
     public enum OpenKind {
         /** A data node leg over shards. Its sender resolves the shards again when the open is refused. */
-        SHARD_BOUND
+        SHARD_BOUND(ESQL_OPEN_EXCHANGE_KIND),
+        /** A worker leg over external splits. Its sender hands the splits to another worker when the open is refused. */
+        DATA_FEDERATION(ESQL_OPEN_EXCHANGE_DATA_FEDERATION),
+        /**
+         * The entry of a cross-cluster query into a remote cluster. Recorded, and so waited for, when admitted before the cutoff; never
+         * refused, and admitted without a record after the cutoff.
+         */
+        CROSS_CLUSTER(ESQL_OPEN_EXCHANGE_CROSS_CLUSTER);
+
+        /** The transport version a node reads this constant from. */
+        private final TransportVersion since;
+
+        OpenKind(TransportVersion since) {
+            this.since = since;
+        }
     }
+
+    /**
+     * What a completed drain of {@link #closeAdmission()} waited for.
+     *
+     * @param admittedAtCutoff how many admitted exchanges were outstanding when admission was closed
+     * @param duration         the time from the cutoff until the last of them finished, measured by the cached clock of the thread pool,
+     *                         see {@link ThreadPool#relativeTimeInNanos()}: zero when there was nothing to wait for
+     */
+    public record DrainSummary(int admittedAtCutoff, TimeValue duration) {}
 
     private final ThreadPool threadPool;
     private final Executor executor;
@@ -119,12 +152,19 @@ public final class ExchangeService extends AbstractLifecycleComponent {
     private final Map<String, Long> fetchCancelledSinks = ConcurrentCollections.newConcurrentMap();
     private static final long SOURCES_FINISHED_REMEMBER_NANOS = TimeUnit.MINUTES.toNanos(5);
     private final Map<String, ExchangeSourceHandler> exchangeSources = ConcurrentCollections.newConcurrentMap();
+    /** The stop hooks of the drivers that fill a sink, by the id of its exchange, see {@link #addSinkStopHooks}. */
+    private final Map<String, List<BooleanSupplier>> sinkStopHooks = ConcurrentCollections.newConcurrentMap();
+    /**
+     * The exchanges whose sinks were asked to stop their inputs, until they finish, with whether that stopped a driver. A driver
+     * that was stopped is still running while its sink drains, so asking again answers the same.
+     */
+    private final Map<String, Boolean> stoppedSinks = ConcurrentCollections.newConcurrentMap();
     private final Map<String, LocalExchange> localExchanges = ConcurrentCollections.newConcurrentMap();
     // Registry for bidirectional batch exchange servers, keyed by serverToClientId
     private final Map<String, BidirectionalBatchExchangeServer> batchExchangeServers = ConcurrentCollections.newConcurrentMap();
 
     /**
-     * Makes the admission decision for a {@link OpenKind#SHARD_BOUND shard-bound} open atomic with creating its sink, and
+     * Makes the admission decision for an open with a kind atomic with creating its sink, and
      * {@link #closeAdmission()} atomic with capturing the exchanges admitted before it. Without that, an open could pass the check, the
      * drain could find nothing outstanding and complete, and the sink would then be created on a node that is about to close.
      * It also guards the removal of {@link #sinks}, so that a sink cannot leave the map between its creation and its being recorded.
@@ -133,15 +173,32 @@ public final class ExchangeService extends AbstractLifecycleComponent {
     /** Set once by {@link #closeAdmission()}, and never cleared: the node is shutting down. */
     private boolean admissionClosed; // guarded by admissionMutex
     /**
-     * The exchanges admitted through a {@link OpenKind#SHARD_BOUND shard-bound} open that are not over yet. An exchange stays here
-     * while its sink is registered and, after that, until the abort of the sink has returned, see {@link #finishSinkHandler}.
+     * The exchanges admitted through an open with a kind before the cutoff that are not over yet. An exchange stays here while its sink
+     * is registered and, after that, until the abort of the sink has returned, see {@link #finishSinkHandler}.
      */
-    private final Set<String> admittedShardBoundExchanges = new HashSet<>(); // guarded by admissionMutex
+    private final Set<String> admittedExchanges = new HashSet<>(); // guarded by admissionMutex
+    /** The {@link OpenKind#SHARD_BOUND shard-bound} opens refused since admission was closed. */
+    private final LongAdder refusedShardBoundOpens = new LongAdder();
+    /** The {@link OpenKind#DATA_FEDERATION data federation} opens refused since admission was closed. */
+    private final LongAdder refusedDataFederationOpens = new LongAdder();
+    /** When admission was closed, in {@link ThreadPool#relativeTimeInNanos()}. */
+    private long admissionClosedNanos; // guarded by admissionMutex
+    /** How many exchanges of {@link #admittedExchanges} were outstanding when admission was closed. */
+    private int admittedAtCutoff; // guarded by admissionMutex
     /**
-     * Completes once admission is closed and every exchange in {@link #admittedShardBoundExchanges} has been removed. It is completed
+     * Completes once admission is closed and every exchange in {@link #admittedExchanges} has been removed. It is completed
      * by the call that closes admission if there is nothing to wait for then, and otherwise by the finisher of the last exchange.
      */
-    private final SubscribableListener<Void> admittedExchangesFinished = new SubscribableListener<>();
+    private final SubscribableListener<DrainSummary> admittedExchangesFinished = new SubscribableListener<>();
+    /**
+     * The exchanges admitted through an open with a kind that their opener has not claimed yet, by the channel the open came over. An
+     * exchange is claimed once a page fetch for it arrives or the compute request resolves its sink, see {@link #claimSinkHandler}:
+     * from then on a cancellable task of the opener runs here, which is cancelled when its channel closes and removes the sink. Before
+     * that nothing of the opener is on this node, so the channel is watched instead, see {@link #watchUnclaimedOpen}.
+     */
+    private final Map<String, TcpChannel> unclaimedOpens = ConcurrentCollections.newConcurrentMap();
+    /** The channels of {@link #unclaimedOpens} that have their close listener, so that a channel gets one, not one per open. */
+    private final Set<TcpChannel> watchedChannels = ConcurrentCollections.newConcurrentSet();
 
     public ExchangeService(Settings settings, ThreadPool threadPool, String executorName, BlockFactory blockFactory) {
         this.threadPool = threadPool;
@@ -179,6 +236,12 @@ public final class ExchangeService extends AbstractLifecycleComponent {
             new OpenExchangeRequestHandler(transportService)
         );
 
+        transportService.registerRequestHandler(
+            STOP_SINK_INPUTS_ACTION_NAME,
+            this.executor,
+            StopSinkInputsRequest::new,
+            (request, channel, task) -> channel.sendResponse(new StopSinkInputsResponse(stopSinkInputs(request.exchangeId)))
+        );
         // Register batch exchange status handler once (singleton pattern)
         // This handler routes requests to the appropriate server based on exchangeId
         transportService.registerRequestHandler(
@@ -250,8 +313,11 @@ public final class ExchangeService extends AbstractLifecycleComponent {
      * must not start a driver: the coordinator has stopped reading, and failing here with
      * {@link ResourceNotFoundException} would replace the original query error.
      * <p>
-     * A sink that was never opened still throws {@link ResourceNotFoundException}. The marker is left in place
-     * until it expires, so a transport retry of the same compute request also completes empty.
+     * A sink that was never opened still throws {@link ResourceNotFoundException}, and so does one that was removed unclaimed
+     * because the connection of its opener closed. The marker is left in place until it expires, so a transport retry of the same
+     * compute request also completes empty.
+     * <p>
+     * Resolving the sink {@link #claimSinkHandler claims} the exchange: the caller's task has to remove the sink when it is cancelled.
      * <p>
      * A sink that was removed because a fetch for it was cancelled throws {@link TaskCancelledException}, unless the coordinator
      * also finished the exchange, before or after that: the caller must fail its compute request, since the coordinator may still
@@ -259,7 +325,7 @@ public final class ExchangeService extends AbstractLifecycleComponent {
      */
     @Nullable
     public ExchangeSinkHandler getSinkHandlerIfOpen(String exchangeId) {
-        ExchangeSinkHandler sinkHandler = sinks.get(exchangeId);
+        ExchangeSinkHandler sinkHandler = claimSinkHandler(exchangeId);
         if (sinkHandler != null) {
             return sinkHandler;
         }
@@ -281,6 +347,24 @@ public final class ExchangeService extends AbstractLifecycleComponent {
     }
 
     /**
+     * The sink of an exchange for a request of its opener, which claims the exchange, see {@link #unclaimedOpens}. A claim and the
+     * removal of the exchange for want of one exclude each other: either the claim comes first and the sink stays, or no sink is
+     * found. A request thus never runs on a sink that is being removed, which would end it without its rows and without a failure.
+     * Only the first request of an exchange takes the mutex for that: {@link #finishSinkHandler} removes the sink before the record
+     * of the open, so a request that finds no record finds either a claimed exchange or no sink.
+     */
+    @Nullable
+    private ExchangeSinkHandler claimSinkHandler(String exchangeId) {
+        if (unclaimedOpens.containsKey(exchangeId)) {
+            synchronized (admissionMutex) {
+                unclaimedOpens.remove(exchangeId);
+                return sinks.get(exchangeId);
+            }
+        }
+        return sinks.get(exchangeId);
+    }
+
+    /**
      * Removes the exchange sink handler associated with the given exchange id.
      * W will abort the sink handler if the given failure is not null.
      * <p>
@@ -289,10 +373,29 @@ public final class ExchangeService extends AbstractLifecycleComponent {
      * listeners of the sink, and those are still work of the query on this node.
      */
     public void finishSinkHandler(String exchangeId, @Nullable Exception failure) {
+        finishSinkHandler(exchangeId, failure, null);
+    }
+
+    /**
+     * @param unclaimedOpener if not {@code null}, the sink is only removed if the exchange is still unclaimed, and was opened over
+     *                        this channel
+     */
+    private void finishSinkHandler(String exchangeId, @Nullable Exception failure, @Nullable TcpChannel unclaimedOpener) {
         final ExchangeSinkHandler sinkHandler;
         synchronized (admissionMutex) {
+            if (unclaimedOpener != null && unclaimedOpens.get(exchangeId) != unclaimedOpener) {
+                return;
+            }
+            // the sink first, see claimSinkHandler
             sinkHandler = sinks.remove(exchangeId);
+            unclaimedOpens.remove(exchangeId);
         }
+        if (unclaimedOpener != null) {
+            logger.debug("removing exchange [{}]: the connection of its opener closed before it was claimed", exchangeId);
+        }
+        stoppedSinks.remove(exchangeId);
+        // Their drivers remove them when they are done. This is for a compute that failed before it ran them.
+        sinkStopHooks.remove(exchangeId);
         if (sinkHandler == null) {
             return;
         }
@@ -304,40 +407,57 @@ public final class ExchangeService extends AbstractLifecycleComponent {
         } finally {
             final boolean lastAdmittedExchange;
             synchronized (admissionMutex) {
-                lastAdmittedExchange = admittedShardBoundExchanges.remove(exchangeId)
-                    && admissionClosed
-                    && admittedShardBoundExchanges.isEmpty();
+                lastAdmittedExchange = admittedExchanges.remove(exchangeId) && admissionClosed && admittedExchanges.isEmpty();
             }
             if (lastAdmittedExchange) {
                 logger.debug("all admitted exchanges finished after admission was closed");
-                completeDrain();
+                completeDrain(threadPool.relativeTimeInNanos());
             }
         }
     }
 
-    private void completeDrain() {
+    private void completeDrain(long endNanos) {
         assert admittedExchangesFinished.isDone() == false : "the drain is completed once";
-        admittedExchangesFinished.onResponse(null);
+        final DrainSummary summary;
+        synchronized (admissionMutex) {
+            summary = new DrainSummary(admittedAtCutoff, TimeValue.timeValueNanos(endNanos - admissionClosedNanos));
+        }
+        admittedExchangesFinished.onResponse(summary);
     }
 
     /**
      * Creates the sink of an exchange that a peer opens, unless admission has been closed by {@link #closeAdmission()} and the open is
-     * {@link OpenKind#SHARD_BOUND shard-bound}. Such an open is recorded until its sink is removed, so that the drain waits for it.
-     * An open without a kind, from a node that predates the kinds or for work that has none, is always admitted and not recorded.
+     * shard-bound or data federation: those are refused after the cutoff. Every open with a kind that is admitted before the cutoff is
+     * recorded until its sink is removed, so that the drain waits for it. A cross-cluster open is never refused: after the cutoff it is
+     * admitted and not recorded. An open without a kind, from a node that predates the kind, for work that has none, or that a node
+     * sends to itself, is always admitted and not recorded.
      *
      * @return {@code false} if the open was refused, in which case no sink was created
      */
     boolean admitOpen(String exchangeId, int maxBufferSize, @Nullable OpenKind kind) {
         switch (kind) {
             case null -> createSinkHandler(exchangeId, maxBufferSize);
-            case SHARD_BOUND -> {
+            case SHARD_BOUND, DATA_FEDERATION -> {
                 // the check, the sink and the record are one step: see admissionMutex
                 synchronized (admissionMutex) {
                     if (admissionClosed) {
+                        switch (kind) {
+                            case SHARD_BOUND -> refusedShardBoundOpens.increment();
+                            case DATA_FEDERATION -> refusedDataFederationOpens.increment();
+                            case CROSS_CLUSTER -> throw new AssertionError(kind);
+                        }
                         return false;
                     }
                     createSinkHandler(exchangeId, maxBufferSize);
-                    admittedShardBoundExchanges.add(exchangeId);
+                    admittedExchanges.add(exchangeId);
+                }
+            }
+            case CROSS_CLUSTER -> {
+                synchronized (admissionMutex) {
+                    createSinkHandler(exchangeId, maxBufferSize);
+                    if (admissionClosed == false) {
+                        admittedExchanges.add(exchangeId);
+                    }
                 }
             }
         }
@@ -345,35 +465,59 @@ public final class ExchangeService extends AbstractLifecycleComponent {
     }
 
     /**
-     * Stops admitting {@link OpenKind#SHARD_BOUND shard-bound} exchanges, and returns a listener that completes once all of those
-     * admitted so far are over. Called when the node shuts down gracefully, once its shards can be served elsewhere; admission
+     * Stops admitting shard-bound and data federation exchanges, and returns a listener that completes once all exchanges admitted
+     * with a kind so far are over. Called when the node shuts down gracefully, once its shards can be served elsewhere; admission
      * is not reopened. The exchanges are removed when their compute finishes, when the coordinator finishes them early, or, for one
-     * whose compute request never arrives, by the inactive-sink reaper, so the listener always completes eventually. An exchange
-     * whose sink is being aborted when this is called is still waited for.
+     * that is never claimed, when the connection of its opener closes, see {@link #watchUnclaimedOpen}, and at the latest by the
+     * inactive-sink reaper, so the listener always completes eventually. An exchange whose sink is being aborted when this is called
+     * is still waited for. The listener completes with a {@link DrainSummary}, and never fails.
      * <p>
-     * Opens without a kind are still admitted and are not waited for, see {@link #admitOpen}. Repeated calls return the same
-     * listener and change nothing.
+     * A cross-cluster exchange admitted before the cutoff holds the drain for as long as its compute runs, as its cluster task would
+     * hold the task wait anyway. Cross-cluster opens and opens without a kind are still admitted after it and are not waited for,
+     * see {@link #admitOpen}. Repeated calls return the same listener and change nothing.
      */
-    public SubscribableListener<Void> closeAdmission() {
+    public SubscribableListener<DrainSummary> closeAdmission() {
         final boolean firstCall;
         final int outstanding;
+        final long cutoffNanos;
         final List<String> outstandingIds;
         synchronized (admissionMutex) {
             firstCall = admissionClosed == false;
+            if (firstCall) {
+                admissionClosedNanos = threadPool.relativeTimeInNanos();
+                admittedAtCutoff = admittedExchanges.size();
+            }
             admissionClosed = true;
-            outstanding = admittedShardBoundExchanges.size();
+            outstanding = admittedAtCutoff;
+            cutoffNanos = admissionClosedNanos;
             // names what a drain that does not end waits for
-            outstandingIds = firstCall && logger.isDebugEnabled() ? List.copyOf(admittedShardBoundExchanges) : List.of();
+            outstandingIds = firstCall && logger.isDebugEnabled() ? List.copyOf(admittedExchanges) : List.of();
         }
         if (firstCall) {
             logger.info("stopped admitting new exchanges, waiting for [{}] admitted exchanges to finish", outstanding);
             logger.debug("admitted exchanges to wait for: {}", outstandingIds);
             if (outstanding == 0) {
-                // Later calls leave the completion to the finisher of the last exchange, which may still be at it.
-                completeDrain();
+                // Later calls leave the completion to the finisher of the last exchange, which may still be at it. The cutoff is
+                // the end too: nothing was waited for.
+                completeDrain(cutoffNanos);
             }
         }
         return admittedExchangesFinished;
+    }
+
+    /**
+     * How many {@link OpenKind#SHARD_BOUND shard-bound} opens this node refused because admission was closed, including those it sent
+     * to itself.
+     */
+    public long refusedShardBoundOpens() {
+        return refusedShardBoundOpens.sum();
+    }
+
+    /**
+     * How many {@link OpenKind#DATA_FEDERATION data federation} opens this node refused because admission was closed.
+     */
+    public long refusedDataFederationOpens() {
+        return refusedDataFederationOpens.sum();
     }
 
     /**
@@ -404,8 +548,9 @@ public final class ExchangeService extends AbstractLifecycleComponent {
      * Opens a remote sink handler on the remote node for the given session ID.
      *
      * @param kind what the exchange is opened for, which is what a remote node that is shutting down goes by, see
-     *             {@link #closeAdmission()}. It refuses a {@link OpenKind#SHARD_BOUND} open: the listener then fails with a
-     *             {@link NodeClosedException} from the remote node. Nodes that predate the kinds admit every open.
+     *             {@link #closeAdmission()}. It refuses a shard-bound or data federation open: the listener then fails with a
+     *             {@link NodeClosedException} from the remote node. A kind is not sent to a node that predates it, which admits
+     *             the open.
      */
     public static void openExchange(
         TransportService transportService,
@@ -452,30 +597,147 @@ public final class ExchangeService extends AbstractLifecycleComponent {
      * It is called by async/stop API and should be called on the node that coordinates the async request.
      * It will close all sources and return the results - unlike cancel, this does not discard the results.
      *
-     * @param listener receives {@code true} when an active exchange source was found and closed by this call,
-     *                 {@code false} when no session was registered (typically because the query already finished).
-     *                 Callers use this to distinguish "STOP actually interrupted execution" from "STOP was a no-op
-     *                 because the query had already completed".
+     * @param onInterrupt runs on the calling thread, before the finish, when the session's exchange still takes input: what
+     *                    the finish lets complete then observes its effect. Must be cheap and not throw.
+     * @param listener receives whether {@code onInterrupt} ran, i.e. whether the session was interrupted: {@code false} when
+     *                 no session was registered or its exchange took no more input (typically because the query was
+     *                 already completing).
      */
-    public void finishSessionEarly(String sessionId, ActionListener<Boolean> listener) {
+    public void finishSessionEarly(String sessionId, Runnable onInterrupt, ActionListener<Boolean> listener) {
         ExchangeSourceHandler exchangeSource = removeExchangeSourceHandler(sessionId);
         if (exchangeSource != null) {
-            exchangeSource.finishEarly(false, listener.map(v -> Boolean.TRUE));
+            boolean interrupted = interrupt(exchangeSource.noMoreInputs(), onInterrupt);
+            exchangeSource.finishEarly(false, listener.map(v -> interrupted));
             return;
         }
         LocalExchange localExchange = removeLocalExchange(sessionId);
         if (localExchange != null) {
+            boolean interrupted = interrupt(localExchange.noMoreInputs(), onInterrupt);
             localExchange.finish(false);
-            listener.onResponse(Boolean.TRUE);
+            listener.onResponse(interrupted);
             return;
         }
         listener.onResponse(Boolean.FALSE);
     }
 
+    /** Pages already queued are still delivered after an early finish, so an exchange that takes no more input is not cut. */
+    private static boolean interrupt(boolean noMoreInputs, Runnable onInterrupt) {
+        if (noMoreInputs) {
+            return false;
+        }
+        onInterrupt.run();
+        return true;
+    }
+
+    /**
+     * Asks the nodes that feed the exchange source of {@code sessionId} to stop what feeds their sinks, and leaves the exchange
+     * open, so that the drivers which can stop on their own still deliver what they finish with, see {@link RemoteSink#stopInputs}.
+     *
+     * @param listener told whether any driver was stopped. If none was, the caller should {@link #finishSessionEarly}.
+     */
+    public void stopSessionInputs(String sessionId, ActionListener<Boolean> listener) {
+        ExchangeSourceHandler exchangeSource = exchangeSources.get(sessionId);
+        if (exchangeSource == null) {
+            listener.onResponse(false);
+            return;
+        }
+        exchangeSource.stopInputs(listener);
+    }
+
+    /**
+     * Registers the stop hooks of the drivers that fill the sink of {@code exchangeId} on this node, which run when the source of
+     * the exchange asks the sink to stop its inputs. If it already has, they run right away.
+     *
+     * @return removes the hooks, once their drivers are done
+     */
+    public Releasable addSinkStopHooks(String exchangeId, List<BooleanSupplier> hooks) {
+        sinkStopHooks.compute(exchangeId, (id, registered) -> {
+            List<BooleanSupplier> all = registered == null ? new ArrayList<>() : new ArrayList<>(registered);
+            all.addAll(hooks);
+            return all;
+        });
+        if (stoppedSinks.containsKey(exchangeId) && runStopHooks(hooks)) {
+            stoppedSinks.computeIfPresent(exchangeId, (id, stopped) -> true);
+        }
+        return () -> sinkStopHooks.computeIfPresent(exchangeId, (id, registered) -> {
+            List<BooleanSupplier> remaining = new ArrayList<>(registered);
+            remaining.removeAll(hooks);
+            return remaining.isEmpty() ? null : remaining;
+        });
+    }
+
+    /**
+     * Runs the stop hooks of the sink of {@code exchangeId}, and returns whether any of them stopped a driver, now or when the
+     * sink was asked before: such a driver is winding down, and its sink has to stay open for what it finishes with.
+     */
+    boolean stopSinkInputs(String exchangeId) {
+        if (sinks.containsKey(exchangeId) == false) {
+            return false;
+        }
+        // Recorded first, for the drivers that are not created yet
+        stoppedSinks.putIfAbsent(exchangeId, false);
+        List<BooleanSupplier> hooks = sinkStopHooks.get(exchangeId);
+        boolean stoppedNow = hooks != null && runStopHooks(hooks);
+        if (stoppedNow) {
+            stoppedSinks.computeIfPresent(exchangeId, (id, stopped) -> true);
+        }
+        // What the hooks said counts on its own: the driver that was stopped can finish its sink before the record is read back
+        boolean stopped = stoppedNow || stoppedSinks.getOrDefault(exchangeId, false);
+        if (sinks.containsKey(exchangeId) == false) {
+            // The sink finished in between, and its exchange was removed before this recorded the stop
+            stoppedSinks.remove(exchangeId);
+        }
+        return stopped;
+    }
+
+    private static boolean runStopHooks(List<BooleanSupplier> hooks) {
+        boolean stopped = false;
+        for (BooleanSupplier hook : hooks) {
+            stopped |= hook.getAsBoolean();
+        }
+        return stopped;
+    }
+
+    static final class StopSinkInputsRequest extends AbstractTransportRequest {
+        private final String exchangeId;
+
+        StopSinkInputsRequest(String exchangeId) {
+            this.exchangeId = exchangeId;
+        }
+
+        StopSinkInputsRequest(StreamInput in) throws IOException {
+            super(in);
+            this.exchangeId = in.readString();
+        }
+
+        @Override
+        public void writeTo(StreamOutput out) throws IOException {
+            super.writeTo(out);
+            out.writeString(exchangeId);
+        }
+    }
+
+    static final class StopSinkInputsResponse extends ActionResponse {
+        private final boolean stopped;
+
+        StopSinkInputsResponse(boolean stopped) {
+            this.stopped = stopped;
+        }
+
+        StopSinkInputsResponse(StreamInput in) throws IOException {
+            this.stopped = in.readBoolean();
+        }
+
+        @Override
+        public void writeTo(StreamOutput out) throws IOException {
+            out.writeBoolean(stopped);
+        }
+    }
+
     static final class OpenExchangeRequest extends AbstractTransportRequest {
         private final String sessionId;
         private final int exchangeBuffer;
-        /** See {@link #openExchange}. Optional on the wire, and never sent to a node that predates it. */
+        /** See {@link #openExchange}. Optional on the wire, and never sent to a node that predates its constant. */
         @Nullable
         private final OpenKind kind;
 
@@ -498,7 +760,7 @@ public final class ExchangeService extends AbstractLifecycleComponent {
             out.writeString(sessionId);
             out.writeVInt(exchangeBuffer);
             if (out.getTransportVersion().supports(ESQL_OPEN_EXCHANGE_KIND)) {
-                out.writeOptionalEnum(kind);
+                out.writeOptionalEnum(kind != null && out.getTransportVersion().supports(kind.since) ? kind : null);
             }
         }
 
@@ -528,8 +790,80 @@ public final class ExchangeService extends AbstractLifecycleComponent {
             if (admitOpen(request.sessionId(), request.exchangeBuffer(), request.kind()) == false) {
                 throw new NodeClosedException(transportService.getLocalNode());
             }
+            if (request.kind() != null) {
+                watchUnclaimedOpen(request.sessionId(), channel);
+            }
             channel.sendResponse(ActionResponse.Empty.INSTANCE);
         }
+    }
+
+    /**
+     * Has the exchange just admitted through an open with a kind removed if the channel the open came over closes before the
+     * exchange is {@link #unclaimedOpens claimed}. The opener sends every request for an exchange over the connection it opened it
+     * on, and a connection closes all its channels when one of them closes. So it cannot use the exchange any more, whether or not
+     * the reply to its open reached it: it moves the work to another node or gives it up, and the sink left here would
+     * stay, and hold a {@link #closeAdmission() drain} if it was recorded, until the reaper removes it.
+     * <p>
+     * Not for an open without a kind, which is never recorded. An open that a node sends to itself comes over no channel that
+     * could close.
+     */
+    private void watchUnclaimedOpen(String exchangeId, TransportChannel channel) {
+        while (channel instanceof TaskTransportChannel taskChannel) {
+            channel = taskChannel.getChannel();
+        }
+        if (channel instanceof TcpTransportChannel tcpTransportChannel) {
+            final TcpChannel opener = tcpTransportChannel.getChannel();
+            unclaimedOpens.put(exchangeId, opener);
+            if (watchedChannels.add(opener)) {
+                // runs at once if the channel is closed already
+                opener.addCloseListener(ActionListener.running(() -> removeUnclaimedOpens(opener)));
+            }
+        }
+    }
+
+    private void removeUnclaimedOpens(TcpChannel opener) {
+        // Before the exchanges are looked up: an open that still finds the channel watched has recorded its exchange by then.
+        watchedChannels.remove(opener);
+        if (unclaimedOpens.containsValue(opener) == false) {
+            return;
+        }
+        // Not on the transport thread: finishing a sink runs its listeners, and can complete the drain.
+        executor.execute(new AbstractRunnable() {
+            @Override
+            public void onFailure(Exception e) {
+                // the reaper removes what is left
+                logger.warn("failed to remove the unclaimed exchanges of a closed connection", e);
+            }
+
+            @Override
+            public void onRejection(Exception e) {
+                if (e instanceof EsRejectedExecutionException esre && esre.isExecutorShutdown()) {
+                    logger.debug("this node is stopping: unclaimed exchanges of a closed connection are not removed");
+                } else {
+                    onFailure(e);
+                }
+            }
+
+            @Override
+            public boolean isForceExecution() {
+                // a full queue must not leave the exchanges, and a drain that waits for them, to the reaper
+                return true;
+            }
+
+            @Override
+            protected void doRun() {
+                unclaimedOpens.forEach((exchangeId, channel) -> {
+                    if (channel == opener) {
+                        // does nothing if a claim came first: the task that claimed the exchange is cancelled with its channel
+                        finishSinkHandler(
+                            exchangeId,
+                            new TransportException("the connection that opened exchange [" + exchangeId + "] closed before it was used"),
+                            opener
+                        );
+                    }
+                });
+            }
+        });
     }
 
     private class ExchangeTransportAction implements TransportRequestHandler<ExchangeRequest> {
@@ -548,7 +882,7 @@ public final class ExchangeService extends AbstractLifecycleComponent {
                     new ChannelActionListener<ExchangeResponse>(channel).onFailure(e);
                 }
             };
-            final ExchangeSinkHandler sinkHandler = sinks.get(exchangeId);
+            final ExchangeSinkHandler sinkHandler = claimSinkHandler(exchangeId);
             if (sinkHandler == null) {
                 // A cancelled fetch may have removed the sink before this close. The coordinator has stopped reading, so the close is
                 // recorded as it is for a sink that is still there, and a late compute request completes empty. Only for an exchange
@@ -576,15 +910,16 @@ public final class ExchangeService extends AbstractLifecycleComponent {
                 // window must still see the marker rather than a sink that was never opened.
                 if (request.sourcesFinished()) {
                     rememberSourcesFinished(request.exchangeId());
+                    // RemoteSink.close returns on this reply, so the sink must be gone by then. The buffer can be finished before
+                    // the handler completes, e.g. by a sink that has yet to notify it, so reply from the handler's completion.
+                    // Null failure: the handler is already complete.
+                    listener = ActionListener.runBefore(listener, () -> finishSinkHandler(exchangeId, null))
+                        .delegateFailure((l, response) -> {
+                            response.incRef();
+                            sinkHandler.addCompletionListener(ActionListener.running(() -> ActionListener.respondAndRelease(l, response)));
+                        });
                 }
                 sinkHandler.fetchPageAsync(request.sourcesFinished(), listener);
-                if (request.sourcesFinished()) {
-                    ExchangeSinkHandler current = sinks.get(exchangeId);
-                    // Null failure: the buffer is already finished, and onFailure would notify listeners again.
-                    if (current != null && current.isFinished()) {
-                        finishSinkHandler(exchangeId, null);
-                    }
-                }
             }
         }
     }
@@ -663,7 +998,8 @@ public final class ExchangeService extends AbstractLifecycleComponent {
      * cancelled before the compute request was sent. No {@link RemoteSink} exists for the exchange at that point, so this sends the
      * {@code sourcesFinished} request that {@link RemoteSink#close} would. That request carries no parent task
      * ({@link ExchangeRequest#getParentTask()}), so it reaches the remote node even though the query's task is cancelled. Best effort:
-     * if the request fails, the remote node's inactive-sink reaper removes the sink.
+     * if the request fails, the sink stays until the remote node sees the connection closed, for an exchange opened with a kind, see
+     * {@link #watchUnclaimedOpen}, or until its inactive-sink reaper removes it.
      */
     public void finishUnusedRemoteSink(TransportService transportService, Transport.Connection connection, String exchangeId) {
         transportService.sendRequest(
@@ -813,6 +1149,22 @@ public final class ExchangeService extends AbstractLifecycleComponent {
                         return Releasables.assertOnce(() -> blockFactory.breaker().addWithoutBreaking(-uncovered));
                     }
                 }
+            );
+        }
+
+        @Override
+        public void stopInputs(ActionListener<Boolean> listener) {
+            transportService.sendChildRequest(
+                connection,
+                STOP_SINK_INPUTS_ACTION_NAME,
+                new StopSinkInputsRequest(exchangeId),
+                parentTask,
+                TransportRequestOptions.EMPTY,
+                new ActionListenerResponseHandler<>(
+                    listener.map(response -> response.stopped),
+                    StopSinkInputsResponse::new,
+                    responseExecutor
+                )
             );
         }
 

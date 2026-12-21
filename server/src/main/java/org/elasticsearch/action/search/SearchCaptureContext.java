@@ -13,7 +13,10 @@ import org.apache.lucene.search.TotalHits;
 import org.elasticsearch.common.io.stream.NamedWriteableRegistry;
 import org.elasticsearch.common.logging.activity.QueryCaptureContext;
 import org.elasticsearch.core.Nullable;
+import org.elasticsearch.index.store.DirectoryMetrics;
+import org.elasticsearch.search.builder.SearchSourceBuilder;
 import org.elasticsearch.search.scheduling.SearchLoadMetrics;
+import org.elasticsearch.search.scheduling.SearchMemoryMetrics;
 import org.elasticsearch.tasks.Task;
 import org.elasticsearch.xcontent.ToXContent;
 
@@ -25,33 +28,31 @@ import java.util.stream.Collectors;
 public class SearchCaptureContext extends QueryCaptureContext {
     public static final String TYPE = "dsl";
     private final SearchRequest request;
+    private final @Nullable SearchSourceBuilder rewrittenSource;
     private final @Nullable SearchResponse response;
     private final NamedWriteableRegistry namedWriteableRegistry;
+    // What the shards reported before the search failed, as it has no response
+    private final DirectoryMetrics failedDirectoryMetrics;
     // Cached index names
     private String[] indexNames = null;
 
-    private SearchCaptureContext(
+    SearchCaptureContext(
         Task task,
         NamedWriteableRegistry namedWriteableRegistry,
         SearchRequest request,
+        @Nullable SearchSourceBuilder rewrittenSource,
         @Nullable SearchResponse response,
         long tookInNanos,
         Exception error
     ) {
         super(task, TYPE, tookInNanos, error);
         this.request = request;
+        this.rewrittenSource = rewrittenSource;
         this.response = response;
         this.namedWriteableRegistry = namedWriteableRegistry;
-    }
-
-    SearchCaptureContext(
-        Task task,
-        NamedWriteableRegistry namedWriteableRegistry,
-        SearchRequest request,
-        long tookInNanos,
-        SearchResponse response
-    ) {
-        this(task, namedWriteableRegistry, request, response, tookInNanos, null);
+        this.failedDirectoryMetrics = response == null && task instanceof SearchTask searchTask
+            ? searchTask.directoryMetricsSoFar()
+            : DirectoryMetrics.EMPTY;
     }
 
     SearchCaptureContext(
@@ -61,13 +62,48 @@ public class SearchCaptureContext extends QueryCaptureContext {
         long tookInNanos,
         Exception error
     ) {
-        this(task, namedWriteableRegistry, request, null, tookInNanos, error);
+        this(task, namedWriteableRegistry, request, null, null, tookInNanos, error);
     }
 
-    /** The query rendered with {@code params}, which select how float vectors are written. */
+    /**
+     * The source of the request as the user sent it.
+     * Unlike {@link #getRewrittenSource()} which may have been modified by the rewrite.
+     */
+    @Nullable
+    public SearchSourceBuilder getRequestSource() {
+        return request.source();
+    }
+
+    /**
+     * The request as it was received, before it was rewritten.
+     */
+    public SearchRequest getRequest() {
+        return request;
+    }
+
+    /**
+     * The response, or {@code null} if the search failed. It is ref-counted and may be released once the sinks have handled
+     * the context, so whatever a sink needs of it is copied while handling it.
+     */
+    @Nullable
+    public SearchResponse getResponse() {
+        return response;
+    }
+
+    /**
+     * The source after coordinator rewrite, including inference results held by semantic query builders and vectors computed
+     * from query vector builders. If rewriting changed nothing it is the same object as {@link #getRequestSource()}.
+     * Consumers must treat the source as read-only.
+     */
+    @Nullable
+    public SearchSourceBuilder getRewrittenSource() {
+        return rewrittenSource;
+    }
+
+    /** The user's query (see {@link #getRequestSource()}) rendered with {@code params}, which select how float vectors are written. */
     @Override
     public String getQuery(ToXContent.Params params) {
-        var source = request.source();
+        var source = getRequestSource();
         if (source == null) {
             return "{}";
         } else {
@@ -108,6 +144,11 @@ public class SearchCaptureContext extends QueryCaptureContext {
     }
 
     @Override
+    public boolean isCancelled() {
+        return getTask() instanceof SearchTask searchTask ? searchTask.isCancelledByCaller() : super.isCancelled();
+    }
+
+    @Override
     public String[] getIndices() {
         return getIndexNames();
     }
@@ -121,10 +162,19 @@ public class SearchCaptureContext extends QueryCaptureContext {
      */
     @Nullable
     SearchLoadMetrics getSearchLoad() {
-        if (response == null) {
-            return null;
-        }
-        return response.getDirectoryMetrics().metrics(SearchLoadMetrics.NAME) instanceof SearchLoadMetrics metrics ? metrics : null;
+        return directoryMetrics().metrics(SearchLoadMetrics.NAME) instanceof SearchLoadMetrics metrics ? metrics : null;
+    }
+
+    /**
+     * The peak memory of the search, or {@code null} if it reported none.
+     */
+    @Nullable
+    SearchMemoryMetrics getSearchMemory() {
+        return directoryMetrics().metrics(SearchMemoryMetrics.NAME) instanceof SearchMemoryMetrics metrics ? metrics : null;
+    }
+
+    private DirectoryMetrics directoryMetrics() {
+        return response == null ? failedDirectoryMetrics : response.getDirectoryMetrics();
     }
 
     @Override

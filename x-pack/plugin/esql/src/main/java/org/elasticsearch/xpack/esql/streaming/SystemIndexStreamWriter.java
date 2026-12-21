@@ -17,6 +17,7 @@ import org.elasticsearch.action.bulk.BulkResponse;
 import org.elasticsearch.action.bulk.EscfBulkService;
 import org.elasticsearch.action.bulk.EscfBulkWriter;
 import org.elasticsearch.action.index.IndexRequest;
+import org.elasticsearch.action.support.SubscribableListener;
 import org.elasticsearch.client.internal.Client;
 import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.bytes.BytesReference;
@@ -87,10 +88,12 @@ public class SystemIndexStreamWriter {
     private final Consumer<Exception> onFailure;
     private final AtomicBoolean failureReported = new AtomicBoolean();
     private final List<Runnable> waiting = new ArrayList<>();
+    private final SubscribableListener<Void> finished = new SubscribableListener<>();
 
     private volatile StreamMetadata started;
     private boolean terminated;
     private int storedPages;
+    private long finishedRows;
 
     /**
      * @param client the client that sends the bulks. It must be scoped to the project that owns the stream and set the ESQL origin.
@@ -145,31 +148,59 @@ public class SystemIndexStreamWriter {
      * Stores a page of the stream. This does not take over the ownership of the page: the page is serialized into the writer's
      * internal representation right away, or copied if needed. The caller still owns the page and may release it as soon as this
      * method returns.
+     * <p>
+     * A page appended after the stream was marked complete, failed or canceled is dropped. The stored page and row counts
+     * only cover the pages appended before that. An empty page is ignored.
      *
      * @param offset the number of rows in the stream before this page
      */
     public void appendPage(long offset, Page page) {
         synchronized (this) {
-            if (started == null || terminated) {
+            if (started == null || terminated || page.getPositionCount() == 0) {
                 return;
             }
             producer.add(new PageRow(started.streamId(), storedPages++, offset, page, version), false);
+            finishedRows = offset + page.getPositionCount();
+        }
+    }
+
+    /**
+     * Counts the rows of a page that the client received and that is not stored. The stored row total must include them,
+     * or in order to return correct status. Ignored after the final status.
+     *
+     * @param offset the number of rows in the stream before this page
+     */
+    public void skipPage(long offset, int positions) {
+        synchronized (this) {
+            if (started == null || terminated || positions == 0) {
+                return;
+            }
+            finishedRows = offset + positions;
         }
     }
 
     /** Ends the stream after all its pages were produced. */
-    public void markComplete(boolean partial, long tookMillis, long rows) {
-        terminate(() -> started.complete(partial, tookMillis, storedPages, rows));
+    public void markComplete(boolean partial, long tookMillis) {
+        terminate(() -> started.complete(partial, tookMillis, storedPages, finishedRows));
     }
 
     /** Ends the stream because the query failed. */
-    public void markFailed(boolean partial, long tookMillis, Exception e) {
-        terminate(() -> started.failed(partial, tookMillis, e));
+    public void markFailed(long tookMillis, Exception e) {
+        terminate(() -> started.failed(tookMillis, storedPages, finishedRows, e));
     }
 
     /** Ends the stream because the query was canceled. */
-    public void markCanceled() {
-        terminate(() -> started.canceled());
+    public void markCanceled(long tookMillis) {
+        terminate(() -> started.canceled(tookMillis, storedPages, finishedRows));
+    }
+
+    /**
+     * Completes the listener once this writer writes nothing more: when the bulk with the final status is acknowledged, so every copy,
+     * primary and replica, has it, or with the failure when the writer fails, once the bulks it sent before have settled. A writer that
+     * is never terminated and does not fail never completes it.
+     */
+    public void onFinished(ActionListener<Void> listener) {
+        finished.addListener(listener);
     }
 
     public void onCapacity(Runnable runnable) {
@@ -190,8 +221,22 @@ public class SystemIndexStreamWriter {
     private void reportFailure() {
         Exception failure = writer.failure();
         if (failure != null && failureReported.compareAndSet(false, true)) {
+            finishAfterFailure();
             onFailure.accept(failure);
         }
+    }
+
+    private void finishAfterFailure() {
+        // A failed writer writes nothing more, but a bulk it sent before may still be in flight: finished completes once the bulk
+        // writer is done. A terminated writer has asked for that already.
+        synchronized (this) {
+            if (terminated) {
+                return;
+            }
+            terminated = true;
+            producer.close();
+        }
+        writer.finish(finished);
     }
 
     private void runWaiting(boolean force) {
@@ -217,7 +262,10 @@ public class SystemIndexStreamWriter {
             producer.add(new MetadataRow(finalStatus.get()), true);
             producer.close();
         }
-        writer.finish(ActionListener.runAfter(ActionListener.wrap(ignored -> {}, e -> reportFailure()), () -> runWaiting(true)));
+        writer.finish(ActionListener.runAfter(ActionListener.wrap(ignored -> finished.onResponse(null), e -> {
+            reportFailure();
+            finished.onFailure(e);
+        }), () -> runWaiting(true)));
     }
 
     private Exception failure(BulkResponse response) {
@@ -245,7 +293,8 @@ public class SystemIndexStreamWriter {
         }
 
         @Override
-        public void append(EscfBatchBuilder builder) {
+        public void append(EscfBulkWriter.Batch batch) {
+            EscfBatchBuilder builder = batch.byRow();
             String streamId = metadata.streamId();
             EscfRowBuffer row = builder.beginRow();
             stringField(row, STREAM_ID_FIELD, streamId);
@@ -267,12 +316,8 @@ public class SystemIndexStreamWriter {
             if (completion != null) {
                 row.booleanField(STREAM_PARTIAL, completion.partial());
                 row.longField(STREAM_TOOK, completion.tookMillis());
-                if (completion.pages() != null) {
-                    row.longField(STREAM_TOTAL_PAGES, completion.pages());
-                }
-                if (completion.rows() != null) {
-                    row.longField(STREAM_TOTAL_ROWS, completion.rows());
-                }
+                row.longField(STREAM_TOTAL_PAGES, completion.pages());
+                row.longField(STREAM_TOTAL_ROWS, completion.rows());
                 StreamMetadata.StreamFailure failure = completion.failure();
                 if (failure != null) {
                     jsonField(
@@ -333,7 +378,8 @@ public class SystemIndexStreamWriter {
         }
 
         @Override
-        public void append(EscfBatchBuilder builder) {
+        public void append(EscfBulkWriter.Batch batch) {
+            EscfBatchBuilder builder = batch.byRow();
             byte[] streamIdBytes = streamId.getBytes(StandardCharsets.UTF_8);
             EscfRowBuffer row = builder.beginRow();
             row.stringField(STREAM_ID_FIELD, streamIdBytes, 0, streamIdBytes.length);

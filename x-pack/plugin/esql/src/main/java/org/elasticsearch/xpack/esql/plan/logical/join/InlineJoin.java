@@ -15,6 +15,7 @@ import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.xpack.esql.core.expression.Alias;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.AttributeMap;
+import org.elasticsearch.xpack.esql.core.expression.AttributeSet;
 import org.elasticsearch.xpack.esql.core.expression.Literal;
 import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
 import org.elasticsearch.xpack.esql.core.tree.NodeInfo;
@@ -139,6 +140,11 @@ public class InlineJoin extends Join implements SubPlanJoin, SortPreserving {
         return false;
     }
 
+    @Override
+    public boolean sendsResultToDataNodes() {
+        return true;
+    }
+
     /**
      * Replaces the {@link StubRelation} of the right-hand side with this join's left-hand side. In case the plan was optimized further
      * and the StubRelation was replaced with a LocalRelation, or the right-hand side became a LocalRelation altogether, there is no
@@ -236,11 +242,13 @@ public class InlineJoin extends Join implements SubPlanJoin, SortPreserving {
         JoinType joinType = config().type();
         List<NamedExpression> output;
         if (LEFT.equals(joinType)) {
+            AttributeSet leftKeys = AttributeSet.of(config().leftFields());
+            AttributeSet rightKeys = AttributeSet.of(config().rightFields());
             List<? extends NamedExpression> leftOutputWithoutKeys = left.stream()
-                .filter(ne -> config().leftFields().contains(ne.toAttribute()) == false)
+                .filter(ne -> leftKeys.contains(ne.toAttribute()) == false)
                 .toList();
             List<NamedExpression> rightWithAppendedLeftKeys = new ArrayList<>(right);
-            rightWithAppendedLeftKeys.removeIf(ne -> config().rightFields().contains(ne.toAttribute()));
+            rightWithAppendedLeftKeys.removeIf(ne -> rightKeys.contains(ne.toAttribute()));
             AttributeMap<NamedExpression> leftAttrMap = AttributeMap.mapAll(left, NamedExpression::toAttribute);
             config().leftFields().forEach(lk -> rightWithAppendedLeftKeys.add(leftAttrMap.getOrDefault(lk, lk)));
 

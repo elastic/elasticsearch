@@ -10,17 +10,27 @@ package org.elasticsearch.xpack.esql.session;
 import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.transport.RemoteClusterAware;
+import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.EsField;
 import org.elasticsearch.xpack.esql.index.EsIndex;
 import org.elasticsearch.xpack.esql.index.IndexProperties;
 import org.elasticsearch.xpack.esql.index.IndexResolution;
+import org.elasticsearch.xpack.esql.plan.logical.Keep;
+import org.elasticsearch.xpack.esql.plan.logical.Limit;
+import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
+import org.elasticsearch.xpack.esql.plan.logical.OrderBy;
+import org.elasticsearch.xpack.esql.plan.logical.local.EmptyLocalSupplier;
+import org.elasticsearch.xpack.esql.plan.logical.local.LocalRelation;
 
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+
+import static org.hamcrest.Matchers.empty;
+import static org.hamcrest.Matchers.instanceOf;
 
 public class ExemplarsRewriterTests extends ESTestCase {
 
@@ -129,6 +139,40 @@ public class ExemplarsRewriterTests extends ESTestCase {
         EsIndex esIndex = exemplarsIndex(Map.of());
 
         assertSame(esIndex, ExemplarsRewriter.timeSeriesIndicesOnly(esIndex));
+    }
+
+    /**
+     * With unlimited results ({@code _query/stream} with {@code store} {@code none}) nothing adds a limit, so a generated SORT would
+     * be unbounded and rejected by the verifier although the user wrote none. The exemplars are not sorted.
+     */
+    public void testUnlimitedResultsWithoutLimitDoesNotSort() {
+        LogicalPlan plan = exemplarsQuery(new ExemplarsSettings(true, null, false), true);
+
+        assertThat(plan, instanceOf(Keep.class));
+        assertThat(plan.collect(OrderBy.class), empty());
+    }
+
+    /** A configured limit bounds the sort, which then becomes a TopN, so unlimited results still sort. */
+    public void testUnlimitedResultsWithLimitSortsMostRecentFirst() {
+        LogicalPlan plan = exemplarsQuery(new ExemplarsSettings(true, 5, false), true);
+
+        assertThat(plan, instanceOf(Limit.class));
+        assertThat(((Limit) plan).child(), instanceOf(OrderBy.class));
+    }
+
+    /** Regular queries are capped by the default limit that the analyzer adds above the sort. */
+    public void testLimitedResultsWithoutLimitSortsMostRecentFirst() {
+        LogicalPlan plan = exemplarsQuery(new ExemplarsSettings(true, null, false), false);
+
+        assertThat(plan, instanceOf(OrderBy.class));
+    }
+
+    private static LogicalPlan exemplarsQuery(ExemplarsSettings settings, boolean unlimitedResults) {
+        LogicalPlan metricsQuery = new LocalRelation(Source.EMPTY, List.of(), EmptyLocalSupplier.EMPTY);
+        IndexResolution exemplars = IndexResolution.valid(
+            exemplarsIndex(Map.of(".ds-exemplars-cpu-2026.10.08-000001", IndexMode.TIME_SERIES))
+        );
+        return ExemplarsRewriter.exemplarsQuery(metricsQuery, List.of(), exemplars, settings, unlimitedResults);
     }
 
     private static IndexResolution resolution(Map<String, List<String>> concreteIndices) {

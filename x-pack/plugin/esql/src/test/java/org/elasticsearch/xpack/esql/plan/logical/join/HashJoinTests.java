@@ -11,12 +11,16 @@ import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
+import org.elasticsearch.xpack.esql.core.expression.Nullability;
+import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.plan.logical.ExecutesOn;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.local.LocalRelation;
 import org.elasticsearch.xpack.esql.plan.logical.local.LocalSupplier;
+import org.elasticsearch.xpack.esql.plan.physical.HashJoinExec;
+import org.elasticsearch.xpack.esql.plan.physical.LocalSourceExec;
 import org.elasticsearch.xpack.esql.session.SubPlans;
 
 import java.util.List;
@@ -51,8 +55,7 @@ public class HashJoinTests extends ESTestCase {
         assertThat(hashJoin.rightFields(), equalTo(List.of(rightKey)));
         assertThat(hashJoin.addedFields(), equalTo(List.of(value)));
         assertThat(hashJoin.unique(), is(true));
-        // INNER equi-join output: the copied build column(s) plus the (probe) join key, as the physical HashJoinExec produces.
-        assertThat(hashJoin.output(), equalTo(List.of(value, leftKey)));
+        assertThat(hashJoin.output(), equalTo(List.of(leftKey, value)));
     }
 
     public void testLeftJoinType() {
@@ -125,7 +128,9 @@ public class HashJoinTests extends ESTestCase {
         FieldAttribute leftKey = getFieldAttribute("k", DataType.LONG);
         FieldAttribute rightKey = getFieldAttribute("k", DataType.LONG);
         HashJoin onCoordinator = hashJoin(leftKey, rightKey, null, HashJoin.Kind.ESQL_INNER_JOIN);
-        assertThat(SubPlans.of(onCoordinator).next().resultSentToDataNodes(), is(false));
+        SubPlans.SubPlan coordinatorSubPlan = SubPlans.of(onCoordinator).next();
+        assertThat(coordinatorSubPlan.resultSentToDataNodes(), is(false));
+        assertThat(coordinatorSubPlan.checkCopiedResultSize(), is(false));
 
         HashJoin onDataNodes = new HashJoin(
             Source.EMPTY,
@@ -137,7 +142,9 @@ public class HashJoinTests extends ESTestCase {
             HashJoin.Kind.ESQL_INNER_JOIN,
             ExecutesOn.ExecuteLocation.ANY
         );
-        assertThat(SubPlans.of(onDataNodes).next().resultSentToDataNodes(), is(true));
+        SubPlans.SubPlan dataNodeSubPlan = SubPlans.of(onDataNodes).next();
+        assertThat(dataNodeSubPlan.resultSentToDataNodes(), is(true));
+        assertThat(dataNodeSubPlan.checkCopiedResultSize(), is(true));
     }
 
     public void testNoSubPlanAfterRightIsMaterialized() {
@@ -182,6 +189,38 @@ public class HashJoinTests extends ESTestCase {
         assertThat(rebuilt.rightFields(), equalTo(hashJoin.rightFields()));
         assertThat(rebuilt.addedFields(), equalTo(hashJoin.addedFields()));
         assertThat(rebuilt.kind(), is(hashJoin.kind()));
+    }
+
+    public void testOutputMatchesKeysByIdAcrossNullabilityChange() {
+        ReferenceAttribute leftKey = new ReferenceAttribute(Source.EMPTY, null, "k", DataType.INTEGER);
+        Attribute leftKeyNullable = leftKey.withNullability(Nullability.TRUE);
+        ReferenceAttribute leftVal = new ReferenceAttribute(Source.EMPTY, null, "lv", DataType.KEYWORD);
+        ReferenceAttribute rightKey = new ReferenceAttribute(Source.EMPTY, null, "k", DataType.INTEGER);
+        ReferenceAttribute rightVal = new ReferenceAttribute(Source.EMPTY, null, "rv", DataType.KEYWORD);
+        List<Attribute> leftOutput = List.of(leftKeyNullable, leftVal);
+        List<Attribute> rightOutput = List.of(rightKey.withNullability(Nullability.TRUE), rightVal);
+
+        HashJoin hashJoin = new HashJoin(
+            Source.EMPTY,
+            localRelation(leftOutput),
+            localRelation(rightOutput),
+            List.of(leftKey),
+            List.of(rightKey),
+            List.of(rightVal),
+            HashJoin.Kind.ESQL_LEFT_OUTER_JOIN
+        );
+        assertThat(hashJoin.output(), equalTo(List.of(leftKeyNullable, leftVal, rightVal)));
+
+        HashJoinExec hashJoinExec = new HashJoinExec(
+            Source.EMPTY,
+            new LocalSourceExec(Source.EMPTY, leftOutput, LocalSupplier.of(new Page(0))),
+            new LocalSourceExec(Source.EMPTY, rightOutput, LocalSupplier.of(new Page(0))),
+            List.of(leftKey),
+            List.of(rightKey),
+            List.of(rightVal),
+            true
+        );
+        assertThat(hashJoinExec.output(), equalTo(hashJoin.output()));
     }
 
     private static HashJoin hashJoin(FieldAttribute leftKey, FieldAttribute rightKey, FieldAttribute addedValue, HashJoin.Kind kind) {

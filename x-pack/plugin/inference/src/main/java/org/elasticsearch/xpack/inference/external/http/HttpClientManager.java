@@ -30,6 +30,7 @@ import org.elasticsearch.xpack.inference.logging.ThrottlerManager;
 import java.io.Closeable;
 import java.io.IOException;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import static org.elasticsearch.core.Strings.format;
 import static org.elasticsearch.xpack.inference.services.elastic.ElasticInferenceServiceSettings.ELASTIC_INFERENCE_SERVICE_SSL_CONFIGURATION_PREFIX;
@@ -91,6 +92,7 @@ public class HttpClientManager implements Closeable {
     private final PoolingAsyncClientConnectionManager connectionManager;
     private IdleConnectionEvictor connectionEvictor;
     private final HttpClient httpClient;
+    private final AtomicBoolean isClosed = new AtomicBoolean(false);
 
     private volatile TimeValue evictionInterval;
     private volatile TimeValue connectionMaxIdle;
@@ -227,6 +229,11 @@ public class HttpClientManager implements Closeable {
     }
 
     public void start() {
+        // Never start, if the client manager was closed
+        if (isClosed.get()) {
+            logger.warn("Ignoring request to start the http client manager because it was already closed");
+            return;
+        }
         httpClient.start();
         connectionEvictor.start();
     }
@@ -241,8 +248,11 @@ public class HttpClientManager implements Closeable {
 
     @Override
     public void close() throws IOException {
-        httpClient.close();
-        connectionEvictor.close();
+        // Make sure closing the client manager is idempotent
+        if (isClosed.compareAndSet(false, true)) {
+            httpClient.close();
+            connectionEvictor.close();
+        }
     }
 
     private void setMaxConnections(int maxConnections) {
@@ -262,6 +272,11 @@ public class HttpClientManager implements Closeable {
     void setEvictionInterval(TimeValue evictionInterval) {
         logger.debug(() -> format("Eviction thread's interval time updated to [%s]", evictionInterval));
         this.evictionInterval = evictionInterval;
+
+        // Do not restart the evictor if the manager was closed, otherwise it would never be stopped again
+        if (isClosed.get()) {
+            return;
+        }
 
         connectionEvictor.close();
         connectionEvictor = createConnectionEvictor();

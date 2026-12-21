@@ -371,6 +371,18 @@ public class IndexingPressure implements IndexingPressureMonitor {
         }
 
         public void increment(int operations, long bytes) {
+            add(operations, bytes, true);
+        }
+
+        /**
+         * Adds bytes to this coordinating operation without counting an operation or a request. The bytes count in the totals, and
+         * {@link #close()} releases them.
+         */
+        public void addBytes(long bytes) {
+            add(0, bytes, false);
+        }
+
+        private void add(int operations, long bytes, boolean countRequest) {
             assert closed.get() == false;
             long combinedBytes = currentCombinedCoordinatingAndPrimaryBytes.addAndGet(bytes);
             long replicaWriteBytes = currentReplicaBytes.get();
@@ -408,7 +420,9 @@ public class IndexingPressure implements IndexingPressureMonitor {
             totalCombinedCoordinatingAndPrimaryBytes.getAndAdd(bytes);
             totalCoordinatingBytes.getAndAdd(bytes);
             totalCoordinatingOps.getAndAdd(operations);
-            totalCoordinatingRequests.getAndIncrement();
+            if (countRequest) {
+                totalCoordinatingRequests.getAndIncrement();
+            }
         }
 
         /**

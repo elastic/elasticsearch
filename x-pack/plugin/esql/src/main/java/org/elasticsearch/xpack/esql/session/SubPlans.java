@@ -7,7 +7,11 @@
 
 package org.elasticsearch.xpack.esql.session;
 
+import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.core.Nullable;
+import org.elasticsearch.core.Releasables;
+import org.elasticsearch.logging.LogManager;
+import org.elasticsearch.logging.Logger;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.AttributeSet;
 import org.elasticsearch.xpack.esql.core.tree.Source;
@@ -16,11 +20,14 @@ import org.elasticsearch.xpack.esql.plan.logical.join.PendingSubPlan;
 import org.elasticsearch.xpack.esql.plan.logical.join.SubPlanHolder;
 import org.elasticsearch.xpack.esql.plan.logical.join.SubPlanJoin;
 import org.elasticsearch.xpack.esql.plan.logical.local.LocalRelation;
+import org.elasticsearch.xpack.esql.plan.logical.local.LocalSupplier;
 
 import java.util.ArrayDeque;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Deque;
 import java.util.HashMap;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -28,6 +35,7 @@ import java.util.SortedMap;
 import java.util.SortedSet;
 import java.util.TreeMap;
 import java.util.TreeSet;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.UnaryOperator;
 
 /**
@@ -41,6 +49,18 @@ import java.util.function.UnaryOperator;
  * The sub-plans then run one at a time: {@link #next()} gives one whose dependencies all have results, and {@link #complete} hands
  * its result to the join that reads its holder. What is kept here is what still has to run, not what already ran.
  * <p>
+ * A subquery that the query uses in several joins is a sub-plan for each of them, each with a holder of its own. Only one of them
+ * runs: {@link #next()} names the others that are the same query by then, see {@link SubPlan#sharedWith}, and the caller hands
+ * each of them a copy of the one result with {@link #shareResult}. They are compared when they can run, not when the plan is split,
+ * because a rewrite may change one of them and not the other, and because two sub-plans are only the same once the sub-plans inside
+ * them have the same results.
+ * <p>
+ * A shared result reaches its join only once the left side of that join has no holder left. What a join becomes depends on its
+ * left side: an {@code IN} subquery decides between a filter and a hash join from what that side reads, and the result of a sub-plan
+ * in it may still change that, for example by removing a join. A sub-plan's own turn comes only after every sub-plan in the left
+ * side of its join has run, so a shared result is never handed over later than the sub-plan would have run, and sooner where that
+ * lets other sub-plans become the same query, as the outer ones of a subquery with a subquery of its own.
+ * <p>
  * Holder ids follow the order in which the sub-plans are found, bottom-up, which is also the order they run in: a sub-plan always
  * has a higher id than the ones it depends on.
  */
@@ -49,14 +69,42 @@ public final class SubPlans {
     /**
      * A sub-plan that can run now.
      *
-     * @param id             the id of the holder its result goes to
-     * @param kind           see {@link SubPlanJoin#subPlanKind}
-     * @param origin         the source of the join that reads the result
-     * @param isSubqueryJoin see {@link SubPlanJoin#isSubqueryJoin}
+     * @param id                    the id of the holder its result goes to
+     * @param kind                  see {@link SubPlanJoin#subPlanKind}
+     * @param origin                the source of the join that reads the result
+     * @param isSubqueryJoin        see {@link SubPlanJoin#isSubqueryJoin}
      * @param resultSentToDataNodes see {@link SubPlanJoin#sendsResultToDataNodes}
-     * @param plan           the plan to run, which has no holders
+     * @param checkCopiedResultSize see {@link SubPlanJoin#checksCopiedResultSize}
+     * @param plan                  the plan to run, which has no holders
+     * @param sharedWith            the ids of the other sub-plans that are the same query as this one, and take its result instead
+     *                              of running, see {@link #shareResult}
      */
-    public record SubPlan(int id, String kind, Source origin, boolean isSubqueryJoin, boolean resultSentToDataNodes, LogicalPlan plan) {}
+    public record SubPlan(
+        int id,
+        String kind,
+        Source origin,
+        boolean isSubqueryJoin,
+        boolean resultSentToDataNodes,
+        boolean checkCopiedResultSize,
+        LogicalPlan plan,
+        List<Integer> sharedWith
+    ) {}
+
+    /**
+     * The result of another sub-plan, kept for a sub-plan until its turn comes.
+     *
+     * @param matched the plan this sub-plan would have run when it was found to be the same query as the one that ran. The result
+     *                is for that plan only, so the sub-plan must still have this very instance when its turn comes. The plan that
+     *                ran is not kept to compare with: its input may be released by then.
+     * @param source  the source of the result
+     * @param context holds a page of this sub-plan's own on the blocks of the result
+     */
+    private record SharedResult(LogicalPlan matched, Source source, SubPlanJoin.ResultContext context) {}
+
+    /**
+     * The {@link SameQuery#key} of the plan a sub-plan would run, which holds as long as that plan is the same instance.
+     */
+    private record Key(LogicalPlan plan, int key) {}
 
     /**
      * A sub-plan that has not run: the right side its join had, in which the stub of an {@code INLINE STATS} is still a stub.
@@ -67,6 +115,7 @@ public final class SubPlans {
         private final Source origin;
         private final boolean isSubqueryJoin;
         private final boolean resultSentToDataNodes;
+        private final boolean checkCopiedResultSize;
         private LogicalPlan rightSide;
 
         Pending(SubPlanJoin join, LogicalPlan rightSide) {
@@ -74,11 +123,20 @@ public final class SubPlans {
             this.origin = join.source();
             this.isSubqueryJoin = join.isSubqueryJoin();
             this.resultSentToDataNodes = join.sendsResultToDataNodes();
+            this.checkCopiedResultSize = join.checksCopiedResultSize();
             this.rightSide = rightSide;
         }
     }
 
+    private static final Logger logger = LogManager.getLogger(SubPlans.class);
+
     private final SortedMap<Integer, Pending> pending = new TreeMap<>();
+    private final Map<Integer, SharedResult> sharedResults = new HashMap<>();
+    /**
+     * The plans of the sub-plans that the last {@link #next()} named in {@link SubPlan#sharedWith}, by id.
+     */
+    private final Map<Integer, LogicalPlan> matched = new HashMap<>();
+    private final Map<Integer, Key> keys = new HashMap<>();
     private final Map<Integer, Set<Integer>> dependencies = new HashMap<>();
     private LogicalPlan mainPlan;
     private int nextPhaseId;
@@ -169,11 +227,100 @@ public final class SubPlans {
      * <p>
      * Only a sub-plan that the main plan still waits for, directly or through another sub-plan, is returned: a rewrite between two
      * sub-plans may have removed the join that would have read a result.
+     * <p>
+     * A sub-plan that has a {@link #shareResult shared result} is not returned. It is completed with that result once the left side
+     * of its join has no holder left, if its plan is still the one that was compared with the plan that ran. If it is not by the
+     * time its turn comes, a rewrite has changed it since, and it runs.
      */
     @Nullable
     public SubPlan next() {
+        while (true) {
+            Map<Integer, SubPlanJoin> readers = new HashMap<>();
+            Map<Integer, LogicalPlan> runnable = runnable(readers);
+            if (runnable.isEmpty()) {
+                return null;
+            }
+            if (handOverSharedResult(runnable, readers)) {
+                continue;
+            }
+            var first = runnable.entrySet().iterator().next();
+            int id = first.getKey();
+            LogicalPlan plan = first.getValue();
+            Pending subPlan = pending.get(id);
+            plan.setOptimized();
+            List<Integer> sharedWith = sharedWith(id, runnable);
+            matched.clear();
+            for (int shared : sharedWith) {
+                matched.put(shared, runnable.get(shared));
+            }
+            return new SubPlan(
+                id,
+                subPlan.kind,
+                subPlan.origin,
+                subPlan.isSubqueryJoin,
+                subPlan.resultSentToDataNodes,
+                subPlan.checkCopiedResultSize,
+                plan,
+                sharedWith
+            );
+        }
+    }
+
+    /**
+     * Completes the first sub-plan that can run, has a shared result, and whose join can take it now.
+     *
+     * @return whether the plan changed
+     */
+    private boolean handOverSharedResult(Map<Integer, LogicalPlan> runnable, Map<Integer, SubPlanJoin> readers) {
+        if (sharedResults.isEmpty()) {
+            return false;
+        }
+        // The left sides of the joins in one plan are inside each other, so what is known of one is kept for the next
+        Map<LogicalPlan, Boolean> hasHolder = new IdentityHashMap<>();
+        boolean first = true;
+        for (Map.Entry<Integer, LogicalPlan> entry : runnable.entrySet()) {
+            int id = entry.getKey();
+            SharedResult shared = sharedResults.get(id);
+            // The first one's turn has come, and the left side of its join has no holder: those have lower ids
+            if (shared != null && (first || hasHolder(readers.get(id).left(), hasHolder) == false)) {
+                LogicalPlan plan = entry.getValue();
+                AtomicReference<Page> pageHolder = shared.context.pageHolder();
+                if (shared.matched == plan) {
+                    sharedResults.remove(id);
+                    logger.debug("Sub-plan [{}] takes the result of a sub-plan that ran before, which is the same query", id);
+                    complete(id, new LocalRelation(shared.source, plan.output(), LocalSupplier.of(pageHolder.get())), shared.context);
+                    return true;
+                }
+                if (first) {
+                    // A rewrite has changed it since the other one ran, and it runs on its own
+                    sharedResults.remove(id);
+                    Releasables.closeExpectNoException(pageHolder.getAndSet(null));
+                }
+            }
+            first = false;
+        }
+        return false;
+    }
+
+    private static boolean hasHolder(LogicalPlan plan, Map<LogicalPlan, Boolean> known) {
+        Boolean hasHolder = known.get(plan);
+        if (hasHolder == null) {
+            hasHolder = plan instanceof SubPlanHolder;
+            for (int i = 0; hasHolder == false && i < plan.children().size(); i++) {
+                hasHolder = hasHolder(plan.children().get(i), known);
+            }
+            known.put(plan, hasHolder);
+        }
+        return hasHolder;
+    }
+
+    /**
+     * The sub-plans that can run now, by id, each with the plan it would run. Empty when the main plan waits for none.
+     *
+     * @param readers filled with the join that reads each holder the main plan waits for, by holder id
+     */
+    private Map<Integer, LogicalPlan> runnable(Map<Integer, SubPlanJoin> readers) {
         Map<Integer, LogicalPlan> runnable = new TreeMap<>();
-        Map<Integer, SubPlanJoin> readers = new HashMap<>();
         Deque<Integer> toVisit = new ArrayDeque<>();
         collectReaders(mainPlan, readers, toVisit);
         while (toVisit.isEmpty() == false) {
@@ -187,17 +334,74 @@ public final class SubPlans {
                 runnable.put(id, plan);
             }
         }
-        if (runnable.isEmpty()) {
-            if (readers.isEmpty() == false) {
-                throw new IllegalStateException("sub-plans " + readers.keySet() + " wait for each other");
-            }
-            return null;
+        if (runnable.isEmpty() && readers.isEmpty() == false) {
+            throw new IllegalStateException("sub-plans " + readers.keySet() + " wait for each other");
         }
-        var first = runnable.entrySet().iterator().next();
-        Pending subPlan = pending.get(first.getKey());
-        LogicalPlan plan = first.getValue();
-        plan.setOptimized();
-        return new SubPlan(first.getKey(), subPlan.kind, subPlan.origin, subPlan.isSubqueryJoin, subPlan.resultSentToDataNodes, plan);
+        return runnable;
+    }
+
+    /**
+     * The sub-plans that can run now and are the same query as the one with the given id.
+     * <p>
+     * Only a subquery is shared: the sub-plan of an {@code INLINE STATS} is built from the left side of its join. The result is also
+     * built in another way for a join that sends it to the data nodes, and its size is checked for some joins only, so it is shared
+     * only between joins that agree on both. A sub-plan that already has a shared result keeps it.
+     * <p>
+     * Every sub-plan that can run is looked at each time, so the full comparison is kept for those with the same {@link SameQuery#key},
+     * and that key is computed again only for a plan that changed.
+     */
+    private List<Integer> sharedWith(int id, Map<Integer, LogicalPlan> runnable) {
+        Pending subPlan = pending.get(id);
+        LogicalPlan plan = runnable.get(id);
+        if (subPlan.isSubqueryJoin == false || runnable.size() == 1 || SameQuery.runsOnceForAll(plan) == false) {
+            return List.of();
+        }
+        int key = key(id, plan);
+        List<Integer> shared = new ArrayList<>();
+        for (Map.Entry<Integer, LogicalPlan> entry : runnable.entrySet()) {
+            Pending other = pending.get(entry.getKey());
+            if (entry.getKey() != id
+                && sharedResults.containsKey(entry.getKey()) == false
+                && other.isSubqueryJoin
+                && other.resultSentToDataNodes == subPlan.resultSentToDataNodes
+                && other.checkCopiedResultSize == subPlan.checkCopiedResultSize
+                && key(entry.getKey(), entry.getValue()) == key
+                && SameQuery.exceptIds(plan, entry.getValue())) {
+                shared.add(entry.getKey());
+            }
+        }
+        return shared;
+    }
+
+    private int key(int id, LogicalPlan plan) {
+        Key key = keys.get(id);
+        if (key == null || key.plan != plan) {
+            key = new Key(plan, SameQuery.key(plan));
+            keys.put(id, key);
+        }
+        return key.key;
+    }
+
+    /**
+     * Keeps a result for a sub-plan that {@link SubPlan#sharedWith} named, until its turn comes, see {@link #next()}.
+     *
+     * @param id      the sub-plan to give the result to
+     * @param source  the source of the result
+     * @param context the context to complete the sub-plan with, whose page holder holds a page of this sub-plan's own on the blocks
+     *                of the result. That page is released here if the sub-plan runs after all, and otherwise by whoever releases
+     *                the holder when the query ends.
+     */
+    public void shareResult(int id, Source source, SubPlanJoin.ResultContext context) {
+        if (pending.containsKey(id) == false) {
+            throw new IllegalStateException("no sub-plan for holder [" + id + "]");
+        }
+        LogicalPlan plan = matched.remove(id);
+        if (plan == null) {
+            throw new IllegalStateException("sub-plan [" + id + "] was not found to be the same query as the one that ran");
+        }
+        if (sharedResults.putIfAbsent(id, new SharedResult(plan, source, context)) != null) {
+            throw new IllegalStateException("sub-plan [" + id + "] already has a shared result");
+        }
     }
 
     /**
@@ -228,8 +432,8 @@ public final class SubPlans {
         int[] readers = new int[1];
         rewritePieces(plan -> plan.transformUp(LogicalPlan.class, p -> {
             if (p instanceof SubPlanJoin join && join.right() instanceof SubPlanHolder holder && holder.id() == id) {
-                // A join may release the page of the result, or swap it for another, so a second join cannot read it yet.
-                // TODO: count the references to a result, so that several joins can read one holder
+                // A join may release the page of the result, or swap it for another, so a second join cannot read the same one.
+                // Joins that share a result each have a holder, and get a page of their own, see #shareResult.
                 if (readers[0]++ > 0) {
                     throw new IllegalStateException("more than one join reads the result of sub-plan [" + id + "]");
                 }

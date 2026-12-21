@@ -21,7 +21,6 @@ import org.elasticsearch.test.transport.MockTransportService;
 import org.elasticsearch.transport.TransportRequest;
 import org.elasticsearch.transport.TransportService;
 import org.elasticsearch.xpack.esql.fetch.FetchService;
-import org.elasticsearch.xpack.esql.plugin.EsqlFlags;
 import org.elasticsearch.xpack.esql.plugin.QueryPragmas;
 import org.junit.After;
 import org.junit.Before;
@@ -82,7 +81,6 @@ public class EsqlFetchRoundTripsIT extends AbstractEsqlIntegTestCase {
 
     @Before
     public void createIndicesAndCountRequests() {
-        assumeTrue("the fetch phase needs its feature flag", EsqlFlags.FETCH_PHASE_FEATURE_FLAG.isEnabled());
         assumeTrue("the fetch_phase pragma needs a snapshot build", canUseQueryPragmas());
         List<String> nodes = new ArrayList<>();
         for (DiscoveryNode node : internalCluster().clusterService().state().nodes().getDataNodes().values()) {

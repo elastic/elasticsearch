@@ -24,6 +24,7 @@ import java.util.List;
  * <li>{@link #REFUSAL_STARTED}, {@link #BATCH_HELD}, {@link #REPORTING_FAILING}, WARN, each once per change, and their INFO ends
  * {@link #REFUSAL_CLEARED}, {@link #BATCH_HELD_CLEARED}, {@link #REPORTING_RECOVERED};</li>
  * <li>{@link #CYCLE_ERROR}, WARN, and {@link #SCHEDULE_FAILED}, {@link #IDENTITY_INCOMPLETE}, {@link #INACTIVE}, ERROR;</li>
+ * <li>{@link #SINK_SELECTED}, INFO, once at startup; {@link #NO_SINK}, WARN;</li>
  * <li>{@link #SUMMARY}, INFO, once an hour: its absence is the sign of a node that does not report.</li>
  * </ul>
  */
@@ -43,6 +44,8 @@ final class UsageReportingLogs {
     static final String SCHEDULE_FAILED = "schedule-failed";
     static final String IDENTITY_INCOMPLETE = "identity-incomplete";
     static final String INACTIVE = "inactive";
+    static final String SINK_SELECTED = "sink-selected";
+    static final String NO_SINK = "no-sink";
     static final String SUMMARY = "summary";
 
     /** A value is cut here: the text of an exception or of an answer is not bounded. */
@@ -107,14 +110,18 @@ final class UsageReportingLogs {
 
     static final String NO_WINDOW = "n/a";
 
-    /** The window the records cover: from the earliest start to the latest end, or {@link #NO_WINDOW} for no record. */
+    /**
+     * The window the records cover: from the earliest start to the latest end, or {@link #NO_WINDOW} for no record. The timestamp of a
+     * record is the end of its window, so the start is one report period before it (the real window of a short or late drain differs,
+     * see {@code period_start} in the metadata of the record).
+     */
     static String windowOf(List<UsageRecord> records) {
         Instant start = null;
         Instant end = null;
         for (UsageRecord record : records) {
-            Instant recordEnd = record.usageTimestamp().plusSeconds(record.periodSeconds());
-            start = start == null || record.usageTimestamp().isBefore(start) ? record.usageTimestamp() : start;
-            end = end == null || recordEnd.isAfter(end) ? recordEnd : end;
+            Instant recordStart = record.usageTimestamp().minusSeconds(record.periodSeconds());
+            start = start == null || recordStart.isBefore(start) ? recordStart : start;
+            end = end == null || record.usageTimestamp().isAfter(end) ? record.usageTimestamp() : end;
         }
         return start == null ? NO_WINDOW : window(start, end);
     }

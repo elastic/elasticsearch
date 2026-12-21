@@ -102,7 +102,7 @@ public final class ForkApproximation implements ApproximationDriver {
     }
 
     private static UnaryOperator<LogicalPlan> andThenSubstitute(UnaryOperator<LogicalPlan> first, double sampleProbability, int branch) {
-        return plan -> ApproximationPlan.substituteSampleProbabilityInForkBranch(first.apply(plan), sampleProbability, branch);
+        return plan -> SampleProbability.substituteInForkBranch(first.apply(plan), sampleProbability, branch);
     }
 
     /**

@@ -21,6 +21,7 @@ import org.elasticsearch.cluster.ClusterStateListener;
 import org.elasticsearch.cluster.node.DiscoveryNode;
 import org.elasticsearch.cluster.node.DiscoveryNodes;
 import org.elasticsearch.cluster.service.ClusterService;
+import org.elasticsearch.common.component.LifecycleListener;
 import org.elasticsearch.common.util.concurrent.EsRejectedExecutionException;
 import org.elasticsearch.common.util.concurrent.ThreadContext;
 import org.elasticsearch.core.Nullable;
@@ -28,6 +29,7 @@ import org.elasticsearch.core.Strings;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
+import org.elasticsearch.node.NodeClosedException;
 import org.elasticsearch.tasks.CancellableTask;
 import org.elasticsearch.tasks.TaskCancelledException;
 import org.elasticsearch.threadpool.Scheduler;
@@ -57,7 +59,8 @@ import java.util.function.BooleanSupplier;
  * it is visible. A node older than the action ({@link #AWAIT_ACTION_SINCE}) is neither asked nor held back.
  *
  * <p>When every worker there is has just joined, which is only possible on a coordinator that is not itself a worker, the
- * query waits here for one of them ({@link #awaitEligibleWorker}), bounded by {@code esql.external.worker_ready_timeout}.
+ * query waits here for one of them ({@link #awaitEligibleWorker}), bounded by {@code esql.external.worker_ready_timeout}. So
+ * does a walk of external splits whose workers are all gone. Every wait ends when this node stops.
  * A node that is behind a later state, a dataset change, say, is not held back and needs no wait: it executes the read
  * the coordinator bound and carried in the plan.
  */
@@ -90,6 +93,11 @@ public final class ExternalWorkerReadiness implements ClusterStateApplier, Clust
     private final Set<Waiter> waiters = ConcurrentHashMap.newKeySet();
     /** {@link ExternalSourceSettings#WORKER_READY_TIMEOUT}, tracked live; bounds {@link #awaitEligibleWorker}. */
     private final AtomicReference<TimeValue> workerReadyTimeout = new AtomicReference<>();
+    /**
+     * Set once the cluster service stops. No cluster event comes after that and the scheduler may drop the timer of a wait, so a
+     * wait would never end: every wait fails then, and one registered afterwards fails at once.
+     */
+    private volatile boolean stopped;
 
     /** A node held back until the await of {@code version} on it answers. */
     private record Pending(DiscoveryNode node, long version) {}
@@ -109,6 +117,15 @@ public final class ExternalWorkerReadiness implements ClusterStateApplier, Clust
             clusterService.addStateApplier(this);
             clusterService.addListener(this);
         }
+        clusterService.addLifecycleListener(new LifecycleListener() {
+            @Override
+            public void beforeStop() {
+                stopped = true;
+                for (Waiter waiter : waiters) {
+                    waiter.outcome.onFailure(new NodeClosedException(clusterService.localNode()));
+                }
+            }
+        });
     }
 
     /**
@@ -118,9 +135,12 @@ public final class ExternalWorkerReadiness implements ClusterStateApplier, Clust
      * {@link ExternalSourceSettings#WORKER_READY_TIMEOUT} ({@code 0} fails at once), or with the cancellation when
      * {@code task} is cancelled; a throw out of {@code satisfied} is the outcome too. {@code satisfied} is re-evaluated on
      * the generic pool, never on the applier thread, and {@code listener} is called in the caller's thread context, not in
-     * the system context a node's answer arrives under.
+     * the system context a node's answer arrives under. Fails with a {@link NodeClosedException} when the cluster service stops.
+     *
+     * @return a handle that evaluates {@code satisfied} again, for a change the wait is not woken by; it does nothing once the
+     *         outcome is decided
      */
-    void awaitEligibleWorker(BooleanSupplier satisfied, CancellableTask task, String what, ActionListener<Void> listener) {
+    Runnable awaitEligibleWorker(BooleanSupplier satisfied, CancellableTask task, String what, ActionListener<Void> listener) {
         final ActionListener<Void> inCallerContext = ContextPreservingActionListener.wrapPreservingContext(
             listener,
             threadPool.getThreadContext()
@@ -130,19 +150,21 @@ public final class ExternalWorkerReadiness implements ClusterStateApplier, Clust
             satisfiedNow = satisfied.getAsBoolean();
         } catch (Exception e) {
             inCallerContext.onFailure(e);
-            return;
+            return () -> {};
         }
         if (satisfiedNow) {
             inCallerContext.onResponse(null);
-            return;
+            return () -> {};
         }
         final TimeValue timeout = workerReadyTimeout.get();
         if (timeout.millis() <= 0) {
             inCallerContext.onFailure(timedOut(timeout));
-            return;
+            return () -> {};
         }
         logger.debug("waiting up to [{}] for an external worker to apply its cluster state before {}", timeout, what);
-        new Waiter(satisfied, task, what, inCallerContext, timeout).start();
+        final Waiter waiter = new Waiter(satisfied, task, what, inCallerContext, timeout);
+        waiter.start();
+        return waiter::wake;
     }
 
     private static ExternalUnavailableException timedOut(TimeValue timeout) {
@@ -184,6 +206,10 @@ public final class ExternalWorkerReadiness implements ClusterStateApplier, Clust
             }
             task.addListener(() -> outcome.onFailure(new TaskCancelledException(task.getReasonCancelled())));
             waiters.add(this);
+            if (stopped) {
+                // after the stop failed the waiters registered then
+                outcome.onFailure(new NodeClosedException(clusterService.localNode()));
+            }
             outcome.addListener(new ActionListener<>() {
                 @Override
                 public void onResponse(Void unused) {
@@ -200,7 +226,10 @@ public final class ExternalWorkerReadiness implements ClusterStateApplier, Clust
             tryComplete();
         }
 
-        /** Woken by a change to the ready nodes; the evaluation goes to the generic pool, off the thread that changed them. */
+        /**
+         * Woken by a change to the ready nodes, or through the handle {@link #awaitEligibleWorker} returns; the evaluation goes to
+         * the generic pool, off the thread that woke it.
+         */
         void wake() {
             if (outcome.isDone()) {
                 return;

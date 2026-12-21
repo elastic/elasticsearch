@@ -94,6 +94,7 @@ import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -8840,5 +8841,119 @@ public class FileSplitProviderPagedListingTests extends ESTestCase {
                 page2.warnings().stream().anyMatch(w -> w.contains("every row reads null"))
             );
         }
+    }
+
+    /**
+     * End-to-end paged parity for a fully-declared, fixed-depth {@code TEMPLATE} dataset with a
+     * non-fitting value beyond the Phase-1 sample: paged discovery yields the exact same file set,
+     * typed partition values (including {@code null} for the non-fitting value), and fit warnings
+     * as an unbounded listing, promotes the completed listing to cache on EOF, and serves the warm
+     * repeat with zero additional LIST calls.
+     */
+    public void testFullyDeclaredTemplatePagedParityNonFittingAndWarmRepeat() throws Exception {
+        String pattern = "s3://bucket/tmpl/?*/??/*.parquet";
+        Map<String, Object> config = Map.of(
+            "format",
+            "parquet",
+            "schema_resolution",
+            "first_file_wins",
+            "partition_detection",
+            "template",
+            "partition_path",
+            "{year}/{month}",
+            "partition_types",
+            "year:integer,month:integer"
+        );
+        assertTrue(ExternalSourceResolver.templatePartitionSchemaFixedWithoutFullListing(pattern, config));
+        List<StorageEntry> allFiles = List.of(
+            entry("s3://bucket/tmpl/2024/01/a.parquet"),
+            entry("s3://bucket/tmpl/2024/02/b.parquet"),
+            entry("s3://bucket/tmpl/2025/03/c.parquet"),
+            entry("s3://bucket/tmpl/not_a_year/04/d.parquet"),
+            entry("s3://bucket/tmpl/2026/05/e.parquet")
+        );
+        // Bounded Phase-1 sample sees only the first 2 valid integer files.
+        List<String> sampleWarnings = new ArrayList<>();
+        PartitionMetadata sampleMeta = new TemplatePartitionDetector(
+            "{year}/{month}",
+            Map.of("year", DataType.INTEGER, "month", DataType.INTEGER)
+        ).detect(allFiles.subList(0, 2), sampleWarnings::add);
+        assertTrue(sampleWarnings.isEmpty());
+        assertTrue(ExternalSourceResolver.templatePartitionSchemaFixedWithoutFullListing(pattern, config, sampleMeta));
+        FileList sample = GlobExpander.truncatedFileListOf(allFiles.subList(0, 2), pattern, sampleMeta);
+
+        // Forced-UNBOUNDED baseline sees all 5 files including non-fitting "not_a_year".
+        List<String> unboundedWarnings = new ArrayList<>();
+        PartitionMetadata unboundedMeta = new TemplatePartitionDetector(
+            "{year}/{month}",
+            Map.of("year", DataType.INTEGER, "month", DataType.INTEGER)
+        ).detect(allFiles, unboundedWarnings::add);
+        assertFalse("non-fitting declared year must emit a warning on unbounded detect", unboundedWarnings.isEmpty());
+        Map<String, Object> unboundedYears = new HashMap<>();
+        Map<String, Object> unboundedMonths = new HashMap<>();
+        for (int i = 0; i < allFiles.size(); i++) {
+            String p = allFiles.get(i).path().toString();
+            unboundedYears.put(p, unboundedMeta.getValue(i, "year"));
+            unboundedMonths.put(p, unboundedMeta.getValue(i, "month"));
+        }
+        assertNull(unboundedYears.get("s3://bucket/tmpl/not_a_year/04/d.parquet"));
+        assertEquals(4, unboundedMonths.get("s3://bucket/tmpl/not_a_year/04/d.parquet"));
+
+        ListingWalkHarness harness = new ListingWalkHarness(allFiles, 2);
+        withCachedEnv(CACHE_SETTINGS, harness, (cache, reg, fsp) -> {
+            // Cold paged run: drains 5 files across 3 pages (pageSize = 2).
+            SplitDiscoveryContext pagedCtx = new SplitDiscoveryContext(
+                new SimpleSourceMetadata(List.of(), "parquet", pattern),
+                sample,
+                Map.of(),
+                config,
+                sampleMeta,
+                List.of(),
+                ExternalSchema.EMPTY,
+                null,
+                SegmentableFormatReader.DEFAULT_MAX_RECORD_BYTES,
+                () -> false,
+                DeclaredReadSpec.NONE,
+                Set.of(),
+                null,
+                FormatReader.NO_LIMIT,
+                null,
+                1,
+                TransportVersion.current(),
+                true
+            ).withPagedListing(true);
+            assertTrue(fsp.listingShapeAllowsPaging(pagedCtx));
+
+            Map<String, Object> pagedYears = new HashMap<>();
+            Map<String, Object> pagedMonths = new HashMap<>();
+            List<String> pagedWarnings = new ArrayList<>();
+            SplitDiscoveryContext cursor = pagedCtx;
+            while (true) {
+                SplitDiscoveryResult res = fsp.discoverSplits(cursor);
+                for (ExternalSplit rawSplit : res.splits()) {
+                    FileSplit split = (FileSplit) rawSplit;
+                    String p = split.path().toString();
+                    pagedYears.put(p, split.partitionValues().get("year"));
+                    pagedMonths.put(p, split.partitionValues().get("month"));
+                }
+                pagedWarnings.addAll(res.warnings());
+                if (res.resume() == null) {
+                    break;
+                }
+                cursor = cursor.withResume(res.resume());
+            }
+
+            assertEquals(unboundedYears, pagedYears);
+            assertEquals(unboundedMonths, pagedMonths);
+            assertFalse("non-fitting declared year beyond sample must emit a warning", pagedWarnings.isEmpty());
+            assertEquals(3, harness.listObjectPages());
+
+            // EOF promoted the completed listing to cache; warm repeat triggers unbounded cache hit with 0 extra LISTs.
+            assertTrue("warm repeat must see cached unbounded listing", fsp.hasCachedUnboundedListing(pagedCtx));
+            SplitDiscoveryResult warm = fsp.discoverSplits(pagedCtx);
+            assertNull(warm.resume());
+            assertEquals(allFiles.size(), warm.splits().size());
+            assertEquals(3, harness.listObjectPages());
+        });
     }
 }

@@ -1896,8 +1896,8 @@ public class ExternalSourceResolver {
     }
 
     /**
-     * Only a matching, admitted read can publish. A wrong guess or exhausted local capacity falls back to
-     * ordinary admission after the listing and discarded read have both finished.
+     * Only a matching read that doesn't need a fallback can publish. A wrong guess, local capacity miss, or
+     * retryable speculative GET falls back to the ordinary read after the listing and the discarded read finish.
      */
     static void adoptOrResolveAnchor(
         @Nullable AnchorSpeculation speculation,
@@ -1914,7 +1914,7 @@ public class ExternalSourceResolver {
                 speculation.publishWarnings.run();
                 l.onResponse(metadata);
             })), e -> speculation.io.finish(() -> {
-                if (anchorAdmissionMiss(speculation, e)) {
+                if (anchorNeedsFallback(speculation, e)) {
                     ActionListener.run(listener, resolve);
                 } else {
                     speculation.publishWarnings.run();
@@ -1926,9 +1926,9 @@ public class ExternalSourceResolver {
         }
     }
 
-    private static boolean anchorAdmissionMiss(AnchorSpeculation speculation, Exception e) {
+    private static boolean anchorNeedsFallback(AnchorSpeculation speculation, Exception e) {
         // Some format libraries translate their I/O errors without preserving the cause.
-        return speculation.io.missedAdmission() || ExternalException.hasCondition(e, ExternalException.Condition.LOCAL_CAPACITY);
+        return speculation.io.needsFallback() || ExternalException.hasCondition(e, ExternalException.Condition.LOCAL_CAPACITY);
     }
 
     private static void abandonAnchor(@Nullable AnchorSpeculation speculation, Runnable next) {
@@ -5269,7 +5269,7 @@ public class ExternalSourceResolver {
         }
         ExternalSourceFactory factory = candidates.get(index);
         ActionListener<SourceMetadata> next = ActionListener.wrap(listener::onResponse, e -> {
-            if (speculation != null && anchorAdmissionMiss(speculation, e)) {
+            if (speculation != null && anchorNeedsFallback(speculation, e)) {
                 listener.onFailure(e);
                 return;
             }

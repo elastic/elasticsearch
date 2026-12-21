@@ -165,12 +165,22 @@ public final class StorageRetryCancellation {
         return SPECULATION.get();
     }
 
+    static void runWithSpeculation(@Nullable Speculation speculation, Runnable action) {
+        if (speculation != null) {
+            speculation.run(action);
+        } else if (isSpeculativeRead()) {
+            Speculation.withScope(null, null, action);
+        } else {
+            action.run();
+        }
+    }
+
     /** An optional metadata read with a cancellation signal independent of the rest of its query. */
     static final class Speculation {
         private final BooleanSupplier queryCancelled;
         private final AtomicBoolean abandoned = new AtomicBoolean();
         private final List<Releasable> aborts = new CopyOnWriteArrayList<>();
-        private volatile boolean missedAdmission;
+        private volatile boolean needsFallback;
 
         Speculation(BooleanSupplier queryCancelled) {
             this.queryCancelled = queryCancelled;
@@ -190,12 +200,16 @@ public final class StorageRetryCancellation {
         }
 
         RuntimeException admissionMiss() {
-            missedAdmission = true;
+            requireFallback();
             return new ConcurrencyLimiter.SpeculativeAdmissionException();
         }
 
-        boolean missedAdmission() {
-            return missedAdmission;
+        void requireFallback() {
+            needsFallback = true;
+        }
+
+        boolean needsFallback() {
+            return needsFallback;
         }
 
         void run(Runnable action) {
@@ -206,7 +220,7 @@ public final class StorageRetryCancellation {
             withScope(null, queryCancelled, action);
         }
 
-        private static void withScope(@Nullable Speculation scope, BooleanSupplier cancelled, Runnable action) {
+        private static void withScope(@Nullable Speculation scope, @Nullable BooleanSupplier cancelled, Runnable action) {
             Speculation previous = SPECULATION.get();
             if (scope == null) {
                 SPECULATION.remove();

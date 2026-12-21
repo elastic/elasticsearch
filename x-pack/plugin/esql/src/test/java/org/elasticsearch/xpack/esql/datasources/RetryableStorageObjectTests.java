@@ -1655,6 +1655,62 @@ public class RetryableStorageObjectTests extends ESTestCase {
         obj.abortStream(stream);
     }
 
+    public void testSpeculativeAsyncReadDoesNotWaitForRetry() {
+        var path = StoragePath.of("s3://bucket/key");
+        var transientFailure = new ExternalUnavailableException(Condition.STORE_UNAVAILABLE, path, "", "", false, 0L);
+        var delegate = new FailOnceAsyncStorageObject(path, transientFailure);
+        var scheduled = new AtomicInteger();
+        var object = new RetryableStorageObject(
+            delegate,
+            new RetryPolicy(3, 5, 50),
+            (command, delay, executor) -> { scheduled.incrementAndGet(); }
+        );
+        DirectBufferFactory factory = len -> new DirectReadBuffer(ByteBuffer.allocate(len), () -> {});
+        var speculation = new StorageRetryCancellation.Speculation(() -> false);
+        var guessed = new PlainActionFuture<DirectReadBuffer>();
+        speculation.run(() -> object.readBytesAsync(0, 4, factory, Runnable::run, guessed));
+        assertEquals(0, scheduled.get());
+        assertTrue(speculation.needsFallback());
+        assertTrue(guessed.isDone());
+        assertSame(transientFailure, expectThrows(ExternalUnavailableException.class, guessed::actionGet));
+        var fallback = new PlainActionFuture<DirectReadBuffer>();
+        object.readBytesAsync(0, 4, factory, Runnable::run, fallback);
+        assertTrue(fallback.isDone());
+        try (var buffer = fallback.actionGet()) {
+            assertEquals(4, buffer.buffer().remaining());
+        }
+    }
+
+    public void testAbandoningSpeculationClosesActiveStream() throws Exception {
+        var delegate = new ParkingAbortableStorageObject(StoragePath.of("s3://bucket/key"));
+        var limiter = new ConcurrencyLimiter("s3", new ExternalSourceSettings.BlobStoreConcurrency(1, false));
+        var object = new RetryableStorageObject(new ConcurrencyLimitedStorageObject(delegate, limiter), new RetryPolicy(3, 1, 10));
+        var speculation = new StorageRetryCancellation.Speculation(() -> false);
+        var error = new AtomicReference<Exception>();
+        var reader = new Thread(() -> speculation.run(() -> {
+            try (InputStream in = object.newStream(0, 100)) {
+                in.readAllBytes();
+            } catch (Exception e) {
+                error.set(e);
+            }
+        }));
+        reader.start();
+        try {
+            assertTrue(delegate.awaitParked(5, TimeUnit.SECONDS));
+            assertEquals(0, limiter.availablePermits());
+            speculation.abandon();
+            reader.join(TimeUnit.SECONDS.toMillis(10));
+            assertFalse(reader.isAlive());
+            assertSame(delegate.lastOpened(), delegate.lastAborted());
+            assertThat(error.get(), instanceOf(ExternalUnavailableException.class));
+            assertEquals(1, delegate.openCount());
+            assertEquals(1, limiter.availablePermits());
+        } finally {
+            reader.interrupt();
+            reader.join(TimeUnit.SECONDS.toMillis(5));
+        }
+    }
+
     public void testAbortStreamPreventsResumeOfInFlightRead() throws Exception {
         ParkingAbortableStorageObject delegate = new ParkingAbortableStorageObject(StoragePath.of("s3://bucket/key"));
         RetryableStorageObject obj = new RetryableStorageObject(delegate, new RetryPolicy(3, 1, 10));

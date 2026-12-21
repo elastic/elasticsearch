@@ -10,6 +10,7 @@ package org.elasticsearch.xpack.esql.datasources;
 import org.elasticsearch.action.support.SubscribableListener;
 import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.util.concurrent.EsRejectedExecutionException;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
 import org.elasticsearch.tasks.TaskCancelledException;
@@ -312,13 +313,13 @@ class ConcurrencyLimiter implements AdmissionGate {
             if (cancel.getAsBoolean()) {
                 failNow = cancelled();
             } else if (asyncWaiters.isEmpty() && semaphore.tryAcquire()) {
-                AsyncWaiter waiter = new AsyncWaiter(listener, cancel);
+                AsyncWaiter waiter = new AsyncWaiter(listener, cancel, speculation);
                 waiter.completeGrant();
                 completions = takePendingCompletions();
             } else if (speculation != null) {
                 failNow = speculation.admissionMiss();
             } else {
-                AsyncWaiter waiter = new AsyncWaiter(listener, cancel);
+                AsyncWaiter waiter = new AsyncWaiter(listener, cancel, null);
                 waiter.tracked = tracker.waitStarted(name(), Thread.currentThread().getName());
                 asyncWaiters.addLast(waiter);
                 grantSparesLocked();
@@ -504,17 +505,25 @@ class ConcurrencyLimiter implements AdmissionGate {
     private final class AsyncWaiter {
         private final SubscribableListener<Void> listener;
         private final BooleanSupplier cancel;
+        @Nullable
+        private final StorageRetryCancellation.Speculation speculation;
         private final AtomicBoolean completed = new AtomicBoolean();
         private AdmissionTracker.Wait tracked = AdmissionTracker.NOOP_WAIT;
 
-        private AsyncWaiter(SubscribableListener<Void> listener, BooleanSupplier cancel) {
+        private AsyncWaiter(
+            SubscribableListener<Void> listener,
+            BooleanSupplier cancel,
+            @Nullable StorageRetryCancellation.Speculation speculation
+        ) {
             this.listener = listener;
             this.cancel = cancel;
+            this.speculation = speculation;
         }
 
         private void completeGrant() {
             undelivered.incrementAndGet();
-            pendingCompletions.add(this::deliverGrant);
+            // Delivery can run on a different request's releaser, including during a nested drain.
+            pendingCompletions.add(() -> StorageRetryCancellation.runWithSpeculation(speculation, this::deliverGrant));
         }
 
         private void deliverGrant() {
@@ -534,12 +543,12 @@ class ConcurrencyLimiter implements AdmissionGate {
         }
 
         private void fail(Exception e) {
-            pendingCompletions.add(() -> {
+            pendingCompletions.add(() -> StorageRetryCancellation.runWithSpeculation(speculation, () -> {
                 if (completed.compareAndSet(false, true)) {
                     tracked.finished();
                     listener.onFailure(e);
                 }
-            });
+            }));
         }
     }
 }

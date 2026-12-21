@@ -569,6 +569,12 @@ class RetryableStorageObject implements StorageObject, ResumeBypassingStorageObj
                     listener.onFailure(e);
                     return;
                 }
+                if (speculation != null) {
+                    // Do not leave an abandoned anchor waiting on a retry timer. The ordinary read can retry.
+                    speculation.requireFallback();
+                    listener.onFailure(e);
+                    return;
+                }
                 retryCounters.addRetry();
                 logger.debug(
                     "retrying async read for [{}] (attempt [{}], delay [{}]ms): [{}]",
@@ -602,7 +608,7 @@ class RetryableStorageObject implements StorageObject, ResumeBypassingStorageObj
                             issuingContext
                         )
                     );
-                    retryScheduler.schedule(speculation == null ? retry : () -> speculation.run(retry), decision.delayMillis(), executor);
+                    retryScheduler.schedule(retry, decision.delayMillis(), executor);
                 } catch (Exception rejected) {
                     if (listener.isTerminal()) {
                         throw rejected;
@@ -786,10 +792,12 @@ class RetryableStorageObject implements StorageObject, ResumeBypassingStorageObj
         // currentStream()) from the operator/cancel thread, so close must see the live stream, not a stale ref.
         private volatile InputStream current;
         /** Set by {@link #close()} before the inner close; {@link #reopenOrThrow} must not {@code newStream}. */
-        private volatile boolean aborted;
+        private final AtomicBoolean aborted = new AtomicBoolean();
+        @Nullable
+        private final Releasable unregisterAbort;
 
         private boolean isAborted() {
-            return aborted || RetryableStorageObject.this.aborted;
+            return aborted.get() || RetryableStorageObject.this.aborted;
         }
 
         private long delivered = 0;
@@ -826,6 +834,13 @@ class RetryableStorageObject implements StorageObject, ResumeBypassingStorageObj
             this.pinnedGeneration = delegate.contentGeneration();
             this.pinnedKnownLength = delegate.knownLength();
             this.windowStartNanos = retryPolicy.nanoTime();
+            this.unregisterAbort = StorageRetryCancellation.isSpeculativeRead() ? StorageRetryCancellation.registerCancel(() -> {
+                try {
+                    closeCurrent();
+                } catch (IOException e) {
+                    throw new UncheckedIOException(e);
+                }
+            }) : null;
         }
 
         // Consecutive re-opens since the last byte of progress, and when that "stuck" episode began.
@@ -972,7 +987,7 @@ class RetryableStorageObject implements StorageObject, ResumeBypassingStorageObj
             // producer cancel scope already on this thread. No join, no pool interrupt.
             BooleanSupplier previous = StorageRetryCancellation.current();
             try {
-                StorageRetryCancellation.runWithCancellation(() -> aborted || (previous != null && previous.getAsBoolean()), () -> {
+                StorageRetryCancellation.runWithCancellation(() -> aborted.get() || (previous != null && previous.getAsBoolean()), () -> {
                     try {
                         StorageRetryCancellation.sleepWithCancellationChecks(decision.delayMillis());
                     } catch (InterruptedException ie) {
@@ -1009,7 +1024,7 @@ class RetryableStorageObject implements StorageObject, ResumeBypassingStorageObj
                     ensureGenerationConsistent();
                 });
             } catch (TaskCancelledException tce) {
-                if (aborted) {
+                if (aborted.get()) {
                     throw new IOException("read aborted", tce);
                 }
                 throw tce;
@@ -1179,8 +1194,19 @@ class RetryableStorageObject implements StorageObject, ResumeBypassingStorageObj
 
         @Override
         public void close() throws IOException {
-            aborted = true;
-            current.close();
+            try {
+                closeCurrent();
+            } finally {
+                if (unregisterAbort != null) {
+                    unregisterAbort.close();
+                }
+            }
+        }
+
+        private void closeCurrent() throws IOException {
+            if (aborted.compareAndSet(false, true)) {
+                current.close();
+            }
         }
 
         private void closeQuietly(InputStream in) {

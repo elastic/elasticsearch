@@ -715,6 +715,43 @@ public class SourceStatisticsSerializerTests extends ESTestCase {
         assertEquals(2L, out.get(SourceStatisticsSerializer.columnMinKey("a")));
     }
 
+    /**
+     * {@code ts} is read from the file column {@code start}. A file column literally named {@code ts} is not what the
+     * query reads, so its statistics are not served as {@code ts}'s, whether or not {@code start} is in the file.
+     */
+    public void testOverlayDropsAFileColumnShadowedByARename() {
+        Map<String, String> startToTs = Map.of("start", "ts");
+        Map<String, Object> onlyShadow = new HashMap<>(Map.of(SourceStatisticsSerializer.STATS_ROW_COUNT, 2L));
+        onlyShadow.putAll(epochStats("ts", 7L, 9L, 2L));
+        Map<String, Object> out = SourceStatisticsSerializer.overlayDeclaredSchemaOnStats(onlyShadow, startToTs, Set.of());
+        assertNull(out.get(SourceStatisticsSerializer.columnMinKey("ts")));
+        assertNull(out.get(SourceStatisticsSerializer.columnMaxKey("ts")));
+        assertNull(out.get(SourceStatisticsSerializer.columnValueCountKey("ts")));
+        assertEquals(2L, out.get(SourceStatisticsSerializer.STATS_ROW_COUNT));
+
+        Map<String, Object> both = new HashMap<>(epochStats("ts", 7L, 9L, 2L));
+        both.putAll(epochStats("start", 100L, 200L, 1L));
+        both.remove(SourceStatisticsSerializer.columnNullCountKey("start")); // only the shadow carries a null count
+        out = SourceStatisticsSerializer.overlayDeclaredSchemaOnStats(both, startToTs, Set.of());
+        assertEquals(100L, out.get(SourceStatisticsSerializer.columnMinKey("ts")));
+        assertEquals(200L, out.get(SourceStatisticsSerializer.columnMaxKey("ts")));
+        assertEquals(1L, out.get(SourceStatisticsSerializer.columnValueCountKey("ts")));
+        assertNull("no suffix of the shadow survives", out.get(SourceStatisticsSerializer.columnNullCountKey("ts")));
+    }
+
+    /** The epoch rescale reads only the column a logical name is read from, never a file column shadowed by a rename. */
+    public void testRescaleSkipsAFileColumnShadowedByARename() {
+        SourceStatisticsSerializer.EpochScale seconds = new SourceStatisticsSerializer.EpochScale(DataType.DATETIME, 1_000L);
+        SourceStatisticsSerializer.EpochRescale out = SourceStatisticsSerializer.rescaleDeclaredEpochColumns(
+            epochStats("ts", 7L, 9L, 2L),
+            Map.of("start", "ts"),
+            Map.of("ts", seconds),
+            Map.of("ts", DataType.LONG)
+        );
+        assertEquals(Set.of(), out.unpoisoned());
+        assertEquals(7L, out.stats().get(SourceStatisticsSerializer.columnMinKey("ts")));
+    }
+
     public void testOverlayPoisonSafeMissesAndKeepsCountStar() {
         Map<String, Object> stats = new HashMap<>();
         stats.put(SourceStatisticsSerializer.STATS_ROW_COUNT, 100L);

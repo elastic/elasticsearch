@@ -345,12 +345,6 @@ tests:
   - :x-pack:plugin:stateless:internalClusterTest
   method: testTranslogStressRecoveryTest
   issue: https://github.com/elastic/elasticsearch/issues/166061
-- class: org.elasticsearch.join.heappressure.HasChildHeapPressureIT
-  method: testHasChildClausesWithoutScores
-  issue: https://github.com/elastic/elasticsearch/issues/166396
-- class: org.elasticsearch.join.heappressure.HasChildHeapPressureIT
-  method: testHasChildClausesWithAvgScores
-  issue: https://github.com/elastic/elasticsearch/issues/166396
 - class: org.elasticsearch.xpack.stateless.commits.StatelessFileDeletionIT
   tasks:
   - :x-pack:plugin:stateless:internalClusterTest

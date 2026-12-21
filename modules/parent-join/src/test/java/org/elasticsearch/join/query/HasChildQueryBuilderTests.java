@@ -11,9 +11,14 @@ package org.elasticsearch.join.query;
 
 import com.carrotsearch.randomizedtesting.generators.RandomPicks;
 
+import org.apache.lucene.document.Field.Store;
+import org.apache.lucene.document.SortedDocValuesField;
+import org.apache.lucene.document.StringField;
+import org.apache.lucene.index.DirectoryReader;
 import org.apache.lucene.index.Term;
 import org.apache.lucene.search.BooleanClause;
 import org.apache.lucene.search.BooleanQuery;
+import org.apache.lucene.search.IndexSearcher;
 import org.apache.lucene.search.MatchNoDocsQuery;
 import org.apache.lucene.search.Query;
 import org.apache.lucene.search.TermInSetQuery;
@@ -21,11 +26,20 @@ import org.apache.lucene.search.TermQuery;
 import org.apache.lucene.search.join.ScoreMode;
 import org.apache.lucene.search.similarities.PerFieldSimilarityWrapper;
 import org.apache.lucene.search.similarities.Similarity;
+import org.apache.lucene.store.Directory;
+import org.apache.lucene.tests.index.RandomIndexWriter;
+import org.apache.lucene.tests.util.RamUsageTester;
+import org.apache.lucene.util.BytesRef;
+import org.apache.lucene.util.LongBitSet;
 import org.elasticsearch.ElasticsearchException;
 import org.elasticsearch.TransportVersion;
 import org.elasticsearch.common.Strings;
+import org.elasticsearch.common.breaker.CircuitBreaker;
+import org.elasticsearch.common.breaker.CircuitBreakingException;
 import org.elasticsearch.common.compress.CompressedXContent;
+import org.elasticsearch.common.lucene.index.ElasticsearchDirectoryReader;
 import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.core.CheckedConsumer;
 import org.elasticsearch.index.IndexVersion;
 import org.elasticsearch.index.mapper.IdFieldMapper;
 import org.elasticsearch.index.mapper.MapperService;
@@ -39,6 +53,7 @@ import org.elasticsearch.index.query.QueryShardException;
 import org.elasticsearch.index.query.SearchExecutionContext;
 import org.elasticsearch.index.query.TermQueryBuilder;
 import org.elasticsearch.index.query.WrapperQueryBuilder;
+import org.elasticsearch.index.shard.ShardId;
 import org.elasticsearch.index.similarity.SimilarityService;
 import org.elasticsearch.join.ParentJoinPlugin;
 import org.elasticsearch.join.query.HasChildQueryBuilder.LateParsingQuery;
@@ -50,6 +65,7 @@ import org.elasticsearch.test.TransportVersionUtils;
 import org.elasticsearch.xcontent.XContentBuilder;
 
 import java.io.IOException;
+import java.lang.reflect.Field;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
@@ -59,10 +75,13 @@ import java.util.Map;
 
 import static org.elasticsearch.join.query.JoinQueryBuilders.hasChildQuery;
 import static org.elasticsearch.xcontent.XContentFactory.jsonBuilder;
+import static org.hamcrest.CoreMatchers.both;
 import static org.hamcrest.CoreMatchers.containsString;
 import static org.hamcrest.CoreMatchers.equalTo;
 import static org.hamcrest.CoreMatchers.instanceOf;
 import static org.hamcrest.CoreMatchers.notNullValue;
+import static org.hamcrest.Matchers.greaterThanOrEqualTo;
+import static org.hamcrest.Matchers.lessThanOrEqualTo;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
@@ -366,6 +385,128 @@ public class HasChildQueryBuilderTests extends AbstractQueryTestCase<HasChildQue
                 throw e;
             }
         }
+    }
+
+    public void testRewriteChargesJoinMemory() throws IOException {
+        // more than one block of 4096 parents, so that a charge for a block the query never reaches shows up, and sometimes 4 or more,
+        // so that a chunk of more than one block is charged ahead
+        int parents = randomBoolean() ? randomIntBetween(4097, 12_288) : randomIntBetween(12_289, 20_000);
+        withParentsAndChildren(parents, searcher -> {
+            for (ScoreMode scoreMode : ScoreMode.values()) {
+                // every parent, so every block of scores and counts
+                QueryBuilder all = new MatchAllQueryBuilder();
+                assertRewriteChargesJoin(searcher, hasChildQuery(CHILD_DOC, all, scoreMode), HasChildQueryBuilder.BREAKER_LABEL, true);
+                assertRewriteChargesJoin(
+                    searcher,
+                    hasChildQuery(CHILD_DOC, all, scoreMode).minMaxChildren(randomIntBetween(1, 3), 5),
+                    HasChildQueryBuilder.BREAKER_LABEL,
+                    true
+                );
+                assertRewriteChargesJoin(
+                    searcher,
+                    hasChildQuery(CHILD_DOC, all, scoreMode).minMaxChildren(randomIntBetween(2, 3), Integer.MAX_VALUE),
+                    HasChildQueryBuilder.BREAKER_LABEL,
+                    true
+                );
+                // a single parent, so a single block of scores and counts
+                QueryBuilder one = new IdsQueryBuilder().addIds("c" + randomIntBetween(1, parents - 1));
+                assertRewriteChargesJoin(searcher, hasChildQuery(CHILD_DOC, one, scoreMode), HasChildQueryBuilder.BREAKER_LABEL, true);
+                // many children of a single parent, still a single block
+                QueryBuilder siblings = new IdsQueryBuilder().addIds(firstParentChildren());
+                assertRewriteChargesJoin(searcher, hasChildQuery(CHILD_DOC, siblings, scoreMode), HasChildQueryBuilder.BREAKER_LABEL, true);
+                // some parents, which may be charged a chunk of blocks ahead
+                IdsQueryBuilder some = new IdsQueryBuilder();
+                for (int i = between(1, 20); i > 0; i--) {
+                    some.addIds("c" + randomIntBetween(0, parents - 1));
+                }
+                assertRewriteChargesJoin(searcher, hasChildQuery(CHILD_DOC, some, scoreMode), HasChildQueryBuilder.BREAKER_LABEL, false);
+            }
+        });
+    }
+
+    static void assertRewriteChargesJoin(IndexSearcher searcher, QueryBuilder queryBuilder, String label, boolean exact)
+        throws IOException {
+        CircuitBreaker breaker = createCircuitBreakerService("100mb");
+        SearchExecutionContext context = new SearchExecutionContext(createSearchExecutionContext(searcher), breaker);
+        Query query = queryBuilder.toQuery(context);
+        long queryBytes = breaker.getUsed();
+        Query join = searcher.rewrite(query);
+        long joinBytes = breaker.getUsed() - queryBytes;
+        long kept = joinArrayBytes(join);
+        // exact when the inner query reaches one block or all of them, otherwise charged ahead in chunks, which stay within 2x since
+        // after the first block a chunk is never larger than the blocks charged before it
+        assertThat(joinBytes, exact ? equalTo(kept) : both(greaterThanOrEqualTo(kept)).and(lessThanOrEqualTo(2 * kept)));
+        // as QueryRescorer#explain does for every hit
+        assertSame(join, searcher.rewrite(query));
+        assertThat(breaker.getUsed() - queryBytes, equalTo(joinBytes));
+        context.releaseQueryConstructionMemory();
+        assertThat(breaker.getUsed(), equalTo(0L));
+
+        // one byte less room trips the rewrite
+        CircuitBreaker tight = createCircuitBreakerService((queryBytes + joinBytes - 1) + "b");
+        SearchExecutionContext tightContext = new SearchExecutionContext(createSearchExecutionContext(searcher), tight);
+        Query tightQuery = queryBuilder.toQuery(tightContext);
+        CircuitBreakingException e = expectThrows(CircuitBreakingException.class, () -> searcher.rewrite(tightQuery));
+        assertThat(e.getMessage(), containsString("data for [" + label + "]"));
+        tightContext.releaseQueryConstructionMemory();
+        assertThat(tight.getUsed(), equalTo(0L));
+    }
+
+    private static long joinArrayBytes(Query join) {
+        // only the bit set and the blocks of scores and counts. The reader, the OrdinalMap and the inner queries are shared or charged
+        // elsewhere, and the charge leaves out object headers.
+        return RamUsageTester.ramUsed(join, new RamUsageTester.Accumulator() {
+            @Override
+            public long accumulateObject(Object o, long shallowSize, Map<Field, Object> fieldValues, Collection<Object> queue) {
+                for (Object value : fieldValues.values()) {
+                    // skip the shared ScoreMode constant, which RamUsageTester sizes without asking this accumulator
+                    if (value != null
+                        && value instanceof Enum<?> == false
+                        && (value.getClass().isArray()
+                            || value instanceof LongBitSet
+                            || value.getClass().getPackageName().equals("org.apache.lucene.search.join"))) {
+                        queue.add(value);
+                    }
+                }
+                return 0;
+            }
+        });
+    }
+
+    static void withParentsAndChildren(int parents, CheckedConsumer<IndexSearcher, IOException> test) throws IOException {
+        try (Directory dir = newDirectory(); RandomIndexWriter writer = new RandomIndexWriter(random(), dir)) {
+            for (int p = 0; p < parents; p++) {
+                BytesRef parentId = new BytesRef("p" + p);
+                writer.addDocument(
+                    List.of(
+                        new StringField(IdFieldMapper.NAME, Uid.encodeId("p" + p), Store.NO),
+                        new StringField("join_field", PARENT_DOC, Store.NO),
+                        new SortedDocValuesField("join_field#" + PARENT_DOC, parentId)
+                    )
+                );
+                // the first parent has several children
+                for (String childId : p == 0 ? firstParentChildren() : new String[] { "c" + p }) {
+                    writer.addDocument(
+                        List.of(
+                            new StringField(IdFieldMapper.NAME, Uid.encodeId(childId), Store.NO),
+                            new StringField("join_field", CHILD_DOC, Store.NO),
+                            new SortedDocValuesField("join_field#" + PARENT_DOC, parentId)
+                        )
+                    );
+                }
+            }
+            if (randomBoolean()) {
+                // a single segment, which has no OrdinalMap
+                writer.forceMerge(1);
+            }
+            try (DirectoryReader reader = ElasticsearchDirectoryReader.wrap(writer.getReader(), new ShardId("test", "_na_", 0))) {
+                test.accept(new IndexSearcher(reader));
+            }
+        }
+    }
+
+    private static String[] firstParentChildren() {
+        return new String[] { "c0", "c0_1", "c0_2", "c0_3", "c0_4" };
     }
 
     public void testNonDefaultSimilarity() throws Exception {

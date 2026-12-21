@@ -276,6 +276,18 @@ public final class DynamicThreshold implements Releasable {
         return ascending ? value.compareTo(bound) > 0 : value.compareTo(bound) < 0;
     }
 
+    /**
+     * Soundness-preserving variant of {@link #dominates(BytesRef, BytesRef, long)} for raw byte
+     * bounds from a column whose reader runs {@code Utf8Sanitizer} (replacing each maximal
+     * ill-formed UTF-8 subsequence with {@code U+FFFD} = {@code EF BF BD}).
+     * <p>
+     * Delegates to {@link #dominates(BytesRef, BytesRef, long)}, which guards strict comparisons
+     * with {@link Utf8Sanitizer#isSafeForRawStatsPruning(BytesRef, BytesRef, boolean)}.
+     */
+    public boolean dominatesUtf8Sanitized(BytesRef rangeMin, BytesRef rangeMax, long nullCount) {
+        return dominates(rangeMin, rangeMax, nullCount);
+    }
+
     public boolean dominatesNulls(long nullCount) {
         if (noFurtherCandidates()) {
             return true;

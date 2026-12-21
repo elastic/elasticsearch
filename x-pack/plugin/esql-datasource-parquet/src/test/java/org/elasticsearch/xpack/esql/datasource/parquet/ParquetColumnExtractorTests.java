@@ -28,8 +28,10 @@ import org.apache.parquet.schema.MessageType;
 import org.apache.parquet.schema.MessageTypeParser;
 import org.apache.parquet.schema.PrimitiveType;
 import org.apache.parquet.schema.Types;
+import org.elasticsearch.ElasticsearchTimeoutException;
 import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.action.ActionListener;
+import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.breaker.CircuitBreakingException;
 import org.elasticsearch.common.breaker.NoopCircuitBreaker;
 import org.elasticsearch.common.breaker.TrackingCircuitBreaker;
@@ -1506,6 +1508,1280 @@ public class ParquetColumnExtractorTests extends ESTestCase {
         }
     }
 
+    public void testPageFilteredExtractAcrossPageBoundariesAndRowBounds() throws IOException {
+        MessageType schema = Types.buildMessage().required(PrimitiveType.PrimitiveTypeName.INT64).named("v").named("multi_page_int64");
+        int rows = 4000;
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        SimpleGroupFactory factory = new SimpleGroupFactory(schema);
+        try (
+            ParquetWriter<Group> writer = ExampleParquetWriter.builder(inMemoryOutputFile(out))
+                .withConf(new PlainParquetConfiguration())
+                .withCodecFactory(new PlainCompressionCodecFactory())
+                .withType(schema)
+                .withCompressionCodec(CompressionCodecName.UNCOMPRESSED)
+                .withDictionaryEncoding(false)
+                .withRowGroupSize(64 * 1024 * 1024L)
+                .withPageRowCountLimit(500)
+                .build()
+        ) {
+            for (int i = 0; i < rows; i++) {
+                Group g = factory.newGroup();
+                g.append("v", i * 17L);
+                writer.write(g);
+            }
+        }
+        byte[] data = out.toByteArray();
+        TrackingStorageObject so = new TrackingStorageObject(data);
+        ParquetMetadata footer = loadFooter(so);
+        assertEquals(1, footer.getBlocks().size());
+        ColumnChunkMetaData col = footer.getBlocks().get(0).getColumns().get(0);
+        assertNotNull("writer must emit OffsetIndex", col.getOffsetIndexReference());
+        OffsetIndex oi = readOffsetIndexForTest(data, col);
+        assertTrue("expected >= 4 pages, got " + oi.getPageCount(), oi.getPageCount() >= 4);
+        long secondPageStart = oi.getFirstRowIndex(1);
+        long lastPageStart = oi.getFirstRowIndex(oi.getPageCount() - 1);
+        long[] positions = { 0, secondPageStart - 1, secondPageStart, lastPageStart, rows - 1 };
+
+        ParquetFormatReader reader = new ParquetFormatReader(blockFactory);
+        long chunkStart = col.getStartingPos();
+        long chunkEnd = chunkStart + col.getTotalSize();
+
+        so.reads.clear();
+        try (
+            ColumnExtractor extractor = new ParquetColumnExtractor(so, reader, footer, ErrorPolicy.PERMISSIVE);
+            LongBlock block = (LongBlock) extractor.extract("v", positions, blockFactory)
+        ) {
+            assertEquals(positions.length, block.getPositionCount());
+            for (int i = 0; i < positions.length; i++) {
+                assertEquals(positions[i] * 17L, block.getLong(i));
+            }
+        }
+        long filteredBytes = sumOverlappingBytes(so.reads, chunkStart, chunkEnd);
+        assertTrue("expected filtered read inside chunk window", filteredBytes > 0);
+        assertTrue(
+            "expected filtered bytes [" + filteredBytes + "] < whole chunk [" + col.getTotalSize() + "]",
+            filteredBytes < col.getTotalSize()
+        );
+
+        long[] allPositions = new long[rows];
+        for (int i = 0; i < rows; i++) {
+            allPositions[i] = i;
+        }
+        so.reads.clear();
+        try (
+            ColumnExtractor extractor = new ParquetColumnExtractor(so, reader, footer, ErrorPolicy.PERMISSIVE);
+            LongBlock all = (LongBlock) extractor.extract("v", allPositions, blockFactory)
+        ) {
+            assertEquals(rows, all.getPositionCount());
+        }
+        long wholeBytes = sumOverlappingBytes(so.reads, chunkStart, chunkEnd);
+        assertTrue("expected filtered bytes [" + filteredBytes + "] < whole-chunk bytes [" + wholeBytes + "]", filteredBytes < wholeBytes);
+    }
+
+    public void testPageFilteredExtractDictionaryEncodedColumn() throws IOException {
+        MessageType schema = Types.buildMessage()
+            .required(PrimitiveType.PrimitiveTypeName.BINARY)
+            .as(LogicalTypeAnnotation.stringType())
+            .named("label")
+            .named("multi_page_dict");
+        int rows = 4000;
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        SimpleGroupFactory factory = new SimpleGroupFactory(schema);
+        try (
+            ParquetWriter<Group> writer = ExampleParquetWriter.builder(inMemoryOutputFile(out))
+                .withConf(new PlainParquetConfiguration())
+                .withCodecFactory(new PlainCompressionCodecFactory())
+                .withType(schema)
+                .withCompressionCodec(CompressionCodecName.UNCOMPRESSED)
+                .withDictionaryEncoding(true)
+                .withRowGroupSize(64 * 1024 * 1024L)
+                .withPageRowCountLimit(500)
+                .build()
+        ) {
+            for (int i = 0; i < rows; i++) {
+                Group g = factory.newGroup();
+                g.append("label", Binary.fromString("cat-" + (i % 8)));
+                writer.write(g);
+            }
+        }
+        byte[] data = out.toByteArray();
+        TrackingStorageObject so = new TrackingStorageObject(data);
+        ParquetMetadata footer = loadFooter(so);
+        assertEquals(1, footer.getBlocks().size());
+        ColumnChunkMetaData col = footer.getBlocks().get(0).getColumns().get(0);
+        assertNotNull("writer must emit OffsetIndex", col.getOffsetIndexReference());
+        OffsetIndex oi = readOffsetIndexForTest(data, col);
+        assertTrue("expected >= 4 pages, got " + oi.getPageCount(), oi.getPageCount() >= 4);
+        assertNotNull("expected dictionary page range", ColumnChunkPrefetcher.dictionaryPageRange(col, col.getFirstDataPageOffset()));
+
+        long secondPageStart = oi.getFirstRowIndex(1);
+        long[] positions = { 0, secondPageStart - 1, secondPageStart, rows - 1 };
+        so.reads.clear();
+        ParquetFormatReader reader = new ParquetFormatReader(blockFactory);
+        try (
+            ColumnExtractor extractor = new ParquetColumnExtractor(so, reader, footer, ErrorPolicy.PERMISSIVE);
+            BytesRefBlock block = (BytesRefBlock) extractor.extract("label", positions, blockFactory)
+        ) {
+            assertEquals(positions.length, block.getPositionCount());
+            for (int i = 0; i < positions.length; i++) {
+                String actual = block.getBytesRef(block.getFirstValueIndex(i), new org.apache.lucene.util.BytesRef()).utf8ToString();
+                assertEquals("cat-" + (positions[i] % 8), actual);
+            }
+        }
+        long chunkStart = col.getStartingPos();
+        long filteredBytes = sumOverlappingBytes(so.reads, chunkStart, chunkStart + col.getTotalSize());
+        assertTrue(
+            "expected dict-encoded filtered bytes [" + filteredBytes + "] < whole chunk [" + col.getTotalSize() + "]",
+            filteredBytes > 0 && filteredBytes < col.getTotalSize()
+        );
+    }
+
+    public void testPageFilteredExtractMixedFlatAndListColumns() throws IOException {
+        MessageType schema = MessageTypeParser.parseMessageType("""
+            message mixed_flat_list {
+              required int64 v;
+              optional group tags (LIST) {
+                repeated group list {
+                  optional int32 element;
+                }
+              }
+            }
+            """);
+        int rows = 4000;
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        SimpleGroupFactory factory = new SimpleGroupFactory(schema);
+        try (
+            ParquetWriter<Group> writer = ExampleParquetWriter.builder(inMemoryOutputFile(out))
+                .withConf(new PlainParquetConfiguration())
+                .withCodecFactory(new PlainCompressionCodecFactory())
+                .withType(schema)
+                .withCompressionCodec(CompressionCodecName.UNCOMPRESSED)
+                .withDictionaryEncoding(false)
+                .withRowGroupSize(64 * 1024 * 1024L)
+                .withPageRowCountLimit(500)
+                .build()
+        ) {
+            for (int i = 0; i < rows; i++) {
+                Group g = factory.newGroup();
+                g.append("v", i * 11L);
+                Group tags = g.addGroup("tags");
+                tags.addGroup("list").append("element", i);
+                tags.addGroup("list").append("element", i + 100);
+                writer.write(g);
+            }
+        }
+        byte[] data = out.toByteArray();
+        TrackingStorageObject so = new TrackingStorageObject(data);
+        ParquetMetadata footer = loadFooter(so);
+        assertEquals(1, footer.getBlocks().size());
+        ColumnChunkMetaData flatCol = footer.getBlocks().get(0).getColumns().get(0);
+        ColumnChunkMetaData listCol = footer.getBlocks().get(0).getColumns().get(1);
+        OffsetIndex flatOi = readOffsetIndexForTest(data, flatCol);
+        assertTrue("expected >= 4 pages for flat col", flatOi.getPageCount() >= 4);
+
+        long[] positions = { 0, flatOi.getFirstRowIndex(1) - 1, flatOi.getFirstRowIndex(1), rows - 1 };
+        so.reads.clear();
+        ParquetFormatReader reader = new ParquetFormatReader(blockFactory);
+        Block[] blocks = null;
+        try (ColumnExtractor extractor = new ParquetColumnExtractor(so, reader, footer, ErrorPolicy.PERMISSIVE)) {
+            blocks = extractor.extract(new String[] { "v", "tags" }, null, positions, blockFactory);
+            LongBlock flat = (LongBlock) blocks[0];
+            IntBlock list = (IntBlock) blocks[1];
+            assertEquals(positions.length, flat.getPositionCount());
+            assertEquals(positions.length, list.getPositionCount());
+            for (int i = 0; i < positions.length; i++) {
+                assertEquals(positions[i] * 11L, flat.getLong(i));
+                assertEquals(2, list.getValueCount(i));
+                int first = list.getFirstValueIndex(i);
+                assertEquals((int) positions[i], list.getInt(first));
+                assertEquals((int) positions[i] + 100, list.getInt(first + 1));
+            }
+        } finally {
+            if (blocks != null) {
+                Releasables.close(blocks);
+            }
+        }
+        long flatBytes = sumOverlappingBytes(so.reads, flatCol.getStartingPos(), flatCol.getStartingPos() + flatCol.getTotalSize());
+        long listBytes = sumOverlappingBytes(so.reads, listCol.getStartingPos(), listCol.getStartingPos() + listCol.getTotalSize());
+        assertTrue(
+            "flat column should be page-filtered: " + flatBytes + " vs " + flatCol.getTotalSize(),
+            flatBytes < flatCol.getTotalSize()
+        );
+        assertEquals("list column should fall back to whole chunk", listCol.getTotalSize(), listBytes);
+    }
+
+    public void testPageFilteredExtractMissingOffsetIndexFallsBack() throws IOException {
+        MessageType schema = Types.buildMessage().required(PrimitiveType.PrimitiveTypeName.INT64).named("v").named("no_oi_int64");
+        int rows = 4000;
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        SimpleGroupFactory factory = new SimpleGroupFactory(schema);
+        try (
+            ParquetWriter<Group> writer = ExampleParquetWriter.builder(inMemoryOutputFile(out))
+                .withConf(new PlainParquetConfiguration())
+                .withCodecFactory(new PlainCompressionCodecFactory())
+                .withType(schema)
+                .withCompressionCodec(CompressionCodecName.UNCOMPRESSED)
+                .withDictionaryEncoding(false)
+                .withRowGroupSize(64 * 1024 * 1024L)
+                .withPageRowCountLimit(500)
+                .build()
+        ) {
+            for (int i = 0; i < rows; i++) {
+                Group g = factory.newGroup();
+                g.append("v", i * 5L);
+                writer.write(g);
+            }
+        }
+        byte[] data = out.toByteArray();
+        TrackingStorageObject so = new TrackingStorageObject(data);
+        ParquetMetadata original = loadFooter(so);
+        ParquetMetadata withoutOi = stripOffsetIndexes(original);
+        ColumnChunkMetaData col = withoutOi.getBlocks().get(0).getColumns().get(0);
+        assertNull(col.getOffsetIndexReference());
+
+        long[] positions = { 0, 500, rows - 1 };
+        so.reads.clear();
+        ParquetFormatReader reader = new ParquetFormatReader(blockFactory);
+        try (
+            ColumnExtractor extractor = new ParquetColumnExtractor(so, reader, withoutOi, ErrorPolicy.PERMISSIVE);
+            LongBlock block = (LongBlock) extractor.extract("v", positions, blockFactory)
+        ) {
+            assertEquals(positions.length, block.getPositionCount());
+            for (int i = 0; i < positions.length; i++) {
+                assertEquals(positions[i] * 5L, block.getLong(i));
+            }
+        }
+        assertEquals("missing OffsetIndex must not issue extra metadata GETs", 1, so.reads.size());
+        assertEquals(col.getTotalSize(), sumOverlappingBytes(so.reads, col.getStartingPos(), col.getStartingPos() + col.getTotalSize()));
+
+        // Verify preloadOffsetIndexes does not probe storageObject.length() when no candidate exists.
+        AtomicInteger lengthCalls = new AtomicInteger();
+        StorageObject noLengthProbeSo = new AbstractTestStorageObject() {
+            @Override
+            public InputStream newStream() {
+                throw new AssertionError("unexpected stream");
+            }
+
+            @Override
+            public InputStream newStream(long position, long length) {
+                throw new AssertionError("unexpected stream");
+            }
+
+            @Override
+            public long length() {
+                lengthCalls.incrementAndGet();
+                return data.length;
+            }
+
+            @Override
+            public Instant lastModified() {
+                return Instant.now();
+            }
+
+            @Override
+            public boolean exists() {
+                return true;
+            }
+
+            @Override
+            public StoragePath path() {
+                return StoragePath.of("memory://no-oi-length-probe.parquet");
+            }
+        };
+        assertNull(
+            PreloadedRowGroupMetadata.preloadOffsetIndexes(
+                withoutOi,
+                Set.of(0),
+                Set.of("v"),
+                noLengthProbeSo,
+                NoopCircuitBreaker.INSTANCE,
+                null,
+                null
+            )
+        );
+        assertEquals("must not call storageObject.length() when no OffsetIndex candidate exists", 0, lengthCalls.get());
+        StorageRetryCancellation.runWithCancellation(
+            () -> true,
+            () -> expectThrows(
+                TaskCancelledException.class,
+                () -> PreloadedRowGroupMetadata.preloadOffsetIndexes(
+                    original,
+                    Set.of(0),
+                    Set.of("v"),
+                    noLengthProbeSo,
+                    NoopCircuitBreaker.INSTANCE,
+                    null,
+                    null
+                )
+            )
+        );
+        assertEquals("must not call storageObject.length() when already cancelled", 0, lengthCalls.get());
+
+        // Verify cancellation arriving during length() prevents any index GET from dispatching.
+        AtomicBoolean cancelledDuringLength = new AtomicBoolean();
+        AtomicInteger asyncReads = new AtomicInteger();
+        StorageObject cancelInLengthSo = new AbstractTestStorageObject() {
+            @Override
+            public InputStream newStream() {
+                asyncReads.incrementAndGet();
+                throw new AssertionError("unexpected stream");
+            }
+
+            @Override
+            public InputStream newStream(long position, long length) {
+                asyncReads.incrementAndGet();
+                throw new AssertionError("unexpected stream");
+            }
+
+            @Override
+            public long length() {
+                cancelledDuringLength.set(true);
+                return data.length;
+            }
+
+            @Override
+            public Instant lastModified() {
+                return Instant.now();
+            }
+
+            @Override
+            public boolean exists() {
+                return true;
+            }
+
+            @Override
+            public StoragePath path() {
+                return StoragePath.of("memory://cancel-in-length.parquet");
+            }
+
+            @Override
+            public boolean supportsNativeAsync() {
+                return true;
+            }
+
+            @Override
+            public void readBytesAsync(
+                long position,
+                long length,
+                DirectBufferFactory factory,
+                Executor unused,
+                ActionListener<DirectReadBuffer> listener
+            ) {
+                asyncReads.incrementAndGet();
+                listener.onFailure(new IllegalStateException("must not dispatch index GET after cancel in length()"));
+            }
+        };
+        StorageRetryCancellation.runWithCancellation(
+            cancelledDuringLength::get,
+            () -> expectThrows(
+                TaskCancelledException.class,
+                () -> PreloadedRowGroupMetadata.preloadOffsetIndexes(
+                    original,
+                    Set.of(0),
+                    Set.of("v"),
+                    cancelInLengthSo,
+                    NoopCircuitBreaker.INSTANCE,
+                    null,
+                    null
+                )
+            )
+        );
+        assertTrue("expected length() to run once", cancelledDuringLength.get());
+        assertEquals("must not dispatch index GET when cancelled during length()", 0, asyncReads.get());
+    }
+
+    public void testPageFilteredExtractReleasesBreakerAndReusesFooterCache() throws IOException {
+        MessageType schema = Types.buildMessage().required(PrimitiveType.PrimitiveTypeName.INT64).named("v").named("breaker_int64");
+        int rows = 4000;
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        SimpleGroupFactory factory = new SimpleGroupFactory(schema);
+        try (
+            ParquetWriter<Group> writer = ExampleParquetWriter.builder(inMemoryOutputFile(out))
+                .withConf(new PlainParquetConfiguration())
+                .withCodecFactory(new PlainCompressionCodecFactory())
+                .withType(schema)
+                .withCompressionCodec(CompressionCodecName.UNCOMPRESSED)
+                .withDictionaryEncoding(false)
+                .withRowGroupSize(64 * 1024 * 1024L)
+                .withPageRowCountLimit(500)
+                .build()
+        ) {
+            for (int i = 0; i < rows; i++) {
+                Group g = factory.newGroup();
+                g.append("v", i * 3L);
+                writer.write(g);
+            }
+        }
+        byte[] data = out.toByteArray();
+        TrackingStorageObject so = new TrackingStorageObject(data, "v1");
+        ParquetMetadata footer = loadFooter(so);
+        ColumnChunkMetaData col = footer.getBlocks().get(0).getColumns().get(0);
+        var oiRef = col.getOffsetIndexReference();
+        assertNotNull(oiRef);
+
+        TrackingCircuitBreaker breaker = new TrackingCircuitBreaker();
+        BlockFactory trackedFactory = BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(breaker).build();
+        ParquetFormatReader reader = new ParquetFormatReader(trackedFactory);
+        FooterByteCache.Key key = FooterByteCache.Key.keyFor(so);
+        assertNotNull(key);
+        int tailStart = (int) oiRef.getOffset();
+        byte[] tailBytes = new byte[data.length - tailStart];
+        System.arraycopy(data, tailStart, tailBytes, 0, tailBytes.length);
+        reader.footerBytes().put(key, tailBytes);
+
+        long[] positions = { 0, rows - 1 };
+        so.reads.clear();
+        try (
+            ColumnExtractor extractor = new ParquetColumnExtractor(so, reader, footer, ErrorPolicy.PERMISSIVE);
+            LongBlock block = (LongBlock) extractor.extract("v", positions, trackedFactory)
+        ) {
+            assertEquals(0L, block.getLong(0));
+            assertEquals((rows - 1) * 3L, block.getLong(1));
+        }
+        assertEquals("all breaker reservations must be released after filtered extract", 0L, breaker.getUsed());
+        for (long[] r : so.reads) {
+            assertFalse(
+                "OffsetIndex covered by FooterByteCache must not trigger a GET",
+                overlaps(r[0], r[0] + r[1], oiRef.getOffset(), oiRef.getOffset() + oiRef.getLength())
+            );
+        }
+    }
+
+    public void testPageFilteredExtractRejectsMalformedAndPartialOffsetIndexesAcrossRowGroups() throws IOException {
+        MessageType schema = Types.buildMessage()
+            .required(PrimitiveType.PrimitiveTypeName.INT64)
+            .named("a")
+            .required(PrimitiveType.PrimitiveTypeName.INT64)
+            .named("b")
+            .named("multi_rg_validate_oi");
+        int rows = 4000;
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        SimpleGroupFactory factory = new SimpleGroupFactory(schema);
+        try (
+            ParquetWriter<Group> writer = ExampleParquetWriter.builder(inMemoryOutputFile(out))
+                .withConf(new PlainParquetConfiguration())
+                .withCodecFactory(new PlainCompressionCodecFactory())
+                .withType(schema)
+                .withCompressionCodec(CompressionCodecName.UNCOMPRESSED)
+                .withDictionaryEncoding(false)
+                .withRowGroupSize(32 * 1024L)
+                .withPageRowCountLimit(200)
+                .build()
+        ) {
+            for (int i = 0; i < rows; i++) {
+                Group g = factory.newGroup();
+                g.append("a", i * 7L);
+                g.append("b", i * 13L);
+                writer.write(g);
+            }
+        }
+        byte[] data = out.toByteArray();
+        ParquetMetadata baseFooter = loadFooter(new TrackingStorageObject(data));
+        assertTrue("expected >= 2 row groups, got " + baseFooter.getBlocks().size(), baseFooter.getBlocks().size() >= 2);
+        BlockMetaData rg0 = baseFooter.getBlocks().get(0);
+        BlockMetaData rg1 = baseFooter.getBlocks().get(1);
+        ColumnChunkMetaData rg0a = rg0.getColumns().get(0);
+        ColumnChunkMetaData rg0b = rg0.getColumns().get(1);
+        ColumnChunkMetaData rg1a = rg1.getColumns().get(0);
+        ColumnChunkMetaData rg1b = rg1.getColumns().get(1);
+
+        // Corrupt RG0.a with a partial OffsetIndex starting at row 1 (missing row 0),
+        // and corrupt RG1.b with an out-of-bounds page offset past the chunk end.
+        byte[] partialOiBytes = serializeOffsetIndex(
+            new org.apache.parquet.format.OffsetIndex(List.of(new org.apache.parquet.format.PageLocation(rg0a.getStartingPos(), 64, 1L)))
+        );
+        byte[] outOfBoundsOiBytes = serializeOffsetIndex(
+            new org.apache.parquet.format.OffsetIndex(
+                List.of(new org.apache.parquet.format.PageLocation(rg1b.getStartingPos() + rg1b.getTotalSize() + 16, 64, 0L))
+            )
+        );
+        byte[] patched = new byte[data.length + partialOiBytes.length + outOfBoundsOiBytes.length];
+        System.arraycopy(data, 0, patched, 0, data.length);
+        int partialOffset = data.length;
+        System.arraycopy(partialOiBytes, 0, patched, partialOffset, partialOiBytes.length);
+        int oobOffset = partialOffset + partialOiBytes.length;
+        System.arraycopy(outOfBoundsOiBytes, 0, patched, oobOffset, outOfBoundsOiBytes.length);
+
+        List<BlockMetaData> patchedBlocks = new ArrayList<>();
+        for (int i = 0; i < baseFooter.getBlocks().size(); i++) {
+            BlockMetaData orig = baseFooter.getBlocks().get(i);
+            BlockMetaData copy = new BlockMetaData();
+            copy.setRowCount(orig.getRowCount());
+            copy.setTotalByteSize(orig.getTotalByteSize());
+            copy.setPath(orig.getPath());
+            copy.setOrdinal(orig.getOrdinal());
+            copy.setRowIndexOffset(orig.getRowIndexOffset());
+            for (ColumnChunkMetaData c : orig.getColumns()) {
+                ColumnChunkMetaData cloned = cloneColumnChunkWithOffsetIndex(
+                    c,
+                    i == 0 && c.getPath().toDotString().equals("a")
+                        ? new org.apache.parquet.internal.hadoop.metadata.IndexReference(partialOffset, partialOiBytes.length)
+                        : i == 1 && c.getPath().toDotString().equals("b")
+                            ? new org.apache.parquet.internal.hadoop.metadata.IndexReference(oobOffset, outOfBoundsOiBytes.length)
+                        : c.getOffsetIndexReference()
+                );
+                copy.addColumn(cloned);
+            }
+            patchedBlocks.add(copy);
+        }
+        ParquetMetadata patchedFooter = new ParquetMetadata(baseFooter.getFileMetaData(), patchedBlocks);
+
+        // Directly assert validation rejects null, empty, non-zero start, and out-of-bounds indexes.
+        OffsetIndex emptyOi = new OffsetIndex() {
+            @Override
+            public int getPageCount() {
+                return 0;
+            }
+
+            @Override
+            public long getOffset(int pageIndex) {
+                throw new IndexOutOfBoundsException(pageIndex);
+            }
+
+            @Override
+            public int getCompressedPageSize(int pageIndex) {
+                throw new IndexOutOfBoundsException(pageIndex);
+            }
+
+            @Override
+            public long getFirstRowIndex(int pageIndex) {
+                throw new IndexOutOfBoundsException(pageIndex);
+            }
+        };
+        OffsetIndex partialOi = org.apache.parquet.format.converter.ParquetMetadataConverter.fromParquetOffsetIndex(
+            new org.apache.parquet.format.OffsetIndex(List.of(new org.apache.parquet.format.PageLocation(rg0a.getStartingPos(), 64, 1L)))
+        );
+        OffsetIndex oobOi = org.apache.parquet.format.converter.ParquetMetadataConverter.fromParquetOffsetIndex(
+            new org.apache.parquet.format.OffsetIndex(
+                List.of(new org.apache.parquet.format.PageLocation(rg1b.getStartingPos() + rg1b.getTotalSize(), 64, 0L))
+            )
+        );
+        assertFalse(PreloadedRowGroupMetadata.isValidOffsetIndex(null, rg0a, rg0.getRowCount(), patched.length));
+        assertFalse(PreloadedRowGroupMetadata.isValidOffsetIndex(emptyOi, rg0a, rg0.getRowCount(), patched.length));
+        assertFalse(PreloadedRowGroupMetadata.isValidOffsetIndex(partialOi, rg0a, rg0.getRowCount(), patched.length));
+        assertFalse(PreloadedRowGroupMetadata.isValidOffsetIndex(oobOi, rg1b, rg1.getRowCount(), patched.length));
+        assertTrue(PreloadedRowGroupMetadata.isValidOffsetIndex(readOffsetIndexForTest(data, rg0b), rg0b, rg0.getRowCount(), data.length));
+
+        assertTrue(readOffsetIndexForTest(data, rg0b).getPageCount() >= 2);
+        assertTrue(readOffsetIndexForTest(data, rg1a).getPageCount() >= 2);
+        TrackingStorageObject so = new TrackingStorageObject(patched);
+        long[] positions = { 0, 1, rg0.getRowCount(), rg0.getRowCount() + 1 };
+        so.reads.clear();
+        ParquetFormatReader reader = new ParquetFormatReader(blockFactory);
+        Block[] blocks = null;
+        try (ColumnExtractor extractor = new ParquetColumnExtractor(so, reader, patchedFooter, ErrorPolicy.PERMISSIVE)) {
+            blocks = extractor.extract(new String[] { "a", "b" }, null, positions, blockFactory);
+            LongBlock a = (LongBlock) blocks[0];
+            LongBlock b = (LongBlock) blocks[1];
+            for (int i = 0; i < positions.length; i++) {
+                assertEquals(positions[i] * 7L, a.getLong(i));
+                assertEquals(positions[i] * 13L, b.getLong(i));
+            }
+        } finally {
+            if (blocks != null) {
+                Releasables.close(blocks);
+            }
+        }
+        assertEquals(
+            rg0a.getTotalSize(),
+            sumOverlappingBytes(so.reads, rg0a.getStartingPos(), rg0a.getStartingPos() + rg0a.getTotalSize())
+        );
+        assertTrue(sumOverlappingBytes(so.reads, rg0b.getStartingPos(), rg0b.getStartingPos() + rg0b.getTotalSize()) < rg0b.getTotalSize());
+        assertTrue(sumOverlappingBytes(so.reads, rg1a.getStartingPos(), rg1a.getStartingPos() + rg1a.getTotalSize()) < rg1a.getTotalSize());
+        assertEquals(
+            rg1b.getTotalSize(),
+            sumOverlappingBytes(so.reads, rg1b.getStartingPos(), rg1b.getStartingPos() + rg1b.getTotalSize())
+        );
+    }
+
+    public void testPageFilteredExtractCancelsDuringOffsetIndexPreloadWithoutFallback() throws Exception {
+        MessageType schema = Types.buildMessage().required(PrimitiveType.PrimitiveTypeName.INT64).named("v").named("cancel_preload_oi");
+        int rows = 4000;
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        SimpleGroupFactory factory = new SimpleGroupFactory(schema);
+        try (
+            ParquetWriter<Group> writer = ExampleParquetWriter.builder(inMemoryOutputFile(out))
+                .withConf(new PlainParquetConfiguration())
+                .withCodecFactory(new PlainCompressionCodecFactory())
+                .withType(schema)
+                .withCompressionCodec(CompressionCodecName.UNCOMPRESSED)
+                .withDictionaryEncoding(false)
+                .withRowGroupSize(64 * 1024 * 1024L)
+                .withPageRowCountLimit(500)
+                .build()
+        ) {
+            for (int i = 0; i < rows; i++) {
+                Group g = factory.newGroup();
+                g.append("v", i * 9L);
+                writer.write(g);
+            }
+        }
+        byte[] data = out.toByteArray();
+        ParquetMetadata footer = loadFooter(new TrackingStorageObject(data));
+        ColumnChunkMetaData col = footer.getBlocks().get(0).getColumns().get(0);
+        var oiRef = col.getOffsetIndexReference();
+        assertNotNull(oiRef);
+
+        AtomicBoolean cancelled = new AtomicBoolean(false);
+        AtomicBoolean lateBufferReleased = new AtomicBoolean(false);
+        AtomicInteger chunkReads = new AtomicInteger(0);
+        CountDownLatch oiReadDispatched = new CountDownLatch(1);
+        CountDownLatch releaseOiRead = new CountDownLatch(1);
+        ExecutorService ioExecutor = Executors.newSingleThreadExecutor();
+        try {
+            StorageObject blockingSo = new AbstractTestStorageObject() {
+                @Override
+                public InputStream newStream() {
+                    return new ByteArrayInputStream(data);
+                }
+
+                @Override
+                public InputStream newStream(long position, long length) {
+                    return new ByteArrayInputStream(data, (int) position, (int) Math.min(length, data.length - position));
+                }
+
+                @Override
+                public long length() {
+                    return data.length;
+                }
+
+                @Override
+                public Instant lastModified() {
+                    return Instant.now();
+                }
+
+                @Override
+                public boolean exists() {
+                    return true;
+                }
+
+                @Override
+                public StoragePath path() {
+                    return StoragePath.of("memory://cancel-oi-preload.parquet");
+                }
+
+                @Override
+                public boolean supportsNativeAsync() {
+                    return true;
+                }
+
+                @Override
+                public void readBytesAsync(
+                    long position,
+                    long length,
+                    DirectBufferFactory factory,
+                    Executor unused,
+                    ActionListener<DirectReadBuffer> listener
+                ) {
+                    if (overlaps(position, position + length, oiRef.getOffset(), oiRef.getOffset() + oiRef.getLength())) {
+                        oiReadDispatched.countDown();
+                        ioExecutor.execute(() -> {
+                            try {
+                                if (releaseOiRead.await(10, TimeUnit.SECONDS) == false) {
+                                    listener.onFailure(new IOException("timed out waiting to release blocked OI read"));
+                                    return;
+                                }
+                                int len = (int) Math.min(length, data.length - position);
+                                byte[] copy = new byte[len];
+                                System.arraycopy(data, (int) position, copy, 0, len);
+                                listener.onResponse(new DirectReadBuffer(ByteBuffer.wrap(copy), () -> lateBufferReleased.set(true)));
+                            } catch (InterruptedException e) {
+                                Thread.currentThread().interrupt();
+                                listener.onFailure(e);
+                            }
+                        });
+                        return;
+                    }
+                    chunkReads.incrementAndGet();
+                    listener.onFailure(new IllegalStateException("must not fall back to chunk read after cancel"));
+                }
+            };
+            TrackingCircuitBreaker breaker = new TrackingCircuitBreaker();
+            BlockFactory trackedFactory = BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(breaker).build();
+            ParquetIoWatermark watermark = new ParquetIoWatermark(1024 * 1024L);
+            ParquetFormatReader reader = new ParquetFormatReader(trackedFactory).withIoWatermark(watermark);
+
+            ExecutorService canceller = Executors.newSingleThreadExecutor();
+            try {
+                canceller.execute(() -> {
+                    try {
+                        if (oiReadDispatched.await(5, TimeUnit.SECONDS)) {
+                            cancelled.set(true);
+                        }
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                    }
+                });
+                try (ColumnExtractor extractor = new ParquetColumnExtractor(blockingSo, reader, footer, ErrorPolicy.PERMISSIVE)) {
+                    StorageRetryCancellation.runWithCancellation(
+                        cancelled::get,
+                        () -> expectThrows(
+                            TaskCancelledException.class,
+                            () -> extractor.extract("v", new long[] { 0, rows - 1 }, trackedFactory)
+                        )
+                    );
+                }
+            } finally {
+                canceller.shutdownNow();
+            }
+            assertEquals("cancellation must not fall back to chunk GET", 0, chunkReads.get());
+            releaseOiRead.countDown();
+            ioExecutor.shutdown();
+            assertTrue(ioExecutor.awaitTermination(5, TimeUnit.SECONDS));
+            assertTrue("late-delivered OffsetIndex buffer must be released", lateBufferReleased.get());
+            assertEquals(0L, breaker.getUsed());
+            assertEquals(0L, watermark.used());
+        } finally {
+            releaseOiRead.countDown();
+            ioExecutor.shutdownNow();
+        }
+    }
+
+    public void testPageFilteredExtractPreloadWasteBoundedAndWatermarkAdmitted() throws IOException {
+        MessageType schema = Types.buildMessage().required(PrimitiveType.PrimitiveTypeName.INT64).named("v").named("waste_bound_oi");
+        int rows = 10_000;
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        SimpleGroupFactory factory = new SimpleGroupFactory(schema);
+        try (
+            ParquetWriter<Group> writer = ExampleParquetWriter.builder(inMemoryOutputFile(out))
+                .withConf(new PlainParquetConfiguration())
+                .withCodecFactory(new PlainCompressionCodecFactory())
+                .withType(schema)
+                .withCompressionCodec(CompressionCodecName.UNCOMPRESSED)
+                .withDictionaryEncoding(false)
+                .withRowGroupSize(16 * 1024L)
+                .withPageRowCountLimit(200)
+                .build()
+        ) {
+            for (int i = 0; i < rows; i++) {
+                Group g = factory.newGroup();
+                g.append("v", i * 3L);
+                writer.write(g);
+            }
+        }
+        byte[] data = out.toByteArray();
+        ParquetMetadata baseFooter = loadFooter(new TrackingStorageObject(data));
+        assertTrue(baseFooter.getBlocks().size() >= 2);
+        ColumnChunkMetaData rg0Col = baseFooter.getBlocks().get(0).getColumns().get(0);
+        ColumnChunkMetaData rg1Col = baseFooter.getBlocks().get(1).getColumns().get(0);
+        byte[] oi0 = new byte[rg0Col.getOffsetIndexReference().getLength()];
+        System.arraycopy(data, (int) rg0Col.getOffsetIndexReference().getOffset(), oi0, 0, oi0.length);
+        byte[] oi1 = new byte[rg1Col.getOffsetIndexReference().getLength()];
+        System.arraycopy(data, (int) rg1Col.getOffsetIndexReference().getOffset(), oi1, 0, oi1.length);
+
+        // Place the two small OffsetIndex blobs separated by a 64 KiB gap.
+        int gap = 64 * 1024;
+        byte[] spaced = new byte[data.length + oi0.length + gap + oi1.length];
+        System.arraycopy(data, 0, spaced, 0, data.length);
+        int oi0Off = data.length;
+        System.arraycopy(oi0, 0, spaced, oi0Off, oi0.length);
+        int oi1Off = oi0Off + oi0.length + gap;
+        System.arraycopy(oi1, 0, spaced, oi1Off, oi1.length);
+
+        List<BlockMetaData> spacedBlocks = new ArrayList<>();
+        for (int i = 0; i < baseFooter.getBlocks().size(); i++) {
+            BlockMetaData orig = baseFooter.getBlocks().get(i);
+            BlockMetaData copy = new BlockMetaData();
+            copy.setRowCount(orig.getRowCount());
+            copy.setTotalByteSize(orig.getTotalByteSize());
+            copy.setPath(orig.getPath());
+            copy.setOrdinal(orig.getOrdinal());
+            copy.setRowIndexOffset(orig.getRowIndexOffset());
+            ColumnChunkMetaData c = orig.getColumns().get(0);
+            var ref = i == 0 ? new org.apache.parquet.internal.hadoop.metadata.IndexReference(oi0Off, oi0.length)
+                : i == 1 ? new org.apache.parquet.internal.hadoop.metadata.IndexReference(oi1Off, oi1.length)
+                : c.getOffsetIndexReference();
+            copy.addColumn(cloneColumnChunkWithOffsetIndex(c, ref));
+            spacedBlocks.add(copy);
+        }
+        ParquetMetadata spacedFooter = new ParquetMetadata(baseFooter.getFileMetaData(), spacedBlocks);
+
+        TrackingStorageObject so = new TrackingStorageObject(spaced);
+        // Watermark too small to admit the merged OffsetIndex bytes must fail open with 0 GETs.
+        ParquetIoWatermark tinyWatermark = new ParquetIoWatermark(1L);
+        assertNull(
+            PreloadedRowGroupMetadata.preloadOffsetIndexes(
+                spacedFooter,
+                Set.of(0, 1),
+                Set.of("v"),
+                so,
+                NoopCircuitBreaker.INSTANCE,
+                tinyWatermark,
+                null
+            )
+        );
+        assertEquals("denied preload must issue zero GETs", 0, so.reads.size());
+        assertEquals(0L, tinyWatermark.used());
+
+        ParquetIoWatermark roomyWatermark = new ParquetIoWatermark(1024 * 1024L);
+        try (
+            PreloadedRowGroupMetadata meta = PreloadedRowGroupMetadata.preloadOffsetIndexes(
+                spacedFooter,
+                Set.of(0, 1),
+                Set.of("v"),
+                so,
+                NoopCircuitBreaker.INSTANCE,
+                roomyWatermark,
+                null
+            )
+        ) {
+            assertNotNull(meta);
+            assertNotNull(meta.getOffsetIndex(0, "v"));
+            assertNotNull(meta.getOffsetIndex(1, "v"));
+        }
+        assertEquals("waste-bounded coalescing must not merge across 64 KiB gap", 2, so.reads.size());
+        assertEquals(0L, roomyWatermark.used());
+    }
+
+    public void testPageFilteredExtractRejectsBadRefZeroByteAndShiftedFirstPage() throws IOException {
+        MessageType schema = Types.buildMessage()
+            .required(PrimitiveType.PrimitiveTypeName.INT64)
+            .named("bad_ref")
+            .required(PrimitiveType.PrimitiveTypeName.INT64)
+            .named("zero_page")
+            .required(PrimitiveType.PrimitiveTypeName.INT64)
+            .named("shifted_p0")
+            .required(PrimitiveType.PrimitiveTypeName.INT64)
+            .named("good")
+            .named("r2_oi_validation");
+        int rows = 4000;
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        SimpleGroupFactory factory = new SimpleGroupFactory(schema);
+        try (
+            ParquetWriter<Group> writer = ExampleParquetWriter.builder(inMemoryOutputFile(out))
+                .withConf(new PlainParquetConfiguration())
+                .withCodecFactory(new PlainCompressionCodecFactory())
+                .withType(schema)
+                .withCompressionCodec(CompressionCodecName.UNCOMPRESSED)
+                .withDictionaryEncoding(false)
+                .withRowGroupSize(64 * 1024 * 1024L)
+                .withPageRowCountLimit(500)
+                .build()
+        ) {
+            for (int i = 0; i < rows; i++) {
+                Group g = factory.newGroup();
+                g.append("bad_ref", i * 2L);
+                g.append("zero_page", i * 3L);
+                g.append("shifted_p0", i * 5L);
+                g.append("good", i * 7L);
+                writer.write(g);
+            }
+        }
+        byte[] data = out.toByteArray();
+        ParquetMetadata baseFooter = loadFooter(new TrackingStorageObject(data));
+        assertEquals(1, baseFooter.getBlocks().size());
+        BlockMetaData rg0 = baseFooter.getBlocks().get(0);
+        ColumnChunkMetaData badRefCol = rg0.getColumns().get(0);
+        ColumnChunkMetaData zeroPageCol = rg0.getColumns().get(1);
+        ColumnChunkMetaData shiftedCol = rg0.getColumns().get(2);
+        ColumnChunkMetaData goodCol = rg0.getColumns().get(3);
+
+        OffsetIndex shiftedSrc = readOffsetIndexForTest(data, shiftedCol);
+        assertTrue("expected >= 2 pages for shifted first-page test", shiftedSrc.getPageCount() >= 2);
+        assertTrue("expected >= 2 pages for valid sibling column", readOffsetIndexForTest(data, goodCol).getPageCount() >= 2);
+
+        // Zero-byte page 0 at the valid first data page offset.
+        byte[] zeroPageOiBytes = serializeOffsetIndex(
+            new org.apache.parquet.format.OffsetIndex(
+                List.of(new org.apache.parquet.format.PageLocation(zeroPageCol.getFirstDataPageOffset(), 0, 0L))
+            )
+        );
+        // Physical page 1 mislabeled as row 0 (omits physical page 0).
+        byte[] shiftedP0OiBytes = serializeOffsetIndex(
+            new org.apache.parquet.format.OffsetIndex(
+                List.of(new org.apache.parquet.format.PageLocation(shiftedSrc.getOffset(1), shiftedSrc.getCompressedPageSize(1), 0L))
+            )
+        );
+        byte[] patched = new byte[data.length + zeroPageOiBytes.length + shiftedP0OiBytes.length];
+        System.arraycopy(data, 0, patched, 0, data.length);
+        int zeroOff = data.length;
+        System.arraycopy(zeroPageOiBytes, 0, patched, zeroOff, zeroPageOiBytes.length);
+        int shiftedOff = zeroOff + zeroPageOiBytes.length;
+        System.arraycopy(shiftedP0OiBytes, 0, patched, shiftedOff, shiftedP0OiBytes.length);
+
+        var badRef = new org.apache.parquet.internal.hadoop.metadata.IndexReference(-1L, 32);
+        var overflowRef = new org.apache.parquet.internal.hadoop.metadata.IndexReference(Long.MAX_VALUE - 4L, 16);
+        var pastEofRef = new org.apache.parquet.internal.hadoop.metadata.IndexReference(patched.length - 4L, 16);
+        assertFalse(PreloadedRowGroupMetadata.isValidOffsetIndexReference(badRef, patched.length));
+        assertFalse(PreloadedRowGroupMetadata.isValidOffsetIndexReference(overflowRef, patched.length));
+        assertFalse(PreloadedRowGroupMetadata.isValidOffsetIndexReference(pastEofRef, patched.length));
+        assertTrue(PreloadedRowGroupMetadata.isValidOffsetIndexReference(goodCol.getOffsetIndexReference(), patched.length));
+
+        BlockMetaData copy = new BlockMetaData();
+        copy.setRowCount(rg0.getRowCount());
+        copy.setTotalByteSize(rg0.getTotalByteSize());
+        copy.setPath(rg0.getPath());
+        copy.setOrdinal(rg0.getOrdinal());
+        copy.setRowIndexOffset(rg0.getRowIndexOffset());
+        copy.addColumn(cloneColumnChunkWithOffsetIndex(badRefCol, badRef));
+        copy.addColumn(
+            cloneColumnChunkWithOffsetIndex(
+                zeroPageCol,
+                new org.apache.parquet.internal.hadoop.metadata.IndexReference(zeroOff, zeroPageOiBytes.length)
+            )
+        );
+        copy.addColumn(
+            cloneColumnChunkWithOffsetIndex(
+                shiftedCol,
+                new org.apache.parquet.internal.hadoop.metadata.IndexReference(shiftedOff, shiftedP0OiBytes.length)
+            )
+        );
+        copy.addColumn(cloneColumnChunkWithOffsetIndex(goodCol, goodCol.getOffsetIndexReference()));
+        ParquetMetadata patchedFooter = new ParquetMetadata(baseFooter.getFileMetaData(), List.of(copy));
+
+        TrackingStorageObject so = new TrackingStorageObject(patched);
+        long[] positions = { 0, 1, 10 };
+        so.reads.clear();
+        ParquetFormatReader reader = new ParquetFormatReader(blockFactory);
+        Block[] blocks = null;
+        try (ColumnExtractor extractor = new ParquetColumnExtractor(so, reader, patchedFooter, ErrorPolicy.PERMISSIVE)) {
+            blocks = extractor.extract(new String[] { "bad_ref", "zero_page", "shifted_p0", "good" }, null, positions, blockFactory);
+            LongBlock b0 = (LongBlock) blocks[0];
+            LongBlock b1 = (LongBlock) blocks[1];
+            LongBlock b2 = (LongBlock) blocks[2];
+            LongBlock b3 = (LongBlock) blocks[3];
+            for (int i = 0; i < positions.length; i++) {
+                assertEquals(positions[i] * 2L, b0.getLong(i));
+                assertEquals(positions[i] * 3L, b1.getLong(i));
+                assertEquals(positions[i] * 5L, b2.getLong(i));
+                assertEquals(positions[i] * 7L, b3.getLong(i));
+            }
+        } finally {
+            if (blocks != null) {
+                Releasables.close(blocks);
+            }
+        }
+        assertEquals(
+            badRefCol.getTotalSize(),
+            sumOverlappingBytes(so.reads, badRefCol.getStartingPos(), badRefCol.getStartingPos() + badRefCol.getTotalSize())
+        );
+        assertEquals(
+            zeroPageCol.getTotalSize(),
+            sumOverlappingBytes(so.reads, zeroPageCol.getStartingPos(), zeroPageCol.getStartingPos() + zeroPageCol.getTotalSize())
+        );
+        assertEquals(
+            shiftedCol.getTotalSize(),
+            sumOverlappingBytes(so.reads, shiftedCol.getStartingPos(), shiftedCol.getStartingPos() + shiftedCol.getTotalSize())
+        );
+        assertTrue(
+            "valid sibling column must remain page-filtered",
+            sumOverlappingBytes(so.reads, goodCol.getStartingPos(), goodCol.getStartingPos() + goodCol.getTotalSize()) < goodCol
+                .getTotalSize()
+        );
+    }
+
+    public void testPageFilteredExtractFallsBackOnPreloadBreakerOrTimeoutButPropagatesCancel() throws IOException {
+        MessageType schema = Types.buildMessage().required(PrimitiveType.PrimitiveTypeName.INT64).named("v").named("preload_fallback");
+        int rows = 4000;
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        SimpleGroupFactory factory = new SimpleGroupFactory(schema);
+        try (
+            ParquetWriter<Group> writer = ExampleParquetWriter.builder(inMemoryOutputFile(out))
+                .withConf(new PlainParquetConfiguration())
+                .withCodecFactory(new PlainCompressionCodecFactory())
+                .withType(schema)
+                .withCompressionCodec(CompressionCodecName.UNCOMPRESSED)
+                .withDictionaryEncoding(false)
+                .withRowGroupSize(64 * 1024 * 1024L)
+                .withPageRowCountLimit(500)
+                .build()
+        ) {
+            for (int i = 0; i < rows; i++) {
+                Group g = factory.newGroup();
+                g.append("v", i * 11L);
+                writer.write(g);
+            }
+        }
+        byte[] data = out.toByteArray();
+        ParquetMetadata footer = loadFooter(new TrackingStorageObject(data));
+        ColumnChunkMetaData col = footer.getBlocks().get(0).getColumns().get(0);
+        var oiRef = col.getOffsetIndexReference();
+        assertNotNull(oiRef);
+
+        // Case 1: CircuitBreakingException during OffsetIndex preload releases watermark hold and falls back to whole-chunk read.
+        TrackingStorageObject breakerSo = new TrackingStorageObject(data);
+        ParquetIoWatermark breakerWatermark = new ParquetIoWatermark(1024 * 1024L);
+        AtomicBoolean failPreloadBreaker = new AtomicBoolean(true);
+        TrackingCircuitBreaker breaker = new TrackingCircuitBreaker() {
+            @Override
+            public void addEstimateBytesAndMaybeBreak(long bytes, String label) throws CircuitBreakingException {
+                if (failPreloadBreaker.compareAndSet(true, false)) {
+                    throw new CircuitBreakingException("simulated preload breaker refusal", bytes, 0L, CircuitBreaker.Durability.TRANSIENT);
+                }
+                super.addEstimateBytesAndMaybeBreak(bytes, label);
+            }
+        };
+        BlockFactory breakerFactory = BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(breaker).build();
+        assertNull(
+            PreloadedRowGroupMetadata.preloadOffsetIndexes(footer, Set.of(0), Set.of("v"), breakerSo, breaker, breakerWatermark, null)
+        );
+        assertEquals("watermark hold must be released on breaker refusal", 0L, breakerWatermark.used());
+        failPreloadBreaker.set(true);
+        breakerSo.reads.clear();
+        ParquetFormatReader breakerReader = new ParquetFormatReader(breakerFactory).withIoWatermark(breakerWatermark);
+        try (ColumnExtractor extractor = new ParquetColumnExtractor(breakerSo, breakerReader, footer, ErrorPolicy.PERMISSIVE)) {
+            try (LongBlock block = (LongBlock) extractor.extract("v", new long[] { 0, rows - 1 }, breakerFactory)) {
+                assertEquals(0L, block.getLong(0));
+                assertEquals((rows - 1L) * 11L, block.getLong(1));
+            }
+        }
+        assertEquals(0L, breakerWatermark.used());
+        assertEquals(
+            "breaker refusal on preload must fall back to whole-chunk read",
+            col.getTotalSize(),
+            sumOverlappingBytes(breakerSo.reads, col.getStartingPos(), col.getStartingPos() + col.getTotalSize())
+        );
+
+        // Case 2: ElasticsearchTimeoutException during OffsetIndex preload releases hold and falls back to whole-chunk read.
+        TrackingStorageObject timeoutSo = new TrackingStorageObject(data) {
+            @Override
+            public void readBytesAsync(
+                long position,
+                long length,
+                DirectBufferFactory bufferFactory,
+                Executor executor,
+                ActionListener<DirectReadBuffer> listener
+            ) {
+                if (overlaps(position, position + length, oiRef.getOffset(), oiRef.getOffset() + oiRef.getLength())) {
+                    listener.onFailure(new ElasticsearchTimeoutException("simulated preload timeout"));
+                    return;
+                }
+                super.readBytesAsync(position, length, bufferFactory, executor, listener);
+            }
+        };
+        ParquetIoWatermark timeoutWatermark = new ParquetIoWatermark(1024 * 1024L);
+        TrackingCircuitBreaker timeoutBreaker = new TrackingCircuitBreaker();
+        BlockFactory timeoutFactory = BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(timeoutBreaker).build();
+        ParquetFormatReader timeoutReader = new ParquetFormatReader(timeoutFactory).withIoWatermark(timeoutWatermark);
+        try (ColumnExtractor extractor = new ParquetColumnExtractor(timeoutSo, timeoutReader, footer, ErrorPolicy.PERMISSIVE)) {
+            try (LongBlock block = (LongBlock) extractor.extract("v", new long[] { 0, rows - 1 }, timeoutFactory)) {
+                assertEquals(0L, block.getLong(0));
+                assertEquals((rows - 1L) * 11L, block.getLong(1));
+            }
+        }
+        assertEquals(0L, timeoutWatermark.used());
+        assertEquals(
+            "timeout on preload must fall back to whole-chunk read",
+            col.getTotalSize(),
+            sumOverlappingBytes(timeoutSo.reads, col.getStartingPos(), col.getStartingPos() + col.getTotalSize())
+        );
+
+        // Case 3: Timeout observed while query is cancelled must propagate cancellation/timeout without fallback.
+        AtomicInteger cancelChunkReads = new AtomicInteger(0);
+        AtomicBoolean cancelled = new AtomicBoolean(false);
+        TrackingStorageObject cancelSo = new TrackingStorageObject(data) {
+            @Override
+            public void readBytesAsync(
+                long position,
+                long length,
+                DirectBufferFactory bufferFactory,
+                Executor executor,
+                ActionListener<DirectReadBuffer> listener
+            ) {
+                if (overlaps(position, position + length, oiRef.getOffset(), oiRef.getOffset() + oiRef.getLength())) {
+                    cancelled.set(true);
+                    listener.onFailure(new ElasticsearchTimeoutException("timed out after cancel"));
+                    return;
+                }
+                cancelChunkReads.incrementAndGet();
+                super.readBytesAsync(position, length, bufferFactory, executor, listener);
+            }
+        };
+        ParquetIoWatermark cancelWatermark = new ParquetIoWatermark(1024 * 1024L);
+        TrackingCircuitBreaker cancelBreaker = new TrackingCircuitBreaker();
+        BlockFactory cancelFactory = BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(cancelBreaker).build();
+        ParquetFormatReader cancelReader = new ParquetFormatReader(cancelFactory).withIoWatermark(cancelWatermark);
+        try (ColumnExtractor extractor = new ParquetColumnExtractor(cancelSo, cancelReader, footer, ErrorPolicy.PERMISSIVE)) {
+            StorageRetryCancellation.runWithCancellation(cancelled::get, () -> {
+                Exception e = expectThrows(Exception.class, () -> extractor.extract("v", new long[] { 0, rows - 1 }, cancelFactory));
+                assertTrue(
+                    "expected TaskCancelledException or ElasticsearchTimeoutException, got " + e,
+                    e instanceof TaskCancelledException || e instanceof ElasticsearchTimeoutException
+                );
+            });
+        }
+        assertEquals("cancelled timeout must not fall back to chunk read", 0, cancelChunkReads.get());
+        assertEquals(0L, cancelWatermark.used());
+
+        // Case 3b: Breaker refusal that triggers right as cancellation activates must propagate rather than falling back.
+        AtomicBoolean cancelledAtBreaker = new AtomicBoolean(false);
+        TrackingCircuitBreaker cancelledBreaker = new TrackingCircuitBreaker() {
+            @Override
+            public void addEstimateBytesAndMaybeBreak(long bytes, String label) throws CircuitBreakingException {
+                cancelledAtBreaker.set(true);
+                throw new CircuitBreakingException("refused after cancel", bytes, 0L, CircuitBreaker.Durability.TRANSIENT);
+            }
+        };
+        ParquetIoWatermark cancelledBreakerWatermark = new ParquetIoWatermark(1024 * 1024L);
+        StorageRetryCancellation.runWithCancellation(
+            cancelledAtBreaker::get,
+            () -> expectThrows(
+                TaskCancelledException.class,
+                () -> PreloadedRowGroupMetadata.preloadOffsetIndexes(
+                    footer,
+                    Set.of(0),
+                    Set.of("v"),
+                    breakerSo,
+                    cancelledBreaker,
+                    cancelledBreakerWatermark,
+                    null
+                )
+            )
+        );
+        assertEquals(0L, cancelledBreakerWatermark.used());
+    }
+
+    public void testPageFilteredExtractRejectsIncompleteMultiPageOffsetIndex() throws IOException {
+        MessageType schema = Types.buildMessage().required(PrimitiveType.PrimitiveTypeName.INT64).named("v").named("truncated_oi");
+        int rows = 4000;
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        SimpleGroupFactory factory = new SimpleGroupFactory(schema);
+        try (
+            ParquetWriter<Group> writer = ExampleParquetWriter.builder(inMemoryOutputFile(out))
+                .withConf(new PlainParquetConfiguration())
+                .withCodecFactory(new PlainCompressionCodecFactory())
+                .withType(schema)
+                .withCompressionCodec(CompressionCodecName.UNCOMPRESSED)
+                .withDictionaryEncoding(false)
+                .withRowGroupSize(64 * 1024 * 1024L)
+                .withPageRowCountLimit(500)
+                .build()
+        ) {
+            for (int i = 0; i < rows; i++) {
+                Group g = factory.newGroup();
+                g.append("v", i * 13L);
+                writer.write(g);
+            }
+        }
+        byte[] data = out.toByteArray();
+        ParquetMetadata baseFooter = loadFooter(new TrackingStorageObject(data));
+        BlockMetaData rg0 = baseFooter.getBlocks().get(0);
+        ColumnChunkMetaData col = rg0.getColumns().get(0);
+        OffsetIndex fullOi = readOffsetIndexForTest(data, col);
+        assertTrue("fixture must span multiple data pages", fullOi.getPageCount() >= 2);
+
+        // Truncate the OffsetIndex to only its original first PageLocation: starts at row 0 and
+        // matches firstDataPageOffset, but ends strictly before chunkEnd.
+        var truncatedThrift = new org.apache.parquet.format.OffsetIndex(
+            List.of(new org.apache.parquet.format.PageLocation(fullOi.getOffset(0), fullOi.getCompressedPageSize(0), 0L))
+        );
+        OffsetIndex truncatedOi = org.apache.parquet.format.converter.ParquetMetadataConverter.fromParquetOffsetIndex(truncatedThrift);
+        byte[] truncatedBytes = serializeOffsetIndex(truncatedThrift);
+        byte[] patched = new byte[data.length + truncatedBytes.length];
+        System.arraycopy(data, 0, patched, 0, data.length);
+        System.arraycopy(truncatedBytes, 0, patched, data.length, truncatedBytes.length);
+
+        assertTrue(PreloadedRowGroupMetadata.isValidOffsetIndex(fullOi, col, rg0.getRowCount(), data.length));
+        assertFalse(PreloadedRowGroupMetadata.isValidOffsetIndex(truncatedOi, col, rg0.getRowCount(), patched.length));
+
+        BlockMetaData copy = new BlockMetaData();
+        copy.setRowCount(rg0.getRowCount());
+        copy.setTotalByteSize(rg0.getTotalByteSize());
+        copy.setPath(rg0.getPath());
+        copy.setOrdinal(rg0.getOrdinal());
+        copy.setRowIndexOffset(rg0.getRowIndexOffset());
+        copy.addColumn(
+            cloneColumnChunkWithOffsetIndex(
+                col,
+                new org.apache.parquet.internal.hadoop.metadata.IndexReference(data.length, truncatedBytes.length)
+            )
+        );
+        ParquetMetadata patchedFooter = new ParquetMetadata(baseFooter.getFileMetaData(), List.of(copy));
+
+        TrackingStorageObject so = new TrackingStorageObject(patched);
+        ParquetFormatReader reader = new ParquetFormatReader(blockFactory);
+        long[] positions = { 0, rows - 1 };
+        try (ColumnExtractor extractor = new ParquetColumnExtractor(so, reader, patchedFooter, ErrorPolicy.PERMISSIVE)) {
+            try (LongBlock block = (LongBlock) extractor.extract("v", positions, blockFactory)) {
+                assertEquals(positions.length, block.getPositionCount());
+                assertEquals(0L, block.getLong(0));
+                assertEquals((rows - 1L) * 13L, block.getLong(1));
+            }
+        }
+        assertEquals(
+            "incomplete OffsetIndex must fall back to whole-chunk read",
+            col.getTotalSize(),
+            sumOverlappingBytes(so.reads, col.getStartingPos(), col.getStartingPos() + col.getTotalSize())
+        );
+    }
+
+    private static byte[] serializeOffsetIndex(org.apache.parquet.format.OffsetIndex oi) throws IOException {
+        ByteArrayOutputStream baos = new ByteArrayOutputStream();
+        Util.writeOffsetIndex(oi, baos);
+        return baos.toByteArray();
+    }
+
+    private static ColumnChunkMetaData cloneColumnChunkWithOffsetIndex(
+        ColumnChunkMetaData c,
+        org.apache.parquet.internal.hadoop.metadata.IndexReference ref
+    ) {
+        ColumnChunkMetaData cloned = ColumnChunkMetaData.get(
+            c.getPath(),
+            c.getPrimitiveType(),
+            c.getCodec(),
+            c.getEncodingStats(),
+            c.getEncodings(),
+            c.getStatistics(),
+            c.getFirstDataPageOffset(),
+            c.getDictionaryPageOffset(),
+            c.getValueCount(),
+            c.getTotalSize(),
+            c.getTotalUncompressedSize()
+        );
+        if (ref != null) {
+            cloned.setOffsetIndexReference(ref);
+        }
+        return cloned;
+    }
+
+    private static long sumOverlappingBytes(List<long[]> reads, long windowStart, long windowEnd) {
+        long total = 0;
+        for (long[] r : reads) {
+            long start = Math.max(r[0], windowStart);
+            long end = Math.min(r[0] + r[1], windowEnd);
+            if (end > start) {
+                total += end - start;
+            }
+        }
+        return total;
+    }
+
+    private static OffsetIndex readOffsetIndexForTest(byte[] data, ColumnChunkMetaData col) throws IOException {
+        var ref = col.getOffsetIndexReference();
+        var thrift = Util.readOffsetIndex(new ByteArrayInputStream(data, (int) ref.getOffset(), ref.getLength()));
+        return org.apache.parquet.format.converter.ParquetMetadataConverter.fromParquetOffsetIndex(thrift);
+    }
+
+    private static ParquetMetadata stripOffsetIndexes(ParquetMetadata footer) {
+        List<BlockMetaData> blocks = new ArrayList<>();
+        for (BlockMetaData orig : footer.getBlocks()) {
+            BlockMetaData copy = new BlockMetaData();
+            copy.setRowCount(orig.getRowCount());
+            copy.setTotalByteSize(orig.getTotalByteSize());
+            copy.setPath(orig.getPath());
+            copy.setOrdinal(orig.getOrdinal());
+            copy.setRowIndexOffset(orig.getRowIndexOffset());
+            for (ColumnChunkMetaData c : orig.getColumns()) {
+                ColumnChunkMetaData stripped = ColumnChunkMetaData.get(
+                    c.getPath(),
+                    c.getPrimitiveType(),
+                    c.getCodec(),
+                    c.getEncodingStats(),
+                    c.getEncodings(),
+                    c.getStatistics(),
+                    c.getFirstDataPageOffset(),
+                    c.getDictionaryPageOffset(),
+                    c.getValueCount(),
+                    c.getTotalSize(),
+                    c.getTotalUncompressedSize()
+                );
+                copy.addColumn(stripped);
+            }
+            blocks.add(copy);
+        }
+        return new ParquetMetadata(footer.getFileMetaData(), blocks);
+    }
+
     // -----------------------------------------------------------------------------------------
     // Fixtures
     // -----------------------------------------------------------------------------------------
@@ -1927,12 +3203,23 @@ public class ParquetColumnExtractorTests extends ESTestCase {
      * position. The {@code newStream()} (no-arg, full-file) call is also recorded so the test
      * can detect a "scan the whole file" regression even if it sneaks in via that path.
      */
-    private static final class TrackingStorageObject extends AbstractTestStorageObject {
+    private static class TrackingStorageObject extends AbstractTestStorageObject {
         private final byte[] data;
+        private final String version;
         final List<long[]> reads = new ArrayList<>();
 
         TrackingStorageObject(byte[] data) {
+            this(data, null);
+        }
+
+        TrackingStorageObject(byte[] data, String version) {
             this.data = data;
+            this.version = version;
+        }
+
+        @Override
+        public String version() {
+            return version;
         }
 
         @Override

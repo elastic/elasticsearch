@@ -280,7 +280,6 @@ import java.util.Map;
 import java.util.SequencedMap;
 import java.util.Set;
 import java.util.SortedMap;
-import java.util.TreeMap;
 import java.util.TreeSet;
 import java.util.function.Function;
 import java.util.function.Predicate;
@@ -2057,23 +2056,21 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
             if (scope != null) {
                 failForAConflict(target, path, scope);
             }
-            Map<String, EsField> children = childrenOf(collection);
             List<Attribute> expanded = new ArrayList<>();
             List<String> paths = new ArrayList<>();
             Map<String, FieldAttribute> runtimeParents = scope == null
                 ? Map.of()
                 : runtimeFieldsOfTheParent(childrenOutput, scope, expand.child());
-            for (Map.Entry<String, EsField> child : children.entrySet()) {
+            for (Map.Entry<String, List<EsField>> child : collection.childFields().entrySet()) {
+                EsField field = child.getValue().getFirst();
+                // A collection inside the collection is not expanded
+                if (field instanceof NestedEsField) {
+                    continue;
+                }
                 String relative = child.getKey();
                 String childName = name + "." + relative;
                 String parentName = childName.substring(0, childName.lastIndexOf('.'));
-                FieldAttribute expandedChild = FieldAttribute.ofMappedField(
-                    expand.source(),
-                    parentName,
-                    childName,
-                    child.getValue(),
-                    false
-                );
+                FieldAttribute expandedChild = FieldAttribute.ofMappedField(expand.source(), parentName, childName, field, false);
                 paths.add(relative);
                 FieldAttribute parentField = runtimeParents.get(path + "." + relative);
                 if (parentField == null) {
@@ -2092,20 +2089,6 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                 expanded.add(new UnsupportedAttribute(expand.source(), childName, new UnsupportedEsField(childName, types), message));
             }
             return new NestedExpand(expand.source(), expand.child(), null, path, expanded, paths);
-        }
-
-        /**
-         * The fields of one nested object that an expansion reads, by their path below it, as the collection column carries them. A
-         * collection inside the collection is not one of them.
-         */
-        private static Map<String, EsField> childrenOf(IndexNestedAttribute collection) {
-            Map<String, EsField> children = new TreeMap<>();
-            collection.childFields().forEach((relative, fields) -> {
-                if (fields.getFirst() instanceof NestedEsField == false) {
-                    children.put(relative, fields.getFirst());
-                }
-            });
-            return children;
         }
 
         /**

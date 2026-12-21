@@ -8,21 +8,17 @@
 package org.elasticsearch.xpack.esql.action;
 
 import org.elasticsearch.cluster.metadata.View;
-import org.elasticsearch.common.Strings;
 import org.elasticsearch.core.TimeValue;
-import org.elasticsearch.xcontent.XContentParserConfiguration;
-import org.elasticsearch.xcontent.json.JsonXContent;
 import org.elasticsearch.xpack.esql.view.PutViewAction;
 import org.junit.Before;
 
 import java.util.Locale;
-import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.TimeUnit;
 import java.util.regex.Pattern;
 
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertAcked;
 import static org.hamcrest.Matchers.equalTo;
-import static org.hamcrest.Matchers.hasKey;
 import static org.hamcrest.Matchers.notNullValue;
 
 public class CrossClusterStreamQueryIT extends AbstractCrossClusterTestCase {
@@ -97,7 +93,6 @@ public class CrossClusterStreamQueryIT extends AbstractCrossClusterTestCase {
         assertFalse("const must not be marked null — it is populated on " + REMOTE_CLUSTER_1, header.nullColumns()[constIndex]);
     }
 
-    @SuppressWarnings("unchecked")
     public void testIncludeCcsMetadataInFooter() throws Exception {
         EsqlQueryRequest source = EsqlQueryRequest.syncEsqlQueryRequest(
             "FROM " + LOCAL_INDEX + "," + REMOTE_CLUSTER_1 + ":" + REMOTE_INDEX + " | STATS count(*)"
@@ -105,29 +100,20 @@ public class CrossClusterStreamQueryIT extends AbstractCrossClusterTestCase {
         source.includeCCSMetadata(true);
 
         StreamQueryTestUtils.CountingStreamSubscriber subscriber = new StreamQueryTestUtils.CountingStreamSubscriber();
-        StreamHeader header = StreamQueryTestUtils.executeStreamRequest(client(LOCAL_CLUSTER), source, subscriber);
+        StreamQueryTestUtils.executeStreamRequest(client(LOCAL_CLUSTER), source, subscriber);
 
         StreamFooter footer = subscriber.footer;
         assertNotNull("footer must be present after the stream completes", footer);
         assertThat(footer.status(), equalTo(200));
-        assertThat("clusters payload must be non-null with include_ccs_metadata=true", footer.clusters(), notNullValue());
-
-        String clustersJson = Strings.toString(footer.clusters());
-        Map<String, Object> clusters;
-        try (var parser = JsonXContent.jsonXContent.createParser(XContentParserConfiguration.EMPTY, clustersJson)) {
-            clusters = parser.map();
+        EsqlExecutionInfo executionInfo = footer.executionInfo();
+        assertThat(executionInfo, notNullValue());
+        assertTrue("include_ccs_metadata=true must report _clusters", executionInfo.hasMetadataToReport());
+        assertThat(executionInfo.clusterAliases(), equalTo(Set.of(LOCAL_CLUSTER, REMOTE_CLUSTER_1)));
+        for (String clusterAlias : executionInfo.clusterAliases()) {
+            EsqlExecutionInfo.Cluster cluster = executionInfo.getCluster(clusterAlias);
+            assertThat(cluster.getStatus(), equalTo(EsqlExecutionInfo.Cluster.Status.SUCCESSFUL));
+            assertThat(cluster.getTotalShards(), notNullValue());
         }
-
-        assertThat("expected 2 clusters: local + one remote", clusters.get("total"), equalTo(2));
-        assertThat("all clusters must succeed", clusters.get("successful"), equalTo(2));
-        assertThat(clusters, hasKey("details"));
-        Map<String, Object> details = (Map<String, Object>) clusters.get("details");
-        assertThat("local cluster must appear in details", details, hasKey("(local)"));
-        assertThat("remote cluster must appear in details", details, hasKey(REMOTE_CLUSTER_1));
-        Map<String, Object> localDetails = (Map<String, Object>) details.get("(local)");
-        assertThat(localDetails, hasKey("_shards"));
-        Map<String, Object> remoteDetails = (Map<String, Object>) details.get(REMOTE_CLUSTER_1);
-        assertThat(remoteDetails, hasKey("_shards"));
     }
 
     private static int indexOfColumn(StreamHeader header, String name) {

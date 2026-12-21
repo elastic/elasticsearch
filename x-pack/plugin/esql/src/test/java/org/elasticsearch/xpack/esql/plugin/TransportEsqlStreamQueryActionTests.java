@@ -607,10 +607,6 @@ public class TransportEsqlStreamQueryActionTests extends ESTestCase {
             )
         );
         assertTrue("precondition: execution info must have metadata to report", executionInfo.hasMetadataToReport());
-        assertNotNull(
-            "precondition: a success footer would include _clusters",
-            TransportEsqlStreamQueryAction.footerClusters(executionInfo)
-        );
 
         Exception ex = new ElasticsearchStatusException("boom", RestStatus.BAD_REQUEST);
         StreamFooter footer = TransportEsqlStreamQueryAction.failureFooter(
@@ -621,7 +617,7 @@ public class TransportEsqlStreamQueryActionTests extends ESTestCase {
             new ThreadContext(Settings.EMPTY)
         );
 
-        assertNull("a failure footer must not report _clusters, as clusters may still look like they are running", footer.clusters());
+        assertNull("a failure footer must not report _clusters, as clusters may still look like they are running", footer.executionInfo());
         assertSame(ex, footer.error());
         assertEquals(RestStatus.BAD_REQUEST.getStatus(), footer.status());
         assertNull(footer.completionInfo());
@@ -644,7 +640,7 @@ public class TransportEsqlStreamQueryActionTests extends ESTestCase {
 
         assertTrue(footer.isPartial());
         assertEquals(List.of("some warning"), footer.warnings());
-        assertNull(footer.clusters());
+        assertNull(footer.executionInfo());
     }
 
     public void testMarkPartialFromCompletionInfoLeavesNonPartialUnchanged() {

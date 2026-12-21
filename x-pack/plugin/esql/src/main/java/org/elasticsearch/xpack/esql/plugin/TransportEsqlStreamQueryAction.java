@@ -42,7 +42,6 @@ import org.elasticsearch.tasks.TaskCancelledException;
 import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.transport.RemoteClusterService;
 import org.elasticsearch.transport.TransportService;
-import org.elasticsearch.xcontent.ToXContent;
 import org.elasticsearch.xpack.core.ClientHelper;
 import org.elasticsearch.xpack.core.esql.QueryMetricsListener;
 import org.elasticsearch.xpack.esql.action.ColumnInfoImpl;
@@ -527,7 +526,7 @@ public class TransportEsqlStreamQueryAction extends TransportAction<EsqlStreamQu
                         executionInfo.isPartial(),
                         warnings,
                         result.completionInfo(),
-                        footerClusters(executionInfo),
+                        executionInfo,
                         null,
                         profile,
                         true,
@@ -598,13 +597,6 @@ public class TransportEsqlStreamQueryAction extends TransportAction<EsqlStreamQu
      */
     public static DriverCompletionInfo workDoneBeforeFailure(EsqlExecutionInfo executionInfo, @Nullable Result finalResult) {
         return finalResult != null ? finalResult.completionInfo() : executionInfo.failedWork();
-    }
-
-    static ToXContent footerClusters(EsqlExecutionInfo executionInfo) {
-        if (executionInfo.hasMetadataToReport() == false) {
-            return null;
-        }
-        return ChunkedToXContent.wrapAsToXContent(executionInfo);
     }
 
     /**

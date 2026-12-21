@@ -45,6 +45,7 @@ import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.test.rest.FakeRestChannel;
 import org.elasticsearch.test.rest.FakeRestRequest;
 import org.elasticsearch.transport.BytesRefRecycler;
+import org.elasticsearch.transport.RemoteClusterService;
 import org.elasticsearch.transport.RemoteTransportException;
 import org.elasticsearch.xcontent.NamedXContentRegistry;
 import org.elasticsearch.xcontent.ToXContent;
@@ -1396,16 +1397,19 @@ public class EsqlStreamResponseListenerTests extends ESTestCase {
 
     @SuppressWarnings("unchecked")
     public void testFooterWithClusters() throws IOException {
-        ToXContent clusters = (builder, params) -> {
-            builder.startObject();
-            builder.field("total", 1);
-            builder.endObject();
-            return builder;
-        };
+        EsqlExecutionInfo executionInfo = new EsqlExecutionInfo(alias -> false, EsqlExecutionInfo.IncludeExecutionMetadata.ALWAYS);
+        executionInfo.swapCluster(
+            RemoteClusterService.LOCAL_CLUSTER_GROUP_KEY,
+            (k, v) -> new EsqlExecutionInfo.Cluster(
+                RemoteClusterService.LOCAL_CLUSTER_GROUP_KEY,
+                RemoteClusterService.LOCAL_CLUSTER_GROUP_KEY,
+                "test"
+            )
+        );
 
         Subscribed s = subscribe(simpleColumns(), null);
         s.producer().finish();
-        s.publisher().completeWithFooter(new StreamFooter(200, 50L, false, List.of(), null, clusters, null, null, true, 0L));
+        s.publisher().completeWithFooter(new StreamFooter(200, 50L, false, List.of(), null, executionInfo, null, null, true, 0L));
         ChunkedRestResponseBodyPart columnsPart = s.response().chunkedContent();
         encodeBodyPart(columnsPart);
 

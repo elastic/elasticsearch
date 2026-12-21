@@ -11,7 +11,6 @@ import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.common.xcontent.ChunkedToXContent;
 import org.elasticsearch.compute.operator.DriverCompletionInfo;
 import org.elasticsearch.core.Nullable;
-import org.elasticsearch.xcontent.ToXContent;
 
 import java.util.List;
 
@@ -25,7 +24,7 @@ public record StreamFooter(
     boolean isPartial,
     List<String> warnings,
     DriverCompletionInfo completionInfo,
-    @Nullable ToXContent clusters,
+    @Nullable EsqlExecutionInfo executionInfo,
     Exception error,
     @Nullable ChunkedToXContent profile,
     boolean complete,
@@ -33,7 +32,7 @@ public record StreamFooter(
 ) {
     /**
      * Turns a success footer into a failure footer for a stream that failed after the footer was published,
-     * keeping its timing, warnings, completion info, clusters and profile.
+     * keeping its timing, warnings, completion info, execution info and profile.
      */
     public StreamFooter withError(Exception e) {
         return new StreamFooter(
@@ -42,7 +41,7 @@ public record StreamFooter(
             isPartial,
             warnings,
             completionInfo,
-            clusters,
+            executionInfo,
             e,
             profile,
             false,

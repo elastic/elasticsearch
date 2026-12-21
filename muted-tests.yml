@@ -52,11 +52,6 @@ tests:
 - class: org.elasticsearch.xpack.stateless.objectstore.AzureMultiProjectObjectStoreIT
   method: testObjectStoreSeparation
   issue: https://github.com/elastic/elasticsearch-serverless/issues/6311
-- class: org.elasticsearch.xpack.stateless.cache.SearchCommitPrefetcherIT
-  tasks:
-  - :x-pack:plugin:stateless:internalClusterTest
-  method: testForceCommitPrefetch
-  issue: https://github.com/elastic/elasticsearch/issues/147847
 - class: org.elasticsearch.xpack.ml.integration.RevertModelSnapshotIT
   tasks:
   - :x-pack:plugin:ml:qa:native-multi-node-tests:javaRestTest

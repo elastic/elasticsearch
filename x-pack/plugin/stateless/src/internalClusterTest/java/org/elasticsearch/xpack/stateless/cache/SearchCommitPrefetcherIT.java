@@ -888,7 +888,9 @@ public class SearchCommitPrefetcherIT extends AbstractStatelessPluginIntegTestCa
         allNewCommitNotificationsProcessedFuture.get(10, TimeUnit.SECONDS);
 
         if (forcePrefetch) {
-            assertBusy(() -> assertThat(searchEngine.getTotalPrefetchedBytes(), is(equalTo(bccBlobsTotalSizeInBytes))));
+            // Each commit sends two commit notifications, the second one after the upload. If the second one is delayed, and another commit
+            // notification evicts the region, then the second one can fetch the region again, overcounting the bytes fetched.
+            assertBusy(() -> assertThat(searchEngine.getTotalPrefetchedBytes(), is(greaterThanOrEqualTo(bccBlobsTotalSizeInBytes))));
         } else {
             assertBusy(() -> assertThat(searchEngine.getTotalPrefetchedBytes(), is(lessThan(bccBlobsTotalSizeInBytes))));
         }

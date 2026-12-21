@@ -726,3 +726,8 @@ tests:
   - :x-pack:plugin:esql:internalClusterTest
   method: test {csv-spec:nested_expand.renameParentBeforeExpand}
   issue: https://github.com/elastic/elasticsearch/issues/170044
+- class: org.elasticsearch.index.reindex.ReindexClientYamlTestSuiteIT
+  tasks:
+  - :modules:reindex:yamlRestCompatTest
+  method: test {yaml=reindex/40_versioning/Scripted deletes honor external versioning}
+  issue: https://github.com/elastic/elasticsearch/pull/170295

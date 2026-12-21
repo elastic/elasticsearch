@@ -617,6 +617,34 @@ public class TemplatePartitionDetectorTests extends ESTestCase {
         assertEquals("foo", prefixAgreed.prefixBindings().get("x"));
     }
 
+    public void testDetectStampsTemplateDepthAndMixedDepthIsEmpty() {
+        List<StorageEntry> sameDepth = List.of(entry("s3://b/logs/2024/a.csv"), entry("s3://b/logs/2025/b.csv"));
+        PartitionMetadata detected = new TemplatePartitionDetector("{year}").detect(sameDepth, w -> {});
+        assertEquals(2, detected.templateDepth());
+        assertEquals(2024, detected.getValue(0, "year"));
+        assertEquals(2025, detected.getValue(1, "year"));
+
+        List<StorageEntry> mixedDepth = List.of(entry("s3://b/logs/2024/a.csv"), entry("s3://b/logs/2024/01/15/b.csv"));
+        PartitionMetadata empty = new TemplatePartitionDetector("{year}").detect(mixedDepth, w -> {});
+        assertTrue(empty.isEmpty());
+        assertEquals(-1, empty.templateDepth());
+    }
+
+    public void testColumnValueEnforcesExpectedDepthAndWholeFileRepeatedPlaceholderAgreement() {
+        // Depth check distinguishes exact match from deeper path; -1 preserves listing-time pruner behavior.
+        assertEquals("2024", TemplatePartitionDetector.columnValue("/logs/2024/a.csv", "year", "{year}", 2));
+        assertNull(TemplatePartitionDetector.columnValue("/logs/2024/01/15/a.csv", "year", "{year}", 2));
+        assertEquals("15", TemplatePartitionDetector.columnValue("/logs/2024/01/15/a.csv", "year", "{year}", -1));
+        assertEquals("15", TemplatePartitionDetector.columnValue("/logs/2024/01/15/a.csv", "year", "{year}"));
+
+        // Repeated placeholder {x}/{y}/{x} rejects the whole file when x disagrees, even when asking for y.
+        assertNull(TemplatePartitionDetector.columnValue("/a/b/c/f.csv", "y", "{x}/{y}/{x}", 3));
+        assertNull(TemplatePartitionDetector.columnValue("/a/b/c/f.csv", "x", "{x}/{y}/{x}", 3));
+        assertNull(TemplatePartitionDetector.columnValue("/a/b/c/f.csv", "y", "{x}/{y}/{x}"));
+        assertEquals("b", TemplatePartitionDetector.columnValue("/a/b/a/f.csv", "y", "{x}/{y}/{x}", 3));
+        assertEquals("a", TemplatePartitionDetector.columnValue("/a/b/a/f.csv", "x", "{x}/{y}/{x}", 3));
+    }
+
     private static Map<String, Object> values(PartitionMetadata result, List<StorageEntry> files, String path) {
         for (int i = 0; i < files.size(); i++) {
             if (files.get(i).path().toString().equals(path)) {

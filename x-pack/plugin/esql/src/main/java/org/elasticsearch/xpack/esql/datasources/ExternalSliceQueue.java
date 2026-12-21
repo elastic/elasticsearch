@@ -11,6 +11,7 @@ import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.support.SubscribableListener;
 import org.elasticsearch.common.breaker.CircuitBreakingException;
+import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Releasable;
 import org.elasticsearch.core.Releasables;
@@ -52,6 +53,18 @@ import java.util.function.Predicate;
  * to driver count: {@link #nextSplit()} starts that plan when pending drops to the
  * watermark, without a waiter. Prefetch still LISTs so the watermark does not wait on
  * the round-trip. LIMIT keeps {@code lowWater = 0} and the same prefetch overlap.
+ * <p>
+ * On the live single-prefix paged path, for FIFO queues when {@code lowWater <= splitsPerPage}
+ * (such as {@code LIMIT} with {@code lowWater = 0} or standard 1,000-file pages), the queue holds
+ * {@code <= 3} pages (at most 2 planned pages plus 1 unplanned prefetch), bounding reservation to
+ * {@code <= 2 * (pageListedEntries * 700 + Phase2Reservation(pageKeptFiles)) + 1 * (pageListedEntries * 700)},
+ * where {@code pageListedEntries} counts raw listing entries (including retained partition/folder
+ * rejects reserved by {@code filterListingEntries}) and {@code pageKeptFiles} counts kept files
+ * passed to {@code Phase2Reservation}. Warm-cache single-prefix scans
+ * ({@code FileSplitProvider.openWarmPageOne} / {@code CachedListingPager}) also
+ * retain the cached listing snapshot reservation until close. When {@code lowWater > splitsPerPage},
+ * or when ranked/best-first polling retains partially-drained pages across refills, additional
+ * planned pages can overlap until pending splits exceed {@code lowWater} or retained pages drain.
  */
 public final class ExternalSliceQueue {
 
@@ -76,6 +89,13 @@ public final class ExternalSliceQueue {
     private volatile Refill refill;
     @Nullable
     private SubscribableListener<Void> inFlight;
+    /**
+     * Single-flight waiter parked when {@code pending} is empty and planning is deferred while
+     * {@link #residentFiles} is still non-zero (for example a dispatch-held page). Woken once
+     * residency drops, the queue closes, or a failure is recorded.
+     */
+    @Nullable
+    private SubscribableListener<Void> deferredWaiter;
     /**
      * In-flight LIST+filter of the next page. Distinct from waiter {@link #inFlight}:
      * producers do not park on this unless they have already decided to refill.
@@ -134,6 +154,14 @@ public final class ExternalSliceQueue {
     private volatile Exception failure;
     /** Set by {@link #close()} and {@link #failRefill}; {@link #finishAppend} must not append. */
     private volatile boolean closed;
+    /** True after clean EOF append until detached cleanup settles and statsFold publishes or fails. */
+    private boolean eofCleanupPending;
+    /** True once {@link #statsFold} has been claimed for single-winner {@code onResponse}/{@code onFailure} settlement. */
+    private boolean statsFoldSettled;
+    private boolean statsFoldTaken;
+    private boolean statsFoldConsumerClosed;
+    @Nullable
+    private Page statsFoldPage;
     /** Coordinator handle for slot fan-out continuations; closed on drop, failure, exhaustion, transition off fan-out, or queue close. */
     @Nullable
     private final Releasable fanOut;
@@ -142,6 +170,11 @@ public final class ExternalSliceQueue {
     private final ExternalPlanningIo planningIo;
     @Nullable
     private volatile Consumer<PrefetchedPage> prefetchPublisher;
+    @Nullable
+    private final PagedStatsFoldSpec.Accumulator statsAccumulator;
+    @Nullable
+    private final SubscribableListener<Page> statsFold;
+    private int admittedFiles;
     @Nullable
     private final RemoteSplitRefill remoteRefill;
     private boolean remoteExhausted;
@@ -252,6 +285,8 @@ public final class ExternalSliceQueue {
     /**
      * Continuation queue with a low-water refill watermark and a coalescing floor for later pages.
      * {@code lowWater = 0} is the LIMIT path. A reducing scan passes {@code instanceCount} for both.
+     * When {@link ListingContinuation#pagedStatsFoldSpec()} is set, Page 1 and refill splits are
+     * classified through the accumulator before coalescing unservable remainder splits.
      */
     public ExternalSliceQueue(List<ExternalSplit> splits, @Nullable ListingContinuation continuation, int lowWater, int coalesceFloor) {
         if (splits == null) {
@@ -277,6 +312,8 @@ public final class ExternalSliceQueue {
             this.fanOut = null;
             this.planningIo = null;
             this.seedCancelSignal = null;
+            this.statsAccumulator = null;
+            this.statsFold = null;
             this.discovered = this.splits.length;
             this.residentFiles = 0;
         } else {
@@ -289,13 +326,19 @@ public final class ExternalSliceQueue {
             this.fanOut = continuation.resume().fanOut();
             this.planningIo = continuation.planningIo();
             this.seedCancelSignal = continuation.seed().isCancelled();
-            this.discovered = splits.size();
-            int files = fileCount(splits);
-            this.residentFiles = files;
-            if (splits.isEmpty() == false) {
-                PageLease firstLease = new PageLease(splits.size(), files, firstPage);
+            PagedStatsFoldSpec statsFoldSpec = continuation.pagedStatsFoldSpec();
+            this.statsAccumulator = statsFoldSpec == null ? null : new PagedStatsFoldSpec.Accumulator(statsFoldSpec);
+            this.statsFold = statsFoldSpec == null ? null : new SubscribableListener<>();
+            int pageFiles = Math.max(fileCount(splits), (int) Math.min(Integer.MAX_VALUE, continuation.resume().keptSoFar()));
+            this.admittedFiles = pageFiles;
+            ClassifiedPage classified = classifyPage(splits, pageFiles, true);
+            this.residentFiles = classified.residentFiles();
+            List<ExternalSplit> queueSplits = classified.queueSplits();
+            this.discovered = queueSplits.size();
+            if (queueSplits.isEmpty() == false) {
+                PageLease firstLease = new PageLease(queueSplits.size(), this.residentFiles, firstPage);
                 this.pageLeases.add(firstLease);
-                for (ExternalSplit split : splits) {
+                for (ExternalSplit split : queueSplits) {
                     this.pending.add(new QueuedSplit(split, firstLease));
                 }
             } else {
@@ -325,6 +368,8 @@ public final class ExternalSliceQueue {
         this.fanOut = null;
         this.planningIo = null;
         this.seedCancelSignal = null;
+        this.statsAccumulator = null;
+        this.statsFold = null;
         this.remoteRefill = remoteRefill;
         this.remoteExhausted = false;
         this.discovered = splits.size();
@@ -618,6 +663,32 @@ public final class ExternalSliceQueue {
         }
     }
 
+    /** Test accessor: number of planned pages currently holding reservations in this queue. */
+    int pageLeaseCountForTest() {
+        if (lock == null) {
+            return 0;
+        }
+        synchronized (lock) {
+            return pageLeases.size();
+        }
+    }
+
+    record QueuePageSnapshot(int plannedPages, int prefetchedPages) {
+        int totalPages() {
+            return plannedPages + prefetchedPages;
+        }
+    }
+
+    /** Test accessor: atomic snapshot of planned and published prefetched pages under {@code lock}. */
+    QueuePageSnapshot pageSnapshotForTest() {
+        if (lock == null) {
+            return new QueuePageSnapshot(0, 0);
+        }
+        synchronized (lock) {
+            return new QueuePageSnapshot(pageLeases.size(), prefetched != null ? 1 : 0);
+        }
+    }
+
     boolean holdsLockForTest() {
         return lock != null && Thread.holdsLock(lock);
     }
@@ -649,7 +720,7 @@ public final class ExternalSliceQueue {
         synchronized (lock) {
             return new ListingState(
                 pendingSizeLocked(),
-                pendingIsEmptyLocked() && (continuation != null || hasRemoteRefillLocked() || failure != null)
+                pendingIsEmptyLocked() && (continuation != null || hasRemoteRefillLocked() || failure != null || eofCleanupPending)
             );
         }
     }
@@ -669,6 +740,7 @@ public final class ExternalSliceQueue {
             return SubscribableListener.nullSuccess();
         }
         final SubscribableListener<Void> listener;
+        final SubscribableListener<Void> deferred;
         final ListingContinuation cont;
         final Refill loader;
         final RemoteSplitRefill remoteLoader;
@@ -689,6 +761,7 @@ public final class ExternalSliceQueue {
             closeOnSkip = closed == false && skipPlan();
             if (closed || closeOnSkip || (continuation == null && hasRemoteRefillLocked() == false) || pendingSizeLocked() > lowWater) {
                 listener = null;
+                deferred = null;
                 remoteLoader = null;
                 cont = null;
                 ready = null;
@@ -699,6 +772,7 @@ public final class ExternalSliceQueue {
             } else if (remoteRefill != null) {
                 listener = new SubscribableListener<>();
                 inFlight = listener;
+                deferred = null;
                 remoteLoader = remoteRefill;
                 cont = null;
                 loader = null;
@@ -716,8 +790,9 @@ public final class ExternalSliceQueue {
                     stored = null;
                 }
                 discarded = discardedMismatch;
-                if (lowWater > 0 && strictResidency && shouldDeferNonEmptyRefillLocked(stored)) {
+                if (strictResidency && shouldDeferRefillLocked(stored)) {
                     listener = null;
+                    deferred = pendingIsEmptyLocked() ? getOrCreateDeferredWaiterLocked() : null;
                     cont = null;
                     ready = null;
                     waitingPrefetch = null;
@@ -726,6 +801,7 @@ public final class ExternalSliceQueue {
                 } else {
                     listener = new SubscribableListener<>();
                     inFlight = listener;
+                    deferred = null;
                     cont = continuation;
                     ready = stored;
                     waitingPrefetch = prefetchInFlight;
@@ -743,7 +819,7 @@ public final class ExternalSliceQueue {
             if (closeOnSkip) {
                 close();
             }
-            return SubscribableListener.nullSuccess();
+            return deferred != null ? deferred : SubscribableListener.nullSuccess();
         }
         if (ready != null && planner != null) {
             consumePrefetch(ready, cont, isCancelled, listener, planner);
@@ -824,7 +900,7 @@ public final class ExternalSliceQueue {
                 disposePrefetched(dropped, shouldPublish);
             } finally {
                 try {
-                    closeFanOut();
+                    closeFanOut(false);
                 } finally {
                     if (inflight != null && inflight.isDone() == false) {
                         inflight.onResponse(null);
@@ -834,12 +910,12 @@ public final class ExternalSliceQueue {
         }
     }
 
-    private void closeFanOut() {
+    private void closeFanOut(boolean allowDuringEofCleanup) {
         if (fanOut == null || lock == null) {
             return;
         }
         synchronized (lock) {
-            if (fanOutClosed) {
+            if (fanOutClosed || (allowDuringEofCleanup == false && eofCleanupPending)) {
                 return;
             }
             fanOutClosed = true;
@@ -853,6 +929,9 @@ public final class ExternalSliceQueue {
      */
     public void close() {
         List<Releasable> refunds = List.of();
+        SubscribableListener<Void> toWake = null;
+        Exception abortCause = null;
+        boolean waitCleanEof = false;
         try {
             if (lock != null) {
                 synchronized (lock) {
@@ -864,11 +943,25 @@ public final class ExternalSliceQueue {
                         rankedPending.clear();
                     }
                     refunds = takeAllPageLeasesLocked();
+                    toWake = deferredWaiter;
+                    deferredWaiter = null;
+                    abortCause = failure;
+                    waitCleanEof = eofCleanupPending && failure == null;
                 }
             }
             dropPrefetch();
         } finally {
-            Releasables.close(refunds);
+            try {
+                Releasables.close(refunds);
+            } finally {
+                try {
+                    if (waitCleanEof == false) {
+                        abortStatsFold(abortCause);
+                    }
+                } finally {
+                    settleDeferredWaiter(toWake, abortCause);
+                }
+            }
         }
     }
 
@@ -918,6 +1011,74 @@ public final class ExternalSliceQueue {
         }
     }
 
+    /**
+     * Tracks an already-distributed initial page (such as page 1 held by multi-node coordinator
+     * dispatch until worker handoff) against strict residency and {@link #residentFiles()}.
+     * Closing the returned handle releases the active page slot, its {@link #residentFiles()}
+     * contribution, and {@code reservation}. Returns {@code null} when {@code dispatchedSplits}
+     * is empty (closing {@code reservation} immediately).
+     */
+    @Nullable
+    public Releasable holdDispatchedPage(List<ExternalSplit> dispatchedSplits, @Nullable Releasable reservation) {
+        if (dispatchedSplits == null) {
+            throw new IllegalArgumentException("dispatchedSplits must not be null");
+        }
+        Releasable releaseOnce = reservation == null ? null : Releasables.releaseOnce(reservation);
+        if (lock == null || dispatchedSplits.isEmpty()) {
+            Releasables.close(releaseOnce);
+            return null;
+        }
+        int files = fileCount(dispatchedSplits);
+        final PageLease lease;
+        boolean closeImmediately = false;
+        synchronized (lock) {
+            if (closed) {
+                lease = null;
+                closeImmediately = true;
+            } else {
+                lease = new PageLease(1, files, releaseOnce);
+                pageLeases.add(lease);
+                residentFiles += files;
+            }
+        }
+        if (closeImmediately) {
+            Releasables.close(releaseOnce);
+            return () -> {};
+        }
+        return Releasables.releaseOnce(() -> {
+            Releasable refund;
+            SubscribableListener<Void> toWake;
+            Exception wakeFailure;
+            synchronized (lock) {
+                refund = lease.takeRelease(this);
+                if (pageLeases != null) {
+                    pageLeases.remove(lease);
+                }
+                toWake = takeDeferredWaiterToWakeLocked();
+                wakeFailure = failure;
+            }
+            try {
+                Releasables.close(refund);
+            } finally {
+                settleDeferredWaiter(toWake, wakeFailure);
+            }
+        });
+    }
+
+    public boolean hasPagedStatsFold() {
+        return statsAccumulator != null;
+    }
+
+    /** Cumulative count of LIST files admitted into this queue before split classification. */
+    public int admittedFiles() {
+        if (lock == null) {
+            return 0;
+        }
+        synchronized (lock) {
+            return admittedFiles;
+        }
+    }
+
     /** Test accessor: number of planned pages with unclaimed splits still in the queue. */
     int activePageCount() {
         if (lock == null) {
@@ -928,20 +1089,173 @@ public final class ExternalSliceQueue {
         }
     }
 
+    public boolean isStatsFoldDone() {
+        return statsFold == null || statsFold.isDone();
+    }
+
+    /** Returns a per-waiter listener completed once EOF cleanup succeeds or fails. */
+    public SubscribableListener<Void> waitForStatsFold() {
+        if (statsFold == null) {
+            return SubscribableListener.newSucceeded(null);
+        }
+        SubscribableListener<Void> waiter = new SubscribableListener<>();
+        statsFold.addListener(ActionListener.wrap(ignored -> waiter.onResponse(null), waiter::onFailure));
+        return waiter;
+    }
+
+    /**
+     * Returns and clears the folded INITIAL intermediate page produced after clean queue EOF,
+     * or {@code null} when zero splits folded. Throws if the queue failed or closed before EOF.
+     */
+    @Nullable
+    public Page takeStatsFoldPage() throws Exception {
+        if (statsFold == null || statsFold.isDone() == false) {
+            return null;
+        }
+        Page[] out = new Page[1];
+        Exception[] err = new Exception[1];
+        statsFold.addListener(ActionListener.wrap(p -> out[0] = p, e -> err[0] = e));
+        if (err[0] != null) {
+            throw err[0];
+        }
+        synchronized (lock) {
+            if (statsFoldTaken || statsFoldConsumerClosed) {
+                return null;
+            }
+            statsFoldTaken = true;
+            statsFoldPage = null;
+            return out[0];
+        }
+    }
+
+    @Nullable
+    Page peekStatsFoldPageForTest() {
+        if (statsFold == null || statsFold.isDone() == false) {
+            return null;
+        }
+        Page[] out = new Page[1];
+        statsFold.addListener(ActionListener.wrap(p -> out[0] = p, ignored -> {}));
+        return out[0];
+    }
+
+    private void publishStatsFoldAfterCleanup(boolean eofReached, SubscribableListener<Void> listener) {
+        if (eofReached == false || statsFold == null) {
+            return;
+        }
+        Page page = null;
+        Throwable abortCause = null;
+        boolean settledHere = false;
+        try {
+            try {
+                synchronized (lock) {
+                    if (statsFoldSettled == false) {
+                        statsFoldSettled = true;
+                        settledHere = true;
+                        if (failure == null) {
+                            if (statsFoldConsumerClosed) {
+                                // Consumer already closed before publication: skip allocating/storing a Page.
+                                statsFoldTaken = true;
+                            } else {
+                                page = statsAccumulator.buildPageIfFolded();
+                                statsFoldPage = page;
+                            }
+                        } else {
+                            abortCause = failure;
+                        }
+                    }
+                }
+            } catch (Throwable t) {
+                if (settledHere) {
+                    completeStatsFoldFailure(t);
+                }
+                if (t instanceof Error err) {
+                    failRefill(listener, new RuntimeException(err));
+                    throw err;
+                }
+                throw t;
+            }
+            if (settledHere == false) {
+                return;
+            }
+            if (abortCause != null) {
+                completeStatsFoldFailure(abortCause);
+                return;
+            }
+            // SubscribableListener stores the result before notifying callbacks, so ownership of
+            // page transfers to statsFold on entry; do not close page if a callback throws.
+            statsFold.onResponse(page);
+        } finally {
+            Page toRelease = null;
+            synchronized (lock) {
+                eofCleanupPending = false;
+                if (statsFoldConsumerClosed && statsFoldTaken == false) {
+                    statsFoldTaken = true;
+                    toRelease = statsFoldPage;
+                    statsFoldPage = null;
+                }
+            }
+            Releasables.close(toRelease);
+        }
+    }
+
+    private void abortStatsFold(@Nullable Throwable cause) {
+        if (statsFold == null) {
+            return;
+        }
+        if (lock != null) {
+            synchronized (lock) {
+                if (statsFoldSettled || (eofCleanupPending && cause == null)) {
+                    return;
+                }
+                statsFoldSettled = true;
+            }
+        }
+        completeStatsFoldFailure(cause);
+    }
+
+    private void completeStatsFoldFailure(@Nullable Throwable cause) {
+        Exception err = cause == null
+            ? new TaskCancelledException("cancelled")
+            : (cause instanceof Exception ex ? ex : new RuntimeException(cause));
+        statsFold.onFailure(err);
+    }
+
+    /**
+     * Releases any untaken MATCH page when the match consumer closes, without discarding a
+     * published page during normal scan-side {@link #close()}.
+     */
+    public void closeStatsFoldConsumer() {
+        if (statsFold == null || lock == null) {
+            return;
+        }
+        final Page toRelease;
+        synchronized (lock) {
+            statsFoldConsumerClosed = true;
+            if (statsFoldTaken == false && statsFoldPage != null) {
+                statsFoldTaken = true;
+                toRelease = statsFoldPage;
+                statsFoldPage = null;
+            } else {
+                toRelease = null;
+            }
+        }
+        Releasables.close(toRelease);
+    }
+
     private int activePageCountLocked() {
         return pageLeases == null ? 0 : pageLeases.size();
     }
 
     private boolean canAdmitLowWaterLocked(int incomingFiles) {
-        if (pendingIsEmptyLocked()) {
+        if (residentFiles == 0) {
             return true;
         }
         IntSupplier cap = this.maxDiscoveredFiles;
         return cap == null || (long) residentFiles + incomingFiles <= cap.getAsInt();
     }
 
-    private boolean shouldDeferNonEmptyRefillLocked(@Nullable PrefetchedPage candidate) {
-        if (strictResidency == false || pendingIsEmptyLocked()) {
+    private boolean shouldDeferRefillLocked(@Nullable PrefetchedPage candidate) {
+        if (strictResidency == false || (pendingIsEmptyLocked() && residentFiles == 0)) {
             return false;
         }
         if (activePageCountLocked() >= 2) {
@@ -957,7 +1271,7 @@ public final class ExternalSliceQueue {
         synchronized (lock) {
             if (closed
                 || failure != null
-                || pendingIsEmptyLocked()
+                || (pendingIsEmptyLocked() && residentFiles == 0)
                 || prefetched != null
                 || continuation == null
                 || Objects.equals(cont.resume(), continuation.resume()) == false
@@ -966,6 +1280,36 @@ public final class ExternalSliceQueue {
             }
             prefetched = listed.toPrefetch(cont.resume());
             return true;
+        }
+    }
+
+    private SubscribableListener<Void> getOrCreateDeferredWaiterLocked() {
+        if (deferredWaiter == null || deferredWaiter.isDone()) {
+            deferredWaiter = new SubscribableListener<>();
+        }
+        return deferredWaiter;
+    }
+
+    @Nullable
+    private SubscribableListener<Void> takeDeferredWaiterToWakeLocked() {
+        if (deferredWaiter == null) {
+            return null;
+        }
+        if (closed == false && failure == null && skipPlan() == false && pendingIsEmptyLocked() && shouldDeferRefillLocked(prefetched)) {
+            return null;
+        }
+        SubscribableListener<Void> waiter = deferredWaiter;
+        deferredWaiter = null;
+        return waiter;
+    }
+
+    private static void settleDeferredWaiter(@Nullable SubscribableListener<Void> waiter, @Nullable Exception failure) {
+        if (waiter != null && waiter.isDone() == false) {
+            if (failure != null) {
+                waiter.onFailure(failure);
+            } else {
+                waiter.onResponse(null);
+            }
         }
     }
 
@@ -984,6 +1328,7 @@ public final class ExternalSliceQueue {
         final ListingContinuation still;
         final PlanPage stillPlanner;
         final PrefetchedPage mismatched;
+        boolean deferred = false;
         synchronized (lock) {
             detached = detachAbandonedIfAbandonedLocked(listener);
             if (detached != NOT_ABANDONED || continuation == null) {
@@ -1003,10 +1348,11 @@ public final class ExternalSliceQueue {
                     stored = null;
                 }
                 mismatched = bad;
-                if (lowWater > 0 && strictResidency && shouldDeferNonEmptyRefillLocked(stored)) {
+                if (strictResidency && shouldDeferRefillLocked(stored)) {
                     if (inFlight == listener) {
                         inFlight = null;
                     }
+                    deferred = pendingIsEmptyLocked();
                     landed = null;
                     still = null;
                     stillPlanner = null;
@@ -1023,7 +1369,11 @@ public final class ExternalSliceQueue {
         }
         disposePrefetched(mismatched, false);
         if (still == null && landed == null) {
-            succeedRefill(listener);
+            if (deferred) {
+                completeDeferredOrSucceedRefill(listener);
+            } else {
+                succeedRefill(listener);
+            }
             return;
         }
         if (landed != null && stillPlanner != null) {
@@ -1144,7 +1494,7 @@ public final class ExternalSliceQueue {
         try {
             loader.load(cont, boundCancelled, ActionListener.wrap(result -> {
                 if (result == null) {
-                    succeedRefill(listener);
+                    completeDeferredOrSucceedRefill(listener);
                     return;
                 }
                 try {
@@ -1155,6 +1505,52 @@ public final class ExternalSliceQueue {
             }, e -> handleAsyncRefillFailure(listener, isCancelled, e)));
         } catch (Exception e) {
             handleAsyncRefillFailure(listener, isCancelled, e);
+        }
+    }
+
+    private void completeDeferredOrSucceedRefill(SubscribableListener<Void> listener) {
+        SubscribableListener<Void> parkOn = null;
+        SubscribableListener<Void> toWake = null;
+        Exception wakeFailure = null;
+        synchronized (lock) {
+            if (inFlight == listener) {
+                inFlight = null;
+            }
+            if (closed == false
+                && skipPlan() == false
+                && failure == null
+                && continuation != null
+                && pendingIsEmptyLocked()
+                && strictResidency
+                && shouldDeferRefillLocked(prefetched)) {
+                if (deferredWaiter == null || deferredWaiter.isDone()) {
+                    deferredWaiter = listener;
+                    return;
+                }
+                parkOn = deferredWaiter;
+            } else {
+                toWake = takeDeferredWaiterToWakeLocked();
+                wakeFailure = failure;
+            }
+        }
+        if (parkOn != null) {
+            parkOn.addListener(ActionListener.wrap(v -> {
+                if (listener.isDone() == false) {
+                    listener.onResponse(null);
+                }
+            }, e -> {
+                if (listener.isDone() == false) {
+                    listener.onFailure(e);
+                }
+            }));
+            return;
+        }
+        try {
+            if (listener.isDone() == false) {
+                listener.onResponse(null);
+            }
+        } finally {
+            settleDeferredWaiter(toWake, wakeFailure);
         }
     }
 
@@ -1180,24 +1576,26 @@ public final class ExternalSliceQueue {
         final Exception storedFailure;
         final boolean dropPrefetchOnDone;
         final boolean fanOutDone;
+        final boolean eofReached;
         boolean owned = false;
         try {
             SplitThresholdSkip.SplitOrder order = this.splitOrder;
-            SplitThresholdSkip.RankedSplit[] sortedPage = order != null && result.splits().isEmpty() == false
+            SplitThresholdSkip.RankedSplit[] sortedPage = order != null && statsAccumulator == null && result.splits().isEmpty() == false
                 ? order.rankAndSort(result.splits())
                 : null;
             long[] preCoalesce = planningIo != null ? sumPreCoalesceSplits(result.splits()) : null;
             synchronized (lock) {
-                if (inFlight == listener) {
-                    inFlight = null;
-                }
                 closeOnSkip = closed == false && skipPlan();
                 if (closed || closeOnSkip) {
+                    if (inFlight == listener) {
+                        inFlight = null;
+                    }
                     leftover = result.planningReservation();
                     owned = true;
                     drop = true;
                     dropPrefetchOnDone = false;
                     fanOutDone = false;
+                    eofReached = false;
                     storedFailure = failure;
                     started = null;
                     prefetchCont = null;
@@ -1206,8 +1604,14 @@ public final class ExternalSliceQueue {
                     leftover = appendPage(result, sortedPage, order, preCoalesce);
                     owned = true;
                     drop = false;
-                    dropPrefetchOnDone = continuation == null;
-                    fanOutDone = dropPrefetchOnDone == false && fanOut != null && continuation.resume().fanOut() != fanOut;
+                    eofReached = continuation == null;
+                    if (eofReached && statsFold != null) {
+                        eofCleanupPending = true;
+                    } else if (inFlight == listener) {
+                        inFlight = null;
+                    }
+                    dropPrefetchOnDone = eofReached;
+                    fanOutDone = eofReached || (fanOut != null && continuation.resume().fanOut() != fanOut);
                     storedFailure = null;
                     if (canStartPrefetchLocked()) {
                         started = new SubscribableListener<>();
@@ -1227,20 +1631,78 @@ public final class ExternalSliceQueue {
             }
             throw e;
         }
-        Releasables.close(leftover);
-        if (dropPrefetchOnDone) {
-            dropPrefetch();
-        } else if (fanOutDone) {
-            closeFanOut();
-        }
+        closeCleanup(leftover, dropPrefetchOnDone, fanOutDone, listener);
         if (drop) {
             closeOnSkipAndSettle(closeOnSkip && storedFailure == null, listener, storedFailure);
             return;
         }
-        if (started != null) {
-            startPrefetch(prefetchCont, started, loader);
+        Error fatalNotification = null;
+        try {
+            publishStatsFoldAfterCleanup(eofReached, listener);
+            if (started != null) {
+                startPrefetch(prefetchCont, started, loader);
+            }
+        } catch (Error err) {
+            fatalNotification = err;
         }
-        succeedRefill(listener);
+        try {
+            succeedRefill(listener);
+        } catch (Error err) {
+            if (fatalNotification == null) {
+                fatalNotification = err;
+            } else if (fatalNotification != err) {
+                fatalNotification.addSuppressed(err);
+            }
+        }
+        if (fatalNotification != null) {
+            throw fatalNotification;
+        }
+    }
+
+    private void closeCleanup(
+        @Nullable Releasable leftover,
+        boolean dropPrefetchOnDone,
+        boolean fanOutDone,
+        SubscribableListener<Void> listener
+    ) {
+        Throwable cleanupFailure = null;
+        try {
+            Releasables.close(leftover);
+        } catch (Throwable t) {
+            cleanupFailure = t;
+        }
+        if (dropPrefetchOnDone) {
+            try {
+                dropPrefetch();
+            } catch (Throwable t) {
+                if (cleanupFailure == null) {
+                    cleanupFailure = t;
+                } else if (cleanupFailure != t) {
+                    cleanupFailure.addSuppressed(t);
+                }
+            }
+        }
+        if (fanOutDone) {
+            try {
+                closeFanOut(true);
+            } catch (Throwable t) {
+                if (cleanupFailure == null) {
+                    cleanupFailure = t;
+                } else if (cleanupFailure != t) {
+                    cleanupFailure.addSuppressed(t);
+                }
+            }
+        }
+        if (cleanupFailure != null) {
+            if (cleanupFailure instanceof Error err) {
+                failRefill(listener, new RuntimeException(err));
+                throw err;
+            }
+            if (cleanupFailure instanceof RuntimeException re) {
+                throw re;
+            }
+            throw new RuntimeException(cleanupFailure);
+        }
     }
 
     private void loadRemoteAndAppend(BooleanSupplier isCancelled, SubscribableListener<Void> listener, RemoteSplitRefill loader) {
@@ -1271,6 +1733,10 @@ public final class ExternalSliceQueue {
     }
 
     private void finishRemoteAppend(RemoteBatch batch, SubscribableListener<Void> listener) {
+        SplitThresholdSkip.SplitOrder order = this.splitOrder;
+        SplitThresholdSkip.RankedSplit[] sortedPage = order != null && batch.splits().isEmpty() == false
+            ? order.rankAndSort(batch.splits())
+            : null;
         final Exception storedFailure;
         synchronized (lock) {
             if (inFlight == listener) {
@@ -1281,9 +1747,24 @@ public final class ExternalSliceQueue {
                 if (batch.warnings().isEmpty() == false) {
                     pageWarnings.addAll(batch.warnings());
                 }
-                for (ExternalSplit split : batch.splits()) {
-                    pending.add(new QueuedSplit(split, null));
-                    discovered++;
+                SplitThresholdSkip.SplitOrder lockedOrder = this.splitOrder;
+                if (lockedOrder == null) {
+                    for (ExternalSplit split : batch.splits()) {
+                        pending.add(new QueuedSplit(split, null));
+                        discovered++;
+                    }
+                } else if (batch.splits().isEmpty() == false) {
+                    if (sortedPage == null || order != lockedOrder) {
+                        sortedPage = lockedOrder.rankAndSort(batch.splits());
+                    }
+                    discovered += sortedPage.length;
+                    if (rankedPending.isEmpty()) {
+                        for (SplitThresholdSkip.RankedSplit entry : sortedPage) {
+                            rankedPending.addLast(new RankedEntry(entry, null));
+                        }
+                    } else {
+                        mergeRankedPendingLocked(lockedOrder, sortedPage, null);
+                    }
                 }
                 if (batch.eof()) {
                     remoteExhausted = true;
@@ -1367,14 +1848,18 @@ public final class ExternalSliceQueue {
 
     private void failRefill(SubscribableListener<Void> listener, Exception e) {
         final SubscribableListener<Void> inflight;
+        final SubscribableListener<Void> toWake;
         final List<Releasable> refunds;
         final Releasable cancel;
         final PrefetchedPage dropped;
+        final Exception abortCause;
         synchronized (lock) {
             closed = true;
+            eofCleanupPending = false;
             if (failure == null) {
                 failure = e;
             }
+            abortCause = failure;
             continuation = null;
             remoteExhausted = true;
             dropped = prefetched;
@@ -1384,6 +1869,8 @@ public final class ExternalSliceQueue {
             if (inFlight == listener) {
                 inFlight = null;
             }
+            toWake = deferredWaiter;
+            deferredWaiter = null;
             refunds = takeAllPageLeasesLocked();
             cancel = prefetchCancel;
             prefetchCancel = null;
@@ -1398,13 +1885,24 @@ public final class ExternalSliceQueue {
                     Releasables.close(refunds);
                 } finally {
                     try {
-                        closeFanOut();
+                        closeFanOut(true);
                     } finally {
-                        if (inflight != null && inflight.isDone() == false) {
-                            inflight.onFailure(e);
-                        }
-                        if (listener.isDone() == false) {
-                            listener.onFailure(e);
+                        try {
+                            abortStatsFold(abortCause);
+                        } finally {
+                            try {
+                                if (inflight != null && inflight.isDone() == false) {
+                                    inflight.onFailure(e);
+                                }
+                            } finally {
+                                try {
+                                    if (listener.isDone() == false) {
+                                        listener.onFailure(e);
+                                    }
+                                } finally {
+                                    settleDeferredWaiter(toWake, e);
+                                }
+                            }
                         }
                     }
                 }
@@ -1413,13 +1911,21 @@ public final class ExternalSliceQueue {
     }
 
     private void succeedRefill(SubscribableListener<Void> listener) {
+        SubscribableListener<Void> toWake;
+        Exception wakeFailure;
         synchronized (lock) {
             if (inFlight == listener) {
                 inFlight = null;
             }
+            toWake = takeDeferredWaiterToWakeLocked();
+            wakeFailure = failure;
         }
-        if (listener.isDone() == false) {
-            listener.onResponse(null);
+        try {
+            if (listener.isDone() == false) {
+                listener.onResponse(null);
+            }
+        } finally {
+            settleDeferredWaiter(toWake, wakeFailure);
         }
     }
 
@@ -1526,15 +2032,29 @@ public final class ExternalSliceQueue {
 
     void appendPageForTest(SplitDiscoveryResult result) {
         SplitThresholdSkip.SplitOrder order = this.splitOrder;
-        SplitThresholdSkip.RankedSplit[] sortedPage = order != null && result.splits().isEmpty() == false
+        SplitThresholdSkip.RankedSplit[] sortedPage = order != null && statsAccumulator == null && result.splits().isEmpty() == false
             ? order.rankAndSort(result.splits())
             : null;
         long[] preCoalesce = planningIo != null ? sumPreCoalesceSplits(result.splits()) : null;
-        Releasable leftover;
+        final Releasable leftover;
+        final boolean eofReached;
         synchronized (lock) {
             leftover = appendPage(result, sortedPage, order, preCoalesce);
+            eofReached = continuation == null;
+            if (eofReached && statsFold != null) {
+                eofCleanupPending = true;
+            }
         }
-        Releasables.close(leftover);
+        try {
+            Releasables.close(leftover);
+        } catch (Throwable t) {
+            synchronized (lock) {
+                eofCleanupPending = false;
+            }
+            abortStatsFold(t);
+            throw t;
+        }
+        publishStatsFoldAfterCleanup(eofReached, SubscribableListener.newSucceeded(null));
     }
 
     private Releasable appendPage(
@@ -1545,27 +2065,33 @@ public final class ExternalSliceQueue {
     ) {
         List<ExternalSplit> page = result.splits();
         pageWarnings.addAll(result.warnings());
-        int files = result.filesScanned() > 0 ? result.filesScanned() : fileCount(page);
-        residentFiles += files;
+        int pageFiles = result.fileSet() != null && result.fileSet().fileCount() > 0
+            ? result.fileSet().fileCount()
+            : (result.filesScanned() > 0 ? result.filesScanned() : fileCount(page));
+        admittedFiles += pageFiles;
+        ClassifiedPage classified = classifyPage(page, pageFiles, false);
+        List<ExternalSplit> queueSplits = classified.queueSplits();
+        int pageResidentFiles = classified.residentFiles();
+        residentFiles += pageResidentFiles;
         if (planningIo != null && preCoalesce != null) {
             planningIo.addRefillScanStats(result.filesScanned(), preCoalesce[0], preCoalesce[1]);
         }
-        PageLease lease = new PageLease(page.size(), files, result.planningReservation());
+        PageLease lease = new PageLease(queueSplits.size(), pageResidentFiles, result.planningReservation());
         Releasable emptyRefund = null;
-        if (page.isEmpty()) {
+        if (queueSplits.isEmpty()) {
             emptyRefund = lease.takeRelease(this);
         } else {
             pageLeases.add(lease);
         }
         SplitThresholdSkip.SplitOrder order = this.splitOrder;
         if (order == null) {
-            for (ExternalSplit split : page) {
+            for (ExternalSplit split : queueSplits) {
                 pending.add(new QueuedSplit(split, lease));
                 discovered++;
             }
-        } else if (page.isEmpty() == false) {
+        } else if (queueSplits.isEmpty() == false) {
             if (sortedPage == null || sortedOrder != order) {
-                sortedPage = order.rankAndSort(page);
+                sortedPage = order.rankAndSort(queueSplits);
             }
             discovered += sortedPage.length;
             if (rankedPending.isEmpty()) {
@@ -1582,6 +2108,39 @@ public final class ExternalSliceQueue {
             continuation = continuation.withResume(result.resume());
         }
         return emptyRefund;
+    }
+
+    private ClassifiedPage classifyPage(List<ExternalSplit> splits, int pageFiles, boolean allowCoalesce) {
+        if (statsAccumulator != null) {
+            List<ExternalSplit> unservable = new ArrayList<>();
+            for (ExternalSplit split : splits) {
+                if (statsAccumulator.tryFold(split) == false) {
+                    unservable.add(split);
+                }
+            }
+            List<ExternalSplit> queueSplits = coalesceForQueue(unservable, coalesceFloor);
+            return new ClassifiedPage(queueSplits, fileCount(unservable));
+        }
+        List<ExternalSplit> queueSplits = allowCoalesce && hasCoalesced(splits) == false ? coalesceForQueue(splits, coalesceFloor) : splits;
+        return new ClassifiedPage(queueSplits, pageFiles);
+    }
+
+    private record ClassifiedPage(List<ExternalSplit> queueSplits, int residentFiles) {}
+
+    private static List<ExternalSplit> coalesceForQueue(List<ExternalSplit> splits, int floor) {
+        if (floor < 1 || SplitCoalescer.shouldCoalesce(splits.size()) == false) {
+            return splits;
+        }
+        return SplitCoalescer.coalesce(splits, floor);
+    }
+
+    private static boolean hasCoalesced(List<ExternalSplit> splits) {
+        for (ExternalSplit split : splits) {
+            if (split instanceof CoalescedSplit) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private void mergeRankedPendingLocked(
@@ -1663,6 +2222,8 @@ public final class ExternalSliceQueue {
         boolean kick = false;
         boolean closeOnSkip = false;
         List<Releasable> refunds = null;
+        SubscribableListener<Void> toWake;
+        Exception wakeFailure;
         synchronized (lock) {
             while (true) {
                 if (skipPlan() || (closed && failure == null)) {
@@ -1684,8 +2245,14 @@ public final class ExternalSliceQueue {
                 kick = shouldKickLowWaterLocked();
                 break;
             }
+            toWake = takeDeferredWaiterToWakeLocked();
+            wakeFailure = failure;
         }
-        closeRefunds(refunds);
+        try {
+            closeRefunds(refunds);
+        } finally {
+            settleDeferredWaiter(toWake, wakeFailure);
+        }
         if (closeOnSkip) {
             close();
         } else if (kick) {
@@ -1826,6 +2393,8 @@ public final class ExternalSliceQueue {
         boolean closeOnSkip = false;
         List<ExternalSplit> taken;
         List<Releasable> refunds = null;
+        SubscribableListener<Void> toWake;
+        Exception wakeFailure;
         synchronized (lock) {
             if (skipPlan() || (closed && failure == null)) {
                 closeOnSkip = closed == false;
@@ -1855,8 +2424,14 @@ public final class ExternalSliceQueue {
                     kick = shouldKickLowWaterLocked();
                 }
             }
+            toWake = takeDeferredWaiterToWakeLocked();
+            wakeFailure = failure;
         }
-        closeRefunds(refunds);
+        try {
+            closeRefunds(refunds);
+        } finally {
+            settleDeferredWaiter(toWake, wakeFailure);
+        }
         if (closeOnSkip) {
             close();
         } else if (kick) {
@@ -1871,7 +2446,7 @@ public final class ExternalSliceQueue {
             && lowWater > 0
             && (continuation != null || hasRemoteRefillLocked())
             && pendingSizeLocked() <= lowWater
-            && shouldDeferNonEmptyRefillLocked(prefetched) == false
+            && shouldDeferRefillLocked(prefetched) == false
             && (inFlight == null || inFlight.isDone());
     }
 
@@ -1972,6 +2547,12 @@ public final class ExternalSliceQueue {
         }
     }
 
+    /**
+     * Tracks a single LIST page's planning reservation across its queued splits. When paged stats
+     * folding consumes an entire page, no lease is queued and the caller refunds the reservation
+     * immediately; on a mixed page, the page-granular lease stays held until the last unservable
+     * split is claimed (bounded in flight by the prefetch/low-water window).
+     */
     private static final class PageLease {
         int remaining;
         int files;

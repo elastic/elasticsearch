@@ -585,7 +585,8 @@ public class BooleanFieldMapperColumnarCompatibilityTests extends AbstractColumn
                 doc("d2", 2L, "{\"f\":1.5}"),
                 doc("d3", 3L, "{\"f\":\"\"}"),
                 doc("d4", 4L, "{\"f\":\"TRUE\"}"),
-                doc("d5", 5L, "{\"f\":false}")
+                doc("d5", 5L, "{\"f\":false}"),
+                doc("d6", 6L, "{\"f\":1.50}")
             )
         );
     }

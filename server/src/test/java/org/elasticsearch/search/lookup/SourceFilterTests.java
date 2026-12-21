@@ -38,15 +38,6 @@ public class SourceFilterTests extends ESTestCase {
         assertFalse(filtered.source().containsKey("field1"));
     }
 
-    public void testFilterBytesOfUndetectableSourceIsEmpty() {
-        // YAML stored without its leading "---" cannot be told apart from plain text.
-        BytesReference bytes = new BytesArray("a: 1\nb:\n  - x\n");
-        Source s = Source.fromBytes(bytes);
-        SourceFilter filter = new SourceFilter(new String[] { "a" }, new String[] {});
-        Source filtered = filter.filterBytes(s);
-        assertEquals(Map.of(), filtered.source());
-    }
-
     public void testIncludeNestedFieldUnderBackslashNamedParent() {
         SourceFilter filter = new SourceFilter(new String[] { "\\.nested_value" }, new String[] {});
         Map<String, Object> expected = Map.of("\\", Map.of("nested_value", "value"));

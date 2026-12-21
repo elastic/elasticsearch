@@ -13,8 +13,6 @@ import org.apache.lucene.util.automaton.Automata;
 import org.apache.lucene.util.automaton.CharacterRunAutomaton;
 import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.bytes.BytesReference;
-import org.elasticsearch.common.compress.CompressorFactory;
-import org.elasticsearch.common.compress.NotXContentException;
 import org.elasticsearch.common.io.stream.BytesStreamOutput;
 import org.elasticsearch.common.util.CollectionUtils;
 import org.elasticsearch.common.xcontent.XContentHelper;
@@ -23,7 +21,6 @@ import org.elasticsearch.xcontent.XContent;
 import org.elasticsearch.xcontent.XContentBuilder;
 import org.elasticsearch.xcontent.XContentParser;
 import org.elasticsearch.xcontent.XContentParserConfiguration;
-import org.elasticsearch.xcontent.XContentType;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
@@ -194,29 +191,14 @@ public final class SourceFilter {
         );
         return in -> {
             try {
-                BytesReference sourceBytes = in.internalSourceRef();
-                XContentType sourceType = in.sourceContentType();
-                if (sourceType == null) {
-                    // sourceContentType() sniffs without decompressing, so this is also null for a legacy deflate-compressed source,
-                    // which can still be filtered once uncompressed. Try that before giving up.
-                    try {
-                        sourceBytes = CompressorFactory.uncompressIfNeeded(sourceBytes);
-                        sourceType = XContentHelper.xContentType(sourceBytes);
-                    } catch (NotXContentException e) {
-                        sourceType = null;
-                    }
-                    if (sourceType == null) {
-                        // Genuinely not recognisable as xcontent even after decompression, e.g. YAML stored without its leading
-                        // "---": there is nothing to filter, as when _source is disabled.
-                        return Source.empty(null);
-                    }
-                }
                 BytesStreamOutput streamOutput = new BytesStreamOutput(1024);
-                XContent xContent = sourceType.xContent();
+                XContent xContent = in.sourceContentType().xContent();
                 XContentBuilder builder = new XContentBuilder(xContent, streamOutput);
-                try (XContentParser parser = XContentHelper.createParserNotCompressed(parserConfig, sourceBytes, xContent.type())) {
+                try (
+                    XContentParser parser = XContentHelper.createParserNotCompressed(parserConfig, in.internalSourceRef(), xContent.type())
+                ) {
                     if ((parser.currentToken() == null) && (parser.nextToken() == null)) {
-                        return Source.empty(sourceType);
+                        return Source.empty(in.sourceContentType());
                     }
                     builder.copyCurrentStructure(parser);
                     return Source.fromBytes(BytesReference.bytes(builder));

@@ -1,11 +1,11 @@
 area: Cluster Coordination
 deprecation:
-  area: Cluster Coordination
-  details: Please describe the details of this change for the release notes. You can
-    use asciidoc.
-  impact: Please describe the impact of this change to users
+  area: Command line tool
+  details: Elasticsearch now permits startup with any set of roles regardless of data on disk. The `elasticsearch-node repurpose` command is no longer necessary and now has no effect.
+  impact: Cease use of `elasticsearch-node repurpose`.
   title: Drop startup checks for stray data
-issues: []
+issues:
+  - 170960
 pr: 171339
 summary: Drop startup checks for stray data
 type: deprecation

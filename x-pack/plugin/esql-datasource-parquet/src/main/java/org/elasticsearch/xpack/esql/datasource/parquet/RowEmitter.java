@@ -62,7 +62,11 @@ interface RowEmitter {
     /** The dotted paths of the columns it reads itself, besides the ones the iterator decodes. */
     Set<String> leafPaths();
 
-    /** Whether pages cannot be skipped by the rows that are wanted, so that a row group is read whole or not at all. */
+    /**
+     * Whether pages cannot be skipped by the rows that are wanted, so that a row group is read whole or not at all. The one
+     * exception is the first pages of a row group that an unfiltered limit needs, which {@code allPages} of
+     * {@link #startRowGroup} says.
+     */
     boolean needsEveryPage();
 
     /** Whether {@link Rows#emit} looks at {@link ReadRows#kept}; when it does not, the positions need not be listed for it. */

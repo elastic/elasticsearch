@@ -105,11 +105,10 @@ public class UpdateHealthInfoCacheAction extends ActionType<AcknowledgedResponse
             this.dataRecoveryHealthInfo = in.getTransportVersion().supports(DATA_RECOVERY_HEALTH_INFO)
                 ? in.readOptionalWriteable(DataRecoveryHealthInfo::new)
                 : null;
-            // discard legacy local recovery retries health info
-            if (in.getTransportVersion().supports(RECOVERY_LOCAL_RETRY_COUNT_REMOVED_TRANSPORT_VERSION)) {
-                // do nothing; the peer no longer sends this field
-            } else if (in.getTransportVersion().supports(LOCAL_RECOVERY_RETRIES_HEALTH_INFO)) {
-                in.readOptionalWriteable(LocalRecoveryRetriesHealthInfo::new); // local recovery retries are no longer tracked; discard
+            // the field existed on the wire only between these two versions; local recovery retries are no longer tracked, so discard it
+            if (in.getTransportVersion().supports(LOCAL_RECOVERY_RETRIES_HEALTH_INFO)
+                && in.getTransportVersion().supports(RECOVERY_LOCAL_RETRY_COUNT_REMOVED_TRANSPORT_VERSION) == false) {
+                in.readOptionalWriteable(LocalRecoveryRetriesHealthInfo::new);
             }
         }
 
@@ -165,9 +164,9 @@ public class UpdateHealthInfoCacheAction extends ActionType<AcknowledgedResponse
             if (out.getTransportVersion().supports(DATA_RECOVERY_HEALTH_INFO)) {
                 out.writeOptionalWriteable(dataRecoveryHealthInfo);
             }
-            if (out.getTransportVersion().supports(RECOVERY_LOCAL_RETRY_COUNT_REMOVED_TRANSPORT_VERSION)) {
-                // do nothing; the peer no longer expects this field
-            } else if (out.getTransportVersion().supports(LOCAL_RECOVERY_RETRIES_HEALTH_INFO)) {
+            // the field existed on the wire only between these two versions; local recovery retries are no longer tracked, so send nothing
+            if (out.getTransportVersion().supports(LOCAL_RECOVERY_RETRIES_HEALTH_INFO)
+                && out.getTransportVersion().supports(RECOVERY_LOCAL_RETRY_COUNT_REMOVED_TRANSPORT_VERSION) == false) {
                 out.writeOptionalWriteable(null);
             }
         }

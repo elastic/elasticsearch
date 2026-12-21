@@ -94,10 +94,10 @@ public record HealthInfo(
     }
 
     private static void discardLegacyLocalRecoveryRetriesHealthInfo(StreamInput input) throws IOException {
-        if (input.getTransportVersion().supports(RECOVERY_LOCAL_RETRY_COUNT_REMOVED_TRANSPORT_VERSION)) {
-            // do nothing; the peer no longer sends this field
-        } else if (input.getTransportVersion().supports(LOCAL_RECOVERY_RETRIES_HEALTH_INFO)) {
-            input.readMap(LocalRecoveryRetriesHealthInfo::new); // local recovery retries are no longer tracked; discard
+        // the field existed on the wire only between these two versions; local recovery retries are no longer tracked, so discard it
+        if (input.getTransportVersion().supports(LOCAL_RECOVERY_RETRIES_HEALTH_INFO)
+            && input.getTransportVersion().supports(RECOVERY_LOCAL_RETRY_COUNT_REMOVED_TRANSPORT_VERSION) == false) {
+            input.readMap(LocalRecoveryRetriesHealthInfo::new);
         }
     }
 
@@ -115,9 +115,9 @@ public record HealthInfo(
         if (output.getTransportVersion().supports(DATA_RECOVERY_HEALTH_INFO)) {
             output.writeOptionalWriteable(dataRecoveryHealthInfo);
         }
-        if (output.getTransportVersion().supports(RECOVERY_LOCAL_RETRY_COUNT_REMOVED_TRANSPORT_VERSION)) {
-            // do nothing; the peer no longer expects this field
-        } else if (output.getTransportVersion().supports(LOCAL_RECOVERY_RETRIES_HEALTH_INFO)) {
+        // the field existed on the wire only between these two versions; local recovery retries are no longer tracked, so send nothing
+        if (output.getTransportVersion().supports(LOCAL_RECOVERY_RETRIES_HEALTH_INFO)
+            && output.getTransportVersion().supports(RECOVERY_LOCAL_RETRY_COUNT_REMOVED_TRANSPORT_VERSION) == false) {
             output.writeMap(Map.of(), StreamOutput::writeWriteable);
         }
     }

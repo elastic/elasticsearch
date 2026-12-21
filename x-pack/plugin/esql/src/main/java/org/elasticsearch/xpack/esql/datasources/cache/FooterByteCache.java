@@ -198,6 +198,7 @@ public class FooterByteCache {
 
     /** Current retained byte weight of entries in this cache. */
     public long weightBytes() {
+        cache.pruneExpired();
         return cache.weight();
     }
 
@@ -221,9 +222,15 @@ public class FooterByteCache {
      * @throws ExecutionException if the loader throws an exception or returns null
      */
     public byte[] getOrLoad(Key key, CacheLoader<Key, byte[]> loader) throws ExecutionException {
-        byte[] result = cache.computeIfAbsent(key, loader);
-        if (result.length == 0 || result.length > maxEntryBytes) {
+        boolean[] loadedHere = new boolean[1];
+        byte[] result = cache.computeIfAbsent(key, k -> {
+            loadedHere[0] = true;
+            return loader.load(k);
+        });
+        if (result.length == 0 || result.length > maxEntryBytes || result.length > maxWeightBytes) {
             cache.invalidate(key);
+        } else if (loadedHere[0]) {
+            CacheInsertionObserver.recordFooterBytesInserted();
         }
         return result;
     }
@@ -241,8 +248,11 @@ public class FooterByteCache {
      * a file. Entries larger than {@link #maxEntryBytes()} are silently skipped.
      */
     public void put(Key key, byte[] bytes) {
-        if (bytes.length > 0 && bytes.length <= maxEntryBytes) {
-            cache.put(key, bytes);
+        if (bytes.length > 0 && bytes.length <= maxEntryBytes && bytes.length <= maxWeightBytes) {
+            Cache.PutResult result = cache.putWithResult(key, bytes);
+            if (result.wasAbsent() && result.retained()) {
+                CacheInsertionObserver.recordFooterBytesInserted();
+            }
         }
     }
 

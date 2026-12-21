@@ -172,6 +172,13 @@ public class TimeSeriesAggregationOperator extends HashAggregationOperator {
                 workerDriverContext
             ) {
                 @Override
+                protected boolean canEmitCurrentBatchPeriodically() {
+                    // ParallelHashAggregationOperator workers split into partitions directly and never drain
+                    // parked operator output or pendingInputPage.
+                    return false;
+                }
+
+                @Override
                 public void close() {
                     Releasables.close(
                         super::close,

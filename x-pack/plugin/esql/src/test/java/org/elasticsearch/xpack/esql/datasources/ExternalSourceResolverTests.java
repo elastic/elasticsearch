@@ -14827,15 +14827,22 @@ public class ExternalSourceResolverTests extends ESTestCase {
         for (String resource : List.of(
             "s3://bucket/data/*.csv",
             "s3://bucket/data/a.csv,s3://bucket/data/b.parquet",
-            "s3://bucket/data/*.{csv,parquet}"
+            "s3://bucket/data/*.{csv,tsv}"
         )) {
             try (ExternalSourceCacheService cacheService = new ExternalSourceCacheService(cacheEnabledSettings())) {
                 CountingStorageProvider provider = new CountingStorageProvider(Map.of(), Map.of());
                 StubFormatReaderWithStats formatReader = new StubFormatReaderWithStats(Map.of(), Map.of(), null);
                 ExternalSourceResolver resolver = buildResolver(
                     provider,
-                    Set.of(FormatSpec.of("parquet", ".parquet"), FormatSpec.of("csv", ".csv")),
-                    Map.of("parquet", (s, bf) -> formatReader, "csv", (s, bf) -> new CsvFormatReader(bf, "csv", List.of(".csv"))),
+                    Set.of(FormatSpec.of("parquet", ".parquet"), FormatSpec.of("csv", ".csv"), FormatSpec.of("tsv", ".tsv")),
+                    Map.of(
+                        "parquet",
+                        (s, bf) -> formatReader,
+                        "csv",
+                        (s, bf) -> new CsvFormatReader(bf, "csv", List.of(".csv")),
+                        "tsv",
+                        (s, bf) -> new CsvFormatReader(bf, "tsv", List.of(".tsv"))
+                    ),
                     cacheService,
                     Settings.EMPTY
                 );
@@ -14859,6 +14866,57 @@ public class ExternalSourceResolverTests extends ESTestCase {
                 assertTrue("expected format conflict message, got: " + ex.getMessage(), ex.getMessage().contains("csv"));
             }
         }
+    }
+
+    public void testStrictDeclaredNonePartitionMixedBraceAlternationFallsBackToListing() throws Exception {
+        Map<String, Object> config = new HashMap<>(configFor(FormatReader.SchemaResolution.FIRST_FILE_WINS));
+        config.put("format", "parquet");
+        config.put(PartitionConfig.CONFIG_PARTITIONING_DETECTION, "none");
+        DatasetMapping mapping = new DatasetMapping(
+            new DatasetMapping.Mappings(DatasetMapping.Dynamic.FALSE, Map.of("id", new DatasetFieldMapping("integer", null)))
+        );
+        List<StorageEntry> parquetOnly = List.of(entry("s3://bucket/data/a.parquet", 100));
+        for (String resource : List.of("s3://bucket/data/*.{parquet,csv}", "s3://bucket/data/*.{csv,parquet}")) {
+            try (ExternalSourceCacheService cacheService = new ExternalSourceCacheService(cacheEnabledSettings())) {
+                CountingStorageProvider provider = new CountingStorageProvider(Map.of("s3://bucket/data/", parquetOnly), Map.of());
+                StubFormatReaderWithStats formatReader = new StubFormatReaderWithStats(Map.of(), Map.of(), null);
+                ExternalSourceResolver resolver = buildResolver(
+                    provider,
+                    Set.of(FormatSpec.of("parquet", ".parquet"), FormatSpec.of("csv", ".csv")),
+                    Map.of("parquet", (s, bf) -> formatReader, "csv", (s, bf) -> new CsvFormatReader(bf, "csv", List.of(".csv"))),
+                    cacheService,
+                    Settings.EMPTY
+                );
+                PlainActionFuture<ExternalSourceResolution> future = new PlainActionFuture<>();
+                resolvePaths(
+                    resolver,
+                    List.of(resource),
+                    Map.of(resource, config),
+                    null,
+                    Map.of(resource, mapping),
+                    Set.of(),
+                    Set.of(resource),
+                    future
+                );
+                ExternalSourceResolution.ResolvedSource resolved = soleResolvedSource(future.actionGet(), resource);
+                assertTrue("mixed wildcard alternation must fall back to listing for " + resource, provider.listCallCount.get() > 0);
+                assertEquals(Set.of("id"), fieldNamesOf(resolved.metadata()));
+            }
+        }
+    }
+
+    public void testStrictDeclaredNonePartitionOversizedCartesianBraceDeclinesZeroListing() {
+        FormatReaderRegistry registry = new FormatReaderRegistry(new DecompressionCodecRegistry());
+        registry.registerLazy("parquet", (s, bf) -> new StubFormatReader(Map.of()), Settings.EMPTY, blockFactory);
+        registry.registerExtension(".parquet", "parquet");
+        assertFalse(
+            "oversized Cartesian brace expansion must decline zero-listing without exhausting heap",
+            FormatNameResolver.rejectConflictingResourceFormats(
+                "s3://bucket/data/*{1..1024}{1..1024}{1..1024}.parquet",
+                "parquet",
+                registry
+            )
+        );
     }
 
     public void testStrictDeclaredNonePartitionUnexpandedBraceFallsBackToListing() throws Exception {

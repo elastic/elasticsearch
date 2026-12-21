@@ -130,14 +130,10 @@ If the literal string itself contains quotes, these need to be escaped (`\"`). I
 ROW name = """Indiana "Indy" Jones"""
 ```
 
-Triple-quoted strings are raw: backslashes are not interpreted as escapes, so `\n` stays a backslash followed by an `n`. They can span several lines, and the line breaks become part of the string. This is convenient for multi-line patterns, scripts or prompts.
+Triple-quoted strings are raw: backslashes are not interpreted as escapes, so `\n` stays a backslash followed by an `n`.
 
-```esql
-ROW pattern = """first line
-second line"""
-```
+{applies_to}`stack: ga 9.7+` {applies_to}`serverless: ga` They can span several lines, and the line breaks become part of the string. This is convenient for multi-line patterns, scripts or prompts.
 
-Triple-quoted strings can't be used as an index or policy name if they contain a line break.
 
 
 #### Numerical literals [esql-numeric-literals]

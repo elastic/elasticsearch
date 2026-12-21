@@ -1611,13 +1611,19 @@ public class DeltaByteArrayDecoderTests extends ESTestCase {
 
         // Required slow path (appendDeltaChunkToArray): peak scratch charge includes ends bytes and releases back to 0.
         AtomicLong reqScratchPeak = new AtomicLong();
+        AtomicLong reqUsedBeforeTail = new AtomicLong(-1L);
+        AtomicLong reqPeakUsed = new AtomicLong();
         LimitBreaker reqBreaker = new LimitBreaker(Long.MAX_VALUE) {
             @Override
             public void addEstimateBytesAndMaybeBreak(long bytes, String label) throws CircuitBreakingException {
                 if ("parquet delta_byte_array scratch".equals(label)) {
                     reqScratchPeak.accumulateAndGet(bytes, Math::max);
+                    if (bytes == expectedTailScratch) {
+                        reqUsedBeforeTail.set(getUsed());
+                    }
                 }
                 super.addEstimateBytesAndMaybeBreak(bytes, label);
+                reqPeakUsed.accumulateAndGet(getUsed(), Math::max);
             }
         };
         BlockFactory reqFactory = BlockFactory.builder(new MockBigArrays(PageCacheRecycler.NON_RECYCLING_INSTANCE, reqBreaker.service()))
@@ -1631,6 +1637,7 @@ public class DeltaByteArrayDecoderTests extends ESTestCase {
             }
         }
         assertEquals(expectedTailScratch, reqScratchPeak.get());
+        assertTrue(reqUsedBeforeTail.get() >= 0L);
         assertEquals(0L, reqBreaker.getUsed());
 
         // Optional slow path (appendDeltaChunkToBuilder): leading null forces BytesRefBlock.Builder path.
@@ -1639,13 +1646,19 @@ public class DeltaByteArrayDecoderTests extends ESTestCase {
         Arrays.fill(defLevels, 1, optTotal, 1);
         byte[] defRaw = encodeDefLevelsRle(defLevels);
         AtomicLong optScratchPeak = new AtomicLong();
+        AtomicLong optUsedBeforeTail = new AtomicLong(-1L);
+        AtomicLong optPeakUsed = new AtomicLong();
         LimitBreaker optBreaker = new LimitBreaker(Long.MAX_VALUE) {
             @Override
             public void addEstimateBytesAndMaybeBreak(long bytes, String label) throws CircuitBreakingException {
                 if ("parquet delta_byte_array scratch".equals(label)) {
                     optScratchPeak.accumulateAndGet(bytes, Math::max);
+                    if (bytes == expectedTailScratch) {
+                        optUsedBeforeTail.set(getUsed());
+                    }
                 }
                 super.addEstimateBytesAndMaybeBreak(bytes, label);
+                optPeakUsed.accumulateAndGet(getUsed(), Math::max);
             }
         };
         BlockFactory optFactory = BlockFactory.builder(new MockBigArrays(PageCacheRecycler.NON_RECYCLING_INSTANCE, optBreaker.service()))
@@ -1659,43 +1672,59 @@ public class DeltaByteArrayDecoderTests extends ESTestCase {
             }
         }
         assertEquals(expectedTailScratch, optScratchPeak.get());
+        assertTrue(optUsedBeforeTail.get() >= 0L);
         assertEquals(0L, optBreaker.getUsed());
 
-        // Tight breaker refuses when payload fits but payload + ends exceeds limit, leaving 0 bytes charged on both paths.
-        LimitBreaker reqTight = new LimitBreaker(expectedTailScratch - 1) {
-            @Override
-            public void addEstimateBytesAndMaybeBreak(long bytes, String label) throws CircuitBreakingException {
-                if ("parquet delta_byte_array scratch".equals(label) && bytes > getLimit()) {
-                    throw new CircuitBreakingException("scratch refused", bytes, getLimit(), Durability.TRANSIENT);
-                }
-                super.addEstimateBytesAndMaybeBreak(bytes, label);
-            }
-        };
+        // Tight breaker admits decoder length tables and prior allocations, then trips specifically on the
+        // tail scratch reservation (1 byte short of payload + ends), leaving 0 bytes charged on both paths.
+        LimitBreaker reqTight = new LimitBreaker(reqUsedBeforeTail.get() + expectedTailScratch - 1);
         BlockFactory reqTightFactory = BlockFactory.builder(new MockBigArrays(PageCacheRecycler.NON_RECYCLING_INSTANCE, reqTight.service()))
             .breaker(reqTight)
             .maxPrimitiveArraySize(128)
             .build();
         try (PageColumnReader pcr = singleV2Reader(REQ_DESC, REQ_INFO, reqValues.length, 0, BytesInput.empty(), reqEncoded)) {
-            expectThrows(CircuitBreakingException.class, () -> pcr.readBatch(reqValues.length, reqTightFactory));
+            CircuitBreakingException ex = expectThrows(
+                CircuitBreakingException.class,
+                () -> pcr.readBatch(reqValues.length, reqTightFactory)
+            );
+            assertThat(ex.getMessage(), containsString("parquet delta_byte_array scratch"));
         }
         assertEquals(0L, reqTight.getUsed());
 
-        LimitBreaker optTight = new LimitBreaker(expectedTailScratch - 1) {
-            @Override
-            public void addEstimateBytesAndMaybeBreak(long bytes, String label) throws CircuitBreakingException {
-                if ("parquet delta_byte_array scratch".equals(label) && bytes > getLimit()) {
-                    throw new CircuitBreakingException("scratch refused", bytes, getLimit(), Durability.TRANSIENT);
-                }
-                super.addEstimateBytesAndMaybeBreak(bytes, label);
-            }
-        };
+        LimitBreaker optTight = new LimitBreaker(optUsedBeforeTail.get() + expectedTailScratch - 1);
         BlockFactory optTightFactory = BlockFactory.builder(new MockBigArrays(PageCacheRecycler.NON_RECYCLING_INSTANCE, optTight.service()))
             .breaker(optTight)
             .build();
         try (PageColumnReader pcr = singleV2Reader(OPT_DESC, OPT_INFO, optTotal, 1, BytesInput.from(defRaw), optEncoded)) {
-            expectThrows(CircuitBreakingException.class, () -> pcr.readBatch(optTotal, optTightFactory));
+            CircuitBreakingException ex = expectThrows(CircuitBreakingException.class, () -> pcr.readBatch(optTotal, optTightFactory));
+            assertThat(ex.getMessage(), containsString("parquet delta_byte_array scratch"));
         }
         assertEquals(0L, optTight.getUsed());
+
+        // Exact-peak budget (including ends bytes) succeeds cleanly and releases back to 0 on both paths.
+        LimitBreaker reqExact = new LimitBreaker(reqPeakUsed.get());
+        BlockFactory reqExactFactory = BlockFactory.builder(new MockBigArrays(PageCacheRecycler.NON_RECYCLING_INSTANCE, reqExact.service()))
+            .breaker(reqExact)
+            .maxPrimitiveArraySize(128)
+            .build();
+        try (PageColumnReader pcr = singleV2Reader(REQ_DESC, REQ_INFO, reqValues.length, 0, BytesInput.empty(), reqEncoded)) {
+            try (Block block = pcr.readBatch(reqValues.length, reqExactFactory)) {
+                assertBlockBytes(block, reqValues);
+            }
+        }
+        assertEquals(0L, reqExact.getUsed());
+
+        LimitBreaker optExact = new LimitBreaker(optPeakUsed.get());
+        BlockFactory optExactFactory = BlockFactory.builder(new MockBigArrays(PageCacheRecycler.NON_RECYCLING_INSTANCE, optExact.service()))
+            .breaker(optExact)
+            .build();
+        try (PageColumnReader pcr = singleV2Reader(OPT_DESC, OPT_INFO, optTotal, 1, BytesInput.from(defRaw), optEncoded)) {
+            try (Block block = pcr.readBatch(optTotal, optExactFactory)) {
+                assertTrue(block.isNull(0));
+                assertEquals(optTotal, block.getPositionCount());
+            }
+        }
+        assertEquals(0L, optExact.getUsed());
     }
 
     /** Minimal {@link CircuitBreaker} that trips at {@code limit} bytes (tracks exact release back to 0). */

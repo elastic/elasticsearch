@@ -5244,6 +5244,10 @@ public class GlobExpanderTests extends ESTestCase {
         assertEquals(List.of("hits.csv.gz"), GlobExpander.expandBracesKeepingWildcards("hits.csv.gz"));
         assertEquals(List.of("*"), GlobExpander.expandBracesKeepingWildcards("*"));
         assertEquals(List.of("file{a,b"), GlobExpander.expandBracesKeepingWildcards("file{a,b"));
+        assertEquals(1024, GlobExpander.expandBracesKeepingWildcards("{1..1024}.parquet").size());
+        assertEquals(List.of("{1..1024}{1..2}.parquet"), GlobExpander.expandBracesKeepingWildcards("{1..1024}{1..2}.parquet"));
+        String cartesian = "*{1..1024}{1..1024}{1..1024}.parquet";
+        assertEquals(List.of(cartesian), GlobExpander.expandBracesKeepingWildcards(cartesian));
     }
 
     /** A partition column renamed off a reserved name is a listing notice, so it rides the listing. */
@@ -11164,6 +11168,36 @@ public class GlobExpanderTests extends ESTestCase {
             assertEquals(eager.path(i), compacted.path(i));
             assertEquals(eager.size(i), compacted.size(i));
         }
+    }
+
+    public void testMatchesFixedNonEmptyTemplate() {
+        List<TemplatePartitionDetector.TemplateSegment> twoPlaceholders = TemplatePartitionDetector.parseTemplate("{year}/{month}");
+        List<TemplatePartitionDetector.TemplateSegment> withLiteral = TemplatePartitionDetector.parseTemplate("{year}/wanted");
+
+        // Provably non-empty directory segments with sufficient depth.
+        assertTrue(GlobExpander.matchesFixedNonEmptyTemplate("s3://bucket/p/????/??/*.csv", twoPlaceholders));
+        assertTrue(GlobExpander.matchesFixedNonEmptyTemplate("s3://bucket/p/{2024,2025}/{01,02}/*.csv", twoPlaceholders));
+        assertTrue(GlobExpander.matchesFixedNonEmptyTemplate("s3://bucket/p/y-*/m-*/*.csv", twoPlaceholders));
+        assertTrue(GlobExpander.matchesFixedNonEmptyTemplate("s3://bucket/p/[0-9]/[0-9]/*.csv", twoPlaceholders));
+        assertTrue(GlobExpander.matchesFixedNonEmptyTemplate("s3://bucket/p/2024/01/file.csv", twoPlaceholders));
+
+        // Bare '*', empty brace alternative '{a,}', empty '//' segments, globstar, trailing slash, comma list.
+        assertFalse(GlobExpander.matchesFixedNonEmptyTemplate("s3://bucket/p/*/*/*.csv", twoPlaceholders));
+        assertFalse(GlobExpander.matchesFixedNonEmptyTemplate("s3://bucket/p/{a,}/??/*.csv", twoPlaceholders));
+        assertFalse(GlobExpander.matchesFixedNonEmptyTemplate("s3://bucket/p//2024/01/*.csv", twoPlaceholders));
+        assertFalse(GlobExpander.matchesFixedNonEmptyTemplate("s3://bucket/p/????//*.csv", twoPlaceholders));
+        assertFalse(GlobExpander.matchesFixedNonEmptyTemplate("s3://bucket/p/" + "**/*.csv", twoPlaceholders));
+        assertFalse(GlobExpander.matchesFixedNonEmptyTemplate("s3://bucket/p/????/??/", twoPlaceholders));
+        assertFalse(GlobExpander.matchesFixedNonEmptyTemplate("s3://bucket/p/????/??/*.csv,s3://bucket/q/????/??/*.csv", twoPlaceholders));
+        assertFalse(GlobExpander.matchesFixedNonEmptyTemplate("s3://bucket/????/*.csv", twoPlaceholders));
+        assertFalse(GlobExpander.matchesFixedNonEmptyTemplate("s3://bucket/p/{2024,2024/01}/*.csv", twoPlaceholders));
+        assertFalse(GlobExpander.matchesFixedNonEmptyTemplate("s3://bucket/p/{2024,2025/*.csv", twoPlaceholders));
+
+        // Right-aligned template literal must match an exact literal directory segment.
+        assertTrue(GlobExpander.matchesFixedNonEmptyTemplate("s3://bucket/p/????/wanted/*.csv", withLiteral));
+        assertFalse(GlobExpander.matchesFixedNonEmptyTemplate("s3://bucket/p/????/*/*.csv", withLiteral));
+        assertFalse(GlobExpander.matchesFixedNonEmptyTemplate("s3://bucket/p/????/other*/*.csv", withLiteral));
+        assertFalse(GlobExpander.matchesFixedNonEmptyTemplate("s3://bucket/p/????/{wanted,other}/*.csv", withLiteral));
     }
 
     /** Counts what the drain actually pulled, which is what separates a saved request from a filtered key. */

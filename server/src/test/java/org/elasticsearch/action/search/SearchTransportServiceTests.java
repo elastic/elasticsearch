@@ -21,7 +21,9 @@ import org.elasticsearch.common.io.stream.BytesStreamOutput;
 import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.common.io.stream.Writeable;
+import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.unit.ByteSizeValue;
+import org.elasticsearch.common.util.concurrent.ThreadContext;
 import org.elasticsearch.core.Releasable;
 import org.elasticsearch.index.Index;
 import org.elasticsearch.index.shard.ShardId;
@@ -37,6 +39,7 @@ import org.elasticsearch.search.query.QuerySearchRequest;
 import org.elasticsearch.search.rank.feature.RankFeatureShardRequest;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.test.TransportVersionUtils;
+import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.transport.AbstractTransportRequest;
 import org.elasticsearch.transport.TestProxyConnections;
 import org.elasticsearch.transport.Transport;
@@ -181,6 +184,10 @@ public class SearchTransportServiceTests extends ESTestCase {
     /** A service whose requests are captured rather than sent, so that a test can drive the handler of the last one. */
     private static SearchTransportService newHandlerCapturingService(AtomicReference<TransportResponseHandler<?>> handler) {
         var transportService = mock(TransportService.class);
+        // Failed responses take the failed load header off the thread context
+        ThreadPool threadPool = mock(ThreadPool.class);
+        when(threadPool.getThreadContext()).thenReturn(new ThreadContext(Settings.EMPTY));
+        when(transportService.getThreadPool()).thenReturn(threadPool);
         doAnswer(invocation -> {
             handler.set(invocation.getArgument(4));
             return null;

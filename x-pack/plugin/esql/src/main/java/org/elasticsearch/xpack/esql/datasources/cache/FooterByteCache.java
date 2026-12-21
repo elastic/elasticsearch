@@ -143,6 +143,7 @@ public class FooterByteCache {
     }
 
     private final Cache<Key, byte[]> cache;
+    private final long maxWeightBytes;
     private final long maxEntryBytes;
     private final TimeValue expireAfterAccess;
     private final TimeValue expireAfterWrite;
@@ -162,6 +163,7 @@ public class FooterByteCache {
     }
 
     FooterByteCache(long maxBytes, long maxEntryBytes, TimeValue expireAfterAccess) {
+        this.maxWeightBytes = maxBytes;
         this.maxEntryBytes = maxEntryBytes;
         this.expireAfterAccess = expireAfterAccess;
         long accessNanos = expireAfterAccess.nanos();
@@ -187,6 +189,16 @@ public class FooterByteCache {
     /** The write cap this cache was built with: six times the access TTL. */
     public TimeValue expireAfterWrite() {
         return expireAfterWrite;
+    }
+
+    /** Maximum byte budget this cache was built with. */
+    public long maxWeightBytes() {
+        return maxWeightBytes;
+    }
+
+    /** Current retained byte weight of entries in this cache. */
+    public long weightBytes() {
+        return cache.weight();
     }
 
     /** Maximum byte size for a single cache entry. */

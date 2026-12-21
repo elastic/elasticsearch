@@ -4,10 +4,10 @@
 
 | field | path | injected_key | result |
 | --- | --- | --- | --- |
-| flattened {applies_to}`stack: preview 9.5.0` | keyword | keyword | flattened |
-| flattened {applies_to}`stack: preview 9.5.0` | keyword | text | flattened |
-| flattened {applies_to}`stack: preview 9.5.0` | keyword | | flattened |
-| flattened {applies_to}`stack: preview 9.5.0` | text | keyword | flattened |
-| flattened {applies_to}`stack: preview 9.5.0` | text | text | flattened |
-| flattened {applies_to}`stack: preview 9.5.0` | text | | flattened |
+| flattened {applies_to}`stack: preview 9.5.0, ga 9.6.0` | keyword | keyword | flattened |
+| flattened {applies_to}`stack: preview 9.5.0, ga 9.6.0` | keyword | text | flattened |
+| flattened {applies_to}`stack: preview 9.5.0, ga 9.6.0` | keyword | | flattened |
+| flattened {applies_to}`stack: preview 9.5.0, ga 9.6.0` | text | keyword | flattened |
+| flattened {applies_to}`stack: preview 9.5.0, ga 9.6.0` | text | text | flattened |
+| flattened {applies_to}`stack: preview 9.5.0, ga 9.6.0` | text | | flattened |
 

@@ -86,21 +86,23 @@ public final class FieldExtractFlattenedEvaluator implements ExpressionEvaluator
       BytesRef pathScratch = new BytesRef();
       BytesRef injectedKeyScratch = new BytesRef();
       position: for (int p = 0; p < positionCount; p++) {
+        if (flattenedJsonBlock.isNull(p)) {
+          result.appendNull();
+          continue position;
+        }
         switch (flattenedJsonBlock.getValueCount(p)) {
-          case 0:
-              result.appendNull();
-              continue position;
           case 1:
               break;
           default:
               warnings().registerException(new IllegalArgumentException("single-value function encountered multi-value"));
               result.appendNull();
               continue position;
+        }
+        if (pathBlock.isNull(p)) {
+          result.appendNull();
+          continue position;
         }
         switch (pathBlock.getValueCount(p)) {
-          case 0:
-              result.appendNull();
-              continue position;
           case 1:
               break;
           default:
@@ -108,10 +110,11 @@ public final class FieldExtractFlattenedEvaluator implements ExpressionEvaluator
               result.appendNull();
               continue position;
         }
+        if (injectedKeyBlock.isNull(p)) {
+          result.appendNull();
+          continue position;
+        }
         switch (injectedKeyBlock.getValueCount(p)) {
-          case 0:
-              result.appendNull();
-              continue position;
           case 1:
               break;
           default:

@@ -11,6 +11,7 @@ import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.common.io.stream.NamedWriteableRegistry;
 import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.io.stream.StreamOutput;
+import org.elasticsearch.common.xcontent.XContentParserUtils;
 import org.elasticsearch.compute.ann.Evaluator;
 import org.elasticsearch.compute.ann.Fixed;
 import org.elasticsearch.compute.data.BytesRefBlock;
@@ -22,7 +23,6 @@ import org.elasticsearch.xcontent.XContentParseException;
 import org.elasticsearch.xcontent.XContentParser;
 import org.elasticsearch.xcontent.XContentParserConfiguration;
 import org.elasticsearch.xcontent.XContentType;
-import org.elasticsearch.xcontent.XContentUtils;
 import org.elasticsearch.xpack.esql.core.expression.AnyNullIsNull;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.Expression.TypeResolution;
@@ -74,7 +74,7 @@ public class FieldExtractFlattened extends EsqlScalarFunction implements Optiona
     @FunctionInfo(
         returnType = "flattened",
         preview = true,
-        appliesTo = { @FunctionAppliesTo(lifeCycle = FunctionAppliesToLifecycle.PREVIEW, version = "9.6.0") },
+        appliesTo = { @FunctionAppliesTo(lifeCycle = FunctionAppliesToLifecycle.PREVIEW, version = "9.7.0") },
         briefSummary = "Extracts sub-fields from a flattened field, grouped into multiple flattened objects.",
         description = "Extracts sub-fields from a flattened field, grouped into multiple flattened objects.",
         examples = @Example(file = "field_extract_flattened", tag = "field_extract_flattened_example")
@@ -291,7 +291,7 @@ public class FieldExtractFlattened extends EsqlScalarFunction implements Optiona
                             currentGroupFields.clear();
                         }
 
-                        Object parsedValue = XContentUtils.readValue(parser, parser.currentToken());
+                        Object parsedValue = XContentParserUtils.parseFieldsValue(parser);
                         currentGroupFields.put(new BytesRef(innerKey), parsedValue);
                     } else {
                         parser.skipChildren();

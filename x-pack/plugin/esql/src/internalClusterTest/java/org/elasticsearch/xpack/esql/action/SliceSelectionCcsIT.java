@@ -24,6 +24,7 @@ import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertNoFa
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.getValuesList;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.in;
 import static org.hamcrest.Matchers.lessThanOrEqualTo;
 
@@ -71,6 +72,8 @@ public class SliceSelectionCcsIT extends AbstractCrossClusterTestCase {
         }
         // a query that selects no slice is rejected, instead of reading every slice
         assertRejected(from + "| STATS c = COUNT(*)");
+        assertRejected("FROM reference, cluster-a:tenants | STATS c = COUNT(*)");
+        assertRejected("FROM cluster-a:tenants | STATS c = COUNT(*)");
         try (EsqlQueryResponse response = runQuery(from + "| WHERE _slice == \"acme\" | STATS c = COUNT(*)", true)) {
             assertThat(getValuesList(response), equalTo(List.of(List.of(2L * DOCS_PER_SLICE.get("acme")))));
             assertThat(response.getExecutionInfo().getCluster(LOCAL_CLUSTER).getTotalShards(), equalTo(1));
@@ -125,11 +128,44 @@ public class SliceSelectionCcsIT extends AbstractCrossClusterTestCase {
         }
     }
 
-    private void assertRejected(String query) {
+    /** A remote cluster with {@code skip_unavailable=true} is skipped on any failure, the rejection for a missing slice included. */
+    public void testSkipUnavailableClusterIsSkippedWhenNoSliceIsSelected() {
+        setSkipUnavailable(REMOTE_CLUSTER_1, true);
+        try {
+            for (boolean allowPartialResults : new boolean[] { true, false }) {
+                assertRemoteSkipped("FROM reference, cluster-a:tenants | STATS c = COUNT(*)", allowPartialResults, 5L);
+                assertRemoteSkipped("FROM cluster-a:tenants | STATS c = COUNT(*)", allowPartialResults, 0L);
+                // the whole cluster is skipped, its index without slices too
+                assertRemoteSkipped("FROM cluster-a:reference, cluster-a:tenants | STATS c = COUNT(*)", allowPartialResults, 0L);
+            }
+            assertRejected("FROM tenants, cluster-a:tenants | STATS c = COUNT(*)");
+        } finally {
+            setSkipUnavailable(REMOTE_CLUSTER_1, false);
+        }
+    }
+
+    private void assertRemoteSkipped(String query, boolean allowPartialResults, long expectedCount) {
         EsqlQueryRequest request = EsqlQueryRequest.syncEsqlQueryRequest(query);
-        request.allowPartialResults(false);
-        Exception e = expectThrows(Exception.class, () -> runQuery(request).close());
-        assertThat(query, ExceptionsHelper.stackTrace(e), containsString(SLICE_REQUIRED));
+        request.allowPartialResults(allowPartialResults);
+        request.includeCCSMetadata(true);
+        try (EsqlQueryResponse response = runQuery(request)) {
+            assertThat(query, getValuesList(response), equalTo(List.of(List.of(expectedCount))));
+            assertThat(query, response.isPartial(), equalTo(true));
+            EsqlExecutionInfo.Cluster remote = response.getExecutionInfo().getCluster(REMOTE_CLUSTER_1);
+            assertThat(query, remote.getStatus(), equalTo(EsqlExecutionInfo.Cluster.Status.SKIPPED));
+            assertThat(query, remote.getFailures(), hasSize(1));
+            assertThat(query, remote.getFailures().getFirst().reason(), containsString(SLICE_REQUIRED));
+        }
+    }
+
+    /** The rejection fails the query even when the request allows partial results. */
+    private void assertRejected(String query) {
+        for (boolean allowPartialResults : new boolean[] { true, false }) {
+            EsqlQueryRequest request = EsqlQueryRequest.syncEsqlQueryRequest(query);
+            request.allowPartialResults(allowPartialResults);
+            Exception e = expectThrows(Exception.class, () -> runQuery(request).close());
+            assertThat(query, ExceptionsHelper.stackTrace(e), containsString(SLICE_REQUIRED));
+        }
     }
 
     private void createSlicedIndex(String cluster) {

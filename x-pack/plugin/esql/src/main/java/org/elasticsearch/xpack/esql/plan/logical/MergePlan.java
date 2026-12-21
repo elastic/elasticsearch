@@ -467,6 +467,9 @@ public abstract class MergePlan extends LogicalPlan implements PostAnalysisPlanV
                 if (attr.dataType() == DataType.UNSUPPORTED && unsupportedAttributesNames.contains(attr.name()) == false) {
                     continue;
                 }
+                if (attr.dataType() == DataType.NESTED && unsupportedAttributesNames.contains(attr.name())) {
+                    continue;
+                }
 
                 // Keep union-type cast synthetics ($$field$converted_to$type): a conversion above the merge still references them. Drop
                 // only IN-subquery marks/consts, which are local to the rewrite and leak if they become merge columns.
@@ -507,25 +510,25 @@ public abstract class MergePlan extends LogicalPlan implements PostAnalysisPlanV
      * If two branches have the same attribute name, but only in one of them the data type is {@code UNSUPPORTED}, this constitutes
      * data type conflict, and so this attribute name will not be returned by this function.
      * Data type conflicts are later on checked in {@code postAnalysisPlanVerification}.
+     * <p>
+     * A {@link DataType#NESTED} column holds no value, so beside {@code UNSUPPORTED} columns of its name it does not conflict:
+     * the merged column is {@code UNSUPPORTED}, as a dataset whose files disagree on such a column makes it.
      */
     public static Set<String> outputUnsupportedAttributeNames(List<LogicalPlan> subplans) {
         Set<String> unsupportedAttributes = new HashSet<>();
-        Set<String> names = new HashSet<>();
+        Set<String> conflicting = new HashSet<>();
 
         for (var subPlan : subplans) {
             for (var attr : subPlan.output()) {
-                var attrName = attr.name();
-                if (unsupportedAttributes.contains(attrName) == false
-                    && attr.dataType() == DataType.UNSUPPORTED
-                    && names.contains(attrName) == false) {
-                    unsupportedAttributes.add(attrName);
-                } else if (unsupportedAttributes.contains(attrName) && attr.dataType() != DataType.UNSUPPORTED) {
-                    unsupportedAttributes.remove(attrName);
+                if (attr.dataType() == DataType.UNSUPPORTED) {
+                    unsupportedAttributes.add(attr.name());
+                } else if (attr.dataType() != DataType.NESTED) {
+                    conflicting.add(attr.name());
                 }
-                names.add(attrName);
             }
         }
 
+        unsupportedAttributes.removeAll(conflicting);
         return unsupportedAttributes;
     }
 

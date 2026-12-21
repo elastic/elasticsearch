@@ -978,7 +978,7 @@ public class UnsignedLongFieldMapper extends FieldMapper {
                         doc,
                         unsignedToSortableSignedLong(unsignedFromLong(source.getIntValue(doc)))
                     );
-                    case SourceValueType.DOUBLE -> builder.setLong(
+                    case SourceValueType.DOUBLE, SourceValueType.DOUBLE_TEXT -> builder.setLong(
                         doc,
                         unsignedToSortableSignedLong(unsignedFromDouble(source.getDoubleValue(doc)))
                     );

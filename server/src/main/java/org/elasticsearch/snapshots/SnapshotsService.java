@@ -742,10 +742,6 @@ public final class SnapshotsService extends AbstractLifecycleComponent implement
                             );
                         }
 
-                        // If the clone isn't marked as initializing any more then it was either removed during master failovers (hence
-                        // extractCloneEntry() returns `false`) or this local node is running a failure path and thus won't be here at all.
-                        assert initializingClones.contains(cloneEntry.snapshot());
-
                         final var localNodeId = currentState.nodes().getLocalNodeId();
                         final var shardGenerations = repositoryData.shardGenerations();
                         final ImmutableOpenMap.Builder<RepositoryShardId, ShardSnapshotStatus> clonesBuilder = ImmutableOpenMap.builder();

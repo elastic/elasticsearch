@@ -24,12 +24,18 @@ import java.util.TreeMap;
  */
 public final class NestedEsField extends EsField implements ChildTypes {
     private final Map<String, EsField> nestedFields;
+    @Nullable
+    private final NestedScopeField scope;
     private volatile ChildFields lazyChildFields;
 
     /** The child fields by their path, and for each path the path of what holds the field, {@code null} for the nested object. */
     private record ChildFields(SortedMap<String, EsField> fields, Map<String, String> parents) {}
 
     public NestedEsField(EsField field, Map<String, EsField> nestedFields) {
+        this(field, nestedFields, null);
+    }
+
+    private NestedEsField(EsField field, Map<String, EsField> nestedFields, @Nullable NestedScopeField scope) {
         super(
             field.getName(),
             field.getDataType(),
@@ -43,12 +49,38 @@ public final class NestedEsField extends EsField implements ChildTypes {
         assert field.getDataType() == DataType.NESTED
             : "the parent of nested objects has the nested type, not [" + field.getDataType() + "]";
         this.nestedFields = nestedFields;
+        this.scope = scope;
     }
 
-    /** The field of the parent {@code field} of the nested objects that {@code collection}, of the private nested schema, holds. */
+    /**
+     * The field of the parent {@code field} of the nested objects that {@code collection}, of the private nested schema, holds. It
+     * keeps {@code collection}, see {@link #scope}.
+     */
     public static NestedEsField of(EsField field, NestedScopeField collection) {
         assert collection.kind() == NestedScopeField.Kind.COLLECTION : "the nested objects are a collection";
-        return new NestedEsField(field, childrenOf(collection));
+        return new NestedEsField(field, childrenOf(collection), collection);
+    }
+
+    /**
+     * What only the indices know of the nested objects, which the ordinary fields of {@link #children} cannot say: how the indices
+     * disagree on the nested mapping of a field, and which names some index defines as runtime fields of the parent documents.
+     * {@code NESTED_EXPAND} and {@code NESTED_ANY} read it from the column, wherever the column was copied to. {@code null} for a
+     * field that was not made from the private nested schema.
+     */
+    @Nullable
+    public NestedScopeField scope() {
+        return scope;
+    }
+
+    /** The private nested schema of the field {@code relative} below one nested object, or {@code null} if there is none. */
+    @Nullable
+    public NestedScopeField scopeOf(String relative) {
+        EsField field = scope;
+        // The private nested schema is a tree with a level for every dot of a name
+        for (String part : relative.split("\\.")) {
+            field = field == null ? null : field.getProperties().get(part);
+        }
+        return field instanceof NestedScopeField child ? child : null;
     }
 
     /**
@@ -124,16 +156,18 @@ public final class NestedEsField extends EsField implements ChildTypes {
 
     @Override
     public EsField withProperties(Map<String, EsField> newProperties) {
-        return new NestedEsField(super.withProperties(newProperties), nestedFields);
+        return new NestedEsField(super.withProperties(newProperties), nestedFields, scope);
     }
 
     @Override
     public boolean equals(Object o) {
-        return super.equals(o) && Objects.equals(nestedFields, ((NestedEsField) o).nestedFields);
+        return super.equals(o)
+            && Objects.equals(nestedFields, ((NestedEsField) o).nestedFields)
+            && Objects.equals(scope, ((NestedEsField) o).scope);
     }
 
     @Override
     public int hashCode() {
-        return Objects.hash(super.hashCode(), nestedFields);
+        return Objects.hash(super.hashCode(), nestedFields, scope);
     }
 }

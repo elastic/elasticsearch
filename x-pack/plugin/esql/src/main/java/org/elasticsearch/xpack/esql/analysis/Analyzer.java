@@ -34,7 +34,6 @@ import org.elasticsearch.xpack.esql.analysis.AnalyzerRules.ParameterizedAnalyzer
 import org.elasticsearch.xpack.esql.analysis.rules.BindNestedAny;
 import org.elasticsearch.xpack.esql.analysis.rules.CollectionColumnBoundary;
 import org.elasticsearch.xpack.esql.analysis.rules.DetermineUnmappedFieldsToKeep;
-import org.elasticsearch.xpack.esql.analysis.rules.IndexNestedCollection;
 import org.elasticsearch.xpack.esql.analysis.rules.NestedRowChecks;
 import org.elasticsearch.xpack.esql.analysis.rules.ReplaceAnyParams;
 import org.elasticsearch.xpack.esql.analysis.rules.ResolveFunctions;
@@ -68,7 +67,6 @@ import org.elasticsearch.xpack.esql.core.expression.MapExpression;
 import org.elasticsearch.xpack.esql.core.expression.MetadataAttribute;
 import org.elasticsearch.xpack.esql.core.expression.NameId;
 import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
-import org.elasticsearch.xpack.esql.core.expression.NestedAttribute;
 import org.elasticsearch.xpack.esql.core.expression.Nullability;
 import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.expression.RelationClass;
@@ -2033,10 +2031,16 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
             }
             // An index's collection is found through its column, which a node without the nested type gives as unsupported
             if (context.minimumVersion().supports(DataType.DataTypesTransportVersions.ESQL_NESTED_DATA_TYPE) == false
-                && IndexNestedCollection.mapsACollection(expand.child())) {
+                && CollectionColumnBoundary.mapsACollection(expand.child())) {
                 throw nestedExpandError(target, "NESTED_EXPAND requires all nodes to support the nested type");
             }
-            IndexNestedCollection collection = column == null ? null : IndexNestedCollection.of(expand.child(), column);
+            if (column != null && NestedRowChecks.collectionOfALookupIndex(expand.child(), column)) {
+                throw nestedExpandError(
+                    target,
+                    "NESTED_EXPAND cannot read [" + name + "] from a LOOKUP JOIN index; that index's documents are not the rows being read"
+                );
+            }
+            IndexNestedAttribute collection = column == null ? null : NestedRowChecks.collectionOfTheRows(expand.child(), column);
             if (collection == null) {
                 if (readsDataset(expand.child())) {
                     checkNotADatasetColumn(expand, childrenOutput);
@@ -2044,27 +2048,16 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                 failForAMappedName(expand, column, childrenOutput);
                 return resolveExpressions(expand, childrenOutput);
             }
-            String path = collection.path();
-            NestedScopeField scope = collection.scope();
+            String path = collection.fieldPath();
+            NestedScopeField scope = collection.field().scope();
             if (scope != null && scope.conflict() != null) {
                 throw nestedExpandError(target, "NESTED_EXPAND cannot read [" + name + "]: " + scope.conflict());
             }
-            if (collection.fromLookupIndex(expand.child())) {
-                throw nestedExpandError(
-                    target,
-                    "NESTED_EXPAND cannot read [" + name + "] from a LOOKUP JOIN index; that index's documents are not the rows being read"
-                );
-            }
             checkNestedExpandReadsInputRows(expand.child(), target, "nested documents");
-            for (FieldAttribute field : collection.schema().values()) {
-                NestedScopeField child = (NestedScopeField) field.field();
-                String mappedName = field.name().substring(NestedScopeField.PREFIX.length());
-                // A child that another index nests under a different path carries a conflict: one path is read for all indices
-                if (mappedName.startsWith(path + ".") && child.conflict() != null) {
-                    throw nestedExpandError(target, "NESTED_EXPAND cannot read [" + mappedName + "]: " + child.conflict());
-                }
+            if (scope != null) {
+                failForAConflict(target, path, scope);
             }
-            Map<String, EsField> children = childrenOf((IndexNestedAttribute) NestedAttribute.of(column));
+            Map<String, EsField> children = childrenOf(collection);
             List<Attribute> expanded = new ArrayList<>();
             List<String> paths = new ArrayList<>();
             Map<String, FieldAttribute> runtimeParents = scope == null
@@ -2082,7 +2075,7 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                     false
                 );
                 paths.add(relative);
-                FieldAttribute parentField = runtimeParents.get(childName);
+                FieldAttribute parentField = runtimeParents.get(path + "." + relative);
                 if (parentField == null) {
                     expanded.add(expandedChild);
                     continue;
@@ -2116,6 +2109,20 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
         }
 
         /**
+         * Fails for a field below {@code field}, the private nested schema of the collection {@code path} or of an object under it,
+         * that another index nests under a different path: one path is read for all indices.
+         */
+        private static void failForAConflict(NamedExpression target, String path, EsField field) {
+            for (Map.Entry<String, EsField> entry : field.getProperties().entrySet()) {
+                String mappedName = path + "." + entry.getKey();
+                if (entry.getValue() instanceof NestedScopeField child && child.conflict() != null) {
+                    throw nestedExpandError(target, "NESTED_EXPAND cannot read [" + mappedName + "]: " + child.conflict());
+                }
+                failForAConflict(target, mappedName, entry.getValue());
+            }
+        }
+
+        /**
          * Fails for a name that no collection column of the input has but that an index maps as a collection, saying why it cannot be
          * expanded here: another column of that name replaces it, the indices disagree on it, or it is inside another collection.
          * A name that is no collection at all is left to the other checks.
@@ -2123,11 +2130,11 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
         private static void failForAMappedName(NestedExpand expand, @Nullable Attribute column, List<Attribute> childrenOutput) {
             NamedExpression target = expand.target();
             String name = target.name();
-            NestedScopeField mapped = IndexNestedCollection.mappedCollection(expand.child(), name);
+            NestedScopeField mapped = CollectionColumnBoundary.mappedCollection(expand.child(), name);
             if (mapped != null) {
                 String path = mapped.path();
                 for (int dot = path.indexOf('.'); dot > 0; dot = path.indexOf('.', dot + 1)) {
-                    if (IndexNestedCollection.mappedCollection(expand.child(), path.substring(0, dot)) != null) {
+                    if (CollectionColumnBoundary.mappedCollection(expand.child(), path.substring(0, dot)) != null) {
                         throw nestedExpandError(target, "NESTED_EXPAND supports one nesting level");
                     }
                 }

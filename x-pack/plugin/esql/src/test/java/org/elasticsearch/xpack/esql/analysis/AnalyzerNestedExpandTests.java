@@ -596,6 +596,14 @@ public class AnalyzerNestedExpandTests extends AnalyzerTestCase {
         }
     }
 
+    public void testRuntimeFieldInOneIndexAndChildInAnotherIsUnsupportedThroughARenamedCollection() {
+        for (String index : List.of("ne_rt_mix", "ne_rt_types")) {
+            LogicalPlan plan = nestedAnalyzer().query("FROM " + index + " | RENAME items AS o | NESTED_EXPAND o | KEEP id, o.calc");
+            assertThat(index, names(plan.output()), contains("id", "o.calc"));
+            assertThat(index, types(plan.output()), contains(DataType.KEYWORD, DataType.UNSUPPORTED));
+        }
+    }
+
     public void testRuntimeFieldInOneIndexAndChildInAnotherIsAnErrorWhenUsed() {
         for (String query : List.of(
             "FROM ne_rt_mix | NESTED_EXPAND items | WHERE items.calc > 1 | KEEP id",

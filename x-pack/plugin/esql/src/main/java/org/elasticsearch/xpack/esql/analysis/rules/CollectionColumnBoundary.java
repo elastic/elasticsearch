@@ -19,6 +19,7 @@ import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.EsField;
 import org.elasticsearch.xpack.esql.core.type.NestedEsField;
+import org.elasticsearch.xpack.esql.core.type.NestedScopeField;
 import org.elasticsearch.xpack.esql.plan.logical.AbstractNestedExpand;
 import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
 import org.elasticsearch.xpack.esql.plan.logical.Eval;
@@ -107,6 +108,43 @@ public final class CollectionColumnBoundary extends Rule<LogicalPlan, LogicalPla
             }
         }
         return column;
+    }
+
+    /**
+     * The private nested schema of a collection that an index of {@code plan} maps under {@code name}, or {@code null}. A name binds
+     * to a collection through its column only. This only says why a name that is no collection column here cannot be read.
+     */
+    @Nullable
+    public static NestedScopeField mappedCollection(LogicalPlan plan, String name) {
+        NestedScopeField[] found = new NestedScopeField[1];
+        plan.forEachDown(EsRelation.class, relation -> {
+            for (Attribute attribute : relation.output()) {
+                if (found[0] == null
+                    && attribute instanceof FieldAttribute field
+                    && field.field() instanceof NestedScopeField scope
+                    && field.name().equals(NestedScopeField.PREFIX + name)) {
+                    found[0] = scope;
+                }
+            }
+        });
+        return found[0] != null && found[0].kind() == NestedScopeField.Kind.COLLECTION ? found[0] : null;
+    }
+
+    /**
+     * Whether {@code plan} reads an index that maps a nested collection, also where a node does not know the nested type and the
+     * collection has no column.
+     */
+    public static boolean mapsACollection(LogicalPlan plan) {
+        return plan.anyMatch(
+            p -> p instanceof EsRelation relation
+                && relation.output()
+                    .stream()
+                    .anyMatch(
+                        attribute -> attribute instanceof FieldAttribute field
+                            && field.field() instanceof NestedScopeField scope
+                            && scope.kind() == NestedScopeField.Kind.COLLECTION
+                    )
+        );
     }
 
     /**

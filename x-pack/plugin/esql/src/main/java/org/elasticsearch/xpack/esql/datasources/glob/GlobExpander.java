@@ -3922,7 +3922,7 @@ public final class GlobExpander {
         if (changed == false) {
             return detected;
         }
-        return new PartitionMetadata(overlayed, Map.of());
+        return detected.retyped(overlayed);
     }
 
     /**
@@ -4018,6 +4018,111 @@ public final class GlobExpander {
     /** Whether a prefix LIST must recurse to satisfy {@code glob}. */
     public static boolean needsRecursiveListing(String glob) {
         return new GlobMatcher(glob).needsRecursion();
+    }
+
+    /**
+     * Returns {@code true} when {@code path} is a single non-folder resource whose parsed
+     * {@link StoragePath} and {@link GlobMatcher} prove all of the following:
+     * <ul>
+     *     <li>Zero {@code **} globstar segments.</li>
+     *     <li>Every directory segment before the filename is provably non-empty (rejects bare
+     *         {@code *}, {@code {a,}}, and empty {@code //} segments).</li>
+     *     <li>Total directory segment count is at least {@code templateSegments.size()}.</li>
+     *     <li>Every {@link TemplatePartitionDetector.TemplateSegment.Literal} in the right-aligned
+     *         template matches an exact fixed literal directory segment of the same value.</li>
+     * </ul>
+     */
+    public static boolean matchesFixedNonEmptyTemplate(
+        @Nullable String path,
+        List<TemplatePartitionDetector.TemplateSegment> templateSegments
+    ) {
+        if (path == null
+            || path.isEmpty()
+            || templateSegments == null
+            || templateSegments.isEmpty()
+            || isCommaSeparatedList(path)
+            || isFolderResource(path)) {
+            return false;
+        }
+        StoragePath sp;
+        try {
+            sp = StoragePath.of(path);
+        } catch (IllegalArgumentException e) {
+            return false;
+        }
+        if (sp.path().endsWith("/")) {
+            return false;
+        }
+        List<GlobMatcher.DirectorySegment> dirs = new ArrayList<>();
+        if (sp.isPattern()) {
+            if (addNonEmptyLiteralDirs(sp.patternPrefix().path(), true, dirs) == false) {
+                return false;
+            }
+            List<GlobMatcher.DirectorySegment> globDirs;
+            try {
+                globDirs = new GlobMatcher(sp.globPart()).fixedNonEmptyDirectorySegments();
+            } catch (IllegalArgumentException e) {
+                return false;
+            }
+            if (globDirs == null) {
+                return false;
+            }
+            dirs.addAll(globDirs);
+        } else {
+            String full = sp.path();
+            int lastSlash = full.lastIndexOf('/');
+            if (lastSlash >= 0 && addNonEmptyLiteralDirs(full.substring(0, lastSlash + 1), true, dirs) == false) {
+                return false;
+            }
+        }
+        if (dirs.size() < templateSegments.size()) {
+            return false;
+        }
+        int start = dirs.size() - templateSegments.size();
+        for (int i = 0; i < templateSegments.size(); i++) {
+            switch (templateSegments.get(i)) {
+                case TemplatePartitionDetector.TemplateSegment.Literal(String value) -> {
+                    if (value.equals(dirs.get(start + i).literal()) == false) {
+                        return false;
+                    }
+                }
+                case TemplatePartitionDetector.TemplateSegment.Placeholder ignored -> {
+                }
+                case TemplatePartitionDetector.TemplateSegment.Composite ignored -> {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    private static boolean addNonEmptyLiteralDirs(
+        String dirPath,
+        boolean allowLeadingAndTrailingSlash,
+        List<GlobMatcher.DirectorySegment> out
+    ) {
+        if (dirPath.isEmpty()) {
+            return true;
+        }
+        String trimmed = dirPath;
+        if (allowLeadingAndTrailingSlash) {
+            if (trimmed.startsWith("/")) {
+                trimmed = trimmed.substring(1);
+            }
+            if (trimmed.endsWith("/")) {
+                trimmed = trimmed.substring(0, trimmed.length() - 1);
+            }
+        }
+        if (trimmed.isEmpty()) {
+            return true;
+        }
+        for (String seg : trimmed.split("/", -1)) {
+            if (seg.isEmpty()) {
+                return false;
+            }
+            out.add(new GlobMatcher.DirectorySegment(seg));
+        }
+        return true;
     }
 
     /**
@@ -5072,41 +5177,49 @@ public final class GlobExpander {
             return List.of(name);
         }
         List<String> out = new ArrayList<>();
-        expandBracesKeepingWildcards(name, out);
-        // Incomplete expansion of a huge group would look like a unique format. Fall back to the
-        // original spelling so inference treats it as unreadable rather than silently picking a subset.
-        if (out.size() > MAX_BRACE_ALTERNATIVES) {
+        if (expandBracesKeepingWildcards(name, out) == false) {
+            // Incomplete expansion of a huge group would look like a unique format. Fall back to the
+            // original spelling so inference treats it as unreadable rather than silently picking a subset.
             return List.of(name);
         }
         return out;
     }
 
-    private static void expandBracesKeepingWildcards(String name, List<String> out) {
+    private static boolean expandBracesKeepingWildcards(String name, List<String> out) {
+        if (out.size() >= MAX_BRACE_ALTERNATIVES) {
+            return false;
+        }
         int open = name.indexOf('{');
         if (open < 0) {
             out.add(name);
-            return;
+            return true;
         }
         int close = name.indexOf('}', open + 1);
         if (close < 0) {
             out.add(name);
-            return;
+            return true;
         }
         String body = name.substring(open + 1, close);
         if (body.indexOf('{') >= 0) {
             out.add(name);
-            return;
+            return true;
         }
         String[] spellings = BraceExpander.expandBraceContent(body, MAX_BRACE_ALTERNATIVES);
         if (spellings == null) {
             out.add(name);
-            return;
+            return true;
+        }
+        if ((long) out.size() + spellings.length > MAX_BRACE_ALTERNATIVES) {
+            return false;
         }
         String prefix = name.substring(0, open);
         String suffix = name.substring(close + 1);
         for (String spelling : spellings) {
-            expandBracesKeepingWildcards(prefix + spelling + suffix, out);
+            if (expandBracesKeepingWildcards(prefix + spelling + suffix, out) == false) {
+                return false;
+            }
         }
+        return true;
     }
 
     private static void addSegment(List<String> segments, String segment) {
@@ -5882,6 +5995,7 @@ public final class GlobExpander {
         return null;
     }
 
+    // Listing-time pruning has no sample depth; safe because no IS_NULL hint exists (must become depth-aware if one is added).
     @Nullable
     private static FoundValue templatePartitionValue(StoragePath path, String column, String template) {
         String value = TemplatePartitionDetector.columnValue(path.path(), column, template);

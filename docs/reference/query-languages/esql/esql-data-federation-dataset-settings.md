@@ -79,7 +79,7 @@ $$$partition-path$$$
     - **Conflicts with:** `partition_detection` set to `hive` or `none` (`auto` rejects composite segments that combine text and placeholders in one segment)
     - **Related:** `partition_detection`, `partition_spec`
 
-    Each whole-segment placeholder labels one path segment; when `partition_detection` is `template`, a segment can also combine literal text and multiple placeholders (such as `dt={year}-{month}-{day}` or `{year}{month}{day}`). For example, `{year}/{month}` extracts `year` and `month` columns from a two-level path. The default `partition_detection` of `auto` reads Hive directory names first and uses whole-segment `partition_path` templates for other paths; any template with a composite segment (pure composite or mixed whole-segment and composite) stays on legacy Hive detection under `auto`, so changing a stored dataset from `auto` to `template` flips its partition schema from Hive keys (such as `dt`) to the template's columns. Upgrading a dataset already stored with `partition_detection` set to `template` and embedded placeholders (either pure composite like `dt={year}-{month}-{day}` or mixed like `{region}/dt={year}-{month}`) also changes its partition schema: previously those embedded-placeholder segments were treated as literal directory names, whereas after upgrade they parse into the segment's partition columns. For placeholder syntax, refer to [define partition paths](esql-data-federation-patterns.md#define-partition-paths).
+    Each whole-segment placeholder labels one path segment; when `partition_detection` is `template`, a segment can also combine literal text and multiple placeholders (such as `dt={year}-{month}-{day}` or `{year}{month}{day}`). For example, `{year}/{month}` extracts `year` and `month` columns from a two-level path. The default `partition_detection` of `auto` reads Hive directory names first and uses whole-segment `partition_path` templates for other paths; any template with a composite segment (pure composite or mixed whole-segment and composite) stays on legacy Hive detection under `auto`, so changing a stored dataset from `auto` to `template` flips its partition schema from Hive keys (such as `dt`) to the template's columns. Upgrading a dataset already stored with `partition_detection` set to `template` and embedded placeholders (either pure composite like `dt={year}-{month}-{day}` or mixed like `{region}/dt={year}-{month}`) also changes its partition schema: previously those embedded-placeholder segments were treated as literal directory names, whereas after upgrade they parse into the segment's partition columns. For placeholder syntax, refer to [define partition paths](esql-data-federation-patterns.md#define-partition-paths). For ready-to-use examples, refer to [common partition path templates](esql-data-federation-patterns.md#common-partition-path-templates).
 
 $$$partition-spec$$$
 
@@ -135,14 +135,15 @@ $$$partition-sample-size$$$
 
     The sample is the first paths in listing order, not a random selection. Raise the value when some partition values first appear later in the listing, so that those values get a column.
 
-    The sample applies only to a query that reads no rows, and only when the listing covers the whole dataset in the store's own order. In the following cases, every file is listed and the sample size has no effect:
+    The sample applies during initial resolution when the schema can be answered from a prefix of the listing (`first_file_wins` or a declared mapping) and the dataset uses the default file order. Filters still reach the expander and narrow which keys are kept, while the prefix bound still applies.
 
-    - The query reads rows.
-    - The query filters on a partition column or on `_file.*`.
+    In the following cases, the initial listing is unbounded and the sample size has no effect:
+
+    - The query requires dataset-wide statistics (such as an ungrouped `STATS`).
     - The dataset sets `file_sort_by` or `file_order` to a value other than the default.
     - The dataset uses `union_by_name` or `strict` schema resolution.
 
-    The sample size is not the kept-files cap. Queries that read rows are bounded by `esql.external.max_discovered_files`. Refer to [file discovery limits](esql-data-federation-querying.md#file-discovery-limits).
+    The sample size is not the kept-files cap. Full split discovery is bounded by `esql.external.max_discovered_files`. Refer to [file discovery limits](esql-data-federation-querying.md#file-discovery-limits).
 
 ### Schema resolution [schema-resolution-settings]
 

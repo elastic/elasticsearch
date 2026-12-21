@@ -415,7 +415,7 @@ public final class TemplatePartitionDetector implements PartitionDetector {
         // receives at most one deduplicated composite-mismatch notice.
         ReservedPartitionNames.warnRenamed(renamedColumns, warningSink);
         mismatches.warn(template, warningSink);
-        return HivePartitionDetector.typed(columnNames, rawValues, fileCount, declaredTypes, warningSink);
+        return HivePartitionDetector.typed(columnNames, rawValues, fileCount, declaredTypes, warningSink).withTemplateDepth(depth);
     }
 
     private static final class MismatchTracker {
@@ -463,12 +463,25 @@ public final class TemplatePartitionDetector implements PartitionDetector {
      */
     @Nullable
     public static String columnValue(String path, String column, String template) {
+        return columnValue(path, column, template, -1);
+    }
+
+    /**
+     * Like {@link #columnValue(String, String, String)} with an optional folder-depth constraint and
+     * whole-file repeated-placeholder agreement check. When {@code expectedDepth >= 0} and the path's
+     * directory count differs from {@code expectedDepth}, returns {@code null}. If any repeated
+     * placeholder in {@code template} binds disagreeing non-null values on this path, returns {@code null}
+     * even when requesting a different column.
+     */
+    @Nullable
+    public static String columnValue(String path, String column, String template, int expectedDepth) {
         List<TemplateSegment> segments = parseTemplate(template);
         List<String> dirs = directorySegments(path);
-        if (dirs.size() < segments.size()) {
+        if (dirs.size() < segments.size() || (expectedDepth >= 0 && dirs.size() != expectedDepth)) {
             return null;
         }
         int start = dirs.size() - segments.size();
+        Map<String, String> allBindings = hasDuplicatePlaceholder(segments) ? new LinkedHashMap<>() : null;
         String bound = null;
         for (int i = 0; i < segments.size(); i++) {
             String dir = dirs.get(start + i);
@@ -479,18 +492,40 @@ public final class TemplatePartitionDetector implements PartitionDetector {
                     }
                 }
                 case TemplateSegment.Placeholder(String name) -> {
-                    if (column.equals(ReservedPartitionNames.surface(name)) == false) {
+                    String surfaced = ReservedPartitionNames.surface(name);
+                    boolean isTarget = column.equals(surfaced);
+                    if (isTarget == false && allBindings == null) {
                         continue;
                     }
                     String decoded = HivePartitionDetector.decodePartitionValue(dir);
-                    if (bound != null && bound.equals(decoded) == false) {
-                        return null;
+                    if (allBindings != null) {
+                        if (allBindings.containsKey(surfaced)) {
+                            String previous = allBindings.get(surfaced);
+                            if (previous != null && previous.equals(decoded) == false) {
+                                return null;
+                            }
+                        }
+                        allBindings.put(surfaced, decoded);
                     }
-                    bound = decoded;
+                    if (isTarget) {
+                        if (bound != null && bound.equals(decoded) == false) {
+                            return null;
+                        }
+                        bound = decoded;
+                    }
                 }
                 case TemplateSegment.Composite composite -> {
                     String[] found = { bound };
                     int res = composite.matchAndDecode(dir, (key, val) -> {
+                        if (allBindings != null) {
+                            if (allBindings.containsKey(key)) {
+                                String previous = allBindings.get(key);
+                                if (previous != null && previous.equals(val) == false) {
+                                    return false;
+                                }
+                            }
+                            allBindings.put(key, val);
+                        }
                         if (column.equals(key) == false) {
                             return true;
                         }
@@ -508,6 +543,29 @@ public final class TemplatePartitionDetector implements PartitionDetector {
             }
         }
         return bound;
+    }
+
+    private static boolean hasDuplicatePlaceholder(List<TemplateSegment> segments) {
+        Set<String> seen = new HashSet<>();
+        for (TemplateSegment segment : segments) {
+            switch (segment) {
+                case TemplateSegment.Literal ignored -> {
+                }
+                case TemplateSegment.Placeholder(String name) -> {
+                    if (seen.add(ReservedPartitionNames.surface(name)) == false) {
+                        return true;
+                    }
+                }
+                case TemplateSegment.Composite composite -> {
+                    for (String surfaced : composite.surfacedNames()) {
+                        if (seen.add(surfaced) == false) {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        return false;
     }
 
     private static int pathDepth(StoragePath storagePath) {

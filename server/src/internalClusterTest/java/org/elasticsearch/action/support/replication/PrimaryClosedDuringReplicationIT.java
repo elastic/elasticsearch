@@ -9,15 +9,18 @@
 
 package org.elasticsearch.action.support.replication;
 
+import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.admin.indices.close.CloseIndexResponse;
 import org.elasticsearch.action.admin.indices.close.TransportVerifyShardBeforeCloseAction;
+import org.elasticsearch.action.bulk.BulkItemResponse;
 import org.elasticsearch.action.bulk.BulkRequest;
 import org.elasticsearch.action.bulk.BulkResponse;
 import org.elasticsearch.action.bulk.TransportShardBulkAction;
 import org.elasticsearch.action.index.IndexRequest;
 import org.elasticsearch.action.support.PlainActionFuture;
 import org.elasticsearch.action.support.SubscribableListener;
+import org.elasticsearch.action.support.master.AcknowledgedResponse;
 import org.elasticsearch.cluster.ClusterChangedEvent;
 import org.elasticsearch.cluster.ClusterState;
 import org.elasticsearch.cluster.ClusterStateListener;
@@ -26,6 +29,7 @@ import org.elasticsearch.cluster.action.shard.ShardStateAction;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
 import org.elasticsearch.cluster.routing.ShardRouting;
 import org.elasticsearch.cluster.service.ClusterService;
+import org.elasticsearch.index.IndexNotFoundException;
 import org.elasticsearch.index.shard.IndexShard;
 import org.elasticsearch.index.shard.ShardId;
 import org.elasticsearch.indices.IndicesService;
@@ -43,9 +47,11 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
+import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertAcked;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThanOrEqualTo;
 import static org.hamcrest.Matchers.hasItem;
+import static org.hamcrest.Matchers.instanceOf;
 
 /**
  * Checks that a primary which closes while a write to its replica is in flight leaves the replica in the in-sync set, so the replica
@@ -176,6 +182,68 @@ public class PrimaryClosedDuringReplicationIT extends ESIntegTestCase {
             primaryFailureGate.onResponse(null);
             replicaRequestGate.onResponse(null);
         }
+    }
+
+    /**
+     * Assert the write fails with an index not found exception and no copy is reported as failed to the master, when the index is
+     * deleted while the replica's request is held and the closing primary cancels it.
+     */
+    public void testWriteFailsAsIndexNotFoundWhenIndexIsDeletedDuringReplication() throws Exception {
+        final String index = randomIdentifier();
+        final String masterNode = internalCluster().startMasterOnlyNode();
+        internalCluster().startDataOnlyNodes(2);
+        createIndex(index, indexSettings(1, 1).build());
+        final ShardId shardId = new ShardId(resolveIndex(index), 0);
+        ensureGreen(index);
+
+        final ClusterState initialState = internalCluster().getInstance(ClusterService.class, masterNode).state();
+        final ShardRouting primaryRouting = initialState.routingTable().shardRoutingTable(shardId).primaryShard();
+        final ShardRouting replicaRouting = initialState.routingTable().shardRoutingTable(shardId).replicaShards().get(0);
+        final String primaryNode = initialState.nodes().get(primaryRouting.currentNodeId()).getName();
+        final String replicaNode = initialState.nodes().get(replicaRouting.currentNodeId()).getName();
+
+        final CountDownLatch replicaRequestHeld = new CountDownLatch(1);
+        final SubscribableListener<Void> replicaRequestGate = holdReplicaRequests(
+            replicaNode,
+            TransportShardBulkAction.ACTION_NAME,
+            replicaRequestHeld
+        );
+        final AtomicInteger replicaFailedReports = countShardFailedReports(masterNode, replicaRouting.allocationId().getId());
+
+        try {
+            final int docs = between(1, 5);
+            final PlainActionFuture<BulkResponse> bulkFuture = sendBulkOfSize(index, docs);
+            safeAwait(replicaRequestHeld);
+
+            final PlainActionFuture<AcknowledgedResponse> deleteFuture = new PlainActionFuture<>();
+            indicesAdmin().prepareDelete(index).execute(deleteFuture);
+            awaitPrimaryPhaseFinished(primaryNode, TransportShardBulkAction.ACTION_NAME);
+            replicaRequestGate.onResponse(null);
+
+            final BulkResponse bulkResponse = safeGet(bulkFuture);
+            assertTrue(bulkResponse.buildFailureMessage(), bulkResponse.hasFailures());
+            for (BulkItemResponse item : bulkResponse) {
+                assertTrue("no write should be acknowledged", item.isFailed());
+                assertThat(ExceptionsHelper.unwrapCause(item.getFailure().getCause()), instanceOf(IndexNotFoundException.class));
+            }
+            assertAcked(safeGet(deleteFuture));
+            assertThat("no copy should have been reported as failed", replicaFailedReports.get(), equalTo(0));
+        } finally {
+            replicaRequestGate.onResponse(null);
+        }
+    }
+
+    /** Counts the shard-failed reports the master receives for the allocation id, passing each one on unchanged. */
+    private static AtomicInteger countShardFailedReports(String masterNode, String allocationId) {
+        final AtomicInteger count = new AtomicInteger();
+        MockTransportService.getInstance(masterNode)
+            .addRequestHandlingBehavior(ShardStateAction.SHARD_FAILED_ACTION_NAME, (handler, request, channel, task) -> {
+                if (request instanceof FailedShardEntry entry && entry.getAllocationId().equals(allocationId)) {
+                    count.incrementAndGet();
+                }
+                handler.messageReceived(request, channel, task);
+            });
+        return count;
     }
 
     /** Counts the phase 1 verify-before-close requests the node receives as a primary, passing each one on unchanged. */

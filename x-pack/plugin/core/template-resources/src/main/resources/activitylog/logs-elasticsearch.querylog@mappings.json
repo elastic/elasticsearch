@@ -295,6 +295,10 @@
                     }
                   }
                 },
+                "cancelled": {
+                  "type": "boolean",
+                  "index": false
+                },
                 "timed_out": {
                   "type": "boolean",
                   "index": false

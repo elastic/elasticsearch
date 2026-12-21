@@ -1,9 +1,4 @@
 
-```yaml {applies_to}
-serverless: ga
-stack: ga 9.4+, preview 9.2-9.3
-```
-
 The `RERANK` command uses an inference model to compute a new relevance score
 for an initial set of documents, directly within your ES|QL queries.
 

@@ -91,6 +91,9 @@ public interface ActivityLogProducer<Context extends QueryCaptureContext> {
         if (context.isTimedOut()) {
             fields.field(prefix + "timed_out", true);
         }
+        if (context.isCancelled()) {
+            fields.field(prefix + "cancelled", true);
+        }
         context.shardInfo().ifPresent(shardInfo -> {
             fields.field(QUERY_FIELD_SHARDS + "successful", shardInfo.successfulShards());
             if (shardInfo.skippedShards() != null && shardInfo.skippedShards() > 0) {

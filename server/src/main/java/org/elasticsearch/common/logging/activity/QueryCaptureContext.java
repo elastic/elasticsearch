@@ -12,6 +12,7 @@ package org.elasticsearch.common.logging.activity;
 import org.elasticsearch.common.xcontent.XContentHelper;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.index.query.QueryBuilder;
+import org.elasticsearch.tasks.CancellableTask;
 import org.elasticsearch.tasks.Task;
 import org.elasticsearch.tasks.TaskId;
 import org.elasticsearch.transport.RemoteClusterAware;
@@ -63,6 +64,17 @@ public abstract class QueryCaptureContext {
 
     public boolean isTimedOut() {
         return false;
+    }
+
+    /**
+     * Whether the query's task was cancelled, for instance because the client closed the connection.
+     */
+    public boolean isCancelled() {
+        return task instanceof CancellableTask cancellableTask && cancellableTask.isCancelled();
+    }
+
+    protected Task getTask() {
+        return task;
     }
 
     public String getType() {

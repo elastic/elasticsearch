@@ -20,10 +20,48 @@ abstract class AbstractPreserveAllocations {
 
     private final List<Node> nodes;
     private final List<Deployment> deployments;
+    private final Map<String, Deployment> cappedDeployments = new HashMap<>();
 
     protected AbstractPreserveAllocations(List<Node> nodes, List<Deployment> deployments) {
         this.nodes = Objects.requireNonNull(nodes);
         this.deployments = Objects.requireNonNull(deployments);
+        for (Deployment deployment : deployments) {
+            if (deployment.getCurrentAssignedAllocations() > deployment.allocations()) {
+                cappedDeployments.put(deployment.deploymentId(), capCurrentAllocations(deployment, nodes));
+            }
+        }
+    }
+
+    private static Deployment capCurrentAllocations(Deployment deployment, List<Node> nodes) {
+        Map<String, Integer> currentAllocations = deployment.currentAllocationsByNodeId();
+        List<String> assignedNodeIds = nodes.stream().map(Node::id).filter(id -> currentAllocations.getOrDefault(id, 0) > 0).toList();
+        Map<String, Integer> cappedAllocations = new HashMap<>();
+        int remainingAllocations = deployment.allocations();
+        for (int i = 0; i < assignedNodeIds.size() && remainingAllocations > 0; i++) {
+            String nodeId = assignedNodeIds.get(i);
+            // Keep at least one allocation on as many existing nodes as the requested count allows.
+            int reservedForOtherNodes = Math.min(assignedNodeIds.size() - i - 1, remainingAllocations - 1);
+            int allocations = Math.min(currentAllocations.get(nodeId), remainingAllocations - reservedForOtherNodes);
+            cappedAllocations.put(nodeId, allocations);
+            remainingAllocations -= allocations;
+        }
+        return new Deployment(
+            deployment.deploymentId(),
+            deployment.modelId(),
+            deployment.memoryBytes(),
+            deployment.allocations(),
+            deployment.threadsPerAllocation(),
+            cappedAllocations,
+            deployment.maxAssignedAllocations(),
+            deployment.getAdaptiveAllocationsSettings(),
+            deployment.priority(),
+            deployment.perDeploymentMemoryBytes(),
+            deployment.perAllocationMemoryBytes()
+        );
+    }
+
+    private Deployment deploymentForPreservation(Deployment deployment) {
+        return cappedDeployments.getOrDefault(deployment.deploymentId(), deployment);
     }
 
     List<Node> nodesPreservingAllocations() {
@@ -33,7 +71,8 @@ abstract class AbstractPreserveAllocations {
     private Node modifyNodePreservingAllocations(Node n) {
         long bytesUsed = 0;
         int coresUsed = 0;
-        for (Deployment m : deployments) {
+        for (Deployment deployment : deployments) {
+            Deployment m = deploymentForPreservation(deployment);
             if (m.currentAllocationsByNodeId().containsKey(n.id())) {
                 int allocations = m.currentAllocationsByNodeId().get(n.id());
                 bytesUsed += m.estimateMemoryUsageBytes(allocations);
@@ -45,7 +84,7 @@ abstract class AbstractPreserveAllocations {
     }
 
     List<Deployment> modelsPreservingAllocations() {
-        return deployments.stream().map(m -> modifyModelPreservingPreviousAssignments(m)).toList();
+        return deployments.stream().map(this::deploymentForPreservation).map(this::modifyModelPreservingPreviousAssignments).toList();
     }
 
     Deployment modifyModelPreservingPreviousAssignments(Deployment m) {
@@ -89,7 +128,7 @@ abstract class AbstractPreserveAllocations {
             for (Deployment deploymentAllocationsToPreserve : deployments) {
 
                 // if the model m is already allocated on the node n and I want to preserve this allocation
-                int preservedAllocations = addPreservedAllocations(n, deploymentAllocationsToPreserve);
+                int preservedAllocations = addPreservedAllocations(n, deploymentForPreservation(deploymentAllocationsToPreserve));
                 if (preservedAllocations > 0) {
                     long requiredMemory = deploymentAllocationsToPreserve.estimateMemoryUsageBytes(preservedAllocations);
                     if (mergedPlanBuilder.canAssign(deploymentAllocationsToPreserve, n, preservedAllocations, requiredMemory)) {

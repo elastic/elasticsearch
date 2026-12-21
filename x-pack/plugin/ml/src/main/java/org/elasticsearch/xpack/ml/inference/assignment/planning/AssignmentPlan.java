@@ -223,26 +223,20 @@ public class AssignmentPlan implements Comparable<AssignmentPlan> {
     }
 
     /**
-     * Checks whether all deployments in the current {@link AssignmentPlan} have at least as many
-     * allocations as currently assigned.
+     * Checks whether each deployment keeps at least as many allocations as are currently assigned,
+     * up to the number of allocations it requested.
      */
     public boolean satisfiesCurrentAssignments() {
         return deployments().stream().allMatch(this::isSatisfyingCurrentAssignmentsForModel);
     }
 
-    /**
-     * Checks whether the current assignments for a given {@link Deployment} meet its allocation requirements.
-     *
-     * It ensures that the total number of allocations assigned to the deployment across all nodes is
-     * at least equal to the deployment's current assigned allocations.
-     */
     private boolean isSatisfyingCurrentAssignmentsForModel(Deployment m) {
         if (m.currentAllocationsByNodeId().isEmpty()) {
             return true;
         }
         Map<Node, Integer> nodeAssignments = assignments.get(m);
         int inPlanAssignedAllocations = nodeAssignments.values().stream().mapToInt(Integer::intValue).sum();
-        return inPlanAssignedAllocations >= m.getCurrentAssignedAllocations();
+        return inPlanAssignedAllocations >= Math.min(m.getCurrentAssignedAllocations(), m.allocations());
     }
 
     /**

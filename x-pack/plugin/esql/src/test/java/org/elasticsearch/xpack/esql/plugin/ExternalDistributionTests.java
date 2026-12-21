@@ -554,6 +554,83 @@ public class ExternalDistributionTests extends ESTestCase {
                 DynamicSplitSourceRef.ESQL_EXTERNAL_SPLIT_BROKER
             )
         );
+        // Preserves pre-existing STATS and LIMIT BY eligibility when reduction sits above the exchange
+        // (e.g., LIMIT 5 | STATS c = COUNT(*)).
+        PhysicalPlan statsAboveExchange = new AggregateExec(
+            SRC,
+            new ExchangeExec(SRC, new FragmentExec(createExternalRelation())),
+            List.of(),
+            List.of(),
+            AggregatorMode.FINAL,
+            List.of(),
+            null
+        );
+        assertEquals(
+            "STATS above exchange preserves paged eligibility on ESQL_EXTERNAL_SPLIT_BROKER",
+            snapshot,
+            ComputeService.multiNodePagedReducer(
+                statsAboveExchange,
+                pagedAdaptive,
+                multi,
+                local,
+                null,
+                DynamicSplitSourceRef.ESQL_EXTERNAL_SPLIT_BROKER
+            )
+        );
+        PhysicalPlan limitByAboveExchange = new LimitByExec(
+            SRC,
+            new ExchangeExec(SRC, new FragmentExec(createExternalRelation())),
+            new Literal(SRC, 5, DataType.INTEGER),
+            List.of(),
+            null
+        );
+        assertEquals(
+            "LIMIT BY above exchange preserves paged eligibility on ESQL_EXTERNAL_SPLIT_BROKER",
+            snapshot,
+            ComputeService.multiNodePagedReducer(
+                limitByAboveExchange,
+                pagedAdaptive,
+                multi,
+                local,
+                null,
+                DynamicSplitSourceRef.ESQL_EXTERNAL_SPLIT_BROKER
+            )
+        );
+        PhysicalPlan topNUnderStatsAboveExchange = new AggregateExec(
+            SRC,
+            new ExchangeExec(
+                SRC,
+                new FragmentExec(new TopN(SRC, createExternalRelation(), List.of(), new Literal(SRC, 5, DataType.INTEGER), false))
+            ),
+            List.of(),
+            List.of(),
+            AggregatorMode.FINAL,
+            List.of(),
+            null
+        );
+        assertEquals(
+            "LIMIT 5 | STATS with TopN under exchange stays paged-eligible with ranked-pull support",
+            snapshot,
+            ComputeService.multiNodePagedReducer(
+                topNUnderStatsAboveExchange,
+                pagedAdaptive,
+                multi,
+                local,
+                null,
+                DynamicSplitSourceRef.ESQL_EXTERNAL_SPLIT_BROKER_RANKED_PULL
+            )
+        );
+        assertFalse(
+            "LIMIT 5 | STATS with TopN under exchange requires ranked-pull support",
+            ComputeService.multiNodePagedReducer(
+                topNUnderStatsAboveExchange,
+                pagedAdaptive,
+                multi,
+                local,
+                null,
+                DynamicSplitSourceRef.ESQL_EXTERNAL_SPLIT_BROKER
+            )
+        );
         assertFalse(
             "TopN without reduction in data-node fragment stays eager on multi-node",
             ComputeService.multiNodePagedReducer(

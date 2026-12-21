@@ -916,10 +916,11 @@ public class ComputeService {
 
     /**
      * Whether {@code plan} should run via a coordinator-owned {@link ExternalSplitBroker} with
-     * work-stealing multi-node pull workers. Restricted to reducing plans ({@code STATS},
-     * {@code LIMIT BY}, {@code TopN}, {@code TopNBy}) whose reduction runs in the data-node subtree
-     * below a collapsible {@link ExchangeExec}, single external source, no ES indices, no
-     * {@code writesInto}, adaptive/default distribution, and all participating nodes supporting
+     * work-stealing multi-node pull workers. Restricted to {@code STATS} and {@code LIMIT BY}
+     * plans (preserving prior eligibility regardless of exchange placement), or {@code TopN} and
+     * {@code TopNBy} plans whose reduction runs in the data-node subtree below a collapsible
+     * {@link ExchangeExec}, single external source, no ES indices, no {@code writesInto},
+     * adaptive/default distribution, and all participating nodes supporting
      * {@link DynamicSplitSourceRef#ESQL_EXTERNAL_SPLIT_BROKER} (plus
      * {@link DynamicSplitSourceRef#ESQL_EXTERNAL_SPLIT_BROKER_RANKED_PULL} when {@code TopN} or
      * {@code TopNBy} runs in the data-node subtree).
@@ -948,7 +949,7 @@ public class ComputeService {
         }
         MultiNodePlanFacts facts = new MultiNodePlanFacts();
         collectMultiNodePlanFacts(plan, false, facts);
-        if (facts.hasEs || facts.externalSources != 1 || facts.hasReducingUnderExchange == false) {
+        if (facts.hasEs || facts.externalSources != 1 || (facts.hasStatsOrLimitBy == false && facts.hasTopNUnderExchange == false)) {
             return false;
         }
         return facts.hasTopNUnderExchange == false || plannedFor.supports(DynamicSplitSourceRef.ESQL_EXTERNAL_SPLIT_BROKER_RANKED_PULL);
@@ -957,7 +958,7 @@ public class ComputeService {
     private static final class MultiNodePlanFacts {
         int externalSources;
         boolean hasEs;
-        boolean hasReducingUnderExchange;
+        boolean hasStatsOrLimitBy;
         boolean hasTopNUnderExchange;
     }
 
@@ -969,31 +970,24 @@ public class ComputeService {
             facts.externalSources++;
         } else if (node instanceof EsQueryExec) {
             facts.hasEs = true;
-        } else if (underExchange
-            && (node instanceof AggregateExec || node instanceof LimitByExec || node instanceof TopNExec || node instanceof TopNByExec)) {
-                facts.hasReducingUnderExchange = true;
-                if (node instanceof TopNExec || node instanceof TopNByExec) {
+        } else if (node instanceof AggregateExec || node instanceof LimitByExec) {
+            facts.hasStatsOrLimitBy = true;
+        } else if (underExchange && (node instanceof TopNExec || node instanceof TopNByExec)) {
+            facts.hasTopNUnderExchange = true;
+        } else if (node instanceof FragmentExec fragment) {
+            final boolean inExchange = underExchange;
+            fragment.fragment().forEachDown(LogicalPlan.class, logical -> {
+                if (logical instanceof ExternalRelation) {
+                    facts.externalSources++;
+                } else if (logical instanceof EsRelation) {
+                    facts.hasEs = true;
+                } else if (logical instanceof Aggregate || logical instanceof LimitBy) {
+                    facts.hasStatsOrLimitBy = true;
+                } else if (inExchange && (logical instanceof TopN || logical instanceof TopNBy)) {
                     facts.hasTopNUnderExchange = true;
                 }
-            } else if (node instanceof FragmentExec fragment) {
-                final boolean inExchange = underExchange;
-                fragment.fragment().forEachDown(LogicalPlan.class, logical -> {
-                    if (logical instanceof ExternalRelation) {
-                        facts.externalSources++;
-                    } else if (logical instanceof EsRelation) {
-                        facts.hasEs = true;
-                    } else if (inExchange
-                        && (logical instanceof Aggregate
-                            || logical instanceof LimitBy
-                            || logical instanceof TopN
-                            || logical instanceof TopNBy)) {
-                                facts.hasReducingUnderExchange = true;
-                                if (logical instanceof TopN || logical instanceof TopNBy) {
-                                    facts.hasTopNUnderExchange = true;
-                                }
-                            }
-                });
-            }
+            });
+        }
         for (PhysicalPlan child : node.children()) {
             collectMultiNodePlanFacts(child, nextUnderExchange, facts);
         }

@@ -7,7 +7,6 @@
 
 package org.elasticsearch.xpack.esql.action;
 
-import org.elasticsearch.Build;
 import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.action.ActionFuture;
 import org.elasticsearch.action.ActionListener;
@@ -466,7 +465,7 @@ public class ExternalLimitReadCountIT extends AbstractExternalDataSourceIT {
     public void testParquetWarmWhereLimitAfterCachedListingPaysZeroPhase2Lists() throws Exception {
         String dataset = registerParquetValDataset("parquet_warm_where_limit", FILES, 10, 2, f -> f == 0);
         String coordinator = internalCluster().getNodeNames()[0];
-        query(coordinator, "FROM " + dataset + " | STATS avg = AVG(val)").close();
+        query(coordinator, "FROM " + dataset + " | STATS avg = AVG(val)", eagerPragmas()).close();
 
         // First WHERE | LIMIT after STATS: Phase 1 lists the 2-file sample, Phase 2 hits the cached UNBOUNDED listing (0 Phase-2 LISTs).
         CountingStorageProvider.reset();
@@ -530,8 +529,18 @@ public class ExternalLimitReadCountIT extends AbstractExternalDataSourceIT {
         // Cold first query: Phase-1 sample LIST + terminal Phase-2 Page-1 LIST (EOF promotes to listingStore).
         CountingStorageProvider.reset();
         CountingStorageProvider.listPageSize(12);
-        try (EsqlQueryResponse response = query(coordinator, "FROM " + dataset + " | WHERE val == 1 | LIMIT 5")) {
+        try (EsqlQueryResponse response = queryWithProfile(coordinator, "FROM " + dataset + " | WHERE val == 1 | LIMIT 5", null)) {
             assertThat(getValuesList(response).size(), equalTo(5));
+            assertThat(
+                "terminal first-page EOF paged discovery reports paged_local",
+                response.getExecutionInfo().queryProfile().externalListingMode(),
+                equalTo(EsqlQueryProfile.ExternalListingMode.PAGED_LOCAL)
+            );
+            assertThat(
+                "terminal first-page EOF has 0 refill pages",
+                response.getExecutionInfo().queryProfile().externalListingRefillPages(),
+                equalTo(0)
+            );
         }
         assertThat("cold query pays Phase-1 + terminal Page-1 LIST", CountingStorageProvider.listingPasses(), equalTo(2L));
         assertThat("cold query issues terminal Page-1 LIST", CountingStorageProvider.listingPages(), equalTo(1L));
@@ -539,8 +548,14 @@ public class ExternalLimitReadCountIT extends AbstractExternalDataSourceIT {
         // Identical repeat query from cold start: must pay 0 LISTs via S2b-2 EOF promotion.
         CountingStorageProvider.reset();
         CountingStorageProvider.listPageSize(12);
-        try (EsqlQueryResponse response = query(coordinator, "FROM " + dataset + " | WHERE val == 1 | LIMIT 5")) {
+        try (EsqlQueryResponse response = queryWithProfile(coordinator, "FROM " + dataset + " | WHERE val == 1 | LIMIT 5", null)) {
             assertThat(getValuesList(response).size(), equalTo(5));
+            assertThat(
+                "warm complete-cache hit reports eager",
+                response.getExecutionInfo().queryProfile().externalListingMode(),
+                equalTo(EsqlQueryProfile.ExternalListingMode.EAGER)
+            );
+            assertThat(response.getExecutionInfo().queryProfile().externalListingRefillPages(), equalTo(0));
         }
         assertThat("cold-repeat filtered LIMIT must pay 0 LISTs", CountingStorageProvider.listingPasses(), equalTo(0L));
         assertThat("cold-repeat filtered LIMIT must not page-list", CountingStorageProvider.listingPages(), equalTo(0L));
@@ -657,14 +672,14 @@ public class ExternalLimitReadCountIT extends AbstractExternalDataSourceIT {
         String ubnDs = registerParquetSizedDataset("parquet_ubn_control", 6, 10, 2, Map.of("schema_resolution", "union_by_name"));
         String sortDs = registerParquetSizedDataset("parquet_sort_control", 6, 10, 2, Map.of("file_sort_by", "name"));
         String reducingDs = registerParquetSizedDataset("parquet_reducing_control", 6, 10, 2, Map.of());
-        for (String[] control : List.of(
-            new String[] { "union_by_name", "FROM " + ubnDs + " | LIMIT 5" },
-            new String[] { "non-default file_sort_by", "FROM " + sortDs + " | LIMIT 5" },
-            new String[] { "reducing SORT | LIMIT", "FROM " + reducingDs + " | SORT id | LIMIT 5" }
+        for (Object[] control : List.<Object[]>of(
+            new Object[] { "union_by_name", "FROM " + ubnDs + " | LIMIT 5", null },
+            new Object[] { "non-default file_sort_by", "FROM " + sortDs + " | LIMIT 5", null },
+            new Object[] { "reducing SORT | LIMIT (escape hatch)", "FROM " + reducingDs + " | SORT id | LIMIT 5", eagerPragmas() }
         )) {
             CountingStorageProvider.reset();
             CountingStorageProvider.listPageSize(2);
-            try (EsqlQueryResponse response = query(coordinator, control[1])) {
+            try (EsqlQueryResponse response = query(coordinator, (String) control[1], (QueryPragmas) control[2])) {
                 assertThat(getValuesList(response).size(), equalTo(5));
             }
             assertThat(control[0] + " must stay eager", CountingStorageProvider.listingPages(), equalTo(0L));
@@ -778,7 +793,7 @@ public class ExternalLimitReadCountIT extends AbstractExternalDataSourceIT {
 
         // 3. Full drain parity: force opposite paths on identical fresh datasets (paged via reducer pragma vs eager).
         // Fresh datasets keep Steps 1/2's S2b-1 prefix cache from eliding Pages 1-2 on the paged drain.
-        if (Build.current().isSnapshot()) {
+        {
             List<String> drainFiles = List.of("a0.csv", "a1.csv", "a2.csv", "b0.csv", "b1.csv", "b2.csv");
             String pagedDataset = registerCsvNamedDataset("file_meta_drain_paged", drainFiles, 2, 2);
             String eagerDataset = registerCsvNamedDataset("file_meta_drain_eager", drainFiles, 2, 2);
@@ -860,8 +875,14 @@ public class ExternalLimitReadCountIT extends AbstractExternalDataSourceIT {
         CountingStorageProvider.reset();
         CountingStorageProvider.listPageSize(2);
         List<List<Object>> limitRows;
-        try (EsqlQueryResponse r = query(coordinator, q + " | LIMIT 10")) {
+        try (EsqlQueryResponse r = queryWithProfile(coordinator, q + " | LIMIT 10", null)) {
             limitRows = getValuesList(r);
+            assertThat(
+                "declined TEMPLATE effective-pattern rewrite must report eager",
+                r.getExecutionInfo().queryProfile().externalListingMode(),
+                equalTo(EsqlQueryProfile.ExternalListingMode.EAGER)
+            );
+            assertThat(r.getExecutionInfo().queryProfile().externalListingRefillPages(), equalTo(0));
         }
         long limitPages = CountingStorageProvider.listingPages();
         List<Long> limitIds = limitRows.stream().map(r -> ((Number) r.get(0)).longValue()).sorted().toList();
@@ -903,15 +924,14 @@ public class ExternalLimitReadCountIT extends AbstractExternalDataSourceIT {
         assertThat(CountingStorageProvider.listingPages(), equalTo(0L));
         assertThat(CountingStorageProvider.listingPasses(), lessThanOrEqualTo(1L));
 
-        if (Build.current().isSnapshot()) {
-            CountingStorageProvider.reset();
-            CountingStorageProvider.listPageSize(2);
-            try (EsqlQueryResponse r = query(coordinator, filter + " | STATS c = COUNT(*)", reducerPragmas(true))) {
-                assertThat(getValuesList(r).get(0).get(0), equalTo(6L));
-            }
-            assertThat(CountingStorageProvider.listingPasses(), equalTo(0L));
-            assertThat(CountingStorageProvider.listingPages(), equalTo(0L));
+        CountingStorageProvider.reset();
+        CountingStorageProvider.listPageSize(2);
+        try (EsqlQueryResponse r = queryWithProfile(coordinator, filter + " | STATS c = COUNT(*)", reducerPragmas(true))) {
+            assertThat(getValuesList(r).get(0).get(0), equalTo(6L));
+            assertThat(r.getExecutionInfo().queryProfile().externalListingMode(), equalTo(EsqlQueryProfile.ExternalListingMode.EAGER));
         }
+        assertThat(CountingStorageProvider.listingPasses(), equalTo(0L));
+        assertThat(CountingStorageProvider.listingPages(), equalTo(0L));
     }
 
     /**
@@ -987,6 +1007,10 @@ public class ExternalLimitReadCountIT extends AbstractExternalDataSourceIT {
         );
     }
 
+    private static QueryPragmas eagerPragmas() {
+        return new QueryPragmas(Settings.builder().put(QueryPragmas.EXTERNAL_PAGED_REDUCERS.getKey(), false).build());
+    }
+
     private static QueryPragmas reducerPragmas(boolean pagedReducers) {
         return new QueryPragmas(
             Settings.builder()
@@ -1002,7 +1026,6 @@ public class ExternalLimitReadCountIT extends AbstractExternalDataSourceIT {
      * cold listings, reuse warm EOF-promoted listings with 0 LISTs, and match eager query results.
      */
     public void testMultiNodeAdaptiveParquetStatsAndTopNPageListings() throws Exception {
-        assumeTrue("external_paged_reducers is snapshot-only", Build.current().isSnapshot());
         internalCluster().ensureAtLeastNumDataNodes(2);
         String pagedStatsDataset = registerParquetValDataset("adaptive_multinode_pq_stats", 4, 2, 1, f -> f % 2 == 0);
         String eagerStatsDataset = registerParquetValDataset("adaptive_multinode_pq_stats_eager", 4, 2, 1, f -> f % 2 == 0);
@@ -1018,16 +1041,34 @@ public class ExternalLimitReadCountIT extends AbstractExternalDataSourceIT {
         CountingStorageProvider.reset();
         CountingStorageProvider.listPageSize(2);
         List<List<Object>> pagedStatsRows;
-        try (EsqlQueryResponse r = query(coordinator, "FROM " + pagedStatsDataset + " | STATS c = COUNT(*) BY val | SORT val", adaptive)) {
+        try (
+            EsqlQueryResponse r = queryWithProfile(
+                coordinator,
+                "FROM " + pagedStatsDataset + " | STATS c = COUNT(*) BY val | SORT val",
+                adaptive
+            )
+        ) {
             pagedStatsRows = getValuesList(r);
+            EsqlQueryProfile p = r.getExecutionInfo().queryProfile();
+            assertEquals(EsqlQueryProfile.ExternalListingMode.PAGED_BROKER, p.externalListingMode());
+            assertThat(p.externalListingRefillPages(), greaterThan(0));
         }
         assertThat("multi-node adaptive Parquet STATS must page listings", CountingStorageProvider.listingPages(), equalTo(2L));
 
         CountingStorageProvider.reset();
         CountingStorageProvider.listPageSize(2);
         List<List<Object>> eagerStatsRows;
-        try (EsqlQueryResponse r = query(coordinator, "FROM " + eagerStatsDataset + " | STATS c = COUNT(*) BY val | SORT val", eager)) {
+        try (
+            EsqlQueryResponse r = queryWithProfile(
+                coordinator,
+                "FROM " + eagerStatsDataset + " | STATS c = COUNT(*) BY val | SORT val",
+                eager
+            )
+        ) {
             eagerStatsRows = getValuesList(r);
+            EsqlQueryProfile p = r.getExecutionInfo().queryProfile();
+            assertEquals(EsqlQueryProfile.ExternalListingMode.EAGER, p.externalListingMode());
+            assertEquals(0, p.externalListingRefillPages());
         }
         assertThat("eager Parquet STATS must not page listings", CountingStorageProvider.listingPages(), equalTo(0L));
         assertThat(pagedStatsRows, equalTo(eagerStatsRows));
@@ -1036,8 +1077,11 @@ public class ExternalLimitReadCountIT extends AbstractExternalDataSourceIT {
         CountingStorageProvider.reset();
         CountingStorageProvider.listPageSize(2);
         List<List<Object>> adaptiveTopNRows;
-        try (EsqlQueryResponse r = query(coordinator, "FROM " + adaptiveTopNDataset + " | SORT id, val | LIMIT 2", adaptive)) {
+        try (EsqlQueryResponse r = queryWithProfile(coordinator, "FROM " + adaptiveTopNDataset + " | SORT id, val | LIMIT 2", adaptive)) {
             adaptiveTopNRows = getValuesList(r);
+            EsqlQueryProfile p = r.getExecutionInfo().queryProfile();
+            assertEquals(EsqlQueryProfile.ExternalListingMode.PAGED_BROKER, p.externalListingMode());
+            assertThat(p.externalListingRefillPages(), greaterThan(0));
         }
         assertThat("multi-node adaptive Parquet TopN must page listings", CountingStorageProvider.listingPages(), equalTo(2L));
 
@@ -1164,7 +1208,8 @@ public class ExternalLimitReadCountIT extends AbstractExternalDataSourceIT {
             Map.of("format", "csv", "schema_resolution", "first_file_wins", "partition_sample_size", 1, "target_split_size", "1kb")
         );
         String coordinator = internalCluster().getNodeNames()[0];
-        try (EsqlQueryResponse warm = query(coordinator, "FROM " + dataset + " | STATS c = COUNT(*)")) {
+        // Warm an eager UNBOUNDED listing so Page 2 (part-1000.csv) is served from cache and trips OBJECT_CHANGED.
+        try (EsqlQueryResponse warm = query(coordinator, "FROM " + dataset + " | STATS c = COUNT(*)", eagerPragmas())) {
             assertThat(getValuesList(warm).get(0).get(0), equalTo((long) pageOneFiles + 2L * bigRows));
         }
         Files.writeString(dir.resolve("part-1000.csv"), "id,name\n1000,rewritten_1000\n1001,rewritten_1001\n", StandardCharsets.UTF_8);
@@ -1185,6 +1230,52 @@ public class ExternalLimitReadCountIT extends AbstractExternalDataSourceIT {
         assertThat(ids.size(), equalTo(2 + bigRows));
         assertThat(new HashSet<>(ids).size(), equalTo(2 + bigRows));
         assertTrue(ids.containsAll(List.of(1000, 1001, 1200, 1399)));
+    }
+
+    /**
+     * A warm complete-cache snapshot exceeding {@code SYNTHETIC_PAGE_SIZE} (1,000 entries) emits a
+     * synthetic continuation with 0 backend LISTs and must report {@code paged_local} (matching its
+     * multi-page execution and {@code refill_pages > 0}) rather than {@code eager}.
+     */
+    public void testWarmCompleteCacheSyntheticMultiPageReportsPagedMode() throws Exception {
+        int fileCount = 1_002;
+        Path dir = createTempDir();
+        for (int f = 0; f < fileCount; f++) {
+            Files.writeString(dir.resolve(String.format(Locale.ROOT, "part-%04d.csv", f)), "id\n" + f + "\n", StandardCharsets.UTF_8);
+        }
+        String location = CountingStorageProvider.location(dir);
+        String dataset = registerDataset(
+            "warm_synthetic_multipage",
+            location + "/*.csv",
+            Map.of("format", "csv", "schema_resolution", "first_file_wins", "partition_sample_size", 1)
+        );
+        String coordinator = internalCluster().getNodeNames()[0];
+        query(coordinator, "FROM " + dataset + " | LIMIT 0").close();
+        try (EsqlQueryResponse warm = query(coordinator, "FROM " + dataset + " | STATS c = COUNT(*)", eagerPragmas())) {
+            assertThat(getValuesList(warm).get(0).get(0), equalTo((long) fileCount));
+        }
+        CountingStorageProvider.reset();
+        // WHERE id >= 1000 skips the first synthetic page (0..999) and must refill page 2 (1000..1001)
+        // from the cached complete snapshot with 0 backend LISTs.
+        try (
+            EsqlQueryResponse response = queryWithProfile(
+                coordinator,
+                "FROM " + dataset + " | WHERE id >= 1000 | LIMIT 5",
+                reducerPragmas(true)
+            )
+        ) {
+            List<Integer> ids = getValuesList(response).stream().map(row -> ((Number) row.get(0)).intValue()).sorted().toList();
+            assertThat(ids, equalTo(List.of(1000, 1001)));
+            EsqlQueryProfile profile = response.getExecutionInfo().queryProfile();
+            assertThat(
+                "complete-cache synthetic multi-page scan must report paged_local",
+                profile.externalListingMode(),
+                equalTo(EsqlQueryProfile.ExternalListingMode.PAGED_LOCAL)
+            );
+            assertThat("synthetic multi-page scan must record refill pages", profile.externalListingRefillPages(), greaterThan(0));
+        }
+        assertThat(CountingStorageProvider.listingPagesForPrefix(location), equalTo(0L));
+        assertThat(CountingStorageProvider.backendListingPages(), equalTo(0L));
     }
 
     public void testLimitBeyondDatasetListsEachPageOnce() throws Exception {
@@ -1336,8 +1427,27 @@ public class ExternalLimitReadCountIT extends AbstractExternalDataSourceIT {
             assertThat(getValuesList(response).size(), equalTo(1));
         }
         assertThat(
-            "LIMIT | STATS is not limit-only, so listing stays eager",
+            "LIMIT | STATS pages by default with external_paged_reducers=true",
             CountingStorageProvider.listingPagesForPrefix(dataset.location()),
+            equalTo(3L)
+        );
+
+        RegisteredDataset eagerDataset = registerCsvDatasetWithLocation("limit_stats_eager", 6, 2);
+        query(coordinator, "FROM " + eagerDataset.name() + " | LIMIT 0").close();
+        CountingStorageProvider.reset();
+        CountingStorageProvider.listPageSize(2);
+        try (
+            EsqlQueryResponse response = query(
+                coordinator,
+                "FROM " + eagerDataset.name() + " | LIMIT 10 | STATS c = COUNT(*)",
+                eagerPragmas()
+            )
+        ) {
+            assertThat(getValuesList(response).size(), equalTo(1));
+        }
+        assertThat(
+            "LIMIT | STATS with external_paged_reducers=false stays eager",
+            CountingStorageProvider.listingPagesForPrefix(eagerDataset.location()),
             equalTo(0L)
         );
     }
@@ -1392,7 +1502,8 @@ public class ExternalLimitReadCountIT extends AbstractExternalDataSourceIT {
 
     /**
      * {@code TO_LOWER} cannot be pushed and still pages. Equality is pinned by
-     * {@link #testWhereLimitDenseAfterPage1ListsExactPages}. {@code WHERE | STATS} stays eager.
+     * {@link #testWhereLimitDenseAfterPage1ListsExactPages}. {@code WHERE | STATS} pages by default
+     * and stays eager when {@code external_paged_reducers} is set to {@code false}.
      */
     public void testWhereLimitPushedAndUnpushedPredicatesPage() throws Exception {
         RegisteredDataset limitDataset = registerCsvActionDatasetWithLocation("where_push_unpush", 8, 10, f -> f >= 2);
@@ -1430,7 +1541,7 @@ public class ExternalLimitReadCountIT extends AbstractExternalDataSourceIT {
         }
 
         // Separate dataset so an in-flight prefetch from the LIMIT query cannot increment this query's page count.
-        RegisteredDataset statsDataset = registerCsvActionDatasetWithLocation("where_stats_eager", 8, 10, f -> f >= 2);
+        RegisteredDataset statsDataset = registerCsvActionDatasetWithLocation("where_stats_paged", 8, 10, f -> f >= 2);
         warmSchemaAndPageListings(coordinator, statsDataset.name());
         try (
             EsqlQueryResponse response = query(
@@ -1443,13 +1554,37 @@ public class ExternalLimitReadCountIT extends AbstractExternalDataSourceIT {
             assertThat(rows.get(0).get(0), equalTo(60L));
         }
         assertThat(
-            "WHERE | STATS is not limit-only, so listing stays eager",
+            "WHERE | STATS pages by default with external_paged_reducers=true",
             CountingStorageProvider.listingPagesForPrefix(statsDataset.location()),
-            equalTo(0L)
+            equalTo(4L)
         );
         assertThat(
             "WHERE | STATS must still scan every file",
             CountingStorageProvider.pathsReadForPrefix(statsDataset.location()).size(),
+            equalTo(8)
+        );
+
+        RegisteredDataset eagerStatsDataset = registerCsvActionDatasetWithLocation("where_stats_eager", 8, 10, f -> f >= 2);
+        warmSchemaAndPageListings(coordinator, eagerStatsDataset.name());
+        try (
+            EsqlQueryResponse response = query(
+                coordinator,
+                "FROM " + eagerStatsDataset.name() + " | WHERE action == \"REJECT\" | STATS c = COUNT(*)",
+                eagerPragmas()
+            )
+        ) {
+            List<List<Object>> rows = getValuesList(response);
+            assertThat(rows.size(), equalTo(1));
+            assertThat(rows.get(0).get(0), equalTo(60L));
+        }
+        assertThat(
+            "WHERE | STATS with external_paged_reducers=false stays eager",
+            CountingStorageProvider.listingPagesForPrefix(eagerStatsDataset.location()),
+            equalTo(0L)
+        );
+        assertThat(
+            "eager WHERE | STATS must still scan every file",
+            CountingStorageProvider.pathsReadForPrefix(eagerStatsDataset.location()).size(),
             equalTo(8)
         );
     }
@@ -2175,8 +2310,8 @@ public class ExternalLimitReadCountIT extends AbstractExternalDataSourceIT {
             assertThat(getValuesList(fallback), equalTo(List.of(List.of(42, "us-east"))));
         }
 
-        // Full drain + warm cross-path cache parity (snapshot-only external_paged_reducers).
-        if (Build.current().isSnapshot()) {
+        // Full drain + warm cross-path cache parity (default-on external_paged_reducers).
+        {
             RegisteredDataset eofDs = registerHiveRegionCsvDataset(
                 "region_rewrite_eof",
                 List.of("eu-west", "us-east"),
@@ -2204,13 +2339,18 @@ public class ExternalLimitReadCountIT extends AbstractExternalDataSourceIT {
             CountingStorageProvider.reset();
             CountingStorageProvider.listPageSize(3);
             try (
-                EsqlQueryResponse warmPaged = query(
+                EsqlQueryResponse warmPaged = queryWithProfile(
                     coordinator,
                     "FROM " + eofDs.name() + " | WHERE region == \"us-east\" | STATS c = COUNT(*)",
                     reducerPragmas(true)
                 )
             ) {
                 assertThat(getValuesList(warmPaged), equalTo(List.of(List.of(24L))));
+                assertThat(
+                    "warm complete-cache hit after EOF promotion reports eager",
+                    warmPaged.getExecutionInfo().queryProfile().externalListingMode(),
+                    equalTo(EsqlQueryProfile.ExternalListingMode.EAGER)
+                );
             }
             assertThat("warm paged repeat after EOF promotion must pay 0 LISTs", CountingStorageProvider.listingPasses(), equalTo(0L));
             assertThat(CountingStorageProvider.listingPages(), equalTo(0L));

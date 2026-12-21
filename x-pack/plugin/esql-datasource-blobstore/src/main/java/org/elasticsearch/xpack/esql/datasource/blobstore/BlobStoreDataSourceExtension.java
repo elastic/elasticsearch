@@ -8,6 +8,7 @@
 package org.elasticsearch.xpack.esql.datasource.blobstore;
 
 import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.xpack.esql.datasource.blobstore.s3.S3StoreAdapter;
 import org.elasticsearch.xpack.esql.datasources.spi.Configured;
 import org.elasticsearch.xpack.esql.datasources.spi.CredentialPolicy;
 import org.elasticsearch.xpack.esql.datasources.spi.DataSourceConfiguration;
@@ -25,11 +26,12 @@ import java.util.Set;
 
 /**
  * Registers one URI scheme and data source type per {@link StoreAdapter}; every scheme is served by the same
- * {@link BlobStoreStorageProvider}. No adapter is registered yet, so this plugin serves no scheme.
+ * {@link BlobStoreStorageProvider}. Only S3 ({@code s3x}) is registered; GCS and Azure
+ * adapters are not written.
  */
 public class BlobStoreDataSourceExtension implements DataSourcePlugin {
 
-    static final List<StoreAdapter<?>> ADAPTERS = List.of();
+    static final List<StoreAdapter<?>> ADAPTERS = List.of(new S3StoreAdapter());
 
     private final BlobStoreDataSourcePlugin plugin;
 

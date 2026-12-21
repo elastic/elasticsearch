@@ -24,8 +24,6 @@ import org.apache.lucene.store.Directory;
 import org.apache.lucene.store.FilterDirectory;
 import org.apache.lucene.tests.util.TestUtil;
 import org.elasticsearch.common.breaker.CircuitBreaker;
-import org.elasticsearch.common.settings.ClusterSettings;
-import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.index.codec.vectors.VectorTestUtils;
 import org.elasticsearch.index.codec.vectors.ash.AshProjectionMatrix;
 import org.elasticsearch.index.codec.vectors.diskbbq.AshConfigResolver;
@@ -34,9 +32,6 @@ import org.elasticsearch.index.codec.vectors.diskbbq.IvfMergeConfigResolver;
 import org.elasticsearch.index.codec.vectors.diskbbq.IvfSegmentConfig;
 import org.elasticsearch.index.mapper.vectors.DenseVectorFieldMapper;
 import org.elasticsearch.index.store.ShardCodecStateDirectory;
-import org.elasticsearch.indices.breaker.BreakerSettings;
-import org.elasticsearch.indices.breaker.CircuitBreakerMetrics;
-import org.elasticsearch.indices.breaker.HierarchyCircuitBreakerService;
 import org.elasticsearch.search.vectors.IVFKnnSearchStrategy;
 import org.elasticsearch.search.vectors.QueryTransformCache;
 import org.elasticsearch.test.ESTestCase;
@@ -49,6 +44,7 @@ import java.util.UUID;
 import java.util.stream.Collectors;
 
 import static org.elasticsearch.test.LambdaMatchers.transformedMatch;
+import static org.elasticsearch.test.hamcrest.OptionalMatchers.isEmpty;
 import static org.hamcrest.Matchers.arrayWithSize;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.everyItem;
@@ -67,34 +63,14 @@ public class ESNextDiskASHSegmentBuildBreakerTests extends ESTestCase {
     // enough vectors for a flush to learn a projection that the shard may share: the default training factor times DIMS
     private static final int SHAREABLE_SAMPLE = IvfSegmentConfig.AshConfig.DEFAULT_FLUSH_TRAINING_FACTOR * DIMS;
 
-    private static final String SEGMENT_BUILD_BREAKER_NAME = "segment_build";
-
-    private static CircuitBreaker segmentBuildBreaker(long limitBytes) {
-        Settings settings = Settings.builder().put(HierarchyCircuitBreakerService.USE_REAL_MEMORY_USAGE_SETTING.getKey(), false).build();
-        // the breaker is defined by the DiskBBQ plugin, so tests register it the way a plugin does
-        BreakerSettings breakerSettings = new BreakerSettings(
-            SEGMENT_BUILD_BREAKER_NAME,
-            limitBytes,
-            1.0,
-            CircuitBreaker.Type.MEMORY,
-            CircuitBreaker.Durability.TRANSIENT
-        );
-        return new HierarchyCircuitBreakerService(
-            CircuitBreakerMetrics.NOOP,
-            settings,
-            List.of(breakerSettings),
-            new ClusterSettings(settings, ClusterSettings.BUILT_IN_CLUSTER_SETTINGS)
-        ).getBreaker(SEGMENT_BUILD_BREAKER_NAME);
-    }
-
     /** A breaker with room for any training of these tests' segments. */
     private static CircuitBreaker roomyBreaker() {
-        return segmentBuildBreaker(1024L * 1024 * 1024);
+        return VectorTestUtils.segmentBuildBreaker(1024L * 1024 * 1024);
     }
 
     /** A breaker that refuses any reservation. */
     private static CircuitBreaker breakerSaysNo() {
-        return segmentBuildBreaker(1);
+        return VectorTestUtils.segmentBuildBreaker(1);
     }
 
     private static IndexWriterConfig writerConfig(CircuitBreaker breaker) {
@@ -282,5 +258,75 @@ public class ESNextDiskASHSegmentBuildBreakerTests extends ESTestCase {
             assertThat(breaker.getUsed(), equalTo(0L));
             assertThat(breaker.getTrippedCount(), greaterThan(0L));
         }
+    }
+
+    /** Flushes summing their samples hold them on the breaker until a merge learns the shard's W from their sum. */
+    public void testMergeReleasesTheSumItLearnsFrom() throws IOException {
+        CircuitBreaker breaker = roomyBreaker();
+        try (Directory raw = newDirectory()) {
+            Directory dir = keepOpenDirectory(raw);
+            try (IndexWriter w = new IndexWriter(dir, writerConfig(breaker))) {
+                // each learns its own W, but from too few vectors to share it, so their sum completes the sample
+                flush(w, SHAREABLE_SAMPLE / 2 + randomIntBetween(1, 100));
+                assertThat("the sum so far", breaker.getUsed(), greaterThan(0L));
+                flush(w, SHAREABLE_SAMPLE / 2 + randomIntBetween(1, 100));
+                assertThat("the pending sum", breaker.getUsed(), greaterThan(0L));
+                w.forceMerge(1);
+                assertThat(breaker.getUsed(), equalTo(0L));
+            }
+        }
+        assertThat(breaker.getTrippedCount(), equalTo(0L));
+    }
+
+    /**
+     * Once the breaker refuses a field's sum, its flushes train without one, reserving nothing, until the shard goes
+     * inactive, after which a flush starts a new sum.
+     */
+    public void testRefusedSumIsNotRetriedUntilTheTransientStateIsReleased() throws IOException {
+        long limit = 256L * 1024 * 1024;
+        CircuitBreaker breaker = VectorTestUtils.segmentBuildBreaker(limit);
+        // more than half the breaker used by others, so the sum is refused but the flushes' training fits
+        long others = limit / 2 + 1;
+        breaker.addEstimateBytesAndMaybeBreak(others, "others");
+        ShardCodecStateDirectory dir = (ShardCodecStateDirectory) ShardCodecStateDirectory.wrap(newDirectory());
+        try (IndexWriter w = new IndexWriter(dir, writerConfig(breaker))) {
+            AshProjectionRegistry registry = AshProjectionRegistry.of(dir);
+            int nDims = IvfSegmentConfig.AshConfig.defaults().projectedDims(DIMS);
+            for (int i = 0; i < randomIntBetween(1, 3); i++) {
+                flush(w, SHAREABLE_SAMPLE / 4 + randomIntBetween(1, 100));
+                assertThat("the sum is refused", breaker.getUsed(), equalTo(others));
+                assertThat(registry.accumulator(FIELD, DIMS, nDims, SHAREABLE_SAMPLE, breaker), isEmpty());
+            }
+            breaker.addWithoutBreaking(-others);
+            dir.releaseTransientState();
+            flush(w, SHAREABLE_SAMPLE / 4 + randomIntBetween(1, 100));
+            assertThat("a new sum", breaker.getUsed(), greaterThan(0L));
+        } finally {
+            dir.close();
+        }
+        assertThat(breaker.getUsed(), equalTo(0L));
+        assertThat(breaker.getTrippedCount(), equalTo(0L));
+    }
+
+    /**
+     * The sum a shard's flushes hold on the breaker is released when the shard goes inactive, after which a flush starts a
+     * new one, and when its directory closes.
+     */
+    public void testReleasingTheShardsTransientStateReleasesTheSum() throws IOException {
+        CircuitBreaker breaker = roomyBreaker();
+        ShardCodecStateDirectory dir = (ShardCodecStateDirectory) ShardCodecStateDirectory.wrap(newDirectory());
+        try (IndexWriter w = new IndexWriter(dir, writerConfig(breaker))) {
+            flush(w, SHAREABLE_SAMPLE / 2 + randomIntBetween(1, 100));
+            assertThat("the sum so far", breaker.getUsed(), greaterThan(0L));
+            if (randomBoolean()) {
+                dir.releaseTransientState();
+                assertThat("released on going inactive", breaker.getUsed(), equalTo(0L));
+                flush(w, SHAREABLE_SAMPLE / 2 + randomIntBetween(1, 100));
+                assertThat("a new sum", breaker.getUsed(), greaterThan(0L));
+            }
+        } finally {
+            dir.close();
+        }
+        assertThat("released on close", breaker.getUsed(), equalTo(0L));
     }
 }

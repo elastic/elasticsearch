@@ -1,0 +1,5 @@
+area: ES|QL
+issues: []
+pr: 170873
+summary: Add split broker and remote-pull seam
+type: enhancement

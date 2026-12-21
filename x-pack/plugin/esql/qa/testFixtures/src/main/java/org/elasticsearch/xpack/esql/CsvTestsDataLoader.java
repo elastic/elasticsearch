@@ -173,6 +173,7 @@ public class CsvTestsDataLoader {
             "lookup-settings.json"
         ),
         new TestDataset("ul_logs"),
+        new TestDataset("mv_ports"),
         new TestDataset("sample_data"),
         new TestDataset("sample_data").withIndex("cloned_sample_data"),
         new TestDataset("partial_mapping_sample_data"),
@@ -452,7 +453,7 @@ public class CsvTestsDataLoader {
             .withTypeMapping(removeFields("kw"))
             .withDynamic("false"),
         new TestDataset("semantic_text").withInferenceEndpoints("test_sparse_inference", "test_dense_inference"),
-        new TestDataset("logs"),
+        new TestDataset("logs").withSetting("logs-settings.json"),
         new TestDataset("dense_vector_text"),
         new TestDataset("mv_text"),
         new TestDataset("dense_vector"),

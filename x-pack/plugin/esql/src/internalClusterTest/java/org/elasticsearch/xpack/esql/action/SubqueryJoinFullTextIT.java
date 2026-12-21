@@ -78,6 +78,63 @@ public class SubqueryJoinFullTextIT extends AbstractEsqlIntegTestCase {
             """, List.of(List.of("uk"), List.of("us")));
     }
 
+    public void testSearchOnLeftFieldOrSubqueryColumnWithUnusedColumn() {
+        createDataWithExtra();
+        assertRowsForEachJoin("""
+            FROM data_with_extra
+            | %s JOIN (FROM lookup) ON key
+            | WHERE MATCH(country, "States") OR info == "Britain"
+            | KEEP key
+            | SORT key
+            """, List.of(List.of("uk"), List.of("us")));
+    }
+
+    public void testSearchOnLeftFieldOrSubqueryColumnAfterRename() {
+        createDataWithExtra();
+        assertRowsForEachJoin("""
+            FROM data_with_extra
+            | RENAME key AS k, country AS nation
+            | %s JOIN (FROM lookup | RENAME key AS k) ON k
+            | WHERE NOT MATCH(nation, "States") OR info == "None"
+            | KEEP k
+            | SORT k
+            """, List.of(List.of("uk")));
+    }
+
+    public void testSearchOnLeftFieldInAggregateFilterWithUnusedColumn() {
+        createDataWithExtra();
+        assertRowsForEachJoin("""
+            FROM data_with_extra
+            | %s JOIN (FROM lookup) ON key
+            | STATS matched = COUNT(*) WHERE MATCH(country, "States"), all = COUNT(*)
+            """, List.of(List.of(1L, 2L)));
+    }
+
+    public void testScoreOfSearchOnLeftFieldWithUnusedColumn() {
+        createDataWithExtra();
+        assertRowsForEachJoin("""
+            FROM data_with_extra
+            | %s JOIN (FROM lookup) ON key
+            | EVAL matched = SCORE(MATCH(country, "States")) > 0
+            | KEEP key, matched
+            | SORT key
+            """, List.of(List.of("uk", false), List.of("us", true)));
+    }
+
+    private void createDataWithExtra() {
+        assertAcked(
+            client().admin()
+                .indices()
+                .prepareCreate("data_with_extra")
+                .setMapping("key", "type=keyword", "country", "type=text", "extra", "type=keyword")
+        );
+        client().prepareBulk()
+            .add(prepareIndex("data_with_extra").setSource(Map.of("key", "us", "country", "United States", "extra", "a")))
+            .add(prepareIndex("data_with_extra").setSource(Map.of("key", "uk", "country", "United Kingdom", "extra", "b")))
+            .setRefreshPolicy(WriteRequest.RefreshPolicy.IMMEDIATE)
+            .get();
+    }
+
     /**
      * A filter of one aggregate function only stays in the aggregation, above the join.
      */

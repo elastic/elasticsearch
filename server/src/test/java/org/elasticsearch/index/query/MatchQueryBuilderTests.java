@@ -66,6 +66,7 @@ import static org.hamcrest.CoreMatchers.either;
 import static org.hamcrest.CoreMatchers.instanceOf;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.not;
 import static org.hamcrest.Matchers.notNullValue;
 
 public class MatchQueryBuilderTests extends AbstractQueryTestCase<MatchQueryBuilder> {
@@ -882,5 +883,22 @@ public class MatchQueryBuilderTests extends AbstractQueryTestCase<MatchQueryBuil
             "1kb",
             () -> new MatchQueryBuilder(TEXT_FIELD_NAME, longText).fuzziness(Fuzziness.AUTO)
         );
+    }
+
+    /**
+     * {@code semanticK} is internal state set by ES|QL: it travels on the wire but is intentionally not part of the XContent format,
+     * so it is neither rendered by {@code toString()} nor restored by an XContent round trip.
+     */
+    public void testSemanticKIsWireOnly() throws IOException {
+        MatchQueryBuilder original = new MatchQueryBuilder("field", "text").semanticK(randomIntBetween(1, 1000));
+
+        MatchQueryBuilder wireCopy = copyWriteable(original, namedWriteableRegistry(), MatchQueryBuilder::new);
+        assertThat(wireCopy.semanticK(), equalTo(original.semanticK()));
+        assertThat(wireCopy, equalTo(original));
+
+        assertThat(original.toString(), equalTo(new MatchQueryBuilder("field", "text").toString()));
+        MatchQueryBuilder xContentCopy = (MatchQueryBuilder) parseQuery(original.toString());
+        assertNull(xContentCopy.semanticK());
+        assertThat(xContentCopy, not(equalTo(original)));
     }
 }

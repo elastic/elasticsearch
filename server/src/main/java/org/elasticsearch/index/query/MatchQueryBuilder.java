@@ -58,6 +58,15 @@ public class MatchQueryBuilder extends AbstractQueryBuilder<MatchQueryBuilder> {
     public static final TransportVersion ESQL_SEMANTIC_MATCH_K = TransportVersion.fromName("esql_semantic_match_k");
 
     private final String fieldName;
+
+    /**
+     * Internal hint, set only by ES|QL, holding the number of candidates the predicate's {@code LIMIT} needs. A semantic rewrite of this
+     * query (e.g. for {@code semantic_text} field) uses it as {@code k}; it has no effect on a plain text match.
+     * <p>
+     * It is deliberately <em>not</em> part of the public query DSL: it is serialized on the wire and included in {@link #doEquals} and
+     * {@link #doHashCode}, but is not part of the XContent format. Consequently {@link #toString()} does not show it and
+     * an XContent round trip drops it.
+     */
     private Integer semanticK;
 
     private final Object value;
@@ -143,7 +152,6 @@ public class MatchQueryBuilder extends AbstractQueryBuilder<MatchQueryBuilder> {
         }
     }
 
-    /** Supplies the ES|QL predicate's limit for a possible dense semantic rewrite. */
     public MatchQueryBuilder semanticK(Integer k) {
         if (k != null && k <= 0) {
             throw new IllegalArgumentException("semantic k must be positive");

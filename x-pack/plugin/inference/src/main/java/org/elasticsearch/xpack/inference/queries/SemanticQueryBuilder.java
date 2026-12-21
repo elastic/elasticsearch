@@ -22,6 +22,8 @@ import org.elasticsearch.index.query.QueryRewriteContext;
 import org.elasticsearch.index.query.SearchExecutionContext;
 import org.elasticsearch.inference.InferenceResults;
 import org.elasticsearch.inference.InferenceStringGroup;
+import org.elasticsearch.logging.LogManager;
+import org.elasticsearch.logging.Logger;
 import org.elasticsearch.xcontent.ConstructingObjectParser;
 import org.elasticsearch.xcontent.ParseField;
 import org.elasticsearch.xcontent.XContentBuilder;
@@ -47,6 +49,8 @@ import static org.elasticsearch.xpack.inference.queries.InferenceQueryUtils.getI
 import static org.elasticsearch.xpack.inference.queries.InferenceQueryUtils.getResultFromFuture;
 
 public class SemanticQueryBuilder extends LeafQueryBuilder<SemanticQueryBuilder> {
+    private static final Logger logger = LogManager.getLogger(SemanticQueryBuilder.class);
+
     public static final String NAME = "semantic";
 
     public static final NodeFeature SEMANTIC_QUERY_MULTIPLE_INFERENCE_IDS = new NodeFeature("semantic_query.multiple_inference_ids");
@@ -363,10 +367,14 @@ public class SemanticQueryBuilder extends LeafQueryBuilder<SemanticQueryBuilder>
             }
 
             Integer k = semanticK;
+            String kSource = "semanticK";
             if (k == null && searchExecutionContext.requestSize() != null) {
                 // Keep enough neighbors for search aggregations, including requests with size zero.
                 k = Math.max(searchExecutionContext.requestSize(), DEFAULT_SIZE);
+                kSource = "requestSize";
             }
+            // semanticK is not rendered in XContent, so log the effective value to make it inspectable.
+            logger.debug("semantic query on field [{}] using k [{}] derived from [{}]", fieldName, k, kSource);
             return semanticFieldType.semanticQuery(inferenceResults, k, boost(), queryName());
         } else if (lenient != null && lenient) {
             return new MatchNoneQueryBuilder();

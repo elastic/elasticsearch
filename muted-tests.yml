@@ -575,83 +575,13 @@ tests:
   - :modules:reindex-management:internalClusterTest
   method: testListReindexShowsOriginalIdentityAfterRelocation
   issue: https://github.com/elastic/elasticsearch/issues/171199
-- class: org.elasticsearch.xpack.esql.CsvFillNullIT
-  tasks:
-  - :x-pack:plugin:esql:internalClusterTest
-  method: test {csv-spec:exemplars.exemplarsWithTimeseries}
-  issue: https://github.com/elastic/elasticsearch/issues/171245
 - class: org.elasticsearch.search.basic.SearchWithRandomIOExceptionsIT
   tasks:
   - :server:internalClusterTest
   method: testRandomDirectoryIOExceptions
   issue: https://github.com/elastic/elasticsearch/issues/171247
-- class: org.elasticsearch.xpack.esql.CsvFillNullIT
-  tasks:
-  - :x-pack:plugin:esql:internalClusterTest
-  method: test {csv-spec:exemplars.dimensionFilter}
-  issue: https://github.com/elastic/elasticsearch/issues/171259
-- class: org.elasticsearch.xpack.esql.CsvFillNullIT
-  tasks:
-  - :x-pack:plugin:esql:internalClusterTest
-  method: test {csv-spec:exemplars.dimensionFilterOnUnmappedField}
-  issue: https://github.com/elastic/elasticsearch/issues/171242
-- class: org.elasticsearch.xpack.esql.CsvFillNullIT
-  tasks:
-  - :x-pack:plugin:esql:internalClusterTest
-  method: test {csv-spec:exemplars.exemplarsWithoutExemplarDataStream}
-  issue: https://github.com/elastic/elasticsearch/issues/171265
-- class: org.elasticsearch.xpack.esql.CsvFillNullIT
-  tasks:
-  - :x-pack:plugin:esql:internalClusterTest
-  method: test {csv-spec:exemplars.metricNotNullCheckOnOtherMetricSelectsNothing}
-  issue: https://github.com/elastic/elasticsearch/issues/171267
-- class: org.elasticsearch.xpack.esql.CsvFillNullIT
-  tasks:
-  - :x-pack:plugin:esql:internalClusterTest
-  method: test {csv-spec:exemplars.metricsWithoutExemplarDataStreamWildcard}
-  issue: https://github.com/elastic/elasticsearch/issues/171272
-- class: org.elasticsearch.xpack.esql.CsvFillNullIT
-  tasks:
-  - :x-pack:plugin:esql:internalClusterTest
-  method: test {csv-spec:exemplars.mixedIndexPattern}
-  issue: https://github.com/elastic/elasticsearch/issues/171233
-- class: org.elasticsearch.xpack.esql.CsvFillNullIT
-  tasks:
-  - :x-pack:plugin:esql:internalClusterTest
-  method: test {csv-spec:exemplars.exemplarsLimit}
-  issue: https://github.com/elastic/elasticsearch/issues/171282
 - class: org.elasticsearch.xpack.esql.action.IntoTypesIT
   tasks:
   - :x-pack:plugin:esql:internalClusterTest
   method: testEveryTypeIsWrittenTwiceToADynamicDestination
   issue: https://github.com/elastic/elasticsearch/issues/171285
-- class: org.elasticsearch.xpack.esql.CsvFillNullIT
-  tasks:
-  - :x-pack:plugin:esql:internalClusterTest
-  method: test {csv-spec:exemplars.filterOnEvalIsNotApplied}
-  issue: https://github.com/elastic/elasticsearch/issues/171296
-- class: org.elasticsearch.xpack.esql.CsvFillNullIT
-  tasks:
-  - :x-pack:plugin:esql:internalClusterTest
-  method: test {csv-spec:exemplars.dimensionFilterInDataStreamWithExemplars}
-  issue: https://github.com/elastic/elasticsearch/issues/171300
-- class: org.elasticsearch.xpack.esql.CsvFillNullIT
-  tasks:
-  - :x-pack:plugin:esql:internalClusterTest
-  method: test {csv-spec:exemplars.aggregateFilters}
-  issue: https://github.com/elastic/elasticsearch/issues/171303
-- class: org.elasticsearch.xpack.esql.CsvFillNullIT
-  tasks:
-  - :x-pack:plugin:esql:internalClusterTest
-  method: test {csv-spec:exemplars.onlyMetricsOfDataStreamWithoutExemplars}
-  issue: https://github.com/elastic/elasticsearch/issues/171249
-- class: org.elasticsearch.xpack.esql.CsvFillNullIT
-  tasks:
-  - :x-pack:plugin:esql:internalClusterTest
-  method: test {csv-spec:exemplars.metricReferencedByFullFieldName}
-  issue: https://github.com/elastic/elasticsearch/issues/171306
-- class: org.elasticsearch.xpack.esql.CsvFillNullIT
-  tasks:
-  - :x-pack:plugin:esql:internalClusterTest
-  method: test {csv-spec:exemplars.dimensionFilterByAlias}
-  issue: https://github.com/elastic/elasticsearch/issues/171308

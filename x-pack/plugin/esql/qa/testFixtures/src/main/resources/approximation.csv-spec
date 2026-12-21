@@ -1892,6 +1892,27 @@ null       | fork2         | sv            | null                               
 null       | fork2         | sv_and_one_mv | null                                           | null
 ;
 
+DESCRIBE of FORK with a DESCRIBE branch
+required_capability: approximation_v7
+required_capability: describe_approximation_columns
+request_stored: skip
+
+SET approximation={"rows":10000}\;
+FROM many_numbers
+| FORK (STATS count=COUNT()) (DESCRIBE | KEEP name)
+| DESCRIBE
+| KEEP name, origin, approximation.type
+;
+warning:line 2:1: approximation not supported: query must have [STATS] with aggregation function(s) that can be approximated
+
+name:keyword                              | origin:keyword | approximation.type:keyword
+count                                     | computed       | null
+_fork                                     | computed       | null
+name                                      | computed       | null
+_approximation_confidence_interval(count) | approximation  | confidence_interval
+_approximation_certified(count)           | approximation  | certified
+;
+
 Query on a DESCRIBE is not approximated
 required_capability: approximation_v7
 required_capability: describe_approximation_columns

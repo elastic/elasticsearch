@@ -471,23 +471,34 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
         Describe bounding = boundingDescribe(plan);
         assert bounding == null || plan instanceof Limit : "a query that ends with DESCRIBE has an implicit limit";
         Holder<Integer> rows = new Holder<>();
-        LogicalPlan replaced = plan.transformDown(Describe.class, describe -> {
-            if (describe.descriptions() == null) {
-                return describe;
-            }
-            Map<NameId, ColumnDescription> descriptions = new HashMap<>(describeColumns(describe.child(), context()));
-            descriptions.putAll(describe.descriptions());
-            LocalRelation table = describe.withDescriptions(descriptions).table(approximationColumns(describe.child()));
-            if (bounding != null && describe.output().equals(bounding.output())) {
-                rows.set(table.supplier().get().getPositionCount());
-            }
-            return table;
-        });
+        LogicalPlan replaced = replaceDescribe(plan, bounding, rows);
         if (rows.get() == null) {
             return replaced;
         }
         Limit limit = (Limit) replaced;
         return limit.withLimit(new Literal(limit.source(), rows.get(), DataType.INTEGER));
+    }
+
+    /**
+     * Replaces the {@code DESCRIBE}s of {@code plan}, and sets {@code rows} to the number of rows of the table of {@code bounding}.
+     * A query on the rows of a {@code DESCRIBE} is not approximated, which is decided on the input as written; the
+     * {@code DESCRIBE}s in the input are replaced before its columns are described.
+     */
+    private LogicalPlan replaceDescribe(LogicalPlan plan, @Nullable Describe bounding, Holder<Integer> rows) {
+        return plan.transformDown(Describe.class, describe -> {
+            if (describe.descriptions() == null) {
+                return describe;
+            }
+            boolean approximated = Describe.isDescribe(describe.child()) == false;
+            LogicalPlan input = replaceDescribe(describe.child(), bounding, rows);
+            Map<NameId, ColumnDescription> descriptions = new HashMap<>(describeColumns(input, context()));
+            descriptions.putAll(describe.descriptions());
+            LocalRelation table = describe.withDescriptions(descriptions).table(approximated ? approximationColumns(input) : List.of());
+            if (bounding != null && describe.output().equals(bounding.output())) {
+                rows.set(table.supplier().get().getPositionCount());
+            }
+            return table;
+        });
     }
 
     /**
@@ -501,12 +512,11 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
 
     /**
      * The columns that approximation adds to the output of {@code query}, if it is on: the columns that the optimizer's
-     * substitutions add and that approximation reports on. A query whose result is a {@code DESCRIBE} is not approximated.
+     * substitutions add and that approximation reports on.
      */
     private List<Attribute> approximationColumns(LogicalPlan query) {
         Configuration configuration = context().configuration();
-        if (ApproximationSettings.isOn(QuerySettings.APPROXIMATION.get(configuration.resolvedSettings())) == false
-            || Describe.isDescribe(query)) {
+        if (ApproximationSettings.isOn(QuerySettings.APPROXIMATION.get(configuration.resolvedSettings())) == false) {
             return List.of();
         }
         var optimizerContext = new LogicalOptimizerContext(

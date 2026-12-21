@@ -406,6 +406,43 @@ Declaring `account:keyword` preserves leading zeros (for example, `012345678901`
 segment as a number. Keep literal segments such as `service` identical in both `resource` and
 `partition_path`.
 
+#### Composite partition path templates
+
+```{applies_to}
+stack: preview 9.7+
+serverless: preview
+```
+
+Each layout below uses [composite path segments](#composite-path-segments) and requires
+`"partition_detection": "template"`. Keep literal prefixes identical in both `resource` and `partition_path`
+(for example, replace `dt=` with `date=` or `ds=` in both if your folders use another prefix).
+
+| Layout | Example folder | `resource` | `partition_path` | Recommended `partition_types` |
+|---|---|---|---|---|
+| **ISO date** | `2026-08-29/` | `s3://b/logs/*/*.parquet` | `{year}-{month}-{day}` | `year:integer, month:integer, day:integer` |
+| **ISO date + hour** | `2026-08-29/14/` | `s3://b/logs/*/*/*.parquet` | `{year}-{month}-{day}/{hour}` | `year:integer, month:integer, day:integer, hour:integer` |
+| **ISO dash datetime** | `2026-08-29-14/` | `s3://b/logs/*/*.parquet` | `{year}-{month}-{day}-{hour}` | `year:integer, month:integer, day:integer, hour:integer` |
+| **Compact date** | `20260829/` | `s3://b/logs/*/*.parquet` | `{year}{month}{day}` | `year:integer, month:integer, day:integer` |
+| **Keyed ISO date** | `dt=2026-08-29/` | `s3://b/logs/dt=*/*.parquet` | `dt={year}-{month}-{day}` | `year:integer, month:integer, day:integer` |
+| **Keyed ISO datetime** | `dt=2026-08-29/hour=14/` | `s3://b/logs/dt=*/hour=*/*.parquet` | `dt={year}-{month}-{day}/hour={hour}` | `year:integer, month:integer, day:integer, hour:integer` |
+| **Mixed keyed + slash date** | `env=prod/2026/08/29/` | `s3://b/logs/env=*/*/*/*/*.parquet` | `env={env}/{year}/{month}/{day}` | `env:keyword, year:integer, month:integer, day:integer` |
+
+**Keyed ISO date with `partition_types` and optional `partition_spec`:**
+
+```console
+PUT /_query/dataset/keyed_iso_logs
+{
+  "data_source": "prod_s3_logs",
+  "resource": "s3://b/logs/dt=*/*.parquet",
+  "settings": {
+    "partition_detection": "template",
+    "partition_path": "dt={year}-{month}-{day}",
+    "partition_types": "year:integer, month:integer, day:integer",
+    "partition_spec": "year=year(@timestamp), month=month(@timestamp), day=day(@timestamp)"
+  }
+}
+```
+
 ### Exclude non-data objects
 ```{applies_to}
 stack: preview 9.6+

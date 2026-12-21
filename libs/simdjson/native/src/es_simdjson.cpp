@@ -107,4 +107,24 @@ const char* simdjson_stage1_error_message(int err) {
     return "UNEXPECTED_ERROR";
 }
 
+/*
+ * Validates buf[offset..offset+len) as well-formed UTF-8 using simdjson's
+ * active SIMD backend (AVX-512, AVX2, SSE4.2, NEON). Zero allocation and no
+ * padding required past offset + len.
+ */
+bool es_simdjson_validate_utf8(const uint8_t* buf, uint32_t offset, uint32_t len) {
+    if (len == 0) return true;
+    return simdjson::validate_utf8(reinterpret_cast<const char*>(buf + offset), len);
+}
+
+/*
+ * Returns the name of simdjson's active SIMD implementation (e.g. "arm64",
+ * "icelake", "haswell", "westmere", "fallback"). Static string — do not free.
+ */
+const char* es_simdjson_active_impl() {
+    (void) simdjson::validate_utf8("", 0);
+    static const std::string impl_name = simdjson::get_active_implementation()->name();
+    return impl_name.c_str();
+}
+
 } /* extern "C" */

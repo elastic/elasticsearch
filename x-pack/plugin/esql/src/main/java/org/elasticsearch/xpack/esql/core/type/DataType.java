@@ -462,9 +462,9 @@ public enum DataType implements Writeable {
         builder().typeName("_tsmd").estimatedSize(1024).underConstruction(TransportVersion.fromName("tsmd_data_type"))
     ),
     /**
-     * The parent of a mapped {@code nested} object, as a column. It stands for the nested documents of a row and holds no value yet,
-     * so {@code NESTED_EXPAND} and {@code NESTED_ANY} read the collection through it and nothing else may read it. It is a column of
-     * nulls in execution, and the result shows it as an {@link #UNSUPPORTED} one.
+     * The parent of a mapped {@code nested} object, or a dataset's list of structs, as a column. It stands for the nested documents,
+     * or the elements, of a row and holds no value yet, so {@code NESTED_EXPAND} and {@code NESTED_ANY} read the collection through it
+     * and nothing else may read it. It is a column of nulls in execution, and the result shows it as an {@link #UNSUPPORTED} one.
      */
     NESTED(
         builder().esType("nested")

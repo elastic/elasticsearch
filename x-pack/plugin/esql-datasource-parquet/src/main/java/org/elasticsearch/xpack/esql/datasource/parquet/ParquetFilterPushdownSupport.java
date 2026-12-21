@@ -133,7 +133,7 @@ public class ParquetFilterPushdownSupport implements FilterPushdownSupport {
     }
 
     /** Pushability for an expression that has already been through {@link PushdownLiteralConversion#rewrite}. */
-    private static Pushability pushabilityOfRewritten(Expression expr) {
+    static Pushability pushabilityOfRewritten(Expression expr) {
         if (canConvert(expr) == false) {
             return Pushability.NO;
         }

@@ -241,14 +241,23 @@ record ExpansionPlan(
 
     /** The iterator keys column chunks by dotted path, so it could not tell two leaves with the same one apart. */
     private static void checkUnambiguous(List<ColumnDescriptor> fileColumns, ExpansionPlan plan, String fileLocation) {
-        Set<String> paths = plan.leafPaths();
+        String path = sharedPath(fileColumns, plan.leafPaths()::contains);
+        if (path != null) {
+            throw refusal(plan.column(), fileLocation, "the file has two columns with the path [" + path + "]");
+        }
+    }
+
+    /** A dotted path that two of {@code columns} share and that {@code used} accepts, like {@code s -> "x.y"} and {@code s -> x -> y}. */
+    @Nullable
+    static String sharedPath(List<ColumnDescriptor> columns, Predicate<String> used) {
         Set<String> seen = new HashSet<>();
-        for (ColumnDescriptor leaf : fileColumns) {
+        for (ColumnDescriptor leaf : columns) {
             String path = String.join(".", leaf.getPath());
-            if (paths.contains(path) && seen.add(path) == false) {
-                throw refusal(plan.column(), fileLocation, "the file has two columns with the path [" + path + "]");
+            if (used.test(path) && seen.add(path) == false) {
+                return path;
             }
         }
+        return null;
     }
 
     /**
@@ -260,6 +269,16 @@ record ExpansionPlan(
     static String[] find(GroupType group, String name, Predicate<Type> wanted) {
         String[] path = find(group, name, wanted, field -> ParquetFormatReader.isStruct(field) && ParquetFormatReader.single(field));
         return path != null ? path : find(group, name, field -> true, ParquetFormatReader::isStruct);
+    }
+
+    /**
+     * The schema path of the column the flattener names {@code name}: a field that is not a struct, reached through structs only.
+     * At each level the whole remaining name wins over its dotted prefixes, so {@code s.x.y} is {@code s -> "x.y"} before it is
+     * {@code s -> x -> y}. Repetition on the path is the caller's to check.
+     */
+    @Nullable
+    static String[] findColumn(GroupType group, String name) {
+        return find(group, name, field -> ParquetFormatReader.isStruct(field) == false, ParquetFormatReader::isStruct);
     }
 
     /** @param through which fields to look into; never the groups that encode a list, a map or a variant */

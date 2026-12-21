@@ -5151,3 +5151,101 @@ n:long | co:long | cx:long | so:long | sx:long | salary_change.int:integer
 4      | 16      | 4       | 68      | 17      | 3
 4      | 16      | 4       | 68      | 17      | 13
 ;
+
+mvCountValuesEmptyInput
+ROW x = 1
+| WHERE x < 0
+| STATS u = MV_COUNT(VALUES(x))
+;
+
+u:integer
+null
+;
+
+mvCountValuesAllNull
+FROM employees
+| EVAL x = TO_INTEGER(NULL)
+| STATS u = MV_COUNT(VALUES(x))
+;
+
+u:integer
+null
+;
+
+mvCountValuesMixedNulls
+FROM employees
+| STATS u = MV_COUNT(VALUES(languages))
+;
+
+u:integer
+5
+;
+
+mvCountValuesMultivalueDuplicatesAndEmpty
+ROW a = [1, 2, 3]
+| MV_EXPAND a
+| EVAL x = CASE(a == 1, [1, 2, 1], a == 2, MV_SLICE([1, 2], 5, 10), [2, 3])
+| STATS u = MV_COUNT(VALUES(x))
+;
+
+u:integer
+3
+;
+
+mvCountValuesEmptyMultivalueOnly
+ROW x = [1, 2]
+| EVAL y = MV_SLICE(x, 5, 10)
+| STATS u = MV_COUNT(VALUES(y))
+;
+
+u:integer
+null
+;
+
+mvCountValuesFiltered
+FROM employees
+| STATS u = MV_COUNT(VALUES(languages)) WHERE languages <= 3
+;
+
+u:integer
+3
+;
+
+mvCountValuesFilteredNoMatches
+FROM employees
+| STATS u = MV_COUNT(VALUES(languages)) WHERE languages > 100
+;
+
+u:integer
+null
+;
+
+mvCountValuesFilteredDivideByZeroWarning
+FROM employees
+| EVAL n = emp_no % 2
+| STATS u = MV_COUNT(VALUES(10 / n)) WHERE n != 0
+;
+
+warning:Line 3:29: evaluation of [10 / n] failed, treating result as null. Only first 20 failures recorded.
+warning:Line 3:29: java.lang.ArithmeticException: / by zero
+u:integer
+1
+;
+
+mvCountValuesDoubleSpecialValues
+ROW d = [-0.0, 0.0, 1.0, 1.0]
+| STATS u = MV_COUNT(VALUES(d))
+;
+
+u:integer
+3
+;
+
+mvCountValuesDoubleSpecialValuesParity
+ROW d = [-0.0, 0.0, 1.0, 1.0]
+| STATS u = MV_COUNT(VALUES(d)), c = COUNT(*)
+;
+
+u:integer | c:long
+3         | 1
+;

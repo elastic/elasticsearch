@@ -28,7 +28,6 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
 import java.util.TreeSet;
 
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertAcked;
@@ -42,20 +41,25 @@ import static org.hamcrest.Matchers.equalTo;
  *
  * <p>Two scenarios are the basic cases, a scalar and an array of doubles. The other five are the example documents: between them they
  * put a spelled number in every place it can sit, a scalar, an array, a field whose type varies across documents, an array mixing
- * types, a nested array and an object inside an array. Each of those scenarios indexes one document. The last scenario sends the five
+ * types, a nested array and an object inside an array. Each of those scenarios indexes one document. Another scenario sends the five
  * example documents in one bulk request, so that they share their columns: only then does {@code qty}, a long in one document, a
  * double in another and a string in a third, become a column whose type varies. Every scenario runs on both paths,
  * {@code batch=false} into a plain index and {@code batch=true} with {@code index.batch_indexing}, and compares the keyword terms of
  * every field and the stored {@code _source} with what the client wrote.
- *
- * <p>A value the batch path stores inline, in a mixed or nested array, in an object inside an array or in a column whose type varies,
- * does not keep its spelling yet. Each scenario lists those fields: their terms are not checked on the batch path, and neither is
- * {@code _source} when there are any. When no scenario lists any, the batch path keeps spellings everywhere the sequential path does.
  */
 @ESIntegTestCase.ClusterScope(scope = ESIntegTestCase.Scope.SUITE, numDataNodes = 1)
 public class LexicalSpellingBasicCompletenessIT extends ESIntegTestCase {
 
     private static final String INDEX = "spellings";
+
+    /** The test cluster switches batch indexing off at random; with it off, the {@code batch=true} cases would index sequentially. */
+    @Override
+    protected Settings nodeSettings(int nodeOrdinal, Settings otherSettings) {
+        return Settings.builder()
+            .put(super.nodeSettings(nodeOrdinal, otherSettings))
+            .put(BatchIndexingEnabled.BATCH_INDEXING.getKey(), BatchIndexingEnabled.FEATURE_FLAG.isEnabled())
+            .build();
+    }
 
     private enum Check {
         /** The stored {@code _source} still says what the client sent. */
@@ -69,15 +73,14 @@ public class LexicalSpellingBasicCompletenessIT extends ESIntegTestCase {
      *
      * @param docs          the documents, each written exactly as the client would write it
      * @param expectedTerms per keyword field, the terms it should end up with
-     * @param inlineFields  the keyword fields whose values the batch path stores inline, where a spelling is not kept yet (TODO below)
      */
-    private record Scenario(List<String> docs, Map<String, List<String>> expectedTerms, Set<String> inlineFields) {
-        static Scenario of(String json, Map<String, List<String>> expectedTerms, String... inlineFields) {
-            return new Scenario(List.of(json), expectedTerms, Set.of(inlineFields));
+    private record Scenario(List<String> docs, Map<String, List<String>> expectedTerms) {
+        static Scenario of(String json, Map<String, List<String>> expectedTerms) {
+            return new Scenario(List.of(json), expectedTerms);
         }
 
-        static Scenario bulk(List<String> docs, Map<String, List<String>> expectedTerms, String... inlineFields) {
-            return new Scenario(docs, expectedTerms, Set.of(inlineFields));
+        static Scenario bulk(List<String> docs, Map<String, List<String>> expectedTerms) {
+            return new Scenario(docs, expectedTerms);
         }
     }
 
@@ -104,6 +107,12 @@ public class LexicalSpellingBasicCompletenessIT extends ESIntegTestCase {
         // The two basic cases: a scalar and an array of doubles, spelled otherwise than a double prints as.
         SCENARIOS.put("scalar_spelled", Scenario.of("{\"price\":1.30}", Map.of("price.raw", List.of("1.30"))));
         SCENARIOS.put("array_of_doubles_spelled", Scenario.of("{\"vals\":[1.20,1.34]}", Map.of("vals.raw", List.of("1.20", "1.34"))));
+        // An array that holds a number, an object and a string. No mapping indexes such an array, so it is the unmapped leaf of an
+        // object with dynamic: false: it has no terms, and the stored _source is where its spellings show.
+        SCENARIOS.put(
+            "array_of_number_object_and_string",
+            Scenario.of("{\"unindexed\":{\"mix\":[1.90,{\"a\":12.40},\"x\"]}}", Map.of("unindexed.mix", List.of()))
+        );
         // The example documents, each on its own.
         SCENARIOS.put(
             "example_doc_1",
@@ -124,11 +133,7 @@ public class LexicalSpellingBasicCompletenessIT extends ESIntegTestCase {
                     List.of("7.50"),
                     "items.w.raw",
                     List.of("0.5", "1.0e2")
-                ),
-                "mixed",
-                "nested",
-                "items.k",
-                "items.w.raw"
+                )
             )
         );
         SCENARIOS.put(
@@ -150,8 +155,7 @@ public class LexicalSpellingBasicCompletenessIT extends ESIntegTestCase {
                     List.of("2"),
                     "items.w.raw",
                     List.of()
-                ),
-                "nested"
+                )
             )
         );
         SCENARIOS.put(
@@ -173,9 +177,7 @@ public class LexicalSpellingBasicCompletenessIT extends ESIntegTestCase {
                     List.of("a", "0.1"),
                     "items.w.raw",
                     List.of("1.90")
-                ),
-                "nested",
-                "items.w.raw"
+                )
             )
         );
         SCENARIOS.put(
@@ -197,8 +199,7 @@ public class LexicalSpellingBasicCompletenessIT extends ESIntegTestCase {
                     List.of(),
                     "items.w.raw",
                     List.of()
-                ),
-                "mixed"
+                )
             )
         );
         SCENARIOS.put(
@@ -244,12 +245,7 @@ public class LexicalSpellingBasicCompletenessIT extends ESIntegTestCase {
                     List.of("7.50", "2", "a", "0.1", "4.0"),
                     "items.w.raw",
                     List.of("0.5", "1.0e2", "1.90")
-                ),
-                "qty.raw",
-                "mixed",
-                "nested",
-                "items.k",
-                "items.w.raw"
+                )
             )
         );
     }
@@ -288,14 +284,6 @@ public class LexicalSpellingBasicCompletenessIT extends ESIntegTestCase {
         Settings.Builder settings = indexSettings(1, 0);
         if (batch) {
             assumeTrue("batch indexing needs its feature flag", BatchIndexingEnabled.FEATURE_FLAG.isEnabled());
-            // TODO: a value in a mixed or nested array, in an object inside an array or in a column whose type varies across the
-            // documents of a bulk is stored inline, where it does not keep its spelling, so its keyword term and a rebuilt source
-            // show the canonical rendering. The batch needs an inline value that carries the double together with its spelling.
-            // Until then those fields are skipped here, see Scenario#inlineFields.
-            assumeFalse(
-                "batch indexing rebuilds an inline value without its spelling",
-                check == Check.SOURCE && scenario.inlineFields().isEmpty() == false
-            );
             settings.put("index.batch_indexing", true);
         }
         assertAcked(prepareCreate(INDEX).setSettings(settings).setMapping("""
@@ -306,6 +294,7 @@ public class LexicalSpellingBasicCompletenessIT extends ESIntegTestCase {
                 "vals": { "type": "double", "fields": { "raw": { "type": "keyword" } } },
                 "mixed": { "type": "keyword" },
                 "nested": { "type": "keyword" },
+                "unindexed": { "type": "object", "dynamic": false },
                 "items": {
                   "properties": {
                     "k": { "type": "keyword" },
@@ -346,9 +335,6 @@ public class LexicalSpellingBasicCompletenessIT extends ESIntegTestCase {
     /** Each keyword field should be indexed from the tokens the client sent, so those are the terms it should end up with. */
     private void assertKeywordTermsKeepTheSpelling() {
         for (Map.Entry<String, List<String>> field : scenario.expectedTerms().entrySet()) {
-            if (batch && scenario.inlineFields().contains(field.getKey())) {
-                continue; // see the TODO in indexTheScenario
-            }
             var terms = AggregationBuilders.terms("terms").field(field.getKey()).size(10);
             assertResponse(prepareSearch(INDEX).setSize(0).addAggregation(terms), response -> {
                 TreeSet<String> actualTerms = new TreeSet<>();

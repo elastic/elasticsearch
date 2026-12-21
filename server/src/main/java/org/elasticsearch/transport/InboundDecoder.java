@@ -35,7 +35,14 @@ public class InboundDecoder implements Releasable {
      * Emitted when a header exceeds {@code maxHeaderSize} but not {@code maxAuthorizedHeaderSize} and its first request header is the
      * leading request header. The decoder consumes nothing more until {@link #authorizeOversizedHeader()} is called.
      */
-    public record OversizedHeaderAuthorizationRequired(String credentials) {}
+    public record OversizedHeaderAuthorizationRequired(String credentials) {
+
+        @Override
+        public String toString() {
+            // the credentials must never be logged, so the generated toString, which prints every component, is not used
+            return "OversizedHeaderAuthorizationRequired{credentials='::es_redacted::'}";
+        }
+    }
 
     private enum OversizedHeaderState {
         NONE,

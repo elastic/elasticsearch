@@ -37,6 +37,7 @@ import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.hasItems;
 import static org.hamcrest.Matchers.instanceOf;
+import static org.hamcrest.Matchers.not;
 
 public class InboundDecoderTests extends ESTestCase {
 
@@ -532,6 +533,13 @@ public class InboundDecoderTests extends ESTestCase {
                 assertThat(e.getMessage(), containsString("exceeds limit of [2kb]"));
             }
         }
+    }
+
+    public void testOversizedHeaderAuthorizationRequiredDoesNotPrintCredentials() {
+        final String credentials = "ApiKey " + randomAlphaOfLength(40);
+        final String description = new InboundDecoder.OversizedHeaderAuthorizationRequired(credentials).toString();
+        assertThat(description, not(containsString(credentials)));
+        assertThat(description, containsString("::es_redacted::"));
     }
 
     private InboundDecoder oversizedHeaderDecoder(ByteSizeValue maxHeaderSize, ByteSizeValue maxAuthorizedHeaderSize) {

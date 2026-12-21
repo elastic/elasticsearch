@@ -460,6 +460,7 @@ public class SharedBlobCacheWarmingService {
     private volatile long maxUploadPrewarmSize;
     private volatile int warmByteRangePerFileConcurrency;
     private final SearchRecoveryTimeoutCalculationService searchRecoveryTimeoutCalculationService;
+    private final SearchRecoveryMetrics searchRecoveryMetrics;
 
     /// The waits of search shard recoveries on warming (see [SearchRecoveryWarmingWaitService#registerRecoveryWait]), including which
     /// shards are waiting.
@@ -539,9 +540,10 @@ public class SharedBlobCacheWarmingService {
             .registerLongCounter(BLOB_CACHE_WARMING_PAGE_ALIGNED_BYTES_TOTAL_METRIC, "Total bytes warmed in cache", "bytes");
         this.idLookupPrewarmReqsTotalMetric = telemetryProvider.getMeterRegistry()
             .registerLongCounter(BLOB_CACHE_WARMING_ID_LOOKUP_PREWARM_REQS_TOTAL_METRIC, "Total id lookup prewarm requests", "unit");
+        this.searchRecoveryMetrics = SearchRecoveryMetrics.register(telemetryProvider.getMeterRegistry());
         this.recoveryWaitService = new SearchRecoveryWarmingWaitService(
             threadPool,
-            telemetryProvider.getMeterRegistry(),
+            searchRecoveryMetrics,
             searchRecoveryTimeoutCalculationService
         );
         // this uses a "double" histogram with the "second" time unit (rather than a "long" histogram with a "millisecond" time unit),
@@ -979,7 +981,7 @@ public class SharedBlobCacheWarmingService {
                 NO_RECOVERY_WAIT_TO_CANCEL,
                 ActionListener.noop()
             );
-            recoveryWaitService.recordNoWait(metricAttributes);
+            searchRecoveryMetrics.recordNoWait(metricAttributes);
             shardOpenReadyListener.onResponse(null);
             fullWarmingListener.onResponse(null);
         }
@@ -1001,7 +1003,8 @@ public class SharedBlobCacheWarmingService {
         BooleanSupplier recoveryCancelled,
         ActionListener<Void> fullWarmingListener
     ) {
-        final var timedFullWarmingListener = recoveryWaitService.recordWarmDurationOnCompletion(
+        final var timedFullWarmingListener = timeSearchRecoveryWarming(
+            threadPool.relativeTimeInMillis(),
             warmDurationAttributes,
             fullWarmingListener
         );
@@ -1028,6 +1031,23 @@ public class SharedBlobCacheWarmingService {
                 refs.acquire()
             );
         }
+    }
+
+    /**
+     * Wraps {@code listener} (the one passed to {@link #warmSearchCacheAndTimeIt}) so that
+     * {@link SearchRecoveryMetrics#WARM_DURATION_METRIC} records how long warming took, irrespective of whether recovery itself resumed
+     * earlier due to a timeout. Recording waits for {@code attributes}, because the timeout may still win the recovery wait after warming
+     * completed.
+     */
+    private ActionListener<Void> timeSearchRecoveryWarming(
+        long startedMillis,
+        SubscribableListener<Map<String, Object>> attributes,
+        ActionListener<Void> listener
+    ) {
+        return ActionListener.runBefore(listener, () -> {
+            final double durationSeconds = (threadPool.relativeTimeInMillis() - startedMillis) / 1000.0;
+            attributes.andThenAccept(attributesMap -> searchRecoveryMetrics.recordWarmDuration(durationSeconds, attributesMap));
+        });
     }
 
     protected void warmCacheForShardOpen(

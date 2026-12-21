@@ -101,7 +101,7 @@ public class SearchRecoveryWarmingWaitServiceTests extends ESTestCase {
         final var cacheService = mock(StatelessSharedBlobCacheService.class);
         return new SearchRecoveryWarmingWaitService(
             threadPool,
-            meterRegistry,
+            SearchRecoveryMetrics.register(meterRegistry),
             new SearchRecoveryTimeoutCalculationService(
                 cacheService,
                 threadPool,
@@ -155,7 +155,7 @@ public class SearchRecoveryWarmingWaitServiceTests extends ESTestCase {
         final var cacheService = mock(StatelessSharedBlobCacheService.class);
         return new SearchRecoveryWarmingWaitService(
             threadPool,
-            meterRegistry,
+            SearchRecoveryMetrics.register(meterRegistry),
             new SearchRecoveryTimeoutCalculationService(
                 cacheService,
                 threadPool,
@@ -330,7 +330,7 @@ public class SearchRecoveryWarmingWaitServiceTests extends ESTestCase {
             assertThat("the timeout was not extended: no new timeout task was scheduled", threadPool.drainTask(), nullValue());
         }
         List<Measurement> measurements = meterRegistry.getRecorder()
-            .getMeasurements(InstrumentType.DOUBLE_HISTOGRAM, SearchRecoveryWarmingWaitService.DURATION_METRIC);
+            .getMeasurements(InstrumentType.DOUBLE_HISTOGRAM, SearchRecoveryMetrics.WAIT_DURATION_METRIC);
         assertThat(measurements, hasSize(1));
         assertSearchRecoveryAttributes(
             measurements.getFirst(),
@@ -371,7 +371,7 @@ public class SearchRecoveryWarmingWaitServiceTests extends ESTestCase {
             warmingListener.onResponse(null);
         }
         List<Measurement> measurements = meterRegistry.getRecorder()
-            .getMeasurements(InstrumentType.DOUBLE_HISTOGRAM, SearchRecoveryWarmingWaitService.DURATION_METRIC);
+            .getMeasurements(InstrumentType.DOUBLE_HISTOGRAM, SearchRecoveryMetrics.WAIT_DURATION_METRIC);
         assertThat(measurements, hasSize(1));
         assertSearchRecoveryAttributes(
             measurements.getFirst(),
@@ -405,7 +405,7 @@ public class SearchRecoveryWarmingWaitServiceTests extends ESTestCase {
             threadPool.scheduledCommand.get().run();
         }
         List<Measurement> measurements = meterRegistry.getRecorder()
-            .getMeasurements(InstrumentType.DOUBLE_HISTOGRAM, SearchRecoveryWarmingWaitService.DURATION_METRIC);
+            .getMeasurements(InstrumentType.DOUBLE_HISTOGRAM, SearchRecoveryMetrics.WAIT_DURATION_METRIC);
         assertThat(measurements, hasSize(1));
         assertSearchRecoveryAttributes(
             measurements.getFirst(),
@@ -478,7 +478,7 @@ public class SearchRecoveryWarmingWaitServiceTests extends ESTestCase {
             threadPool.scheduledCommand.get().run();
         }
         final List<Measurement> measurements = meterRegistry.getRecorder()
-            .getMeasurements(InstrumentType.DOUBLE_HISTOGRAM, SearchRecoveryWarmingWaitService.DURATION_METRIC);
+            .getMeasurements(InstrumentType.DOUBLE_HISTOGRAM, SearchRecoveryMetrics.WAIT_DURATION_METRIC);
         assertThat(measurements, hasSize(1));
         assertSearchRecoveryAttributes(
             measurements.getFirst(),
@@ -561,7 +561,7 @@ public class SearchRecoveryWarmingWaitServiceTests extends ESTestCase {
             threadPool.scheduledCommand.get().run();
         }
         final List<Measurement> measurements = meterRegistry.getRecorder()
-            .getMeasurements(InstrumentType.DOUBLE_HISTOGRAM, SearchRecoveryWarmingWaitService.DURATION_METRIC);
+            .getMeasurements(InstrumentType.DOUBLE_HISTOGRAM, SearchRecoveryMetrics.WAIT_DURATION_METRIC);
         assertThat(measurements, hasSize(1));
         assertSearchRecoveryAttributes(
             measurements.getFirst(),
@@ -672,7 +672,7 @@ public class SearchRecoveryWarmingWaitServiceTests extends ESTestCase {
             assertSame(failure, thrown);
         }
         List<Measurement> measurements = meterRegistry.getRecorder()
-            .getMeasurements(InstrumentType.DOUBLE_HISTOGRAM, SearchRecoveryWarmingWaitService.DURATION_METRIC);
+            .getMeasurements(InstrumentType.DOUBLE_HISTOGRAM, SearchRecoveryMetrics.WAIT_DURATION_METRIC);
         assertThat(measurements, hasSize(1));
         assertSearchRecoveryAttributes(
             measurements.getFirst(),
@@ -1208,7 +1208,7 @@ public class SearchRecoveryWarmingWaitServiceTests extends ESTestCase {
         final TimeoutContext expectedTimeoutContext
     ) {
         final var measurements = meterRegistry.getRecorder()
-            .getMeasurements(InstrumentType.DOUBLE_HISTOGRAM, SearchRecoveryWarmingWaitService.DURATION_METRIC);
+            .getMeasurements(InstrumentType.DOUBLE_HISTOGRAM, SearchRecoveryMetrics.WAIT_DURATION_METRIC);
         assertThat(measurements, hasSize(1));
         assertSearchRecoveryAttributes(measurements.getFirst(), expectedOutcome, expectedTimeoutContext, "<=100MiB");
     }
@@ -1304,7 +1304,7 @@ public class SearchRecoveryWarmingWaitServiceTests extends ESTestCase {
             );
         }
         final List<Measurement> measurements = meterRegistry.getRecorder()
-            .getMeasurements(InstrumentType.DOUBLE_HISTOGRAM, SearchRecoveryWarmingWaitService.DURATION_METRIC);
+            .getMeasurements(InstrumentType.DOUBLE_HISTOGRAM, SearchRecoveryMetrics.WAIT_DURATION_METRIC);
         assertThat(measurements, hasSize(1));
         assertThat(measurements.getFirst().getDouble(), equalTo(0.5D));
         assertSearchRecoveryAttributes(measurements.getFirst(), SearchRecoveryWaitOutcome.TIMEOUT, extension.timeoutContext(), "<=100MiB");
@@ -1366,7 +1366,7 @@ public class SearchRecoveryWarmingWaitServiceTests extends ESTestCase {
             safeGet(resume);
         }
         final List<Measurement> measurements = meterRegistry.getRecorder()
-            .getMeasurements(InstrumentType.DOUBLE_HISTOGRAM, SearchRecoveryWarmingWaitService.DURATION_METRIC);
+            .getMeasurements(InstrumentType.DOUBLE_HISTOGRAM, SearchRecoveryMetrics.WAIT_DURATION_METRIC);
         assertThat(measurements, hasSize(1));
         assertSearchRecoveryAttributes(
             measurements.getFirst(),

@@ -20,8 +20,6 @@ import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.index.shard.IndexShard;
 import org.elasticsearch.monitor.jvm.JvmInfo;
-import org.elasticsearch.telemetry.metric.DoubleHistogram;
-import org.elasticsearch.telemetry.metric.MeterRegistry;
 import org.elasticsearch.threadpool.Scheduler;
 import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.xpack.stateless.lucene.BlobStoreCacheDirectory;
@@ -42,15 +40,12 @@ public final class SearchRecoveryWarmingWaitService {
 
     private static final Logger logger = LogManager.getLogger(SearchRecoveryWarmingWaitService.class);
 
-    public static final String DURATION_METRIC = "es.blob_cache_warming.search_recovery.wait_for_resume_duration.histogram";
-    static final String WARM_DURATION_METRIC = "es.blob_cache_warming.search_recovery.warm_duration.histogram";
     static final String SEARCH_RECOVERY_LOG_FIELD_PREFIX = "elasticsearch.search_recovery.";
 
     private final long nodeStartRelativeMillis;
     private final ThreadPool threadPool;
     private final SearchRecoveryTimeoutCalculationService timeoutCalculationService;
-    private final DoubleHistogram warmDurationMetric;
-    private final DoubleHistogram waitDurationMetric;
+    private final SearchRecoveryMetrics metrics;
 
     /// Shards whose search recovery is currently blocked waiting for warming (see [#registerRecoveryWait]), with the way to end that wait,
     /// which closing the shard ([#onShardClosing]) or a request to cancel its recovery ([#onRecoveryCancellationRequested]) uses.
@@ -60,39 +55,27 @@ public final class SearchRecoveryWarmingWaitService {
 
     SearchRecoveryWarmingWaitService(
         ThreadPool threadPool,
-        MeterRegistry meterRegistry,
+        SearchRecoveryMetrics metrics,
         SearchRecoveryTimeoutCalculationService timeoutCalculationService
     ) {
         this.threadPool = threadPool;
+        this.metrics = metrics;
         this.timeoutCalculationService = timeoutCalculationService;
         // JvmInfo reports the JVM start as absolute time, while uptimes are measured on the relative clock, which has an arbitrary origin
         final long jvmAgeMillis = Math.max(0L, threadPool.absoluteTimeInMillis() - JvmInfo.jvmInfo().getStartTime());
         this.nodeStartRelativeMillis = threadPool.relativeTimeInMillis() - jvmAgeMillis;
-        // these use a "double" histogram with the "second" time unit (rather than a "long" histogram with a "millisecond" time unit),
-        // because the default bucket limits set by the APM agent for histograms are very low (max is 131072)
-        this.warmDurationMetric = meterRegistry.registerDoubleHistogram(
-            WARM_DURATION_METRIC,
-            "Time taken for blob cache warming to complete during search shard recovery, broken down by "
-                + SearchRecoveryMetricAttributes.METRIC_ATTRIBUTES_DESCRIPTION,
-            "s"
-        );
-        this.waitDurationMetric = meterRegistry.registerDoubleHistogram(
-            DURATION_METRIC,
-            "Time search shard recovery waited for blob cache warming before resuming, broken down by "
-                + SearchRecoveryMetricAttributes.METRIC_ATTRIBUTES_DESCRIPTION,
-            "s"
-        );
     }
 
     /// Registers the wait of `shard`'s search recovery on warming, arms its timeout, and returns the listener that warming completes.
     ///
     /// Completes `resumeRecoveryListener` when warming finishes, or when the timeout budget is exhausted (whichever comes first). This
-    /// may be before this returns if the shard is already closed or its recovery cancelled. Records [#DURATION_METRIC] with the
-    /// [SearchRecoveryWaitOutcome] that ended the wait: warming completing ([SearchRecoveryWaitOutcome#WARMING_COMPLETE]), the timeout
-    /// elapsing ([SearchRecoveryWaitOutcome#TIMEOUT_NOT_EXTENDED], or [SearchRecoveryWaitOutcome#TIMEOUT] if the wait was extended
-    /// first), or the shard being closed or its recovery cancelled. Whichever happens first wins. A warming failure that beats the
-    /// timeout also records the metric (attributed to [SearchRecoveryWaitOutcome#WARMING_COMPLETE]) and then fails
-    /// `resumeRecoveryListener`. In addition, `metricAttributesListener` is completed with the metric attributes of the wait.
+    /// may be before this returns if the shard is already closed or its recovery cancelled. Records
+    /// [SearchRecoveryMetrics#WAIT_DURATION_METRIC] with the [SearchRecoveryWaitOutcome] that ended the wait: warming completing
+    /// ([SearchRecoveryWaitOutcome#WARMING_COMPLETE]), the timeout elapsing ([SearchRecoveryWaitOutcome#TIMEOUT_NOT_EXTENDED], or
+    /// [SearchRecoveryWaitOutcome#TIMEOUT] if the wait was extended first), or the shard being closed or its recovery cancelled.
+    /// Whichever happens first wins. A warming failure that beats the timeout also records the metric (attributed to
+    /// [SearchRecoveryWaitOutcome#WARMING_COMPLETE]) and then fails `resumeRecoveryListener`. In addition, `metricAttributesListener` is
+    /// completed with the metric attributes of the wait.
     ///
     /// Runs `onRecoveryCancelled` when the wait ends because the recovery was cancelled. The recovery then fails right after the wait
     /// (see `TransportStatelessUnpromotableRelocationAction`), so the warming it waited on can stop early. It is not run after any other
@@ -199,7 +182,7 @@ public final class SearchRecoveryWarmingWaitService {
                 if (outcome == SearchRecoveryWaitOutcome.SHARD_CLOSED || outcome == SearchRecoveryWaitOutcome.RECOVERY_CANCELLED) {
                     logger.debug("Search shard recovery cache warming wait for {} ended early: [{}]", shard.shardId(), outcome);
                 }
-                recordSearchRecoveryWaitDuration(startedMillis, metricAttributes);
+                metrics.recordWaitDuration(startedMillis, threadPool.relativeTimeInMillis(), metricAttributes);
                 if (result.warmingFailure() == null) {
                     delegate.onResponse(null);
                 } else {
@@ -267,23 +250,6 @@ public final class SearchRecoveryWarmingWaitService {
             logger.debug("{} ending the wait on search recovery warming: [{}]", shard.shardId(), outcome);
             endWait.accept(outcome);
         }
-    }
-
-    /// Records [#waitDurationMetric] for a search recovery that did not wait for warming, so its wait lasted no time.
-    void recordNoWait(Map<String, Object> metricAttributes) {
-        waitDurationMetric.record(0.0, metricAttributes);
-    }
-
-    /// Wraps `listener` (the one passed to [SharedBlobCacheWarmingService#warmSearchCacheAndTimeIt]) so that
-    /// [#warmDurationMetric] records how long warming took, measured from this call (warming starts right after it),
-    /// irrespective of whether recovery itself resumed earlier due to a timeout. Recording waits for `attrs`, because the timeout
-    /// may still win the recovery wait after warming completed.
-    ActionListener<Void> recordWarmDurationOnCompletion(SubscribableListener<Map<String, Object>> attrs, ActionListener<Void> listener) {
-        final long startedMillis = threadPool.relativeTimeInMillis();
-        return ActionListener.runBefore(listener, () -> {
-            final double durationSeconds = (threadPool.relativeTimeInMillis() - startedMillis) / 1000.0;
-            attrs.andThenAccept(attributes -> warmDurationMetric.record(durationSeconds, attributes));
-        });
     }
 
     private class ReevaluatingTimeoutTask implements Runnable {
@@ -390,11 +356,6 @@ public final class SearchRecoveryWarmingWaitService {
         private void cancel() {
             scheduledTask.cancel();
         }
-    }
-
-    /// Records [#waitDurationMetric] for a wait that started at `startedMillis`.
-    private void recordSearchRecoveryWaitDuration(long startedMillis, SearchRecoveryMetricAttributes metricAttributes) {
-        waitDurationMetric.record((threadPool.relativeTimeInMillis() - startedMillis) / 1000.0, metricAttributes.toMap());
     }
 
     /// Whichever event ends the search recovery wait first (the timeout, warming completing or failing, or the shard closing) decides all

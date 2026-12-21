@@ -13,8 +13,8 @@ import org.elasticsearch.xpack.stateless.cache.SearchRecoveryTimeout.TimeoutCont
 import java.util.Map;
 
 /// The attributes that break down the histograms of a search shard recovery,
-/// [SearchRecoveryWarmingWaitService#DURATION_METRIC] and
-/// [SearchRecoveryWarmingWaitService#WARM_DURATION_METRIC], kept together so that both break down the same way.
+/// [SearchRecoveryMetrics#WAIT_DURATION_METRIC] and
+/// [SearchRecoveryMetrics#WARM_DURATION_METRIC], kept together so that both break down the same way.
 ///
 /// @param outcome why the recovery stopped waiting for warming, or [SearchRecoveryWaitOutcome#NO_WAIT] if it never waited
 /// @param timeoutContext what the recovery's wait timeout was based on

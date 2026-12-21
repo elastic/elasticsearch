@@ -3803,8 +3803,7 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
 
     /// The search recovery warm durations recorded so far, one per recovery whose warming has finished
     private static List<Measurement> searchRecoveryWarmDurations(RecordingMeterRegistry meterRegistry) {
-        return meterRegistry.getRecorder()
-            .getMeasurements(InstrumentType.DOUBLE_HISTOGRAM, SearchRecoveryWarmingWaitService.WARM_DURATION_METRIC);
+        return meterRegistry.getRecorder().getMeasurements(InstrumentType.DOUBLE_HISTOGRAM, SearchRecoveryMetrics.WARM_DURATION_METRIC);
     }
 
     public void testMergeWarmingRecordsDurationMetric() throws Exception {

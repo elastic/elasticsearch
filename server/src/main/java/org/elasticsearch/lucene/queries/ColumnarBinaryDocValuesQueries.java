@@ -23,12 +23,9 @@ import org.elasticsearch.columnar.ScanBudget;
 import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.lucene.search.AutomatonQueries;
-import org.elasticsearch.core.BytesChargeable;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.index.mapper.blockloader.docvalues.tracking.TrackingBinaryDocValues;
 import org.elasticsearch.lucene.search.FuzzyQueries;
-import org.elasticsearch.search.internal.ContextIndexSearcher;
-import org.elasticsearch.search.internal.ContextIndexSearcher.LeafCharger;
 
 import java.util.Collection;
 
@@ -48,15 +45,7 @@ final class ColumnarBinaryDocValuesQueries implements BinaryDocValuesQueries {
     static final ColumnarBinaryDocValuesQueries PAYLOAD = new ColumnarBinaryDocValuesQueries(false);
     static final ColumnarBinaryDocValuesQueries SINGLE_VALUED = new ColumnarBinaryDocValuesQueries(true);
 
-    /** The column library keeps no notion of a heap budget, so it is handed the search layer's. */
-    private static final ScanBudget BUDGET = searcher -> {
-        final LeafCharger charger = ContextIndexSearcher.getLeafCharger(searcher);
-        return (leaf, values) -> charger.charge(
-            leaf,
-            values instanceof BytesChargeable chargeable ? chargeable : TrackingBinaryDocValues.ESTIMATE,
-            TrackingBinaryDocValues.DECODE_BREAKER_LABEL
-        );
-    };
+    private static final ScanBudget BUDGET = TrackingBinaryDocValues.SCAN_BUDGET;
 
     private final boolean singleValued;
 

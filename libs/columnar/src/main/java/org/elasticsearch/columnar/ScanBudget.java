@@ -20,8 +20,7 @@ import org.apache.lucene.search.IndexSearcher;
  * <p>Not every shape scans, but the ones that cannot bisect do: a predicate or an automaton is
  * tested against every term, and a segment handed over as an overlay rather than as a column is
  * decoded a document at a time. Whether there is room for that is not a question this library can
- * answer, as it knows nothing of heap accounting, so the search layer supplies the answer and this
- * is the whole of the seam.
+ * answer, as it knows nothing of heap accounting, so the search layer provides the budget.
  *
  * <p>A query asks for its {@link LeafBudget} once, when it creates its weight and before any
  * segment is read. That lets an implementation set up whatever it needs in order to release a

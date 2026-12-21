@@ -40,15 +40,18 @@ public final class ColumnarNumericRangeQuery extends Query {
     private final String field;
     private final long lowerValue;
     private final long upperValue;
+    private final ScanBudget budget;
 
-    public ColumnarNumericRangeQuery(String field, long lowerValue, long upperValue) {
+    public ColumnarNumericRangeQuery(String field, long lowerValue, long upperValue, ScanBudget budget) {
         this.field = Objects.requireNonNull(field);
         this.lowerValue = lowerValue;
         this.upperValue = upperValue;
+        this.budget = Objects.requireNonNull(budget);
     }
 
     @Override
     public Weight createWeight(IndexSearcher searcher, ScoreMode scoreMode, float boost) {
+        final ScanBudget.LeafBudget leafBudget = budget.forSearcher(searcher);
         return new ConstantScoreWeight(this, boost) {
             @Override
             public ScorerSupplier scorerSupplier(LeafReaderContext context) throws IOException {
@@ -60,6 +63,9 @@ public final class ColumnarNumericRangeQuery extends Query {
                 if (values == null) {
                     return null;
                 }
+
+                // Checked once the column is open and before it is read: the first read allocates.
+                leafBudget.check(context, values);
 
                 // Fast path: a dense single-valued column serves the vectorized, skipper-aware iterator.
                 if (values instanceof NumericColumnSource column) {

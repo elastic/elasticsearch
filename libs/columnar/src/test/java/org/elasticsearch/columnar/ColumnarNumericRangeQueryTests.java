@@ -18,6 +18,8 @@ import org.apache.lucene.index.IndexWriter;
 import org.apache.lucene.index.IndexWriterConfig;
 import org.apache.lucene.search.IndexSearcher;
 import org.apache.lucene.search.Query;
+import org.apache.lucene.search.ScoreMode;
+import org.apache.lucene.search.Weight;
 import org.apache.lucene.store.Directory;
 import org.apache.lucene.tests.search.FixedBitSetCollector;
 import org.apache.lucene.util.BytesRef;
@@ -90,13 +92,43 @@ public class ColumnarNumericRangeQueryTests extends ESTestCase {
                             }
                         }
 
-                        final Query query = new ColumnarNumericRangeQuery(FIELD, lo, hi);
+                        final Query query = new ColumnarNumericRangeQuery(FIELD, lo, hi, ScanBudget.UNLIMITED);
                         final FixedBitSet actual = searcher.search(query, FixedBitSetCollector.createManager(reader.maxDoc()));
                         final String msg = "numDocs=" + numDocs + " [" + lo + "," + hi + "]";
                         assertEquals(msg, expected, actual);
                         assertEquals(msg + " count", expected.cardinality(), searcher.count(query));
                     }
                 }
+            }
+        }
+    }
+
+    public void testTheBudgetIsSpentWhenTheColumnIsRead() throws IOException {
+        final long[] values = new long[200];
+        for (int d = 0; d < values.length; d++) {
+            values[d] = d % 4;
+        }
+        final ScanBudget refuses = searcher -> (leaf, column) -> { throw new IllegalStateException("no room to read a column"); };
+        try (Directory dir = newDirectory()) {
+            indexColumnar(dir, values);
+            try (DirectoryReader reader = DirectoryReader.open(dir)) {
+                final IndexSearcher searcher = new IndexSearcher(reader);
+                final Query query = new ColumnarNumericRangeQuery(FIELD, 1, 2, refuses);
+                final Weight weight = searcher.createWeight(query, ScoreMode.COMPLETE_NO_SCORES, 1f);
+                expectThrows(IllegalStateException.class, () -> weight.scorerSupplier(reader.leaves().get(0)));
+                expectThrows(IllegalStateException.class, () -> searcher.search(query, 1));
+            }
+        }
+    }
+
+    public void testAnEmptyRangeSpendsNoBudget() throws IOException {
+        final long[] values = { 1, 2, 3 };
+        final ScanBudget refuses = searcher -> (leaf, column) -> { throw new IllegalStateException("no room to read a column"); };
+        try (Directory dir = newDirectory()) {
+            indexColumnar(dir, values);
+            try (DirectoryReader reader = DirectoryReader.open(dir)) {
+                final IndexSearcher searcher = new IndexSearcher(reader);
+                assertEquals(0, searcher.count(new ColumnarNumericRangeQuery(FIELD, 5, 1, refuses)));
             }
         }
     }

@@ -12,10 +12,13 @@ package org.elasticsearch.index.mapper.blockloader.docvalues.tracking;
 import org.apache.lucene.index.BinaryDocValues;
 import org.apache.lucene.index.LeafReaderContext;
 import org.apache.lucene.util.IOFunction;
+import org.elasticsearch.columnar.ScanBudget;
 import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.core.BytesChargeable;
 import org.elasticsearch.core.Releasable;
+import org.elasticsearch.search.internal.ContextIndexSearcher;
+import org.elasticsearch.search.internal.ContextIndexSearcher.LeafCharger;
 
 import java.io.IOException;
 
@@ -41,6 +44,19 @@ public record TrackingBinaryDocValues(CircuitBreaker breaker, BinaryDocValues do
      * reader decodes into.
      */
     public static final String DECODE_BREAKER_LABEL = "binary_doc_values_decode";
+
+    /**
+     * A ScanBudget for binary doc values, using a memory charge from the values themselves
+     * if it implements BytesChargeable, or an estimate of 3Kb otherwise.
+     */
+    public static final ScanBudget SCAN_BUDGET = searcher -> {
+        final LeafCharger charger = ContextIndexSearcher.getLeafCharger(searcher);
+        return (leaf, values) -> charger.charge(
+            leaf,
+            values instanceof BytesChargeable chargeable ? chargeable : ESTIMATE,
+            DECODE_BREAKER_LABEL
+        );
+    };
 
     public static TrackingBinaryDocValues get(CircuitBreaker breaker, LeafReaderContext context, String fieldName) throws IOException {
         return get(breaker, context, ctx -> ctx.reader().getBinaryDocValues(fieldName));

@@ -31,14 +31,17 @@ import org.apache.lucene.search.WildcardQuery;
 import org.apache.lucene.store.Directory;
 import org.apache.lucene.tests.util.TestUtil;
 import org.apache.lucene.util.BytesRef;
+import org.apache.lucene.util.BytesRefBuilder;
 import org.apache.lucene.util.automaton.ByteRunAutomaton;
 import org.apache.lucene.util.automaton.Operations;
 import org.elasticsearch.columnar.ColumNARDocValuesFormat;
 import org.elasticsearch.columnar.ColumnarFieldType;
+import org.elasticsearch.columnar.ColumnarNumericRangeQuery;
 import org.elasticsearch.columnar.ColumnarStringAutomatonQuery;
 import org.elasticsearch.columnar.ColumnarStringTermQuery;
 import org.elasticsearch.columnar.FormatVersion;
 import org.elasticsearch.columnar.ScanBudget;
+import org.elasticsearch.columnar.numeric.NumericBinaryPayload;
 import org.elasticsearch.columnar.numeric.NumericPipeline;
 import org.elasticsearch.columnar.string.StringBinaryPayload;
 import org.elasticsearch.columnar.string.StringColumnOptions;
@@ -221,35 +224,61 @@ public class ColumnarBinaryDocValuesQueriesTests extends ESTestCase {
                 final long expected = ((BytesChargeable) column).bytesToCharge();
                 assertThat("a scan of a column has something to reserve", expected, greaterThan(0L));
 
-                final AtomicLong reserved = new AtomicLong();
-                final AtomicLong held = new AtomicLong();
-                final CircuitBreaker breaker = new NoopCircuitBreaker("test") {
-                    @Override
-                    public void addEstimateBytesAndMaybeBreak(long bytes, String label) throws CircuitBreakingException {
-                        if (TrackingBinaryDocValues.DECODE_BREAKER_LABEL.equals(label)) {
-                            reserved.addAndGet(bytes);
-                        }
-                        held.addAndGet(bytes);
-                    }
-
-                    @Override
-                    public void addWithoutBreaking(long bytes) {
-                        held.addAndGet(bytes);
-                    }
-                };
-                final ContextIndexSearcher searcher = new ContextIndexSearcher(
-                    reader,
-                    IndexSearcher.getDefaultSimilarity(),
-                    IndexSearcher.getDefaultQueryCache(),
-                    IndexSearcher.getDefaultQueryCachingPolicy(),
-                    true
-                );
-                searcher.setCircuitBreaker(breaker);
+                final ReservationRecorder recorder = new ReservationRecorder();
+                final ContextIndexSearcher searcher = recorder.searcherOver(reader);
 
                 searcher.count(wildcard(FIELD, "alpha-1*9", singleValued));
 
-                assertEquals("the column's own estimate is reserved", expected, reserved.get());
-                assertEquals("and released once the leaf is done", 0L, held.get());
+                assertEquals("the column's own estimate is reserved", expected, recorder.reserved.get());
+                assertEquals("and released once the leaf is done", 0L, recorder.held.get());
+            }
+        }
+    }
+
+    /**
+     * A scan of a numeric column reserves the two blocks of longs it decodes, whatever the block
+     * size and whether a document holds one value or several, and gives them back when the leaf
+     * is done. A field no document has reserves nothing.
+     */
+    public void testNumericScanReservesTheColumnsOwnEstimateAndReleasesIt() throws IOException {
+        final int blockSize = 128 << between(0, 6);
+        final boolean multiValued = randomBoolean();
+        try (Directory dir = newDirectory()) {
+            final IndexWriterConfig config = new IndexWriterConfig().setCodec(numericCodec(blockSize))
+                .setMergePolicy(new LogDocMergePolicy());
+            try (IndexWriter writer = new IndexWriter(dir, config)) {
+                for (int d = 0; d < between(300, 1500); d++) {
+                    final long[] values = new long[multiValued ? between(1, 4) : 1];
+                    for (int i = 0; i < values.length; i++) {
+                        values[i] = between(0, 1000);
+                    }
+                    final Document doc = new Document();
+                    doc.add(
+                        new BinaryDocValuesField(
+                            FIELD,
+                            BytesRef.deepCopyOf(NumericBinaryPayload.encode(values, values.length, new BytesRefBuilder()))
+                        )
+                    );
+                    writer.addDocument(doc);
+                }
+                writer.forceMerge(1);
+            }
+            try (DirectoryReader reader = DirectoryReader.open(dir)) {
+                final BinaryDocValues column = reader.leaves().get(0).reader().getBinaryDocValues(FIELD);
+                assertThat(column, instanceOf(BytesChargeable.class));
+                final long expected = 2L * blockSize * Long.BYTES;
+                assertEquals("the column reports two blocks of longs", expected, ((BytesChargeable) column).bytesToCharge());
+
+                final ReservationRecorder recorder = new ReservationRecorder();
+                final ContextIndexSearcher searcher = recorder.searcherOver(reader);
+
+                searcher.count(new ColumnarNumericRangeQuery(FIELD, 100, 600, TrackingBinaryDocValues.SCAN_BUDGET));
+                assertEquals("the column's own estimate is reserved", expected, recorder.reserved.get());
+                assertEquals("and released once the leaf is done", 0L, recorder.held.get());
+
+                recorder.reserved.set(0);
+                searcher.count(new ColumnarNumericRangeQuery("absent", 100, 600, TrackingBinaryDocValues.SCAN_BUDGET));
+                assertEquals("a field no document has reserves nothing", 0L, recorder.reserved.get());
             }
         }
     }
@@ -368,6 +397,21 @@ public class ColumnarBinaryDocValuesQueriesTests extends ESTestCase {
             StringColumnOptionsSelector.always(StringColumnOptions.DEFAULT.withSingleValued(singleValued)),
             FormatVersion.CURRENT
         );
+        return codecOver(columnar);
+    }
+
+    /**
+     * Every doc-values field through the columnar format as a numeric column, in blocks of
+     * {@code blockSize}.
+     */
+    private static Codec numericCodec(int blockSize) {
+        return codecOver(
+            new ColumNARDocValuesFormat((fieldName, type) -> NumericPipeline::defaultPipeline, field -> ColumnarFieldType.LONG, blockSize)
+        );
+    }
+
+    private static Codec codecOver(DocValuesFormat columnar) {
+        final Codec base = TestUtil.getDefaultCodec();
         return new FilterCodec(base.getName(), base) {
             private final DocValuesFormat perField = new PerFieldDocValuesFormat() {
                 @Override
@@ -381,5 +425,37 @@ public class ColumnarBinaryDocValuesQueriesTests extends ESTestCase {
                 return perField;
             }
         };
+    }
+
+    /** A search breaker that records what the columnar scans reserve and what it still holds. */
+    private static final class ReservationRecorder {
+        final AtomicLong reserved = new AtomicLong();
+        final AtomicLong held = new AtomicLong();
+        private final CircuitBreaker breaker = new NoopCircuitBreaker("test") {
+            @Override
+            public void addEstimateBytesAndMaybeBreak(long bytes, String label) throws CircuitBreakingException {
+                if (TrackingBinaryDocValues.DECODE_BREAKER_LABEL.equals(label)) {
+                    reserved.addAndGet(bytes);
+                }
+                held.addAndGet(bytes);
+            }
+
+            @Override
+            public void addWithoutBreaking(long bytes) {
+                held.addAndGet(bytes);
+            }
+        };
+
+        ContextIndexSearcher searcherOver(DirectoryReader reader) throws IOException {
+            final ContextIndexSearcher searcher = new ContextIndexSearcher(
+                reader,
+                IndexSearcher.getDefaultSimilarity(),
+                IndexSearcher.getDefaultQueryCache(),
+                IndexSearcher.getDefaultQueryCachingPolicy(),
+                true
+            );
+            searcher.setCircuitBreaker(breaker);
+            return searcher;
+        }
     }
 }

@@ -35,6 +35,7 @@ import org.apache.lucene.util.IOUtils;
 import org.elasticsearch.columnar.ColumNARDocValuesFormat;
 import org.elasticsearch.columnar.ColumnarFieldType;
 import org.elasticsearch.columnar.ColumnarNumericRangeQuery;
+import org.elasticsearch.columnar.ScanBudget;
 import org.elasticsearch.columnar.numeric.ColumnarNumericBinaryDocValues;
 import org.elasticsearch.columnar.numeric.NumericBinaryPayload;
 import org.elasticsearch.columnar.numeric.NumericColumnValues;
@@ -116,7 +117,7 @@ public enum NumericFormat {
     Query rangeQuery(String field, long lower, long upper) {
         return switch (this) {
             case LUCENE, ES819, ES95 -> SortedNumericDocValuesField.newSlowRangeQuery(field, lower, upper);
-            case COLUMNAR -> new ColumnarNumericRangeQuery(field, lower, upper);
+            case COLUMNAR -> new ColumnarNumericRangeQuery(field, lower, upper, ScanBudget.UNLIMITED);
         };
     }
 

@@ -20,6 +20,7 @@ import org.elasticsearch.index.fielddata.IndexFieldData;
 import org.elasticsearch.index.fielddata.plain.ColumnarLongIndexFieldData;
 import org.elasticsearch.index.mapper.NumberFieldMapper.NumberType;
 import org.elasticsearch.index.mapper.blockloader.docvalues.ColumnarLongsBlockLoader;
+import org.elasticsearch.index.mapper.blockloader.docvalues.tracking.TrackingBinaryDocValues;
 import org.elasticsearch.script.field.LongDocValuesField;
 import org.elasticsearch.search.aggregations.support.ValuesSourceType;
 
@@ -40,7 +41,7 @@ enum ColumnarNumbers {
                 return Queries.newMatchNoDocsQuery("Value [" + value + "] is out of range");
             }
             long v = NumberType.LONG.parse(value, true).longValue();
-            Query dvQuery = new ColumnarNumericRangeQuery(field, v, v);
+            Query dvQuery = new ColumnarNumericRangeQuery(field, v, v, TrackingBinaryDocValues.SCAN_BUDGET);
             return indexType.hasPoints() ? new IndexOrDocValuesQuery(LongPoint.newExactQuery(field, v), dvQuery) : dvQuery;
         }
 
@@ -54,7 +55,7 @@ enum ColumnarNumbers {
             IndexType indexType
         ) {
             return NumberType.longRangeQuery(lowerTerm, upperTerm, includeLower, includeUpper, (l, u) -> {
-                Query dvQuery = new ColumnarNumericRangeQuery(field, l, u);
+                Query dvQuery = new ColumnarNumericRangeQuery(field, l, u, TrackingBinaryDocValues.SCAN_BUDGET);
                 if (indexType.hasTerms()) {
                     Query termsQuery = new TermRangeQuery(
                         field,

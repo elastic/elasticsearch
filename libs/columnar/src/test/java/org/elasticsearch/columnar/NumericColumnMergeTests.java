@@ -180,7 +180,11 @@ public class NumericColumnMergeTests extends ESTestCase {
                         }
                     }
                     final IndexSearcher searcher = new IndexSearcher(reader);
-                    assertEquals("range query after merge", matches, searcher.count(new ColumnarNumericRangeQuery(FIELD, lo, hi)));
+                    assertEquals(
+                        "range query after merge",
+                        matches,
+                        searcher.count(new ColumnarNumericRangeQuery(FIELD, lo, hi, ScanBudget.UNLIMITED))
+                    );
                 }
             }
         }

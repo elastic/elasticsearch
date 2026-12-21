@@ -425,7 +425,10 @@ public class EsPhysicalOperationProviders extends AbstractPhysicalOperationProvi
                 plannerSettings.blockLoaderSizeOrdinals(),
                 plannerSettings.blockLoaderSizeScript()
             );
-            return ValuesSourceReaderOperator.load(blockLoader);
+            return ValuesSourceReaderOperator.load(
+                blockLoader,
+                loadIdentity(shardContext, fieldName, blockLoader, isUnsupported, fieldExtractPreference, functionConfig)
+            );
         }
         Expression conversion = conversionFor(unionTypes, shardContext, fieldName);
         if (conversion == null) {
@@ -464,6 +467,43 @@ public class EsPhysicalOperationProviders extends AbstractPhysicalOperationProvi
             plannerSettings.blockLoaderSizeScript()
         );
         return ValuesSourceReaderOperator.loadAndConvert(blockLoader, new TypeConverter((EsqlScalarFunction) conversion));
+    }
+
+    /**
+     * What a field loads, for the shard it is loaded from. Two requested names have an equal identity when they load the same
+     * stored column the same way. That is the case for a passthrough root twin (like {@code host.name}) and the field it points
+     * at (like {@code resource.attributes.host.name}): both names resolve to the same target field type.
+     * <p>
+     * The identity uses the name of the resolved type, not the requested name. A name can be a twin in one index and a separate
+     * concrete field in another, so only the shard's own resolution tells the two apart.
+     */
+    private record LoadIdentity(
+        String targetFieldName,
+        MappedFieldType.FieldExtractPreference fieldExtractPreference,
+        @Nullable BlockLoaderFunctionConfig functionConfig
+    ) {}
+
+    /**
+     * The {@link LoadIdentity} of a plain load, or {@code null} when the load must never be shared: when there is no loader
+     * to share, when the field is read from {@code _source}, or when the loader does not come from a mapped field type.
+     */
+    @Nullable
+    private static Object loadIdentity(
+        DefaultShardContext shardContext,
+        String fieldName,
+        BlockLoader blockLoader,
+        boolean isUnsupported,
+        MappedFieldType.FieldExtractPreference fieldExtractPreference,
+        @Nullable BlockLoaderFunctionConfig functionConfig
+    ) {
+        if (isUnsupported || blockLoader == ConstantNull.INSTANCE || shardContext.readsFromSource(fieldName)) {
+            return null;
+        }
+        MappedFieldType fieldType = shardContext.fieldType(fieldName);
+        if (fieldType == null) {
+            return null;
+        }
+        return new LoadIdentity(fieldType.name(), fieldExtractPreference, functionConfig);
     }
 
     private ValuesSourceReaderOperator.LoaderAndConverter resolveTemporalitySource(

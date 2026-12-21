@@ -924,6 +924,104 @@ public class EsPhysicalOperationProvidersTests extends MapperServiceTestCase {
         return new FieldAttribute(Source.EMPTY, null, null, name, new PotentiallyUnmappedKeywordEsField(name));
     }
 
+    /**
+     * A passthrough root twin and the field it points at resolve to the same field type, so they have an equal load identity
+     * and the values reader can read the column once. A name with a different target does not.
+     */
+    public void testPassthroughTwinSharesLoadIdentity() throws IOException {
+        var provider = passthroughProvider();
+        Object target = loadIdentity(provider, "attributes.host_name");
+        assertNotNull(target);
+        assertThat(loadIdentity(provider, "host_name"), equalTo(target));
+        assertThat(loadIdentity(provider, "other"), not(equalTo(target)));
+    }
+
+    /**
+     * A concrete root field wins over a passthrough twin of the same name, so on this shard the two names are different
+     * columns and must not share.
+     */
+    public void testConcreteRootFieldDoesNotShareWithPassthroughField() throws IOException {
+        var provider = passthroughProvider();
+        assertNotNull(loadIdentity(provider, "dup"));
+        assertThat(loadIdentity(provider, "dup"), not(equalTo(loadIdentity(provider, "attributes.dup"))));
+    }
+
+    /**
+     * The identity depends on how the field is extracted, so the same field loaded two ways does not share.
+     */
+    public void testLoadIdentityDependsOnExtractPreference() throws IOException {
+        var provider = passthroughProvider();
+        assertThat(
+            loadIdentity(provider, "host_name", MappedFieldType.FieldExtractPreference.NONE),
+            not(equalTo(loadIdentity(provider, "attributes.host_name", MappedFieldType.FieldExtractPreference.DOC_VALUES)))
+        );
+    }
+
+    /**
+     * Names that resolve to nothing on the shard load constant nulls, which are never shared.
+     */
+    public void testMissingFieldHasNoLoadIdentity() throws IOException {
+        assertNull(loadIdentity(passthroughProvider(), "missing"));
+    }
+
+    private EsPhysicalOperationProviders passthroughProvider() throws IOException {
+        SearchExecutionContext searchExecutionContext = createSearchExecutionContext(createMapperService(mapping(b -> {
+            b.startObject("attributes").field("type", "passthrough").field("priority", 1).startObject("properties");
+            b.startObject("host_name").field("type", "keyword").endObject();
+            b.startObject("dup").field("type", "keyword").endObject();
+            b.endObject().endObject();
+            b.startObject("dup").field("type", "keyword").endObject();
+            b.startObject("other").field("type", "keyword").endObject();
+        })), null);
+        var shardContext = new EsPhysicalOperationProviders.DefaultShardContext(
+            0,
+            new NoOpReleasable(),
+            searchExecutionContext,
+            AliasFilter.EMPTY
+        );
+        return new EsPhysicalOperationProviders(
+            FoldContext.small(),
+            TEST_CFG,
+            new IndexedByShardIdFromSingleton<>(shardContext),
+            null,
+            PlannerSettings.DEFAULTS,
+            () -> 0L,
+            QueryWarnings.EMIT
+        );
+    }
+
+    private Object loadIdentity(EsPhysicalOperationProviders provider, String name) {
+        return loadIdentity(provider, name, MappedFieldType.FieldExtractPreference.NONE);
+    }
+
+    private Object loadIdentity(
+        EsPhysicalOperationProviders provider,
+        String name,
+        MappedFieldType.FieldExtractPreference extractPreference
+    ) {
+        EsQueryExec queryExec = new EsQueryExec(
+            Source.EMPTY,
+            "test",
+            IndexMode.STANDARD,
+            List.of(),
+            null,
+            null,
+            10,
+            List.of(new EsQueryExec.QueryBuilderAndTags(null, List.of()))
+        );
+        FieldAttribute attribute = new FieldAttribute(
+            Source.EMPTY,
+            null,
+            null,
+            name,
+            new EsField(name, DataType.KEYWORD, Map.of(), true, EsField.TimeSeriesFieldType.NONE)
+        );
+        FieldExtractExec fieldExtractExec = new FieldExtractExec(Source.EMPTY, queryExec, List.of(attribute), extractPreference);
+        var fieldInfo = provider.extractFields(fieldExtractExec).getFirst();
+        DriverContext driverContext = new DriverContext(BigArrays.NON_RECYCLING_INSTANCE, TestBlockFactory.getNonBreakingInstance(), null);
+        return fieldInfo.buildLoader().build(driverContext, 0).identity();
+    }
+
     public void testTemporalityForMissingSetting() throws IOException {
         SearchExecutionContext searchExecutionContext = createSearchExecutionContext(
             createMapperService(mapping(b -> b.startObject("metric_temporality").field("type", "keyword").endObject())),

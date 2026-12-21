@@ -357,6 +357,26 @@ public class FooterByteCacheTests extends ESTestCase {
         expectThrows(NullPointerException.class, () -> new FooterByteCache.Key(AbstractTestStorageObject.NOOP, "file.parquet", 1000, null));
     }
 
+    public void testWeightBytesAndMaxWeightBytes() {
+        assertEquals(1024L * 1024L, cache.maxWeightBytes());
+        assertEquals(0L, cache.weightBytes());
+
+        FooterByteCache.Key k1 = new FooterByteCache.Key(AbstractTestStorageObject.NOOP, "a.parquet", 1000, "v1");
+        FooterByteCache.Key k2 = new FooterByteCache.Key(AbstractTestStorageObject.NOOP, "b.parquet", 2000, "v1");
+        cache.put(k1, randomByteArrayOfLength(128));
+        cache.put(k2, randomByteArrayOfLength(256));
+        assertEquals(384L, cache.weightBytes());
+
+        cache.invalidateAll();
+        assertEquals(0L, cache.weightBytes());
+
+        FooterByteCache zeroBudget = new FooterByteCache(0L, 1L, TTL);
+        assertEquals(0L, zeroBudget.maxWeightBytes());
+        assertEquals(0L, zeroBudget.weightBytes());
+        zeroBudget.put(k1, randomByteArrayOfLength(1));
+        assertEquals(0L, zeroBudget.weightBytes());
+    }
+
     /** A storage object at {@code path} with the given version. Only what key building reads is implemented. */
     private static StorageObject versionedObject(String path, long length, String version) {
         return new AbstractTestStorageObject() {

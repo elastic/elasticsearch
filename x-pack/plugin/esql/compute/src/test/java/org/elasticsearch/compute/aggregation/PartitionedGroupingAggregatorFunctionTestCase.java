@@ -25,6 +25,7 @@ import org.elasticsearch.compute.data.LongBlock;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.operator.Driver;
 import org.elasticsearch.compute.operator.DriverContext;
+import org.elasticsearch.compute.operator.HashAggregationKeyStats;
 import org.elasticsearch.compute.operator.HashAggregationOperator;
 import org.elasticsearch.compute.operator.ParallelHashAggregationOperator;
 import org.elasticsearch.compute.operator.TimeSeriesAggregationOperator;
@@ -171,7 +172,8 @@ public abstract class PartitionedGroupingAggregatorFunctionTestCase extends Grou
                 null,
                 driverContext,
                 parallelConfig,
-                randomBoolean()
+                randomBoolean(),
+                new HashAggregationKeyStats().newTracker()
             );
             try (
                 var source = new CannedSourceOperator(CannedSourceOperator.deepCopyOf(driverContext.blockFactory(), inputPages).iterator());

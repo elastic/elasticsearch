@@ -1104,7 +1104,7 @@ public class StoredStreamPageProducerIT extends AbstractEsqlIntegTestCase {
     private void deleteStream(String label) {
         Client store = EsqlStreamResultsIndexDescriptor.createSystemIndexClient(client(), ProjectId.DEFAULT);
         PlainActionFuture<Boolean> deleted = new PlainActionFuture<>();
-        new SystemIndexStreamDeleter(store).delete(StreamQueryTestUtils.readStreamMetadata(client(), id(label)), false, deleted);
+        new SystemIndexStreamDeleter(store).delete(id(label), false, deleted);
         assertTrue("the stream was deleted", safeGet(deleted));
         // awaitStored() expects the metadata of every stream it knows
         writers.removeIf(writer -> writer.id.equals(id(label)));

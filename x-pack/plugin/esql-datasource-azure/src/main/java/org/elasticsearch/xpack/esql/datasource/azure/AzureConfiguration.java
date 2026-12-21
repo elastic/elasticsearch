@@ -82,6 +82,11 @@ public class AzureConfiguration extends FileDataSourceConfiguration {
         return secretFieldNamesFrom(FIELDS);
     }
 
+    /** Names of every storage configuration setting consumed by {@link #fromQueryConfig(Map)}. */
+    public static Set<String> queryFieldNames() {
+        return FIELDS.keySet();
+    }
+
     /** For callers building from a plain map, such as {@code fromFields}: returns {@code null} for null or empty input. */
     public static AzureConfiguration fromMap(Map<String, Object> raw) {
         return raw == null || raw.isEmpty() ? null : new AzureConfiguration(raw);

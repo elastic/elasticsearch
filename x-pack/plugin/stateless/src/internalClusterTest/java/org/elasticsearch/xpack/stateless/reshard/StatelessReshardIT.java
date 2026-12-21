@@ -150,6 +150,7 @@ import org.elasticsearch.xpack.stateless.cache.SearchCommitPrefetcher;
 import org.elasticsearch.xpack.stateless.cache.SearchCommitPrefetcherDynamicSettings;
 import org.elasticsearch.xpack.stateless.cache.SearchRecoveryTimeoutCalculationService;
 import org.elasticsearch.xpack.stateless.cache.SearchRecoveryWaitOutcome;
+import org.elasticsearch.xpack.stateless.cache.SearchRecoveryWarmingWaitService;
 import org.elasticsearch.xpack.stateless.cache.SharedBlobCacheWarmingService;
 import org.elasticsearch.xpack.stateless.commits.BccBlob;
 import org.elasticsearch.xpack.stateless.commits.StatelessCommitService;
@@ -6412,12 +6413,12 @@ public class StatelessReshardIT extends AbstractStatelessPluginIntegTestCase {
         // The WARMING_COMPLETE outcome is only recorded when recovery blocks until warming finishes. Without the fix, the reshard target
         // search shard uses skip() (fire-and-forget), which records NO_WAIT instead.
         boolean hasWarmingComplete = telemetry.getDoubleHistogramMeasurement(
-            SharedBlobCacheWarmingService.SEARCH_RECOVERY_WAIT_DURATION_METRIC
+            SearchRecoveryWarmingWaitService.SEARCH_RECOVERY_WAIT_DURATION_METRIC
         )
             .stream()
             .anyMatch(
                 m -> SearchRecoveryWaitOutcome.WARMING_COMPLETE.name()
-                    .equals(m.attributes().get(SharedBlobCacheWarmingService.SEARCH_RECOVERY_WAIT_OUTCOME_ATTRIBUTE_KEY))
+                    .equals(m.attributes().get(SearchRecoveryWaitOutcome.SEARCH_RECOVERY_WAIT_OUTCOME_ATTRIBUTE_KEY))
             );
         assertThat("reshard target search shard recovery should have blocked until warming completed", hasWarmingComplete, is(true));
 

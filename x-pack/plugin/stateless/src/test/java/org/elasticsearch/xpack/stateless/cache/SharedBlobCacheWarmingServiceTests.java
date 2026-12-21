@@ -1828,7 +1828,7 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
                 assertThat(
                     warmDuration.attributes(),
                     hasEntry(
-                        SharedBlobCacheWarmingService.SEARCH_RECOVERY_WAIT_OUTCOME_ATTRIBUTE_KEY,
+                        SearchRecoveryWaitOutcome.SEARCH_RECOVERY_WAIT_OUTCOME_ATTRIBUTE_KEY,
                         SearchRecoveryWaitOutcome.RECOVERY_CANCELLED.name()
                     )
                 );

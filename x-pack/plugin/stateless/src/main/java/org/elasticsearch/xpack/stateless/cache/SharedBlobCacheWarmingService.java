@@ -49,6 +49,7 @@ import org.elasticsearch.telemetry.TelemetryProvider;
 import org.elasticsearch.telemetry.metric.DoubleHistogram;
 import org.elasticsearch.telemetry.metric.LongCounter;
 import org.elasticsearch.telemetry.metric.LongUpDownCounter;
+import org.elasticsearch.telemetry.metric.MeterRegistry;
 import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.xpack.stateless.StatelessThreadPools;
 import org.elasticsearch.xpack.stateless.cache.reader.CacheBlobReader;
@@ -154,9 +155,6 @@ public class SharedBlobCacheWarmingService {
     public static final String BLOB_CACHE_WARMING_PAGE_ALIGNED_BYTES_TOTAL_METRIC = "es.blob_cache_warming.page_aligned_bytes.total";
     public static final String BLOB_CACHE_WARMING_ID_LOOKUP_PREWARM_REQS_TOTAL_METRIC =
         "es.blob_cache_warming.id_lookup_prewarm_reqs.total";
-    public static final String SEARCH_RECOVERY_WAIT_DURATION_METRIC =
-        "es.blob_cache_warming.search_recovery.wait_for_resume_duration.histogram";
-    public static final String SEARCH_RECOVERY_WAIT_OUTCOME_ATTRIBUTE_KEY = "es_search_recovery_wait_outcome";
     public static final String BLOB_CACHE_WARMING_DURATION_METRIC = "es.blob_cache_warming.duration.histogram";
     public static final String BLOB_CACHE_WARMING_RATIO_METRIC = "es.blob_cache_warming.ratio.histogram";
     public static final String BLOB_CACHE_WARMING_REQUESTED_BYTES_TOTAL_METRIC = "es.blob_cache_warming.requested_bytes.total";
@@ -490,11 +488,12 @@ public class SharedBlobCacheWarmingService {
         // the PREWARM_THREAD_POOL does the actual work but we want to limit the number of prewarming tasks in flight at once so that each
         // one completes sooner, so we use a ThrottledTaskRunner. The throttle limit is a little more than the threadpool size just to avoid
         // having the PREWARM_THREAD_POOL stall while the next task is being queued up
+        final MeterRegistry meterRegistry = telemetryProvider.getMeterRegistry();
         this.warmingTaskRunner = new PrioritizedThrottledAsyncTaskRunner<>(
             "prewarming_cache",
             1 + threadPool.info(StatelessThreadPools.PREWARM_THREAD_POOL).getMax(),
             threadPool.generic(), // TODO should be DIRECT, forks to the fetch pool pretty much straight away, but see ES-8448
-            telemetryProvider.getMeterRegistry(),
+            meterRegistry,
             threadPool::relativeTimeInNanos
         );
         this.warmingTaskNumber = new AtomicLong(0);
@@ -534,60 +533,56 @@ public class SharedBlobCacheWarmingService {
             "warm_byte_range_ordered",
             warmByteRangeThrottleLimit,
             fetchExecutor,
-            telemetryProvider.getMeterRegistry(),
+            meterRegistry,
             threadPool::relativeTimeInNanos
         );
-        this.cacheWarmingPageAlignedBytesTotalMetric = telemetryProvider.getMeterRegistry()
-            .registerLongCounter(BLOB_CACHE_WARMING_PAGE_ALIGNED_BYTES_TOTAL_METRIC, "Total bytes warmed in cache", "bytes");
-        this.idLookupPrewarmReqsTotalMetric = telemetryProvider.getMeterRegistry()
-            .registerLongCounter(BLOB_CACHE_WARMING_ID_LOOKUP_PREWARM_REQS_TOTAL_METRIC, "Total id lookup prewarm requests", "unit");
-        this.recoveryWaitService = new SearchRecoveryWarmingWaitService(
-            threadPool,
-            telemetryProvider.getMeterRegistry(),
-            searchRecoveryTimeoutCalculationService
+        this.cacheWarmingPageAlignedBytesTotalMetric = meterRegistry.registerLongCounter(
+            BLOB_CACHE_WARMING_PAGE_ALIGNED_BYTES_TOTAL_METRIC,
+            "Total bytes warmed in cache",
+            "bytes"
         );
+        this.idLookupPrewarmReqsTotalMetric = meterRegistry.registerLongCounter(
+            BLOB_CACHE_WARMING_ID_LOOKUP_PREWARM_REQS_TOTAL_METRIC,
+            "Total id lookup prewarm requests",
+            "unit"
+        );
+        this.recoveryWaitService = new SearchRecoveryWarmingWaitService(threadPool, meterRegistry, searchRecoveryTimeoutCalculationService);
         // this uses a "double" histogram with the "second" time unit (rather than a "long" histogram with a "millisecond" time unit),
         // because the default bucket limits set by the APM agent for histograms are very low (max is 131072)
-        this.warmingDurationMetric = telemetryProvider.getMeterRegistry()
-            .registerDoubleHistogram(
-                BLOB_CACHE_WARMING_DURATION_METRIC,
-                "Time taken for a blob cache warming operation to complete, broken down by [" + WARMING_TYPE_ATTRIBUTE_KEY + "]",
-                "s"
-            );
-        this.warmingRatioMetric = telemetryProvider.getMeterRegistry()
-            .registerDoubleHistogram(
-                BLOB_CACHE_WARMING_RATIO_METRIC,
-                "The warming ratio (between 0.0 and 1.0) of bcc blobs, broken down by the [" + BCC_SIZE_ATTRIBUTE_KEY + "] size bucket",
-                "1",
-                List.of(0.0, 0.05, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 0.95, 1.0)
-            );
-        this.enqueuedBccBlobsMetric = telemetryProvider.getMeterRegistry()
-            .registerLongUpDownCounter(
-                BLOB_CACHE_WARMING_BCC_BLOBS_ENQUEUED_CURRENT_METRIC,
-                "Number of BCC blobs currently enqueued for warming, waiting to be picked up by the warming executor",
-                "count"
-            );
-        this.runningBccBlobsMetric = telemetryProvider.getMeterRegistry()
-            .registerLongUpDownCounter(
-                BLOB_CACHE_WARMING_BCC_BLOBS_RUNNING_CURRENT_METRIC,
-                "Number of BCC blobs currently warming (picked up by the executor but not yet warmed to the desired ratio), "
-                    + "including the ones whose regions are waiting to be fetched",
-                "count"
-            );
-        this.doneBccBlobsMetric = telemetryProvider.getMeterRegistry()
-            .registerLongCounter(
-                BLOB_CACHE_WARMING_BCC_BLOBS_DONE_TOTAL_METRIC,
-                "Total number of BCC blobs warmed (includes cancelled tasks)",
-                "count"
-            );
-        this.warmingRequestedBytesTotalMetric = telemetryProvider.getMeterRegistry()
-            .registerLongCounter(
-                BLOB_CACHE_WARMING_REQUESTED_BYTES_TOTAL_METRIC,
-                "Total byte range length requested for offline blob cache warming, broken down by the ["
-                    + BCC_SIZE_ATTRIBUTE_KEY
-                    + "] size bucket",
-                "bytes"
-            );
+        this.warmingDurationMetric = meterRegistry.registerDoubleHistogram(
+            BLOB_CACHE_WARMING_DURATION_METRIC,
+            "Time taken for a blob cache warming operation to complete, broken down by [" + WARMING_TYPE_ATTRIBUTE_KEY + "]",
+            "s"
+        );
+        this.warmingRatioMetric = meterRegistry.registerDoubleHistogram(
+            BLOB_CACHE_WARMING_RATIO_METRIC,
+            "The warming ratio (between 0.0 and 1.0) of bcc blobs, broken down by the [" + BCC_SIZE_ATTRIBUTE_KEY + "] size bucket",
+            "1",
+            List.of(0.0, 0.05, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 0.95, 1.0)
+        );
+        this.enqueuedBccBlobsMetric = meterRegistry.registerLongUpDownCounter(
+            BLOB_CACHE_WARMING_BCC_BLOBS_ENQUEUED_CURRENT_METRIC,
+            "Number of BCC blobs currently enqueued for warming, waiting to be picked up by the warming executor",
+            "count"
+        );
+        this.runningBccBlobsMetric = meterRegistry.registerLongUpDownCounter(
+            BLOB_CACHE_WARMING_BCC_BLOBS_RUNNING_CURRENT_METRIC,
+            "Number of BCC blobs currently warming (picked up by the executor but not yet warmed to the desired ratio), "
+                + "including the ones whose regions are waiting to be fetched",
+            "count"
+        );
+        this.doneBccBlobsMetric = meterRegistry.registerLongCounter(
+            BLOB_CACHE_WARMING_BCC_BLOBS_DONE_TOTAL_METRIC,
+            "Total number of BCC blobs warmed (includes cancelled tasks)",
+            "count"
+        );
+        this.warmingRequestedBytesTotalMetric = meterRegistry.registerLongCounter(
+            BLOB_CACHE_WARMING_REQUESTED_BYTES_TOTAL_METRIC,
+            "Total byte range length requested for offline blob cache warming, broken down by the ["
+                + BCC_SIZE_ATTRIBUTE_KEY
+                + "] size bucket",
+            "bytes"
+        );
         this.prewarmingRangeMinimizationStep = clusterSettings.get(PREWARMING_RANGE_MINIMIZATION_STEP).getBytes();
         clusterSettings.initializeAndWatch(SEARCH_OFFLINE_WARMING_OPEN_ENGINE_DURING_WARMING_ENABLED_SETTING, value -> {
             logger.info("Search shards offline warming open engine during warming is now {}", value ? "enabled" : "disabled");
@@ -928,7 +923,6 @@ public class SharedBlobCacheWarmingService {
                 sourceShardWarmingInfo
             )
             : SearchRecoveryTimeout.skip();
-        final String shardSizeBucket = SearchRecoveryWarmingWaitService.shardSizeBucket(directory.estimateDataSetSizeInBytes());
         if (plan.awaitWarming()) {
             assert endTargetsToWarm != null;
             final var shardOpenReady = new SubscribableListener<Void>();
@@ -961,14 +955,16 @@ public class SharedBlobCacheWarmingService {
                     indexShard,
                     directory,
                     totalBytesToWarm,
-                    shardSizeBucket,
                     metricAttributes,
                     () -> recoveryCancelled.set(true),
                     fullWarmingDone
                 )
             );
         } else {
-            final var metricAttributes = recoveryWaitService.noWaitAttributes(plan.timeoutContext(), shardSizeBucket);
+            final var metricAttributes = SearchRecoveryMetricAttributes.noWaitAsMap(
+                plan.timeoutContext(),
+                directory.estimateDataSetSizeInBytes()
+            );
             warmSearchCacheAndTimeIt(
                 indexShard,
                 commit,
@@ -1204,8 +1200,8 @@ public class SharedBlobCacheWarmingService {
 
     /**
      * Completes {@code resumeRecoveryListener} when warming finishes, or when the timeout budget is exhausted (whichever comes first).
-     * Records {@link #SEARCH_RECOVERY_WAIT_DURATION_METRIC} with the {@link SearchRecoveryWaitOutcome} that ended the wait: warming
-     * completing ({@link SearchRecoveryWaitOutcome#WARMING_COMPLETE}), the timeout elapsing
+     * Records {@link SearchRecoveryWarmingWaitService#SEARCH_RECOVERY_WAIT_DURATION_METRIC} with the {@link SearchRecoveryWaitOutcome}
+     * that ended the wait: warming completing ({@link SearchRecoveryWaitOutcome#WARMING_COMPLETE}), the timeout elapsing
      * ({@link SearchRecoveryWaitOutcome#TIMEOUT_NOT_EXTENDED}, or {@link SearchRecoveryWaitOutcome#TIMEOUT} if the wait was extended
      * first), or the shard being closed or its recovery cancelled. Whichever happens first wins. A warming failure that beats the
      * timeout also records the metric (attributed to {@link SearchRecoveryWaitOutcome#WARMING_COMPLETE}) and then fails
@@ -1236,7 +1232,6 @@ public class SharedBlobCacheWarmingService {
             indexShard,
             directory,
             bytesToWarm,
-            SearchRecoveryWarmingWaitService.shardSizeBucket(directory.estimateDataSetSizeInBytes()),
             ActionListener.noop(),
             onRecoveryCancelled,
             resumeRecoveryListener

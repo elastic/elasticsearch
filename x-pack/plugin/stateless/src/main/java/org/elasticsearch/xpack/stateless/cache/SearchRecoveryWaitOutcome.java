@@ -12,7 +12,7 @@ import org.elasticsearch.index.shard.IndexShard;
 import org.elasticsearch.index.shard.IndexShardState;
 
 /// Why [SharedBlobCacheWarmingService#warmCacheForSearchShardRecovery] stopped waiting and resumed recovery, recorded as an attribute
-/// on [SharedBlobCacheWarmingService#SEARCH_RECOVERY_WAIT_DURATION_METRIC].
+/// on [SearchRecoveryWarmingWaitService#SEARCH_RECOVERY_WAIT_DURATION_METRIC], under [#SEARCH_RECOVERY_WAIT_OUTCOME_ATTRIBUTE_KEY].
 ///
 /// The outcomes are described in this list, not on the constants themselves, because the Eclipse formatter that spotless uses fails on
 /// a `///` comment on an enum constant:
@@ -32,6 +32,8 @@ public enum SearchRecoveryWaitOutcome {
     SHARD_CLOSED,
     RECOVERY_CANCELLED,
     WARMING_COMPLETE;
+
+    public static final String SEARCH_RECOVERY_WAIT_OUTCOME_ATTRIBUTE_KEY = "es_search_recovery_wait_outcome";
 
     /// @return whether the wait ended because a timeout elapsed, whether or not it had been extended
     public boolean isTimeout() {

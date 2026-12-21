@@ -14,7 +14,6 @@ import org.elasticsearch.action.support.SubscribableListener;
 import org.elasticsearch.action.support.ThreadedActionListener;
 import org.elasticsearch.cluster.ClusterState;
 import org.elasticsearch.common.logging.ESLogMessage;
-import org.elasticsearch.common.unit.ByteSizeUnit;
 import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.common.util.concurrent.ConcurrentCollections;
 import org.elasticsearch.core.Nullable;
@@ -25,7 +24,6 @@ import org.elasticsearch.telemetry.metric.DoubleHistogram;
 import org.elasticsearch.telemetry.metric.MeterRegistry;
 import org.elasticsearch.threadpool.Scheduler;
 import org.elasticsearch.threadpool.ThreadPool;
-import org.elasticsearch.xpack.stateless.cache.SearchRecoveryTimeout.TimeoutContext;
 import org.elasticsearch.xpack.stateless.lucene.BlobStoreCacheDirectory;
 
 import java.util.Map;
@@ -34,30 +32,20 @@ import java.util.function.Consumer;
 import java.util.function.LongSupplier;
 import java.util.function.Supplier;
 
-import static org.elasticsearch.xpack.stateless.cache.SharedBlobCacheWarmingService.SEARCH_RECOVERY_WAIT_DURATION_METRIC;
-import static org.elasticsearch.xpack.stateless.cache.SharedBlobCacheWarmingService.SEARCH_RECOVERY_WAIT_OUTCOME_ATTRIBUTE_KEY;
-
 /// Owns the waits of search shard recoveries on cache warming: the registry of the shards that are waiting, the timeout task that
 /// re-evaluates a wait, and the metrics and log lines that describe how each wait ended.
 ///
 /// It knows nothing about how warming is done: [SharedBlobCacheWarmingService] decides what to warm, and this class decides when
 /// the recovery stops waiting for it. It is kept apart so that the wait, which only needs the thread pool, the timeout calculation and
 /// the metrics, can be read and tested without the warming machinery.
-final class SearchRecoveryWarmingWaitService {
+public final class SearchRecoveryWarmingWaitService {
 
     private static final Logger logger = LogManager.getLogger(SearchRecoveryWarmingWaitService.class);
 
+    public static final String SEARCH_RECOVERY_WAIT_DURATION_METRIC =
+        "es.blob_cache_warming.search_recovery.wait_for_resume_duration.histogram";
     static final String SEARCH_RECOVERY_WARM_DURATION_METRIC = "es.blob_cache_warming.search_recovery.warm_duration.histogram";
-    static final String SEARCH_RECOVERY_TIMEOUT_CONTEXT_ATTRIBUTE_KEY = "es_search_recovery_timeout_context";
-    static final String SEARCH_RECOVERY_SHARD_SIZE_ATTRIBUTE_KEY = "es_shard_size";
     static final String SEARCH_RECOVERY_LOG_FIELD_PREFIX = "elasticsearch.search_recovery.";
-    private static final String SEARCH_RECOVERY_METRIC_ATTRIBUTES_DESCRIPTION = "the ["
-        + SEARCH_RECOVERY_WAIT_OUTCOME_ATTRIBUTE_KEY
-        + "] wait outcome, the ["
-        + SEARCH_RECOVERY_TIMEOUT_CONTEXT_ATTRIBUTE_KEY
-        + "] timeout context and the ["
-        + SEARCH_RECOVERY_SHARD_SIZE_ATTRIBUTE_KEY
-        + "] shard data set size bucket";
 
     private final long nodeStartRelativeMillis;
     private final ThreadPool threadPool;
@@ -86,13 +74,13 @@ final class SearchRecoveryWarmingWaitService {
         this.warmDurationMetric = meterRegistry.registerDoubleHistogram(
             SEARCH_RECOVERY_WARM_DURATION_METRIC,
             "Time taken for blob cache warming to complete during search shard recovery, broken down by "
-                + SEARCH_RECOVERY_METRIC_ATTRIBUTES_DESCRIPTION,
+                + SearchRecoveryMetricAttributes.SEARCH_RECOVERY_METRIC_ATTRIBUTES_DESCRIPTION,
             "s"
         );
         this.waitDurationMetric = meterRegistry.registerDoubleHistogram(
             SEARCH_RECOVERY_WAIT_DURATION_METRIC,
             "Time search shard recovery waited for blob cache warming before resuming, broken down by "
-                + SEARCH_RECOVERY_METRIC_ATTRIBUTES_DESCRIPTION,
+                + SearchRecoveryMetricAttributes.SEARCH_RECOVERY_METRIC_ATTRIBUTES_DESCRIPTION,
             "s"
         );
     }
@@ -106,13 +94,13 @@ final class SearchRecoveryWarmingWaitService {
         IndexShard shard,
         BlobStoreCacheDirectory directory,
         long bytesToWarm,
-        String shardSizeBucket,
         ActionListener<Map<String, Object>> metricAttributesListener,
         Runnable onRecoveryCancelled,
         ActionListener<Void> resumeRecoveryListener
     ) {
         assert initialPlan.awaitWarming();
         final long startedMillis = threadPool.relativeTimeInMillis();
+        final String shardSizeBucket = SearchRecoveryMetricAttributes.shardSizeBucket(directory.estimateDataSetSizeInBytes());
         final long bytesWarmedAtStart = directory.totalBytesWarmedFromObjectStore();
         // The first of the events to complete `recoveryWait` decides the recorded outcome and metric attributes. The others are
         // discarded. Events:
@@ -268,11 +256,6 @@ final class SearchRecoveryWarmingWaitService {
         }
     }
 
-    /// The metric attributes of a search recovery that does not wait for warming.
-    Map<String, Object> noWaitAttributes(TimeoutContext timeoutContext, String shardSizeBucket) {
-        return new SearchRecoveryMetricAttributes(SearchRecoveryWaitOutcome.NO_WAIT, timeoutContext, shardSizeBucket).toMap();
-    }
-
     /// Records [#waitDurationMetric] for a search recovery that did not wait for warming, so its wait lasted no time.
     void recordNoWait(Map<String, Object> metricAttributes) {
         waitDurationMetric.record(0.0, metricAttributes);
@@ -399,45 +382,6 @@ final class SearchRecoveryWarmingWaitService {
     /// Records [#waitDurationMetric] for a wait that started at `startedMillis`.
     private void recordSearchRecoveryWaitDuration(long startedMillis, SearchRecoveryMetricAttributes metricAttributes) {
         waitDurationMetric.record((threadPool.relativeTimeInMillis() - startedMillis) / 1000.0, metricAttributes.toMap());
-    }
-
-    private static final long SHARD_SIZE_100MIB = ByteSizeUnit.MB.toBytes(100);
-    private static final long SHARD_SIZE_1GIB = ByteSizeUnit.GB.toBytes(1);
-    private static final long SHARD_SIZE_10GIB = ByteSizeUnit.GB.toBytes(10);
-    private static final long SHARD_SIZE_50GIB = ByteSizeUnit.GB.toBytes(50);
-
-    static String shardSizeBucket(long dataSetSizeInBytes) {
-        assert dataSetSizeInBytes >= 0 : "was " + dataSetSizeInBytes;
-        if (dataSetSizeInBytes <= SHARD_SIZE_100MIB) {
-            return "<=100MiB";
-        } else if (dataSetSizeInBytes <= SHARD_SIZE_1GIB) {
-            return "<=1GiB";
-        } else if (dataSetSizeInBytes <= SHARD_SIZE_10GIB) {
-            return "<=10GiB";
-        } else if (dataSetSizeInBytes <= SHARD_SIZE_50GIB) {
-            return "<=50GiB";
-        } else {
-            return ">50GiB";
-        }
-    }
-
-    /// Shared by [#waitDurationMetric] and [#warmDurationMetric] so that both histograms of a search shard
-    /// recovery break down the same way.
-    private record SearchRecoveryMetricAttributes(
-        SearchRecoveryWaitOutcome outcome,
-        TimeoutContext timeoutContext,
-        String shardSizeBucket
-    ) {
-        Map<String, Object> toMap() {
-            return Map.of(
-                SEARCH_RECOVERY_WAIT_OUTCOME_ATTRIBUTE_KEY,
-                outcome.name(),
-                SEARCH_RECOVERY_TIMEOUT_CONTEXT_ATTRIBUTE_KEY,
-                timeoutContext.name(),
-                SEARCH_RECOVERY_SHARD_SIZE_ATTRIBUTE_KEY,
-                shardSizeBucket
-            );
-        }
     }
 
     /// Whichever event ends the search recovery wait first (the timeout, warming completing or failing, or the shard closing) decides all

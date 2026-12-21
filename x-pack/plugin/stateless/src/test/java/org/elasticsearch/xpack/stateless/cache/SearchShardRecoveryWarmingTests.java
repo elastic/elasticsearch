@@ -314,7 +314,7 @@ public class SearchShardRecoveryWarmingTests extends ESTestCase {
         }
         {
             List<Measurement> measurements = meterRegistry.getRecorder()
-                .getMeasurements(InstrumentType.DOUBLE_HISTOGRAM, SharedBlobCacheWarmingService.SEARCH_RECOVERY_WAIT_DURATION_METRIC);
+                .getMeasurements(InstrumentType.DOUBLE_HISTOGRAM, SearchRecoveryWarmingWaitService.SEARCH_RECOVERY_WAIT_DURATION_METRIC);
             assertThat(measurements, hasSize(1));
             Measurement measurement = measurements.getFirst();
             assertThat(measurement.getDouble(), equalTo(0.0D));
@@ -385,7 +385,7 @@ public class SearchShardRecoveryWarmingTests extends ESTestCase {
         }
         Measurement wait = assertSingleDurationMeasurementAtLeast(
             meterRegistry,
-            SharedBlobCacheWarmingService.SEARCH_RECOVERY_WAIT_DURATION_METRIC,
+            SearchRecoveryWarmingWaitService.SEARCH_RECOVERY_WAIT_DURATION_METRIC,
             warmDurationMillis
         );
         assertSearchRecoveryAttributes(
@@ -457,7 +457,7 @@ public class SearchShardRecoveryWarmingTests extends ESTestCase {
         }
         {
             List<Measurement> measurements = meterRegistry.getRecorder()
-                .getMeasurements(InstrumentType.DOUBLE_HISTOGRAM, SharedBlobCacheWarmingService.SEARCH_RECOVERY_WAIT_DURATION_METRIC);
+                .getMeasurements(InstrumentType.DOUBLE_HISTOGRAM, SearchRecoveryWarmingWaitService.SEARCH_RECOVERY_WAIT_DURATION_METRIC);
             assertThat(measurements, hasSize(1));
             Measurement measurement = measurements.getFirst();
             assertThat(measurement.getDouble(), equalTo(0.0D));
@@ -533,7 +533,7 @@ public class SearchShardRecoveryWarmingTests extends ESTestCase {
         );
         Measurement wait = assertSingleDurationMeasurementAtLeast(
             meterRegistry,
-            SharedBlobCacheWarmingService.SEARCH_RECOVERY_WAIT_DURATION_METRIC,
+            SearchRecoveryWarmingWaitService.SEARCH_RECOVERY_WAIT_DURATION_METRIC,
             waitMillis
         );
         assertSearchRecoveryAttributes(
@@ -655,7 +655,7 @@ public class SearchShardRecoveryWarmingTests extends ESTestCase {
         );
         Measurement wait = assertSingleDurationMeasurementAtLeast(
             meterRegistry,
-            SharedBlobCacheWarmingService.SEARCH_RECOVERY_WAIT_DURATION_METRIC,
+            SearchRecoveryWarmingWaitService.SEARCH_RECOVERY_WAIT_DURATION_METRIC,
             waitMillis
         );
         assertSearchRecoveryAttributes(
@@ -860,10 +860,10 @@ public class SearchShardRecoveryWarmingTests extends ESTestCase {
                 expiry.run();
                 safeGet(resume);
             },
-                SharedBlobCacheWarmingService.class,
+                SearchRecoveryWarmingWaitService.class,
                 new MockLog.UnseenEventExpectation(
                     "no timeout warning for a shard that is going away",
-                    SharedBlobCacheWarmingService.class.getCanonicalName(),
+                    SearchRecoveryWarmingWaitService.class.getCanonicalName(),
                     WARN,
                     "Search shard recovery cache warming timed out*"
                 )
@@ -871,7 +871,7 @@ public class SearchShardRecoveryWarmingTests extends ESTestCase {
             assertThat("the timeout was not extended: no new timeout task was scheduled", threadPool.drainTask(), nullValue());
         }
         List<Measurement> measurements = meterRegistry.getRecorder()
-            .getMeasurements(InstrumentType.DOUBLE_HISTOGRAM, SharedBlobCacheWarmingService.SEARCH_RECOVERY_WAIT_DURATION_METRIC);
+            .getMeasurements(InstrumentType.DOUBLE_HISTOGRAM, SearchRecoveryWarmingWaitService.SEARCH_RECOVERY_WAIT_DURATION_METRIC);
         assertThat(measurements, hasSize(1));
         assertSearchRecoveryAttributes(
             measurements.getFirst(),
@@ -911,7 +911,7 @@ public class SearchShardRecoveryWarmingTests extends ESTestCase {
             warmingListener.onResponse(null);
         }
         List<Measurement> measurements = meterRegistry.getRecorder()
-            .getMeasurements(InstrumentType.DOUBLE_HISTOGRAM, SharedBlobCacheWarmingService.SEARCH_RECOVERY_WAIT_DURATION_METRIC);
+            .getMeasurements(InstrumentType.DOUBLE_HISTOGRAM, SearchRecoveryWarmingWaitService.SEARCH_RECOVERY_WAIT_DURATION_METRIC);
         assertThat(measurements, hasSize(1));
         assertSearchRecoveryAttributes(
             measurements.getFirst(),
@@ -944,7 +944,7 @@ public class SearchShardRecoveryWarmingTests extends ESTestCase {
             threadPool.scheduledCommand.get().run();
         }
         List<Measurement> measurements = meterRegistry.getRecorder()
-            .getMeasurements(InstrumentType.DOUBLE_HISTOGRAM, SharedBlobCacheWarmingService.SEARCH_RECOVERY_WAIT_DURATION_METRIC);
+            .getMeasurements(InstrumentType.DOUBLE_HISTOGRAM, SearchRecoveryWarmingWaitService.SEARCH_RECOVERY_WAIT_DURATION_METRIC);
         assertThat(measurements, hasSize(1));
         assertSearchRecoveryAttributes(
             measurements.getFirst(),
@@ -1015,7 +1015,7 @@ public class SearchShardRecoveryWarmingTests extends ESTestCase {
             threadPool.scheduledCommand.get().run();
         }
         final List<Measurement> measurements = meterRegistry.getRecorder()
-            .getMeasurements(InstrumentType.DOUBLE_HISTOGRAM, SharedBlobCacheWarmingService.SEARCH_RECOVERY_WAIT_DURATION_METRIC);
+            .getMeasurements(InstrumentType.DOUBLE_HISTOGRAM, SearchRecoveryWarmingWaitService.SEARCH_RECOVERY_WAIT_DURATION_METRIC);
         assertThat(measurements, hasSize(1));
         assertSearchRecoveryAttributes(
             measurements.getFirst(),
@@ -1096,7 +1096,7 @@ public class SearchShardRecoveryWarmingTests extends ESTestCase {
             threadPool.scheduledCommand.get().run();
         }
         final List<Measurement> measurements = meterRegistry.getRecorder()
-            .getMeasurements(InstrumentType.DOUBLE_HISTOGRAM, SharedBlobCacheWarmingService.SEARCH_RECOVERY_WAIT_DURATION_METRIC);
+            .getMeasurements(InstrumentType.DOUBLE_HISTOGRAM, SearchRecoveryWarmingWaitService.SEARCH_RECOVERY_WAIT_DURATION_METRIC);
         assertThat(measurements, hasSize(1));
         assertSearchRecoveryAttributes(
             measurements.getFirst(),
@@ -1231,7 +1231,7 @@ public class SearchShardRecoveryWarmingTests extends ESTestCase {
             assertSame(failure, thrown);
         }
         List<Measurement> measurements = meterRegistry.getRecorder()
-            .getMeasurements(InstrumentType.DOUBLE_HISTOGRAM, SharedBlobCacheWarmingService.SEARCH_RECOVERY_WAIT_DURATION_METRIC);
+            .getMeasurements(InstrumentType.DOUBLE_HISTOGRAM, SearchRecoveryWarmingWaitService.SEARCH_RECOVERY_WAIT_DURATION_METRIC);
         assertThat(measurements, hasSize(1));
         assertSearchRecoveryAttributes(
             measurements.getFirst(),
@@ -1461,10 +1461,10 @@ public class SearchShardRecoveryWarmingTests extends ESTestCase {
 
             assertThatLogger(
                 task,
-                SharedBlobCacheWarmingService.class,
+                SearchRecoveryWarmingWaitService.class,
                 new MockLog.SeenEventExpectation(
                     "INFO log must reflect the updated context, not the one current at listener-build time",
-                    SharedBlobCacheWarmingService.class.getCanonicalName(),
+                    SearchRecoveryWarmingWaitService.class.getCanonicalName(),
                     INFO,
                     "*timeout extended*cluster shutdown metadata present*"
                 )
@@ -1731,16 +1731,16 @@ public class SearchShardRecoveryWarmingTests extends ESTestCase {
                 expiry.run();
                 safeGet(resume);
             },
-                SharedBlobCacheWarmingService.class,
+                SearchRecoveryWarmingWaitService.class,
                 new MockLog.SeenEventExpectation(
                     "the failure is logged",
-                    SharedBlobCacheWarmingService.class.getCanonicalName(),
+                    SearchRecoveryWarmingWaitService.class.getCanonicalName(),
                     WARN,
                     "Search shard recovery offline warming failed."
                 ),
                 new MockLog.SeenEventExpectation(
                     "the wait ends as a timeout",
-                    SharedBlobCacheWarmingService.class.getCanonicalName(),
+                    SearchRecoveryWarmingWaitService.class.getCanonicalName(),
                     WARN,
                     "cache warming timed out after [" + sliceSize.getStringRep() + "]"
                 )
@@ -1841,7 +1841,7 @@ public class SearchShardRecoveryWarmingTests extends ESTestCase {
         final TimeoutContext expectedTimeoutContext
     ) {
         final var measurements = meterRegistry.getRecorder()
-            .getMeasurements(InstrumentType.DOUBLE_HISTOGRAM, SharedBlobCacheWarmingService.SEARCH_RECOVERY_WAIT_DURATION_METRIC);
+            .getMeasurements(InstrumentType.DOUBLE_HISTOGRAM, SearchRecoveryWarmingWaitService.SEARCH_RECOVERY_WAIT_DURATION_METRIC);
         assertThat(measurements, hasSize(1));
         assertSearchRecoveryAttributes(measurements.getFirst(), expectedOutcome, expectedTimeoutContext, "<=100MiB");
     }
@@ -1897,10 +1897,10 @@ public class SearchShardRecoveryWarmingTests extends ESTestCase {
             final var firstExpiry = threadPool.drainTask();
             assertThatLogger(
                 firstExpiry,
-                SharedBlobCacheWarmingService.class,
+                SearchRecoveryWarmingWaitService.class,
                 new MockLog.SeenEventExpectation(
                     "extension reports the previous and the new context and the total timeout so far",
-                    SharedBlobCacheWarmingService.class.getCanonicalName(),
+                    SearchRecoveryWarmingWaitService.class.getCanonicalName(),
                     INFO,
                     "Search shard recovery cache warming timeout extended by [200ms] ("
                         + initialPlan.timeoutContext().description()
@@ -1916,10 +1916,10 @@ public class SearchShardRecoveryWarmingTests extends ESTestCase {
                 secondExpiry.run();
                 safeGet(resume);
             },
-                SharedBlobCacheWarmingService.class,
+                SearchRecoveryWarmingWaitService.class,
                 new MockLog.SeenEventExpectation(
                     "timeout reports the total wait and the context of the last plan waited on",
-                    SharedBlobCacheWarmingService.class.getCanonicalName(),
+                    SearchRecoveryWarmingWaitService.class.getCanonicalName(),
                     WARN,
                     "Search shard recovery cache warming timed out after [500ms] ("
                         + extension.timeoutContext().description()
@@ -1927,20 +1927,20 @@ public class SearchShardRecoveryWarmingTests extends ESTestCase {
                 ),
                 new MockLog.SeenEventExpectation(
                     "total wait field",
-                    SharedBlobCacheWarmingService.class.getCanonicalName(),
+                    SearchRecoveryWarmingWaitService.class.getCanonicalName(),
                     WARN,
                     SEARCH_RECOVERY_LOG_FIELD_PREFIX + "warming_wait_millis=\"500\""
                 ),
                 new MockLog.SeenEventExpectation(
                     "timeout context field",
-                    SharedBlobCacheWarmingService.class.getCanonicalName(),
+                    SearchRecoveryWarmingWaitService.class.getCanonicalName(),
                     WARN,
                     SEARCH_RECOVERY_LOG_FIELD_PREFIX + "warming_timeout_context=\"" + extension.timeoutContext().description() + '"'
                 )
             );
         }
         final List<Measurement> measurements = meterRegistry.getRecorder()
-            .getMeasurements(InstrumentType.DOUBLE_HISTOGRAM, SharedBlobCacheWarmingService.SEARCH_RECOVERY_WAIT_DURATION_METRIC);
+            .getMeasurements(InstrumentType.DOUBLE_HISTOGRAM, SearchRecoveryWarmingWaitService.SEARCH_RECOVERY_WAIT_DURATION_METRIC);
         assertThat(measurements, hasSize(1));
         assertThat(measurements.getFirst().getDouble(), equalTo(0.5D));
         assertSearchRecoveryAttributes(measurements.getFirst(), SearchRecoveryWaitOutcome.TIMEOUT, extension.timeoutContext(), "<=100MiB");
@@ -2001,7 +2001,7 @@ public class SearchShardRecoveryWarmingTests extends ESTestCase {
             safeGet(resume);
         }
         final List<Measurement> measurements = meterRegistry.getRecorder()
-            .getMeasurements(InstrumentType.DOUBLE_HISTOGRAM, SharedBlobCacheWarmingService.SEARCH_RECOVERY_WAIT_DURATION_METRIC);
+            .getMeasurements(InstrumentType.DOUBLE_HISTOGRAM, SearchRecoveryWarmingWaitService.SEARCH_RECOVERY_WAIT_DURATION_METRIC);
         assertThat(measurements, hasSize(1));
         assertSearchRecoveryAttributes(
             measurements.getFirst(),
@@ -2055,10 +2055,10 @@ public class SearchShardRecoveryWarmingTests extends ESTestCase {
                 threadPool.scheduledCommand.get().run();
                 safeGet(resume);
             },
-                SharedBlobCacheWarmingService.class,
+                SearchRecoveryWarmingWaitService.class,
                 new MockLog.SeenEventExpectation(
                     "warming timeout reporting sizes",
-                    SharedBlobCacheWarmingService.class.getCanonicalName(),
+                    SearchRecoveryWarmingWaitService.class.getCanonicalName(),
                     WARN,
                     "Search shard recovery cache warming timed out after [30s] ("
                         + timeoutContext.description()
@@ -2072,31 +2072,31 @@ public class SearchShardRecoveryWarmingTests extends ESTestCase {
                 ),
                 new MockLog.SeenEventExpectation(
                     "other shards awaiting warming field",
-                    SharedBlobCacheWarmingService.class.getCanonicalName(),
+                    SearchRecoveryWarmingWaitService.class.getCanonicalName(),
                     WARN,
                     SEARCH_RECOVERY_LOG_FIELD_PREFIX + "other_shards_awaiting_warming=\"" + otherShardsAwaitingWarming + '"'
                 ),
                 new MockLog.SeenEventExpectation(
                     "node uptime field",
-                    SharedBlobCacheWarmingService.class.getCanonicalName(),
+                    SearchRecoveryWarmingWaitService.class.getCanonicalName(),
                     WARN,
                     SEARCH_RECOVERY_LOG_FIELD_PREFIX + "node_uptime_millis=\"" + uptimeAtTimeout.millis() + '"'
                 ),
                 new MockLog.SeenEventExpectation(
                     "data set size field",
-                    SharedBlobCacheWarmingService.class.getCanonicalName(),
+                    SearchRecoveryWarmingWaitService.class.getCanonicalName(),
                     WARN,
                     SEARCH_RECOVERY_LOG_FIELD_PREFIX + "data_set_size_bytes=\"" + dataSetSize.getBytes() + '"'
                 ),
                 new MockLog.SeenEventExpectation(
                     "bytes to warm field",
-                    SharedBlobCacheWarmingService.class.getCanonicalName(),
+                    SearchRecoveryWarmingWaitService.class.getCanonicalName(),
                     WARN,
                     SEARCH_RECOVERY_LOG_FIELD_PREFIX + "bytes_to_warm=\"" + bytesToWarm.getBytes() + '"'
                 ),
                 new MockLog.SeenEventExpectation(
                     "bytes warmed field",
-                    SharedBlobCacheWarmingService.class.getCanonicalName(),
+                    SearchRecoveryWarmingWaitService.class.getCanonicalName(),
                     WARN,
                     SEARCH_RECOVERY_LOG_FIELD_PREFIX + "bytes_warmed=\"" + bytesWarmed.getBytes() + '"'
                 )
@@ -2104,10 +2104,10 @@ public class SearchShardRecoveryWarmingTests extends ESTestCase {
             // warming completing after losing the race is discarded, so it must not log a second timeout
             assertThatLogger(
                 () -> warmingListener.onResponse(null),
-                SharedBlobCacheWarmingService.class,
+                SearchRecoveryWarmingWaitService.class,
                 new MockLog.UnseenEventExpectation(
                     "no timeout warning for the discarded event",
-                    SharedBlobCacheWarmingService.class.getCanonicalName(),
+                    SearchRecoveryWarmingWaitService.class.getCanonicalName(),
                     WARN,
                     "Search shard recovery cache warming timed out"
                 )
@@ -2116,17 +2116,17 @@ public class SearchShardRecoveryWarmingTests extends ESTestCase {
     }
 
     public void testShardSizeBucket() {
-        assertThat(SearchRecoveryWarmingWaitService.shardSizeBucket(0L), equalTo("<=100MiB"));
-        assertThat(SearchRecoveryWarmingWaitService.shardSizeBucket(ByteSizeValue.ofMb(100).getBytes()), equalTo("<=100MiB"));
-        assertThat(SearchRecoveryWarmingWaitService.shardSizeBucket(ByteSizeValue.ofMb(100).getBytes() + 1), equalTo("<=1GiB"));
-        assertThat(SearchRecoveryWarmingWaitService.shardSizeBucket(ByteSizeValue.ofGb(1).getBytes()), equalTo("<=1GiB"));
-        assertThat(SearchRecoveryWarmingWaitService.shardSizeBucket(ByteSizeValue.ofGb(1).getBytes() + 1), equalTo("<=10GiB"));
-        assertThat(SearchRecoveryWarmingWaitService.shardSizeBucket(ByteSizeValue.ofGb(10).getBytes()), equalTo("<=10GiB"));
-        assertThat(SearchRecoveryWarmingWaitService.shardSizeBucket(ByteSizeValue.ofGb(10).getBytes() + 1), equalTo("<=50GiB"));
-        assertThat(SearchRecoveryWarmingWaitService.shardSizeBucket(ByteSizeValue.ofGb(50).getBytes()), equalTo("<=50GiB"));
-        assertThat(SearchRecoveryWarmingWaitService.shardSizeBucket(ByteSizeValue.ofGb(50).getBytes() + 1), equalTo(">50GiB"));
+        assertThat(SearchRecoveryMetricAttributes.shardSizeBucket(0L), equalTo("<=100MiB"));
+        assertThat(SearchRecoveryMetricAttributes.shardSizeBucket(ByteSizeValue.ofMb(100).getBytes()), equalTo("<=100MiB"));
+        assertThat(SearchRecoveryMetricAttributes.shardSizeBucket(ByteSizeValue.ofMb(100).getBytes() + 1), equalTo("<=1GiB"));
+        assertThat(SearchRecoveryMetricAttributes.shardSizeBucket(ByteSizeValue.ofGb(1).getBytes()), equalTo("<=1GiB"));
+        assertThat(SearchRecoveryMetricAttributes.shardSizeBucket(ByteSizeValue.ofGb(1).getBytes() + 1), equalTo("<=10GiB"));
+        assertThat(SearchRecoveryMetricAttributes.shardSizeBucket(ByteSizeValue.ofGb(10).getBytes()), equalTo("<=10GiB"));
+        assertThat(SearchRecoveryMetricAttributes.shardSizeBucket(ByteSizeValue.ofGb(10).getBytes() + 1), equalTo("<=50GiB"));
+        assertThat(SearchRecoveryMetricAttributes.shardSizeBucket(ByteSizeValue.ofGb(50).getBytes()), equalTo("<=50GiB"));
+        assertThat(SearchRecoveryMetricAttributes.shardSizeBucket(ByteSizeValue.ofGb(50).getBytes() + 1), equalTo(">50GiB"));
         assertThat(
-            SearchRecoveryWarmingWaitService.shardSizeBucket(ByteSizeValue.ofTb(randomIntBetween(1, 100)).getBytes()),
+            SearchRecoveryMetricAttributes.shardSizeBucket(ByteSizeValue.ofTb(randomIntBetween(1, 100)).getBytes()),
             equalTo(">50GiB")
         );
     }
@@ -2654,7 +2654,7 @@ public class SearchShardRecoveryWarmingTests extends ESTestCase {
 
         void assertSingleWaitOutcome(SearchRecoveryWaitOutcome expected, TimeoutContext expectedTimeoutContext) {
             List<Measurement> measurements = meterRegistry.getRecorder()
-                .getMeasurements(InstrumentType.DOUBLE_HISTOGRAM, SharedBlobCacheWarmingService.SEARCH_RECOVERY_WAIT_DURATION_METRIC);
+                .getMeasurements(InstrumentType.DOUBLE_HISTOGRAM, SearchRecoveryWarmingWaitService.SEARCH_RECOVERY_WAIT_DURATION_METRIC);
             assertThat(measurements, hasSize(1));
             assertSearchRecoveryAttributes(measurements.getFirst(), expected, expectedTimeoutContext, "<=100MiB");
         }
@@ -2715,11 +2715,11 @@ public class SearchShardRecoveryWarmingTests extends ESTestCase {
             measurement.attributes(),
             equalTo(
                 Map.of(
-                    SharedBlobCacheWarmingService.SEARCH_RECOVERY_WAIT_OUTCOME_ATTRIBUTE_KEY,
+                    SearchRecoveryWaitOutcome.SEARCH_RECOVERY_WAIT_OUTCOME_ATTRIBUTE_KEY,
                     outcome.name(),
-                    SearchRecoveryWarmingWaitService.SEARCH_RECOVERY_TIMEOUT_CONTEXT_ATTRIBUTE_KEY,
+                    SearchRecoveryMetricAttributes.SEARCH_RECOVERY_TIMEOUT_CONTEXT_ATTRIBUTE_KEY,
                     timeoutContext.name(),
-                    SearchRecoveryWarmingWaitService.SEARCH_RECOVERY_SHARD_SIZE_ATTRIBUTE_KEY,
+                    SearchRecoveryMetricAttributes.SEARCH_RECOVERY_SHARD_SIZE_ATTRIBUTE_KEY,
                     shardSizeBucket
                 )
             )

@@ -1,0 +1,6 @@
+area: ES|QL
+issues:
+ - 170875
+pr: 170911
+summary: Fix the score of a runtime `KNN` with a `similarity` option, which gave rows below the threshold their `KNN` score when an `OR` or `SCORE()` kept them
+type: bug

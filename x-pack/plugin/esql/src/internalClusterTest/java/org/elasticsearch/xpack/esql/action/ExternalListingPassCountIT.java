@@ -618,13 +618,17 @@ public class ExternalListingPassCountIT extends AbstractExternalDataSourceIT {
         assertThat(CountingStorageProvider.childListings(), greaterThan(0L));
 
         QueryPragmas eager = new QueryPragmas(
-            Settings.builder().put(QueryPragmas.EXTERNAL_DISTRIBUTION.getKey(), "coordinator_only").build()
+            Settings.builder()
+                .put(QueryPragmas.EXTERNAL_PAGED_REDUCERS.getKey(), false)
+                .put(QueryPragmas.EXTERNAL_DISTRIBUTION.getKey(), "coordinator_only")
+                .build()
         );
         EsqlQueryProfile eagerProfile;
         try (EsqlQueryResponse response = queryWithProfile(coordinator, q, eager)) {
             assertThat(getValuesList(response), equalTo(pagedRows));
             eagerProfile = response.getExecutionInfo().queryProfile();
         }
+        assertThat(eagerProfile.externalListingMode(), equalTo(EsqlQueryProfile.ExternalListingMode.EAGER));
         assertThat(eagerProfile.filesScanned(), equalTo(MATCHING_FOLDERS * filesPerFolder));
         assertThat(eagerProfile.splitsScanned(), equalTo(MATCHING_FOLDERS * filesPerFolder));
         assertThat(eagerProfile.bytesPlanned(), greaterThan(0L));

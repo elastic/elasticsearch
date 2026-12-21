@@ -994,7 +994,7 @@ public final class SplitDiscoveryPhase {
         } catch (Exception e) {
             throw wrapDiscoveryFailure(exec, e);
         }
-        return applyDiscoveryResult(exec, result, traversal.stats(), exec.fileList(), context);
+        return applyDiscoveryResult(exec, result, traversal.stats(), exec.fileList(), context, splitProvider != SplitProvider.SINGLE);
     }
 
     private static void resolveExternalSourceAsync(
@@ -1009,9 +1009,10 @@ public final class SplitDiscoveryPhase {
         SplitProvider splitProvider = factory != null ? factory.splitProvider() : SplitProvider.SINGLE;
         SplitDiscoveryContext context = discoveryContext(exec, ancestorFilters, rowLimit, traversal);
 
+        boolean performedDiscovery = splitProvider != SplitProvider.SINGLE;
         splitProvider.discoverSplitsAsync(context, executor, ActionListener.wrap(result -> {
             try {
-                listener.onResponse(applyDiscoveryResult(exec, result, traversal.stats(), exec.fileList(), context));
+                listener.onResponse(applyDiscoveryResult(exec, result, traversal.stats(), exec.fileList(), context, performedDiscovery));
             } catch (Exception e) {
                 closeDiscoveryResult(result);
                 listener.onFailure(wrapDiscoveryFailure(exec, e));
@@ -1154,9 +1155,12 @@ public final class SplitDiscoveryPhase {
         SplitDiscoveryResult result,
         ScanStats stats,
         FileList fileList,
-        SplitDiscoveryContext context
+        SplitDiscoveryContext context,
+        boolean performedDiscovery
     ) {
-        stats.hasExternalScan = true;
+        if (performedDiscovery) {
+            stats.hasExternalScan = true;
+        }
         if (result.usedPagedListing()) {
             stats.usedPagedListing = true;
         }

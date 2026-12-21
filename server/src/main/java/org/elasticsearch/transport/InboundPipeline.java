@@ -32,7 +32,6 @@ public class InboundPipeline implements Releasable {
     private Exception uncaughtException;
     private final ArrayDeque<ReleasableBytesReference> pending = new ArrayDeque<>(2);
     private boolean isClosed = false;
-    private TcpChannel channel;
 
     public InboundPipeline(
         StatsTracker statsTracker,
@@ -66,7 +65,6 @@ public class InboundPipeline implements Releasable {
                 reference.close();
                 return;
             }
-            this.channel = channel;
             pending.add(reference);
             doHandleBytes(channel);
         } catch (Exception e) {
@@ -79,8 +77,10 @@ public class InboundPipeline implements Releasable {
      * Lets decoding continue past the oversized header announced by {@link #oversizedHeaderAuthorizationRequired}, and decodes the bytes
      * that are already pending. Does nothing if the pipeline closed while the header was being authorized. Must be called on the same
      * thread as {@link #handleBytes}.
+     *
+     * @param channel the channel that was passed to {@link #oversizedHeaderAuthorizationRequired}
      */
-    protected final void oversizedHeaderAuthorized() throws IOException {
+    protected final void oversizedHeaderAuthorized(TcpChannel channel) throws IOException {
         if (uncaughtException != null) {
             throw new IllegalStateException("Pipeline state corrupted by uncaught exception", uncaughtException);
         }
@@ -132,7 +132,7 @@ public class InboundPipeline implements Releasable {
             headerReceived((Header) fragment);
         } else if (fragment instanceof InboundDecoder.OversizedHeaderAuthorizationRequired(String credentials)) {
             assert aggregator.isAggregating() == false;
-            oversizedHeaderAuthorizationRequired(credentials);
+            oversizedHeaderAuthorizationRequired(channel, credentials);
         } else if (fragment instanceof Compression.Scheme) {
             assert aggregator.isAggregating();
             aggregator.updateCompressionScheme((Compression.Scheme) fragment);
@@ -157,9 +157,9 @@ public class InboundPipeline implements Releasable {
 
     /**
      * Called when the decoder pauses on an oversized header to have the credentials at its start authorized. Implementations must
-     * eventually either call {@link #oversizedHeaderAuthorized()} or close the channel.
+     * eventually either call {@link #oversizedHeaderAuthorized} with {@code channel} or close the channel.
      */
-    protected void oversizedHeaderAuthorizationRequired(String credentials) {
+    protected void oversizedHeaderAuthorizationRequired(TcpChannel channel, String credentials) {
         throw new IllegalStateException("this pipeline does not authorize oversized headers");
     }
 

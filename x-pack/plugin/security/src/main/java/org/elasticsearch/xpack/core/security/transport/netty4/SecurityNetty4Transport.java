@@ -242,7 +242,7 @@ public class SecurityNetty4Transport extends Netty4Transport {
                 }
 
                 @Override
-                protected void oversizedHeaderAuthorizationRequired(String credentials) {
+                protected void oversizedHeaderAuthorizationRequired(TcpChannel tcpChannel, String credentials) {
                     // only the credentials have been buffered beyond the fixed header; read nothing more until they authenticate
                     awaitingOversizedHeaderAuthorization = true;
                     channel.config().setAutoRead(false);
@@ -257,7 +257,7 @@ public class SecurityNetty4Transport extends Netty4Transport {
                                     awaitingOversizedHeaderAuthorization = false;
                                     channel.config().setAutoRead(true);
                                     try {
-                                        oversizedHeaderAuthorized();
+                                        oversizedHeaderAuthorized(tcpChannel);
                                     } catch (Exception e) {
                                         channel.pipeline().fireExceptionCaught(e);
                                     }

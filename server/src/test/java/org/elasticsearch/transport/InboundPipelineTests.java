@@ -329,19 +329,19 @@ public class InboundPipelineTests extends ESTestCase {
 
     public void testOversizedHeaderIsDecodedOnceAuthorized() throws IOException {
         final List<String> credentialsToAuthorize = new ArrayList<>();
+        final List<TcpChannel> channelsToAuthorize = new ArrayList<>();
         final List<String> receivedActions = new ArrayList<>();
         final String credentials = randomAlphaOfLength(40);
-        final InboundPipeline pipeline = oversizedHeaderPipeline(credentialsToAuthorize, receivedActions);
+        final InboundPipeline pipeline = oversizedHeaderPipeline(credentialsToAuthorize, channelsToAuthorize, receivedActions);
+        final TcpChannel channel = new FakeTcpChannel();
 
         try (RecyclerBytesStreamOutput streamOutput = new RecyclerBytesStreamOutput(recycler)) {
-            pipeline.handleBytes(
-                new FakeTcpChannel(),
-                ReleasableBytesReference.wrap(serializeOversizedHeaderRequest(streamOutput, credentials))
-            );
+            pipeline.handleBytes(channel, ReleasableBytesReference.wrap(serializeOversizedHeaderRequest(streamOutput, credentials)));
             assertEquals(List.of(credentials), credentialsToAuthorize);
+            assertEquals(List.of(channel), channelsToAuthorize);
             assertEquals(List.of(), receivedActions);
 
-            pipeline.oversizedHeaderAuthorized();
+            pipeline.oversizedHeaderAuthorized(channelsToAuthorize.get(0));
             assertEquals(List.of("actionName"), receivedActions);
         } finally {
             pipeline.close();
@@ -350,9 +350,10 @@ public class InboundPipelineTests extends ESTestCase {
 
     public void testOversizedHeaderAuthorizedAfterCloseDoesNothing() throws IOException {
         final List<String> credentialsToAuthorize = new ArrayList<>();
+        final List<TcpChannel> channelsToAuthorize = new ArrayList<>();
         final List<String> receivedActions = new ArrayList<>();
         final String credentials = randomAlphaOfLength(40);
-        final InboundPipeline pipeline = oversizedHeaderPipeline(credentialsToAuthorize, receivedActions);
+        final InboundPipeline pipeline = oversizedHeaderPipeline(credentialsToAuthorize, channelsToAuthorize, receivedActions);
 
         try (RecyclerBytesStreamOutput streamOutput = new RecyclerBytesStreamOutput(recycler)) {
             pipeline.handleBytes(
@@ -362,16 +363,20 @@ public class InboundPipelineTests extends ESTestCase {
             assertEquals(List.of(credentials), credentialsToAuthorize);
 
             pipeline.close();
-            pipeline.oversizedHeaderAuthorized();
+            pipeline.oversizedHeaderAuthorized(channelsToAuthorize.get(0));
             assertEquals(List.of(), receivedActions);
         }
     }
 
     /**
      * A pipeline whose decoder accepts headers above 1kb, up to 8kb, once the leading credentials are authorized. It records the
-     * credentials it is asked to authorize and the actions of the messages it receives.
+     * credentials, and the channel, it is asked to authorize and the actions of the messages it receives.
      */
-    private InboundPipeline oversizedHeaderPipeline(List<String> credentialsToAuthorize, List<String> receivedActions) {
+    private InboundPipeline oversizedHeaderPipeline(
+        List<String> credentialsToAuthorize,
+        List<TcpChannel> channelsToAuthorize,
+        List<String> receivedActions
+    ) {
         final InboundDecoder decoder = new InboundDecoder(
             recycler,
             ByteSizeValue.ofKb(1),
@@ -391,7 +396,8 @@ public class InboundPipelineTests extends ESTestCase {
         };
         return new InboundPipeline(new StatsTracker(), () -> TimeValue.nsecToMSec(System.nanoTime()), decoder, aggregator, messageHandler) {
             @Override
-            protected void oversizedHeaderAuthorizationRequired(String credentials) {
+            protected void oversizedHeaderAuthorizationRequired(TcpChannel channel, String credentials) {
+                channelsToAuthorize.add(channel);
                 credentialsToAuthorize.add(credentials);
             }
         };

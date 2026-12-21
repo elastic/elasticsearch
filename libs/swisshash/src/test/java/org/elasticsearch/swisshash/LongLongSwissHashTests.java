@@ -400,6 +400,25 @@ public class LongLongSwissHashTests extends ESTestCase {
         return values;
     }
 
+    public void testRamBytesUsedIncludesKeyPages() {
+        TestRecycler recycler = new TestRecycler();
+        CircuitBreaker breaker = NoopCircuitBreaker.INSTANCE;
+        try (LongLongSwissHash hash = new LongLongSwissHash(recycler, breaker)) {
+            long smallBytes = hash.ramBytesUsed();
+            assertTrue("SmallCore ramBytesUsed must include key page: " + smallBytes, smallBytes >= PageCacheRecycler.PAGE_SIZE_IN_BYTES);
+            int target = LongLongSwissHash.INITIAL_CAPACITY * 4;
+            for (int i = 0; i < target; i++) {
+                hash.add(i, i * 3L);
+            }
+            long expectedKeyPagesBytes = (long) hash.keyPages().length * PageCacheRecycler.PAGE_SIZE_IN_BYTES;
+            assertTrue("expected multiple key pages", hash.keyPages().length > 1);
+            assertTrue(
+                "BigCore ramBytesUsed (" + hash.ramBytesUsed() + ") must include key pages (" + expectedKeyPagesBytes + ")",
+                hash.ramBytesUsed() > expectedKeyPagesBytes
+            );
+        }
+    }
+
     static class TestRecycler extends PageCacheRecycler {
         private final List<MyV<?>> open = new ArrayList<>();
 

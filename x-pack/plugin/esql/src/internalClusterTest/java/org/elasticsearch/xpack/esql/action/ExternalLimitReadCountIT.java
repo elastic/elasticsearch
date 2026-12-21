@@ -463,6 +463,26 @@ public class ExternalLimitReadCountIT extends AbstractExternalDataSourceIT {
         assertThat("warm repeat must pay 0 backend LIST pages", CountingStorageProvider.backendListingPages(), equalTo(0L));
     }
 
+    public void testWarmParquetFilteredLimitPrunesRejectedTailFiles() throws Exception {
+        String dataset = registerParquetValDataset("parquet_warm_limit_tail", FILES, 10, 2, f -> f == FILES - 1);
+        String coordinator = internalCluster().getNodeNames()[0];
+        query(coordinator, "FROM " + dataset + " | STATS avg = AVG(val)").close();
+        CountingStorageProvider.reset();
+
+        var request = syncEsqlQueryRequest("FROM " + dataset + " | WHERE val == 1 | KEEP val | LIMIT 5");
+        request.pragmas(new QueryPragmas(Settings.builder().put(QueryPragmas.TASK_CONCURRENCY.getKey(), 1).build()));
+        request.acceptedPragmaRisks(true);
+        request.profile(true);
+        try (var response = client(coordinator).execute(EsqlQueryAction.INSTANCE, request).actionGet()) {
+            assertEquals(List.of(List.of(1), List.of(1), List.of(1), List.of(1), List.of(1)), getValuesList(response));
+            assertEquals("only the matching tail file is planned", 1, response.getExecutionInfo().queryProfile().filesScanned());
+        }
+        assertTrue(
+            "no rejected file should be read, read=" + CountingStorageProvider.pathsRead(),
+            CountingStorageProvider.pathsRead().stream().allMatch(path -> path.endsWith("part-0011.parquet"))
+        );
+    }
+
     /**
      * Cold-repeat terminal-first-page pin: two identical filtered-{@code LIMIT} queries on a 12-file
      * Parquet glob with a two-file schema sample and {@code listPageSize(12)} hit EOF on Page 1,

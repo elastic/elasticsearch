@@ -52,6 +52,7 @@ import org.elasticsearch.index.fielddata.plain.SortedNumericIndexFieldData;
 import org.elasticsearch.index.mapper.BatchMappingContext;
 import org.elasticsearch.index.mapper.BlockLoader;
 import org.elasticsearch.index.mapper.BlockSourceReader;
+import org.elasticsearch.index.mapper.ColumnarNullPolicy;
 import org.elasticsearch.index.mapper.CompositeSyntheticFieldLoader;
 import org.elasticsearch.index.mapper.DocValuesFieldFactory;
 import org.elasticsearch.index.mapper.DocumentParserContext;
@@ -862,7 +863,12 @@ public class ScaledFloatFieldMapper extends FieldMapper {
             case EscfColumnKind.ARRAY -> switch (source.leafValueKind()) {
                 case EscfColumnKind.LONG -> scaledFromLongs(source, ctx.recycler());
                 case EscfColumnKind.DOUBLE -> scaledFromDoubles(source, ctx.recycler());
-                case EscfColumnKind.STRING -> scaledFromStrings(source, ctx.recycler(), recordsOffsets);
+                case EscfColumnKind.STRING -> scaledFromStrings(
+                    source,
+                    ctx.recycler(),
+                    // Where nulls are dropped, an empty-string element takes no offsets slot on the row path either.
+                    recordsOffsets && ColumnarNullPolicy.dropsNulls(indexSettings) == false
+                );
                 default -> throw new UnsupportedOperationException(
                     Strings.format(
                         "mapColumnBatch: ESCF array element kind [%s] is not yet supported for field [%s]",
@@ -947,7 +953,13 @@ public class ScaledFloatFieldMapper extends FieldMapper {
                         encodeFinite(source.getDoubleValue(doc))
                     );
                     case SourceValueType.STRING -> setFromString(builder, doc, source.getBinaryValue(doc), false);
-                    // Nulls, booleans and arrays in a UNION column stay on the row path.
+                    // A null that is the whole value of the field is its null_value or absent, with no offsets slot in any version.
+                    case SourceValueType.NULL -> {
+                        if (nullValue != null) {
+                            builder.setLong(doc, encode(nullValue, scalingFactor));
+                        }
+                    }
+                    // Booleans and arrays in a UNION column stay on the row path.
                     default -> throw new UnsupportedOperationException(
                         Strings.format(
                             "mapColumnBatch: ESCF value type [%s] is not yet supported for field [%s]",

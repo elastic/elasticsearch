@@ -14,6 +14,8 @@ import org.elasticsearch.cluster.metadata.IndexMetadata;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.index.IndexSettings;
+import org.elasticsearch.index.IndexVersions;
+import org.elasticsearch.test.index.IndexVersionUtils;
 import org.elasticsearch.xcontent.XContentBuilder;
 
 import java.io.IOException;
@@ -542,9 +544,26 @@ public class BooleanFieldMapperColumnarCompatibilityTests extends AbstractColumn
         );
     }
 
-    /** A null array element takes a null offsets slot on the row path, which the batch path cannot write, so the batch falls back. */
-    public void testNullInArrayWithoutNullValueBailsOut() throws IOException {
+    /** From {@link IndexVersions#COLUMNAR_DROPS_NULL_ELEMENTS} a null array element takes no offsets slot, so the batch maps it. */
+    public void testNullInArrayWithoutNullValue() throws IOException {
+        assertColumnarMatchesXContent(
+            mapping(b -> b.startObject(FIELD).field("type", "boolean").endObject()),
+            multiValueColumnarSettings(),
+            batch(
+                "null elements in boolean arrays",
+                1L,
+                doc("d1", 1L, "{\"f\":[true,null,false]}"),
+                doc("d2", 2L, "{\"f\":[null]}"),
+                doc("d3", 3L, "{\"f\":null}"),
+                doc("d4", 4L, "{\"f\":[false,true]}")
+            )
+        );
+    }
+
+    /** Before that version a null array element takes an offsets slot the batch path cannot write, so the batch falls back. */
+    public void testNullInArrayWithoutNullValueBailsOutOnLegacyIndex() throws IOException {
         final var mapperService = createMapperService(
+            IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_DROPS_NULL_ELEMENTS),
             multiValueColumnarSettings(),
             mapping(b -> b.startObject(FIELD).field("type", "boolean").endObject())
         );

@@ -2338,6 +2338,8 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
         /** Set when {@link ExternalSliceQueue#nextSplit()} is null but a listing page may still arrive. */
         @Nullable
         SubscribableListener<Void> refillSignal;
+        /** True only when {@link #refillSignal} is an unfinished {@link ExternalSliceQueue#refill} wait. */
+        boolean refillFromQueue;
 
         ProducerState(
             @Nullable ExternalSliceQueue queue,
@@ -2433,7 +2435,9 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
                             break;
                         }
                         SubscribableListener<Void> refill = state.refillSignal;
+                        boolean refillFromQueue = state.refillFromQueue;
                         state.refillSignal = null;
+                        state.refillFromQueue = false;
                         if (refill == null || stopIfNoFurtherCandidates() || state.buffer.noMoreInputs()) {
                             state.buffer.commitInFlightBytes();
                             snapshotFormatReaderStatus(state);
@@ -2441,7 +2445,9 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
                             return;
                         }
                         if (refill.isDone() == false) {
-                            state.queue.recordEmptyWait();
+                            if (refillFromQueue) {
+                                state.queue.recordEmptyWait();
+                            }
                             state.opening.set(false);
                             handedOff = true;
                             parkUntilReady(refill, state, completionListener);
@@ -3021,6 +3027,7 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
         // a sibling would claim them and this producer would sleep through the whole page.
         if (listing.remaining() > 0) {
             state.refillSignal = SubscribableListener.nullSuccess();
+            state.refillFromQueue = false;
             return;
         }
         if (listing.needsRefill() == false) {
@@ -3028,6 +3035,7 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
         }
         if (shouldQuiesceBeforeRefill() && isCaughtUp() == false) {
             state.refillSignal = quiesceThenRefill(state);
+            state.refillFromQueue = false;
             return;
         }
         SubscribableListener<Void> refill = state.queue.refill(this::refillCancelled);
@@ -3036,6 +3044,7 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
             refill.addListener(ActionListener.wrap(v -> {}, failure::set));
             if (failure.get() != null) {
                 state.refillSignal = refill;
+                state.refillFromQueue = false;
                 return;
             }
             // Listing exhausted: do not set refillSignal or the open loop retries forever.
@@ -3046,6 +3055,7 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
             }
         }
         state.refillSignal = refill;
+        state.refillFromQueue = refill.isDone() == false;
         state.buffer.setSplitsTotal(state.queue.totalSlices());
     }
 
@@ -3081,7 +3091,11 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
                 // refill() re-checks pending/continuation under the lock. Do not gate on
                 // needsRefill() here: a concurrent append between that check and refill()
                 // would complete the producer while splits sit in pending.
-                state.queue.refill(AsyncExternalSourceOperatorFactory.this::refillCancelled).addListener(ActionListener.wrap(v -> {
+                SubscribableListener<Void> refill = state.queue.refill(AsyncExternalSourceOperatorFactory.this::refillCancelled);
+                if (refill.isDone() == false) {
+                    state.queue.recordEmptyWait();
+                }
+                refill.addListener(ActionListener.wrap(v -> {
                     state.buffer.setSplitsTotal(state.queue.totalSlices());
                     done.onResponse(null);
                 }, done::onFailure));
@@ -3140,6 +3154,8 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
                 releaseQueueClaim(state);
                 ExternalSplit split = state.queue.nextSplit();
                 if (split == null) {
+                    state.leaves = null;
+                    state.leafIndex = 0;
                     maybeStartRefill(state);
                     return false;
                 }

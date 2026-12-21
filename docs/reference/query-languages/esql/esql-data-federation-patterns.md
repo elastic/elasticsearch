@@ -307,7 +307,12 @@ Writing `"resource": "s3://logs-bucket/access/{year}/*.parquet"` instead would r
 
 #### Composite path segments
 
-{applies_to}`stack: preview 9.7+` {applies_to}`serverless: preview` When [`partition_detection`](esql-data-federation-dataset-settings.md#partition-detection)
+```{applies_to}
+stack: preview 9.7+
+serverless: preview
+```
+
+When [`partition_detection`](esql-data-federation-dataset-settings.md#partition-detection)
 is set to `template`, a single path segment in `partition_path` can combine literal text and one or more
 placeholders, such as `dt={year}-{month}-{day}`, `dt={year}-{month}-{day}-{hour}`, `{year}-{month}-{day}/{hour}`,
 `{year}{month}{day}`, or `y={year}/m={month}/d={day}/h={hour}/m={minute}`:
@@ -325,6 +330,11 @@ placeholders, such as `dt={year}-{month}-{day}`, `dt={year}-{month}-{day}-{hour}
   (for example `dt=bad`) reads `null` for that segment's partition columns and emits one warning per query,
   keeping partition columns for matching folders. Files at mixed directory depths fall back to no detected
   partition columns rather than mixing levels.
+- Datasets stored before composite segments were supported:
+  - With `auto`, a composite template keeps Hive detection. Switching to `template` replaces Hive columns such
+    as `dt` with the template's columns.
+  - With `template`, a segment such as `dt={year}-{month}-{day}` used to be a literal folder name. It now parses
+    into partition columns.
 
 For Hive `key=value` folders, write `key=*` in the resource rather than a bare `*`. Refer to
 [Write the resource for a partitioned dataset](#write-the-resource-for-a-partitioned-dataset).

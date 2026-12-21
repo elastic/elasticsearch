@@ -29,6 +29,7 @@ import org.elasticsearch.xpack.esql.datasources.spi.StorageObjectMetrics;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageObjectMetricsCounters;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
 
+import java.io.Closeable;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.UncheckedIOException;
@@ -221,7 +222,7 @@ class RetryableStorageObject implements StorageObject, ResumeBypassingStorageObj
         // otherwise treat as a hard error. Local file reads surface plain IOExceptions and are intentionally NOT
         // typed: a local-disk read fault is a genuine hard error, not a transient transport drop. In production
         // the decompressor sits ABOVE this layer, so a resume re-opens the (length-bearing) compressed bytes.
-        return new ResumingInputStream(openWithRetry(this::openOrAbort, "newStream"), 0, READ_TO_END);
+        return new ResumingInputStream(this::openOrAbort, "newStream", 0, READ_TO_END);
     }
 
     @Override
@@ -230,7 +231,7 @@ class RetryableStorageObject implements StorageObject, ResumeBypassingStorageObj
         // re-opens the remaining byte range and resumes — byte-exact, governed by the same RetryPolicy.
         // This is the path text segments and parquet row-groups/footers read through, so closing the
         // mid-read gap here makes every format resilient without per-format code.
-        return new ResumingInputStream(openWithRetry(() -> openOrAbort(position, length), "newStream(range)"), position, length);
+        return new ResumingInputStream(() -> openOrAbort(position, length), "newStream(range)", position, length);
     }
 
     @Override
@@ -570,8 +571,7 @@ class RetryableStorageObject implements StorageObject, ResumeBypassingStorageObj
                     return;
                 }
                 if (speculation != null) {
-                    // Do not leave an abandoned anchor waiting on a retry timer. The ordinary read can retry.
-                    speculation.requireFallback();
+                    speculation.retryAfter(decision.delayMillis(), retryScheduler, retryPolicy::nanoTime);
                     listener.onFailure(e);
                     return;
                 }
@@ -827,20 +827,33 @@ class RetryableStorageObject implements StorageObject, ResumeBypassingStorageObj
          */
         private boolean belowProgressFloor;
 
-        ResumingInputStream(InputStream initial, long position, long length) {
-            this.current = initial;
+        ResumingInputStream(RetryPolicy.IOSupplier<InputStream> open, String operation, long position, long length) throws IOException {
             this.position = position;
             this.length = length;
-            this.pinnedGeneration = delegate.contentGeneration();
-            this.pinnedKnownLength = delegate.knownLength();
-            this.windowStartNanos = retryPolicy.nanoTime();
-            this.unregisterAbort = StorageRetryCancellation.isSpeculativeRead() ? StorageRetryCancellation.registerCancel(() -> {
-                try {
-                    closeCurrent();
-                } catch (IOException e) {
-                    throw new UncheckedIOException(e);
+            unregisterAbort = StorageRetryCancellation.isSpeculativeRead()
+                ? StorageRetryCancellation.registerCancel(this::abortSpeculation)
+                : null;
+            boolean opened = false;
+            try {
+                adoptStream(openWithRetry(open, operation));
+                this.pinnedGeneration = delegate.contentGeneration();
+                this.pinnedKnownLength = delegate.knownLength();
+                this.windowStartNanos = retryPolicy.nanoTime();
+                opened = true;
+            } finally {
+                if (opened == false) {
+                    close();
                 }
-            }) : null;
+            }
+        }
+
+        private void abortSpeculation() {
+            // Drop the active GET (including a blocked open) before closing the stream and returning its permit.
+            try (Closeable ignored = this::closeCurrent) {
+                RetryableStorageObject.this.close();
+            } catch (IOException e) {
+                throw new UncheckedIOException(e);
+            }
         }
 
         // Consecutive re-opens since the last byte of progress, and when that "stuck" episode began.
@@ -1003,11 +1016,11 @@ class RetryableStorageObject implements StorageObject, ResumeBypassingStorageObj
                         // Open-ended (to-EOF) mode: re-open [resumeFrom, end] as an open-ended range; the
                         // underlying stream's EOF marks completion. If the fault landed exactly at EOF, the
                         // provider answers the past-the-end open-ended read with an empty stream.
-                        adoptResume(openResumeAdmitted(resumeFrom, READ_TO_END, "newStream(resume-open)"));
+                        adoptStream(openResumeAdmitted(resumeFrom, READ_TO_END, "newStream(resume-open)"));
                     } else {
                         long remaining = length - delivered;
                         // If everything was delivered, an empty stream is EOF.
-                        adoptResume(
+                        adoptStream(
                             remaining > 0 ? openResumeAdmitted(resumeFrom, remaining, "newStream(resume)") : InputStream.nullInputStream()
                         );
                     }
@@ -1113,12 +1126,15 @@ class RetryableStorageObject implements StorageObject, ResumeBypassingStorageObj
             }
         }
 
-        private void adoptResume(InputStream opened) throws IOException {
-            current = opened;
-            if (isAborted()) {
-                current.close();
-                throw new IOException("read aborted");
+        private void adoptStream(InputStream opened) throws IOException {
+            synchronized (this) {
+                if (isAborted() == false) {
+                    current = opened;
+                    return;
+                }
             }
+            opened.close();
+            throw new IOException("read aborted");
         }
 
         private void throwIfAborted(Exception cause) throws IOException {
@@ -1204,8 +1220,15 @@ class RetryableStorageObject implements StorageObject, ResumeBypassingStorageObj
         }
 
         private void closeCurrent() throws IOException {
-            if (aborted.compareAndSet(false, true)) {
-                current.close();
+            final InputStream stream;
+            synchronized (this) {
+                if (aborted.compareAndSet(false, true) == false) {
+                    return;
+                }
+                stream = current;
+            }
+            if (stream != null) {
+                stream.close();
             }
         }
 

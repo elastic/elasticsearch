@@ -8,6 +8,7 @@ package org.elasticsearch.xpack.esql.datasources;
 
 import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.action.ActionListener;
+import org.elasticsearch.action.ActionRunnable;
 import org.elasticsearch.action.support.ContextPreservingActionListener;
 import org.elasticsearch.action.support.SubscribableListener;
 import org.elasticsearch.cluster.metadata.DatasetFieldMapping;
@@ -1814,6 +1815,7 @@ public class ExternalSourceResolver {
                             speculation.get(),
                             anchorPath,
                             anchorHint,
+                            metadataReadExecutor,
                             l -> resolveAnchorAsync(
                                 anchorPath,
                                 anchorHint,
@@ -1903,26 +1905,37 @@ public class ExternalSourceResolver {
         @Nullable AnchorSpeculation speculation,
         StoragePath anchorPath,
         ListingHint anchorHint,
+        Executor executor,
         CheckedConsumer<ActionListener<ExternalSourceMetadata>, Exception> resolve,
         ActionListener<ExternalSourceMetadata> listener
     ) {
         if (speculation == null) {
             ActionListener.run(listener, resolve);
-        } else if (speculation.path.equals(anchorPath) && speculation.hint.equals(anchorHint)) {
+            return;
+        }
+        // The ordinary read may join a cache load, so never start it on the speculative GET's completion thread.
+        var fallback = ActionRunnable.wrap(listener, l -> {
+            speculation.io.ensureQueryNotCancelled();
+            executor.execute(ActionRunnable.wrap(l, resolved -> {
+                speculation.io.ensureQueryNotCancelled();
+                resolve.accept(resolved);
+            }));
+        });
+        if (speculation.path.equals(anchorPath) && speculation.hint.equals(anchorHint)) {
             speculation.result.addListener(ActionListener.wrap(metadata -> speculation.io.finish(() -> ActionListener.run(listener, l -> {
                 speculation.publishSchema.run();
                 speculation.publishWarnings.run();
                 l.onResponse(metadata);
             })), e -> speculation.io.finish(() -> {
                 if (anchorNeedsFallback(speculation, e)) {
-                    ActionListener.run(listener, resolve);
+                    ActionListener.run(listener, l -> speculation.io.scheduleFallback(fallback));
                 } else {
                     speculation.publishWarnings.run();
                     listener.onFailure(e);
                 }
             })));
         } else {
-            abandonAnchor(speculation, () -> ActionListener.run(listener, resolve));
+            abandonAnchor(speculation, fallback);
         }
     }
 

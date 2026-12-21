@@ -12273,7 +12273,7 @@ public class ExternalSourceResolverTests extends ESTestCase {
         for (ExternalSourceResolver.AnchorSpeculation miss : misses) {
             AtomicInteger resolves = new AtomicInteger();
             PlainActionFuture<ExternalSourceMetadata> future = new PlainActionFuture<>();
-            ExternalSourceResolver.adoptOrResolveAnchor(miss, anchor, hint, l -> {
+            ExternalSourceResolver.adoptOrResolveAnchor(miss, anchor, hint, Runnable::run, l -> {
                 resolves.incrementAndGet();
                 l.onResponse(null);
             }, future);
@@ -12286,12 +12286,75 @@ public class ExternalSourceResolverTests extends ESTestCase {
 
         ExternalSourceResolver.AnchorSpeculation hit = new ExternalSourceResolver.AnchorSpeculation(anchor, hint, () -> false);
         PlainActionFuture<ExternalSourceMetadata> future = new PlainActionFuture<>();
-        ExternalSourceResolver.adoptOrResolveAnchor(hit, anchor, hint, l -> fail("an adopted speculation is not read again"), future);
+        ExternalSourceResolver.adoptOrResolveAnchor(
+            hit,
+            anchor,
+            hint,
+            Runnable::run,
+            l -> fail("an adopted speculation is not read again"),
+            future
+        );
         hit.result.onFailure(new IllegalStateException("anchor unreadable"));
         assertEquals(
             "anchor unreadable",
             expectThrows(IllegalStateException.class, () -> future.actionGet(10, TimeUnit.SECONDS)).getMessage()
         );
+    }
+
+    public void testAnchorFallbackDispatchesToMetadataExecutor() {
+        StoragePath anchor = StoragePath.of("s3://bucket/data/a.parquet");
+        ListingHint hint = new ListingHint(100, 7, 1, "v1");
+        var hit = new ExternalSourceResolver.AnchorSpeculation(anchor, hint, () -> false);
+        PlainActionFuture<ExternalSourceMetadata> future = new PlainActionFuture<>();
+        AtomicReference<Runnable> scheduled = new AtomicReference<>();
+        ExternalSourceResolver.adoptOrResolveAnchor(hit, anchor, hint, scheduled::set, l -> {
+            assertFalse(StorageRetryCancellation.isSpeculativeRead());
+            l.onResponse(null);
+        }, future);
+        hit.io.run(() -> hit.result.onFailure(hit.io.admissionMiss()));
+        assertFalse("the retry must not run inline on the storage completion thread", future.isDone());
+        scheduled.get().run();
+        assertNull(future.actionGet(10, TimeUnit.SECONDS));
+    }
+
+    public void testAnchorFallbackReportsExecutorRejection() {
+        StoragePath anchor = StoragePath.of("s3://bucket/data/a.parquet");
+        ListingHint hint = new ListingHint(100, 7, 1, "v1");
+        var hit = new ExternalSourceResolver.AnchorSpeculation(anchor, hint, () -> false);
+        PlainActionFuture<ExternalSourceMetadata> future = new PlainActionFuture<>();
+        var rejection = new EsRejectedExecutionException("metadata executor rejected fallback", true);
+        ExternalSourceResolver.adoptOrResolveAnchor(
+            hit,
+            anchor,
+            hint,
+            ignored -> { throw rejection; },
+            l -> fail("rejected fallback must not read"),
+            future
+        );
+        hit.result.onFailure(hit.io.admissionMiss());
+        assertSame(rejection, expectThrows(EsRejectedExecutionException.class, () -> future.actionGet(10, TimeUnit.SECONDS)));
+    }
+
+    public void testAnchorFallbackDoesNotReadAfterQueryCancellation() {
+        StoragePath anchor = StoragePath.of("s3://bucket/data/a.parquet");
+        ListingHint hint = new ListingHint(100, 7, 1, "v1");
+        AtomicBoolean cancelled = new AtomicBoolean();
+        var hit = new ExternalSourceResolver.AnchorSpeculation(anchor, hint, cancelled::get);
+        PlainActionFuture<ExternalSourceMetadata> future = new PlainActionFuture<>();
+        AtomicReference<Runnable> scheduled = new AtomicReference<>();
+        hit.io.retryAfter(1000, (command, delay, executor) -> scheduled.set(command), () -> 0);
+        hit.result.onFailure(new IllegalStateException("discarded retryable failure"));
+        ExternalSourceResolver.adoptOrResolveAnchor(
+            hit,
+            anchor,
+            hint,
+            ignored -> fail("a cancelled fallback must not submit metadata work"),
+            l -> fail("a cancelled fallback must not read"),
+            future
+        );
+        cancelled.set(true);
+        scheduled.get().run();
+        expectThrows(TaskCancelledException.class, () -> future.actionGet(10, TimeUnit.SECONDS));
     }
 
     /**

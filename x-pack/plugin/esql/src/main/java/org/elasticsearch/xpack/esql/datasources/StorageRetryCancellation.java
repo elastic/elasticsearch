@@ -27,6 +27,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.BooleanSupplier;
+import java.util.function.LongSupplier;
 
 /**
  * Ambient, thread-local cancellation signal consulted by the synchronous storage-retry backoff sites
@@ -181,6 +182,9 @@ public final class StorageRetryCancellation {
         private final AtomicBoolean abandoned = new AtomicBoolean();
         private final List<Releasable> aborts = new CopyOnWriteArrayList<>();
         private volatile boolean needsFallback;
+        private volatile RetryDelay retryDelay;
+
+        private record RetryDelay(long deadlineNanos, RetryScheduler scheduler, LongSupplier clock) {}
 
         Speculation(BooleanSupplier queryCancelled) {
             this.queryCancelled = queryCancelled;
@@ -199,6 +203,12 @@ public final class StorageRetryCancellation {
             return abandoned.get() || queryCancelled.getAsBoolean();
         }
 
+        void ensureQueryNotCancelled() {
+            if (queryCancelled.getAsBoolean()) {
+                throw new TaskCancelledException(CANCELLED_MESSAGE);
+            }
+        }
+
         RuntimeException admissionMiss() {
             requireFallback();
             return new ConcurrencyLimiter.SpeculativeAdmissionException();
@@ -206,6 +216,23 @@ public final class StorageRetryCancellation {
 
         void requireFallback() {
             needsFallback = true;
+        }
+
+        void retryAfter(long delayMillis, RetryScheduler scheduler, LongSupplier clock) {
+            retryDelay = new RetryDelay(clock.getAsLong() + TimeUnit.MILLISECONDS.toNanos(delayMillis), scheduler, clock);
+            requireFallback();
+        }
+
+        // Only an adopted read honors the failed attempt's cooldown; an abandoned guess has no timer to cancel.
+        void scheduleFallback(Runnable fallback) {
+            ensureQueryNotCancelled();
+            RetryDelay delay = retryDelay;
+            long remaining = delay == null ? 0 : delay.deadlineNanos() - delay.clock().getAsLong();
+            if (remaining > 0) {
+                delay.scheduler().schedule(fallback, 1 + TimeUnit.NANOSECONDS.toMillis(remaining - 1), Runnable::run);
+            } else {
+                fallback.run();
+            }
         }
 
         boolean needsFallback() {

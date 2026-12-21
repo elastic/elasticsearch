@@ -6559,8 +6559,11 @@ public class FileSplitProviderPagedListingTests extends ESTestCase {
                         }
                     }
                     assertTrue("close throw must attach as suppressed", foundCloseSuppressed);
-                    assertEquals(0L, run.held());
-                    assertEquals(0L, breaker.getUsed());
+                    // The part=1 slot lists in parallel and close does not wait for it, so its page refunds after the failure.
+                    assertBusy(() -> {
+                        assertEquals(0L, run.held());
+                        assertEquals(0L, breaker.getUsed());
+                    });
                 } finally {
                     Releasables.close(run, res);
                 }
@@ -7657,7 +7660,194 @@ public class FileSplitProviderPagedListingTests extends ESTestCase {
         }
     }
 
-    private static final class CountingPagedStorageProvider implements StorageProvider {
+    public void testMultiNodePagedRecursiveStartupAndRunWithinThreePageBudget() throws Exception {
+        String recursivePattern = "s3://bucket/logs/" + "**/*.csv";
+        List<StorageEntry> fanOutFiles = List.of(
+            entry("s3://bucket/logs/d0/f0.csv"),
+            entry("s3://bucket/logs/d0/f1.csv"),
+            entry("s3://bucket/logs/d1/f2.csv"),
+            entry("s3://bucket/logs/d1/f3.csv"),
+            entry("s3://bucket/logs/d2/f4.csv"),
+            entry("s3://bucket/logs/d2/f5.csv"),
+            entry("s3://bucket/logs/d3/f6.csv"),
+            entry("s3://bucket/logs/d3/f7.csv")
+        );
+        ListingWalkHarness inner = new ListingWalkHarness(fanOutFiles, 2);
+        Map<String, AtomicInteger> pageCounts = new ConcurrentHashMap<>();
+        Set<String> startedPrefixes = ConcurrentHashMap.newKeySet();
+        AtomicInteger inFlightLists = new AtomicInteger();
+        AtomicInteger peakInFlightLists = new AtomicInteger();
+        AtomicInteger peakBuffered = new AtomicInteger();
+        AtomicInteger peakCombined = new AtomicInteger();
+        AtomicInteger reserveCalls = new AtomicInteger();
+        AtomicInteger activeListedPageLeases = new AtomicInteger();
+        AtomicInteger peakListedPageLeases = new AtomicInteger();
+        AtomicReference<FileSplitProvider.SlotListingCoordinator> coordRef = new AtomicReference<>();
+        AtomicReference<ExternalSliceQueue> queueRef = new AtomicReference<>();
+        CountDownLatch d0Started = new CountDownLatch(1);
+        CountDownLatch releaseD0 = new CountDownLatch(1);
+
+        Runnable sampleBudget = () -> {
+            FileSplitProvider.SlotListingCoordinator coord = coordRef.get();
+            ExternalSliceQueue q = queueRef.get();
+            int buffered = coord != null ? coord.bufferedSpeculativePageCount() : 0;
+            int coordInFlight = coord != null ? coord.inFlightFolderCount() : 0;
+            int qPages = q != null ? q.activePageCount() + (q.hasPrefetchedPage() ? 1 : 0) : 0;
+            int inFlight = Math.max(inFlightLists.get(), coordInFlight);
+            peakInFlightLists.accumulateAndGet(inFlight, Math::max);
+            peakBuffered.accumulateAndGet(buffered, Math::max);
+            peakCombined.accumulateAndGet(inFlight + buffered + qPages, Math::max);
+        };
+
+        StorageProvider gatedProvider = new CountingPagedStorageProvider(inner, pageCounts) {
+            @Override
+            public ListingPage listObjectsPage(StoragePath prefix, @Nullable String namePrefix, boolean recursive, @Nullable String token)
+                throws IOException {
+                startedPrefixes.add(prefix.toString());
+                inFlightLists.incrementAndGet();
+                sampleBudget.run();
+                try {
+                    if (prefix.toString().endsWith("/d0") && token == null) {
+                        d0Started.countDown();
+                        awaitQuietly(releaseD0);
+                    }
+                    ListingPage page = super.listObjectsPage(prefix, namePrefix, recursive, token);
+                    sampleBudget.run();
+                    return page;
+                } finally {
+                    inFlightLists.decrementAndGet();
+                }
+            }
+        };
+
+        Settings settings = Settings.builder()
+            .put(ExternalSourceSettings.MAX_DISCOVERED_FILES.getKey(), 2)
+            .put(ExternalSourceSettings.MAX_CONCURRENT_REQUESTS.getKey(), 4)
+            .build();
+        LimitedBreaker breaker = new LimitedBreaker("test-pre-list-budget", ByteSizeValue.ofMb(16));
+        ExternalPlanningReservation reservation = new ExternalPlanningReservation(breaker);
+        ExternalPlanningReservation.Run run = reservation.openRun();
+        PlanningMemory trackedMemory = new PlanningMemory() {
+            @Override
+            public void reserve(long bytes) {
+                run.reserve(bytes);
+            }
+
+            @Override
+            public Releasable reservePage(long bytes) {
+                Releasable delegate = run.reservePage(bytes);
+                if (reserveCalls.incrementAndGet() == 1) {
+                    // First reservation is SlotListingCoordinator's slot-table entry; track page leases separately.
+                    return delegate;
+                }
+                int active = activeListedPageLeases.incrementAndGet();
+                peakListedPageLeases.accumulateAndGet(active, Math::max);
+                AtomicBoolean released = new AtomicBoolean();
+                return () -> {
+                    try {
+                        delegate.close();
+                    } finally {
+                        if (released.compareAndSet(false, true)) {
+                            activeListedPageLeases.decrementAndGet();
+                        }
+                    }
+                };
+            }
+        };
+        ExecutorService io = Executors.newFixedThreadPool(4);
+        try (
+            ExternalSourceCacheService cache = new ExternalSourceCacheService(settings);
+            StorageProviderRegistry reg = registry(gatedProvider)
+        ) {
+            FileSourceFactory factory = wiredFactory(reg, cache, settings);
+            FileSplitProvider fsp = (FileSplitProvider) factory.splitProvider();
+            SplitDiscoveryContext ctx = new SplitDiscoveryContext(
+                new SimpleSourceMetadata(List.of(), "csv", recursivePattern),
+                GlobExpander.truncatedFileListOf(List.of(fanOutFiles.get(0)), recursivePattern),
+                Map.of(),
+                FFW,
+                PartitionMetadata.EMPTY,
+                List.of(),
+                ExternalSchema.EMPTY
+            ).withPagedListing(true).withReducingScan(true).withSpeculativeLookAhead(false).withLive(() -> false, trackedMemory);
+
+            PlainActionFuture<SplitDiscoveryResult> p1Future = new PlainActionFuture<>();
+            fsp.discoverSplitsAsync(ctx, io, p1Future);
+
+            // Startup BEFORE page 1 returns: only d0 is listed; no speculative look-ahead LISTs are submitted.
+            assertTrue(d0Started.await(10, TimeUnit.SECONDS));
+            sampleBudget.run();
+            assertEquals("startup must issue at most 1 in-flight LIST before page 1 returns", 1, inFlightLists.get());
+            assertEquals("only d0 may be listed before page 1 returns", Set.of("s3://bucket/logs/d0"), startedPrefixes);
+            assertTrue("startup budget <= 3", peakCombined.get() <= 3);
+            assertTrue("startup page leases <= 3", peakListedPageLeases.get() <= 3);
+
+            releaseD0.countDown();
+            SplitDiscoveryResult p1 = p1Future.actionGet(10, TimeUnit.SECONDS);
+            assertNotNull(p1.resume());
+            assertTrue(p1.resume().hasFanOut());
+            FileSplitProvider.SlotListingCoordinator coord = (FileSplitProvider.SlotListingCoordinator) p1.resume().fanOut();
+            coordRef.set(coord);
+            assertEquals(0, coord.inFlightFolderCount());
+            assertEquals(0, coord.bufferedSpeculativePageCount());
+            sampleBudget.run();
+
+            ExternalSliceQueue queue = new ExternalSliceQueue(
+                p1.splits(),
+                new ListingContinuation(ctx, p1.resume(), null, p1.planningReservation(), false),
+                2,
+                0
+            );
+            queueRef.set(queue);
+            queue.enableStrictResidency();
+            factory.wirePagedRefill(queue, io);
+            queue.kickPrefetch();
+            sampleBudget.run();
+
+            List<String> served = new ArrayList<>();
+            try {
+                while (true) {
+                    sampleBudget.run();
+                    ExternalSplit split = queue.nextSplit();
+                    if (split != null) {
+                        served.add(((FileSplit) split).path().toString());
+                        sampleBudget.run();
+                        continue;
+                    }
+                    ExternalSliceQueue.ListingState state = queue.listingState();
+                    if (state.remaining() > 0) {
+                        continue;
+                    }
+                    if (state.needsRefill() == false) {
+                        break;
+                    }
+                    PlainActionFuture<Void> refill = new PlainActionFuture<>();
+                    queue.refill(() -> false).addListener(refill);
+                    refill.actionGet(10, TimeUnit.SECONDS);
+                    sampleBudget.run();
+                }
+            } finally {
+                queue.close();
+            }
+
+            assertEquals("no speculative look-ahead LISTs allowed with allowSpeculativeLookAhead=false", 1, peakInFlightLists.get());
+            assertEquals("no buffered speculative pages allowed", 0, peakBuffered.get());
+            assertTrue("peak in-flight + buffered + queue pages must stay <= 3, got " + peakCombined.get(), peakCombined.get() <= 3);
+            assertTrue("peak listed page leases must stay <= 3, got " + peakListedPageLeases.get(), peakListedPageLeases.get() <= 3);
+            assertEquals(0, activeListedPageLeases.get());
+            assertEquals(fanOutFiles.stream().map(e -> e.path().toString()).toList(), served);
+            for (int d = 0; d < 4; d++) {
+                assertEquals("slot d" + d + " must be listed once", 1, pageCounts.get("s3://bucket/logs/d" + d + "||true|null").get());
+            }
+            assertEquals(0L, run.held());
+            assertEquals(0L, breaker.getUsed());
+        } finally {
+            Releasables.close(run, reservation);
+            terminate(io);
+        }
+    }
+
+    private static class CountingPagedStorageProvider implements StorageProvider {
         private final StorageProvider delegate;
         private final Map<String, AtomicInteger> pageCounts;
 
@@ -8089,10 +8279,14 @@ public class FileSplitProviderPagedListingTests extends ESTestCase {
                     assertEquals(0L, run.held());
                     assertEquals(0L, breaker.getUsed());
 
+                    // The second footer is opened only if its gather slot starts before the first covers the LIMIT, and the
+                    // reader has no footer cache, so each run may plan one or two files independently.
+                    int openedBeforeWarm = opened.get();
                     SplitDiscoveryResult warm = discoverAsync(fsp, limitCtx, io);
                     assertNull(format + " warm covered Page 1 must drop ListingResume", warm.resume());
                     assertEquals(1, harness.listObjectPages());
-                    assertEquals(cold.splits().size(), warm.splits().size());
+                    assertTrue(warm.splits().size() >= 1 && warm.splits().size() <= 2);
+                    assertEquals(warm.splits().size(), opened.get() - openedBeforeWarm);
                     Releasables.close(warm.planningReservation());
                     assertEquals("warm CachedListingPager fanOut must close with zero leaked reservations", 0L, run.held());
                     assertEquals(0L, breaker.getUsed());

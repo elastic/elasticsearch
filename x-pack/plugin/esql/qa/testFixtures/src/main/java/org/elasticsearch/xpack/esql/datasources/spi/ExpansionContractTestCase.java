@@ -109,6 +109,11 @@ public abstract class ExpansionContractTestCase extends ESTestCase {
     /** Writes {@code rows} as a file of this format, with {@code id}, {@code name}, and {@code items} shaped as {@code shape}. */
     protected abstract StorageObject writeFile(List<Row> rows, ItemsShape shape) throws IOException;
 
+    /** The warnings the reader gives when it reads a file whose {@code items} has this shape. A reader may give none. */
+    protected List<String> warningsFor(ItemsShape shape) {
+        return List.of();
+    }
+
     /** Writes {@code rows} as a file of this format with the columns of {@link #FILE_SCHEMA}. */
     protected final StorageObject writeFile(List<Row> rows) throws IOException {
         return writeFile(rows, ItemsShape.LIST_OF_STRUCTS);
@@ -289,6 +294,10 @@ public abstract class ExpansionContractTestCase extends ESTestCase {
                 List.of(row(1L, "a", null), row(2L, "b", null)),
                 readExpanded(file, items("qty"), List.of("id", "name", "items.qty"), FormatReader.NO_LIMIT)
             );
+            List<String> warnings = warningsFor(shape);
+            if (warnings.isEmpty() == false) {
+                assertWarnings(warnings.toArray(String[]::new));
+            }
         }
     }
 

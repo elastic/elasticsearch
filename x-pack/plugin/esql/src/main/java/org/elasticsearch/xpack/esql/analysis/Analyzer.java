@@ -8,6 +8,7 @@
 package org.elasticsearch.xpack.esql.analysis;
 
 import org.apache.lucene.util.BytesRef;
+import org.elasticsearch.Build;
 import org.elasticsearch.TransportVersion;
 import org.elasticsearch.common.logging.HeaderWarning;
 import org.elasticsearch.common.logging.LoggerMessageFormat;
@@ -799,12 +800,20 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
 
     /**
      * The attributes a query plans with for a dataset's columns, one per top-level field, in order: the dataset counterpart
-     * of {@link #mappingAsAttributes}. A list or a map is one attribute, which carries its field.
+     * of {@link #mappingAsAttributes}. A list or a map is one attribute, which carries its field. Each has the type its field has.
      */
     public static List<Attribute> datasetFieldsAsAttributes(Source source, List<DatasetField> fields) {
+        return datasetFieldsAsAttributes(source, fields, false);
+    }
+
+    /**
+     * {@link #datasetFieldsAsAttributes(Source, List)}, where a list of structs is a {@link DataType#NESTED} column if
+     * {@code nestedType}, which is whether every node of the cluster knows that type.
+     */
+    public static List<Attribute> datasetFieldsAsAttributes(Source source, List<DatasetField> fields, boolean nestedType) {
         List<Attribute> attributes = new ArrayList<>(fields.size());
         for (DatasetField field : fields) {
-            attributes.add(datasetFieldAsAttribute(source, field));
+            attributes.add(DatasetNestedAttribute.column(source, field, nestedType));
         }
         return attributes;
     }
@@ -1151,7 +1160,8 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
             }
 
             var sourceMetadata = resolvedSource.metadata();
-            var attributes = datasetFieldsAsAttributes(plan.source(), sourceMetadata.schema());
+            boolean nestedType = DataType.NESTED.supportedVersion().supportedOn(context.minimumVersion(), Build.current().isSnapshot());
+            var attributes = datasetFieldsAsAttributes(plan.source(), sourceMetadata.schema(), nestedType);
             dropShadowedColumns(attributes, metadata, plan.datasetName(), context);
             attributes.addAll(metadata);
 
@@ -2202,7 +2212,9 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
 
         /** Whether a list or map of that name went through a plan whose output does not keep its field. */
         private static boolean lostItsField(LogicalPlan plan, String name) {
-            boolean unsupported = plan.output().stream().anyMatch(a -> a.name().equals(name) && a.dataType() == UNSUPPORTED);
+            boolean listOrMap = plan.output()
+                .stream()
+                .anyMatch(a -> a.name().equals(name) && (a.dataType() == UNSUPPORTED || a.dataType() == DataType.NESTED));
             return plan.anyMatch(p -> {
                 if (p instanceof SubqueryJoin == false && (p instanceof MergePlan == false || p.children().size() == 1)) {
                     return false;
@@ -2213,7 +2225,7 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                     .filter(a -> a.name().equals(name))
                     .toList();
                 // A column renamed since is only known by its type
-                return inBranches.isEmpty() ? unsupported : inBranches.stream().anyMatch(DatasetNestedAttribute.class::isInstance);
+                return inBranches.isEmpty() ? listOrMap : inBranches.stream().anyMatch(DatasetNestedAttribute.class::isInstance);
             });
         }
 
@@ -2228,7 +2240,19 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                 throw notAListOfStructs(expand, "");
             }
             // The same field in the same place, both of which a rename keeps: one source may describe two lists with one
-            // field, and a top-level list may be named like the path of a list inside another column
+            // field, and a top-level list may be named like the path of a list inside another column. Only an expansion of the rows
+            // this one reads counts, and not one in an IN subquery or another join's right side
+            if (NestedRowChecks.anyMatchAlongRows(
+                expand.child(),
+                p -> p instanceof DatasetNestedExpand outer
+                    && outer.column().field() == column.field()
+                    && outer.column().fieldPath().equals(column.fieldPath())
+            )) {
+                throw nestedExpandError(
+                    expand.target(),
+                    "NESTED_EXPAND cannot read [" + expand.target().name() + "]: NESTED_EXPAND already expanded it"
+                );
+            }
             if (expand.child()
                 .anyMatch(
                     p -> p instanceof DatasetNestedExpand outer
@@ -6898,13 +6922,27 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
             int columnCount = outputs.get(0).size();
             List<DataType> commonTypes = new ArrayList<>(columnCount);
             for (int i = 0; i < columnCount; i++) {
-                DataType type = MergeBranchAlignment.alignmentDataType(outputs.get(0).get(i));
-                for (List<Attribute> out : outputs) {
-                    type = commonType(type, MergeBranchAlignment.alignmentDataType(out.get(i)));
+                List<Attribute> column = column(i, outputs);
+                boolean nestedAsUnsupported = MergeBranchAlignment.nestedMergesAsUnsupported(column);
+                DataType type = mergeType(column.get(0), nestedAsUnsupported);
+                for (Attribute attr : column) {
+                    type = commonType(type, mergeType(attr, nestedAsUnsupported));
                 }
                 commonTypes.add(type);
             }
             return commonTypes;
+        }
+
+        private static List<Attribute> column(int columnIndex, List<List<Attribute>> outputs) {
+            return outputs.stream().map(out -> out.get(columnIndex)).toList();
+        }
+
+        /**
+         * A nested column merges as an unsupported one beside a column of another type, see
+         * {@link MergeBranchAlignment#nestedMergesAsUnsupported}.
+         */
+        private static DataType mergeType(Attribute attr, boolean nestedAsUnsupported) {
+            return nestedAsUnsupported && attr.dataType() == DataType.NESTED ? UNSUPPORTED : MergeBranchAlignment.alignmentDataType(attr);
         }
 
         private static DataType commonType(DataType t1, DataType t2) {
@@ -7001,10 +7039,13 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
 
         private static List<String> collectIncompatibleTypes(int columnIndex, List<List<Attribute>> outputs) {
             List<String> dataTypes = new ArrayList<>();
-            for (List<Attribute> out : outputs) {
-                Attribute attr = out.get(columnIndex);
+            List<Attribute> column = column(columnIndex, outputs);
+            boolean nestedAsUnsupported = MergeBranchAlignment.nestedMergesAsUnsupported(column);
+            for (Attribute attr : column) {
                 if (attr instanceof FieldAttribute fa && fa.field() instanceof TypeConflictedField tcf) {
                     dataTypes.addAll(tcf.types().stream().map(DataType::typeName).toList());
+                } else if (nestedAsUnsupported && attr.dataType() == DataType.NESTED) {
+                    dataTypes.add(UNSUPPORTED.typeName());
                 } else {
                     dataTypes.add(attr.dataType().typeName());
                 }

@@ -20,3 +20,7 @@
 - Put agent-dependent tuning (concurrency, heap) in pipeline `env` beside `machineType`.
 - Cap RAM-derived JVM heaps at ~31g (compressed oops).
 - Use `buildDirectory: /dev/shm/bk` when the job fits in RAM alongside its heap.
+- Spot (`preemptible: true`) GCP agents take their family and zones from `.buildkite/hooks/pre-command`; never hard-code them:
+  - `machineType: ${GCP_SPOT_MACHINE_FAMILY?}-standard-16` (only the shape is per step), `diskType: hyperdisk-balanced`, `spotZones: '${GCP_SPOT_ZONES?}'`.
+  - `buildkite-agent pipeline upload` (or bash, for heredoc scripts) fills them in; `?` fails the upload if one is unset.
+  - In `*.bwc.template.yml` step templates write `\${...}`, since `updateCIBwcVersions` would otherwise read `${...}` as a regex group.

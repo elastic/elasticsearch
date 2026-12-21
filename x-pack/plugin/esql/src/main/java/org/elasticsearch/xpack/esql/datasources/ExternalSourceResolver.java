@@ -2349,12 +2349,19 @@ public class ExternalSourceResolver {
 
     /**
      * Lists a multi-file source via cache or direct expansion. When a prefix bound is active on an
-     * {@code EAGER_STATS} query and a complete unbounded listing is already cached, backs off to
-     * {@link ListingExtents#UNBOUNDED} so warm dataset-aggregate cache hits stay intact; otherwise, if
-     * the truncated sample detects any path-derived partition columns that are not proven fixed by
-     * {@link #templatePartitionSchemaFixedWithoutFullListing}, drops the bound and re-lists eagerly
-     * with {@link ListingExtents#UNBOUNDED} so partition detection sees every path; the discarded
-     * sample's planning memory is refunded first.
+     * {@code EAGER_STATS} query:
+     * <ul>
+     *   <li>For cacheable {@link #hivePartitionSchemaSampleable} configs, reuses a cached complete
+     *       unbounded listing only when it fits {@code extents.maxFiles()} or
+     *       {@link #hiveSampleMatchesCachedSchema} confirms its schema matches the sample; otherwise
+     *       keeps the bounded request as-is without backing off to {@link ListingExtents#UNBOUNDED}.</li>
+     *   <li>Otherwise, if a complete unbounded listing is already cached, backs off to
+     *       {@link ListingExtents#UNBOUNDED} so warm dataset-aggregate cache hits stay intact. If not,
+     *       and the truncated sample detects any path-derived partition columns that are not proven
+     *       fixed by {@link #templatePartitionSchemaFixedWithoutFullListing}, drops the bound and
+     *       re-lists eagerly with {@link ListingExtents#UNBOUNDED} so partition detection sees every
+     *       path; the discarded sample's planning memory is refunded first.</li>
+     * </ul>
      */
     private void listMultiFileAsync(
         String path,

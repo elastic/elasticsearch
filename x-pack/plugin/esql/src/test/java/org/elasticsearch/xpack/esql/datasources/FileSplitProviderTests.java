@@ -12620,7 +12620,7 @@ public class FileSplitProviderTests extends ESTestCase {
             PartitionConfig.CONFIG_PARTITIONING_DETECTION,
             "hive",
             PartitionConfig.CONFIG_PARTITION_TYPES,
-            Map.of("p", "integer")
+            "p:integer"
         );
         PartitionMetadata sampleMeta = HivePartitionDetector.of(Map.of("p", DataType.INTEGER)).detect(prefix, w -> {});
         assertEquals(Map.of("p", DataType.INTEGER), sampleMeta.partitionColumns());
@@ -12652,7 +12652,16 @@ public class FileSplitProviderTests extends ESTestCase {
         );
         assertTrue(
             "must emit declared type-fit warning even when all rebound values are null: " + result.warnings(),
-            result.warnings().stream().anyMatch(w -> w.contains("do not fit the type") && w.contains("us"))
+            result.warnings()
+                .stream()
+                .anyMatch(
+                    w -> w.contains("do not fit the type [" + PartitionConfig.CONFIG_PARTITION_TYPES + "] declares for them")
+                        && w.contains("us")
+                )
+        );
+        assertFalse(
+            "must not emit inferred type-fit warning for declared column: " + result.warnings(),
+            result.warnings().stream().anyMatch(w -> w.contains("do not fit the type the sample produced"))
         );
     }
 }

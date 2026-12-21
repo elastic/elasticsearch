@@ -13,6 +13,7 @@ import org.apache.lucene.store.Directory;
 import org.apache.lucene.util.Accountable;
 import org.apache.lucene.util.RamUsageEstimator;
 import org.elasticsearch.core.Releasable;
+import org.elasticsearch.index.store.ShardCodecState;
 import org.elasticsearch.index.store.ShardCodecStateDirectory;
 import org.elasticsearch.simdvec.ESVectorUtil;
 
@@ -123,7 +124,7 @@ public final class AshQueryProjection implements Accountable {
         }
     }
 
-    private static final class ShardMemory implements Accountable {
+    private static final class ShardMemory implements ShardCodecState {
         // A seeded projection can be the same object across segments. Separately decoded copies of a learned
         // projection cost memory each, even when their matrix ids match.
         private final IdentityHashMap<AshQueryProjection, Integer> references = new IdentityHashMap<>();

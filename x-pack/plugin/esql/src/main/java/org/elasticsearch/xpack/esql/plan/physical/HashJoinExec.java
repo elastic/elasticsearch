@@ -15,10 +15,8 @@ import org.elasticsearch.xpack.esql.core.tree.NodeInfo;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 
 import java.io.IOException;
-import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
-import java.util.Set;
 
 import static org.elasticsearch.xpack.esql.expression.NamedExpressions.mergeOutputAttributes;
 
@@ -35,7 +33,6 @@ public class HashJoinExec extends BinaryExec implements EstimatesRowSize {
     /** Whether the build side may repeat a key. See {@code HashJoin} for what that changes. */
     private final boolean repeatedKeys;
     private volatile List<Attribute> lazyOutput;
-    private AttributeSet lazyAddedFields;
 
     public HashJoinExec(
         Source source,
@@ -79,13 +76,8 @@ public class HashJoinExec extends BinaryExec implements EstimatesRowSize {
         return repeatedKeys;
     }
 
-    public Set<Attribute> addedFields() {
-        AttributeSet added = lazyAddedFields;
-        if (added == null) {
-            added = AttributeSet.of(addedFields);
-            lazyAddedFields = added;
-        }
-        return added;
+    public List<Attribute> addedFields() {
+        return addedFields;
     }
 
     @Override
@@ -96,21 +88,12 @@ public class HashJoinExec extends BinaryExec implements EstimatesRowSize {
 
     @Override
     public List<Attribute> output() {
-        if (lazyOutput == null) {
-            List<Attribute> leftOutputWithoutKeys = left().output().stream().filter(attr -> leftFields.contains(attr) == false).toList();
-            List<Attribute> rightWithAppendedKeys = new ArrayList<>(right().output());
-            rightWithAppendedKeys.removeAll(rightFields);
-            rightWithAppendedKeys.addAll(leftFields);
-
-            for (Attribute f : addedFields) {
-                if (right().outputSet().contains(f) == false) {
-                    rightWithAppendedKeys.add(f);
-                }
-            }
-
-            lazyOutput = mergeOutputAttributes(rightWithAppendedKeys, leftOutputWithoutKeys);
+        List<Attribute> output = lazyOutput;
+        if (output == null) {
+            output = mergeOutputAttributes(addedFields, left().output());
+            lazyOutput = output;
         }
-        return lazyOutput;
+        return output;
     }
 
     @Override

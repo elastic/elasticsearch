@@ -52,6 +52,8 @@ public class AshProjectionMatrixTests extends ESTestCase {
                     startInParallel(6, i -> (i % 2 == 0 ? first : second).track(shared));
                     assertEquals(before + shared.ramBytesUsed(), ShardCodecStateDirectory.ramBytesUsed(dir));
                 }
+                // The shard can become idle while a reader still retains its query projection.
+                ((ShardCodecStateDirectory) dir).releaseTransientState();
                 assertEquals(before + shared.ramBytesUsed(), ShardCodecStateDirectory.ramBytesUsed(dir));
             }
             assertEquals(before, ShardCodecStateDirectory.ramBytesUsed(dir));

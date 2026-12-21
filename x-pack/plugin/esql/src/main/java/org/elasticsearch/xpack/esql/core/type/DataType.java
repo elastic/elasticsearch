@@ -12,6 +12,7 @@ import org.elasticsearch.TransportVersion;
 import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.common.io.stream.Writeable;
+import org.elasticsearch.common.util.FeatureFlag;
 import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.index.mapper.SourceFieldMapper;
 import org.elasticsearch.index.mapper.TimeSeriesIdFieldMapper;
@@ -26,6 +27,7 @@ import org.elasticsearch.xpack.esql.expression.function.scalar.multivalue.MvLast
 import org.elasticsearch.xpack.esql.expression.function.scalar.nulls.Coalesce;
 import org.elasticsearch.xpack.esql.io.stream.PlanStreamInput;
 import org.elasticsearch.xpack.esql.io.stream.PlanStreamOutput;
+import org.elasticsearch.xpack.esql.plugin.EsqlPlugin;
 import org.elasticsearch.xpack.esql.type.EsqlDataTypeConverter;
 
 import java.io.IOException;
@@ -42,6 +44,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.function.Function;
+import java.util.function.Supplier;
 import java.util.stream.Collectors;
 
 import static java.util.stream.Collectors.toMap;
@@ -457,6 +460,16 @@ public enum DataType implements Writeable {
      */
     TIME_SERIES_METADATA_DATA_TYPE(
         builder().typeName("_tsmd").estimatedSize(1024).underConstruction(TransportVersion.fromName("tsmd_data_type"))
+    ),
+    /**
+     * The parent of a mapped {@code nested} object, as a column. It stands for the nested documents of a row and holds no value, so
+     * {@code NESTED_EXPAND} and {@code NESTED_ANY} read the collection through it and nothing else may read it. It never reaches a
+     * response. Where a plan still carries it to execution, it is a column of nulls.
+     */
+    NESTED(
+        builder().esType("nested")
+            .estimatedSize(0)
+            .underFeatureFlag(() -> EsqlPlugin.NESTED_FEATURE_FLAG, TransportVersion.fromName("esql_nested_data_type"))
     ),
     PARTIAL_AGG(
         builder().esType("partial_agg")
@@ -876,7 +889,8 @@ public enum DataType implements Writeable {
         HALF_FLOAT,
         PARTIAL_AGG,
         DOC_DATA_TYPE,
-        TIME_SERIES_METADATA_DATA_TYPE
+        TIME_SERIES_METADATA_DATA_TYPE,
+        NESTED
     );
 
     /**
@@ -895,7 +909,7 @@ public enum DataType implements Writeable {
      * value inside the plan.
      */
     public static boolean isRepresentableInExpression(DataType t) {
-        return (isRepresentableInOutput(t) || t == TIME_SERIES_METADATA_DATA_TYPE)
+        return (isRepresentableInOutput(t) || t == TIME_SERIES_METADATA_DATA_TYPE || t == NESTED)
             && t.isCounter() == false
             && t != SOURCE
             && t != UNSUPPORTED;
@@ -939,6 +953,7 @@ public enum DataType implements Writeable {
 
     public static boolean isSortable(DataType t) {
         return false == (t == TIME_SERIES_METADATA_DATA_TYPE
+            || t == NESTED
             || t == SOURCE
             || isCounter(t)
             || isSpatialOrGrid(t)
@@ -1341,6 +1356,15 @@ public enum DataType implements Writeable {
 
         Builder supportedOnAllNodes() {
             this.supportedVersion = SupportedVersion.SUPPORTED_ON_ALL_NODES;
+            return this;
+        }
+
+        /**
+         * Marks a type that is usable only where {@code flag} is on, starting with the given version. The flag is looked up
+         * lazily, so that loading {@link DataType} does not load the class that defines the flag.
+         */
+        Builder underFeatureFlag(Supplier<FeatureFlag> flag, TransportVersion createdVersion) {
+            this.supportedVersion = SupportedVersion.underFeatureFlag(flag, createdVersion);
             return this;
         }
 

@@ -85,7 +85,9 @@ import static org.elasticsearch.index.codec.vectors.diskbbq.next.ESNextDiskASHVe
 import static org.elasticsearch.index.codec.vectors.diskbbq.next.ESNextDiskASHVectorsFormat.MIN_VECTORS_PER_CLUSTER;
 import static org.elasticsearch.test.ESTestCase.randomFrom;
 import static org.elasticsearch.test.ESTestCase.randomIntBetween;
+import static org.elasticsearch.test.hamcrest.OptionalMatchers.isEmpty;
 import static org.hamcrest.Matchers.aMapWithSize;
+import static org.hamcrest.Matchers.allOf;
 import static org.hamcrest.Matchers.arrayWithSize;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
@@ -96,6 +98,7 @@ import static org.hamcrest.Matchers.in;
 import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.is;
 import static org.hamcrest.Matchers.lessThan;
+import static org.hamcrest.Matchers.lessThanOrEqualTo;
 import static org.hamcrest.Matchers.not;
 import static org.hamcrest.Matchers.notNullValue;
 
@@ -807,6 +810,123 @@ public class ESNextDiskASHVectorsFormatTests extends ESBaseKnnVectorsFormatTestC
 
             w.forceMerge(1);
             assertThat(projectionMatrices(w).get(0).id(), equalTo(shared.id()));
+        }
+    }
+
+    /**
+     * Flushes too small to learn W from a full sample train as without the sum of their samples, even the one that completes
+     * it; the next merge learns W from the sum, and it becomes the shared W, which later flushes and merges use. The sum
+     * starts with the first flush that learns its own W: the flushes before it don't add to it.
+     */
+    public void testMergeLearnsTheSharedProjectionFromSmallFlushes() throws IOException {
+        int nDims = IvfSegmentConfig.AshConfig.defaults().projectedDims(MERGE_DIMS);
+        for (boolean seededLast : new boolean[] { true, false }) {
+            float[] planted = plantedSubspace(MERGE_DIMS);
+            try (Directory raw = newDirectory(); IndexWriter w = shardWriter(raw)) {
+                AshProjectionRegistry registry = AshProjectionRegistry.of(w.getDirectory());
+                List<Integer> docs = new ArrayList<>();
+                int before = randomIntBetween(0, 2);
+                for (int i = 0; i < before; i++) {
+                    docs.add(randomIntBetween(MIN_LEARNED / 2, MIN_LEARNED - 1));
+                }
+                // starts the sum
+                docs.add(randomIntBetween(MIN_LEARNED, FULL_SAMPLE / 2));
+                int flushed = docs.getLast();
+                while (flushed <= FULL_SAMPLE - MIN_LEARNED) {
+                    docs.add(randomIntBetween(MIN_LEARNED / 2, MIN_LEARNED - 1));
+                    flushed += docs.getLast();
+                }
+                // completes the full sample
+                docs.add(
+                    seededLast ? randomIntBetween(FULL_SAMPLE - flushed, MIN_LEARNED - 1) : randomIntBetween(MIN_LEARNED, FULL_SAMPLE - 1)
+                );
+                flushed += docs.getLast();
+                writeSegments(w, MERGE_DIMS, planted, docs.stream().mapToInt(Integer::intValue).toArray());
+                assertThat("no flush learns W from the sum", registry.shared("f", MERGE_DIMS, nDims), isEmpty());
+                List<AshProjectionMatrix> segments = projectionMatrices(w);
+                assertLearned(segments.get(before), false);
+                segments.subList(0, before).forEach(s -> assertThat(s.kind(), equalTo(AshProjectionMatrix.Kind.SEEDED)));
+                segments.subList(before + 1, docs.size() - 1).forEach(s -> assertThat(s.kind(), equalTo(AshProjectionMatrix.Kind.SEEDED)));
+                if (seededLast) {
+                    assertThat(segments.getLast().kind(), equalTo(AshProjectionMatrix.Kind.SEEDED));
+                } else {
+                    assertLearned(segments.getLast(), false);
+                }
+
+                w.forceMerge(1);
+                AshProjectionMatrix shared = registry.shared("f", MERGE_DIMS, nDims).orElseThrow();
+                assertLearned(shared, true);
+                // a last flush that learns its own W adds its matrix, completing the sum without the rows still buffered
+                // a range: the exact count depends on the rows buffered then, see SecondMomentAccumulatorTests for exact counts
+                assertThat(
+                    "learned from the flushes from the first that learns its own W",
+                    shared.trainingSampleSize(),
+                    seededLast ? equalTo(flushed) : allOf(greaterThanOrEqualTo(FULL_SAMPLE), lessThanOrEqualTo(flushed))
+                );
+                assertThat(projectionMatrices(w).getFirst().id(), equalTo(shared.id()));
+
+                writeSegments(w, MERGE_DIMS, planted, new int[] { randomIntBetween(MIN_LEARNED, FULL_SAMPLE - 1) });
+                assertThat(projectionMatrices(w).getLast().id(), equalTo(shared.id()));
+                w.forceMerge(1);
+                assertThat(projectionMatrices(w).getFirst().id(), equalTo(shared.id()));
+            }
+        }
+    }
+
+    /**
+     * Flushes all too small to learn W from never start the sum of their samples, so the registry holds nothing for the
+     * field and they use the seeded projection, as do merges too small to learn W from.
+     */
+    public void testSmallFlushesAloneDoNotSumTheirSamples() throws IOException {
+        int nDims = IvfSegmentConfig.AshConfig.defaults().projectedDims(MERGE_DIMS);
+        int[] docs = new int[randomIntBetween(FULL_SAMPLE / (MIN_LEARNED - 1) + 1, FULL_SAMPLE / (MIN_LEARNED / 2) + 1)];
+        for (int i = 0; i < docs.length; i++) {
+            docs[i] = randomIntBetween(1, MIN_LEARNED - 1);
+        }
+        try (Directory raw = newDirectory(); IndexWriter w = shardWriter(raw)) {
+            AshProjectionRegistry registry = AshProjectionRegistry.of(w.getDirectory());
+            long emptyRegistryBytes = registry.ramBytesUsed();
+            writeSegments(w, MERGE_DIMS, plantedSubspace(MERGE_DIMS), docs);
+            projectionMatrices(w).forEach(s -> assertThat(s.kind(), equalTo(AshProjectionMatrix.Kind.SEEDED)));
+            assertThat("no accumulator", registry.ramBytesUsed(), equalTo(emptyRegistryBytes));
+            assertThat(registry.startedAccumulator("f"), isEmpty());
+            assertThat(registry.shared("f", MERGE_DIMS, nDims), isEmpty());
+        }
+    }
+
+    /**
+     * Flushes covering a full sample together don't sum their samples for a merge to learn W from without dimensionality
+     * reduction, where W is the seeded rotation, nor with Procrustes iterations, which need the vectors.
+     */
+    public void testFlushesLearnTogetherOnlyWithDimensionalityReductionAndWithoutProcrustes() throws IOException {
+        for (boolean reduced : new boolean[] { true, false }) {
+            IvfSegmentConfig.AshConfig config = new IvfSegmentConfig.AshConfig(
+                reduced ? IvfSegmentConfig.AshConfig.DEFAULT_PROJECTED_DIMS_FRACTION : 1.0f,
+                Integer.MAX_VALUE,
+                IvfSegmentConfig.AshConfig.DEFAULT_BITS_PER_DIM,
+                reduced ? randomIntBetween(1, 3) : 0,
+                IvfSegmentConfig.AshConfig.DEFAULT_TRAINING_FACTOR
+            );
+            int[] docs = new int[] {
+                randomIntBetween(FULL_SAMPLE / 2, FULL_SAMPLE - 1),
+                randomIntBetween(FULL_SAMPLE / 2, FULL_SAMPLE - 1) };
+            try (
+                Directory raw = newDirectory();
+                IndexWriter w = new IndexWriter(shardDirectory(raw), segmentPerCommitConfig(ashFormat(AshConfigResolver.fixed(config))))
+            ) {
+                AshProjectionRegistry registry = AshProjectionRegistry.of(w.getDirectory());
+                long emptyRegistryBytes = registry.ramBytesUsed();
+                writeSegments(w, MERGE_DIMS, plantedSubspace(MERGE_DIMS), docs);
+                for (AshProjectionMatrix segment : projectionMatrices(w)) {
+                    if (reduced) {
+                        assertLearned(segment, false);
+                    } else {
+                        assertThat(segment.kind(), equalTo(AshProjectionMatrix.Kind.SEEDED));
+                    }
+                }
+                assertThat(registry.shared("f", MERGE_DIMS, config.projectedDims(MERGE_DIMS)), isEmpty());
+                assertThat("no accumulator", registry.ramBytesUsed(), equalTo(emptyRegistryBytes));
+            }
         }
     }
 

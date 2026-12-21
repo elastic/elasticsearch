@@ -15,6 +15,8 @@ import org.elasticsearch.sourcebatch.ObjectField;
 import org.elasticsearch.sourcebatch.ObjectFieldSink;
 import org.elasticsearch.xcontent.XContentString;
 
+import java.util.Objects;
+
 /**
  * The columns of an {@link EscfColumnBatchBuilder} that the values of one field are written to, when a value is an object:
  * a column for each field of the object, under an object with the name of the field. As an {@link ObjectFieldSink}, it
@@ -38,6 +40,9 @@ public final class EscfObjectColumns implements ObjectFieldSink {
     private EscfColumnBuilder[] columns = new EscfColumnBuilder[4];
     /** The field of each column, to tell the fields of two field types apart. Only kept when assertions are enabled. */
     private ObjectField[] fields = new ObjectField[4];
+    /** The object that is started and not ended, to check that a field is written within its parent. Only kept by assertions. */
+    @Nullable
+    private ObjectField currentParent;
     @Nullable
     private EscfColumnBuilder whole;
 
@@ -49,6 +54,7 @@ public final class EscfObjectColumns implements ObjectFieldSink {
     /** Sets the row of the batch that the next fields are written for. Rows are written in order. */
     public void row(int row) {
         assert row >= this.row : "row [" + row + "] is before row [" + this.row + "]";
+        assert currentParent == null : "row set within the object [" + currentParent.name() + "], which is not ended";
         this.row = row;
     }
 
@@ -74,11 +80,12 @@ public final class EscfObjectColumns implements ObjectFieldSink {
         }
         EscfColumnBuilder column = columns[id];
         if (column == null) {
-            column = batch.sparseColumn(object(), field.name());
+            column = batch.sparseColumn(objectOf(field.parent()), field.name());
             columns[id] = column;
             fields[id] = field;
         }
         assert fields[id].equals(field) : "fields [" + fields[id].name() + "] and [" + field.name() + "] share the id [" + id + "]";
+        assert Objects.equals(field.parent(), currentParent) : "field [" + field.name() + "] written outside the object that holds it";
         return at(column);
     }
 
@@ -105,6 +112,41 @@ public final class EscfObjectColumns implements ObjectFieldSink {
         assert missing >= 0 : "row [" + row + "] is written twice";
         column.addAbsents(missing);
         return column;
+    }
+
+    /**
+     * The index in the batch of the object that is the field {@code parent}, or of the object itself for {@code null}. An object
+     * within the object is added to the batch here, with the first column below it. It is looked up by its name, which is once
+     * for each column of a batch, and not for each value.
+     */
+    private int objectOf(@Nullable ObjectField parent) {
+        return parent == null ? object() : batch.object(objectOf(parent.parent()), parent.name());
+    }
+
+    /**
+     * Does nothing but check, when assertions are enabled, that the objects are started and ended in order: a column is found by
+     * its field, which says what its parent is, so an object without fields is absent.
+     */
+    @Override
+    public void startObject(ObjectField field) {
+        assert started(field);
+    }
+
+    @Override
+    public void endObject() {
+        assert ended();
+    }
+
+    private boolean started(ObjectField field) {
+        assert Objects.equals(field.parent(), currentParent) : "object [" + field.name() + "] started outside the object that holds it";
+        currentParent = field;
+        return true;
+    }
+
+    private boolean ended() {
+        assert currentParent != null : "no object to end";
+        currentParent = currentParent.parent();
+        return true;
     }
 
     @Override

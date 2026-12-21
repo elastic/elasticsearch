@@ -1,0 +1,6 @@
+area: Machine Learning
+issues:
+ - 170139
+pr: 171226
+summary: Send per-node deletion costs in ML autoscaling stats
+type: enhancement

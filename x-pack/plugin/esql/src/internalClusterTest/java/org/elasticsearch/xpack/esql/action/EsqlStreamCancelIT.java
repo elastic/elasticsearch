@@ -8,26 +8,34 @@
 package org.elasticsearch.xpack.esql.action;
 
 import org.elasticsearch.Build;
+import org.elasticsearch.ElasticsearchException;
 import org.elasticsearch.ResourceNotFoundException;
 import org.elasticsearch.action.NoShardAvailableActionException;
 import org.elasticsearch.action.bulk.BatchIndexingEnabled;
 import org.elasticsearch.action.bulk.BulkShardRequest;
+import org.elasticsearch.action.bulk.EscfBulkService;
 import org.elasticsearch.action.bulk.TransportShardBulkAction;
 import org.elasticsearch.action.support.PlainActionFuture;
 import org.elasticsearch.action.support.replication.TransportReplicationAction;
+import org.elasticsearch.client.Cancellable;
 import org.elasticsearch.client.Request;
 import org.elasticsearch.client.Response;
 import org.elasticsearch.client.ResponseException;
+import org.elasticsearch.client.ResponseListener;
 import org.elasticsearch.cluster.metadata.ProjectId;
 import org.elasticsearch.cluster.project.ProjectResolver;
 import org.elasticsearch.common.Strings;
+import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.core.CheckedRunnable;
 import org.elasticsearch.core.Nullable;
+import org.elasticsearch.indices.breaker.CircuitBreakerService;
 import org.elasticsearch.plugins.Plugin;
 import org.elasticsearch.search.SearchHit;
+import org.elasticsearch.tasks.Task;
 import org.elasticsearch.tasks.TaskInfo;
 import org.elasticsearch.tasks.TaskManager;
+import org.elasticsearch.test.FailingFieldPlugin;
 import org.elasticsearch.test.transport.MockTransportService;
 import org.elasticsearch.transport.TransportService;
 import org.elasticsearch.xcontent.XContentBuilder;
@@ -54,8 +62,10 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.elasticsearch.index.query.QueryBuilders.termQuery;
+import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertAcked;
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertResponse;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.as;
 import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.INDEX;
@@ -105,6 +115,7 @@ public class EsqlStreamCancelIT extends AbstractPausableIntegTestCase {
     protected Collection<Class<? extends Plugin>> nodePlugins() {
         List<Class<? extends Plugin>> plugins = new ArrayList<>(super.nodePlugins());
         plugins.add(MockTransportService.TestPlugin.class);
+        plugins.add(FailingFieldPlugin.class);
         return plugins;
     }
 
@@ -196,6 +207,126 @@ public class EsqlStreamCancelIT extends AbstractPausableIntegTestCase {
         assertWriterStoppedEarly(stream.streamId());
     }
 
+    public void testWriterCompletionIsCompletedWhenTheFinalStatusIsStored() throws Exception {
+        holdBulksToTheStreamIndexAfterTheFirst();
+        RunningStream stream = startRunningStream(null);
+        cancelAndAwaitEnd(stream.task());
+        assertBusy(() -> {
+            synchronized (held) {
+                assertThat("the writer has sent its final bulk request", held.size(), greaterThan(0));
+            }
+        });
+        // The task has ended, but the bulks of its writer are held, so the writer is not done.
+        assertThat("a storing stream has a writer", stream.task().writerCompletion(), notNullValue());
+        assertThat(stream.task().writerCompletion().isDone(), equalTo(false));
+        releaseHeldBulks();
+        safeAwait(stream.task().writerCompletion());
+        assertThat(
+            "the final status is stored when the writer is done",
+            status(stream.streamId()),
+            equalTo(StreamMetadata.Status.CANCELED)
+        );
+    }
+
+    public void testWriterCompletionIsCompletedWhenTheStreamCompletes() throws Exception {
+        RunningStream stream = startRunningStream(null);
+        scriptPermits.release(numberOfDocs());
+        stream.outcome();
+        safeAwait(stream.task().writerCompletion());
+        assertThat(status(stream.streamId()), equalTo(StreamMetadata.Status.COMPLETE));
+    }
+
+    public void testWriterCompletionIsCompletedWhenTheWriterFails() throws Exception {
+        failTheWriterAfterTheStartedMetadata();
+        RunningStream stream = startRunningStream(null);
+        cancelAndAwaitEnd(stream.task());
+        stream.outcome();
+        // The writer failed before it stored its final status. It writes nothing more, so it is done.
+        assertThat("a storing stream has a writer", stream.task().writerCompletion(), notNullValue());
+        safeAwait(stream.task().writerCompletion());
+        assertThat("the final status was not stored", status(stream.streamId()), equalTo(StreamMetadata.Status.RUNNING));
+    }
+
+    public void testWriterCompletionIsCompletedWhenTheStreamFails() throws Exception {
+        assertAcked(
+            prepareCreate("failing").setMapping(
+                Strings.format(
+                    "{\"runtime\":{\"fail_me\":{\"type\":\"long\",\"script\":{\"source\":\"\",\"lang\":\"%s\"}}}}",
+                    FailingFieldPlugin.FAILING_FIELD_LANG
+                )
+            )
+        );
+        indexRandom(true, prepareIndex("failing").setSource("x", 1));
+        AtomicReference<EsqlStreamQueryRequestTask> taskAtStart = new AtomicReference<>();
+        StreamQueryTestUtils.executeStreamRequestOverRest(
+            client(),
+            client(),
+            internalCluster().getInstance(EscfBulkService.class),
+            internalCluster().getInstance(CircuitBreakerService.class).getBreaker(CircuitBreaker.REQUEST),
+            EsqlQueryRequest.syncEsqlQueryRequest("FROM failing | KEEP fail_me"),
+            new StreamOptions(StreamOptions.Store.ALL, StreamOptions.NO_LIMIT, StreamOptions.NO_LIMIT),
+            started -> taskAtStart.set(
+                as(StreamQueryTestUtils.taskOfStream(internalCluster(), started.streamId()), EsqlStreamQueryRequestTask.class)
+            )
+        );
+        // The query fails after its stream started, so its writer stores FAILED.
+        EsqlStreamQueryRequestTask task = taskAtStart.get();
+        assertThat("the stream started", task, notNullValue());
+        assertThat("a storing stream has a writer", task.writerCompletion(), notNullValue());
+        safeAwait(task.writerCompletion());
+        assertThat("the final status is stored when the writer is done", status(task.streamId()), equalTo(StreamMetadata.Status.FAILED));
+    }
+
+    public void testStreamThatStoresNothingHasNoWriterCompletion() throws Exception {
+        Future<StreamOutcome> response = startStream("none", null);
+        // the response of a stream that stores nothing carries no stream id, so its task is looked up in the task managers
+        EsqlStreamQueryRequestTask task = awaitTheOnlyBlockedStreamTask();
+        cancelAndAwaitEnd(task);
+        response.get(30, TimeUnit.SECONDS);
+        assertThat("no writer was started, so a delete has nothing to wait for", task.writerCompletion(), nullValue());
+    }
+
+    public void testWriterCompletionWaitsForTheQueryAfterTheResponseEndedAtTheLimit() throws Exception {
+        int maxRows = between(1, pageSize() - 1);
+        RunningStream stream = startRunningStream(maxRows);
+        assertEndedAtTheLimit(stream.outcome(), stream.streamId(), maxRows);
+        // The response has ended, but the query goes on and its writer stores the rest.
+        assertThat("a storing stream has a writer", stream.task().writerCompletion(), notNullValue());
+        assertThat("the writer still stores the rest of the query", stream.task().writerCompletion().isDone(), equalTo(false));
+        scriptPermits.release(numberOfDocs());
+        safeAwait(stream.task().writerCompletion());
+        assertThat(
+            "the final status is stored when the writer is done",
+            status(stream.streamId()),
+            equalTo(StreamMetadata.Status.COMPLETE)
+        );
+    }
+
+    public void testWriterCompletionIsCompletedWhenTheClientDisconnects() throws Exception {
+        scriptPermits.drainPermits();
+        scriptWaits.drainPermits();
+        scriptPermits.release(pageSize());
+        Request request = new Request("POST", "/_query/stream");
+        request.setJsonEntity(streamRequestBody(randomFrom("all", "overflow"), null));
+        Cancellable http = getRestClient().performRequestAsync(request, new ResponseListener() {
+            @Override
+            public void onSuccess(Response response) {}
+
+            @Override
+            public void onFailure(Exception e) {}
+        });
+        EsqlStreamQueryRequestTask task = awaitTheOnlyBlockedStreamTask();
+        assertThat("a storing stream has a writer", task.writerCompletion(), notNullValue());
+        assertThat(task.writerCompletion().isDone(), equalTo(false));
+
+        http.cancel();
+        // The disconnect cancels the stream task, and the writer stores CANCELED.
+        assertBusy(() -> assertTrue("the disconnect cancels the stream task", task.isCancelled()));
+        scriptPermits.release(numberOfDocs());
+        safeAwait(task.writerCompletion());
+        assertThat("the final status is stored when the writer is done", status(task.streamId()), equalTo(StreamMetadata.Status.CANCELED));
+    }
+
     // ---- helpers ----
 
     private record RunningStream(StreamId streamId, EsqlStreamQueryRequestTask task, Future<StreamOutcome> response) {
@@ -218,14 +349,29 @@ public class EsqlStreamCancelIT extends AbstractPausableIntegTestCase {
      * ends at {@code maxRows} rows if it is not null. The stream id is queued when the first row arrives.
      */
     private Future<StreamOutcome> startStoringStream(@Nullable Integer maxRows) {
+        return startStream(randomFrom("all", "overflow"), maxRows);
+    }
+
+    private Future<StreamOutcome> startStream(String store, @Nullable Integer maxRows) {
         scriptPermits.drainPermits();
         scriptWaits.drainPermits();
         scriptPermits.release(pageSize());
-        String body;
+        String body = streamRequestBody(store, maxRows);
+        EsqlStreamTestUtils.StreamGate gate = (lineIndex, line, control) -> {
+            // the response of a stream that stores nothing carries no stream id
+            if (lineIndex == 0 && "none".equals(store) == false) {
+                assertThat(line, instanceOf(Map.class));
+                Object streamId = ((Map<?, ?>) line).get(STREAM_ID_FIELD);
+                assertThat("the first line carries the stream id", streamId, notNullValue());
+                streamIds.offer((String) streamId);
+            }
+        };
+        return executor.submit(() -> EsqlStreamTestUtils.stream(getRestClient(), body, gate));
+    }
+
+    private String streamRequestBody(String store, @Nullable Integer maxRows) {
         try (XContentBuilder builder = JsonXContent.contentBuilder()) {
-            builder.startObject()
-                .field("query", "FROM test | KEEP foo, pause_me | LIMIT 1000")
-                .field("store", randomFrom("all", "overflow"));
+            builder.startObject().field("query", "FROM test | KEEP foo, pause_me | LIMIT 1000").field("store", store);
             builder.startObject("pragma")
                 .field("page_size", pageSize())
                 .field(QueryPragmas.DATA_PARTITIONING.getKey(), "shard")
@@ -234,19 +380,10 @@ public class EsqlStreamCancelIT extends AbstractPausableIntegTestCase {
             if (maxRows != null) {
                 builder.field("max_rows", maxRows);
             }
-            body = Strings.toString(builder.endObject());
+            return Strings.toString(builder.endObject());
         } catch (IOException e) {
             throw new AssertionError("failed to build stream request body", e);
         }
-        EsqlStreamTestUtils.StreamGate gate = (lineIndex, line, control) -> {
-            if (lineIndex == 0) {
-                assertThat(line, instanceOf(Map.class));
-                Object streamId = ((Map<?, ?>) line).get(STREAM_ID_FIELD);
-                assertThat("the first line carries the stream id", streamId, notNullValue());
-                streamIds.offer((String) streamId);
-            }
-        };
-        return executor.submit(() -> EsqlStreamTestUtils.stream(getRestClient(), body, gate));
     }
 
     private StreamId awaitStreamId() throws InterruptedException {
@@ -420,5 +557,36 @@ public class EsqlStreamCancelIT extends AbstractPausableIntegTestCase {
         assertThat(outcome.transportFailure(), nullValue());
         assertThat(outcome.httpStatus(), equalTo(200));
         assertThat(((Map<?, ?>) outcome.lines().getFirst()).get(STREAM_ID_FIELD), equalTo(streamId.encoded()));
+    }
+
+    private EsqlStreamQueryRequestTask awaitTheOnlyBlockedStreamTask() throws InterruptedException {
+        assertTrue("the query must reach the blocking field", scriptWaits.tryAcquire(30, TimeUnit.SECONDS));
+        EsqlStreamQueryRequestTask task = null;
+        for (TransportService transportService : internalCluster().getInstances(TransportService.class)) {
+            for (Task candidate : transportService.getTaskManager().getTasks().values()) {
+                if (candidate instanceof EsqlStreamQueryRequestTask streamTask) {
+                    task = streamTask;
+                }
+            }
+        }
+        assertThat("the stream task is running", task, notNullValue());
+        return task;
+    }
+
+    private void failTheWriterAfterTheStartedMetadata() {
+        AtomicBoolean firstPassed = new AtomicBoolean();
+        for (String node : internalCluster().getNodeNames()) {
+            MockTransportService.getInstance(node)
+                .addRequestHandlingBehavior(TransportShardBulkAction.ACTION_NAME + "[p]", (handler, request, channel, task) -> {
+                    boolean toTheStreamIndex = request instanceof TransportReplicationAction.ConcreteShardRequest<?> concrete
+                        && concrete.getRequest() instanceof BulkShardRequest bulk
+                        && bulk.index().startsWith(INDEX);
+                    if (toTheStreamIndex == false || firstPassed.compareAndSet(false, true)) {
+                        handler.messageReceived(request, channel, task);
+                    } else {
+                        channel.sendResponse(new ElasticsearchException("simulated failure of a bulk to the stream index"));
+                    }
+                });
+        }
     }
 }

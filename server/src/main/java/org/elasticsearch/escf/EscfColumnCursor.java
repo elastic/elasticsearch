@@ -198,7 +198,8 @@ public abstract class EscfColumnCursor {
 
     /**
      * The current value as text. A DOUBLE column answers with the value's stored spelling when it has one and with its canonical
-     * {@code Double.toString} rendering otherwise; a FLOAT element renders the widened double. The returned text may share the
+     * {@code Double.toString} rendering otherwise; a FLOAT element renders the widened double. A union answers the same way for a
+     * row that is a double: with the spelling of a {@link SourceValueType#DOUBLE_TEXT} row. The returned text may share the
      * column's memory, so its bytes must not be modified, but they stay valid as long as the column does.
      */
     public Text stringValue() {

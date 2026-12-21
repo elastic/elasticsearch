@@ -52,7 +52,9 @@ public sealed interface NestedAttribute<F extends SchemaField<F>> permits IndexN
     ChildTypes childTypes();
 
     /** Whether the column holds elements with fields of their own, which is the column a query can expand. */
-    boolean isExpandable();
+    default boolean isExpandable() {
+        return field().isCollection();
+    }
 
     /**
      * The fields below one element, by their dotted path below it: {@code qty}, and {@code dims.w} for a value inside the

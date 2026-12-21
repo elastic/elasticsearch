@@ -276,6 +276,34 @@ public class EscfColumnCursorTests extends ESTestCase {
         assertEquals(SourceValueType.ABSENT, copy.typeByte());
     }
 
+    public void testUnionCursorReadsStoredSpellings() {
+        try (EscfColumnBuilder b = new EscfColumnBuilder(EscfColumnBuilder.CollisionPolicy.MERGE)) {
+            b.hintUnion();
+            b.addDouble(1.5, utf8("1.50"));
+            b.addDouble(2.0);
+            b.addString(utf8("x"));
+            final EscfColumn column = EscfColumn.from(b.finish(3));
+            assertEquals(EscfColumnKind.UNION, column.kind());
+
+            final EscfColumnCursor cursor = column.cursor();
+            assertTrue(cursor.next());
+            assertEquals(SourceValueType.DOUBLE_TEXT, cursor.typeByte());
+            assertEquals(1.5, cursor.doubleValue(), 0.0);
+            assertEquals("1.50", cursor.stringValue().string());
+            assertEquals(Long.BYTES, cursor.sizeInBytes());
+
+            assertTrue(cursor.next());
+            assertEquals(SourceValueType.DOUBLE, cursor.typeByte());
+            assertEquals(2.0, cursor.doubleValue(), 0.0);
+            assertEquals("2.0", cursor.stringValue().string());
+            assertEquals(Long.BYTES, cursor.sizeInBytes());
+
+            assertTrue(cursor.next());
+            assertEquals(SourceValueType.STRING, cursor.typeByte());
+            assertEquals("x", cursor.stringValue().string());
+        }
+    }
+
     /** A row's array reads the same any number of times, and a copy of the cursor reads it again without moving the cursor. */
     public void testArrayRowReadsAgain() {
         final EscfColumnBuilder b = new EscfColumnBuilder(EscfColumnBuilder.CollisionPolicy.SPLIT);
@@ -781,6 +809,7 @@ public class EscfColumnCursorTests extends ESTestCase {
                 .append(union ? "" : r.floatValue())
                 .append(' ')
                 .append(attempt(r::stringValue));
+            case SourceValueType.DOUBLE_TEXT -> out.append(' ').append(r.doubleValue()).append(' ').append(r.stringValue());
             case SourceValueType.STRING -> out.append(' ')
                 .append(r.stringValue())
                 .append(' ')

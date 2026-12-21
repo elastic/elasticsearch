@@ -392,6 +392,9 @@ When the query requests `METADATA _score`, a runtime `KNN` adds the similarity b
 relevance score and multiplied by `boost`, to `_score`. It contributes to `_score` only after it runs, the same way as a
 [full-text runtime search](#esql-runtime-search-scoring-visibility).
 
+A row below the `similarity` threshold adds nothing to `_score`, even when another part of the query, such as an `OR`,
+keeps the row.
+
 ### Options [esql-runtime-search-knn-options]
 
 The `similarity_function` option picks the similarity metric, and the `similarity` option drops rows below a

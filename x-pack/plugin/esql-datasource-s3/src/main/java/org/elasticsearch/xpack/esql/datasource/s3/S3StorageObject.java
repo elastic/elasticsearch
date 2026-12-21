@@ -13,6 +13,7 @@ import software.amazon.awssdk.core.exception.SdkClientException;
 import software.amazon.awssdk.core.exception.SdkException;
 import software.amazon.awssdk.http.Abortable;
 import software.amazon.awssdk.http.AbortableInputStream;
+import software.amazon.awssdk.retries.StandardRetryStrategy;
 import software.amazon.awssdk.retries.api.AcquireInitialTokenRequest;
 import software.amazon.awssdk.retries.api.RecordSuccessRequest;
 import software.amazon.awssdk.retries.api.RefreshRetryTokenRequest;
@@ -1414,6 +1415,7 @@ public final class S3StorageObject extends AbstractMeteredStorageObject {
      * callback and the timer-fired path never both call the listener.
      */
     private static final class AsyncReadHandle {
+        private final boolean speculative = StorageRetryCancellation.isSpeculativeRead();
         private volatile boolean cancelled;
         /** Guards exclusive delivery of the final listener callback. */
         private final AtomicBoolean listenerDone = new AtomicBoolean();
@@ -1746,9 +1748,16 @@ public final class S3StorageObject extends AbstractMeteredStorageObject {
         }
         RefreshRetryTokenResponse refresh;
         try {
-            refresh = asyncRetryStrategy.refreshRetryToken(
+            RetryStrategy strategy = asyncRetryStrategy;
+            RetryToken token = retryToken;
+            if (handle.speculative && strategy instanceof StandardRetryStrategy standard) {
+                // Classify the failure and compute backoff without charging the shared quota for a retry we won't issue.
+                strategy = standard.toBuilder().circuitBreakerEnabled(false).build();
+                token = strategy.acquireInitialToken(AcquireInitialTokenRequest.create(ASYNC_READ_RETRY_SCOPE)).token();
+            }
+            refresh = strategy.refreshRetryToken(
                 RefreshRetryTokenRequest.builder()
-                    .token(retryToken)
+                    .token(token)
                     .failure(asSdkException(throwable))
                     .suggestedDelay(retryAfterDelay(throwable))
                     .build()
@@ -1768,6 +1777,18 @@ public final class S3StorageObject extends AbstractMeteredStorageObject {
             return;
         }
         logger.debug("retrying async read for [{}] after [{}]ms: [{}]", path, refresh.delay().toMillis(), throwable.getMessage());
+        if (handle.speculative) {
+            if (handle.tryCompleteListener()) {
+                counters.addRequest(System.nanoTime() - startNanos, 0L);
+                listener.onFailure(
+                    new StorageRetryCancellation.DeferredRetryException(
+                        mapReadFailure("Failed to read object from", unwrapped),
+                        refresh.delay().toMillis()
+                    )
+                );
+            }
+            return;
+        }
         scheduleReadAttempt(refresh.delay(), request, length, factory, executor, listener, refresh.token(), startNanos, handle, asyncGate);
     }
 

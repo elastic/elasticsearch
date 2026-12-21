@@ -154,7 +154,7 @@ public class DataFrameDataExtractorFactory {
                     client,
                     config.getId(),
                     Collections.singletonList(config.getDest().getIndex()),
-                    config.getSource().getParsedQuery(),
+                    QueryBuilders.matchAllQuery(),
                     extractedFields,
                     config.getAnalysis().getRequiredFields(),
                     config.getHeaders(),

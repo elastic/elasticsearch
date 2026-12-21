@@ -823,9 +823,16 @@ public abstract class GenerativeRestTest extends ESRestTestCase implements Query
         return originalTypes;
     }
 
+    /**
+     * Large datasets that the random queries shouldn't use, because they make the queries slow
+     * and can hit the client-side timeout. See https://github.com/elastic/elasticsearch/issues/150569
+     */
+    private static final Set<String> EXCLUDED_DATASETS = Set.of("many_numbers");
+
     private List<String> availableIndices() throws IOException {
         return availableDatasetsForEs(true, supportsSourceFieldMapping(), false, requiresTimeSeries(), cap -> false).stream()
             .filter(x -> x.inferenceEndpoints().isEmpty())
+            .filter(x -> EXCLUDED_DATASETS.contains(x.indexName()) == false)
             .map(x -> x.indexName())
             .toList();
     }

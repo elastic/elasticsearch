@@ -24,7 +24,11 @@ import org.elasticsearch.TransportVersion;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.OriginalIndices;
 import org.elasticsearch.action.search.SearchRequest;
+import org.elasticsearch.cluster.ClusterName;
+import org.elasticsearch.cluster.ClusterState;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
+import org.elasticsearch.cluster.metadata.ProjectId;
+import org.elasticsearch.cluster.metadata.ProjectMetadata;
 import org.elasticsearch.cluster.routing.SplitShardCountSummary;
 import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.breaker.CircuitBreakingException;
@@ -35,7 +39,9 @@ import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.BigArrays;
 import org.elasticsearch.common.util.concurrent.EsExecutors;
 import org.elasticsearch.common.util.concurrent.EsRejectedExecutionException;
+import org.elasticsearch.index.Index;
 import org.elasticsearch.index.IndexMode;
+import org.elasticsearch.index.IndexNotFoundException;
 import org.elasticsearch.index.IndexService;
 import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.IndexVersion;
@@ -76,12 +82,14 @@ import org.elasticsearch.search.internal.ShardSearchRequest;
 import org.elasticsearch.search.sort.BucketedSort;
 import org.elasticsearch.search.sort.MinAndMax;
 import org.elasticsearch.search.sort.SortOrder;
+import org.elasticsearch.tasks.TaskCancelledException;
 import org.elasticsearch.test.MockLog;
 import org.elasticsearch.threadpool.TestThreadPool;
 import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.xcontent.XContentParserConfiguration;
 
 import java.io.IOException;
+import java.nio.file.NoSuchFileException;
 import java.time.LocalDateTime;
 import java.time.ZoneOffset;
 import java.util.Collections;
@@ -287,6 +295,67 @@ public class SearchServiceTests extends IndexShardTestCase {
             lifecycle.closed();
         }
         return lifecycle;
+    }
+
+    public void testIndexNotFoundIfIndexDeleted() {
+        final ShardId shardId = new ShardId("index", "uuid", 0);
+        final Exception serverError = new ElasticsearchException("engine closed", new NoSuchFileException("_0.cfs"));
+
+        // the index is gone from the cluster state: a server error is reported as a missing index, keeping the original as cause
+        Exception converted = SearchService.indexNotFoundIfIndexDeleted(serverError, shardId, index -> false);
+        assertThat(converted, instanceOf(IndexNotFoundException.class));
+        assertThat(ExceptionsHelper.status(converted), equalTo(RestStatus.NOT_FOUND));
+        assertThat(((IndexNotFoundException) converted).getIndex(), equalTo(shardId.getIndex()));
+        assertThat(converted.getCause(), sameInstance(serverError));
+
+        // the index still exists: the failure is reported as is
+        assertThat(SearchService.indexNotFoundIfIndexDeleted(serverError, shardId, index -> true), sameInstance(serverError));
+
+        // client errors such as a cancellation are never turned into a missing index
+        final Exception cancelled = new TaskCancelledException("cancelled");
+        assertThat(SearchService.indexNotFoundIfIndexDeleted(cancelled, shardId, index -> false), sameInstance(cancelled));
+    }
+
+    /**
+     * The existence of an index is matched on its UUID as well as its name, so an index created again under the name of a deleted one does
+     * not hide the deletion: the failure of the old shard is still reported as a missing index.
+     */
+    public void testIndexRecreatedUnderSameNameIsNotTheDeletedIndex() {
+        final String name = randomIdentifier();
+        final Index deleted = new Index(name, randomUUID());
+        final Index recreated = new Index(name, randomUUID());
+        final ClusterState state = ClusterState.builder(ClusterName.DEFAULT)
+            .putProjectMetadata(
+                ProjectMetadata.builder(ProjectId.DEFAULT)
+                    .put(
+                        IndexMetadata.builder(name)
+                            .settings(
+                                indexSettings(IndexVersion.current(), 1, 0).put(IndexMetadata.SETTING_INDEX_UUID, recreated.getUUID())
+                            )
+                    )
+            )
+            .build();
+
+        assertTrue(SearchService.indexExists(state, recreated));
+        assertFalse("same name, other UUID", SearchService.indexExists(state, deleted));
+        assertFalse("not in the cluster state at all", SearchService.indexExists(state, new Index(randomIdentifier(), randomUUID())));
+
+        final ShardId deletedShard = new ShardId(deleted, 0);
+        final Exception serverError = new ElasticsearchException("engine closed");
+        final Exception converted = SearchService.indexNotFoundIfIndexDeleted(
+            serverError,
+            deletedShard,
+            index -> SearchService.indexExists(state, index)
+        );
+        assertThat(converted, instanceOf(IndexNotFoundException.class));
+        assertThat(((IndexNotFoundException) converted).getIndex(), equalTo(deleted));
+        assertThat(SearchService.isIndexDeletedFailure(converted), is(true));
+
+        final ShardId recreatedShard = new ShardId(recreated, 0);
+        assertThat(
+            SearchService.indexNotFoundIfIndexDeleted(serverError, recreatedShard, index -> SearchService.indexExists(state, index)),
+            sameInstance(serverError)
+        );
     }
 
     public void testBadRequestIfPatternTooComplex() {

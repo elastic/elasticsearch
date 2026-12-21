@@ -29,6 +29,7 @@ import org.elasticsearch.action.search.SearchRequestAttributesExtractor;
 import org.elasticsearch.action.search.SearchShardTask;
 import org.elasticsearch.action.search.SearchType;
 import org.elasticsearch.action.support.TransportActions;
+import org.elasticsearch.cluster.ClusterState;
 import org.elasticsearch.cluster.ProjectState;
 import org.elasticsearch.cluster.metadata.IndexNameExpressionResolver.ResolvedExpression;
 import org.elasticsearch.cluster.metadata.IndexReshardingMetadata;
@@ -188,6 +189,7 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.LongSupplier;
+import java.util.function.Predicate;
 import java.util.function.Supplier;
 import java.util.function.ToLongFunction;
 import java.util.stream.Collectors;
@@ -958,9 +960,27 @@ public class SearchService extends AbstractLifecycleComponent implements IndexEv
         ThreadPool threadPool,
         Lifecycle lifecycle
     ) {
+        return wrapListenerForErrorHandling(listener, version, nodeId, shardId, taskId, threadPool, lifecycle, index -> true);
+    }
+
+    /**
+     * @param indexExists tells whether the index of the shard still exists in this node's cluster state. A server-side failure of a
+     *                    shard whose index no longer exists is reported as an {@link IndexNotFoundException}, as the index was most
+     *                    likely deleted while the shard was being searched.
+     */
+    static <T> ActionListener<T> wrapListenerForErrorHandling(
+        ActionListener<T> listener,
+        TransportVersion version,
+        String nodeId,
+        ShardId shardId,
+        long taskId,
+        ThreadPool threadPool,
+        Lifecycle lifecycle,
+        Predicate<Index> indexExists
+    ) {
         final boolean header = threadPool.getThreadContext() == null || getErrorTraceHeader(threadPool);
         return listener.delegateResponse((l, original) -> {
-            final Exception e = badRequestIfPatternTooComplex(original);
+            final Exception e = indexNotFoundIfIndexDeleted(badRequestIfPatternTooComplex(original), shardId, indexExists);
             org.apache.logging.log4j.util.Supplier<String> messageSupplier = () -> format(
                 "[%s]%s: failed to execute search request for task [%d]",
                 nodeId,
@@ -1000,6 +1020,30 @@ public class SearchService extends AbstractLifecycleComponent implements IndexEv
         return e;
     }
 
+    static Exception indexNotFoundIfIndexDeleted(Exception e, ShardId shardId, Predicate<Index> indexExists) {
+        if (ExceptionsHelper.status(e).getStatus() < 500 || indexExists.test(shardId.getIndex())) {
+            return e;
+        }
+        final var indexNotFound = new IndexNotFoundException(shardId.getIndex(), e);
+        indexNotFound.addMetadata(INDEX_DELETED_METADATA_KEY, "true");
+        return indexNotFound;
+    }
+
+    public static final String INDEX_DELETED_METADATA_KEY = "es.index_deleted";
+
+    public static boolean isIndexDeletedFailure(Throwable e) {
+        return ExceptionsHelper.unwrapCause(e) instanceof IndexNotFoundException infe
+            && infe.getMetadata(INDEX_DELETED_METADATA_KEY) != null;
+    }
+
+    private boolean indexExistsInClusterState(Index index) {
+        return indexExists(clusterService.state(), index);
+    }
+
+    static boolean indexExists(ClusterState state, Index index) {
+        return state.metadata().lookupProject(index).isPresent();
+    }
+
     private static <T> ActionListener<T> badRequestIfPatternTooComplex(ActionListener<T> listener) {
         return listener.delegateResponse((l, e) -> l.onFailure(badRequestIfPatternTooComplex(e)));
     }
@@ -1016,7 +1060,8 @@ public class SearchService extends AbstractLifecycleComponent implements IndexEv
             request.shardId(),
             task.getId(),
             threadPool,
-            lifecycle
+            lifecycle,
+            this::indexExistsInClusterState
         );
         final IndexShard shard = getShard(request);
         rewriteAndFetchShardRequest(shard, request, task, listener.delegateFailure((l, rewritten) -> {
@@ -1106,7 +1151,8 @@ public class SearchService extends AbstractLifecycleComponent implements IndexEv
                 request.shardId(),
                 task.getId(),
                 threadPool,
-                lifecycle
+                lifecycle,
+                this::indexExistsInClusterState
             ).delegateFailure((l, orig) -> {
                 // check if we can shortcut the query phase entirely.
                 if (orig.canReturnNullResponseIfMatchNoDocs()) {
@@ -1504,7 +1550,8 @@ public class SearchService extends AbstractLifecycleComponent implements IndexEv
             shardSearchRequest.shardId(),
             task.getId(),
             threadPool,
-            lifecycle
+            lifecycle,
+            this::indexExistsInClusterState
         );
         final Releasable markAsUsed = readerContext.markAsUsed(getKeepAlive(shardSearchRequest));
         runAsync(readerContext.indexShard(), task, () -> {
@@ -1722,7 +1769,8 @@ public class SearchService extends AbstractLifecycleComponent implements IndexEv
             readerContext.indexShard().shardId(),
             task.getId(),
             threadPool,
-            lifecycle
+            lifecycle,
+            this::indexExistsInClusterState
         );
         final Releasable markAsUsed;
         try {
@@ -1792,7 +1840,8 @@ public class SearchService extends AbstractLifecycleComponent implements IndexEv
             shardSearchRequest.shardId(),
             task.getId(),
             threadPool,
-            lifecycle
+            lifecycle,
+            this::indexExistsInClusterState
         );
         final Releasable markAsUsed = readerContext.markAsUsed(getKeepAlive(shardSearchRequest));
         rewriteAndFetchShardRequest(readerContext.indexShard(), shardSearchRequest, task, listener.delegateFailure((l, rewritten) -> {

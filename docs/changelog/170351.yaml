@@ -1,0 +1,6 @@
+area: Search
+issues: []
+pr: 170351
+summary: Return index not found when index deleted mid-search (Index deleted shard
+  level)
+type: enhancement

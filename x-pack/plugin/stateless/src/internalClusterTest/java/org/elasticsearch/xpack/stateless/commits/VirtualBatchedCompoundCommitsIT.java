@@ -754,7 +754,12 @@ public class VirtualBatchedCompoundCommitsIT extends AbstractStatelessPluginInte
                 assertThat(shard.indexSettings().getIndexMetadata().getState(), equalTo(IndexMetadata.State.CLOSE));
             });
             // wait until index is deleted
-            case INDEX_DELETED -> () -> assertBusy(() -> assertThat(listBccBlobsWithAbsolutePath(shardCommitsContainer), empty()));
+            case INDEX_DELETED -> () -> {
+                assertBusy(() -> assertThat(listBccBlobsWithAbsolutePath(shardCommitsContainer), empty()));
+                // the shard-level failure is reported as a missing index only once the search node applied the delete
+                final var searchNodeClusterService = internalCluster().getInstance(ClusterService.class, searchNode);
+                assertBusy(() -> assertFalse(searchNodeClusterService.state().metadata().getProject().hasIndex(indexName)));
+            };
         };
         CountDownLatch getChunkActionAppeared = new CountDownLatch(1);
         MockTransportService.getInstance(indexNode)
@@ -795,11 +800,11 @@ public class VirtualBatchedCompoundCommitsIT extends AbstractStatelessPluginInte
 
         final Set<RestStatus> expectedStatuses = switch (failureType) {
             case INDEX_CLOSED -> Set.of(RestStatus.INTERNAL_SERVER_ERROR, RestStatus.BAD_REQUEST);
-            case INDEX_DELETED -> Set.of(RestStatus.INTERNAL_SERVER_ERROR, RestStatus.SERVICE_UNAVAILABLE);
+            case INDEX_DELETED -> Set.of(RestStatus.NOT_FOUND);
         };
         final String expectedException = switch (failureType) {
             case INDEX_CLOSED -> IndexClosedException.class.getName();
-            case INDEX_DELETED -> NoSuchFileException.class.getName();
+            case INDEX_DELETED -> IndexNotFoundException.class.getSimpleName();
         };
         var thread = new Thread(
             () -> assertFailures(

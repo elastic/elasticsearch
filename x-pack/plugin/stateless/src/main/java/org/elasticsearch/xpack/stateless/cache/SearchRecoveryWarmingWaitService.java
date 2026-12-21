@@ -53,7 +53,7 @@ public final class SearchRecoveryWarmingWaitService {
     private final DoubleHistogram warmDurationMetric;
     private final DoubleHistogram waitDurationMetric;
 
-    /// Shards whose search recovery is currently blocked waiting for warming (see [#startRecoveryWait]), with the way to end that wait,
+    /// Shards whose search recovery is currently blocked waiting for warming (see [#registerRecoveryWait]), with the way to end that wait,
     /// which closing the shard ([#onShardClosing]) or a request to cancel its recovery ([#onRecoveryCancellationRequested]) uses.
     // package-private for tests
     final ConcurrentMap<IndexShard, Consumer<SearchRecoveryWaitOutcome>> shardsAwaitingRecoveryWarming = ConcurrentCollections
@@ -85,10 +85,11 @@ public final class SearchRecoveryWarmingWaitService {
         );
     }
 
-    /// Starts the wait of the search recovery of `shard` on warming, and returns the listener that warming completes, as
-    /// described for [SharedBlobCacheWarmingService#searchRecoveryWarmingListener]. In addition to what that method does,
-    /// `metricAttributesListener` is completed with the metric attributes of the wait once it has ended.
-    ActionListener<Void> startRecoveryWait(
+    /// Registers the wait of `shard`'s search recovery on warming, arms its timeout, and returns the listener that warming completes.
+    /// `resumeRecoveryListener` is completed once the wait ends, which may be before this returns if the shard is already closed or its
+    /// recovery cancelled. The outcomes are described on [SharedBlobCacheWarmingService#searchRecoveryWarmingListener]; in addition,
+    /// `metricAttributesListener` is completed with the metric attributes of the wait.
+    ActionListener<Void> registerRecoveryWait(
         SearchRecoveryTimeout initialPlan,
         Supplier<ClusterState> clusterStateSupplier,
         IndexShard shard,

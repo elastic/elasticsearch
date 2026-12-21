@@ -948,7 +948,7 @@ public class SharedBlobCacheWarmingService {
                 () -> shardOpenReady.onResponse(null),
                 metricAttributes,
                 recoveryCancelled::get,
-                recoveryWaitService.startRecoveryWait(
+                recoveryWaitService.registerRecoveryWait(
                     plan,
                     clusterStateSupplier,
                     indexShard,
@@ -1225,7 +1225,7 @@ public class SharedBlobCacheWarmingService {
         Runnable onRecoveryCancelled,
         ActionListener<Void> resumeRecoveryListener
     ) {
-        return recoveryWaitService.startRecoveryWait(
+        return recoveryWaitService.registerRecoveryWait(
             initialPlan,
             clusterStateSupplier,
             indexShard,

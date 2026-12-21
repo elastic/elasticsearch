@@ -15,10 +15,13 @@ import org.elasticsearch.TransportVersion;
 import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.bytes.BytesArray;
 import org.elasticsearch.common.bytes.BytesReference;
+import org.elasticsearch.common.bytes.ReleasableBytesReference;
 import org.elasticsearch.common.compress.CompressorFactory;
 import org.elasticsearch.common.document.DocumentField;
 import org.elasticsearch.common.io.stream.Writeable;
 import org.elasticsearch.common.util.Maps;
+import org.elasticsearch.core.AbstractRefCounted;
+import org.elasticsearch.core.RefCounted;
 import org.elasticsearch.index.Index;
 import org.elasticsearch.index.get.GetResultTests;
 import org.elasticsearch.index.shard.ShardId;
@@ -361,6 +364,93 @@ public class SearchHitTests extends AbstractWireSerializingTestCase<SearchHit> {
         }
     }
 
+    /**
+     * Assert the original compressed buffer is released exactly once when the hit swaps in the uncompressed copy, however many times
+     * the source is read afterwards.
+     */
+    public void testGetSourceRefReleasesCompressedSourceOnce() throws IOException {
+        String json = randomJson();
+        AbstractRefCounted buffer = AbstractRefCounted.of(() -> {});
+        // an extra reference stands in for another reader of the same buffer, so the count never reaches zero
+        buffer.incRef();
+        int refsBefore = buffer.refCount();
+        SearchHit searchHit = new SearchHit(0, "id");
+        try {
+            searchHit.sourceRef(compressedInto(buffer, json));
+
+            BytesReference first = searchHit.getSourceRef();
+            assertThat(first.utf8ToString(), equalTo(json));
+            assertThat(buffer.refCount(), equalTo(refsBefore - 1));
+
+            for (int i = between(1, 3); i > 0; i--) {
+                assertSame(first, searchHit.getSourceRef());
+            }
+            assertThat(buffer.refCount(), equalTo(refsBefore - 1));
+        } finally {
+            searchHit.decRef();
+            buffer.decRef();
+        }
+    }
+
+    /**
+     * Assert the buffer is already freed but the source is still readable when the hit was its only holder and the source is read again.
+     */
+    public void testGetSourceRefStaysReadableAfterTheOnlyHolderReleased() throws IOException {
+        String json = randomJson();
+        AbstractRefCounted buffer = AbstractRefCounted.of(() -> {});
+        SearchHit searchHit = new SearchHit(0, "id");
+        try {
+            searchHit.sourceRef(compressedInto(buffer, json));
+
+            assertThat(searchHit.getSourceRef().utf8ToString(), equalTo(json));
+            assertFalse(buffer.hasReferences());
+            assertThat(searchHit.getSourceRef().utf8ToString(), equalTo(json));
+            assertThat(searchHit.getSourceAsString(), equalTo(json));
+        } finally {
+            searchHit.decRef();
+        }
+    }
+
+    /**
+     * Assert closing the hit after its source was uncompressed releases nothing more of the original buffer, and that the copy is a plain
+     * reference with nothing to release.
+     */
+    public void testClosingHitAfterUncompressingDoesNotReleaseOriginalAgain() throws IOException {
+        AbstractRefCounted buffer = AbstractRefCounted.of(() -> {});
+        buffer.incRef();
+        int refsBefore = buffer.refCount();
+        SearchHit searchHit = new SearchHit(0, "id");
+        try {
+            searchHit.sourceRef(compressedInto(buffer, randomJson()));
+            assertThat(searchHit.getSourceRef(), not(instanceOf(RefCounted.class)));
+            searchHit.decRef();
+            assertThat(buffer.refCount(), equalTo(refsBefore - 1));
+        } finally {
+            buffer.decRef();
+        }
+    }
+
+    /**
+     * Assert nothing is released when the source is not compressed, so closing the hit is what releases it.
+     */
+    public void testGetSourceRefReleasesNothingForUncompressedSource() {
+        String json = randomJson();
+        AbstractRefCounted buffer = AbstractRefCounted.of(() -> {});
+        buffer.incRef();
+        int refsBefore = buffer.refCount();
+        ReleasableBytesReference source = new ReleasableBytesReference(new BytesArray(json), buffer);
+        SearchHit searchHit = new SearchHit(0, "id").sourceRef(source);
+        try {
+            assertSame(source, searchHit.getSourceRef());
+            assertSame(source, searchHit.getSourceRef());
+            assertThat(buffer.refCount(), equalTo(refsBefore));
+        } finally {
+            searchHit.decRef();
+        }
+        assertThat(buffer.refCount(), equalTo(refsBefore - 1));
+        buffer.decRef();
+    }
+
     public void testWeirdScriptFields() throws Exception {
         {
             XContentParser parser = createParser(XContentType.JSON.xContent(), """
@@ -565,5 +655,13 @@ public class SearchHitTests extends AbstractWireSerializingTestCase<SearchHit> {
             }
         }
         return Explanation.match(value, description, details);
+    }
+
+    private static String randomJson() {
+        return "{\"" + randomAlphaOfLength(5) + "\":\"" + randomAlphaOfLength(between(20, 200)) + "\"}";
+    }
+
+    private static ReleasableBytesReference compressedInto(RefCounted buffer, String json) throws IOException {
+        return new ReleasableBytesReference(CompressorFactory.COMPRESSOR.compress(new BytesArray(json)), buffer);
     }
 }

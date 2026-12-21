@@ -141,27 +141,12 @@ final class SeqNoBatchCollector implements Collector {
 
         private final int[] docs;
         private final long[] seqNos;
-        private final int offset;
         private final int size;
 
         SeqNoBatch(int[] docs, long[] seqNos, int size) {
-            this(docs, seqNos, 0, size);
-        }
-
-        private SeqNoBatch(int[] docs, long[] seqNos, int offset, int size) {
             this.docs = docs;
             this.seqNos = seqNos;
-            this.offset = offset;
             this.size = size;
-        }
-
-        /**
-         * @return a view of {@code length} entries starting at {@code from}, sharing the arrays of
-         *         this batch
-         */
-        SeqNoBatch slice(int from, int length) {
-            assert from >= 0 && length >= 0 && from + length <= size;
-            return new SeqNoBatch(docs, seqNos, offset + from, length);
         }
 
         int size() {
@@ -169,11 +154,11 @@ final class SeqNoBatchCollector implements Collector {
         }
 
         int doc(int index) {
-            return docs[offset + index];
+            return docs[index];
         }
 
         long seqNo(int index) {
-            return seqNos[offset + index];
+            return seqNos[index];
         }
 
         /**
@@ -183,7 +168,7 @@ final class SeqNoBatchCollector implements Collector {
         int[] positionsInDocOrder() {
             long[] keys = new long[size];
             for (int i = 0; i < size; i++) {
-                keys[i] = ((long) docs[offset + i] << 32) | i;
+                keys[i] = ((long) docs[i] << 32) | i;
             }
             Arrays.sort(keys);
             int[] positions = new int[size];
@@ -195,7 +180,7 @@ final class SeqNoBatchCollector implements Collector {
 
         boolean hasConsecutiveDocs() {
             for (int i = 0; i < size - 1; i++) {
-                if (docs[offset + i] + 1 != docs[offset + i + 1]) {
+                if (docs[i] + 1 != docs[i + 1]) {
                     return false;
                 }
             }

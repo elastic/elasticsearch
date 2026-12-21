@@ -18,7 +18,6 @@ import org.apache.lucene.index.StoredFields;
 import org.apache.lucene.util.BytesRef;
 import org.apache.lucene.util.RamUsageEstimator;
 import org.elasticsearch.common.breaker.CircuitBreaker;
-import org.elasticsearch.common.breaker.CircuitBreakingException;
 import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.lucene.index.SequentialStoredFieldsLeafReader;
 import org.elasticsearch.core.Assertions;
@@ -54,10 +53,7 @@ public final class LuceneChangesSnapshot extends SearchBasedChangesSnapshot {
     private int maxDocIndex;
     private ParallelArray parallelArray;
     private FieldsVisitor[] preloadedFields = new FieldsVisitor[0];
-    private final long maxPreloadedSourceBytes;
-    private final CircuitBreaker breaker;
-    private long reservedBreakerBytes;
-    private long reservedArrayBytes;
+    private final ReadAheadBudget readAheadBudget;
 
     private int storedFieldsReaderOrd = -1;
     private StoredFieldsReader storedFieldsReader = null;
@@ -95,9 +91,7 @@ public final class LuceneChangesSnapshot extends SearchBasedChangesSnapshot {
         CircuitBreaker breaker
     ) throws IOException {
         super(mapperService, engineSearcher, searchBatchSize, fromSeqNo, toSeqNo, requiredFullRange, accessStats);
-        this.maxPreloadedSourceBytes = maxPreloadedSourceBytes;
-        this.breaker = breaker;
-        assert breaker != null;
+        this.readAheadBudget = new ReadAheadBudget(maxPreloadedSourceBytes, breaker);
         this.creationThread = Assertions.ENABLED ? Thread.currentThread() : null;
         this.singleConsumer = singleConsumer;
         // sized for the first window when it is filled
@@ -176,15 +170,14 @@ public final class LuceneChangesSnapshot extends SearchBasedChangesSnapshot {
     }
 
     private void fillParallelArray(SeqNoBatchCollector.SeqNoBatch batch) throws IOException {
-        releasePreloadedSources();
+        readAheadBudget.releaseReadAhead();
+        Arrays.fill(preloadedFields, null);
         final int size = batch.size();
         if (size > 0) {
             // repeated sequence numbers can make a window larger than the arrays we have
             if (size > parallelArray.docID.length) {
                 // The arrays are needed to read any operation, so they are counted but never refused
-                final long arrayBytes = estimatedWindowBytes(size, columnarId);
-                breaker.addWithoutBreaking(arrayBytes - reservedArrayBytes);
-                reservedArrayBytes = arrayBytes;
+                readAheadBudget.reserveWindow(estimatedWindowBytes(size, columnarId));
                 parallelArray = new ParallelArray(size, columnarId);
                 preloadedFields = new FieldsVisitor[size];
             }
@@ -196,8 +189,7 @@ public final class LuceneChangesSnapshot extends SearchBasedChangesSnapshot {
             // Documents are visited in docID order, and so all leaves are visited in order. When the documents of
             // a window are scattered over the segments, the stored fields are read in this same pass, so that each
             // stored fields block is decompressed once for the whole window instead of once for every batch.
-            boolean preloadStoredFields = parallelArray.useSequentialStoredFieldsReader == false && maxPreloadedSourceBytes > 0;
-            long preloadedSourceBytes = 0;
+            boolean preloadStoredFields = parallelArray.useSequentialStoredFieldsReader == false && readAheadBudget.isEnabled();
             final int[] positionsInDocOrder = parallelArray.useSequentialStoredFieldsReader ? null : batch.positionsInDocOrder();
             int docBase = -1;
             int maxDoc = 0;
@@ -260,9 +252,8 @@ public final class LuceneChangesSnapshot extends SearchBasedChangesSnapshot {
                     final FieldsVisitor fields = new FieldsVisitor(true, sourceFieldName(parallelArray.hasRecoverySource[index]));
                     leafStoredFields.document(segmentDocID, fields);
                     final int sourceLength = fields.source() == null ? 0 : fields.source().length();
-                    if (preloadedSourceBytes + sourceLength <= maxPreloadedSourceBytes && tryReserveBreakerBytes(sourceLength)) {
+                    if (readAheadBudget.tryReserve(sourceLength)) {
                         preloadedFields[index] = fields;
-                        preloadedSourceBytes += sourceLength;
                     } else {
                         preloadStoredFields = false;
                     }
@@ -271,44 +262,14 @@ public final class LuceneChangesSnapshot extends SearchBasedChangesSnapshot {
         }
     }
 
-    // The read-ahead is optional, so a lack of memory stops it instead of failing the request. The
-    // request breaker is checked first, as it would check itself, so that running out of its own
-    // headroom is not recorded as a trip. The reservation still goes through the breaker, so that the
-    // parent breaker is consulted; it can only refuse when the node is really short of memory.
-    private boolean tryReserveBreakerBytes(int bytes) {
-        final long limit = breaker.getLimit();
-        if (limit >= 0 && (breaker.getUsed() + bytes) * breaker.getOverhead() > limit) {
-            return false;
-        }
-        try {
-            breaker.addEstimateBytesAndMaybeBreak(bytes, "changes_snapshot_preloaded_source");
-        } catch (CircuitBreakingException e) {
-            return false;
-        }
-        reservedBreakerBytes += bytes;
-        return true;
-    }
-
     static long estimatedWindowBytes(int size, boolean columnarId) {
         return ParallelArray.estimatedBytes(size, columnarId);
     }
 
-    private void releasePreloadedSources() {
-        Arrays.fill(preloadedFields, null);
-        if (reservedBreakerBytes > 0) {
-            breaker.addWithoutBreaking(-reservedBreakerBytes);
-            reservedBreakerBytes = 0;
-        }
-    }
-
     private void releaseMemory() {
-        releasePreloadedSources();
         parallelArray = new ParallelArray(0, columnarId);
         preloadedFields = new FieldsVisitor[0];
-        if (reservedArrayBytes > 0) {
-            breaker.addWithoutBreaking(-reservedArrayBytes);
-            reservedArrayBytes = 0;
-        }
+        readAheadBudget.release();
     }
 
     private static String sourceFieldName(boolean hasRecoverySource) {

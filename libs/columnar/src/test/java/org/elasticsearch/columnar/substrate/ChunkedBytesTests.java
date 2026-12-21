@@ -15,9 +15,12 @@ import org.apache.lucene.store.Directory;
 import org.apache.lucene.store.IOContext;
 import org.apache.lucene.store.IndexInput;
 import org.apache.lucene.store.IndexOutput;
+import org.apache.lucene.util.ArrayUtil;
 import org.apache.lucene.util.BytesRef;
+import org.elasticsearch.columnar.FormatVersion;
 import org.elasticsearch.test.ESTestCase;
 
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
@@ -26,6 +29,10 @@ import java.util.List;
 import java.util.Random;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.atomic.AtomicReference;
+
+import static org.hamcrest.Matchers.greaterThan;
+import static org.hamcrest.Matchers.lessThan;
+import static org.hamcrest.Matchers.lessThanOrEqualTo;
 
 /**
  * Round-trips a chunked byte stream through a real {@link Directory} for every codec, several chunk targets
@@ -323,8 +330,11 @@ public class ChunkedBytesTests extends ESTestCase {
             final ChunkIndexMetadata written = writeStream(dir, ChunkCodec.ZSTD, 4096, values, offsets);
             final byte[] buffer = new byte[1024];
             final ByteArrayDataOutput out = new ByteArrayDataOutput(buffer);
-            written.writeTo(out);
-            final ChunkIndexMetadata read = ChunkIndexMetadata.readFrom(new ByteArrayDataInput(buffer, 0, out.getPosition()));
+            written.writeTo(out, FormatVersion.CURRENT);
+            final ChunkIndexMetadata read = ChunkIndexMetadata.readFrom(
+                new ByteArrayDataInput(buffer, 0, out.getPosition()),
+                FormatVersion.CURRENT
+            );
             assertMetadataEquals(written, read);
             assertTrue("a non-empty column has chunks", read.numChunks() > 0);
             assertReads(dir, read, values, offsets, "reopened from serialized metadata");
@@ -335,10 +345,61 @@ public class ChunkedBytesTests extends ESTestCase {
     public void testEmptyMetadataRoundTrips() throws IOException {
         final byte[] buffer = new byte[64];
         final ByteArrayDataOutput out = new ByteArrayDataOutput(buffer);
-        ChunkIndexMetadata.empty().writeTo(out);
-        final ChunkIndexMetadata read = ChunkIndexMetadata.readFrom(new ByteArrayDataInput(buffer, 0, out.getPosition()));
+        ChunkIndexMetadata.empty().writeTo(out, FormatVersion.CURRENT);
+        final ChunkIndexMetadata read = ChunkIndexMetadata.readFrom(
+            new ByteArrayDataInput(buffer, 0, out.getPosition()),
+            FormatVersion.CURRENT
+        );
         assertMetadataEquals(ChunkIndexMetadata.empty(), read);
         assertEquals(0, read.numChunks());
+    }
+
+    /**
+     * The tables of a chunk index share the navigation file, and the table written second has a range that holds the bytes of
+     * the first, so the ranges overlap. Each byte of the files must still be counted once.
+     */
+    public void testSpansCountEachByteOfTheStreamOnce() throws IOException {
+        final List<byte[]> values = new ArrayList<>();
+        for (int i = 0; i < 3000; i++) {
+            values.add(bytes("value-" + i));
+        }
+        try (Directory dir = newDirectory()) {
+            final ChunkIndexMetadata written = writeStream(dir, ChunkCodec.ZSTD, 4096, values, new long[values.size() + 1]);
+            assertThat("several chunks", written.numChunks(), greaterThan(1));
+            assertThat(
+                "the range of the table written second holds the bytes of the table written first",
+                written.fileOffsetsDataLength(),
+                greaterThan(0L)
+            );
+            final DiskSpans spans = new DiskSpans();
+            written.addSpans(spans);
+            assertTrue(spans.isComplete());
+            assertEquals(dir.fileLength("chunks.bin"), spans.bytes(DiskSpans.File.DATA));
+            assertEquals(dir.fileLength("chunks.nav"), spans.bytes(DiskSpans.File.NAVIGATION));
+        }
+    }
+
+    /** Metadata written before the data length was recorded reads back without one, and so reports no disk size. */
+    public void testMetadataWrittenBeforeDataLengthHasNoDiskSize() throws IOException {
+        final List<byte[]> values = new ArrayList<>();
+        for (int i = 0; i < 3000; i++) {
+            values.add(bytes("value-" + i));
+        }
+        try (Directory dir = newDirectory()) {
+            final ChunkIndexMetadata written = writeStream(dir, ChunkCodec.ZSTD, 4096, values, new long[values.size() + 1]);
+            final byte[] buffer = new byte[1024];
+            final ByteArrayDataOutput out = new ByteArrayDataOutput(buffer);
+            written.writeTo(out, FormatVersion.VERSION_SKIP_INDEX_PLAIN);
+            final ChunkIndexMetadata read = ChunkIndexMetadata.readFrom(
+                new ByteArrayDataInput(buffer, 0, out.getPosition()),
+                FormatVersion.VERSION_SKIP_INDEX_PLAIN
+            );
+            assertEquals(FormatVersion.UNKNOWN_LENGTH, read.dataLength());
+            final DiskSpans spans = new DiskSpans();
+            read.addSpans(spans);
+            assertFalse(spans.isComplete());
+            assertEquals(written.numChunks(), read.numChunks());
+        }
     }
 
     /** {@link ChunkIndexMetadata} holds {@code byte[]} table metadata, which a record compares by identity. */
@@ -347,6 +408,7 @@ public class ChunkedBytesTests extends ESTestCase {
         assertEquals("chunk count", expected.numChunks(), actual.numChunks());
         assertEquals("uncompressed length", expected.uncompressedLength(), actual.uncompressedLength());
         assertEquals("data offset", expected.dataOffset(), actual.dataOffset());
+        assertEquals("data length", expected.dataLength(), actual.dataLength());
         assertEquals("starts offset", expected.startsDataOffset(), actual.startsDataOffset());
         assertEquals("starts length", expected.startsDataLength(), actual.startsDataLength());
         assertArrayEquals("starts metadata", expected.startsMeta(), actual.startsMeta());
@@ -397,7 +459,7 @@ public class ChunkedBytesTests extends ESTestCase {
             IndexOutput out = dir.createOutput("chunks.bin", IOContext.DEFAULT);
             IndexOutput nav = dir.createOutput("chunks.nav", IOContext.DEFAULT)
         ) {
-            final ChunkedBytesWriter writer = new ChunkedBytesWriter(codec, bounds, out, nav);
+            final ChunkedBytesWriter writer = new ChunkedBytesWriter(codec, bounds, BlockWindows.NONE, out, nav);
             for (int i = 0; i < values.size(); i++) {
                 if (i % perGroup == 0) {
                     // A group is what this stream addresses, so a chunk may only end between two of them.
@@ -505,6 +567,63 @@ public class ChunkedBytesTests extends ESTestCase {
                             Arrays.copyOfRange(span.bytes, span.offset, span.offset + span.length)
                         );
                     }
+                }
+            }
+        }
+    }
+
+    /** {@code transfer} hands a range of any size over in pieces no larger than a chunk, or a bounded read under identity. */
+    public void testTransferHandsOverBoundedPieces() throws IOException {
+        final List<byte[]> values = new ArrayList<>();
+        for (int i = 0; i < between(20, 200); i++) {
+            values.add(randomByteArrayOfLength(rarely() ? between(40_000, 200_000) : between(0, 3000)));
+        }
+        for (ChunkCodec codec : codecs()) {
+            final int target = randomFrom(64, 1024, 16 * 1024);
+            try (Directory dir = newDirectory()) {
+                final long[] offsets = new long[values.size() + 1];
+                final ChunkIndexMetadata index = writeStream(dir, codec, target, values, offsets);
+                try (
+                    IndexInput in = dir.openInput("chunks.bin", IOContext.DEFAULT);
+                    IndexInput nav = dir.openInput("chunks.nav", IOContext.DEFAULT)
+                ) {
+                    final ChunkedBytesReader reader = index.open(new ColumnInputs(in, null, null, nav));
+                    final int maxPiece = codec.isIdentity() ? 32 * 1024 : target;
+                    for (int probe = 0; probe < 2 * values.size(); probe++) {
+                        final int i = probe < values.size() ? probe : between(0, values.size() - 1);
+                        final ByteArrayOutputStream out = new ByteArrayOutputStream();
+                        reader.transfer(offsets[i], offsets[i + 1] - offsets[i], (bytes, offset, length) -> {
+                            assertThat(length, lessThanOrEqualTo(maxPiece));
+                            out.write(bytes, offset, length);
+                        });
+                        assertArrayEquals("codec=" + codec + " value " + i, values.get(i), out.toByteArray());
+                    }
+                }
+            }
+        }
+    }
+
+    /** A span over a megabyte gets a buffer of its own, so the reader does not keep one that size for the next span. */
+    public void testALargeSpanIsNotKept() throws IOException {
+        final List<byte[]> values = List.of(randomByteArrayOfLength((1 << 20) + between(1, 100_000)), randomByteArrayOfLength(3000));
+        for (ChunkCodec codec : codecs()) {
+            try (Directory dir = newDirectory()) {
+                final long[] offsets = new long[values.size() + 1];
+                final ChunkIndexMetadata index = writeStream(dir, codec, 1024, values, offsets);
+                try (
+                    IndexInput in = dir.openInput("chunks.bin", IOContext.DEFAULT);
+                    IndexInput nav = dir.openInput("chunks.nav", IOContext.DEFAULT)
+                ) {
+                    final ChunkedBytesReader reader = index.open(new ColumnInputs(in, null, null, nav));
+                    final BytesRef span = new BytesRef();
+                    reader.span(offsets[0], (int) (offsets[1] - offsets[0]), span);
+                    assertArrayEquals(values.get(0), Arrays.copyOfRange(span.bytes, span.offset, span.offset + span.length));
+                    final byte[] large = span.bytes;
+                    // Crosses chunks, so it is put back together in the buffer the reader keeps.
+                    reader.span(offsets[1], (int) (offsets[2] - offsets[1]), span);
+                    assertArrayEquals(values.get(1), Arrays.copyOfRange(span.bytes, span.offset, span.offset + span.length));
+                    assertNotSame(large, span.bytes);
+                    assertThat("codec=" + codec, span.bytes.length, lessThan(1 << 20));
                 }
             }
         }
@@ -665,6 +784,66 @@ public class ChunkedBytesTests extends ESTestCase {
                 }
             }
         }
+    }
+
+    /** A stream that holds no bytes reserves nothing. */
+    public void testBytesToChargeOfAnEmptyStream() throws IOException {
+        for (ChunkCodec codec : codecs()) {
+            assertEquals(0L, bytesToCharge(codec, 1024, List.of()));
+            assertEquals(0L, bytesToCharge(codec, 1024, List.of(new byte[0], new byte[0])));
+        }
+    }
+
+    /** Stored as it is and in one chunk, the whole stream is read into a buffer. */
+    public void testBytesToChargeOfOneIdentityChunkIsTheStream() throws IOException {
+        final List<byte[]> values = List.of(randomByteArrayOfLength(between(1, 400)), randomByteArrayOfLength(between(1, 400)));
+        final long length = values.stream().mapToLong(v -> v.length).sum();
+        assertEquals(allocated(length), bytesToCharge(ChunkCodec.IDENTITY, 1 << 20, values));
+    }
+
+    /**
+     * Stored as it is and in several chunks, only the buffer that puts a span back together is
+     * read into.
+     */
+    public void testBytesToChargeOfSeveralIdentityChunksIsTheSpanBuffer() throws IOException {
+        final List<byte[]> small = List.of(randomByteArrayOfLength(3000), randomByteArrayOfLength(3000));
+        assertEquals(allocated(6000), bytesToCharge(ChunkCodec.IDENTITY, 1024, small));
+
+        final List<byte[]> large = List.of(randomByteArrayOfLength(700_000), randomByteArrayOfLength(700_000));
+        assertEquals(allocated(ChunkedBytesReader.RETAINED_SPAN_BYTES), bytesToCharge(ChunkCodec.IDENTITY, 512 * 1024, large));
+    }
+
+    /** Compressed, a read holds the largest decoded chunk as well as the span buffer. */
+    public void testBytesToChargeOfCompressedChunksAddsTheLargestChunk() throws IOException {
+        final int target = 1024;
+        final List<byte[]> several = List.of(randomByteArrayOfLength(3000), randomByteArrayOfLength(3000));
+        assertEquals(allocated(target) + allocated(6000), bytesToCharge(ChunkCodec.ZSTD, target, several));
+
+        final List<byte[]> one = List.of(randomByteArrayOfLength(300));
+        assertEquals(allocated(300) + allocated(300), bytesToCharge(ChunkCodec.ZSTD, target, one));
+
+        final List<byte[]> large = List.of(randomByteArrayOfLength(700_000), randomByteArrayOfLength(700_000));
+        assertEquals(
+            allocated(512 * 1024) + allocated(ChunkedBytesReader.RETAINED_SPAN_BYTES),
+            bytesToCharge(ChunkCodec.ZSTD, 512 * 1024, large)
+        );
+    }
+
+    private long bytesToCharge(ChunkCodec codec, int target, List<byte[]> values) throws IOException {
+        try (Directory dir = newDirectory()) {
+            final ChunkIndexMetadata index = writeStream(dir, codec, target, values, new long[values.size() + 1]);
+            try (
+                IndexInput in = dir.openInput("chunks.bin", IOContext.DEFAULT);
+                IndexInput nav = dir.openInput("chunks.nav", IOContext.DEFAULT)
+            ) {
+                return index.open(new ColumnInputs(in, null, null, nav)).bytesToCharge();
+            }
+        }
+    }
+
+    /** What a buffer grown to hold {@code bytes} is allocated at, which is a little over them. */
+    private static long allocated(long bytes) {
+        return ArrayUtil.oversize((int) bytes, Byte.BYTES);
     }
 
     /**

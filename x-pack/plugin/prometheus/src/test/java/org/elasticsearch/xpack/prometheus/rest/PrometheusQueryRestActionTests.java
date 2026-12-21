@@ -7,6 +7,8 @@
 
 package org.elasticsearch.xpack.prometheus.rest;
 
+import org.apache.logging.log4j.Level;
+import org.elasticsearch.Build;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.ActionRequest;
 import org.elasticsearch.action.ActionResponse;
@@ -21,17 +23,24 @@ import org.elasticsearch.tasks.Task;
 import org.elasticsearch.tasks.TaskCancelledException;
 import org.elasticsearch.tasks.TaskId;
 import org.elasticsearch.test.ESTestCase;
+import org.elasticsearch.test.MockLog;
 import org.elasticsearch.test.client.NoOpNodeClient;
 import org.elasticsearch.test.rest.FakeRestChannel;
 import org.elasticsearch.test.rest.FakeRestRequest;
+import org.elasticsearch.test.rest.ObjectPath;
 import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.xcontent.NamedXContentRegistry;
+import org.elasticsearch.xcontent.json.JsonXContent;
 import org.elasticsearch.xpack.esql.action.EsqlQueryAction;
 import org.elasticsearch.xpack.esql.action.PreparedEsqlQueryRequest;
+import org.elasticsearch.xpack.esql.parser.ParsingException;
+import org.elasticsearch.xpack.esql.plan.EsqlStatement;
+import org.elasticsearch.xpack.esql.plan.SettingsValidationContext;
 import org.elasticsearch.xpack.esql.plan.logical.UnresolvedRelation;
 import org.junit.After;
 import org.junit.Before;
 
+import java.io.IOException;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -44,6 +53,7 @@ import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.hasSize;
+import static org.hamcrest.Matchers.nullValue;
 import static org.junit.Assert.assertSame;
 
 public class PrometheusQueryRestActionTests extends ESTestCase {
@@ -64,13 +74,10 @@ public class PrometheusQueryRestActionTests extends ESTestCase {
         terminate(threadPool);
     }
 
-    public void testInstantQueryMissingQueryParamThrows() {
+    public void testInstantQueryMissingQueryParamReturnsBadData() throws Exception {
         var request = new FakeRestRequest.Builder(NamedXContentRegistry.EMPTY).withParams(Map.of()).build();
-        IllegalArgumentException e = expectThrows(
-            IllegalArgumentException.class,
-            () -> new PrometheusInstantQueryRestAction(() -> NO_TIMEOUT).prepareRequest(request, null)
-        );
-        assertThat(e.getMessage(), equalTo("required parameter \"query\" is missing"));
+        FakeRestChannel channel = handle(new PrometheusInstantQueryRestAction(() -> NO_TIMEOUT), request);
+        assertBadData(channel, "required parameter \"query\" is missing");
     }
 
     public void testInstantQueryDefaultsToMetricsIndexPattern() throws Exception {
@@ -89,6 +96,18 @@ public class PrometheusQueryRestActionTests extends ESTestCase {
 
         assertThat(capturedIndexPattern(), equalTo(DEFAULT_PROMQL_INDEX_PATTERN));
         request.getHttpChannel().close();
+    }
+
+    /**
+     * The query is parsed where ES|QL parses a query string, once the query action has authorized the request, not before the
+     * action runs: an invalid one reaches the action, which is what refuses it.
+     */
+    public void testInstantQueryIsParsedByTheQueryAction() throws Exception {
+        assertParsedByTheQueryAction(new PrometheusInstantQueryRestAction(() -> NO_TIMEOUT), instantQueryRequest(Map.of("query", "up{")));
+    }
+
+    public void testQueryRangeIsParsedByTheQueryAction() throws Exception {
+        assertParsedByTheQueryAction(new PrometheusQueryRangeRestAction(() -> NO_TIMEOUT), rangeQueryRequest(Map.of("query", "up{")));
     }
 
     public void testInstantQueryTimesOut() throws Exception {
@@ -115,6 +134,49 @@ public class PrometheusQueryRestActionTests extends ESTestCase {
         request.getHttpChannel().close();
     }
 
+    public void testQueryServerErrorIsLoggedAtWarn() throws Exception {
+        var request = instantQueryRequest(Map.of());
+        FakeRestChannel channel = handle(new PrometheusInstantQueryRestAction(() -> NO_TIMEOUT), request);
+
+        String logger = PrometheusQueryResponseListener.class.getCanonicalName();
+        MockLog.assertThatLogger(
+            () -> client.failQuery.accept(new IllegalStateException("boom")),
+            PrometheusQueryResponseListener.class,
+            new MockLog.SeenEventExpectation("server error", logger, Level.WARN, "*status: 500")
+        );
+        assertThat(channel.capturedResponse().status(), equalTo(RestStatus.INTERNAL_SERVER_ERROR));
+        request.getHttpChannel().close();
+    }
+
+    public void testQueryClientErrorIsNotLoggedAtWarn() throws Exception {
+        var request = instantQueryRequest(Map.of());
+        FakeRestChannel channel = handle(new PrometheusInstantQueryRestAction(() -> NO_TIMEOUT), request);
+
+        String logger = PrometheusQueryResponseListener.class.getCanonicalName();
+        MockLog.assertThatLogger(
+            () -> client.failQuery.accept(new IllegalArgumentException("boom")),
+            PrometheusQueryResponseListener.class,
+            new MockLog.UnseenEventExpectation("client error", logger, Level.WARN, "*")
+        );
+        assertThat(channel.capturedResponse().status(), equalTo(RestStatus.BAD_REQUEST));
+        request.getHttpChannel().close();
+    }
+
+    public void testQueryTimeoutIsNotLoggedAtWarn() throws Exception {
+        var request = instantQueryRequest(Map.of("timeout", "10ms"));
+        String logger = PrometheusQueryResponseListener.class.getCanonicalName();
+        try (var mockLog = MockLog.capture(PrometheusQueryResponseListener.class)) {
+            mockLog.addExpectation(new MockLog.UnseenEventExpectation("timeout", logger, Level.WARN, "*"));
+            FakeRestChannel channel = handle(new PrometheusInstantQueryRestAction(() -> NO_TIMEOUT), request);
+            assertBusy(() -> assertThat(client.cancelRequests, hasSize(1)));
+            client.failQuery.accept(new TaskCancelledException("cancelled"));
+            assertThat(sentResponses(channel), equalTo(1));
+            assertThat(channel.capturedResponse().status(), equalTo(RestStatus.SERVICE_UNAVAILABLE));
+            mockLog.assertAllExpectationsMatched();
+        }
+        request.getHttpChannel().close();
+    }
+
     public void testClosingHttpChannelCancelsQuery() throws Exception {
         var request = rangeQueryRequest(Map.of());
         handle(new PrometheusQueryRangeRestAction(() -> NO_TIMEOUT), request);
@@ -126,13 +188,42 @@ public class PrometheusQueryRestActionTests extends ESTestCase {
         assertThat(client.cancelRequests.getFirst().getTargetTaskId(), equalTo(client.taskId()));
     }
 
-    public void testInvalidTimeoutParamThrows() {
+    public void testInstantQueryInvalidTimeoutParamReturnsBadData() throws Exception {
+        // the timeout is validated before the time parameter is read, which must not be reported as unrecognized instead
         var request = instantQueryRequest(Map.of("timeout", "soon"));
-        IllegalArgumentException e = expectThrows(
-            IllegalArgumentException.class,
-            () -> new PrometheusInstantQueryRestAction(() -> NO_TIMEOUT).prepareRequest(request, client)
-        );
-        assertThat(e.getMessage(), equalTo("invalid parameter \"timeout\": cannot parse \"soon\" to a valid duration"));
+        FakeRestChannel channel = handle(new PrometheusInstantQueryRestAction(() -> NO_TIMEOUT), request);
+        assertBadData(channel, "invalid parameter \"timeout\": cannot parse \"soon\" to a valid duration");
+        assertThat(client.capturedRequest, nullValue());
+    }
+
+    public void testQueryRangeInvalidTimeoutParamReturnsBadData() throws Exception {
+        var request = rangeQueryRequest(Map.of("timeout", "soon"));
+        FakeRestChannel channel = handle(new PrometheusQueryRangeRestAction(() -> NO_TIMEOUT), request);
+        assertBadData(channel, "invalid parameter \"timeout\": cannot parse \"soon\" to a valid duration");
+        assertThat(client.capturedRequest, nullValue());
+    }
+
+    private static void assertBadData(FakeRestChannel channel, String expectedError) throws IOException {
+        assertThat(sentResponses(channel), equalTo(1));
+        assertThat(channel.capturedResponse().status(), equalTo(RestStatus.BAD_REQUEST));
+        ObjectPath body = ObjectPath.createFromXContent(JsonXContent.jsonXContent, channel.capturedResponse().content());
+        assertThat(body.evaluate("status"), equalTo("error"));
+        assertThat(body.evaluate("errorType"), equalTo("bad_data"));
+        assertThat(body.evaluate("error"), equalTo(expectedError));
+    }
+
+    private void assertParsedByTheQueryAction(BaseRestHandler action, RestRequest request) throws Exception {
+        FakeRestChannel channel = handle(action, request);
+        assertNotNull("the request reaches the query action", client.capturedRequest);
+        assertThat(sentResponses(channel), equalTo(0));
+        expectThrows(IllegalStateException.class, client.capturedRequest::statement);
+        expectThrows(ParsingException.class, () -> parse(client.capturedRequest));
+        request.getHttpChannel().close();
+    }
+
+    /** Parses the request as the query action does once it is authorized. */
+    private static EsqlStatement parse(PreparedEsqlQueryRequest request) {
+        return request.parse(null, new SettingsValidationContext(false, Build.current().isSnapshot()), null, null);
     }
 
     private void assertQueryTimesOut(BaseRestHandler action, RestRequest request) throws Exception {
@@ -178,7 +269,7 @@ public class PrometheusQueryRestActionTests extends ESTestCase {
 
     private String capturedIndexPattern() {
         assertNotNull(client.capturedRequest);
-        return client.capturedRequest.statement().plan().collect(UnresolvedRelation.class).getFirst().indexPattern().indexPattern();
+        return parse(client.capturedRequest).plan().collect(UnresolvedRelation.class).getFirst().indexPattern().indexPattern();
     }
 
     /**

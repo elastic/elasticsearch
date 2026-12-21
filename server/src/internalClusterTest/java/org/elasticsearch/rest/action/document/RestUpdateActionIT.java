@@ -13,7 +13,6 @@ import org.elasticsearch.client.Request;
 import org.elasticsearch.client.Response;
 import org.elasticsearch.client.ResponseException;
 import org.elasticsearch.common.io.Streams;
-import org.elasticsearch.index.SliceIndexing;
 import org.elasticsearch.rest.RestUtils;
 import org.elasticsearch.test.ESIntegTestCase;
 import org.elasticsearch.test.rest.ObjectPath;
@@ -56,7 +55,6 @@ public class RestUpdateActionIT extends ESIntegTestCase {
     }
 
     public void testUpdateSliceValidationAndRequirement() throws Exception {
-        assumeTrue("slice indexing feature flag must be enabled", SliceIndexing.SLICE_FEATURE_FLAG.isEnabled());
         Request create = new Request("PUT", "/slice-update-it");
         create.setJsonEntity("""
             {
@@ -66,8 +64,7 @@ public class RestUpdateActionIT extends ESIntegTestCase {
             }""");
         getRestClient().performRequest(create);
 
-        Request seedDoc = new Request("POST", "/slice-update-it/_doc/1");
-        seedDoc.addParameter("slice", "s1");
+        Request seedDoc = new Request("POST", "/slice-update-it/s1/_doc/1");
         seedDoc.setJsonEntity("""
             {
               "field": "value"
@@ -85,10 +82,9 @@ public class RestUpdateActionIT extends ESIntegTestCase {
         String missingSliceBody = Streams.copyToString(
             new InputStreamReader(missingSliceException.getResponse().getEntity().getContent(), UTF_8)
         );
-        assertThat(missingSliceBody, containsString("[slice] is required when [index.slice.enabled] is true"));
+        assertThat(missingSliceBody, containsString("[_slice] is required when [index.slice.enabled] is true"));
 
-        Request invalidSlice = new Request("POST", "/slice-update-it/_update/1");
-        invalidSlice.addParameter("slice", "_all");
+        Request invalidSlice = new Request("POST", "/slice-update-it/_all/_update/1");
         invalidSlice.setJsonEntity("""
             {
               "doc": {
@@ -99,7 +95,7 @@ public class RestUpdateActionIT extends ESIntegTestCase {
         String invalidSliceBody = Streams.copyToString(
             new InputStreamReader(invalidSliceException.getResponse().getEntity().getContent(), UTF_8)
         );
-        assertThat(invalidSliceBody, containsString("invalid [slice] value"));
+        assertThat(invalidSliceBody, containsString("invalid [_slice] value"));
 
         Request routingProvided = new Request("POST", "/slice-update-it/_update/1");
         routingProvided.addParameter("routing", "s1");
@@ -118,8 +114,7 @@ public class RestUpdateActionIT extends ESIntegTestCase {
         );
         assertThat(routingProvidedBody, containsString("[routing] is not allowed when [index.slice.enabled] is true"));
 
-        Request validSlice = new Request("POST", "/slice-update-it/_update/1");
-        validSlice.addParameter("slice", "s1");
+        Request validSlice = new Request("POST", "/slice-update-it/s1/_update/1");
         validSlice.setJsonEntity("""
             {
               "doc": {
@@ -132,7 +127,6 @@ public class RestUpdateActionIT extends ESIntegTestCase {
     }
 
     public void testUpdateSliceRejectedWhenSettingDisabled() throws Exception {
-        assumeTrue("slice indexing feature flag must be enabled", SliceIndexing.SLICE_FEATURE_FLAG.isEnabled());
         Request create = new Request("PUT", "/slice-update-disabled");
         create.setJsonEntity("""
             {
@@ -149,8 +143,7 @@ public class RestUpdateActionIT extends ESIntegTestCase {
             }""");
         getRestClient().performRequest(seedDoc);
 
-        Request request = new Request("POST", "/slice-update-disabled/_update/1");
-        request.addParameter("slice", "s1");
+        Request request = new Request("POST", "/slice-update-disabled/s1/_update/1");
         request.setJsonEntity("""
             {
               "doc": {
@@ -159,21 +152,6 @@ public class RestUpdateActionIT extends ESIntegTestCase {
             }""");
         ResponseException exception = expectThrows(ResponseException.class, () -> getRestClient().performRequest(request));
         String response = Streams.copyToString(new InputStreamReader(exception.getResponse().getEntity().getContent(), UTF_8));
-        assertThat(response, containsString("[slice] is not allowed when [index.slice.enabled] is false"));
-    }
-
-    public void testUpdateSliceParamRejectedWhenFeatureFlagDisabled() throws Exception {
-        assumeFalse("slice indexing feature flag must be disabled", SliceIndexing.SLICE_FEATURE_FLAG.isEnabled());
-        Request request = new Request("POST", "/test_index/_update/1");
-        request.addParameter("slice", "s1");
-        request.setJsonEntity("""
-            {
-              "doc": {
-                "field": "updated"
-              }
-            }""");
-        ResponseException exception = expectThrows(ResponseException.class, () -> getRestClient().performRequest(request));
-        String response = Streams.copyToString(new InputStreamReader(exception.getResponse().getEntity().getContent(), UTF_8));
-        assertThat(response, containsString("request does not support [slice]"));
+        assertThat(response, containsString("[_slice] is not allowed when [index.slice.enabled] is false"));
     }
 }

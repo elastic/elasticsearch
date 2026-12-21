@@ -14,7 +14,6 @@ import org.elasticsearch.action.DocWriteRequest;
 import org.elasticsearch.action.index.IndexRequest;
 import org.elasticsearch.action.index.IndexResponse;
 import org.elasticsearch.common.bytes.BytesArray;
-import org.elasticsearch.index.SliceIndexing;
 import org.elasticsearch.index.shard.ShardId;
 import org.elasticsearch.rest.RestRequest;
 import org.elasticsearch.rest.RestResponseUtils;
@@ -73,7 +72,6 @@ public final class RestIndexActionTests extends RestActionTestCase {
     }
 
     public void testSliceParamParsedWhenFeatureEnabled() {
-        assumeTrue("slice indexing feature flag must be enabled", SliceIndexing.SLICE_FEATURE_FLAG.isEnabled());
         final String sliceValue = randomAlphaOfLengthBetween(1, 8);
         SetOnce<Boolean> executeCalled = new SetOnce<>();
         verifyingClient.setExecuteVerifier((actionType, request) -> {
@@ -85,7 +83,7 @@ public final class RestIndexActionTests extends RestActionTestCase {
         });
         RestRequest indexRequest = new FakeRestRequest.Builder(xContentRegistry()).withMethod(RestRequest.Method.POST)
             .withPath("/some_index/_doc/1")
-            .withParams(Map.of("index", "some_index", "id", "1", "slice", sliceValue))
+            .withParams(Map.of("index", "some_index", "id", "1", "_slice", sliceValue))
             .withContent(new BytesArray("{}"), XContentType.JSON)
             .build();
         dispatchRequest(indexRequest);
@@ -93,10 +91,9 @@ public final class RestIndexActionTests extends RestActionTestCase {
     }
 
     public void testSliceAndRoutingParamsAreMutuallyExclusive() {
-        assumeTrue("slice indexing feature flag must be enabled", SliceIndexing.SLICE_FEATURE_FLAG.isEnabled());
         RestRequest indexRequest = new FakeRestRequest.Builder(xContentRegistry()).withMethod(RestRequest.Method.POST)
             .withPath("/some_index/_doc/1")
-            .withParams(Map.of("index", "some_index", "id", "1", "slice", "s1", "routing", "r1"))
+            .withParams(Map.of("index", "some_index", "id", "1", "_slice", "s1", "routing", "r1"))
             .withContent(new BytesArray("{}"), XContentType.JSON)
             .build();
         FakeRestChannel channel = dispatchRequestWithChannel(indexRequest);
@@ -105,51 +102,34 @@ public final class RestIndexActionTests extends RestActionTestCase {
             assertThat(RestResponseUtils.getBodyContent(response).utf8ToString(), containsString("illegal_argument_exception"));
             assertThat(
                 RestResponseUtils.getBodyContent(response).utf8ToString(),
-                containsString("[routing] is not allowed together with [slice]")
+                containsString("[routing] is not allowed together with [_slice]")
             );
         }
     }
 
-    public void testSliceParamRejectedWhenFeatureDisabled() {
-        assumeFalse("slice indexing feature flag must be disabled", SliceIndexing.SLICE_FEATURE_FLAG.isEnabled());
-        RestRequest indexRequest = new FakeRestRequest.Builder(xContentRegistry()).withMethod(RestRequest.Method.POST)
-            .withPath("/some_index/_doc/1")
-            .withParams(Map.of("index", "some_index", "id", "1", "slice", "s1"))
-            .withContent(new BytesArray("{}"), XContentType.JSON)
-            .build();
-        FakeRestChannel channel = dispatchRequestWithChannel(indexRequest);
-        try (var response = channel.capturedResponse()) {
-            assertThat(response.status(), equalTo(RestStatus.BAD_REQUEST));
-            assertThat(RestResponseUtils.getBodyContent(response).utf8ToString(), containsString("illegal_argument_exception"));
-            assertThat(RestResponseUtils.getBodyContent(response).utf8ToString(), containsString("request does not support [slice]"));
-        }
-    }
-
     public void testSliceParamRejectedWhenInvalid() {
-        assumeTrue("slice indexing feature flag must be enabled", SliceIndexing.SLICE_FEATURE_FLAG.isEnabled());
         RestRequest indexRequest = new FakeRestRequest.Builder(xContentRegistry()).withMethod(RestRequest.Method.POST)
             .withPath("/some_index/_doc/1")
-            .withParams(Map.of("index", "some_index", "id", "1", "slice", "_all"))
+            .withParams(Map.of("index", "some_index", "id", "1", "_slice", "_all"))
             .withContent(new BytesArray("{}"), XContentType.JSON)
             .build();
         FakeRestChannel channel = dispatchRequestWithChannel(indexRequest);
         try (var response = channel.capturedResponse()) {
             assertThat(response.status(), equalTo(RestStatus.BAD_REQUEST));
-            assertThat(RestResponseUtils.getBodyContent(response).utf8ToString(), containsString("invalid [slice] value"));
+            assertThat(RestResponseUtils.getBodyContent(response).utf8ToString(), containsString("invalid [_slice] value"));
         }
     }
 
     public void testSliceParamRejectedWhenCommaDelimited() {
-        assumeTrue("slice indexing feature flag must be enabled", SliceIndexing.SLICE_FEATURE_FLAG.isEnabled());
         RestRequest indexRequest = new FakeRestRequest.Builder(xContentRegistry()).withMethod(RestRequest.Method.POST)
             .withPath("/some_index/_doc/1")
-            .withParams(Map.of("index", "some_index", "id", "1", "slice", "s1,s2"))
+            .withParams(Map.of("index", "some_index", "id", "1", "_slice", "s1,s2"))
             .withContent(new BytesArray("{}"), XContentType.JSON)
             .build();
         FakeRestChannel channel = dispatchRequestWithChannel(indexRequest);
         try (var response = channel.capturedResponse()) {
             assertThat(response.status(), equalTo(RestStatus.BAD_REQUEST));
-            assertThat(RestResponseUtils.getBodyContent(response).utf8ToString(), containsString("invalid [slice] value"));
+            assertThat(RestResponseUtils.getBodyContent(response).utf8ToString(), containsString("invalid [_slice] value"));
         }
     }
 

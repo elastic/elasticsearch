@@ -9,10 +9,12 @@ package org.elasticsearch.xpack.esql.optimizer.rules.physical.local;
 
 import org.elasticsearch.TransportVersion;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
+import org.elasticsearch.compute.aggregation.AggregatorMode;
 import org.elasticsearch.index.Index;
 import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.IndexVersion;
+import org.elasticsearch.index.mapper.MappedFieldType;
 import org.elasticsearch.index.mapper.blockloader.BlockLoaderFunctionConfig;
 import org.elasticsearch.index.mapper.vectors.DenseVectorFieldMapper;
 import org.elasticsearch.index.shard.ShardId;
@@ -21,19 +23,28 @@ import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
 import org.elasticsearch.xpack.esql.analysis.Analyzer;
 import org.elasticsearch.xpack.esql.core.expression.Alias;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
+import org.elasticsearch.xpack.esql.core.expression.AttributeSet;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.FoldContext;
+import org.elasticsearch.xpack.esql.core.tree.Source;
+import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.FunctionEsField;
 import org.elasticsearch.xpack.esql.core.util.Holder;
+import org.elasticsearch.xpack.esql.expression.function.fulltext.Match;
 import org.elasticsearch.xpack.esql.expression.function.fulltext.MatchPhrase;
+import org.elasticsearch.xpack.esql.expression.function.scalar.convert.ToDenseVector;
+import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedPredicate;
+import org.elasticsearch.xpack.esql.expression.function.scalar.spatial.SpatialDocValuesFunction;
 import org.elasticsearch.xpack.esql.expression.function.scalar.string.FieldExtract;
 import org.elasticsearch.xpack.esql.expression.function.scalar.string.Length;
 import org.elasticsearch.xpack.esql.expression.function.vector.DotProduct;
+import org.elasticsearch.xpack.esql.expression.function.vector.Knn;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.GreaterThan;
 import org.elasticsearch.xpack.esql.optimizer.AbstractLocalPhysicalPlanOptimizerTests;
 import org.elasticsearch.xpack.esql.optimizer.LogicalPlanOptimizer;
 import org.elasticsearch.xpack.esql.optimizer.TestPlannerOptimizer;
+import org.elasticsearch.xpack.esql.plan.physical.AggregateExec;
 import org.elasticsearch.xpack.esql.plan.physical.CompoundOutputEvalExec;
 import org.elasticsearch.xpack.esql.plan.physical.EvalExec;
 import org.elasticsearch.xpack.esql.plan.physical.FieldExtractExec;
@@ -53,8 +64,11 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 
+import static org.elasticsearch.test.TransportVersionUtils.randomVersionSupporting;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.as;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.logicalOptimizerContext;
+import static org.elasticsearch.xpack.esql.analysis.AnalyzerNestedExpandTests.nestedAnalyzer;
+import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.is;
@@ -216,6 +230,83 @@ public class PushExpressionsToFieldLoadTests extends AbstractLocalPhysicalPlanOp
         assertThat(firstNamePushed, hasSize(1));
     }
 
+    // ---- IS NOT NULL push tests ----
+
+    public void testIsNotNullInEval() {
+        PhysicalPlan plan = plannerOptimizer.plan("""
+            FROM test
+            | EVAL has = last_name IS NOT NULL
+            | SORT emp_no
+            | LIMIT 10
+            | KEEP has
+            """);
+
+        assertThat(findPushedFields(plan, "last_name", BlockLoaderFunctionConfig.Function.IS_NOT_NULL), hasSize(1));
+        assertThat("only presence is loaded", findExtracted(plan, "last_name"), empty());
+    }
+
+    /**
+     * The shape that motivates the push: a timestamp kept only for rows where any of several fields has a value, with the
+     * fields never read otherwise.
+     */
+    public void testIsNotNullInCaseFeedingStats() {
+        PhysicalPlan plan = plannerOptimizer.plan("""
+            FROM test
+            | EVAL seen = CASE(first_name IS NOT NULL OR last_name IS NOT NULL, emp_no, null)
+            | STATS m = MAX(seen) BY languages
+            """);
+
+        assertThat(findPushedFields(plan, "first_name", BlockLoaderFunctionConfig.Function.IS_NOT_NULL), hasSize(1));
+        assertThat(findPushedFields(plan, "last_name", BlockLoaderFunctionConfig.Function.IS_NOT_NULL), hasSize(1));
+        assertThat(findExtracted(plan, "first_name"), empty());
+        assertThat(findExtracted(plan, "last_name"), empty());
+    }
+
+    /**
+     * Not pushed where presence is not enough or buys nothing: a field read for its values anyway, a filter, which Lucene
+     * answers, or a field that is not a keyword.
+     */
+    public void testIsNotNullNotPushed() {
+        for (String query : List.of("""
+            FROM test
+            | EVAL has = last_name IS NOT NULL, l = last_name
+            | SORT emp_no
+            | LIMIT 10
+            | KEEP has, l
+            """, """
+            FROM test
+            | EVAL seen = CASE(last_name IS NOT NULL, emp_no, null)
+            | STATS m = MAX(seen), v = VALUES(last_name) BY languages
+            """, """
+            FROM test
+            | WHERE last_name IS NOT NULL
+            | KEEP emp_no
+            """)) {
+            PhysicalPlan plan = plannerOptimizer.plan(query);
+            assertThat(query, findPushedFields(plan, "last_name", BlockLoaderFunctionConfig.Function.IS_NOT_NULL), empty());
+        }
+    }
+
+    /**
+     * A field read after an aggregation is read once per group, so it does not stop {@code IS NOT NULL} below the
+     * aggregation from loading presence only. The same read below the aggregation does.
+     */
+    public void testReadsAboveAnAggregationAreNotPerRow() {
+        PhysicalPlan plan = plannerOptimizer.plan("""
+            FROM test
+            | STATS c = COUNT(*) BY languages
+            """);
+        AggregateExec aggregate = findFirst(plan, AggregateExec.class, a -> a.getMode() == AggregatorMode.INITIAL);
+        FieldAttribute field = EsqlTestUtils.getFieldAttribute("last_name", DataType.KEYWORD);
+        MappedFieldType.FieldExtractPreference preference = MappedFieldType.FieldExtractPreference.NONE;
+
+        PhysicalPlan above = new FieldExtractExec(Source.EMPTY, aggregate, List.of(field), preference);
+        assertThat(PushExpressionsToFieldLoad.fieldsReadPerRow(above).contains(field.id()), is(false));
+
+        PhysicalPlan below = aggregate.replaceChild(new FieldExtractExec(Source.EMPTY, aggregate.child(), List.of(field), preference));
+        assertThat(PushExpressionsToFieldLoad.fieldsReadPerRow(below).contains(field.id()), is(true));
+    }
+
     // ---- ROUND_TO push tests ----
 
     public void testRoundToInEval() {
@@ -230,6 +321,24 @@ public class PushExpressionsToFieldLoadTests extends AbstractLocalPhysicalPlanOp
 
         List<FieldAttribute> pushed = findPushedFields(plan, "hire_date", BlockLoaderFunctionConfig.Function.ROUND_TO);
         assertThat(pushed, hasSize(1));
+    }
+
+    /**
+     * The block loader rounds every value of a multivalued document, but {@code ROUND_TO} evaluates to {@code null} (and warns)
+     * for multivalued input. Pushing it down without proof that the field is single-valued would therefore change results, e.g.
+     * a {@code STATS ... BY BUCKET(mv_date, ...)} would put a single document into several buckets.
+     */
+    public void testRoundToNotPushedWhenFieldMayBeMultiValued() {
+        assumeTrue("ROUND_TO block loader must be enabled", EsqlCapabilities.Cap.ROUND_TO_BLOCK_LOADER.isEnabled());
+        PhysicalPlan plan = plannerOptimizer.plan("""
+            FROM test
+            | EVAL r = ROUND_TO(hire_date, "2023-01-01"::datetime, "2023-06-01"::datetime, "2024-01-01"::datetime)
+            | SORT emp_no
+            | LIMIT 10
+            | KEEP r
+            """, new EsqlTestUtils.TestSearchStats(true, true));
+
+        assertThat(findPushedFields(plan, "hire_date", BlockLoaderFunctionConfig.Function.ROUND_TO), hasSize(0));
     }
 
     public void testRoundToInWhere() {
@@ -670,6 +779,37 @@ public class PushExpressionsToFieldLoadTests extends AbstractLocalPhysicalPlanOp
         assertNotNull("Should find EvalExec with pushed LENGTH for 'fieldLength'", evalExec);
     }
 
+    // ---- NESTED_ANY test ----
+
+    public void testLengthInsideNestedAnyIsNotPushed() {
+        PhysicalPlan plan = nestedPlannerOptimizer().plan("FROM ne | WHERE NESTED_ANY(LENGTH(items.sku) > 3)");
+
+        FilterExec filter = findFirst(plan, FilterExec.class);
+        NestedPredicate predicate = as(filter.condition(), NestedPredicate.class);
+        assertThat(predicate.body().references(), equalTo(AttributeSet.of(predicate.inputs())));
+        assertThat(findAllPushedFields(plan), is(empty()));
+    }
+
+    public void testGeohashInsideNestedAnyIsNotPushedOrReadFromDocValues() {
+        PhysicalPlan plan = nestedPlannerOptimizer().plan(
+            "FROM ne | EVAL h = NESTED_ANY(ST_GEOHASH(items.loc, 3) IS NOT NULL) | KEEP id, h"
+        );
+
+        EvalExec eval = findFirst(plan, EvalExec.class);
+        NestedPredicate predicate = as(eval.fields().getFirst().child(), NestedPredicate.class);
+        assertThat(predicate.body().references(), equalTo(AttributeSet.of(predicate.inputs())));
+        List<SpatialDocValuesFunction> spatial = new ArrayList<>();
+        predicate.body().forEachDown(SpatialDocValuesFunction.class, spatial::add);
+        assertThat(spatial, hasSize(1));
+        assertThat(spatial.getFirst().spatialDocValues(), is(false));
+        assertThat(findAllPushedFields(plan), is(empty()));
+    }
+
+    private TestPlannerOptimizer nestedPlannerOptimizer() {
+        assumeTrue("NESTED_ANY needs the nested feature flag", EsqlCapabilities.Cap.NESTED_EXPAND.isEnabled());
+        return new TestPlannerOptimizer(config, nestedAnalyzer(NestedPredicate.VERSION).configuration(config).buildAnalyzer());
+    }
+
     // ---- Fork test ----
 
     public void testPushableFunctionsInFork() {
@@ -700,9 +840,6 @@ public class PushExpressionsToFieldLoadTests extends AbstractLocalPhysicalPlanOp
     // ---- Subquery test ----
 
     public void testPushableFunctionsInSubqueries() {
-        assumeTrue("Subqueries are allowed", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
-        assumeTrue("Subqueries are allowed", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND_WITHOUT_IMPLICIT_LIMIT.isEnabled());
-
         PhysicalPlan plan = allTypesPlannerOptimizer.plan("""
             from test_all, (from test_all | eval s = length(text) | keep s)
             | eval t = v_dot_product(dense_vector, [1, 2, 3])
@@ -880,6 +1017,67 @@ public class PushExpressionsToFieldLoadTests extends AbstractLocalPhysicalPlanOp
         assertTrue("MATCH_PHRASE over a fused field_extract must run at runtime, not be pushed", matchPhrase.isRuntimeSearch());
     }
 
+    public void testFieldExtractIntoKnnFusesButStaysRuntime() {
+        assumeTrue("field_extract must be part of this build", FieldExtract.isFnFieldExtractCapabilityMet());
+        // KNN over an inline TO_DENSE_VECTOR of a flattened field_extract: the field_extract fuses into a keyed sub-field
+        // load whose FieldAttribute has a synthetic name with no indexed field behind it. KNN must run at runtime; a
+        // Lucene knn query on that name would silently match nothing. See https://github.com/elastic/elasticsearch/issues/163402
+        // Runtime KNN is rejected when a participating node predates it, so pin the minimum version to one that supports it.
+        Analyzer analyzer = EsqlTestUtils.analyzer()
+            .configuration(config)
+            .addIndex("test", "mapping-flattened_keyed.json")
+            .minimumTransportVersion(randomVersionSupporting(Knn.ESQL_KNN_RUNTIME_FIELD))
+            .buildAnalyzer();
+        PhysicalPlan plan = new TestPlannerOptimizer(config, analyzer).plan("""
+            FROM test
+            | WHERE KNN(TO_DENSE_VECTOR(field_extract(data, "h")), [64, 0, 0], {"similarity": 0.9})
+            | SORT id
+            | LIMIT 10
+            | KEEP id
+            """);
+
+        List<FieldAttribute> pushed = findPushedFields(plan, "data", BlockLoaderFunctionConfig.Function.EXTRACT_FLATTENED_SUBFIELD);
+        assertThat("field_extract feeding KNN should fuse", pushed, hasSize(1));
+
+        List<Knn> knns = new ArrayList<>();
+        plan.forEachExpressionDown(Knn.class, knns::add);
+        assertThat("KNN must survive as a runtime expression, not be pushed to Lucene", knns, hasSize(1));
+        Knn knn = knns.get(0);
+
+        // Its field argument is TO_DENSE_VECTOR over the fused field_extract.
+        ToDenseVector toDenseVector = as(knn.field(), ToDenseVector.class);
+        FieldAttribute field = as(toDenseVector.field(), FieldAttribute.class);
+        assertThat(
+            as(field.field(), FunctionEsField.class).functionConfig().function(),
+            is(BlockLoaderFunctionConfig.Function.EXTRACT_FLATTENED_SUBFIELD)
+        );
+        assertTrue("KNN over TO_DENSE_VECTOR of a fused field_extract must run at runtime, not be pushed", knn.isRuntimeSearch());
+    }
+
+    public void testLengthIntoMatchFusesButStaysRuntime() {
+        // LENGTH fuses into the field load like field_extract above, and the fused value has no indexed Lucene field
+        // behind it either, so MATCH must still run at runtime.
+        PhysicalPlan plan = plannerOptimizer.plan("""
+            FROM test
+            | WHERE MATCH(LENGTH(last_name), 5)
+            | SORT emp_no
+            | LIMIT 10
+            | KEEP emp_no
+            """);
+
+        List<FieldAttribute> pushed = findPushedFields(plan, "last_name", BlockLoaderFunctionConfig.Function.LENGTH);
+        assertThat("LENGTH feeding MATCH should fuse", pushed, hasSize(1));
+
+        List<Match> matches = new ArrayList<>();
+        plan.forEachExpressionDown(Match.class, matches::add);
+        assertThat("MATCH must survive as a runtime expression, not be pushed to Lucene", matches, hasSize(1));
+
+        Match match = matches.get(0);
+        FieldAttribute field = as(match.field(), FieldAttribute.class);
+        assertThat(as(field.field(), FunctionEsField.class).functionConfig().function(), is(BlockLoaderFunctionConfig.Function.LENGTH));
+        assertTrue("MATCH over a fused LENGTH must run at runtime, not be pushed", match.isRuntimeSearch());
+    }
+
     // ---- field_extract into a function that requires an exact string argument ----
 
     public void testFieldExtractIntoExactStringArgumentIsFused() {
@@ -900,7 +1098,80 @@ public class PushExpressionsToFieldLoadTests extends AbstractLocalPhysicalPlanOp
         assertThat("both field_extract invocations feeding DATE_UNIT_COUNT should fuse", pushed, hasSize(2));
 
         // The whole point of decoupling: fusion must not invalidate an expression that resolved during analysis.
-        plan.forEachExpressionDown(Expression.class, e -> assertThat("plan must stay resolved after fusion", e.resolved(), is(true)));
+        assertResolved(plan);
+    }
+
+    // ---- MV_MAX / MV_MIN fused into an argument that is type-checked as exact ----
+
+    public void testMvMaxIntoIpPrefixIsFused() {
+        // IP_PREFIX type-checks its address with isIPAndExact. The fused MV_MAX(ip) is backed by a FunctionEsField, which
+        // reports itself as exact, so x stays resolved and the WHERE that reads it still finds it.
+        PhysicalPlan plan = allTypesPlannerOptimizer.plan("""
+            FROM test_all
+            | EVAL x = IP_PREFIX(MV_MAX(ip), 13, 70)
+            | WHERE x IS NOT NULL
+            | SORT long
+            | KEEP x
+            """);
+
+        assertThat(findPushedFields(plan, "ip", BlockLoaderFunctionConfig.Function.MV_MAX), hasSize(1));
+        assertResolved(plan);
+    }
+
+    public void testMvMaxInWhereIntoIpPrefixIsFused() {
+        PhysicalPlan plan = allTypesPlannerOptimizer.plan("""
+            FROM test_all
+            | WHERE IP_PREFIX(MV_MAX(ip), 13, 70) IS NOT NULL
+            | SORT long
+            | KEEP long
+            """);
+
+        assertThat(findPushedFields(plan, "ip", BlockLoaderFunctionConfig.Function.MV_MAX), hasSize(1));
+        assertResolved(plan);
+    }
+
+    public void testMvMaxAndMvMinIntoNetworkDirectionAreFused() {
+        PhysicalPlan plan = allTypesPlannerOptimizer.plan("""
+            FROM test_all
+            | EVAL d = NETWORK_DIRECTION(MV_MAX(ip), MV_MIN(ip), "10.0.0.0/8")
+            | WHERE d == "internal"
+            | SORT long
+            | KEEP d
+            """);
+
+        assertThat(findPushedFields(plan, "ip", BlockLoaderFunctionConfig.Function.MV_MAX), hasSize(1));
+        assertThat(findPushedFields(plan, "ip", BlockLoaderFunctionConfig.Function.MV_MIN), hasSize(1));
+        assertResolved(plan);
+    }
+
+    public void testMvMaxIntoInOverLongIsFused() {
+        // IN checks a non-string value with EsqlTypeResolutions.isExact, which reads the same exactness as the IP functions.
+        PhysicalPlan plan = allTypesPlannerOptimizer.plan("""
+            FROM test_all
+            | EVAL x = MV_MAX(long) IN (1, 2)
+            | WHERE x
+            | SORT integer
+            | KEEP x
+            """);
+
+        assertThat(findPushedFields(plan, "long", BlockLoaderFunctionConfig.Function.MV_MAX), hasSize(1));
+        assertResolved(plan);
+    }
+
+    public void testMvMaxThroughUserAgentAndLimitByIsFused() {
+        assumeTrue("USER_AGENT must be enabled", EsqlCapabilities.Cap.USER_AGENT_COMMAND.isEnabled());
+        assumeTrue("LIMIT BY must be enabled", EsqlCapabilities.Cap.ESQL_LIMIT_BY.isEnabled());
+        // The shape this was first reported with: USER_AGENT reads the alias over the fused MV_MAX.
+        PhysicalPlan plan = allTypesPlannerOptimizer.plan("""
+            FROM test_all
+            | EVAL t = TO_STRING(NETWORK_DIRECTION(MV_MAX(ip), IP_PREFIX(ip, 13, 70), "10.0.0.0/8"))
+            | USER_AGENT ua = t
+            | LIMIT 3 BY ua.name, ua.os.version
+            | KEEP ua.name, ua.os.version
+            """);
+
+        assertThat(findPushedFields(plan, "ip", BlockLoaderFunctionConfig.Function.MV_MAX), hasSize(1));
+        assertResolved(plan);
     }
 
     // ---- Lookup join test (Primaries check) ----
@@ -999,6 +1270,25 @@ public class PushExpressionsToFieldLoadTests extends AbstractLocalPhysicalPlanOp
             });
         });
         return result;
+    }
+
+    /** The plain loads of {@code fieldName}: extracted for its values, not through a pushed function. */
+    private List<Attribute> findExtracted(PhysicalPlan plan, String fieldName) {
+        List<Attribute> result = new ArrayList<>();
+        plan.forEachDown(FieldExtractExec.class, extract -> {
+            for (Attribute attr : extract.attributesToExtract()) {
+                if (attr instanceof FieldAttribute fa
+                    && fa.field() instanceof FunctionEsField == false
+                    && fa.fieldName().string().equals(fieldName)) {
+                    result.add(attr);
+                }
+            }
+        });
+        return result;
+    }
+
+    private static void assertResolved(PhysicalPlan plan) {
+        plan.forEachExpressionDown(Expression.class, e -> assertThat("plan must stay resolved after fusion", e.resolved(), is(true)));
     }
 
     private List<FieldAttribute> findAllPushedFields(PhysicalPlan plan) {

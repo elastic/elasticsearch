@@ -25,7 +25,9 @@ import org.apache.lucene.search.ScoreMode;
 import org.apache.lucene.search.ScorerSupplier;
 import org.apache.lucene.search.TwoPhaseIterator;
 import org.apache.lucene.search.Weight;
+import org.apache.lucene.util.Accountable;
 import org.apache.lucene.util.BytesRef;
+import org.apache.lucene.util.RamUsageEstimator;
 import org.elasticsearch.columnar.string.StringBinaryPayload;
 import org.elasticsearch.columnar.string.StringColumnSource;
 
@@ -46,28 +48,60 @@ import java.util.TreeSet;
  * {@code PLAIN} column. Non-source values are read one document at a time: a single-valued field's
  * blob is the value itself, and otherwise the slots are decoded from the binary payload.
  */
-public final class ColumnarStringAnyOfQuery extends Query {
+public final class ColumnarStringAnyOfQuery extends Query implements Accountable {
+
+    /** A {@code TreeMap.Entry}: key, value, left, right, parent and the colour flag. */
+    private static final long TREE_ENTRY_BYTES = RamUsageEstimator.alignObjectSize(
+        RamUsageEstimator.NUM_BYTES_OBJECT_HEADER + 5L * RamUsageEstimator.NUM_BYTES_OBJECT_REF + 1
+    );
 
     private final String field;
     private final NavigableSet<BytesRef> terms;
     /** The same terms, for the paths that decide a value by lookup; built once here rather than per segment. */
     private final Set<BytesRef> membership;
+    private final boolean singleValued;
     private final ScanBudget budget;
+    private final long ramBytesUsed;
 
     /**
      * The terms in any order, sorted here. Taking a {@link Collection} rather than an ordered type is what
      * keeps a caller's own ordering out: the readers bisect these terms and test membership against a column
      * that is in byte order, and a sorted type handed in would carry its comparator into both.
      */
-    public ColumnarStringAnyOfQuery(String field, Collection<BytesRef> terms, ScanBudget budget) {
+    public ColumnarStringAnyOfQuery(String field, Collection<BytesRef> terms, boolean singleValued, ScanBudget budget) {
         this.field = Objects.requireNonNull(field);
-        this.terms = new TreeSet<>(Objects.requireNonNull(terms));
+        this.terms = new TreeSet<>();
+        for (final BytesRef term : Objects.requireNonNull(terms)) {
+            this.terms.add(BytesRef.deepCopyOf(term));
+        }
         this.membership = Set.copyOf(this.terms);
+        this.singleValued = singleValued;
         this.budget = Objects.requireNonNull(budget);
+        this.ramBytesUsed = estimateRamBytesUsed();
+    }
+
+    /** Held for the life of the query: two sets over the same terms, each term copied once. */
+    private long estimateRamBytesUsed() {
+        long bytes = RamUsageEstimator.shallowSizeOfInstance(ColumnarStringAnyOfQuery.class) + RamUsageEstimator.sizeOf(field);
+        bytes += RamUsageEstimator.shallowSizeOfInstance(TreeSet.class);
+        for (final BytesRef term : terms) {
+            bytes += RamUsageEstimator.shallowSizeOfInstance(BytesRef.class) + RamUsageEstimator.sizeOf(term.bytes);
+            bytes += TREE_ENTRY_BYTES;
+        }
+        final long membershipSlots = (long) membership.size() * 2;
+        return bytes + RamUsageEstimator.alignObjectSize(
+            RamUsageEstimator.NUM_BYTES_ARRAY_HEADER + membershipSlots * RamUsageEstimator.NUM_BYTES_OBJECT_REF
+        );
+    }
+
+    @Override
+    public long ramBytesUsed() {
+        return ramBytesUsed;
     }
 
     @Override
     public Weight createWeight(IndexSearcher searcher, ScoreMode scoreMode, float boost) {
+        final ScanBudget.LeafBudget leafBudget = budget.forSearcher(searcher);
         return new ConstantScoreWeight(this, boost) {
             @Override
             public ScorerSupplier scorerSupplier(LeafReaderContext context) throws IOException {
@@ -87,15 +121,17 @@ public final class ColumnarStringAnyOfQuery extends Query {
 
                     @Override
                     public DocIdSetIterator iterator(long leadCost) throws IOException {
-                        budget.check(searcher);
                         final BinaryDocValues values = reader.getBinaryDocValues(field);
                         if (values == null) {
                             return DocIdSetIterator.empty();
                         }
+                        // Checked once the column is open and before it is read: the first read allocates.
+                        leafBudget.check(context, values);
                         if (values instanceof StringColumnSource columnar) {
+                            assert columnar.singleValued() == singleValued : "framing of [" + field + "] differs between query and column";
                             return columnar.reader().matchAnyOf(terms, membership);
                         }
-                        return fallbackIterator(values, ColumNARDocValuesFormat.isSingleValued(info));
+                        return fallbackIterator(values);
                     }
                 };
             }
@@ -107,7 +143,7 @@ public final class ColumnarStringAnyOfQuery extends Query {
         };
     }
 
-    private DocIdSetIterator fallbackIterator(BinaryDocValues values, boolean singleValued) {
+    private DocIdSetIterator fallbackIterator(BinaryDocValues values) {
         if (singleValued) {
             return TwoPhaseIterator.asDocIdSetIterator(new TwoPhaseIterator(values) {
                 @Override
@@ -160,11 +196,11 @@ public final class ColumnarStringAnyOfQuery extends Query {
             return false;
         }
         final ColumnarStringAnyOfQuery that = (ColumnarStringAnyOfQuery) other;
-        return field.equals(that.field) && terms.equals(that.terms);
+        return singleValued == that.singleValued && field.equals(that.field) && terms.equals(that.terms);
     }
 
     @Override
     public int hashCode() {
-        return Objects.hash(classHash(), field, terms);
+        return Objects.hash(classHash(), field, terms, singleValued);
     }
 }

@@ -10,7 +10,9 @@ package org.elasticsearch.xpack.esql.planner;
 import org.elasticsearch.compute.aggregation.Aggregator;
 import org.elasticsearch.compute.aggregation.AggregatorFunctionSupplier;
 import org.elasticsearch.compute.aggregation.AggregatorMode;
+import org.elasticsearch.compute.aggregation.AllLastBytesRefByLongAggregatorFunctionSupplier;
 import org.elasticsearch.compute.aggregation.FilteredAggregatorFunctionSupplier;
+import org.elasticsearch.compute.aggregation.FusedLastBytesRefByLongAggregatorFunctionSupplier;
 import org.elasticsearch.compute.aggregation.GroupingAggregator;
 import org.elasticsearch.compute.aggregation.WindowAggregatorFunctionSupplier;
 import org.elasticsearch.compute.aggregation.blockhash.BlockHash;
@@ -196,15 +198,22 @@ public abstract class AbstractPhysicalOperationProviders {
                 }
             }
             // create the agg factories
+            List<AggFunctionSupplierContext> supplierContexts = new ArrayList<>();
             aggregatesToFactory(
                 aggregateExec,
                 aggregates,
                 aggregatorMode,
                 sourceLayout,
                 true, // grouping
-                s -> aggregatorFactories.add(s.supplier.groupingAggregatorFactory(s.mode, s.channels)),
+                supplierContexts::add,
                 context
             );
+            if (aggregatorMode == AggregatorMode.INITIAL && aggregateExec instanceof TimeSeriesAggregateExec == false) {
+                supplierContexts = fuseLastAggregations(supplierContexts);
+            }
+            for (AggFunctionSupplierContext s : supplierContexts) {
+                aggregatorFactories.add(s.supplier.groupingAggregatorFactory(s.mode, s.channels));
+            }
             int maxPageSize = context.pageSize(aggregateExec, aggregateExec.estimatedRowSize());
             int aggregationBatchSize = maxPageSize; // TODO pick a more sensible number
             // time-series aggregation
@@ -215,7 +224,8 @@ public abstract class AbstractPhysicalOperationProviders {
                     aggregatorFactories,
                     groupSpecs.stream().map(GroupSpec::toHashGroupSpec).toList(),
                     context,
-                    aggregationBatchSize
+                    aggregationBatchSize,
+                    parallelConfig
                 );
             } else {
                 QueryPragmas pragmas = context.queryPragmas();
@@ -299,6 +309,48 @@ public abstract class AbstractPhysicalOperationProviders {
 
     private record AggFunctionSupplierContext(AggregatorFunctionSupplier supplier, List<Integer> channels, AggregatorMode mode) {}
 
+    /**
+     * Replaces each run of at least two adjacent {@code LAST(keyword, long)} aggregations over the same sort channel
+     * with one aggregator that picks the winning row once per row. It emits the same intermediate blocks in the
+     * same order, so the output layout and the later phases do not change. Only adjacent aggregations are merged,
+     * which keeps that order. Filtered or windowed aggregations are wrapped in other suppliers and are left alone.
+     */
+    private static List<AggFunctionSupplierContext> fuseLastAggregations(List<AggFunctionSupplierContext> contexts) {
+        List<AggFunctionSupplierContext> fused = new ArrayList<>(contexts.size());
+        int start = 0;
+        while (start < contexts.size()) {
+            AggFunctionSupplierContext first = contexts.get(start);
+            int end = start + 1;
+            if (isFusableLast(first)) {
+                int sortChannel = first.channels().get(1);
+                while (end < contexts.size() && isFusableLast(contexts.get(end)) && contexts.get(end).channels().get(1) == sortChannel) {
+                    end++;
+                }
+            }
+            if (end - start < 2) {
+                fused.add(first);
+            } else {
+                List<AggFunctionSupplierContext> run = contexts.subList(start, end);
+                List<Integer> channels = new ArrayList<>(run.size() + 1);
+                run.forEach(c -> channels.add(c.channels().get(0)));
+                channels.add(first.channels().get(1));
+                fused.add(
+                    new AggFunctionSupplierContext(
+                        new FusedLastBytesRefByLongAggregatorFunctionSupplier(run.size()),
+                        List.copyOf(channels),
+                        first.mode()
+                    )
+                );
+            }
+            start = end;
+        }
+        return fused;
+    }
+
+    private static boolean isFusableLast(AggFunctionSupplierContext context) {
+        return context.supplier() instanceof AllLastBytesRefByLongAggregatorFunctionSupplier && context.channels().size() == 2;
+    }
+
     private static class IntermediateInputs {
         private final List<Attribute> inputAttributes;
         private final boolean grouping;
@@ -372,7 +424,8 @@ public abstract class AbstractPhysicalOperationProviders {
                             foldContext,
                             aggregateFunction.filter(),
                             layout,
-                            context.shardContexts()
+                            context.shardContexts(),
+                            analysisRegistry
                         );
                         // A filtered ToPartial must filter the rows folded into its intermediate state, i.e. wrap the
                         // inner aggregate's supplier rather than ToPartial itself (ToPartial drives the aggregator only
@@ -423,7 +476,7 @@ public abstract class AbstractPhysicalOperationProviders {
                                 // raw input (single phase): the partial side filters the trailing remainder rows itself
                                 partialSupplier = new FilteredAggregatorFunctionSupplier(
                                     supplier(aggregateFunction),
-                                    EvalMapper.toEvaluator(foldContext, sibling.filter(), layout, context.shardContexts())
+                                    EvalMapper.toEvaluator(foldContext, sibling.filter(), layout, context.shardContexts(), analysisRegistry)
                                 );
                             }
                             aggSupplier = new WindowAggregatorFunctionSupplier(aggSupplier, partialSupplier, windowInterval, remainder);
@@ -545,6 +598,7 @@ public abstract class AbstractPhysicalOperationProviders {
         List<GroupingAggregator.Factory> aggregatorFactories,
         List<BlockHash.GroupSpec> groupSpecs,
         LocalExecutionPlannerContext context,
-        int maxPageSize
+        int maxPageSize,
+        HashAggregationOperator.ParallelConfig parallelConfig
     );
 }

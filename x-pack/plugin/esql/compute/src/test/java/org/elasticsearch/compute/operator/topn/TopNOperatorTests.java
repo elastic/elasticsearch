@@ -19,11 +19,16 @@ import org.elasticsearch.common.util.BigArrays;
 import org.elasticsearch.common.util.BytesRefHashTable;
 import org.elasticsearch.common.util.LimitedBreaker;
 import org.elasticsearch.common.util.PageCacheRecycler;
+import org.elasticsearch.compute.aggregation.blockhash.RowKeyHash;
 import org.elasticsearch.compute.data.Block;
 import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.BlockUtils;
 import org.elasticsearch.compute.data.BytesRefBlock;
 import org.elasticsearch.compute.data.DocBlock;
+import org.elasticsearch.compute.data.DocOrigin;
+import org.elasticsearch.compute.data.DocOrigins;
+import org.elasticsearch.compute.data.DocVector;
+import org.elasticsearch.compute.data.DoubleBlock;
 import org.elasticsearch.compute.data.ElementType;
 import org.elasticsearch.compute.data.IntBlock;
 import org.elasticsearch.compute.data.LongBlock;
@@ -40,6 +45,7 @@ import org.elasticsearch.compute.operator.topn.TopNOperator.InputOrdering;
 import org.elasticsearch.compute.test.AbstractTypedBlockSourceOperator;
 import org.elasticsearch.compute.test.CannedSourceOperator;
 import org.elasticsearch.compute.test.OperatorTestCase;
+import org.elasticsearch.compute.test.RandomBlock;
 import org.elasticsearch.compute.test.TestBlockBuilder;
 import org.elasticsearch.compute.test.TestBlockFactory;
 import org.elasticsearch.compute.test.TestDriverFactory;
@@ -65,6 +71,7 @@ import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.Comparator;
+import java.util.HashSet;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
@@ -138,6 +145,9 @@ public class TopNOperatorTests extends OperatorTestCase {
             }
             if (o instanceof BytesRefHashTable h) {
                 return h.ramBytesUsed();
+            }
+            if (o instanceof RowKeyHash) {
+                return 0; // charged to the breaker but not reported by the operator, like the hash of STATS ... BY
             }
             return super.accumulateObject(o, shallowSize, fieldValues, queue);
         }
@@ -2640,6 +2650,176 @@ public class TopNOperatorTests extends OperatorTestCase {
     }
 
     /**
+     * Like {@link #testSplitOnSize} for detached documents, with rows from many origins, so the origin dictionaries
+     * dominate the size of each output page. No page goes past {@code jumboPageBytes} by more than one row.
+     */
+    public void testSplitOnSizeWithDetachedDocs() {
+        DriverContext driverContext = driverContext();
+        BlockFactory blockFactory = driverContext.blockFactory();
+        var layout = ChannelLayout.forDataColumns(2, groupKeys());
+        int inputPageRows = 20;
+        int inputPageCount = 10;
+        int rowCount = inputPageRows * inputPageCount;
+        List<DocOrigin> origins = RandomBlock.randomDocOrigins(rowCount);
+        long jumboPageBytes = ByteSizeValue.ofKb(between(16, 64)).getBytes();
+        long maxOriginBytes = origins.stream().mapToLong(DocOrigin::ramBytesUsed).max().orElseThrow();
+        // a page stops at the first row past the limit, which brings its origin and some block overhead
+        long maxPageSize = jumboPageBytes + maxOriginBytes + 1000;
+        DetachedDocColumns columns = DetachedDocColumns.of(layout);
+        try (
+            Operator op = createTopNOperatorFactory(
+                rowCount,
+                columns.elementTypes(),
+                columns.encoders(),
+                List.of(new TopNOperator.SortOrder(layout.dataChannel(0), randomBoolean(), randomBoolean())),
+                groupKeys(),
+                Integer.MAX_VALUE,
+                jumboPageBytes,
+                InputOrdering.NOT_SORTED,
+                null
+            ).get(driverContext)
+        ) {
+            for (int p = 0; p < inputPageCount; p++) {
+                List<DocOrigin> pageOrigins = origins.subList(p * inputPageRows, (p + 1) * inputPageRows);
+                try (
+                    LongBlock.Builder keyColumn = blockFactory.newLongBlockBuilder(inputPageRows);
+                    DocBlock.Builder docColumn = DocBlock.newBlockBuilder(blockFactory, inputPageRows)
+                ) {
+                    for (int r = 0; r < inputPageRows; r++) {
+                        keyColumn.appendLong(randomLong());
+                        // every row has an origin of its own, so the dictionaries are most of each output page
+                        docColumn.appendShard(r).appendSegment(between(0, 3)).appendDoc(between(0, 1000));
+                    }
+                    DocVector.Config config = DocVector.config().origins(DocOrigins.of(pageOrigins)).mayContainDuplicates();
+                    op.addInput(new Page(layout.buildPageBlocks(inputPageRows, blockFactory, keyColumn.build(), docColumn.build(config))));
+                }
+            }
+            op.finish();
+            int totalPositions = 0;
+            while (op.isFinished() == false) {
+                try (Page out = op.getOutput()) {
+                    totalPositions += out.getPositionCount();
+                    assertThat(out.ramBytesUsedByBlocks(), lessThanOrEqualTo(maxPageSize));
+                }
+            }
+            assertThat(totalPositions, equalTo(rowCount));
+        }
+    }
+
+    /**
+     * Documents that left their nodes keep their origins through the TopN, though each page numbers its origins in its own
+     * way. Each output page only names the origins its own rows reference.
+     */
+    public void testDetachedDocsFromManyOrigins() {
+        DriverContext driverContext = driverContext();
+        BlockFactory blockFactory = driverContext.blockFactory();
+        var layout = ChannelLayout.forDataColumns(2, groupKeys());
+        List<DocOrigin> origins = RandomBlock.randomDocOrigins(4);
+        // distinct keys, so the winners don't depend on how ties break
+        List<Long> keys = new ArrayList<>();
+        for (long k = 0; k < 400; k++) {
+            keys.add(k);
+        }
+        Collections.shuffle(keys, random());
+        List<Tuple<Long, BlockUtils.DetachedDoc>> rows = new ArrayList<>();
+        List<Page> pages = new ArrayList<>();
+        int next = 0;
+        while (next < keys.size()) {
+            int positions = Math.min(between(1, 50), keys.size() - next);
+            List<DocOrigin> pageOrigins = new ArrayList<>(randomSubsetOf(between(1, origins.size()), origins));
+            Collections.shuffle(pageOrigins, random());
+            try (
+                LongBlock.Builder keyColumn = blockFactory.newLongBlockBuilder(positions);
+                DocBlock.Builder docColumn = DocBlock.newBlockBuilder(blockFactory, positions)
+            ) {
+                for (int p = 0; p < positions; p++) {
+                    long key = keys.get(next++);
+                    int ordinal = between(0, pageOrigins.size() - 1);
+                    int segment = between(0, 3);
+                    int doc = between(0, 1000);
+                    keyColumn.appendLong(key);
+                    docColumn.appendShard(ordinal).appendSegment(segment).appendDoc(doc);
+                    rows.add(tuple(key, new BlockUtils.DetachedDoc(pageOrigins.get(ordinal), segment, doc)));
+                }
+                DocVector.Config config = DocVector.config().origins(DocOrigins.of(pageOrigins)).mayContainDuplicates();
+                pages.add(new Page(layout.buildPageBlocks(positions, blockFactory, keyColumn.build(), docColumn.build(config))));
+            }
+        }
+        int topCount = between(1, rows.size());
+
+        List<Tuple<Long, BlockUtils.DetachedDoc>> actual = new ArrayList<>();
+        DetachedDocColumns columns = DetachedDocColumns.of(layout);
+        try (
+            Driver driver = TestDriverFactory.create(
+                driverContext,
+                new CannedSourceOperator(pages.iterator()),
+                List.of(
+                    createTopNOperatorFactory(
+                        topCount,
+                        columns.elementTypes(),
+                        columns.encoders(),
+                        List.of(new TopNOperator.SortOrder(layout.dataChannel(0), true, false)),
+                        groupKeys(),
+                        randomPageSize(),
+                        randomJumboPageBytes(),
+                        InputOrdering.NOT_SORTED,
+                        null
+                    ).get(driverContext)
+                ),
+                new PageConsumerOperator(page -> {
+                    try {
+                        LongBlock keyColumn = page.getBlock(layout.dataChannel(0));
+                        DocBlock docColumn = page.getBlock(layout.dataChannel(1));
+                        Set<DocOrigin> referenced = new HashSet<>();
+                        for (int p = 0; p < page.getPositionCount(); p++) {
+                            BlockUtils.DetachedDoc doc = (BlockUtils.DetachedDoc) toJavaObject(docColumn, p);
+                            referenced.add(doc.origin());
+                            actual.add(tuple(keyColumn.getLong(p), doc));
+                        }
+                        assertThat(
+                            "the page names only its own origins",
+                            docColumn.asVector().origins().size(),
+                            equalTo(referenced.size())
+                        );
+                    } finally {
+                        page.releaseBlocks();
+                    }
+                })
+            )
+        ) {
+            new TestDriverRunner().run(driver);
+        }
+
+        rows.sort(Comparator.comparing(Tuple::v1));
+        actual.sort(Comparator.comparing(Tuple::v1));
+        assertThat(actual, equalTo(rows.subList(0, topCount)));
+    }
+
+    /**
+     * The columns of the detached document tests: the group keys of the layout, a sortable {@code long} key in the
+     * first data channel and detached documents in the second.
+     */
+    private record DetachedDocColumns(List<ElementType> elementTypes, List<TopNEncoder> encoders) {
+        static DetachedDocColumns of(ChannelLayout layout) {
+            List<ElementType> elementTypes = new ArrayList<>();
+            List<TopNEncoder> encoders = new ArrayList<>();
+            for (int ch = 0; ch < layout.totalChannels(); ch++) {
+                if (layout.groupKeySet().contains(ch)) {
+                    elementTypes.add(INT);
+                    encoders.add(DEFAULT_UNSORTABLE);
+                } else if (ch == layout.dataChannel(0)) {
+                    elementTypes.add(LONG);
+                    encoders.add(DEFAULT_SORTABLE);
+                } else {
+                    elementTypes.add(ElementType.DOC);
+                    encoders.add(DocVectorEncoder.detached());
+                }
+            }
+            return new DetachedDocColumns(elementTypes, encoders);
+        }
+    }
+
+    /**
      * Maps group key channels and data channels for tests that need to add constant-value
      * group key columns alongside their data columns. When {@code groupKeys} is empty, the
      * layout is an identity mapping (data channel i == channel i).
@@ -3113,6 +3293,465 @@ public class TopNOperatorTests extends OperatorTestCase {
             LongBlock block = p.getBlock(0);
             for (int i = 0; i < p.getPositionCount(); i++) {
                 result.add(block.getLong(i));
+            }
+            p.releaseBlocks();
+        }
+        return result;
+    }
+
+    /**
+     * Verifies that {@link TopNOperator#finish()} force-flushes pending global merge keys even
+     * before {@code batchPages} fires, and that strictly worse local rows are dropped while ties
+     * are preserved.
+     */
+    public void testEmitPruningAndForceFlushOnFinish() {
+        int limit = 3;
+        List<ElementType> elementTypes = List.of(LONG);
+        List<TopNEncoder> encoders = List.of(DEFAULT_SORTABLE);
+        List<TopNOperator.SortOrder> sortOrders = List.of(new TopNOperator.SortOrder(0, false, false)); // DESC NULLS LAST
+
+        CircuitBreaker breaker = nonBreakingBigArrays().breakerService().getBreaker("request");
+        BlockFactory blockFactory = blockFactory();
+
+        SharedMinCompetitive.Supplier minCompSupplier = new SharedMinCompetitive.Supplier(
+            breaker,
+            keyConfigs(elementTypes, encoders, sortOrders)
+        );
+        SharedGlobalTopK.Supplier globalTopKSupplier = new SharedGlobalTopK.Supplier(breaker, limit, minCompSupplier);
+        TopNOperator.GlobalTopKMergeConfig mergeConfig = new TopNOperator.GlobalTopKMergeConfig(globalTopKSupplier, 10_000, 10_000);
+        TopNOperator.TopNOperatorFactory factory = new TopNOperator.TopNOperatorFactory(
+            limit,
+            elementTypes,
+            encoders,
+            sortOrders,
+            pageSize,
+            Long.MAX_VALUE,
+            InputOrdering.NOT_SORTED,
+            minCompSupplier,
+            mergeConfig,
+            null
+        );
+
+        try (
+            SharedMinCompetitive minComp = minCompSupplier.get();
+            TopNOperator driver1 = factory.get(driverContext());
+            TopNOperator driver2 = factory.get(driverContext());
+            TopNOperator driver3 = factory.get(driverContext());
+            TopNOperator driver4 = factory.get(driverContext())
+        ) {
+            driver1.addInput(longPage(blockFactory, 500L, 400L, 300L));
+            assertNull("pending keys not yet flushed before finish()", minComp.rawBound());
+            driver1.finish();
+            assertNotNull("finish() must force-flush pending global keys", minComp.rawBound());
+            assertThat(collectLongResults(driver1), equalTo(List.of(500L, 400L, 300L)));
+
+            // Force-flushing driver2 tightens the global top-3 from [500,400,300] to [500,400,350].
+            driver2.addInput(longPage(blockFactory, 350L, 300L, 200L));
+            driver2.finish();
+            assertThat(collectLongResults(driver2), equalTo(List.of(350L)));
+
+            // Ties at the global bound (350) must be kept; strictly worse rows dropped.
+            driver3.addInput(longPage(blockFactory, 350L, 100L, 50L));
+            driver3.finish();
+            assertThat(collectLongResults(driver3), equalTo(List.of(350L)));
+
+            // All rows dominated: operator finishes immediately with no output.
+            driver4.addInput(longPage(blockFactory, 10L, 5L, 1L));
+            driver4.finish();
+            assertTrue(driver4.isFinished());
+            assertNull(driver4.getOutput());
+        }
+    }
+
+    /**
+     * {@link SharedMinCompetitive} holds the full encoded multi-key sort key, so pruning keeps a
+     * tied leading key with a better or equal secondary key and drops a tied leading key whose
+     * secondary key is strictly worse.
+     */
+    public void testEmitPruningMultiKeySafety() {
+        int limit = 2;
+        List<ElementType> elementTypes = List.of(LONG, LONG);
+        List<TopNEncoder> encoders = List.of(DEFAULT_SORTABLE, DEFAULT_SORTABLE);
+        List<TopNOperator.SortOrder> sortOrders = List.of(
+            new TopNOperator.SortOrder(0, true, false), // a ASC NULLS LAST
+            new TopNOperator.SortOrder(1, false, false) // b DESC NULLS LAST
+        );
+
+        CircuitBreaker breaker = nonBreakingBigArrays().breakerService().getBreaker("request");
+        BlockFactory blockFactory = blockFactory();
+
+        SharedMinCompetitive.Supplier minCompSupplier = new SharedMinCompetitive.Supplier(
+            breaker,
+            keyConfigs(elementTypes, encoders, sortOrders)
+        );
+        SharedGlobalTopK.Supplier globalTopKSupplier = new SharedGlobalTopK.Supplier(breaker, limit, minCompSupplier);
+        TopNOperator.GlobalTopKMergeConfig mergeConfig = new TopNOperator.GlobalTopKMergeConfig(globalTopKSupplier, 10_000, 10_000);
+        TopNOperator.TopNOperatorFactory factory = new TopNOperator.TopNOperatorFactory(
+            limit,
+            elementTypes,
+            encoders,
+            sortOrders,
+            pageSize,
+            Long.MAX_VALUE,
+            InputOrdering.NOT_SORTED,
+            minCompSupplier,
+            mergeConfig,
+            null
+        );
+
+        try (
+            SharedMinCompetitive minComp = minCompSupplier.get();
+            TopNOperator driver1 = factory.get(driverContext());
+            TopNOperator driver2 = factory.get(driverContext());
+            TopNOperator driver3 = factory.get(driverContext())
+        ) {
+            // Bound becomes (1, 50)
+            driver1.addInput(longPairPage(blockFactory, new long[] { 1L, 1L }, new long[] { 100L, 50L }));
+            driver1.finish();
+            assertNotNull(minComp.rawBound());
+
+            // (1, 60) beats (1, 50), (1, 50) ties, (1, 10) loses on secondary key, (2, 999) loses on leading key.
+            // Adding driver2's keys tightens global top-2 to [(1, 100), (1, 60)], so only (1, 60) survives.
+            driver2.addInput(longPairPage(blockFactory, new long[] { 1L, 1L, 1L, 2L }, new long[] { 60L, 50L, 10L, 999L }));
+            driver2.finish();
+            assertThat(collectLongPairResults(driver2), equalTo(List.of(tuple(1L, 60L))));
+
+            // Tied leading key with equal (1, 60) survives; strictly worse secondary (1, 50) is dropped.
+            driver3.addInput(longPairPage(blockFactory, new long[] { 1L, 1L }, new long[] { 60L, 50L }));
+            driver3.finish();
+            assertThat(collectLongPairResults(driver3), equalTo(List.of(tuple(1L, 60L))));
+        }
+    }
+
+    /**
+     * Verifies {@code BYTES_REF} pruning as well as {@code NULLS FIRST} and {@code NULLS LAST}
+     * ordering semantics.
+     */
+    public void testEmitPruningBytesRefAndNulls() {
+        BlockFactory blockFactory = blockFactory();
+        CircuitBreaker breaker = nonBreakingBigArrays().breakerService().getBreaker("request");
+
+        // Case 1: BYTES_REF ASC NULLS LAST
+        {
+            List<ElementType> elementTypes = List.of(BYTES_REF);
+            List<TopNEncoder> encoders = List.of(UTF8);
+            List<TopNOperator.SortOrder> sortOrders = List.of(new TopNOperator.SortOrder(0, true, false));
+            SharedMinCompetitive.Supplier minCompSupplier = new SharedMinCompetitive.Supplier(
+                breaker,
+                keyConfigs(elementTypes, encoders, sortOrders)
+            );
+            SharedGlobalTopK.Supplier globalTopKSupplier = new SharedGlobalTopK.Supplier(breaker, 2, minCompSupplier);
+            TopNOperator.TopNOperatorFactory factory = new TopNOperator.TopNOperatorFactory(
+                2,
+                elementTypes,
+                encoders,
+                sortOrders,
+                pageSize,
+                Long.MAX_VALUE,
+                InputOrdering.NOT_SORTED,
+                minCompSupplier,
+                new TopNOperator.GlobalTopKMergeConfig(globalTopKSupplier, 10_000, 10_000),
+                null
+            );
+
+            try (
+                SharedMinCompetitive minComp = minCompSupplier.get();
+                TopNOperator driver1 = factory.get(driverContext());
+                TopNOperator driver2 = factory.get(driverContext());
+                TopNOperator driver3 = factory.get(driverContext())
+            ) {
+                driver1.addInput(bytesRefPage(blockFactory, "apple", "banana"));
+                driver1.finish();
+                assertNotNull(minComp.rawBound());
+
+                // Force-flush moves global top-2 to ["apple", "apricot"].
+                driver2.addInput(bytesRefPage(blockFactory, "apricot", "banana", "cherry"));
+                driver2.finish();
+                assertThat(collectStringResults(driver2), equalTo(List.of("apricot")));
+
+                // Tie at "apricot" is preserved; "banana" and null (NULLS LAST) are dropped.
+                driver3.addInput(bytesRefPage(blockFactory, "apricot", "banana", null));
+                driver3.finish();
+                assertThat(collectStringResults(driver3), equalTo(List.of("apricot")));
+            }
+        }
+
+        // Case 2: BYTES_REF ASC NULLS FIRST — null-saturated bound keeps nulls and drops non-nulls.
+        {
+            List<ElementType> elementTypes = List.of(BYTES_REF);
+            List<TopNEncoder> encoders = List.of(UTF8);
+            List<TopNOperator.SortOrder> sortOrders = List.of(new TopNOperator.SortOrder(0, true, true));
+            SharedMinCompetitive.Supplier minCompSupplier = new SharedMinCompetitive.Supplier(
+                breaker,
+                keyConfigs(elementTypes, encoders, sortOrders)
+            );
+            SharedGlobalTopK.Supplier globalTopKSupplier = new SharedGlobalTopK.Supplier(breaker, 2, minCompSupplier);
+            TopNOperator.TopNOperatorFactory factory = new TopNOperator.TopNOperatorFactory(
+                2,
+                elementTypes,
+                encoders,
+                sortOrders,
+                pageSize,
+                Long.MAX_VALUE,
+                InputOrdering.NOT_SORTED,
+                minCompSupplier,
+                new TopNOperator.GlobalTopKMergeConfig(globalTopKSupplier, 10_000, 10_000),
+                null
+            );
+
+            try (
+                SharedMinCompetitive minComp = minCompSupplier.get();
+                TopNOperator driver1 = factory.get(driverContext());
+                TopNOperator driver2 = factory.get(driverContext())
+            ) {
+                driver1.addInput(bytesRefPage(blockFactory, null, null));
+                driver1.finish();
+                assertTrue(minComp.noFurtherCandidates());
+
+                driver2.addInput(bytesRefPage(blockFactory, null, "a"));
+                driver2.finish();
+                assertThat(collectStringResults(driver2), equalTo(Collections.singletonList(null)));
+            }
+        }
+    }
+
+    /**
+     * Verifies {@code DOUBLE} pruning preserves {@code -0.0} vs {@code +0.0} and {@code NaN}
+     * ordering consistent with {@link org.apache.lucene.util.NumericUtils#doubleToSortableLong}.
+     */
+    public void testEmitPruningDoubleNegativeZeroAndNaN() {
+        BlockFactory blockFactory = blockFactory();
+        CircuitBreaker breaker = nonBreakingBigArrays().breakerService().getBreaker("request");
+
+        // ASC NULLS LAST: -0.0 < +0.0 < NaN
+        {
+            List<ElementType> elementTypes = List.of(DOUBLE);
+            List<TopNEncoder> encoders = List.of(DEFAULT_SORTABLE);
+            List<TopNOperator.SortOrder> sortOrders = List.of(new TopNOperator.SortOrder(0, true, false));
+            SharedMinCompetitive.Supplier minCompSupplier = new SharedMinCompetitive.Supplier(
+                breaker,
+                keyConfigs(elementTypes, encoders, sortOrders)
+            );
+            SharedGlobalTopK.Supplier globalTopKSupplier = new SharedGlobalTopK.Supplier(breaker, 2, minCompSupplier);
+            TopNOperator.TopNOperatorFactory factory = new TopNOperator.TopNOperatorFactory(
+                2,
+                elementTypes,
+                encoders,
+                sortOrders,
+                pageSize,
+                Long.MAX_VALUE,
+                InputOrdering.NOT_SORTED,
+                minCompSupplier,
+                new TopNOperator.GlobalTopKMergeConfig(globalTopKSupplier, 10_000, 10_000),
+                null
+            );
+
+            try (
+                SharedMinCompetitive minComp = minCompSupplier.get();
+                TopNOperator driver1 = factory.get(driverContext());
+                TopNOperator driver2 = factory.get(driverContext())
+            ) {
+                driver1.addInput(doublePage(blockFactory, -0.0d, -0.0d));
+                driver1.finish();
+                assertNotNull(minComp.rawBound());
+
+                driver2.addInput(doublePage(blockFactory, -0.0d, +0.0d, Double.NaN));
+                driver2.finish();
+                List<Double> surviving = collectDoubleResults(driver2);
+                assertThat(surviving.size(), equalTo(1));
+                assertThat(Double.doubleToRawLongBits(surviving.getFirst()), equalTo(Double.doubleToRawLongBits(-0.0d)));
+            }
+        }
+
+        // DESC NULLS LAST: NaN > 1.0 > -0.0
+        {
+            List<ElementType> elementTypes = List.of(DOUBLE);
+            List<TopNEncoder> encoders = List.of(DEFAULT_SORTABLE);
+            List<TopNOperator.SortOrder> sortOrders = List.of(new TopNOperator.SortOrder(0, false, false));
+            SharedMinCompetitive.Supplier minCompSupplier = new SharedMinCompetitive.Supplier(
+                breaker,
+                keyConfigs(elementTypes, encoders, sortOrders)
+            );
+            SharedGlobalTopK.Supplier globalTopKSupplier = new SharedGlobalTopK.Supplier(breaker, 2, minCompSupplier);
+            TopNOperator.TopNOperatorFactory factory = new TopNOperator.TopNOperatorFactory(
+                2,
+                elementTypes,
+                encoders,
+                sortOrders,
+                pageSize,
+                Long.MAX_VALUE,
+                InputOrdering.NOT_SORTED,
+                minCompSupplier,
+                new TopNOperator.GlobalTopKMergeConfig(globalTopKSupplier, 10_000, 10_000),
+                null
+            );
+
+            try (
+                SharedMinCompetitive minComp = minCompSupplier.get();
+                TopNOperator driver1 = factory.get(driverContext());
+                TopNOperator driver2 = factory.get(driverContext())
+            ) {
+                driver1.addInput(doublePage(blockFactory, Double.NaN, 1.0d));
+                driver1.finish();
+                assertNotNull(minComp.rawBound());
+
+                // Force-flush places two NaNs in global top-2; 1.0 and -0.0 are dropped.
+                driver2.addInput(doublePage(blockFactory, Double.NaN, 1.0d, -0.0d));
+                driver2.finish();
+                List<Double> surviving = collectDoubleResults(driver2);
+                assertThat(surviving.size(), equalTo(1));
+                assertTrue(Double.isNaN(surviving.getFirst()));
+            }
+        }
+    }
+
+    /**
+     * Verifies direct (no {@link SharedGlobalTopK}) pruning for {@code LIMIT 1} and mid-emission
+     * pruning between pages when a sibling driver tightens {@link SharedMinCompetitive}.
+     */
+    public void testEmitPruningDirectAndBetweenPages() {
+        BlockFactory blockFactory = blockFactory();
+        CircuitBreaker breaker = nonBreakingBigArrays().breakerService().getBreaker("request");
+        List<ElementType> elementTypes = List.of(LONG);
+        List<TopNEncoder> encoders = List.of(DEFAULT_SORTABLE);
+        List<TopNOperator.SortOrder> sortOrders = List.of(new TopNOperator.SortOrder(0, false, false)); // DESC NULLS LAST
+
+        // Direct LIMIT 1 (no SharedGlobalTopK).
+        {
+            SharedMinCompetitive.Supplier minCompSupplier = new SharedMinCompetitive.Supplier(
+                breaker,
+                keyConfigs(elementTypes, encoders, sortOrders)
+            );
+            TopNOperator.TopNOperatorFactory factory = new TopNOperator.TopNOperatorFactory(
+                1,
+                elementTypes,
+                encoders,
+                sortOrders,
+                pageSize,
+                Long.MAX_VALUE,
+                InputOrdering.NOT_SORTED,
+                minCompSupplier
+            );
+            try (
+                SharedMinCompetitive minComp = minCompSupplier.get();
+                TopNOperator driver1 = factory.get(driverContext());
+                TopNOperator driver2 = factory.get(driverContext())
+            ) {
+                driver1.addInput(longPage(blockFactory, 50L));
+                driver2.addInput(longPage(blockFactory, 10L));
+                driver1.finish();
+                driver2.finish();
+                assertThat(collectLongResults(driver1), equalTo(List.of(50L)));
+                assertTrue(driver2.isFinished());
+                assertNull(driver2.getOutput());
+            }
+        }
+
+        // Between-page tightening with maxPageRows = 2, LIMIT = 4.
+        {
+            SharedMinCompetitive.Supplier minCompSupplier = new SharedMinCompetitive.Supplier(
+                breaker,
+                keyConfigs(elementTypes, encoders, sortOrders)
+            );
+            TopNOperator.TopNOperatorFactory factory = new TopNOperator.TopNOperatorFactory(
+                4,
+                elementTypes,
+                encoders,
+                sortOrders,
+                2,
+                Long.MAX_VALUE,
+                InputOrdering.NOT_SORTED,
+                minCompSupplier
+            );
+            try (
+                SharedMinCompetitive minComp = minCompSupplier.get();
+                TopNOperator driver1 = factory.get(driverContext());
+                TopNOperator driver2 = factory.get(driverContext())
+            ) {
+                driver1.addInput(longPage(blockFactory, 100L, 90L, 80L, 70L));
+                driver1.finish();
+
+                // Pull first page [100, 90].
+                Page firstPage = driver1.getOutput();
+                assertNotNull(firstPage);
+                try {
+                    assertThat(firstPage.getPositionCount(), equalTo(2));
+                    assertThat(((LongBlock) firstPage.getBlock(0)).getLong(0), equalTo(100L));
+                    assertThat(((LongBlock) firstPage.getBlock(0)).getLong(1), equalTo(90L));
+                } finally {
+                    firstPage.releaseBlocks();
+                }
+
+                // Sibling tightens bound to 95 before page 2 is pulled; [80, 70] are dropped.
+                driver2.addInput(longPage(blockFactory, 200L, 190L, 180L, 95L));
+                assertNull(driver1.getOutput());
+                assertTrue(driver1.isFinished());
+            }
+        }
+    }
+
+    private static Page longPairPage(BlockFactory blockFactory, long[] first, long[] second) {
+        try (
+            LongBlock.Builder b0 = blockFactory.newLongBlockBuilder(first.length);
+            LongBlock.Builder b1 = blockFactory.newLongBlockBuilder(second.length)
+        ) {
+            for (int i = 0; i < first.length; i++) {
+                b0.appendLong(first[i]);
+                b1.appendLong(second[i]);
+            }
+            return new Page(b0.build(), b1.build());
+        }
+    }
+
+    private static List<Tuple<Long, Long>> collectLongPairResults(TopNOperator op) {
+        List<Tuple<Long, Long>> result = new ArrayList<>();
+        Page p;
+        while ((p = op.getOutput()) != null) {
+            LongBlock b0 = p.getBlock(0);
+            LongBlock b1 = p.getBlock(1);
+            for (int i = 0; i < p.getPositionCount(); i++) {
+                result.add(tuple(b0.getLong(i), b1.getLong(i)));
+            }
+            p.releaseBlocks();
+        }
+        return result;
+    }
+
+    private static List<String> collectStringResults(TopNOperator op) {
+        List<String> result = new ArrayList<>();
+        BytesRef scratch = new BytesRef();
+        Page p;
+        while ((p = op.getOutput()) != null) {
+            BytesRefBlock block = p.getBlock(0);
+            for (int i = 0; i < p.getPositionCount(); i++) {
+                if (block.isNull(i)) {
+                    result.add(null);
+                } else {
+                    block.getBytesRef(i, scratch);
+                    result.add(scratch.utf8ToString());
+                }
+            }
+            p.releaseBlocks();
+        }
+        return result;
+    }
+
+    private static Page doublePage(BlockFactory blockFactory, double... values) {
+        try (DoubleBlock.Builder builder = blockFactory.newDoubleBlockBuilder(values.length)) {
+            for (double value : values) {
+                builder.appendDouble(value);
+            }
+            return new Page(builder.build());
+        }
+    }
+
+    private static List<Double> collectDoubleResults(TopNOperator op) {
+        List<Double> result = new ArrayList<>();
+        Page p;
+        while ((p = op.getOutput()) != null) {
+            DoubleBlock block = p.getBlock(0);
+            for (int i = 0; i < p.getPositionCount(); i++) {
+                result.add(block.getDouble(i));
             }
             p.releaseBlocks();
         }

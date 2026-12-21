@@ -38,6 +38,7 @@ import org.elasticsearch.cluster.metadata.ProjectMetadata;
 import org.elasticsearch.cluster.project.ProjectResolver;
 import org.elasticsearch.cluster.service.ClusterService;
 import org.elasticsearch.common.bytes.BytesReference;
+import org.elasticsearch.common.compress.CompressedXContent;
 import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.BigArrays;
@@ -51,7 +52,10 @@ import org.elasticsearch.index.engine.Engine;
 import org.elasticsearch.index.engine.VersionConflictEngineException;
 import org.elasticsearch.index.get.GetResult;
 import org.elasticsearch.index.mapper.BytesSource;
+import org.elasticsearch.index.mapper.DocumentMapper;
+import org.elasticsearch.index.mapper.DynamicMappingUpdateMerger;
 import org.elasticsearch.index.mapper.MapperException;
+import org.elasticsearch.index.mapper.MapperService;
 import org.elasticsearch.index.mapper.MappingLookup;
 import org.elasticsearch.index.mapper.RowSource;
 import org.elasticsearch.index.mapper.SourceToParse;
@@ -73,6 +77,8 @@ import org.elasticsearch.transport.TransportService;
 import org.elasticsearch.xcontent.XContentType;
 
 import java.io.IOException;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.Executor;
 import java.util.function.LongSupplier;
@@ -144,7 +150,8 @@ public class TransportShardBulkAction extends TransportWriteAction<BulkShardRequ
         this.mappingUpdatedAction = mappingUpdatedAction;
         this.shardBatchIndexer = new ShardBatchIndexer(
             new BatchIndexingEnabled(clusterService.getClusterSettings()),
-            bigArrays.bytesRefRecycler()
+            bigArrays.bytesRefRecycler(),
+            documentParsingProvider
         );
         this.preResolveBulkUpdates = PreResolvedUpdates.PRE_RESOLVE_BULK_UPDATES.get(settings);
         this.documentParsingProvider = documentParsingProvider;
@@ -181,7 +188,7 @@ public class TransportShardBulkAction extends TransportWriteAction<BulkShardRequ
     }
 
     @Override
-    protected Map<ShardId, BulkShardRequest> splitRequestOnPrimary(BulkShardRequest request, ProjectMetadata project) {
+    protected Map<ShardId, BulkShardRequest> splitRequestOnPrimary(BulkShardRequest request, ProjectMetadata project) throws IOException {
         return ShardBulkSplitHelper.splitRequests(request, project);
     }
 
@@ -227,7 +234,7 @@ public class TransportShardBulkAction extends TransportWriteAction<BulkShardRequ
             preResolvedUpdates
         );
         long startBatchTime = System.nanoTime();
-        if (shardBatchIndexer.canUseBatchIndexing(request)) {
+        if (shardBatchIndexer.canUseBatchIndexing(request, primary.indexSettings())) {
             shardBatchIndexer.performBatchIndexOnPrimary(
                 request.items(),
                 request.getBulkShardBatch().getBatch(),
@@ -287,7 +294,7 @@ public class TransportShardBulkAction extends TransportWriteAction<BulkShardRequ
 
             @Override
             public void onTimeout(TimeValue timeout) {
-                mappingUpdateListener.onFailure(new MapperException("timed out while waiting for a dynamic mapping update"));
+                mappingUpdateListener.onFailure(new MappingUpdateTimeoutException());
             }
         }, clusterState -> {
             var index = primary.shardId().getIndex();
@@ -396,7 +403,8 @@ public class TransportShardBulkAction extends TransportWriteAction<BulkShardRequ
                         mappingUpdater,
                         waitForMappingUpdate,
                         onMappingUpdateDone,
-                        documentParsingProvider
+                        documentParsingProvider,
+                        executor
                     ) == false) {
                         // We are waiting for a mapping update on another thread, that will invoke this action again once its done
                         // so we just break out here.
@@ -471,7 +479,8 @@ public class TransportShardBulkAction extends TransportWriteAction<BulkShardRequ
         MappingUpdatePerformer mappingUpdater,
         ObjLongConsumer<ActionListener<Void>> waitForMappingUpdate,
         ActionListener<Void> itemDoneListener,
-        DocumentParsingProvider documentParsingProvider
+        DocumentParsingProvider documentParsingProvider,
+        Executor executor
     ) throws Exception {
         final DocWriteRequest.OpType opType = context.getCurrent().opType();
 
@@ -562,6 +571,7 @@ public class TransportShardBulkAction extends TransportWriteAction<BulkShardRequ
                     mappingUpdater,
                     waitForMappingUpdate,
                     itemDoneListener,
+                    executor,
                     primary,
                     result,
                     version,
@@ -578,6 +588,7 @@ public class TransportShardBulkAction extends TransportWriteAction<BulkShardRequ
         MappingUpdatePerformer mappingUpdater,
         ObjLongConsumer<ActionListener<Void>> waitForMappingUpdate,
         ActionListener<Void> itemDoneListener,
+        Executor writeExecutor,
         IndexShard primary,
         Engine.Result result,
         long version,
@@ -585,21 +596,34 @@ public class TransportShardBulkAction extends TransportWriteAction<BulkShardRequ
     ) {
         final var mapperService = primary.mapperService();
         final long initialMappingVersion = mapperService.mappingVersion();
+        final String resultId = result.getId();
         try {
-            if (mapperService.isNoOpUpdate(result.getRequiredMappingUpdate())) {
-                context.resetForNoopMappingUpdateRetry(mapperService.mappingVersion());
+            // every decision about the update is made from the same snapshot of the mappings
+            final DocumentMapper existing = mapperService.documentMapper();
+            final MappingLookup mappings = existing == null ? MappingLookup.EMPTY : existing.mappers();
+            if (result.getRequiredDynamicMappingUpdate().isStaleUpdate(mappings)) {
+                context.resetForNoopMappingUpdateRetry(mappings);
+                return true;
+            }
+            if (existing != null && mapperService.validateDynamicMappingUpdate(existing, result.getRequiredMappingUpdate())) {
+                context.resetForNoopMappingUpdateRetry(mappings);
                 return true;
             }
         } catch (Exception e) {
             logger.info(() -> format("%s mapping update rejected by primary", primary.shardId()), e);
-            assert result.getId() != null;
-            onComplete(exceptionToResult(e, primary, false, version, result.getId()), context, updateResult);
+            assert resultId != null;
+            onComplete(exceptionToResult(e, primary, false, version, resultId), context, updateResult);
             return true;
         }
 
-        mappingUpdater.updateMappings(result.getRequiredMappingUpdate(), primary.shardId(), new ActionListener<>() {
+        final CompressedXContent ownMappingUpdate = result.getRequiredMappingUpdate();
+        final CompressedXContent mappingUpdate = context.shouldLookAheadForMappingUpdates()
+            ? withFollowingMappingUpdates(context, mapperService, ownMappingUpdate)
+            : ownMappingUpdate;
+        final ActionListener<Void> mappingUpdateListener = new ActionListener<>() {
             @Override
             public void onResponse(Void v) {
+                mapperService.onDynamicMappingUpdateAccepted();
                 context.markAsRequiringMappingUpdate();
                 waitForMappingUpdate.accept(ActionListener.runAfter(new ActionListener<>() {
                     @Override
@@ -610,6 +634,22 @@ public class TransportShardBulkAction extends TransportWriteAction<BulkShardRequ
 
                     @Override
                     public void onFailure(Exception e) {
+                        if (e instanceof MappingUpdateTimeoutException) {
+                            // The master accepted the update without the mapping version changing. It is
+                            // possible that this is due to the DocumentParser incorrectly sending an update
+                            // when it should have marked it as a no-op, so we log it for later inspection.
+                            logger.warn(
+                                () -> format(
+                                    "%s timed out waiting for the mapping version to change after the master accepted "
+                                        + "a dynamic mapping update: %s",
+                                    primary.shardId(),
+                                    mappingUpdate
+                                )
+                            );
+                            // The item fails with a plain MapperException, as it always has: a subclass that is
+                            // not registered for the transport is sent as a NotSerializableExceptionWrapper.
+                            e = new MapperException(e.getMessage());
+                        }
                         context.failOnMappingUpdate(e);
                     }
                 }, () -> itemDoneListener.onResponse(null)), initialMappingVersion);
@@ -617,13 +657,138 @@ public class TransportShardBulkAction extends TransportWriteAction<BulkShardRequ
 
             @Override
             public void onFailure(Exception e) {
-                onComplete(exceptionToResult(e, primary, false, version, result.getId()), context, updateResult);
+                if (isRejectedMappingUpdate(e)) {
+                    mapperService.onDynamicMappingUpdateRejected();
+                }
+                onComplete(exceptionToResult(e, primary, false, version, resultId), context, updateResult);
                 // Requesting mapping update failed, so we don't have to wait for a cluster state update
                 assert context.isInitial();
                 itemDoneListener.onResponse(null);
             }
-        });
+        };
+        if (mappingUpdate == ownMappingUpdate) {
+            mappingUpdater.updateMappings(ownMappingUpdate, primary.shardId(), mappingUpdateListener);
+        } else {
+            // the operation only fails because of the fields of the other operations if its own update fails too
+            mappingUpdater.updateMappings(mappingUpdate, primary.shardId(), mappingUpdateListener.delegateResponse((l, e) -> {
+                if (isRejectedMappingUpdate(e)) {
+                    // Here, we are on the thread that handles the response of the master, which releases the
+                    // inflight mapping-update permits, so updating the mapping here that acquires an inflight mapping-update permit
+                    // can deadlock. Because of this, we send the update from the write pool instead.
+                    writeExecutor.execute(
+                        ActionRunnable.wrap(
+                            l,
+                            retryListener -> mappingUpdater.updateMappings(ownMappingUpdate, primary.shardId(), retryListener)
+                        )
+                    );
+                } else {
+                    l.onFailure(e);
+                }
+            }));
+        }
         return false;
+    }
+
+    /**
+     * Marks the failure of the wait for a mapping update that the master has accepted. It only
+     * tells the primary that it timed out, so that it can say so in its log. It is never sent
+     * anywhere: the item that fails because of it gets a plain {@link MapperException}.
+     * <p>
+     * It is deliberately not an {@code ElasticsearchException}. Those have to be registered for the
+     * transport, and this one never leaves the primary.
+     */
+    static final class MappingUpdateTimeoutException extends RuntimeException {
+        MappingUpdateTimeoutException() {
+            super("timed out while waiting for a dynamic mapping update");
+        }
+    }
+
+    /**
+     * Returns true if a mapping update failed because the mappings can't take it, as opposed to a failure to reach the master or to
+     * publish the update.
+     */
+    private static boolean isRejectedMappingUpdate(Exception e) {
+        final Throwable cause = ExceptionsHelper.unwrapCause(e);
+        return cause instanceof IllegalArgumentException || cause instanceof MapperException;
+    }
+
+    /**
+     * Combines the dynamic mapping update of the current operation with the ones of the index operations that follow it. These
+     * are parsed to find their update and are indexed when their turn comes.
+     * <p>
+     * The look-ahead stops at the first operation that is not an index operation, that fails to parse, or whose update can't be
+     * combined with the previous ones, so that mappings are updated in the order of the operations.
+     * <p>
+     * Returns the update of the current operation alone if the combined update can't be applied to the mappings, or if one of the
+     * combined operations can't be indexed with the resulting mappings.
+     */
+    static CompressedXContent withFollowingMappingUpdates(
+        BulkPrimaryExecutionContext context,
+        MapperService mapperService,
+        CompressedXContent mappingUpdate
+    ) {
+        final DocumentMapper documentMapper = mapperService.documentMapper();
+        if (documentMapper == null) {
+            return mappingUpdate;
+        }
+        try {
+            final DynamicMappingUpdateMerger merger = mapperService.dynamicMappingUpdateMerger(mappingUpdate);
+            final List<IndexRequest> combined = new ArrayList<>();
+            context.lookAheadForMappingUpdates(request -> {
+                if (merger.hasCapacity() == false) {
+                    return false;
+                }
+                final CompressedXContent followingUpdate;
+                try {
+                    followingUpdate = parseForMappingUpdate(context, documentMapper, request);
+                } catch (Exception e) {
+                    return false;
+                }
+                if (followingUpdate == null) {
+                    return true;
+                }
+                if (merger.add(followingUpdate)) {
+                    combined.add(request);
+                    return true;
+                }
+                return false;
+            });
+            if (combined.isEmpty()) {
+                return mappingUpdate;
+            }
+            final CompressedXContent combinedUpdate = merger.merged();
+            final DocumentMapper updatedDocumentMapper = mapperService.previewDynamicMappingUpdate(combinedUpdate);
+            for (IndexRequest request : combined) {
+                if (parseForMappingUpdate(context, updatedDocumentMapper, request) != null) {
+                    return mappingUpdate;
+                }
+            }
+            return combinedUpdate;
+        } catch (Exception e) {
+            logger.debug(() -> format("%s failed to combine the mapping updates of several operations", context.getPrimary().shardId()), e);
+            return mappingUpdate;
+        }
+    }
+
+    /**
+     * Parses the document of an index request without indexing it, and returns the dynamic mapping update that it requires.
+     */
+    private static CompressedXContent parseForMappingUpdate(
+        BulkPrimaryExecutionContext context,
+        DocumentMapper documentMapper,
+        IndexRequest request
+    ) {
+        return documentMapper.parse(
+            sourceToParse(
+                request,
+                context.getBulkShardRequest().getBulkShardBatch(),
+                request.getDynamicTemplates(),
+                request.getDynamicTemplateParams(),
+                request.getIncludeSourceOnError(),
+                // documents are metered when they are indexed
+                XContentMeteringParserDecorator.NOOP
+            )
+        ).dynamicMappingsUpdate();
     }
 
     private static Engine.Result exceptionToResult(Exception e, IndexShard primary, boolean isDelete, long version, String id) {
@@ -787,7 +952,7 @@ public class TransportShardBulkAction extends TransportWriteAction<BulkShardRequ
         ActionListener.completeWith(listener, () -> {
             final long startBulkTime = System.nanoTime();
             final Translog.Location location;
-            if (shardBatchIndexer.canUseBatchIndexing(request)) {
+            if (shardBatchIndexer.canUseBatchIndexing(request, replica.indexSettings())) {
                 ShardBatchIndexer.ReplicaBatchResult batchResult = shardBatchIndexer.performBatchIndexOnReplica(
                     request.items(),
                     request.getBulkShardBatch().getBatch(),

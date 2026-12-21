@@ -94,6 +94,8 @@ public final class BidirectionalBatchExchangeClient extends BidirectionalBatchEx
     private final ActionListener<Void> batchExchangeStatusListener; // Listener for batch exchange status completion
     // Accumulated directory bytes read across all worker BatchExchangeStatusResponses (set on transport threads).
     private final AtomicLong totalBytesRead = new AtomicLong();
+    // Accumulated thread CPU time of the server drivers across all worker BatchExchangeStatusResponses (set on transport threads).
+    private final AtomicLong totalCpuNanos = new AtomicLong();
     /**
      * Warnings accumulated from lookup-side {@link DriverContext} across all worker
      * {@link BatchExchangeStatusResponse}s. Replayed into the {@link DriverContext}
@@ -104,6 +106,7 @@ public final class BidirectionalBatchExchangeClient extends BidirectionalBatchEx
     // Track batch counts to ensure all batches complete before closing
     private int startedBatchCount = 0;
     private int completedBatchCount = 0;
+    private int abandonedBatchCount = 0;
 
     // Track pending worker connections to prevent finishing client-to-server exchanges prematurely
     // This ensures workers can't finish before all connections are established
@@ -305,6 +308,24 @@ public final class BidirectionalBatchExchangeClient extends BidirectionalBatchEx
         logger.debug("Created client-to-server sink handler: exchangeId={}", worker.clientToServerId);
 
         // Send setup request to server via callback
+        try {
+            sendSetupRequest(worker);
+        } catch (Exception e) {
+            // The callback threw instead of failing its listener, for example because the lookup index was deleted in
+            // between. Nothing else releases the refs of this worker, and callers wait for them to learn that all
+            // workers completed.
+            if (worker.setupReadyListener.isDone() == false) {
+                logExchangeFailure(logger, Level.ERROR, e, "Server setup threw for worker={}: {}", worker.workerId, e.getMessage());
+                onWorkerConnectionComplete(worker, "Setup threw");
+                worker.sinkRef.onFailure(e);
+                worker.statusRef.onFailure(e);
+                worker.setupReadyListener.onFailure(e);
+            }
+            throw e;
+        }
+    }
+
+    private void sendSetupRequest(Worker worker) {
         serverSetupCallback.sendSetupRequest(
             worker.serverNode,
             worker.clientToServerId,
@@ -395,9 +416,12 @@ public final class BidirectionalBatchExchangeClient extends BidirectionalBatchEx
                     );
                     if (response.isSuccess()) {
                         totalBytesRead.addAndGet(response.bytesRead());
+                        totalCpuNanos.addAndGet(response.cpuNanos());
                         warnings.addAll(response.warnings());
                         worker.statusRef.onResponse(null);
                     } else {
+                        // A failed or cancelled server driver still used CPU time, and it is billed.
+                        totalCpuNanos.addAndGet(response.cpuNanos());
                         Exception failure = response.getFailure();
                         logExchangeFailure(
                             logger,
@@ -638,6 +662,14 @@ public final class BidirectionalBatchExchangeClient extends BidirectionalBatchEx
     }
 
     /**
+     * Runs {@code listener} once every worker has completed, with a success or a failure, so {@link #cpuNanos()} is final.
+     * Completes only after {@link #finish()}.
+     */
+    public void whenAllWorkersCompleted(ActionListener<Void> listener) {
+        allWorkersCompleted.addListener(listener);
+    }
+
+    /**
      * Returns the current number of buffered pages.
      */
     public int bufferedPageCount() {
@@ -667,6 +699,15 @@ public final class BidirectionalBatchExchangeClient extends BidirectionalBatchEx
      */
     public long bytesRead() {
         return totalBytesRead.get();
+    }
+
+    /**
+     * Returns the thread CPU time the server drivers used, accumulated from {@link BatchExchangeStatusResponse}s
+     * across all workers that answered successfully. Updated on transport callback threads, before the response of
+     * the worker completes the exchange.
+     */
+    public long cpuNanos() {
+        return totalCpuNanos.get();
     }
 
     /**
@@ -751,6 +792,21 @@ public final class BidirectionalBatchExchangeClient extends BidirectionalBatchEx
             );
         } else {
             logger.trace("Batch {} completed (worker not found), total completed={}", batchId, completedBatchCount);
+        }
+    }
+
+    /**
+     * Mark a batch as abandoned: the consumer is closing before it consumed the batch's results, for example
+     * because a downstream {@code LIMIT} finished and the driver closed the consumer early. Abandoned batches
+     * are expected on close and are not reported as incomplete.
+     * Called only from the single-threaded Driver, so no synchronization needed.
+     * @param batchId the abandoned batch ID
+     */
+    public void markBatchAbandoned(long batchId) {
+        abandonedBatchCount++;
+        Worker worker = batchToWorker.remove(batchId);
+        if (worker != null) {
+            worker.pendingBatches--;
         }
     }
 
@@ -887,11 +943,13 @@ public final class BidirectionalBatchExchangeClient extends BidirectionalBatchEx
         // Only warn about incomplete batches when there is no recorded failure.
         // On the failure/cancellation path this is expected: cleanupBatchResources() discards
         // active batches without calling markBatchCompleted, and the real error has already
-        // propagated via batchExchangeStatusListener.onFailure().
+        // propagated via batchExchangeStatusListener.onFailure(). Batches the consumer abandoned via
+        // markBatchAbandoned() are expected as well.
         int started = startedBatchCount;
         int completed = completedBatchCount;
-        if (started > 0 && completed < started && primaryFailure.get() == null) {
-            logger.warn("Closing with incomplete batches: started={}, completed={}", started, completed);
+        int abandoned = abandonedBatchCount;
+        if (started > 0 && completed + abandoned < started && primaryFailure.get() == null) {
+            logger.warn("Closing with incomplete batches: started={}, completed={}, abandoned={}", started, completed, abandoned);
         }
 
         // Finish the shared server-to-client source handler to signal completion

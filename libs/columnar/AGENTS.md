@@ -33,8 +33,14 @@ Read `README.md` for the architecture first, then this. It covers what is expens
 
 6. **No temporary files, except where a second pass needs one.** Each content file has one stream writing
    into it at a time while a column is written, so values and tables go into their files as they are
-   produced. The dictionary layout is the exception: it stages its ordinals and its escapes, which it
-   replays once their count is known. A new structure streams too; staging needs a reason.
+   produced. The dictionary layout's escapes are the exception: their stream has to be told its length
+   before it starts, and how many values escape is known only once the pass is over, so they are staged in
+   a temporary file — created on the first escape, so a column without one creates no file — and replayed.
+   Its ordinals are not staged: they stream into the data as the values are walked, through
+   `NumericColumnWriter.Stream`, with only the first two blocks held back until the trial that picks their
+   shape has them. The Bloom skip region is staged too: its directory has to precede the filters, and a
+   filter's size is known only when its entry ends, so both go to temporary files and are appended to the
+   skip index at the end (or dropped). A new structure streams too; staging needs a reason.
 
 7. **Metadata and content live in different files**, one of each per segment and shared by every field:
 
@@ -45,7 +51,7 @@ Read `README.md` for the architecture first, then this. It covers what is expens
    | `.cna` addressing | per document: presence, slot counts, numeric value addresses | on demand |
    | `.cnl` lengths | a plain column's per-slot length codes | on demand |
    | `.cnn` navigation | per block or per chunk: block offsets, the chunk index, slot bases, escape ranks, length-block starts | up front (index file) |
-   | `.cns` skip index | per-interval min/max | before the values |
+   | `.cns` skip index | per-interval min/max, a Bloom filter per plain chunk, or Bloom filters of a dictionary column's escapes | before the values |
 
    A structure goes where its read pattern puts it. Navigation is opened as an index file and fetched
    whole by a cache that warms metadata files, so it must stay coarse — per block or per chunk, never per
@@ -64,6 +70,14 @@ value bound counts them.
 Two rules to keep: the byte bound is what sizes the compression unit, so the ratio does not move with
 value width; and nothing the writer holds grows with the column — one chunk is buffered, and the chunk
 index streams into the navigation as chunks are cut.
+
+## Block windows
+
+A segment's documents are split into block windows (`BlockWindows`, a power of two, set on the format).
+Every per-column structure written in document order lines up on them: chunks, value blocks and skip
+entries start where a window starts, so bulk reads, and the compute engine and caches above them, can
+work, skip and cache one window at a time and touch only that window's data. A new structure keeps to it too. It is a writer-side rule: readers do
+not depend on it, and a structure that cannot follow it exactly only makes a window cost more to read.
 
 ## Encoders
 

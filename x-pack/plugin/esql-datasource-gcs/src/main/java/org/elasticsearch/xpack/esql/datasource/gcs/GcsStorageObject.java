@@ -33,6 +33,7 @@ import org.elasticsearch.xpack.esql.datasources.spi.ExternalUnavailableException
 import org.elasticsearch.xpack.esql.datasources.spi.StorageIdentity;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
 
+import java.io.FilterInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.ByteBuffer;
@@ -79,6 +80,8 @@ public final class GcsStorageObject extends AbstractMeteredStorageObject {
     private volatile Boolean cachedExists;
     /** Generation the readers are pinned to via {@code generationMatch}; {@link #contentGeneration()}. */
     private final AtomicReference<Long> cachedGeneration = new AtomicReference<>();
+    /** Generation the last metadata probe saw, reported by {@link #probedVersion()}. It never becomes the pin. */
+    private volatile String probedGeneration;
 
     // TODO: GCS retries are managed inside RetryHelper at the Storage client layer; intercepting
     // them here would require wrapping the Storage instance. Not counted in this PR.
@@ -171,7 +174,9 @@ public final class GcsStorageObject extends AbstractMeteredStorageObject {
             if (toEnd == false) {
                 reader.limit(position + length);
             }
-            return metered(new GcsTransientTypingInputStream(Channels.newInputStream(reader), path));
+            // The client turns a 416 into -1 on the first read (BaseStorageReadChannel), after newStream
+            // has returned. RangeStartStream is where that shows up.
+            return metered(new GcsTransientTypingInputStream(new RangeStartStream(Channels.newInputStream(reader), position, toEnd), path));
         } catch (StorageException e) {
             throw throwReadFailure("Range request failed for", e);
         } finally {
@@ -528,6 +533,12 @@ public final class GcsStorageObject extends AbstractMeteredStorageObject {
         return pinned == null ? null : Long.toString(pinned);
     }
 
+    /** The generation the metadata probe saw. Reads are not conditional on it until a pin is seeded from it. */
+    @Override
+    public String probedVersion() {
+        return probedGeneration;
+    }
+
     private ReadChannel openReader() {
         pinGenerationIfNeeded();
         BlobId id = BlobId.of(bucket, objectName);
@@ -553,7 +564,9 @@ public final class GcsStorageObject extends AbstractMeteredStorageObject {
      * returns {@code null}).
      */
     private void pinGenerationIfNeeded() {
-        if (cachedGeneration.get() != null) {
+        // A seeded generation can arrive without a size. Still read the blob so knownLength() is set
+        // before this open returns; a short body is then the tail of the object, not a premature end.
+        if (cachedGeneration.get() != null && cachedLength != null) {
             return;
         }
         try {
@@ -563,6 +576,21 @@ public final class GcsStorageObject extends AbstractMeteredStorageObject {
                 throw e;
             }
             logger.debug("GCS metadata access denied for [{}]; opening the reader without a generation pin", path);
+        }
+    }
+
+    /**
+     * Seeds the generation pin with the generation a listing reported, so the reader opens with {@code generationMatch}
+     * from its first request. A version that is not a generation number leaves the object unpinned.
+     */
+    void seedVersion(String version) {
+        if (version == null) {
+            return;
+        }
+        try {
+            cachedGeneration.compareAndSet(null, Long.parseLong(version));
+        } catch (NumberFormatException e) {
+            // Not a generation number: the object stays unpinned, and so unversioned for the footer cache.
         }
     }
 
@@ -598,6 +626,7 @@ public final class GcsStorageObject extends AbstractMeteredStorageObject {
             ExternalPlanningIo.addMetadataGet(0);
             if (blob != null) {
                 cachedExists = true;
+                probedGeneration = blob.getGeneration() == null ? null : Long.toString(blob.getGeneration());
                 // exists()/length()/lastModified() must not establish or move the read pin, and must not
                 // report a newer generation's size as the size the pinned readers will deliver.
                 Long pinned = cachedGeneration.get();
@@ -684,5 +713,55 @@ public final class GcsStorageObject extends AbstractMeteredStorageObject {
     @Override
     public String toString() {
         return "GcsStorageObject[" + path.objectName() + "]";
+    }
+
+    /**
+     * A GCS range read reports "range not satisfiable" as a clean end of stream on the first read, not as a
+     * status on {@code newStream}. An empty start at byte 0 is an empty object: pin the length before
+     * returning so a retry layer, which still has no size, does not call the empty body a premature end.
+     * An empty start of a closed range that begins later is the same refusal S3 and Azure surface as a 416,
+     * and it must not be retried.
+     */
+    private final class RangeStartStream extends FilterInputStream {
+        private final long position;
+        private final boolean toEnd;
+        private boolean delivered;
+
+        RangeStartStream(InputStream in, long position, boolean toEnd) {
+            super(in);
+            this.position = position;
+            this.toEnd = toEnd;
+        }
+
+        @Override
+        public int read() throws IOException {
+            int n = in.read();
+            if (n >= 0) {
+                delivered = true;
+                return n;
+            }
+            return empty();
+        }
+
+        @Override
+        public int read(byte[] b, int off, int len) throws IOException {
+            int n = in.read(b, off, len);
+            if (n > 0) {
+                delivered = true;
+                return n;
+            }
+            return n < 0 ? empty() : n;
+        }
+
+        private int empty() {
+            if (delivered || position == 0L || toEnd) {
+                if (delivered == false && position == 0L && cachedLength == null) {
+                    cachedLength = 0L;
+                    cachedExists = true;
+                }
+                return -1;
+            }
+            throw new ExternalClientException(Condition.MALFORMED_DATA, path, "HTTP 416", "");
+        }
     }
 }

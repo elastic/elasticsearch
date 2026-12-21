@@ -16,8 +16,10 @@ import org.elasticsearch.common.xcontent.XContentHelper;
 import org.elasticsearch.core.CheckedConsumer;
 import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.index.IndexSettings;
-import org.elasticsearch.index.SliceIndexing;
+import org.elasticsearch.index.IndexVersion;
+import org.elasticsearch.index.IndexVersions;
 import org.elasticsearch.index.mapper.MapperService.MergeReason;
+import org.elasticsearch.test.index.IndexVersionUtils;
 import org.elasticsearch.xcontent.XContentBuilder;
 import org.elasticsearch.xcontent.XContentFactory;
 
@@ -25,10 +27,12 @@ import java.io.IOException;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
+import java.util.Locale;
 
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.instanceOf;
+import static org.hamcrest.Matchers.not;
 
 public class RootObjectMapperTests extends MapperServiceTestCase {
 
@@ -211,7 +215,7 @@ public class RootObjectMapperTests extends MapperServiceTestCase {
             assertNull(mapperService.fieldType("another_field"));
             assertEquals("""
                 {"_doc":{"runtime":{"field":{"type":"long"}},\
-                "properties":{"concrete":{"type":"keyword"}}}}""", Strings.toString(mapperService.documentMapper().mapping().getRoot()));
+                "properties":{"concrete":{"type":"keyword"}}}}""", mapperService.documentMapper().mappingSource().string());
         }
     }
 
@@ -711,6 +715,103 @@ public class RootObjectMapperTests extends MapperServiceTestCase {
         }
     }
 
+    /**
+     * Strict columnar indices created on or after {@link IndexVersions#COLUMNAR_IGNORES_DYNAMIC_FALSE} ignore {@code dynamic: false} on the
+     * root, on sub-objects and in {@code prefix_properties}, whatever the source mode: each one warns and is left out of the mapping.
+     */
+    public void testStrictColumnarModesIgnoreDynamicFalse() throws IOException {
+        Object dynamicFalse = randomBoolean() ? (Object) false : "false";
+        String object = "object_" + randomAlphaOfLength(5).toLowerCase(Locale.ROOT);
+        String nested = "nested_" + randomAlphaOfLength(5).toLowerCase(Locale.ROOT);
+        String prefix = "prefix_" + randomAlphaOfLength(5).toLowerCase(Locale.ROOT);
+        MapperService mapperService = createMapperService(randomStrictColumnarSettings(), topMapping(b -> {
+            b.field("dynamic", dynamicFalse);
+            b.startObject("prefix_properties").startObject(prefix).field("dynamic", "false").endObject().endObject();
+            b.startObject("properties");
+            b.startObject(object).field("dynamic", dynamicFalse);
+            b.startObject("properties").startObject("host").field("type", "keyword").endObject().endObject();
+            b.endObject();
+            b.startObject(nested).field("type", "nested").field("dynamic", dynamicFalse);
+            b.startObject("properties").startObject("host").field("type", "keyword").endObject().endObject();
+            b.endObject();
+            b.endObject();
+        }));
+        assertWarnings(
+            dynamicFalseIgnoredWarning("_doc"),
+            dynamicFalseIgnoredWarning(object),
+            dynamicFalseIgnoredWarning(nested),
+            dynamicFalseIgnoredWarning(prefix)
+        );
+        assertThat(mapperService.documentMapper().mappingSource().string(), not(containsString("dynamic")));
+    }
+
+    /**
+     * A mapping update that sets {@code dynamic: false} on an existing object of a new strict columnar index is ignored as well, so the
+     * object keeps the {@code dynamic} setting it already has.
+     */
+    public void testStrictColumnarModesIgnoreDynamicFalseOnMappingUpdate() throws IOException {
+        String object = "object_" + randomAlphaOfLength(5).toLowerCase(Locale.ROOT);
+        ObjectMapper.Dynamic existing = randomFrom(ObjectMapper.Dynamic.STRICT, ObjectMapper.Dynamic.TRUE);
+        MapperService mapperService = createMapperService(randomStrictColumnarSettings(), mapping(b -> {
+            b.startObject(object).field("dynamic", existing.name().toLowerCase(Locale.ROOT));
+            b.startObject("properties").startObject("host").field("type", "keyword").endObject().endObject();
+            b.endObject();
+        }));
+        if (randomBoolean()) {
+            merge(mapperService, mapping(b -> b.startObject(object).field("type", "object").field("dynamic", false).endObject()));
+        } else {
+            merge(
+                mapperService,
+                topMapping(b -> b.startObject("prefix_properties").startObject(object).field("dynamic", "false").endObject().endObject())
+            );
+        }
+        assertWarnings(dynamicFalseIgnoredWarning(object));
+        assertEquals(existing, mapperService.documentMapper().mapping().getRoot().getPrefixProperties().get(object).dynamic());
+    }
+
+    static String dynamicFalseIgnoredWarning(String object) {
+        return "[dynamic: false] on object ["
+            + object
+            + "] is ignored in columnar index modes, because unmapped fields can't be kept in _source. "
+            + "The [dynamic] setting the object already has, or inherits, applies instead.";
+    }
+
+    /**
+     * Strict columnar indices created before {@link IndexVersions#COLUMNAR_IGNORES_DYNAMIC_FALSE} keep accepting {@code dynamic: false}, so
+     * their stored mappings still load and can still be updated after an upgrade.
+     */
+    public void testStrictColumnarModesAcceptDynamicFalseOnOlderIndices() throws IOException {
+        IndexVersion version = IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_IGNORES_DYNAMIC_FALSE);
+        MapperService mapperService = createMapperService(version, randomStrictColumnarSettings(), topMapping(b -> {
+            b.field("dynamic", false);
+            b.startObject("prefix_properties").startObject("resource").field("dynamic", "false").endObject().endObject();
+            b.startObject("properties");
+            b.startObject("attributes").field("dynamic", false);
+            b.startObject("properties").startObject("host").field("type", "keyword").endObject().endObject();
+            b.endObject();
+            b.endObject();
+        }));
+        merge(mapperService, mapping(b -> {
+            b.startObject("labels").field("dynamic", false);
+            b.startObject("properties").startObject("env").field("type", "keyword").endObject().endObject();
+            b.endObject();
+        }));
+        RootObjectMapper root = mapperService.documentMapper().mapping().getRoot();
+        assertEquals(ObjectMapper.Dynamic.FALSE, root.dynamic());
+        assertEquals(ObjectMapper.Dynamic.FALSE, root.getPrefixProperties().get("attributes").dynamic());
+        assertEquals(ObjectMapper.Dynamic.FALSE, root.getPrefixProperties().get("resource").dynamic());
+        assertEquals(ObjectMapper.Dynamic.FALSE, root.getPrefixProperties().get("labels").dynamic());
+    }
+
+    private static Settings randomStrictColumnarSettings() {
+        IndexMode mode = randomFrom(Arrays.stream(IndexMode.availableModes()).filter(IndexMode::isStrictColumnar).toList());
+        SourceFieldMapper.Mode sourceMode = randomFrom(SourceFieldMapper.Mode.SYNTHETIC, SourceFieldMapper.Mode.COLUMNAR_STORED);
+        return Settings.builder()
+            .put(IndexSettings.MODE.getKey(), mode.getName())
+            .put(IndexSettings.INDEX_MAPPER_SOURCE_MODE_SETTING.getKey(), sourceMode.toString())
+            .build();
+    }
+
     private Settings sliceEnabledSettings() {
         return Settings.builder()
             .put(getIndexSettings())
@@ -720,7 +821,6 @@ public class RootObjectMapperTests extends MapperServiceTestCase {
     }
 
     public void testSliceEnabledRejectsExplicitSliceFieldName() {
-        assumeTrue("slice indexing feature flag must be enabled", SliceIndexing.SLICE_FEATURE_FLAG.isEnabled());
         IllegalArgumentException e = expectThrows(
             IllegalArgumentException.class,
             () -> createMapperService(sliceEnabledSettings(), mapping(b -> b.startObject("_slice").field("type", "keyword").endObject()))
@@ -730,7 +830,6 @@ public class RootObjectMapperTests extends MapperServiceTestCase {
     }
 
     public void testSliceEnabledRejectsRuntimeSliceFieldName() {
-        assumeTrue("slice indexing feature flag must be enabled", SliceIndexing.SLICE_FEATURE_FLAG.isEnabled());
         MapperParsingException e = expectThrows(
             MapperParsingException.class,
             () -> createMapperService(sliceEnabledSettings(), topMapping(b -> {
@@ -744,7 +843,6 @@ public class RootObjectMapperTests extends MapperServiceTestCase {
     }
 
     public void testSliceEnabledAllowsNestedSliceFieldName() throws Exception {
-        assumeTrue("slice indexing feature flag must be enabled", SliceIndexing.SLICE_FEATURE_FLAG.isEnabled());
         createMapperService(sliceEnabledSettings(), mapping(b -> {
             b.startObject("obj");
             b.field("type", "object");
@@ -756,7 +854,6 @@ public class RootObjectMapperTests extends MapperServiceTestCase {
     }
 
     public void testSliceDisabledAllowsSliceFieldName() throws Exception {
-        assumeTrue("slice indexing feature flag must be enabled", SliceIndexing.SLICE_FEATURE_FLAG.isEnabled());
         createMapperService(mapping(b -> b.startObject("_slice").field("type", "keyword").endObject()));
     }
 
@@ -766,7 +863,7 @@ public class RootObjectMapperTests extends MapperServiceTestCase {
             MapperService mapperService = createMapperService(settings, mapping(b -> {
                 b.startObject("attributes");
                 {
-                    b.field("dynamic", "false");
+                    b.field("dynamic", "true");
                     b.startObject("properties");
                     b.startObject("host").field("type", "keyword").endObject();
                     b.endObject();
@@ -783,22 +880,22 @@ public class RootObjectMapperTests extends MapperServiceTestCase {
             }));
 
             // Serialize the mapping to a string
-            String mappingJson1 = Strings.toString(mapperService.documentMapper().mapping());
+            String mappingJson1 = mapperService.documentMapper().mappingSource().string();
 
             // Re-parse and re-serialize — must be identical (idempotence)
             MapperService mapperService2 = createMapperService(settings, mappingJson1);
-            String mappingJson2 = Strings.toString(mapperService2.documentMapper().mapping());
+            String mappingJson2 = mapperService2.documentMapper().mappingSource().string();
             assertEquals("prefix_properties must survive round-trip serialization for " + indexMode, mappingJson1, mappingJson2);
 
             // The stored mapping must contain prefix_properties in the expected prefix-keyed shape
             assertThat(mappingJson1, containsString("prefix_properties"));
             assertThat(mappingJson1, containsString("\"prefix_properties\":{\"attributes\":{"));
-            assertThat(mappingJson1, containsString("\"dynamic\":\"false\""));
+            assertThat(mappingJson1, containsString("\"dynamic\":\"true\""));
             assertThat(mappingJson1, containsString("\"dynamic\":\"strict\""));
 
             // The prefixProperties map must be populated on re-parsed root
             RootObjectMapper root2 = mapperService2.mappingLookup().getMapping().getRoot();
-            assertEquals(ObjectMapper.Dynamic.FALSE, root2.getPrefixProperties().get("attributes").dynamic());
+            assertEquals(ObjectMapper.Dynamic.TRUE, root2.getPrefixProperties().get("attributes").dynamic());
             assertEquals(ObjectMapper.Dynamic.STRICT, root2.getPrefixProperties().get("resource").dynamic());
         }
     }
@@ -806,11 +903,11 @@ public class RootObjectMapperTests extends MapperServiceTestCase {
     public void testDynamicByPrefixMergeAddNewPrefix() throws Exception {
         for (IndexMode indexMode : List.of(IndexMode.COLUMNAR, IndexMode.LOGSDB_COLUMNAR)) {
             Settings settings = Settings.builder().put(IndexSettings.MODE.getKey(), indexMode.getName()).build();
-            // Initial mapping: attributes dynamic=false
+            // Initial mapping: attributes dynamic=true
             MapperService mapperService = createMapperService(settings, mapping(b -> {
                 b.startObject("attributes");
                 {
-                    b.field("dynamic", "false");
+                    b.field("dynamic", "true");
                     b.startObject("properties");
                     b.startObject("host").field("type", "keyword").endObject();
                     b.endObject();
@@ -831,7 +928,7 @@ public class RootObjectMapperTests extends MapperServiceTestCase {
             }));
 
             RootObjectMapper root = mapperService.documentMapper().mapping().getRoot();
-            assertEquals(ObjectMapper.Dynamic.FALSE, root.getPrefixProperties().get("attributes").dynamic());
+            assertEquals(ObjectMapper.Dynamic.TRUE, root.getPrefixProperties().get("attributes").dynamic());
             assertEquals(ObjectMapper.Dynamic.STRICT, root.getPrefixProperties().get("resource").dynamic());
         }
     }
@@ -839,11 +936,11 @@ public class RootObjectMapperTests extends MapperServiceTestCase {
     public void testDynamicByPrefixMergeUpdateExistingPrefix() throws Exception {
         for (IndexMode indexMode : List.of(IndexMode.COLUMNAR, IndexMode.LOGSDB_COLUMNAR)) {
             Settings settings = Settings.builder().put(IndexSettings.MODE.getKey(), indexMode.getName()).build();
-            // Initial mapping: attributes dynamic=false
+            // Initial mapping: attributes dynamic=true
             MapperService mapperService = createMapperService(settings, mapping(b -> {
                 b.startObject("attributes");
                 {
-                    b.field("dynamic", "false");
+                    b.field("dynamic", "true");
                     b.startObject("properties");
                     b.startObject("host").field("type", "keyword").endObject();
                     b.endObject();
@@ -896,11 +993,11 @@ public class RootObjectMapperTests extends MapperServiceTestCase {
                 b.endObject();
             }));
 
-            String mappingJson1 = Strings.toString(mapperService.documentMapper().mapping());
+            String mappingJson1 = mapperService.documentMapper().mappingSource().string();
 
             // Re-parse and re-serialize — must be identical
             MapperService mapperService2 = createMapperService(settings, mappingJson1);
-            String mappingJson2 = Strings.toString(mapperService2.documentMapper().mapping());
+            String mappingJson2 = mapperService2.documentMapper().mappingSource().string();
             assertEquals("prefix_properties passthrough must survive round-trip for " + indexMode, mappingJson1, mappingJson2);
 
             // The stored mapping must contain prefix_properties in the prefix-keyed shape
@@ -949,75 +1046,93 @@ public class RootObjectMapperTests extends MapperServiceTestCase {
         }
     }
 
-    public void testEnabledByPrefixSerializationRoundTrip() throws Exception {
+    private static String prefixEnabledWarning(String prefix, IndexMode indexMode) {
+        return String.format(
+            Locale.ROOT,
+            "[enabled: false] is not supported on prefix [%s] in [%s] index mode and is ignored; "
+                + "the setting is removed from the mapping",
+            prefix,
+            indexMode
+        );
+    }
+
+    /** In strict columnar modes {@code prefix_properties.<prefix>.enabled: false} is ignored, so nothing is stored or serialized for it. */
+    public void testEnabledFalseByPrefixIsIgnored() throws Exception {
         for (IndexMode indexMode : List.of(IndexMode.COLUMNAR, IndexMode.LOGSDB_COLUMNAR)) {
             Settings settings = Settings.builder().put(IndexSettings.MODE.getKey(), indexMode.getName()).build();
-            MapperService mapperService = createMapperService(settings, mapping(b -> {
+            MapperService mapperService = createMapperService(settings, topMapping(b -> {
+                b.startObject("prefix_properties");
                 b.startObject("attributes").field("enabled", false).endObject();
                 b.startObject("resource").field("enabled", false).endObject();
+                b.endObject();
             }));
-
-            String mappingJson1 = Strings.toString(mapperService.documentMapper().mapping());
-
-            // Re-parse and re-serialize — must be identical (idempotence)
-            MapperService mapperService2 = createMapperService(settings, mappingJson1);
-            String mappingJson2 = Strings.toString(mapperService2.documentMapper().mapping());
-            assertEquals("prefix_properties.enabled must survive round-trip for " + indexMode, mappingJson1, mappingJson2);
-
-            // The stored mapping must contain prefix_properties with the enabled facet
-            assertThat(mappingJson1, containsString("\"prefix_properties\""));
-            assertThat(mappingJson1, containsString("\"attributes\":{"));
-            assertThat(mappingJson1, containsString("\"enabled\":false"));
-
-            // Re-parsed root must have the enabled entries
-            RootObjectMapper root2 = mapperService2.mappingLookup().getMapping().getRoot();
-            assertEquals(Boolean.FALSE, root2.getPrefixProperties().get("attributes").enabled());
-            assertEquals(Boolean.FALSE, root2.getPrefixProperties().get("resource").enabled());
-        }
-    }
-
-    public void testEnabledByPrefixMergeAddsEntry() throws Exception {
-        for (IndexMode indexMode : List.of(IndexMode.COLUMNAR, IndexMode.LOGSDB_COLUMNAR)) {
-            Settings settings = Settings.builder().put(IndexSettings.MODE.getKey(), indexMode.getName()).build();
-            MapperService mapperService = createMapperService(settings, mapping(b -> {
-                b.startObject("attributes").field("enabled", false).endObject();
-            }));
-
-            merge(mapperService, mapping(b -> { b.startObject("resource").field("enabled", false).endObject(); }));
+            assertWarnings(prefixEnabledWarning("attributes", indexMode), prefixEnabledWarning("resource", indexMode));
 
             RootObjectMapper root = mapperService.documentMapper().mapping().getRoot();
-            assertEquals(Boolean.FALSE, root.getPrefixProperties().get("attributes").enabled());
-            assertEquals(Boolean.FALSE, root.getPrefixProperties().get("resource").enabled());
+            assertNull(root.getPrefixProperties().get("attributes"));
+            assertNull(root.getPrefixProperties().get("resource"));
+            assertThat(mapperService.documentMapper().mappingSource().string(), not(containsString("prefix_properties")));
+
+            // A merge update is ignored the same way
+            merge(mapperService, topMapping(b -> {
+                b.startObject("prefix_properties");
+                b.startObject("other").field("enabled", false).endObject();
+                b.endObject();
+            }));
+            assertWarnings(prefixEnabledWarning("other", indexMode));
+            assertNull(mapperService.documentMapper().mapping().getRoot().getPrefixProperties().get("other"));
         }
     }
 
-    public void testEnabledAndDynamicCoexistInPrefixProperties() throws Exception {
+    /** An ignored {@code enabled: false} leaves the other facets of the prefix, and other prefixes, untouched. */
+    public void testEnabledFalseByPrefixKeepsOtherFacets() throws Exception {
         for (IndexMode indexMode : List.of(IndexMode.COLUMNAR, IndexMode.LOGSDB_COLUMNAR)) {
             Settings settings = Settings.builder().put(IndexSettings.MODE.getKey(), indexMode.getName()).build();
-            MapperService mapperService = createMapperService(settings, mapping(b -> {
-                b.startObject("attributes");
-                {
-                    b.field("dynamic", "false");
-                    b.startObject("properties");
-                    b.startObject("host").field("type", "keyword").endObject();
-                    b.endObject();
-                }
-                b.endObject();
+            MapperService mapperService = createMapperService(settings, topMapping(b -> {
+                b.startObject("prefix_properties");
+                b.startObject("attributes").field("dynamic", "strict").field("enabled", false).endObject();
                 b.startObject("disabled").field("enabled", false).endObject();
+                b.endObject();
             }));
+            assertWarnings(prefixEnabledWarning("attributes", indexMode), prefixEnabledWarning("disabled", indexMode));
 
-            String mappingJson = Strings.toString(mapperService.documentMapper().mapping());
-
-            // Round-trip must be identical
+            String mappingJson = mapperService.documentMapper().mappingSource().string();
             MapperService mapperService2 = createMapperService(settings, mappingJson);
-            assertEquals(mappingJson, Strings.toString(mapperService2.documentMapper().mapping()));
+            assertEquals(mappingJson, mapperService2.documentMapper().mappingSource().string());
 
             RootObjectMapper root = mapperService.mappingLookup().getMapping().getRoot();
-            assertEquals(ObjectMapper.Dynamic.FALSE, root.getPrefixProperties().get("attributes").dynamic());
-            assertEquals(Boolean.FALSE, root.getPrefixProperties().get("disabled").enabled());
-            // Facets are independent — dynamic prefix has no enabled entry, disabled prefix has no dynamic entry
+            assertEquals(ObjectMapper.Dynamic.STRICT, root.getPrefixProperties().get("attributes").dynamic());
             assertNull(root.getPrefixProperties().get("attributes").enabled());
-            assertNull(root.getPrefixProperties().get("disabled").dynamic());
+            assertNull(root.getPrefixProperties().get("disabled"));
+        }
+    }
+
+    /** Indices created before {@code enabled: false} was ignored keep honoring the {@code prefix_properties} entry they stored. */
+    public void testOlderIndexKeepsEnabledFalseByPrefix() throws Exception {
+        IndexVersion olderVersion = IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_IGNORES_ENABLED_FALSE);
+        for (IndexMode indexMode : List.of(IndexMode.COLUMNAR, IndexMode.LOGSDB_COLUMNAR)) {
+            Settings settings = Settings.builder().put(IndexSettings.MODE.getKey(), indexMode.getName()).build();
+            MapperService mapperService = createMapperService(olderVersion, settings, topMapping(b -> {
+                b.startObject("prefix_properties");
+                b.startObject("attributes").field("enabled", false).endObject();
+                b.endObject();
+            }));
+            RootObjectMapper root = mapperService.documentMapper().mapping().getRoot();
+            assertEquals(Boolean.FALSE, root.getPrefixProperties().get("attributes").enabled());
+            assertThat(mapperService.documentMapper().mappingSource().string(), containsString("\"enabled\":false"));
+        }
+    }
+
+    /** Indices created before {@code enabled: false} was ignored still reject it on the root object. */
+    public void testOlderIndexRejectsRootEnabledFalse() {
+        IndexVersion olderVersion = IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_IGNORES_ENABLED_FALSE);
+        for (IndexMode indexMode : List.of(IndexMode.COLUMNAR, IndexMode.LOGSDB_COLUMNAR)) {
+            Settings settings = Settings.builder().put(IndexSettings.MODE.getKey(), indexMode.getName()).build();
+            MapperParsingException e = expectThrows(
+                MapperParsingException.class,
+                () -> createMapperService(olderVersion, settings, topMapping(b -> b.field("enabled", false)))
+            );
+            assertThat(e.getMessage(), containsString("[enabled] cannot be set to [false] on the root object"));
         }
     }
 
@@ -1036,15 +1151,22 @@ public class RootObjectMapperTests extends MapperServiceTestCase {
         }
     }
 
-    public void testColumnarRejectsRootEnabledFalse() {
+    public void testColumnarDropsRootEnabledFalse() throws Exception {
         for (IndexMode indexMode : List.of(IndexMode.COLUMNAR, IndexMode.LOGSDB_COLUMNAR)) {
             Settings settings = Settings.builder().put(IndexSettings.MODE.getKey(), indexMode.getName()).build();
-            MapperParsingException e = expectThrows(
-                MapperParsingException.class,
-                () -> createMapperService(settings, topMapping(b -> b.field("enabled", false)))
+            MapperService mapperService = createMapperService(settings, topMapping(b -> b.field("enabled", false)));
+            assertWarnings(
+                String.format(
+                    Locale.ROOT,
+                    "[enabled: false] is not supported on object [%s] in [%s] index mode and "
+                        + "is ignored; the setting is removed from the mapping",
+                    MapperService.SINGLE_MAPPING_NAME,
+                    indexMode
+                )
             );
-            assertThat(e.getMessage(), containsString("[enabled] cannot be set to [false] on the root object"));
-            assertThat(e.getMessage(), containsString("strict columnar index modes"));
+            assertTrue(mapperService.documentMapper().mapping().getRoot().isEnabled());
+            String src = mapperService.documentMapper().mappingSource().string();
+            assertFalse(src, src.contains("\"enabled\":false"));
         }
     }
 

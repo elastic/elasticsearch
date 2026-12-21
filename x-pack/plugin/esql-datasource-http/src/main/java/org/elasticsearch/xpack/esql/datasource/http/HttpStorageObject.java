@@ -14,6 +14,7 @@ import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.common.breaker.CircuitBreakingException;
 import org.elasticsearch.common.util.concurrent.FutureUtils;
 import org.elasticsearch.core.CheckedFunction;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Releasable;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.logging.LogManager;
@@ -86,6 +87,8 @@ public final class HttpStorageObject extends AbstractMeteredStorageObject {
     private Long cachedLength;
     private Instant cachedLastModified;
     private Boolean cachedExists;
+    /** The strong ETag of the last HEAD, which is a version but never a pin; see {@link #version()}. */
+    private volatile String headVersion;
     /** First strong ETag returned by a GET; sent as If-Match on later GETs and reported as {@link #contentGeneration()}. */
     private final AtomicReference<String> pinnedEtag = new AtomicReference<>();
 
@@ -237,6 +240,19 @@ public final class HttpStorageObject extends AbstractMeteredStorageObject {
         throw (IOException) mapped;
     }
 
+    /** Releases an error-response body the caller will not read. Never throws. */
+    private static void closeUnusedBody(InputStream body) {
+        if (body == null) {
+            return;
+        }
+        try {
+            body.close();
+        } catch (Exception e) {
+            // Closing the unused body must not turn an empty object into a read failure.
+            logger.debug("failed to close unused http body", e);
+        }
+    }
+
     /**
      * Best-effort read of a truncated, UTF-8 error-response body for inclusion in a failure message.
      * Reads at most {@link #MAX_ERROR_BODY_BYTES} and closes the stream. Never throws: error-body
@@ -298,9 +314,14 @@ public final class HttpStorageObject extends AbstractMeteredStorageObject {
                     // READ_TO_END: read to the end (no bound); otherwise cap at the requested length.
                     InputStream bounded = toEnd ? typed : new BoundedInputStream(typed, length);
                     return metered(bounded);
-                } else if (toEnd && statusCode == HttpStatus.SC_REQUESTED_RANGE_NOT_SATISFIABLE) {
-                    // Open-ended read at/after the end of an (empty or shorter) object: nothing to read. The SPI
-                    // contract for an open-ended read past the end is an empty stream.
+                } else if ((toEnd || position == 0L) && statusCode == HttpStatus.SC_REQUESTED_RANGE_NOT_SATISFIABLE) {
+                    // Open-ended read past the end, or a closed range that starts at byte 0 of an empty object.
+                    // Pin the length so a retry layer does not treat the empty body as a premature end.
+                    // The error-response body is not the object. Close it; the empty stream below does not.
+                    if (position == 0L) {
+                        cachedLength = 0L;
+                    }
+                    closeUnusedBody(response.body());
                     return InputStream.nullInputStream();
                 } else {
                     long retryAfterMs = ExternalUnavailableException.parseRetryAfterMs(
@@ -362,6 +383,38 @@ public final class HttpStorageObject extends AbstractMeteredStorageObject {
     @Override
     public String contentGeneration() {
         return pinnedEtag.get();
+    }
+
+    /**
+     * The pin. The ETag of a HEAD is not used here: reads are not conditional on it, so an overwrite before the first GET
+     * would pair an old footer with the new bytes. {@link #probedVersion()} is what a metadata call reports, and it seeds
+     * the pin when used.
+     */
+    @Override
+    @Nullable
+    public String version() {
+        return pinnedEtag.get();
+    }
+
+    /** The strong ETag of the HEAD that existence was probed with. It is not the pin; see {@link #version()}. */
+    @Override
+    @Nullable
+    public String probedVersion() {
+        return headVersion;
+    }
+
+    /** Seeds the pin with a version a listing or probe reported, so the first GET is conditional on it. */
+    void seedVersion(String version) {
+        String strong = strongEtag(version);
+        if (strong != null) {
+            pinnedEtag.compareAndSet(null, strong);
+        }
+    }
+
+    /** The ETag as a version, or {@code null} when it is absent, blank or weak: a weak ETag is not a byte-for-byte identifier. */
+    @Nullable
+    static String strongEtag(@Nullable String etag) {
+        return etag != null && etag.isBlank() == false && etag.regionMatches(true, 0, "W/", 0, 2) == false ? etag : null;
     }
 
     // === ASYNC API (native implementation using HttpClient.sendAsync) ===
@@ -662,7 +715,7 @@ public final class HttpStorageObject extends AbstractMeteredStorageObject {
     /** Weak ETags ({@code W/"..."}) are not byte-for-byte identifiers, so they are never used as a pin. */
     private void observeEtag(String etag) {
         String current = pinnedEtag.get();
-        if (etag == null || etag.isBlank() || etag.regionMatches(true, 0, "W/", 0, 2)) {
+        if (strongEtag(etag) == null) {
             if (current != null) {
                 ExternalObjectChangedException ex = new ExternalObjectChangedException(path);
                 ex.setDetail("generation could not be verified");
@@ -824,6 +877,8 @@ public final class HttpStorageObject extends AbstractMeteredStorageObject {
                     if (etag == null || etag.equals(observedEtag)) {
                         cachedLength = contentLength.getAsLong();
                     }
+                    // The HEAD's representation is the version a listing or probe would report. It is never a pin.
+                    headVersion = strongEtag(observedEtag);
 
                     // Extract Last-Modified (optional)
                     java.util.Optional<String> lastModified = response.headers().firstValue(HttpHeaders.LAST_MODIFIED);

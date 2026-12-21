@@ -22,6 +22,7 @@ import org.elasticsearch.cluster.project.DefaultProjectResolver;
 import org.elasticsearch.cluster.project.ProjectResolver;
 import org.elasticsearch.common.UUIDs;
 import org.elasticsearch.common.io.stream.BytesStreamOutput;
+import org.elasticsearch.common.io.stream.NamedWriteableAwareStreamInput;
 import org.elasticsearch.common.io.stream.NamedWriteableRegistry;
 import org.elasticsearch.common.network.NetworkService;
 import org.elasticsearch.common.settings.ClusterSettings;
@@ -577,7 +578,9 @@ public class MockTransportService extends TransportService {
                     request.writeTo(bStream);
                 }
                 RequestHandlerRegistry<?> reg = MockTransportService.this.getRequestHandler(action);
-                final TransportRequest clonedRequest = reg.newRequest(bStream.bytes().streamInput());
+                final TransportRequest clonedRequest = reg.newRequest(
+                    new NamedWriteableAwareStreamInput(bStream.bytes().streamInput(), namedWriteableRegistry())
+                );
                 assert clonedRequest.getClass().equals(MasterNodeRequestHelper.unwrapTermOverride(request).getClass())
                     : clonedRequest + " vs " + request;
 
@@ -602,6 +605,13 @@ public class MockTransportService extends TransportService {
                             () -> Strings.format("[%d][%s] sending delayed request to node [%s]", requestId, action, connection.getNode())
                         );
                         connection.sendRequest(requestId, action, clonedRequest, options);
+                    }
+
+                    @Override
+                    public void onAfter() {
+                        // newRequest() returns a ref-counted request, same as the inbound path. Send copies or retains
+                        // what it needs before returning, so this ref is released once the attempt finishes.
+                        clonedRequest.decRef();
                     }
                 });
 
@@ -735,6 +745,20 @@ public class MockTransportService extends TransportService {
         return (StubbableConnectionManager) connectionManager;
     }
 
+    /**
+     * Registry the underlying transport uses to read inbound requests. Delayed-request cloning reads the clone
+     * with this same registry, so a request that carries named writeables can be read.
+     */
+    private NamedWriteableRegistry namedWriteableRegistry() {
+        Transport transport = getOriginalTransport();
+        if (transport instanceof TcpTransport tcpTransport) {
+            return tcpTransport.getNamedWriteableRegistry();
+        }
+        throw new IllegalStateException(
+            "cannot clone a delayed request from [" + transport.getClass().getName() + "]; it has no NamedWriteableRegistry"
+        );
+    }
+
     @SuppressWarnings("resource") // Close is handled elsewhere
     public Transport getOriginalTransport() {
         Transport transport = transport();
@@ -808,9 +832,9 @@ public class MockTransportService extends TransportService {
     }
 
     @Override
-    public void onRequestReceived(long requestId, String action) {
-        super.onRequestReceived(requestId, action);
-        messageListener.onRequestReceived(requestId, action);
+    public void onRequestReceived(long requestId, String action, int networkMessageSize) {
+        super.onRequestReceived(requestId, action, networkMessageSize);
+        messageListener.onRequestReceived(requestId, action, networkMessageSize);
     }
 
     @Override
@@ -819,10 +843,11 @@ public class MockTransportService extends TransportService {
         long requestId,
         String action,
         TransportRequest request,
-        TransportRequestOptions options
+        TransportRequestOptions options,
+        int networkMessageSize
     ) {
-        super.onRequestSent(node, requestId, action, request, options);
-        messageListener.onRequestSent(node, requestId, action, request, options);
+        super.onRequestSent(node, requestId, action, request, options, networkMessageSize);
+        messageListener.onRequestSent(node, requestId, action, request, options, networkMessageSize);
     }
 
     @Override
@@ -833,15 +858,15 @@ public class MockTransportService extends TransportService {
     }
 
     @Override
-    public void onResponseSent(long requestId, String action) {
-        super.onResponseSent(requestId, action);
-        messageListener.onResponseSent(requestId, action);
+    public void onResponseSent(long requestId, String action, int networkMessageSize) {
+        super.onResponseSent(requestId, action, networkMessageSize);
+        messageListener.onResponseSent(requestId, action, networkMessageSize);
     }
 
     @Override
-    public void onResponseSent(long requestId, String action, Exception e) {
-        super.onResponseSent(requestId, action, e);
-        messageListener.onResponseSent(requestId, action, e);
+    public void onResponseSent(long requestId, String action, Exception e, int networkMessageSize) {
+        super.onResponseSent(requestId, action, e, networkMessageSize);
+        messageListener.onResponseSent(requestId, action, e, networkMessageSize);
     }
 
     public void addMessageListener(TransportMessageListener listener) {
@@ -857,23 +882,23 @@ public class MockTransportService extends TransportService {
         private final List<TransportMessageListener> listeners = new CopyOnWriteArrayList<>();
 
         @Override
-        public void onRequestReceived(long requestId, String action) {
+        public void onRequestReceived(long requestId, String action, int networkMessageSize) {
             for (TransportMessageListener listener : listeners) {
-                listener.onRequestReceived(requestId, action);
+                listener.onRequestReceived(requestId, action, networkMessageSize);
             }
         }
 
         @Override
-        public void onResponseSent(long requestId, String action) {
+        public void onResponseSent(long requestId, String action, int networkMessageSize) {
             for (TransportMessageListener listener : listeners) {
-                listener.onResponseSent(requestId, action);
+                listener.onResponseSent(requestId, action, networkMessageSize);
             }
         }
 
         @Override
-        public void onResponseSent(long requestId, String action, Exception error) {
+        public void onResponseSent(long requestId, String action, Exception error, int networkMessageSize) {
             for (TransportMessageListener listener : listeners) {
-                listener.onResponseSent(requestId, action, error);
+                listener.onResponseSent(requestId, action, error, networkMessageSize);
             }
         }
 
@@ -883,10 +908,11 @@ public class MockTransportService extends TransportService {
             long requestId,
             String action,
             TransportRequest request,
-            TransportRequestOptions finalOptions
+            TransportRequestOptions finalOptions,
+            int networkMessageSize
         ) {
             for (TransportMessageListener listener : listeners) {
-                listener.onRequestSent(node, requestId, action, request, finalOptions);
+                listener.onRequestSent(node, requestId, action, request, finalOptions, networkMessageSize);
             }
         }
 

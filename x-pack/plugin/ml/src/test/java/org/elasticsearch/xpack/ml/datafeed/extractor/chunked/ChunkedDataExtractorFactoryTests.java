@@ -25,6 +25,7 @@ import java.util.Collections;
 import java.util.Date;
 
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.is;
 import static org.mockito.Mockito.mock;
 
 public class ChunkedDataExtractorFactoryTests extends ESTestCase {
@@ -58,6 +59,16 @@ public class ChunkedDataExtractorFactoryTests extends ESTestCase {
 
         assertThat(dataExtractor.getContext().start(), equalTo(4000L));
         assertThat(dataExtractor.getContext().end(), equalTo(9000L));
+    }
+
+    public void testDslWindowInsideSingleHistogramBucketShouldBeEmpty() {
+        ChunkedDataExtractorFactory factory = createFactory(1000L);
+
+        ChunkedDataExtractor dataExtractor = (ChunkedDataExtractor) factory.newExtractor(2500, 2700);
+
+        assertThat(dataExtractor.getContext().start(), equalTo(3000L));
+        assertThat(dataExtractor.getContext().end(), equalTo(2000L));
+        assertThat(dataExtractor.hasNext(), is(false));
     }
 
     public void testIntervalTimeAligner() {

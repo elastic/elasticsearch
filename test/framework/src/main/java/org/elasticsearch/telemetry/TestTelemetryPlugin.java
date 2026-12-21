@@ -10,6 +10,7 @@
 package org.elasticsearch.telemetry;
 
 import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.common.util.concurrent.ThreadContext;
 import org.elasticsearch.env.Environment;
 import org.elasticsearch.plugins.Plugin;
 import org.elasticsearch.plugins.TelemetryPlugin;
@@ -52,8 +53,16 @@ public class TestTelemetryPlugin extends Plugin implements TelemetryPlugin {
         return meter.getRecorder().getMeasurements(InstrumentType.DOUBLE_UP_DOWN_COUNTER, name);
     }
 
+    public List<Measurement> getDoubleAsyncUpDownCounterMeasurement(String name) {
+        return meter.getRecorder().getMeasurements(InstrumentType.DOUBLE_ASYNC_UP_DOWN_COUNTER, name);
+    }
+
     public List<Measurement> getLongUpDownCounterMeasurement(String name) {
         return meter.getRecorder().getMeasurements(InstrumentType.LONG_UP_DOWN_COUNTER, name);
+    }
+
+    public List<Measurement> getLongAsyncUpDownCounterMeasurement(String name) {
+        return meter.getRecorder().getMeasurements(InstrumentType.LONG_ASYNC_UP_DOWN_COUNTER, name);
     }
 
     public List<Measurement> getDoubleGaugeMeasurement(String name) {
@@ -94,6 +103,7 @@ public class TestTelemetryPlugin extends Plugin implements TelemetryPlugin {
 
     @Override
     public final TelemetryProvider getTelemetryProvider(
+        ThreadContext threadContext,
         Environment environment,
         List<TelemetryLoggingFilterProvider> filterProviders,
         TelemetryLogResourceProvider logResourceProvider

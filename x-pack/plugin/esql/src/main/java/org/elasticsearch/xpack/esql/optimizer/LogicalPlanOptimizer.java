@@ -8,10 +8,13 @@
 package org.elasticsearch.xpack.esql.optimizer;
 
 import org.elasticsearch.xpack.esql.VerificationException;
+import org.elasticsearch.xpack.esql.common.Failure;
 import org.elasticsearch.xpack.esql.common.Failures;
+import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.optimizer.rules.PruneInlineJoinOnEmptyRightSide;
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.AddTopNPreFilterToAggregate;
+import org.elasticsearch.xpack.esql.optimizer.rules.logical.AlignMergeBranches;
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.BooleanFunctionEqualsElimination;
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.BooleanSimplification;
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.CombineBinaryComparisons;
@@ -24,12 +27,14 @@ import org.elasticsearch.xpack.esql.optimizer.rules.logical.DeduplicateAggs;
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.ExtractAggregateCommonFilter;
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.FoldNull;
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.HoistOrderByBeforeInlineJoin;
+import org.elasticsearch.xpack.esql.optimizer.rules.logical.HoistProjects;
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.HoistRemoteEnrichLimit;
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.HoistRemoteEnrichTopN;
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.InsertEmptyBucketsAfterAggregate;
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.LiteralsOnTheRight;
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.MaterializeRelationClassAndName;
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.PartiallyFoldCase;
+import org.elasticsearch.xpack.esql.optimizer.rules.logical.PostponeInjectiveConversionAboveAggregate;
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.PropagateEmptyRelation;
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.PropagateEquals;
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.PropagateEvalFoldables;
@@ -45,6 +50,7 @@ import org.elasticsearch.xpack.esql.optimizer.rules.logical.PruneLiteralsInLimit
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.PruneRedundantAggregateGroupings;
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.PruneRedundantOrderBy;
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.PruneRedundantSortClauses;
+import org.elasticsearch.xpack.esql.optimizer.rules.logical.PruneRedundantTopN;
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.PruneUnusedIndexMode;
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.PushAggregateThroughUnionAll;
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.PushDownAndCombineFilters;
@@ -57,11 +63,12 @@ import org.elasticsearch.xpack.esql.optimizer.rules.logical.PushDownConjunctions
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.PushDownEnrich;
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.PushDownEval;
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.PushDownFilterAndLimitIntoUnionAll;
+import org.elasticsearch.xpack.esql.optimizer.rules.logical.PushDownFilterIntoInlineJoinAggregate;
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.PushDownFiltersIntoFork;
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.PushDownInferencePlan;
-import org.elasticsearch.xpack.esql.optimizer.rules.logical.PushDownJoinPastProject;
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.PushDownLimitAndOrderByIntoMergePlan;
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.PushDownRegexExtract;
+import org.elasticsearch.xpack.esql.optimizer.rules.logical.PushLimitIntoEqlRelation;
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.PushLimitToKnn;
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.RemoveStatsOverride;
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.ReorderLimitProjectAndOrderBy;
@@ -69,6 +76,7 @@ import org.elasticsearch.xpack.esql.optimizer.rules.logical.ReplaceAggregateAggE
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.ReplaceAggregateNestedExpressionWithEval;
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.ReplaceAliasingEvalWithProject;
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.ReplaceChangePointByExpressionWithEval;
+import org.elasticsearch.xpack.esql.optimizer.rules.logical.ReplaceCountFieldWithCountStar;
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.ReplaceDeferredRegex;
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.ReplaceLimitAndSortAsTopN;
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.ReplaceLimitByExpressionWithEval;
@@ -78,9 +86,12 @@ import org.elasticsearch.xpack.esql.optimizer.rules.logical.ReplaceRowAsLocalRel
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.ReplaceSparklineAggregate;
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.ReplaceStatsFilteredOrNullAggWithEval;
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.ReplaceStringCasingWithInsensitiveEquals;
+import org.elasticsearch.xpack.esql.optimizer.rules.logical.ReplaceSubqueryJoinWithHashJoin;
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.ReplaceTrivialTypeConversions;
+import org.elasticsearch.xpack.esql.optimizer.rules.logical.ReplaceTsInfoWithMetricsInfo;
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.RewriteDateFunctionComparisons;
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.RewriteSumOfExpressionPlusConstant;
+import org.elasticsearch.xpack.esql.optimizer.rules.logical.RewriteUngroupedMvCountValues;
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.SelectSlicesFromFilter;
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.SetAsOptimized;
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.SimplifyComparisonsArithmetics;
@@ -88,14 +99,20 @@ import org.elasticsearch.xpack.esql.optimizer.rules.logical.SkipQueryOnEmptyMapp
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.SkipQueryOnLimitZero;
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.SplitInWithFoldableValue;
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.SubstituteApproximationPlan;
+import org.elasticsearch.xpack.esql.optimizer.rules.logical.SubstituteFillNull;
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.SubstituteFilteredExpression;
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.SubstituteSurrogateAggregations;
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.SubstituteSurrogateExpressions;
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.SubstituteSurrogatePlans;
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.SubstituteTransportVersionAwareExpressions;
+import org.elasticsearch.xpack.esql.optimizer.rules.logical.UseSinglePassTimeSeriesAggregate;
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.WarnLostSortOrder;
+import org.elasticsearch.xpack.esql.optimizer.rules.logical.WarnUnfillableFillNull;
+import org.elasticsearch.xpack.esql.optimizer.rules.logical.fetch.PlanFetch;
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.local.PruneLeftJoinOnNullMatchingField;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
+import org.elasticsearch.xpack.esql.plan.logical.join.StubRelation;
+import org.elasticsearch.xpack.esql.plan.logical.join.SubPlanHolder;
 import org.elasticsearch.xpack.esql.rule.ParameterizedRuleExecutor;
 import org.elasticsearch.xpack.esql.rule.RuleExecutor;
 
@@ -128,6 +145,7 @@ public class LogicalPlanOptimizer extends ParameterizedRuleExecutor<LogicalPlan,
     private static final List<RuleExecutor.Batch<LogicalPlan>> RULES = List.of(
         substitutions(),
         operators(),
+        new Batch<>("Push Filters Into Inline Stats", Limiter.ONCE, new PushDownFilterIntoInlineJoinAggregate()),
         // After operators() has pushed the filters down to the relations, and before the relations are wrapped below.
         selectSlices(),
         // After operators() has converged, so the UnionAll pushdowns gated on PushDownUtils.isLeafUnionAll
@@ -142,8 +160,23 @@ public class LogicalPlanOptimizer extends ParameterizedRuleExecutor<LogicalPlan,
             new CombineProjections()
         ),
         new Batch<>("Skip Compute", new SkipQueryOnLimitZero(), new AddTopNPreFilterToAggregate()),
+        new Batch<>("Single Pass Time Series", Limiter.ONCE, new UseSinglePassTimeSeriesAggregate()),
         cleanup(),
         warnings(),
+        // After every other rule, which treat the subquery of a JOIN as a query of its own.
+        new Batch<>("Replace Subquery Joins", Limiter.ONCE, new ReplaceSubqueryJoinWithHashJoin()),
+        // Last, so no other rule meets a Fetch, and the plan already has the cut and the commands the mapper splits it at.
+        new Batch<>("Plan Fetch", Limiter.ONCE, new PlanFetch()),
+        new Batch<>("Set as Optimized", Limiter.ONCE, new SetAsOptimized())
+    );
+
+    private static final Batch<LogicalPlan> POST_SUBSTITUTION_FILTER_PUSHDOWN = new Batch<>(
+        "Post Substitution Filter Pushdown",
+        PushDownAndCombineFilters.postSubstitution()
+    );
+
+    private static final List<Batch<LogicalPlan>> POST_SUBSTITUTION_BATCHES = List.of(
+        POST_SUBSTITUTION_FILTER_PUSHDOWN,
         new Batch<>("Set as Optimized", Limiter.ONCE, new SetAsOptimized())
     );
 
@@ -156,7 +189,13 @@ public class LogicalPlanOptimizer extends ParameterizedRuleExecutor<LogicalPlan,
     public LogicalPlan optimize(LogicalPlan verified) {
         var optimized = execute(verified);
 
-        Failures failures = verifier.verify(optimized, verified.output(), context().configuration().pragmas(), context().flags());
+        Failures failures = verifier.verify(
+            optimized,
+            verified.output(),
+            context().configuration().pragmas(),
+            context().flags(),
+            context().minimumVersion()
+        );
         if (failures.hasFailures()) {
             throw new VerificationException(failures);
         }
@@ -164,15 +203,94 @@ public class LogicalPlanOptimizer extends ParameterizedRuleExecutor<LogicalPlan,
         return optimized;
     }
 
+    /**
+     * Runs {@link #postSubstitutionFilterPushdown()} once on a completed, substitution-affected plan
+     * (with no remaining {@link SubPlanHolder} or {@link StubRelation} nodes), marks the rewritten tree
+     * optimized, and verifies plan consistency plus output arity, ordered attribute IDs, and data types.
+     */
+    public static LogicalPlan optimizePostSubstitution(LogicalPlan plan, LogicalOptimizerContext optimizerContext) {
+        if (plan.anyMatch(p -> p instanceof SubPlanHolder || p instanceof StubRelation)) {
+            throw new IllegalStateException("Expected completed plan without unresolved sub-plan holders or stubs");
+        }
+        var executor = new ParameterizedRuleExecutor<LogicalPlan, LogicalOptimizerContext>(optimizerContext) {
+            @Override
+            protected List<Batch<LogicalPlan>> batches() {
+                return POST_SUBSTITUTION_BATCHES;
+            }
+
+            LogicalPlan run(LogicalPlan input) {
+                return execute(input);
+            }
+        };
+        var optimized = executor.run(plan);
+        verifyPostSubstitution(plan.output(), optimized, optimizerContext);
+        return optimized;
+    }
+
+    private static void verifyPostSubstitution(
+        List<Attribute> expectedOutput,
+        LogicalPlan after,
+        LogicalOptimizerContext optimizerContext
+    ) {
+        Failures failures = LogicalVerifier.INSTANCE.verify(
+            after,
+            expectedOutput,
+            optimizerContext.configuration().pragmas(),
+            optimizerContext.flags(),
+            optimizerContext.minimumVersion()
+        );
+        List<Attribute> actualOutput = after.output();
+        if (expectedOutput.size() != actualOutput.size()) {
+            failures.add(Failure.fail(after, "Output arity changed from [{}] to [{}]", expectedOutput.size(), actualOutput.size()));
+        } else {
+            for (int i = 0; i < expectedOutput.size(); i++) {
+                Attribute e = expectedOutput.get(i);
+                Attribute a = actualOutput.get(i);
+                if (e.id().equals(a.id()) == false || e.dataType() != a.dataType()) {
+                    failures.add(
+                        Failure.fail(
+                            after,
+                            "Output attribute [{}] changed from [{}#{} ({})] to [{}#{} ({})]",
+                            i,
+                            e.name(),
+                            e.id(),
+                            e.dataType(),
+                            a.name(),
+                            a.id(),
+                            a.dataType()
+                        )
+                    );
+                }
+            }
+        }
+        if (failures.hasFailures()) {
+            throw new VerificationException(failures);
+        }
+    }
+
     @Override
     protected List<Batch<LogicalPlan>> batches() {
         return RULES;
+    }
+
+    /**
+     * Post-substitution filter pushdown batch for completed plans whose sub-plan substitutions
+     * introduced filters (e.g. from {@code SemiJoin}/{@code AntiJoin}) or converted an ungrouped
+     * {@code InlineJoin} to an {@code Eval}. Runs to fixed point across substitution-exposed paths
+     * without descending into untouched already-optimized subtrees.
+     */
+    public static Batch<LogicalPlan> postSubstitutionFilterPushdown() {
+        return POST_SUBSTITUTION_FILTER_PUSHDOWN;
     }
 
     protected static Batch<LogicalPlan> substitutions() {
         return new Batch<>(
             "Substitutions",
             Limiter.ONCE,
+            // Must run first: every other optimizer rule expects merge branches to line up with the merge's output.
+            new AlignMergeBranches(),
+            new WarnUnfillableFillNull(),
+            new SubstituteFillNull(),
             new SubstituteSurrogatePlans(),
             // Translate filtered expressions into aggregate with filters - can't use surrogate expressions because it was
             // retrofitted for constant folding - this needs to be fixed.
@@ -187,6 +305,8 @@ public class LogicalPlanOptimizer extends ParameterizedRuleExecutor<LogicalPlan,
             new ReplaceAggregateNestedExpressionWithEval(false, false),
             // then extract nested aggs top-level
             new ReplaceAggregateAggExpressionWithEval(),
+            // rewrite ungrouped MV_COUNT(VALUES(x)) to two-stage STATS BY x | STATS COUNT(x)
+            new RewriteUngroupedMvCountValues(),
             // lastly replace surrogate functions
             new SubstituteSurrogateAggregations(),
             // re-executing the next two rules is a relic of when time series aggregates were translated after surrogate substitution
@@ -231,6 +351,8 @@ public class LogicalPlanOptimizer extends ParameterizedRuleExecutor<LogicalPlan,
             new ConstantFolding(),
             new ReplaceDeferredRegex(),
             new PruneRedundantAggregateGroupings(),
+            new PostponeInjectiveConversionAboveAggregate(),
+            new ReplaceTsInfoWithMetricsInfo(),
             /* Then deduplicate aggregations
                We need this after the constant folding
                because we could have expressions like
@@ -256,6 +378,8 @@ public class LogicalPlanOptimizer extends ParameterizedRuleExecutor<LogicalPlan,
             new ReplaceStringCasingWithInsensitiveEquals(),
             new ReplaceStatsFilteredOrNullAggWithEval(),
             new ExtractAggregateCommonFilter(),
+            // after the filters of the aggregates are extracted into a filter below the aggregation
+            new ReplaceCountFieldWithCountStar(),
             // prune/elimination
             new PruneFilters(),
             new PruneColumns(),
@@ -265,6 +389,7 @@ public class LogicalPlanOptimizer extends ParameterizedRuleExecutor<LogicalPlan,
             new PushDownAndCombineLimits(),
             new PushDownAndCombineLimitBy(),
             new PushLimitToKnn(),
+            new PushLimitIntoEqlRelation(),
             new PushDownAndCombineFilters(),
             new PushDownConjunctionsToKnnPrefilters(),
             new PushDownAndCombineSample(),
@@ -273,7 +398,7 @@ public class LogicalPlanOptimizer extends ParameterizedRuleExecutor<LogicalPlan,
             new PushDownRegexExtract(),
             new PushDownCompoundOutputEval(),
             new PushDownEnrich(),
-            new PushDownJoinPastProject(),
+            new HoistProjects(),
             new PushDownAndCombineOrderBy(),
             new PushDownFilterAndLimitIntoUnionAll(),
             new PushAggregateThroughUnionAll(),
@@ -293,6 +418,7 @@ public class LogicalPlanOptimizer extends ParameterizedRuleExecutor<LogicalPlan,
         return new Batch<>(
             "Clean Up",
             new ReplaceLimitAndSortAsTopN(),
+            new PruneRedundantTopN(),
             new HoistRemoteEnrichTopN(),
             new ReplaceRowAsLocalRelation(),
             new CombineLimitTopN(),

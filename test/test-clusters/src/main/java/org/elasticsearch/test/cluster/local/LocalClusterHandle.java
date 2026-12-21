@@ -14,6 +14,7 @@ import org.elasticsearch.test.cluster.LogType;
 import org.elasticsearch.test.cluster.MutableSettingsProvider;
 import org.elasticsearch.test.cluster.util.Version;
 
+import java.io.IOException;
 import java.io.InputStream;
 import java.nio.file.Path;
 import java.util.List;
@@ -112,7 +113,10 @@ public interface LocalClusterHandle extends ClusterHandle {
     void upgradeToVersion(Version version, Runnable onNodeUpgradeComplete);
 
     /**
-     * Returns an {@link InputStream} for the given node log.
+     * Returns an {@link InputStream} for the given node log: the files log4j rolled it into, oldest first, followed by the
+     * live file. Logs roll when they reach a size limit, and some of them also at local midnight, so reading only the live
+     * file would miss a line written just before a rollover. The content is what a run that never rolled over would have
+     * logged, unless log4j has already deleted the oldest rolled files.
      */
     InputStream getNodeLog(int index, LogType logType);
 
@@ -134,4 +138,11 @@ public interface LocalClusterHandle extends ClusterHandle {
      * storage is currently supported
      */
     void updateStoredSecureSettings();
+
+    /**
+     * Checks whether all nodes in this cluster are alive by inspecting their OS processes.
+     *
+     * @throws IOException if any node's process has died, with a message that includes a tail of the node's server log
+     */
+    void checkHealth() throws IOException;
 }

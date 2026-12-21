@@ -114,7 +114,7 @@ public final class MetadataAttribute extends TypedAttribute {
             out.writeString(name());
             dataType().writeTo(out);
             out.writeOptionalString(null); // qualifier, no longer used
-            out.writeEnum(nullable());
+            nullable().writeTo(out);
             id().writeTo(out);
             out.writeBoolean(synthetic());
             out.writeBoolean(searchable);
@@ -127,7 +127,7 @@ public final class MetadataAttribute extends TypedAttribute {
             String name = stream.readString();
             DataType dataType = DataType.readFrom(stream);
             String qualifier = stream.readOptionalString(); // qualifier, no longer used
-            Nullability nullability = stream.readEnum(Nullability.class);
+            Nullability nullability = Nullability.readFrom(stream);
             NameId id = NameId.readFrom((PlanStreamInput) stream);
             boolean synthetic = stream.readBoolean();
             boolean searchable = stream.readBoolean();
@@ -172,6 +172,11 @@ public final class MetadataAttribute extends TypedAttribute {
     }
 
     @Override
+    public boolean isInternal() {
+        return true;
+    }
+
+    @Override
     protected NodeInfo<? extends Expression> info() {
         return NodeInfo.create(this, MetadataAttribute::new, name(), dataType(), nullable(), id(), synthetic(), searchable);
     }
@@ -190,11 +195,10 @@ public final class MetadataAttribute extends TypedAttribute {
     }
 
     /**
-     * The {@code METADATA} clause name of {@code requested}. {@link #create} returns a
-     * {@link MetadataAttribute} for names in {@link #ATTRIBUTES_MAP} and an
-     * {@link UnresolvedMetadataAttributeExpression} otherwise; the latter's {@link #name()} throws.
-     * The {@code EXTERNAL} shim uses a plain {@link UnresolvedAttribute}, so both unresolved shapes
-     * occur.
+     * The {@code METADATA} clause name of {@code requested}. The parser hands every name over as an
+     * {@link UnresolvedMetadataAttributeExpression}, whose {@link #name()} throws; the analyzer resolves
+     * it into a {@link MetadataAttribute}, and an injected {@code _doc} is one from the start. A
+     * {@code _file.*} name injected as a plain {@link UnresolvedAttribute} is the other unresolved shape.
      */
     public static String metadataName(NamedExpression requested) {
         return requested instanceof UnresolvedMetadataAttributeExpression unr ? unr.pattern() : requested.name();

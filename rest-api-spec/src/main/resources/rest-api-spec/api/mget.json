@@ -35,6 +35,23 @@
               "description": "The name of the index"
             }
           }
+        },
+        {
+          "path": "/{index}/{_slice}/_mget",
+          "methods": [
+            "GET",
+            "POST"
+          ],
+          "parts": {
+            "index": {
+              "type": "string",
+              "description": "The name of the index"
+            },
+            "_slice": {
+              "type": "string",
+              "description": "Default slice identifier for a slice-enabled index (`index.slice.enabled=true`); applied to items that don't provide their own"
+            }
+          }
         }
       ]
     },

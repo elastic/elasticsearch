@@ -8,6 +8,7 @@ package org.elasticsearch.xpack.esql.core.type;
 
 import org.elasticsearch.TransportVersion;
 import org.elasticsearch.action.fieldcaps.IndexFieldCapabilities;
+import org.elasticsearch.common.TriConsumer;
 import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.common.io.stream.Writeable;
@@ -18,15 +19,18 @@ import org.elasticsearch.xpack.esql.io.stream.PlanStreamOutput;
 import java.io.IOException;
 import java.util.Map;
 import java.util.Objects;
+import java.util.function.Predicate;
 
 /**
  * Information about a field in an ES index.
  */
-public class EsField implements Writeable {
+public class EsField implements Writeable, SchemaField<EsField> {
 
     private static final TransportVersion ESQL_SERIALIZE_TIMESERIES_FIELD_TYPE = TransportVersion.fromName(
         "esql_serialize_timeseries_field_type"
     );
+    public static final TransportVersion ESQL_SERIALIZE_PASSTHROUGH_FIELD = TransportVersion.fromName("esql_serialize_passthrough_field");
+    public static final TransportVersion ESQL_SERIALIZE_SINGLE_VALUED_FIELD = TransportVersion.fromName("field_caps_single_valued");
 
     /**
      * Fields in a TSDB can be either dimensions or metrics.  This enum provides a way to store, serialize, and operate on those field
@@ -107,7 +111,7 @@ public class EsField implements Writeable {
         Map.entry("MissingEsField", MissingEsField::new),
         Map.entry("MultiTypeEsField", MultiTypeEsField::new),
         Map.entry("CompactMultiTypeEsField", CompactMultiTypeEsField::new),
-        Map.entry("PotentiallyUnmappedKeywordEsField", PotentiallyUnmappedKeywordEsField::new),
+        Map.entry("PotentiallyUnmappedKeywordEsField", PotentiallyUnmappedKeywordEsField::readField),
         Map.entry("TextEsField", TextEsField::new),
         Map.entry("UnsupportedEsField", UnsupportedEsField::new)
     );
@@ -126,6 +130,8 @@ public class EsField implements Writeable {
     private final String name;
     private final boolean isAlias;
     private final TimeSeriesFieldType timeSeriesFieldType;
+    private final boolean isPassthrough;
+    private final boolean isStaticallySingleValued;
 
     public EsField(
         String name,
@@ -145,12 +151,39 @@ public class EsField implements Writeable {
         boolean isAlias,
         TimeSeriesFieldType timeSeriesFieldType
     ) {
+        this(name, esDataType, properties, aggregatable, isAlias, timeSeriesFieldType, false);
+    }
+
+    public EsField(
+        String name,
+        DataType esDataType,
+        Map<String, EsField> properties,
+        boolean aggregatable,
+        boolean isAlias,
+        TimeSeriesFieldType timeSeriesFieldType,
+        boolean isPassthrough
+    ) {
+        this(name, esDataType, properties, aggregatable, isAlias, timeSeriesFieldType, isPassthrough, false);
+    }
+
+    public EsField(
+        String name,
+        DataType esDataType,
+        Map<String, EsField> properties,
+        boolean aggregatable,
+        boolean isAlias,
+        TimeSeriesFieldType timeSeriesFieldType,
+        boolean isPassthrough,
+        boolean isStaticallySingleValued
+    ) {
         this.name = name;
         this.esDataType = esDataType;
         this.aggregatable = aggregatable;
         this.properties = properties;
         this.isAlias = isAlias;
         this.timeSeriesFieldType = timeSeriesFieldType;
+        this.isPassthrough = isPassthrough;
+        this.isStaticallySingleValued = isStaticallySingleValued;
     }
 
     public EsField(StreamInput in) throws IOException {
@@ -160,6 +193,18 @@ public class EsField implements Writeable {
         this.aggregatable = in.readBoolean();
         this.isAlias = in.readBoolean();
         this.timeSeriesFieldType = readTimeSeriesFieldType(in);
+        this.isPassthrough = in.getTransportVersion().supports(ESQL_SERIALIZE_PASSTHROUGH_FIELD) && in.readBoolean();
+        this.isStaticallySingleValued = readStaticallySingleValued(in);
+    }
+
+    protected static boolean readStaticallySingleValued(StreamInput in) throws IOException {
+        return in.getTransportVersion().supports(ESQL_SERIALIZE_SINGLE_VALUED_FIELD) && in.readBoolean();
+    }
+
+    protected void writeStaticallySingleValued(StreamOutput out) throws IOException {
+        if (out.getTransportVersion().supports(ESQL_SERIALIZE_SINGLE_VALUED_FIELD)) {
+            out.writeBoolean(isStaticallySingleValued);
+        }
     }
 
     public static <A extends EsField> A readFrom(StreamInput in) throws IOException {
@@ -183,6 +228,10 @@ public class EsField implements Writeable {
         out.writeBoolean(aggregatable);
         out.writeBoolean(isAlias);
         writeTimeSeriesFieldType(out);
+        if (out.getTransportVersion().supports(ESQL_SERIALIZE_PASSTHROUGH_FIELD)) {
+            out.writeBoolean(isPassthrough);
+        }
+        writeStaticallySingleValued(out);
     }
 
     protected void writeTimeSeriesFieldType(StreamOutput out) throws IOException {
@@ -217,6 +266,30 @@ public class EsField implements Writeable {
         return name;
     }
 
+    /** As {@link #getName()}, for a reader that takes the field of any source. */
+    @Override
+    public String name() {
+        return name;
+    }
+
+    /** As {@link #getDataType()}, for a reader that takes the field of any source. */
+    @Override
+    public DataType dataType() {
+        return esDataType;
+    }
+
+    /** A document can lack any field of an index. */
+    @Override
+    public boolean nullable() {
+        return true;
+    }
+
+    /** As {@link #getProperties()}, and empty where that is {@code null}. */
+    @Override
+    public Map<String, EsField> children() {
+        return properties == null ? Map.of() : properties;
+    }
+
     /**
      * The field type
      */
@@ -225,7 +298,18 @@ public class EsField implements Writeable {
     }
 
     public EsField withDataType(DataType esDataType) {
-        return esDataType == this.esDataType ? this : new EsField(name, esDataType, properties, aggregatable, isAlias, timeSeriesFieldType);
+        return esDataType == this.esDataType
+            ? this
+            : new EsField(
+                name,
+                esDataType,
+                properties,
+                aggregatable,
+                isAlias,
+                timeSeriesFieldType,
+                isPassthrough,
+                isStaticallySingleValued
+            );
     }
 
     public EsField withWidenedSmallNumeric() {
@@ -249,11 +333,60 @@ public class EsField implements Writeable {
     }
 
     /**
+     * Gives each field of a mapping that is a column, in the mapping's order: an object is no column and its fields are, as are
+     * the other forms of a field indexed in more than one way. A field is named by the keys that lead to it, below
+     * {@code parentName} when there is one, and a small number is widened. What is below a field is only walked into where
+     * {@code descend} says so, and a field that is not walked into is given as it is.
+     *
+     * @param columns takes the name of what holds the field, which is {@code null} at the top, the field's full name, and the field
+     */
+    public static void forEachMappedField(
+        @Nullable String parentName,
+        Map<String, EsField> mapping,
+        Predicate<EsField> descend,
+        TriConsumer<String, String, EsField> columns
+    ) {
+        for (Map.Entry<String, EsField> entry : mapping.entrySet()) {
+            EsField field = entry.getValue();
+            if (field == null) {
+                continue;
+            }
+            String name = parentName == null ? entry.getKey() : parentName + "." + entry.getKey();
+            // The properties and not the children, which for the parent of nested objects are the fields of those objects
+            Map<String, EsField> below = field.getProperties() == null ? Map.of() : field.getProperties();
+            field = field.withWidenedSmallNumeric();
+            boolean walkInto = descend.test(field);
+            // A field that is not walked into is given whole, whatever its type
+            if (walkInto == false || DataType.isPrimitive(field.getDataType())) {
+                columns.apply(parentName, name, field);
+            }
+            if (walkInto) {
+                forEachMappedField(name, below, descend, columns);
+            }
+        }
+    }
+
+    /**
      * Returns a copy with a different sub-field map, preserving the concrete field type. Subtypes with extra state must
      * override this so that state (e.g. a keyword's {@code normalized} flag, which decides exact-match eligibility) is not lost.
      */
     public EsField withProperties(Map<String, EsField> newProperties) {
-        return new EsField(name, esDataType, newProperties, aggregatable, isAlias, timeSeriesFieldType);
+        return new EsField(
+            name,
+            esDataType,
+            newProperties,
+            aggregatable,
+            isAlias,
+            timeSeriesFieldType,
+            isPassthrough,
+            isStaticallySingleValued
+        );
+    }
+
+    /** The parent of an index's nested objects, which has the {@link DataType#NESTED} type. */
+    @Override
+    public boolean isCollection() {
+        return getDataType() == DataType.NESTED;
     }
 
     /**
@@ -261,6 +394,24 @@ public class EsField implements Writeable {
      */
     public boolean isAlias() {
         return isAlias;
+    }
+
+    /**
+     * Whether this field is a passthrough source in every index where it is mapped.
+     */
+    public boolean isPassthrough() {
+        return isPassthrough;
+    }
+
+    /**
+     * Whether the mapping of every index that has this field guarantees at most one value per document
+     * (does not apply to reads from {@code _source}); see {@code MappedFieldType#isStaticallySingleValued}. It comes from the
+     * mapping, not from segment statistics like {@code SearchStats#isSingleValue}, so it holds on every shard.
+     * <p>
+     * {@code false} means "no guarantee", not "multi-valued".
+     */
+    public boolean isStaticallySingleValued() {
+        return isStaticallySingleValued;
     }
 
     /**
@@ -304,6 +455,8 @@ public class EsField implements Writeable {
         EsField field = (EsField) o;
         return aggregatable == field.aggregatable
             && isAlias == field.isAlias
+            && isPassthrough == field.isPassthrough
+            && isStaticallySingleValued == field.isStaticallySingleValued
             && esDataType == field.esDataType
             && Objects.equals(name, field.name)
             && Objects.equals(properties, field.properties)
@@ -312,7 +465,16 @@ public class EsField implements Writeable {
 
     @Override
     public int hashCode() {
-        return Objects.hash(esDataType, aggregatable, properties, name, isAlias, timeSeriesFieldType);
+        return Objects.hash(
+            esDataType,
+            aggregatable,
+            properties,
+            name,
+            isAlias,
+            timeSeriesFieldType,
+            isPassthrough,
+            isStaticallySingleValued
+        );
     }
 
     public static final class Exact {

@@ -1,0 +1,7 @@
+area: ES|QL
+issues:
+ - 167700
+ - 167690
+pr: 168754
+summary: Unmute dense filtered LIMIT ramp tests
+type: enhancement

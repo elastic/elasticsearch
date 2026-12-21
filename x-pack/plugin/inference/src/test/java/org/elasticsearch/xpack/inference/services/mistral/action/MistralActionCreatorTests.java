@@ -7,7 +7,7 @@
 
 package org.elasticsearch.xpack.inference.services.mistral.action;
 
-import org.apache.http.HttpHeaders;
+import org.apache.hc.core5.http.HttpHeaders;
 import org.elasticsearch.ElasticsearchException;
 import org.elasticsearch.action.support.PlainActionFuture;
 import org.elasticsearch.common.breaker.TestCircuitBreaker;
@@ -18,7 +18,6 @@ import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.test.http.MockResponse;
 import org.elasticsearch.test.http.MockWebServer;
 import org.elasticsearch.threadpool.ThreadPool;
-import org.elasticsearch.xcontent.XContentType;
 import org.elasticsearch.xpack.inference.InputTypeTests;
 import org.elasticsearch.xpack.inference.common.TruncatorTests;
 import org.elasticsearch.xpack.inference.external.http.HttpClientManager;
@@ -48,7 +47,6 @@ import static org.elasticsearch.xpack.inference.external.http.Utils.entityAsMap;
 import static org.elasticsearch.xpack.inference.external.http.Utils.getUrl;
 import static org.elasticsearch.xpack.inference.external.http.retry.RetrySettingsTests.buildSettingsWithRetryFields;
 import static org.elasticsearch.xpack.inference.external.http.sender.HttpRequestSenderTests.createSender;
-import static org.elasticsearch.xpack.inference.external.unified.UnifiedChatCompletionRequestEntity.NUMBER_OF_RETURNED_CHOICES_FIELD;
 import static org.elasticsearch.xpack.inference.logging.ThrottlerManagerTests.mockThrottlerManager;
 import static org.elasticsearch.xpack.inference.services.ServiceComponentsTests.createWithEmptySettings;
 import static org.hamcrest.Matchers.equalTo;
@@ -125,7 +123,7 @@ public class MistralActionCreatorTests extends ESTestCase {
             assertThat(result.asMap(), is(buildExpectationFloat(List.of(new float[] { 0.0123F, -0.0123F }))));
             assertThat(webServer.requests(), hasSize(1));
             assertNull(webServer.requests().get(0).getUri().getQuery());
-            assertThat(webServer.requests().get(0).getHeader(HttpHeaders.CONTENT_TYPE), equalTo(XContentType.JSON.mediaType()));
+            assertThat(webServer.requests().get(0).getHeader(HttpHeaders.CONTENT_TYPE), equalTo("application/json; charset=UTF-8"));
             assertThat(webServer.requests().get(0).getHeader(HttpHeaders.AUTHORIZATION), equalTo("Bearer " + TEST_API_KEY));
 
             var requestMap = entityAsMap(webServer.requests().get(0).getBody());
@@ -228,17 +226,13 @@ public class MistralActionCreatorTests extends ESTestCase {
     private void assertChatCompletionRequest() throws IOException {
         assertThat(webServer.requests(), hasSize(1));
         assertNull(webServer.requests().get(0).getUri().getQuery());
-        assertThat(
-            webServer.requests().get(0).getHeader(HttpHeaders.CONTENT_TYPE),
-            equalTo(XContentType.JSON.mediaTypeWithoutParameters())
-        );
+        assertThat(webServer.requests().get(0).getHeader(HttpHeaders.CONTENT_TYPE), equalTo("application/json; charset=UTF-8"));
         assertThat(webServer.requests().get(0).getHeader(HttpHeaders.AUTHORIZATION), equalTo("Bearer " + TEST_API_KEY));
 
         var requestMap = entityAsMap(webServer.requests().get(0).getBody());
-        assertThat(requestMap.size(), is(4));
+        assertThat(requestMap.size(), is(3));
         assertThat(requestMap.get(MESSAGES_FIELD), is(List.of(Map.of("role", "user", "content", TEST_CHAT_COMPLETION_INPUT))));
         assertThat(requestMap.get(MistralConstants.MODEL_FIELD), is(TEST_COMPLETION_MODEL_ID));
-        assertThat(requestMap.get(NUMBER_OF_RETURNED_CHOICES_FIELD), is(1));
         assertThat(requestMap.get(UnifiedChatCompletionRequestEntity.STREAM_FIELD), is(false));
     }
 }

@@ -26,7 +26,9 @@ import java.nio.charset.StandardCharsets;
  *
  * <p>Element data sizes: INT/FLOAT=4 bytes LE, LONG/DOUBLE=8 bytes LE,
  * STRING=i32 length LE + UTF-8 bytes, NULL/TRUE/FALSE=0 bytes,
- * KEY_VALUE/UNION_ARRAY/FIXED_ARRAY=i32 length LE + payload bytes.
+ * KEY_VALUE/UNION_ARRAY/FIXED_ARRAY=i32 length LE + payload bytes,
+ * DOUBLE_TEXT=i32 length LE + f64 LE + UTF-8 bytes of the client's spelling (see
+ * {@link SourceValueType#DOUBLE_TEXT}).
  *
  * <p>Usage: call {@link #next()} to advance to each element, then use the appropriate
  * value accessor. {@code next()} handles all positioning — value accessors are pure reads
@@ -134,19 +136,47 @@ public final class InlineArrayReader implements ArrayReader {
 
     @Override
     public double doubleValue() {
-        return Double.longBitsToDouble(ByteUtils.readLongLE(data, currentStart));
+        // A DOUBLE_TEXT is stored as
+        // i32 len (= 8 + text length) LE | f64 LE | UTF-8 text
+        int start = elemType == SourceValueType.DOUBLE_TEXT ? currentStart + 4 : currentStart;
+        return Double.longBitsToDouble(ByteUtils.readLongLE(data, start));
     }
 
+    /** The string of a STRING element, or the stored spelling of a DOUBLE_TEXT element. */
     @Override
     public String stringValue() {
+        return new String(data, textOffset(), textLength(), StandardCharsets.UTF_8);
+    }
+
+    /**
+     * The string of a STRING element, the stored spelling of a DOUBLE_TEXT element, or the canonical rendering of a DOUBLE
+     * element, which has no spelling.
+     */
+    @Override
+    public Text textValue() {
+        return switch (elemType) {
+            // textValue() is the ArrayReader interface shared with the columnar reader, whose DOUBLE child answers with the
+            // stored spelling or the canonical rendering. A DOUBLE element here has no spelling, so render the double.
+            case SourceValueType.DOUBLE -> new Text(Double.toString(doubleValue()));
+            case SourceValueType.STRING, SourceValueType.DOUBLE_TEXT -> new Text(
+                new XContentString.UTF8Bytes(data, textOffset(), textLength())
+            );
+            default -> throw new IllegalStateException("no text for an element of type " + SourceValueType.name(elemType));
+        };
+    }
+
+    private int textOffset() {
+        return elemType == SourceValueType.DOUBLE_TEXT ? currentStart + 4 + Long.BYTES : currentStart + 4;
+    }
+
+    private int textLength() {
         int len = ByteUtils.readIntLE(data, currentStart);
-        return new String(data, currentStart + 4, len, StandardCharsets.UTF_8);
+        return elemType == SourceValueType.DOUBLE_TEXT ? len - Long.BYTES : len;
     }
 
     @Override
-    public Text textValue() {
-        int len = ByteUtils.readIntLE(data, currentStart);
-        return new Text(new XContentString.UTF8Bytes(data, currentStart + 4, len));
+    public int valueLength() {
+        return ByteUtils.readIntLE(data, currentStart);
     }
 
     /**

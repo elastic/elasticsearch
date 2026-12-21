@@ -32,7 +32,6 @@ import org.elasticsearch.plugins.Plugin;
 import org.elasticsearch.test.ESSingleNodeTestCase;
 import org.elasticsearch.test.InternalSettingsPlugin;
 import org.elasticsearch.xcontent.XContentType;
-import org.elasticsearch.xpack.core.XPackPlugin;
 
 import java.time.Instant;
 import java.util.Collection;
@@ -94,7 +93,7 @@ public class LogsIndexingIT extends ESSingleNodeTestCase {
 
     @Override
     protected Collection<Class<? extends Plugin>> getPlugins() {
-        return List.of(InternalSettingsPlugin.class, XPackPlugin.class, LogsDBPlugin.class, DataStreamsPlugin.class);
+        return List.of(InternalSettingsPlugin.class, LogsDBLocalStateXPackPlugin.class, DataStreamsPlugin.class);
     }
 
     @Override
@@ -132,7 +131,7 @@ public class LogsIndexingIT extends ESSingleNodeTestCase {
                         .indexPatterns(List.of(dataStreamName + "*"))
                         .template(
                             new Template(
-                                indexSettings(4, 0).put("index.sort.field", "message,k8s.pod.uid,@timestamp").build(),
+                                randomBatchIndexing(indexSettings(4, 0).put("index.sort.field", "message,k8s.pod.uid,@timestamp")).build(),
                                 new CompressedXContent(MAPPING_TEMPLATE),
                                 null
                             )
@@ -163,9 +162,10 @@ public class LogsIndexingIT extends ESSingleNodeTestCase {
                         .indexPatterns(List.of(dataStreamName + "*"))
                         .template(
                             new Template(
-                                indexSettings(4, 0).put("index.sort.field", "message,k8s.pod.uid,@timestamp")
-                                    .put("index.logsdb.route_on_sort_fields", true)
-                                    .build(),
+                                randomBatchIndexing(
+                                    indexSettings(4, 0).put("index.sort.field", "message,k8s.pod.uid,@timestamp")
+                                        .put("index.logsdb.route_on_sort_fields", true)
+                                ).build(),
                                 new CompressedXContent(MAPPING_TEMPLATE),
                                 null
                             )
@@ -257,7 +257,9 @@ public class LogsIndexingIT extends ESSingleNodeTestCase {
             .indices()
             .prepareCreate("my-logs")
             .setMapping("@timestamp", "type=date", "host.name", "type=keyword")
-            .setSettings(indexSettings(between(3, 5), 0).put("index.mode", indexMode).put("index.sort.field", "host.name"))
+            .setSettings(
+                randomBatchIndexing(indexSettings(between(3, 5), 0).put("index.mode", indexMode).put("index.sort.field", "host.name"))
+            )
             .get();
 
         long timestamp = DEFAULT_DATE_TIME_FORMATTER.parseMillis("2025-08-08T00:00:00Z");

@@ -193,6 +193,12 @@ public class InternalUsers {
                         ".workflows*",
                         // System data stream for kibana saved objects change history
                         ".kibana_change_history*",
+                        // System data stream for the kibana notification center
+                        ".kibana-notifications*",
+                        // System data stream for Context Engine session event transcripts
+                        ".context-engine-session-events*",
+                        // System data stream for Context Engine session memories
+                        ".context-engine-session-memory*",
                         // System data stream for serverless shard recovery history
                         ".serverless-recovery-history"
                     )

@@ -218,7 +218,8 @@ public class RecoverySourceHandlerTests extends MapperServiceTestCase {
             between(1, 5),
             between(1, 5),
             false,
-            recoveryPlannerService
+            recoveryPlannerService,
+            RecoverySettings.DEFAULT_MAX_PRELOADED_SOURCE_SIZE.getBytes()
         );
         PlainActionFuture<Void> sendFilesFuture = new PlainActionFuture<>();
         handler.sendFiles(store, metas.toArray(new StoreFileMetadata[0]), () -> 0, sendFilesFuture);
@@ -305,7 +306,8 @@ public class RecoverySourceHandlerTests extends MapperServiceTestCase {
             between(1, 10),
             between(1, 10),
             false,
-            recoveryPlannerService
+            recoveryPlannerService,
+            RecoverySettings.DEFAULT_MAX_PRELOADED_SOURCE_SIZE.getBytes()
         );
         PlainActionFuture<RecoverySourceHandler.SendSnapshotResult> future = new PlainActionFuture<>();
         handler.phase2(
@@ -370,7 +372,8 @@ public class RecoverySourceHandlerTests extends MapperServiceTestCase {
             between(1, 10),
             between(1, 10),
             false,
-            recoveryPlannerService
+            recoveryPlannerService,
+            RecoverySettings.DEFAULT_MAX_PRELOADED_SOURCE_SIZE.getBytes()
         );
         PlainActionFuture<RecoverySourceHandler.SendSnapshotResult> future = new PlainActionFuture<>();
         final long startingSeqNo = randomLongBetween(0, ops.size() - 1L);
@@ -447,7 +450,8 @@ public class RecoverySourceHandlerTests extends MapperServiceTestCase {
             between(1, 5),
             between(1, 5),
             false,
-            recoveryPlannerService
+            recoveryPlannerService,
+            RecoverySettings.DEFAULT_MAX_PRELOADED_SOURCE_SIZE.getBytes()
         );
         handler.phase2(
             startingSeqNo,
@@ -605,7 +609,8 @@ public class RecoverySourceHandlerTests extends MapperServiceTestCase {
             between(1, 8),
             between(1, 8),
             false,
-            recoveryPlannerService
+            recoveryPlannerService,
+            RecoverySettings.DEFAULT_MAX_PRELOADED_SOURCE_SIZE.getBytes()
         ) {
             @Override
             protected void failEngine(IOException cause) {
@@ -681,7 +686,8 @@ public class RecoverySourceHandlerTests extends MapperServiceTestCase {
             between(1, 4),
             between(1, 4),
             false,
-            recoveryPlannerService
+            recoveryPlannerService,
+            RecoverySettings.DEFAULT_MAX_PRELOADED_SOURCE_SIZE.getBytes()
         ) {
             @Override
             protected void failEngine(IOException cause) {
@@ -744,7 +750,8 @@ public class RecoverySourceHandlerTests extends MapperServiceTestCase {
             between(1, 8),
             between(1, 5),
             false,
-            recoveryPlannerService
+            recoveryPlannerService,
+            RecoverySettings.DEFAULT_MAX_PRELOADED_SOURCE_SIZE.getBytes()
         ) {
 
             @Override
@@ -863,7 +870,8 @@ public class RecoverySourceHandlerTests extends MapperServiceTestCase {
             between(1, 10),
             between(1, 5),
             false,
-            recoveryPlannerService
+            recoveryPlannerService,
+            RecoverySettings.DEFAULT_MAX_PRELOADED_SOURCE_SIZE.getBytes()
         );
         Store store = newStore(createTempDir(), false);
         List<StoreFileMetadata> files = generateFiles(store, between(1, 10), () -> between(1, chunkSize * 20));
@@ -939,7 +947,8 @@ public class RecoverySourceHandlerTests extends MapperServiceTestCase {
             between(1, 5),
             between(1, 5),
             false,
-            recoveryPlannerService
+            recoveryPlannerService,
+            RecoverySettings.DEFAULT_MAX_PRELOADED_SOURCE_SIZE.getBytes()
         );
         Store store = newStore(createTempDir(), false);
         List<StoreFileMetadata> files = generateFiles(store, between(1, 10), () -> between(1, chunkSize * 20));
@@ -1050,7 +1059,8 @@ public class RecoverySourceHandlerTests extends MapperServiceTestCase {
             between(1, 4),
             between(1, 4),
             false,
-            recoveryPlannerService
+            recoveryPlannerService,
+            RecoverySettings.DEFAULT_MAX_PRELOADED_SOURCE_SIZE.getBytes()
         ) {
             @Override
             void createRetentionLease(long startingSeqNo, ActionListener<RetentionLease> listener) {
@@ -1113,7 +1123,8 @@ public class RecoverySourceHandlerTests extends MapperServiceTestCase {
                 between(1, 4),
                 between(1, 4),
                 true,
-                recoveryPlannerService
+                recoveryPlannerService,
+                RecoverySettings.DEFAULT_MAX_PRELOADED_SOURCE_SIZE.getBytes()
             ) {
                 @Override
                 void createRetentionLease(long startingSeqNo, ActionListener<RetentionLease> listener) {
@@ -1219,7 +1230,8 @@ public class RecoverySourceHandlerTests extends MapperServiceTestCase {
                 between(1, 4),
                 between(1, 4),
                 true,
-                recoveryPlannerService
+                recoveryPlannerService,
+                RecoverySettings.DEFAULT_MAX_PRELOADED_SOURCE_SIZE.getBytes()
             ) {
                 @Override
                 void createRetentionLease(long startingSeqNo, ActionListener<RetentionLease> listener) {
@@ -1287,7 +1299,8 @@ public class RecoverySourceHandlerTests extends MapperServiceTestCase {
                 between(1, 4),
                 maxConcurrentSnapshotFileDownloads,
                 true,
-                null
+                null,
+                RecoverySettings.DEFAULT_MAX_PRELOADED_SOURCE_SIZE.getBytes()
             ) {
                 @Override
                 void createRetentionLease(long startingSeqNo, ActionListener<RetentionLease> listener) {
@@ -1379,7 +1392,8 @@ public class RecoverySourceHandlerTests extends MapperServiceTestCase {
                 between(1, 4),
                 maxConcurrentSnapshotFileDownloads,
                 true,
-                null
+                null,
+                RecoverySettings.DEFAULT_MAX_PRELOADED_SOURCE_SIZE.getBytes()
             ) {
                 @Override
                 void createRetentionLease(long startingSeqNo, ActionListener<RetentionLease> listener) {
@@ -1450,7 +1464,8 @@ public class RecoverySourceHandlerTests extends MapperServiceTestCase {
                 between(1, 4),
                 maxConcurrentSnapshotFileDownloads,
                 true,
-                null
+                null,
+                RecoverySettings.DEFAULT_MAX_PRELOADED_SOURCE_SIZE.getBytes()
             ) {
                 @Override
                 void createRetentionLease(long startingSeqNo, ActionListener<RetentionLease> listener) {
@@ -1605,7 +1620,8 @@ public class RecoverySourceHandlerTests extends MapperServiceTestCase {
                 between(1, 4),
                 maxConcurrentSnapshotFileDownloads,
                 true,
-                null
+                null,
+                RecoverySettings.DEFAULT_MAX_PRELOADED_SOURCE_SIZE.getBytes()
             ) {
                 @Override
                 void createRetentionLease(long startingSeqNo, ActionListener<RetentionLease> listener) {

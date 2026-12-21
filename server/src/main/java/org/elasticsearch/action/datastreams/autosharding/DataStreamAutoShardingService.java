@@ -19,31 +19,33 @@ import org.elasticsearch.cluster.metadata.DataStream;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
 import org.elasticsearch.cluster.metadata.IndexWriteLoad;
 import org.elasticsearch.cluster.metadata.MetadataIndexTemplateService;
+import org.elasticsearch.cluster.metadata.ProjectId;
 import org.elasticsearch.cluster.metadata.ProjectMetadata;
 import org.elasticsearch.cluster.service.ClusterService;
 import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.regex.Regex;
 import org.elasticsearch.common.settings.Setting;
 import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.common.time.DateFormatter;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.index.Index;
 import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.index.shard.IndexingStats;
 
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
-import java.util.Optional;
 import java.util.OptionalDouble;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.LongSupplier;
-import java.util.stream.Collectors;
 import java.util.stream.StreamSupport;
 
 import static java.util.stream.Collectors.toMap;
@@ -55,6 +57,7 @@ import static org.elasticsearch.action.datastreams.autosharding.AutoShardingResu
 public class DataStreamAutoShardingService {
 
     private static final Logger logger = LogManager.getLogger(DataStreamAutoShardingService.class);
+    private static final DateFormatter TIMESTAMP_FORMATTER = DateFormatter.forPattern("strict_date_time");
     public static final String DATA_STREAMS_AUTO_SHARDING_ENABLED = "data_streams.auto_sharding.enabled";
 
     public static final Setting<List<String>> DATA_STREAMS_AUTO_SHARDING_EXCLUDES_SETTING = Setting.listSetting(
@@ -156,6 +159,32 @@ public class DataStreamAutoShardingService {
         Setting.Property.NodeScope
     );
 
+    /**
+     * The minimum number of shards auto-sharding will recommend when decreasing the number of shards of a data stream. Auto-sharding
+     * never recommends a decrease below this value. It does not recommend an increase to reach it either: a data stream that already has
+     * fewer shards than this minimum is left as is until the write load justifies an increase.
+     */
+    public static final Setting<Integer> DATA_STREAMS_AUTO_SHARDING_MIN_NUMBER_OF_SHARDS = Setting.intSetting(
+        "data_streams.auto_sharding.min_number_of_shards",
+        1,
+        1,
+        Setting.Property.Dynamic,
+        Setting.Property.NodeScope
+    );
+
+    /**
+     * The minimum number of shards auto-sharding will recommend when decreasing the number of shards of a {@link IndexMode#TIME_SERIES}
+     * data stream. A positive value takes precedence over {@link #DATA_STREAMS_AUTO_SHARDING_MIN_NUMBER_OF_SHARDS} for time series data
+     * streams.
+     */
+    public static final Setting<Integer> DATA_STREAMS_AUTO_SHARDING_TIME_SERIES_MIN_NUMBER_OF_SHARDS = Setting.intSetting(
+        "data_streams.auto_sharding.time_series.min_number_of_shards",
+        1,
+        1,
+        Setting.Property.Dynamic,
+        Setting.Property.NodeScope
+    );
+
     private final ClusterService clusterService;
     private final boolean isAutoShardingEnabled;
     private final LongSupplier nowSupplier;
@@ -167,6 +196,8 @@ public class DataStreamAutoShardingService {
     private volatile List<String> dataStreamExcludePatterns;
     private volatile WriteLoadMetric increaseShardsMetric;
     private volatile WriteLoadMetric decreaseShardsMetric;
+    private volatile int minNumberOfShards;
+    private volatile int timeSeriesMinNumberOfShards;
 
     public DataStreamAutoShardingService(Settings settings, ClusterService clusterService, LongSupplier nowSupplier) {
         this(settings, clusterService, nowSupplier, createPeriodicLoggingDecisionConsumer(nowSupplier));
@@ -193,6 +224,8 @@ public class DataStreamAutoShardingService {
         this.dataStreamExcludePatterns = DATA_STREAMS_AUTO_SHARDING_EXCLUDES_SETTING.get(settings);
         this.increaseShardsMetric = DATA_STREAMS_AUTO_SHARDING_INCREASE_SHARDS_LOAD_METRIC.get(settings);
         this.decreaseShardsMetric = DATA_STREAMS_AUTO_SHARDING_DECREASE_SHARDS_LOAD_METRIC.get(settings);
+        this.minNumberOfShards = DATA_STREAMS_AUTO_SHARDING_MIN_NUMBER_OF_SHARDS.get(settings);
+        this.timeSeriesMinNumberOfShards = DATA_STREAMS_AUTO_SHARDING_TIME_SERIES_MIN_NUMBER_OF_SHARDS.get(settings);
         this.nowSupplier = nowSupplier;
         this.decisionLogger = decisionLogger;
     }
@@ -210,6 +243,13 @@ public class DataStreamAutoShardingService {
             .addSettingsUpdateConsumer(DATA_STREAMS_AUTO_SHARDING_INCREASE_SHARDS_LOAD_METRIC, this::updateIncreaseShardsMetric);
         clusterService.getClusterSettings()
             .addSettingsUpdateConsumer(DATA_STREAMS_AUTO_SHARDING_DECREASE_SHARDS_LOAD_METRIC, this::updateDecreaseShardsMetric);
+        clusterService.getClusterSettings()
+            .addSettingsUpdateConsumer(DATA_STREAMS_AUTO_SHARDING_MIN_NUMBER_OF_SHARDS, this::updateMinNumberOfShards);
+        clusterService.getClusterSettings()
+            .addSettingsUpdateConsumer(
+                DATA_STREAMS_AUTO_SHARDING_TIME_SERIES_MIN_NUMBER_OF_SHARDS,
+                this::updateTimeSeriesMinNumberOfShards
+            );
     }
 
     // package-private for testing
@@ -234,6 +274,7 @@ public class DataStreamAutoShardingService {
         /**
          * Contains the inputs to a decision.
          *
+         * @param timestampMillis The time, in milliseconds since the epoch, at which the decision was made
          * @param increaseShardsCooldown The time since the last auto-sharding to wait before increasing the shards
          *     (see the {@link #DATA_STREAMS_AUTO_SHARDING_INCREASE_SHARDS_COOLDOWN} cluster setting)
          * @param decreaseShardsCooldown The time since the last auto-sharding to wait before decreasing the shards - or, if there was no
@@ -247,6 +288,7 @@ public class DataStreamAutoShardingService {
          *     (see the {@link #DATA_STREAMS_AUTO_SHARDING_INCREASE_SHARDS_LOAD_METRIC} cluster setting)
          * @param decreaseShardsMetric Which load metric to use for the decrease shards calculation
          *     (see the {@link #DATA_STREAMS_AUTO_SHARDING_DECREASE_SHARDS_LOAD_METRIC} cluster setting)
+         * @param projectId The project the data stream belongs to; data stream names are only unique within a project
          * @param dataStream The name of the data stream
          * @param writeIndex The name of the current write index
          * @param writeIndexAllTimeLoad The all-time load metric for the write index (see {@link IndexingStats.Stats#getWriteLoad()})
@@ -254,20 +296,26 @@ public class DataStreamAutoShardingService {
          *     (see {@link IndexingStats.Stats#getRecentWriteLoad()})
          * @param writeIndexPeakLoad The peak load metric for the write index (see {@link IndexingStats.Stats#getPeakWriteLoad()})
          * @param currentNumberOfWriteIndexShards The number of shards for the current write index
+         * @param minNumberOfShards The minimum number of shards a decrease recommendation may target for this data stream (see the
+         *     {@link #DATA_STREAMS_AUTO_SHARDING_MIN_NUMBER_OF_SHARDS} and
+         *     {@link #DATA_STREAMS_AUTO_SHARDING_TIME_SERIES_MIN_NUMBER_OF_SHARDS} cluster settings)
          */
         record Inputs(
+            long timestampMillis,
             TimeValue increaseShardsCooldown,
             TimeValue decreaseShardsCooldown,
             int minWriteThreads,
             int maxWriteThreads,
             DataStreamAutoShardingService.WriteLoadMetric increaseShardsMetric,
             DataStreamAutoShardingService.WriteLoadMetric decreaseShardsMetric,
+            ProjectId projectId,
             String dataStream,
             String writeIndex,
             double writeIndexAllTimeLoad,
             double writeIndexRecentLoad,
             double writeIndexPeakLoad,
-            int currentNumberOfWriteIndexShards
+            int currentNumberOfWriteIndexShards,
+            int minNumberOfShards
         ) {}
 
         /**
@@ -291,7 +339,8 @@ public class DataStreamAutoShardingService {
          * @param maxLoadWithinCooldown The load considered for the decrease shards calculation (i.e. a load metric determined by
          *     {@link Decision.Inputs#increaseShardsMetric}, either for the write index or an older one within the cooldown period) and a
          *     record of which index that corresponded to
-         * @param optimalShardCountForDecrease The optimal shard count determined based on the load
+         * @param optimalShardCountForDecrease The optimal shard count determined based on the load, raised to the minimum number of
+         *     shards from {@link Decision.Inputs#minNumberOfShards} if the load alone would call for fewer
          * @param decreaseResult If the optimal shard count is less than the current shard count, a recommendation to decrease the number
          *     of shards (possibly after a cooldown period); otherwise, null
          */
@@ -315,7 +364,7 @@ public class DataStreamAutoShardingService {
         @Override
         public String toString() {
             return Strings.format(
-                "For data stream %s: %s based on [inc/dec cooldowns %s/%s, %d-%d threads, "
+                "For data stream %s: %s based on [inc/dec cooldowns %s/%s, %d-%d threads, min shards %d, "
                     + "write index %s has all-time/recent/peak loads %g/%g/%g, current shards %d, "
                     + "increase calculation gives %d shards using %s load %g for write index%s]",
                 inputs.dataStream,
@@ -324,6 +373,7 @@ public class DataStreamAutoShardingService {
                 inputs.decreaseShardsCooldown,
                 inputs.minWriteThreads,
                 inputs.maxWriteThreads,
+                inputs.minNumberOfShards,
                 inputs.writeIndex,
                 inputs.writeIndexAllTimeLoad,
                 inputs.writeIndexRecentLoad,
@@ -344,6 +394,87 @@ public class DataStreamAutoShardingService {
                             : "write index"
                     )
             );
+        }
+
+        /**
+         * A compact single-line representation used by the {@link PeriodicDecisionLogger}. It omits the data stream name, which the
+         * periodic logger prints once per group instead of on every line. The trailing settings (cooldowns and write threads) are the
+         * ones captured when the decision was made.
+         */
+        String toCompactString() {
+            // When the result is an increase, the summary already carries the increase calculation, so we do not repeat it.
+            String increaseDetails = result.type() == AutoShardingType.INCREASE_SHARDS
+                ? ""
+                : Strings.format(
+                    " | increase: %d shards using %s load %g",
+                    increaseCalculation.optimalShardCountForIncrease,
+                    metricName(inputs.increaseShardsMetric),
+                    increaseCalculation.writeIndexLoadForIncrease
+                );
+            return Strings.format(
+                "[%s] %s: %s | load all-time/recent/peak=%g/%g/%g%s | decrease: %s | cooldown inc/dec=%s/%s, threads=%d-%d",
+                TIMESTAMP_FORMATTER.formatMillis(inputs.timestampMillis),
+                inputs.writeIndex,
+                compactResult(),
+                inputs.writeIndexAllTimeLoad,
+                inputs.writeIndexRecentLoad,
+                inputs.writeIndexPeakLoad,
+                increaseDetails,
+                decreaseCalculation == null
+                    ? "skipped"
+                    : Strings.format(
+                        "%d shards using %s load %g (%s, min %d)",
+                        decreaseCalculation.optimalShardCountForDecrease,
+                        metricName(inputs.decreaseShardsMetric),
+                        decreaseCalculation.maxLoadWithinCooldown.load,
+                        decreaseCalculation.maxLoadWithinCooldown.previousIndexWithMaxLoad != null
+                            ? decreaseCalculation.maxLoadWithinCooldown.previousIndexWithMaxLoad
+                            : "write index",
+                        inputs.minNumberOfShards
+                    ),
+                inputs.increaseShardsCooldown,
+                inputs.decreaseShardsCooldown,
+                inputs.minWriteThreads,
+                inputs.maxWriteThreads
+            );
+        }
+
+        private static String metricName(WriteLoadMetric metric) {
+            return metric.name().toLowerCase(Locale.ROOT);
+        }
+
+        /**
+         * Describes the recommendation in plain words, including the load that led to it when it is an increase.
+         */
+        private String compactResult() {
+            return switch (result.type()) {
+                case INCREASE_SHARDS -> Strings.format(
+                    "increase shards from %d to %d using %s load %g",
+                    result.currentNumberOfShards(),
+                    result.targetNumberOfShards(),
+                    metricName(inputs.increaseShardsMetric),
+                    increaseCalculation.writeIndexLoadForIncrease
+                );
+                case DECREASE_SHARDS -> Strings.format(
+                    "decrease shards from %d to %d",
+                    result.currentNumberOfShards(),
+                    result.targetNumberOfShards()
+                );
+                case COOLDOWN_PREVENTED_INCREASE -> Strings.format(
+                    "increase shards from %d to %d prevented by cooldown (remaining %s)",
+                    result.currentNumberOfShards(),
+                    result.targetNumberOfShards(),
+                    result.coolDownRemaining()
+                );
+                case COOLDOWN_PREVENTED_DECREASE -> Strings.format(
+                    "decrease shards from %d to %d prevented by cooldown (remaining %s)",
+                    result.currentNumberOfShards(),
+                    result.targetNumberOfShards(),
+                    result.coolDownRemaining()
+                );
+                case NO_CHANGE_REQUIRED -> Strings.format("no change at %d shards", result.currentNumberOfShards());
+                case NOT_APPLICABLE -> "not applicable";
+            };
         }
     }
 
@@ -373,6 +504,9 @@ public class DataStreamAutoShardingService {
      *
      * <p>The NO_CHANGE_REQUIRED type will potentially report the remaining cooldown always report a cool down period of TimeValue.ZERO (as
      * there'll be no new auto sharding event)
+     *
+     * <p>A decrease recommendation never targets fewer shards than {@link #DATA_STREAMS_AUTO_SHARDING_MIN_NUMBER_OF_SHARDS} (or
+     * {@link #DATA_STREAMS_AUTO_SHARDING_TIME_SERIES_MIN_NUMBER_OF_SHARDS} for time series data streams).
      */
     public AutoShardingResult calculate(ProjectState state, DataStream dataStream, @Nullable IndexStats writeIndexStats) {
 
@@ -390,7 +524,8 @@ public class DataStreamAutoShardingService {
             return NOT_APPLICABLE_RESULT;
         }
 
-        if (isLookupIndexMode(state.metadata(), dataStream)) {
+        IndexMode indexMode = resolveIndexMode(state.metadata(), dataStream);
+        if (indexMode == IndexMode.LOOKUP) {
             logger.debug("Data stream [{}] has indexing mode LOOKUP; auto-sharding is not applicable.", dataStream.getName());
             return NOT_APPLICABLE_RESULT;
         }
@@ -410,18 +545,21 @@ public class DataStreamAutoShardingService {
         IndexMetadata writeIndex = state.metadata().index(dataStream.getWriteIndex());
         assert writeIndex != null : "the data stream write index must exist in the provided cluster metadata";
         Decision.Inputs inputs = new Decision.Inputs(
+            nowSupplier.getAsLong(),
             increaseShardsCooldown,
             decreaseShardsCooldown,
             minWriteThreads,
             maxWriteThreads,
             increaseShardsMetric,
             decreaseShardsMetric,
+            state.projectId(),
             dataStream.getName(),
             writeIndex.getIndex().getName(),
             writeIndexAllTimeLoad,
             writeIndexRecentLoad,
             writeIndexPeakLoad,
-            writeIndex.getNumberOfShards()
+            writeIndex.getNumberOfShards(),
+            resolveMinNumberOfShards(indexMode)
         );
         Decision decision = innerCalculate(state.metadata(), dataStream, inputs);
         decisionLogger.accept(decision);
@@ -429,17 +567,24 @@ public class DataStreamAutoShardingService {
     }
 
     /**
-     * Attempt to resolve the expected values after rollover or, if that's not possible,
-     * just use the current value from the datastream settings
+     * Attempt to resolve the index mode the next backing index will have after rollover (from the matching template merged with the
+     * data stream settings) or, if that's not possible, just use the current value from the data stream.
      */
-    private static boolean isLookupIndexMode(ProjectMetadata project, DataStream dataStream) {
-        return Optional.ofNullable(MetadataIndexTemplateService.findV2Template(project, dataStream.getName(), false))
-            .map(templateName -> project.templatesV2().get(templateName))
-            .map(template -> {
+    @Nullable
+    private static IndexMode resolveIndexMode(ProjectMetadata project, DataStream dataStream) {
+        String templateName = MetadataIndexTemplateService.findV2Template(project, dataStream.getName(), false);
+        if (templateName != null) {
+            ComposableIndexTemplate template = project.templatesV2().get(templateName);
+            if (template != null) {
                 ComposableIndexTemplate templateWithSettings = template.mergeSettings(dataStream.getSettings());
-                return project.retrieveIndexModeFromTemplate(templateWithSettings) == IndexMode.LOOKUP;
-            })
-            .orElse(dataStream.getIndexMode() == IndexMode.LOOKUP);
+                return project.retrieveIndexModeFromTemplate(templateWithSettings);
+            }
+        }
+        return dataStream.getIndexMode();
+    }
+
+    private int resolveMinNumberOfShards(@Nullable IndexMode indexMode) {
+        return indexMode == IndexMode.TIME_SERIES ? timeSeriesMinNumberOfShards : minNumberOfShards;
     }
 
     private static double sumLoadMetrics(IndexStats stats, Function<IndexingStats.Stats, Double> loadMetric) {
@@ -550,10 +695,10 @@ public class DataStreamAutoShardingService {
             inputs,
             nowSupplier
         );
-        int optimalShardCountForDecrease = computeOptimalNumberOfShards(
-            inputs.minWriteThreads(),
-            inputs.maxWriteThreads(),
-            maxLoadWithinCooldownForDecrease.load()
+        // never recommend going below the configured minimum, but do not recommend an increase to reach it either
+        int optimalShardCountForDecrease = Math.max(
+            computeOptimalNumberOfShards(inputs.minWriteThreads(), inputs.maxWriteThreads(), maxLoadWithinCooldownForDecrease.load()),
+            inputs.minNumberOfShards()
         );
         if (optimalShardCountForDecrease < inputs.currentNumberOfWriteIndexShards()) {
             return new Decision.DecreaseCalculation(
@@ -690,6 +835,14 @@ public class DataStreamAutoShardingService {
         this.decreaseShardsMetric = newMetric;
     }
 
+    private void updateMinNumberOfShards(int newMinNumberOfShards) {
+        this.minNumberOfShards = newMinNumberOfShards;
+    }
+
+    private void updateTimeSeriesMinNumberOfShards(int newTimeSeriesMinNumberOfShards) {
+        this.timeSeriesMinNumberOfShards = newTimeSeriesMinNumberOfShards;
+    }
+
     private static Double pickMetric(
         WriteLoadMetric metric,
         Double writeIndexLoad,
@@ -751,7 +904,7 @@ public class DataStreamAutoShardingService {
         static final int BUFFER_SIZE = 10;
         static final long FLUSH_INTERVAL_MILLIS = TimeValue.timeValueMinutes(5).millis();
 
-        private static final Comparator<Decision> HIGHEST_LOAD_COMPARATOR = Comparator.comparing(
+        private static final Comparator<Decision> HIGHEST_LOAD_COMPARATOR = Comparator.comparingDouble(
             d -> d.increaseCalculation().writeIndexLoadForIncrease()
         );
 
@@ -804,18 +957,60 @@ public class DataStreamAutoShardingService {
         private static void logFlushedDecision(FlushedDecisions decisions) {
             if (decisions.highestLoadIncreaseDecisions.isEmpty() == false) {
                 logger.info(
-                    "Data stream auto-sharding decisions in the last {} with highest load with an increase shards recommendation: \n{}",
+                    "Data stream auto-sharding decisions [last {}, top {} by load] with increase shards recommendation:{}",
                     TimeValue.timeValueMillis(FLUSH_INTERVAL_MILLIS),
-                    decisions.highestLoadIncreaseDecisions.stream().map(d -> " - " + d).collect(Collectors.joining("\n"))
+                    BUFFER_SIZE,
+                    formatDecisions(decisions.highestLoadIncreaseDecisions)
                 );
             }
             if (decisions.highestLoadNonIncreaseDecisions.isEmpty() == false) {
                 logger.info(
-                    "Data stream auto-sharding decisions in the last {} with highest load without an increase shards recommendation: \n{}",
+                    "Data stream auto-sharding decisions [last {}, top {} by load] without increase shards recommendation:{}",
                     TimeValue.timeValueMillis(FLUSH_INTERVAL_MILLIS),
-                    decisions.highestLoadNonIncreaseDecisions.stream().map(d -> " - " + d).collect(Collectors.joining("\n"))
+                    BUFFER_SIZE,
+                    formatDecisions(decisions.highestLoadNonIncreaseDecisions)
                 );
             }
+        }
+
+        /**
+         * Identifies a data stream within the cluster, since data stream names are only unique within a project.
+         */
+        record DataStreamKey(ProjectId projectId, String dataStream) {
+            /**
+             * The default project is the only one in a single-project cluster, so mentioning it would only add noise.
+             */
+            String label() {
+                return ProjectId.DEFAULT.equals(projectId) ? dataStream : Strings.format("%s (project %s)", dataStream, projectId);
+            }
+        }
+
+        /**
+         * Groups the decisions by project and data stream. The input is sorted by load, highest first, and the insertion-ordered map
+         * preserves that for the data streams: they are ordered by their highest-load decision. The decisions of each data stream are then
+         * ordered chronologically, so the evolution of a data stream's load can be read top to bottom.
+         */
+        // Visible for testing
+        static Map<DataStreamKey, List<Decision>> groupDecisions(List<Decision> sortedDecisions) {
+            Map<DataStreamKey, List<Decision>> grouped = new LinkedHashMap<>();
+            for (Decision decision : sortedDecisions) {
+                DataStreamKey key = new DataStreamKey(decision.inputs().projectId(), decision.inputs().dataStream());
+                grouped.computeIfAbsent(key, k -> new ArrayList<>()).add(decision);
+            }
+            grouped.values().forEach(decisions -> decisions.sort(Comparator.comparingLong(d -> d.inputs().timestampMillis())));
+            return grouped;
+        }
+
+        // Visible for testing
+        static String formatDecisions(List<Decision> sortedDecisions) {
+            StringBuilder sb = new StringBuilder();
+            groupDecisions(sortedDecisions).forEach((key, decisions) -> {
+                sb.append("\n").append(key.label());
+                for (Decision decision : decisions) {
+                    sb.append("\n  - ").append(decision.toCompactString());
+                }
+            });
+            return sb.toString();
         }
     }
 }

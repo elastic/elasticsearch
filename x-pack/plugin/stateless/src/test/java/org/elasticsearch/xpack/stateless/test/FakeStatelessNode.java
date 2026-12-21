@@ -51,6 +51,7 @@ import org.elasticsearch.common.lucene.Lucene;
 import org.elasticsearch.common.settings.ClusterSettings;
 import org.elasticsearch.common.settings.Setting;
 import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.common.util.BigArrays;
 import org.elasticsearch.common.util.set.Sets;
 import org.elasticsearch.core.CheckedFunction;
@@ -294,7 +295,14 @@ public class FakeStatelessNode implements Closeable {
             transportService.acceptIncomingRequests();
             localCloseables.add(transportService::stop);
 
-            objectStoreService = new ObjectStoreService(nodeSettings, repoService, threadPool, clusterService, projectResolver);
+            objectStoreService = new ObjectStoreService(
+                nodeSettings,
+                repoService,
+                threadPool,
+                clusterService,
+                projectResolver,
+                meterRegistry != null ? meterRegistry : MeterRegistry.NOOP
+            );
             if (projectResolver.supportsMultipleProjects()) {
                 clusterService.addStateApplier(objectStoreService);
             }
@@ -304,14 +312,21 @@ public class FakeStatelessNode implements Closeable {
             var consistencyService = new StatelessClusterConsistencyService(clusterService, electionStrategy, threadPool, nodeSettings);
             commitCleaner = createCommitCleaner(consistencyService, threadPool, objectStoreService);
             localCloseables.add(commitCleaner);
-            WarmingRatioProvider warmingRatioProvider = new DefaultWarmingRatioProviderFactory().create(clusterSettings);
+            WarmingRatioProvider warmingRatioProvider = new DefaultWarmingRatioProviderFactory(() -> clusterSettings).create(shardId);
             warmingService = createSharedBlobCacheWarmingService(
                 sharedCacheService,
                 threadPool,
                 telemetryProvider,
                 clusterSettings,
                 warmingRatioProvider,
-                new SearchRecoveryTimeoutCalculationService(sharedCacheService, threadPool, clusterSettings)
+                new SearchRecoveryTimeoutCalculationService(
+                    sharedCacheService,
+                    threadPool,
+                    clusterSettings,
+                    nodeSettings,
+                    ByteSizeValue.ZERO,
+                    TelemetryProvider.NOOP
+                )
             );
             onlinePrewarmingService = new StatelessOnlinePrewarmingService(
                 nodeSettings,
@@ -367,14 +382,13 @@ public class FakeStatelessNode implements Closeable {
 
     protected List<Setting<?>> additionalClusterSettings() {
         return List.of(
+            StatelessCommitCleaner.DELETED_INDEX_BLOB_DELETION_DELAY_SETTING,
             SharedBlobCacheWarmingService.PREWARMING_RANGE_MINIMIZATION_STEP,
-            SharedBlobCacheWarmingService.SEARCH_OFFLINE_WARMING_PREFETCH_COMMITS_ENABLED_SETTING,
-            SharedBlobCacheWarmingService.SEARCH_OFFLINE_WARMING_ENABLED_SETTING,
+            SharedBlobCacheWarmingService.SEARCH_OFFLINE_WARMING_OPEN_ENGINE_DURING_WARMING_ENABLED_SETTING,
             SharedBlobCacheWarmingService.UPLOAD_PREWARM_MAX_SIZE_SETTING,
             SharedBlobCacheWarmingService.WARM_BYTE_RANGE_THROTTLE_RATIO_SETTING,
             SharedBlobCacheWarmingService.WARM_BYTE_RANGE_PER_FILE_CONCURRENCY_SETTING,
             SharedBlobCacheWarmingService.PREWARM_INDEX_SHARD_FOR_ID_LOOKUPS_SETTING,
-            SharedBlobCacheWarmingService.ID_LOOKUP_PREWARM_RATIO_SETTING,
             SharedBlobCacheWarmingService.SEARCH_RECOVERY_WARMING_TIMEOUT_RELOCATION_WITH_SHUTDOWN_SETTING,
             SharedBlobCacheWarmingService.SEARCH_RECOVERY_WARMING_TIMEOUT_RELOCATION_SETTING,
             SharedBlobCacheWarmingService.SEARCH_RECOVERY_WARMING_TIMEOUT_NON_RELOCATION_SETTING,
@@ -382,10 +396,17 @@ public class FakeStatelessNode implements Closeable {
             SharedBlobCacheWarmingService.SEARCH_RECOVERY_WARMING_GRACE_PERIOD_CAP_SETTING,
             SharedBlobCacheWarmingService.SEARCH_RECOVERY_WARMING_SOURCE_SHUTDOWN_SHARE_FACTOR_SETTING,
             SharedBlobCacheWarmingService.SEARCH_RECOVERY_WARMING_CACHE_RATIO_SETTING,
+            SharedBlobCacheWarmingService.SEARCH_RECOVERY_WARMING_FILTER_SOURCE_SHARDS_BY_TARGET_SETTING,
+            SharedBlobCacheWarmingService.SEARCH_OFFLINE_WARMING_EARLY_REGIONS_FIRST_ENABLED_SETTING,
+            SearchRecoveryTimeoutCalculationService.OFFLINE_WARMING_TIMEOUT_REEVALUATION_ENABLED_SETTING,
+            SearchRecoveryTimeoutCalculationService.OFFLINE_WARMING_TIMEOUT_REEVALUATION_ABORT_THRESHOLD_SETTING,
+            SearchRecoveryTimeoutCalculationService.OFFLINE_WARMING_TOTAL_TIMEOUT_CAP_SETTING,
+            SearchRecoveryTimeoutCalculationService.OFFLINE_WARMING_SHARE_SLOTS_WITH_SHUTTING_DOWN_NODES_SETTING,
+            SearchRecoveryTimeoutCalculationService.OFFLINE_WARMING_OTHER_NODE_SHUTDOWN_GRACE_ELAPSED_TIMEOUT_SETTING,
             DefaultWarmingRatioProviderFactory.SEARCH_RECOVERY_WARMING_RATIO_SETTING,
-            ObjectStoreService.OBJECT_STORE_UPLOAD_HOT_THREADS_LOG_INTERVAL,
             ObjectStoreService.OBJECT_STORE_SLOW_TRANSLOG_UPLOAD_LOG_THRESHOLD_SETTING,
             StatelessSharedBlobCacheService.STATELESS_CACHE_EVICT_OBSOLETE_REGIONS_ENABLED_SETTING,
+            StatelessSharedBlobCacheService.STATELESS_CACHE_EVICT_OBSOLETE_REGIONS_INDEXING_ENABLED_SETTING,
             StatelessSharedBlobCacheService.STATELESS_CACHE_DEMOTE_CLOSED_SHARD_REGIONS_ENABLED_SETTING,
             StatelessSharedBlobCacheService.STATELESS_CACHE_EVICT_DELETED_INDEX_REGIONS_ENABLED_SETTING
         );
@@ -404,7 +425,6 @@ public class FakeStatelessNode implements Closeable {
             threadPool,
             telemetryProvider,
             clusterSettings,
-            warmingRatioProvider,
             searchRecoveryTimeoutCalculationService
         );
     }
@@ -552,32 +572,54 @@ public class FakeStatelessNode implements Closeable {
     }
 
     public List<StatelessCommitRef> generateIndexCommitsWithoutCompoundFiles(int commitsNumber) throws IOException {
-        return generateIndexCommits(commitsNumber, false, true, generation -> {}, false);
+        return generateIndexCommits(commitsNumber, false, DEFAULT_ID_GENERATOR_FOR_DELETES, generation -> {}, false);
     }
 
-    public List<StatelessCommitRef> generateIndexCommits(
-        int commitsNumber,
-        boolean merge,
-        boolean includeDeletions,
-        LongConsumer onCommitClosed
-    ) throws IOException {
-        return generateIndexCommits(commitsNumber, merge, includeDeletions, onCommitClosed, true);
+    /// Generates the same commits as [#generateIndexCommits(int, boolean)], but the writer does not commit when it is closed, like the
+    /// engine's writer (see InternalEngine).
+    ///
+    /// A merge running in the background may finish after the last `commit()`. By default, `close()` then commits its result in a commit
+    /// that is never returned, so the outcome depends on the merge timing: the next call takes that commit as the previous one and does
+    /// not report the merged files as new.
+    public List<StatelessCommitRef> generateIndexCommitsWithoutCommitOnClose(int commitsNumber, boolean merge) throws IOException {
+        final var indexWriterConfig = defaultIndexWriterConfig(true);
+        indexWriterConfig.setCommitOnClose(false);
+        return generateIndexCommits(
+            commitsNumber,
+            merge,
+            DEFAULT_ID_GENERATOR_FOR_DELETES,
+            generation -> {},
+            FakeStatelessNode::defaultDocumentForCommit,
+            indexWriterConfig
+        );
     }
 
-    private List<StatelessCommitRef> generateIndexCommits(
-        int commitsNumber,
-        boolean merge,
-        boolean includeDeletions,
-        LongConsumer onCommitClosed,
-        boolean useCompoundFile
-    ) throws IOException {
+    public List<StatelessCommitRef> generateCommitsWithGenerationalFiles(int count) throws IOException {
         var indexWriterConfig = new IndexWriterConfig(new KeywordAnalyzer());
         indexWriterConfig.setIndexDeletionPolicy(NoDeletionPolicy.INSTANCE);
-        indexWriterConfig.setMergePolicy(new TieredMergePolicy().setSegmentsPerTier(10)); // lucene 10.3 changed default to 8
-        indexWriterConfig.setUseCompoundFile(useCompoundFile);
-        return generateIndexCommits(commitsNumber, merge, includeDeletions, onCommitClosed, (commitNumber) -> {
+        indexWriterConfig.setUseCompoundFile(false);
+
+        var committedDocumentIds = new ArrayList<String>();
+
+        return generateIndexCommits(count, false, commitIndex -> {
+            // We need commited segments to produce generational files.
+            if (commitIndex == 0) {
+                return null;
+            }
+
+            if (committedDocumentIds.isEmpty()) {
+                return null;
+            }
+
+            int idToDelete = ESTestCase.randomIntBetween(0, committedDocumentIds.size() - 1);
+            return committedDocumentIds.remove(idToDelete);
+        }, generation -> {}, commitIndex -> {
+            String id = ESTestCase.randomAlphaOfLength(10);
+            committedDocumentIds.add(id);
+
             LuceneDocument document = new LuceneDocument();
             document.add(new KeywordField("field0", "term", Field.Store.YES));
+            document.add(new StringField(IdFieldMapper.NAME, Uid.encodeId(id), Field.Store.NO));
             return List.of(document);
         }, indexWriterConfig);
     }
@@ -586,6 +628,54 @@ public class FakeStatelessNode implements Closeable {
         int commitsNumber,
         boolean merge,
         boolean includeDeletions,
+        LongConsumer onCommitClosed
+    ) throws IOException {
+        return generateIndexCommits(commitsNumber, merge, includeDeletions ? DEFAULT_ID_GENERATOR_FOR_DELETES : null, onCommitClosed, true);
+    }
+
+    private List<StatelessCommitRef> generateIndexCommits(
+        int commitsNumber,
+        boolean merge,
+        Function<Integer, String> idGeneratorForDeletes,
+        LongConsumer onCommitClosed,
+        boolean useCompoundFile
+    ) throws IOException {
+        return generateIndexCommits(
+            commitsNumber,
+            merge,
+            idGeneratorForDeletes,
+            onCommitClosed,
+            FakeStatelessNode::defaultDocumentForCommit,
+            defaultIndexWriterConfig(useCompoundFile)
+        );
+    }
+
+    private static IndexWriterConfig defaultIndexWriterConfig(boolean useCompoundFile) {
+        final var indexWriterConfig = new IndexWriterConfig(new KeywordAnalyzer());
+        indexWriterConfig.setIndexDeletionPolicy(NoDeletionPolicy.INSTANCE);
+        indexWriterConfig.setMergePolicy(new TieredMergePolicy().setSegmentsPerTier(10)); // lucene 10.3 changed default to 8
+        indexWriterConfig.setUseCompoundFile(useCompoundFile);
+        return indexWriterConfig;
+    }
+
+    private static List<LuceneDocument> defaultDocumentForCommit(int commitNumber) {
+        final var document = new LuceneDocument();
+        document.add(new KeywordField("field0", "term", Field.Store.YES));
+        return List.of(document);
+    }
+
+    // Returns a randomly generated id.
+    // This results in correct tombstone document being created but doesn't actually modify any of the existing documents.
+    private static final Function<Integer, String> DEFAULT_ID_GENERATOR_FOR_DELETES = ignored -> ESTestCase.randomAlphaOfLength(10);
+
+    /// Generates a `commitsNumber` commits using provided `indexWriterConfig`.
+    /// @param idGeneratorForDeletes function that returns an id of the document that should be deleted based on the commit number.
+    ///                              Can return `null` to not apply any deletes and can be `null` itself with the same effect.
+    /// @param newDocForCommitFunction function that generates documents to be added to the commit based on the commit number.
+    public List<StatelessCommitRef> generateIndexCommits(
+        int commitsNumber,
+        boolean merge,
+        Function<Integer, String> idGeneratorForDeletes,
         LongConsumer onCommitClosed,
         Function<Integer, Iterable<LuceneDocument>> newDocForCommitFunction,
         IndexWriterConfig indexWriterConfig
@@ -600,17 +690,19 @@ public class FakeStatelessNode implements Closeable {
                 for (LuceneDocument document : newDocForCommitFunction.apply(i)) {
                     indexWriter.addDocument(document.getFields());
                 }
-                if (includeDeletions && ESTestCase.randomBoolean()) {
-                    String deleteId = ESTestCase.randomAlphaOfLength(10);
-                    final ParsedDocument tombstone = ParsedDocument.deleteTombstone(indexSettings.seqNoIndexOptions(), deleteId);
-                    LuceneDocument delete = tombstone.docs().get(0);
-                    NumericDocValuesField field = Lucene.newSoftDeletesField();
-                    delete.add(field);
-                    indexWriter.softUpdateDocument(
-                        new Term(IdFieldMapper.NAME, Uid.encodeId(deleteId)),
-                        delete.getFields(),
-                        Lucene.newSoftDeletesField()
-                    );
+                if (idGeneratorForDeletes != null && ESTestCase.randomBoolean()) {
+                    String deleteId = idGeneratorForDeletes.apply(i);
+                    if (deleteId != null) {
+                        final ParsedDocument tombstone = ParsedDocument.deleteTombstone(indexSettings.seqNoIndexOptions(), deleteId);
+                        LuceneDocument delete = tombstone.docs().get(0);
+                        NumericDocValuesField field = Lucene.newSoftDeletesField();
+                        delete.add(field);
+                        indexWriter.softUpdateDocument(
+                            new Term(IdFieldMapper.NAME, Uid.encodeId(deleteId)),
+                            delete.getFields(),
+                            Lucene.newSoftDeletesField()
+                        );
+                    }
                 }
                 if (merge) {
                     indexWriter.forceMerge(1, true);
@@ -638,8 +730,16 @@ public class FakeStatelessNode implements Closeable {
         return commits;
     }
 
+    // Chosen once per node, so that every call of nodeSettings() agrees, and so that the tests that do not care how the offline warming
+    // orders its fetches cover both ways of doing it. The tests that do care set the setting explicitly.
+    private final boolean offlineWarmingEarlyRegionsFirst = ESTestCase.randomBoolean();
+
     protected Settings nodeSettings() {
         return Settings.builder()
+            .put(
+                SharedBlobCacheWarmingService.SEARCH_OFFLINE_WARMING_EARLY_REGIONS_FIRST_ENABLED_SETTING.getKey(),
+                offlineWarmingEarlyRegionsFirst
+            )
             .put(Environment.PATH_HOME_SETTING.getKey(), pathHome)
             .put(PATH_REPO_SETTING.getKey(), repoPath)
             .put(BUCKET_SETTING.getKey(), repoPath)
@@ -688,7 +788,7 @@ public class FakeStatelessNode implements Closeable {
         ThreadPool threadPool,
         ObjectStoreService objectStoreService
     ) {
-        return new StatelessCommitCleaner(consistencyService, threadPool, objectStoreService);
+        return new StatelessCommitCleaner(consistencyService, threadPool, objectStoreService, clusterSettings);
     }
 
     protected SnapshotsCommitService createSnapshotsCommitService() {

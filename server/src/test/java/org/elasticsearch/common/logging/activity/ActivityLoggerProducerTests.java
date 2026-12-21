@@ -11,14 +11,20 @@ package org.elasticsearch.common.logging.activity;
 
 import org.elasticsearch.common.logging.ESLogMessage;
 import org.elasticsearch.index.ActionLoggingFields;
+import org.elasticsearch.tasks.CancellableTask;
+import org.elasticsearch.tasks.Task;
+import org.elasticsearch.tasks.TaskCancelHelper;
+import org.elasticsearch.tasks.TaskCancelledException;
 import org.elasticsearch.tasks.TaskId;
 import org.elasticsearch.test.ESTestCase;
+import org.elasticsearch.xcontent.ToXContent;
 import org.junit.Before;
 
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.TimeUnit;
 
+import static org.elasticsearch.common.logging.activity.ActivityLogProducer.EVENT_ACTION_FIELD;
 import static org.elasticsearch.common.logging.activity.ActivityLogProducer.EVENT_DURATION_FIELD;
 import static org.elasticsearch.common.logging.activity.ActivityLogProducer.EVENT_OUTCOME_FIELD;
 import static org.elasticsearch.common.logging.activity.ActivityLogProducer.PARENT_NODE_ID_FIELD;
@@ -33,13 +39,17 @@ import static org.mockito.Mockito.when;
 
 public class ActivityLoggerProducerTests extends ESTestCase {
 
-    ActivityLogProducer<ActivityLoggerContext> producer;
+    ActivityLogProducer<QueryCaptureContext> producer;
 
     @Before
     public void setup() {
         producer = new ActivityLogProducer<>() {
             @Override
-            public Optional<ESLogMessage> produce(ActivityLoggerContext ctx, ActionLoggingFields additionalFields) {
+            public Optional<ESLogMessage> produce(
+                QueryCaptureContext ctx,
+                ActionLoggingFields additionalFields,
+                ToXContent.Params formatParams
+            ) {
                 return Optional.of(produceCommon(ctx, QueryLogging.ES_QUERY_FIELDS_PREFIX, additionalFields));
             }
 
@@ -50,9 +60,10 @@ public class ActivityLoggerProducerTests extends ESTestCase {
         };
     }
 
-    private static ActivityLoggerContext makeSuccessContext() {
-        ActivityLoggerContext context = mock(ActivityLoggerContext.class);
+    private static QueryCaptureContext makeSuccessContext() {
+        QueryCaptureContext context = mock(QueryCaptureContext.class);
         when(context.getType()).thenReturn("testType");
+        when(context.getAction()).thenReturn("testType-query");
         when(context.getOpaqueId()).thenReturn("test_task");
         when(context.getTraceId()).thenReturn("test_trace_id");
         when(context.getTookInNanos()).thenReturn(1_000_000L);
@@ -62,9 +73,10 @@ public class ActivityLoggerProducerTests extends ESTestCase {
         return context;
     }
 
-    private static ActivityLoggerContext makeFailContext() {
-        ActivityLoggerContext context = mock(ActivityLoggerContext.class);
+    private static QueryCaptureContext makeFailContext() {
+        QueryCaptureContext context = mock(QueryCaptureContext.class);
         when(context.getType()).thenReturn("failType");
+        when(context.getAction()).thenReturn("failType-query");
         when(context.getOpaqueId()).thenReturn("test_task2");
         when(context.getTraceId()).thenReturn("test_trace_id2");
         when(context.getTookInNanos()).thenReturn(1_000L);
@@ -83,7 +95,7 @@ public class ActivityLoggerProducerTests extends ESTestCase {
     }
 
     public void testSuccess() {
-        ESLogMessage message = producer.produce(makeSuccessContext(), makeFields()).get();
+        ESLogMessage message = producer.produce(makeSuccessContext(), makeFields(), ToXContent.EMPTY_PARAMS).get();
 
         assertThat(message.get(X_OPAQUE_ID_FIELD), equalTo("test_task"));
         assertThat(message.get(TRACE_ID_FIELD), equalTo("test_trace_id"));
@@ -92,6 +104,7 @@ public class ActivityLoggerProducerTests extends ESTestCase {
         assertThat(message.get(ES_QUERY_FIELDS_PREFIX + "took"), equalTo("1000000"));
         assertThat(message.get(ES_QUERY_FIELDS_PREFIX + "took_millis"), equalTo(String.valueOf(TimeUnit.NANOSECONDS.toMillis(1_000_000L))));
         assertThat(message.get(ES_QUERY_FIELDS_PREFIX + "type"), equalTo("testType"));
+        assertThat(message.get(EVENT_ACTION_FIELD), equalTo("testType-query"));
         assertThat(message.get("foo"), equalTo("bar"));
         assertNull(message.get("error.type"));
         assertNull(message.get("error.message"));
@@ -101,7 +114,7 @@ public class ActivityLoggerProducerTests extends ESTestCase {
     }
 
     public void testProduceCommonFailure() {
-        ESLogMessage message = producer.produce(makeFailContext(), makeFields()).get();
+        ESLogMessage message = producer.produce(makeFailContext(), makeFields(), ToXContent.EMPTY_PARAMS).get();
 
         assertThat(message.get(X_OPAQUE_ID_FIELD), equalTo("test_task2"));
         assertThat(message.get(TRACE_ID_FIELD), equalTo("test_trace_id2"));
@@ -110,11 +123,49 @@ public class ActivityLoggerProducerTests extends ESTestCase {
         assertThat(message.get(ES_QUERY_FIELDS_PREFIX + "took"), equalTo("1000"));
         assertThat(message.get(ES_QUERY_FIELDS_PREFIX + "took_millis"), equalTo(String.valueOf(TimeUnit.NANOSECONDS.toMillis(1_000L))));
         assertThat(message.get(ES_QUERY_FIELDS_PREFIX + "type"), equalTo("failType"));
+        assertThat(message.get(EVENT_ACTION_FIELD), equalTo("failType-query"));
         assertThat(message.get("error.type"), equalTo("SomeError"));
         assertThat(message.get("error.message"), equalTo("Something went wrong"));
         assertThat(message.get("foo"), equalTo("bar"));
         assertThat(message.get(TASK_ID_FIELD), equalTo("45678"));
         assertNull(message.get(PARENT_TASK_ID_FIELD));
         assertNull(message.get(PARENT_NODE_ID_FIELD));
+        assertNull(message.get(ES_QUERY_FIELDS_PREFIX + "cancelled"));
+    }
+
+    public void testProduceCommonCancelled() {
+        QueryCaptureContext context = makeFailContext();
+        when(context.isCancelled()).thenReturn(true);
+        ESLogMessage message = producer.produce(context, makeFields(), ToXContent.EMPTY_PARAMS).get();
+
+        assertThat(message.get(EVENT_OUTCOME_FIELD), equalTo("failure"));
+        assertThat(message.get(ES_QUERY_FIELDS_PREFIX + "cancelled"), equalTo("true"));
+    }
+
+    public void testIsCancelled() {
+        CancellableTask task = new CancellableTask(1, "test", "test-action", "", TaskId.EMPTY_TASK_ID, Map.of());
+        assertFalse(captureContext(task, new IllegalStateException("failed")).isCancelled());
+        TaskCancelHelper.cancel(task, "client closed the connection");
+        assertTrue(captureContext(task, new TaskCancelledException("cancelled")).isCancelled());
+        assertTrue(captureContext(task, null).isCancelled());
+    }
+
+    private static QueryCaptureContext captureContext(Task task, Exception error) {
+        return new QueryCaptureContext(task, "test", 1_000L, error) {
+            @Override
+            public String getQuery(ToXContent.Params params) {
+                return "";
+            }
+
+            @Override
+            public int getResultCount() {
+                return 0;
+            }
+
+            @Override
+            public String[] getIndices() {
+                return new String[0];
+            }
+        };
     }
 }

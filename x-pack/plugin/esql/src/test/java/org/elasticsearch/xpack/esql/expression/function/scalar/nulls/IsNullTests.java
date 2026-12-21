@@ -36,7 +36,9 @@ public class IsNullTests extends AbstractScalarFunctionTestCase {
         List<TestCaseSupplier> suppliers = new ArrayList<>();
         Collection<DataType> types = DataType.types();
         for (DataType type : types) {
-            if ((false == type.isCounter() && false == DataType.isRepresentable(type)) || type == DataType.TSID_DATA_TYPE) {
+            if ((false == type.isCounter() && false == DataType.isRepresentableInExpression(type))
+                || type == DataType.TSID_DATA_TYPE
+                || type == DataType.NESTED) {
                 continue;
             }
             if (type.supportedVersion().supportedLocally() == false) {

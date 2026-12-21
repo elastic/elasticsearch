@@ -24,14 +24,17 @@ import org.elasticsearch.action.support.tasks.TransportTasksAction;
 import org.elasticsearch.client.internal.Client;
 import org.elasticsearch.client.internal.OriginSettingClient;
 import org.elasticsearch.cluster.service.ClusterService;
+import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.util.concurrent.ConcurrentCollections;
 import org.elasticsearch.common.util.concurrent.EsExecutors;
 import org.elasticsearch.common.xcontent.LoggingDeprecationHandler;
 import org.elasticsearch.common.xcontent.XContentHelper;
 import org.elasticsearch.core.AbstractRefCounted;
 import org.elasticsearch.core.RefCounted;
+import org.elasticsearch.core.Releasable;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.index.reindex.ReindexAction;
+import org.elasticsearch.indices.breaker.CircuitBreakerService;
 import org.elasticsearch.injection.guice.Inject;
 import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
@@ -81,6 +84,7 @@ public class TransportListTasksAction extends TransportTasksAction<Task, ListTas
 
     private final Client client;
     private final NamedXContentRegistry xContentRegistry;
+    private final CircuitBreaker inFlightRequestsBreaker;
 
     @Inject
     public TransportListTasksAction(
@@ -88,7 +92,8 @@ public class TransportListTasksAction extends TransportTasksAction<Task, ListTas
         TransportService transportService,
         ActionFilters actionFilters,
         Client client,
-        NamedXContentRegistry xContentRegistry
+        NamedXContentRegistry xContentRegistry,
+        CircuitBreakerService circuitBreakerService
     ) {
         super(
             TYPE.name(),
@@ -101,6 +106,12 @@ public class TransportListTasksAction extends TransportTasksAction<Task, ListTas
         );
         this.client = new OriginSettingClient(Objects.requireNonNull(client, "client"), TASKS_ORIGIN);
         this.xContentRegistry = Objects.requireNonNull(xContentRegistry, "xContentRegistry");
+        this.inFlightRequestsBreaker = circuitBreakerService.getBreaker(CircuitBreaker.IN_FLIGHT_REQUESTS);
+    }
+
+    @Override
+    protected CircuitBreaker nodeReplyBreaker() {
+        return inFlightRequestsBreaker;
     }
 
     @Override
@@ -121,9 +132,13 @@ public class TransportListTasksAction extends TransportTasksAction<Task, ListTas
     @Override
     protected void doExecute(final Task task, final ListTasksRequest request, final ActionListener<ListTasksResponse> listener) {
         assert task instanceof CancellableTask;
+        // both passes are charged to the same charge, which is kept until the response is released, because the merged response may keep
+        // data of either of them
+        final NodeReplyCharge charge = newNodeReplyCharge(task, inFlightRequestsBreaker);
+        final ActionListener<ListTasksResponse> releasingListener = releaseChargesAfter(listener, charge);
         // Double-list is only needed for relocatable tasks (problem description further down in function comment).
         if (RELOCATABLE_ACTIONS.stream().noneMatch(request::canMatchAction)) {
-            super.doExecute(task, request, listener);
+            executeCharged(task, request, charge, releasingListener);
             return;
         }
         // relocatable tasks might've relocated during listing, and depending on list fan-out response timing in realtime, might be missed.
@@ -131,20 +146,37 @@ public class TransportListTasksAction extends TransportTasksAction<Task, ListTas
         // therefore, we double-list and de-dupe, which will ensure we see a task *at least* once.
         // elsewhere, we also prevent quick back-to-back relocations during shutdown, to make hitting the race twice vanishingly unlikely.
         if (request.getWaitForCompletion()) {
-            executeDoubleListWithWaitForCompletion(task, request, listener);
+            executeDoubleListWithWaitForCompletion(task, request, charge, releasingListener);
         } else {
-            executeDoubleListWithoutWaitForCompletion(task, request, listener);
+            executeDoubleListWithoutWaitForCompletion(task, request, charge, releasingListener);
         }
+    }
+
+    private static ActionListener<ListTasksResponse> releaseChargesAfter(
+        ActionListener<ListTasksResponse> listener,
+        NodeReplyCharge charge
+    ) {
+        return ActionListener.releaseAfter(listener.delegateFailure((l, response) -> {
+            try (Releasable retention = charge.retain()) {
+                if (retention == null) {
+                    l.onFailure(new TaskCancelledException("task cancelled before the response was handed over"));
+                    return;
+                }
+                response.setNodeRepliesRetainer(charge::retain);
+                l.onResponse(response);
+            }
+        }), charge);
     }
 
     /// `WFC=false` path: two quick lists, the second response takes precedence in de-duplication.
     private void executeDoubleListWithoutWaitForCompletion(
         final Task task,
         final ListTasksRequest request,
+        final NodeReplyCharge charge,
         final ActionListener<ListTasksResponse> listener
     ) {
-        super.doExecute(task, request, listener.delegateFailureAndWrap((l1, firstResponse) -> {
-            super.doExecute(task, request, l1.delegateFailureAndWrap((l2, secondResponse) -> {
+        executeCharged(task, request, charge, listener.delegateFailureAndWrap((l1, firstResponse) -> {
+            executeCharged(task, request, charge, l1.delegateFailureAndWrap((l2, secondResponse) -> {
                 l2.onResponse(deduplicateAndMerge(firstResponse, secondResponse));
             }));
         }));
@@ -155,11 +187,12 @@ public class TransportListTasksAction extends TransportTasksAction<Task, ListTas
     private void executeDoubleListWithWaitForCompletion(
         final Task task,
         final ListTasksRequest request,
+        final NodeReplyCharge charge,
         final ActionListener<ListTasksResponse> listener
     ) {
         final ListTasksRequest firstPassRequest = copyWithoutWaitForCompletion(request);
-        super.doExecute(task, firstPassRequest, listener.delegateFailureAndWrap((l1, firstPass) -> {
-            super.doExecute(task, request, l1.delegateFailureAndWrap((l2, secondPass) -> {
+        executeCharged(task, firstPassRequest, charge, listener.delegateFailureAndWrap((l1, firstPass) -> {
+            executeCharged(task, request, charge, l1.delegateFailureAndWrap((l2, secondPass) -> {
                 reconcileMissedRelocations(task, firstPass, secondPass, l2);
             }));
         }));

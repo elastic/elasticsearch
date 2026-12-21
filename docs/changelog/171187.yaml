@@ -1,0 +1,5 @@
+area: ES|QL
+issues: []
+pr: 171187
+summary: Skip dominated local `NumericTopN` rows on emit
+type: enhancement

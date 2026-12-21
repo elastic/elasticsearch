@@ -17,6 +17,8 @@ import org.elasticsearch.xpack.esql.core.tree.NodeStringMapper;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.EsField;
+import org.elasticsearch.xpack.esql.core.type.InvalidMappedTsField;
+import org.elasticsearch.xpack.esql.core.type.NestedScopeField;
 import org.elasticsearch.xpack.esql.core.type.PotentiallyUnmappedKeywordEsField;
 import org.elasticsearch.xpack.esql.core.type.TypeConflictedField;
 import org.elasticsearch.xpack.esql.core.type.UnionTypeEsField;
@@ -29,6 +31,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.function.Consumer;
 
 /**
  * Treat this as final - avoid creating new subclasses. This is used extensively throughout the codebase, making new subclasses risky.
@@ -79,6 +82,17 @@ public sealed class FieldAttribute extends TypedAttribute permits TimeSeriesMeta
     public static final TransportVersion ESQL_FIELD_ATTRIBUTE_DROP_TYPE = TransportVersion.fromName("esql_field_attribute_drop_type");
     public static final TransportVersion ESQL_TIMESERIES_METADATA_ATTRIBUTE = TransportVersion.fromName(
         "esql_timeseries_metadata_attribute"
+    );
+
+    /**
+     * The name of an attribute under a parent is almost always {@code parentName + "." + leafName}. From this version on the
+     * name of such an attribute is sent as just the leaf name, which is usually shared with many other attributes and with the
+     * {@link EsField}, so it is cached. Sending the whole name repeated the parent's path for every attribute, which was close
+     * to half of the serialized size of plans over deeply nested mappings.
+     */
+    // Only public for testing
+    public static final TransportVersion ESQL_FIELD_ATTRIBUTE_NAME_WITHOUT_PARENT = TransportVersion.fromName(
+        "esql_field_attribute_name_without_parent"
     );
 
     private final String parentName;
@@ -135,7 +149,7 @@ public sealed class FieldAttribute extends TypedAttribute permits TimeSeriesMeta
         Source source = Source.readFrom((PlanStreamInput) in);
         String parentName = ((PlanStreamInput) in).readOptionalCachedString();
         String qualifier = readQualifier((PlanStreamInput) in, in.getTransportVersion());
-        String name = ((PlanStreamInput) in).readCachedString();
+        String name = readName((PlanStreamInput) in, parentName);
         if (in.getTransportVersion().supports(ESQL_FIELD_ATTRIBUTE_DROP_TYPE) == false) {
             DataType.readFrom(in);
         }
@@ -143,7 +157,7 @@ public sealed class FieldAttribute extends TypedAttribute permits TimeSeriesMeta
         if (in.getTransportVersion().supports(ESQL_FIELD_ATTRIBUTE_DROP_TYPE) == false) {
             in.readOptionalString();
         }
-        Nullability nullability = in.readEnum(Nullability.class);
+        Nullability nullability = Nullability.readFrom(in);
         NameId nameId = NameId.readFrom((PlanStreamInput) in);
         boolean synthetic = in.readBoolean();
 
@@ -182,7 +196,7 @@ public sealed class FieldAttribute extends TypedAttribute permits TimeSeriesMeta
             Source.EMPTY.writeTo(out);
             ((PlanStreamOutput) out).writeOptionalCachedString(parentName);
             checkAndSerializeQualifier((PlanStreamOutput) out, out.getTransportVersion());
-            ((PlanStreamOutput) out).writeCachedString(name());
+            writeName((PlanStreamOutput) out);
             if (out.getTransportVersion().supports(ESQL_FIELD_ATTRIBUTE_DROP_TYPE) == false) {
                 dataType().writeTo(out);
             }
@@ -195,7 +209,7 @@ public sealed class FieldAttribute extends TypedAttribute permits TimeSeriesMeta
                 // We used to write the qualifier here, even though it was always null.
                 out.writeOptionalString(null);
             }
-            out.writeEnum(nullable());
+            nullable().writeTo(out);
             id().writeTo(out);
             out.writeBoolean(synthetic());
             // Keep writing `_timeseries` as `FieldAttribute` and append the extra metadata only
@@ -216,6 +230,46 @@ public sealed class FieldAttribute extends TypedAttribute permits TimeSeriesMeta
         return ((PlanStreamInput) in).readAttributeWithCache(FieldAttribute::innerReadFrom);
     }
 
+    /**
+     * Writes the name of this attribute. If it is {@code parentName + "." + leafName} then only the leaf name is sent, see
+     * {@link #ESQL_FIELD_ATTRIBUTE_NAME_WITHOUT_PARENT}. Attributes without a parent are written exactly as before.
+     * <p>
+     *     A field that has subfields, like a {@code text} field with a {@code keyword} subfield, still sends its whole name.
+     *     That name is the parent name of the attributes for its subfields, so sending it through the string cache means it
+     *     is written once and both sides keep a single copy of it.
+     * </p>
+     */
+    private void writeName(PlanStreamOutput out) throws IOException {
+        String name = name();
+        if (parentName == null || out.getTransportVersion().supports(ESQL_FIELD_ATTRIBUTE_NAME_WITHOUT_PARENT) == false) {
+            out.writeCachedString(name);
+            return;
+        }
+        int leafStart = parentName.length() + 1;
+        boolean underParent = field.getProperties().isEmpty()
+            && name.length() > leafStart
+            && name.charAt(leafStart - 1) == '.'
+            && name.startsWith(parentName);
+        out.writeBoolean(underParent);
+        if (underParent == false) {
+            out.writeCachedString(name);
+            return;
+        }
+        // The leaf name is usually the name of the field, so prefer that instance to building a new string for every attribute.
+        String fieldName = field.getName();
+        boolean leafIsFieldName = name.length() == leafStart + fieldName.length() && name.endsWith(fieldName);
+        out.writeCachedString(leafIsFieldName ? fieldName : name.substring(leafStart));
+    }
+
+    private static String readName(PlanStreamInput in, @Nullable String parentName) throws IOException {
+        if (parentName == null || in.getTransportVersion().supports(ESQL_FIELD_ATTRIBUTE_NAME_WITHOUT_PARENT) == false) {
+            return in.readCachedString();
+        }
+        boolean underParent = in.readBoolean();
+        String name = in.readCachedString();
+        return underParent ? parentName + "." + name : name;
+    }
+
     @Override
     public String getWriteableName() {
         return ENTRY.name;
@@ -231,22 +285,59 @@ public sealed class FieldAttribute extends TypedAttribute permits TimeSeriesMeta
     }
 
     /**
+     * Gives the attribute of each field of a mapping that is a column, as {@link EsField#forEachMappedField} walks it. A field
+     * of the private nested schema is synthetic, which keeps it out of name resolution and out of the query output.
+     */
+    public static void forEachMappedField(
+        Source source,
+        @Nullable String parentName,
+        Map<String, EsField> mapping,
+        Consumer<FieldAttribute> columns
+    ) {
+        EsField.forEachMappedField(
+            parentName,
+            mapping,
+            field -> true,
+            (parent, name, field) -> columns.accept(ofMappedField(source, parent, name, field, field instanceof NestedScopeField))
+        );
+    }
+
+    /**
+     * The attribute of a field as an index maps it. A field of an unsupported type, and a time series field whose role differs
+     * across indices, are unsupported attributes that say why, so that a query that uses one fails with that message.
+     */
+    public static FieldAttribute ofMappedField(Source source, @Nullable String parentName, String name, EsField field, boolean synthetic) {
+        if (field instanceof UnsupportedEsField uef) {
+            return UnsupportedAttribute.ofUnsupportedType(source, name, uef);
+        }
+        if (field instanceof InvalidMappedTsField imtf) {
+            // Convert the TS role conflict directly to an UnsupportedAttribute with a meaningful message.
+            // The original types don't matter. We pass a custom error message, anyway, which will fail the query in the verifier.
+            var carrier = new UnsupportedEsField(imtf.getName(), List.of(), null, imtf.getProperties());
+            return new UnsupportedAttribute(source, name, carrier, imtf.errorMessage());
+        }
+        return new FieldAttribute(source, parentName, null, name, field, synthetic);
+    }
+
+    /**
      * The full name of the field in the index, including all parent fields. E.g. {@code parent.subfield.this_field}.
      */
     public FieldName fieldName() {
-        if (lazyFieldName == null) {
+        FieldName fieldName = lazyFieldName;
+        if (fieldName == null) {
             // Before 8.15, the field name was the same as the attribute's name.
             // On later versions, the attribute can be renamed when creating synthetic attributes.
             // Because until 8.15, we couldn't set `synthetic` to true due to a bug, in that version such FieldAttributes are marked by
             // their
             // name starting with `$$`.
             if ((synthetic() || name().startsWith(SYNTHETIC_ATTRIBUTE_NAME_PREFIX)) == false) {
-                lazyFieldName = new FieldName(name());
+                fieldName = new FieldName(name());
             } else {
-                lazyFieldName = new FieldName(Strings.hasText(parentName) ? parentName + "." + field.getName() : field.getName());
+                fieldName = new FieldName(Strings.hasText(parentName) ? parentName + "." + field.getName() : field.getName());
             }
+            lazyFieldName = fieldName;
         }
-        return lazyFieldName;
+        return fieldName;
     }
 
     public boolean hasTypeConflicts() {
@@ -350,6 +441,12 @@ public sealed class FieldAttribute extends TypedAttribute permits TimeSeriesMeta
     @Override
     public boolean isMetric() {
         return field.getTimeSeriesFieldType() == EsField.TimeSeriesFieldType.METRIC;
+    }
+
+    /** The mapped parent of nested objects, also where a node does not know the nested type yet, see {@link EsField#isCollection}. */
+    @Override
+    public boolean isCollection() {
+        return field.isCollection();
     }
 
     public EsField field() {

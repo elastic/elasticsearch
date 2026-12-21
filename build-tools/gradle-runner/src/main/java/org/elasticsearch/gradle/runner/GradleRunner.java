@@ -9,6 +9,7 @@
 
 package org.elasticsearch.gradle.runner;
 
+import org.gradle.tooling.BuildException;
 import org.gradle.tooling.BuildLauncher;
 import org.gradle.tooling.CancellationTokenSource;
 import org.gradle.tooling.GradleConnectionException;
@@ -109,7 +110,21 @@ public class GradleRunner {
                 .addProgressListener(problemsTracker, OperationType.PROBLEMS);
 
             launcher.run();
+        } catch (BuildException e) {
+            // The build itself failed; Gradle already reported the failure on the build output.
+            exitCode = EXIT_BUILD_FAILURE;
         } catch (GradleConnectionException e) {
+            // The build could not be run at all, e.g. because of an argument the Tooling API does not
+            // support (such as --no-daemon) or because the daemon died. Gradle prints nothing in this case,
+            // so we print the root cause.
+            System.err.println("Gradle runner failed: " + e.getMessage());
+            Throwable rootCause = e;
+            while (rootCause.getCause() != null) {
+                rootCause = rootCause.getCause();
+            }
+            if (rootCause != e) {
+                System.err.println("Caused by: " + rootCause);
+            }
             exitCode = EXIT_BUILD_FAILURE;
         } catch (Exception e) {
             System.err.println("Gradle runner failed: " + e.getMessage());

@@ -24,6 +24,7 @@ import org.elasticsearch.compute.operator.DriverContext;
 import org.elasticsearch.compute.operator.FailureCollector;
 import org.elasticsearch.compute.operator.IsBlockedResult;
 import org.elasticsearch.compute.operator.Operator;
+import org.elasticsearch.compute.operator.ProfileSchema;
 import org.elasticsearch.compute.operator.exchange.BidirectionalBatchExchangeBase;
 import org.elasticsearch.compute.operator.exchange.BidirectionalBatchExchangeClient;
 import org.elasticsearch.compute.operator.exchange.ExchangeService;
@@ -50,6 +51,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -83,7 +85,9 @@ public class StreamingLookupFromIndexOperator implements Operator {
     // State
     private final AtomicLong batchIdGenerator = new AtomicLong(0);
     private final Map<Long, PendingJoin> activeBatches = new HashMap<>();
-    private BidirectionalBatchExchangeClient client;
+    // volatile: the exchange handlers read it on transport threads
+    private volatile BidirectionalBatchExchangeClient client;
+    private final AtomicBoolean serverCpuNanosAdded = new AtomicBoolean();
     private final AtomicReference<Exception> failure = new AtomicReference<>();
 
     private volatile boolean finished = false;
@@ -285,13 +289,35 @@ public class StreamingLookupFromIndexOperator implements Operator {
 
     private void handleBatchExchangeSuccess() {
         logger.debug("Batch exchange completed successfully");
+        addServerCpuNanos();
         driverContext.removeAsyncAction();
+    }
+
+    /**
+     * Bills the thread CPU time of the lookup drivers to this driver. Runs once, before the async action that lets this
+     * driver finish is removed. On success the exchange is over. On failure, such as an operator closed early, it waits
+     * for every worker to answer: a failed or cancelled lookup driver reports the CPU time it used before that.
+     */
+    private void addServerCpuNanos() {
+        // A success and a failure of the exchange can both be reported when they race: count the CPU once.
+        if (client != null && serverCpuNanosAdded.compareAndSet(false, true)) {
+            driverContext.addRemoteCpuNanos(client.cpuNanos());
+        }
     }
 
     private void handleBatchExchangeFailure(Exception e) {
         BidirectionalBatchExchangeBase.logExchangeFailure(logger, Level.ERROR, true, e, "Batch exchange failed", e);
         failure.set(e);
-        driverContext.removeAsyncAction();
+        if (client == null) {
+            driverContext.removeAsyncAction();
+            return;
+        }
+        // The first failure can come from closing the operator early, such as when a LIMIT is done, before the lookup
+        // drivers have answered. Keep the driver from finishing until they have, so their CPU time is billed.
+        client.whenAllWorkersCompleted(ActionListener.running(() -> {
+            addServerCpuNanos();
+            driverContext.removeAsyncAction();
+        }));
     }
 
     @Override
@@ -703,6 +729,13 @@ public class StreamingLookupFromIndexOperator implements Operator {
         processEndNanos = System.nanoTime();
         closed = true;
 
+        if (client != null) {
+            // Batches still active here are not needed any more: the driver closes this operator early once a
+            // downstream operator such as LIMIT has finished, or when it is cancelled or another operator failed.
+            for (long batchId : activeBatches.keySet()) {
+                client.markBatchAbandoned(batchId);
+            }
+        }
         cleanupBatchResources();
 
         if (client != null) {
@@ -758,6 +791,29 @@ public class StreamingLookupFromIndexOperator implements Operator {
             "streaming_lookup",
             StreamingLookupStatus::new
         );
+
+        private record LookupPlan(Set<String> workers, String plan) {
+            private static final ProfileSchema<LookupPlan> PROFILE_SCHEMA = ProfileSchema.of(LookupPlan.class, (builder, value, params) -> {
+                builder.startObject();
+                builder.array("workers", value.workers.toArray(String[]::new));
+                builder.field("plan", value.plan);
+                return builder.endObject();
+            }).required("workers", ProfileSchema.array(ProfileSchema.string())).required("plan", ProfileSchema.string()).build();
+        }
+
+        public static final ProfileSchema<StreamingLookupStatus> PROFILE_SCHEMA = ProfileSchema.of(
+            StreamingLookupStatus.class,
+            StreamingLookupStatus::toXContent
+        )
+            .required("pages_received", ProfileSchema.integer())
+            .required("pages_emitted", ProfileSchema.integer())
+            .required("rows_received", ProfileSchema.integer())
+            .required("rows_emitted", ProfileSchema.integer())
+            .required("planning_nanos", ProfileSchema.integer())
+            .required("process_nanos", ProfileSchema.integer())
+            .required("bytes_read", ProfileSchema.integer())
+            .optional("lookup_plans", ProfileSchema.array(LookupPlan.PROFILE_SCHEMA.schema()))
+            .build();
 
         // Reuse the streaming session ID version since streaming is not in production yet
         private static final TransportVersion ESQL_LOOKUP_PLAN_STRING = TransportVersion.fromName("esql_streaming_lookup_join");
@@ -831,21 +887,22 @@ public class StreamingLookupFromIndexOperator implements Operator {
 
         @Override
         public XContentBuilder toXContent(XContentBuilder builder, Params params) throws IOException {
+            return PROFILE_SCHEMA.write(builder, this, params);
+        }
+
+        private static XContentBuilder toXContent(XContentBuilder builder, StreamingLookupStatus status, Params params) throws IOException {
             builder.startObject();
-            builder.field("pages_received", pagesReceived);
-            builder.field("pages_emitted", pagesEmitted);
-            builder.field("rows_received", rowsReceived);
-            builder.field("rows_emitted", rowsEmitted);
-            builder.field("planning_nanos", planningNanos);
-            builder.field("process_nanos", processNanos);
-            builder.field("bytes_read", bytesRead);
-            if (planToWorkers.isEmpty() == false) {
+            builder.field("pages_received", status.pagesReceived);
+            builder.field("pages_emitted", status.pagesEmitted);
+            builder.field("rows_received", status.rowsReceived);
+            builder.field("rows_emitted", status.rowsEmitted);
+            builder.field("planning_nanos", status.planningNanos);
+            builder.field("process_nanos", status.processNanos);
+            builder.field("bytes_read", status.bytesRead);
+            if (status.planToWorkers.isEmpty() == false) {
                 builder.startArray("lookup_plans");
-                for (Map.Entry<String, Set<String>> entry : planToWorkers.entrySet()) {
-                    builder.startObject();
-                    builder.array("workers", entry.getValue().toArray(String[]::new));
-                    builder.field("plan", entry.getKey());
-                    builder.endObject();
+                for (Map.Entry<String, Set<String>> entry : status.planToWorkers.entrySet()) {
+                    LookupPlan.PROFILE_SCHEMA.write(builder, new LookupPlan(entry.getValue(), entry.getKey()), params);
                 }
                 builder.endArray();
             }

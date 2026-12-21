@@ -11,6 +11,7 @@ import org.apache.parquet.hadoop.ParquetFileReader;
 import org.apache.parquet.hadoop.metadata.BlockMetaData;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.operator.CloseableIterator;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReader;
 
 import java.io.IOException;
@@ -37,16 +38,23 @@ final class ParquetCountOnlyIterator implements CloseableIterator<Page> {
     private final ParquetFileReader reader;
     private final int batchSize;
     private final List<BlockMetaData> rowGroups;
+    @Nullable
+    private final boolean[] rowGroupMask;
 
     private int rowGroupIndex = 0;
     private long rowsRemainingInGroup = 0L;
     private int rowBudget;
 
     ParquetCountOnlyIterator(ParquetFileReader reader, int batchSize, int rowLimit) {
+        this(reader, batchSize, rowLimit, null);
+    }
+
+    ParquetCountOnlyIterator(ParquetFileReader reader, int batchSize, int rowLimit, @Nullable boolean[] rowGroupMask) {
         this.reader = reader;
         this.batchSize = batchSize;
         this.rowBudget = rowLimit;
         this.rowGroups = reader.getRowGroups();
+        this.rowGroupMask = rowGroupMask;
     }
 
     @Override
@@ -55,7 +63,9 @@ final class ParquetCountOnlyIterator implements CloseableIterator<Page> {
             return false;
         }
         while (rowsRemainingInGroup == 0L && rowGroupIndex < rowGroups.size()) {
-            rowsRemainingInGroup = rowGroups.get(rowGroupIndex).getRowCount();
+            if (rowGroupMask == null || rowGroupMask[rowGroupIndex]) {
+                rowsRemainingInGroup = rowGroups.get(rowGroupIndex).getRowCount();
+            }
             rowGroupIndex++;
         }
         return rowsRemainingInGroup > 0L;

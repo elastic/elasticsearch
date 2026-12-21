@@ -10,6 +10,7 @@
 package org.elasticsearch.gateway;
 
 import org.elasticsearch.cluster.ClusterState;
+import org.elasticsearch.cluster.coordination.CoordinationState;
 import org.elasticsearch.cluster.metadata.IndexMetadataVerifier;
 import org.elasticsearch.cluster.metadata.Metadata;
 import org.elasticsearch.cluster.node.DiscoveryNode;
@@ -18,6 +19,7 @@ import org.elasticsearch.cluster.version.CompatibilityVersions;
 import org.elasticsearch.cluster.version.CompatibilityVersionsUtils;
 import org.elasticsearch.common.settings.ClusterSettings;
 import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.env.NodeEnvironment;
 import org.elasticsearch.plugins.MetadataUpgrader;
 import org.elasticsearch.test.ESTestCase;
@@ -25,7 +27,10 @@ import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.transport.TransportService;
 import org.elasticsearch.xcontent.NamedXContentRegistry;
 
+import java.nio.file.Path;
 import java.util.List;
+import java.util.Objects;
+import java.util.concurrent.ExecutorService;
 
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
@@ -39,8 +44,83 @@ import static org.mockito.Mockito.when;
 public class MockGatewayMetaState extends GatewayMetaState {
     private final DiscoveryNode localNode;
 
-    public MockGatewayMetaState(DiscoveryNode localNode) {
+    @Nullable // if using a real executor for the asynchronous writes of a master-ineligible data node
+    private final ExecutorService dataOnlyPersistedStateExecutor;
+
+    public MockGatewayMetaState(DiscoveryNode localNode, @Nullable ExecutorService dataOnlyPersistedStateExecutor) {
         this.localNode = localNode;
+        this.dataOnlyPersistedStateExecutor = dataOnlyPersistedStateExecutor;
+    }
+
+    /**
+     * Simulates a data-only node writing its first commit synchronously and subsequent commits asynchronously.
+     */
+    public static CoordinationState.PersistedState newDataOnlyPersistedState(
+        CoordinationState.PersistedState diskState,
+        ExecutorService executor
+    ) {
+        // The override below routes disk writes to the simulated disk, so no Lucene writer is needed.
+        return new DataOnlyPersistedState(
+            null, // only used in writeFirstCommit() which we override
+            diskState.getCurrentTerm(),
+            diskState.getLastAcceptedState(),
+            executor
+        ) {
+            @Override
+            CoordinationState.PersistedState writeFirstCommit(ClusterState committedState) {
+                diskState.setCurrentTerm(committedState.term());
+                diskState.setLastAcceptedState(committedState);
+                return diskState;
+            }
+        };
+    }
+
+    /**
+     * Simulates the one disk write that a coordinating-only node may make when it observes a fresher commit.
+     */
+    public static CoordinationState.PersistedState newCoordinatingOnlyPersistedState(
+        CoordinationState.PersistedState diskState,
+        Runnable beforeWrite
+    ) {
+        final var lastAcceptedState = diskState.getLastAcceptedState();
+        final var localNode = lastAcceptedState.nodes().getLocalNode();
+        final var metadata = lastAcceptedState.metadata();
+        final var onDiskState = new PersistedClusterStateService.OnDiskState(
+            localNode.getId(),
+            null,
+            diskState.getCurrentTerm(),
+            lastAcceptedState.version(),
+            metadata.clusterUUID(),
+            metadata.clusterUUIDCommitted(),
+            metadata
+        );
+        final var simulatedDisk = new PersistedClusterStateService(
+            new Path[0],
+            localNode.getId(),
+            NamedXContentRegistry.EMPTY,
+            new ClusterSettings(Settings.EMPTY, ClusterSettings.BUILT_IN_CLUSTER_SETTINGS),
+            () -> 0L,
+            () -> false
+        ) {
+            @Override
+            void writeFullStateAndLegacyNodeMetadata(long currentTerm, ClusterState clusterState) {
+                beforeWrite.run();
+                assert currentTerm == diskState.getCurrentTerm();
+                // The restart simulator serializes the whole ClusterState, so include the local node for deserialization.
+                diskState.setLastAcceptedState(
+                    ClusterStateUpdaters.setLocalNode(clusterState, localNode, CompatibilityVersionsUtils.staticCurrent())
+                );
+            }
+        };
+        return new CoordinatingOnlyPersistedState(onDiskState, lastAcceptedState, simulatedDisk);
+    }
+
+    @Override
+    ExecutorService createDataOnlyPersistedStateExecutor(Settings settings, ThreadPool threadPool) {
+        return Objects.requireNonNullElseGet(
+            dataOnlyPersistedStateExecutor,
+            () -> super.createDataOnlyPersistedStateExecutor(settings, threadPool)
+        );
     }
 
     @Override

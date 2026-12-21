@@ -14,9 +14,12 @@ import org.apache.lucene.store.DataOutput;
 import org.apache.lucene.util.BytesRef;
 import org.apache.lucene.util.BytesRefBuilder;
 import org.apache.lucene.util.LongValues;
+import org.elasticsearch.columnar.FormatVersion;
 import org.elasticsearch.columnar.numeric.LongBlocks;
 import org.elasticsearch.columnar.numeric.NumericPipeline;
 import org.elasticsearch.columnar.substrate.BlockBytesCodec;
+import org.elasticsearch.columnar.substrate.BlockWindows;
+import org.elasticsearch.columnar.substrate.BytesSink;
 import org.elasticsearch.columnar.substrate.ChunkBounds;
 import org.elasticsearch.columnar.substrate.ChunkCodec;
 import org.elasticsearch.columnar.substrate.ChunkIndexMetadata;
@@ -24,6 +27,7 @@ import org.elasticsearch.columnar.substrate.ChunkedBytesReader;
 import org.elasticsearch.columnar.substrate.ChunkedBytesWriter;
 import org.elasticsearch.columnar.substrate.ColumnInputs;
 import org.elasticsearch.columnar.substrate.ColumnOutputs;
+import org.elasticsearch.columnar.substrate.DiskSpans;
 import org.elasticsearch.columnar.substrate.MonotonicReader;
 import org.elasticsearch.columnar.substrate.MonotonicWriter;
 
@@ -44,7 +48,8 @@ import java.util.Arrays;
  * address times that length. Having no codes, it marks no repeats either, so a value equal to the one before
  * it is stored again.
  *
- * <p>Values are read a block of {@code valuesPerBlock} at a time, one span of the byte stream for the block.
+ * <p>Values are read a block of {@code valuesPerBlock} at a time, one span of the byte stream for the block. A block
+ * holding more bytes than a chunk is read a value at a time instead.
  */
 final class PlainValues {
 
@@ -70,6 +75,7 @@ final class PlainValues {
         int valuesPerBlock,
         long numValues,
         int constantLength,
+        int chunkTargetBytes,
         ChunkIndexMetadata chunks,
         MonotonicWriter.Table starts,
         LongBlocks.Metadata lengths
@@ -79,41 +85,53 @@ final class PlainValues {
             return constantLength >= 0;
         }
 
-        void writeTo(DataOutput out) throws IOException {
+        void writeTo(DataOutput out, FormatVersion formatVersion) throws IOException {
             out.writeVInt(valuesPerBlock);
             out.writeVLong(numValues);
             out.writeVInt(constantLength + 1);
-            chunks.writeTo(out);
+            out.writeVInt(chunkTargetBytes);
+            chunks.writeTo(out, formatVersion);
             if (constant() == false) {
                 out.writeVLong(starts.dataOffset());
                 out.writeVLong(starts.dataLength());
                 out.writeVInt(starts.meta().length);
                 out.writeBytes(starts.meta(), 0, starts.meta().length);
-                lengths.writeTo(out);
+                lengths.writeTo(out, formatVersion);
             }
         }
 
-        static Metadata readFrom(DataInput in) throws IOException {
+        static Metadata readFrom(DataInput in, FormatVersion formatVersion) throws IOException {
             final int valuesPerBlock = in.readVInt();
             final long numValues = in.readVLong();
             final int constantLength = in.readVInt() - 1;
-            final ChunkIndexMetadata chunks = ChunkIndexMetadata.readFrom(in);
+            final int chunkTargetBytes = in.readVInt();
+            final ChunkIndexMetadata chunks = ChunkIndexMetadata.readFrom(in, formatVersion);
             if (constantLength >= 0) {
-                return new Metadata(valuesPerBlock, numValues, constantLength, chunks, MonotonicWriter.Table.NONE, null);
+                return new Metadata(valuesPerBlock, numValues, constantLength, chunkTargetBytes, chunks, MonotonicWriter.Table.NONE, null);
             }
             final long startsOffset = in.readVLong();
             final long startsLength = in.readVLong();
             final byte[] startsMeta = new byte[in.readVInt()];
             in.readBytes(startsMeta, 0, startsMeta.length);
-            final LongBlocks.Metadata lengths = LongBlocks.Metadata.readFrom(in);
+            final LongBlocks.Metadata lengths = LongBlocks.Metadata.readFrom(in, formatVersion);
             return new Metadata(
                 valuesPerBlock,
                 numValues,
                 constantLength,
+                chunkTargetBytes,
                 chunks,
                 new MonotonicWriter.Table(startsOffset, startsLength, startsMeta),
                 lengths
             );
+        }
+
+        /** Adds the values to {@code spans}: the chunks, the table of starts when the values differ in length, and their lengths. */
+        void addSpans(DiskSpans spans) {
+            chunks.addSpans(spans);
+            if (constant() == false) {
+                spans.add(DiskSpans.File.NAVIGATION, starts);
+                lengths.addSpans(spans, DiskSpans.File.LENGTHS);
+            }
         }
 
         Reader open(ColumnInputs inputs) throws IOException {
@@ -131,6 +149,7 @@ final class PlainValues {
         private final int valuesPerBlock;
         private final int lengthBlockSize;
         private final long numValues;
+        private final int chunkTargetBytes;
         private long count;
         private long valueBytes;
         private int minLength = -1;
@@ -140,10 +159,16 @@ final class PlainValues {
         private long runs;
         private final BytesRefBuilder previous = new BytesRefBuilder();
         private boolean previousNull;
+        /** Whether values come through {@link #transfer}, which keeps no {@link #previous}; a column takes one or the other. */
+        private Boolean transferred;
+        private final boolean tracksOwnerChunk;
+        private int ownerChunk;
 
         /**
-         * @param constantLength the length every value has, which the caller knows before writing any of them,
-         *                       or {@code -1}; a column with one keeps no lengths
+         * @param constantLength   the length every value has, which the caller knows before writing any of them,
+         *                         or {@code -1}; a column with one keeps no lengths
+         * @param tracksOwnerChunk whether the caller reads {@link #ownerChunk}, which only a column that captures
+         *                         bounds does
          */
         Writer(
             ChunkCodec codec,
@@ -152,10 +177,13 @@ final class PlainValues {
             int lengthBlockSize,
             long numValues,
             int constantLength,
-            ColumnOutputs outputs
+            ColumnOutputs outputs,
+            BlockWindows windows,
+            boolean tracksOwnerChunk
         ) {
             assert valuesPerBlock <= lengthBlockSize : valuesPerBlock + " > " + lengthBlockSize;
-            this.chunks = new ChunkedBytesWriter(codec, bounds, outputs.data(), outputs.navigation());
+            this.tracksOwnerChunk = tracksOwnerChunk;
+            this.chunks = new ChunkedBytesWriter(codec, bounds, windows, outputs.data(), outputs.navigation());
             this.constantLength = constantLength;
             if (constantLength >= 0) {
                 this.lengths = null;
@@ -172,16 +200,45 @@ final class PlainValues {
             this.valuesPerBlock = valuesPerBlock;
             this.lengthBlockSize = lengthBlockSize;
             this.numValues = numValues;
+            this.chunkTargetBytes = bounds.targetBytes();
         }
 
-        void add(BytesRef value) throws IOException {
+        /** Adds {@code value} and returns whether it equals the value before it. */
+        boolean add(BytesRef value) throws IOException {
+            assert transferred != Boolean.TRUE : "a column's values are either added or transferred";
+            transferred = false;
             if (constantLength >= 0 && value.length != constantLength) {
                 // The column's addresses are computed from the length, so one value off it misplaces every one after.
                 throw new IllegalStateException("a value of " + value.length + " bytes in a column counted at " + constantLength);
             }
             final boolean repeat = count > 0 && previousNull == false && previous.get().bytesEquals(value);
+            store(value, repeat);
+            if (repeat == false) {
+                runs++;
+                previous.copyBytes(value);
+            }
+            return repeat;
+        }
+
+        /**
+         * Adds a value that equals the one before it, which the writer holds, so the caller does not read it. The column
+         * must have taken its values through {@link #add}, and the one before must be a value, not a null.
+         */
+        void addRepeat() throws IOException {
+            assert transferred != Boolean.TRUE : "a column's values are either added or transferred";
+            assert count > 0 && previousNull == false : "only a value can be repeated";
+            transferred = false;
+            store(previous.get(), true);
+        }
+
+        private void store(BytesRef value, boolean repeat) throws IOException {
             startSlot();
-            if (lengths != null && repeat && count % lengthBlockSize != 0) {
+            final boolean storesBytes = lengths == null || repeat == false || count % lengthBlockSize == 0;
+            if (storesBytes) {
+                chunks.fit(value.length);
+            }
+            recordOwnerChunk();
+            if (storesBytes == false) {
                 lengths.add(REPEAT);
             } else {
                 chunks.append(value.bytes, value.offset, value.length);
@@ -192,9 +249,47 @@ final class PlainValues {
             valueBytes += value.length;
             minLength = minLength < 0 ? value.length : Math.min(minLength, value.length);
             maxLength = Math.max(maxLength, value.length);
+            previousNull = false;
+            count++;
+        }
+
+        /**
+         * Adds the value of {@code length} bytes the cursor is on, handed over a piece at a time. {@code repeat} says
+         * whether it equals the value before it.
+         */
+        void transfer(int length, boolean repeat, StringColumnValues value) throws IOException {
+            assert transferred != Boolean.FALSE : "a column's values are either added or transferred";
+            transferred = true;
+            if (constantLength >= 0 && length != constantLength) {
+                throw new IllegalStateException("a value of " + length + " bytes in a column counted at " + constantLength);
+            }
+            assert repeat == false || (count > 0 && previousNull == false) : "only a value can be repeated";
+            startSlot();
+            final boolean storesBytes = lengths == null || repeat == false || count % lengthBlockSize == 0;
+            if (storesBytes) {
+                chunks.fit(length);
+            }
+            recordOwnerChunk();
+            if (storesBytes == false) {
+                lengths.add(REPEAT);
+            } else {
+                final long before = chunks.uncompressedLength();
+                value.transferValue(chunks::append);
+                if (chunks.uncompressedLength() - before != length) {
+                    // The lengths place every later value, so a wrong one misplaces them all.
+                    throw new IllegalStateException(
+                        "a value said to be " + length + " bytes handed over " + (chunks.uncompressedLength() - before)
+                    );
+                }
+                if (lengths != null) {
+                    lengths.add(code(length));
+                }
+            }
+            valueBytes += length;
+            minLength = minLength < 0 ? length : Math.min(minLength, length);
+            maxLength = Math.max(maxLength, length);
             if (repeat == false) {
                 runs++;
-                previous.copyBytes(value);
             }
             previousNull = false;
             count++;
@@ -205,12 +300,33 @@ final class PlainValues {
                 throw new IllegalStateException("a null in a column counted as holding none");
             }
             startSlot();
+            recordOwnerChunk();
             lengths.add(NULL_CODE);
             if (count == 0 || previousNull == false) {
                 runs++;
             }
             previousNull = true;
             count++;
+        }
+
+        /** Marks the start of document {@code doc}; see {@link ChunkedBytesWriter#startDoc}. */
+        void startDoc(int doc) {
+            chunks.startDoc(doc);
+        }
+
+        /**
+         * The chunk that owns the slot just written: the one holding its first byte, or the one being filled if it has none.
+         * Valid only if the writer was built with {@code tracksOwnerChunk}.
+         */
+        int ownerChunk() {
+            assert tracksOwnerChunk : "the writer was not asked to track the chunk that owns a slot";
+            return ownerChunk;
+        }
+
+        private void recordOwnerChunk() {
+            if (tracksOwnerChunk) {
+                ownerChunk = chunks.chunkBeingFilled();
+            }
         }
 
         private void startSlot() throws IOException {
@@ -245,9 +361,9 @@ final class PlainValues {
             assert count == numValues : "wrote " + count + " values, told " + numValues;
             final ChunkIndexMetadata index = ChunkIndexMetadata.of(chunks.finish());
             if (constantLength >= 0) {
-                return new Metadata(valuesPerBlock, count, constantLength, index, MonotonicWriter.Table.NONE, null);
+                return new Metadata(valuesPerBlock, count, constantLength, chunkTargetBytes, index, MonotonicWriter.Table.NONE, null);
             }
-            return new Metadata(valuesPerBlock, count, -1, index, starts.finish(), lengths.finish());
+            return new Metadata(valuesPerBlock, count, -1, chunkTargetBytes, index, starts.finish(), lengths.finish());
         }
     }
 
@@ -258,9 +374,11 @@ final class PlainValues {
         private final int constantLength;
         private final int valuesShift;
         private final int valuesPerBlock;
+        private final int chunkTargetBytes;
 
         /** Null when every value has {@link #constantLength}. */
         private final LongValues starts;
+        private final long numLengthBlocks;
         private final LongBlocks.Reader lengths;
         private final int lengthShift;
         private final int lengthMask;
@@ -273,10 +391,21 @@ final class PlainValues {
         private long loadedLengths = -1;
         private int loadedCount;
 
+        /**
+         * The byte length of each slot of the block of lengths {@link #lengthsAt} last decoded. Kept apart from
+         * {@link #slotLengths} so a lengths-only read neither pays for the byte offsets that block's loader computes
+         * nor invalidates the block that loader has loaded. Allocated by the first lengths-only read, so a reader that
+         * only filters or reads values never pays for it.
+         */
+        private int[] lengthsOnly;
+        private long lengthsOnlyBlock = -1;
+
         /** The bytes of the loaded block of values, and the stream position they begin at. */
         private final BytesRef block = new BytesRef();
         private long loadedBlock = -1;
         private long blockStart;
+        /** Whether the loaded block was read whole, or holds more bytes than a chunk and is read a value at a time. */
+        private boolean blockWhole;
 
         private Reader(Metadata meta, ColumnInputs inputs) throws IOException {
             this.numValues = meta.numValues();
@@ -284,8 +413,10 @@ final class PlainValues {
             this.chunks = meta.chunks().open(inputs);
             this.valuesShift = Integer.numberOfTrailingZeros(meta.valuesPerBlock());
             this.valuesPerBlock = meta.valuesPerBlock();
+            this.chunkTargetBytes = meta.chunkTargetBytes();
             if (meta.constant()) {
                 this.starts = null;
+                this.numLengthBlocks = 0;
                 this.lengths = null;
                 this.lengthShift = 0;
                 this.lengthMask = 0;
@@ -295,6 +426,7 @@ final class PlainValues {
                 return;
             }
             final int lengthBlockSize = meta.lengths().blockSize();
+            this.numLengthBlocks = meta.lengths().numBlocks();
             this.lengthShift = Integer.numberOfTrailingZeros(lengthBlockSize);
             this.lengthMask = lengthBlockSize - 1;
             this.starts = MonotonicReader.open(
@@ -312,6 +444,88 @@ final class PlainValues {
 
         long numValues() {
             return numValues;
+        }
+
+        long bytesToCharge() {
+            return chunks.bytesToCharge();
+        }
+
+        /**
+         * Writes the byte length of the value at each of {@code ranks[0..count)} to the same position of {@code out}. A
+         * negative rank is skipped and leaves its position untouched. Ranks are value addresses, so this is for a column
+         * holding one slot a document, and none of them may address a null slot.
+         *
+         * <p>A length read needs only the stored codes, so a block is decoded straight to its lengths, without the byte
+         * offsets {@link #length} has to place a value. Ranks that arrive in ascending order, as a page's do, decode each
+         * block once.
+         */
+        void lengthsAt(int[] ranks, int count, int[] out) throws IOException {
+            if (constantLength >= 0) {
+                for (int i = 0; i < count; i++) {
+                    if (ranks[i] >= 0) {
+                        out[i] = constantLength;
+                    }
+                }
+                return;
+            }
+            for (int i = 0; i < count; i++) {
+                final int rank = ranks[i];
+                if (rank < 0) {
+                    continue;
+                }
+                final long block = (long) rank >>> lengthShift;
+                if (block != lengthsOnlyBlock) {
+                    decodeLengths(block);
+                }
+                out[i] = lengthsOnly[rank & lengthMask];
+            }
+        }
+
+        /** Decodes the codes of {@code block} into {@link #lengthsOnly}. */
+        private void decodeLengths(long block) throws IOException {
+            final long[] stored = lengths.block(block);
+            if (lengthsOnly == null) {
+                lengthsOnly = new int[lengthMask + 1];
+            }
+            final int slots = (int) Math.min(lengthsOnly.length, numValues - (block << lengthShift));
+            int previous = 0;
+            for (int i = 0; i < slots; i++) {
+                final long code = stored[i];
+                // A repeat takes the length before it, which is zero for a null; a block's first slot is never a repeat.
+                previous = code == REPEAT ? previous : code == NULL_CODE ? 0 : (int) (code - LENGTH_BASE);
+                lengthsOnly[i] = previous;
+            }
+            lengthsOnlyBlock = block;
+        }
+
+        /**
+         * Prefetches the values at {@code [firsts[i], firsts[i] + counts[i])}, a block at a time, in one stage: a column of one
+         * length its value blocks, which their addresses locate, and any other column its blocks of lengths and the bytes
+         * each of them covers, which the navigation file locates.
+         */
+        void prefetch(long[] firsts, long[] counts, int count) throws IOException {
+            long last = -1;
+            for (int i = 0; i < count; i++) {
+                for (long address = firsts[i]; address < firsts[i] + counts[i]; address++) {
+                    if (constantLength >= 0) {
+                        final long block = address >>> valuesShift;
+                        if (block != last) {
+                            last = block;
+                            final long first = block << valuesShift;
+                            chunks.prefetch(first * constantLength, (Math.min(first + valuesPerBlock, numValues) - first) * constantLength);
+                        }
+                    } else {
+                        final long block = address >>> lengthShift;
+                        if (block != last) {
+                            last = block;
+                            lengths.prefetchBlocks(block, block);
+                            final long start = starts.get(block);
+                            final long end = block + 1 < numLengthBlocks ? starts.get(block + 1) : chunks.length();
+                            chunks.prefetch(start, end - start);
+                        }
+                    }
+                }
+            }
         }
 
         /** Whether the slot at {@code valueAddress} is null, which its code says. */
@@ -343,7 +557,11 @@ final class PlainValues {
          */
         long read(long valueAddress, BytesRef dst) throws IOException {
             assert valueAddress >= 0 && valueAddress < numValues : valueAddress + " out of [0, " + numValues + ")";
-            loadBlock(valueAddress >>> valuesShift);
+            if (loadBlock(valueAddress >>> valuesShift) == false) {
+                final long start = start(valueAddress);
+                chunks.span(start, length(valueAddress), dst);
+                return start;
+            }
             final long start;
             final int length;
             if (constantLength >= 0) {
@@ -358,6 +576,35 @@ final class PlainValues {
             dst.offset = block.offset + (int) (start - blockStart);
             dst.length = length;
             return start;
+        }
+
+        /** Hands the value at {@code valueAddress} to {@code sink} a piece at a time. A null hands over nothing. */
+        void transfer(long valueAddress, BytesSink sink) throws IOException {
+            assert valueAddress >= 0 && valueAddress < numValues : valueAddress + " out of [0, " + numValues + ")";
+            final int length = length(valueAddress);
+            if (length > 0) {
+                // Decoding overwrites the buffer the loaded block points into.
+                loadedBlock = -1;
+                chunks.transfer(start(valueAddress), length, sink);
+            }
+        }
+
+        /** Whether the slot at {@code valueAddress} is stored as a repeat of the value before it. */
+        boolean repeatsPrevious(long valueAddress) throws IOException {
+            if (constantLength >= 0) {
+                return false;
+            }
+            loadLengths(valueAddress >>> lengthShift);
+            return codes[(int) (valueAddress & lengthMask)] == REPEAT;
+        }
+
+        /** Where the value at {@code valueAddress} begins in the byte stream. */
+        private long start(long valueAddress) throws IOException {
+            if (constantLength >= 0) {
+                return valueAddress * constantLength;
+            }
+            loadLengths(valueAddress >>> lengthShift);
+            return slotStarts[(int) (valueAddress & lengthMask)];
         }
 
         /**
@@ -403,16 +650,24 @@ final class PlainValues {
             };
         }
 
-        private void loadBlock(long valueBlock) throws IOException {
+        /**
+         * Loads the block of values {@code valueBlock} as one span, unless it holds more bytes than a chunk or lies across
+         * two, and answers whether it did. A block that is not loaded is read a value at a time.
+         */
+        private boolean loadBlock(long valueBlock) throws IOException {
             final long first = valueBlock << valuesShift;
             if (constantLength >= 0) {
                 if (valueBlock != loadedBlock) {
                     final long end = Math.min(first + valuesPerBlock, numValues);
+                    final long length = (end - first) * constantLength;
                     blockStart = first * constantLength;
-                    chunks.span(blockStart, (int) ((end - first) * constantLength), block);
+                    blockWhole = length <= chunkTargetBytes && chunks.inOneChunk(blockStart, (int) length);
+                    if (blockWhole) {
+                        chunks.span(blockStart, (int) length, block);
+                    }
                     loadedBlock = valueBlock;
                 }
-                return;
+                return blockWhole;
             }
             loadLengths(first >>> lengthShift);
             if (valueBlock != loadedBlock) {
@@ -421,9 +676,14 @@ final class PlainValues {
                 final int at = (int) (first & lengthMask);
                 final int last = Math.min(at + valuesPerBlock, loadedCount) - 1;
                 blockStart = slotStarts[at];
-                chunks.span(blockStart, (int) (slotStarts[last] + slotLengths[last] - blockStart), block);
+                final long length = slotStarts[last] + slotLengths[last] - blockStart;
+                blockWhole = length <= chunkTargetBytes && chunks.inOneChunk(blockStart, (int) length);
+                if (blockWhole) {
+                    chunks.span(blockStart, (int) length, block);
+                }
                 loadedBlock = valueBlock;
             }
+            return blockWhole;
         }
 
         private void loadLengths(long lengthBlock) throws IOException {

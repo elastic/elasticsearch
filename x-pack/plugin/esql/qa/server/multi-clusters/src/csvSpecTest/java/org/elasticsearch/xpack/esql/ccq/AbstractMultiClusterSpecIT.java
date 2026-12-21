@@ -54,13 +54,18 @@ import static org.elasticsearch.xpack.esql.action.EsqlCapabilities.Cap.DENSE_VEC
 import static org.elasticsearch.xpack.esql.action.EsqlCapabilities.Cap.EMBEDDING_FUNCTION;
 import static org.elasticsearch.xpack.esql.action.EsqlCapabilities.Cap.ENABLE_FORK_FOR_REMOTE_INDICES_V2;
 import static org.elasticsearch.xpack.esql.action.EsqlCapabilities.Cap.ENABLE_LOOKUP_JOIN_ON_REMOTE;
+import static org.elasticsearch.xpack.esql.action.EsqlCapabilities.Cap.EQL_COMMAND;
 import static org.elasticsearch.xpack.esql.action.EsqlCapabilities.Cap.FORK_V9;
 import static org.elasticsearch.xpack.esql.action.EsqlCapabilities.Cap.INLINE_STATS;
 import static org.elasticsearch.xpack.esql.action.EsqlCapabilities.Cap.INLINE_STATS_SUPPORTS_REMOTE;
 import static org.elasticsearch.xpack.esql.action.EsqlCapabilities.Cap.JOIN_LOOKUP_V12;
+import static org.elasticsearch.xpack.esql.action.EsqlCapabilities.Cap.JOIN_ON_SUBQUERY;
+import static org.elasticsearch.xpack.esql.action.EsqlCapabilities.Cap.JOIN_ON_SUBQUERY_REMOTE;
 import static org.elasticsearch.xpack.esql.action.EsqlCapabilities.Cap.JOIN_PLANNING_V1;
 import static org.elasticsearch.xpack.esql.action.EsqlCapabilities.Cap.METADATA_FIELDS_REMOTE_TEST;
 import static org.elasticsearch.xpack.esql.action.EsqlCapabilities.Cap.METRICS_INFO_COMMAND;
+import static org.elasticsearch.xpack.esql.action.EsqlCapabilities.Cap.ML_ANOMALIES;
+import static org.elasticsearch.xpack.esql.action.EsqlCapabilities.Cap.NAMED_SUBQUERY_LET;
 import static org.elasticsearch.xpack.esql.action.EsqlCapabilities.Cap.RERANK;
 import static org.elasticsearch.xpack.esql.action.EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND;
 import static org.elasticsearch.xpack.esql.action.EsqlCapabilities.Cap.TEXT_EMBEDDING_FUNCTION;
@@ -134,19 +139,7 @@ public abstract class AbstractMultiClusterSpecIT extends EsqlSpecTestCase {
         CsvTestCase testCase,
         String instructions
     ) {
-        super(fileName, groupName, testName, lineNumber, maybeOptionalWarnings(convertToRemoteIndices(testCase)), instructions);
-    }
-
-    /**
-     * Released 9.0 to 9.3 coordinators keep warnings in a thread-local and can drop them from the response.
-     * 8.19.23, 9.4.8 and 9.5.5 onwards carry them on the driver instead.
-     */
-    private static CsvTestCase maybeOptionalWarnings(CsvTestCase testCase) {
-        Version local = Clusters.localClusterVersion();
-        if (local.onOrAfter(Version.V_9_0_0) && local.before(Version.V_9_4_0)) {
-            testCase.makeWarningsOptional();
-        }
-        return testCase;
+        super(fileName, groupName, testName, lineNumber, convertToRemoteIndices(testCase), instructions);
     }
 
     // TODO: think how to handle this better
@@ -158,6 +151,7 @@ public abstract class AbstractMultiClusterSpecIT extends EsqlSpecTestCase {
         "statsAndLookupMessageFromIndex",
         "mvJoinKeyOnTheLookupIndexAfterStats",
         "mvJoinKeyOnFromAfterStats",
+        "lookupBlocksAfterStatsWithRenamesAndLimit",
         // Lookup join after SORT is not supported in CCS yet
         "nullifiedJoinKeyToPurgeTheJoin",
         "sortBeforeAndAfterJoin",
@@ -176,14 +170,26 @@ public abstract class AbstractMultiClusterSpecIT extends EsqlSpecTestCase {
         "inSubqueryWithInSubqueryInsideFromSubqueryWithLookupJoin",
         // Lookup join after INLINE STATS (coordinator-only) is not supported in CCS yet
         "Inline stats by and lookup join",
+        "lookupBlocksAroundInlineStats",
+        "aggFilter_NoGroupMatches_ThenLookupJoin_PastInlineJoin",
+        "aggFilter_ThenLookupJoin_PastInlineJoin",
         // Lookup join after STATS (coordinator-only) is not supported in CCS yet
         "Lookup join after stats by",
         // The second LOOKUP JOIN (after STATS) is not supported in CCS yet.
         // Previously passed accidentally: before #152845, Join#replaceChildren dropped the isRemote flag,
         // so postOptimizationVerification never saw isRemote=true on this join.
         // #152845 fixed the flag propagation, exposing that CCS LOOKUP JOIN after STATS is unsupported.
-        "Lookup join before and after stats by"
+        "Lookup join before and after stats by",
+        // A JOIN on a subquery whose left side reads a remote cluster runs on the coordinator, so a remote LOOKUP JOIN can't follow it
+        "leftOuterJoinSubqueryThenLookupJoin"
     );
+
+    /**
+     * Tests whose short form JOIN target ({@code JOIN x ON k}) is an index loaded into only one cluster. This harness does not
+     * rewrite a bare JOIN target, and can't rewrite it to {@code *:x,x} since the short form takes a single pattern, so the
+     * join reads the local copy of x, which may hold none of its rows.
+     */
+    private static final Set<String> SINGLE_CLUSTER_JOIN_SHORT_FORM_TARGET_TESTS = Set.of("loadAllLeftJoinIndexUnmappedFieldsFromLeftSide");
 
     /**
      * The suite starts loading data and running queries as soon as the local node's own HTTP is up, but the cross-cluster
@@ -207,6 +213,7 @@ public abstract class AbstractMultiClusterSpecIT extends EsqlSpecTestCase {
 
     @Override
     protected void shouldSkipTest(String testName) throws IOException {
+        assumeFalse("query parameters in the source command aren't supported in CCS tests", hasParamsInSourceCommand(testCase));
         boolean remoteMetadata = testCase.requiredCapabilities.contains(METADATA_FIELDS_REMOTE_TEST.capabilityName());
         if (remoteMetadata) {
             // remove the capability from the test to enable it
@@ -283,7 +290,21 @@ public abstract class AbstractMultiClusterSpecIT extends EsqlSpecTestCase {
             NO_REMOTE_LOOKUP_JOIN_TESTS.stream().anyMatch(testName::contains)
         );
         // Tests that do SORT before LOOKUP JOIN - not supported in CCS
-        assumeFalse("LOOKUP JOIN after SORT not yet supported in CCS", testName.contains("OnTheCoordinator"));
+        assumeFalse(
+            "LOOKUP JOIN after SORT not yet supported in CCS",
+            testName.contains("OnTheCoordinator") && testCase.requiredCapabilities.contains(JOIN_LOOKUP_V12.capabilityName())
+        );
+        if (testCase.requiredCapabilities.contains(JOIN_ON_SUBQUERY.capabilityName())) {
+            // The join runs on the coordinating cluster, so only the local cluster needs to support remote indices.
+            assumeTrue(
+                "JOIN on a subquery in CCS not supported for this version",
+                hasCapabilities(adminClient(), List.of(JOIN_ON_SUBQUERY_REMOTE.capabilityName()))
+            );
+            assumeFalse(
+                "The short form JOIN target is an index loaded into only one cluster",
+                SINGLE_CLUSTER_JOIN_SHORT_FORM_TARGET_TESTS.contains(testName)
+            );
+        }
 
         if (testCase.requiredCapabilities.contains(FORK_V9.capabilityName())) {
             assumeTrue(
@@ -295,6 +316,7 @@ public abstract class AbstractMultiClusterSpecIT extends EsqlSpecTestCase {
         // MultiCluster CCS does not yet support VIEWS, due to rewriting FROM name to FROM *:name
         assumeFalse("VIEWS not yet supported in CCS", testCase.requiredCapabilities.contains(VIEWS_WITH_NO_BRANCHING.capabilityName()));
         assumeFalse("VIEWS not yet supported in CCS", testCase.requiredCapabilities.contains(VIEWS_WITH_BRANCHING.capabilityName()));
+        assumeFalse("VIEWS not yet supported in CCS", testCase.requiredCapabilities.contains(ML_ANOMALIES.capabilityName()));
 
         assumeFalse(
             "Dense vector equality is not supported in CCS unless all nodes support it",
@@ -305,6 +327,14 @@ public abstract class AbstractMultiClusterSpecIT extends EsqlSpecTestCase {
             bothClustersAtCurrentVersion() == false && testCase.requiredCapabilities.contains(DENSE_VECTOR_COMMAND.capabilityName())
         );
 
+        // This harness rewrites a FROM command's index pattern to the remote (*:index) form, but does not rewrite the
+        // EQL command's leading index pattern the same way, so its specs cannot target the remote here. The EQL command
+        // itself supports CCS (a remote:pattern in its leading argument, see CrossClusterEqlCommandIT); this is only a
+        // spec-harness limitation. Skip in CCS.
+        assumeFalse(
+            "EQL command specs are not rewritten for CCS by this harness",
+            testCase.requiredCapabilities.contains(EQL_COMMAND.capabilityName())
+        );
     }
 
     private TestFeatureService remoteFeaturesService() throws IOException {
@@ -461,15 +491,34 @@ public abstract class AbstractMultiClusterSpecIT extends EsqlSpecTestCase {
     }
 
     /**
+     * Whether the query parameters are used in the source command, like {@code PROMQL index=?idx ...}. The conversion to remote
+     * indices parses the source command without the parameters, and can't rewrite an index name passed as a parameter.
+     */
+    private static boolean hasParamsInSourceCommand(CsvSpecReader.CsvTestCase testCase) {
+        if (testCase.params.isEmpty()) {
+            return false;
+        }
+        String sourceCommand = EsqlTestUtils.sourceCommand(testCase.query);
+        // Also true for a "?" inside a string literal: a rare case, where it only skips a test that could run.
+        return sourceCommand != null && sourceCommand.contains("?");
+    }
+
+    /**
      * Convert FROM employees ... => FROM *:employees,employees
      */
     static CsvSpecReader.CsvTestCase convertToRemoteIndices(CsvSpecReader.CsvTestCase testCase) {
         if (dataLocation == null) {
             dataLocation = randomFrom(DataLocation.values());
         }
+        if (hasParamsInSourceCommand(testCase)) {
+            // skipped in shouldSkipTest
+            return testCase;
+        }
         if (testCase.requiredCapabilities.contains(WHERE_IN_SUBQUERY_WITHOUT_VIEW.capabilityName())
             || testCase.requiredCapabilities.contains(WHERE_IN_SUBQUERY_WITH_VIEW.capabilityName())
-            || testCase.requiredCapabilities.contains(SUBQUERY_IN_FROM_COMMAND.capabilityName())) {
+            || testCase.requiredCapabilities.contains(SUBQUERY_IN_FROM_COMMAND.capabilityName())
+            || testCase.requiredCapabilities.contains(JOIN_ON_SUBQUERY.capabilityName())
+            || testCase.requiredCapabilities.contains(NAMED_SUBQUERY_LET.capabilityName())) {
             return convertSubqueryToRemoteIndices(testCase);
         }
         String query = testCase.query;
@@ -540,6 +589,15 @@ public abstract class AbstractMultiClusterSpecIT extends EsqlSpecTestCase {
         return false;
     }
 
+    /**
+     * The local cluster coordinates and the remote cluster runs the part of the query that reads its indices,
+     * so an older cluster on either side can drop warnings.
+     */
+    @Override
+    protected boolean mayDropWarnings() {
+        return versionMayDropWarnings(Clusters.bwcVersion());
+    }
+
     @Override
     protected boolean supportsTook() {
         // We don't read took properly in multi-cluster tests.
@@ -572,13 +630,20 @@ public abstract class AbstractMultiClusterSpecIT extends EsqlSpecTestCase {
         return Version.min(Clusters.localClusterVersion(), Clusters.remoteClusterVersion()).before(Version.CURRENT) == false;
     }
 
+    private static final Pattern WHITESPACE = Pattern.compile("\\s+");
+
     /**
      * Convert index patterns and subqueries in FROM and WHERE IN subqueries to use remote
      * indices for a given test case.
      */
     private static CsvSpecReader.CsvTestCase convertSubqueryToRemoteIndices(CsvSpecReader.CsvTestCase testCase) {
         String query = testCase.query;
-        testCase.query = EsqlTestUtils.convertSubqueryToRemoteIndices(query, INDICES_ON_BOTH_CLUSTERS);
+        String converted = EsqlTestUtils.convertSubqueryToRemoteIndices(query, INDICES_ON_BOTH_CLUSTERS);
+        // The rewrite puts the query on one line. When it adds no remote index, as for a query that reads only ROWs, keep the query as
+        // written, so the positions in its expected warnings still hold.
+        if (WHITESPACE.matcher(converted).replaceAll("").equals(WHITESPACE.matcher(query).replaceAll("")) == false) {
+            testCase.query = converted;
+        }
         return testCase;
     }
 }

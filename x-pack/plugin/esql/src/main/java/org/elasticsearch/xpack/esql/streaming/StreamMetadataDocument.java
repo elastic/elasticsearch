@@ -172,4 +172,9 @@ final class StreamMetadataDocument {
         parser.nextToken();
         return parser;
     }
+
+    static XContentBuilder expirationUpdate(Instant expiration) throws IOException {
+        return jsonBuilder().startObject().field(STREAM_EXPIRATION_TIME_FIELD, expiration.toEpochMilli()).endObject();
+    }
+
 }

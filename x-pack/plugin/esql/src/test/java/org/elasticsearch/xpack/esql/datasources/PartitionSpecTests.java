@@ -221,6 +221,17 @@ public class PartitionSpecTests extends ESTestCase {
         );
         // Spec keys are a subset of placeholders.
         PartitionSpec.validate(Map.of(CONFIG_PARTITIONING_PATH, "{year}/{month}/{day}", CONFIG_PARTITION_SPEC, "year(ts)"));
+        // Composite template placeholders also satisfy partition_spec validation.
+        PartitionSpec.validate(
+            Map.of(
+                CONFIG_PARTITIONING_DETECTION,
+                "template",
+                CONFIG_PARTITIONING_PATH,
+                "dt={year}-{month}-{day}",
+                CONFIG_PARTITION_SPEC,
+                "year(ts), month(ts), day(ts)"
+            )
+        );
     }
 
     public void testValidateAcceptsSpecWithoutExplicitDetection() {

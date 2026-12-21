@@ -51,6 +51,16 @@ case "$1" in
         exit 1
     ;;
 esac
+
+# The env file must only be writable by root. Older packages installed it
+# group-writable, and package managers keep the ownership and mode of a
+# modified config file on upgrade, so tighten it here. Only write access is
+# removed so stricter permissions set by an administrator are preserved.
+if [ -f "@path.env@" ]; then
+    chown root "@path.env@"
+    chmod go-w "@path.env@"
+fi
+
 # to pick up /usr/lib/sysctl.d/elasticsearch.conf
 if command -v systemctl > /dev/null; then
     systemctl restart systemd-sysctl.service || true

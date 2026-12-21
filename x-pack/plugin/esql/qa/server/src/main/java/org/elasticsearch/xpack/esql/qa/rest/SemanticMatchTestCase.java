@@ -120,6 +120,75 @@ public abstract class SemanticMatchTestCase extends ESRestTestCase {
     public void testDenseSemanticTextPerformsAutoPrefiltering() throws IOException {
         assumeTrue("semantic text capability not available", EsqlCapabilities.Cap.SEMANTIC_TEXT_FIELD_CAPS.isEnabled());
 
+        indexLabeledDenseDocs();
+
+        String query = """
+            FROM test-semantic2 METADATA _score
+            | WHERE keyword_field == "label_1"
+            | WHERE MATCH(semantic_text_field, "violins")
+            | SORT _score DESC
+            | KEEP keyword_field, semantic_text_field
+            | LIMIT 10
+            """;
+
+        Map<String, Object> result = runEsqlQuery(query);
+        assertResultMap(
+            result,
+            matchesList().item(matchesMap().entry("name", "keyword_field").entry("type", "keyword"))
+                .item(matchesMap().entry("name", "semantic_text_field").entry("type", "text")),
+            List.of(List.of("label_1", "violins"), List.of("label_1", "pianos"))
+        );
+    }
+
+    public void testDenseSemanticTextAfterInlineStats() throws IOException {
+        assumeTrue("semantic text capability not available", EsqlCapabilities.Cap.SEMANTIC_TEXT_FIELD_CAPS.isEnabled());
+
+        indexLabeledDenseDocs();
+
+        String query = """
+            FROM test-semantic2 METADATA _score
+            | WHERE keyword_field == "label_1"
+            | INLINE STATS c = COUNT(*) BY keyword_field
+            | WHERE c == 2
+            | WHERE MATCH(semantic_text_field, "violins")
+            | SORT _score DESC
+            | KEEP keyword_field, semantic_text_field
+            | LIMIT 10
+            """;
+
+        Map<String, Object> result = runEsqlQuery(query);
+        assertResultMap(
+            result,
+            matchesList().item(matchesMap().entry("name", "keyword_field").entry("type", "keyword"))
+                .item(matchesMap().entry("name", "semantic_text_field").entry("type", "text")),
+            List.of(List.of("label_1", "violins"), List.of("label_1", "pianos"))
+        );
+    }
+
+    public void testDenseSemanticTextInNonPushableDisjunction() throws IOException {
+        assumeTrue("semantic text capability not available", EsqlCapabilities.Cap.SEMANTIC_TEXT_FIELD_CAPS.isEnabled());
+
+        indexLabeledDenseDocs();
+
+        String query = """
+            FROM test-semantic2 METADATA _score
+            | WHERE keyword_field == "label_1"
+            | WHERE MATCH(semantic_text_field, "violins") OR LENGTH(keyword_field) > 100
+            | SORT _score DESC
+            | KEEP keyword_field, semantic_text_field
+            | LIMIT 10
+            """;
+
+        Map<String, Object> result = runEsqlQuery(query);
+        assertResultMap(
+            result,
+            matchesList().item(matchesMap().entry("name", "keyword_field").entry("type", "keyword"))
+                .item(matchesMap().entry("name", "semantic_text_field").entry("type", "text")),
+            List.of(List.of("label_1", "violins"), List.of("label_1", "pianos"))
+        );
+    }
+
+    private void indexLabeledDenseDocs() throws IOException {
         var request = new Request("POST", "/test-semantic2/_mapping");
         request.setJsonEntity("""
             {
@@ -156,23 +225,6 @@ public abstract class SemanticMatchTestCase extends ESRestTestCase {
             {"semantic_text_field": "pianos", "keyword_field": "label_1"}
             """);
         assertEquals(200, client().performRequest(request).getStatusLine().getStatusCode());
-
-        String query = """
-            FROM test-semantic2 METADATA _score
-            | WHERE keyword_field == "label_1"
-            | WHERE MATCH(semantic_text_field, "violins")
-            | SORT _score DESC
-            | KEEP keyword_field, semantic_text_field
-            | LIMIT 10
-            """;
-
-        Map<String, Object> result = runEsqlQuery(query);
-        assertResultMap(
-            result,
-            matchesList().item(matchesMap().entry("name", "keyword_field").entry("type", "keyword"))
-                .item(matchesMap().entry("name", "semantic_text_field").entry("type", "text")),
-            List.of(List.of("label_1", "violins"), List.of("label_1", "pianos"))
-        );
     }
 
     @Before

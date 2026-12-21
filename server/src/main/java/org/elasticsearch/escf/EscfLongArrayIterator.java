@@ -42,7 +42,7 @@ public final class EscfLongArrayIterator extends EscfNumericArrayIterator {
             case SourceValueType.INT -> elements.intValue();
             case SourceValueType.LONG -> elements.longValue();
             case SourceValueType.FLOAT -> truncate(elements.floatValue());
-            case SourceValueType.DOUBLE -> truncate(elements.doubleValue());
+            case SourceValueType.DOUBLE, SourceValueType.DOUBLE_TEXT -> truncate(elements.doubleValue());
             default -> throw notANumber(type);
         };
         return true;

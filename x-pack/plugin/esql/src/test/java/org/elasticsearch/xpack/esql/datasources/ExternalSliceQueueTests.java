@@ -1902,6 +1902,63 @@ public class ExternalSliceQueueTests extends ESTestCase {
         refillFuture.actionGet(5, TimeUnit.SECONDS);
     }
 
+    public void testForRemotePullReorderRanksAndMergesRemoteBatches() throws Exception {
+        FileSplit initLow = splitWithLongRange("s3://bucket/init_low.parquet", "value", 1, 5);
+        FileSplit initHigh = splitWithLongRange("s3://bucket/init_high.parquet", "value", 10, 20);
+        FileSplit b1Low = splitWithLongRange("s3://bucket/b1_low.parquet", "value", 2, 6);
+        FileSplit b1High = splitWithLongRange("s3://bucket/b1_high.parquet", "value", 30, 40);
+        FileSplit b2Mid = splitWithLongRange("s3://bucket/b2_mid.parquet", "value", 12, 18);
+        FileSplit b2Highest = splitWithLongRange("s3://bucket/b2_highest.parquet", "value", 50, 60);
+        BlockingQueue<ActionListener<ExternalSliceQueue.RemoteBatch>> refills = new LinkedBlockingQueue<>();
+        ExternalSliceQueue queue = ExternalSliceQueue.forRemotePull(
+            List.of(initLow, initHigh),
+            (cancelled, listener) -> refills.add(listener),
+            2
+        );
+        queue.reorder(SplitThresholdSkip.bestFirstOrder("value", ElementType.LONG, false, false));
+
+        // Claim initHigh; initLow remains (<= lowWater=2) and triggers low-water refill of batch 1.
+        assertSame(initHigh, queue.nextSplit());
+        ActionListener<ExternalSliceQueue.RemoteBatch> l1 = refills.poll(5, TimeUnit.SECONDS);
+        assertNotNull(l1);
+        l1.onResponse(new ExternalSliceQueue.RemoteBatch(List.of(b1Low, b1High), false, List.of()));
+
+        // b1High (30..40) must rank ahead of pending initLow (1..5) and b1Low (2..6); claiming it
+        // leaves 2 pending (<= lowWater=2), triggering low-water refill of batch 2 while non-empty.
+        assertSame(b1High, queue.nextSplit());
+        ActionListener<ExternalSliceQueue.RemoteBatch> l2 = refills.poll(5, TimeUnit.SECONDS);
+        assertNotNull(l2);
+        l2.onResponse(new ExternalSliceQueue.RemoteBatch(List.of(b2Mid, b2Highest), true, List.of()));
+
+        assertSame(b2Highest, queue.nextSplit());
+        assertSame(b2Mid, queue.nextSplit());
+        assertSame(b1Low, queue.nextSplit());
+        assertSame(initLow, queue.nextSplit());
+        assertNull(queue.nextSplit());
+        assertFalse(queue.needsRefill());
+        assertEquals(6, queue.totalSlices());
+        queue.close();
+
+        // Empty initial splits + reorder still ranks later remote batches.
+        BlockingQueue<ActionListener<ExternalSliceQueue.RemoteBatch>> emptyRefills = new LinkedBlockingQueue<>();
+        ExternalSliceQueue emptyInitQueue = ExternalSliceQueue.forRemotePull(
+            List.of(),
+            (cancelled, listener) -> emptyRefills.add(listener),
+            0
+        );
+        emptyInitQueue.reorder(SplitThresholdSkip.bestFirstOrder("value", ElementType.LONG, true, false));
+        PlainActionFuture<Void> fEmpty = new PlainActionFuture<>();
+        emptyInitQueue.refill(() -> false).addListener(fEmpty);
+        ActionListener<ExternalSliceQueue.RemoteBatch> lEmpty = emptyRefills.poll(5, TimeUnit.SECONDS);
+        assertNotNull(lEmpty);
+        lEmpty.onResponse(new ExternalSliceQueue.RemoteBatch(List.of(b1High, b1Low), true, List.of()));
+        fEmpty.actionGet(5, TimeUnit.SECONDS);
+        assertSame(b1Low, emptyInitQueue.nextSplit());
+        assertSame(b1High, emptyInitQueue.nextSplit());
+        assertNull(emptyInitQueue.nextSplit());
+        emptyInitQueue.close();
+    }
+
     public void testNextSplitsForBrokerDoesNotRegisterLocalClaims() {
         FileSplit s1 = fileSplit("s3://bucket/s1.parquet");
         FileSplit s2 = fileSplit("s3://bucket/s2.parquet");

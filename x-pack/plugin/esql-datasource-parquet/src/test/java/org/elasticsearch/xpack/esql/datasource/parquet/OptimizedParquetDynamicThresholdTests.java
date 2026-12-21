@@ -20,6 +20,7 @@ import org.apache.parquet.hadoop.ParquetWriter;
 import org.apache.parquet.hadoop.example.ExampleParquetWriter;
 import org.apache.parquet.hadoop.metadata.BlockMetaData;
 import org.apache.parquet.hadoop.metadata.ColumnChunkMetaData;
+import org.apache.parquet.hadoop.metadata.ColumnPath;
 import org.apache.parquet.hadoop.metadata.CompressionCodecName;
 import org.apache.parquet.internal.column.columnindex.ColumnIndex;
 import org.apache.parquet.internal.column.columnindex.OffsetIndex;
@@ -672,13 +673,12 @@ public class OptimizedParquetDynamicThresholdTests extends ESTestCase {
     }
 
     /**
-     * Guards the {@code PreloadedRowGroupMetadata} dotted-path collision: when a Parquet schema has
-     * both literal {@code ["a.b"]} and nested {@code ["a", "b"]}, page-index metadata for one column
-     * overwrites the other. Tests both field orders against real Parquet files and preloaded metadata
-     * to pin: (1) literal-first sort column resolution, (2) exact physical-path chunk selection for
-     * row-group stats, (3) that nested {@code "z..."} bounds overwrite literal {@code "a..."} page
-     * metadata when literal comes first, and (4) that {@code hasAmbiguousDottedPath} disables
-     * page-index threshold pruning so no competitive literal {@code "a..."} row is discarded.
+     * Guards {@code PreloadedRowGroupMetadata} lookup and threshold pruning when a Parquet schema has
+     * both literal {@code ["a.b"]} and nested {@code ["a", "b"]}. Tests both field orders against real
+     * Parquet files and preloaded metadata to pin: (1) literal-first sort column resolution, (2) exact
+     * physical-path chunk selection for row-group stats, (3) non-colliding {@link ColumnPath}-keyed
+     * page-index lookups (literal {@code "a.b"} selects all 400 rows, nested {@code ["a", "b"]} selects 0),
+     * and (4) end-to-end reading returns all 400 competitive literal {@code "a..."} rows.
      */
     public void testCollidingLiteralAndNestedDottedPathNeverPrunesCompetitiveRows() throws Exception {
         MessageType literalFirst = Types.buildMessage()
@@ -747,24 +747,39 @@ public class OptimizedParquetDynamicThresholdTests extends ESTestCase {
 
                 assertTrue(schema.getName(), OptimizedParquetColumnIterator.hasAmbiguousDottedPath(block, "a.b"));
 
-                if (schema == literalFirst) {
-                    // Prove the exact collision: nested ["a", "b"]'s "z..." ColumnIndex overwrote literal ["a.b"]'s
-                    // entry, so evaluating thresholdRowRanges without the ambiguity gate would drop every row.
-                    ColumnIndex collidedCi = preloaded.getColumnIndex(0, "a.b");
-                    OffsetIndex collidedOi = preloaded.getOffsetIndex(0, "a.b");
-                    assertNotNull(collidedCi);
-                    assertNotNull(collidedOi);
-                    RowRanges unguarded = OptimizedParquetColumnIterator.thresholdRowRanges(
-                        threshold,
-                        true,
-                        collidedCi,
-                        collidedOi,
-                        block.getRowCount(),
-                        null
-                    );
-                    assertEquals(0L, unguarded.selectedRowCount());
-                }
+                // PreloadedRowGroupMetadata keys page indexes by exact ColumnPath, so literal ["a.b"] and
+                // nested ["a", "b"] stay distinct in both schema orders.
+                ColumnIndex literalCi = preloaded.getColumnIndex(0, "a.b");
+                OffsetIndex literalOi = preloaded.getOffsetIndex(0, "a.b");
+                assertNotNull(schema.getName(), literalCi);
+                assertNotNull(schema.getName(), literalOi);
+                RowRanges literalRanges = OptimizedParquetColumnIterator.thresholdRowRanges(
+                    threshold,
+                    true,
+                    literalCi,
+                    literalOi,
+                    block.getRowCount(),
+                    null
+                );
+                assertEquals(schema.getName(), 400L, literalRanges.selectedRowCount());
+
+                ColumnIndex nestedCi = preloaded.getColumnIndex(0, ColumnPath.get("a", "b"));
+                OffsetIndex nestedOi = preloaded.getOffsetIndex(0, ColumnPath.get("a", "b"));
+                assertNotNull(schema.getName(), nestedCi);
+                assertNotNull(schema.getName(), nestedOi);
+                RowRanges nestedRanges = OptimizedParquetColumnIterator.thresholdRowRanges(
+                    threshold,
+                    true,
+                    nestedCi,
+                    nestedOi,
+                    block.getRowCount(),
+                    null
+                );
+                assertEquals(schema.getName(), 0L, nestedRanges.selectedRowCount());
             }
+
+            List<String> rows = readColumnWithThreshold(data, "a.b", bytesRefThreshold("a.b", "b", true, false));
+            assertEquals(schema.getName(), rowCount, rows.size());
         }
     }
 

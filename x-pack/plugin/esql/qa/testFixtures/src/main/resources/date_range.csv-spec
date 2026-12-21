@@ -1352,6 +1352,7 @@ decade:integer | last_dr:date_range
 mvFirstDateRangeRow
 required_capability: date_range_field_type_v6
 required_capability: mv_first_last_date_range
+skip_columnar: date_range MV values returned in source order in columnar mode rather than sorted order
 
 FROM mv_decades
 | WHERE decade == 2000
@@ -1366,6 +1367,7 @@ decade:integer | first_dr:date_range
 mvLastDateRangeRow
 required_capability: date_range_field_type_v6
 required_capability: mv_first_last_date_range
+skip_columnar: date_range MV values returned in source order in columnar mode rather than sorted order
 
 FROM mv_decades
 | WHERE decade == 2000

@@ -256,9 +256,9 @@ public class IntoPageWriterTests extends ComputeTestCase {
     }
 
     public void testCrankyBreakerReleasesAndStatsMatchWrittenRows() {
-        BlockFactory crankyFactory = crankyBlockFactory();
-        var crankySink = newSink(crankyFactory.breaker());
-        IntoPageWriter crankyWriter = crankySink.create(new DriverContext(mockBigArrays(), crankyFactory, null));
+        CircuitBreaker breaker = new CrankyCircuitBreakerService.CrankyCircuitBreaker(2);
+        var crankySink = newSink(breaker);
+        IntoPageWriter crankyWriter = crankySink.create(new DriverContext(mockBigArrays(), factory, null));
         int written = 0;
         boolean tripped = false;
         for (int i = 0; i < 1000; i++) {
@@ -273,9 +273,9 @@ public class IntoPageWriterTests extends ComputeTestCase {
             client.answer(CREATED);
             written += actions;
         }
-        assertTrue(tripped);
+        assertTrue("cranky breaker did not trip", tripped);
         assertThat(client.bulks, empty());
-        assertThat(crankyFactory.breaker().getUsed(), equalTo(0L));
+        assertThat(breaker.getUsed(), equalTo(0L));
         assertThat(crankyWriter.stats(), equalTo(noFailures(written, written)));
     }
 
@@ -296,6 +296,53 @@ public class IntoPageWriterTests extends ComputeTestCase {
         assertFalse(driverContext.hasPendingAsyncActions());
         assertThat(sink.failure(), nullValue());
         assertThat(writer.stats(), equalTo(noFailures(2, 2)));
+    }
+
+    /** An async STOP runs the stop hooks of the driver: the writer drops what it is offered from then on. */
+    public void testStopDropsLaterPagesAndFinishesWithWhatWasTaken() {
+        writer.consume(page("h1"));
+        assertThat(client.bulks, hasSize(1));
+
+        assertTrue("a write was cut", driverContext.runStopHooks());
+        assertFalse("nothing is left to cut", driverContext.runStopHooks());
+        writer.consume(page("h2"));
+        writer.finish();
+        assertThat("no page is written after the stop", client.bulks, hasSize(1));
+        assertFalse("the bulk in flight still settles", writer.isFinished());
+
+        client.answer(CREATED);
+        assertTrue(writer.isFinished());
+        assertThat(client.bulks, empty());
+        assertThat(sink.failure(), nullValue());
+        assertThat(writer.stats(), equalTo(noFailures(1, 1)));
+        assertThat(driverContext.breaker().getUsed(), equalTo(0L));
+    }
+
+    /** A stopped query answers as soon as it can: the rows that were taken but not sent are dropped, not sent after the stop. */
+    public void testStopDropsTheRowsThatWereNotSent() {
+        writer.consume(page("sent"));
+        writer.consume(page("held"));
+        assertThat(client.bulks, hasSize(1));
+
+        assertTrue(driverContext.runStopHooks());
+        assertTrue("a stopped writer does not wait for capacity", writer.isBlocked().listener().isDone());
+        writer.finish();
+        client.answer(CREATED);
+        assertThat("the held rows are not sent", client.bulks, empty());
+        assertTrue(writer.isFinished());
+        assertThat(sink.failure(), nullValue());
+        assertThat(writer.stats(), equalTo(noFailures(1, 1)));
+        assertThat(driverContext.breaker().getUsed(), equalTo(0L));
+        assertFalse(driverContext.hasPendingAsyncActions());
+    }
+
+    public void testStopAfterTheLastPageCutsNothing() {
+        writer.consume(page("h1"));
+        writer.finish();
+        assertFalse("the write is winding down on its own", driverContext.runStopHooks());
+        client.answer(CREATED);
+        assertTrue(writer.isFinished());
+        assertThat(writer.stats(), equalTo(noFailures(1, 1)));
     }
 
     public void testCloseAfterFinishKeepsTheAsyncActionUntilBulksSettle() {

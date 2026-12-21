@@ -14,10 +14,13 @@ import org.elasticsearch.xpack.esql.core.expression.Literal;
 import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.GreaterThan;
 
 import java.util.List;
 import java.util.Map;
+
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.datasetColumn;
 
 public class PhysicalNamesTests extends ESTestCase {
 
@@ -48,8 +51,8 @@ public class PhysicalNamesTests extends ESTestCase {
     }
 
     public void testTranslateSchemaRenamesAndPreservesType() {
-        List<Attribute> logical = List.of(ref("id", DataType.LONG), ref("dept", DataType.KEYWORD));
-        List<Attribute> physical = PhysicalNames.translateSchema(logical, RENAMES);
+        List<DatasetField> logical = List.of(datasetColumn("id", DataType.LONG, false), datasetColumn("dept", DataType.KEYWORD, false));
+        List<DatasetField> physical = PhysicalNames.translateSchema(logical, RENAMES);
         assertEquals("emp_no", physical.get(0).name());
         assertEquals(DataType.LONG, physical.get(0).dataType());
         assertEquals("dept", physical.get(1).name()); // untouched instance

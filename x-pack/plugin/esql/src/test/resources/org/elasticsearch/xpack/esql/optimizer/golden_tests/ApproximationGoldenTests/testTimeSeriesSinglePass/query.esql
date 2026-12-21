@@ -1,0 +1,3 @@
+SET approximation={"rows": 10000};
+TS many_series
+  | STATS s = SUM(RATE(requests)), a = AVG(LAST_OVER_TIME(value)) BY group, TBUCKET(1 hour)

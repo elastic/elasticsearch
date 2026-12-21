@@ -12,8 +12,6 @@ import org.elasticsearch.common.util.BigArrays;
 import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.core.SuppressForbidden;
 import org.elasticsearch.test.ESTestCase;
-import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
-import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.datasources.spi.Configured;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReader;
@@ -26,6 +24,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeSet;
+
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.datasetColumn;
 
 /**
  * The lifecycle gate over {@link CsvFormatReader}'s mutable state — the CSV/TSV twin of
@@ -94,6 +94,8 @@ public class CsvFormatReaderStateLifecycleTests extends ESTestCase {
         Map.entry("withSchemaSampleShare", WitherLifecycle.SHARES_COUNTERS),
         Map.entry("withSchemaSampleBytes", WitherLifecycle.SHARES_COUNTERS),
         Map.entry("withPushedFilter", WitherLifecycle.IDENTITY_NO_COPY),
+        Map.entry("withPruningConditions", WitherLifecycle.IDENTITY_NO_COPY),
+        Map.entry("withExpansion", WitherLifecycle.IDENTITY_NO_COPY),
         Map.entry("withDeclaredTypeColumns", WitherLifecycle.IDENTITY_NO_COPY)
     );
 
@@ -264,9 +266,7 @@ public class CsvFormatReaderStateLifecycleTests extends ESTestCase {
         return switch (wither) {
             case "withConfig", "withConfigTrackingConsumedKeys" -> List.<Object[]>of(new Object[] { Map.of("delimiter", "|") });
             case "withOptions" -> List.<Object[]>of(new Object[] { CsvFormatOptions.DEFAULT });
-            case "withSchema" -> List.<Object[]>of(
-                new Object[] { List.of(new ReferenceAttribute(Source.EMPTY, null, "a", DataType.LONG)) }
-            );
+            case "withSchema" -> List.<Object[]>of(new Object[] { List.of(datasetColumn("a", DataType.LONG, false)) });
             case "withDeclaredDateFormats" -> List.<Object[]>of(new Object[] { Map.of("b", "yyyy-MM-dd") });
             case "withDeclaredProvenanceBinding" -> List.<Object[]>of(new Object[] { true }, new Object[] { false });
             case "withHeaderBindingByProvenance" -> List.<Object[]>of(new Object[] { true }, new Object[] { false });
@@ -280,6 +280,8 @@ public class CsvFormatReaderStateLifecycleTests extends ESTestCase {
             case "withSchemaSampleShare" -> List.<Object[]>of(new Object[] { 8 });
             case "withSchemaSampleBytes" -> List.<Object[]>of(new Object[] { 4096L });
             case "withPushedFilter" -> List.<Object[]>of(new Object[] { new Object() });
+            case "withExpansion" -> List.<Object[]>of(new Object[] { List.of() });
+            case "withPruningConditions" -> List.<Object[]>of(new Object[] { List.of() });
             case "withDeclaredTypeColumns" -> List.<Object[]>of(new Object[] { Set.of("a") });
             default -> throw new AssertionError("update sampleArgsFor() for new wither: " + wither);
         };

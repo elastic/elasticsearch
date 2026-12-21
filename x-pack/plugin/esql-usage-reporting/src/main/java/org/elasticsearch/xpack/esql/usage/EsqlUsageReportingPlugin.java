@@ -7,7 +7,9 @@
 
 package org.elasticsearch.xpack.esql.usage;
 
+import org.elasticsearch.cluster.node.DiscoveryNode;
 import org.elasticsearch.common.settings.Setting;
+import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.core.Releasables;
 import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
@@ -21,16 +23,20 @@ import java.util.Collection;
 import java.util.List;
 
 /**
- * Reports the CPU time of ES|QL queries over external sources to the Elastic Usage API, so that Data Federation can be metered on
- * hosted deployments. It is a separate plugin so that it ships in the default distribution but does nothing unless Cloud enables it
- * with {@code xpack.esql.usage_reporting.enabled}.
+ * Reports the CPU time of ES|QL queries over external sources, so that Data Federation can be metered: to the Elastic Usage API on
+ * hosted deployments, or to the usage store of the cluster on self-managed ones (see {@link SinkMode}).
+ * It is a separate plugin so that it ships in the default distribution but does nothing unless Cloud enables it with
+ * {@code xpack.esql.usage_reporting.enabled}.
  * <p>
  * It is loaded only where stateless is not enabled ({@code STATEFUL_ONLY}): Serverless has its own collector, and two meters would
- * count the same queries twice, the worst error possible here.
+ * count the same queries twice, the worst error possible here. If it is loaded on a stateless node anyway, {@code createComponents}
+ * builds nothing, whatever the settings, and logs one ERROR.
  * <p>
  * Life cycle: the {@link UsageListener} is created by ES|QL's extension loader before anything else and asks this plugin for the
  * {@link #accumulator()}, a no-op until {@link #createComponents} has built the real pieces. That happens only when the plugin
- * is enabled and its settings are complete; if they are not, one ERROR lists what is wrong and the plugin stays inactive.
+ * is enabled and a sink is chosen, once, by {@link SinkMode#choose}: a complete Usage API configuration, else a local store if there is
+ * one (only when none of the Usage API settings is set), else nothing (one WARN, or one ERROR listing what is wrong when the Usage API
+ * configuration was started but not finished).
  * The reporter and the publisher are returned from {@code createComponents} as one {@link UsageReportingLifecycle}, so that the
  * node, not this plugin, starts the reporter once the node starts, stops it (final flush) while the node is still running, and
  * closes the publisher.
@@ -49,21 +55,89 @@ public class EsqlUsageReportingPlugin extends Plugin {
 
     @Override
     public Collection<?> createComponents(PluginServices services) {
-        UsageReportingSettings settings = UsageReportingSettings.of(services.environment().settings());
+        // Second, independent protection against double metering: Serverless has its own collector, and the loader should never load
+        // this plugin there (STATEFUL_ONLY). Whether to stay inactive depends on no setting of this plugin, so that no configuration can
+        // switch it off.
+        Settings nodeSettings = services.environment().settings();
+        if (DiscoveryNode.isStateless(nodeSettings)) {
+            logger.error(
+                "{}",
+                UsageReportingLogs.line(
+                    UsageReportingLogs.INACTIVE,
+                    "deployment",
+                    UsageReportingSettings.DEPLOYMENT_ID.get(nodeSettings),
+                    "reason",
+                    "stateless",
+                    "detail",
+                    "usage reporting is loaded on a stateless node, where it must never run, nothing is reported"
+                )
+            );
+            return List.of();
+        }
+        UsageReportingSettings settings = UsageReportingSettings.of(nodeSettings);
         if (settings.enabled() == false) {
             return List.of();
         }
-        List<String> problems = settings.problems();
-        if (problems.isEmpty() == false) {
-            logger.error("usage reporting is enabled but its configuration is incomplete or invalid: {}; it stays inactive", problems);
-            return List.of();
-        }
+        // What the log lines call the deployment: the node id once the local store is chosen, as in the lines of its publisher.
+        String deployment = settings.deploymentId();
         // Like missing settings, a failure to build the pieces must not stop the node: it stays inactive.
         try {
-            return List.of(activate(settings, services));
+            // A complete Usage API configuration decides without looking for a local store; only otherwise is the factory asked.
+            SinkMode mode = SinkMode.choose(settings, () -> localSinkFactory().isAvailable(services));
+            if (mode == SinkMode.NONE) {
+                logNoSink(settings, settings.problems());
+                return List.of();
+            }
+            if (mode == SinkMode.LOCAL_STORE) {
+                deployment = services.nodeEnvironment().nodeId();
+            }
+            UsageReportingLifecycle lifecycle = activate(settings, mode, services);
+            logger.info("{}", UsageReportingLogs.line(UsageReportingLogs.SINK_SELECTED, "deployment", deployment, "sink", mode.label()));
+            return List.of(lifecycle);
         } catch (Exception e) {
-            logger.error("usage reporting failed to start: it stays inactive and nothing is reported", e);
+            logger.error(
+                "{}",
+                UsageReportingLogs.line(
+                    UsageReportingLogs.INACTIVE,
+                    "deployment",
+                    deployment,
+                    "reason",
+                    "startup_failure",
+                    "detail",
+                    "usage reporting failed to start and nothing is reported: " + e
+                ),
+                e
+            );
             return List.of();
+        }
+    }
+
+    /** Enabled, but there is nowhere to send the usage: one line, ERROR if the Usage API configuration was started but not finished. */
+    private static void logNoSink(UsageReportingSettings settings, List<String> problems) {
+        if (SinkMode.partlyConfigured(settings)) {
+            logger.error(
+                "{}",
+                UsageReportingLogs.line(
+                    UsageReportingLogs.INACTIVE,
+                    "deployment",
+                    settings.deploymentId(),
+                    "reason",
+                    "configuration",
+                    "detail",
+                    "usage reporting is enabled but its configuration is incomplete or invalid, nothing is reported: " + problems
+                )
+            );
+        } else {
+            logger.warn(
+                "{}",
+                UsageReportingLogs.line(
+                    UsageReportingLogs.NO_SINK,
+                    "deployment",
+                    settings.deploymentId(),
+                    "detail",
+                    "usage reporting is enabled but there is neither a Usage API configuration nor a local usage store, nothing is reported"
+                )
+            );
         }
     }
 
@@ -71,32 +145,63 @@ public class EsqlUsageReportingPlugin extends Plugin {
      * Builds the pieces and, only when all of them are built, makes the accumulator visible to the listener, so that a failure
      * leaves the plugin inactive. Nothing runs yet: the reporter starts with the node.
      */
-    UsageReportingLifecycle activate(UsageReportingSettings settings, PluginServices services) {
+    UsageReportingLifecycle activate(UsageReportingSettings settings, SinkMode mode, PluginServices services) {
+        assert mode != SinkMode.NONE : "nothing is built without a sink";
         // The node id comes from the node environment: the cluster service has no local node until the node has started,
         // which is after createComponents.
-        SourceIdentity identity = new SourceIdentity(
-            services.nodeEnvironment().nodeId(),
-            settings.deploymentId(),
-            settings.clusterId(),
-            settings.provider(),
-            settings.region()
-        );
-        UsageAccumulator newAccumulator = UsageComponents.newAccumulator(settings);
-        UsagePublisher newPublisher = buildPublisher(settings);
+        String nodeId = services.nodeEnvironment().nodeId();
+        SourceIdentity identity = switch (mode) {
+            case USAGE_API -> new SourceIdentity(
+                nodeId,
+                settings.deploymentId(),
+                settings.clusterId(),
+                settings.provider(),
+                settings.region()
+            );
+            case LOCAL_STORE -> SourceIdentity.local(nodeId);
+            case NONE -> throw new AssertionError("nothing is built without a sink");
+        };
+        // Created here, not in createComponents, so that a plugin that stays inactive registers no metric at all.
+        UsageReportingMetrics metrics = newMetrics(services);
+        UsagePublisher newPublisher = null;
+        UsageAccumulator newAccumulator;
         UsageReporter newReporter;
         boolean built = false;
         try {
-            newReporter = buildReporter(settings, newAccumulator, newPublisher, identity, services);
+            newAccumulator = UsageComponents.newAccumulator(settings, metrics);
+            newPublisher = mode == SinkMode.USAGE_API
+                ? buildPublisher(settings, metrics)
+                : localSinkFactory().create(settings, metrics, services);
+            newReporter = buildReporter(settings, newAccumulator, newPublisher, identity, services, metrics);
             built = true;
         } finally {
-            // Whatever is thrown, an Error included: no lifecycle component owns the publisher yet.
+            // Whatever is thrown, an Error included: no lifecycle component owns the publisher and the metrics yet.
             if (built == false) {
-                Releasables.closeWhileHandlingException(newPublisher);
+                Releasables.closeWhileHandlingException(newPublisher, metrics);
             }
         }
-        this.reportExempt = settings.reportExempt();
+        // The local store has no exemption field: its usage is never exempt, whatever the setting says.
+        this.reportExempt = settings.reportExempt() && mode == SinkMode.USAGE_API;
         this.accumulator = newAccumulator;
-        return new UsageReportingLifecycle(newReporter, newPublisher, this::deactivate);
+        return new UsageReportingLifecycle(newReporter, newPublisher, metrics, identity.logLabel(), this::deactivate);
+    }
+
+    /** The on-prem usage store; a seam, until the real one exists the default says there is none. */
+    LocalSinkFactory localSinkFactory() {
+        return LocalSinkFactory.NONE;
+    }
+
+    /**
+     * The metrics are best effort: a registry that refuses an instrument must not keep the usage from being reported, so the
+     * reporting then runs with metrics that publish nothing (the log lines are not affected).
+     */
+    private static UsageReportingMetrics newMetrics(PluginServices services) {
+        try {
+            return new UsageReportingMetrics(services.telemetryProvider().getMeterRegistry(), Clock.systemUTC());
+        } catch (Exception e) {
+            logger.warn("could not register the metrics of the usage reporting, they are not published", e);
+            return UsageReportingMetrics.noop();
+        }
     }
 
     /** The reporter could not start: the listener goes back to a no-op accumulator, and the node keeps running. */
@@ -106,8 +211,8 @@ public class EsqlUsageReportingPlugin extends Plugin {
     }
 
     /** Builds the publisher; a seam so that tests can observe when it is closed. */
-    UsagePublisher buildPublisher(UsageReportingSettings settings) {
-        return UsageComponents.newPublisher(settings, sslProfile());
+    UsagePublisher buildPublisher(UsageReportingSettings settings, UsageReportingMetrics metrics) {
+        return UsageComponents.newPublisher(settings, sslProfile(), metrics);
     }
 
     /**
@@ -134,17 +239,19 @@ public class EsqlUsageReportingPlugin extends Plugin {
         UsageAccumulator accumulator,
         UsagePublisher publisher,
         SourceIdentity identity,
-        PluginServices services
+        PluginServices services,
+        UsageReportingMetrics metrics
     ) {
         return UsageComponents.newReporter(
             settings,
             accumulator,
             UsageComponents.newRecordBuilder(settings),
-            UsageComponents.newPendingStore(settings),
+            UsageComponents.newPendingStore(settings, metrics),
             publisher,
             identity,
             services.threadPool(),
-            Clock.systemUTC()
+            Clock.systemUTC(),
+            metrics
         );
     }
 

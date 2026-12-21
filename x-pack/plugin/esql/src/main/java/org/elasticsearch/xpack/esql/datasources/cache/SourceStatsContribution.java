@@ -7,6 +7,7 @@
 
 package org.elasticsearch.xpack.esql.datasources.cache;
 
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.xpack.esql.datasources.SourceStatisticsSerializer;
 import org.elasticsearch.xpack.esql.datasources.spi.SourceStatistics;
 
@@ -96,6 +97,41 @@ sealed interface SourceStatsContribution {
      * survivor statistics, and the readers themselves suppress the publish when the projection decided the drops.
      */
     record Poison() implements SourceStatsContribution {}
+
+    /**
+     * Which source produced a contribution and which object version it read, as the data node stamped them
+     * ({@link ExternalStats#SOURCE_IDENTITY_KEY}, {@link ExternalStats#OBJECT_VERSION_KEY}). Either is {@code null} when
+     * not known: an older node stamps neither, and a read with no listed version stamps no version. {@code rewritten} is
+     * set by the reconcile when the source read several versions of the path. {@code bound} is the source that the
+     * stamped part of a group mixing stamped and unstamped contributions came from: the group matches as unstamped (the
+     * unstamped part may come from any source) but must never enrich a record of a different one.
+     */
+    record Provenance(@Nullable String source, @Nullable String version, boolean rewritten, @Nullable String bound) {
+        static final Provenance UNKNOWN = new Provenance(null, null, false);
+
+        Provenance(@Nullable String source, @Nullable String version, boolean rewritten) {
+            this(source, version, rewritten, null);
+        }
+
+        static Provenance of(Map<String, Object> raw) {
+            return new Provenance(
+                raw.get(ExternalStats.SOURCE_IDENTITY_KEY) instanceof String s ? s : null,
+                raw.get(ExternalStats.OBJECT_VERSION_KEY) instanceof String v ? v : null,
+                false
+            );
+        }
+
+        /**
+         * Whether a contribution with this provenance may describe the record at {@code key}: a known source must be
+         * the record's, and a version known on both sides must be the same. Unknown on either side matches, as before
+         * provenance was carried, except a record with no version when the source read several: each of them would
+         * match it, and the last one filed would win.
+         */
+        boolean matches(SchemaCacheKey key) {
+            return (source == null || source.equals(key.dataset().producer()))
+                && (version == null || (key.version() == null ? rewritten == false : version.equals(key.version())));
+        }
+    }
 
     /**
      * Classifies a raw wire contribution by its marker keys. A poison marker is its own entry; a

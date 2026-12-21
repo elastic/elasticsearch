@@ -88,8 +88,11 @@ public class Cache<K, V> {
     // the number of entries in the cache
     private int count = 0;
 
-    // the weight of the entries in the cache
+    // the weight of the entries in the cache (guarded by lruLock)
     private long weight = 0;
+
+    // committed weight snapshot published right before releasing lruLock for lock-free readers
+    private volatile long publishedWeight = 0;
 
     // the maximum weight that this cache supports
     private long maximumWeight = -1;
@@ -231,7 +234,7 @@ public class Cache<K, V> {
                         try {
                             evictEntry(entry);
                         } finally {
-                            lruLock.unlock();
+                            unlockLru();
                         }
                     }
                     return null;
@@ -244,6 +247,21 @@ public class Cache<K, V> {
                 misses.increment();
                 return null;
             }
+        }
+
+        V getIfCompleted(K key, long now) {
+            CompletableFuture<Entry<K, V>> future;
+            readLock.lock();
+            try {
+                future = map == null ? null : map.get(key);
+            } finally {
+                readLock.unlock();
+            }
+            if (future == null || future.isDone() == false || future.isCompletedExceptionally()) {
+                return null;
+            }
+            Entry<K, V> entry = future.getNow(null);
+            return entry == null || isExpired(entry, now) ? null : entry.value;
         }
 
         /**
@@ -443,6 +461,16 @@ public class Cache<K, V> {
         return get(key, now(), false);
     }
 
+    /**
+     * Observationally returns {@code key}'s value if completed and unexpired, or {@code null}. May wait to acquire the
+     * segment read lock (including behind a same-segment {@link #put} waiting on a replaced load), but never waits on
+     * the sampled future, never acquires the LRU lock, never weighs, never updates stats/LRU/access-time, and never
+     * evicts. Hits never pin; do not follow with {@link #get} for non-blocking reads.
+     */
+    public V getIfCompleted(K key) {
+        return getCacheSegment(key).getIfCompleted(key, now());
+    }
+
     private V get(K key, long now, boolean eagerEvict) {
         return get(key, now, eagerEvict, null);
     }
@@ -600,7 +628,7 @@ public class Cache<K, V> {
             }
             promote(tuple.v1(), now);
         } finally {
-            lruLock.unlock();
+            unlockLru();
         }
         if (replaced) {
             removalListener.onRemoval(
@@ -616,7 +644,7 @@ public class Cache<K, V> {
             try {
                 delete(entry, RemovalNotification.RemovalReason.INVALIDATED);
             } finally {
-                lruLock.unlock();
+                unlockLru();
             }
         } catch (ExecutionException e) {
             // ok
@@ -705,7 +733,7 @@ public class Cache<K, V> {
                 }
             }
         } finally {
-            lruLock.unlock();
+            unlockLru();
         }
         while (h != null) {
             removalListener.onRemoval(new RemovalNotification<>(h.key, h.value, RemovalNotification.RemovalReason.INVALIDATED));
@@ -722,7 +750,7 @@ public class Cache<K, V> {
         try {
             evict(now);
         } finally {
-            lruLock.unlock();
+            unlockLru();
         }
     }
 
@@ -736,12 +764,14 @@ public class Cache<K, V> {
     }
 
     /**
-     * The weight of the entries in the cache.
+     * The weight of the entries in the cache. Callers that already hold {@code lruLock} (for example,
+     * removal listeners running during eviction) observe the live weight; other callers observe the
+     * last published weight snapshot without acquiring {@code lruLock}.
      *
      * @return the weight of the entries in the cache
      */
     public long weight() {
-        return weight;
+        return lruLock.isHeldByCurrentThread() ? weight : publishedWeight;
     }
 
     /**
@@ -863,7 +893,7 @@ public class Cache<K, V> {
                     current = null;
                     delete(entry, RemovalNotification.RemovalReason.INVALIDATED);
                 } finally {
-                    lruLock.unlock();
+                    unlockLru();
                 }
             }
         }
@@ -916,8 +946,15 @@ public class Cache<K, V> {
                 evict(now);
             }
         } finally {
-            lruLock.unlock();
+            unlockLru();
         }
+    }
+
+    private void unlockLru() {
+        if (lruLock.getHoldCount() == 1) {
+            publishedWeight = weight;
+        }
+        lruLock.unlock();
     }
 
     private void evict(long now) {

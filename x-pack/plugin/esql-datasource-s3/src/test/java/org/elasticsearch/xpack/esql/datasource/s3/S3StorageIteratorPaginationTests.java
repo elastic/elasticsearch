@@ -17,13 +17,16 @@ import software.amazon.awssdk.services.s3.model.S3Exception;
 import software.amazon.awssdk.services.s3.model.S3Object;
 
 import org.elasticsearch.core.Releasable;
+import org.elasticsearch.tasks.TaskCancelledException;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.esql.datasources.StorageEntry;
 import org.elasticsearch.xpack.esql.datasources.StorageIterator;
+import org.elasticsearch.xpack.esql.datasources.StorageRetryCancellation;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalPlanningIo;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalUnavailableException;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageChildren;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
+import org.elasticsearch.xpack.esql.datasources.spi.StorageProvider.ListingPage;
 import org.mockito.ArgumentCaptor;
 
 import java.io.IOException;
@@ -31,6 +34,7 @@ import java.io.UncheckedIOException;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.NoSuchElementException;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.not;
@@ -69,6 +73,34 @@ public class S3StorageIteratorPaginationTests extends ESTestCase {
         assertNull(requests.getAllValues().get(0).continuationToken());
         for (int i = 1; i < pageCount; i++) {
             assertEquals("token-" + i, requests.getAllValues().get(i).continuationToken());
+        }
+    }
+
+    public void testMultiPageListingWithNamePrefixForwardsPrefixAndTokens() throws IOException {
+        int pageCount = randomIntBetween(2, 6);
+        List<ListObjectsV2Response> pages = new ArrayList<>();
+        List<String> expected = new ArrayList<>();
+        for (int i = 0; i < pageCount; i++) {
+            expected.add("01_" + i + ".csv");
+            pages.add(
+                i == pageCount - 1 ? lastPage(List.of("data/01_" + i + ".csv")) : page(List.of("data/01_" + i + ".csv"), "token-" + (i + 1))
+            );
+        }
+        S3Client client = clientReturning(pages);
+        S3StorageProvider provider = S3StorageProvider.forTesting(client, null);
+        List<String> names = new ArrayList<>();
+        try (StorageIterator iterator = provider.listObjects(PREFIX, "01", true)) {
+            while (iterator.hasNext()) {
+                names.add(iterator.next().path().objectName());
+            }
+        }
+        assertEquals(expected, names);
+
+        ArgumentCaptor<ListObjectsV2Request> requests = ArgumentCaptor.forClass(ListObjectsV2Request.class);
+        verify(client, times(pageCount)).listObjectsV2(requests.capture());
+        for (int i = 0; i < pageCount; i++) {
+            assertEquals("data/01", requests.getAllValues().get(i).prefix());
+            assertEquals(i == 0 ? null : "token-" + i, requests.getAllValues().get(i).continuationToken());
         }
     }
 
@@ -275,6 +307,59 @@ public class S3StorageIteratorPaginationTests extends ESTestCase {
         verify(client, times(2)).listObjectsV2(any(ListObjectsV2Request.class));
     }
 
+    public void testListObjectsPageReturnsFirstPageAndToken() throws IOException {
+        S3Client client = clientReturning(List.of(page(List.of("data/a.csv", "data/b.csv"), "token-1"), lastPage(List.of("data/c.csv"))));
+        S3StorageProvider provider = S3StorageProvider.forTesting(client, null);
+
+        ListingPage first = provider.listObjectsPage(PREFIX, "", true, null);
+        assertEquals(List.of("a.csv", "b.csv"), namesOf(first));
+        assertEquals("token-1", first.nextToken());
+        verify(client, times(1)).listObjectsV2(any(ListObjectsV2Request.class));
+    }
+
+    public void testListObjectsPageChainsTokensUntilLastPageHasNull() throws IOException {
+        S3Client client = clientReturning(
+            List.of(page(List.of("data/a.csv"), "token-1"), page(List.of("data/b.csv"), "token-2"), lastPage(List.of("data/c.csv")))
+        );
+        S3StorageProvider provider = S3StorageProvider.forTesting(client, null);
+
+        ListingPage first = provider.listObjectsPage(PREFIX, "", true, null);
+        ListingPage second = provider.listObjectsPage(PREFIX, "", true, first.nextToken());
+        ListingPage last = provider.listObjectsPage(PREFIX, "", true, second.nextToken());
+
+        assertEquals(List.of("a.csv"), namesOf(first));
+        assertEquals("token-1", first.nextToken());
+        assertEquals(List.of("b.csv"), namesOf(second));
+        assertEquals("token-2", second.nextToken());
+        assertEquals(List.of("c.csv"), namesOf(last));
+        assertNull(last.nextToken());
+
+        ArgumentCaptor<ListObjectsV2Request> requests = ArgumentCaptor.forClass(ListObjectsV2Request.class);
+        verify(client, times(3)).listObjectsV2(requests.capture());
+        assertNull(requests.getAllValues().get(0).continuationToken());
+        assertEquals("token-1", requests.getAllValues().get(1).continuationToken());
+        assertEquals("token-2", requests.getAllValues().get(2).continuationToken());
+    }
+
+    public void testListObjectsPageTruncatedWithoutTokenFails() {
+        S3Client client = clientReturning(List.of(truncatedWithoutToken("data/a.csv")));
+        S3StorageProvider provider = S3StorageProvider.forTesting(client, null);
+
+        IOException thrown = expectThrows(IOException.class, () -> provider.listObjectsPage(PREFIX, "", true, null));
+        assertThat(thrown.getMessage(), containsString("without a continuation token"));
+        verify(client, times(1)).listObjectsV2(any(ListObjectsV2Request.class));
+    }
+
+    public void testListObjectsPageAndIteratorShareOneMetadataGetPerPage() throws IOException {
+        S3Client client = clientReturning(List.of(page(List.of("data/a.csv"), "token-1"), lastPage(List.of("data/b.csv"))));
+        ExternalPlanningIo io = new ExternalPlanningIo();
+
+        try (Releasable ignored = ExternalPlanningIo.activate(io)) {
+            assertEquals(List.of("a.csv", "b.csv"), listNames(client));
+        }
+        assertEquals("iterator pages through listObjectsPage, so each LIST is counted once", 2L, io.requestCount());
+    }
+
     public void testListChildrenTruncatedPageWithoutTokenCountsTheRequestOnce() {
         S3Client client = clientReturning(List.of(truncatedWithoutToken("data/a.csv")));
         S3StorageProvider provider = S3StorageProvider.forTesting(client, null);
@@ -285,6 +370,74 @@ public class S3StorageIteratorPaginationTests extends ESTestCase {
         }
 
         assertEquals(1L, io.requestCount());
+    }
+
+    public void testListObjectsPageCountsDispatchAttemptOnceIncludingAbortHealAndFailure() throws IOException {
+        ExternalPlanningIo preCancelledIo = new ExternalPlanningIo();
+        S3Client unusedClient = mock(S3Client.class);
+        S3StorageProvider preCancelledProvider = S3StorageProvider.forTesting(unusedClient, null);
+        try (Releasable ignored = ExternalPlanningIo.activate(preCancelledIo)) {
+            expectThrows(
+                TaskCancelledException.class,
+                () -> StorageRetryCancellation.runWithCancellation(
+                    () -> true,
+                    () -> preCancelledProvider.listObjectsPage(PREFIX, "", true, null)
+                )
+            );
+        }
+        verify(unusedClient, times(0)).listObjectsV2(any(ListObjectsV2Request.class));
+        assertEquals("pre-start cancellation must not count an S3 LIST", 0L, preCancelledIo.requestCount());
+
+        AtomicBoolean cancelled = new AtomicBoolean(false);
+        S3Client abortedClient = mock(S3Client.class);
+        when(abortedClient.listObjectsV2(any(ListObjectsV2Request.class))).thenAnswer(invocation -> {
+            cancelled.set(true);
+            throw new IOException("socket aborted");
+        });
+        S3StorageProvider abortedProvider = S3StorageProvider.forTesting(abortedClient, null);
+        ExternalPlanningIo abortedIo = new ExternalPlanningIo();
+        try (Releasable ignored = ExternalPlanningIo.activate(abortedIo)) {
+            expectThrows(
+                TaskCancelledException.class,
+                () -> StorageRetryCancellation.runWithCancellation(
+                    cancelled::get,
+                    () -> abortedProvider.listObjectsPage(PREFIX, "", true, null)
+                )
+            );
+        }
+        verify(abortedClient, times(1)).listObjectsV2(any(ListObjectsV2Request.class));
+        assertEquals("started-then-aborted LIST must count the dispatched request once", 1L, abortedIo.requestCount());
+
+        S3Client failingClient = mock(S3Client.class);
+        when(failingClient.listObjectsV2(any(ListObjectsV2Request.class))).thenThrow(s3Failure(500));
+        S3StorageProvider failingProvider = S3StorageProvider.forTesting(failingClient, null);
+        ExternalPlanningIo failIo = new ExternalPlanningIo();
+        try (Releasable ignored = ExternalPlanningIo.activate(failIo)) {
+            expectThrows(ExternalUnavailableException.class, () -> failingProvider.listObjectsPage(PREFIX, "", true, null));
+        }
+        assertEquals("ordinary failed LIST must count once", 1L, failIo.requestCount());
+
+        S3Client healClient = mock(S3Client.class);
+        when(healClient.listObjectsV2(any(ListObjectsV2Request.class))).thenThrow(s3Failure(301))
+            .thenReturn(lastPage(List.of("data/a.csv")));
+        AtomicBoolean healed = new AtomicBoolean(false);
+        S3StorageProvider healProvider = new S3StorageProvider(healClient, null, null) {
+            @Override
+            boolean healWrongRegion(String bucket, Throwable cause) {
+                return healed.compareAndSet(false, true);
+            }
+        };
+        ExternalPlanningIo healIo = new ExternalPlanningIo();
+        try (Releasable ignored = ExternalPlanningIo.activate(healIo)) {
+            ListingPage page = healProvider.listObjectsPage(PREFIX, "", true, null);
+            assertEquals(List.of("a.csv"), namesOf(page));
+        }
+        assertTrue(healed.get());
+        assertEquals("wrong-region heal retry must count both dispatched LISTs", 2L, healIo.requestCount());
+    }
+
+    private static List<String> namesOf(ListingPage page) {
+        return page.entries().stream().map(e -> e.path().objectName()).toList();
     }
 
     private static List<String> listNames(S3Client client) throws IOException {

@@ -74,6 +74,15 @@ public interface SearchStats {
     }
 
     /**
+     * Whether Lucene can search the nested child {@code field} with a full-text function, on every applicable shard: as {@link
+     * #nestedFieldIsSearchable} says, and mapped as {@code type}. Unlike {@link #nestedFieldIsQueryable} it does not compare the
+     * values as read, so it needs no doc values and allows a normalizer, which Lucene applies to the query.
+     */
+    default boolean nestedFieldIsSearchableAs(FieldName field, DataType type) {
+        return false;
+    }
+
+    /**
      * Whether every shard here can query {@code field}, read as {@code type}: see
      * {@link SearchContextStats#isQueryable(SearchExecutionContext, String, DataType, boolean)}. At least one must hold the field.
      */
@@ -86,6 +95,14 @@ public interface SearchStats {
      * field other indices map.
      */
     default boolean readsKey(FieldName field) {
+        return false;
+    }
+
+    /**
+     * Whether every shard here can look up {@code field} in its terms dictionary under the resolved field name.
+     * See {@link SearchContextStats#holdsValuesAsTerms(MappedFieldType)}.
+     */
+    default boolean holdsValuesAsTerms(FieldName field) {
         return false;
     }
 
@@ -211,6 +228,14 @@ public interface SearchStats {
      */
     default MappedFieldType fieldType(FieldName name) {
         return null;
+    }
+
+    /**
+     * Returns true if the field's doc-values support full geometry reconstruction. This is used by the
+     * optimizer to decide whether shape fields can be read from doc-values instead of source.
+     */
+    default boolean supportsGeometryDocValueReconstruction(FieldName name) {
+        return false;
     }
 
     /**

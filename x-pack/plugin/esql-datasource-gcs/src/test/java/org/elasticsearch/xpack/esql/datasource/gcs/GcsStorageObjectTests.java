@@ -27,6 +27,7 @@ import org.elasticsearch.xpack.esql.datasources.spi.DirectReadBuffer;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalClientException;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalObjectChangedException;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalUnavailableException;
+import org.elasticsearch.xpack.esql.datasources.spi.StorageObject;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageObjectMetrics;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
 
@@ -178,6 +179,88 @@ public class GcsStorageObjectTests extends ESTestCase {
         }
         verify(mockReader).seek(10);
         verify(mockReader).limit(60);
+    }
+
+    /**
+     * The GCS client reports a 416 as {@code -1} from the first {@code ReadChannel.read}, not as a status from
+     * {@code reader()}. An empty start at byte 0 is an empty object, and the length is pinned before the
+     * {@code -1} is returned.
+     */
+    public void testClosedRange416AtStartIsAnEmptyObject() throws IOException {
+        ReadChannel mockReader = mock(ReadChannel.class);
+        when(mockReader.read(any(ByteBuffer.class))).thenReturn(-1);
+        when(mockStorage.reader(any(BlobId.class))).thenReturn(mockReader);
+
+        StoragePath path = StoragePath.of("gs://my-bucket/data/file.parquet");
+        GcsStorageObject obj = new GcsStorageObject(mockStorage, "my-bucket", "data/file.parquet", path);
+
+        try (InputStream stream = obj.newStream(0, 32)) {
+            assertEquals(-1, stream.read());
+        }
+        assertEquals(0L, obj.knownLength());
+        assertTrue(obj.exists());
+    }
+
+    /** An empty start of a closed range past byte 0 is a failed range, and it does not pin a length. */
+    public void testClosedRange416PastStartFails() throws IOException {
+        ReadChannel mockReader = mock(ReadChannel.class);
+        when(mockReader.read(any(ByteBuffer.class))).thenReturn(-1);
+        when(mockStorage.reader(any(BlobId.class))).thenReturn(mockReader);
+
+        StoragePath path = StoragePath.of("gs://my-bucket/data/file.parquet");
+        GcsStorageObject obj = new GcsStorageObject(mockStorage, "my-bucket", "data/file.parquet", path);
+
+        try (InputStream stream = obj.newStream(10, 32)) {
+            ExternalClientException e = expectThrows(ExternalClientException.class, stream::read);
+            assertTrue(e.getMessage().contains("416"));
+        }
+        assertEquals(StorageObject.READ_TO_END, obj.knownLength());
+    }
+
+    /** A 416 from the metadata GET is not an empty object. That status belongs to the range read. */
+    public void testMetadata416DoesNotLookLikeAnEmptyObject() {
+        when(mockStorage.get(any(BlobId.class))).thenThrow(new StorageException(416, "Range Not Satisfiable"));
+
+        StoragePath path = StoragePath.of("gs://my-bucket/data/file.parquet");
+        GcsStorageObject obj = new GcsStorageObject(mockStorage, "my-bucket", "data/file.parquet", path);
+
+        expectThrows(IOException.class, () -> obj.newStream(0, 32));
+        assertEquals(StorageObject.READ_TO_END, obj.knownLength());
+    }
+
+    /** The metadata GET that pins the generation also publishes the object size for the retry layer. */
+    public void testRangedOpenPublishesKnownLengthFromTheBlob() throws IOException {
+        Blob blob = mock(Blob.class);
+        when(blob.getGeneration()).thenReturn(1L);
+        when(blob.getSize()).thenReturn(24L);
+        when(mockStorage.get(any(BlobId.class))).thenReturn(blob);
+        ReadChannel mockReader = mock(ReadChannel.class);
+        when(mockStorage.reader(any(BlobId.class), any())).thenReturn(mockReader);
+
+        StoragePath path = StoragePath.of("gs://my-bucket/data/file.parquet");
+        GcsStorageObject obj = new GcsStorageObject(mockStorage, "my-bucket", "data/file.parquet", path);
+        assertEquals(StorageObject.READ_TO_END, obj.knownLength());
+
+        obj.newStream(0, 1024).close();
+        assertEquals(24L, obj.knownLength());
+    }
+
+    /** A generation seeded from a listing does not carry a size; the ranged open still publishes one. */
+    public void testRangedOpenPublishesSizeWhenGenerationWasSeeded() throws IOException {
+        Blob blob = mock(Blob.class);
+        when(blob.getGeneration()).thenReturn(7L);
+        when(blob.getSize()).thenReturn(24L);
+        when(mockStorage.get(any(BlobId.class))).thenReturn(blob);
+        ReadChannel mockReader = mock(ReadChannel.class);
+        when(mockStorage.reader(any(BlobId.class), any())).thenReturn(mockReader);
+
+        StoragePath path = StoragePath.of("gs://my-bucket/data/file.parquet");
+        GcsStorageObject obj = new GcsStorageObject(mockStorage, "my-bucket", "data/file.parquet", path);
+        obj.seedVersion("7");
+        assertEquals(StorageObject.READ_TO_END, obj.knownLength());
+
+        obj.newStream(0, 1024).close();
+        assertEquals(24L, obj.knownLength());
     }
 
     public void testNewStreamWraps404AsObjectNotFound() {

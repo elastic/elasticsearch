@@ -85,7 +85,6 @@ public class FetchContextsIT extends AbstractEsqlIntegTestCase {
 
     @Before
     public void setupIndexAndCounters() {
-        assumeTrue("the fetch phase needs its feature flag", EsqlFlags.FETCH_PHASE_FEATURE_FLAG.isEnabled());
         assumeTrue("the fetch_phase pragma needs a snapshot build", canUseQueryPragmas());
         shards = between(3, 6);
         assertAcked(
@@ -256,6 +255,44 @@ public class FetchContextsIT extends AbstractEsqlIntegTestCase {
         }
         assertThat(fetched, not(empty()));
         assertBusy(() -> assertThat(freed.get(), equalTo(registered.get())));
+    }
+
+    /**
+     * The fetch of a {@code FORK} reads the readers of the query's snapshot. The data nodes of the branches register no
+     * context of their own, so the only registered contexts are the readers of the snapshot, one per shard. They are open
+     * while the fetch reads them, and the query frees them all once it ended.
+     */
+    public void testAForkFetchesFromTheReadersOfTheSnapshot() throws Exception {
+        assumeTrue("the fetch of a FORK reads the query snapshot", EsqlFlags.QUERY_SNAPSHOT_FEATURE_FLAG.isEnabled());
+        Set<ShardSearchContextId> fetched = ConcurrentHashMap.newKeySet();
+        Set<ShardSearchContextId> openWhileFetching = ConcurrentHashMap.newKeySet();
+        for (TransportService transportService : internalCluster().getInstances(TransportService.class)) {
+            ((MockTransportService) transportService).<FetchRequest>addRequestHandlingBehavior(
+                FetchService.FETCH_ACTION_NAME,
+                (handler, request, channel, task) -> {
+                    request.shards().forEach(shard -> fetched.add(shard.contextId()));
+                    openWhileFetching.addAll(registeredIds);
+                    handler.messageReceived(request, channel, task);
+                }
+            );
+        }
+        String query = "FROM "
+            + INDEX
+            + " | FORK (WHERE ts % 2 == 0 | SORT ts DESC | LIMIT 5) (WHERE ts % 3 == 0 | SORT ts DESC | LIMIT 5)"
+            + " | SORT ts DESC | LIMIT 3 | KEEP a, b, ts";
+        try (EsqlQueryResponse response = run(request(query, true))) {
+            assertThat(
+                getValuesList(response),
+                equalTo(List.of(List.of("a-58", 580L, 58L), List.of("a-57", 570L, 57L), List.of("a-56", 560L, 56L)))
+            );
+        }
+        assertThat(fetched, not(empty()));
+        assertThat("the fetch reads the readers of the snapshot", fetched, everyItem(in(openWhileFetching)));
+        assertThat("a reader of the snapshot per shard, and no other context", registered.get(), equalTo(shards));
+        assertBusy(() -> {
+            assertThat(freed.get(), equalTo(registered.get()));
+            assertThat(indicesAdmin().prepareStats(INDEX).setSearch(true).get().getTotal().getSearch().getOpenContexts(), equalTo(0L));
+        });
     }
 
     /**

@@ -25,7 +25,7 @@ PUT my_index
 }
 ```
 
-Unsigned long can be indexed in a numeric or string form, representing integer values in the range [0, 18446744073709551615]. They can’t have a decimal part.
+Unsigned long can be indexed in a numeric or string form, representing integer values in the range [0, 18446744073709551615]. They can’t have a decimal part. An empty string is indexed as a missing value, or as the `null_value` if one is set.
 
 ```console
 POST /my_index/_bulk?refresh

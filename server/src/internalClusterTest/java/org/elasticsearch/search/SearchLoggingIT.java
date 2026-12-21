@@ -24,6 +24,7 @@ import org.elasticsearch.action.search.SearchCaptureContext;
 import org.elasticsearch.action.search.SearchLogProducer;
 import org.elasticsearch.action.search.SearchPhaseExecutionException;
 import org.elasticsearch.action.search.SearchResponse;
+import org.elasticsearch.action.search.SearchType;
 import org.elasticsearch.action.search.TransportClosePointInTimeAction;
 import org.elasticsearch.action.search.TransportOpenPointInTimeAction;
 import org.elasticsearch.action.search.TransportSearchAction;
@@ -76,6 +77,7 @@ import static org.elasticsearch.common.logging.activity.QueryLogging.QUERY_FIELD
 import static org.elasticsearch.common.logging.activity.QueryLogging.QUERY_FIELD_QUERY;
 import static org.elasticsearch.common.logging.activity.QueryLogging.QUERY_FIELD_RESOURCES_CPU;
 import static org.elasticsearch.common.logging.activity.QueryLogging.QUERY_FIELD_RESOURCES_LOAD;
+import static org.elasticsearch.common.logging.activity.QueryLogging.QUERY_FIELD_RESOURCES_PEAK_MEMORY;
 import static org.elasticsearch.common.logging.activity.QueryLogging.QUERY_FIELD_RESOURCES_WAIT;
 import static org.elasticsearch.common.logging.activity.QueryLogging.QUERY_FIELD_RESULT_COUNT;
 import static org.elasticsearch.common.logging.activity.QueryLogging.QUERY_FIELD_SHARDS;
@@ -184,6 +186,8 @@ public class SearchLoggingIT extends AbstractSearchCancellationTestCase {
                 lessThanOrEqualTo(Long.valueOf(message.get(QUERY_FIELD_RESOURCES_LOAD)))
             );
             assertThat(Long.valueOf(message.get(QUERY_FIELD_RESOURCES_WAIT)), greaterThanOrEqualTo(0L));
+            // and the memory the shards held for it
+            assertThat(Long.valueOf(message.get(QUERY_FIELD_RESOURCES_PEAK_MEMORY)), greaterThan(0L));
             assertThat(Integer.valueOf(message.get(QUERY_FIELD_SHARDS + "successful")), greaterThanOrEqualTo(1));
             assertThat(Integer.valueOf(message.getOrDefault(QUERY_FIELD_SHARDS + "skipped", "0")), greaterThanOrEqualTo(0));
             assertThat(message.getOrDefault(QUERY_FIELD_SHARDS + "failed", "0"), equalTo("0"));
@@ -266,16 +270,39 @@ public class SearchLoggingIT extends AbstractSearchCancellationTestCase {
             prepareIndex(INDEX_NAME).setId("2").setSource("field1", "quick lazy huge brown fox", "field2", "quick lazy huge brown fox")
         );
 
-        assertFailures(
-            prepareSearch(INDEX_NAME).setQuery(matchPhraseQuery("field1", "quick brown").slop(0)),
-            RestStatus.BAD_REQUEST,
-            containsString("field:[field1] was indexed without position data; cannot run PhraseQuery")
-        );
-        var event = appender.getLastEventAndReset();
-        Map<String, String> message = getMessageData(event);
-        assertMessageFailure(message, SearchCaptureContext.TYPE, "quick brown", SearchPhaseExecutionException.class, "all shards failed");
-        assertThat(message.get(QUERY_FIELD_RESULT_COUNT), equalTo("0"));
-        assertThat(message.get(QUERY_FIELD_INDICES), equalTo(INDEX_NAME));
+        boolean batched = randomBoolean();
+        updateClusterSettings(Settings.builder().put(SearchService.BATCHED_QUERY_PHASE.getKey(), batched));
+        try {
+            for (SearchType searchType : List.of(SearchType.QUERY_THEN_FETCH, SearchType.DFS_QUERY_THEN_FETCH)) {
+                assertFailures(
+                    // fails on the shards, in the query or the dfs phase, not in can_match
+                    prepareSearch(INDEX_NAME).setQuery(matchPhraseQuery("field1", "quick brown").slop(0))
+                        .setSearchType(searchType)
+                        .setPreFilterShardSize(Integer.MAX_VALUE),
+                    RestStatus.BAD_REQUEST,
+                    containsString("field:[field1] was indexed without position data; cannot run PhraseQuery")
+                );
+                var event = appender.getLastEventAndReset();
+                Map<String, String> message = getMessageData(event);
+                assertMessageFailure(
+                    message,
+                    SearchCaptureContext.TYPE,
+                    "quick brown",
+                    SearchPhaseExecutionException.class,
+                    "all shards failed"
+                );
+                assertThat(message.get(QUERY_FIELD_RESULT_COUNT), equalTo("0"));
+                assertThat(message.get(QUERY_FIELD_INDICES), equalTo(INDEX_NAME));
+                // the shards that failed still report their load
+                assertThat(searchType.toString(), Long.valueOf(message.get(QUERY_FIELD_RESOURCES_LOAD)), greaterThan(0L));
+                assertThat(
+                    Long.valueOf(message.get(QUERY_FIELD_RESOURCES_CPU)),
+                    lessThanOrEqualTo(Long.valueOf(message.get(QUERY_FIELD_RESOURCES_LOAD)))
+                );
+            }
+        } finally {
+            updateClusterSettings(Settings.builder().putNull(SearchService.BATCHED_QUERY_PHASE.getKey()));
+        }
     }
 
     public void testUnknownIndexFailureLog() {

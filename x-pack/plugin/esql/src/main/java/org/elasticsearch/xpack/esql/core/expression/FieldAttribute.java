@@ -17,6 +17,8 @@ import org.elasticsearch.xpack.esql.core.tree.NodeStringMapper;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.EsField;
+import org.elasticsearch.xpack.esql.core.type.InvalidMappedTsField;
+import org.elasticsearch.xpack.esql.core.type.NestedScopeField;
 import org.elasticsearch.xpack.esql.core.type.PotentiallyUnmappedKeywordEsField;
 import org.elasticsearch.xpack.esql.core.type.TypeConflictedField;
 import org.elasticsearch.xpack.esql.core.type.UnionTypeEsField;
@@ -29,6 +31,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.function.Consumer;
 
 /**
  * Treat this as final - avoid creating new subclasses. This is used extensively throughout the codebase, making new subclasses risky.
@@ -282,6 +285,41 @@ public sealed class FieldAttribute extends TypedAttribute permits TimeSeriesMeta
     }
 
     /**
+     * Gives the attribute of each field of a mapping that is a column, as {@link EsField#forEachMappedField} walks it. A field
+     * of the private nested schema is synthetic, which keeps it out of name resolution and out of the query output.
+     */
+    public static void forEachMappedField(
+        Source source,
+        @Nullable String parentName,
+        Map<String, EsField> mapping,
+        Consumer<FieldAttribute> columns
+    ) {
+        EsField.forEachMappedField(
+            parentName,
+            mapping,
+            field -> true,
+            (parent, name, field) -> columns.accept(ofMappedField(source, parent, name, field, field instanceof NestedScopeField))
+        );
+    }
+
+    /**
+     * The attribute of a field as an index maps it. A field of an unsupported type, and a time series field whose role differs
+     * across indices, are unsupported attributes that say why, so that a query that uses one fails with that message.
+     */
+    public static FieldAttribute ofMappedField(Source source, @Nullable String parentName, String name, EsField field, boolean synthetic) {
+        if (field instanceof UnsupportedEsField uef) {
+            return UnsupportedAttribute.ofUnsupportedType(source, name, uef);
+        }
+        if (field instanceof InvalidMappedTsField imtf) {
+            // Convert the TS role conflict directly to an UnsupportedAttribute with a meaningful message.
+            // The original types don't matter. We pass a custom error message, anyway, which will fail the query in the verifier.
+            var carrier = new UnsupportedEsField(imtf.getName(), List.of(), null, imtf.getProperties());
+            return new UnsupportedAttribute(source, name, carrier, imtf.errorMessage());
+        }
+        return new FieldAttribute(source, parentName, null, name, field, synthetic);
+    }
+
+    /**
      * The full name of the field in the index, including all parent fields. E.g. {@code parent.subfield.this_field}.
      */
     public FieldName fieldName() {
@@ -407,6 +445,12 @@ public sealed class FieldAttribute extends TypedAttribute permits TimeSeriesMeta
     @Override
     public boolean isMetric() {
         return field.getTimeSeriesFieldType() == EsField.TimeSeriesFieldType.METRIC;
+    }
+
+    /** The mapped parent of nested objects, also where a node does not know the nested type yet, see {@link EsField#isCollection}. */
+    @Override
+    public boolean isCollection() {
+        return field.isCollection();
     }
 
     public EsField field() {

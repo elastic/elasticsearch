@@ -37,9 +37,11 @@ import org.apache.lucene.search.Query;
 import org.apache.lucene.search.TermInSetQuery;
 import org.apache.lucene.search.TermQuery;
 import org.apache.lucene.search.WildcardQuery;
+import org.apache.lucene.util.Accountable;
 import org.apache.lucene.util.BytesRef;
 import org.apache.lucene.util.BytesRefBuilder;
 import org.apache.lucene.util.IntsRef;
+import org.apache.lucene.util.RamUsageEstimator;
 import org.apache.lucene.util.automaton.Automata;
 import org.apache.lucene.util.automaton.Automaton;
 import org.apache.lucene.util.automaton.CharacterRunAutomaton;
@@ -47,6 +49,7 @@ import org.apache.lucene.util.automaton.FiniteStringsIterator;
 import org.apache.lucene.util.automaton.Operations;
 import org.apache.lucene.util.automaton.RegExp;
 import org.elasticsearch.ElasticsearchParseException;
+import org.elasticsearch.common.breaker.ChildMemoryCircuitBreaker;
 import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.geo.ShapeRelation;
 import org.elasticsearch.common.lucene.BytesRefs;
@@ -80,6 +83,7 @@ import org.elasticsearch.index.mapper.BatchMappingContext;
 import org.elasticsearch.index.mapper.BinaryDocValuesFormat;
 import org.elasticsearch.index.mapper.BinaryDocValuesSyntheticFieldLoaderLayer;
 import org.elasticsearch.index.mapper.BlockLoader;
+import org.elasticsearch.index.mapper.ColumnarNullPolicy;
 import org.elasticsearch.index.mapper.CompositeSyntheticFieldLoader;
 import org.elasticsearch.index.mapper.CustomDocValuesField;
 import org.elasticsearch.index.mapper.DocumentParserContext;
@@ -132,6 +136,10 @@ public class WildcardFieldMapper extends FieldMapper {
 
     public static final String CONTENT_TYPE = "wildcard";
     public static final short MAX_CLAUSES_IN_APPROXIMATION_QUERY = 10;
+    /**
+     * Maximum ngrams to use when building an approximation query
+     */
+    static final int MAX_NGRAMS_PER_VALUE = 8;
     /**
      * The most indexed forms a single ngram of a case-insensitive query is looked up under before it is left unconstrained. This is a
      * safety net. The index stores ngrams of {@link #NGRAM_SIZE} (3) characters, and no character currently has more than three
@@ -411,7 +419,7 @@ public class WildcardFieldMapper extends FieldMapper {
             BooleanQuery.Builder rewritten = new BooleanQuery.Builder();
             Integer numClauses = getApproxWildCardQuery(wildcardPattern, rewritten, ngrams);
             if (numClauses == null) {
-                // We have no concrete characters and we're not a pure length query e.g. ???
+                // We have no concrete characters and no length requirement, e.g. * or **, so every value matches
                 return new FieldExistsQuery(name());
             }
             if (numClauses > 0) {
@@ -447,25 +455,45 @@ public class WildcardFieldMapper extends FieldMapper {
             Set<QueryNgram> tokens = new LinkedHashSet<>();
             boolean matchAll = breakIntoTokens(wildcardPattern, tokens, ngrams::addTokens);
             if (matchAll) {
-                // We have no concrete characters and we're not a pure length query e.g. ???
+                // We have no concrete characters and no length requirement, e.g. * or **, so every value matches
                 return null;
             }
             int clauseCount = 0;
-            for (QueryNgram ngram : tokens) {
-                if (clauseCount >= MAX_CLAUSES_IN_APPROXIMATION_QUERY) {
-                    break;
-                }
+            for (QueryNgram ngram : selectNgrams(tokens)) {
                 addFormsClause(ngram, rewritten, Occur.MUST);
                 clauseCount++;
             }
             return clauseCount;
         }
 
+        /**
+         * Picks the ngrams that a value is looked up by. Every one of them must be present in a
+         * matching document, so any subset still finds every match.
+         * <p>
+         * Ngrams that leave their text unconstrained match every document and are never chosen, unless
+         * nothing else is left: then one is kept, so that the caller still sees a pattern it has
+         * understood. Up to {@link #MAX_NGRAMS_PER_VALUE} of the others are all used. When there are
+         * more, they are spread evenly over the value, always including its first and last.
+         */
+        static List<QueryNgram> selectNgrams(Set<QueryNgram> ngrams) {
+            List<QueryNgram> constrained = ngrams.stream().filter(ngram -> ngram.forms().isEmpty() == false).toList();
+            if (constrained.isEmpty()) {
+                return ngrams.isEmpty() ? List.of() : List.of(ngrams.iterator().next());
+            }
+            if (constrained.size() <= MAX_NGRAMS_PER_VALUE) {
+                return constrained;
+            }
+            List<QueryNgram> selected = new ArrayList<>(MAX_NGRAMS_PER_VALUE);
+            for (int i = 0; i < MAX_NGRAMS_PER_VALUE; i++) {
+                selected.add(constrained.get((int) Math.round((double) i * (constrained.size() - 1) / (MAX_NGRAMS_PER_VALUE - 1))));
+            }
+            return selected;
+        }
+
         private <T> boolean breakIntoTokens(String wildcardPattern, Set<T> tokens, BiConsumer<Set<T>, String> tokenizer) {
             String ngramIndexPattern = addLineEndChars(wildcardPattern);
             StringBuilder sequence = new StringBuilder();
             int numWildcardChars = 0;
-            int numWildcardStrings = 0;
             for (int i = 0; i < ngramIndexPattern.length();) {
                 final int c = ngramIndexPattern.codePointAt(i);
                 int length = Character.charCount(c);
@@ -475,7 +503,6 @@ public class WildcardFieldMapper extends FieldMapper {
                             tokenizer.accept(tokens, sequence.toString());
                             sequence = new StringBuilder();
                         }
-                        numWildcardStrings++;
                         break;
                     case WildcardQuery.WILDCARD_CHAR:
                         if (sequence.length() > 0) {
@@ -504,7 +531,9 @@ public class WildcardFieldMapper extends FieldMapper {
             if (sequence.length() > 0) {
                 tokenizer.accept(tokens, sequence.toString());
             }
-            return tokens.isEmpty() && (numWildcardChars == 0 || numWildcardStrings > 0);
+            // Only a pattern with no concrete characters and no ? matches every value. Each ? needs a character, so a pattern
+            // such as ??* still has a minimum length, which only the check against the stored value can enforce.
+            return tokens.isEmpty() && numWildcardChars == 0;
         }
 
         @Override
@@ -805,7 +834,7 @@ public class WildcardFieldMapper extends FieldMapper {
                 Set<QueryNgram> tokens = new LinkedHashSet<>();
                 ngrams.addTokens(tokens, s);
                 BooleanQuery.Builder rewritten = new BooleanQuery.Builder();
-                for (QueryNgram ngram : tokens) {
+                for (QueryNgram ngram : selectNgrams(tokens)) {
                     addFormsClause(ngram, rewritten, Occur.FILTER);
                 }
                 return rewritten.build();
@@ -1283,18 +1312,21 @@ public class WildcardFieldMapper extends FieldMapper {
         @Override
         public Query termQuery(Object value, SearchExecutionContext context) {
             String searchTerm = BytesRefs.toString(value);
+            // Unlike the terms of a terms query, this copy is the query's own, so no one else has charged for it.
+            final BytesRef term = new BytesRef(searchTerm);
+            if (context != null) {
+                context.addCircuitBreakerMemory(
+                    RamUsageEstimator.shallowSizeOf(term) + RamUsageEstimator.sizeOf(term.bytes),
+                    ChildMemoryCircuitBreaker.CATEGORY_TERMS
+                );
+            }
             BooleanQuery.Builder rewritten = new BooleanQuery.Builder();
             Integer numClauses = getApproxWildCardQuery(escapeWildcardSyntax(searchTerm), rewritten, caseSensitiveNgrams);
             if (numClauses != null && numClauses > 0) {
                 Query approxQuery = rewritten.build();
-                return BinaryDvConfirmedQuery.fromTerms(approxQuery, name(), arrayOrderBinaryDocValues, new BytesRef(searchTerm));
+                return BinaryDvConfirmedQuery.fromTerms(approxQuery, name(), arrayOrderBinaryDocValues, term);
             } else {
-                return BinaryDvConfirmedQuery.fromTerms(
-                    Queries.ALL_DOCS_INSTANCE,
-                    name(),
-                    arrayOrderBinaryDocValues,
-                    new BytesRef(searchTerm)
-                );
+                return BinaryDvConfirmedQuery.fromTerms(Queries.ALL_DOCS_INSTANCE, name(), arrayOrderBinaryDocValues, term);
             }
         }
 
@@ -1336,7 +1368,17 @@ public class WildcardFieldMapper extends FieldMapper {
                 }
                 aproxQuery = new TermInSetQuery(name(), tokenList);
             }
-            return BinaryDvConfirmedQuery.fromTerms(new ConstantScoreQuery(aproxQuery), name(), arrayOrderBinaryDocValues, terms);
+            final Query confirmed = BinaryDvConfirmedQuery.fromTerms(
+                new ConstantScoreQuery(aproxQuery),
+                name(),
+                arrayOrderBinaryDocValues,
+                terms
+            );
+            if (context != null && confirmed instanceof Accountable accountable) {
+                context.addCircuitBreakerMemory(accountable.ramBytesUsed(), ChildMemoryCircuitBreaker.CATEGORY_TERMS);
+                context.markQueryMemoryPreCharged(confirmed);
+            }
+            return confirmed;
         }
 
         private static BytesRef getMiddleToken(Set<String> tokens) {
@@ -1518,7 +1560,7 @@ public class WildcardFieldMapper extends FieldMapper {
             } else {
                 createFields(value, parseDoc, fields);
             }
-        } else if (fieldType().usesArrayOrderBinaryDocValues() && MultiValuedBinaryDocValuesField.keepsNullSlot(context, indexMode)) {
+        } else if (fieldType().usesArrayOrderBinaryDocValues() && ColumnarNullPolicy.keepsNullSlot(context)) {
             // In-order path: preserve the null's position. A value that tripped ignore_above (value != null) records no slot,
             // matching the legacy sort-and-dedup path where ignored values are simply dropped. A null that is not an element of
             // the field's own array has no position to preserve and is the field being absent; see keepsNullSlot.
@@ -1623,6 +1665,7 @@ public class WildcardFieldMapper extends FieldMapper {
             int lastValueLength = 0;
             boolean hasNonNull = false;
             final boolean strictColumnar = indexMode.isStrictColumnar();
+            final boolean dropsNulls = ColumnarNullPolicy.dropsNulls(indexMode, indexVersionCreated);
 
             while (true) {
                 final int nextDoc = cursor.nextDoc();
@@ -1655,8 +1698,10 @@ public class WildcardFieldMapper extends FieldMapper {
                     if (nullValueBytes != null) {
                         binaryValue = nullValueBytes;
                     } else {
-                        pos = MultiValuedBinaryDocValuesField.ArrayOrderInlineNull.appendSlot(docBlob, pos, null);
-                        docSlotCount++;
+                        if (dropsNulls == false) {
+                            pos = MultiValuedBinaryDocValuesField.ArrayOrderInlineNull.appendSlot(docBlob, pos, null);
+                            docSlotCount++;
+                        }
                         continue;
                     }
                 }

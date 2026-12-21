@@ -154,6 +154,10 @@ public final class SourceRowXContentParser extends AbstractXContentParser {
     private byte currentType;
     /** The column of the current scalar double, whose dense column may hold the client's spelling; -1 otherwise. */
     private int scalarDoubleCol = -1;
+    /** The array reader on the current DOUBLE element, whose text is its stored spelling or its canonical rendering. */
+    private ArrayReader doubleElementReader;
+    /** The stored spelling of the current key-value double, when it has one; {@code null} otherwise. */
+    private String keyValueDoubleText;
     private int cachedInt;
     private long cachedLong;
     private float cachedFloat;
@@ -302,9 +306,13 @@ public final class SourceRowXContentParser extends AbstractXContentParser {
                 cachedFloat = row.getFloatValue(colIdx);
                 currentToken = Token.VALUE_NUMBER;
             }
-            case SourceValueType.DOUBLE -> {
+            case SourceValueType.DOUBLE, SourceValueType.DOUBLE_TEXT -> {
+                // A DOUBLE_TEXT row is a double that a union row stores with its spelling; the column renders either one
+                currentType = SourceValueType.DOUBLE;
                 cachedDouble = row.getDoubleValue(colIdx);
                 scalarDoubleCol = colIdx;
+                doubleElementReader = null;
+                keyValueDoubleText = null;
                 currentToken = Token.VALUE_NUMBER;
             }
             case SourceValueType.STRING -> {
@@ -367,10 +375,13 @@ public final class SourceRowXContentParser extends AbstractXContentParser {
                 cachedFloat = reader.floatValue();
                 currentToken = Token.VALUE_NUMBER;
             }
-            case SourceValueType.DOUBLE -> {
+            case SourceValueType.DOUBLE, SourceValueType.DOUBLE_TEXT -> {
+                // A DOUBLE_TEXT element is a double stored with its spelling; the reader renders either one
                 currentType = SourceValueType.DOUBLE;
                 cachedDouble = reader.doubleValue();
                 scalarDoubleCol = -1;
+                doubleElementReader = reader;
+                keyValueDoubleText = null;
                 currentToken = Token.VALUE_NUMBER;
             }
             case SourceValueType.STRING -> {
@@ -434,10 +445,13 @@ public final class SourceRowXContentParser extends AbstractXContentParser {
                 cachedFloat = kv.floatValue();
                 currentToken = Token.VALUE_NUMBER;
             }
-            case SourceValueType.DOUBLE -> {
+            case SourceValueType.DOUBLE, SourceValueType.DOUBLE_TEXT -> {
+                // A DOUBLE_TEXT value is a double stored with its spelling
                 currentType = SourceValueType.DOUBLE;
                 cachedDouble = kv.doubleValue();
                 scalarDoubleCol = -1;
+                doubleElementReader = null;
+                keyValueDoubleText = kvType == SourceValueType.DOUBLE_TEXT ? kv.stringValue() : null;
                 currentToken = Token.VALUE_NUMBER;
             }
             case SourceValueType.STRING -> {
@@ -570,12 +584,22 @@ public final class SourceRowXContentParser extends AbstractXContentParser {
     }
 
     /**
-     * The text of the current double. A scalar sits in a column that renders it: a dense DOUBLE column returns the
-     * client's spelling when it stored one and the canonical rendering otherwise (see {@code EscfColumnData#lexicalForms()}).
-     * An array element or a key-value value renders canonically; they do not carry spellings yet.
+     * The text of the current double: the client's spelling when the value was stored with one, else its canonical
+     * rendering. A scalar sits in a column that renders it: a dense DOUBLE column from its sidecar (see
+     * {@code EscfColumnData#lexicalForms()}), a union from its {@code DOUBLE_TEXT} row. An array element is rendered by its
+     * reader, and a key-value value's spelling was read with the value.
      */
     private String doubleText() {
-        return scalarDoubleCol >= 0 ? row.getStringValue(scalarDoubleCol).string() : Double.toString(cachedDouble);
+        if (scalarDoubleCol >= 0) {
+            return row.getStringValue(scalarDoubleCol).string();
+        }
+        if (doubleElementReader != null) {
+            return doubleElementReader.textValue().string();
+        }
+        if (keyValueDoubleText != null) {
+            return keyValueDoubleText;
+        }
+        return Double.toString(cachedDouble);
     }
 
     @Override
@@ -741,8 +765,8 @@ public final class SourceRowXContentParser extends AbstractXContentParser {
     protected float doFloatValue() {
         return switch (numericType()) {
             case SourceValueType.FLOAT -> cachedFloat;
-            // A scalar's text is the client's (see doubleText), so the float matches the JSON parser's; an array element's is
-            // only the canonical rendering, which can differ on the rare doubles where narrowing needs the text.
+            // Narrowing a double near a float midpoint needs its text, so that the float matches the JSON parser's: the
+            // client's spelling when the value kept one, else the canonical rendering (see doubleText).
             case SourceValueType.DOUBLE -> FloatNarrowing.isFloatMidpoint(cachedDouble)
                 ? Float.parseFloat(doubleText())
                 : (float) cachedDouble;

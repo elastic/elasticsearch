@@ -1,0 +1,5 @@
+area: ES|QL
+issues: []
+pr: 171190
+summary: Skip dominated local TopN rows on emit
+type: enhancement

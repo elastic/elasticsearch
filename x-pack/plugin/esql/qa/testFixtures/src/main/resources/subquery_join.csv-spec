@@ -1091,3 +1091,56 @@ FROM employees
 emp_no:integer | language_code:integer | language_name:keyword
 10001          | 2                     | Shadowed
 ;
+
+leftOuterJoinSubqueryRightKeyFoldsToNull
+required_capability: join_on_subquery
+
+ROW lv = 10, k = 1
+| LEFT OUTER JOIN (
+    FROM languages
+    | EVAL k = MV_MEDIAN(MV_DIFFERENCE(1, 1)), rname = "W"
+    | KEEP k, rname
+    | LIMIT 10
+  ) ON k
+| KEEP lv, k, rname
+;
+
+lv:integer | k:integer | rname:keyword
+10         | 1         | null
+;
+
+innerJoinDataNodeSubqueryRightKeyFoldsToNull
+required_capability: join_on_subquery
+required_capability: inner_join_on_subquery
+
+FROM employees
+| WHERE emp_no == 10001
+| EVAL k = languages
+| INNER JOIN (
+    FROM languages
+    | EVAL k = MV_MEDIAN(MV_DIFFERENCE(1, 1)), rname = "W"
+    | KEEP k, rname
+    | LIMIT 10
+  ) ON k
+| KEEP emp_no, k, rname
+;
+
+emp_no:integer | k:integer | rname:keyword
+;
+
+leftOuterJoinSubqueryRightKeyFoldsToNullWithCast
+required_capability: join_on_subquery
+
+ROW lv = 10, k = TO_LONG(1)
+| LEFT OUTER JOIN (
+    FROM languages
+    | EVAL k = MV_MEDIAN(MV_DIFFERENCE(1, 1)), rname = "W"
+    | KEEP k, rname
+    | LIMIT 10
+  ) ON k
+| KEEP lv, k, rname
+;
+
+lv:integer | k:long | rname:keyword
+10         | 1      | null
+;

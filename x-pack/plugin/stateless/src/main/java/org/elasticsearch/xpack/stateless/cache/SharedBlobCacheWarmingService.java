@@ -32,6 +32,7 @@ import org.elasticsearch.common.logging.ESLogMessage;
 import org.elasticsearch.common.settings.ClusterSettings;
 import org.elasticsearch.common.settings.Setting;
 import org.elasticsearch.common.settings.SettingsException;
+import org.elasticsearch.common.unit.ByteSizeUnit;
 import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.common.util.concurrent.ConcurrentCollections;
 import org.elasticsearch.common.util.concurrent.EsExecutors;
@@ -47,6 +48,7 @@ import org.elasticsearch.index.shard.IndexShardState;
 import org.elasticsearch.index.shard.ShardId;
 import org.elasticsearch.index.store.LuceneFilesExtensions;
 import org.elasticsearch.index.store.Store;
+import org.elasticsearch.monitor.jvm.JvmInfo;
 import org.elasticsearch.telemetry.TelemetryProvider;
 import org.elasticsearch.telemetry.metric.DoubleHistogram;
 import org.elasticsearch.telemetry.metric.LongCounter;
@@ -54,6 +56,7 @@ import org.elasticsearch.telemetry.metric.LongUpDownCounter;
 import org.elasticsearch.threadpool.Scheduler;
 import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.xpack.stateless.StatelessThreadPools;
+import org.elasticsearch.xpack.stateless.cache.SearchRecoveryTimeout.TimeoutContext;
 import org.elasticsearch.xpack.stateless.cache.reader.CacheBlobReader;
 import org.elasticsearch.xpack.stateless.cache.reader.LazyRangeMissingHandler;
 import org.elasticsearch.xpack.stateless.cache.reader.SequentialRangeMissingHandler;
@@ -89,6 +92,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.Executor;
 import java.util.concurrent.PriorityBlockingQueue;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.BooleanSupplier;
@@ -162,6 +166,15 @@ public class SharedBlobCacheWarmingService {
     public static final String SEARCH_RECOVERY_WAIT_DURATION_METRIC =
         "es.blob_cache_warming.search_recovery.wait_for_resume_duration.histogram";
     public static final String SEARCH_RECOVERY_WAIT_OUTCOME_ATTRIBUTE_KEY = "es_search_recovery_wait_outcome";
+    public static final String SEARCH_RECOVERY_TIMEOUT_CONTEXT_ATTRIBUTE_KEY = "es_search_recovery_timeout_context";
+    public static final String SEARCH_RECOVERY_SHARD_SIZE_ATTRIBUTE_KEY = "es_shard_size";
+    private static final String SEARCH_RECOVERY_METRIC_ATTRIBUTES_DESCRIPTION = "the ["
+        + SEARCH_RECOVERY_WAIT_OUTCOME_ATTRIBUTE_KEY
+        + "] wait outcome, the ["
+        + SEARCH_RECOVERY_TIMEOUT_CONTEXT_ATTRIBUTE_KEY
+        + "] timeout context and the ["
+        + SEARCH_RECOVERY_SHARD_SIZE_ATTRIBUTE_KEY
+        + "] shard data set size bucket";
     public static final String BLOB_CACHE_WARMING_DURATION_METRIC = "es.blob_cache_warming.duration.histogram";
     public static final String BLOB_CACHE_WARMING_RATIO_METRIC = "es.blob_cache_warming.ratio.histogram";
     public static final String BLOB_CACHE_WARMING_REQUESTED_BYTES_TOTAL_METRIC = "es.blob_cache_warming.requested_bytes.total";
@@ -195,6 +208,20 @@ public class SharedBlobCacheWarmingService {
         /** @return whether the wait ended because a timeout elapsed, whether or not it had been extended */
         public boolean isTimeout() {
             return this == TIMEOUT || this == TIMEOUT_NOT_EXTENDED;
+        }
+
+        /// The outcome that the shard's state dictates for the wait of its search recovery on warming: [#SHARD_CLOSED] if it is
+        /// closed, else [#RECOVERY_CANCELLED] if cancelling its recovery was requested, else `null`. Checked when the wait is
+        /// registered and by its timeout task, because the hooks run only after the shard changed and can miss a wait.
+        @Nullable
+        private static SearchRecoveryWaitOutcome forShardLifecycle(IndexShard indexShard) {
+            if (indexShard.state() == IndexShardState.CLOSED) {
+                return SHARD_CLOSED;
+            }
+            if (indexShard.isRecoveryCancellationRequested()) {
+                return RECOVERY_CANCELLED;
+            }
+            return null;
         }
     }
 
@@ -249,6 +276,10 @@ public class SharedBlobCacheWarmingService {
     }
 
     private static final Logger logger = LogManager.getLogger(SharedBlobCacheWarmingService.class);
+
+    /// The `recoveryCancelled` signal for warming that no search recovery waits on: there is no wait whose cancellation could stop it.
+    // package-private for tests
+    static final BooleanSupplier NO_RECOVERY_WAIT_TO_CANCEL = () -> false;
 
     public static final String PREWARMING_RANGE_MINIMIZATION_STEP_SETTING_NAME = "stateless.blob_cache_warming.minimization_step";
     public static final Setting<ByteSizeValue> PREWARMING_RANGE_MINIMIZATION_STEP = new Setting<>(
@@ -436,9 +467,9 @@ public class SharedBlobCacheWarmingService {
     );
 
     /**
-     * Sizes the throttled task runners used by {@link AbstractWarmer.WarmBlobByteRangeTask} to fetch byte ranges into the cache, relative
-     * to the size of the prewarm thread pool. The same limit applies to the runner used when the early regions are not warmed first
-     * and to the ordered runner used when they are (see {@link #SEARCH_OFFLINE_WARMING_EARLY_REGIONS_FIRST_ENABLED_SETTING}).
+     * Sizes the throttled task runners used by {@link AbstractWarmer.WarmSearchBlobByteRangeTask} to fetch byte ranges into the cache,
+     * relative to the size of the prewarm thread pool. The same limit applies to the runner used when the early regions are not warmed
+     * first and to the ordered runner used when they are (see {@link #SEARCH_OFFLINE_WARMING_EARLY_REGIONS_FIRST_ENABLED_SETTING}).
      * The resulting throttle limit is rounded down and capped to a minimum of 1, so even with a value of 0 we still allow
      * one in-flight fetch. Throttling these fetches prevents the byte-range warming path from saturating the prewarm thread pool
      * and starving other prewarming work.
@@ -494,15 +525,13 @@ public class SharedBlobCacheWarmingService {
     private volatile long maxUploadPrewarmSize;
     private volatile int warmByteRangePerFileConcurrency;
     private final SearchRecoveryTimeoutCalculationService searchRecoveryTimeoutCalculationService;
+    private final long nodeStartRelativeMillis;
 
-    /// Shards whose search recovery is currently blocked waiting for warming (see [#searchRecoveryWarmingListener]), with that wait,
-    /// which closing the shard ends (see [#onShardClosing]). The warming only honours a direct recovery cancellation for these shards:
-    /// once the recovery has resumed (warming completed, timed out or failed) it may no longer notice a cancellation, so a late one must
-    /// not leave the shard that goes on to start with a colder cache.
-    /// Held in the service rather than passed down so as not to change the signatures of the many
-    /// `warmCacheForShardOpen`/`warmSearchCacheOffline` overrides.
+    /// Shards whose search recovery is currently blocked waiting for warming (see [#searchRecoveryWarmingListener]), with the way to
+    /// end that wait, which closing the shard ([#onShardClosing]) or a request to cancel its recovery
+    /// ([#onRecoveryCancellationRequested]) uses.
     // package-private for tests
-    final ConcurrentMap<IndexShard, SubscribableListener<SearchRecoveryWaitOutcome>> shardsAwaitingRecoveryWarming = ConcurrentCollections
+    final ConcurrentMap<IndexShard, Consumer<SearchRecoveryWaitOutcome>> shardsAwaitingRecoveryWarming = ConcurrentCollections
         .newConcurrentMap();
 
     /// Per-recovery offline-warming completion listener when [#SEARCH_OFFLINE_WARMING_OPEN_ENGINE_DURING_WARMING_ENABLED_SETTING]
@@ -521,6 +550,9 @@ public class SharedBlobCacheWarmingService {
     ) {
         this.cacheService = cacheService;
         this.threadPool = threadPool;
+        // JvmInfo reports the JVM start as absolute time, while uptimes are measured on the relative clock, which has an arbitrary origin
+        final long jvmAgeMillis = Math.max(0L, threadPool.absoluteTimeInMillis() - JvmInfo.jvmInfo().getStartTime());
+        this.nodeStartRelativeMillis = threadPool.relativeTimeInMillis() - jvmAgeMillis;
         this.fetchExecutor = threadPool.executor(StatelessThreadPools.PREWARM_THREAD_POOL);
         this.uploadPrewarmFetchExecutor = threadPool.executor(StatelessThreadPools.UPLOAD_PREWARM_THREAD_POOL);
 
@@ -583,13 +615,15 @@ public class SharedBlobCacheWarmingService {
         this.searchRecoveryWarmDurationMetric = telemetryProvider.getMeterRegistry()
             .registerDoubleHistogram(
                 SEARCH_RECOVERY_WARM_DURATION_METRIC,
-                "Time taken for blob cache warming to complete during search shard recovery",
+                "Time taken for blob cache warming to complete during search shard recovery, broken down by "
+                    + SEARCH_RECOVERY_METRIC_ATTRIBUTES_DESCRIPTION,
                 "s"
             );
         this.searchRecoveryWaitDurationMetric = telemetryProvider.getMeterRegistry()
             .registerDoubleHistogram(
                 SEARCH_RECOVERY_WAIT_DURATION_METRIC,
-                "Time search shard recovery waited for blob cache warming before resuming",
+                "Time search shard recovery waited for blob cache warming before resuming, broken down by "
+                    + SEARCH_RECOVERY_METRIC_ATTRIBUTES_DESCRIPTION,
                 "s"
             );
         this.warmingDurationMetric = telemetryProvider.getMeterRegistry()
@@ -868,7 +902,7 @@ public class SharedBlobCacheWarmingService {
         boolean preWarmForIdLookup,
         ActionListener<Void> listener
     ) {
-        warmCacheForShardOpen(type, indexShard, commit, directory, preWarmForIdLookup, listener);
+        warmCacheForShardOpen(type, indexShard, commit, directory, preWarmForIdLookup, NO_RECOVERY_WAIT_TO_CANCEL, listener);
     }
 
     public boolean isOpenEngineDuringWarmingEnabled() {
@@ -944,6 +978,11 @@ public class SharedBlobCacheWarmingService {
      * runs fire-and-forget via {@link ActionListener#noop()}. {@code sourceShardWarmingInfo} is the shutting-down relocation source's
      * answer for the warm-amount heuristic, if any.
      *
+     * If the recovery is cancelled while it waits for warming, the wait ends at once and the warming stops early, instead of reading
+     * from the object store for a recovery that is going to fail. The cache is then only partially warmed, so a caller whose recovery
+     * resumes after the wait must check for cancellation before it goes on, and fail instead of starting the shard (see
+     * {@code TransportStatelessUnpromotableRelocationAction}).
+     *
      * Notice that this may synchronously invoke the listeners.
      */
     public void warmCacheForSearchShardRecovery(
@@ -967,10 +1006,15 @@ public class SharedBlobCacheWarmingService {
                 sourceShardWarmingInfo
             )
             : SearchRecoveryTimeout.skip();
+        final String shardSizeBucket = shardSizeBucket(directory.estimateDataSetSizeInBytes());
         if (plan.awaitWarming()) {
             assert endTargetsToWarm != null;
             final var shardOpenReady = new SubscribableListener<Void>();
             final var fullWarmingDone = new SubscribableListener<Void>();
+            final var metricAttributes = new SubscribableListener<Map<String, Object>>();
+            // Set when the recovery's wait on this warming ends because the recovery was cancelled: the recovery fails right after, so
+            // the warming that the wait covered stops early instead of reading from the object store for nothing.
+            final var recoveryCancelled = new AtomicBoolean();
             // Timeout or full-warming finishing also unblocks shardOpenReady.
             fullWarmingDone.addListener(ActionListener.running(() -> shardOpenReady.onResponse(null)));
             // Run shardOpenReadyListener on generic first, then subscribe fullWarmingListener to fullWarmingDone so the two listeners
@@ -987,9 +1031,26 @@ public class SharedBlobCacheWarmingService {
                 warmingRatioProvider,
                 endTargetsToWarm,
                 () -> shardOpenReady.onResponse(null),
-                searchRecoveryWarmingListener(plan, clusterStateSupplier, indexShard, directory, totalBytesToWarm, fullWarmingDone)
+                metricAttributes,
+                recoveryCancelled::get,
+                searchRecoveryWarmingListener(
+                    plan,
+                    clusterStateSupplier,
+                    indexShard,
+                    directory,
+                    totalBytesToWarm,
+                    shardSizeBucket,
+                    metricAttributes,
+                    () -> recoveryCancelled.set(true),
+                    fullWarmingDone
+                )
             );
         } else {
+            final var metricAttributes = new SearchRecoveryMetricAttributes(
+                SearchRecoveryWaitOutcome.NO_WAIT,
+                plan.timeoutContext(),
+                shardSizeBucket
+            ).toMap();
             warmSearchCacheAndTimeIt(
                 indexShard,
                 commit,
@@ -997,18 +1058,21 @@ public class SharedBlobCacheWarmingService {
                 warmingRatioProvider,
                 endTargetsToWarm,
                 () -> {},
+                SubscribableListener.newSucceeded(metricAttributes),
+                NO_RECOVERY_WAIT_TO_CANCEL,
                 ActionListener.noop()
             );
-            searchRecoveryWaitDurationMetric.record(
-                0.0,
-                Map.of(SEARCH_RECOVERY_WAIT_OUTCOME_ATTRIBUTE_KEY, SearchRecoveryWaitOutcome.NO_WAIT.name())
-            );
+            searchRecoveryWaitDurationMetric.record(0.0, metricAttributes);
             shardOpenReadyListener.onResponse(null);
             fullWarmingListener.onResponse(null);
         }
     }
 
-    // this indirection is for test purposes (some tests check the listener type or wrap search recovery warming)
+    /// This indirection is for test purposes (some tests check the listener type or wrap search recovery warming).
+    ///
+    /// `recoveryCancelled` turns true once the recovery's wait on this warming ended because the recovery was cancelled, which makes
+    /// the warming stop early (see [#searchRecoveryWarmingListener]). It is passed down rather than looked up by shard so that it
+    /// lives exactly as long as the warming it stops.
     protected void warmSearchCacheAndTimeIt(
         IndexShard indexShard,
         StatelessCompoundCommit commit,
@@ -1016,9 +1080,15 @@ public class SharedBlobCacheWarmingService {
         WarmingRatioProvider warmingRatioProvider,
         @Nullable Map<BccBlob, WarmTarget> endTargetsToWarm,
         Runnable onShardOpenReady,
+        SubscribableListener<Map<String, Object>> warmDurationAttributes,
+        BooleanSupplier recoveryCancelled,
         ActionListener<Void> fullWarmingListener
     ) {
-        final var timedFullWarmingListener = timeSearchRecoveryWarming(threadPool.relativeTimeInMillis(), fullWarmingListener);
+        final var timedFullWarmingListener = timeSearchRecoveryWarming(
+            threadPool.relativeTimeInMillis(),
+            warmDurationAttributes,
+            fullWarmingListener
+        );
         try (var refs = new RefCountingListener(timedFullWarmingListener)) {
             // Enqueue shard-open warming before offline warming so initial header/footer tasks get earlier FIFO positions in
             // warmingTaskRunner. Tasks are not strictly serialized in this order: .cfs tasks scheduled asynchronously after .cfe reads
@@ -1029,21 +1099,35 @@ public class SharedBlobCacheWarmingService {
                 commit,
                 directory,
                 false,
+                recoveryCancelled,
                 ActionListener.runAfter(refs.acquire(), onShardOpenReady)
             );
-            warmSearchCacheOffline(indexShard, commit, directory, warmingRatioProvider, endTargetsToWarm, refs.acquire());
+            warmSearchCacheOffline(
+                indexShard,
+                commit,
+                directory,
+                warmingRatioProvider,
+                endTargetsToWarm,
+                recoveryCancelled,
+                refs.acquire()
+            );
         }
     }
 
     /**
      * Wraps {@code listener} (the one passed to {@link #warmSearchCacheAndTimeIt}) so that {@link #searchRecoveryWarmDurationMetric}
-     * records how long warming took, irrespective of whether recovery itself resumed earlier due to a timeout.
+     * records how long warming took, irrespective of whether recovery itself resumed earlier due to a timeout. Recording waits for
+     * {@code attributes}, because the timeout may still win the recovery wait after warming completed.
      */
-    private ActionListener<Void> timeSearchRecoveryWarming(long startedMillis, ActionListener<Void> listener) {
-        return ActionListener.runBefore(
-            listener,
-            () -> searchRecoveryWarmDurationMetric.record((threadPool.relativeTimeInMillis() - startedMillis) / 1000.0)
-        );
+    private ActionListener<Void> timeSearchRecoveryWarming(
+        long startedMillis,
+        SubscribableListener<Map<String, Object>> attributes,
+        ActionListener<Void> listener
+    ) {
+        return ActionListener.runBefore(listener, () -> {
+            final double durationSeconds = (threadPool.relativeTimeInMillis() - startedMillis) / 1000.0;
+            attributes.andThenAccept(attributesMap -> searchRecoveryWarmDurationMetric.record(durationSeconds, attributesMap));
+        });
     }
 
     protected void warmCacheForShardOpen(
@@ -1052,6 +1136,7 @@ public class SharedBlobCacheWarmingService {
         StatelessCompoundCommit commit,
         BlobStoreCacheDirectory directory,
         boolean preWarmForIdLookup,
+        BooleanSupplier recoveryCancelled,
         ActionListener<Void> listener
     ) {
         ShardId shardId = indexShard.shardId();
@@ -1100,6 +1185,7 @@ public class SharedBlobCacheWarmingService {
                         directory,
                         preWarmForIdLookupRequested && prewarmIndexShardForIdLookupsEnabled,
                         awaitPendingFills,
+                        recoveryCancelled,
                         listener
                     )
                 ) {
@@ -1117,6 +1203,7 @@ public class SharedBlobCacheWarmingService {
         BlobStoreCacheDirectory directory,
         WarmingRatioProvider warmingRatioProvider,
         @Nullable Map<BccBlob, WarmTarget> endTargetsToWarm,
+        BooleanSupplier recoveryCancelled,
         ActionListener<Void> listener
     ) {
         assert warmingRatioProvider != null : "warmingRatioProvider must not be null in search shard recovery path";
@@ -1174,7 +1261,9 @@ public class SharedBlobCacheWarmingService {
                         l1.onResponse(endTargetsToWarm);
                     }
                 })
-                    .<Void>andThen((l2, targetsToWarmFinal) -> warmBlobOffsets(indexShard, directory, targetsToWarmFinal, l2))
+                    .<Void>andThen(
+                        (l2, targetsToWarmFinal) -> warmBlobOffsets(indexShard, directory, targetsToWarmFinal, recoveryCancelled, l2)
+                    )
                     .addListener(listener);
             } finally {
                 store.decRef();
@@ -1222,6 +1311,11 @@ public class SharedBlobCacheWarmingService {
      * {@code resumeRecoveryListener}.
      *
      * <p>
+     * Runs {@code onRecoveryCancelled} when the wait ends because the recovery was cancelled. The recovery then fails right after the
+     * wait (see {@code TransportStatelessUnpromotableRelocationAction}), so the warming it waited on can stop early. It is not run after
+     * any other outcome: the recovery goes on, and may not check for cancellation again, so a later cancellation must not stop the warming.
+     *
+     * <p>
      * {@code directory} and {@code bytesToWarm} only feed the timeout log line. The data set size comes from {@code directory}, not from
      * {@link IndexShard#storeStats}, because the latter calls {@code ensureOpen()} and fails the shard on {@link IOException}; neither is
      * acceptable while logging on a path where the store may already be closing.
@@ -1232,21 +1326,45 @@ public class SharedBlobCacheWarmingService {
         IndexShard indexShard,
         BlobStoreCacheDirectory directory,
         long bytesToWarm,
+        Runnable onRecoveryCancelled,
+        ActionListener<Void> resumeRecoveryListener
+    ) {
+        return searchRecoveryWarmingListener(
+            initialPlan,
+            clusterStateSupplier,
+            indexShard,
+            directory,
+            bytesToWarm,
+            shardSizeBucket(directory.estimateDataSetSizeInBytes()),
+            ActionListener.noop(),
+            onRecoveryCancelled,
+            resumeRecoveryListener
+        );
+    }
+
+    private ActionListener<Void> searchRecoveryWarmingListener(
+        SearchRecoveryTimeout initialPlan,
+        Supplier<ClusterState> clusterStateSupplier,
+        IndexShard indexShard,
+        BlobStoreCacheDirectory directory,
+        long bytesToWarm,
+        String shardSizeBucket,
+        ActionListener<Map<String, Object>> metricAttributesListener,
+        Runnable onRecoveryCancelled,
         ActionListener<Void> resumeRecoveryListener
     ) {
         assert initialPlan.awaitWarming();
         final long startedMillis = threadPool.relativeTimeInMillis();
         final long bytesWarmedAtStart = directory.totalBytesWarmedFromObjectStore();
-        // The first of the two events to complete `recoveryWait` decides the recorded outcome. The second event is discarded. Events:
+        // The first of the events to complete `recoveryWait` decides the recorded outcome and metric attributes. The others are
+        // discarded. Events:
         // - timeout: the scheduled task (possibly re-evaluated) completes it with TIMEOUT
-        // - warming completing (the listener passed to warmSearchCacheAndTimeIt): completes it with WARMING_COMPLETE
-        // - shard closing (onShardClosing, or the closed-shard check below if the shard closed before this wait was registered): completes
-        // it with SHARD_CLOSED
-        final SubscribableListener<SearchRecoveryWaitOutcome> recoveryWait = new SubscribableListener<>();
-
-        // Registered before the caller enqueues any warming, and deregistered however the wait ends.
-        shardsAwaitingRecoveryWarming.put(indexShard, recoveryWait);
-        recoveryWait.addListener(ActionListener.running(() -> shardsAwaitingRecoveryWarming.remove(indexShard, recoveryWait)));
+        // - warming completing or failing (the listener passed to warmSearchCacheAndTimeIt): completes it with WARMING_COMPLETE
+        // - shard closing (onShardClosing, or SearchRecoveryWaitOutcome#forShardLifecycle below if the shard closed before this wait was
+        // registered): completes it with SHARD_CLOSED
+        // - recovery cancellation requested (onRecoveryCancellationRequested, or SearchRecoveryWaitOutcome#forShardLifecycle below if it
+        // was requested before this wait was registered): completes it with RECOVERY_CANCELLED
+        final SubscribableListener<SearchRecoveryWaitResult> recoveryWait = new SubscribableListener<>();
 
         final var timeoutTask = new ReevaluatingTimeoutTask(
             clusterStateSupplier,
@@ -1254,8 +1372,26 @@ public class SharedBlobCacheWarmingService {
             bytesToWarm,
             () -> directory.totalBytesWarmedFromObjectStore() - bytesWarmedAtStart,
             startedMillis,
+            shardSizeBucket,
+            initialPlan,
             recoveryWait
         );
+
+        // Registered before the caller enqueues any warming, and deregistered however the wait ends. The registration carries the way to
+        // end the wait, so that something other than the timeout or the warming (see [#onShardClosing]) completes it with the wait's
+        // metric attributes filled in.
+        final Consumer<SearchRecoveryWaitOutcome> endWait = outcome -> recoveryWait.onResponse(timeoutTask.waitResult(outcome, null));
+        shardsAwaitingRecoveryWarming.put(indexShard, endWait);
+        recoveryWait.addListener(ActionListener.running(() -> shardsAwaitingRecoveryWarming.remove(indexShard, endWait)));
+        recoveryWait.addListener(metricAttributesListener.map(result -> result.metricAttributes().toMap()));
+        recoveryWait.addListener(ActionListener.wrap(result -> {
+            if (result.metricAttributes().outcome() == SearchRecoveryWaitOutcome.RECOVERY_CANCELLED) {
+                onRecoveryCancelled.run();
+            }
+        }, e -> {
+            assert false : e; // the wait is only ever completed with a result: a warming failure travels inside it
+        }));
+
         timeoutTask.scheduleNextTimeoutReevaluation(initialPlan);
 
         final ActionListener<Void> resumeRecoveryByForkingToGeneric = new ThreadedActionListener<>(
@@ -1263,44 +1399,53 @@ public class SharedBlobCacheWarmingService {
             resumeRecoveryListener
         );
 
-        final ActionListener<SearchRecoveryWaitOutcome> recordOutcomeThenForkResumeToGeneric = resumeRecoveryByForkingToGeneric.<
-            SearchRecoveryWaitOutcome>map(outcome -> {
+        final ActionListener<SearchRecoveryWaitResult> recordOutcomeThenForkResumeToGeneric = resumeRecoveryByForkingToGeneric
+            .delegateFailureAndWrap((delegate, result) -> {
+                final var metricAttributes = result.metricAttributes();
+                final var outcome = metricAttributes.outcome();
                 assert outcome != SearchRecoveryWaitOutcome.NO_WAIT : "NO_WAIT is not recorded by a recovery wait";
                 if (outcome.isTimeout()) {
                     final long dataSetSizeInBytes = directory.estimateDataSetSizeInBytes();
                     final long bytesWarmed = directory.totalBytesWarmedFromObjectStore() - bytesWarmedAtStart;
-                    final String contextDescription = timeoutTask.latestTimeoutContextDescription();
+                    final String contextDescription = metricAttributes.timeoutContext().description();
                     // Note that bytesWarmed covers every object store warm on this directory, including the header/footer regions that
                     // are not part of the offline warming targets counted by bytesToWarm, so the two are not a ratio.
-                    final TimeValue totalWait = TimeValue.timeValueMillis(threadPool.relativeTimeInMillis() - startedMillis);
+                    final long nowMillis = threadPool.relativeTimeInMillis();
+                    final TimeValue totalWait = TimeValue.timeValueMillis(nowMillis - startedMillis);
+                    final int otherShardsAwaitingWarming = shardsAwaitingRecoveryWarming.size();
+                    final TimeValue nodeUptime = TimeValue.timeValueMillis(nowMillis - nodeStartRelativeMillis);
                     logger.warn(
                         new ESLogMessage(
                             "Search shard recovery cache warming timed out after [{}] ({}) for {}, "
-                                + "shard data set size [{}], bytes to warm [{}], bytes warmed [{}]",
+                                + "shard data set size [{}], bytes to warm [{}], bytes warmed [{}], "
+                                + "[{}] other shards awaiting warming, node uptime [{}]",
                             totalWait,
                             contextDescription,
                             indexShard.shardId(),
                             ByteSizeValue.ofBytes(dataSetSizeInBytes),
                             ByteSizeValue.ofBytes(bytesToWarm),
-                            ByteSizeValue.ofBytes(bytesWarmed)
+                            ByteSizeValue.ofBytes(bytesWarmed),
+                            otherShardsAwaitingWarming,
+                            nodeUptime
                         ).field(SEARCH_RECOVERY_LOG_FIELD_PREFIX + "shard", indexShard.shardId().toString())
                             .field(SEARCH_RECOVERY_LOG_FIELD_PREFIX + "warming_wait_millis", totalWait.millis())
                             .field(SEARCH_RECOVERY_LOG_FIELD_PREFIX + "warming_timeout_context", contextDescription)
                             .field(SEARCH_RECOVERY_LOG_FIELD_PREFIX + "data_set_size_bytes", dataSetSizeInBytes)
                             .field(SEARCH_RECOVERY_LOG_FIELD_PREFIX + "bytes_to_warm", bytesToWarm)
                             .field(SEARCH_RECOVERY_LOG_FIELD_PREFIX + "bytes_warmed", bytesWarmed)
+                            .field(SEARCH_RECOVERY_LOG_FIELD_PREFIX + "other_shards_awaiting_warming", otherShardsAwaitingWarming)
+                            .field(SEARCH_RECOVERY_LOG_FIELD_PREFIX + "node_uptime_millis", nodeUptime.millis())
                     );
                 }
                 if (outcome == SearchRecoveryWaitOutcome.SHARD_CLOSED || outcome == SearchRecoveryWaitOutcome.RECOVERY_CANCELLED) {
                     logger.debug("Search shard recovery cache warming wait for {} ended early: [{}]", indexShard.shardId(), outcome);
                 }
-                recordSearchRecoveryWaitDuration(startedMillis, outcome);
-                return null;
-            }).delegateResponse((delegate, e) -> {
-                // Warming failed before the timeout fired. Record the wait metric anyway, attributed to WARMING_COMPLETE since the
-                // warming side completed first, before propagating the failure to the resume listener.
-                recordSearchRecoveryWaitDuration(startedMillis, SearchRecoveryWaitOutcome.WARMING_COMPLETE);
-                delegate.onFailure(e);
+                recordSearchRecoveryWaitDuration(startedMillis, metricAttributes);
+                if (result.warmingFailure() == null) {
+                    delegate.onResponse(null);
+                } else {
+                    delegate.onFailure(result.warmingFailure());
+                }
             });
 
         // Best-effort inline cleanup on every completion path; the result is intentionally ignored. If the timeout won, the task has
@@ -1308,17 +1453,35 @@ public class SharedBlobCacheWarmingService {
         // The outcome is already decided by SubscribableListener regardless, so a redundant or too-late cancel is harmless.
         recoveryWait.addListener(ActionListener.runBefore(recordOutcomeThenForkResumeToGeneric, timeoutTask::cancel));
 
-        // {@link #onShardClosing} misses a wait registered after it ran. The shard is CLOSED before it is called, so checking the state
-        // after registering means either this check or onShardClosing ends the wait. Done after subscribing so the outcome is recorded.
-        if (indexShard.state() == IndexShardState.CLOSED) {
-            logger.debug("{} ending the wait on search recovery warming, the shard closed before the wait started", indexShard.shardId());
-            recoveryWait.onResponse(SearchRecoveryWaitOutcome.SHARD_CLOSED);
+        // {@link #onShardClosing} and {@link #onRecoveryCancellationRequested} miss a wait registered after they ran. The shard is CLOSED
+        // before the first is called, and the cancellation flag is set before the second is, so checking the shard after registering means
+        // either this check or the hook ends the wait. Done after subscribing so the outcome is recorded.
+        final var lifecycleOutcome = SearchRecoveryWaitOutcome.forShardLifecycle(indexShard);
+        if (lifecycleOutcome != null) {
+            logger.debug(
+                "{} ending the wait on search recovery warming, the shard closed "
+                    + "or its recovery was cancelled before the wait started: [{}]",
+                indexShard.shardId(),
+                lifecycleOutcome
+            );
+            endWait.accept(lifecycleOutcome);
             return ActionListener.noop();
         }
 
-        // warming finishing completes the wait with WARMING_COMPLETE, unless something else did first; warming failures propagate (after
-        // recording the wait metric).
-        return recoveryWait.map(ignored -> SearchRecoveryWaitOutcome.WARMING_COMPLETE);
+        // warming finishing completes the wait with WARMING_COMPLETE, unless something else did first; a warming failure that beats the
+        // timeout counts as WARMING_COMPLETE too, since the warming side ended the wait first, and propagates after the wait metric is
+        // recorded.
+        return new ActionListener<>() {
+            @Override
+            public void onResponse(Void ignored) {
+                recoveryWait.onResponse(timeoutTask.waitResult(SearchRecoveryWaitOutcome.WARMING_COMPLETE, null));
+            }
+
+            @Override
+            public void onFailure(Exception e) {
+                recoveryWait.onResponse(timeoutTask.waitResult(SearchRecoveryWaitOutcome.WARMING_COMPLETE, e));
+            }
+        };
     }
 
     /// Ends the wait of the shard's search recovery on warming, if it is waiting, because the shard is closing. The recovery holds the
@@ -1328,10 +1491,22 @@ public class SharedBlobCacheWarmingService {
     ///
     /// @param shard the shard that is closing
     public void onShardClosing(IndexShard shard) {
-        final var recoveryWait = shardsAwaitingRecoveryWarming.get(shard);
-        if (recoveryWait != null) {
-            logger.debug("{} ending the wait on search recovery warming, the shard is closing", shard.shardId());
-            recoveryWait.onResponse(SearchRecoveryWaitOutcome.SHARD_CLOSED);
+        endRecoveryWait(shard, SearchRecoveryWaitOutcome.SHARD_CLOSED);
+    }
+
+    /// Ends the wait of the shard's search recovery on warming, if it is waiting, because cancellation of its recovery was requested.
+    /// Without this the recovery, and the shard lock it holds, would only stop once the wait timed out.
+    ///
+    /// @param shard the shard whose recovery cancellation was requested
+    public void onRecoveryCancellationRequested(IndexShard shard) {
+        endRecoveryWait(shard, SearchRecoveryWaitOutcome.RECOVERY_CANCELLED);
+    }
+
+    private void endRecoveryWait(IndexShard shard, SearchRecoveryWaitOutcome outcome) {
+        final var endWait = shardsAwaitingRecoveryWarming.get(shard);
+        if (endWait != null) {
+            logger.debug("{} ending the wait on search recovery warming: [{}]", shard.shardId(), outcome);
+            endWait.accept(outcome);
         }
     }
 
@@ -1342,7 +1517,8 @@ public class SharedBlobCacheWarmingService {
         private final long bytesToWarm;
         private final LongSupplier bytesWarmedSoFar;
         private final long startedMillis;
-        private final SubscribableListener<SearchRecoveryWaitOutcome> recoveryWait;
+        private final String shardSizeBucket;
+        private final SubscribableListener<SearchRecoveryWaitResult> recoveryWait;
 
         private volatile SearchRecoveryTimeout latestPlan;
         /** Whether re-evaluation extended the wait at least once; only written by the (sequentially scheduled) task runs. */
@@ -1355,13 +1531,19 @@ public class SharedBlobCacheWarmingService {
             long bytesToWarm,
             LongSupplier bytesWarmedSoFar,
             long startedMillis,
-            SubscribableListener<SearchRecoveryWaitOutcome> recoveryWait
+            String shardSizeBucket,
+            SearchRecoveryTimeout initialPlan,
+            SubscribableListener<SearchRecoveryWaitResult> recoveryWait
         ) {
             this.clusterStateSupplier = clusterStateSupplier;
             this.indexShard = indexShard;
             this.bytesToWarm = bytesToWarm;
             this.bytesWarmedSoFar = bytesWarmedSoFar;
             this.startedMillis = startedMillis;
+            this.shardSizeBucket = shardSizeBucket;
+            // Set up front, not in #scheduleNextTimeoutReevaluation, because the wait may end (and read #latestPlan for its metric
+            // attributes) before that is first called.
+            this.latestPlan = initialPlan;
             this.recoveryWait = recoveryWait;
         }
 
@@ -1383,12 +1565,9 @@ public class SharedBlobCacheWarmingService {
                 return;
             }
             // Shard lifecycle is decided here, not by the timeout calculation: a shard that is going away did not time out.
-            if (indexShard.state() == IndexShardState.CLOSED) {
-                recoveryWait.onResponse(SearchRecoveryWaitOutcome.SHARD_CLOSED);
-                return;
-            }
-            if (indexShard.isRecoveryCancellationRequested()) {
-                recoveryWait.onResponse(SearchRecoveryWaitOutcome.RECOVERY_CANCELLED);
+            final var lifecycleOutcome = SearchRecoveryWaitOutcome.forShardLifecycle(indexShard);
+            if (lifecycleOutcome != null) {
+                recoveryWait.onResponse(waitResult(lifecycleOutcome, null));
                 return;
             }
             try {
@@ -1411,7 +1590,16 @@ public class SharedBlobCacheWarmingService {
                 // offline warming should not fail the recovery, so ignore the exception
                 logger.warn("Search shard recovery offline warming failed.", e);
             }
-            recoveryWait.onResponse(extended ? SearchRecoveryWaitOutcome.TIMEOUT : SearchRecoveryWaitOutcome.TIMEOUT_NOT_EXTENDED);
+            recoveryWait.onResponse(
+                waitResult(extended ? SearchRecoveryWaitOutcome.TIMEOUT : SearchRecoveryWaitOutcome.TIMEOUT_NOT_EXTENDED, null)
+            );
+        }
+
+        SearchRecoveryWaitResult waitResult(SearchRecoveryWaitOutcome outcome, @Nullable Exception warmingFailure) {
+            return new SearchRecoveryWaitResult(
+                new SearchRecoveryMetricAttributes(outcome, latestPlan.timeoutContext(), shardSizeBucket),
+                warmingFailure
+            );
         }
 
         private void logTimeoutExtension(SearchRecoveryTimeout previousPlan, final SearchRecoveryTimeout plan, final TimeValue elapsed) {
@@ -1425,22 +1613,58 @@ public class SharedBlobCacheWarmingService {
             );
         }
 
-        private String latestTimeoutContextDescription() {
-            return latestPlan.timeoutContext().description();
-        }
-
         void cancel() {
             scheduledTask.cancel();
         }
     }
 
-    /// Records [#searchRecoveryWaitDurationMetric] for a wait that started at `startedMillis`, attributed to `outcome`.
-    private void recordSearchRecoveryWaitDuration(long startedMillis, SearchRecoveryWaitOutcome outcome) {
-        searchRecoveryWaitDurationMetric.record(
-            (threadPool.relativeTimeInMillis() - startedMillis) / 1000.0,
-            Map.of(SEARCH_RECOVERY_WAIT_OUTCOME_ATTRIBUTE_KEY, outcome.name())
-        );
+    /// Records [#searchRecoveryWaitDurationMetric] for a wait that started at `startedMillis`.
+    private void recordSearchRecoveryWaitDuration(long startedMillis, SearchRecoveryMetricAttributes metricAttributes) {
+        searchRecoveryWaitDurationMetric.record((threadPool.relativeTimeInMillis() - startedMillis) / 1000.0, metricAttributes.toMap());
     }
+
+    private static final long SHARD_SIZE_100MIB = ByteSizeUnit.MB.toBytes(100);
+    private static final long SHARD_SIZE_1GIB = ByteSizeUnit.GB.toBytes(1);
+    private static final long SHARD_SIZE_10GIB = ByteSizeUnit.GB.toBytes(10);
+    private static final long SHARD_SIZE_50GIB = ByteSizeUnit.GB.toBytes(50);
+
+    static String shardSizeBucket(long dataSetSizeInBytes) {
+        assert dataSetSizeInBytes >= 0 : "was " + dataSetSizeInBytes;
+        if (dataSetSizeInBytes <= SHARD_SIZE_100MIB) {
+            return "<=100MiB";
+        } else if (dataSetSizeInBytes <= SHARD_SIZE_1GIB) {
+            return "<=1GiB";
+        } else if (dataSetSizeInBytes <= SHARD_SIZE_10GIB) {
+            return "<=10GiB";
+        } else if (dataSetSizeInBytes <= SHARD_SIZE_50GIB) {
+            return "<=50GiB";
+        } else {
+            return ">50GiB";
+        }
+    }
+
+    /// Shared by [#searchRecoveryWaitDurationMetric] and [#searchRecoveryWarmDurationMetric] so that both histograms of a search shard
+    /// recovery break down the same way.
+    private record SearchRecoveryMetricAttributes(
+        SearchRecoveryWaitOutcome outcome,
+        TimeoutContext timeoutContext,
+        String shardSizeBucket
+    ) {
+        Map<String, Object> toMap() {
+            return Map.of(
+                SEARCH_RECOVERY_WAIT_OUTCOME_ATTRIBUTE_KEY,
+                outcome.name(),
+                SEARCH_RECOVERY_TIMEOUT_CONTEXT_ATTRIBUTE_KEY,
+                timeoutContext.name(),
+                SEARCH_RECOVERY_SHARD_SIZE_ATTRIBUTE_KEY,
+                shardSizeBucket
+            );
+        }
+    }
+
+    /// Whichever event ends the search recovery wait first (the timeout, warming completing or failing, or the shard closing) decides all
+    /// of it at once, so that the metric attributes cannot change while the others are still running.
+    private record SearchRecoveryWaitResult(SearchRecoveryMetricAttributes metricAttributes, @Nullable Exception warmingFailure) {}
 
     public void warmCacheForBCCHeadersRead(
         IndexShard indexShard,
@@ -1518,6 +1742,7 @@ public class SharedBlobCacheWarmingService {
         IndexShard indexShard,
         BlobStoreCacheDirectory directory,
         Map<BccBlob, WarmTarget> targetsToWarmPerBlobFile,
+        BooleanSupplier recoveryCancelled,
         ActionListener<Void> listener
     ) {
         try (RefCountingListener listeners = new RefCountingListener(listener)) {
@@ -1526,7 +1751,7 @@ public class SharedBlobCacheWarmingService {
             // so searches can miss until the full range is forced into cache (see RecoveryWarmer#shouldSkipLocationWarming for SEARCH).
             targetsToWarmPerBlobFile.forEach((bccBlob, warmTarget) -> {
                 if (warmTarget.endOffset() > 0) {
-                    warmBlobByteRange(indexShard, bccBlob, warmTarget, directory, listeners.acquire());
+                    warmBlobByteRange(indexShard, bccBlob, warmTarget, directory, recoveryCancelled, listeners.acquire());
                 }
             });
         }
@@ -1537,6 +1762,7 @@ public class SharedBlobCacheWarmingService {
         BccBlob bccBlob,
         WarmTarget target,
         BlobStoreCacheDirectory directory,
+        BooleanSupplier recoveryCancelled,
         ActionListener<Void> listener
     ) {
         final Store store = indexShard.store();
@@ -1551,7 +1777,17 @@ public class SharedBlobCacheWarmingService {
                 "prewarm",
                 Map.of("prewarming_type", type.name(), "es_prewarming_type", type.name(), WARMING_TYPE_ATTRIBUTE_KEY, "offline")
             );
-            try (var warmer = new BlobByteRangeWarmer(warmingRun, indexShard, bccBlob, target, store::isClosing, directory, listener)) {
+            try (
+                var warmer = new SearchBlobByteRangeWarmer(
+                    warmingRun,
+                    bccBlob,
+                    target,
+                    store::isClosing,
+                    recoveryCancelled,
+                    directory,
+                    listener
+                )
+            ) {
                 warmer.run();
             }
         }
@@ -1584,18 +1820,6 @@ public class SharedBlobCacheWarmingService {
         warmingTaskRunner.enqueueTask(warmTask);
     }
 
-    /// Whether warming for the shard should stop because a direct recovery cancellation has been requested while the recovery is
-    /// waiting on that warming (see [#shardsAwaitingRecoveryWarming]).
-    ///
-    /// A direct recovery cancellation does not close the store, so without this the recovery cannot notice the cancellation until
-    /// warming completes or times out. Only while the recovery is waiting on the warming though: afterwards it may no longer check for
-    /// cancellation, and the shard can go on to start despite the request. Stopping early is only safe because
-    /// `TransportStatelessUnpromotableRelocationAction#doExecute` calls `ensureRecoveryNotCancelled()` straight after the wait on
-    /// warming, failing the recovery instead of letting the shard start with a partially warmed cache.
-    private boolean isRecoveryCancelledWhileAwaitingWarming(IndexShard indexShard) {
-        return indexShard.isRecoveryCancellationRequested() && shardsAwaitingRecoveryWarming.containsKey(indexShard);
-    }
-
     private class ShardWarmer extends AbstractWarmer {
 
         private final ConcurrentMap<BlobRegion, BlobRangesQueue> queues = new ConcurrentHashMap<>();
@@ -1604,6 +1828,7 @@ public class SharedBlobCacheWarmingService {
         private final int segmentCount;
         protected final AtomicLong skippedTasksCount = new AtomicLong(0L);
         private final boolean preWarmForIdLookup;
+        private final BooleanSupplier recoveryCancelled;
 
         ShardWarmer(
             WarmingRun warmingRun,
@@ -1613,9 +1838,11 @@ public class SharedBlobCacheWarmingService {
             BlobStoreCacheDirectory directory,
             boolean preWarmForIdLookup,
             boolean awaitPendingFills,
+            BooleanSupplier recoveryCancelled,
             ActionListener<Void> listener
         ) {
             super(warmingRun, isStoreClosing, directory, awaitPendingFills, listener);
+            this.recoveryCancelled = recoveryCancelled;
             this.indexShard = indexShard;
             this.filesToWarm = Collections.unmodifiableMap(filesToWarm);
             this.segmentCount = segmentCount(filesToWarm);
@@ -1635,8 +1862,9 @@ public class SharedBlobCacheWarmingService {
                 || (indexShard.state() != IndexShardState.RECOVERING
                     && warmingRun.type != Type.UNHOLLOWING
                     && warmingRun.type != Type.HOLLOWING)
-                // for search recovery this warming is part of what the recovery waits on, together with the offline warming
-                || isRecoveryCancelledWhileAwaitingWarming(indexShard);
+                // for search recovery this warming is part of what the recovery waits on, together with the offline warming: it stops
+                // once that wait has ended because the recovery was cancelled
+                || recoveryCancelled.getAsBoolean();
         }
 
         @Override
@@ -1857,7 +2085,7 @@ public class SharedBlobCacheWarmingService {
             locations.forEach((blob, length) -> {
                 int endingRegion = cacheService.getEndingRegion(length);
                 for (int i = 0; i <= endingRegion; i++) {
-                    scheduleWarmingTask(new WarmBlobRegionTask(warmingRun.type, blob, i, listeners.acquire()));
+                    scheduleWarmingTask(new WarmIndexingBlobRegionTask(warmingRun.type, blob, i, listeners.acquire()));
                 }
             });
         }
@@ -1887,39 +2115,39 @@ public class SharedBlobCacheWarmingService {
      * Warms the first {@link WarmTarget#endOffset()} bytes (a prefix) of the blob file.
      * The caller must ensure that the end offset does not exceed the length of the blob file.
      */
-    private class BlobByteRangeWarmer extends SharedBlobCacheWarmingService.AbstractWarmer {
-        private final IndexShard indexShard;
+    private class SearchBlobByteRangeWarmer extends SharedBlobCacheWarmingService.AbstractWarmer {
         private final BccBlob bccBlob;
         private final WarmTarget target;
         private final Map<String, Object> bccSizeAttributes;
+        private final BooleanSupplier recoveryCancelled;
 
-        BlobByteRangeWarmer(
+        SearchBlobByteRangeWarmer(
             SharedBlobCacheWarmingService.WarmingRun warmingRun,
-            IndexShard indexShard,
             BccBlob bccBlob,
             WarmTarget warmTarget,
             Supplier<Boolean> isStoreClosing,
+            BooleanSupplier recoveryCancelled,
             BlobStoreCacheDirectory directory,
             ActionListener<Void> listener
         ) {
             super(warmingRun, isStoreClosing, directory, true, listener);
+            this.recoveryCancelled = recoveryCancelled;
             assert warmTarget.blobSize() > 0 : "warm target blob size [" + warmTarget.blobSize() + "] must be resolved before warming";
             assert warmTarget.endOffset() > 0 : "warm target end offset [" + warmTarget.endOffset() + "] must be positive";
             assert warmTarget.endOffset() <= warmTarget.blobSize()
                 : "warm target end offset [" + warmTarget.endOffset() + "] exceeds blob size [" + warmTarget.blobSize() + "]";
-            this.indexShard = indexShard;
             this.bccBlob = bccBlob;
             this.target = warmTarget;
             this.bccSizeAttributes = Map.of(BCC_SIZE_ATTRIBUTE_KEY, bccSizeBucket(warmTarget.blobSize()));
         }
 
         void run() {
-            scheduleWarmingTask(new WarmBlobByteRangeTask(bccBlob, target, bccSizeAttributes, listeners.acquire()));
+            scheduleWarmingTask(new WarmSearchBlobByteRangeTask(bccBlob, target, bccSizeAttributes, listeners.acquire()));
         }
 
         @Override
         protected boolean isCancelled() {
-            return super.isCancelled() || isRecoveryCancelledWhileAwaitingWarming(indexShard);
+            return super.isCancelled() || recoveryCancelled.getAsBoolean();
         }
 
         @Override
@@ -1963,7 +2191,7 @@ public class SharedBlobCacheWarmingService {
 
         void run() {
             for (var blobFile : bccBlobs) {
-                scheduleWarmingTask(new WarmBlobRegionTask(warmingRun.type, blobFile, 0, listeners.acquire()));
+                scheduleWarmingTask(new WarmIndexingBlobRegionTask(warmingRun.type, blobFile, 0, listeners.acquire()));
             }
         }
 
@@ -2074,12 +2302,12 @@ public class SharedBlobCacheWarmingService {
 
         /// Warms a single blob region. Holds the [#warmingTaskRunner] slot until the [SharedBlobCacheService#maybeFetchRegion] completes
         /// and so the number of the in flight to-read regions is bounded by the limit of [#warmingTaskRunner].
-        protected class WarmBlobRegionTask extends AbstractWarmingTask {
+        protected class WarmIndexingBlobRegionTask extends AbstractWarmingTask {
             private final Blob blob;
             private final int region;
             private final ActionListener<Void> listener;
 
-            WarmBlobRegionTask(Type type, Blob blob, int region, ActionListener<Void> listener) {
+            WarmIndexingBlobRegionTask(Type type, Blob blob, int region, ActionListener<Void> listener) {
                 super(type, warmingTaskNumber.getAndIncrement());
                 assert region >= 0 : region;
                 this.blob = Objects.requireNonNull(blob);
@@ -2110,7 +2338,7 @@ public class SharedBlobCacheWarmingService {
                     cacheService.getRegionSize(),
                     new LazyRangeMissingHandler<>(
                         () -> new SequentialRangeMissingHandler(
-                            WarmBlobRegionTask.this,
+                            WarmIndexingBlobRegionTask.this,
                             cacheKey.fileName(),
                             ByteRange.of(offset, offset + cacheService.getRegionSize()),
                             directory.getCacheBlobReaderForWarming(blob),
@@ -2136,7 +2364,7 @@ public class SharedBlobCacheWarmingService {
 
             @Override
             public String toString() {
-                return "WarmBlobRegionTask{blob=" + blob + ", region=" + region + "}";
+                return "WarmIndexingBlobRegionTask{blob=" + blob + ", region=" + region + "}";
             }
         }
 
@@ -2284,7 +2512,7 @@ public class SharedBlobCacheWarmingService {
         }
 
         // protected for tests
-        protected class WarmBlobByteRangeTask extends AbstractWarmingTask {
+        protected class WarmSearchBlobByteRangeTask extends AbstractWarmingTask {
             // protected for tests
             protected final BccBlob bccBlob;
             // protected for tests
@@ -2295,7 +2523,7 @@ public class SharedBlobCacheWarmingService {
             // pinned when the task is created, so that the task releases its slot and orders its fetches consistently
             private final boolean earlyRegionsFirst = searchOfflineWarmingEarlyRegionsFirstEnabled;
 
-            WarmBlobByteRangeTask(
+            WarmSearchBlobByteRangeTask(
                 BccBlob bccBlob,
                 WarmTarget target,
                 Map<String, Object> bccSizeAttributes,
@@ -2358,7 +2586,7 @@ public class SharedBlobCacheWarmingService {
                     cacheKey,
                     byteRangeToWarm,
                     cacheBlobReader,
-                    WarmBlobByteRangeTask.this,
+                    WarmSearchBlobByteRangeTask.this,
                     writeBuffer::get,
                     totalBytesCopied::addAndGet,
                     newFetchExecutor(),
@@ -2400,7 +2628,7 @@ public class SharedBlobCacheWarmingService {
                 ActionListener<Boolean> listener
             ) {
                 orderedWarmByteRangeThrottledTaskRunner.enqueueTask(
-                    new WarmByteRangeFetch(type, regionBlobOffset, warmingTaskNumber.getAndIncrement(), regionListener -> {
+                    new WarmSearchBlobRegionTask(type, regionBlobOffset, warmingTaskNumber.getAndIncrement(), regionListener -> {
                         if (isCancelled()) {
                             regionListener.onResponse(false);
                         } else {
@@ -2430,14 +2658,14 @@ public class SharedBlobCacheWarmingService {
     /// It holds its slot in the runner until its region is fetched. It is an [AbstractWarmingTask] so that it shares its ordering, but it
     /// is run by a dedicated runner, as it is the fetch of a single region rather than the warming of a whole blob.
     // package-private for tests
-    static final class WarmByteRangeFetch extends AbstractWarmingTask {
+    static final class WarmSearchBlobRegionTask extends AbstractWarmingTask {
         private final long blobOffset;
         private final Consumer<ActionListener<Boolean>> regionFetch;
         private final ActionListener<Boolean> listener;
 
         /// @param regionFetch allocates the region in the cache and fetches it, and completes the listener it is given when done
         /// @param listener completed when the region is fetched, or if the fetch of the region could not be run
-        WarmByteRangeFetch(
+        WarmSearchBlobRegionTask(
             Type type,
             long blobOffset,
             long position,
@@ -2469,7 +2697,7 @@ public class SharedBlobCacheWarmingService {
 
         @Override
         public String toString() {
-            return "WarmByteRangeFetch{type=" + type + ", blobOffset=" + blobOffset + ", position=" + position + "}";
+            return "WarmSearchBlobRegionTask{type=" + type + ", blobOffset=" + blobOffset + ", position=" + position + "}";
         }
     }
 

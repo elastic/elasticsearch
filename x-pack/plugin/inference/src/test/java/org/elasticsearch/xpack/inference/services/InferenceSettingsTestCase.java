@@ -41,14 +41,6 @@ public abstract class InferenceSettingsTestCase<T extends Writeable & ToXContent
     }
 
     /**
-     * Helper implementation since most mutates can be handled by continuously randomizing until we have another test instance.
-     */
-    @Override
-    protected T mutateInstance(T instance) throws IOException {
-        return randomValueOtherThan(instance, this::createTestInstance);
-    }
-
-    /**
      * Change this for BWC once the implementation requires difference objects depending on the transport version.
      */
     @Override

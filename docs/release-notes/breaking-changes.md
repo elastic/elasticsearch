@@ -13,9 +13,6 @@ If you are migrating from a version prior to version 9.0, you must first upgrade
 % ## Next version [elasticsearch-nextversion-breaking-changes]
 
 ## 9.5.8 [elasticsearch-9.5.8-breaking-changes]
-```{applies_to}
-stack: ga 9.5.8
-```
 
 There are no breaking changes associated with this release.
 
@@ -327,7 +324,7 @@ Callers must check the `is_partial` flag in the response to determine whether th
 **Action:**
 If partial results are not acceptable for your use case, you can disable this behavior by:
 * Setting `allow_partial_results=false` in the query URL per request, or
-* Setting the [`esql.query.allow_partial_results`](/reference/elasticsearch/configuration-reference/esql-settings.md#esql-query-allow-partial-results) cluster setting to `false`.
+* Setting the `esql.query.allow_partial_results` cluster setting to `false`.
 
 For more information, view [#127351](https://github.com/elastic/elasticsearch/pull/127351) (issue: [#122802](https://github.com/elastic/elasticsearch/issues/122802))
 :::

@@ -9,6 +9,9 @@ package org.elasticsearch.xpack.esql.core.type;
 
 import org.elasticsearch.Build;
 import org.elasticsearch.TransportVersion;
+import org.elasticsearch.common.util.FeatureFlag;
+
+import java.util.function.Supplier;
 
 public interface SupportedVersion {
     boolean supportedOn(TransportVersion version, boolean currentBuildIsSnapshot);
@@ -55,10 +58,10 @@ public interface SupportedVersion {
      *     Mixed/multi cluster tests with older nodes should be skipped based on SNAPSHOT-only
      *     capabilites, as always.
      */
-    // We used to have a feature-flag based override, so that in-development types could be
-    // turned on for testing in release builds. If needed, it's fine to bring this back, but we
-    // need to make sure that other checks for types being under construction are also overridden.
-    // Check usage of this method to be sure.
+    // To turn an in-development type on in release builds, use underFeatureFlag. It only decides
+    // where the type is usable on the wire and in a plan; such a type is still under construction,
+    // so the other checks on DataType.UNDER_CONSTRUCTION (such as the types listed in function
+    // docs and the types tests randomize over) keep leaving it out.
     static SupportedVersion underConstruction(TransportVersion createdVersion) {
         return new SupportedVersion() {
             @Override
@@ -69,6 +72,29 @@ public interface SupportedVersion {
             @Override
             public String toString() {
                 return "UnderConstruction";
+            }
+
+            @Override
+            public boolean underConstruction() {
+                return true;
+            }
+        };
+    }
+
+    /**
+     * Types that are {@link #underConstruction} but usable wherever {@code flag} is on, in a release build as in a snapshot
+     * build, from the version they were created on. {@code flag} is read only when support is checked.
+     */
+    static SupportedVersion underFeatureFlag(Supplier<FeatureFlag> flag, TransportVersion createdVersion) {
+        return new SupportedVersion() {
+            @Override
+            public boolean supportedOn(TransportVersion version, boolean currentBuildIsSnapshot) {
+                return flag.get().isEnabled() && version.supports(createdVersion);
+            }
+
+            @Override
+            public String toString() {
+                return "UnderFeatureFlag[" + flag.get() + "]";
             }
 
             @Override

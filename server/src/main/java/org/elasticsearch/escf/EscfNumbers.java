@@ -37,7 +37,7 @@ public final class EscfNumbers {
         return switch (type) {
             case SourceValueType.INT -> column.getIntValue(row);
             case SourceValueType.LONG -> column.getLongValue(row);
-            case SourceValueType.FLOAT, SourceValueType.DOUBLE -> {
+            case SourceValueType.FLOAT, SourceValueType.DOUBLE, SourceValueType.DOUBLE_TEXT -> {
                 final double d = type == SourceValueType.FLOAT ? column.getFloatValue(row) : column.getDoubleValue(row);
                 if (isInLongRange(d) == false) {
                     throw onUnsupported.apply("value [" + d + "] in document [" + row + "] is out of range for a long");
@@ -55,7 +55,7 @@ public final class EscfNumbers {
             case SourceValueType.INT -> column.getIntValue(row);
             case SourceValueType.LONG -> column.getLongValue(row);
             case SourceValueType.FLOAT -> column.getFloatValue(row);
-            case SourceValueType.DOUBLE -> column.getDoubleValue(row);
+            case SourceValueType.DOUBLE, SourceValueType.DOUBLE_TEXT -> column.getDoubleValue(row);
             default -> throw notANumber(row, type, onUnsupported);
         };
     }

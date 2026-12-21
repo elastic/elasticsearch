@@ -205,6 +205,13 @@ public class UnsignedLongFieldMapperColumnarCompatibilityTests extends AbstractC
                 doc("d3", 3L, "{\"f\":3.0}"),
                 doc("d4", 4L, "{\"f\":\"7\"}")
             ),
+            batch(
+                "spelled double then string",
+                1L,
+                doc("d1", 1L, "{\"f\":1e1}"),
+                doc("d2", 2L, "{\"f\":\"5\"}"),
+                doc("d3", 3L, "{\"f\":3.0}")
+            ),
             batch("empty string", 1L, doc("d1", 1L, "{\"f\":15}"), doc("d2", 2L, "{\"f\":\"\"}"), doc("d3", 3L, "{\"f\":3}"))
         );
     }

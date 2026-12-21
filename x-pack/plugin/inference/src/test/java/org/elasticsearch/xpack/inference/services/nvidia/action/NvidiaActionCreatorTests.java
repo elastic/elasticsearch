@@ -71,7 +71,6 @@ import static org.mockito.Mockito.mock;
 public class NvidiaActionCreatorTests extends ESTestCase {
 
     // Field names
-    private static final String N_FIELD_NAME = "n";
     private static final String STREAM_FIELD_NAME = "stream";
     private static final String MESSAGES_FIELD_NAME = "messages";
     private static final String ROLE_FIELD_NAME = "role";
@@ -88,7 +87,6 @@ public class NvidiaActionCreatorTests extends ESTestCase {
     private static final List<float[]> EMBEDDINGS_VALUE = List.of(new float[] { 0.0123F, -0.0123F }, new float[] { -0.0123F, 0.0123F });
     private static final String PASSAGE_VALUE = "Luke";
     private static final List<String> PASSAGES_VALUE = List.of(PASSAGE_VALUE);
-    private static final int N_VALUE = 1;
     private static final List<RankedDocsResultsTests.RerankExpectation> RERANK_EXPECTATIONS_TWO_RESULTS = List.of(
         new RankedDocsResultsTests.RerankExpectation(Map.of("index", 1, "relevance_score", 0.9301758f)),
         new RankedDocsResultsTests.RerankExpectation(Map.of("index", 0, "relevance_score", -9.6953125f))
@@ -485,7 +483,6 @@ public class NvidiaActionCreatorTests extends ESTestCase {
                 is(List.of(Map.of(ROLE_FIELD_NAME, ROLE_VALUE, CONTENT_FIELD_NAME, INPUT_ENTRY_VALUE)))
             );
             assertThat(requestMap.get(MODEL_FIELD_NAME), is(MODEL_VALUE));
-            assertThat(requestMap.get(N_FIELD_NAME), is(N_VALUE));
             assertThat(requestMap.get(STREAM_FIELD_NAME), is(false));
         }
     }

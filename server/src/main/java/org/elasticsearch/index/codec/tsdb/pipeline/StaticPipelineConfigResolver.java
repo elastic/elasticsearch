@@ -37,6 +37,10 @@ package org.elasticsearch.index.codec.tsdb.pipeline;
  *   <li>All other fields use the ES819 baseline {@code delta > offset > gcd > bitPack}.</li>
  * </ul>
  *
+ * <p>EXPERIMENT: every pipeline is replaced by the {@code zstd} payload alone, with no transform stages: each
+ * block's raw stored longs (sortable longs for doubles) are compressed with Zstandard. The routing below is kept so
+ * fields still record the right data type, but every route now builds the same single-stage pipeline.
+ *
  * <p>The two production block sizes ({@code 128} and {@code 512}, see
  * {@code ES95TSDBDocValuesFormat.NUMERIC_BLOCK_SHIFT} and {@code NUMERIC_LARGE_BLOCK_SHIFT})
  * have their {@link PipelineConfig} precomputed at class load for the baseline, split-delta,
@@ -134,22 +138,18 @@ public final class StaticPipelineConfigResolver implements PipelineConfigResolve
     }
 
     private static PipelineConfig build(final int blockSize) {
-        return PipelineConfig.forLongs(blockSize).delta().offset().gcd().bitPack();
+        return PipelineConfig.forLongs(blockSize).zstd();
     }
 
     private static PipelineConfig buildSplitDelta(final int blockSize) {
-        return PipelineConfig.forLongs(blockSize).splitDelta().delta().offset().gcd().bitPack();
+        return PipelineConfig.forLongs(blockSize).zstd();
     }
 
     private static PipelineConfig buildAlpDoubleGauge(final int blockSize) {
-        return PipelineConfig.forDoubles(blockSize).alpDoubleStage().delta().offset().gcd().bitPack();
+        return PipelineConfig.forDoubles(blockSize).zstd();
     }
 
     private static PipelineConfig buildAlpDoubleCounter(final int blockSize) {
-        return PipelineConfig.forDoubles(blockSize).alpDoubleStage().splitDelta(splitDeltaKMax(blockSize)).delta().offset().gcd().bitPack();
-    }
-
-    private static int splitDeltaKMax(final int blockSize) {
-        return Math.clamp((long) blockSize / 32, 4, StageSpec.SplitDeltaStage.MAX_K_MAX);
+        return PipelineConfig.forDoubles(blockSize).zstd();
     }
 }

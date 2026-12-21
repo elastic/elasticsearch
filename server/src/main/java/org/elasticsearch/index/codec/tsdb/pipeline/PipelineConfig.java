@@ -170,6 +170,25 @@ public record PipelineConfig(
         public PipelineConfig bitPack() {
             return new PipelineConfig(PipelineDescriptor.DataType.LONG, blockSize, transforms, new StageSpec.BitPackPayload());
         }
+
+        /**
+         * Adds a Zstandard payload at {@link StageSpec.ZstdPayload#DEFAULT_LEVEL} and builds the configuration.
+         *
+         * @return the pipeline configuration
+         */
+        public PipelineConfig zstd() {
+            return zstd(StageSpec.ZstdPayload.DEFAULT_LEVEL);
+        }
+
+        /**
+         * Adds a Zstandard payload and builds the configuration.
+         *
+         * @param level the Zstandard compression level used when encoding
+         * @return the pipeline configuration
+         */
+        public PipelineConfig zstd(int level) {
+            return new PipelineConfig(PipelineDescriptor.DataType.LONG, blockSize, transforms, new StageSpec.ZstdPayload(level));
+        }
     }
 
     /**
@@ -255,6 +274,25 @@ public record PipelineConfig(
          */
         public PipelineConfig bitPack() {
             return new PipelineConfig(PipelineDescriptor.DataType.DOUBLE, blockSize, transforms, new StageSpec.BitPackPayload());
+        }
+
+        /**
+         * Adds a Zstandard payload at {@link StageSpec.ZstdPayload#DEFAULT_LEVEL} and builds the configuration.
+         *
+         * @return the pipeline configuration
+         */
+        public PipelineConfig zstd() {
+            return zstd(StageSpec.ZstdPayload.DEFAULT_LEVEL);
+        }
+
+        /**
+         * Adds a Zstandard payload and builds the configuration.
+         *
+         * @param level the Zstandard compression level used when encoding
+         * @return the pipeline configuration
+         */
+        public PipelineConfig zstd(int level) {
+            return new PipelineConfig(PipelineDescriptor.DataType.DOUBLE, blockSize, transforms, new StageSpec.ZstdPayload(level));
         }
     }
 }

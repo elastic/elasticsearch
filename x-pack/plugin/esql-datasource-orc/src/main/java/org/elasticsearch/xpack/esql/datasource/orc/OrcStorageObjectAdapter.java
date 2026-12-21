@@ -19,6 +19,7 @@ import org.apache.hadoop.util.Progressable;
 import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
 import org.elasticsearch.xpack.esql.core.QlIllegalArgumentException;
+import org.elasticsearch.xpack.esql.datasources.StorageRetryCancellation;
 import org.elasticsearch.xpack.esql.datasources.cache.FooterByteCache;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageObject;
 
@@ -165,7 +166,7 @@ public class OrcStorageObjectAdapter extends FileSystem {
             this.storageObject = storageObject;
             this.tailCache = tailCache;
             this.length = storageObject.length();
-            this.cacheKey = FooterByteCache.Key.keyFor(storageObject);
+            this.cacheKey = StorageRetryCancellation.isSpeculativeRead() ? null : FooterByteCache.Key.keyFor(storageObject);
             this.position = 0;
             this.streamStartPosition = 0;
             this.currentStream = storageObject.newStream();

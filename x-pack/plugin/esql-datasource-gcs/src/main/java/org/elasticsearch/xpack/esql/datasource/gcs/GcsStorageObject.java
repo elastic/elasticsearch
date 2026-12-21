@@ -22,6 +22,7 @@ import org.elasticsearch.core.SuppressForbidden;
 import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
 import org.elasticsearch.tasks.TaskCancelledException;
+import org.elasticsearch.xpack.esql.datasources.StorageRetryCancellation;
 import org.elasticsearch.xpack.esql.datasources.spi.AbstractMeteredStorageObject;
 import org.elasticsearch.xpack.esql.datasources.spi.DirectBufferFactory;
 import org.elasticsearch.xpack.esql.datasources.spi.DirectReadBuffer;
@@ -296,7 +297,7 @@ public final class GcsStorageObject extends AbstractMeteredStorageObject {
 
         try {
             executor.execute(() -> {
-                if (handle.failIfCancelled()) {
+                if (handle.started.compareAndSet(false, true) == false || handle.failIfCancelled()) {
                     return;
                 }
                 int payloadBytes = 0;
@@ -304,15 +305,11 @@ public final class GcsStorageObject extends AbstractMeteredStorageObject {
                     ReadChannel reader = openReader();
                     handle.register(reader);
                     try {
-                        if (handle.failIfCancelled()) {
-                            return;
-                        }
+                        handle.ensureNotCancelled();
                         reader.seek(position);
                         reader.limit(position + length);
                         while (buffer.hasRemaining()) {
-                            if (handle.failIfCancelled()) {
-                                return;
-                            }
+                            handle.ensureNotCancelled();
                             int n = readFromChannel(reader, buffer);
                             if (n < 0) {
                                 break;
@@ -372,12 +369,14 @@ public final class GcsStorageObject extends AbstractMeteredStorageObject {
     }
 
     /**
-     * Cancellation handle for one executor-blocking {@code ReadChannel} read. {@link #cancel}
-     * claims the listener immediately, then closes the channel (which joins the in-flight GET
-     * on the production lock). The worker closes the buffer after leaving {@code read()}.
+     * Cancellation handle for one executor-blocking {@code ReadChannel} read. Queued reads release
+     * their buffers on the cancelling thread. A speculative read already running leaves completion
+     * to the worker so the next anchor cannot start until the channel and buffer are released.
      */
     private final class AsyncReadHandle {
-        private volatile boolean cancelled;
+        private final AtomicBoolean cancelled = new AtomicBoolean();
+        private final AtomicBoolean started = new AtomicBoolean();
+        private final boolean speculative = StorageRetryCancellation.isSpeculativeRead();
         private final AtomicBoolean listenerDone = new AtomicBoolean();
         private final AtomicBoolean bufferClosed = new AtomicBoolean();
         private final AtomicReference<ReadChannel> channel = new AtomicReference<>();
@@ -393,7 +392,7 @@ public final class GcsStorageObject extends AbstractMeteredStorageObject {
 
         void register(ReadChannel reader) {
             channel.set(reader);
-            if (cancelled) {
+            if (cancelled.get()) {
                 IOUtils.closeWhileHandlingException(reader);
             }
         }
@@ -413,7 +412,7 @@ public final class GcsStorageObject extends AbstractMeteredStorageObject {
         }
 
         boolean failIfCancelled() {
-            if (cancelled == false) {
+            if (cancelled.get() == false) {
                 return false;
             }
             closeBuffer();
@@ -429,16 +428,27 @@ public final class GcsStorageObject extends AbstractMeteredStorageObject {
         }
 
         void cancel() {
-            cancelled = true;
-            try {
+            if (cancelled.compareAndSet(false, true) == false) {
+                return;
+            }
+            if (started.compareAndSet(false, true)) {
+                closeBuffer();
                 notifyCancelled();
-            } finally {
-                IOUtils.closeWhileHandlingException(channel.get());
+            } else {
+                try {
+                    if (speculative == false) {
+                        notifyCancelled();
+                    }
+                } finally {
+                    IOUtils.closeWhileHandlingException(channel.get());
+                }
             }
         }
 
-        boolean isCancelled() {
-            return cancelled;
+        void ensureNotCancelled() {
+            if (cancelled.get()) {
+                throw new TaskCancelledException("read cancelled");
+            }
         }
     }
 

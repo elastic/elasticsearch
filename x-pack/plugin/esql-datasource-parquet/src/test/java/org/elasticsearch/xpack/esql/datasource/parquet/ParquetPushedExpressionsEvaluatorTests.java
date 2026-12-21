@@ -16,6 +16,7 @@ import org.elasticsearch.common.util.LongArray;
 import org.elasticsearch.compute.data.Block;
 import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.BytesRefVector;
+import org.elasticsearch.compute.data.BytesRefVectorBlock;
 import org.elasticsearch.compute.data.ConstantDoubleVector;
 import org.elasticsearch.compute.data.ConstantIntVector;
 import org.elasticsearch.compute.data.ConstantLongVector;
@@ -68,6 +69,7 @@ import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.Les
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.NotEquals;
 import org.junit.Before;
 
+import java.nio.charset.StandardCharsets;
 import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -3652,6 +3654,126 @@ public class ParquetPushedExpressionsEvaluatorTests extends ESTestCase {
             new WordMask(),
             new int[] {}
         );
+    }
+
+    public void testDirectPackedVectorMatchesScalarBlock() {
+        // Covers empty strings, exact length == needle length, len == needle - 1, multibyte UTF-8,
+        // overlapping affix boundary ("aXa"), and non-zero start offset with garbage guard bytes.
+        String[] values = {
+            "",
+            "ab",
+            "abc",
+            "abcd",
+            "aXa",
+            "aXmidXa",
+            "prefix-lit-suffix",
+            "prefix-no-suffix",
+            "préfix-çafé-süffix",
+            "café",
+            "x_y_z",
+            "a1b2c",
+            "a1b",
+            "app" };
+        int prefixGuard = 7;
+        int suffixGuard = 5;
+        int totalBytes = prefixGuard + suffixGuard;
+        byte[][] encoded = new byte[values.length][];
+        for (int i = 0; i < values.length; i++) {
+            encoded[i] = values[i].getBytes(StandardCharsets.UTF_8);
+            totalBytes += encoded[i].length;
+        }
+        byte[] packed = new byte[totalBytes];
+        Arrays.fill(packed, (byte) '!');
+        int[] offsets = new int[values.length + 1];
+        int cursor = prefixGuard;
+        for (int i = 0; i < values.length; i++) {
+            offsets[i] = cursor;
+            System.arraycopy(encoded[i], 0, packed, cursor, encoded[i].length);
+            cursor += encoded[i].length;
+        }
+        offsets[values.length] = cursor;
+
+        Attribute s = attr("s", DataType.KEYWORD);
+        List<Expression> predicates = List.of(
+            new StartsWith(Source.EMPTY, s, lit(new BytesRef("abc"), DataType.KEYWORD)),
+            new StartsWith(Source.EMPTY, s, lit(new BytesRef("préfix"), DataType.KEYWORD)),
+            new EndsWith(Source.EMPTY, s, lit(new BytesRef("abc"), DataType.KEYWORD)),
+            new EndsWith(Source.EMPTY, s, lit(new BytesRef("süffix"), DataType.KEYWORD)),
+            new Contains(Source.EMPTY, s, lit(new BytesRef("abc"), DataType.KEYWORD)),
+            new Contains(Source.EMPTY, s, lit(new BytesRef("çafé"), DataType.KEYWORD)),
+            new WildcardLike(Source.EMPTY, s, new WildcardPattern("*lit*")),
+            new WildcardLike(Source.EMPTY, s, new WildcardPattern("*café*")),
+            new WildcardLike(Source.EMPTY, s, new WildcardPattern("prefix*")),
+            new WildcardLike(Source.EMPTY, s, new WildcardPattern("*suffix")),
+            new WildcardLike(Source.EMPTY, s, new WildcardPattern("prefix*lit*suffix")),
+            new WildcardLike(Source.EMPTY, s, new WildcardPattern("a*aXa*a")),
+            new WildcardLike(Source.EMPTY, s, new WildcardPattern("a?b*c")),
+            new WildcardLike(Source.EMPTY, s, new WildcardPattern("*!*")),
+            new Equals(Source.EMPTY, s, lit(new BytesRef(""), DataType.KEYWORD), null),
+            new NotEquals(Source.EMPTY, s, lit(new BytesRef(""), DataType.KEYWORD), null),
+            new Equals(Source.EMPTY, s, lit(new BytesRef("abc"), DataType.KEYWORD), null),
+            new NotEquals(Source.EMPTY, s, lit(new BytesRef("abc"), DataType.KEYWORD), null),
+            new Equals(Source.EMPTY, s, lit(new BytesRef("café"), DataType.KEYWORD), null),
+            new NotEquals(Source.EMPTY, s, lit(new BytesRef("café"), DataType.KEYWORD), null),
+            new Equals(Source.EMPTY, s, lit(new BytesRef("missing"), DataType.KEYWORD), null)
+        );
+
+        int rowCount = values.length;
+        int[] gateValues = new int[rowCount];
+        for (int i = 0; i < rowCount; i++) {
+            gateValues[i] = i & 1;
+        }
+        Expression gate = new Equals(Source.EMPTY, attr("k", DataType.INTEGER), lit(0, DataType.INTEGER));
+
+        try (
+            var scalarBuilder = blockFactory.newBytesRefBlockBuilder(rowCount);
+            Block directBlock = blockFactory.newDirectBytesRefVector(packed, offsets, rowCount).asBlock();
+            Block gateBlock = blockFactory.newIntArrayVector(gateValues, rowCount).asBlock()
+        ) {
+            for (byte[] bytes : encoded) {
+                scalarBuilder.appendBytesRef(new BytesRef(bytes));
+            }
+            try (Block scalarBlock = scalarBuilder.build()) {
+                assertTrue(directBlock instanceof BytesRefVectorBlock);
+                Map<String, Block> scalarBlocks = Map.of("s", scalarBlock);
+                Map<String, Block> directBlocks = Map.of("s", directBlock);
+                Map<String, Block> scalarGated = Map.of("k", gateBlock, "s", scalarBlock);
+                Map<String, Block> directGated = Map.of("k", gateBlock, "s", directBlock);
+
+                for (Expression base : predicates) {
+                    for (Expression expr : List.of(base, new Not(Source.EMPTY, base))) {
+                        ParquetPushedExpressions pushed = new ParquetPushedExpressions(List.of(expr));
+                        WordMask scalarAll = pushed.evaluateFilter(scalarBlocks, rowCount, new WordMask());
+                        WordMask directAll = pushed.evaluateFilter(directBlocks, rowCount, new WordMask());
+                        assertArrayEquals(
+                            "expr=" + expr,
+                            toSurvivingPositions(scalarAll, rowCount),
+                            toSurvivingPositions(directAll, rowCount)
+                        );
+
+                        ParquetPushedExpressions gated = new ParquetPushedExpressions(List.of(gate, expr));
+                        WordMask scalarSparse = gated.evaluateFilter(scalarGated, rowCount, new WordMask());
+                        WordMask directSparse = gated.evaluateFilter(directGated, rowCount, new WordMask());
+                        assertArrayEquals(
+                            "sparse expr=" + expr,
+                            toSurvivingPositions(scalarSparse, rowCount),
+                            toSurvivingPositions(directSparse, rowCount)
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    private static int[] toSurvivingPositions(@Nullable WordMask mask, int rowCount) {
+        if (mask == null) {
+            int[] all = new int[rowCount];
+            for (int i = 0; i < rowCount; i++) {
+                all[i] = i;
+            }
+            return all;
+        }
+        return mask.survivingPositions();
     }
 
     private static Attribute attr(String name, DataType type) {

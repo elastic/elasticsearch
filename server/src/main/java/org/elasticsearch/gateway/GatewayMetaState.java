@@ -603,7 +603,7 @@ public class GatewayMetaState implements Closeable {
                         assert committedState != null;
                         pendingCommittedState = null;
                     }
-                    assert getCurrentTerm() <= committedState.term();
+                    assert persistedState.getCurrentTerm() <= committedState.term();
                     persistedState.setCurrentTerm(committedState.term());
                     persistedState.setLastAcceptedState(resetVotingConfiguration(committedState));
                 }

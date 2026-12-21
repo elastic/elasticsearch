@@ -416,7 +416,8 @@ public final class SearchHit implements Writeable, ToXContentObject, RefCounted 
     }
 
     /**
-     * Returns bytes reference, also uncompress the source if needed.
+     * Returns bytes reference, also uncompress the source if needed. A compressed source is replaced by its uncompressed copy, and the
+     * reference to the compressed one is released.
      */
     public BytesReference getSourceRef() {
         assert hasReferences();
@@ -425,7 +426,13 @@ public final class SearchHit implements Writeable, ToXContentObject, RefCounted 
         }
 
         try {
-            this.source = CompressorFactory.uncompressIfNeeded(this.source);
+            final BytesReference compressed = this.source;
+            this.source = CompressorFactory.uncompressIfNeeded(compressed);
+            if (this.source != compressed && compressed instanceof RefCounted releasable) {
+                // The uncompressed copy doesn't depend on the compressed bytes, which would otherwise keep their buffer until the JVM drops
+                // it.
+                releasable.decRef();
+            }
             return this.source;
         } catch (IOException e) {
             throw new ElasticsearchParseException("failed to decompress source", e);

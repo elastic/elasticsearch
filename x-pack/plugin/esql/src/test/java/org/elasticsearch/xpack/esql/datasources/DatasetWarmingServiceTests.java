@@ -366,7 +366,23 @@ public class DatasetWarmingServiceTests extends ESTestCase {
     public void testPollCancelledBetweenListingAndFooterDispatchPreservesBaselineAndWarmsDeltaOnResume() throws Exception {
         Settings settings = baseSettings(true).put(ExternalSourceCacheSettings.WARMING_POLL_INTERVAL.getKey(), "1m").build();
         TestPollScheduler pollScheduler = new TestPollScheduler();
-        try (Fixture fixture = new Fixture(settings, null, pollScheduler)) {
+        CountDownLatch startupMruDone = new CountDownLatch(1);
+        AtomicBoolean trackingStartupMru = new AtomicBoolean(true);
+        try (Fixture fixture = new Fixture(settings, delegate -> wrapIoExecute(delegate, command -> {
+            // setRecovered(true) schedules runStartupMruBatch asynchronously; await it while hintStore is empty
+            // so it cannot later enter drainTargetsSequentially and prematurely trip cancelledBatchDrained.
+            if (trackingStartupMru.compareAndSet(true, false)) {
+                delegate.execute(() -> {
+                    try {
+                        command.run();
+                    } finally {
+                        startupMruDone.countDown();
+                    }
+                });
+            } else {
+                delegate.execute(command);
+            }
+        }), pollScheduler)) {
             DataSource src1 = dataSource("src1", "s3", true);
             Dataset ds = dataset("ds_delta", "src1", "s3://bucket/delta/*.parquet", true);
             fixture.setClusterMetadata(ds, src1);
@@ -374,6 +390,7 @@ public class DatasetWarmingServiceTests extends ESTestCase {
 
             fixture.service.start();
             fixture.setRecovered(true);
+            assertTrue("startup MRU check did not finish", startupMruDone.await(10, TimeUnit.SECONDS));
             fixture.service.onQueryUseDataset("ds_delta", "parquet");
             assertBusy(() -> {
                 assertThat(fixture.reader.warmedPaths, contains("s3://bucket/delta/f1.parquet"));
@@ -3386,5 +3403,76 @@ public class DatasetWarmingServiceTests extends ESTestCase {
                 public void close() {}
             };
         }
+    }
+
+    private static ExecutorService wrapIoExecute(ExecutorService delegate, Consumer<Runnable> onExecute) {
+        return new ExecutorService() {
+            @Override
+            public void shutdown() {
+                delegate.shutdown();
+            }
+
+            @Override
+            public List<Runnable> shutdownNow() {
+                return delegate.shutdownNow();
+            }
+
+            @Override
+            public boolean isShutdown() {
+                return delegate.isShutdown();
+            }
+
+            @Override
+            public boolean isTerminated() {
+                return delegate.isTerminated();
+            }
+
+            @Override
+            public boolean awaitTermination(long timeout, TimeUnit unit) throws InterruptedException {
+                return delegate.awaitTermination(timeout, unit);
+            }
+
+            @Override
+            public <T> Future<T> submit(Callable<T> task) {
+                return delegate.submit(task);
+            }
+
+            @Override
+            public <T> Future<T> submit(Runnable task, T result) {
+                return delegate.submit(task, result);
+            }
+
+            @Override
+            public Future<?> submit(Runnable task) {
+                return delegate.submit(task);
+            }
+
+            @Override
+            public <T> List<Future<T>> invokeAll(Collection<? extends Callable<T>> tasks) throws InterruptedException {
+                return delegate.invokeAll(tasks);
+            }
+
+            @Override
+            public <T> List<Future<T>> invokeAll(Collection<? extends Callable<T>> tasks, long timeout, TimeUnit unit)
+                throws InterruptedException {
+                return delegate.invokeAll(tasks, timeout, unit);
+            }
+
+            @Override
+            public <T> T invokeAny(Collection<? extends Callable<T>> tasks) throws InterruptedException, ExecutionException {
+                return delegate.invokeAny(tasks);
+            }
+
+            @Override
+            public <T> T invokeAny(Collection<? extends Callable<T>> tasks, long timeout, TimeUnit unit) throws InterruptedException,
+                ExecutionException, TimeoutException {
+                return delegate.invokeAny(tasks, timeout, unit);
+            }
+
+            @Override
+            public void execute(Runnable command) {
+                onExecute.accept(command);
+            }
+        };
     }
 }

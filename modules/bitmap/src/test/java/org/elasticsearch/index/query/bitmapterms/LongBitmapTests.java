@@ -331,11 +331,57 @@ public class LongBitmapTests extends ESTestCase {
      */
     public void testRunContainerWithoutRunsFailsAlikeWhenKeptOrSkipped() throws IOException {
         ByteBuffer bucket = littleEndian(11).putInt(12347).put((byte) 1).putChar((char) 0).putChar((char) 0).putChar((char) 0).flip();
-        byte[] bytes = craftedFirstBucket(bucket);
-        IOException kept = expectThrows(IOException.class, () -> LongBitmap.deserializePortable(bytes, 0, 0));
+        assertInvalidContainer(bucket, "run container without runs");
+    }
+
+    /** A kept bitmap used to fail on first() while a skipped bitmap with the same empty payload passed. */
+    public void testInvalidBitmapCardinalityFailsAlikeWhenKeptOrSkipped() throws IOException {
+        ByteBuffer bucket = littleEndian(16 + 8192).putInt(12346).putInt(1).putChar((char) 0).putChar((char) 4096).putInt(16);
+        // The header declares 4097 values. Leave all bits clear, then try a nonempty payload with the wrong count.
+        assertInvalidContainer(bucket, "bitmap container cardinality mismatch");
+        bucket.putLong(16, 1L);
+        assertInvalidContainer(bucket, "bitmap container cardinality mismatch");
+    }
+
+    /** Each array must encode a sorted set, even if the shard skips it. */
+    public void testInvalidArrayFailsAlikeWhenKeptOrSkipped() throws IOException {
+        ByteBuffer bucket = littleEndian(20).putInt(12346).putInt(1).putChar((char) 0).putChar((char) 1).putInt(16);
+        bucket.putChar((char) 5);
+        for (int second : new int[] { 5, 4 }) {
+            bucket.putChar(bucket.position(), (char) second);
+            assertInvalidContainer(bucket, "array container values must be strictly increasing");
+        }
+    }
+
+    /** Two containers with the same key break the ordering the iterator relies on. */
+    public void testDuplicateContainerKeysFailAlikeWhenKeptOrSkipped() throws IOException {
+        ByteBuffer bucket = littleEndian(28).putInt(12346).putInt(2);
+        // Two single-value arrays with key zero.
+        bucket.putInt(0).putInt(0).putInt(24).putInt(26).putChar((char) 1).putChar((char) 2).flip();
+        assertInvalidContainer(bucket, "container keys must be strictly increasing");
+    }
+
+    /** Runs must fit in 16 bits, be disjoint and account for the declared cardinality. */
+    public void testInvalidRunsFailAlikeWhenKeptOrSkipped() throws IOException {
+        ByteBuffer bucket = littleEndian(19).putInt(12347).put((byte) 1).putChar((char) 0).putChar((char) 3).putChar((char) 2);
+        // Two runs of length two, both containing 2.
+        bucket.putChar((char) 1).putChar((char) 1);
+        int secondRun = bucket.position();
+        bucket.putChar((char) 2).putChar((char) 1);
+        assertInvalidContainer(bucket, "invalid run bounds");
+        bucket.putChar(secondRun, Character.MAX_VALUE);
+        assertInvalidContainer(bucket, "invalid run bounds");
+        bucket.position(secondRun).putChar((char) 5).putChar((char) 2);
+        assertInvalidContainer(bucket, "run container cardinality mismatch");
+    }
+
+    private static void assertInvalidContainer(ByteBuffer bucket, String message) throws IOException {
+        byte[] bytes = craftedFirstBucket(bucket.duplicate().rewind());
         IOException skipped = expectThrows(IOException.class, () -> LongBitmap.deserializePortable(bytes, 1, 1));
-        assertThat(kept.getMessage(), equalTo("run container without runs"));
-        assertThat(skipped.getMessage(), equalTo(kept.getMessage()));
+        IOException kept = expectThrows(IOException.class, () -> LongBitmap.deserializePortable(bytes, 0, 0));
+        assertThat(skipped.getClass(), equalTo(kept.getClass()));
+        assertThat(skipped.getMessage(), equalTo(message));
+        assertThat(kept.getMessage(), equalTo(message));
     }
 
     /**

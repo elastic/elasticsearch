@@ -189,17 +189,12 @@ public final class LongBitmap implements BitmapValues {
 
     /**
      * Like {@link #deserializePortable(byte[])}, but only builds the buckets whose high 32 bits lie in
-     * {@code [minHigh, maxHigh]}, compared as unsigned. Every other bucket is stepped over using only
-     * its container headers, so a caller that knows which values it can possibly match avoids
-     * materialising the rest. Buckets holding negative values are always kept, so
+     * {@code [minHigh, maxHigh]}, compared as unsigned. Buckets holding negative values are always kept, so
      * {@link #hasNegativeValues()} reports them whatever the range.
      * <p>
-     * Whatever the range, the bucket count must not be negative, and every bucket is checked for: a
-     * known cookie, a container count from 0 to 65,536, a run count of at least one in every run
-     * container, and bytes for every container its headers declare, with nothing left over. Like the
-     * library's own reader, it does not check container contents: that values are sorted and unique,
-     * that a bitmap container's bits match its declared cardinality, or that runs do not overlap. Such
-     * contents can match differently, or fail, on shards that keep the bucket.
+     * Every bucket is validated in place, including container ordering and cardinalities. A malformed
+     * request must fail independently of the shard range, which may reflect documents hidden by
+     * document-level security.
      *
      * @throws IOException if the bytes are truncated or are not a valid serialized bitmap
      * @throws IllegalArgumentException if a valid bitmap is followed by trailing bytes
@@ -217,9 +212,7 @@ public final class LongBitmap implements BitmapValues {
             for (long i = 0; i < bucketCount; i++) {
                 int high = buffer.getInt();
                 int start = buffer.position();
-                // Walked before decoding, so a kept bucket passes the same checks, and fails the same way,
-                // as a skipped one.
-                skipSerializedBitmap(buffer);
+                validateSerializedBitmap(buffer);
                 if (keepsBucket(high, minHigh, maxHigh)) {
                     RoaringBitmap lows = new RoaringBitmap();
                     lows.deserialize(buffer.slice(start, buffer.position() - start));
@@ -252,18 +245,17 @@ public final class LongBitmap implements BitmapValues {
     }
 
     /**
-     * Advances past one standard 32-bit RoaringBitmap serialization by reading its headers and run
-     * counts. Walks the containers the way the library's deserializer does rather than trusting the
-     * optional offset table, so a skipped bucket is held to the same structural checks as a decoded one.
+     * Validates and advances past one standard 32-bit RoaringBitmap without allocating containers.
+     * Like the library's deserializer, reads the containers sequentially and ignores the optional offset table.
      * <p>
      * The library has no equivalent: {@link RoaringBitmap#deserialize(ByteBuffer)} leaves the buffer's
      * position unchanged, and {@code ImmutableRoaringBitmap} finds the end through the offset table,
      * which the deserializer ignores, so crafted bytes could be read differently by the two.
      */
-    // TODO: use the library once it can step over a serialized bitmap (https://github.com/RoaringBitmap/RoaringBitmap/pull/933)
+    // TODO: use the library once it can validate and skip a serialized bitmap (https://github.com/RoaringBitmap/RoaringBitmap/pull/933)
     // and read portable bitmaps from a ByteBuffer (https://github.com/RoaringBitmap/RoaringBitmap/pull/934),
     // or decode only a range of high 32 bits (proposed in https://github.com/RoaringBitmap/RoaringBitmap/pull/934).
-    private static void skipSerializedBitmap(ByteBuffer buffer) throws IOException {
+    private static void validateSerializedBitmap(ByteBuffer buffer) throws IOException {
         int cookie = buffer.getInt();
         boolean hasRuns = (cookie & 0xFFFF) == SERIAL_COOKIE;
         if (hasRuns == false && cookie != SERIAL_COOKIE_NO_RUNCONTAINER) {
@@ -282,19 +274,63 @@ public final class LongBitmap implements BitmapValues {
         if (hasRuns == false || containers >= NO_OFFSET_THRESHOLD) {
             skip(buffer, 4 * containers);
         }
+        int previousKey = -1;
         for (int k = 0; k < containers; k++) {
-            if (hasRuns && (buffer.get(runFlags + k / 8) & (1 << (k % 8))) != 0) {
-                int runs = buffer.getChar();
-                // The library reads an empty run container, but its first and last values then fail
-                // later, and only on shards that keep the bucket.
-                if (runs == 0) {
-                    throw new IOException("run container without runs");
-                }
-                skip(buffer, 4 * runs);
-            } else {
-                int cardinality = 1 + buffer.getChar(descriptors + 4 * k + 2);
-                skip(buffer, cardinality > ARRAY_CONTAINER_MAX_SIZE ? BITMAP_CONTAINER_BYTES : 2 * cardinality);
+            int key = buffer.getChar(descriptors + 4 * k);
+            if (key <= previousKey) {
+                throw new IOException("container keys must be strictly increasing");
             }
+            previousKey = key;
+            int cardinality = 1 + buffer.getChar(descriptors + 4 * k + 2);
+            if (hasRuns && (buffer.get(runFlags + k / 8) & (1 << (k % 8))) != 0) {
+                validateRunContainer(buffer, cardinality);
+            } else if (cardinality > ARRAY_CONTAINER_MAX_SIZE) {
+                validateBitmapContainer(buffer, cardinality);
+            } else {
+                validateArrayContainer(buffer, cardinality);
+            }
+        }
+    }
+
+    private static void validateRunContainer(ByteBuffer buffer, int cardinality) throws IOException {
+        int runs = buffer.getChar();
+        if (runs == 0) {
+            throw new IOException("run container without runs");
+        }
+        int previousEnd = -1;
+        int count = 0;
+        for (int i = 0; i < runs; i++) {
+            int start = buffer.getChar();
+            int end = start + buffer.getChar(); // The wire length excludes the first value.
+            if (start <= previousEnd || end > Character.MAX_VALUE) {
+                throw new IOException("invalid run bounds");
+            }
+            count += end - start + 1;
+            previousEnd = end;
+        }
+        if (count != cardinality) {
+            throw new IOException("run container cardinality mismatch");
+        }
+    }
+
+    private static void validateBitmapContainer(ByteBuffer buffer, int cardinality) throws IOException {
+        int count = 0;
+        for (int i = 0; i < BITMAP_CONTAINER_BYTES / Long.BYTES; i++) {
+            count += Long.bitCount(buffer.getLong());
+        }
+        if (count != cardinality) {
+            throw new IOException("bitmap container cardinality mismatch");
+        }
+    }
+
+    private static void validateArrayContainer(ByteBuffer buffer, int cardinality) throws IOException {
+        int previous = -1;
+        for (int i = 0; i < cardinality; i++) {
+            int value = buffer.getChar();
+            if (value <= previous) {
+                throw new IOException("array container values must be strictly increasing");
+            }
+            previous = value;
         }
     }
 

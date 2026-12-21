@@ -64,12 +64,12 @@ public final class Scope {
      */
     private Map<String, Attribute> byName;
     /**
-     * The {@link #columns} that a name can be a child of, by their name and in their order: the map-like ones, and those that are
-     * not resolved, which may turn out to be map-like. This is what the child of a name is looked up in, one lookup per prefix of
-     * the name, so that the lookup does not depend on how many columns and names there are. Built when a child is first looked
-     * up, see {@link #parents()}, and kept up with the columns from then on.
+     * The {@link #columns} that are not synthetic, by their name and in their order. This is what the child of a name is looked
+     * up in, one lookup per prefix of the name, and what a name is resolved against in a command with many columns or names,
+     * so that neither depends on how many columns and names there are. Built when it is first asked, see
+     * {@link #columnsByName()}, and kept up with the columns from then on.
      */
-    private Map<String, List<Attribute>> parents;
+    private Map<String, List<Attribute>> columnsByName;
     private final List<Attribute> defined = new ArrayList<>();
     private final Set<String> pending = new HashSet<>();
 
@@ -113,28 +113,35 @@ public final class Scope {
         return byName;
     }
 
-    private Map<String, List<Attribute>> parents() {
-        if (parents == null) {
-            parents = new HashMap<>();
+    /**
+     * The {@link #columns()} that are not synthetic, by their name and in their order: an index to resolve a name against in
+     * place of going through the columns. Several columns of one name are an ambiguous name. The index changes with the scope.
+     */
+    public Map<String, List<Attribute>> columnsByName() {
+        if (columnsByName == null) {
+            columnsByName = new HashMap<>();
             for (Attribute column : columns) {
-                addParent(column);
+                index(column);
             }
         }
-        return parents;
+        return columnsByName;
     }
 
-    /** Called for a column that is added to {@link #columns}, once {@link #parents} is built. */
-    private void addParent(Attribute column) {
-        if (column.synthetic() == false && (column instanceof UnresolvedAttribute || MapLike.isMapLike(column.dataType()))) {
-            parents.computeIfAbsent(column.name(), name -> new ArrayList<>(1)).add(column);
+    /** Called for a column that is added to {@link #columns}, once {@link #columnsByName} is built. */
+    private void index(Attribute column) {
+        if (column.synthetic() == false) {
+            columnsByName.computeIfAbsent(column.name(), name -> new ArrayList<>(1)).add(column);
         }
     }
 
     /** Called for a column that is removed from {@link #columns}. */
-    private void removeParent(Attribute column) {
-        List<Attribute> sameName = parents == null ? null : parents.get(column.name());
+    private void removeFromIndex(Attribute column) {
+        List<Attribute> sameName = columnsByName == null ? null : columnsByName.get(column.name());
         if (sameName != null) {
-            sameName.removeIf(parent -> parent == column);
+            sameName.removeIf(indexed -> indexed == column);
+            if (sameName.isEmpty()) {
+                columnsByName.remove(column.name());
+            }
         }
     }
 
@@ -303,14 +310,14 @@ public final class Scope {
             Attribute existing = columns.stream().filter(column -> column.name().equals(definition.name())).findFirst().orElse(null);
             if (existing != null) {
                 columns.remove(existing);
-                removeParent(existing);
+                removeFromIndex(existing);
             }
         }
         pending.remove(definition.name());
         Attribute attribute = definition.toAttribute();
         columns.add(attribute);
-        if (parents != null) {
-            addParent(attribute);
+        if (columnsByName != null) {
+            index(attribute);
         }
         byName.put(attribute.name(), attribute);
         defined.add(attribute);
@@ -330,17 +337,17 @@ public final class Scope {
         // What a name is the name of is not to change with the columns
         byName();
         columns.removeIf(column -> column.name().equals(to));
-        if (parents != null) {
-            parents.remove(to);
+        if (columnsByName != null) {
+            columnsByName.remove(to);
         }
         Attribute renamed = columns.stream().filter(column -> column.name().equals(from)).findFirst().orElse(null);
         if (renamed != null) {
             columns.remove(renamed);
-            removeParent(renamed);
+            removeFromIndex(renamed);
             Attribute underNewName = renamed.withName(to);
             columns.add(underNewName);
-            if (parents != null) {
-                addParent(underNewName);
+            if (columnsByName != null) {
+                index(underNewName);
             }
             pending.remove(to);
         } else {
@@ -395,11 +402,11 @@ public final class Scope {
                     return PENDING;
                 }
                 String path = full.substring(dot + 1);
-                for (Attribute map : parents().getOrDefault(prefix, List.of())) {
+                for (Attribute map : columnsByName().getOrDefault(prefix, List.of())) {
                     if (map instanceof UnresolvedAttribute) {
                         return PENDING;
                     }
-                    if (MapLike.of(map.dataType()).childType(path) != null) {
+                    if (MapLike.isMapLike(map.dataType()) && MapLike.of(map.dataType()).childType(path) != null) {
                         return new Child(map, path);
                     }
                 }

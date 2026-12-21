@@ -3676,11 +3676,18 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
             for (Alias f : fields) {
                 evalFieldNames.add(f.name());
             }
+            // With many columns or fields, a name is looked up in the index of the scope, see nameIndexThreshold. Going through
+            // the columns for each name is quadratic in the number of fields, as each field adds a column.
+            boolean useIndex = scope.columns().size() + fields.size() > nameIndexThreshold;
             List<Alias> newFields = new ArrayList<>();
             boolean changed = false;
             for (Alias field : fields) {
                 Alias result = (Alias) field.transformUp(UnresolvedAttribute.class, ua -> {
-                    Expression resolved = childOrColumn(ua, scope, () -> resolveAttribute(ua, scope.columns()));
+                    Expression resolved = childOrColumn(
+                        ua,
+                        scope,
+                        () -> resolveAttribute(ua, useIndex ? scope.columnsByName() : null, scope.columns(), log)
+                    );
                     // If the unresolved attribute references another EVAL field, give it another opportunity to resolve
                     // in the next pass (after implicit casting has run). If we set customMessage() it won't try to resolve again
                     // The same goes for a name under an earlier field that is not resolved yet: what is under such a name is only

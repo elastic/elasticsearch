@@ -8,6 +8,7 @@
 package org.elasticsearch.xpack.esql.datasource.parquet;
 
 import org.apache.lucene.util.BytesRef;
+import org.apache.parquet.bytes.ByteBufferInputStream;
 import org.apache.parquet.bytes.BytesInput;
 import org.apache.parquet.column.ColumnDescriptor;
 import org.apache.parquet.column.Dictionary;
@@ -894,6 +895,7 @@ final class PageColumnReader implements Releasable {
 
     private boolean loadNextPage() {
         finishCurrentPageRemainder();
+        clearCurrentPage();
         PrefetchedPageReader prefetched = (rowRanges != null && rowRanges.isAll() == false) ? prefetchedPageReaderOrNull() : null;
         while (true) {
             if (prefetched != null) {
@@ -992,14 +994,17 @@ final class PageColumnReader implements Releasable {
         deltaDecoder.clearInput();
         if (currentEncoding.usesDictionary()) {
             useFallbackReader = false;
+            fallbackReader = null;
             dictDecoder.init(currentValueBytes);
         } else if (currentEncoding == Encoding.PLAIN || currentEncoding == Encoding.BIT_PACKED) {
             useFallbackReader = false;
+            fallbackReader = null;
             plainDecoder.init(currentValueBytes);
         } else if (currentEncoding == Encoding.DELTA_BINARY_PACKED && isDeltaIntType()) {
             boolean isInt64 = info.parquetType() == PrimitiveType.PrimitiveTypeName.INT64;
             if (deltaDecoder.init(currentValueBytes, isInt64, physicalPageValueCount)) {
                 useFallbackReader = false;
+                fallbackReader = null;
                 useDeltaDecoder = true;
             } else {
                 initFallbackDecoder();
@@ -1017,13 +1022,25 @@ final class PageColumnReader implements Releasable {
     private void initFallbackDecoder() {
         useFallbackReader = true;
         try {
-            fallbackReader = currentEncoding.getValuesReader(descriptor, ValuesType.VALUES);
-            byte[] bytes = UninitializedArrays.newByteArray(currentValueBytes.remaining());
-            currentValueBytes.duplicate().get(bytes);
-            fallbackReader.initFromPage(currentPageValueCount, bytes, 0);
+            // Safe to alias currentValueBytes: fallback readers only consume the stream during this page
+            // (loadNextPage clears them before reading the next page), and readBinariesDispatch/readInt96Values
+            // copy out via Binary#getBytes().
+            fallbackReader = initFallbackReader(currentEncoding, descriptor, currentPageValueCount, currentValueBytes);
         } catch (IOException e) {
             throw ParquetReadFailures.wrap(e, "Failed to init fallback decoder for encoding " + currentEncoding);
         }
+    }
+
+    static ValuesReader initFallbackReader(Encoding encoding, ColumnDescriptor descriptor, int valueCount, ByteBuffer valueBytes)
+        throws IOException {
+        ValuesReader reader = encoding.getValuesReader(descriptor, ValuesType.VALUES);
+        reader.initFromPage(valueCount, ByteBufferInputStream.wrap(valueBytes.duplicate()));
+        return reader;
+    }
+
+    @Nullable
+    ValuesReader fallbackReaderForTest() {
+        return fallbackReader;
     }
 
     /** How many positions are left in the current page, loading the next one when it is used up; 0 after the last. */
@@ -2442,6 +2459,7 @@ final class PageColumnReader implements Releasable {
 
     @Override
     public void close() {
+        clearCurrentPage();
         lastIds = null;
         deltaDecoder.clearInput();
         Releasables.close(chunkDictionary);

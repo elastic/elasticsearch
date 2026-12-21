@@ -460,6 +460,15 @@ public class FileSplitProvider implements SplitProvider {
 
     static final int SYNTHETIC_PAGE_SIZE = 1_000;
 
+    /**
+     * Returns true when {@code fanOut} is a {@link SlotListingCoordinator} created with
+     * speculative look-ahead enabled. Multi-node broker dispatch declines such continuations so
+     * speculative slot reservations stay bounded to coordinator-local execution.
+     */
+    public static boolean hasSpeculativeLookAhead(@Nullable Releasable fanOut) {
+        return fanOut instanceof SlotListingCoordinator coord && coord.allowSpeculative();
+    }
+
     private final long targetSplitSizeBytes;
     private final DecompressionCodecRegistry codecRegistry;
     private final StorageProviderRegistry storageRegistry;
@@ -2108,6 +2117,7 @@ public class FileSplitProvider implements SplitProvider {
         private final Releasable slotTableReservation;
         private final AtomicInteger sharedListedCount;
         private final int concurrency;
+        private final boolean allowSpeculative;
         private final int firstFolderSlot;
         private final Object lock = new Object();
 
@@ -2148,7 +2158,8 @@ public class FileSplitProvider implements SplitProvider {
             List<GlobExpander.Slot> slots,
             Releasable slotTableReservation,
             AtomicInteger sharedListedCount,
-            int concurrency
+            int concurrency,
+            boolean allowSpeculative
         ) {
             this.owner = owner;
             this.pattern = pattern;
@@ -2173,6 +2184,7 @@ public class FileSplitProvider implements SplitProvider {
             this.firstFolderSlot = foundFirstFolder;
             this.sharedListedCount = sharedListedCount;
             this.concurrency = Math.max(1, concurrency);
+            this.allowSpeculative = allowSpeculative;
         }
 
         void nextPage(
@@ -2364,7 +2376,7 @@ public class FileSplitProvider implements SplitProvider {
         }
 
         private void collectDispatchesLocked(List<DispatchTask> dispatches) {
-            if (closed || fatalFailure != null || sheddingForDemand) {
+            if (closed || fatalFailure != null || sheddingForDemand || allowSpeculative == false) {
                 return;
             }
             if (nextEmitSlot < slots.length && slots[nextEmitSlot] instanceof GlobExpander.Slot.Folder) {
@@ -2473,6 +2485,16 @@ public class FileSplitProvider implements SplitProvider {
                 }
                 return count;
             }
+        }
+
+        int inFlightFolderCount() {
+            synchronized (lock) {
+                return inFlightCount;
+            }
+        }
+
+        boolean allowSpeculative() {
+            return allowSpeculative;
         }
 
         record CoordinatorPageSnapshot(int inFlight, int buffered) {
@@ -3773,6 +3795,28 @@ public class FileSplitProvider implements SplitProvider {
      * filtered {@code LIMIT} queries ({@link #isReducingPagedScan}). Callers clear {@code pagedListing} before invoking
      * {@code discoverSplitsOnce} / {@code discoverSplitsAsyncOnce} rather than reordering {@link #queryFileSetIfAlreadyKnown},
      * because {@code planListedPage} calls into {@code discoverSplitsOver} with {@code pagedListing == true}.
+     * <p>
+     * Wildcard-folder reducing scans page via {@link SlotListingCoordinator} only when paging prerequisites hold
+     * ({@code schema_resolution = first_file_wins} or declared schema, default {@code file_order},
+     * {@code coordinator_only} distribution or single-node adaptive where eligible workers are {@code <= {local}}, and
+     * {@code external_paged_reducers = true}). Non-recursive globs, providers without key-ordered listing, or globs
+     * whose {@link GlobExpander#buildFanOutSlots} finds no folder slots fall back to single-prefix page 1
+     * ({@link #runSinglePrefixPageOne}). Under folder fan-out, for FIFO queues with
+     * {@code lowWater <= splitsPerPage}, {@link SlotListingCoordinator} bounds residency to
+     * {@code <= C + 3} pages plus the slot table (where {@code C} is {@link #splitDiscoveryConcurrency()}:
+     * {@code min(16, blobStoreConcurrency)} when permits are enabled, or {@code 16}), and re-pages on warm repeats
+     * because fan-out pages do not carry a single-prefix EOF promotion token; ranked TopN can keep older
+     * page leases alive across refills, and sparse pages can leave pending splits below the watermark.
+     * <p>
+     * Eager shapes stay bounded by {@link ExternalSourceSettings#MAX_DISCOVERED_FILES} in two distinct ways:
+     * <ul>
+     * <li>Complete Phase 1 listings reused here ({@code union_by_name}/{@code strict}, custom {@code file_order},
+     * Hive/template/{@code partition_types} ungrouped {@code STATS}, and {@code external_paged_reducers = false}
+     * ungrouped {@code STATS} including Parquet/ORC, which starts unbounded in Phase 1);</li>
+     * <li>Shapes that sample in Phase 1 (truncated listing, returning {@code false} here) and list eagerly in Phase 2
+     * (multi-node adaptive, brace/comma multi-prefix globs, or {@code external_paged_reducers = false} grouped
+     * {@code STATS}/{@code SORT}).</li>
+     * </ul>
      */
     static boolean shouldReuseCompleteListing(SplitDiscoveryContext handed) {
         return handed.resume() == null
@@ -3860,7 +3904,8 @@ public class FileSplitProvider implements SplitProvider {
                 slots,
                 slotTableReservation,
                 sharedListedCount,
-                splitDiscoveryConcurrency()
+                splitDiscoveryConcurrency(),
+                handedContext.allowSpeculativeLookAhead()
             );
         } catch (Exception e) {
             Releasables.close(slotTableReservation);

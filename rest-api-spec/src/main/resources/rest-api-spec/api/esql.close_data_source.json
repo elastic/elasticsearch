@@ -1,7 +1,7 @@
 {
   "esql.close_data_source": {
     "documentation": {
-      "url": "https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-esql-data-source-close",
+      "url": "https://www.elastic.co/docs/api/elasticsearch/operation/operation-esql-data-source-close",
       "description": "Close one or more ES|QL data sources so that queries stop reading their datasets (for example for cost control)."
     },
     "stability": "experimental",

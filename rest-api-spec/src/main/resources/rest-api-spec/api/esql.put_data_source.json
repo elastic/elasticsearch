@@ -1,7 +1,7 @@
 {
   "esql.put_data_source": {
     "documentation": {
-      "url": "https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-esql-put-data-source",
+      "url": "https://www.elastic.co/docs/api/elasticsearch/operation/operation-esql-put-data-source",
       "description": "Creates or replaces an ES|QL data source."
     },
     "stability": "experimental",

@@ -1,7 +1,7 @@
 {
   "indices.data_streams_stats": {
     "documentation": {
-      "url": "https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-indices-data-streams-stats",
+      "url": "https://www.elastic.co/docs/api/elasticsearch/operation/operation-indices-data-streams-stats",
       "description": "Get data stream stats"
     },
     "stability": "stable",

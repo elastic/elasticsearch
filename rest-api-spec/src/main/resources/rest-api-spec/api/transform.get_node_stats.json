@@ -1,7 +1,7 @@
 {
   "transform.get_node_stats": {
     "documentation": {
-      "url": "https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-transform-get-node-stats",
+      "url": "https://www.elastic.co/docs/api/elasticsearch/operation/operation-transform-get-node-stats",
       "description": "Retrieves transform usage information for transform nodes"
     },
     "stability": "stable",

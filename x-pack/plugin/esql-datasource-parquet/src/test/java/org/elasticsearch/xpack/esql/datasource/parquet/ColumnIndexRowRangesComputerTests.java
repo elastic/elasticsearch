@@ -70,6 +70,26 @@ public class ColumnIndexRowRangesComputerTests extends ESTestCase {
         assertFalse("Page [0,100) should be excluded (max=99, not > 700)", result.overlaps(0, 100));
     }
 
+    public void testGtIntOnDottedLeafUnderStruct() {
+        // attributes -> "http.status": the leaf type is found by the column's segments, not by its dotted string.
+        PreloadedRowGroupMetadata flat = buildIntMetadata("id", PAGE_COUNT, PAGE_SIZE);
+        String dotted = "attributes.http.status";
+        PreloadedRowGroupMetadata metadata = new PreloadedRowGroupMetadata(
+            Map.of("0:" + dotted, flat.getColumnIndex(0, "id")),
+            Map.of("0:" + dotted, flat.getOffsetIndex(0, "id")),
+            new MessageType(
+                "test",
+                Types.requiredGroup().required(PrimitiveType.PrimitiveTypeName.INT32).named("http.status").named("attributes")
+            )
+        );
+        FilterPredicate pred = FilterApi.gt(ParquetFilterColumns.intColumn("attributes", "http.status"), 700);
+
+        RowRanges result = ColumnIndexRowRangesComputer.compute(pred, metadata, 0, ROW_GROUP_ROW_COUNT);
+
+        assertTrue(result.overlaps(900, 1000));
+        assertFalse(result.overlaps(0, 100));
+    }
+
     public void testGtEqIntIncludesMatchingPages() {
         PreloadedRowGroupMetadata metadata = buildIntMetadata("id", PAGE_COUNT, PAGE_SIZE);
         FilterPredicate pred = FilterApi.gtEq(FilterApi.intColumn("id"), 500);
@@ -856,5 +876,33 @@ public class ColumnIndexRowRangesComputerTests extends ESTestCase {
 
     private static ByteBuffer doubleToBuffer(double value) {
         return ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN).putDouble(value).flip();
+    }
+
+    public void testPageRangeColumnsFiltersUnusedPredicates() {
+        var ipCol = FilterApi.binaryColumn("src_ip");
+        var idCol = FilterApi.longColumn("id");
+        var tsCol = FilterApi.longColumn("ts");
+        var dCol = FilterApi.doubleColumn("d");
+        FilterPredicate udp = FilterApi.userDefined(ipCol, IpIntervalSetPredicate.points(new byte[16]));
+
+        assertEquals(Set.of(), ColumnIndexRowRangesComputer.pageRangeColumns(null));
+        assertEquals(Set.of(), ColumnIndexRowRangesComputer.pageRangeColumns(udp));
+        assertEquals(Set.of(), ColumnIndexRowRangesComputer.pageRangeColumns(FilterApi.not(udp)));
+        assertEquals(Set.of(), ColumnIndexRowRangesComputer.pageRangeColumns(FilterApi.not(FilterApi.eq(idCol, 5L))));
+        assertEquals(Set.of(), ColumnIndexRowRangesComputer.pageRangeColumns(FilterApi.notIn(idCol, Set.of(1L, 2L))));
+        assertEquals(Set.of(), ColumnIndexRowRangesComputer.pageRangeColumns(FilterApi.eq(idCol, null)));
+        assertEquals(Set.of(), ColumnIndexRowRangesComputer.pageRangeColumns(FilterApi.notEq(dCol, 1.0d)));
+        assertEquals(Set.of("id"), ColumnIndexRowRangesComputer.pageRangeColumns(FilterApi.and(udp, FilterApi.eq(idCol, 5L))));
+        assertEquals(Set.of(), ColumnIndexRowRangesComputer.pageRangeColumns(FilterApi.or(udp, FilterApi.eq(idCol, 5L))));
+        assertEquals(
+            Set.of("id", "ts"),
+            ColumnIndexRowRangesComputer.pageRangeColumns(FilterApi.or(FilterApi.eq(idCol, 5L), FilterApi.gt(tsCol, 10L)))
+        );
+        assertEquals(
+            Set.of("ts"),
+            ColumnIndexRowRangesComputer.pageRangeColumns(
+                FilterApi.and(FilterApi.or(udp, FilterApi.eq(idCol, 5L)), FilterApi.gt(tsCol, 10L))
+            )
+        );
     }
 }

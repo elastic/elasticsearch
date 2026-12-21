@@ -828,24 +828,31 @@ public class ResolveUnmapped extends ParameterizedRule<LogicalPlan, LogicalPlan,
     }
 
     /**
-     * @return the {@link UnresolvedAttribute}s, by identity, in the aggregates of an Aggregate found in the plan outside view bodies that
-     * name one of its own aliased groupings. {@code STATS ... BY alias = expression} adds a reference to {@code alias} to the
-     * aggregates, which is the output of the grouping and not an input field, and an aggregate may use it too, as in
-     * {@code STATS s = SUM(x) + alias BY alias = expression}. A reference that a grouping holds is left out, as it reads the input
-     * also where the aggregates hold it: a bare grouping is the same reference in the aggregates, and an INLINE STATS has its groupings
-     * in the aggregates a second time, where {@link Analyzer.ResolveRefs} replaces each copy with the resolved grouping. Until then
-     * such a copy can be another {@link Alias} than the grouping, as each of the two is rewritten on its own, when a function in it is
-     * resolved for one, but both still hold the reference that the query has. So are the references of other nodes, even when they
-     * have the name of an alias that an Aggregate exports: they are looked for in the output of their own children.
+     * The names in the aggregates of an Aggregate, outside view bodies, that refer to one of its own aliased groupings and so are no
+     * input fields. They are returned by identity.
+     * <p>
+     * In {@code STATS s = SUM(x) + g BY g = TO_UPPER(y)}, the {@code g} in {@code SUM(x) + g} is the grouping. So is the reference to
+     * {@code g} that the aggregates get for the grouping itself.
+     * <p>
+     * A name inside a grouping is an input field, also when it has the name of the grouping: in {@code BY y = TO_UPPER(y)}, the
+     * {@code y} in {@code TO_UPPER(y)} is the field. The aggregates can hold such a name too: an {@code INLINE STATS} has the grouping
+     * {@code y = TO_UPPER(y)} in its aggregates a second time, and a bare grouping {@code BY y} is the same reference in both. These
+     * are input fields as well and are not returned. They are recognized as the very references that the groupings hold: while it is
+     * not resolved, the copy of a grouping can be another {@link Alias} than the grouping, as each is rewritten on its own, but it
+     * still holds the same {@link UnresolvedAttribute}.
+     * <p>
+     * The names of other nodes are not returned either, even when they have the name of a grouping alias: they are looked for in
+     * the output of their own children.
      */
     private static Set<UnresolvedAttribute> exportedGroupingAliases(LogicalPlan plan) {
         Set<UnresolvedAttribute> exported = Collections.newSetFromMap(new IdentityHashMap<>());
         ViewUtils.forEachOutsideViews(plan, p -> {
             if (p instanceof Aggregate agg) {
                 Set<String> aliasNames = new HashSet<>();
-                Set<UnresolvedAttribute> heldByGroupings = Collections.newSetFromMap(new IdentityHashMap<>());
+                // The references inside the groupings, by identity: they read the input wherever the plan holds them
+                Set<UnresolvedAttribute> inputReferencesOfGroupings = Collections.newSetFromMap(new IdentityHashMap<>());
                 for (var grouping : agg.groupings()) {
-                    grouping.forEachDown(UnresolvedAttribute.class, heldByGroupings::add);
+                    grouping.forEachDown(UnresolvedAttribute.class, inputReferencesOfGroupings::add);
                     if (grouping instanceof Alias alias) {
                         aliasNames.add(alias.name());
                     }
@@ -853,7 +860,7 @@ public class ResolveUnmapped extends ParameterizedRule<LogicalPlan, LogicalPlan,
                 if (aliasNames.isEmpty() == false) {
                     for (NamedExpression aggregate : agg.aggregates()) {
                         aggregate.forEachDown(UnresolvedAttribute.class, ua -> {
-                            if (aliasNames.contains(ua.name()) && heldByGroupings.contains(ua) == false) {
+                            if (aliasNames.contains(ua.name()) && inputReferencesOfGroupings.contains(ua) == false) {
                                 exported.add(ua);
                             }
                         });

@@ -2442,10 +2442,11 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                 inputAttributes.removeIf(a -> unresolvedGroupingNames.contains(a.name()));
                 List<Attribute> resolvedList = NamedExpressions.mergeOutputAttributes(resolvedGroupings, inputAttributes);
 
-                Map<NameId, Alias> groupingsById = new HashMap<>();
+                // By the id of the alias, which a grouping shares with its copy in the aggregates also while neither is resolved
+                Map<NameId, Alias> aliasedGroupingsById = new HashMap<>();
                 for (Expression grouping : newGroupings) {
                     if (grouping instanceof Alias alias) {
-                        groupingsById.put(alias.id(), alias);
+                        aliasedGroupingsById.put(alias.id(), alias);
                     }
                 }
                 List<NamedExpression> newAggregates = new ArrayList<>(aggregates.size());
@@ -2457,7 +2458,7 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                     NamedExpression maybeResolvedAgg = aggregates.get(i);
                     // An INLINE STATS has each grouping with a name of its own in its aggregates a second time. That copy is the
                     // grouping, so its names are those of the input and not those of the groupings.
-                    if (maybeResolvedAgg instanceof Alias copy && groupingsById.get(copy.id()) instanceof Alias grouping) {
+                    if (maybeResolvedAgg instanceof Alias copy && aliasedGroupingsById.get(copy.id()) instanceof Alias grouping) {
                         if (grouping.equals(copy) == false) {
                             changed.set(true);
                         }

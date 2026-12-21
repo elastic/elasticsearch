@@ -6794,7 +6794,6 @@ public class AnalyzerTests extends AnalyzerTestCase {
      * so a name in it is a column of the input, also when the grouping has that name, and whatever the type of the grouping.
      */
     public void testInlineStatsGroupingWithTheNameOfAColumnItReads() {
-        assumeTrue("INLINE STATS required", EsqlCapabilities.Cap.INLINE_STATS.isEnabled());
         for (String grouping : List.of(
             "emp_no = emp_no + 1",
             "first_name = LENGTH(first_name)",
@@ -6820,7 +6819,6 @@ public class AnalyzerTests extends AnalyzerTestCase {
      * needs the grouping, and its copy in the aggregates, to be resolved.
      */
     public void testInlineStatsGroupingWithTheNameOfAColumnItReadsInBranches() {
-        assumeTrue("INLINE STATS required", EsqlCapabilities.Cap.INLINE_STATS.isEnabled());
         String inlineStats = "INLINE STATS c = COUNT(*) BY first_name = LENGTH(first_name)";
         for (String query : List.of(
             "FROM test | FORK (WHERE emp_no > 10020 | " + inlineStats + ") (WHERE emp_no <= 10003 | " + inlineStats + ")",
@@ -6843,7 +6841,6 @@ public class AnalyzerTests extends AnalyzerTestCase {
      * INLINE STATS like it does for STATS.
      */
     public void testForkBranchWithGroupingOfAnotherTypeThanTheColumnOfItsName() {
-        assumeTrue("INLINE STATS required", EsqlCapabilities.Cap.INLINE_STATS.isEnabled());
         for (String command : List.of("STATS", "INLINE STATS")) {
             defaultMapping().error(
                 "FROM test | FORK (WHERE emp_no > 10020 | "

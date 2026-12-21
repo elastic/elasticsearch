@@ -595,3 +595,8 @@ tests:
   - :x-pack:plugin:esql:internalClusterTest
   method: test {csv-spec:exemplars.exemplarsWithTimeseries}
   issue: https://github.com/elastic/elasticsearch/issues/171245
+- class: org.elasticsearch.search.basic.SearchWithRandomIOExceptionsIT
+  tasks:
+  - :server:internalClusterTest
+  method: testRandomDirectoryIOExceptions
+  issue: https://github.com/elastic/elasticsearch/issues/171247

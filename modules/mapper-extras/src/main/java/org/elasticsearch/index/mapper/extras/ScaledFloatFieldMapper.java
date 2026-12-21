@@ -942,7 +942,10 @@ public class ScaledFloatFieldMapper extends FieldMapper {
                 final byte type = source.getTypeByte(doc);
                 switch (type) {
                     case SourceValueType.LONG -> builder.setLong(doc, encodeFinite((double) source.getLongValue(doc)));
-                    case SourceValueType.DOUBLE -> builder.setLong(doc, encodeFinite(source.getDoubleValue(doc)));
+                    case SourceValueType.DOUBLE, SourceValueType.DOUBLE_TEXT -> builder.setLong(
+                        doc,
+                        encodeFinite(source.getDoubleValue(doc))
+                    );
                     case SourceValueType.STRING -> setFromString(builder, doc, source.getBinaryValue(doc), false);
                     // Nulls, booleans and arrays in a UNION column stay on the row path.
                     default -> throw new UnsupportedOperationException(

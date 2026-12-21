@@ -193,6 +193,16 @@ public final class ParsedFooterCache<T> {
         return expireAfterWrite;
     }
 
+    /** Maximum byte budget this cache was built with. */
+    public long maxWeightBytes() {
+        return maxWeightBytes;
+    }
+
+    /** Current retained byte weight of entries in this cache. */
+    public long weightBytes() {
+        return cache.weight();
+    }
+
     /**
      * Returns the cached parsed footer for the given key, or loads it via {@code loader}. The
      * loader is invoked at most once per key under concurrent access — additional callers for the

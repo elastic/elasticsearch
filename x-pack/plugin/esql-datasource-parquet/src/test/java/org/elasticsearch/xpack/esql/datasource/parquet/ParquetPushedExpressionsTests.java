@@ -16,6 +16,7 @@ import org.apache.parquet.io.api.Binary;
 import org.apache.parquet.schema.LogicalTypeAnnotation;
 import org.apache.parquet.schema.MessageType;
 import org.apache.parquet.schema.PrimitiveType;
+import org.apache.parquet.schema.Type;
 import org.apache.parquet.schema.Types;
 import org.elasticsearch.common.breaker.NoopCircuitBreaker;
 import org.elasticsearch.common.util.BigArrays;
@@ -3076,6 +3077,134 @@ public class ParquetPushedExpressionsTests extends ESTestCase {
             .named("addr")
             .named("test");
         assertNull(ParquetPushedExpressions.resolveNestedPrimitive(schema, "addr.lat"));
+    }
+
+    // Field names with dots below a struct, the OTel attributes layout.
+
+    private static MessageType dottedAttributes() {
+        return Types.buildMessage()
+            .optionalGroup()
+            .optional(BINARY)
+            .as(stringType())
+            .named("http.request.method")
+            .optional(INT32)
+            .named("http.response.status_code")
+            .named("attributes")
+            .named("test");
+    }
+
+    public void testDottedLeafUnderStructEqInAndRangePush() {
+        MessageType schema = dottedAttributes();
+        String[] method = { "attributes", "http.request.method" };
+        Attribute methodAttr = attr("attributes.http.request.method", DataType.KEYWORD);
+
+        FilterPredicate eqPred = predicateFor(schema, eq("attributes.http.request.method", DataType.KEYWORD, new BytesRef("GET")));
+        assertArrayEquals(method, columnPath(eqPred));
+        assertEquals(Operators.BinaryColumn.class, firstColumn(eqPred).getClass());
+
+        FilterPredicate inPred = predicateFor(
+            schema,
+            new In(
+                Source.EMPTY,
+                methodAttr,
+                List.of(lit(new BytesRef("GET"), DataType.KEYWORD), lit(new BytesRef("PUT"), DataType.KEYWORD))
+            )
+        );
+        assertArrayEquals(method, columnPath(inPred));
+
+        FilterPredicate rangePred = predicateFor(
+            schema,
+            new Range(
+                Source.EMPTY,
+                attr("attributes.http.response.status_code", DataType.INTEGER),
+                lit(200, DataType.INTEGER),
+                true,
+                lit(299, DataType.INTEGER),
+                true,
+                ZoneOffset.UTC
+            )
+        );
+        assertArrayEquals(new String[] { "attributes", "http.response.status_code" }, columnPath(rangePred));
+        assertEquals(Operators.IntColumn.class, firstColumn(rangePred).getClass());
+
+        assertArrayEquals(method, ParquetPushedExpressions.resolveUnambiguousFlatPath(schema, "attributes.http.request.method"));
+    }
+
+    public void testDottedFieldNamesAtAnyDepth() {
+        MessageType dottedMiddle = Types.buildMessage()
+            .requiredGroup()
+            .requiredGroup()
+            .required(INT32)
+            .named("d")
+            .named("b.c")
+            .named("a")
+            .named("test");
+        assertArrayEquals(new String[] { "a", "b.c", "d" }, ParquetPushedExpressions.resolveColumnPath(dottedMiddle, "a.b.c.d"));
+
+        MessageType dottedLeaf = Types.buildMessage()
+            .requiredGroup()
+            .requiredGroup()
+            .required(INT32)
+            .named("c.d")
+            .named("b")
+            .named("a")
+            .named("test");
+        assertArrayEquals(new String[] { "a", "b", "c.d" }, ParquetPushedExpressions.resolveColumnPath(dottedLeaf, "a.b.c.d"));
+    }
+
+    public void testStructNamedLikeAColumnDoesNotHideIt() {
+        // a.b.c is the leaf b -> c; the struct "b.c" holds a.b.c.d. The flattener names columns, never structs.
+        MessageType schema = Types.buildMessage()
+            .requiredGroup()
+            .requiredGroup()
+            .required(INT32)
+            .named("d")
+            .named("b.c")
+            .requiredGroup()
+            .required(INT64)
+            .named("c")
+            .named("b")
+            .named("a")
+            .named("test");
+        assertArrayEquals(new String[] { "a", "b", "c" }, ParquetPushedExpressions.resolveColumnPath(schema, "a.b.c"));
+        assertArrayEquals(new String[] { "a", "b.c", "d" }, ParquetPushedExpressions.resolveColumnPath(schema, "a.b.c.d"));
+    }
+
+    public void testAmbiguousDottedLeafUnderStructLiteralWins() {
+        // s holds both "x.y" and x -> y: the literal wins whatever the field order; pruning declines.
+        Type literal = Types.required(INT32).named("x.y");
+        Type nested = Types.requiredGroup().required(INT64).named("y").named("x");
+        for (List<Type> fields : List.of(List.of(literal, nested), List.of(nested, literal))) {
+            MessageType schema = new MessageType("test", Types.requiredGroup().addFields(fields.toArray(Type[]::new)).named("s"));
+            assertArrayEquals(new String[] { "s", "x.y" }, ParquetPushedExpressions.resolveColumnPath(schema, "s.x.y"));
+            assertEquals(INT32, ParquetPushedExpressions.resolveNestedPrimitive(schema, "s.x.y").getPrimitiveTypeName());
+            assertNull(ParquetPushedExpressions.resolveUnambiguousFlatPath(schema, "s.x.y"));
+        }
+    }
+
+    public void testDottedLeafBelowRepeatedOrListDeclines() {
+        MessageType repeated = Types.buildMessage()
+            .repeatedGroup()
+            .optional(BINARY)
+            .as(stringType())
+            .named("http.request.method")
+            .named("attributes")
+            .named("test");
+        Expression eqGet = eq("attributes.http.request.method", DataType.KEYWORD, new BytesRef("GET"));
+        assertNull(ParquetPushedExpressions.resolveNestedPrimitive(repeated, "attributes.http.request.method"));
+        assertNull(new ParquetPushedExpressions(List.of(eqGet)).toFilterPredicate(repeated));
+
+        MessageType listOfStructs = Types.buildMessage()
+            .optionalGroup()
+            .optionalList()
+            .optionalGroupElement()
+            .optional(BINARY)
+            .as(stringType())
+            .named("http.request.method")
+            .named("events")
+            .named("attributes")
+            .named("test");
+        assertNull(ParquetPushedExpressions.resolveColumnPath(listOfStructs, "attributes.events.http.request.method"));
     }
 
     // --- helpers ---

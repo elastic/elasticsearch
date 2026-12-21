@@ -6457,4 +6457,40 @@ public class ExternalSourceCacheServiceTests extends ESTestCase {
         PartitionMetadata pm = HivePartitionDetector.INSTANCE.detect(entries, WarningSinks.FAILING);
         return GlobExpander.fileListOf(entries, "s3://bucket/data/*" + "*/*.parquet", pm);
     }
+
+    public void testOccupancyAccessorsEnabledDisabledAndZeroBudget() throws Exception {
+        try (ExternalSourceCacheService service = new ExternalSourceCacheService(defaultSettings())) {
+            assertTrue(service.listingBudgetBytes() > 0L);
+            assertTrue(service.schemaBudget() > 0L);
+            assertEquals(0L, service.listingWeightBytes());
+            assertEquals(0L, service.schemaWeightBytes());
+
+            ListingCacheKey listingKey = ListingCacheKey.build("s3", "bucket", "/data/*.parquet", "", "", Map.of(), "");
+            service.getOrComputeListing(listingKey, k -> testCompactFileList());
+            SchemaCacheKey schemaKey = SchemaCacheKey.build(
+                "s3://bucket/data/file.parquet",
+                1000L,
+                TestDatasetIdentities.identity(".parquet", "", Map.of()),
+                false
+            );
+            service.putSchema(schemaKey, testSchemaEntry());
+
+            assertTrue(service.listingWeightBytes() > 0L);
+            assertTrue(service.schemaWeightBytes() > 0L);
+
+            service.setEnabled(false);
+            assertEquals(0L, service.listingWeightBytes());
+            assertEquals(0L, service.listingBudgetBytes());
+            assertEquals(0L, service.schemaWeightBytes());
+            assertEquals(0L, service.schemaBudget());
+        }
+
+        Settings zeroBudget = Settings.builder().put("esql.external.cache.size", "0b").put("esql.external.cache.enabled", true).build();
+        try (ExternalSourceCacheService zero = new ExternalSourceCacheService(zeroBudget)) {
+            assertEquals(0L, zero.listingBudgetBytes());
+            assertEquals(0L, zero.listingWeightBytes());
+            assertEquals(0L, zero.schemaBudget());
+            assertEquals(0L, zero.schemaWeightBytes());
+        }
+    }
 }

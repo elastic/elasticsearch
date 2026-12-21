@@ -43,13 +43,10 @@ final class SearchMetricsSink extends QuerySink<SearchCaptureContext> {
 
     @Override
     public void accept(SearchCaptureContext context) {
-        if (context.isSystemSearch(systemChecker)) {
-            return;
-        }
         SearchTask task = context.searchTask();
         Map<String, Object> attributes = task == null ? null : task.metricAttributes();
-        if (attributes == null) {
-            // not recorded, or failed before its indices were resolved
+        if (attributes == null || context.isSystemSearch(systemChecker)) {
+            // not recorded, failed before its indices were resolved, or a system search
             return;
         }
         SearchResponse response = context.getResponse();

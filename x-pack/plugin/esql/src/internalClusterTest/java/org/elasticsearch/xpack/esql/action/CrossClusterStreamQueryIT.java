@@ -9,7 +9,6 @@ package org.elasticsearch.xpack.esql.action;
 
 import org.elasticsearch.cluster.metadata.View;
 import org.elasticsearch.common.Strings;
-import org.elasticsearch.compute.operator.StreamFooter;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.xcontent.XContentParserConfiguration;
 import org.elasticsearch.xcontent.json.JsonXContent;

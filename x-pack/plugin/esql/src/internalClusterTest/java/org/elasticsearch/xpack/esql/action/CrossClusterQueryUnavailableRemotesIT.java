@@ -10,7 +10,6 @@ package org.elasticsearch.xpack.esql.action;
 import org.apache.lucene.util.Constants;
 import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.client.internal.Client;
-import org.elasticsearch.compute.operator.StreamFooter;
 import org.elasticsearch.core.Tuple;
 import org.elasticsearch.test.transport.MockTransportService;
 import org.elasticsearch.transport.Transport;

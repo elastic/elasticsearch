@@ -5,10 +5,11 @@
  * 2.0.
  */
 
-package org.elasticsearch.compute.operator;
+package org.elasticsearch.xpack.esql.action;
 
 import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.common.xcontent.ChunkedToXContent;
+import org.elasticsearch.compute.operator.DriverCompletionInfo;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.xcontent.ToXContent;
 
@@ -18,7 +19,6 @@ import java.util.List;
  * @param failedPeakMemoryBytes The most memory a failed query held at once on one of its nodes, as far as it is known. A
  *                              footer with {@code completionInfo} reports the peak from there.
  */
-// TODO: move to org.elasticsearch.xpack.esql.action next to StreamHeader. It is here because PageStreamPublisher stores it.
 public record StreamFooter(
     int status,
     long tookMillis,

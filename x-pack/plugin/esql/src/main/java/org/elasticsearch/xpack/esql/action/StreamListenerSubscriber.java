@@ -9,9 +9,8 @@ package org.elasticsearch.xpack.esql.action;
 
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.compute.data.Page;
-import org.elasticsearch.compute.operator.PageStreamPublisher;
-import org.elasticsearch.compute.operator.StreamFooter;
 import org.elasticsearch.core.Nullable;
+import org.elasticsearch.xpack.esql.streaming.PageStreamPublisher;
 
 import java.util.Objects;
 import java.util.concurrent.Flow;

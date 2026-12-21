@@ -19,6 +19,8 @@ import org.elasticsearch.xcontent.ObjectParser;
 import org.elasticsearch.xcontent.ParseField;
 import org.elasticsearch.xcontent.ToXContentFragment;
 import org.elasticsearch.xcontent.XContentBuilder;
+import org.elasticsearch.xcontent.XContentParseException;
+import org.elasticsearch.xcontent.XContentParser;
 
 import java.io.IOException;
 import java.util.Collections;
@@ -79,13 +81,30 @@ public record DocumentExtractionRequest(List<InferenceString> inputs, Map<String
     static {
         INPUT_ITEM_PARSER.declareObject(constructorArg(), InferenceString.PARSER, new ParseField(CONTENT_FIELD));
 
-        PARSER.declareObjectArray(constructorArg(), INPUT_ITEM_PARSER::apply, new ParseField(INPUT_FIELD));
+        PARSER.declareObjectArray(constructorArg(), (parser, context) -> parseInputItem(parser), new ParseField(INPUT_FIELD));
         PARSER.declareField(
             optionalConstructorArg(),
             (parser, context) -> parser.mapOrdered(),
             new ParseField(TASK_SETTINGS),
             ObjectParser.ValueType.OBJECT
         );
+    }
+
+    /**
+     * Parses an entry of the input array. Use this in place of {@link #INPUT_ITEM_PARSER}, which, when it is not on the start of an
+     * object, moves on to the next token and so silently drops an entry that is followed by an object.
+     *
+     * @throws XContentParseException if the parser is not on the start of an object
+     */
+    private static InferenceString parseInputItem(XContentParser parser) throws IOException {
+        var token = parser.currentToken();
+        if (token != XContentParser.Token.START_OBJECT) {
+            throw new XContentParseException(
+                parser.getTokenLocation(),
+                Strings.format("Expected an object with [%s] but found [%s]", CONTENT_FIELD, token)
+            );
+        }
+        return INPUT_ITEM_PARSER.parse(parser, null);
     }
 
     public static DocumentExtractionRequest of(List<InferenceString> inputs) {

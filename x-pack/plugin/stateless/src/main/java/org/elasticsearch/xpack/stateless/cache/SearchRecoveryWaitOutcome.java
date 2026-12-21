@@ -12,30 +12,28 @@ import org.elasticsearch.index.shard.IndexShard;
 import org.elasticsearch.index.shard.IndexShardState;
 
 /// Why [SharedBlobCacheWarmingService#warmCacheForSearchShardRecovery] stopped waiting and resumed recovery, recorded as an attribute
-/// on [SearchRecoveryWarmingWaitService#SEARCH_RECOVERY_WAIT_DURATION_METRIC], under [#SEARCH_RECOVERY_WAIT_OUTCOME_ATTRIBUTE_KEY].
-///
-/// The outcomes are described in this list, not on the constants themselves, because the Eclipse formatter that spotless uses fails on
-/// a `///` comment on an enum constant:
-///
-/// - [#NO_WAIT]: [SearchRecoveryTimeout#awaitWarming()] was `false`: recovery never waited, warming ran fire-and-forget.
-/// - [#TIMEOUT_NOT_EXTENDED]: the initial timeout scheduled by [SharedBlobCacheWarmingService#searchRecoveryWarmingListener] elapsed
-///   before warming finished and re-evaluation did not extend it. Warming continues alongside recovery.
-/// - [#TIMEOUT]: the wait was extended at least once by re-evaluation, but the extended timeout also elapsed before warming finished.
-///   Warming continues alongside recovery.
-/// - [#SHARD_CLOSED]: the shard was closed while recovery waited for warming, so the wait ended without warming completing.
-/// - [#RECOVERY_CANCELLED]: cancelling the shard's recovery was requested while recovery waited for warming, so the wait ended early.
-/// - [#WARMING_COMPLETE]: warming completed before the deadline timeout elapsed, and then recovery started immediately.
+/// on [SearchRecoveryWarmingWaitService#SEARCH_RECOVERY_WAIT_DURATION_METRIC].
 public enum SearchRecoveryWaitOutcome {
+    /** {@link SearchRecoveryTimeout#awaitWarming()} was {@code false}: recovery never waited, warming ran fire-and-forget. */
     NO_WAIT,
+    /** The initial timeout scheduled by {@link SharedBlobCacheWarmingService#searchRecoveryWarmingListener} elapsed before warming
+     * finished and re-evaluation did not extend it. Warming continues alongside recovery.
+     **/
     TIMEOUT_NOT_EXTENDED,
+    /** The wait was extended at least once by re-evaluation, but the extended timeout also elapsed before warming finished.
+     * Warming continues alongside recovery.
+     **/
     TIMEOUT,
+    /** The shard was closed while recovery waited for warming, so the wait ended without warming completing. */
     SHARD_CLOSED,
+    /** Cancellation of the shard's recovery was requested while recovery waited for warming, so the wait ended early. */
     RECOVERY_CANCELLED,
+    /** Warming completed before the deadline timeout elapsed, and then recovery started immediately. */
     WARMING_COMPLETE;
 
     public static final String SEARCH_RECOVERY_WAIT_OUTCOME_ATTRIBUTE_KEY = "es_search_recovery_wait_outcome";
 
-    /// @return whether the wait ended because a timeout elapsed, whether or not it had been extended
+    /** @return whether the wait ended because a timeout elapsed, whether or not it had been extended */
     public boolean isTimeout() {
         return this == TIMEOUT || this == TIMEOUT_NOT_EXTENDED;
     }

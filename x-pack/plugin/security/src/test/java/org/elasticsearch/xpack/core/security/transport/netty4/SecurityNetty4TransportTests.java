@@ -19,6 +19,7 @@ import org.elasticsearch.common.bytes.ReleasableBytesReference;
 import org.elasticsearch.common.io.stream.BytesStreamOutput;
 import org.elasticsearch.common.io.stream.NamedWriteableRegistry;
 import org.elasticsearch.common.network.NetworkService;
+import org.elasticsearch.common.network.ThreadWatchdog;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.common.util.MockPageCacheRecycler;
@@ -63,6 +64,9 @@ import static org.hamcrest.Matchers.nullValue;
 import static org.mockito.Mockito.mock;
 
 public class SecurityNetty4TransportTests extends ESTestCase {
+
+    /** The activity tracker of the transport created by {@link #withRemoteClusterPipeline}, for the thread the test runs on. */
+    private ThreadWatchdog.ActivityTracker watchdogTracker;
 
     public void testBuildRemoteClusterClientBootStrapOptions() {
 
@@ -264,6 +268,45 @@ public class SecurityNetty4TransportTests extends ESTestCase {
     }
 
     /**
+     * Once the credentials of an oversized header authenticate, a task on the event loop decodes and dispatches the bytes already pending,
+     * which {@code channelRead} would otherwise do. Like any other read it must be visible to the thread watchdog, so the thread's
+     * activity tracker is active while the task runs and idle again after it.
+     */
+    public void testOversizedHeaderContinuationIsTrackedByTheThreadWatchdog() throws Exception {
+        final List<ActionListener<Void>> authentications = new ArrayList<>();
+        final List<Boolean> activeDuringAuthentication = new ArrayList<>();
+        withRemoteClusterPipeline((headers, listener) -> {
+            activeDuringAuthentication.add(isActive(watchdogTracker));
+            authentications.add(listener);
+        }, (channel, pipeline) -> {
+            final ThreadContext threadContext = new ThreadContext(Settings.EMPTY);
+            threadContext.putHeader(RemoteClusterPortSettings.CROSS_CLUSTER_ACCESS_CREDENTIALS_HEADER, "c");
+            threadContext.putHeader("padding", randomAlphaOfLength(randomIntBetween(128, 1024)));
+            handleBytes(pipeline, serializeRequest(randomNonNegativeLong(), threadContext));
+            assertThat(authentications, hasSize(1));
+            assertThat(isActive(watchdogTracker), is(false));
+            final long activityBeforeContinuation = watchdogTracker.get();
+
+            authentications.get(0).onResponse(null);
+            channel.runPendingTasks();
+
+            // the continuation decoded the whole header, so the authentication of all of its headers was requested from within it
+            assertThat(authentications, hasSize(2));
+            assertThat(activeDuringAuthentication.get(1), is(true));
+            assertThat(isActive(watchdogTracker), is(false));
+            assertThat(watchdogTracker.get(), equalTo(activityBeforeContinuation + 2));
+
+            authentications.get(1).onResponse(null);
+            channel.runPendingTasks();
+        });
+    }
+
+    private static boolean isActive(ThreadWatchdog.ActivityTracker activityTracker) {
+        // the parity of the counter tells whether the thread is active, as in ThreadWatchdog.ActivityTracker
+        return (activityTracker.get() & 1) == 1;
+    }
+
+    /**
      * Runs {@code test} against the inbound pipeline of a remote cluster server channel, with an authentication service that passes each
      * header authentication to {@code headerAuthenticator}, which completes the listener inline or leaves it to the test to complete.
      */
@@ -290,12 +333,15 @@ public class SecurityNetty4TransportTests extends ESTestCase {
         };
         final ThreadPool threadPool = new TestThreadPool(getTestName());
         final EmbeddedChannel channel = new EmbeddedChannel();
+        final NetworkService networkService = new NetworkService(List.of());
+        // the transport tracks the thread that creates its pipeline, which here is the test thread, as the channel's event loop is embedded
+        watchdogTracker = networkService.getThreadWatchdog().getActivityTrackerForCurrentThread();
         try (
             var transport = new SecurityNetty4Transport(
                 settings,
                 TransportVersion.current(),
                 threadPool,
-                new NetworkService(List.of()),
+                networkService,
                 new MockPageCacheRecycler(Settings.EMPTY),
                 new NamedWriteableRegistry(List.of()),
                 new NoneCircuitBreakerService(),

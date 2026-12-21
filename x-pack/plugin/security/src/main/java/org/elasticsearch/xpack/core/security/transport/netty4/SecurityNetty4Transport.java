@@ -23,6 +23,7 @@ import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.cluster.node.DiscoveryNode;
 import org.elasticsearch.common.io.stream.NamedWriteableRegistry;
 import org.elasticsearch.common.network.NetworkService;
+import org.elasticsearch.common.network.ThreadWatchdog;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.common.util.PageCacheRecycler;
@@ -186,6 +187,9 @@ public class SecurityNetty4Transport extends Netty4Transport {
                 // only accessed on the channel's event loop
                 private boolean awaitingOversizedHeaderAuthorization;
 
+                // getInboundPipeline runs on the channel's event loop, the thread that runs the continuation of an oversized header
+                private final ThreadWatchdog.ActivityTracker activityTracker = getActivityTrackerForCurrentThread();
+
                 /**
                  * Runs inline when already on the channel's event loop, so an authentication that completes before returning, as it
                  * does for a cached API key, resumes reads without a further task.
@@ -246,13 +250,19 @@ public class SecurityNetty4Transport extends Netty4Transport {
                         remoteClusterAuthenticationService.authenticateHeaders(
                             Map.of(RemoteClusterPortSettings.CROSS_CLUSTER_ACCESS_CREDENTIALS_HEADER, credentials),
                             ActionListener.wrap(aVoid -> channel.eventLoop().execute(() -> {
-                                logger.debug("Transport CCS credentials authenticated for oversized header on channel [{}]", channel);
-                                awaitingOversizedHeaderAuthorization = false;
-                                channel.config().setAutoRead(true);
+                                // decodes and dispatches the pending bytes like channelRead, so the watchdog must see it as a read
+                                activityTracker.startActivity();
                                 try {
-                                    oversizedHeaderAuthorized();
-                                } catch (Exception e) {
-                                    channel.pipeline().fireExceptionCaught(e);
+                                    logger.debug("Transport CCS credentials authenticated for oversized header on channel [{}]", channel);
+                                    awaitingOversizedHeaderAuthorization = false;
+                                    channel.config().setAutoRead(true);
+                                    try {
+                                        oversizedHeaderAuthorized();
+                                    } catch (Exception e) {
+                                        channel.pipeline().fireExceptionCaught(e);
+                                    }
+                                } finally {
+                                    activityTracker.stopActivity();
                                 }
                             }), e -> {
                                 logger.debug(
